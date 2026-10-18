@@ -1384,6 +1384,7 @@ dependencies = [
  "camino",
  "compact_str",
  "filetime",
+ "indexmap",
  "insta",
  "log",
  "mutatis",
