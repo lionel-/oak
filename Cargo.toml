@@ -45,6 +45,7 @@ libc = "0.2.186"
 log = "0.4.29"
 memchr = "2.7.4"
 mutatis = { version = "0.5.4", features = ["check"] }
+nix = { version = "0.31", features = ["fs", "poll", "process", "signal"] }
 oak_cache = { path = "crates/oak_cache" }
 oak_core = { path = "crates/oak_core" }
 oak_db = { path = "crates/oak_db" }
