@@ -4,17 +4,19 @@ This file provides guidance to LLM agents and contributors working in this repos
 
 ## Project Overview
 
-Oak is a standalone language server for R. It runs the same server core and request handlers as the language server inside [Ark](https://github.com/posit-dev/ark), the R kernel, but without an R session.
+Oak is a standalone language server for R. It is intended to use the same server core and request handlers as the language server inside [Ark](https://github.com/posit-dev/ark), the R kernel, but without an R session.
 
 The `oak` binary serves LSP over stdio (`oak language-server`) and logs to stderr. It is currently a stub that answers `initialize` with no capabilities.
 
 ## Relationship with Ark
 
-Most of Oak's code lives in Ark's repository, and Oak depends on those crates by pinned git revision.
+Most of Oak's server code is intended to live in Ark's repository. Oak depends on Ark crates by pinned git revision.
 
 - **Placement.** A crate Ark depends on lives in Ark's repository. A new crate that only Oak uses lives here. When Oak needs something from shared code, the change goes into Ark and Oak picks it up by bumping the pinned revision.
+
 - **No R.** Oak never depends on a crate that talks to R: `ark`, `harp` or `libr`, directly or through another crate, with any feature.
-- **No second server core.** The stub's service is replaced by the shared core from Ark's `oak_lsp` crate. Don't add request handling or server infrastructure to it.
+
+- **No second server core.** The stub's service is to be replaced by the shared core from Ark's `oak_lsp` crate. Don't add request handling or server infrastructure to it.
 
 ### Building against a local Ark checkout
 
@@ -25,9 +27,9 @@ just patch-ark ../ark      # writes an untracked `.cargo/config.toml`
 just unpatch-ark           # removes it and restores the pinned sources
 ```
 
-The patch lists every Ark crate Oak uses, directly or not. A patched Ark crate depends on its siblings by path, so a sibling missing from the patch would come from git as a second copy whose types don't match. Rerun `just patch-ark` after adding an Ark dependency.
+The patch lists every Ark crate Oak uses, directly or through another crate. Patched Ark crates depend on other Ark crates by path. If one of those dependencies is missing from the patch, Cargo also fetches it from git, creating a second copy whose types don't match the local copy. Rerun `just patch-ark` after adding an Ark dependency.
 
-While the patch is in place, `Cargo.lock` records the patched crates as path sources. Don't commit `Cargo.lock` then. CI builds with `--locked` and fails on such a lockfile.
+While the patch is in place, `Cargo.lock` records the patched crates as local path dependencies. Don't commit `Cargo.lock` while the patch is in place. CI builds with `--locked` and fails on such a lockfile.
 
 ## Common Development Commands
 
@@ -57,38 +59,55 @@ npm run vsix       # build a local `.vsix` package
 
 ### Zed extension
 
-`editors/zed/` is a development extension written in Rust using `zed_extension_api`. As a workspace member, it is covered by `cargo build`, Clippy and the crate-graph check. Zed compiles it to WebAssembly for the `wasm32-wasip2` target when installing it, with the toolchain pinned in `rust-toolchain.toml`. Zed checks for the target with your default toolchain, so add it from the Oak checkout first:
+The Zed extension in `editors/zed/` is an unpublished development extension written in Rust using `zed_extension_api`. As a workspace member, it is covered by `cargo build`, Clippy and the crate-graph check. Zed compiles it to WebAssembly for the `wasm32-wasip2` target when installing it. Zed checks for the target, and installs it if missing, only in your default toolchain, but builds with the toolchain pinned in `rust-toolchain.toml`, so add the target from the Oak checkout first:
 
 ```sh
 rustup target add wasm32-wasip2
 cargo build --release --target wasm32-wasip2 --package zed_oak   # optional local check
 ```
 
-To try Oak in Zed, install `editors/zed/` with "Install Dev Extension" in Zed's extensions view. Install Zed's R extension too, because it defines the `R` language. The Oak extension starts `oak language-server` from the `PATH`. To use another binary, set `lsp.oak.binary` to `{ "path": "<path to oak>", "arguments": ["language-server"] }` in Zed's settings: a configured path replaces the whole command, so the arguments are needed.
+To try Oak in Zed, install `editors/zed/` with "Install Dev Extension" in Zed's extensions view. Install Zed's R extension too, because it defines the `R` language. The Oak extension starts `oak language-server` from the `PATH`. To use another binary, set `lsp.oak.binary` to `{ "path": "<path to oak>", "arguments": ["language-server"] }` in Zed's settings: when a path is configured, Zed bypasses the extension's command, so the arguments are needed.
 
 ### Writing Tests
 
 - Each test runs in its own process under `nextest`, so don't worry about cross-test hygiene.
+
 - Prefer `assert_eq!(actual, expected);` and `assert!(condition);` without custom messages.
+
 - Prefer exact assertions over fuzzy ones, especially when ordering and completeness matter.
+
 - Put integration tests under `crates/<crate>/tests/integration/`, with a `main.rs` that declares each test file as a module. Don't add loose `*.rs` files directly under `tests/`: each compiles as its own test binary.
 
 ## Coding Style
 
 - Keep `Cargo.toml` dependencies in alphabetical order. Declare all dependencies in the workspace root's `Cargo.toml`, and reference them from crates with `dep.workspace = true`.
+
 - Do not use `bail!`. Use an explicit `return Err(anyhow!(...))`.
+
 - Use fully qualified result types (`anyhow::Result`) instead of importing them.
+
 - Avoid `.unwrap()` and `.expect()`. For truly unrecoverable errors, use an explicit match with a `panic!` branch. For recoverable errors, use `.log_err()` from `stdext::ResultExt` or propagate with `?`.
+
 - For error messages and logging, use inline formatting: `anyhow!("Message: {err}")`. When logging errors, use Debug formatting `{err:?}`.
+
 - Use `log::trace!` instead of `log::debug!`.
+
 - When a `match` is the last expression in a function, omit `return` in its arms.
+
 - Keep the main logic unnested. Prefer `let ... else` to return early or continue a loop.
+
 - Import with `use` rather than qualifying with `::`, at file level or `mod tests` level rather than in functions.
+
 - An extracted function goes below its caller, so a file reads top to bottom like a call stack.
+
 - When two code paths do analogous things, make them structurally parallel.
+
 - Avoid unnecessary `.clone()`. For `Arc`, write `Arc::clone(&x)`.
+
 - Use async closure syntax: `async move || { ... }`.
+
 - Name closure and pattern bindings after what they hold, not by a single letter.
+
 - Keep comments in sync with the code they describe.
 
 ## Markdown

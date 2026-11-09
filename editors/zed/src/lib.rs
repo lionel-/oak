@@ -11,11 +11,15 @@ impl zed::Extension for OakExtension {
         Self
     }
 
-    /// Finds `oak` on the `PATH`. Zed handles the `lsp.oak.binary` settings
-    /// itself: a configured `path` bypasses this method entirely (so its
-    /// `arguments` must include `language-server`), and `arguments` and `env`
-    /// replace or extend what this returns. There is no download fallback
-    /// because Oak has no published releases.
+    /// Returns the command `oak language-server`, with `oak` found on the
+    /// worktree's `PATH`. There is no download fallback because Oak has no
+    /// published releases.
+    ///
+    /// Zed applies `lsp.oak.binary` settings outside this method. A configured
+    /// `path` bypasses `language_server_command()`, so its `arguments` must
+    /// include `language-server`. Without `path`, configured `arguments`
+    /// replace the returned `args`, and Zed adds configured `env` on top of
+    /// the shell environment and the returned `env`.
     fn language_server_command(
         &mut self,
         _language_server_id: &LanguageServerId,

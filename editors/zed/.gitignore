@@ -1,4 +1,4 @@
-# Written by Zed's "Install Dev Extension", which builds with
-# `--target-dir editors/zed/target`
+# Zed's "Install Dev Extension" builds with `--target-dir` set to this
+# directory's `target/` and writes `extension.wasm` here.
 extension.wasm
 /target/

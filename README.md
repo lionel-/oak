@@ -1,6 +1,6 @@
 # Oak
 
-Oak is a language server for R that runs without an R session. It serves the same language features as the R language server in [Ark](https://github.com/posit-dev/ark), which runs inside the R kernel, for editors other than Positron.
+Oak is a language server for R that runs without an R session. It is intended to share the server core of the R language server in [Ark](https://github.com/posit-dev/ark), the R kernel, and to provide the language features that don't need the user's R session. It is for editors other than Positron.
 
 Oak is in early development. The `oak` binary is a stub that answers `initialize` and serves no features yet.
 

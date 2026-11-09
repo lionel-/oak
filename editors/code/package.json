@@ -1,7 +1,7 @@
 {
 	"name": "oak-vscode",
 	"displayName": "Oak - R Language Server",
-	"description": "R language server that runs without an R session",
+	"description": "Development extension for Oak, an R language server that runs without an R session",
 	"version": "0.1.0",
 	"publisher": "Posit",
 	"license": "MIT",
@@ -34,13 +34,13 @@
 			"properties": {
 				"oak.executablePath": {
 					"default": null,
-					"markdownDescription": "Path to the `oak` executable. When unset, the extension looks for `oak` on the `PATH`. No executable is bundled.",
+					"markdownDescription": "Path to the `oak` executable. When unset, the extension looks for `oak` on the `PATH`. The extension does not bundle an executable.",
 					"scope": "window",
 					"type": "string"
 				},
 				"oak.logLevel": {
 					"default": null,
-					"markdownDescription": "Log level for server messages in the `Oak Language Server` output channel. When set, this overrides `OAK_LOG` for the server process. When unset, the server uses the inherited `OAK_LOG` filter, or `info` if that variable is unset.",
+					"markdownDescription": "Log level for server logs shown in the `Oak Language Server` output channel. When set, this overrides `OAK_LOG` for the server process. When unset, the server uses the inherited `OAK_LOG` filter, or `info` if that variable is unset.",
 					"enum": [
 						"error",
 						"warn",
