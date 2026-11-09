@@ -1,0 +1,4 @@
+# Written by Zed's "Install Dev Extension", which builds with
+# `--target-dir editors/zed/target`
+extension.wasm
+/target/

@@ -55,6 +55,17 @@ npm test           # builds `oak`, then runs the tests in a downloaded VS Code
 npm run vsix       # build a local `.vsix` package
 ```
 
+### Zed extension
+
+`editors/zed/` is a development extension written in Rust using `zed_extension_api`. As a workspace member, it is covered by `cargo build`, Clippy and the crate-graph check. Zed compiles it to WebAssembly for the `wasm32-wasip2` target when installing it, with the toolchain pinned in `rust-toolchain.toml`. Zed checks for the target with your default toolchain, so add it from the Oak checkout first:
+
+```sh
+rustup target add wasm32-wasip2
+cargo build --release --target wasm32-wasip2 --package zed_oak   # optional local check
+```
+
+To try Oak in Zed, install `editors/zed/` with "Install Dev Extension" in Zed's extensions view. Install Zed's R extension too, because it defines the `R` language. The Oak extension starts `oak language-server` from the `PATH`. To use another binary, set `lsp.oak.binary` to `{ "path": "<path to oak>", "arguments": ["language-server"] }` in Zed's settings: a configured path replaces the whole command, so the arguments are needed.
+
 ### Writing Tests
 
 - Each test runs in its own process under `nextest`, so don't worry about cross-test hygiene.

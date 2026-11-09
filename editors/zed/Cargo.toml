@@ -1,0 +1,19 @@
+[package]
+name = "zed_oak"
+version = "0.1.0"
+description = "Zed extension that starts the Oak language server"
+publish = false
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zed_extension_api.workspace = true
+
+[lints]
+workspace = true

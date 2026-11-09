@@ -64,6 +64,14 @@ jobs:
       - name: Crate graph
         run: scripts/check-crate-graph
 
+      # Check Zed's `wasm32-wasip2` target in addition to the host builds
+      # and lints in the `test` job.
+      - name: Zed extension
+        run: |
+          rustup target add wasm32-wasip2
+          cargo build --locked --release --target wasm32-wasip2 --package zed_oak
+          cargo clippy --locked --target wasm32-wasip2 --package zed_oak -- -D warnings
+
   vscode:
     name: VS Code extension
     runs-on: ubuntu-latest

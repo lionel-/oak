@@ -1,0 +1,12 @@
+id = "oak"
+name = "Oak"
+description = "Oak, an R language server that runs without an R session"
+version = "0.1.0"
+schema_version = 1
+authors = ["Posit Software, PBC"]
+repository = "https://github.com/lionel-/oak"
+
+# Zed's R extension must be installed to define the `R` language.
+[language_servers.oak]
+name = "Oak Language Server"
+languages = ["R"]

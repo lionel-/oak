@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "editors/zed"]
 
 [workspace.package]
 edition = "2024"
@@ -22,3 +22,4 @@ serde_json = "1.0.149"
 stdext = { git = "https://github.com/posit-dev/ark", rev = "70885c73e80360b55b96cbcc4657cfa2263e6654" }
 tokio = { version = "1.52.1", features = ["full"] }
 tower-lsp-server = "0.23.0"
+zed_extension_api = "0.7.0"
