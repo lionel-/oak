@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+#
+# Reject `ark`, `harp` and `libr` anywhere in Oak's dependency graph.
+# These crates talk to R, and Oak must run without it. Dev edges count too:
+# a test that loads R breaks the rule as much as a binary does.
+#
+# Check all workspace features and all targets. `cargo tree` defaults to the
+# host platform, which would miss dependencies for other platforms.
+
+set -euo pipefail
+
+forbidden=(ark harp libr)
+tree_args=(--workspace --all-features --target all -e normal,build,dev)
+
+cd "$(dirname "$0")/.."
+
+packages=$(cargo tree "${tree_args[@]}" --prefix none --format '{p}' | awk '{ print $1 }' | sort -u)
+
+found=()
+for crate in "${forbidden[@]}"; do
+  if grep -qx "$crate" <<<"$packages"; then
+    found+=("$crate")
+  fi
+done
+
+if [ ${#found[@]} -eq 0 ]; then
+  echo "Crate graph is free of ${forbidden[*]}"
+  exit 0
+fi
+
+for crate in "${found[@]}"; do
+  echo "error: \`$crate\` is in the dependency graph:" >&2
+  cargo tree "${tree_args[@]}" --invert "$crate" >&2
+done
+exit 1
