@@ -1367,6 +1367,7 @@ dependencies = [
  "oak_semantic",
  "oak_tidy",
  "rand 0.10.3",
+ "regex",
  "rustc-hash",
  "salsa",
  "salsa-macros",
@@ -1415,6 +1416,7 @@ dependencies = [
  "air_r_syntax",
  "anyhow",
  "biome_rowan",
+ "log",
  "oak_core",
  "regex",
  "stdext",
@@ -1475,6 +1477,18 @@ dependencies = [
  "stdext",
  "tempfile",
  "url",
+]
+
+[[package]]
+name = "oak_sidecar"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "log",
+ "oak_cache",
+ "oak_r_process",
+ "sha2",
 ]
 
 [[package]]
