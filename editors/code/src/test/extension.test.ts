@@ -1,0 +1,85 @@
+import * as assert from "node:assert";
+import * as path from "node:path";
+
+import * as vscode from "vscode";
+
+import type { Lsp } from "../lsp";
+
+interface ExtensionApi {
+	__private: { lsp: Lsp };
+}
+
+// The tests share one extension host and its settings. Each leaves
+// `oak.executablePath` unset so the next test uses the `PATH`.
+suite("Oak extension", () => {
+	let lsp: Lsp;
+
+	suiteSetup(async () => {
+		const document = await vscode.workspace.openTextDocument({
+			language: "r",
+			content: "1 + 1\n",
+		});
+		await vscode.window.showTextDocument(document);
+
+		const extension =
+			vscode.extensions.getExtension<ExtensionApi>("Posit.oak-vscode");
+		assert.ok(extension);
+		lsp = (await extension.activate()).__private.lsp;
+	});
+
+	test("starts `oak language-server` from the `PATH`", async () => {
+		// `start()` queues behind the activation's start, so awaiting it
+		// waits for that start attempt to finish.
+		await lsp.start();
+
+		assert.strictEqual(serverName(), "oak");
+	});
+
+	test("restarts with `oak.executablePath` when it changes", async () => {
+		await setExecutablePath(fixture("fixture-server"));
+		assert.strictEqual(serverName(), "fixture-server");
+
+		await setExecutablePath(undefined);
+		assert.strictEqual(serverName(), "oak");
+	});
+
+	test("restarts when the old server doesn't answer `shutdown`", async () => {
+		await setExecutablePath(fixture("fixture-ignore-shutdown"));
+		assert.strictEqual(serverName(), "fixture-ignore-shutdown");
+
+		// Without `setExecutablePath()`, whose trailing `start()` would start a
+		// server even if the restart had given up after the failed stop
+		await lsp.restart();
+		assert.strictEqual(serverName(), "fixture-ignore-shutdown");
+
+		await setExecutablePath(undefined);
+	});
+
+	test("doesn't start when `oak.executablePath` doesn't exist", async () => {
+		await setExecutablePath("/nonexistent/oak");
+		assert.strictEqual(lsp.getClient(), undefined);
+
+		await setExecutablePath(undefined);
+		assert.ok(lsp.getClient());
+	});
+
+	/**
+	 * Waits for the settings-triggered restart by queuing `start()` behind it.
+	 * If the restart succeeds, the queued `start()` is a no-op.
+	 */
+	async function setExecutablePath(path: string | undefined) {
+		await vscode.workspace
+			.getConfiguration("oak")
+			.update("executablePath", path, vscode.ConfigurationTarget.Global);
+		await lsp.start();
+	}
+
+	function serverName(): string | undefined {
+		return lsp.getClient()?.initializeResult?.serverInfo?.name;
+	}
+
+	// `__dirname` is `out/test/`, where the test bundle lives
+	function fixture(name: string): string {
+		return path.resolve(__dirname, "../../src/test/fixtures", name);
+	}
+});

@@ -1,0 +1,27 @@
+# Oak for VS Code
+
+This extension starts the [Oak](https://github.com/lionel-/oak) language server for R files in VS Code. Oak is in early development, and the extension is an unpublished development build for trying the server.
+
+The extension is not intended for Positron, a VS Code fork. Ark, Positron's R kernel, already provides its R language server.
+
+## Trying it
+
+Build the server from the repository root with `cargo build`. The extension uses `oak.executablePath` when set. Otherwise, it looks for `oak` on the `PATH`. There is no bundled binary.
+
+- To try the extension from source, open `editors/code` in VS Code, run `npm ci`, then start the "Run Extension" launch configuration. In the window that opens, set `oak.executablePath` to `<repo>/target/debug/oak` and open an R file.
+- To install a local package, run `npm ci && npm run vsix` in `editors/code`, then install the `.vsix` with "Extensions: Install from VSIX...".
+
+The server logs to stderr, which the language client shows in the "Oak Language Server" output channel. Set `oak.logLevel` to `trace` for more detail. This overrides the server's `OAK_LOG` filter. When the setting is unset, the server uses the inherited `OAK_LOG` filter, or `info` if that variable is unset.
+
+Run "Oak: Restart Server" after rebuilding `oak`. If the server hangs before answering `initialize`, the restart command can't stop it; run "Developer: Reload Window" instead.
+
+## Development
+
+Run these commands from `editors/code`.
+
+```sh
+npm ci
+npm run compile   # type check and bundle
+npm run lint
+npm test          # builds `oak` and runs the extension tests in a VS Code instance
+```

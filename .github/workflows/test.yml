@@ -63,3 +63,39 @@ jobs:
 
       - name: Crate graph
         run: scripts/check-crate-graph
+
+  vscode:
+    name: VS Code extension
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: editors/code
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      # `@vscode/test-electron` requires Node.js 22 or later.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install xvfb
+          npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Package
+        run: npm run vsix
+
+      # `pretest` builds `oak`. `.vscode-test.mjs` adds its directory to the test host's `PATH`.
+      - name: Test
+        run: xvfb-run -a npm test

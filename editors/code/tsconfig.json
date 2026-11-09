@@ -1,0 +1,16 @@
+{
+	"compilerOptions": {
+		"module": "preserve",
+		"moduleResolution": "bundler",
+		"noEmit": true,
+		"target": "ES2022",
+		"lib": ["ES2022"],
+		// Only these `@types` packages contribute globals (`process`, `suite()`)
+		"types": ["node", "mocha"],
+		// esbuild transpiles each file without type information from other files.
+		// Reject constructs that require that information.
+		"isolatedModules": true,
+		"strict": true
+	},
+	"include": ["src"]
+}

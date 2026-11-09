@@ -41,6 +41,20 @@ just format        # cargo +nightly fmt --all
 
 The nightly toolchain is needed for formatting because `.rustfmt.toml` uses nightly-only options.
 
+### VS Code extension
+
+The VS Code extension in `editors/code/` is a development build for trying Oak, not a published extension. It is written in TypeScript and bundled with esbuild.
+
+Run these commands from `editors/code/`.
+
+```sh
+npm ci
+npm run compile    # type check and bundle
+npm run lint       # check with Biome
+npm test           # builds `oak`, then runs the tests in a downloaded VS Code
+npm run vsix       # build a local `.vsix` package
+```
+
 ### Writing Tests
 
 - Each test runs in its own process under `nextest`, so don't worry about cross-test hygiene.
