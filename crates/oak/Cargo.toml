@@ -1,0 +1,25 @@
+[package]
+name = "oak"
+version = "0.1.0"
+description = "A language server for R"
+publish = false
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+env_logger.workspace = true
+log.workspace = true
+stdext.workspace = true
+tokio.workspace = true
+tower-lsp-server.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

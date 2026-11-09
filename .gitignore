@@ -1,0 +1,5 @@
+/target
+.DS_Store
+
+# Written by `just patch-ark`, with paths to a local Ark checkout
+/.cargo/config.toml
