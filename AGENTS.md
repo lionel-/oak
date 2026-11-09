@@ -94,3 +94,9 @@ To try Oak in Zed, install `editors/zed/` with "Install Dev Extension" in Zed's 
 ## Markdown
 
 Do not hard-wrap Markdown source. Keep each paragraph and list item on one line.
+
+## Docs
+
+`docs/` is a Quarto website. Render it with `quarto render docs` or preview it with `quarto preview docs`; the output in `docs/_site/` and `docs/.quarto/` is ignored.
+
+Several places describe how the extensions find and start `oak`, their settings and their logs: the pages in `docs/`, `editors/code/README.md`, the extension sections of this file, the user-facing strings in `editors/code/package.json`, and the doc comments and error messages in `editors/code/src/` and `editors/zed/src/lib.rs`. When extension behavior or settings change, update every one of them.

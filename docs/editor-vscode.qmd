@@ -1,0 +1,45 @@
+---
+title: "VS Code"
+---
+
+The VS Code extension in `editors/code/` starts `oak language-server` for R files. Oak provides no language features yet, so the extension is for checking that the server starts. It is a development build: it isn't on the VS Code Marketplace or Open VSX, and it doesn't bundle an `oak` binary.
+
+Oak is not intended for Positron, where Ark, Positron's R kernel, already provides an R language server.
+
+# Installation
+
+Build `oak` first (see [Building Oak](index.qmd#building-oak)). You also need [Node.js](https://nodejs.org/) 22 or later, which includes npm, to build the extension. Then install the extension in one of two ways:
+
+- **From source.** Open `editors/code/` in VS Code, run `npm ci` in that directory, and start the "Run Extension" launch configuration (press F5, or pick it in the Run and Debug view). This opens a second VS Code window, the Extension Development Host, with the extension loaded.
+
+- **As a package.** Run `npm ci && npm run vsix` in `editors/code/`, then install the resulting `.vsix` file with the command `Extensions: Install from VSIX...`.
+
+# Finding `oak`
+
+When `oak.executablePath` is set, the extension starts that executable. Otherwise, it looks for `oak` on the `PATH`, the list of directories searched for executables. To use the binary you built, do one of the following:
+
+- Add `target/debug` from your Oak checkout to the `PATH` in your shell configuration, then quit and reopen VS Code so it picks up the new `PATH`. If you start VS Code from a terminal, open a new terminal first. On Windows, VS Code doesn't read your shell configuration, so add the directory to the `Path` user environment variable instead.
+
+- Set the absolute path in your user `settings.json`. Open it with the command `Preferences: Open User Settings (JSON)`. On Windows, the path ends in `oak.exe` (see [Building Oak](index.qmd#building-oak) for how to write it in JSON).
+
+  ``` json
+  {
+    "oak.executablePath": "/path/to/oak/target/debug/oak"
+  }
+  ```
+
+VS Code ignores `oak.executablePath` in the settings of a workspace you haven't trusted, and in the per-folder settings of a workspace with several folders. User settings always work.
+
+# Checking that it runs
+
+The extension starts the server when you open an R file. If you installed from source, open the R file in the Extension Development Host window. Then open the Output view (View > Output), pick "Oak Language Server" from its list, and look for an `Initializing` line in the log. The server writes this line at the `info` level, so it doesn't appear when `oak.logLevel` or `OAK_LOG` is set to `warn` or `error`.
+
+VS Code labels every line the server writes with `[error]`, whatever its level. The server's own level, such as `INFO`, follows the label.
+
+# Logs and restarts
+
+The server's log appears in the "Oak Language Server" output channel. Set `oak.logLevel` to `error`, `warn`, `info`, `debug` or `trace` to change how much it logs. When set, `oak.logLevel` overrides `OAK_LOG`. When `oak.logLevel` is unset, the server uses the `OAK_LOG` environment variable it inherits, or `info` if that is unset too. VS Code reads `oak.logLevel` only from your user settings.
+
+Run `Oak: Restart Server` after rebuilding `oak`. The extension also restarts the server when `oak.executablePath` or `oak.logLevel` changes. If the server hangs before answering `initialize`, the restart command can't stop it; run `Developer: Reload Window` instead.
+
+On Windows, Cargo can't replace `oak.exe` while the server is running, so close the VS Code window that runs it before rebuilding.

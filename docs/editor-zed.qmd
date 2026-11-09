@@ -1,0 +1,79 @@
+---
+title: "Zed"
+---
+
+The Zed extension in `editors/zed/` registers the `oak` language server for R files and starts `oak language-server`. Oak provides no language features yet, so the extension is for checking that the server starts. It is a development extension: it isn't in Zed's extension registry, and it doesn't download an `oak` binary.
+
+Oak is not intended for Positron, where Ark, Positron's R kernel, already provides an R language server.
+
+# Installation
+
+Build `oak` first (see [Building Oak](index.qmd#building-oak)). Before installing the Oak extension, you also need:
+
+- **Zed's R extension.** It provides the R language support that Oak needs to register its server for R files. Install it with the command `zed: extensions`.
+
+- **The `wasm32-wasip2` Rust target.** Zed compiles a dev extension to WebAssembly with the Rust toolchain that the Oak repository pins in `rust-toolchain.toml`. Add the target from the Oak checkout so it is added to that toolchain:
+
+  ```sh
+  cd /path/to/oak
+  rustup target add wasm32-wasip2
+  ```
+
+Then run the command `zed: install dev extension` and select the `editors/zed/` directory of your Oak checkout.
+
+# Finding `oak`
+
+Do one of the following:
+
+- **Put it on the `PATH`.** Add `target/debug` from your Oak checkout to the `PATH`, the list of directories searched for executables, in your shell configuration. Then quit and reopen Zed: it loads your shell environment once per project and keeps it, so a restart of the language server doesn't pick up the new `PATH`. If you start Zed from a terminal, open a new terminal first. The extension finds `oak` on that `PATH` and starts it with the `language-server` argument. This route needs no `lsp.oak` setting.
+
+- **Set `lsp.oak.binary`.** Add the absolute path and the `language-server` argument to your Zed `settings.json` (open it with `zed: open settings file`):
+
+  ``` json
+  {
+    "lsp": {
+      "oak": {
+        "binary": {
+          "path": "/path/to/oak/target/debug/oak",
+          "arguments": ["language-server"]
+        }
+      }
+    }
+  }
+  ```
+
+  On Windows, the path ends in `oak.exe` (see [Building Oak](index.qmd#building-oak) for how to write it in JSON). When `binary.path` is set, Zed uses the configured path and arguments instead of asking the extension for a command. The `arguments` entry is required: without it, Zed starts `oak` with no arguments, and the server doesn't start.
+
+# Choosing R language servers
+
+While `languages.R.language_servers` is unset, Zed starts every R language server you have installed, including Oak. Once you set it, Zed starts only the servers it names, plus the others that a `"..."` entry stands for. If your settings already have a list without `"..."`, for example `["air"]` from Air's documentation, Oak doesn't start until you add `"oak"` to it.
+
+Zed's R extension starts its own language server for R files, `r_language_server`, backed by the [languageserver](https://github.com/REditorSupport/languageserver) R package. Oak provides no language features yet, so turning languageserver off loses its completions and help. Choose one of these:
+
+- **Keep languageserver.** Leave `language_servers` unset, or name `"r_language_server"` in your list. If you also use [Air](https://posit-dev.github.io/air/), list `"air"` before `"r_language_server"`, for example `["oak", "air", "r_language_server", "..."]`. Air's documentation explains that otherwise Air doesn't get formatting requests.
+
+- **Turn languageserver off.** Use this setting, where `"!r_language_server"` turns off languageserver and `"..."` keeps your other R servers, such as Air:
+
+  ``` json
+  {
+    "languages": {
+      "R": {
+        "language_servers": ["oak", "!r_language_server", "..."]
+      }
+    }
+  }
+  ```
+
+# Checking that it runs
+
+Zed starts language servers for a folder only after you trust it. If Zed shows the Restricted Mode prompt when you open your project, trust the folder.
+
+Zed starts the server when you open an R file. To check that it is running, open the language server logs with the command `dev: open language server logs` and look for `oak` in the list of servers. In its "Server Info", a version such as `0.1.0` means the server answered `initialize`.
+
+If the server fails to start, for example because Zed can't find `oak`, `oak` doesn't appear in that list. Zed reports the failure in the status bar instead, with a "Failed to run oak" message that shows the error when clicked. The language servers menu in the status bar also marks `oak` with an error, and its entry for `oak` has a "View Message" item.
+
+# Logs and restarts
+
+Zed shows the server's stderr in the language server logs from the point the server has finished starting. Lines the server writes while starting, such as `Initializing`, don't appear there. To change how much the server logs, set `OAK_LOG` through `lsp.oak.binary.env`, for example `"env": { "OAK_LOG": "trace" }`.
+
+After rebuilding `oak` or changing `lsp.oak` settings, focus an R file and run the command `editor: restart language server`, so Zed starts the new binary with the new settings. The command acts on the servers of the focused file, so running it from the language server logs does nothing. On Windows, Cargo can't replace `oak.exe` while the server is running, so focus an R file and run `editor: stop language server` before rebuilding.

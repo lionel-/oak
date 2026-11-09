@@ -1,0 +1,12 @@
+---
+title: "Editors"
+---
+
+Oak has development extensions for two editors:
+
+- [VS Code](editor-vscode.qmd)
+- [Zed](editor-zed.qmd)
+
+Neither extension is published. You build and install each one from the Oak repository, and each starts an `oak` binary you have built yourself (see [Building Oak](index.qmd#building-oak)).
+
+Oak is not intended for Positron, where Ark, Positron's R kernel, already provides an R language server.
