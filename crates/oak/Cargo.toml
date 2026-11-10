@@ -19,6 +19,8 @@ tokio.workspace = true
 tower-lsp-server.workspace = true
 
 [dev-dependencies]
+insta.workspace = true
+oak_tidy.workspace = true
 serde_json.workspace = true
 
 [lints]

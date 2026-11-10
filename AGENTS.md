@@ -31,6 +31,10 @@ The patch lists every Ark crate Oak uses, directly or through another crate. Pat
 
 While the patch is in place, `Cargo.lock` records the patched crates as local path dependencies. Don't commit `Cargo.lock` while the patch is in place. CI builds with `--locked` and fails on such a lockfile.
 
+### Broad `oak_db` accessors
+
+`File::syntax_tree()` exposes the whole parse tree. The `accessor_callers` snapshot in `crates/oak/tests/integration/tidy.rs` records its non-test callers in Oak's crates. For each new caller, check whether a narrow `oak_db` query answers its question instead. If none does, ask the human before accepting the snapshot. Keep syntax nodes request-local, as the accessor's documentation requires. In `oak_completion`, only recognition may read the tree. Code that builds items reads the `CompletionContext` and the database.
+
 ## Common Development Commands
 
 ```sh
@@ -39,6 +43,7 @@ just test          # cargo nextest run
 just test <name>
 just clippy
 just format        # cargo +nightly fmt --all
+just check-crate-graph
 ```
 
 The nightly toolchain is needed for formatting because `.rustfmt.toml` uses nightly-only options.

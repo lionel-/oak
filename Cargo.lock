@@ -1542,7 +1542,9 @@ dependencies = [
  "anyhow",
  "clap",
  "env_logger",
+ "insta",
  "log",
+ "oak_tidy",
  "serde_json",
  "stdext",
  "tokio",
@@ -1561,6 +1563,17 @@ dependencies = [
  "sha2",
  "tempfile",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "oak_completion"
+version = "0.1.0"
+dependencies = [
+ "air_r_syntax",
+ "biome_rowan",
+ "oak_core",
+ "oak_db",
+ "oak_ide",
 ]
 
 [[package]]

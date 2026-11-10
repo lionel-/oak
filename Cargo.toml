@@ -4,7 +4,7 @@ members = ["crates/*", "editors/zed"]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 license = "MIT"
 authors = ["Posit Software, PBC"]
 repository = "https://github.com/lionel-/oak"

@@ -1,0 +1,20 @@
+[package]
+name = "oak_completion"
+version = "0.1.0"
+description = "Completions for R: recognizes the context at the cursor and answers with items"
+publish = false
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aether_syntax.workspace = true
+biome_rowan.workspace = true
+oak_core.workspace = true
+oak_db.workspace = true
+oak_ide.workspace = true
+
+[lints]
+workspace = true
