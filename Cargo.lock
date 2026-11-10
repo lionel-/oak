@@ -1576,6 +1576,7 @@ dependencies = [
  "oak_db",
  "oak_ide",
  "oak_scan",
+ "tower-lsp-server",
  "url",
 ]
 

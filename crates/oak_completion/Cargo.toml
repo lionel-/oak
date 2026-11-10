@@ -15,6 +15,7 @@ biome_rowan.workspace = true
 oak_core.workspace = true
 oak_db.workspace = true
 oak_ide.workspace = true
+tower-lsp-server.workspace = true
 
 [dev-dependencies]
 aether_path.workspace = true

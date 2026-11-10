@@ -4,12 +4,26 @@
 //! [CompletionContext], an owned value saying which kind of completion
 //! applies and what is known about the cursor. Everything after recognition
 //! reads that value and the database, never the tree.
+//! [CompletionAnswer::new()] deduplicates and ranks completion candidates
+//! into LSP items.
 
+mod answer;
 mod context;
 mod name_usage;
 mod recognize;
 mod syntax;
 
+pub use answer::Candidate;
+pub use answer::Candidates;
+pub use answer::CompletionAnswer;
+pub use answer::Exactness;
+pub use answer::Fit;
+pub use answer::Incompleteness;
+pub use answer::NameShape;
+pub use answer::Origin;
+pub use answer::Reach;
+pub use answer::Relevance;
+pub use answer::Source;
 pub use context::CompletionContext;
 pub use context::ContextKind;
 pub use context::CursorFacts;

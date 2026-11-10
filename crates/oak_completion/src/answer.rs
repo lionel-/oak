@@ -1,0 +1,281 @@
+//! Ranks and deduplicates candidates, then assigns LSP `sort_text` values.
+
+use std::cmp::Reverse;
+use std::collections::HashMap;
+
+use oak_db::Package;
+use tower_lsp_server::ls_types::CompletionItem;
+use tower_lsp_server::ls_types::CompletionItemKind;
+
+use crate::context::CursorFacts;
+
+/// Candidates collected for one request, with the reasons the answer built
+/// from them might be incomplete.
+///
+/// A host with an R session merges its own candidates here before building
+/// the answer with [CompletionAnswer::new()]. It can replace a source's
+/// candidates, as when a session reply for the call's formals replaces
+/// [Source::Formals], because each candidate keeps its source until then.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Candidates {
+    /// In insertion order. Equally relevant collisions keep the first
+    /// candidate. Ranking ties preserve the order in which deduplication
+    /// keys first appeared.
+    pub candidates: Vec<Candidate>,
+    pub incompleteness: Incompleteness,
+}
+
+impl Candidates {
+    pub fn push(&mut self, source: Source, relevance: Relevance, item: CompletionItem) {
+        self.candidates.push(Candidate {
+            source,
+            relevance,
+            item,
+        });
+    }
+
+    /// Records consulted packages without duplicates for host settlement checks.
+    pub fn read_packages(&mut self, packages: impl IntoIterator<Item = Package>) {
+        for package in packages {
+            if !self.incompleteness.packages.contains(&package) {
+                self.incompleteness.packages.push(package);
+            }
+        }
+    }
+}
+
+/// An item from one source, before deduplication and ranking.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Candidate {
+    pub source: Source,
+    pub relevance: Relevance,
+    /// The item without `sort_text`, which the answer writes from the rank.
+    pub item: CompletionItem,
+}
+
+/// Where a candidate comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The formals of the call at the cursor, from its static description.
+    Formals,
+    /// Keywords and keyword snippets.
+    Keywords,
+    /// Names visible at the cursor.
+    Names,
+    /// Top-level names of workspace files outside the file's reach.
+    Workspace,
+    /// Names after `pkg::` or `pkg:::`.
+    Namespace,
+    /// Directory entries for a path typed in a string.
+    FilePaths,
+    /// Tags in a roxygen comment.
+    RoxygenTags,
+    /// A source of a host with an R session, named by the host.
+    Host(&'static str),
+}
+
+/// How relevant a candidate is, greater first. The derived `Ord` compares
+/// fields in declaration order, so the field order is the priority order.
+///
+/// Relevance decides which colliding candidate survives. The label, kind
+/// class and object insert text determine collisions, independently of
+/// relevance ([CompletionAnswer::new()]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Relevance {
+    pub fit: Fit,
+    pub exact: Exactness,
+    pub reach: Reach,
+    pub shape: NameShape,
+    pub origin: Origin,
+}
+
+/// Whether the candidate is specific to the context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Fit {
+    /// Names, keywords and the workspace tier, which apply anywhere a name
+    /// can go.
+    General,
+    /// The formals at `f(|)`, namespace exports, file paths and roxygen tags.
+    Specific,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Exactness {
+    Partial,
+    /// The name is the typed name, or the name already in the document that
+    /// the item completes, as `across` in `dplyr::|across`.
+    Exact,
+}
+
+impl Exactness {
+    pub fn of(name: &str, cursor: &CursorFacts) -> Exactness {
+        let typed = cursor.typed_name();
+        if (!typed.is_empty() && name == typed) || cursor.name.completes_existing_name(name) {
+            Exactness::Exact
+        } else {
+            Exactness::Partial
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reach {
+    /// A workspace name outside the file's reach.
+    Workspace,
+    /// Visible at the cursor, or not a name at all.
+    Visible,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NameShape {
+    /// Starting with something other than a letter or digit, such as `.`,
+    /// `_` or `%`, as do hidden names and operators.
+    Symbolic,
+    Word,
+}
+
+impl NameShape {
+    pub fn of(name: &str) -> NameShape {
+        match name.chars().next() {
+            Some(first) if first.is_alphanumeric() => NameShape::Word,
+            _ => NameShape::Symbolic,
+        }
+    }
+}
+
+/// Where a name is defined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Origin {
+    Workspace,
+    Package,
+    Keyword,
+    /// This file or a file loaded with it, such as one it sources.
+    File,
+}
+
+/// Why an answer might be incomplete, which the host turns into the LSP
+/// answer's `isIncomplete`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Incompleteness {
+    /// The context allows the workspace tier, which is gated on the typed
+    /// text. Set even when the tier contributed nothing, as with empty typed
+    /// text, so that the editor asks again as the user types.
+    pub workspace_tier: bool,
+    /// The packages the answer read, without duplicates. Their pending
+    /// sources or lazy data names can still change the answer, so the host
+    /// asks its scheduler whether each has settled.
+    pub packages: Vec<Package>,
+}
+
+impl Incompleteness {
+    pub fn is_incomplete(&self, is_settled: impl Fn(Package) -> bool) -> bool {
+        self.workspace_tier || self.packages.iter().any(|package| !is_settled(*package))
+    }
+}
+
+/// The ranked and deduplicated items, with `sort_text` from the rank.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CompletionAnswer {
+    pub items: Vec<CompletionItem>,
+    pub incompleteness: Incompleteness,
+}
+
+impl CompletionAnswer {
+    /// Keeps the most relevant candidate per label, kind class and, for
+    /// objects, insert text. Ties keep the first candidate. Assigns each
+    /// survivor a zero-padded rank as `sort_text` for client-side sorting.
+    pub fn new(candidates: Candidates) -> CompletionAnswer {
+        let Candidates {
+            candidates,
+            incompleteness,
+        } = candidates;
+
+        let mut kept = deduplicate(candidates);
+
+        // Stable sorting preserves signature order among equally relevant formals.
+        kept.sort_by_key(|candidate| Reverse(candidate.relevance));
+
+        let width = kept.len().to_string().len();
+        let items = kept
+            .into_iter()
+            .enumerate()
+            .map(|(rank, candidate)| {
+                let mut item = candidate.item;
+                item.sort_text = Some(format!("{rank:0width$}"));
+                item
+            })
+            .collect();
+
+        CompletionAnswer {
+            items,
+            incompleteness,
+        }
+    }
+}
+
+/// One candidate per [DedupKey], the most relevant one, or the first of
+/// equally relevant ones. Survivors stay in the order their keys first
+/// appeared.
+fn deduplicate(candidates: Vec<Candidate>) -> Vec<Candidate> {
+    let mut kept: Vec<Candidate> = Vec::with_capacity(candidates.len());
+    let mut positions: HashMap<DedupKey, usize> = HashMap::new();
+
+    for candidate in candidates {
+        let key = DedupKey::new(&candidate.item);
+        match positions.get(&key) {
+            Some(&position) => {
+                if candidate.relevance > kept[position].relevance {
+                    kept[position] = candidate;
+                }
+            },
+            None => {
+                positions.insert(key, kept.len());
+                kept.push(candidate);
+            },
+        }
+    }
+
+    kept
+}
+
+/// Two items with the same key are the same completion. Kinds are compared
+/// by class, so that one R object reached as a local variable, a package
+/// export and a workspace name is one item. For objects, the insert text is
+/// part of the key, so that a quoted subset column and an unquoted object of
+/// the same name are both kept.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct DedupKey {
+    label: String,
+    kind_class: KindClass,
+    insert_text: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum KindClass {
+    /// `VARIABLE`, `STRUCT` and `VALUE`, the kinds an R object comes as.
+    Object,
+    /// The kind's name, since `CompletionItemKind` doesn't implement `Hash`.
+    Other(String),
+}
+
+impl DedupKey {
+    fn new(item: &CompletionItem) -> Self {
+        let kind_class = match item.kind {
+            Some(CompletionItemKind::VARIABLE) |
+            Some(CompletionItemKind::STRUCT) |
+            Some(CompletionItemKind::VALUE) => KindClass::Object,
+            kind => KindClass::Other(format!("{kind:?}")),
+        };
+
+        let insert_text = match kind_class {
+            KindClass::Object => Some(item.insert_text.as_ref().unwrap_or(&item.label).clone()),
+            KindClass::Other(_) => None,
+        };
+
+        Self {
+            label: item.label.clone(),
+            kind_class,
+            insert_text,
+        }
+    }
+}

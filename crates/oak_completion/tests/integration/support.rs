@@ -5,6 +5,7 @@ use aether_path::FilePath;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_completion::ArgumentsStatus;
+use oak_completion::CompletionAnswer;
 use oak_completion::CompletionContext;
 use oak_completion::ContextKind;
 use oak_completion::CursorFacts;
@@ -29,6 +30,14 @@ pub fn context_at(code: &str) -> Option<CompletionContext> {
 
 pub fn context_triggered_at(code: &str, trigger: char) -> Option<CompletionContext> {
     recognize_at(code, Some(trigger))
+}
+
+pub fn labels(answer: &CompletionAnswer) -> Vec<&str> {
+    answer
+        .items
+        .iter()
+        .map(|item| item.label.as_str())
+        .collect()
 }
 
 fn recognize_at(code: &str, trigger: Option<char>) -> Option<CompletionContext> {
