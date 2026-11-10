@@ -213,6 +213,44 @@ fn test_reexport_is_incomplete_until_its_source_settles() {
 }
 
 #[test]
+fn test_script_redefinition_of_a_sourced_package_function_has_no_package() {
+    let mut fixture = Fixture::new();
+    fixture.write("DESCRIPTION", "Package: pkg\nVersion: 1.0.0\n");
+    fixture.write("NAMESPACE", "export(foo)\n");
+    fixture.write("R/foo.R", "foo <- function(pkg_arg) NULL\n");
+    fixture.scan_workspace();
+
+    let answer = fixture.complete(
+        "script.R",
+        "source(\"R/foo.R\")\nfoo <- function(local) local\nfoo(<|>)",
+    );
+    assert_eq!(labels(&answer), vec!["local = "]);
+    assert_eq!(
+        resolve_target(item(&answer, "local = ")).unwrap(),
+        Some(ResolveTarget::Parameter {
+            name: "local".to_string(),
+            function: "foo".to_string(),
+            package: None,
+        })
+    );
+
+    // Before the redefinition, the sourced package function applies.
+    let answer = fixture.complete(
+        "script.R",
+        "source(\"R/foo.R\")\nfoo(<|>)\nfoo <- function(local) local\n",
+    );
+    assert_eq!(labels(&answer), vec!["pkg_arg = "]);
+    let Some(ResolveTarget::Parameter {
+        package: Some(PackageBuild::Workspace { name: package, .. }),
+        ..
+    }) = resolve_target(item(&answer, "pkg_arg = ")).unwrap()
+    else {
+        panic!("expected a parameter of a workspace package");
+    };
+    assert_eq!(package, "pkg");
+}
+
+#[test]
 fn test_call_before_a_local_definition_has_the_attached_package() {
     let mut fixture = Fixture::with_library(&[LibraryPackage {
         name: "pkg",

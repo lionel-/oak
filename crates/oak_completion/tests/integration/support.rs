@@ -1,5 +1,5 @@
-//! Shared helpers for the `oak_completion` integration suite. Snippets mark
-//! the cursor with `<|>`, which no R code in the tests contains.
+//! Integration fixtures and assertions. `<|>` marks the cursor in snippets
+//! and is removed before the code is parsed.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -31,6 +31,7 @@ use oak_db::Package;
 use oak_ide::CallArgument;
 use oak_ide::CallSite;
 use oak_scan::DbScan;
+use oak_scan::ScanScheduler;
 use tempfile::TempDir;
 use tower_lsp_server::ls_types::CompletionItem;
 use url::Url;
@@ -70,10 +71,10 @@ pub fn item<'a>(answer: &'a CompletionAnswer, label: &str) -> &'a CompletionItem
 pub struct LibraryPackage<'a> {
     pub name: &'a str,
     pub namespace: &'a str,
-    /// R files given to the database as the package's fetched sources. Empty
-    /// for a package whose sources haven't arrived.
+    /// R files supplied as fetched package sources. An empty slice leaves
+    /// sources unavailable.
     pub sources: &'a [(&'a str, &'a str)],
-    /// The `roxygen2-tags.yml` beside its `DESCRIPTION`.
+    /// Contents of `roxygen2-tags.yml`, installed beside `DESCRIPTION`.
     pub roxygen_tags: Option<&'a str>,
 }
 
@@ -190,6 +191,36 @@ impl Fixture {
         candidates(&self.db, file, &context, &options())
     }
 
+    /// Opens `code` as the editor file at `path`, which may be a virtual
+    /// path such as console input, and completes at its cursor, with
+    /// `fallback_dir` for a file without an anchor directory.
+    pub fn complete_at_path(
+        &mut self,
+        path: FilePath,
+        code: &str,
+        fallback_dir: Option<&Path>,
+    ) -> CompletionAnswer {
+        let (text, offset) = split_cursor(code);
+        let file = self.db.upsert_editor(path, text);
+        let options = CompletionOptions {
+            fallback_dir,
+            ..options()
+        };
+        completions(&self.db, file, offset, None, &options)
+    }
+
+    /// Scans `project/` as the only workspace root until no requests remain.
+    /// A `DESCRIPTION` there identifies a workspace package.
+    pub fn scan_workspace(&mut self) {
+        let mut scheduler = ScanScheduler::new();
+        let root = self.project_dir();
+        let mut requests = scheduler.set_workspace_paths(&mut self.db, &[root]);
+        while let Some(request) = requests.pop() {
+            let completed = request.run();
+            requests.extend(scheduler.apply_scan_completed(&mut self.db, completed));
+        }
+    }
+
     fn complete_with(&mut self, name: &str, code: &str, trigger: Option<char>) -> CompletionAnswer {
         let (text, offset) = split_cursor(code);
         let file = self.open(name, &text);
@@ -225,7 +256,7 @@ fn split_cursor(code: &str) -> (String, TextSize) {
 }
 
 fn file_url() -> Url {
-    // `Url::to_file_path()` on Windows requires a drive letter
+    // `Url::to_file_path()` on Windows requires a drive letter.
     if cfg!(windows) {
         Url::parse("file:///C:/project/R/test.R").unwrap()
     } else {
@@ -233,7 +264,6 @@ fn file_url() -> Url {
     }
 }
 
-/// The expected recognition of a cursor at `at`.
 pub fn context(
     kind: ContextKind,
     at: u32,
@@ -258,7 +288,6 @@ pub fn offset(offset: u32) -> TextSize {
     TextSize::from(offset)
 }
 
-/// Typed text `text` starting at `start`.
 pub fn typed(start: u32, text: &str) -> Option<TypedText> {
     quoted_typed(start, text, text)
 }
@@ -272,7 +301,6 @@ pub fn quoted_typed(start: u32, text: &str, name: &str) -> Option<TypedText> {
     })
 }
 
-/// The usage at an empty position, where no name is written yet.
 pub fn no_name(at: u32, reference: Reference) -> NameUsage {
     NameUsage {
         text: String::new(),
@@ -283,7 +311,6 @@ pub fn no_name(at: u32, reference: Reference) -> NameUsage {
     }
 }
 
-/// The usage of the existing name `text` starting at `start`.
 pub fn name(
     text: &str,
     start: u32,

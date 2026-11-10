@@ -6,6 +6,7 @@ mod general;
 mod name_usage;
 mod names;
 mod namespace;
+mod parity;
 mod ranking;
 mod sources;
 mod string;
