@@ -4,3 +4,4 @@ description: "Updating this snapshot means code outside `oak_db` gained or lost 
 expression: "oak_tidy::accessor_callers(&crates_dir)"
 ---
 == broad accessor callers ==
+oak_completion/src/recognize.rs: recognize -> syntax_tree

@@ -16,5 +16,10 @@ oak_core.workspace = true
 oak_db.workspace = true
 oak_ide.workspace = true
 
+[dev-dependencies]
+aether_path.workspace = true
+oak_scan.workspace = true
+url.workspace = true
+
 [lints]
 workspace = true

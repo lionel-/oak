@@ -1569,11 +1569,14 @@ dependencies = [
 name = "oak_completion"
 version = "0.1.0"
 dependencies = [
+ "aether_path",
  "air_r_syntax",
  "biome_rowan",
  "oak_core",
  "oak_db",
  "oak_ide",
+ "oak_scan",
+ "url",
 ]
 
 [[package]]
