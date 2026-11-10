@@ -59,11 +59,10 @@ npm run vsix       # build a local `.vsix` package
 
 ### Zed extension
 
-The Zed extension in `editors/zed/` is an unpublished development extension written in Rust using `zed_extension_api`. As a workspace member, it is covered by `cargo build`, Clippy and the crate-graph check. Zed compiles it to WebAssembly for the `wasm32-wasip2` target when installing it. Zed checks for the target, and installs it if missing, only in your default toolchain, but builds with the toolchain pinned in `rust-toolchain.toml`, so add the target from the Oak checkout first:
+The Zed extension in `editors/zed/` is an unpublished development extension written in Rust using `zed_extension_api`. As a workspace member, it is covered by `cargo build`, Clippy and the crate-graph check. Zed compiles it to WebAssembly for the `wasm32-wasip2` target when installing it, with the toolchain pinned in `rust-toolchain.toml`. That file lists the target, so rustup installs it on first use. To check the WebAssembly build locally:
 
 ```sh
-rustup target add wasm32-wasip2
-cargo build --release --target wasm32-wasip2 --package zed_oak   # optional local check
+cargo build --release --target wasm32-wasip2 --package zed_oak
 ```
 
 To try Oak in Zed, install `editors/zed/` with "Install Dev Extension" in Zed's extensions view. Install Zed's R extension too, because it defines the `R` language. The Oak extension starts `oak language-server` from the `PATH`. To use another binary, set `lsp.oak.binary` to `{ "path": "<path to oak>", "arguments": ["language-server"] }` in Zed's settings: when a path is configured, Zed bypasses the extension's command, so the arguments are needed.

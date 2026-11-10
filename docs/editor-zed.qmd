@@ -8,18 +8,9 @@ Oak is not intended for Positron, where Ark, Positron's R kernel, already provid
 
 # Installation
 
-Build `oak` first (see [Building Oak](index.qmd#building-oak)). Before installing the Oak extension, you also need:
+Build `oak` first (see [Building Oak](index.qmd#building-oak)). You also need Zed's R extension, which provides the R language support that Oak needs to register its server for R files. Install it with the command `zed: extensions`.
 
-- **Zed's R extension.** It provides the R language support that Oak needs to register its server for R files. Install it with the command `zed: extensions`.
-
-- **The `wasm32-wasip2` Rust target.** Zed compiles a dev extension to WebAssembly with the Rust toolchain that the Oak repository pins in `rust-toolchain.toml`. Add the target from the Oak checkout so it is added to that toolchain:
-
-  ```sh
-  cd /path/to/oak
-  rustup target add wasm32-wasip2
-  ```
-
-Then run the command `zed: install dev extension` and select the `editors/zed/` directory of your Oak checkout.
+Then run the command `zed: install dev extension` and select the `editors/zed/` directory of your Oak checkout. Zed compiles the extension to WebAssembly with the Rust toolchain pinned in the repository, and rustup downloads the WebAssembly target the first time.
 
 # Finding `oak`
 

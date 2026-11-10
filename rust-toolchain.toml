@@ -1,3 +1,7 @@
 [toolchain]
 channel = "1.99"
 components = ["rustfmt", "clippy"]
+# Zed builds `editors/zed` for `wasm32-wasip2` with this toolchain, but only
+# installs the target in the default toolchain. Listing it here makes rustup
+# install it on first use, including for an already-installed toolchain.
+targets = ["wasm32-wasip2"]

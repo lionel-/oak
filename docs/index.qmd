@@ -16,7 +16,7 @@ There are no releases, so you need to build `oak` from a checkout of the Oak rep
 cargo build
 ```
 
-Use rustup rather than Rust installed another way, for example through Homebrew. Only rustup reads the Rust version the repository pins in `rust-toolchain.toml`, and the Zed extension needs a target added through rustup.
+Use rustup rather than Rust installed another way, for example through Homebrew. Only rustup reads `rust-toolchain.toml`, which pins the Rust version and lists the WebAssembly target the Zed extension needs. rustup installs both the first time you build.
 
 This puts the binary at `target/debug/oak`, or `target\debug\oak.exe` on Windows. When an editor setting asks for the path to `oak`, give the absolute path to this file, including the `.exe` extension on Windows. In a JSON settings file, write a Windows path with forward slashes or doubled backslashes, for example `C:/src/oak/target/debug/oak.exe`.
 
