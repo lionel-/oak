@@ -98,7 +98,7 @@ fn completions_from_workspace(
                 let mut display_path = path.to_string();
 
                 if let Some(abs_path) = path.as_file() {
-                    for folder in &state.workspace.folders {
+                    for folder in &state.workspace().folders {
                         if let Ok(relative_path) = abs_path.as_path().strip_prefix(folder.as_path())
                         {
                             display_path = relative_path.to_string();

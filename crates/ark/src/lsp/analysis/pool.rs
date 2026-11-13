@@ -23,8 +23,8 @@ use crate::panic;
 use crate::panic::Recovery;
 
 /// Enough threads that a handful of open files all get diagnosed in parallel,
-/// few enough that they don't crowd out the main loop or the R session we share
-/// a process with.
+/// few enough that they don't crowd out the main loop or the host's own work in
+/// the same process, such as Ark's R session.
 const MAX_ANALYSIS_THREADS: usize = 4;
 
 /// Overrides the default worker count when set to a positive integer.

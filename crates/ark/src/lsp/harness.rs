@@ -17,12 +17,12 @@
 //!
 //! # Panic boundaries
 //!
-//! A panic boundary lets a caller handle failure without killing the R kernel.
-//! Otherwise, Ark's panic hook aborts: a background thread dying could leave the
-//! kernel running with broken channels or partially updated state. A recovering
-//! boundary combines a thread-local marker that permits unwinding with a
-//! `catch_unwind()` that handles the panic. The marker is necessary because the
-//! hook runs before unwinding reaches the catch.
+//! A panic boundary lets a caller handle failure without killing the host
+//! process. Otherwise, the host's panic hook aborts: a background thread dying
+//! could leave the server running with broken channels or partially updated
+//! state. A recovering boundary combines a thread-local marker that permits
+//! unwinding with a `catch_unwind()` that handles the panic. The marker is
+//! necessary because the hook runs before unwinding reaches the catch.
 //!
 //! Salsa queries can panic, for example on a query cycle. In debug integration
 //! tests, database access asserts that a boundary is active, detecting unprotected
@@ -45,11 +45,14 @@
 
 mod control;
 pub(crate) mod editor;
+mod handlers;
 mod session;
 
 use aether_path::AbsPathBuf;
 use aether_path::FilePath;
 pub use control::HarnessSnapshot;
+pub use handlers::TestEvent;
+pub use handlers::TestHandlers;
 use oak_db::OakDatabase;
 use oak_scan::DbScan;
 pub use session::DefinitionAnswer;

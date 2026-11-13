@@ -44,10 +44,6 @@ pub(crate) struct WorldState {
     /// Watched folders
     pub(crate) workspace: Workspace,
 
-    /// Virtual documents that the LSP serves as a text document content provider for
-    /// Maps a `String` uri to the contents of the document
-    pub(crate) virtual_documents: HashMap<String, String>,
-
     /// Names from the host's R session, with one inner vector per environment
     /// in search-path order, from the global environment to the base package.
     /// Empty for a host without a session. Selected debug-frame scopes are not
@@ -153,6 +149,21 @@ impl WorldState {
     /// holding older snapshots and schedules a diagnostics refresh in the main loop.
     pub(crate) fn bump_revision(&mut self) {
         self.db_mut().synthetic_write(salsa::Durability::LOW);
+    }
+
+    /// The resolved configuration. Hosts read it here: only the core's
+    /// settings handlers write it, since a change to the diagnostics or `oak`
+    /// settings must bump the revision to refresh diagnostics and rerun source
+    /// scheduling.
+    pub(crate) fn config(&self) -> &LspConfig {
+        &self.config
+    }
+
+    /// The workspace folders. Hosts read them here: only the core's workspace
+    /// handlers write them, since a change must update the scan roots and
+    /// resolve the new roots' environments.
+    pub(crate) fn workspace(&self) -> &Workspace {
+        &self.workspace
     }
 
     pub(crate) fn session_scopes(&self) -> &[Vec<String>] {
