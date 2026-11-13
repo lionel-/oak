@@ -94,7 +94,7 @@ fn did_change_workspace_folders(
 /// Run a production handler and apply its scan and environment resolution
 /// results until neither scheduler has pending work. This replaces the main
 /// loop's event handling with a local Tokio runtime and channels, including
-/// the auxiliary channel required by `send_auxiliary()`.
+/// the auxiliary channel that `send_auxiliary()` sends to.
 ///
 /// Applying the fixed resolver's results lets files in newly added workspace
 /// folders receive semantic diagnostics instead of remaining syntax-only.
@@ -653,8 +653,9 @@ fn test_did_close_releases_orphan_file() {
     assert!(state.db().orphan_root().files(state.db()).contains(&file));
 
     // Init the aux channel here, after the workspace-folders churn: the
-    // handler wrapper resets the channel each call (it stands up its own to
-    // satisfy `send_auxiliary`), so grab the receiver only once that's done.
+    // handler wrapper replaces the process-global sender on each call, so
+    // grab the receiver only once that's done, to observe `did_close()`'s
+    // publications.
     let mut aux_rx = init_aux_for_test();
 
     let params = DidCloseTextDocumentParams {

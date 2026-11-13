@@ -1636,7 +1636,10 @@ pub(crate) fn register_auxiliary_tx(tx: TokioUnboundedSender<AuxiliaryEvent>) {
     *global = Some(tx);
 }
 
-fn with_auxiliary_tx<F, T>(f: F) -> T
+/// Run `f` on the registered sender, or return `None` if no LSP has registered
+/// one in this process, as in unit tests that call LSP code directly. A
+/// registered sender's channel is closed once its LSP shuts down.
+fn with_auxiliary_tx<F, T>(f: F) -> Option<T>
 where
     F: FnOnce(&TokioUnboundedSender<AuxiliaryEvent>) -> T,
 {
@@ -1644,22 +1647,21 @@ where
         .read()
         .expect("Can lock auxiliary event sender.");
 
-    // If we get here that means the LSP was initialised at least once. The
-    // channel might be closed if the LSP was dropped, but it should exist.
-    let auxiliary_event_tx = auxiliary_event_tx
-        .as_ref()
-        .expect("LSP should have been initialized at least once by now.");
-
-    f(auxiliary_event_tx)
+    auxiliary_event_tx.as_ref().map(f)
 }
 
+/// Warn and drop `event` if no sender is registered or its receiver is closed.
+/// Callers can run without an auxiliary loop, as unit tests that call handlers
+/// directly do.
 fn send_auxiliary(event: AuxiliaryEvent) {
-    with_auxiliary_tx(|auxiliary_event_tx| {
-        if let Err(err) = auxiliary_event_tx.send(event) {
-            // The error includes the event
-            log::warn!("LSP is shut down, can't send event:\n{err:?}");
-        }
-    })
+    let sent = with_auxiliary_tx(|auxiliary_event_tx| auxiliary_event_tx.send(event));
+
+    match sent {
+        Some(Ok(())) => {},
+        // The error includes the event
+        Some(Err(err)) => log::warn!("LSP is shut down, can't send event:\n{err:?}"),
+        None => log::warn!("LSP is not initialized, can't send event"),
+    }
 }
 
 fn report_background_panic() {
@@ -1680,9 +1682,10 @@ fn report_background_panic() {
 /// Initialise the auxiliary channel for unit tests that exercise LSP
 /// handlers calling `publish_diagnostics` / `log` / similar.
 ///
-/// Production wires the sender during `AuxiliaryState::start`. Tests don't
-/// run that path, so `with_auxiliary_tx` would panic. This sets a sender
-/// into the static and returns the receiver so tests can assert on events.
+/// Production wires the sender during `AuxiliaryState::start`. Tests that call
+/// handlers directly don't run that path, so `send_auxiliary()` would drop
+/// their events. This sets a sender into the static and returns the receiver
+/// so tests can assert on events.
 #[cfg(test)]
 pub(crate) fn init_aux_for_test() -> TokioUnboundedReceiver<AuxiliaryEvent> {
     let (tx, rx) = tokio_unbounded_channel::<AuxiliaryEvent>();
@@ -1693,23 +1696,16 @@ pub(crate) fn init_aux_for_test() -> TokioUnboundedReceiver<AuxiliaryEvent> {
 /// Send a message to the LSP client. This is non-blocking and treated on a
 /// latency-sensitive task.
 pub(crate) fn log(level: lsp_types::MessageType, message: String) {
-    // We're not connected to an LSP client when running unit tests
-    if cfg!(test) {
-        return;
-    }
-
-    // Check that channel is still alive in case the LSP was closed.
-    // If closed, fallthrough.
-    if with_auxiliary_tx(|auxiliary_event_tx| {
+    // Fall through if no LSP has registered a channel in this process, as in
+    // unit tests, or if the LSP was closed.
+    if let Some(Ok(())) = with_auxiliary_tx(|auxiliary_event_tx| {
         auxiliary_event_tx.send(AuxiliaryEvent::Log(level, message.clone()))
-    })
-    .is_ok()
-    {
+    }) {
         return;
     }
 
-    // Log to the kernel as fallback
-    log::warn!("LSP channel is closed, redirecting messages to Jupyter kernel");
+    // Fall back to the `log` crate, which the host routes to its own log
+    log::warn!("LSP channel is closed or not initialized, redirecting messages to Jupyter kernel");
 
     match level {
         MessageType::ERROR => log::error!("{message}"),

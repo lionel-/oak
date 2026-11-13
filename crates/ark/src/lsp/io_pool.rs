@@ -166,6 +166,8 @@ impl<E: Debug> Drop for AbortReport<E> {
 
 #[cfg(test)]
 mod tests {
+    use tower_lsp_server::ls_types::MessageType;
+
     use super::*;
     use crate::lsp::main_loop::init_aux_for_test;
     use crate::lsp::main_loop::AuxiliaryEvent;
@@ -262,6 +264,10 @@ mod tests {
             panic!("Test panic in a reporting job")
         })();
 
+        assert!(matches!(
+            auxiliary_rx.try_recv(),
+            Ok(AuxiliaryEvent::Log(MessageType::ERROR, _))
+        ));
         assert!(matches!(
             auxiliary_rx.try_recv(),
             Ok(AuxiliaryEvent::ReportBackgroundPanic)
