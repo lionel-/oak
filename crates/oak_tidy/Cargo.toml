@@ -2,9 +2,10 @@
 name = "oak_tidy"
 version = "0.1.0"
 description = """
-Source-level tidy checks. Test-support only: walks crate sources with `syn`
+Workspace tidy checks. Test-support only: walks crate sources with `syn`
 and renders the salsa query surface and the callers of broad `oak_db`
-accessors for snapshot tests.
+accessors for snapshot tests. Its own `check_crate_graph` test checks the
+workspace's dependency graph with `cargo tree`.
 """
 
 authors.workspace = true
