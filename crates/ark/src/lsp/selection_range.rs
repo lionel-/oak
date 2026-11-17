@@ -14,17 +14,48 @@ use tree_sitter::Range;
 use tree_sitter::Tree;
 
 use crate::lsp::coordinates::lsp_range_from_tree_sitter_range;
+use crate::lsp::coordinates::tree_sitter_point_from_lsp_position;
+use crate::lsp::db::FileLegacyExt;
 use crate::lsp::db::LegacyDb;
 use crate::treesitter::NodeType;
 use crate::treesitter::NodeTypeExt;
 
 /// A mirror of `tower_lsp_server::ls_types::SelectionRange`, but using tree-sitter ranges
-pub struct SelectionRange {
-    pub range: Range,
-    pub parent: Option<Box<SelectionRange>>,
+struct SelectionRange {
+    range: Range,
+    parent: Option<Box<SelectionRange>>,
 }
 
-pub fn selection_range(tree: &Tree, points: Vec<Point>) -> Option<Vec<SelectionRange>> {
+/// Selection ranges for `positions` in `file`, one per position, or `None` if
+/// any position has no containing node.
+pub(crate) fn selection_ranges(
+    db: &dyn LegacyDb,
+    file: File,
+    positions: Vec<lsp_types::Position>,
+    encoding: PositionEncoding,
+) -> anyhow::Result<Option<Vec<lsp_types::SelectionRange>>> {
+    let points = positions
+        .into_iter()
+        .map(|position| {
+            tree_sitter_point_from_lsp_position(position, file.line_index(db), encoding)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let Some(selections) = selection_range(file.tree_sitter(db), points) else {
+        return Ok(None);
+    };
+
+    let selections = selections
+        .into_iter()
+        .map(|selection| {
+            convert_selection_range_from_tree_sitter_to_lsp(db, file, encoding, selection)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    Ok(Some(selections))
+}
+
+fn selection_range(tree: &Tree, points: Vec<Point>) -> Option<Vec<SelectionRange>> {
     // If there is a `None` element encountered, the `collect()` promotes the individual
     // element `None` into a `None` for the entire result, which we do want, as otherwise
     // we could end up with a partially invalid multi-selection, which is worse than
@@ -107,7 +138,7 @@ fn range_default(node: Node) -> Range {
     node.range()
 }
 
-pub(crate) fn convert_selection_range_from_tree_sitter_to_lsp(
+fn convert_selection_range_from_tree_sitter_to_lsp(
     db: &dyn LegacyDb,
     file: File,
     encoding: PositionEncoding,

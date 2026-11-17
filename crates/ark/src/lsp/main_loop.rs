@@ -2073,7 +2073,6 @@ mod tests {
             .upsert_editor(FilePath::from_url(&uri), "foo".to_string());
         state.insert_open_file(uri.to_uri().unwrap(), FilePath::from_url(&uri), file, None);
 
-        let file = state.open_file(&FilePath::from_url(&uri)).unwrap().clone();
         let snapshot = state.snapshot();
         snapshot.cancellation_token().cancel();
 
@@ -2082,7 +2081,7 @@ mod tests {
         respond(
             response_tx,
             || {
-                let _ = file.tree_sitter(snapshot.db());
+                let _ = file.line_index(snapshot.db());
                 Ok(LspResponse::Hover(None))
             },
             |response| response,

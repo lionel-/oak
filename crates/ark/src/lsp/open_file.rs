@@ -3,10 +3,6 @@ use oak_db::File;
 use tower_lsp_server::ls_types as lsp_types;
 
 use crate::lsp::config::DocumentConfig;
-#[cfg(test)]
-use crate::lsp::db::FileLegacyExt;
-#[cfg(test)]
-use crate::lsp::db::LegacyDb;
 
 /// An editor-managed buffer: the salsa `File` plus the editor and transport
 /// state that should not cross into the analysis layer.
@@ -32,22 +28,10 @@ impl OpenFile {
         self.file
     }
 
-    /// `OpenFile` forwards the salsa read queries so a caller holding a buffer
-    /// can ask for its text or line index directly instead of reaching through
-    /// `file()`.
+    /// `OpenFile` forwards the salsa read query so a caller holding a buffer
+    /// can ask for its text directly instead of reaching through `file()`.
     pub(crate) fn source_text<'db>(&self, db: &'db dyn Db) -> &'db String {
         self.file.source_text(db)
-    }
-    pub(crate) fn line_index<'db>(&self, db: &'db dyn Db) -> &'db biome_line_index::LineIndex {
-        self.file.line_index(db)
-    }
-
-    /// Lib handlers reach the tree-sitter tree through the raw `File`. Only test
-    /// helpers hold an `OpenFile` and want the tree directly, so this forwarder
-    /// is test-only.
-    #[cfg(test)]
-    pub(crate) fn tree_sitter<'db>(&self, db: &'db dyn LegacyDb) -> &'db tree_sitter::Tree {
-        self.file.tree_sitter(db)
     }
 
     pub(crate) fn version(&self) -> Option<i32> {

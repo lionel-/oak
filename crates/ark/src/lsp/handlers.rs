@@ -50,18 +50,13 @@ use crate::lsp;
 use crate::lsp::backend::LspResult;
 use crate::lsp::capabilities::Capabilities;
 use crate::lsp::code_action::code_actions;
-use crate::lsp::coordinates::lsp_range_from_tree_sitter_range;
-use crate::lsp::coordinates::tree_sitter_point_from_lsp_position;
-use crate::lsp::coordinates::tree_sitter_range_from_lsp_range;
-use crate::lsp::db::FileLegacyExt;
 use crate::lsp::find_references::find_references;
 use crate::lsp::folding_range::folding_range;
 use crate::lsp::goto_definition::goto_definition;
-use crate::lsp::indent::indent_edit;
+use crate::lsp::indent::on_type_indent;
 use crate::lsp::main_loop::Readiness;
 use crate::lsp::rename;
-use crate::lsp::selection_range::convert_selection_range_from_tree_sitter_to_lsp;
-use crate::lsp::selection_range::selection_range;
+use crate::lsp::selection_range::selection_ranges;
 use crate::lsp::state::WorldState;
 use crate::lsp::symbols;
 use crate::lsp::traits::url::UriExt;
@@ -322,31 +317,12 @@ pub(crate) fn handle_selection_range(
 ) -> LspResult<Option<Vec<SelectionRange>>> {
     let path = params.text_document.uri.to_document_path()?;
     let file = state.open_file(&path)?.file();
-    let db = state.db();
-    let encoding = state.config.position_encoding;
-
-    // Get tree-sitter points to return selection ranges for
-    let points = params
-        .positions
-        .into_iter()
-        .map(|position| {
-            tree_sitter_point_from_lsp_position(position, file.line_index(db), encoding)
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-
-    let Some(selections) = selection_range(file.tree_sitter(db), points) else {
-        return Ok(None);
-    };
-
-    // Convert tree-sitter points to LSP positions everywhere
-    let selections = selections
-        .into_iter()
-        .map(|selection| {
-            convert_selection_range_from_tree_sitter_to_lsp(db, file, encoding, selection)
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-
-    Ok(Some(selections))
+    Ok(selection_ranges(
+        state.db(),
+        file,
+        params.positions,
+        state.config.position_encoding,
+    )?)
 }
 
 #[tracing::instrument(level = "info", skip_all)]
@@ -394,27 +370,13 @@ pub(crate) fn handle_indent(
     let ctxt = params.text_document_position;
     let path = ctxt.text_document.uri.to_document_path()?;
     let open_file = state.open_file(&path)?;
-    let encoding = state.config.position_encoding;
-
-    let db = state.db();
-    let line_index = open_file.line_index(db);
-    let point = tree_sitter_point_from_lsp_position(ctxt.position, line_index, encoding)?;
-
-    let Some(edits) = indent_edit(db, open_file.file(), &open_file.config().indent, point.row)?
-    else {
-        return Ok(None);
-    };
-
-    let edits = edits
-        .into_iter()
-        .map(|edit| {
-            Ok(TextEdit {
-                range: lsp_range_from_tree_sitter_range(edit.range, line_index, encoding)?,
-                new_text: edit.new_text,
-            })
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    Ok(Some(edits))
+    Ok(on_type_indent(
+        state.db(),
+        open_file.file(),
+        &open_file.config().indent,
+        ctxt.position,
+        state.config.position_encoding,
+    )?)
 }
 
 #[tracing::instrument(level = "info", skip_all)]
@@ -427,14 +389,14 @@ pub(crate) fn handle_code_action(
     let file = state.open_file(&path)?;
     let db = state.db();
     let encoding = state.config.position_encoding;
-    let range = tree_sitter_range_from_lsp_range(params.range, file.line_index(db), encoding)?;
 
     let actions = code_actions(
         db,
         file.file(),
-        range,
+        params.range,
+        encoding,
         capabilities.code_action_literal_support(),
-    );
+    )?;
     let response = actions.into_response(
         db,
         file.file(),

@@ -17,6 +17,7 @@ use tree_sitter::Point;
 use tree_sitter::Range;
 
 use crate::lsp::coordinates::lsp_position_from_tree_sitter_point;
+use crate::lsp::coordinates::tree_sitter_range_from_lsp_range;
 use crate::lsp::db::LegacyDb;
 
 mod roxygen;
@@ -65,11 +66,28 @@ pub(crate) struct CodeActions {
     actions: Vec<CodeActionEdit>,
 }
 
-/// Compute the code actions for `range`.
+/// Compute the code actions for the LSP `range`, whose positions are in
+/// `encoding`.
 ///
 /// If `code_action_literal_support` is false, the client cannot accept
 /// `CodeAction` literals, so no actions are offered.
 pub(crate) fn code_actions(
+    db: &dyn LegacyDb,
+    file: File,
+    range: lsp_types::Range,
+    encoding: PositionEncoding,
+    code_action_literal_support: bool,
+) -> anyhow::Result<CodeActions> {
+    let range = tree_sitter_range_from_lsp_range(range, file.line_index(db), encoding)?;
+    Ok(code_actions_in_range(
+        db,
+        file,
+        range,
+        code_action_literal_support,
+    ))
+}
+
+fn code_actions_in_range(
     db: &dyn LegacyDb,
     file: File,
     range: Range,

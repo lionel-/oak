@@ -1,8 +1,12 @@
+use aether_lsp_utils::proto::PositionEncoding;
 use anyhow::anyhow;
 use oak_db::File;
 use serde::Deserialize;
 use serde::Serialize;
+use tower_lsp_server::ls_types as lsp_types;
 
+use crate::lsp::coordinates::lsp_range_from_tree_sitter_range;
+use crate::lsp::coordinates::tree_sitter_point_from_lsp_position;
 use crate::lsp::db::FileLegacyExt;
 use crate::lsp::db::LegacyDb;
 use crate::lsp::traits::node::NodeExt;
@@ -39,9 +43,38 @@ impl Default for IndentationConfig {
 }
 
 /// An indentation correction in tree-sitter coordinates.
-pub(crate) struct IndentEdit {
-    pub(crate) range: tree_sitter::Range,
-    pub(crate) new_text: String,
+struct IndentEdit {
+    range: tree_sitter::Range,
+    new_text: String,
+}
+
+/// Indentation corrections for the line at `position`, as LSP edits.
+///
+/// See `indent_edit()`.
+pub(crate) fn on_type_indent(
+    db: &dyn LegacyDb,
+    file: File,
+    config: &IndentationConfig,
+    position: lsp_types::Position,
+    encoding: PositionEncoding,
+) -> anyhow::Result<Option<Vec<lsp_types::TextEdit>>> {
+    let line_index = file.line_index(db);
+    let point = tree_sitter_point_from_lsp_position(position, line_index, encoding)?;
+
+    let Some(edits) = indent_edit(db, file, config, point.row)? else {
+        return Ok(None);
+    };
+
+    let edits = edits
+        .into_iter()
+        .map(|edit| {
+            Ok(lsp_types::TextEdit {
+                range: lsp_range_from_tree_sitter_range(edit.range, line_index, encoding)?,
+                new_text: edit.new_text,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(Some(edits))
 }
 
 /// Provide indentation corrections
@@ -55,7 +88,7 @@ pub(crate) struct IndentEdit {
 ///
 /// Once we implement a full formatter, indentation will be provided for any
 /// constructs based on the formatter and will be fully consistent with it.
-pub(crate) fn indent_edit(
+fn indent_edit(
     db: &dyn LegacyDb,
     file: File,
     config: &IndentationConfig,

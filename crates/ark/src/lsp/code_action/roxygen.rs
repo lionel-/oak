@@ -189,7 +189,7 @@ mod tests {
 
     use super::roxygen_documentation;
     use crate::fixtures::point_and_offset_from_cursor;
-    use crate::lsp::code_action::code_actions;
+    use crate::lsp::code_action::code_actions_in_range;
     use crate::lsp::db::test_file;
 
     const ENCODING: PositionEncoding =
@@ -327,7 +327,7 @@ f@n <- function(a, b) {}
         let (text, point, offset) = roxygen_point_and_offset_from_cursor(text);
         let (db, file) = test_file(&text);
 
-        let actions = code_actions(&db, file, point_range(point, offset), false)
+        let actions = code_actions_in_range(&db, file, point_range(point, offset), false)
             .into_response(&db, file, &uri, None, ENCODING, true);
         assert!(actions.is_empty());
     }
@@ -343,7 +343,7 @@ f@n <- function(a, b) {}
         let (text, point, offset) = roxygen_point_and_offset_from_cursor(text);
         let (db, file) = test_file(&text);
 
-        let mut actions = code_actions(&db, file, point_range(point, offset), true)
+        let mut actions = code_actions_in_range(&db, file, point_range(point, offset), true)
             .into_response(&db, file, &uri, None, ENCODING, false);
         assert_eq!(actions.len(), 1);
 
