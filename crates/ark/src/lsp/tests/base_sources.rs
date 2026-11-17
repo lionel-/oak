@@ -41,9 +41,9 @@ use crate::panic;
 #[test]
 fn test_primitive_stubs_describe_every_primitive() {
     let r_home = harp::command::r_home_setup().unwrap();
-    let r = oak_r_process::r_executable(&r_home).unwrap();
+    let r = aether_r_process::r_executable(&r_home).unwrap();
 
-    let output = oak_r_process::run_text(
+    let output = aether_r_process::run_text(
         &r,
         r#"
 base <- packageDescription("base")
@@ -56,7 +56,7 @@ is_primitive <- vapply(
 )
 cat(names[is_primitive], sep = "\n")
 "#,
-        &oak_r_process::RunOptions::default(),
+        &aether_r_process::RunOptions::default(),
     )
     .unwrap();
     assert!(output.status.success());

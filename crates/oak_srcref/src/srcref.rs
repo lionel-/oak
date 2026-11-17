@@ -1,8 +1,8 @@
 use std::path::Path;
 use std::time::Duration;
 
+use aether_r_process::RunOptions;
 use oak_cache::set_readonly;
-use oak_r_process::RunOptions;
 
 const SCRIPT: &str = include_str!("../scripts/srcrefs.R");
 
@@ -30,7 +30,7 @@ pub(crate) fn populate(
     let library_path = library_path.to_string_lossy();
     let env = &[("R_LIBS", library_path.as_ref())];
 
-    let output = oak_r_process::run_text(r, SCRIPT, &RunOptions {
+    let output = aether_r_process::run_text(r, SCRIPT, &RunOptions {
         timeout: Some(TIMEOUT),
         args,
         env,
@@ -230,7 +230,7 @@ fn_a <- function() {
         let library_for_interpolation = library.path().display().to_string().replace('\\', "/");
 
         // Install generics from CRAN source with srcrefs preserved
-        let output = oak_r_process::run_text(
+        let output = aether_r_process::run_text(
             &r,
             &format!(
                 r#"install.packages("generics", lib = "{library_for_interpolation}", repos = "https://cran.r-project.org", type = "source", INSTALL_opts = "--with-keep.source")"#,
@@ -241,7 +241,7 @@ fn_a <- function() {
         assert!(output.status.success());
 
         // Query the installed generics version
-        let output = oak_r_process::run_text(
+        let output = aether_r_process::run_text(
             &r,
             &format!(
                 r#"cat(as.character(packageVersion("generics", lib.loc = "{library_for_interpolation}")))"#,

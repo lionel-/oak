@@ -1,5 +1,5 @@
 [package]
-name = "oak_r_process"
+name = "aether_r_process"
 version = "0.1.0"
 authors.workspace = true
 edition = "2021"

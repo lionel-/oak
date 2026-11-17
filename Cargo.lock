@@ -44,6 +44,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aether_r_process"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "nix",
+ "tempfile",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1473,16 +1483,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "oak_r_process"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "log",
- "nix",
- "tempfile",
-]
-
-[[package]]
 name = "oak_scan"
 version = "0.1.0"
 dependencies = [
@@ -1534,10 +1534,10 @@ dependencies = [
 name = "oak_sidecar"
 version = "0.1.0"
 dependencies = [
+ "aether_r_process",
  "anyhow",
  "log",
  "oak_cache",
- "oak_r_process",
  "tempfile",
 ]
 
@@ -1559,10 +1559,10 @@ dependencies = [
 name = "oak_srcref"
 version = "0.1.0"
 dependencies = [
+ "aether_r_process",
  "anyhow",
  "log",
  "oak_cache",
- "oak_r_process",
  "tempfile",
 ]
 

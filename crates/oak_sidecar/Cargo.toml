@@ -7,10 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+aether_r_process.workspace = true
 anyhow.workspace = true
 log.workspace = true
 oak_cache.workspace = true
-oak_r_process.workspace = true
 tempfile.workspace = true
 
 [lints]

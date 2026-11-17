@@ -20,6 +20,7 @@ too_many_arguments = "allow"
 aether_lsp_utils = { path = "crates/aether_lsp_utils" }
 aether_parser = { git = "https://github.com/posit-dev/air", package = "air_r_parser", rev = "9b7627a0e05511a9052ea569e88cf8192474b85f" }
 aether_path = { path = "crates/aether_path" }
+aether_r_process = { path = "crates/aether_r_process" }
 aether_syntax = { git = "https://github.com/posit-dev/air", package = "air_r_syntax", rev = "9b7627a0e05511a9052ea569e88cf8192474b85f" }
 annotate-snippets = "0.12.16"
 anyhow = "1.0.102"
@@ -52,7 +53,6 @@ oak_db = { path = "crates/oak_db" }
 oak_ide = { path = "crates/oak_ide" }
 oak_index_vec = { path = "crates/oak_index_vec" }
 oak_package_metadata = { path = "crates/oak_package_metadata" }
-oak_r_process = { path = "crates/oak_r_process" }
 oak_scan = { path = "crates/oak_scan" }
 oak_semantic = { path = "crates/oak_semantic" }
 oak_sidecar = { path = "crates/oak_sidecar" }

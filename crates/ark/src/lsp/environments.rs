@@ -24,13 +24,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aether_path::FilePath;
+use aether_r_process::Profile;
+use aether_r_process::RunOptions;
 use anyhow::anyhow;
 use camino::Utf8Path;
 use oak_db::DbInputs;
 use oak_db::Environment;
 use oak_db::OakDatabase;
-use oak_r_process::Profile;
-use oak_r_process::RunOptions;
 use oak_scan::is_environment_sentinel;
 use oak_scan::list_libraries;
 use oak_scan::DbScan;
@@ -139,7 +139,7 @@ impl RProcessResolver {
         };
 
         // A timeout is one of these errors, and its message names the limit.
-        let output = match oak_r_process::run_file(&self.r, &script, &options) {
+        let output = match aether_r_process::run_file(&self.r, &script, &options) {
             Ok(output) => output,
             Err(err) => return Err(anyhow!("can't run R at {r}: {err:#}", r = self.r.display())),
         };
