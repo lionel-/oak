@@ -40,7 +40,7 @@ use crate::panic;
 /// primitives R itself reports.
 #[test]
 fn test_primitive_stubs_describe_every_primitive() {
-    let r_home = harp::command::r_home_setup().unwrap();
+    let r_home = crate::start::r_home_setup().unwrap();
     let r = aether_r_process::r_executable(&r_home).unwrap();
 
     let output = aether_r_process::run_text(

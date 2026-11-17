@@ -91,7 +91,7 @@ pub(crate) fn static_items_with_test_package(cursor_text: &str) -> Vec<Completio
 /// recommended packages are known from their `DESCRIPTION` and `NAMESPACE`
 /// files. Their sources aren't fetched.
 pub(crate) fn state_with_r_library() -> WorldState {
-    let r_home = harp::command::r_home_setup().unwrap();
+    let r_home = crate::start::r_home_setup().unwrap();
     let mut db = OakDatabase::new();
     db.set_library_paths(&[r_home.join("library")]);
     WorldState::with_db(db)

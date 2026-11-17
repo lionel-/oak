@@ -30,11 +30,11 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Locations on the `PATH` to look for R when using `Command::new()`
 #[cfg(unix)]
-pub const COMMAND_R_NAMES: [&str; 1] = ["R"];
+const COMMAND_R_NAMES: [&str; 1] = ["R"];
 
 /// Locations on the `PATH` to look for R when using `Command::new()`
 #[cfg(windows)]
-pub const COMMAND_R_NAMES: [&str; 2] = ["R.exe", "R.bat"];
+const COMMAND_R_NAMES: [&str; 2] = ["R.exe", "R.bat"];
 
 /// Which startup files the R subprocess runs.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -74,17 +74,124 @@ pub struct RunOptions<'a> {
 /// - For unix, this look for `{R_HOME}/bin/R`
 /// - For Windows, this looks for `{R_HOME}/bin/R.exe` and `{R_HOME}/bin/R.bat` (for rig compatibility)
 pub fn r_executable(r_home: &Path) -> Option<PathBuf> {
-    let r_bin = r_home.join("bin");
+    r_home_locations(r_home)
+        .into_iter()
+        .find(|candidate| candidate.exists())
+}
 
-    for command in COMMAND_R_NAMES {
-        let candidate = r_bin.join(command);
+/// Find the `R_HOME` of the R installation to use
+///
+/// Takes `R_HOME` from the environment if set (typically by Positron, CI, or the
+/// kernel specification), else from the output of `R RHOME` with R found on the
+/// `PATH`. Then checks that the path exists and that R can be run from it.
+///
+/// Doesn't set `R_HOME` in the process environment. Callers that embed R must
+/// do so themselves for `R_HomeDir()`.
+pub fn find_r_home() -> anyhow::Result<PathBuf> {
+    let home = match std::env::var("R_HOME") {
+        Ok(home) => home,
 
-        if candidate.exists() {
-            return Some(candidate);
+        Err(_) => {
+            let result = r_command_from_path(|command| {
+                command.arg("RHOME");
+            })
+            .map_err(|err| anyhow::anyhow!("Can't find R or `R_HOME`: {err}"))?;
+
+            let home = String::from_utf8(result.stdout)
+                .map_err(|err| anyhow::anyhow!("Invalid UTF-8 from R RHOME output: {err}"))?;
+            home.trim().to_string()
+        },
+    };
+
+    let path = PathBuf::from(home);
+    match path.try_exists() {
+        Ok(true) => {
+            r_command(&path, |command| {
+                command.arg("RHOME");
+            })
+            .map_err(|err| anyhow::anyhow!("Can't run R: {err}"))?;
+
+            Ok(path)
+        },
+        Ok(false) => Err(anyhow::anyhow!(
+            "The `R_HOME` path '{}' does not exist.",
+            path.display()
+        )),
+        Err(err) => Err(anyhow::anyhow!(
+            "Can't check if `R_HOME` path exists: {err}"
+        )),
+    }
+}
+
+/// Execute a `Command` for R, trying multiple names for the R executable
+///
+/// - For unix, this look at `R`
+/// - For Windows, this looks at `R.exe` and `R.bat` (for rig compatibility)
+///
+/// The executable name is joined to the path in `r_home`. Use `find_r_home()` to
+/// retrieve this.
+///
+/// Returns the `Ok()` value of the first success, or the `Err()` value of the
+/// last failure if all locations fail.
+///
+/// Unlike `r_executable()`, which picks the first location that exists, this
+/// tries the next location when `Command::output()` returns an error, as when
+/// the executable is missing. A nonzero exit status does not trigger a retry.
+pub fn r_command<F>(r_home: &Path, build: F) -> std::io::Result<Output>
+where
+    F: Fn(&mut Command),
+{
+    r_command_from_locs(r_home_locations(r_home), build)
+}
+
+/// Execute a `Command` for R found on the `PATH`
+///
+/// This is like `r_command()` but the R executable is executed as a bare name and the
+/// shell executes it from `PATH`.
+pub fn r_command_from_path<F>(build: F) -> std::io::Result<Output>
+where
+    F: Fn(&mut Command),
+{
+    // Use the bare command names so they are found from the `PATH`
+    let locations: Vec<PathBuf> = COMMAND_R_NAMES.map(PathBuf::from).into();
+
+    r_command_from_locs(locations, build)
+}
+
+fn r_home_locations(r_home: &Path) -> Vec<PathBuf> {
+    COMMAND_R_NAMES
+        .map(|name| r_home.join("bin").join(name))
+        .into()
+}
+
+fn r_command_from_locs<F>(locations: Vec<PathBuf>, build: F) -> std::io::Result<Output>
+where
+    F: Fn(&mut Command),
+{
+    assert!(!locations.is_empty());
+
+    let mut out = None;
+
+    for program in locations.into_iter() {
+        // Build the `Command` from the user's function
+        let mut command = Command::new(program);
+        build(&mut command);
+
+        // Run it, waiting on it to finish.
+        // Store it as `out` no matter what. If all locations fail
+        // we end up returning the last failure.
+        let result = command.output();
+        let ok = result.is_ok();
+        out = Some(result);
+
+        if ok {
+            // We had a successful command, don't try any more
+            break;
         }
     }
 
-    None
+    // Unwrap: The `assert!` above ensures at least 1 program location is provided
+    out.unwrap()
 }
 
 /// Captures the base environment for subsequent calls to [`run_file()`] and
