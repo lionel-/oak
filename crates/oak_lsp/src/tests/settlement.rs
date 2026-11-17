@@ -29,6 +29,7 @@ use super::utils::test_client;
 use super::utils::world_with_source_fetching;
 use super::utils::write_sources;
 use super::utils::DescriptionWriter;
+use super::utils::NamespaceWriter;
 use super::utils::TestClient;
 use crate::config::OAK_SOURCE_FETCHING_ENABLED_SETTING;
 use crate::harness::TestHandlers;
@@ -199,6 +200,102 @@ async fn test_undemanded_package_without_sources_is_settled() {
     assert_eq!(idle.sources_revision(db), None);
     assert!(idle.files(db).is_empty());
     assert!(is_settled(&state, "idle"));
+}
+
+/// `donor`'s `NAMESPACE` re-exports `bar` from `src`, so `src` is fetched even
+/// though no workspace code names it. After `donor` settles, `src` remains
+/// unsettled until its own sources are ingested.
+#[tokio::test]
+async fn test_reexport_source_is_fetched_and_settles() {
+    let _aux = init_aux_for_test();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (src_gate, release) = gate(entered_tx);
+
+    let lib = tempfile::tempdir().unwrap();
+    NamespaceWriter::new()
+        .export("foo")
+        .export("bar")
+        .import_from("src", "bar")
+        .write(&lib.path().join("donor"));
+    NamespaceWriter::new()
+        .export("bar")
+        .write(&lib.path().join("src"));
+    let mut state = state_with_library(
+        lib.path(),
+        &["donor", "src"],
+        HashMap::from([
+            (
+                String::from("donor"),
+                TestBehavior::Success(vec![("foo.R", "foo <- function() 1\n")]),
+            ),
+            (
+                String::from("src"),
+                TestBehavior::GatedSuccess(src_gate, vec![("bar.R", "bar <- function() 1\n")]),
+            ),
+        ]),
+    );
+    let workspace = workspace_using_donor();
+
+    state
+        .handle_event_once(did_change_workspace_folders(workspace.path()))
+        .await;
+    state.pump_scans_to_quiescence().await;
+    wait_for_entries(&entered_rx, 1);
+    assert!(!is_settled(&state, "src"));
+
+    let db = state.world().db();
+    let donor = db.package_by_name("donor").unwrap();
+    let event = state
+        .take_event(|event| {
+            matches!(
+                event,
+                Event::Core(CoreEvent::SourceCompleted(completed)) if completed.package == donor
+            )
+        })
+        .await;
+    state.handle_event_once(event).await;
+    assert!(is_settled(&state, "donor"));
+    assert!(!is_settled(&state, "src"));
+
+    drop(release);
+    state.pump_to_quiescence().await;
+    assert!(is_settled(&state, "src"));
+}
+
+/// Queueing a fetch must not advance the Salsa revision, because
+/// `refresh_if_due()` dispatches diagnostics before scheduling fetches. A
+/// write there would leave a refresh owed with no event queued to run it.
+#[tokio::test]
+async fn test_queueing_a_fetch_writes_no_input() {
+    let _aux = init_aux_for_test();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (donor_gate, release) = gate(entered_tx);
+
+    let lib = tempfile::tempdir().unwrap();
+    let handler = Arc::new(TestSourceHandler::new(HashMap::from([(
+        String::from("donor"),
+        TestBehavior::Gated(donor_gate),
+    )])));
+    let mut state = GlobalState::from_parts(
+        TestHandlers,
+        test_client(),
+        world_with_source_fetching(library_db(lib.path(), &["donor"])),
+        LspState::new().with_source_scheduler(source_scheduler_for_test(handler.clone())),
+    );
+
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("use.R");
+    state
+        .handle_event_once(did_open(&path, "donor::foo()\n"))
+        .await;
+    assert!(state.has_pending_source_fetches());
+    assert!(!state.refresh_owed());
+
+    wait_for_entries(&entered_rx, 1);
+    assert!(!is_settled(&state, "donor"));
+
+    drop(release);
+    state.pump_to_quiescence().await;
 }
 
 /// Reading `VisibleNames::incomplete` needs no request handler to schedule

@@ -261,7 +261,7 @@ impl SourceScheduler {
         self.handler.is_some()
     }
 
-    /// Fetch sources on `pool` for packages in [`oak_db::all_package_dependencies()`]
+    /// Fetch sources on `pool` for packages in [`oak_db::package_fetch_demand()`]
     /// that lack sources for their current `DESCRIPTION` revision. Skip packages
     /// with a fetch in flight or a recorded failure at that revision, and
     /// packages failing [`Package::can_request_sources()`], which
@@ -295,7 +295,7 @@ impl SourceScheduler {
             return;
         };
 
-        for package in oak_db::all_package_dependencies(db) {
+        for package in oak_db::package_fetch_demand(db) {
             let package = *package;
             let description_revision = package.description_revision(db);
 

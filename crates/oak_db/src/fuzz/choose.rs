@@ -125,6 +125,7 @@ pub(super) fn observed_file(query: &Query) -> Option<FileId> {
         Query::InheritedLayers(..) |
         Query::CrossFileLayers(..) |
         Query::AllPackageDependencies |
+        Query::PackageFetchDemand |
         Query::AllWorkspaceFileDependencies |
         Query::AllWorkspaceLoaderDependencies |
         Query::AllWorkspacePackageDependencies |
@@ -190,11 +191,12 @@ fn random_visibility(rng: &mut impl Choose) -> NamespaceVisibility {
 
 /// Run aggregates first to exercise their cold-entry cycle behavior.
 fn aggregate_entry(rng: &mut impl Choose) -> Query {
-    match rng.index(5) {
+    match rng.index(6) {
         0 => Query::AllPackageDependencies,
         1 => Query::AllWorkspaceFileDependencies,
         2 => Query::AllWorkspaceLoaderDependencies,
         3 => Query::AllWorkspacePackageDependencies,
+        4 => Query::PackageFetchDemand,
         _ => Query::DefaultSearchPathPackages,
     }
 }

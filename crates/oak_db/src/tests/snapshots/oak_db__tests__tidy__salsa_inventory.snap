@@ -125,6 +125,7 @@ workspace.rs: fn all_workspace_file_dependencies(db: &dyn Db) -> Vec<Package> [r
 workspace.rs: fn all_workspace_loader_dependencies(db: &dyn Db) -> Vec<Package> [returns(ref)]
 workspace.rs: fn all_workspace_package_dependencies(db: &dyn Db) -> Vec<Package> [returns(ref)]
 workspace.rs: fn default_search_path_packages(db: &dyn Db) -> Vec<Package> [returns(ref)]
+workspace.rs: fn package_fetch_demand(db: &dyn Db) -> Vec<Package> [returns(ref)]
 
 == cycle recovery ==
 file.rs: File::attached_packages -> attached_packages_cycle_result

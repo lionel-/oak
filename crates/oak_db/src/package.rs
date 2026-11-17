@@ -13,7 +13,7 @@ use salsa::Setter;
 use stdext::result::ResultExt;
 
 use crate::file_revision::report_untracked_if_zero;
-use crate::workspace::all_package_dependencies;
+use crate::workspace::package_fetch_demand;
 use crate::Db;
 use crate::File;
 use crate::FileRevision;
@@ -203,7 +203,7 @@ impl Package {
     /// A library package is unsettled if any of these conditions holds.
     ///
     /// - [`crate::PackageJobs::sources_may_be_fetched()`] is `true`, the package
-    ///   is in [`all_package_dependencies()`], and neither [`Self::sources_revision()`]
+    ///   is in [`package_fetch_demand()`], and neither [`Self::sources_revision()`]
     ///   nor [`Self::sources_failed_revision()`] matches its `DESCRIPTION`
     ///   revision. Readers need not wait for the host to queue the fetch.
     ///   [`Self::can_request_sources()`] must also hold, because the host
@@ -214,10 +214,10 @@ impl Package {
     ///   [`Self::facts_revision()`] nor [`Self::facts_failed_revision()`] matches
     ///   its `DESCRIPTION` revision.
     ///
-    /// Checking source demand reads [`all_package_dependencies()`], which reads
+    /// Checking source demand reads [`package_fetch_demand()`], which reads
     /// every workspace file's semantic index. Do not call this method from
     /// [`File::semantic_index()`] or another query reached by
-    /// [`all_package_dependencies()`], because that would form a Salsa cycle.
+    /// [`package_fetch_demand()`], because that would form a Salsa cycle.
     pub fn is_pending(self, db: &dyn Db) -> bool {
         if !self.is_installed(db) {
             return false;
@@ -241,7 +241,7 @@ impl Package {
             self.can_request_sources(db) &&
             self.sources_revision(db) != revision &&
             self.sources_failed_revision(db) != revision &&
-            all_package_dependencies(db).contains(&self)
+            package_fetch_demand(db).contains(&self)
     }
 }
 

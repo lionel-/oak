@@ -277,6 +277,9 @@ impl World {
             Query::AllPackageDependencies => {
                 let _ = crate::workspace::all_package_dependencies(db);
             },
+            Query::PackageFetchDemand => {
+                let _ = crate::workspace::package_fetch_demand(db);
+            },
             Query::AllWorkspaceFileDependencies => {
                 let _ = crate::workspace::all_workspace_file_dependencies(db);
             },

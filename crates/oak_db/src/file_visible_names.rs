@@ -95,11 +95,10 @@ impl File {
     /// Not `#[salsa::tracked]`, like [`File::resolve_at()`], so cursor offsets
     /// don't accumulate memos. It reads tracked file-level queries, and through
     /// [`Package::is_pending()`] also the workspace-wide
-    /// [`crate::all_package_dependencies()`], which reads every workspace
-    /// file's semantic index. Do not call this method from
-    /// [`File::semantic_index()`] or another query reached by
-    /// [`crate::all_package_dependencies()`], because that would form a Salsa
-    /// cycle.
+    /// [`crate::package_fetch_demand()`], which reads every workspace file's
+    /// semantic index. Do not call this method from [`File::semantic_index()`]
+    /// or another query reached by [`crate::package_fetch_demand()`], because
+    /// that would form a Salsa cycle.
     pub fn visible_names_at<'db>(self, db: &'db dyn Db, offset: TextSize) -> VisibleNames<'db> {
         let index = self.semantic_index(db);
         let cursor_scope = self.cursor_scope(db, offset);

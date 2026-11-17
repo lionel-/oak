@@ -1,6 +1,8 @@
+use oak_package_metadata::namespace::Namespace;
 use salsa::Setter;
 
 use crate::all_package_dependencies;
+use crate::package_fetch_demand;
 use crate::test_path::file_path;
 use crate::tests::test_db::library_root;
 use crate::tests::test_db::workspace_root;
@@ -76,6 +78,19 @@ fn workspace_with_scripts(db: &mut TestDb, scripts: &[(&str, &str)]) -> Vec<File
     root.set_scripts(db).to(files.clone());
     db.workspace_roots().set_roots(db).to(vec![root]);
     files
+}
+
+fn package_fetch_demand_names(db: &TestDb) -> Vec<String> {
+    package_fetch_demand(db)
+        .iter()
+        .map(|&pkg| pkg.name(db).clone())
+        .collect()
+}
+
+fn set_namespace(db: &mut TestDb, name: &str, namespace: &str) {
+    let package = db.package_by_name(name).unwrap();
+    let namespace = Namespace::parse(namespace).unwrap();
+    package.set_namespace_override(db).to(Some(namespace));
 }
 
 fn all_package_dependencies_names(db: &TestDb) -> Vec<String> {
@@ -365,6 +380,45 @@ fn test_single_r_file_does_not_panic() {
     let _ = files[0].diagnostics(&db);
 }
 
+#[test]
+fn test_fetch_demand_follows_reexport_chain() {
+    let mut db = TestDb::new();
+    register_library(&mut db, &["a", "b", "c", "unused"]);
+    workspace_with_script(&mut db, "a::x()\n");
+    set_namespace(&mut db, "a", "export(x)\nimportFrom(b, x)\n");
+    set_namespace(&mut db, "b", "export(x)\nimportFrom(c, x)\n");
+    set_namespace(&mut db, "c", "export(x)\n");
+
+    assert_eq!(all_package_dependencies_names(&db), vec!["a"]);
+    assert_eq!(package_fetch_demand_names(&db), vec!["a", "b", "c"]);
+}
+
+#[test]
+fn test_fetch_demand_terminates_on_reexport_cycle() {
+    let mut db = TestDb::new();
+    register_library(&mut db, &["a", "b"]);
+    workspace_with_script(&mut db, "a::x()\n");
+    set_namespace(&mut db, "a", "export(x)\nimportFrom(b, x)\n");
+    set_namespace(&mut db, "b", "export(x)\nimportFrom(a, x)\n");
+
+    assert_eq!(package_fetch_demand_names(&db), vec!["a", "b"]);
+}
+
+#[test]
+fn test_fetch_demand_skips_imports_that_are_not_reexported() {
+    let mut db = TestDb::new();
+    register_library(&mut db, &["a", "b"]);
+    workspace_with_script(&mut db, "a::x()\n");
+    // The imported `z` is not exported, and `ghost` is not installed.
+    set_namespace(
+        &mut db,
+        "a",
+        "export(x)\nexport(y)\nimportFrom(b, z)\nimportFrom(ghost, y)\n",
+    );
+
+    assert_eq!(package_fetch_demand_names(&db), vec!["a"]);
+}
+
 fn is_pending(db: &TestDb, name: &str) -> bool {
     db.package_by_name(name).unwrap().is_pending(db)
 }
@@ -372,8 +426,9 @@ fn is_pending(db: &TestDb, name: &str) -> bool {
 #[test]
 fn test_demanded_package_without_sources_is_pending_while_fetching_is_possible() {
     let mut db = TestDb::new();
-    register_library(&mut db, &["a", "unused"]);
+    register_library(&mut db, &["a", "src", "unused"]);
     workspace_with_script(&mut db, "a::x()\n");
+    set_namespace(&mut db, "a", "export(x)\nimportFrom(src, x)\n");
 
     assert!(!is_pending(&db, "a"));
 
@@ -381,6 +436,7 @@ fn test_demanded_package_without_sources_is_pending_while_fetching_is_possible()
         .set_sources_may_be_fetched(&mut db)
         .to(true);
     assert!(is_pending(&db, "a"));
+    assert!(is_pending(&db, "src"));
     assert!(!is_pending(&db, "unused"));
 
     // Settlement follows the edit without a host writing job state.

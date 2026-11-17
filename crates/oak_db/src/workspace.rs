@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 
+use rustc_hash::FxHashSet;
+
 use crate::file_imports::CollationView;
 use crate::load_context::load_context;
 use crate::workspace_files;
@@ -34,6 +36,57 @@ pub fn all_package_dependencies(db: &dyn Db) -> Vec<Package> {
     packages.dedup_by_key(|package| package.name(db));
 
     packages
+}
+
+/// Installed packages whose sources the host should fetch, including
+/// [`all_package_dependencies()`] and their transitive re-export sources.
+///
+/// A package counts as a re-export source when the importing package's
+/// `NAMESPACE` lists the same name in `export()` and `importFrom()`.
+/// [`crate::PackageNames::reexport_sources`] records the sources that can
+/// affect an answer's binding kinds. Fetch demand includes every re-export
+/// source of each demanded package, regardless of which names a caller reads.
+/// Following re-exports reads only `NAMESPACE` files, never the R sources of
+/// installed packages.
+///
+/// Kept separate from [`all_package_dependencies()`] so
+/// [`crate::all_used_files()`] does not include files solely because their
+/// package supplies a re-export.
+///
+/// A visited set stops `NAMESPACE` re-export cycles. Following a re-export
+/// does not call this query recursively, so these cycles need no Salsa cycle
+/// handler.
+///
+/// Returns unique packages sorted by name.
+#[salsa::tracked(returns(ref))]
+pub fn package_fetch_demand(db: &dyn Db) -> Vec<Package> {
+    let mut packages: Vec<Package> = all_package_dependencies(db).clone();
+    let mut seen: FxHashSet<Package> = packages.iter().copied().collect();
+
+    let mut next = 0;
+    while let Some(&package) = packages.get(next) {
+        next += 1;
+        for source in as_packages(reexport_source_names(db, package), db) {
+            if seen.insert(source) {
+                packages.push(source);
+            }
+        }
+    }
+
+    packages.sort_by_cached_key(|package| package.name(db));
+    packages
+}
+
+/// Names of the packages that `package`'s `NAMESPACE` re-exports from, with
+/// one entry per re-exported name.
+fn reexport_source_names(db: &dyn Db, package: Package) -> impl Iterator<Item = &str> {
+    let imported_from = package.imported_from(db);
+    package
+        .namespace(db)
+        .exports
+        .iter()
+        .filter_map(|name| imported_from.get(name))
+        .map(String::as_str)
 }
 
 /// Packages used by files / scripts in any workspace root

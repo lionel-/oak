@@ -59,6 +59,7 @@ pub(crate) enum Query {
     VisibleNamesAt(FileId, Site),
     PackageNames(PackageId, NamespaceVisibility),
     AllPackageDependencies,
+    PackageFetchDemand,
     AllWorkspaceFileDependencies,
     AllWorkspaceLoaderDependencies,
     AllWorkspacePackageDependencies,
@@ -166,6 +167,7 @@ impl Query {
             Query::InheritedLayers(file, _) |
             Query::CrossFileLayers(file, _) => Some(file),
             Query::AllPackageDependencies |
+            Query::PackageFetchDemand |
             Query::AllWorkspaceFileDependencies |
             Query::AllWorkspaceLoaderDependencies |
             Query::AllWorkspacePackageDependencies |
@@ -192,6 +194,7 @@ impl Query {
             Query::InheritedLayers(file, _) |
             Query::CrossFileLayers(file, _) => Some(*file),
             Query::AllPackageDependencies |
+            Query::PackageFetchDemand |
             Query::AllWorkspaceFileDependencies |
             Query::AllWorkspaceLoaderDependencies |
             Query::AllWorkspacePackageDependencies |
@@ -231,6 +234,7 @@ impl Query {
                 format!("package_names[p{}] {visibility:?}", package.0)
             },
             Query::AllPackageDependencies => "all_package_dependencies".to_string(),
+            Query::PackageFetchDemand => "package_fetch_demand".to_string(),
             Query::AllWorkspaceFileDependencies => "all_workspace_file_dependencies".to_string(),
             Query::AllWorkspaceLoaderDependencies => {
                 "all_workspace_loader_dependencies".to_string()

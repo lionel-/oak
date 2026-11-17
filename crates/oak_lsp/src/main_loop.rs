@@ -811,6 +811,7 @@ impl<H: Handlers> GlobalState<H> {
                     crate::log_info!("{request:#?}");
 
                     let request_kind = request_kind(&request);
+
                     let host = &self.handlers;
                     let outcome = match request {
                         LspRequest::Initialize(params) => {
@@ -1320,6 +1321,13 @@ impl<H: Handlers> GlobalState<H> {
         &self.world
     }
 
+    /// Whether a source fetch is queued or running. Unlike the source handler's
+    /// call log, this is set as soon as a fetch is scheduled, before a worker
+    /// picks it up.
+    pub fn has_pending_source_fetches(&self) -> bool {
+        self.lsp_state.source_scheduler.has_pending()
+    }
+
     /// Report whether no scheduler, analysis, or main-loop work is pending.
     /// This is only a predicate, so callers must still check background failures
     /// and re-check it while waiting, since the pool can go idle without
@@ -1372,10 +1380,9 @@ impl<H: Handlers> GlobalState<H> {
         }
     }
 
-    #[cfg(test)]
     /// Pump events until no oak scan is pending, ignoring pending source
     /// requests.
-    pub(crate) async fn pump_scans_to_quiescence(&mut self) {
+    pub async fn pump_scans_to_quiescence(&mut self) {
         while self.lsp_state.oak_scheduler.has_pending_scans() || self.refresh_owed() {
             let event = self.next_event_or_panic("pending scans").await;
             self.handle_event_once(event).await;
@@ -1386,7 +1393,7 @@ impl<H: Handlers> GlobalState<H> {
     /// queued. Source and sidecar requests are scheduled from the refresh, so
     /// a pump that stops here would miss work the scan made due. Pumping
     /// can't stall: a deferral implies a queued event.
-    fn refresh_owed(&self) -> bool {
+    pub(crate) fn refresh_owed(&self) -> bool {
         self.world.revision() != self.last_refreshed_revision
     }
 

@@ -983,7 +983,7 @@ async fn test_panicking_fetch_settles_as_failed() {
 
     let db = state.world().db();
     let donor = db.package_by_name("donor").unwrap();
-    assert!(oak_db::all_package_dependencies(db).contains(&donor));
+    assert!(oak_db::package_fetch_demand(db).contains(&donor));
     assert_eq!(
         donor.sources_failed_revision(db),
         Some(donor.description_revision(db))
