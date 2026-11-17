@@ -445,25 +445,21 @@ impl LspState {
         self
     }
 
-    /// The schedulers' answers about pending work, for request handlers.
-    pub(crate) fn readiness<'a>(&'a self, world: &'a WorldState) -> Readiness<'a> {
+    /// The environment scheduler's answers about pending work, for request
+    /// handlers.
+    pub(crate) fn readiness(&self) -> Readiness<'_> {
         Readiness {
-            world,
             environment_scheduler: &self.environment_scheduler,
-            source_scheduler: &self.source_scheduler,
-            sidecar_scheduler: &self.sidecar_scheduler,
         }
     }
 }
 
-/// Reports whether library resolution, source fetching or sidecar jobs can
-/// still change a request's answer. Handlers can use this to mark an answer
-/// incomplete, but cannot schedule work through this interface.
+/// Reports whether library resolution can still change a request's answer.
+/// Handlers can use this to mark an answer incomplete, but cannot schedule
+/// work through this interface. Oak queries use [`Package::is_pending()`]
+/// to report incompleteness from source fetches and sidecar jobs.
 pub struct Readiness<'a> {
-    world: &'a WorldState,
     environment_scheduler: &'a EnvironmentScheduler,
-    source_scheduler: &'a SourceScheduler,
-    sidecar_scheduler: &'a SidecarScheduler,
 }
 
 impl Readiness<'_> {
@@ -471,17 +467,6 @@ impl Readiness<'_> {
     /// available packages can still change.
     pub fn libraries_pending(&self, environment: Environment) -> bool {
         self.environment_scheduler.is_pending(environment)
-    }
-
-    /// Whether neither the source fetch nor the sidecar job can still change
-    /// `package`. A `pkg::` completion list stays incomplete until its package
-    /// settles, since either job can add names or determine item kinds.
-    pub fn package_settled(&self, package: Package) -> bool {
-        let db = self.world.db();
-        !self
-            .source_scheduler
-            .sources_may_arrive(db, &self.world.config.oak, package) &&
-            !self.sidecar_scheduler.may_change(db, package)
     }
 }
 
@@ -532,7 +517,23 @@ impl<H: Handlers> GlobalState<H> {
 
     /// Assemble preconfigured [`WorldState`] and [`LspState`] values so tests
     /// can supply their own database, source handler, and environment resolver.
-    pub fn from_parts(handlers: H, client: Client, world: WorldState, lsp_state: LspState) -> Self {
+    ///
+    /// Initializes [`oak_db::PackageJobs`] from the schedulers so
+    /// [`Package::is_pending()`] can report outstanding work before any
+    /// jobs are queued.
+    pub fn from_parts(
+        handlers: H,
+        client: Client,
+        mut world: WorldState,
+        mut lsp_state: LspState,
+    ) -> Self {
+        let fetching_enabled = world.config.oak.source_fetching_enabled;
+        let db = world.inputs_mut();
+        lsp_state
+            .source_scheduler
+            .set_fetching_enabled(db, fetching_enabled);
+        db.set_facts_may_be_computed(lsp_state.sidecar_scheduler.has_handler());
+
         // Transmission channel for the main loop events. Shared with the
         // tower-lsp backend and the host.
         let (events_tx, events_rx) = tokio_unbounded_channel::<Event<H>>();
@@ -768,7 +769,11 @@ impl<H: Handlers> GlobalState<H> {
                             state_handlers::did_change_workspace_folders(params, &mut self.world, &mut self.lsp_state, &self.core_tx)?;
                         },
                         LspNotification::DidChangeConfiguration(params) => {
-                            state_handlers::did_change_configuration(params, &self.client, &self.lsp_state.capabilities, &mut self.world).await?;
+                            let result = state_handlers::did_change_configuration(params, &self.client, &self.lsp_state.capabilities, &mut self.world).await;
+                            // Configuration can change before the handler returns an error.
+                            let fetching_enabled = self.world.config.oak.source_fetching_enabled;
+                            self.lsp_state.source_scheduler.set_fetching_enabled(self.world.db_mut(), fetching_enabled);
+                            result?;
                         },
                         LspNotification::DidChangeWatchedFiles(params) => {
                             state_handlers::did_change_watched_files(params, &mut self.world, &mut self.lsp_state, &self.core_tx)?;
@@ -949,7 +954,7 @@ impl<H: Handlers> GlobalState<H> {
                 let skipped = matches!(response, SourceResponse::Skipped);
 
                 if let Some(directory) = self.lsp_state.source_scheduler.finish(
-                    self.world.db(),
+                    self.world.db_mut(),
                     package,
                     description_revision,
                     response,
@@ -964,9 +969,11 @@ impl<H: Handlers> GlobalState<H> {
                     }
                 }
 
-                // Schedule a skipped package immediately. `finish()` removes it
-                // without advancing the Salsa revision, so tick-end scheduling cannot
-                // retry it after fetching is re-enabled.
+                // Retry a skipped package now in case fetching was re-enabled
+                // while its job waited. `finish()` clears its
+                // `Package::fetch_running_after_disable()` marker, so
+                // `refresh_if_due()` would also schedule it, but that refresh is
+                // deferred while events are queued.
                 if skipped {
                     self.schedule_sources();
                 }
@@ -976,7 +983,7 @@ impl<H: Handlers> GlobalState<H> {
                 let packages = self
                     .lsp_state
                     .sidecar_scheduler
-                    .finish(self.world.db(), completed);
+                    .finish(self.world.db_mut(), completed);
 
                 let mut lazy_data_packages = 0;
 
@@ -1079,10 +1086,10 @@ impl<H: Handlers> GlobalState<H> {
         // profiles.
         let _span = tracing::info_span!("refresh_if_due").entered();
 
-        // `schedule_sidecar()` writes `Package::facts_revision()` for packages
-        // with no facts to compute. Record the revision and start diagnostics
-        // after those writes, so the refresh includes them rather than being
-        // cancelled by them.
+        // `schedule_sidecar()` records `Package::facts_revision()` for packages
+        // with no facts to compute. Do this before recording the refreshed
+        // revision and dispatching diagnostics, so these writes neither trigger
+        // another refresh nor cancel its diagnostics.
         self.schedule_sidecar();
 
         crate::log_info!("World state revision advanced");
@@ -1141,7 +1148,6 @@ impl<H: Handlers> GlobalState<H> {
     fn schedule_sources(&mut self) {
         self.lsp_state.source_scheduler.schedule(
             self.world.db(),
-            &self.world.config.oak,
             &self.lsp_state.source_pool,
             &self.core_tx,
         );
@@ -1167,7 +1173,7 @@ impl<H: Handlers> GlobalState<H> {
         RequestContext {
             world: &self.world,
             capabilities: &self.lsp_state.capabilities,
-            readiness: self.lsp_state.readiness(&self.world),
+            readiness: self.lsp_state.readiness(),
         }
     }
 
@@ -1297,6 +1303,13 @@ impl<H: Handlers> GlobalState<H> {
             Ok((Err(err), _timing)) => panic!("Failure while handling event: {err:?}"),
             Err(payload) => std::panic::resume_unwind(payload),
         }
+    }
+
+    /// Queue `event` as if a client or job had sent it. While it is queued,
+    /// `refresh_if_due()` defers, so a test can handle a request after an edit
+    /// but before the refresh that schedules work for that edit.
+    pub fn queue_event(&self, event: Event<H>) {
+        self.events_tx.send(event).unwrap();
     }
 
     pub fn lsp_state(&self) -> &LspState {

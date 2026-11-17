@@ -18,14 +18,13 @@ use crate::Package;
 pub struct VisibleNames<'db> {
     /// One entry per name, ordered by where lookup first finds it.
     pub entries: Vec<VisibleName<'db>>,
-    /// The installed packages consulted ([`Package::is_installed()`]), in
-    /// lookup order, including those contributing no names yet and those read
-    /// to classify a package's re-exports
-    /// ([`PackageNames::reexport_sources`]). Pending sources or lazy data
-    /// names of these packages can still change the answer.
+    /// Whether any library package read by this answer is unsettled
+    /// ([`Package::is_pending()`]). This includes packages contributing no
+    /// names yet and sources used to classify re-exports
+    /// ([`PackageNames::reexport_sources`]).
     ///
     /// [`PackageNames::reexport_sources`]: crate::PackageNames::reexport_sources
-    pub packages: Vec<Package>,
+    pub incomplete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,7 +93,13 @@ impl File {
     /// the end of the file sees the function's names.
     ///
     /// Not `#[salsa::tracked]`, like [`File::resolve_at()`], so cursor offsets
-    /// don't accumulate memos. It reads tracked file-level queries.
+    /// don't accumulate memos. It reads tracked file-level queries, and through
+    /// [`Package::is_pending()`] also the workspace-wide
+    /// [`crate::all_package_dependencies()`], which reads every workspace
+    /// file's semantic index. Do not call this method from
+    /// [`File::semantic_index()`] or another query reached by
+    /// [`crate::all_package_dependencies()`], because that would form a Salsa
+    /// cycle.
     pub fn visible_names_at<'db>(self, db: &'db dyn Db, offset: TextSize) -> VisibleNames<'db> {
         let index = self.semantic_index(db);
         let cursor_scope = self.cursor_scope(db, offset);
@@ -139,7 +144,7 @@ struct VisibleNamesBuilder<'db> {
     db: &'db dyn Db,
     entries: Vec<VisibleName<'db>>,
     positions: FxHashMap<Name<'db>, usize>,
-    packages: Vec<Package>,
+    incomplete: bool,
 }
 
 impl<'db> VisibleNamesBuilder<'db> {
@@ -148,7 +153,7 @@ impl<'db> VisibleNamesBuilder<'db> {
             db,
             entries: Vec::new(),
             positions: FxHashMap::default(),
-            packages: Vec::new(),
+            incomplete: false,
         }
     }
 
@@ -239,8 +244,8 @@ impl<'db> VisibleNamesBuilder<'db> {
                     };
                     let names = package.names(db, NamespaceVisibility::Exported);
                     let kind = names.bindings.get(name).unwrap_or(BindingKind::Unknown);
-                    self.add_package(package);
-                    self.add_packages(&names.reexport_sources);
+                    self.read_package(package);
+                    self.read_packages(&names.reexport_sources);
                     self.push(name, VisibleBinding::PackageExport { package, kind });
                 }
             },
@@ -283,8 +288,8 @@ impl<'db> VisibleNamesBuilder<'db> {
 
     fn add_package_names(&mut self, package: Package, with_lazy_data: bool) {
         let names = package.names(self.db, NamespaceVisibility::Exported);
-        self.add_package(package);
-        self.add_packages(&names.reexport_sources);
+        self.read_package(package);
+        self.read_packages(&names.reexport_sources);
         for (name, kind) in names.bindings.iter() {
             let is_lazy_data_only = names
                 .lazy_data_only
@@ -297,15 +302,13 @@ impl<'db> VisibleNamesBuilder<'db> {
         }
     }
 
-    fn add_package(&mut self, package: Package) {
-        if package.is_installed(self.db) && !self.packages.contains(&package) {
-            self.packages.push(package);
-        }
+    fn read_package(&mut self, package: Package) {
+        self.incomplete = self.incomplete || package.is_pending(self.db);
     }
 
-    fn add_packages(&mut self, packages: &[Package]) {
+    fn read_packages(&mut self, packages: &[Package]) {
         for package in packages {
-            self.add_package(*package);
+            self.read_package(*package);
         }
     }
 
@@ -328,7 +331,7 @@ impl<'db> VisibleNamesBuilder<'db> {
     fn finish(self) -> VisibleNames<'db> {
         VisibleNames {
             entries: self.entries,
-            packages: self.packages,
+            incomplete: self.incomplete,
         }
     }
 }

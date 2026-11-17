@@ -203,6 +203,31 @@ impl WorkspaceEnvironments {
     }
 }
 
+/// Host capabilities used by [`Package::is_pending()`] alongside per-package
+/// outcomes to determine whether sources or facts are outstanding.
+///
+/// Both fields start `false`. Hosts advertise their capabilities through
+/// `oak_scan`'s `DbScan` setters, which skip unchanged values to avoid
+/// advancing the Salsa revision and cancelling analysis.
+#[salsa::input]
+pub struct PackageJobs {
+    /// Whether the host has a source fetcher and either fetching is enabled
+    /// or client configuration is unresolved. Fetches queued or running when
+    /// this turns `false` are tracked by [`Package::fetch_running_after_disable()`].
+    #[returns(copy)]
+    pub sources_may_be_fetched: bool,
+    /// Whether the host has a provider for library package facts such as
+    /// [`Package::lazy_data()`].
+    #[returns(copy)]
+    pub facts_may_be_computed: bool,
+}
+
+impl PackageJobs {
+    pub fn idle(db: &dyn Db) -> Self {
+        Self::new(db, false, false)
+    }
+}
+
 /// Files known to the database that aren't anchored to a workspace
 /// or library root.
 ///

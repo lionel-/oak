@@ -29,6 +29,7 @@ use crate::OpenNotebooks;
 use crate::OrphanRoot;
 use crate::Package;
 use crate::PackageFiles;
+use crate::PackageJobs;
 use crate::Root;
 use crate::RootKind;
 use crate::SourceDb;
@@ -48,6 +49,7 @@ pub(super) struct TestDb {
     orphan_root: Arc<OnceLock<OrphanRoot>>,
     workspace_environments: Arc<OnceLock<WorkspaceEnvironments>>,
     default_environment: Arc<OnceLock<Environment>>,
+    package_jobs: Arc<OnceLock<PackageJobs>>,
     identity_map: Arc<IdentityMap>,
     open_notebooks: Arc<OnceLock<OpenNotebooks>>,
     editor_buffers: EditorBuffers,
@@ -71,6 +73,7 @@ impl TestDb {
             orphan_root: Arc::new(OnceLock::new()),
             workspace_environments: Arc::new(OnceLock::new()),
             default_environment: Arc::new(OnceLock::new()),
+            package_jobs: Arc::new(OnceLock::new()),
             identity_map: Arc::default(),
             open_notebooks: Arc::new(OnceLock::new()),
             editor_buffers: EditorBuffers::default(),
@@ -83,6 +86,12 @@ impl TestDb {
             files: files.into_iter().collect(),
             ..Self::new()
         }
+    }
+
+    /// Supply immutable contents for `path`. File reads are untracked, so call
+    /// this before any query reads `path`.
+    pub(super) fn insert_file(&mut self, path: Utf8PathBuf, contents: String) {
+        self.files.insert(path, contents);
     }
 
     /// Matches query names by substring in the key's `Debug` representation.
@@ -154,6 +163,10 @@ impl DbInputs for TestDb {
         *self
             .default_environment
             .get_or_init(|| Environment::new_default(self))
+    }
+
+    fn package_jobs(&self) -> PackageJobs {
+        *self.package_jobs.get_or_init(|| PackageJobs::idle(self))
     }
 
     fn identity_map(&self) -> &IdentityMap {

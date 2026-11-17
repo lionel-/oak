@@ -15,7 +15,9 @@ use std::sync::Arc;
 
 use oak_db::Db;
 use oak_db::FileRevision;
+use oak_db::OakDatabase;
 use oak_db::Package;
+use oak_scan::DbScan;
 use oak_sidecar::lazy_data;
 use oak_sidecar::primitives::PrimitivesCache;
 use stdext::result::ResultExt;
@@ -165,22 +167,18 @@ pub struct SidecarCompleted {
     pub(crate) response: Option<SidecarResponse>,
 }
 
-/// Request state for a [`Package`] at one `DESCRIPTION` revision.
-/// Ingested facts are recorded in the database as [`Package::facts_revision()`].
-enum SidecarState {
-    Pending,
-
-    /// Missing requested facts prevent retries at the same `DESCRIPTION` revision.
-    Failed,
-}
-
+/// Schedules sidecar batches and records their outcomes in the database.
+///
+/// [`Package::is_pending()`] reads ingested facts through
+/// [`Package::facts_revision()`] and failures through
+/// [`Package::facts_failed_revision()`]. Only the batch in flight is tracked
+/// outside the database.
 pub struct SidecarScheduler {
     handler: Option<Arc<dyn SidecarHandler>>,
 
-    /// Retains at most one revision per package. All [`SidecarState::Pending`]
-    /// entries belong to the same batch, so any pending entry blocks another
-    /// batch from starting.
-    state: HashMap<Package, (FileRevision, SidecarState)>,
+    /// Any entry blocks another batch from starting. Revisions let
+    /// [`Self::finish()`] reject stale completions.
+    in_flight: HashMap<Package, FileRevision>,
 }
 
 impl SidecarScheduler {
@@ -188,8 +186,13 @@ impl SidecarScheduler {
     pub fn new(handler: Option<Arc<dyn SidecarHandler>>) -> Self {
         Self {
             handler,
-            state: HashMap::new(),
+            in_flight: HashMap::new(),
         }
+    }
+
+    /// The capability advertised as [`oak_db::PackageJobs::facts_may_be_computed()`].
+    pub(crate) fn has_handler(&self) -> bool {
+        self.handler.is_some()
     }
 
     /// Submit a batch on `pool` for library packages not covered by
@@ -227,13 +230,9 @@ impl SidecarScheduler {
         for package in library_packages(db) {
             let description_revision = package.description_revision(db);
 
-            if package.facts_revision(db) == Some(description_revision) {
-                continue;
-            }
-            if self
-                .state
-                .get(&package)
-                .is_some_and(|(revision, _)| *revision == description_revision)
+            if package.facts_revision(db) == Some(description_revision) ||
+                package.facts_failed_revision(db) == Some(description_revision) ||
+                self.in_flight.get(&package) == Some(&description_revision)
             {
                 continue;
             }
@@ -246,8 +245,7 @@ impl SidecarScheduler {
                 continue;
             }
 
-            self.state
-                .insert(package, (description_revision, SidecarState::Pending));
+            self.in_flight.insert(package, description_revision);
             packages.push(sidecar_package);
         }
 
@@ -276,29 +274,6 @@ impl SidecarScheduler {
         covered
     }
 
-    /// Whether facts can still arrive and change an answer for `package`.
-    /// Returns `false` if there is no handler, the package is outside library
-    /// roots, or its current `DESCRIPTION` revision is covered by
-    /// [`Package::facts_revision()`] or recorded as failed.
-    ///
-    /// Waiting for a batch counts too. A package with no facts to compute
-    /// returns `true` until the caller records coverage from [`Self::schedule()`].
-    pub(crate) fn may_change(&self, db: &dyn Db, package: Package) -> bool {
-        if self.handler.is_none() || !package.is_installed(db) {
-            return false;
-        }
-
-        let description_revision = package.description_revision(db);
-        if package.facts_revision(db) == Some(description_revision) {
-            return false;
-        }
-
-        !matches!(
-            self.state.get(&package),
-            Some((revision, SidecarState::Failed)) if *revision == description_revision
-        )
-    }
-
     /// Return complete facts for packages still installed at the requested
     /// `DESCRIPTION` revision. The caller must ingest them and record
     /// [`Package::facts_revision()`] before scheduling again.
@@ -309,10 +284,14 @@ impl SidecarScheduler {
     /// They can be requested again if installed and still needing facts.
     ///
     /// If any requested fact is missing, record failure at the requested
-    /// revision instead of returning partial facts. This also handles jobs
-    /// that stop without a response.
+    /// revision as [`Package::facts_failed_revision()`] instead of returning
+    /// partial facts. This also handles jobs that stop without a response.
     #[must_use]
-    pub(crate) fn finish(&mut self, db: &dyn Db, completed: SidecarCompleted) -> Vec<PackageFacts> {
+    pub(crate) fn finish(
+        &mut self,
+        db: &mut OakDatabase,
+        completed: SidecarCompleted,
+    ) -> Vec<PackageFacts> {
         let SidecarCompleted { request, response } = completed;
 
         let mut facts: HashMap<Package, PackageFacts> = response
@@ -327,13 +306,10 @@ impl SidecarScheduler {
             let package = requested.package;
             let description_revision = requested.description_revision;
 
-            let Some((recorded, _)) = self.state.get(&package) else {
-                continue;
-            };
-            if *recorded != description_revision {
+            if self.in_flight.get(&package) != Some(&description_revision) {
                 continue;
             }
-            self.state.remove(&package);
+            self.in_flight.remove(&package);
 
             if package.description_revision(db) != description_revision {
                 continue;
@@ -350,10 +326,7 @@ impl SidecarScheduler {
                 .filter(|facts| requested.is_answered_by(facts))
             {
                 Some(facts) => ingested.push(facts),
-                None => {
-                    self.state
-                        .insert(package, (description_revision, SidecarState::Failed));
-                },
+                None => db.record_package_facts_failure(package, description_revision),
             }
         }
 
@@ -363,9 +336,7 @@ impl SidecarScheduler {
     /// Whether a batch is in flight. Test pumps must check this separately
     /// from analysis-pool counters, which do not include the sidecar job.
     pub fn has_pending(&self) -> bool {
-        self.state
-            .values()
-            .any(|(_, state)| matches!(state, SidecarState::Pending))
+        !self.in_flight.is_empty()
     }
 }
 

@@ -1,4 +1,5 @@
 use oak_db::BindingKind;
+use oak_db::DbInputs;
 use oak_db::File;
 use oak_db::Name;
 use oak_db::NamespaceVisibility;
@@ -60,24 +61,46 @@ fn test_exports_versus_all_bindings() {
     ]);
 }
 
-#[test]
-fn test_library_completions_depend_on_their_sources() {
-    let mut db = OakDatabase::new();
-    let file = install_library_package(&mut db, "pkg", &["exported"], "a.R", SOURCE);
+fn is_incomplete(db: &OakDatabase, package: &str) -> bool {
+    namespace_completions(db, package, NamespaceVisibility::Exported)
+        .unwrap()
+        .incomplete
+}
 
-    let completions = namespace_completions(&db, "pkg", NamespaceVisibility::Exported).unwrap();
-    assert_eq!(completions.incomplete_until_packages_settle, vec![file
-        .package(&db)
-        .unwrap()]);
+/// Advertise a facts provider so library packages without recorded facts
+/// are unsettled until [`settle()`].
+fn expect_facts(db: &mut OakDatabase) {
+    db.package_jobs().set_facts_may_be_computed(db).to(true);
+}
+
+fn settle(db: &mut OakDatabase, package: &str) {
+    let package = db.package_by_name(package).unwrap();
+    let revision = package.description_revision(db);
+    package.set_facts_revision(db).to(Some(revision));
 }
 
 #[test]
-fn test_workspace_completions_depend_on_no_sources() {
+fn test_library_completions_are_incomplete_until_settled() {
+    let mut db = OakDatabase::new();
+    install_library_package(&mut db, "pkg", &["exported"], "a.R", SOURCE);
+    assert!(!is_incomplete(&db, "pkg"));
+
+    expect_facts(&mut db);
+    assert!(is_incomplete(&db, "pkg"));
+
+    settle(&mut db, "pkg");
+    assert!(!is_incomplete(&db, "pkg"));
+}
+
+#[test]
+fn test_workspace_completions_ignore_settlement() {
     let mut db = OakDatabase::new();
     install_workspace_package(&mut db, "pkg", &["exported"], "a.R", SOURCE);
+    expect_facts(&mut db);
 
-    let completions = namespace_completions(&db, "pkg", NamespaceVisibility::Exported).unwrap();
-    assert_eq!(completions.incomplete_until_packages_settle, vec![]);
+    let package = db.package_by_name("pkg").unwrap();
+    assert_eq!(package.facts_revision(&db), None);
+    assert!(!is_incomplete(&db, "pkg"));
 }
 
 fn set_package_namespace(db: &mut OakDatabase, package: &str, text: &str) {
@@ -105,11 +128,15 @@ fn test_reexport_depends_on_its_pending_source() {
     assert_eq!(names.bindings.get("foo"), Some(BindingKind::Unknown));
     assert_eq!(names.reexport_sources, vec![source]);
 
-    let completions =
-        namespace_completions(&db, "reexport", NamespaceVisibility::Exported).unwrap();
-    assert_eq!(completions.incomplete_until_packages_settle, vec![
-        reexport, source
-    ]);
+    expect_facts(&mut db);
+    assert!(is_incomplete(&db, "reexport"));
+
+    // Even when `reexport` is settled, its completions depend on `source`.
+    settle(&mut db, "reexport");
+    assert!(is_incomplete(&db, "reexport"));
+
+    settle(&mut db, "source");
+    assert!(!is_incomplete(&db, "reexport"));
 }
 
 #[test]
@@ -128,11 +155,13 @@ fn test_reexport_chain_reports_every_hop() {
     assert_eq!(names.bindings.get("foo"), Some(BindingKind::Function));
     assert_eq!(names.reexport_sources, vec![mid, deep]);
 
-    // Only library dependencies need to be reported as potentially incomplete.
-    let completions = namespace_completions(&db, "top", NamespaceVisibility::Exported).unwrap();
-    assert_eq!(completions.incomplete_until_packages_settle, vec![
-        mid, deep
-    ]);
+    // Both `mid` and `deep` must settle. The workspace package `top` is ignored.
+    expect_facts(&mut db);
+    assert!(is_incomplete(&db, "top"));
+    settle(&mut db, "mid");
+    assert!(is_incomplete(&db, "top"));
+    settle(&mut db, "deep");
+    assert!(!is_incomplete(&db, "top"));
 }
 
 #[test]

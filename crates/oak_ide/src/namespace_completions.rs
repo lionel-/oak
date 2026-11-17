@@ -3,20 +3,16 @@ use std::iter;
 use oak_db::BindingKind;
 use oak_db::Db;
 use oak_db::NamespaceVisibility;
-use oak_db::Package;
 
 /// The names that complete after `package::` or `package:::`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamespaceCompletions {
-    /// Library packages whose pending sources or host-supplied lazy data
-    /// names can change this answer. Lists the completed package first, then
-    /// its re-export dependencies from [`oak_db::PackageNames`]. Sources can
-    /// change item kinds and add internal bindings or `exportPattern()`
-    /// matches. Hosts mark the answer incomplete while any listed package
-    /// has pending facts.
-    ///
-    /// Workspace packages are excluded ([`Package::is_installed()`]).
-    pub incomplete_until_packages_settle: Vec<Package>,
+    /// Whether the completed package or one of its re-export sources
+    /// ([`oak_db::PackageNames::reexport_sources`]) is unsettled
+    /// ([`oak_db::Package::is_pending()`]). Pending sources can change item
+    /// kinds or add internal bindings and `exportPattern()` matches, and
+    /// sidecar facts can add lazy data names.
+    pub incomplete: bool,
     /// Sorted by name, without duplicates.
     pub items: Vec<NamespaceItem>,
 }
@@ -28,8 +24,8 @@ pub struct NamespaceItem {
 }
 
 /// List the names of `package` visible through `::` (`Exported`) or `:::`
-/// (`Internal`), as enumerated by [`Package::names()`]. `None` when no package
-/// of that name is known.
+/// (`Internal`), as enumerated by [`oak_db::Package::names()`]. `None` when no
+/// package of that name is known.
 pub fn namespace_completions(
     db: &dyn Db,
     package: &str,
@@ -47,13 +43,9 @@ pub fn namespace_completions(
         })
         .collect();
 
-    let incomplete_until_packages_settle = iter::once(package)
+    let incomplete = iter::once(package)
         .chain(names.reexport_sources.iter().copied())
-        .filter(|package| package.is_installed(db))
-        .collect();
+        .any(|package| package.is_pending(db));
 
-    Some(NamespaceCompletions {
-        incomplete_until_packages_settle,
-        items,
-    })
+    Some(NamespaceCompletions { incomplete, items })
 }

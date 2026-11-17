@@ -983,11 +983,12 @@ async fn test_panicking_fetch_settles_as_failed() {
 
     let db = state.world().db();
     let donor = db.package_by_name("donor").unwrap();
-    assert!(!state.lsp_state().source_scheduler.sources_may_arrive(
-        db,
-        &state.world().config.oak,
-        donor
-    ));
+    assert!(oak_db::all_package_dependencies(db).contains(&donor));
+    assert_eq!(
+        donor.sources_failed_revision(db),
+        Some(donor.description_revision(db))
+    );
+    assert!(!donor.is_pending(db));
 }
 
 /// A late source result for a removed package must not replace the sources a

@@ -21,6 +21,7 @@ use crate::OpenNotebooks;
 use crate::OrphanRoot;
 use crate::Package;
 use crate::PackageFiles;
+use crate::PackageJobs;
 use crate::Root;
 use crate::WorkspaceEnvironments;
 use crate::WorkspaceRoots;
@@ -52,6 +53,9 @@ pub trait DbInputs: salsa::Database {
     /// Starts resolved to no libraries, so databases that do not manage
     /// environments have a resolved environment for every file.
     fn default_environment(&self) -> Environment;
+
+    /// Host capabilities used to determine package settlement. See [`PackageJobs`].
+    fn package_jobs(&self) -> PackageJobs;
 
     /// The [`IdentityMap`] shared by all handles to this database.
     fn identity_map(&self) -> &IdentityMap;

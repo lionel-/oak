@@ -308,7 +308,10 @@ pub(crate) async fn handle_initialized(
 
     // Release the startup gate after attempting to load client configuration.
     // Packages seen so far will be queued now if the scheduler is activated.
-    lsp_state.source_scheduler.config_arrived();
+    let fetching_enabled = state.config.oak.source_fetching_enabled;
+    lsp_state
+        .source_scheduler
+        .config_arrived(state.db_mut(), fetching_enabled);
 
     // Say once why nothing will be fetched, if that's the case.
     if !state.config.oak.source_fetching_enabled {
@@ -323,12 +326,9 @@ pub(crate) async fn handle_initialized(
         crate::log_info!("Source fetching is unavailable, no source handler was built");
     }
 
-    lsp_state.source_scheduler.schedule(
-        state.db(),
-        &state.config.oak,
-        &lsp_state.source_pool,
-        core_tx,
-    );
+    lsp_state
+        .source_scheduler
+        .schedule(state.db_mut(), &lsp_state.source_pool, core_tx);
 }
 
 /// Tracks registration requests for [`library_watchers()`] as

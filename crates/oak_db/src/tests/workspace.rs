@@ -10,17 +10,24 @@ use crate::File;
 use crate::FileRevision;
 use crate::Package;
 use crate::PackageFiles;
+use crate::SourceDb;
 
 /// Register `names` as installed packages (empty sources) under a single
-/// library root.
+/// library root. Each `DESCRIPTION` has the fields a source request needs
+/// ([`Package::can_request_sources()`]).
 fn register_library(db: &mut TestDb, names: &[&str]) {
     let lib = library_root(&*db, "libs");
     let packages: Vec<Package> = names
         .iter()
         .map(|name| {
+            let description_path = file_path(&format!("libs/{name}/DESCRIPTION"));
+            db.insert_file(
+                description_path.as_path().unwrap().to_path_buf(),
+                format!("Package: {name}\nVersion: 1.0.0\nBuilt: R 4.5.0; ; 2025-01-01; unix\n"),
+            );
             Package::new(
                 &*db,
-                file_path(&format!("libs/{name}/DESCRIPTION")),
+                description_path,
                 name.to_string(),
                 FileRevision::zero(),
                 FileRevision::zero(),
@@ -356,4 +363,152 @@ fn test_single_r_file_does_not_panic() {
     let _ = files[0].used_packages(&db);
     let _ = files[0].imports(&db);
     let _ = files[0].diagnostics(&db);
+}
+
+fn is_pending(db: &TestDb, name: &str) -> bool {
+    db.package_by_name(name).unwrap().is_pending(db)
+}
+
+#[test]
+fn test_demanded_package_without_sources_is_pending_while_fetching_is_possible() {
+    let mut db = TestDb::new();
+    register_library(&mut db, &["a", "unused"]);
+    workspace_with_script(&mut db, "a::x()\n");
+
+    assert!(!is_pending(&db, "a"));
+
+    db.package_jobs()
+        .set_sources_may_be_fetched(&mut db)
+        .to(true);
+    assert!(is_pending(&db, "a"));
+    assert!(!is_pending(&db, "unused"));
+
+    // Settlement follows the edit without a host writing job state.
+    let script = db.workspace_roots().roots(&db)[0].scripts(&db)[0];
+    script
+        .set_source_text_override(&mut db)
+        .to(Some("unused::y()\n".to_string()));
+    assert!(!is_pending(&db, "a"));
+    assert!(is_pending(&db, "unused"));
+}
+
+#[test]
+fn test_sources_or_a_failed_fetch_at_the_current_revision_settle() {
+    let mut db = TestDb::new();
+    register_library(&mut db, &["a", "b"]);
+    workspace_with_script(&mut db, "a::x()\nb::y()\n");
+    db.package_jobs()
+        .set_sources_may_be_fetched(&mut db)
+        .to(true);
+
+    let a = db.package_by_name("a").unwrap();
+    let b = db.package_by_name("b").unwrap();
+    let current = Some(FileRevision::zero());
+    let stale = Some(FileRevision::from(1));
+
+    a.set_sources_revision(&mut db).to(stale);
+    b.set_sources_failed_revision(&mut db).to(stale);
+    assert!(a.is_pending(&db));
+    assert!(b.is_pending(&db));
+
+    a.set_sources_revision(&mut db).to(current);
+    b.set_sources_failed_revision(&mut db).to(current);
+    assert!(!a.is_pending(&db));
+    assert!(!b.is_pending(&db));
+}
+
+#[test]
+fn test_fetch_running_after_disable_keeps_package_unsettled() {
+    // With no demand and fetching disabled, only a fetch marker at the
+    // current revision keeps `a` unsettled.
+    let mut db = TestDb::new();
+    register_library(&mut db, &["a"]);
+    let a = db.package_by_name("a").unwrap();
+    assert!(!a.is_pending(&db));
+
+    a.set_fetch_running_after_disable(&mut db)
+        .to(Some(FileRevision::from(1)));
+    assert!(!a.is_pending(&db));
+
+    a.set_fetch_running_after_disable(&mut db)
+        .to(Some(FileRevision::zero()));
+    assert!(a.is_pending(&db));
+}
+
+#[test]
+fn test_package_without_facts_is_pending_while_facts_may_be_computed() {
+    let mut db = TestDb::new();
+    register_library(&mut db, &["a", "b"]);
+    let a = db.package_by_name("a").unwrap();
+    let b = db.package_by_name("b").unwrap();
+    assert!(!a.is_pending(&db));
+
+    db.package_jobs()
+        .set_facts_may_be_computed(&mut db)
+        .to(true);
+    assert!(a.is_pending(&db));
+
+    let current = Some(FileRevision::zero());
+    let stale = Some(FileRevision::from(1));
+    a.set_facts_revision(&mut db).to(stale);
+    b.set_facts_failed_revision(&mut db).to(stale);
+    assert!(a.is_pending(&db));
+    assert!(b.is_pending(&db));
+
+    a.set_facts_revision(&mut db).to(current);
+    b.set_facts_failed_revision(&mut db).to(current);
+    assert!(!a.is_pending(&db));
+    assert!(!b.is_pending(&db));
+}
+
+#[test]
+fn test_workspace_package_is_never_unsettled() {
+    let mut db = TestDb::new();
+    let package = Package::new(
+        &db,
+        file_path("proj/wpkg/DESCRIPTION"),
+        String::from("wpkg"),
+        FileRevision::zero(),
+        FileRevision::zero(),
+        None,
+        None,
+        PackageFiles::default(),
+        Vec::new(),
+    );
+    let root = workspace_root(&db, "proj");
+    root.set_packages(&mut db).to(vec![package]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+    db.package_jobs()
+        .set_facts_may_be_computed(&mut db)
+        .to(true);
+    db.package_jobs()
+        .set_sources_may_be_fetched(&mut db)
+        .to(true);
+    package
+        .set_fetch_running_after_disable(&mut db)
+        .to(Some(FileRevision::zero()));
+
+    assert!(!package.is_pending(&db));
+}
+
+#[test]
+fn test_package_without_source_request_fields_is_settled() {
+    let mut db = TestDb::new();
+    register_library(&mut db, &["a", "b"]);
+    let description_path = file_path("libs/a/DESCRIPTION");
+    db.insert_file(
+        description_path.as_path().unwrap().to_path_buf(),
+        String::from("Package: a\nVersion: 1.0.0\n"),
+    );
+    workspace_with_script(&mut db, "a::x()\nb::y()\n");
+    db.package_jobs()
+        .set_sources_may_be_fetched(&mut db)
+        .to(true);
+
+    let a = db.package_by_name("a").unwrap();
+    let b = db.package_by_name("b").unwrap();
+    assert!(!a.can_request_sources(&db));
+    assert!(b.can_request_sources(&db));
+    assert!(!a.is_pending(&db));
+    assert!(b.is_pending(&db));
 }

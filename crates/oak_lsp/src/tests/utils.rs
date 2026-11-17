@@ -75,9 +75,7 @@ pub fn fixed_environments(libraries: &[&Path]) -> EnvironmentScheduler {
 
 /// Create a [`SourceScheduler`] with its startup configuration gate open.
 pub fn source_scheduler_for_test(handler: Arc<dyn SourceHandler>) -> SourceScheduler {
-    let mut scheduler = SourceScheduler::new(Some(handler));
-    scheduler.config_arrived();
-    scheduler
+    SourceScheduler::new_with_config_resolved(Some(handler))
 }
 
 /// Keep source fetching enabled by default regardless of

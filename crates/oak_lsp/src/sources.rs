@@ -3,11 +3,13 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use aether_path::FilePath;
 use oak_db::Db;
+use oak_db::DbInputs;
 use oak_db::FileRevision;
+use oak_db::OakDatabase;
 use oak_db::Package;
 use oak_db::Priority;
+use oak_scan::DbScan;
 use oak_source::SourceCache;
 use oak_srcref::SrcrefCache;
 use stdext::env_flag;
@@ -176,30 +178,26 @@ pub struct SourceCompleted {
     pub(crate) response: SourceResponse,
 }
 
-/// State of a particular [Package]'s [SourceRequest] at one `DESCRIPTION`
-/// revision. Fetched sources are recorded in the db as
-/// [`Package::sources_revision()`], not here.
-enum SourceState {
-    /// The [SourceRequest] is in flight
-    Pending,
-
-    /// A failed fetch or an invalid request prevents retries for the same
-    /// `DESCRIPTION` revision.
-    Failed,
-}
-
+/// Schedules source fetches and records their outcomes in the database.
+///
+/// [`Package::is_pending()`] reads ingested sources through
+/// [`Package::sources_revision()`] and failures through
+/// [`Package::sources_failed_revision()`]. Fetches in flight stay outside the
+/// database except for markers set when fetching is disabled
+/// ([`Self::set_fetching_enabled()`]).
 pub struct SourceScheduler {
     handler: Option<Arc<dyn SourceHandler>>,
 
-    /// One entry per [`Package`], tagged with the `DESCRIPTION` revision it was
-    /// recorded for. Replacing the entry on a new revision avoids accumulating
-    /// state for older revisions.
-    state: HashMap<Package, (FileRevision, SourceState)>,
+    /// Fetches in flight, each with the `DESCRIPTION` revision it was queued
+    /// for. Replacing the entry on a new revision makes [`Self::finish()`]
+    /// discard the older fetch's completion.
+    in_flight: HashMap<Package, FileRevision>,
 
     /// Blocks initial fetches until client configuration is resolved.
     awaiting_config: bool,
 
-    /// Read by queued jobs to check for skip updates before starting.
+    /// Queued jobs read the `oak.sourceFetching.enabled` setting at startup
+    /// so they can skip fetching if it is disabled while they wait.
     enabled_tx: watch::Sender<bool>,
 }
 
@@ -207,17 +205,54 @@ impl SourceScheduler {
     pub fn new(handler: Option<Arc<dyn SourceHandler>>) -> Self {
         Self {
             handler,
-            state: HashMap::new(),
+            in_flight: HashMap::new(),
             awaiting_config: true,
             enabled_tx: watch::Sender::new(OakConfig::default().source_fetching_enabled),
         }
     }
 
-    /// Release fetches after attempting to load client configuration. While
-    /// blocked, [`Self::schedule()`] leaves packages unrecorded so it can queue
-    /// them later.
-    pub fn config_arrived(&mut self) {
+    /// Create a scheduler whose startup configuration gate is already open,
+    /// for tests that build it before a database exists.
+    /// `GlobalState::from_parts()` writes the database inputs through
+    /// [`Self::set_fetching_enabled()`].
+    #[cfg(any(test, feature = "testing"))]
+    pub fn new_with_config_resolved(handler: Option<Arc<dyn SourceHandler>>) -> Self {
+        Self {
+            awaiting_config: false,
+            ..Self::new(handler)
+        }
+    }
+
+    /// Release the startup gate after attempting to load client configuration,
+    /// and apply the resolved `oak.sourceFetching.enabled` setting through
+    /// [`Self::set_fetching_enabled()`].
+    pub(crate) fn config_arrived(&mut self, db: &mut OakDatabase, fetching_enabled: bool) {
         self.awaiting_config = false;
+        self.set_fetching_enabled(db, fetching_enabled);
+    }
+
+    /// Publish `oak.sourceFetching.enabled` to queued jobs and update
+    /// [`oak_db::PackageJobs::sources_may_be_fetched()`]. Call in the event that
+    /// changes the setting, so settlement queries agree with the scheduler at
+    /// each event boundary.
+    ///
+    /// With a handler and unresolved client configuration, the database reports
+    /// fetching as possible because the resolved setting can enable it.
+    ///
+    /// When fetching is disabled, record each fetch in flight as
+    /// [`Package::fetch_running_after_disable()`], because it can still deliver
+    /// sources. [`Self::finish()`] clears a matching record.
+    pub(crate) fn set_fetching_enabled(&mut self, db: &mut OakDatabase, enabled: bool) {
+        self.enabled_tx.send_replace(enabled);
+
+        let may_fetch = self.handler.is_some() && (self.awaiting_config || enabled);
+
+        if !may_fetch && db.package_jobs().sources_may_be_fetched(db) {
+            for (package, revision) in &self.in_flight {
+                db.set_package_fetch_running_after_disable(*package, Some(*revision));
+            }
+        }
+        db.set_sources_may_be_fetched(may_fetch);
     }
 
     /// Whether a handler was built at all. `false` means fetching is off for a
@@ -226,25 +261,24 @@ impl SourceScheduler {
         self.handler.is_some()
     }
 
-    /// On `pool`, run a fetch for each package that has no sources for its
-    /// current `DESCRIPTION` revision and no fetch in flight or failed at that
-    /// revision, shipping each [`SourceResponse`] back to the main loop as
-    /// [`CoreEvent::SourceCompleted`]. [`Self::finish()`] settles the request and
-    /// returns the source directory for the main loop to ingest.
+    /// Fetch sources on `pool` for packages in [`oak_db::all_package_dependencies()`]
+    /// that lack sources for their current `DESCRIPTION` revision. Skip packages
+    /// with a fetch in flight or a recorded failure at that revision, and
+    /// packages failing [`Package::can_request_sources()`], which
+    /// [`Package::is_pending()`] treats as settled. Send each
+    /// [`SourceResponse`] to the main loop as [`CoreEvent::SourceCompleted`].
+    /// [`Self::finish()`] settles the request and returns the source directory
+    /// for the main loop to ingest.
+    ///
+    /// Scheduling writes no input, so it does not cancel diagnostics
+    /// dispatched just before scheduling by `refresh_if_due()`.
+    /// [`Package::is_pending()`] reports outstanding source demand without
+    /// waiting for a fetch to be queued.
     ///
     /// The job owns no db handle. A download can't be interrupted by a Salsa
     /// cancellation, so a handle in `pool`'s queue would hold up the next
     /// main-loop write for the whole fetch.
-    pub(crate) fn schedule(
-        &mut self,
-        db: &dyn Db,
-        config: &OakConfig,
-        pool: &IoPool,
-        core_tx: &CoreSender,
-    ) {
-        // Publish before returning to inform queued jobs of new setting value.
-        self.enabled_tx.send_replace(config.source_fetching_enabled);
-
+    pub(crate) fn schedule(&mut self, db: &OakDatabase, pool: &IoPool, core_tx: &CoreSender) {
         // Wait for client configuration so `oak.sourceFetching.enabled = false`
         // may prevent startup fetches.
         if self.awaiting_config {
@@ -253,7 +287,7 @@ impl SourceScheduler {
 
         // Check every time so re-enabling source fetching queues packages left
         // unhandled while disabled.
-        if !config.source_fetching_enabled {
+        if !*self.enabled_tx.borrow() {
             return;
         }
 
@@ -265,23 +299,22 @@ impl SourceScheduler {
             let package = *package;
             let description_revision = package.description_revision(db);
 
-            if package.sources_revision(db) == Some(description_revision) {
+            if package.sources_revision(db) == Some(description_revision) ||
+                package.sources_failed_revision(db) == Some(description_revision) ||
+                self.in_flight.get(&package) == Some(&description_revision)
+            {
                 continue;
             }
-            if self
-                .state
-                .get(&package)
-                .is_some_and(|(revision, _)| *revision == description_revision)
-            {
-                // In flight or failed at this `DESCRIPTION` revision
+
+            if !package.can_request_sources(db) {
+                log::trace!(
+                    "Not fetching sources for {name}: no source request can be built",
+                    name = package.name(db)
+                );
                 continue;
             }
 
             let Some(request) = SourceRequest::from_package(db, &package).log_err() else {
-                // Go straight to `Failed` if we can't generate the source request,
-                // something is structurally wrong
-                self.state
-                    .insert(package, (description_revision, SourceState::Failed));
                 continue;
             };
 
@@ -290,8 +323,7 @@ impl SourceScheduler {
 
             // An older fetch may still be in flight. Replacing its recorded
             // revision makes `finish()` discard its completion without cancelling it.
-            self.state
-                .insert(package, (description_revision, SourceState::Pending));
+            self.in_flight.insert(package, description_revision);
 
             let on_abort = CoreEvent::SourceCompleted(SourceCompleted {
                 package,
@@ -319,45 +351,21 @@ impl SourceScheduler {
         }
     }
 
-    /// Whether `package`'s sources may still arrive, so that an answer computed
-    /// without them can change. True unless fetching is off, there is no
-    /// handler, or the request for the current `DESCRIPTION` revision settled:
-    /// its sources were ingested ([`Package::sources_revision()`]) or it
-    /// failed.
-    ///
-    /// A package not requested yet at its current revision counts as pending:
-    /// if a file uses it, the next tick-end scheduling queues it. A fetch job
-    /// that panicked or never ran completes as [`SourceResponse::Failure`], so
-    /// it settles like any other failure.
-    pub(crate) fn sources_may_arrive(
-        &self,
-        db: &dyn Db,
-        config: &OakConfig,
-        package: Package,
-    ) -> bool {
-        if !config.source_fetching_enabled || self.handler.is_none() {
-            return false;
-        }
-
-        let description_revision = package.description_revision(db);
-        if package.sources_revision(db) == Some(description_revision) {
-            return false;
-        }
-
-        !matches!(
-            self.state.get(&package),
-            Some((revision, SourceState::Failed)) if *revision == description_revision
-        )
-    }
-
     /// Settle a completion's request, returning successful sources for
     /// ingestion only if its `description_revision` is still the package's
     /// current revision in `db`. Ingesting them records that revision as
-    /// [`Package::sources_revision()`], which stops further requests.
+    /// [`Package::sources_revision()`], which prevents retries at that
+    /// revision. A failure records [`Package::sources_failed_revision()`]
+    /// and also prevents retries. A fetch job that panics or never runs
+    /// completes as [`SourceResponse::Failure`].
+    ///
+    /// Any completion at `description_revision` clears a matching
+    /// [`Package::fetch_running_after_disable()`] marker, whether or not its
+    /// result is used.
     ///
     /// A missing entry or a mismatch with the recorded revision returns `None`
-    /// without changing state, so an older completion cannot settle a newer
-    /// request.
+    /// without changing scheduler state, so an older completion cannot settle
+    /// a newer request.
     ///
     /// The recorded revision alone is not enough: a library rescan can apply an
     /// upgrade before `schedule()` records the new revision, because
@@ -368,16 +376,19 @@ impl SourceScheduler {
     #[must_use]
     pub(crate) fn finish(
         &mut self,
-        db: &dyn Db,
+        db: &mut OakDatabase,
         package: Package,
         description_revision: FileRevision,
         response: SourceResponse,
     ) -> Option<PathBuf> {
-        let (recorded, _) = self.state.get(&package)?;
-        if *recorded != description_revision {
+        if package.fetch_running_after_disable(db) == Some(description_revision) {
+            db.set_package_fetch_running_after_disable(package, None);
+        }
+
+        if self.in_flight.get(&package) != Some(&description_revision) {
             return None;
         }
-        self.state.remove(&package);
+        self.in_flight.remove(&package);
 
         if package.description_revision(db) != description_revision {
             return None;
@@ -386,8 +397,7 @@ impl SourceScheduler {
         match response {
             SourceResponse::Success { directory, .. } => Some(directory),
             SourceResponse::Failure => {
-                self.state
-                    .insert(package, (description_revision, SourceState::Failed));
+                db.record_package_fetch_failure(package, description_revision);
                 None
             },
             // Without an entry or a `sources_revision`, turning fetching back
@@ -396,13 +406,12 @@ impl SourceScheduler {
         }
     }
 
-    /// Source requests are tracked outside the analysis pool counters, so
-    /// settlement must check them separately.
+    /// Whether a fetch is in flight. Source requests are tracked outside the
+    /// analysis pool counters, so `GlobalState::is_settled()` must check them
+    /// separately.
     #[cfg(any(test, feature = "testing"))]
     pub(crate) fn has_pending(&self) -> bool {
-        self.state
-            .values()
-            .any(|(_, state)| matches!(state, SourceState::Pending))
+        !self.in_flight.is_empty()
     }
 }
 
@@ -416,8 +425,7 @@ impl SourceRequest {
             ));
         };
 
-        let Some(built) = package.built(db).to_owned() else {
-            // Only ever runs on installed packages, which always carry a `Built:` field
+        let Some(built) = package.built(db) else {
             return Err(anyhow::anyhow!(
                 "Package {name} is missing a `Built` field to provide sources for."
             ));
@@ -425,23 +433,12 @@ impl SourceRequest {
 
         let priority = package.priority(db).clone();
 
-        let library_path = match package.description_path(db) {
-            FilePath::File(path) => {
-                match path.as_path().as_std_path().parent().and_then(Path::parent) {
-                    Some(library_path) => library_path.to_path_buf(),
-                    None => {
-                        return Err(anyhow::anyhow!(
-                            "Package {name} does not have an associated library path."
-                        ))
-                    },
-                }
-            },
-            FilePath::Virtual(uri) => {
-                return Err(anyhow::anyhow!(
-                    "Package {name} is unexpectedly a virtual uri {uri}."
-                ))
-            },
+        let Some(library_path) = package.library_path(db) else {
+            return Err(anyhow::anyhow!(
+                "Package {name} does not have an associated library path."
+            ));
         };
+        let library_path = library_path.as_std_path().to_path_buf();
 
         Ok(Self {
             name,

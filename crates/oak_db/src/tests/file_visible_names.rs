@@ -95,24 +95,14 @@ fn first_formals(db: &TestDb, names: &VisibleNames, name: &str) -> Vec<String> {
         .collect()
 }
 
-fn package_names(db: &TestDb, packages: &[Package]) -> Vec<String> {
-    packages
-        .iter()
-        .map(|package| package.name(db).to_string())
-        .collect()
-}
-
-fn layer_packages(layers: &[ImportLayer]) -> Vec<Package> {
+fn has_package_layer(layers: &[ImportLayer]) -> bool {
     layers
         .iter()
-        .filter_map(|layer| match layer {
-            ImportLayer::Import(package) | ImportLayer::Package(package) => Some(*package),
-            _ => None,
-        })
-        .collect()
+        .any(|layer| matches!(layer, ImportLayer::Import(_) | ImportLayer::Package(_)))
 }
 
 /// Register library packages, each with its NAMESPACE text and one `R/` file.
+/// Advertise a facts provider so each package is unsettled until [`settle()`].
 fn install_library_packages(db: &mut TestDb, packages: &[(&str, &str, &str)]) -> Vec<Package> {
     let mut roots = Vec::new();
     let mut installed = Vec::new();
@@ -126,7 +116,13 @@ fn install_library_packages(db: &mut TestDb, packages: &[(&str, &str, &str)]) ->
         installed.push(package);
     }
     db.library_roots().set_roots(db).to(roots);
+    db.package_jobs().set_facts_may_be_computed(db).to(true);
     installed
+}
+
+fn settle(db: &mut TestDb, package: Package) {
+    let revision = package.description_revision(db);
+    package.set_facts_revision(db).to(Some(revision));
 }
 
 #[test]
@@ -135,7 +131,7 @@ fn test_empty_file_sees_no_names() {
     let file = make_file(&db, "a.R", "");
     let names = file.visible_names_at(&db, TextSize::from(0));
     assert_eq!(names.entries, Vec::new());
-    assert_eq!(names.packages, Vec::new());
+    assert!(!names.incomplete);
 }
 
 #[test]
@@ -437,7 +433,7 @@ fn test_package_file_names_follow_collation_lookup_order() {
 }
 
 #[test]
-fn test_attached_packages_listed_before_they_contribute_names() {
+fn test_attached_packages_count_before_they_contribute_names() {
     let mut db = TestDb::new();
     let packages = install_library_packages(&mut db, &[
         // No NAMESPACE exports and no indexed sources yet.
@@ -452,25 +448,33 @@ fn test_attached_packages_listed_before_they_contribute_names() {
 
     let (text, offset) = cursor("library(pending)\nlibrary(pkgb)\n|");
     let file = make_file(&db, "a.R", &text);
-    let names = file.visible_names_at(&db, offset);
 
-    assert_eq!(package_names(&db, &names.packages), vec!["pkgb", "pending"]);
+    // Before the attaches, neither package is read.
+    assert!(!file.visible_names_at(&db, TextSize::from(0)).incomplete);
+
+    let names = file.visible_names_at(&db, offset);
+    assert!(names.incomplete);
     assert_eq!(
         package_export_names(&db, &names, pending),
         Vec::<String>::new()
     );
     assert_eq!(package_export_names(&db, &names, pkgb), vec!["bfun"]);
 
-    // Before the attaches, neither package is consulted.
-    let names = file.visible_names_at(&db, TextSize::from(0));
-    assert_eq!(names.packages, Vec::new());
+    // `pending` contributes no names but still makes the answer incomplete.
+    settle(&mut db, pkgb);
+    assert!(file.visible_names_at(&db, offset).incomplete);
+    settle(&mut db, pending);
+    assert!(!file.visible_names_at(&db, offset).incomplete);
 }
 
 #[test]
-fn test_attached_workspace_package_is_not_listed() {
+fn test_attached_workspace_package_ignores_settlement() {
     // A workspace package's files are already scanned, so nothing about it is
     // pending, even though its names are visible.
     let mut db = TestDb::new();
+    db.package_jobs()
+        .set_facts_may_be_computed(&mut db)
+        .to(true);
     let namespace = Namespace::parse("export(wfun)\n").unwrap();
     let (package, _) = make_package(&mut db, "wpkg", namespace, &[(
         "ws/wpkg/R/a.R",
@@ -485,7 +489,8 @@ fn test_attached_workspace_package_is_not_listed() {
     let names = file.visible_names_at(&db, offset);
 
     assert_eq!(package_export_names(&db, &names, package), vec!["wfun"]);
-    assert_eq!(names.packages, Vec::new());
+    assert_eq!(package.facts_revision(&db), None);
+    assert!(!names.incomplete);
 }
 
 #[test]
@@ -547,7 +552,7 @@ fn test_package_export_kind() {
 }
 
 #[test]
-fn test_reexport_sources_are_listed() {
+fn test_unsettled_reexport_source_makes_answer_incomplete() {
     // `foo`'s kind comes from `source`, so `source`'s pending sources can
     // change the answer although it's never attached.
     let mut db = TestDb::new();
@@ -556,12 +561,16 @@ fn test_reexport_sources_are_listed() {
         ("reexport", "importFrom(source, foo)\nexport(foo)\n", ""),
     ]);
     let (source, reexport) = (packages[0], packages[1]);
+    settle(&mut db, reexport);
 
     let (text, offset) = cursor("library(reexport)\n|");
     let file = make_file(&db, "a.R", &text);
     let names = file.visible_names_at(&db, offset);
-    assert_eq!(names.packages, vec![reexport, source]);
+    assert!(names.incomplete);
     assert_eq!(package_export_names(&db, &names, reexport), vec!["foo"]);
+
+    settle(&mut db, source);
+    assert!(!file.visible_names_at(&db, offset).incomplete);
 }
 
 #[test]
@@ -599,7 +608,10 @@ fn test_namespace_import_lazy_data_is_not_visible() {
 
     let names = files[0].visible_names_at(&db, offset);
     assert_eq!(package_export_names(&db, &names, dep), vec!["fun"]);
-    assert_eq!(names.packages, vec![dep]);
+    assert!(names.incomplete);
+
+    settle(&mut db, dep);
+    assert!(!files[0].visible_names_at(&db, offset).incomplete);
 }
 
 #[test]
@@ -622,7 +634,9 @@ fn test_imports_at_agrees_on_the_cursor_scope() {
 
         let names = file.visible_names_at(&db, offset);
         let layers = file.imports_at(&db, offset);
-        assert_eq!(names.packages, layer_packages(&layers));
+        // `pkg` is unsettled, so the answer is incomplete exactly when the
+        // layers attach it.
+        assert_eq!(names.incomplete, has_package_layer(&layers));
         assert_eq!(
             definition_names(&db, &names).contains(&"x".to_string()),
             in_function

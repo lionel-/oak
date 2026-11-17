@@ -124,6 +124,14 @@ impl WorldState {
         &mut self.db
     }
 
+    /// Mutable database access for input reads and writes outside an event,
+    /// such as main-loop construction. Unlike [`Self::db_mut()`], this does
+    /// not assert a recovery boundary. Only use it for input operations.
+    /// Queries need a recovery boundary for cycle and cancellation panics.
+    pub(crate) fn inputs_mut(&mut self) -> &mut OakDatabase {
+        &mut self.db
+    }
+
     /// The oak database's current revision. Unlike [`Self::db()`], this
     /// asserts no recovery boundary: reading the revision runs no query, so it
     /// can't panic on a cycle or a cancellation.

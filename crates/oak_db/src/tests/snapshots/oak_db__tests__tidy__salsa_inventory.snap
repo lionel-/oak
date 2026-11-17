@@ -23,6 +23,9 @@ inputs.rs: struct OpenNotebooks
   notebooks: Vec<Notebook> [returns(ref)]
 inputs.rs: struct OrphanRoot [debug]
   files: HashSet<File> [returns(ref)]
+inputs.rs: struct PackageJobs
+  sources_may_be_fetched: bool [returns(copy)]
+  facts_may_be_computed: bool [returns(copy)]
 inputs.rs: struct Root [debug]
   path: FilePath [returns(ref)]
   kind: RootKind [returns(copy)]
@@ -45,6 +48,9 @@ package.rs: struct Package [debug]
   lazy_data_names: Vec<String> [default, returns(ref)]
   sources_revision: Option<FileRevision> [default, returns(copy)]
   facts_revision: Option<FileRevision> [default, returns(copy)]
+  sources_failed_revision: Option<FileRevision> [default, returns(copy)]
+  fetch_running_after_disable: Option<FileRevision> [default, returns(copy)]
+  facts_failed_revision: Option<FileRevision> [default, returns(copy)]
 
 == interned ==
 name.rs: struct Name<'db> [debug]

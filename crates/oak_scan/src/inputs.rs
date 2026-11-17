@@ -192,6 +192,32 @@ pub trait DbScan: Db + DbInputs {
         generated: Option<&Path>,
         lazy_data: Vec<String>,
     );
+
+    /// Record that fetching `package`'s sources failed at `revision`
+    /// ([`Package::sources_failed_revision()`]).
+    ///
+    /// All package-job setters skip unchanged values, because even an equal
+    /// input write advances Salsa's revision and cancels in-flight analysis.
+    fn record_package_fetch_failure(&mut self, package: Package, revision: FileRevision);
+
+    /// Record a fetch queued or running when fetching is disabled. A revision
+    /// matching `package`'s current `DESCRIPTION` keeps it unsettled. Pass `None`
+    /// when that fetch completes. See [`Package::fetch_running_after_disable()`].
+    fn set_package_fetch_running_after_disable(
+        &mut self,
+        package: Package,
+        revision: Option<FileRevision>,
+    );
+
+    /// Record that computing `package`'s facts failed at `revision`
+    /// ([`Package::facts_failed_revision()`]).
+    fn record_package_facts_failure(&mut self, package: Package, revision: FileRevision);
+
+    /// See [`PackageJobs::sources_may_be_fetched()`](oak_db::PackageJobs::sources_may_be_fetched).
+    fn set_sources_may_be_fetched(&mut self, value: bool);
+
+    /// See [`PackageJobs::facts_may_be_computed()`](oak_db::PackageJobs::facts_may_be_computed).
+    fn set_facts_may_be_computed(&mut self, value: bool);
 }
 
 impl<DB: Db + DbInputs> DbScan for DB {
@@ -324,6 +350,42 @@ impl<DB: Db + DbInputs> DbScan for DB {
         // `Package::facts_revision()` in that case.
         if package.files(self) != previous.as_slice() {
             keep_open_files_visible(self);
+        }
+    }
+
+    fn record_package_fetch_failure(&mut self, package: Package, revision: FileRevision) {
+        if package.sources_failed_revision(self) != Some(revision) {
+            package.set_sources_failed_revision(self).to(Some(revision));
+        }
+    }
+
+    fn set_package_fetch_running_after_disable(
+        &mut self,
+        package: Package,
+        revision: Option<FileRevision>,
+    ) {
+        if package.fetch_running_after_disable(self) != revision {
+            package.set_fetch_running_after_disable(self).to(revision);
+        }
+    }
+
+    fn record_package_facts_failure(&mut self, package: Package, revision: FileRevision) {
+        if package.facts_failed_revision(self) != Some(revision) {
+            package.set_facts_failed_revision(self).to(Some(revision));
+        }
+    }
+
+    fn set_sources_may_be_fetched(&mut self, value: bool) {
+        let jobs = self.package_jobs();
+        if jobs.sources_may_be_fetched(self) != value {
+            jobs.set_sources_may_be_fetched(self).to(value);
+        }
+    }
+
+    fn set_facts_may_be_computed(&mut self, value: bool) {
+        let jobs = self.package_jobs();
+        if jobs.facts_may_be_computed(self) != value {
+            jobs.set_facts_may_be_computed(self).to(value);
         }
     }
 }

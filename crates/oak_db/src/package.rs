@@ -1,6 +1,7 @@
 use std::io;
 
 use aether_path::FilePath;
+use camino::Utf8Path;
 use oak_package_metadata::description::Description;
 use oak_package_metadata::description::Priority;
 use oak_package_metadata::index::Index;
@@ -12,6 +13,8 @@ use salsa::Setter;
 use stdext::result::ResultExt;
 
 use crate::file_revision::report_untracked_if_zero;
+use crate::workspace::all_package_dependencies;
+use crate::Db;
 use crate::File;
 use crate::FileRevision;
 use crate::RootKind;
@@ -122,6 +125,41 @@ pub struct Package {
     #[default]
     #[returns(copy)]
     pub facts_revision: Option<FileRevision>,
+    /// The [`Self::description_revision()`] at which the host's source fetch
+    /// failed, or `None` if none failed. A failure at the current revision
+    /// prevents retries. Missing sources at that revision do not keep the
+    /// package unsettled, but outstanding facts can ([`Self::is_pending()`]).
+    ///
+    /// Written only by `oak_scan`, through `DbScan::record_package_fetch_failure()`.
+    #[default]
+    #[returns(copy)]
+    pub sources_failed_revision: Option<FileRevision>,
+    /// The `DESCRIPTION` revision of a fetch queued or running when
+    /// [`crate::PackageJobs::sources_may_be_fetched()`] turns `false`, or `None`.
+    /// A matching completion clears it. While it matches the package's current
+    /// revision, the fetch keeps the package unsettled even without demand
+    /// ([`Self::is_pending()`]).
+    ///
+    /// Only the transition to disabled fetching sets this marker. While
+    /// fetching is enabled, demand keeps packages without sources unsettled.
+    /// Queueing a fetch writes no input, because a write would advance the
+    /// Salsa revision and cancel diagnostics dispatched just before scheduling.
+    ///
+    /// Written only by `oak_scan`, through
+    /// `DbScan::set_package_fetch_running_after_disable()`.
+    #[default]
+    #[returns(copy)]
+    pub fetch_running_after_disable: Option<FileRevision>,
+    /// The [`Self::description_revision()`] at which the host failed to
+    /// compute the facts recorded by [`Self::facts_revision()`], or `None`.
+    /// A failure at the current revision prevents retries. Missing facts at
+    /// that revision do not keep the package unsettled, but outstanding sources
+    /// can ([`Self::is_pending()`]).
+    ///
+    /// Written only by `oak_scan`, through `DbScan::record_package_facts_failure()`.
+    #[default]
+    #[returns(copy)]
+    pub facts_failed_revision: Option<FileRevision>,
 }
 
 impl Package {
@@ -146,16 +184,86 @@ impl Package {
         }
     }
 
-    /// Whether the package is installed in a library root, so that its
-    /// fetched sources or host-supplied lazy data can still arrive and change
-    /// an answer that read it. Answers report only these packages as
-    /// dependencies. A workspace package's files are scanned, and an edit to
-    /// them invalidates the answer directly; it also shadows an installed
-    /// package of the same name ([`SourceDb::package_by_name()`]), so the
-    /// installed copy isn't read.
+    /// Whether the package belongs to a library root. Only library packages
+    /// can have pending fetched sources or host-supplied lazy data that make
+    /// an answer incomplete ([`Self::is_pending()`]).
+    ///
+    /// A workspace package's files come from scans, and edits invalidate
+    /// answers directly. It also shadows an installed package of the same
+    /// name ([`SourceDb::package_by_name()`]), so lookup doesn't read that copy.
     pub fn is_installed(self, db: &dyn SourceDb) -> bool {
         db.root_by_package(self)
             .is_some_and(|root| root.kind(db) == RootKind::Library)
+    }
+
+    /// Whether outstanding source or fact work makes answers that read this
+    /// library package incomplete. A settled package can lack sources or facts
+    /// after failed requests. Packages outside library roots are always settled.
+    ///
+    /// A library package is unsettled if any of these conditions holds.
+    ///
+    /// - [`crate::PackageJobs::sources_may_be_fetched()`] is `true`, the package
+    ///   is in [`all_package_dependencies()`], and neither [`Self::sources_revision()`]
+    ///   nor [`Self::sources_failed_revision()`] matches its `DESCRIPTION`
+    ///   revision. Readers need not wait for the host to queue the fetch.
+    ///   [`Self::can_request_sources()`] must also hold, because the host
+    ///   requests sources only for packages that pass it.
+    /// - [`Self::fetch_running_after_disable()`] matches its `DESCRIPTION`
+    ///   revision, so a fetch can deliver sources even with fetching disabled.
+    /// - [`crate::PackageJobs::facts_may_be_computed()`] is `true`, and neither
+    ///   [`Self::facts_revision()`] nor [`Self::facts_failed_revision()`] matches
+    ///   its `DESCRIPTION` revision.
+    ///
+    /// Checking source demand reads [`all_package_dependencies()`], which reads
+    /// every workspace file's semantic index. Do not call this method from
+    /// [`File::semantic_index()`] or another query reached by
+    /// [`all_package_dependencies()`], because that would form a Salsa cycle.
+    pub fn is_pending(self, db: &dyn Db) -> bool {
+        if !self.is_installed(db) {
+            return false;
+        }
+
+        let revision = Some(self.description_revision(db));
+        let jobs = db.package_jobs();
+
+        if self.fetch_running_after_disable(db) == revision {
+            return true;
+        }
+
+        if jobs.facts_may_be_computed(db) &&
+            self.facts_revision(db) != revision &&
+            self.facts_failed_revision(db) != revision
+        {
+            return true;
+        }
+
+        jobs.sources_may_be_fetched(db) &&
+            self.can_request_sources(db) &&
+            self.sources_revision(db) != revision &&
+            self.sources_failed_revision(db) != revision &&
+            all_package_dependencies(db).contains(&self)
+    }
+}
+
+/// Fields a host needs to request a library package's sources.
+impl Package {
+    /// Whether a host can build a source request for this package: its
+    /// `DESCRIPTION` has `Version:` and `Built:` fields, and
+    /// [`Self::library_path()`] is known. Installed packages normally have all
+    /// three, so a package failing this has a malformed or hand-made
+    /// `DESCRIPTION`.
+    ///
+    /// A package failing this is never fetched and does not wait for
+    /// sources ([`Self::is_pending()`]).
+    pub fn can_request_sources(self, db: &dyn SourceDb) -> bool {
+        self.version(db).is_some() && self.built(db).is_some() && self.library_path(db).is_some()
+    }
+
+    /// The library directory holding the package, the grandparent of its
+    /// `DESCRIPTION` file. `None` for a virtual `DESCRIPTION` or one without
+    /// a grandparent directory.
+    pub fn library_path(self, db: &dyn SourceDb) -> Option<&Utf8Path> {
+        self.description_path(db).as_path()?.parent()?.parent()
     }
 }
 

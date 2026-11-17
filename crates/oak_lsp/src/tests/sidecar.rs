@@ -72,10 +72,13 @@ fn revision(state: &GlobalState<TestHandlers>, name: &str) -> FileRevision {
     package(state, name).description_revision(state.world().db())
 }
 
+/// Source fetching is off in these tests, so only the sidecar can leave a
+/// package unsettled.
 fn may_change(state: &GlobalState<TestHandlers>, name: &str) -> bool {
     let db = state.world().db();
     let package = db.package_by_name(name).unwrap();
-    state.lsp_state().sidecar_scheduler.may_change(db, package)
+    assert!(package.is_installed(db));
+    package.is_pending(db)
 }
 
 fn wait_entered(entered_rx: &Receiver<()>) {

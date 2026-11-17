@@ -181,8 +181,7 @@ pub fn sidecar_state_with<H: Handlers>(
     db: OakDatabase,
     sidecar: Arc<TestSidecarHandler>,
 ) -> GlobalState<H> {
-    let mut scheduler = SourceScheduler::new(None);
-    scheduler.config_arrived();
+    let scheduler = SourceScheduler::new_with_config_resolved(None);
     GlobalState::from_parts(
         handlers,
         test_client(),

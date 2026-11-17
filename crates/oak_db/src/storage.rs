@@ -14,6 +14,7 @@ use crate::IdentityMap;
 use crate::LibraryRoots;
 use crate::OpenNotebooks;
 use crate::OrphanRoot;
+use crate::PackageJobs;
 use crate::SourceDb;
 use crate::WorkspaceEnvironments;
 use crate::WorkspaceRoots;
@@ -31,6 +32,7 @@ pub struct OakDatabase {
     orphan_root: Arc<OnceLock<OrphanRoot>>,
     workspace_environments: Arc<OnceLock<WorkspaceEnvironments>>,
     default_environment: Arc<OnceLock<Environment>>,
+    package_jobs: Arc<OnceLock<PackageJobs>>,
     identity_map: Arc<IdentityMap>,
     open_notebooks: Arc<OnceLock<OpenNotebooks>>,
     editor_buffers: EditorBuffers,
@@ -53,6 +55,7 @@ impl OakDatabase {
             orphan_root: Arc::default(),
             workspace_environments: Arc::default(),
             default_environment: Arc::default(),
+            package_jobs: Arc::default(),
             identity_map: Arc::default(),
             open_notebooks: Arc::default(),
             editor_buffers: EditorBuffers::default(),
@@ -78,6 +81,7 @@ impl OakDatabase {
             orphan_root: Arc::clone(&self.orphan_root),
             workspace_environments: Arc::clone(&self.workspace_environments),
             default_environment: Arc::clone(&self.default_environment),
+            package_jobs: Arc::clone(&self.package_jobs),
             identity_map: Arc::clone(&self.identity_map),
             open_notebooks: Arc::clone(&self.open_notebooks),
             // Snapshots never write, so they don't need the open set.
@@ -139,6 +143,10 @@ impl DbInputs for OakDatabase {
         *self
             .default_environment
             .get_or_init(|| Environment::new_default(self))
+    }
+
+    fn package_jobs(&self) -> PackageJobs {
+        *self.package_jobs.get_or_init(|| PackageJobs::idle(self))
     }
 
     fn identity_map(&self) -> &IdentityMap {

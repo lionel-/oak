@@ -79,6 +79,7 @@ pub use inputs::LiveRoot;
 pub use inputs::Notebook;
 pub use inputs::OpenNotebooks;
 pub use inputs::OrphanRoot;
+pub use inputs::PackageJobs;
 pub use inputs::Root;
 pub use inputs::RootKind;
 pub use inputs::WorkspaceEnvironments;

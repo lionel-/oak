@@ -14,6 +14,8 @@ mod rename;
 #[cfg(test)]
 mod settings;
 #[cfg(test)]
+mod settlement;
+#[cfg(test)]
 mod sidecar;
 pub mod sidecar_handler;
 pub mod source_handler;
