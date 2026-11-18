@@ -12,16 +12,20 @@ use oak_db::Priority;
 use oak_scan::DbScan;
 use oak_source::SourceCache;
 use oak_srcref::SrcrefCache;
+use salsa::plumbing::Revision;
 use stdext::env_flag;
 use stdext::is_ci;
 use stdext::result::ResultExt;
 use tokio::sync::watch;
 
+use crate::analysis::evaluate_fetch_demand;
+use crate::analysis::AnalysisPool;
 use crate::config::OakConfig;
 use crate::config::OAK_SOURCE_FETCHING_ENABLED_ENV_VAR;
 use crate::io_pool::IoPool;
 use crate::main_loop::CoreEvent;
 use crate::main_loop::CoreSender;
+use crate::state::WorldState;
 
 /// Handle source requests to provide R source files for an installed package
 ///
@@ -199,6 +203,11 @@ pub struct SourceScheduler {
     /// Queued jobs read the `oak.sourceFetching.enabled` setting at startup
     /// so they can skip fetching if it is disabled while they wait.
     enabled_tx: watch::Sender<bool>,
+
+    /// Salsa revision of the latest fetch-demand evaluation queued by
+    /// [`Self::request_schedule()`] whose [`CoreEvent::FetchDemandReady`] hasn't
+    /// been handled.
+    awaited_demand: Option<Revision>,
 }
 
 impl SourceScheduler {
@@ -208,6 +217,7 @@ impl SourceScheduler {
             in_flight: HashMap::new(),
             awaiting_config: true,
             enabled_tx: watch::Sender::new(OakConfig::default().source_fetching_enabled),
+            awaited_demand: None,
         }
     }
 
@@ -261,6 +271,70 @@ impl SourceScheduler {
         self.handler.is_some()
     }
 
+    /// Request [`Self::schedule()`] without evaluating fetch demand on the main
+    /// loop. Queue [`evaluate_fetch_demand()`] on the analysis pool and record
+    /// its revision, so [`Self::handle_demand_ready()`] can tell whether its
+    /// [`CoreEvent::FetchDemandReady`] is the latest one and still current. Do
+    /// nothing while scheduling would queue nothing.
+    pub(crate) fn request_schedule(
+        &mut self,
+        world: &WorldState,
+        pool: &AnalysisPool,
+        core_tx: &CoreSender,
+    ) {
+        if !self.may_schedule() {
+            self.awaited_demand = None;
+            return;
+        }
+
+        let revision = world.revision();
+        if self.awaited_demand == Some(revision) {
+            return;
+        }
+
+        self.awaited_demand = Some(revision);
+        evaluate_fetch_demand(world, pool, core_tx);
+    }
+
+    /// Handle [`CoreEvent::FetchDemandReady`] for `revision`: [`Self::schedule()`]
+    /// if it answers the latest request and `revision` is still the world's
+    /// current revision, because then the demand read is a memo hit. An older
+    /// event must not clear a newer request. An awaited event that went stale
+    /// is dropped: the write that advanced the revision triggers a refresh,
+    /// which requests a new evaluation.
+    pub(crate) fn handle_demand_ready(
+        &mut self,
+        revision: Revision,
+        world: &WorldState,
+        pool: &IoPool,
+        core_tx: &CoreSender,
+    ) {
+        if self.awaited_demand != Some(revision) {
+            return;
+        }
+        self.awaited_demand = None;
+
+        if revision != world.revision() {
+            return;
+        }
+        self.schedule(world.db(), pool, core_tx);
+    }
+
+    /// Handle [`CoreEvent::FetchDemandFailed`] for `revision`: stop awaiting it
+    /// without scheduling, since scheduling would evaluate the demand inline.
+    /// The next request evaluates it again on the pool.
+    pub(crate) fn handle_demand_failed(&mut self, revision: Revision) {
+        if self.awaited_demand == Some(revision) {
+            self.awaited_demand = None;
+        }
+    }
+
+    /// Whether [`Self::schedule()`] can queue anything: client configuration
+    /// was received, fetching is enabled, and a handler exists.
+    fn may_schedule(&self) -> bool {
+        !self.awaiting_config && *self.enabled_tx.borrow() && self.handler.is_some()
+    }
+
     /// Fetch sources on `pool` for packages in [`oak_db::package_fetch_demand()`]
     /// that lack sources for their current `DESCRIPTION` revision. Skip packages
     /// with a fetch in flight or a recorded failure at that revision, and
@@ -270,15 +344,19 @@ impl SourceScheduler {
     /// [`Self::finish()`] settles the request and returns the source directory
     /// for the main loop to ingest.
     ///
+    /// Reading demand can parse and index every workspace file when it isn't
+    /// memoized, so this runs only from [`Self::handle_demand_ready()`], after
+    /// the pool evaluated demand at the current revision. Callers request it
+    /// with [`Self::request_schedule()`].
+    ///
     /// Scheduling writes no input, so it does not cancel diagnostics
-    /// dispatched just before scheduling by `refresh_if_due()`.
-    /// [`Package::is_pending()`] reports outstanding source demand without
-    /// waiting for a fetch to be queued.
+    /// dispatched by `refresh_if_due()`. [`Package::is_pending()`] reports
+    /// outstanding source demand without waiting for a fetch to be queued.
     ///
     /// The job owns no db handle. A download can't be interrupted by a Salsa
     /// cancellation, so a handle in `pool`'s queue would hold up the next
     /// main-loop write for the whole fetch.
-    pub(crate) fn schedule(&mut self, db: &OakDatabase, pool: &IoPool, core_tx: &CoreSender) {
+    fn schedule(&mut self, db: &OakDatabase, pool: &IoPool, core_tx: &CoreSender) {
         // Wait for client configuration so `oak.sourceFetching.enabled = false`
         // may prevent startup fetches.
         if self.awaiting_config {
@@ -412,6 +490,14 @@ impl SourceScheduler {
     #[cfg(any(test, feature = "testing"))]
     pub(crate) fn has_pending(&self) -> bool {
         !self.in_flight.is_empty()
+    }
+
+    /// Whether an [`CoreEvent::FetchDemandReady`] is still to be handled. It can
+    /// lead to fetches, so the test pumps check it alongside
+    /// [`Self::has_pending()`].
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn awaits_demand(&self) -> bool {
+        self.awaited_demand.is_some()
     }
 }
 

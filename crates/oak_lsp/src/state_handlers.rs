@@ -326,9 +326,11 @@ pub(crate) async fn handle_initialized(
         crate::log_info!("Source fetching is unavailable, no source handler was built");
     }
 
+    // Configuration arriving need not advance the revision, so no refresh is
+    // guaranteed to request scheduling for packages demanded before it.
     lsp_state
         .source_scheduler
-        .schedule(state.db_mut(), &lsp_state.source_pool, core_tx);
+        .request_schedule(state, &lsp_state.analysis_pool, core_tx);
 }
 
 /// Tracks registration requests for [`library_watchers()`] as

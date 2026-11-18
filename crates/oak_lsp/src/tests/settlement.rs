@@ -262,9 +262,8 @@ async fn test_reexport_source_is_fetched_and_settles() {
     assert!(is_settled(&state, "src"));
 }
 
-/// Queueing a fetch must not advance the Salsa revision, because
-/// `refresh_if_due()` dispatches diagnostics before scheduling fetches. A
-/// write there would leave a refresh owed with no event queued to run it.
+/// Queueing a fetch must not advance the Salsa revision: a write would cancel
+/// the diagnostics `refresh_if_due()` dispatched at that revision.
 #[tokio::test]
 async fn test_queueing_a_fetch_writes_no_input() {
     let _aux = init_aux_for_test();
@@ -288,8 +287,14 @@ async fn test_queueing_a_fetch_writes_no_input() {
     state
         .handle_event_once(did_open(&path, "donor::foo()\n"))
         .await;
+    let ready = state
+        .take_event(|event| matches!(event, Event::Core(CoreEvent::FetchDemandReady(_))))
+        .await;
+
+    let revision = state.world().revision();
+    state.handle_event_once(ready).await;
     assert!(state.has_pending_source_fetches());
-    assert!(!state.refresh_owed());
+    assert_eq!(state.world().revision(), revision);
 
     wait_for_entries(&entered_rx, 1);
     assert!(!is_settled(&state, "donor"));

@@ -728,6 +728,7 @@ async fn queued_fetch_session() -> QueuedFetchSession {
     state.handle_event_once(event).await;
     state.pump_scans_to_quiescence().await;
     state.handle_event_once(initialized()).await;
+    state.pump_scans_to_quiescence().await;
 
     // Every worker is blocked in `handle()`, leaving the final fetch queued until `releases` drops.
     wait_for_entries(&entered_rx, SOURCE_POOL_THREADS);
@@ -1264,6 +1265,199 @@ async fn test_completion_queued_behind_upgrade_is_ignored() {
 
 /// The workspace uses `donor` via `::` but is not registered until the test
 /// adds it, allowing the test to control when the first fetch starts.
+fn is_fetch_demand_ready(event: &Event<TestHandlers>) -> bool {
+    matches!(event, Event::Core(CoreEvent::FetchDemandReady(_)))
+}
+
+/// The refresh doesn't evaluate fetch demand on the main loop. It queues the
+/// evaluation on the analysis pool, and fetches are scheduled only once its
+/// `FetchDemandReady` is handled.
+#[tokio::test]
+async fn test_refresh_schedules_fetches_after_demand_is_evaluated() {
+    let _aux = init_aux_for_test();
+    let mut session = upgrade_session();
+
+    let scratch = tempfile::tempdir().unwrap();
+    session
+        .state
+        .handle_event_once(did_open(&scratch.path().join("use.R"), "donor::foo()\n"))
+        .await;
+    let scheduler = &session.state.lsp_state().source_scheduler;
+    assert!(scheduler.awaits_demand());
+    assert!(!scheduler.has_pending());
+
+    let ready = session.state.take_event(is_fetch_demand_ready).await;
+    session.state.handle_event_once(ready).await;
+    assert!(session.state.lsp_state().source_scheduler.has_pending());
+
+    session.state.pump_to_quiescence().await;
+    assert_eq!(dispatched_names(session.handler.calls()), vec!["donor"]);
+}
+
+/// Fetching turned off between the demand evaluation and its handling: the
+/// held `FetchDemandReady` must queue nothing.
+#[tokio::test]
+async fn test_demand_ready_after_disabling_fetches_nothing() {
+    let _aux = init_aux_for_test();
+    let handler = Arc::new(TestSourceHandler::new(HashMap::from([(
+        String::from("donor"),
+        TestBehavior::Success(vec![("foo.R", "foo <- function() 1\n")]),
+    )])));
+
+    let lib = tempfile::tempdir().unwrap();
+    write_donor(&lib.path().join("donor"), "0.0.0", 1_000);
+    let mut db = OakDatabase::new();
+    db.set_library_paths(&[lib.path().to_path_buf()]);
+
+    let client = TestClient::new(&[(OAK_SOURCE_FETCHING_ENABLED_SETTING, json!(true))]).await;
+    let mut state = GlobalState::from_parts(
+        TestHandlers,
+        client.client(),
+        world_with_source_fetching(db),
+        LspState::new()
+            .with_source_scheduler(SourceScheduler::new(Some(handler.clone())))
+            .with_environment_scheduler(fixed_environments(&[lib.path()])),
+    );
+
+    let workspace = tempfile::tempdir().unwrap();
+    let myproj = workspace.path().join("myproj");
+    DescriptionWriter::new()
+        .package("myproj")
+        .version("0.0.0")
+        .write(&myproj);
+    write_sources(&myproj.join("R"), &[("use.R", "donor::foo()\n")]);
+
+    let (event, _response_rx) = initialize(workspace.path());
+    state.handle_event_once(event).await;
+    state.pump_scans_to_quiescence().await;
+    state.handle_event_once(initialized()).await;
+    let ready = state.take_event(is_fetch_demand_ready).await;
+
+    client.set_setting(OAK_SOURCE_FETCHING_ENABLED_SETTING, json!(false));
+    state.handle_event_once(did_change_configuration()).await;
+    state.handle_event_once(ready).await;
+    assert!(!state.lsp_state().source_scheduler.has_pending());
+
+    state.pump_to_quiescence().await;
+
+    assert!(handler.calls().lock().unwrap().is_empty());
+}
+
+/// A `FetchDemandReady` held across a library upgrade is superseded by the one
+/// the upgrade's refresh requests, so only the upgraded version is fetched.
+/// Demand comes from an open file rather than a workspace scan, so the
+/// upgrade's rescan is the only write between the two evaluations.
+#[tokio::test]
+async fn test_demand_ready_before_upgrade_is_ignored() {
+    let _aux = init_aux_for_test();
+    let mut session = upgrade_session();
+
+    let scratch = tempfile::tempdir().unwrap();
+    session
+        .state
+        .handle_event_once(did_open(&scratch.path().join("use.R"), "donor::foo()\n"))
+        .await;
+    let stale = session.state.take_event(is_fetch_demand_ready).await;
+
+    session.upgrade_donor();
+    session
+        .state
+        .handle_event_once(did_change_watched_file(
+            &session.donor_dir(),
+            FileChangeType::CREATED,
+        ))
+        .await;
+    let current = session.state.take_event(is_fetch_demand_ready).await;
+
+    let db = session.state.world().db();
+    let donor = db.package_by_name("donor").unwrap();
+    assert_eq!(donor.version(db), &Some(String::from("1.0.0")));
+
+    session.state.handle_event_once(stale).await;
+    assert!(!session.state.lsp_state().source_scheduler.has_pending());
+
+    session.state.handle_event_once(current).await;
+    session.state.pump_to_quiescence().await;
+
+    let versions: Vec<String> = session
+        .handler
+        .calls()
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request.version().to_string())
+        .collect();
+    assert_eq!(versions, vec!["1.0.0"]);
+}
+
+/// A write lands after the awaited evaluation but its refresh is deferred, so
+/// the scheduler still awaits the held event's revision. That event is no
+/// longer current and must not schedule: the demand read would not be a memo
+/// hit. The deferred refresh requests a new evaluation, which schedules.
+#[tokio::test]
+async fn test_awaited_demand_ready_for_an_older_revision_is_ignored() {
+    let _aux = init_aux_for_test();
+    let mut session = upgrade_session();
+
+    let scratch = tempfile::tempdir().unwrap();
+    session
+        .state
+        .handle_event_once(did_open(&scratch.path().join("use.R"), "donor::foo()\n"))
+        .await;
+    let ready = session.state.take_event(is_fetch_demand_ready).await;
+
+    session
+        .state
+        .queue_event(did_open(&scratch.path().join("other.R"), "\n"));
+    session
+        .state
+        .handle_event_once(did_open(&scratch.path().join("more.R"), "\n"))
+        .await;
+    assert!(session.state.refresh_owed());
+
+    session.state.handle_event_once(ready).await;
+    assert!(!session.state.lsp_state().source_scheduler.has_pending());
+
+    session.state.pump_to_quiescence().await;
+    assert_eq!(dispatched_names(session.handler.calls()), vec!["donor"]);
+}
+
+/// An evaluation that ends without a result stops the scheduler awaiting it
+/// and schedules nothing, without needing a write to replace the request. A
+/// later request evaluates demand again.
+#[tokio::test]
+async fn test_failed_demand_evaluation_releases_the_request() {
+    let _aux = init_aux_for_test();
+    let mut session = upgrade_session();
+
+    let scratch = tempfile::tempdir().unwrap();
+    session
+        .state
+        .handle_event_once(did_open(&scratch.path().join("use.R"), "donor::foo()\n"))
+        .await;
+    let Event::Core(CoreEvent::FetchDemandReady(revision)) =
+        session.state.take_event(is_fetch_demand_ready).await
+    else {
+        unreachable!()
+    };
+
+    session
+        .state
+        .handle_event_once(Event::Core(CoreEvent::FetchDemandFailed(revision)))
+        .await;
+    let scheduler = &session.state.lsp_state().source_scheduler;
+    assert!(!scheduler.awaits_demand());
+    assert!(!scheduler.has_pending());
+    assert_eq!(session.state.world().revision(), revision);
+
+    session
+        .state
+        .handle_event_once(did_open(&scratch.path().join("other.R"), "\n"))
+        .await;
+    session.state.pump_to_quiescence().await;
+    assert_eq!(dispatched_names(session.handler.calls()), vec!["donor"]);
+}
+
 struct UpgradeSession {
     state: GlobalState<TestHandlers>,
     handler: Arc<TestSourceHandler>,

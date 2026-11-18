@@ -176,6 +176,12 @@ pub enum CoreEvent {
     SidecarCompleted(SidecarCompleted),
     EnvironmentResolved(EnvironmentCompleted),
     DiagnosticsReady(DiagnosticsReady),
+    /// [`oak_db::package_fetch_demand()`] was evaluated on the analysis pool at
+    /// this Salsa revision.
+    FetchDemandReady(salsa::plumbing::Revision),
+    /// The evaluation requested at this Salsa revision ended without a result:
+    /// cancelled or panicked.
+    FetchDemandFailed(salsa::plumbing::Revision),
 }
 
 impl CoreEvent {
@@ -187,6 +193,8 @@ impl CoreEvent {
             CoreEvent::SidecarCompleted(_) => "sidecar_completed",
             CoreEvent::EnvironmentResolved(_) => "environment_resolved",
             CoreEvent::DiagnosticsReady(_) => "diagnostics_ready",
+            CoreEvent::FetchDemandReady(_) => "fetch_demand_ready",
+            CoreEvent::FetchDemandFailed(_) => "fetch_demand_failed",
         }
     }
 }
@@ -973,10 +981,10 @@ impl<H: Handlers> GlobalState<H> {
                 // Retry a skipped package now in case fetching was re-enabled
                 // while its job waited. `finish()` clears its
                 // `Package::fetch_running_after_disable()` marker, so
-                // `refresh_if_due()` would also schedule it, but that refresh is
-                // deferred while events are queued.
+                // `refresh_if_due()` would also request scheduling, but that
+                // refresh is deferred while events are queued.
                 if skipped {
-                    self.schedule_sources();
+                    self.request_source_schedule();
                 }
             },
 
@@ -1051,6 +1059,23 @@ impl<H: Handlers> GlobalState<H> {
                     .diagnostics_metrics
                     .log_snapshot(&self.lsp_state.analysis_pool);
             },
+
+            CoreEvent::FetchDemandReady(revision) => {
+                self.lsp_state.source_scheduler.handle_demand_ready(
+                    revision,
+                    &self.world,
+                    &self.lsp_state.source_pool,
+                    &self.core_tx,
+                );
+            },
+
+            CoreEvent::FetchDemandFailed(revision) => {
+                // Usually a cancellation by a write. The pool logs panics.
+                crate::log_trace!("Fetch demand evaluation ended without a result");
+                self.lsp_state
+                    .source_scheduler
+                    .handle_demand_failed(revision);
+            },
         }
     }
 
@@ -1111,7 +1136,7 @@ impl<H: Handlers> GlobalState<H> {
             .diagnostics_metrics
             .log_snapshot(&self.lsp_state.analysis_pool);
 
-        self.schedule_sources();
+        self.request_source_schedule();
     }
 
     /// Apply a finished or failed scan through `apply`, then dispatch the
@@ -1140,16 +1165,17 @@ impl<H: Handlers> GlobalState<H> {
 
         // Warm the workspace symbol index once scans settle. The oak semantic
         // index is warmed separately, as a side effect of the diagnostics
-        // refresh in `refresh_if_due()`.
+        // refresh in `refresh_if_due()` and of the fetch-demand evaluation it
+        // requests.
         if !self.lsp_state.oak_scheduler.has_pending_scans() {
             analysis::warm_workspace_index(&self.world, &self.lsp_state.analysis_pool);
         }
     }
 
-    fn schedule_sources(&mut self) {
-        self.lsp_state.source_scheduler.schedule(
-            self.world.db(),
-            &self.lsp_state.source_pool,
+    fn request_source_schedule(&mut self) {
+        self.lsp_state.source_scheduler.request_schedule(
+            &self.world,
+            &self.lsp_state.analysis_pool,
             &self.core_tx,
         );
     }
@@ -1371,6 +1397,7 @@ impl<H: Handlers> GlobalState<H> {
     pub async fn pump_to_quiescence(&mut self) {
         while self.lsp_state.oak_scheduler.has_pending_scans() ||
             self.lsp_state.source_scheduler.has_pending() ||
+            self.lsp_state.source_scheduler.awaits_demand() ||
             self.lsp_state.sidecar_scheduler.has_pending() ||
             self.lsp_state.environment_scheduler.has_pending() ||
             self.refresh_owed()
@@ -1381,9 +1408,13 @@ impl<H: Handlers> GlobalState<H> {
     }
 
     /// Pump events until no oak scan is pending, ignoring pending source
-    /// requests.
+    /// requests. Still pump through a pending fetch-demand evaluation, so the
+    /// fetches the scans made due are queued on return.
     pub async fn pump_scans_to_quiescence(&mut self) {
-        while self.lsp_state.oak_scheduler.has_pending_scans() || self.refresh_owed() {
+        while self.lsp_state.oak_scheduler.has_pending_scans() ||
+            self.refresh_owed() ||
+            self.lsp_state.source_scheduler.awaits_demand()
+        {
             let event = self.next_event_or_panic("pending scans").await;
             self.handle_event_once(event).await;
         }
@@ -1397,9 +1428,12 @@ impl<H: Handlers> GlobalState<H> {
         self.world.revision() != self.last_refreshed_revision
     }
 
-    /// Pump events until no source request is pending, ignoring pending scans.
+    /// Pump events until no source request or fetch-demand evaluation is
+    /// pending, ignoring pending scans.
     pub async fn pump_sources_to_quiescence(&mut self) {
-        while self.lsp_state.source_scheduler.has_pending() {
+        while self.lsp_state.source_scheduler.has_pending() ||
+            self.lsp_state.source_scheduler.awaits_demand()
+        {
             let event = self.next_event_or_panic("pending source requests").await;
             self.handle_event_once(event).await;
         }
