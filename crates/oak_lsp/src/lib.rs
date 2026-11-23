@@ -19,7 +19,7 @@
 //! session can override completion, hover and signature help to consult it.
 //!
 //! Tree-sitter-based features use `legacy_ide`. Go to definition, find
-//! references and rename use `oak_ide`.
+//! references, rename, hover and signature help use `oak_ide`.
 //!
 //! The dependency graph must exclude `ark`, `harp` and `libr`, which provide
 //! the embedded R session. The `check_crate_graph` test in `oak_tidy` checks

@@ -1650,6 +1650,7 @@ dependencies = [
  "anyhow",
  "assert_matches",
  "biome_line_index",
+ "biome_text_size",
  "camino",
  "crossbeam",
  "ego-tree",

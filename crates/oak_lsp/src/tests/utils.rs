@@ -6,7 +6,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 use aether_path::FilePath;
 pub use description_writer::DescriptionWriter;
 pub use events::completion;
@@ -17,10 +17,10 @@ pub use events::initialize_with_options;
 pub use events::initialize_without_configuration;
 pub use namespace_writer::NamespaceWriter;
 use oak_db::OakDatabase;
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 use oak_scan::DbScan;
 use tower_lsp_server::ls_types as lsp_types;
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 use tower_lsp_server::ls_types::Uri;
 
 use crate::environments::EnvironmentScheduler;
@@ -34,7 +34,7 @@ pub use crate::harness::editor::notifications::initialized;
 use crate::sources::SourceHandler;
 use crate::sources::SourceScheduler;
 use crate::state::WorldState;
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 use crate::traits::url::UriExt;
 
 /// Find R on the `PATH`
@@ -99,8 +99,8 @@ pub(crate) fn make_state(wire: &str, contents: &str) -> (WorldState, Uri) {
 /// Starts from `wire`, the raw bytes an editor would send, rather than a
 /// `Url`, so tests can see `Uri` -> `Url` normalisation instead of it being
 /// hidden by starting from an already-normalised `Url`.
-#[cfg(test)]
-pub(crate) fn insert_file(state: &mut WorldState, wire: &str, contents: &str) -> Uri {
+#[cfg(any(test, feature = "testing"))]
+pub fn insert_file(state: &mut WorldState, wire: &str, contents: &str) -> Uri {
     let uri: Uri = wire.parse().unwrap();
     let url = uri.to_url().unwrap();
     let file = state

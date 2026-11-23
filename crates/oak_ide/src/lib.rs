@@ -3,8 +3,10 @@ mod callee_description;
 mod file_path_completions;
 mod find_references;
 mod goto_definition;
+mod help_topic;
 mod namespace_completions;
 mod rename;
+mod signature_help;
 
 use biome_rowan::TextRange;
 pub use call_site::call_site;
@@ -20,12 +22,20 @@ pub use file_path_completions::file_path_completions;
 pub use file_path_completions::FilePathItem;
 pub use find_references::find_references;
 pub use goto_definition::goto_definition;
+pub use help_topic::hover_topic;
+pub use help_topic::HelpTopic;
+pub use help_topic::HoverTopic;
 pub use namespace_completions::namespace_completions;
 pub use namespace_completions::NamespaceCompletions;
 pub use namespace_completions::NamespaceItem;
 use oak_db::File;
 pub use rename::prepare_rename;
 pub use rename::rename;
+pub use signature_help::signature_label;
+pub use signature_help::static_signature_help;
+pub use signature_help::SignatureLabel;
+pub use signature_help::SignatureParameter;
+pub use signature_help::StaticSignatureHelp;
 
 /// A span in the workspace: a file and a byte range within it.
 #[derive(Debug, Clone, PartialEq, Eq)]

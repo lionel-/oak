@@ -6,18 +6,17 @@
 //
 
 use aether_lsp_utils::proto::PositionEncoding;
+#[cfg(test)]
 use oak_db::File;
 #[cfg(test)]
 use oak_db::OakDatabase;
-use tower_lsp_server::ls_types::Position;
 use tree_sitter::Node;
 use tree_sitter::Point;
 
-use crate::coordinates::tree_sitter_point_from_lsp_position;
 #[cfg(test)]
 use crate::db::test_file;
+#[cfg(test)]
 use crate::db::FileLegacyExt;
-use crate::db::LegacyDb;
 use crate::traits::node::NodeExt;
 use crate::treesitter::NodeType;
 use crate::treesitter::NodeTypeExt;
@@ -30,45 +29,20 @@ pub struct DocumentContext<'a> {
     pub contents: &'a str,
     pub line_index: &'a biome_line_index::LineIndex,
     pub encoding: PositionEncoding,
+    /// The smallest node spanning `point`. [`DocumentContext::new()`]
+    /// substitutes `closest_node` when that node is the whole argument list
+    /// and the cursor follows an argument's `=`.
     pub node: Node<'a>,
-    /// Formerly known just as "node". This renaming unblocks completion
-    /// improvements, where we really do want to focus on the smallest node
-    /// that **actually contains** the point. Future cleanup elsewhere in the
-    /// language server might allow us to standardize on just "node" again,
-    /// although I suspect hover might always require a notion of closest node.
+    /// The node closest to `point`, which can lie beside it rather than span
+    /// it. Completions use it when the useful syntax is next to the cursor
+    /// rather than around it.
     pub closest_node: Node<'a>,
     pub point: Point,
     pub trigger: Option<String>,
 }
 
 impl<'a> DocumentContext<'a> {
-    /// Builds a context at an LSP `position` in `file`, borrowing the
-    /// database's cached tree and line index.
-    ///
-    /// Returns `None` when no node spans `position`, such as a position past
-    /// the end of the document. A request can carry such a position when the
-    /// editor sent it against a buffer that has since shrunk.
-    pub fn from_position(
-        db: &'a dyn LegacyDb,
-        file: File,
-        position: Position,
-        encoding: PositionEncoding,
-        trigger: Option<String>,
-    ) -> anyhow::Result<Option<Self>> {
-        let line_index = file.line_index(db);
-        let point = tree_sitter_point_from_lsp_position(position, line_index, encoding)?;
-        Ok(Self::try_new(
-            file.tree_sitter(db),
-            file.source_text(db).as_str(),
-            line_index,
-            encoding,
-            point,
-            trigger,
-        ))
-    }
-
-    /// Like [`DocumentContext::try_new()`], but panics when no node spans
-    /// `point`.
+    /// Builds a context at `point`. Panics when no node spans `point`.
     pub fn new(
         tree: &'a tree_sitter::Tree,
         contents: &'a str,
@@ -77,29 +51,16 @@ impl<'a> DocumentContext<'a> {
         point: Point,
         trigger: Option<String>,
     ) -> Self {
-        let Some(context) = Self::try_new(tree, contents, line_index, encoding, point, trigger)
-        else {
+        // `find_closest_node_to_point()` descends from the same smallest
+        // spanning node, so it finds a node whenever `node` exists.
+        let (Some(node), Some(closest_node)) = (
+            tree.root_node().find_smallest_spanning_node(point),
+            tree.root_node().find_closest_node_to_point(point),
+        ) else {
             panic!(
                 "Failed to find spanning node containing point: {point} with contents '{contents}'"
             );
         };
-        context
-    }
-
-    /// Builds a context at `point`. Returns `None` when no node spans `point`.
-    pub fn try_new(
-        tree: &'a tree_sitter::Tree,
-        contents: &'a str,
-        line_index: &'a biome_line_index::LineIndex,
-        encoding: PositionEncoding,
-        point: Point,
-        trigger: Option<String>,
-    ) -> Option<Self> {
-        let node = tree.root_node().find_smallest_spanning_node(point)?;
-
-        // `find_closest_node_to_point()` descends from the same smallest
-        // spanning node, so it finds a node whenever `node` exists.
-        let closest_node = tree.root_node().find_closest_node_to_point(point)?;
 
         // Fix up node selection in an edge case that arises from how cursor
         // position interacts with node span semantics.
@@ -138,7 +99,7 @@ impl<'a> DocumentContext<'a> {
             node
         };
 
-        Some(DocumentContext {
+        DocumentContext {
             tree,
             contents,
             line_index,
@@ -147,7 +108,7 @@ impl<'a> DocumentContext<'a> {
             closest_node,
             point,
             trigger,
-        })
+        }
     }
 }
 
@@ -167,14 +128,6 @@ impl DocumentFixture {
     pub(crate) fn new(contents: &str) -> Self {
         let (db, file) = test_file(contents);
         Self { db, file }
-    }
-
-    pub(crate) fn db(&self) -> &OakDatabase {
-        &self.db
-    }
-
-    pub(crate) fn file(&self) -> File {
-        self.file
     }
 
     /// Builds a context using UTF-16 position encoding.

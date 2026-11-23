@@ -245,14 +245,21 @@ fn install_pkg(
 }
 
 pub fn call_site_at_cursor(code: &str) -> Option<CallSite> {
+    let mut db = OakDatabase::new();
+    let (file, cursor) = upsert_at_cursor(&mut db, code);
+    call_site_at(&file.syntax_tree(&db), cursor)
+}
+
+/// Upserts `code` as `test.R` without its `<|>` cursor marker, and returns
+/// the cursor's offset.
+pub fn upsert_at_cursor(db: &mut OakDatabase, code: &str) -> (File, TextSize) {
     const CURSOR: &str = "<|>";
     let Some(cursor) = code.find(CURSOR) else {
         panic!("no cursor in {code:?}");
     };
     let text = code.replacen(CURSOR, "", 1);
-    let mut db = OakDatabase::new();
-    let file = upsert(&mut db, "test.R", &text);
-    call_site_at(&file.syntax_tree(&db), offset(cursor as u32))
+    let file = upsert(db, "test.R", &text);
+    (file, offset(cursor as u32))
 }
 
 pub fn argument(name: Option<&str>, value: Option<&str>, start: u32, end: u32) -> CallArgument {

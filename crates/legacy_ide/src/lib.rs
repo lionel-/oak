@@ -14,13 +14,11 @@
 //! - Diagnostics ([`diagnostics`], [`diagnostics_syntax`], `declarations`).
 //! - The workspace symbol index ([`indexer`]), also used by Ark's workspace
 //!   completions.
-//! - Hover topic recognition ([`hover`]).
-//! - Signature help from static analysis ([`signature_help`]), with call argument
-//!   recognition ([`call_arguments`]).
 //!
-//! Ark's completions also use [`call_arguments`], [`document_context`], the
-//! tree-sitter helpers in [`treesitter`], [`traits`] and [`coordinates`], and
-//! the parse query exposed through [`db::FileLegacyExt::tree_sitter()`].
+//! Ark's completions also use call argument recognition ([`call_arguments`]),
+//! [`document_context`], the tree-sitter helpers in [`treesitter`], [`traits`]
+//! and [`coordinates`], and the parse query exposed through
+//! [`db::FileLegacyExt::tree_sitter()`].
 //!
 //! This crate does not depend on `oak_lsp`. Its dependency graph must also
 //! exclude `ark`, `harp` and `libr`, which provide the embedded R session.
@@ -39,11 +37,9 @@ pub mod document_context;
 #[cfg(any(test, feature = "testing"))]
 pub mod fixtures;
 pub mod folding_range;
-pub mod hover;
 pub mod indent;
 pub mod indexer;
 pub mod selection_range;
-pub mod signature_help;
 pub mod symbols;
 pub mod traits;
 pub mod treesitter;

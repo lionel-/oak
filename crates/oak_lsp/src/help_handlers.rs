@@ -7,6 +7,10 @@
 
 //! Hover and signature help with a host-supplied documentation source.
 //!
+//! `oak_ide` identifies the help topic or call and describes the callee
+//! statically. The handlers build the LSP response from the documentation
+//! source's reply.
+//!
 //! The source receives owned request data without database handles or syntax
 //! nodes. An R error escaping an embedded R task skips destructors, so a
 //! task-owned Salsa handle could leak and block later writes.
@@ -15,51 +19,81 @@
 //! source fails the request instead, as does an R error escaping Ark's
 //! `try_r_task()`, which re-raises it as a panic.
 
-use legacy_ide::hover::hover_topic;
-use legacy_ide::hover::HoverTopic;
-use legacy_ide::signature_help::static_signature_help;
-use legacy_ide::signature_help::SignatureHelpRequest;
-use legacy_ide::signature_help::StaticSignatureHelp;
+use std::collections::HashMap;
+
+use aether_lsp_utils::proto::from_proto;
+use aether_lsp_utils::proto::PositionEncoding;
+use anyhow::anyhow;
+use biome_line_index::WideEncoding;
+use biome_text_size::TextSize;
 use oak_db::File;
+use oak_ide::HelpTopic;
+use oak_ide::HoverTopic;
+use oak_ide::StaticSignatureHelp;
+use tower_lsp_server::ls_types::Documentation;
 use tower_lsp_server::ls_types::Hover;
 use tower_lsp_server::ls_types::HoverContents;
 use tower_lsp_server::ls_types::HoverParams;
 use tower_lsp_server::ls_types::MarkupContent;
+use tower_lsp_server::ls_types::ParameterInformation;
+use tower_lsp_server::ls_types::ParameterLabel;
 use tower_lsp_server::ls_types::SignatureHelp;
 use tower_lsp_server::ls_types::SignatureHelpParams;
+use tower_lsp_server::ls_types::SignatureInformation;
+use tower_lsp_server::ls_types::TextDocumentPositionParams;
 
 use crate::backend::LspResult;
 use crate::state::WorldState;
 use crate::traits::url::UriExt;
 
-/// A recognized hover topic with its file, so the source can resolve the
-/// topic's package through static analysis of the name at `topic.range`
-/// rather than from the topic text alone.
+/// A hover topic and its file, so the source can use the name's range for
+/// further lookup rather than relying on its spelling alone.
 #[derive(Debug, Clone)]
 pub struct HoverRequest {
     pub file: File,
     pub topic: HoverTopic,
 }
 
-/// The documentation source's answer to a [`SignatureHelpRequest`].
+/// Owned input for the documentation source of signature help.
+#[derive(Debug, Clone)]
+pub struct SignatureHelpRequest {
+    /// Source text of the callee, `f`, `pkg::f` or `obj$f`, which a session
+    /// evaluates to find the function a call would invoke.
+    pub callee: String,
+    /// The callee's help topic, including any statically resolved package.
+    /// [`HelpTopic::packages()`] gives the order in which to search them.
+    /// `None` for expressions that name no topic, such as `obj$f` or an
+    /// incomplete `utils::`.
+    pub topic: Option<HelpTopic>,
+}
+
+/// The documentation source's answer to a [`SignatureHelpRequest`]. The
+/// handler builds the label and matches arguments against the resulting
+/// parameter list, so sources need not compute label offsets or the active
+/// parameter.
 #[derive(Debug)]
 pub enum SignatureHelpReply {
     /// The source has nothing to add, so the static help stands.
     Decline,
-    /// Replaces the static help, e.g. with evaluated formals and parameter
-    /// documentation.
-    Fill(SignatureHelp),
+    /// Supplies the parameter list, replacing any statically resolved
+    /// formals. Also permits signature help for functions known only to the
+    /// session, such as console definitions.
+    Parameters(Vec<DocumentedParameter>),
+    /// Adds documentation to static parameters by name. Extra names are
+    /// ignored. Produces no signature help if static analysis cannot
+    /// describe the callee.
+    Describe(HashMap<String, MarkupContent>),
 }
 
-impl SignatureHelpReply {
-    /// Returns `fallback` for [`SignatureHelpReply::Decline`], otherwise the
-    /// reply's help.
-    pub fn help_or(self, fallback: Option<SignatureHelp>) -> Option<SignatureHelp> {
-        match self {
-            SignatureHelpReply::Decline => fallback,
-            SignatureHelpReply::Fill(help) => Some(help),
-        }
-    }
+/// A parameter supplied by a documentation source.
+#[derive(Debug, Clone)]
+pub struct DocumentedParameter {
+    /// The formal's name, matched against the call's argument names.
+    pub name: String,
+    /// The parameter's text in the signature, `name` or `name = default`.
+    /// Truncated by [`oak_ide::signature_label()`].
+    pub label: String,
+    pub documentation: Option<MarkupContent>,
 }
 
 /// Answers hover with the documentation that `documentation` supplies for the
@@ -74,22 +108,12 @@ pub fn handle_hover(
     state: &WorldState,
     documentation: impl FnOnce(HoverRequest) -> anyhow::Result<Option<MarkupContent>>,
 ) -> LspResult<Option<Hover>> {
-    let path = params
-        .text_document_position_params
-        .text_document
-        .uri
-        .to_document_path()?;
-    let file = state.open_file(&path)?.file();
-    let position = params.text_document_position_params.position;
-    let encoding = state.config().position_encoding;
+    let Some((file, offset)) = request_offset(&params.text_document_position_params, state)? else {
+        return Ok(None);
+    };
 
-    let topic = match hover_topic(state.db(), file, position, encoding) {
-        Ok(Some(topic)) => topic,
-        Ok(None) => return Ok(None),
-        Err(err) => {
-            crate::log_error!("{err:?}");
-            return Ok(None);
-        },
+    let Some(topic) = oak_ide::hover_topic(state.db(), file, offset) else {
+        return Ok(None);
     };
 
     let markup = match documentation(HoverRequest { file, topic }) {
@@ -108,8 +132,10 @@ pub fn handle_hover(
 }
 
 /// Answers signature help from the callee's static description, which
-/// `documentation` may replace. The static help stands when the source
-/// declines or returns an error. No result outside a call's parentheses.
+/// `documentation` may replace or supplement with parameter documentation.
+/// The static help stands when the source declines or returns an error.
+/// Returns `None` outside a call's parentheses, or when neither static
+/// analysis nor the source supplies parameters.
 ///
 /// Returns an error when the document isn't open, like the other request
 /// handlers.
@@ -119,55 +145,194 @@ pub fn handle_signature_help(
     state: &WorldState,
     documentation: impl FnOnce(SignatureHelpRequest) -> anyhow::Result<SignatureHelpReply>,
 ) -> LspResult<Option<SignatureHelp>> {
-    let path = params
-        .text_document_position_params
-        .text_document
-        .uri
-        .to_document_path()?;
-    let file = state.open_file(&path)?.file();
-    let position = params.text_document_position_params.position;
+    let Some((file, offset)) = request_offset(&params.text_document_position_params, state)? else {
+        return Ok(None);
+    };
+
+    let Some(StaticSignatureHelp {
+        call,
+        topic,
+        parameters,
+    }) = oak_ide::static_signature_help(state.db(), file, offset)
+    else {
+        return Ok(None);
+    };
+
+    let request = SignatureHelpRequest {
+        callee: call.callee.clone(),
+        topic,
+    };
+    let reply = documentation(request).unwrap_or_else(|err| {
+        crate::log_error!("{err:?}");
+        SignatureHelpReply::Decline
+    });
+
+    let parameters = match reply {
+        SignatureHelpReply::Parameters(parameters) => parameters,
+        SignatureHelpReply::Decline => {
+            let Some(parameters) = parameters else {
+                return Ok(None);
+            };
+            undocumented(parameters)
+        },
+        SignatureHelpReply::Describe(mut descriptions) => {
+            let Some(parameters) = parameters else {
+                return Ok(None);
+            };
+            let mut parameters = undocumented(parameters);
+            for parameter in &mut parameters {
+                parameter.documentation = descriptions.remove(&parameter.name);
+            }
+            parameters
+        },
+    };
+
+    let names: Vec<&str> = parameters
+        .iter()
+        .map(|parameter| parameter.name.as_str())
+        .collect();
+
+    // The frontend still highlights the first parameter when the active
+    // parameter is `None`, so an index past the last parameter stands for "no
+    // parameter matches".
+    let active = call.active_formal(&names).unwrap_or(names.len() + 1);
+    let active = u32::try_from(active).ok();
+
+    let label = oak_ide::signature_label(
+        &call.callee,
+        parameters.iter().map(|parameter| parameter.label.as_str()),
+    );
     let encoding = state.config().position_encoding;
 
-    let StaticSignatureHelp { help, request } =
-        match static_signature_help(state.db(), file, position, encoding) {
-            Ok(Some(result)) => result,
-            Ok(None) => return Ok(None),
-            Err(err) => {
-                crate::log_error!("{err:?}");
-                return Ok(None);
-            },
-        };
-
-    match documentation(request) {
-        Ok(reply) => Ok(reply.help_or(help)),
-        Err(err) => {
-            crate::log_error!("{err:?}");
-            Ok(help)
-        },
+    let mut information = Vec::with_capacity(parameters.len());
+    for (parameter, range) in parameters.into_iter().zip(label.parameters) {
+        let start = label_offset(&label.text, usize::from(range.start()), encoding)?;
+        let end = label_offset(&label.text, usize::from(range.end()), encoding)?;
+        information.push(ParameterInformation {
+            label: ParameterLabel::LabelOffsets([start, end]),
+            documentation: parameter.documentation.map(Documentation::MarkupContent),
+        });
     }
+
+    let signature = SignatureInformation {
+        label: label.text,
+        documentation: None,
+        parameters: Some(information),
+        active_parameter: active,
+    };
+
+    Ok(Some(SignatureHelp {
+        signatures: vec![signature],
+        active_signature: None,
+        active_parameter: active,
+    }))
+}
+
+// A request can refer to a deleted line or column if it races an edit. Treat
+// such positions as no result rather than failing the request. An unopened
+// document still produces an error.
+//
+// `from_proto::offset_from_position()` checks that the line exists but not
+// that the column fits it, so a stale column can land on a later line or in
+// the middle of a character. The engines slice source text at the offset,
+// which panics at a non-boundary.
+fn request_offset(
+    params: &TextDocumentPositionParams,
+    state: &WorldState,
+) -> LspResult<Option<(File, TextSize)>> {
+    let path = params.text_document.uri.to_document_path()?;
+    let file = state.open_file(&path)?.file();
+    let line_index = file.line_index(state.db());
+    let encoding = state.config().position_encoding;
+
+    let offset = match from_proto::offset_from_position(params.position, line_index, encoding) {
+        Ok(offset) => offset,
+        Err(err) => {
+            crate::log_trace!("{err:?}");
+            return Ok(None);
+        },
+    };
+
+    let position = params.position;
+    let text = file.source_text(state.db());
+    let line_end = line_index
+        .newlines
+        .get(position.line as usize + 1)
+        .map_or(text.len(), |next_start| usize::from(*next_start) - 1);
+    let index = usize::from(offset);
+
+    if index > line_end || !text.is_char_boundary(index) {
+        crate::log_trace!(
+            "Position {position:?} is past the end of its line or inside a character"
+        );
+        return Ok(None);
+    }
+
+    Ok(Some((file, offset)))
+}
+
+fn undocumented(parameters: Vec<oak_ide::SignatureParameter>) -> Vec<DocumentedParameter> {
+    parameters
+        .into_iter()
+        .map(|parameter| DocumentedParameter {
+            name: parameter.name,
+            label: parameter.label,
+            documentation: None,
+        })
+        .collect()
+}
+
+/// Converts a byte offset in a signature label to code units of `encoding`.
+fn label_offset(label: &str, offset: usize, encoding: PositionEncoding) -> anyhow::Result<u32> {
+    let prefix = label
+        .get(..offset)
+        .ok_or_else(|| anyhow!("Offset {offset} isn't a character boundary of `{label}`"))?;
+
+    let units = match encoding {
+        PositionEncoding::Utf8 => prefix.len(),
+        PositionEncoding::Wide(WideEncoding::Utf16) => prefix.encode_utf16().count(),
+        PositionEncoding::Wide(WideEncoding::Utf32) => prefix.chars().count(),
+    };
+    Ok(u32::try_from(units)?)
 }
 
 #[cfg(test)]
 mod tests {
-    use legacy_ide::hover::HoverTopic;
-    use legacy_ide::signature_help::SignatureHelpRequest;
+    use std::collections::HashMap;
+
+    use aether_path::FilePath;
+    use oak_db::DbInputs;
+    use oak_db::FileRevision;
+    use oak_db::OakDatabase;
+    use oak_db::Package;
+    use oak_db::PackageFiles;
+    use oak_db::Root;
+    use oak_db::RootKind;
+    use oak_ide::HelpTopic;
+    use oak_package_metadata::namespace::Namespace;
+    use salsa::Setter;
+    use stdext::SortedVec;
+    use tower_lsp_server::ls_types::Documentation;
     use tower_lsp_server::ls_types::Hover;
     use tower_lsp_server::ls_types::HoverContents;
     use tower_lsp_server::ls_types::HoverParams;
     use tower_lsp_server::ls_types::MarkupContent;
     use tower_lsp_server::ls_types::MarkupKind;
+    use tower_lsp_server::ls_types::ParameterLabel;
     use tower_lsp_server::ls_types::Position;
     use tower_lsp_server::ls_types::SignatureHelp;
     use tower_lsp_server::ls_types::SignatureHelpParams;
-    use tower_lsp_server::ls_types::SignatureInformation;
     use tower_lsp_server::ls_types::TextDocumentIdentifier;
     use tower_lsp_server::ls_types::TextDocumentPositionParams;
     use tower_lsp_server::ls_types::Uri;
+    use url::Url;
 
     use crate::help_handlers::handle_hover;
     use crate::help_handlers::handle_signature_help;
+    use crate::help_handlers::DocumentedParameter;
     use crate::help_handlers::HoverRequest;
     use crate::help_handlers::SignatureHelpReply;
+    use crate::help_handlers::SignatureHelpRequest;
     use crate::state::WorldState;
     use crate::tests::utils::make_state;
     use crate::tests::utils::test_path;
@@ -184,6 +349,21 @@ mod tests {
         }
     }
 
+    fn hover_params(uri: &Uri, line: u32, character: u32) -> HoverParams {
+        HoverParams {
+            text_document_position_params: position_params(uri, line, character),
+            work_done_progress_params: Default::default(),
+        }
+    }
+
+    fn signature_help_params(uri: &Uri, line: u32, character: u32) -> SignatureHelpParams {
+        SignatureHelpParams {
+            context: None,
+            text_document_position_params: position_params(uri, line, character),
+            work_done_progress_params: Default::default(),
+        }
+    }
+
     fn hover_at(
         contents: &str,
         line: u32,
@@ -191,11 +371,7 @@ mod tests {
         documentation: impl FnOnce(HoverRequest) -> anyhow::Result<Option<MarkupContent>>,
     ) -> Option<Hover> {
         let (state, uri) = open(contents);
-        let params = HoverParams {
-            text_document_position_params: position_params(&uri, line, character),
-            work_done_progress_params: Default::default(),
-        };
-        handle_hover(params, &state, documentation).unwrap()
+        handle_hover(hover_params(&uri, line, character), &state, documentation).unwrap()
     }
 
     fn signature_help_at(
@@ -205,11 +381,7 @@ mod tests {
         documentation: impl FnOnce(SignatureHelpRequest) -> anyhow::Result<SignatureHelpReply>,
     ) -> Option<SignatureHelp> {
         let (state, uri) = open(contents);
-        let params = SignatureHelpParams {
-            context: None,
-            text_document_position_params: position_params(&uri, line, character),
-            work_done_progress_params: Default::default(),
-        };
+        let params = signature_help_params(&uri, line, character);
         handle_signature_help(params, &state, documentation).unwrap()
     }
 
@@ -224,6 +396,68 @@ mod tests {
         help.signatures[0].label.as_str()
     }
 
+    fn label_offsets(help: &SignatureHelp) -> Vec<[u32; 2]> {
+        let parameters = help.signatures[0].parameters.as_ref().unwrap();
+        parameters
+            .iter()
+            .map(|parameter| match parameter.label {
+                ParameterLabel::LabelOffsets(offsets) => offsets,
+                ParameterLabel::Simple(_) => panic!("Expected label offsets"),
+            })
+            .collect()
+    }
+
+    fn documentation(help: &SignatureHelp) -> Vec<Option<MarkupContent>> {
+        let parameters = help.signatures[0].parameters.as_ref().unwrap();
+        parameters
+            .iter()
+            .map(|parameter| match &parameter.documentation {
+                None => None,
+                Some(Documentation::MarkupContent(markup)) => Some(markup.clone()),
+                Some(Documentation::String(_)) => panic!("Expected markup documentation"),
+            })
+            .collect()
+    }
+
+    fn install_pkg_with_foo(state: &mut WorldState) {
+        let db: &mut OakDatabase = state.db_mut();
+        let namespace = Namespace {
+            exports: SortedVec::from_vec(vec![String::from("foo")]),
+            ..Default::default()
+        };
+        let library = |path: &str| {
+            FilePath::from_url(&Url::parse(&format!("file:///library/{path}")).unwrap())
+        };
+        let pkg = Package::new(
+            db,
+            library("pkg/DESCRIPTION"),
+            String::from("pkg"),
+            FileRevision::zero(),
+            FileRevision::zero(),
+            None,
+            Some(namespace),
+            PackageFiles::default(),
+            Vec::new(),
+        );
+        let file = oak_db::File::new(
+            db,
+            library("pkg/R/foo.R"),
+            FileRevision::zero(),
+            Some(String::from("foo <- function(x, y = 1) NULL\n")),
+            Some(pkg),
+        );
+        pkg.set_source_files(db, vec![file]);
+        let root = Root::new(
+            db,
+            library("pkg"),
+            RootKind::Library,
+            Vec::new(),
+            vec![pkg],
+            Vec::new(),
+        );
+        db.library_roots().set_roots(db).to(vec![root]);
+    }
+
     #[test]
     fn test_hover_without_documentation_is_none() {
         let hover = hover_at("utils::head(x)", 0, 8, |_| Ok(None));
@@ -233,12 +467,8 @@ mod tests {
     #[test]
     fn test_hover_hands_topic_and_file_to_documentation() {
         let (state, uri) = open("x <- 1\nutils::head(x)");
-        let params = HoverParams {
-            text_document_position_params: position_params(&uri, 1, 8),
-            work_done_progress_params: Default::default(),
-        };
         let mut seen = None;
-        let hover = handle_hover(params, &state, |request| {
+        let hover = handle_hover(hover_params(&uri, 1, 8), &state, |request| {
             seen = Some(request);
             Ok(Some(markdown("docs")))
         })
@@ -251,19 +481,34 @@ mod tests {
         assert_eq!(markup, markdown("docs"));
 
         let request = seen.unwrap();
-        let HoverTopic {
-            topic,
-            package,
-            range,
-        } = request.topic;
-        assert_eq!(topic, "head");
-        assert_eq!(package.as_deref(), Some("utils"));
-        assert_eq!(u32::from(range.start()), 14);
-        assert_eq!(u32::from(range.end()), 18);
+        assert_eq!(request.topic.topic, HelpTopic {
+            name: String::from("head"),
+            written_package: Some(String::from("utils")),
+            resolved_package: None,
+        });
+        assert_eq!(u32::from(request.topic.range.start()), 14);
+        assert_eq!(u32::from(request.topic.range.end()), 18);
 
         let path = uri.to_document_path().unwrap();
         let file = state.open_file(&path).unwrap().file();
         assert_eq!(request.file, file);
+    }
+
+    #[test]
+    fn test_hover_bare_call_after_library_carries_resolved_package() {
+        let (mut state, uri) = open("library(pkg)\nfoo(1)\n");
+        install_pkg_with_foo(&mut state);
+
+        let mut seen = None;
+        handle_hover(hover_params(&uri, 1, 1), &state, |request| {
+            seen = Some(request);
+            Ok(None)
+        })
+        .unwrap();
+
+        let topic = seen.unwrap().topic.topic;
+        assert_eq!(topic.name, "foo");
+        assert_eq!(topic.packages().collect::<Vec<_>>(), vec!["pkg"]);
     }
 
     #[test]
@@ -283,6 +528,33 @@ mod tests {
     }
 
     #[test]
+    fn test_hover_past_end_of_document_skips_documentation() {
+        let hover = hover_at("f()", 3, 0, |_| {
+            panic!("Expected no documentation request");
+        });
+        assert_eq!(hover, None);
+    }
+
+    #[test]
+    fn test_hover_past_end_of_line_skips_documentation() {
+        // Column 3 is past the end of line 0. Unchecked, it would land after
+        // `f` in line 1.
+        let hover = hover_at("x\nf()", 0, 3, |_| {
+            panic!("Expected no documentation request");
+        });
+        assert_eq!(hover, None);
+    }
+
+    #[test]
+    fn test_hover_inside_a_character_skips_documentation() {
+        // UTF-16 column 5 is between the two code units of the emoji.
+        let hover = hover_at("f # \u{1F600}\n(1)", 0, 5, |_| {
+            panic!("Expected no documentation request");
+        });
+        assert_eq!(hover, None);
+    }
+
+    #[test]
     fn test_hover_documentation_error_is_none() {
         let hover = hover_at("head(x)", 0, 2, |_| Err(anyhow::anyhow!("No session")));
         assert_eq!(hover, None);
@@ -296,11 +568,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(signature_label(&help), "f(a, b)");
+        assert_eq!(label_offsets(&help), vec![[2, 3], [5, 6]]);
         assert_eq!(help.active_parameter, Some(1));
-        let parameters = help.signatures[0].parameters.as_ref().unwrap();
-        assert!(parameters
-            .iter()
-            .all(|parameter| parameter.documentation.is_none()));
+        assert_eq!(help.signatures[0].active_parameter, Some(1));
+        assert_eq!(documentation(&help), vec![None, None]);
     }
 
     #[test]
@@ -314,30 +585,86 @@ mod tests {
     }
 
     #[test]
-    fn test_signature_help_fill_replaces_static_help() {
+    fn test_signature_help_parameters_replace_static_help() {
         let mut seen = None;
-        let help = signature_help_at("f <- function(a, b) NULL\nf()", 1, 2, |request| {
+        // `y` names no static formal, so only matching against the supplied
+        // parameters makes `y` active.
+        let help = signature_help_at("f <- function(a, b) NULL\nf(1, y = )", 1, 9, |request| {
             seen = Some(request);
-            Ok(SignatureHelpReply::Fill(SignatureHelp {
-                signatures: vec![SignatureInformation {
-                    label: String::from("f(x)"),
+            Ok(SignatureHelpReply::Parameters(vec![
+                DocumentedParameter {
+                    name: String::from("x"),
+                    label: String::from("x"),
+                    documentation: Some(markdown("The x")),
+                },
+                DocumentedParameter {
+                    name: String::from("y"),
+                    label: String::from("y = 2"),
                     documentation: None,
-                    parameters: None,
-                    active_parameter: None,
-                }],
-                active_signature: None,
-                active_parameter: None,
-            }))
+                },
+            ]))
         })
         .unwrap();
 
-        assert_eq!(signature_label(&help), "f(x)");
+        assert_eq!(signature_label(&help), "f(x, y = 2)");
+        assert_eq!(label_offsets(&help), vec![[2, 3], [5, 10]]);
+        assert_eq!(documentation(&help), vec![Some(markdown("The x")), None]);
+        assert_eq!(help.active_parameter, Some(1));
 
         let request = seen.unwrap();
-        assert_eq!(request.arguments.callee, "f");
-        let topic = request.topic.unwrap();
-        assert_eq!(topic.name, "f");
-        assert_eq!(topic.package, None);
+        assert_eq!(request.callee, "f");
+        assert_eq!(
+            request.topic,
+            Some(HelpTopic {
+                name: String::from("f"),
+                written_package: None,
+                resolved_package: None,
+            })
+        );
+    }
+
+    #[test]
+    fn test_signature_help_parameters_for_undescribed_callee() {
+        let help = signature_help_at("g()", 0, 2, |_| {
+            Ok(SignatureHelpReply::Parameters(vec![DocumentedParameter {
+                name: String::from("x"),
+                label: String::from("x"),
+                documentation: None,
+            }]))
+        })
+        .unwrap();
+
+        assert_eq!(signature_label(&help), "g(x)");
+    }
+
+    #[test]
+    fn test_signature_help_describe_documents_static_parameters() {
+        let mut seen = None;
+        let help = signature_help_at("f <- function(a, b) NULL\nf(b = )", 1, 6, |request| {
+            seen = Some(request);
+            Ok(SignatureHelpReply::Describe(HashMap::from([
+                (String::from("b"), markdown("The b")),
+                (String::from("z"), markdown("The z")),
+            ])))
+        })
+        .unwrap();
+
+        assert_eq!(signature_label(&help), "f(a, b)");
+        assert_eq!(label_offsets(&help), vec![[2, 3], [5, 6]]);
+        assert_eq!(documentation(&help), vec![None, Some(markdown("The b"))]);
+        assert_eq!(help.active_parameter, Some(1));
+        assert_eq!(seen.unwrap().callee, "f");
+    }
+
+    #[test]
+    fn test_signature_help_describe_undescribed_callee_is_none() {
+        let help = signature_help_at("g()", 0, 2, |_| {
+            Ok(SignatureHelpReply::Describe(HashMap::from([(
+                String::from("x"),
+                markdown("The x"),
+            )])))
+        });
+        assert_eq!(help, None);
     }
 
     #[test]
@@ -348,10 +675,74 @@ mod tests {
     }
 
     #[test]
+    fn test_signature_help_past_last_parameter() {
+        let help = signature_help_at("f <- function(a, b) NULL\nf(1, 2, )", 1, 8, |_| {
+            Ok(SignatureHelpReply::Decline)
+        })
+        .unwrap();
+        assert_eq!(help.active_parameter, Some(3));
+        assert_eq!(help.signatures[0].active_parameter, Some(3));
+    }
+
+    #[test]
     fn test_signature_help_outside_call_skips_documentation() {
         let help = signature_help_at("f()", 0, 3, |_| {
             panic!("Expected no documentation request");
         });
         assert_eq!(help, None);
+    }
+
+    #[test]
+    fn test_signature_help_past_end_of_document_skips_documentation() {
+        let help = signature_help_at("f()", 3, 0, |_| {
+            panic!("Expected no documentation request");
+        });
+        assert_eq!(help, None);
+    }
+
+    #[test]
+    fn test_signature_help_past_end_of_line_skips_documentation() {
+        // Column 4 is past the end of line 0. Unchecked, it would land inside
+        // the parentheses of `f()` in line 1.
+        let help = signature_help_at("x\nf()", 0, 4, |_| {
+            panic!("Expected no documentation request");
+        });
+        assert_eq!(help, None);
+    }
+
+    #[test]
+    fn test_signature_help_label_offsets_are_utf16() {
+        // UTF-16 counts U+1F600 as two code units and U+00E9 as one, rather
+        // than four and two bytes. The cursor after `, ` is at UTF-16 column 9.
+        let help = signature_help_at(
+            "`f😀` <- function(é, b) NULL\n`f😀`(1, )",
+            1,
+            9,
+            |_| Ok(SignatureHelpReply::Decline),
+        )
+        .unwrap();
+
+        assert_eq!(signature_label(&help), "`f😀`(é, b)");
+        assert_eq!(label_offsets(&help), vec![[6, 7], [9, 10]]);
+        assert_eq!(help.active_parameter, Some(1));
+    }
+
+    #[test]
+    fn test_signature_help_bare_call_after_library_carries_resolved_package() {
+        let (mut state, uri) = open("library(pkg)\nfoo()\n");
+        install_pkg_with_foo(&mut state);
+
+        let mut seen = None;
+        let help = handle_signature_help(signature_help_params(&uri, 1, 4), &state, |request| {
+            seen = Some(request);
+            Ok(SignatureHelpReply::Decline)
+        })
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(signature_label(&help), "foo(x, y = 1)");
+        let topic = seen.unwrap().topic.unwrap();
+        assert_eq!(topic.name, "foo");
+        assert_eq!(topic.packages().collect::<Vec<_>>(), vec!["pkg"]);
     }
 }

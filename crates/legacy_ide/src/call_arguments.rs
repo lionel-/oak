@@ -40,21 +40,9 @@ pub struct CallArguments {
     pub active_name: Option<String>,
 }
 
-/// A call found by [call_at()], retaining the callee node for syntax-based
-/// lookups such as namespace detection in signature help.
-pub struct CallAt<'tree> {
-    pub callee: Node<'tree>,
-    pub arguments: CallArguments,
-}
-
 /// Collects arguments of the enclosing call, or returns `None` when the cursor
 /// is outside its parentheses.
 pub fn call_arguments_at(context: &DocumentContext) -> anyhow::Result<Option<CallArguments>> {
-    Ok(call_at(context)?.map(|call| call.arguments))
-}
-
-/// Like [call_arguments_at()], also returning the callee node.
-pub fn call_at<'tree>(context: &DocumentContext<'tree>) -> anyhow::Result<Option<CallAt<'tree>>> {
     // Find the node closest to the completion point.
     let node = context.tree.root_node();
     let Some(mut node) = node.find_closest_node_to_point(context.point) else {
@@ -157,14 +145,12 @@ pub fn call_at<'tree>(context: &DocumentContext<'tree>) -> anyhow::Result<Option
         return Ok(None);
     };
 
-    let arguments = CallArguments {
+    Ok(Some(CallArguments {
         callee: callee.node_to_string(context.contents)?,
         explicit_names,
         unnamed_count,
         active_name,
-    };
-
-    Ok(Some(CallAt { callee, arguments }))
+    }))
 }
 
 /// Adapts a tree-sitter callee to Oak's static lookup. `callee` must come

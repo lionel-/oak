@@ -4,3 +4,5 @@ description: "Updating this snapshot means code outside `oak_db` gained or lost 
 expression: "oak_tidy::accessor_callers(&crates_dir)"
 ---
 == broad accessor callers ==
+oak_ide/src/help_topic.rs: hover_topic -> syntax_tree
+oak_ide/src/signature_help.rs: static_signature_help -> syntax_tree

@@ -22,6 +22,7 @@ aether_path.workspace = true
 aether_r_process.workspace = true
 anyhow.workspace = true
 biome_line_index.workspace = true
+biome_text_size.workspace = true
 camino.workspace = true
 crossbeam.workspace = true
 ego-tree.workspace = true
