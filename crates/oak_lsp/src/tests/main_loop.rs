@@ -274,10 +274,11 @@ async fn test_settle_reports_a_panicking_source_worker() {
         .unwrap();
 }
 
-/// A host that overrides no request handler answers completion, hover and
-/// signature help with no result, and returns a completion item unresolved.
+/// Without host overrides, static signature help is available without
+/// parameter documentation. Completion and hover return no result, and
+/// completion resolve leaves the item unchanged.
 #[tokio::test]
-async fn test_host_without_overrides_answers_session_requests_with_no_result() {
+async fn test_host_without_overrides_answers_session_requests_without_documentation() {
     let _aux = init_aux_for_test();
     let mut state = GlobalState::from_parts(
         TestHandlers,
@@ -288,19 +289,21 @@ async fn test_host_without_overrides_answers_session_requests_with_no_result() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("script.R");
-    state.handle_event_once(did_open(&path, "mean(x)\n")).await;
+    state
+        .handle_event_once(did_open(&path, "f <- function(a, b = 2) NULL\nf(x)\n"))
+        .await;
 
-    let position = TextDocumentPositionParams {
+    let position = |line, character| TextDocumentPositionParams {
         text_document: TextDocumentIdentifier {
             uri: Uri::from_file_path(&path).unwrap(),
         },
-        position: Position::new(0, 5),
+        position: Position::new(line, character),
     };
 
     let completion = answer(
         &mut state,
         LspRequest::Completion(CompletionParams {
-            text_document_position: position.clone(),
+            text_document_position: position(1, 2),
             work_done_progress_params: Default::default(),
             partial_result_params: Default::default(),
             context: None,
@@ -312,7 +315,7 @@ async fn test_host_without_overrides_answers_session_requests_with_no_result() {
     let hover = answer(
         &mut state,
         LspRequest::Hover(HoverParams {
-            text_document_position_params: position.clone(),
+            text_document_position_params: position(1, 0),
             work_done_progress_params: Default::default(),
         }),
     )
@@ -323,12 +326,22 @@ async fn test_host_without_overrides_answers_session_requests_with_no_result() {
         &mut state,
         LspRequest::SignatureHelp(SignatureHelpParams {
             context: None,
-            text_document_position_params: position,
+            text_document_position_params: position(1, 2),
             work_done_progress_params: Default::default(),
         }),
     )
     .await;
-    assert!(matches!(signature_help, LspResponse::SignatureHelp(None)));
+    let LspResponse::SignatureHelp(Some(signature_help)) = signature_help else {
+        panic!("Expected signature help, got {signature_help:?}");
+    };
+    let signature = &signature_help.signatures[0];
+    assert_eq!(signature.label, "f(a, b = 2)");
+    assert_eq!(signature.documentation, None);
+    let parameters = signature.parameters.as_ref().unwrap();
+    assert_eq!(parameters.len(), 2);
+    assert!(parameters
+        .iter()
+        .all(|parameter| parameter.documentation.is_none()));
 
     let item = CompletionItem {
         label: String::from("mean"),

@@ -27,7 +27,6 @@ pub struct HoverTopic {
     /// Range of the topic's name in the file, `f` in `pkg::f`. The cursor can
     /// be beside the name, as in `f  (x)` with the cursor before `(`, so this
     /// rather than the cursor identifies the name for static lookups.
-    // Ark's R-session source uses only the topic text.
     pub range: TextRange,
 }
 

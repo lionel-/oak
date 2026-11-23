@@ -36,7 +36,6 @@ use crate::traits::url::UriExt;
 /// rather than from the topic text alone.
 #[derive(Debug, Clone)]
 pub struct HoverRequest {
-    // Ark's R-session source uses only `topic`.
     pub file: File,
     pub topic: HoverTopic,
 }

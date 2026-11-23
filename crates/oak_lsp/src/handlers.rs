@@ -55,6 +55,8 @@ use crate::backend::LspResult;
 use crate::capabilities::Capabilities;
 use crate::find_references::find_references;
 use crate::goto_definition::goto_definition;
+use crate::help_handlers;
+use crate::help_handlers::SignatureHelpReply;
 use crate::main_loop::Readiness;
 use crate::rename;
 use crate::state::WorldState;
@@ -64,10 +66,15 @@ use crate::traits::url::UriExt;
 /// Request handlers run inside `respond()`'s panic and cancellation recovery.
 /// A host can override individual handlers while keeping the shared defaults.
 ///
-/// Completion, hover and signature help return no result by default.
-/// Completion resolve returns the item unchanged. A host with an R session can
-/// override these methods to consult it for documentation and session names.
-/// The other request methods with defaults call shared handlers.
+/// By default, [`Self::completion()`] returns no result, and
+/// [`Self::completion_resolve()`] returns the item unchanged. The other request
+/// methods with defaults call shared handlers.
+///
+/// [`Self::hover()`] and [`Self::signature_help()`] use [`help_handlers`] without
+/// a documentation source. Hover returns no result. When static analysis can
+/// describe the callee, signature help returns its signature without parameter
+/// documentation. A host with an R session can override these defaults to
+/// provide documentation and use session names.
 pub trait Handlers: Debug + Send + 'static {
     /// Requests only this host serves, sent by the custom methods it registers
     /// on the service builder.
@@ -124,16 +131,16 @@ pub trait Handlers: Debug + Send + 'static {
         Ok(item)
     }
 
-    fn hover(&self, _params: HoverParams, _cx: &RequestContext<'_>) -> LspResult<Option<Hover>> {
-        Ok(None)
+    fn hover(&self, params: HoverParams, cx: &RequestContext<'_>) -> LspResult<Option<Hover>> {
+        help_handlers::handle_hover(params, cx.world, |_| Ok(None))
     }
 
     fn signature_help(
         &self,
-        _params: SignatureHelpParams,
-        _cx: &RequestContext<'_>,
+        params: SignatureHelpParams,
+        cx: &RequestContext<'_>,
     ) -> LspResult<Option<SignatureHelp>> {
-        Ok(None)
+        help_handlers::handle_signature_help(params, cx.world, |_| Ok(SignatureHelpReply::Decline))
     }
 
     fn goto_definition(
