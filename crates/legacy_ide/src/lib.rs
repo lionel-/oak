@@ -25,18 +25,22 @@
 //! absence of `oak_lsp`, including build and dev-dependencies, with all
 //! features and for all target platforms.
 
+pub mod call_arguments;
 pub mod code_action;
 pub mod coordinates;
 pub mod db;
 mod declarations;
 pub mod diagnostics;
 pub mod diagnostics_syntax;
+pub mod document_context;
 #[cfg(any(test, feature = "testing"))]
 pub mod fixtures;
 pub mod folding_range;
+pub mod hover;
 pub mod indent;
 pub mod indexer;
 pub mod selection_range;
+pub mod signature_help;
 pub mod symbols;
 pub mod traits;
 pub mod treesitter;

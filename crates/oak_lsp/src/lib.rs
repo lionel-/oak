@@ -44,8 +44,11 @@ pub mod goto_definition;
 pub mod handlers;
 #[cfg(any(test, feature = "testing"))]
 pub mod harness;
+pub mod help;
+pub mod help_handlers;
 mod io_pool;
 pub mod main_loop;
+pub mod markdown;
 pub mod open_file;
 mod panic;
 pub mod rename;
