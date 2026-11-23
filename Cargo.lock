@@ -1569,13 +1569,22 @@ dependencies = [
 name = "oak_completion"
 version = "0.1.0"
 dependencies = [
+ "aether_lsp_utils",
  "aether_path",
  "air_r_syntax",
+ "anyhow",
+ "biome_line_index",
  "biome_rowan",
+ "log",
  "oak_core",
  "oak_db",
  "oak_ide",
  "oak_scan",
+ "regex",
+ "serde",
+ "serde_json",
+ "stdext",
+ "tempfile",
  "tower-lsp-server",
  "url",
 ]

@@ -1,16 +1,20 @@
 //! Completions for R on Oak's database.
 //!
-//! [recognize()] reads the syntax tree at the cursor and returns a
-//! [CompletionContext], an owned value saying which kind of completion
-//! applies and what is known about the cursor. Everything after recognition
-//! reads that value and the database, never the tree.
-//! [CompletionAnswer::new()] deduplicates and ranks completion candidates
+//! [completions()] answers a request in three stages. [recognize()] reads the
+//! syntax tree at the cursor and returns a [CompletionContext] with owned
+//! text, ranges and cursor facts. [candidates()] selects item sources from
+//! the context. Sources read the context and database queries, not syntax
+//! nodes. [CompletionAnswer::new()] deduplicates and ranks the candidates
 //! into LSP items.
 
 mod answer;
+mod completions;
 mod context;
+mod item;
 mod name_usage;
 mod recognize;
+mod sources;
+mod symbol;
 mod syntax;
 
 pub use answer::Candidate;
@@ -24,6 +28,9 @@ pub use answer::Origin;
 pub use answer::Reach;
 pub use answer::Relevance;
 pub use answer::Source;
+pub use completions::CompletionOptions;
+pub use completions::candidates;
+pub use completions::completions;
 pub use context::CompletionContext;
 pub use context::ContextKind;
 pub use context::CursorFacts;
@@ -37,6 +44,10 @@ pub use context::StringToken;
 pub use context::SubsetOperator;
 pub use context::SubsetSite;
 pub use context::TypedText;
+pub use item::CompletionData;
+pub use item::PackageBuild;
+pub use item::ResolveTarget;
+pub use item::resolve_target;
 pub use name_usage::ArgumentsStatus;
 pub use name_usage::NameUsage;
 pub use name_usage::Reference;

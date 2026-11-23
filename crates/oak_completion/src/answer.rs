@@ -3,7 +3,6 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
-use oak_db::Package;
 use tower_lsp_server::ls_types::CompletionItem;
 use tower_lsp_server::ls_types::CompletionItemKind;
 
@@ -32,15 +31,6 @@ impl Candidates {
             relevance,
             item,
         });
-    }
-
-    /// Records consulted packages without duplicates for host settlement checks.
-    pub fn read_packages(&mut self, packages: impl IntoIterator<Item = Package>) {
-        for package in packages {
-            if !self.incompleteness.packages.contains(&package) {
-                self.incompleteness.packages.push(package);
-            }
-        }
     }
 }
 
@@ -161,15 +151,15 @@ pub struct Incompleteness {
     /// text. Set even when the tier contributed nothing, as with empty typed
     /// text, so that the editor asks again as the user types.
     pub workspace_tier: bool,
-    /// The packages the answer read, without duplicates. Their pending
-    /// sources or lazy data names can still change the answer, so the host
-    /// asks its scheduler whether each has settled.
-    pub packages: Vec<Package>,
+    /// At least one package consulted for this answer has outstanding source
+    /// or fact work ([oak_db::Package::is_pending()]). That work can still
+    /// add names, change item kinds or supply a callee's formals.
+    pub unsettled_packages: bool,
 }
 
 impl Incompleteness {
-    pub fn is_incomplete(&self, is_settled: impl Fn(Package) -> bool) -> bool {
-        self.workspace_tier || self.packages.iter().any(|package| !is_settled(*package))
+    pub fn is_incomplete(&self) -> bool {
+        self.workspace_tier || self.unsettled_packages
     }
 }
 

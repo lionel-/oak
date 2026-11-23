@@ -1,12 +1,18 @@
 //! Shared helpers for the `oak_completion` integration suite. Snippets mark
 //! the cursor with `<|>`, which no R code in the tests contains.
 
+use std::path::Path;
+use std::path::PathBuf;
+
+use aether_lsp_utils::proto::PositionEncoding;
 use aether_path::FilePath;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_completion::ArgumentsStatus;
+use oak_completion::Candidates;
 use oak_completion::CompletionAnswer;
 use oak_completion::CompletionContext;
+use oak_completion::CompletionOptions;
 use oak_completion::ContextKind;
 use oak_completion::CursorFacts;
 use oak_completion::GeneralContext;
@@ -15,11 +21,18 @@ use oak_completion::PipeSite;
 use oak_completion::Reference;
 use oak_completion::SubsetSite;
 use oak_completion::TypedText;
+use oak_completion::candidates;
+use oak_completion::completions;
 use oak_completion::recognize;
+use oak_db::DbInputs;
+use oak_db::File;
 use oak_db::OakDatabase;
+use oak_db::Package;
 use oak_ide::CallArgument;
 use oak_ide::CallSite;
 use oak_scan::DbScan;
+use tempfile::TempDir;
+use tower_lsp_server::ls_types::CompletionItem;
 use url::Url;
 
 const CURSOR: &str = "<|>";
@@ -32,12 +45,168 @@ pub fn context_triggered_at(code: &str, trigger: char) -> Option<CompletionConte
     recognize_at(code, Some(trigger))
 }
 
+/// The answer at the cursor of `code`, alone in a fresh database.
+pub fn complete(code: &str) -> CompletionAnswer {
+    Fixture::new().complete("test.R", code)
+}
+
 pub fn labels(answer: &CompletionAnswer) -> Vec<&str> {
     answer
         .items
         .iter()
         .map(|item| item.label.as_str())
         .collect()
+}
+
+pub fn item<'a>(answer: &'a CompletionAnswer, label: &str) -> &'a CompletionItem {
+    match answer.items.iter().find(|item| item.label == label) {
+        Some(item) => item,
+        None => panic!("no item {label:?} in {:?}", labels(answer)),
+    }
+}
+
+/// An installed package for [Fixture::with_library()].
+#[derive(Default)]
+pub struct LibraryPackage<'a> {
+    pub name: &'a str,
+    pub namespace: &'a str,
+    /// R files given to the database as the package's fetched sources. Empty
+    /// for a package whose sources haven't arrived.
+    pub sources: &'a [(&'a str, &'a str)],
+    /// The `roxygen2-tags.yml` beside its `DESCRIPTION`.
+    pub roxygen_tags: Option<&'a str>,
+}
+
+/// A database over a temporary directory, with installed packages under
+/// `library/` and editor files under `project/`, so that relative file paths
+/// resolve against `project/`.
+///
+/// Installed packages start with facts outstanding, so they remain
+/// unsettled ([Package::is_pending()]) until [Fixture::settle()]. Completion
+/// answers that consult an unsettled package are incomplete.
+pub struct Fixture {
+    pub db: OakDatabase,
+    dir: TempDir,
+}
+
+impl Fixture {
+    pub fn new() -> Self {
+        Self::with_library(&[])
+    }
+
+    pub fn with_library(packages: &[LibraryPackage]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::create_dir_all(dir.path().join("project")).unwrap();
+
+        for package in packages {
+            let package_dir = library.join(package.name);
+            write(
+                &package_dir.join("DESCRIPTION"),
+                &format!("Package: {}\nVersion: 1.0.0\n", package.name),
+            );
+            write(&package_dir.join("NAMESPACE"), package.namespace);
+            // The library scanner lists a directory as an installed package
+            // only when it has `Meta/package.rds`.
+            write(&package_dir.join("Meta").join("package.rds"), "");
+            if let Some(tags) = package.roxygen_tags {
+                write(&package_dir.join("roxygen2-tags.yml"), tags);
+            }
+        }
+
+        let mut db = OakDatabase::new();
+        db.set_library_paths(&[library]);
+        db.set_facts_may_be_computed(true);
+
+        for package in packages
+            .iter()
+            .filter(|package| !package.sources.is_empty())
+        {
+            let sources = dir.path().join(format!("{}-sources", package.name));
+            for (name, contents) in package.sources {
+                write(&sources.join(name), contents);
+            }
+            let installed = db
+                .default_environment()
+                .package_by_name(&db, package.name)
+                .unwrap();
+            db.set_package_sources(installed, &sources);
+        }
+
+        Self { db, dir }
+    }
+
+    pub fn package(&self, name: &str) -> Package {
+        self.db
+            .default_environment()
+            .package_by_name(&self.db, name)
+            .unwrap()
+    }
+
+    /// Records empty facts for the installed package `name`, which settles it.
+    pub fn settle(&mut self, name: &str) {
+        let package = self.package(name);
+        self.db.set_package_facts(package, Default::default());
+    }
+
+    pub fn project_dir(&self) -> PathBuf {
+        self.dir.path().join("project")
+    }
+
+    /// Writes `contents` at `path` under `project/`, without opening it.
+    pub fn write(&self, path: &str, contents: &str) {
+        write(&self.project_dir().join(path), contents);
+    }
+
+    /// Opens `contents` as the editor file `project/{name}`.
+    pub fn open(&mut self, name: &str, contents: &str) -> File {
+        let path = FilePath::from_path_buf(self.project_dir().join(name)).unwrap();
+        self.db.upsert_editor(path, contents.to_string())
+    }
+
+    /// Opens `code` as `project/{name}` and completes at its cursor.
+    pub fn complete(&mut self, name: &str, code: &str) -> CompletionAnswer {
+        self.complete_with(name, code, None)
+    }
+
+    pub fn complete_triggered(
+        &mut self,
+        name: &str,
+        code: &str,
+        trigger: char,
+    ) -> CompletionAnswer {
+        self.complete_with(name, code, Some(trigger))
+    }
+
+    /// The candidates at the cursor of `code`, opened as `project/{name}`,
+    /// before the answer is built.
+    pub fn candidates(&mut self, name: &str, code: &str) -> Candidates {
+        let (text, offset) = split_cursor(code);
+        let file = self.open(name, &text);
+        let Some(context) = recognize(&self.db, file, offset, None) else {
+            panic!("nothing to complete in {code:?}");
+        };
+        candidates(&self.db, file, &context, &options())
+    }
+
+    fn complete_with(&mut self, name: &str, code: &str, trigger: Option<char>) -> CompletionAnswer {
+        let (text, offset) = split_cursor(code);
+        let file = self.open(name, &text);
+        completions(&self.db, file, offset, trigger, &options())
+    }
+}
+
+fn options() -> CompletionOptions<'static> {
+    CompletionOptions {
+        position_encoding: PositionEncoding::Utf8,
+        fallback_dir: None,
+    }
+}
+
+fn write(path: &Path, contents: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, contents).unwrap();
 }
 
 fn recognize_at(code: &str, trigger: Option<char>) -> Option<CompletionContext> {

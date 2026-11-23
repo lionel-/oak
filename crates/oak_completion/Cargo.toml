@@ -10,16 +10,25 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+aether_lsp_utils.workspace = true
 aether_syntax.workspace = true
+anyhow.workspace = true
+biome_line_index.workspace = true
 biome_rowan.workspace = true
+log.workspace = true
 oak_core.workspace = true
 oak_db.workspace = true
 oak_ide.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+stdext.workspace = true
 tower-lsp-server.workspace = true
 
 [dev-dependencies]
 aether_path.workspace = true
 oak_scan.workspace = true
+tempfile.workspace = true
 url.workspace = true
 
 [lints]

@@ -2,7 +2,6 @@ use oak_completion::Candidates;
 use oak_completion::CompletionAnswer;
 use oak_completion::Exactness;
 use oak_completion::Fit;
-use oak_completion::Incompleteness;
 use oak_completion::NameShape;
 use oak_completion::Origin;
 use oak_completion::Reach;
@@ -193,15 +192,4 @@ fn test_sort_text_is_padded_to_the_rank_width() {
     let answer = answer(candidates);
     assert_eq!(answer.items[0].sort_text.as_deref(), Some("00"));
     assert_eq!(answer.items[9].sort_text.as_deref(), Some("09"));
-}
-
-#[test]
-fn test_incomplete_without_packages_only_when_gated() {
-    assert!(!Incompleteness::default().is_incomplete(|_| false));
-
-    let gated = Incompleteness {
-        workspace_tier: true,
-        packages: Vec::new(),
-    };
-    assert!(gated.is_incomplete(|_| true));
 }

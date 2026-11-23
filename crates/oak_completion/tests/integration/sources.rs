@@ -1,0 +1,267 @@
+//! The namespace, file path and roxygen tag sources.
+
+use oak_completion::CompletionData;
+use oak_completion::PackageBuild;
+use oak_completion::ResolveTarget;
+use oak_completion::resolve_target;
+use tower_lsp_server::ls_types::CompletionItemKind;
+use tower_lsp_server::ls_types::CompletionTextEdit;
+use tower_lsp_server::ls_types::Documentation;
+use tower_lsp_server::ls_types::InsertTextFormat;
+use tower_lsp_server::ls_types::MarkupContent;
+use tower_lsp_server::ls_types::MarkupKind;
+use tower_lsp_server::ls_types::Position;
+use tower_lsp_server::ls_types::Range;
+use tower_lsp_server::ls_types::TextEdit;
+
+use crate::support::Fixture;
+use crate::support::LibraryPackage;
+use crate::support::complete;
+use crate::support::item;
+use crate::support::labels;
+
+fn pkg_fixture(sources: &'static [(&'static str, &'static str)]) -> Fixture {
+    Fixture::with_library(&[LibraryPackage {
+        name: "pkg",
+        namespace: "export(fun)\nexport(obj)\n",
+        sources,
+        ..Default::default()
+    }])
+}
+
+const PKG_SOURCES: &[(&str, &str)] =
+    &[("pkg.R", "fun <- function(x) x\nobj <- 1\ninternal <- 2\n")];
+
+#[test]
+fn test_namespace_exports() {
+    let mut fixture = pkg_fixture(PKG_SOURCES);
+
+    let answer = fixture.complete("test.R", "pkg::<|>");
+    assert_eq!(labels(&answer), vec!["fun", "obj"]);
+    assert!(answer.incompleteness.unsettled_packages);
+    assert!(!answer.incompleteness.workspace_tier);
+    assert!(answer.incompleteness.is_incomplete());
+
+    fixture.settle("pkg");
+    let answer = fixture.complete("test.R", "pkg::<|>");
+    assert!(!answer.incompleteness.is_incomplete());
+
+    let fun = item(&answer, "fun");
+    assert_eq!(fun.kind, Some(CompletionItemKind::FUNCTION));
+    assert_eq!(fun.insert_text.as_deref(), Some("fun($0)"));
+    let Some(ResolveTarget::Function {
+        name,
+        package: Some(PackageBuild::Installed { directory, .. }),
+    }) = resolve_target(fun).unwrap()
+    else {
+        panic!("expected a function of an installed package");
+    };
+    assert_eq!(name, "fun");
+    assert!(directory.ends_with("library/pkg"));
+
+    assert_eq!(item(&answer, "obj").kind, Some(CompletionItemKind::STRUCT));
+
+    let answer = fixture.complete("test.R", "pkg:::<|>");
+    assert_eq!(labels(&answer), vec!["fun", "internal", "obj"]);
+}
+
+#[test]
+fn test_namespace_before_sources_arrive() {
+    // Exports are known from `NAMESPACE`, but not their kinds
+    let mut fixture = pkg_fixture(&[]);
+    let answer = fixture.complete("test.R", "pkg::<|>");
+    assert_eq!(labels(&answer), vec!["fun", "obj"]);
+    assert_eq!(item(&answer, "fun").kind, Some(CompletionItemKind::STRUCT));
+}
+
+#[test]
+fn test_namespace_of_unknown_package() {
+    let answer = complete("nopkg::<|>");
+    assert_eq!(labels(&answer), Vec::<&str>::new());
+    assert!(!answer.incompleteness.unsettled_packages);
+}
+
+#[test]
+fn test_namespace_added_in_front_of_an_existing_name() {
+    let mut fixture = pkg_fixture(PKG_SOURCES);
+    let answer = fixture.complete("test.R", "pkg::<|>fun");
+
+    // The item for the name already there consumes it, and comes first
+    assert_eq!(labels(&answer), vec!["fun", "obj"]);
+    let fun = item(&answer, "fun");
+    assert_eq!(fun.preselect, Some(true));
+    assert_eq!(
+        fun.text_edit,
+        Some(CompletionTextEdit::Edit(TextEdit {
+            range: Range::new(Position::new(0, 5), Position::new(0, 8)),
+            new_text: "fun".to_string(),
+        }))
+    );
+
+    // In front of an existing call, the edit also covers the `(`
+    let answer = fixture.complete("test.R", "pkg::<|>fun()");
+    assert_eq!(
+        item(&answer, "fun").text_edit,
+        Some(CompletionTextEdit::Edit(TextEdit {
+            range: Range::new(Position::new(0, 5), Position::new(0, 9)),
+            new_text: "fun(".to_string(),
+        }))
+    );
+}
+
+#[test]
+fn test_file_paths() {
+    let mut fixture = Fixture::new();
+    fixture.write("R/utils.R", "");
+    fixture.write("R/sub/inner.R", "");
+
+    let answer = fixture.complete("test.R", "source('R/<|>')");
+    assert_eq!(labels(&answer), vec!["sub/", "utils.R"]);
+    assert_eq!(answer.incompleteness, Default::default());
+
+    let directory = item(&answer, "sub/");
+    assert_eq!(directory.kind, Some(CompletionItemKind::FOLDER));
+    assert_eq!(
+        directory
+            .command
+            .as_ref()
+            .map(|command| command.command.as_str()),
+        Some("editor.action.triggerSuggest")
+    );
+    let file = item(&answer, "utils.R");
+    assert_eq!(file.kind, Some(CompletionItemKind::FILE));
+    assert_eq!(file.command, None);
+    let data: CompletionData = serde_json::from_value(file.data.clone().unwrap()).unwrap();
+    assert_eq!(data, CompletionData::File {
+        path: fixture.project_dir().join("R").join("utils.R"),
+    });
+}
+
+#[test]
+fn test_file_paths_in_unclosed_string_at_end_of_file() {
+    let mut fixture = Fixture::new();
+    fixture.write("data.csv", "");
+    fixture.write("R/utils.R", "");
+
+    let answer = fixture.complete("test.R", "x <- 1\n\"dat<|>");
+    assert_eq!(labels(&answer), vec!["R/", "data.csv"]);
+}
+
+#[test]
+fn test_file_paths_ignore_text_after_cursor() {
+    let mut fixture = Fixture::new();
+    fixture.write("R/utils.R", "");
+    fixture.write("R/sub/inner.R", "");
+
+    let answer = fixture.complete("test.R", "source('R/<|>sub/')");
+    assert_eq!(labels(&answer), vec!["sub/", "utils.R"]);
+}
+
+#[test]
+fn test_file_paths_with_punctuation_last() {
+    let mut fixture = Fixture::new();
+    fixture.write("dir/_b", "");
+    fixture.write("dir/.a", "");
+    fixture.write("dir/c", "");
+
+    let answer = fixture.complete("test.R", "'dir/<|>'");
+    assert_eq!(labels(&answer), vec!["c", ".a", "_b"]);
+}
+
+#[test]
+fn test_file_paths_with_invalid_escape() {
+    // https://github.com/posit-dev/positron/issues/6584
+    let mut fixture = Fixture::new();
+    fixture.write("R/utils.R", "");
+    let answer = fixture.complete("test.R", r#"".\R\<|>""#);
+    assert_eq!(labels(&answer), Vec::<&str>::new());
+}
+
+#[test]
+fn test_triggered_in_string_answers_nothing() {
+    let mut fixture = Fixture::new();
+    fixture.write("R/utils.R", "");
+
+    let answer = fixture.complete_triggered("test.R", "'R/<|>'", '$');
+    assert_eq!(labels(&answer), Vec::<&str>::new());
+
+    // The same position without a trigger lists the directory
+    let answer = fixture.complete("test.R", "'R/<|>'");
+    assert_eq!(labels(&answer), vec!["utils.R"]);
+}
+
+#[test]
+fn test_subset_string_lists_no_file_paths() {
+    let mut fixture = Fixture::new();
+    fixture.write("R/utils.R", "");
+    let answer = fixture.complete("test.R", "x[\"<|>\"]");
+    assert_eq!(labels(&answer), Vec::<&str>::new());
+}
+
+const TAGS: &str = r#"
+- name: aliases
+  description: >
+    Add additional aliases to the topic.
+  template: ' ${1:alias}'
+
+- name: description
+  template: "\n${1:A short description...}\n"
+
+- name: export
+"#;
+
+fn roxygen_fixture() -> Fixture {
+    Fixture::with_library(&[LibraryPackage {
+        name: "roxygen2",
+        roxygen_tags: Some(TAGS),
+        ..Default::default()
+    }])
+}
+
+#[test]
+fn test_roxygen_tags() {
+    let mut fixture = roxygen_fixture();
+    let answer = fixture.complete("test.R", "#' @<|>\nf <- function() 1");
+    assert_eq!(labels(&answer), vec!["aliases", "description", "export"]);
+    assert_eq!(answer.incompleteness, Default::default());
+
+    let aliases = item(&answer, "aliases");
+    assert_eq!(aliases.insert_text.as_deref(), Some("aliases ${1:alias}"));
+    assert_eq!(aliases.insert_text_format, Some(InsertTextFormat::SNIPPET));
+    assert_eq!(aliases.detail.as_deref(), Some("roxygen @aliases (R)"));
+    assert_eq!(
+        aliases.documentation,
+        Some(Documentation::MarkupContent(MarkupContent {
+            kind: MarkupKind::Markdown,
+            value: "Add additional aliases to the topic.\n".to_string(),
+        }))
+    );
+    assert_eq!(resolve_target(aliases).unwrap(), None);
+
+    // Each line of the template continues the roxygen comment
+    assert_eq!(
+        item(&answer, "description").insert_text.as_deref(),
+        Some("description\n#' ${1:A short description...}\n#' ")
+    );
+
+    let export = item(&answer, "export");
+    assert_eq!(export.insert_text.as_deref(), Some("export"));
+    assert_eq!(export.insert_text_format, None);
+
+    // A typed tag ranks an exact match first
+    let answer = fixture.complete("test.R", "#' @export<|>");
+    assert_eq!(labels(&answer)[0], "export");
+}
+
+#[test]
+fn test_roxygen_without_a_tag() {
+    let mut fixture = roxygen_fixture();
+    let answer = fixture.complete("test.R", "#' @param x<|>");
+    assert_eq!(labels(&answer), Vec::<&str>::new());
+}
+
+#[test]
+fn test_roxygen_without_roxygen2() {
+    let answer = complete("#' @<|>");
+    assert_eq!(labels(&answer), Vec::<&str>::new());
+}

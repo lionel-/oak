@@ -1,8 +1,13 @@
 mod answer;
 mod comment;
 mod extract;
+mod formals;
 mod general;
 mod name_usage;
+mod names;
 mod namespace;
+mod ranking;
+mod sources;
 mod string;
 mod support;
+mod workspace;
