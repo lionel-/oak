@@ -11,8 +11,6 @@
 //! nodes. An R error escaping an embedded R task skips destructors, so a
 //! task-owned Salsa handle could leak and block later writes.
 
-use aether_lsp_utils::proto::PositionEncoding;
-use legacy_ide::db::LegacyDb;
 use legacy_ide::hover::hover_topic;
 use legacy_ide::hover::HoverTopic;
 use legacy_ide::signature_help::static_signature_help;
@@ -23,7 +21,6 @@ use tower_lsp_server::ls_types::Hover;
 use tower_lsp_server::ls_types::HoverContents;
 use tower_lsp_server::ls_types::HoverParams;
 use tower_lsp_server::ls_types::MarkupContent;
-use tower_lsp_server::ls_types::Position;
 use tower_lsp_server::ls_types::SignatureHelp;
 use tower_lsp_server::ls_types::SignatureHelpParams;
 
@@ -67,6 +64,7 @@ impl SignatureHelpReply {
 ///
 /// Returns an error when the document isn't open, like the other request
 /// handlers.
+#[tracing::instrument(level = "info", skip_all)]
 pub fn handle_hover(
     params: HoverParams,
     state: &WorldState,
@@ -81,43 +79,28 @@ pub fn handle_hover(
     let position = params.text_document_position_params.position;
     let encoding = state.config().position_encoding;
 
-    Ok(hover_at(
-        state.db(),
-        file,
-        position,
-        encoding,
-        documentation,
-    ))
-}
-
-/// [`handle_hover()`] for a resolved file.
-fn hover_at(
-    db: &dyn LegacyDb,
-    file: File,
-    position: Position,
-    encoding: PositionEncoding,
-    documentation: impl FnOnce(HoverRequest) -> anyhow::Result<Option<MarkupContent>>,
-) -> Option<Hover> {
-    let topic = match hover_topic(db, file, position, encoding) {
-        Ok(topic) => topic?,
+    let topic = match hover_topic(state.db(), file, position, encoding) {
+        Ok(Some(topic)) => topic,
+        Ok(None) => return Ok(None),
         Err(err) => {
             crate::log_error!("{err:?}");
-            return None;
+            return Ok(None);
         },
     };
 
     let markup = match documentation(HoverRequest { file, topic }) {
-        Ok(markup) => markup?,
+        Ok(Some(markup)) => markup,
+        Ok(None) => return Ok(None),
         Err(err) => {
             crate::log_error!("{err:?}");
-            return None;
+            return Ok(None);
         },
     };
 
-    Some(Hover {
+    Ok(Some(Hover {
         contents: HoverContents::Markup(markup),
         range: None,
-    })
+    }))
 }
 
 /// Answers signature help from the callee's static description, which
@@ -126,6 +109,7 @@ fn hover_at(
 ///
 /// Returns an error when the document isn't open, like the other request
 /// handlers.
+#[tracing::instrument(level = "info", skip_all)]
 pub fn handle_signature_help(
     params: SignatureHelpParams,
     state: &WorldState,
@@ -140,66 +124,89 @@ pub fn handle_signature_help(
     let position = params.text_document_position_params.position;
     let encoding = state.config().position_encoding;
 
-    Ok(signature_help_at(
-        state.db(),
-        file,
-        position,
-        encoding,
-        documentation,
-    ))
-}
-
-/// [`handle_signature_help()`] for a resolved file.
-fn signature_help_at(
-    db: &dyn LegacyDb,
-    file: File,
-    position: Position,
-    encoding: PositionEncoding,
-    documentation: impl FnOnce(SignatureHelpRequest) -> anyhow::Result<SignatureHelpReply>,
-) -> Option<SignatureHelp> {
     let StaticSignatureHelp { help, request } =
-        match static_signature_help(db, file, position, encoding) {
-            Ok(result) => result?,
+        match static_signature_help(state.db(), file, position, encoding) {
+            Ok(Some(result)) => result,
+            Ok(None) => return Ok(None),
             Err(err) => {
                 crate::log_error!("{err:?}");
-                return None;
+                return Ok(None);
             },
         };
 
     match documentation(request) {
-        Ok(reply) => reply.help_or(help),
+        Ok(reply) => Ok(reply.help_or(help)),
         Err(err) => {
             crate::log_error!("{err:?}");
-            help
+            Ok(help)
         },
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use aether_lsp_utils::proto::PositionEncoding;
-    use aether_path::FilePath;
     use legacy_ide::hover::HoverTopic;
-    use oak_db::File;
-    use oak_db::OakDatabase;
-    use oak_scan::DbScan;
+    use legacy_ide::signature_help::SignatureHelpRequest;
+    use tower_lsp_server::ls_types::Hover;
     use tower_lsp_server::ls_types::HoverContents;
+    use tower_lsp_server::ls_types::HoverParams;
     use tower_lsp_server::ls_types::MarkupContent;
     use tower_lsp_server::ls_types::MarkupKind;
     use tower_lsp_server::ls_types::Position;
     use tower_lsp_server::ls_types::SignatureHelp;
+    use tower_lsp_server::ls_types::SignatureHelpParams;
     use tower_lsp_server::ls_types::SignatureInformation;
-    use url::Url;
+    use tower_lsp_server::ls_types::TextDocumentIdentifier;
+    use tower_lsp_server::ls_types::TextDocumentPositionParams;
+    use tower_lsp_server::ls_types::Uri;
 
-    use crate::help_handlers::hover_at;
-    use crate::help_handlers::signature_help_at;
+    use crate::help_handlers::handle_hover;
+    use crate::help_handlers::handle_signature_help;
+    use crate::help_handlers::HoverRequest;
     use crate::help_handlers::SignatureHelpReply;
+    use crate::state::WorldState;
+    use crate::tests::utils::make_state;
+    use crate::tests::utils::test_path;
+    use crate::traits::url::UriExt;
 
-    fn open(contents: &str) -> (OakDatabase, File) {
-        let mut db = OakDatabase::new();
-        let path = FilePath::from_url(&Url::parse("file:///test.R").unwrap());
-        let file = db.upsert_editor(path, contents.to_string());
-        (db, file)
+    fn open(contents: &str) -> (WorldState, Uri) {
+        make_state(test_path("test.R").as_str(), contents)
+    }
+
+    fn position_params(uri: &Uri, line: u32, character: u32) -> TextDocumentPositionParams {
+        TextDocumentPositionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            position: Position::new(line, character),
+        }
+    }
+
+    fn hover_at(
+        contents: &str,
+        line: u32,
+        character: u32,
+        documentation: impl FnOnce(HoverRequest) -> anyhow::Result<Option<MarkupContent>>,
+    ) -> Option<Hover> {
+        let (state, uri) = open(contents);
+        let params = HoverParams {
+            text_document_position_params: position_params(&uri, line, character),
+            work_done_progress_params: Default::default(),
+        };
+        handle_hover(params, &state, documentation).unwrap()
+    }
+
+    fn signature_help_at(
+        contents: &str,
+        line: u32,
+        character: u32,
+        documentation: impl FnOnce(SignatureHelpRequest) -> anyhow::Result<SignatureHelpReply>,
+    ) -> Option<SignatureHelp> {
+        let (state, uri) = open(contents);
+        let params = SignatureHelpParams {
+            context: None,
+            text_document_position_params: position_params(&uri, line, character),
+            work_done_progress_params: Default::default(),
+        };
+        handle_signature_help(params, &state, documentation).unwrap()
     }
 
     fn markdown(value: &str) -> MarkupContent {
@@ -215,31 +222,23 @@ mod tests {
 
     #[test]
     fn test_hover_without_documentation_is_none() {
-        let (db, file) = open("utils::head(x)");
-        let hover = hover_at(
-            &db,
-            file,
-            Position::new(0, 8),
-            PositionEncoding::Utf8,
-            |_| Ok(None),
-        );
+        let hover = hover_at("utils::head(x)", 0, 8, |_| Ok(None));
         assert_eq!(hover, None);
     }
 
     #[test]
     fn test_hover_hands_topic_and_file_to_documentation() {
-        let (db, file) = open("x <- 1\nutils::head(x)");
+        let (state, uri) = open("x <- 1\nutils::head(x)");
+        let params = HoverParams {
+            text_document_position_params: position_params(&uri, 1, 8),
+            work_done_progress_params: Default::default(),
+        };
         let mut seen = None;
-        let hover = hover_at(
-            &db,
-            file,
-            Position::new(1, 8),
-            PositionEncoding::Utf8,
-            |request| {
-                seen = Some(request);
-                Ok(Some(markdown("docs")))
-            },
-        )
+        let hover = handle_hover(params, &state, |request| {
+            seen = Some(request);
+            Ok(Some(markdown("docs")))
+        })
+        .unwrap()
         .unwrap();
 
         let HoverContents::Markup(markup) = hover.contents else {
@@ -257,62 +256,39 @@ mod tests {
         assert_eq!(package.as_deref(), Some("utils"));
         assert_eq!(u32::from(range.start()), 14);
         assert_eq!(u32::from(range.end()), 18);
+
+        let path = uri.to_document_path().unwrap();
+        let file = state.open_file(&path).unwrap().file();
         assert_eq!(request.file, file);
     }
 
     #[test]
     fn test_hover_without_topic_skips_documentation() {
-        let (db, file) = open("head");
-        let hover = hover_at(
-            &db,
-            file,
-            Position::new(0, 2),
-            PositionEncoding::Utf8,
-            |_| {
-                panic!("Expected no documentation request");
-            },
-        );
+        let hover = hover_at("head", 0, 2, |_| {
+            panic!("Expected no documentation request");
+        });
         assert_eq!(hover, None);
     }
 
     #[test]
     fn test_hover_incomplete_namespace_skips_documentation() {
-        let (db, file) = open("utils::");
-        let hover = hover_at(
-            &db,
-            file,
-            Position::new(0, 2),
-            PositionEncoding::Utf8,
-            |_| {
-                panic!("Expected no documentation request");
-            },
-        );
+        let hover = hover_at("utils::", 0, 2, |_| {
+            panic!("Expected no documentation request");
+        });
         assert_eq!(hover, None);
     }
 
     #[test]
     fn test_hover_documentation_error_is_none() {
-        let (db, file) = open("head(x)");
-        let hover = hover_at(
-            &db,
-            file,
-            Position::new(0, 2),
-            PositionEncoding::Utf8,
-            |_| Err(anyhow::anyhow!("No session")),
-        );
+        let hover = hover_at("head(x)", 0, 2, |_| Err(anyhow::anyhow!("No session")));
         assert_eq!(hover, None);
     }
 
     #[test]
     fn test_signature_help_declined_is_static_help() {
-        let (db, file) = open("f <- function(a, b) NULL\nf(1, )");
-        let help = signature_help_at(
-            &db,
-            file,
-            Position::new(1, 5),
-            PositionEncoding::Utf8,
-            |_| Ok(SignatureHelpReply::Decline),
-        )
+        let help = signature_help_at("f <- function(a, b) NULL\nf(1, )", 1, 5, |_| {
+            Ok(SignatureHelpReply::Decline)
+        })
         .unwrap();
 
         assert_eq!(signature_label(&help), "f(a, b)");
@@ -325,14 +301,9 @@ mod tests {
 
     #[test]
     fn test_signature_help_documentation_error_is_static_help() {
-        let (db, file) = open("f <- function(a, b) NULL\nf()");
-        let help = signature_help_at(
-            &db,
-            file,
-            Position::new(1, 2),
-            PositionEncoding::Utf8,
-            |_| Err(anyhow::anyhow!("No session")),
-        )
+        let help = signature_help_at("f <- function(a, b) NULL\nf()", 1, 2, |_| {
+            Err(anyhow::anyhow!("No session"))
+        })
         .unwrap();
 
         assert_eq!(signature_label(&help), "f(a, b)");
@@ -340,27 +311,20 @@ mod tests {
 
     #[test]
     fn test_signature_help_fill_replaces_static_help() {
-        let (db, file) = open("f <- function(a, b) NULL\nf()");
         let mut seen = None;
-        let help = signature_help_at(
-            &db,
-            file,
-            Position::new(1, 2),
-            PositionEncoding::Utf8,
-            |request| {
-                seen = Some(request);
-                Ok(SignatureHelpReply::Fill(SignatureHelp {
-                    signatures: vec![SignatureInformation {
-                        label: String::from("f(x)"),
-                        documentation: None,
-                        parameters: None,
-                        active_parameter: None,
-                    }],
-                    active_signature: None,
+        let help = signature_help_at("f <- function(a, b) NULL\nf()", 1, 2, |request| {
+            seen = Some(request);
+            Ok(SignatureHelpReply::Fill(SignatureHelp {
+                signatures: vec![SignatureInformation {
+                    label: String::from("f(x)"),
+                    documentation: None,
+                    parameters: None,
                     active_parameter: None,
-                }))
-            },
-        )
+                }],
+                active_signature: None,
+                active_parameter: None,
+            }))
+        })
         .unwrap();
 
         assert_eq!(signature_label(&help), "f(x)");
@@ -375,29 +339,15 @@ mod tests {
     #[test]
     fn test_signature_help_undescribed_callee_declined_is_none() {
         // `g` has no static definition, so there is no fallback signature.
-        let (db, file) = open("g()");
-        let help = signature_help_at(
-            &db,
-            file,
-            Position::new(0, 2),
-            PositionEncoding::Utf8,
-            |_| Ok(SignatureHelpReply::Decline),
-        );
+        let help = signature_help_at("g()", 0, 2, |_| Ok(SignatureHelpReply::Decline));
         assert_eq!(help, None);
     }
 
     #[test]
     fn test_signature_help_outside_call_skips_documentation() {
-        let (db, file) = open("f()");
-        let help = signature_help_at(
-            &db,
-            file,
-            Position::new(0, 3),
-            PositionEncoding::Utf8,
-            |_| {
-                panic!("Expected no documentation request");
-            },
-        );
+        let help = signature_help_at("f()", 0, 3, |_| {
+            panic!("Expected no documentation request");
+        });
         assert_eq!(help, None);
     }
 }

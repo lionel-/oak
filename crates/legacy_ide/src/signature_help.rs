@@ -225,6 +225,7 @@ mod tests {
 
     use crate::document_context::DocumentFixture;
     use crate::fixtures::point_from_cursor;
+    use crate::fixtures::ACTIVE_PARAMETER_CASES;
     use crate::signature_help::static_signature_help;
     use crate::signature_help::StaticSignatureHelp;
 
@@ -318,15 +319,4 @@ fn(@)
             );
         }
     }
-
-    // With four formals, 5 is the out-of-range index used to prevent the
-    // frontend from highlighting a parameter when none matches.
-    const ACTIVE_PARAMETER_CASES: [(&str, u32); 6] = [
-        ("ark_sig(@)", 0),
-        ("ark_sig(1, @)", 1),
-        ("ark_sig(c = 1, @)", 0),
-        ("ark_sig(b = 1, 2, @)", 2),
-        ("ark_sig(1, c = @)", 2),
-        ("ark_sig(1, 2, 3, 4, @)", 5),
-    ];
 }

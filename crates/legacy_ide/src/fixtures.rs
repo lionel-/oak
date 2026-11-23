@@ -5,9 +5,23 @@
 //
 //
 
-//! Test-code cursor markers that do not require an R session.
+//! Test-code cursor markers and shared cases that do not require an R
+//! session.
 
 use tree_sitter::Point;
+
+/// Signature help cases for `ark_sig <- function(a, b, c, d) NULL`: a call
+/// with a cursor marker and the expected active parameter index. With four
+/// formals, 5 is the out-of-range index used to prevent the frontend from
+/// highlighting a parameter when none matches.
+pub const ACTIVE_PARAMETER_CASES: [(&str, u32); 6] = [
+    ("ark_sig(@)", 0),
+    ("ark_sig(1, @)", 1),
+    ("ark_sig(c = 1, @)", 0),
+    ("ark_sig(b = 1, 2, @)", 2),
+    ("ark_sig(1, c = @)", 2),
+    ("ark_sig(1, 2, 3, 4, @)", 5),
+];
 
 pub fn point_from_cursor(x: &str) -> (String, Point) {
     // i.e. looking for `@` in something like `fn(x = @1, y = 2)`, and it treats the

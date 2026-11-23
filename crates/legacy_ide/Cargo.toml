@@ -11,7 +11,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-# Exposes the cursor marker helpers in `fixtures` to other crates' tests.
+# Exposes the cursor marker helpers and shared cases in `fixtures` to other
+# crates' tests.
 testing = []
 
 [lints]

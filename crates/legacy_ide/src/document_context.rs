@@ -6,20 +6,16 @@
 //
 
 use aether_lsp_utils::proto::PositionEncoding;
-#[cfg(test)]
-use aether_path::FilePath;
 use oak_db::File;
 #[cfg(test)]
 use oak_db::OakDatabase;
-#[cfg(test)]
-use oak_scan::DbScan;
 use tower_lsp_server::ls_types::Position;
 use tree_sitter::Node;
 use tree_sitter::Point;
-#[cfg(test)]
-use url::Url;
 
 use crate::coordinates::tree_sitter_point_from_lsp_position;
+#[cfg(test)]
+use crate::db::test_file;
 use crate::db::FileLegacyExt;
 use crate::db::LegacyDb;
 use crate::traits::node::NodeExt;
@@ -166,11 +162,10 @@ pub(crate) struct DocumentFixture {
 
 #[cfg(test)]
 impl DocumentFixture {
-    /// Opens `contents` as the editor buffer `file:///test.R`.
+    /// Holds `contents` as the file `file:///test.R`, built by
+    /// [`test_file()`].
     pub(crate) fn new(contents: &str) -> Self {
-        let mut db = OakDatabase::new();
-        let path = FilePath::from_url(&Url::parse("file:///test.R").unwrap());
-        let file = db.upsert_editor(path, contents.to_string());
+        let (db, file) = test_file(contents);
         Self { db, file }
     }
 
