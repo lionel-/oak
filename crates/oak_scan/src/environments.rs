@@ -1,8 +1,10 @@
 //! Environment writers own the merged [`LibraryRoots`](oak_db::LibraryRoots).
 //!
-//! After updating environment state, each writer calls
-//! [`finish_environment_write()`] to maintain the library list, evict roots
-//! that no live environment lists, and keep open buffers visible. Roots appear
+//! After updating environment state, each writer except
+//! `mark_environment_pending()` calls [`finish_environment_write()`] to
+//! maintain the library list, evict roots that no live environment lists, and
+//! keep open buffers visible. Pending state doesn't affect
+//! [`LibraryRoots`](oak_db::LibraryRoots), so that writer skips it. Roots appear
 //! once, in order of first occurrence across workspace environments, then the
 //! default. Within each environment, roots follow `.libPaths()` lookup order.
 //! Writers don't report whether the list changed. Consumers that mirror it,
@@ -22,6 +24,7 @@ use aether_path::FilePath;
 use oak_db::Db;
 use oak_db::DbInputs;
 use oak_db::Environment;
+use oak_db::EnvironmentFailure;
 use oak_db::EnvironmentStatus;
 use oak_db::Root;
 use oak_db::RootKind;
@@ -92,8 +95,13 @@ pub(crate) fn reconcile_environments_to<DB: Db + DbInputs>(
         let environment = match by_dir.get(dir) {
             Some(&environment) => environment,
             None => {
-                let environment =
-                    Environment::new(db, Some(dir.clone()), EnvironmentStatus::Unresolved, None);
+                let environment = Environment::new(
+                    db,
+                    Some(dir.clone()),
+                    EnvironmentStatus::Unresolved,
+                    None,
+                    false,
+                );
                 added.push(environment);
                 environment
             },
@@ -104,10 +112,13 @@ pub(crate) fn reconcile_environments_to<DB: Db + DbInputs>(
     if environments != current {
         // Salsa retains removed environments. Clear their roots so they do
         // not retain references to roots that `sync_library_roots()` evicts.
+        // Clear `pending` here because the scheduler discards results for
+        // removed environments, so result writers cannot clear it later.
         for &removed in current.iter().filter(|env| !environments.contains(env)) {
             if removed.status(db) != &EnvironmentStatus::Unresolved {
                 removed.set_status(db).to(EnvironmentStatus::Unresolved);
             }
+            removed.update_pending(db, false);
         }
         db.workspace_environments()
             .set_environments(db)
@@ -123,10 +134,17 @@ pub(crate) fn mark_default_environment_unresolved<DB: Db + DbInputs>(db: &mut DB
     if default.status(db) != &EnvironmentStatus::Unresolved {
         default.set_status(db).to(EnvironmentStatus::Unresolved);
     }
-    if default.last_error(db).is_some() {
-        default.set_last_error(db).to(None);
+    if default.failure(db).is_some() {
+        default.set_failure(db).to(None);
     }
     finish_environment_write(db)
+}
+
+pub(crate) fn mark_environment_pending<DB: Db + DbInputs>(db: &mut DB, environment: Environment) {
+    if !environment.is_live(db) {
+        return;
+    }
+    environment.update_pending(db, true);
 }
 
 pub(crate) fn resolve_environment<DB: Db + DbInputs>(
@@ -176,23 +194,25 @@ pub(crate) fn resolve_environment<DB: Db + DbInputs>(
     if environment.status(db) != &status {
         environment.set_status(db).to(status);
     }
-    if environment.last_error(db).is_some() {
-        environment.set_last_error(db).to(None);
+    if environment.failure(db).is_some() {
+        environment.set_failure(db).to(None);
     }
+    environment.update_pending(db, false);
     finish_environment_write(db)
 }
 
 pub(crate) fn record_environment_failure<DB: Db + DbInputs>(
     db: &mut DB,
     environment: Environment,
-    error: String,
+    failure: EnvironmentFailure,
 ) {
     if !environment.is_live(db) {
         return;
     }
-    if environment.last_error(db).as_deref() != Some(error.as_str()) {
-        environment.set_last_error(db).to(Some(error));
+    if environment.failure(db).as_ref() != Some(&failure) {
+        environment.set_failure(db).to(Some(failure));
     }
+    environment.update_pending(db, false);
     finish_environment_write(db);
 }
 

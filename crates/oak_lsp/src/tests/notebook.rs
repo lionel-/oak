@@ -2,6 +2,8 @@ use std::fs;
 
 use legacy_ide::diagnostics::generate_diagnostics;
 use oak_db::DbInputs;
+use oak_db::EnvironmentFailure;
+use oak_db::EnvironmentFailureKind;
 use oak_scan::DbScan;
 use tower_lsp_server::ls_types as lsp_types;
 use tower_lsp_server::ls_types::DidChangeNotebookDocumentParams;
@@ -185,9 +187,10 @@ fn test_notebook_cells_use_workspace_environment_and_report_failure_once() {
 
     let environment = cell_file(&state, 0).environment(state.db());
     assert_ne!(environment, state.db().default_environment());
-    state
-        .db_mut()
-        .record_environment_failure(environment, String::from("R exited with status 1"));
+    state.db_mut().record_environment_failure(
+        environment,
+        EnvironmentFailure::new(EnvironmentFailureKind::Startup, "R exited with status 1"),
+    );
 
     let first = cell_diagnostic_messages(&state, 0);
     let [failure] = first.as_slice() else {

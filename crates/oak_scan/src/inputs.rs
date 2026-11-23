@@ -25,6 +25,7 @@ use aether_path::FilePath;
 use oak_db::Db;
 use oak_db::DbInputs;
 use oak_db::Environment;
+use oak_db::EnvironmentFailure;
 use oak_db::File;
 use oak_db::FileRevision;
 use oak_db::Notebook;
@@ -83,39 +84,47 @@ pub trait DbScan: Db + DbInputs {
     /// than once counts once.
     ///
     /// Existing directories retain their environment identity and state.
-    /// New directories get unresolved environments, returned in live list
-    /// order for the caller to resolve. Removed environments leave the live
-    /// list and have their status reset to unresolved. Libraries no live
-    /// environment lists are evicted from `LibraryRoots`.
+    /// New directories get unresolved environments with no run pending,
+    /// returned in live list order for the caller to resolve. Removed
+    /// environments leave the live list and become unresolved. Removal also
+    /// clears `pending` because no result will be applied to them. Library
+    /// roots no live environment lists are evicted from `LibraryRoots`.
     fn reconcile_environments(&mut self) -> Vec<Environment>;
 
-    /// Clear the default environment's resolved libraries and last error,
+    /// Clear the default environment's resolved libraries and last failure,
     /// setting its status to [`Unresolved`](oak_db::EnvironmentStatus::Unresolved).
     /// Call before requesting its initial resolution, since the default
-    /// starts resolved to no libraries.
+    /// starts resolved to no libraries. Leave `pending` unchanged because
+    /// this neither starts nor finishes a run.
     fn mark_default_environment_unresolved(&mut self);
 
+    /// Mark `environment` as having a resolution run queued or running.
+    /// Call when the host submits a job. Applying its result through
+    /// [`Self::resolve_environment()`] or [`Self::record_environment_failure()`]
+    /// clears `pending`, as does removing the environment.
+    /// Write nothing if already pending or no longer live.
+    fn mark_environment_pending(&mut self, environment: Environment);
+
     /// Resolve `environment` to the libraries its R session reported, in
-    /// `.libPaths()` order, and clear its last error.
+    /// `.libPaths()` lookup order, and clear its last failure and `pending`.
     ///
     /// Reuse the live library root at each path, or create a new root, and
     /// apply its package listing without filesystem access. Duplicate paths
     /// and paths that cannot be represented as file URLs are skipped.
     /// Recompute the merged `LibraryRoots` and evict roots no environment lists.
-    /// If all input values are unchanged, including the last error, no Salsa
-    /// revision is created.
+    /// If all input values are unchanged, including the last failure and
+    /// `pending`, no Salsa revision is created.
     ///
     /// An environment that is no longer live ([`Environment::is_live()`]) is
     /// ignored, so a late completion can be handed over without checking.
     fn resolve_environment(&mut self, environment: Environment, libraries: Vec<LibraryListing>);
 
-    /// Record a failed run without changing `environment`'s status or
-    /// libraries. An unresolved environment stays unresolved, and a resolved
-    /// one keeps its library roots. `LibraryRoots` is unchanged.
+    /// Record a failed run and clear `pending`, without changing
+    /// `environment`'s status, its library roots, or `LibraryRoots`.
     ///
-    /// Repeating the same error writes nothing. An environment that is no
-    /// longer live is ignored.
-    fn record_environment_failure(&mut self, environment: Environment, error: String);
+    /// If the failure is unchanged and `pending` is already clear, write
+    /// nothing. Ignore environments that are no longer live.
+    fn record_environment_failure(&mut self, environment: Environment, failure: EnvironmentFailure);
 
     /// Upsert the editor's view of a file. Used by the LSP layer to apply
     /// `didOpen` / `didChange` content for any URL the editor touches.
@@ -237,8 +246,16 @@ impl<DB: Db + DbInputs> DbScan for DB {
         crate::environments::resolve_environment(self, environment, libraries);
     }
 
-    fn record_environment_failure(&mut self, environment: Environment, error: String) {
-        crate::environments::record_environment_failure(self, environment, error);
+    fn mark_environment_pending(&mut self, environment: Environment) {
+        crate::environments::mark_environment_pending(self, environment);
+    }
+
+    fn record_environment_failure(
+        &mut self,
+        environment: Environment,
+        failure: EnvironmentFailure,
+    ) {
+        crate::environments::record_environment_failure(self, environment, failure);
     }
 
     fn upsert_editor(&mut self, path: FilePath, contents: String) -> File {

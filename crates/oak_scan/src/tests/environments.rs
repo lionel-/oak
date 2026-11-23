@@ -7,6 +7,8 @@ use std::path::PathBuf;
 use aether_path::FilePath;
 use oak_db::DbInputs;
 use oak_db::Environment;
+use oak_db::EnvironmentFailure;
+use oak_db::EnvironmentFailureKind;
 use oak_db::EnvironmentStatus;
 use oak_db::FileRevision;
 use oak_db::OakDatabase;
@@ -70,6 +72,14 @@ fn library_paths(db: &OakDatabase) -> Vec<PathBuf> {
         .collect()
 }
 
+fn startup_failure(message: &str) -> EnvironmentFailure {
+    EnvironmentFailure::new(EnvironmentFailureKind::Startup, message)
+}
+
+fn is_pending(db: &OakDatabase, environment: Environment) -> bool {
+    environment.library_readiness(db).pending
+}
+
 fn resolved_roots(db: &OakDatabase, environment: Environment) -> Vec<Root> {
     match environment.status(db) {
         EnvironmentStatus::Resolved(roots) => roots.clone(),
@@ -116,11 +126,14 @@ fn test_failed_environment_contributes_no_libraries() {
     let mut db = OakDatabase::new();
     let envs = environments(&mut db, &["a"]);
 
-    db.record_environment_failure(envs[0], String::from("timed out"));
+    db.record_environment_failure(envs[0], startup_failure("R exited with status 1"));
     db.set_library_paths(&[lib.path().to_path_buf()]);
 
     assert_eq!(envs[0].status(&db), &EnvironmentStatus::Unresolved);
-    assert_eq!(envs[0].last_error(&db), &Some(String::from("timed out")));
+    assert_eq!(
+        envs[0].failure(&db),
+        &Some(startup_failure("R exited with status 1"))
+    );
     assert_eq!(library_paths(&db), vec![lib.path().to_path_buf()]);
 }
 
@@ -132,19 +145,19 @@ fn test_failed_rerun_keeps_last_libraries_until_success_clears_error() {
     db.resolve_environment(envs[0], vec![listing(&lib)]);
     let roots = resolved_roots(&db, envs[0]);
 
-    db.record_environment_failure(envs[0], String::from("exit status 1"));
+    db.record_environment_failure(envs[0], startup_failure("exit status 1"));
 
     assert_eq!(resolved_roots(&db, envs[0]), roots);
     assert_eq!(
-        envs[0].last_error(&db),
-        &Some(String::from("exit status 1"))
+        envs[0].failure(&db),
+        &Some(startup_failure("exit status 1"))
     );
     assert_eq!(db.library_roots().roots(&db).clone(), roots);
 
     db.resolve_environment(envs[0], vec![listing(&lib)]);
 
     assert_eq!(resolved_roots(&db, envs[0]), roots);
-    assert_eq!(envs[0].last_error(&db), &None);
+    assert_eq!(envs[0].failure(&db), &None);
 }
 
 #[test]
@@ -293,7 +306,7 @@ fn test_set_library_paths_leaves_default_resolved() {
         default.status(&db),
         &EnvironmentStatus::Resolved(db.library_roots().roots(&db).clone())
     );
-    assert_eq!(default.last_error(&db), &None);
+    assert_eq!(default.failure(&db), &None);
     assert_eq!(library_paths(&db), vec![lib.path().to_path_buf()]);
 }
 
@@ -347,11 +360,11 @@ fn test_unchanged_results_write_nothing() {
     let mut db = OakDatabase::new();
     let envs = environments(&mut db, &["a"]);
     db.resolve_environment(envs[0], vec![listing(&lib1), listing(&lib2)]);
-    db.record_environment_failure(db.default_environment(), String::from("no R"));
+    db.record_environment_failure(db.default_environment(), startup_failure("no R"));
     let before = salsa::plumbing::current_revision(&db);
 
     db.resolve_environment(envs[0], vec![listing(&lib1), listing(&lib2)]);
-    db.record_environment_failure(db.default_environment(), String::from("no R"));
+    db.record_environment_failure(db.default_environment(), startup_failure("no R"));
     let added = reconcile_environments_to(&mut db, &[env_dir("a")]);
 
     assert_eq!(added, Vec::new());
@@ -370,11 +383,59 @@ fn test_result_for_removed_environment_is_ignored() {
     reconcile_environments_to(&mut db, &[]);
 
     db.resolve_environment(envs[0], vec![listing(&lib)]);
-    db.record_environment_failure(envs[0], String::from("late"));
+    db.record_environment_failure(envs[0], startup_failure("late"));
 
     assert_eq!(library_paths(&db), Vec::<PathBuf>::new());
     assert_eq!(envs[0].status(&db), &EnvironmentStatus::Unresolved);
-    assert_eq!(envs[0].last_error(&db), &None);
+    assert_eq!(envs[0].failure(&db), &None);
+}
+
+#[test]
+fn test_unchanged_failure_clears_pending() {
+    let mut db = OakDatabase::new();
+    let envs = environments(&mut db, &["a"]);
+    db.record_environment_failure(envs[0], startup_failure("exit status 1"));
+
+    db.mark_environment_pending(envs[0]);
+    assert!(is_pending(&db, envs[0]));
+    db.record_environment_failure(envs[0], startup_failure("exit status 1"));
+    assert!(!is_pending(&db, envs[0]));
+}
+
+#[test]
+fn test_marking_pending_twice_writes_once() {
+    let mut db = OakDatabase::new();
+    let envs = environments(&mut db, &["a"]);
+
+    db.mark_environment_pending(envs[0]);
+    let before = salsa::plumbing::current_revision(&db);
+    db.mark_environment_pending(envs[0]);
+
+    assert_eq!(salsa::plumbing::current_revision(&db), before);
+}
+
+#[test]
+fn test_removed_environment_stops_being_pending() {
+    let mut db = OakDatabase::new();
+    let envs = environments(&mut db, &["a"]);
+    db.mark_environment_pending(envs[0]);
+
+    reconcile_environments_to(&mut db, &[]);
+    assert!(!is_pending(&db, envs[0]));
+
+    db.mark_environment_pending(envs[0]);
+    assert!(!is_pending(&db, envs[0]));
+}
+
+#[test]
+fn test_mark_default_unresolved_keeps_pending() {
+    let mut db = OakDatabase::new();
+    let default = db.default_environment();
+    db.mark_environment_pending(default);
+
+    db.mark_default_environment_unresolved();
+
+    assert!(is_pending(&db, default));
 }
 
 #[test]

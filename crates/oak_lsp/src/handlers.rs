@@ -58,7 +58,6 @@ use crate::find_references::find_references;
 use crate::goto_definition::goto_definition;
 use crate::help_handlers;
 use crate::help_handlers::SignatureHelpReply;
-use crate::main_loop::Readiness;
 use crate::rename;
 use crate::state::WorldState;
 use crate::traits::url::UriExt;
@@ -224,7 +223,6 @@ pub trait Handlers: Debug + Send + 'static {
 pub struct RequestContext<'a> {
     pub world: &'a WorldState,
     pub(crate) capabilities: &'a Capabilities,
-    pub readiness: Readiness<'a>,
 }
 
 /// State that a host event may write.

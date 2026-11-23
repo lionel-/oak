@@ -37,6 +37,12 @@ fn test_timeout_kills_child() {
     .unwrap_err();
 
     assert_eq!(err.to_string(), "R subprocess timed out after 1s");
+    assert_eq!(
+        err.downcast_ref::<TimeoutError>(),
+        Some(&TimeoutError {
+            timeout: Duration::from_secs(1)
+        })
+    );
     assert!(start.elapsed() < Duration::from_secs(30));
 }
 
@@ -108,6 +114,7 @@ Sys.sleep(60)
     })
     .unwrap_err();
     assert_eq!(err.to_string(), "R subprocess timed out after 5s");
+    assert!(err.is::<TimeoutError>());
 
     let pid: i32 = std::fs::read_to_string(&pidfile)
         .unwrap()

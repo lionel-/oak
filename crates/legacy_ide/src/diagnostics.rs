@@ -15,9 +15,9 @@ use anyhow::bail;
 use anyhow::Result;
 use camino::Utf8Path;
 use oak_core::identifier::sym_quote_invalid;
-use oak_db::Environment;
-use oak_db::EnvironmentStatus;
+use oak_db::EnvironmentFailureKind;
 use oak_db::File;
+use oak_db::LibraryReadiness;
 use oak_db::RootKind;
 use oak_db::Severity as OakSeverity;
 use stdext::*;
@@ -190,11 +190,9 @@ pub fn generate_diagnostics(
 
     let mut context = DiagnosticContext::new(db, file, encoding, uri);
 
-    // All cells share the notebook's environment, so only the first cell reports
-    // an environment failure. Non-cell files each report their environment failure.
-    let environment = file.environment(db);
-    if file.earlier_notebook_cells(db).is_empty() {
-        diagnostics.extend(environment_failure_diagnostic(db, environment));
+    let readiness = file.library_readiness(db);
+    if file.reports_environment_failure(db) {
+        diagnostics.extend(environment_failure_diagnostic(db, &readiness));
     }
 
     // Collect syntax related diagnostics for `ERROR` and `MISSING` nodes
@@ -213,7 +211,7 @@ pub fn generate_diagnostics(
     // `pkg::` without a right-hand side parses without an error node, so the
     // syntax pass misses it and the semantic walk reports it instead. Without
     // that walk, report it here.
-    if *environment.status(db) == EnvironmentStatus::Unresolved {
+    if readiness.libraries.is_none() {
         match missing_namespace_rhs_diagnostics(root, &context) {
             Ok(mut namespace_diagnostics) => diagnostics.append(&mut namespace_diagnostics),
             Err(err) => log::error!("Error while generating namespace diagnostics: {err:?}"),
@@ -299,9 +297,10 @@ pub fn generate_diagnostics(
     diagnostics
 }
 
-/// Report the environment's last recorded startup failure at the start of
-/// the file. An unresolved environment gets an information diagnostic.
-/// A resolved environment gets a warning. Return `None` if no error is recorded.
+/// Report the environment's last startup failure at the start of the file.
+/// When `readiness.libraries` is `None`, report an information diagnostic.
+/// When it is `Some`, report a warning because semantic checks continue with
+/// the retained libraries. Return `None` if no failure is recorded.
 ///
 /// Blank lines separate the summary, error, and retry instructions so a
 /// multiline error, such as an exit status followed by R's `stderr`, stays
@@ -312,21 +311,19 @@ pub fn generate_diagnostics(
 /// since the failed run.
 fn environment_failure_diagnostic(
     db: &dyn LegacyDb,
-    environment: Environment,
+    readiness: &LibraryReadiness,
 ) -> Option<Diagnostic> {
-    let error = environment.last_error(db).as_deref()?;
+    let failure = readiness.failure?;
 
-    let (severity, consequence) = match environment.status(db) {
-        EnvironmentStatus::Unresolved => {
-            (DiagnosticSeverity::INFORMATION, "only syntax is checked")
-        },
-        EnvironmentStatus::Resolved(_) => (
+    let (severity, consequence) = match readiness.libraries {
+        None => (DiagnosticSeverity::INFORMATION, "only syntax is checked"),
+        Some(_) => (
             DiagnosticSeverity::WARNING,
             "libraries come from the last successful startup",
         ),
     };
 
-    let (location, mut startup_files, mut fixes) = match environment.dir(db) {
+    let (location, mut startup_files, mut fixes) = match readiness.environment.dir(db) {
         // `FilePath` displays as a URL, so show the bare path when there is one.
         Some(dir) => match dir.as_path() {
             Some(path) => (
@@ -346,20 +343,30 @@ fn environment_failure_diagnostic(
         ),
     };
 
-    // Without an R executable, no startup file ran, and installing R takes
-    // effect only after a restart.
-    if error == NO_R_EXECUTABLE {
-        startup_files.clear();
-        fixes = DEFAULT_ENVIRONMENT_FIXES;
-    }
+    let hint = match failure.kind {
+        // Without an R executable, no startup file ran, and installing R takes
+        // effect only after a restart.
+        EnvironmentFailureKind::NoRExecutable => {
+            startup_files.clear();
+            fixes = DEFAULT_ENVIRONMENT_FIXES;
+            None
+        },
+        // `failure.message` already states the limit, so the hint doesn't repeat it.
+        EnvironmentFailureKind::TimedOut => Some(TIMED_OUT_HINT),
+        EnvironmentFailureKind::Startup => None,
+    };
 
     let mut message = format!("R startup failed {location}, so {consequence}.");
     if !startup_files.is_empty() {
         message.push_str(&format!(" See {}.", startup_files.join(" and ")));
     }
     message.push_str("\n\n");
-    message.push_str(error);
+    message.push_str(&failure.message);
     message.push_str("\n\n");
+    if let Some(hint) = hint {
+        message.push_str(hint);
+        message.push(' ');
+    }
     message.push_str(fixes);
 
     // The default range is empty at the start of the file.
@@ -380,15 +387,13 @@ fn existing_startup_files(dir: &Utf8Path) -> Vec<String> {
         .collect()
 }
 
-/// Failure message for environment resolution when no R executable is found.
-/// [`environment_failure_diagnostic()`] matches this exact text to omit startup
-/// file hints and recommend restarting R after installing it.
-pub const NO_R_EXECUTABLE: &str = "no R executable was found";
-
 pub const WORKSPACE_ENVIRONMENT_FIXES: &str = "Edits to .Rprofile or .Renviron in this directory are picked up automatically. Other fixes, such as installing R or renv, or editing ~/.Rprofile, take effect after you restart R.";
 
 pub(crate) const DEFAULT_ENVIRONMENT_FIXES: &str =
     "Fixes, such as installing R or editing ~/.Rprofile, take effect after you restart R.";
+
+pub(crate) const TIMED_OUT_HINT: &str =
+    "A startup file that waits, for example on a prompt or the network, is a common cause of timeouts.";
 
 /// Convert `oak_db`'s file-level diagnostics into LSP diagnostics.
 fn oak_diagnostics(
@@ -1384,6 +1389,8 @@ mod tests {
     use aether_path::FilePath;
     use biome_line_index::WideEncoding;
     use oak_db::DbInputs;
+    use oak_db::EnvironmentFailure;
+    use oak_db::EnvironmentFailureKind;
     use oak_db::File;
     use oak_db::OakDatabase;
     use oak_db::SourceDb;
@@ -1396,7 +1403,7 @@ mod tests {
 
     use super::DiagnosticsConfig;
     use super::DEFAULT_ENVIRONMENT_FIXES;
-    use super::NO_R_EXECUTABLE;
+    use super::WORKSPACE_ENVIRONMENT_FIXES;
 
     #[derive(Default)]
     struct TestState {
@@ -1437,6 +1444,13 @@ mod tests {
             None,
         );
         state.diagnose(file, &uri)
+    }
+
+    /// A path as diagnostics show it, after `FilePath` normalization. The raw
+    /// `TempDir` path can differ, for example with a doubled `TMPDIR` separator.
+    fn shown(path: &Path) -> String {
+        let file_path = FilePath::from_path_buf(path.to_path_buf()).unwrap();
+        file_path.as_path().unwrap().to_string()
     }
 
     /// Scan `paths` as the workspace folders until no scan is pending.
@@ -1769,7 +1783,10 @@ mod tests {
         let file_path = FilePath::from_path_buf(script.clone()).unwrap();
         let file = db.file_by_path(&file_path).unwrap();
         let environment = file.environment(&db);
-        db.record_environment_failure(environment, String::from(NO_R_EXECUTABLE));
+        db.record_environment_failure(
+            environment,
+            EnvironmentFailure::new(EnvironmentFailureKind::NoRExecutable, "R is not installed"),
+        );
         let state = TestState::with_db(db);
 
         let url = url::Url::from_file_path(&script).unwrap();
@@ -1780,10 +1797,54 @@ mod tests {
             format!(
                 "R startup failed in {dir}, so only syntax is checked.\n\
                  \n\
-                 {NO_R_EXECUTABLE}\n\
+                 R is not installed\n\
                  \n\
                  {DEFAULT_ENVIRONMENT_FIXES}",
-                dir = workspace.path().display(),
+                dir = shown(workspace.path()),
+            )
+        );
+    }
+
+    /// A timeout retains links to startup files and adds a hint about startup
+    /// files that wait for input or network access.
+    #[test]
+    fn test_timeout_failure_gives_timeout_hint_in_workspace() {
+        let workspace = TempDir::new().unwrap();
+        let rprofile = workspace.path().join(".Rprofile");
+        std::fs::write(&rprofile, "readline()\n").unwrap();
+        let script = workspace.path().join("a.R");
+        std::fs::write(&script, SYNTAX_AND_SEMANTIC).unwrap();
+
+        let mut db = OakDatabase::new();
+        set_workspace_paths(&mut db, &[workspace.path().to_path_buf()]);
+        db.reconcile_environments();
+
+        let file_path = FilePath::from_path_buf(script.clone()).unwrap();
+        let file = db.file_by_path(&file_path).unwrap();
+        let environment = file.environment(&db);
+        db.record_environment_failure(
+            environment,
+            EnvironmentFailure::new(
+                EnvironmentFailureKind::TimedOut,
+                "can't run R at /usr/bin/R: R subprocess timed out after 30s",
+            ),
+        );
+        let state = TestState::with_db(db);
+
+        let url = url::Url::from_file_path(&script).unwrap();
+        let uri: Uri = url.as_str().parse().unwrap();
+        let diagnostics = state.diagnose(file, &uri);
+        assert_eq!(
+            diagnostics[0].message,
+            format!(
+                "R startup failed in {dir}, so only syntax is checked. See {rprofile}.\n\
+                 \n\
+                 can't run R at /usr/bin/R: R subprocess timed out after 30s\n\
+                 \n\
+                 A startup file that waits, for example on a prompt or the network, \
+                 is a common cause of timeouts. {WORKSPACE_ENVIRONMENT_FIXES}",
+                dir = shown(workspace.path()),
+                rprofile = shown(&rprofile),
             )
         );
     }
@@ -1793,7 +1854,10 @@ mod tests {
         let mut db = OakDatabase::new();
         db.mark_default_environment_unresolved();
         let default = db.default_environment();
-        db.record_environment_failure(default, String::from("no R executable was found"));
+        db.record_environment_failure(
+            default,
+            EnvironmentFailure::new(EnvironmentFailureKind::NoRExecutable, "R is not installed"),
+        );
         let mut state = TestState::with_db(db);
 
         let diagnostics = generate_diagnostics(SYNTAX_AND_SEMANTIC, &state);
@@ -1810,7 +1874,7 @@ mod tests {
             "R startup failed for the default environment (files outside workspace folders), \
              so only syntax is checked.\n\
              \n\
-             no R executable was found\n\
+             R is not installed\n\
              \n\
              Fixes, such as installing R or editing ~/.Rprofile, take effect after you restart R."
         );
@@ -1827,7 +1891,10 @@ mod tests {
         let default = db.default_environment();
         db.record_environment_failure(
             default,
-            String::from("R exited with status 1:\nError: boom\nExecution halted"),
+            EnvironmentFailure::new(
+                EnvironmentFailureKind::Startup,
+                "R exited with status 1:\nError: boom\nExecution halted",
+            ),
         );
         let mut state = TestState::with_db(db);
 
@@ -1879,7 +1946,10 @@ mod tests {
         assert_ne!(environment, db.default_environment());
         db.record_environment_failure(
             environment,
-            String::from("R exited with status 1:\nError: boom\nExecution halted"),
+            EnvironmentFailure::new(
+                EnvironmentFailureKind::Startup,
+                "R exited with status 1:\nError: boom\nExecution halted",
+            ),
         );
         let state = TestState::with_db(db);
 
@@ -1890,7 +1960,7 @@ mod tests {
             assert_eq!(diagnostics.len(), 2);
             diagnostics[0].message.clone()
         };
-        let dir = workspace.path().display();
+        let dir = shown(workspace.path());
         let message = |see: &str| {
             format!(
                 "R startup failed in {dir}, so only syntax is checked.{see}\n\
@@ -1904,8 +1974,8 @@ mod tests {
             )
         };
 
-        let rprofile_shown = rprofile.display();
-        let renviron_shown = renviron.display();
+        let rprofile_shown = shown(&rprofile);
+        let renviron_shown = shown(&renviron);
         assert_eq!(
             failure_message(&state),
             message(&format!(" See {rprofile_shown}."))

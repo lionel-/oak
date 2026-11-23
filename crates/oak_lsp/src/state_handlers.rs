@@ -110,7 +110,7 @@ pub(crate) fn initialize<H: Handlers>(
     // Files outside every workspace root depend on the default. Resolve it
     // first so it does not queue behind workspace R startups.
     lsp_state.environment_scheduler.request_default(
-        state.db(),
+        state.db_mut(),
         &lsp_state.environment_pool,
         core_tx,
     );
@@ -712,7 +712,7 @@ pub(crate) fn did_change_watched_files(
     // `apply_watcher_events()` can skip scans when a sentinel edit leaves
     // environment discovery unchanged.
     lsp_state.environment_scheduler.rerun_for_sentinels(
-        state.db(),
+        state.db_mut(),
         &paths,
         &lsp_state.environment_pool,
         core_tx,

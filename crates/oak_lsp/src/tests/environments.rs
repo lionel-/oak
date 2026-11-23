@@ -10,10 +10,10 @@ use std::time::Instant;
 
 use aether_path::FilePath;
 use legacy_ide::diagnostics::generate_diagnostics;
-use legacy_ide::diagnostics::NO_R_EXECUTABLE;
 use legacy_ide::diagnostics::WORKSPACE_ENVIRONMENT_FIXES;
 use oak_db::DbInputs;
 use oak_db::Environment;
+use oak_db::EnvironmentFailureKind;
 use oak_db::EnvironmentStatus;
 use oak_db::SourceDb;
 use serde_json::Value;
@@ -236,15 +236,22 @@ async fn test_late_completion_for_removed_environment_is_dropped() {
         .handle_event_once(did_change_workspace_folders(second.path()))
         .await;
     wait_for_entries(&entered_rx, 1);
+    let second_environment = workspace_environment(&state, second.path());
+    assert!(is_pending(&state, second_environment));
 
     state
         .handle_event_once(sentinel_changed(&[&second.path().join(".Rprofile")]))
         .await;
     state.handle_event_once(folder_removed(second.path())).await;
 
+    // No result will be applied to the removed environment, so removal must
+    // clear `pending` even while its job is blocked at the gate.
+    assert!(!is_pending(&state, second_environment));
+
     drop(release);
     state.pump_to_quiescence().await;
 
+    assert!(!is_pending(&state, second_environment));
     assert_eq!(resolver.call_count(&directory(second.path())), 1);
     assert_eq!(workspace_environment_dirs(&state), vec![first
         .path()
@@ -294,11 +301,14 @@ async fn test_sentinel_edit_reruns_its_environment_and_keeps_libraries_until_res
     wait_for_entries(&entered_rx, 1);
 
     let sub_environment = workspace_environment(&state, &sub);
+    let root_environment = workspace_environment(&state, workspace.path());
     assert_eq!(
         resolved_paths(&state, sub_environment),
         Some(vec![path(&old_lib)])
     );
     assert_eq!(library_paths(&state), vec![path(&root_lib), path(&old_lib)]);
+    assert!(is_pending(&state, sub_environment));
+    assert!(!is_pending(&state, root_environment));
 
     drop(release);
     state.pump_to_quiescence().await;
@@ -306,6 +316,7 @@ async fn test_sentinel_edit_reruns_its_environment_and_keeps_libraries_until_res
     assert_eq!(resolver.call_count(&directory(workspace.path())), 1);
     assert_eq!(resolver.call_count(&directory(&sub)), 2);
     assert_eq!(library_paths(&state), vec![path(&root_lib), path(&new_lib)]);
+    assert!(!is_pending(&state, sub_environment));
 }
 
 /// Two edits while a job runs lead to exactly one more run, and the result of
@@ -336,10 +347,14 @@ async fn test_edits_during_job_rerun_once_and_drop_superseded_result() {
         directory(workspace.path()),
         TestBehavior::Gated(Arc::new(workspace_gate), vec![path(&superseded_lib)]),
     );
+    let environment = workspace_environment(&state, workspace.path());
+    assert!(!is_pending(&state, environment));
+
     state
         .handle_event_once(sentinel_changed(&[&rprofile]))
         .await;
     wait_for_entries(&entered_rx, 1);
+    assert!(is_pending(&state, environment));
 
     resolver.set(
         directory(workspace.path()),
@@ -356,11 +371,13 @@ async fn test_edits_during_job_rerun_once_and_drop_superseded_result() {
     let superseded = state.take_event(is_environment_resolved).await;
     state.handle_event_once(superseded).await;
     assert_eq!(library_paths(&state), vec![path(&first_lib)]);
+    assert!(is_pending(&state, environment));
 
     state.pump_to_quiescence().await;
 
     assert_eq!(resolver.call_count(&directory(workspace.path())), 3);
     assert_eq!(library_paths(&state), vec![path(&final_lib)]);
+    assert!(!is_pending(&state, environment));
 }
 
 #[tokio::test]
@@ -387,9 +404,14 @@ async fn test_first_failure_leaves_environment_unresolved() {
     let environment = workspace_environment(&state, workspace.path());
     assert_eq!(resolved_paths(&state, environment), None);
     assert_eq!(
-        last_error(&state, environment),
+        failure_message(&state, environment),
         Some(String::from("R exited with status 1"))
     );
+    assert_eq!(
+        failure_kind(&state, environment),
+        Some(EnvironmentFailureKind::Startup)
+    );
+    assert!(!is_pending(&state, environment));
     assert_eq!(library_paths(&state), vec![path(&default_lib)]);
 }
 
@@ -415,7 +437,7 @@ async fn test_failed_rerun_keeps_previous_libraries() {
 
     resolver.set(
         directory(workspace.path()),
-        TestBehavior::Failure("R timed out after 30 s"),
+        TestBehavior::Failure("R exited with status 1"),
     );
     state
         .handle_event_to_quiescence(sentinel_changed(&[&rprofile]))
@@ -424,9 +446,10 @@ async fn test_failed_rerun_keeps_previous_libraries() {
     let environment = workspace_environment(&state, workspace.path());
     assert_eq!(resolved_paths(&state, environment), Some(vec![path(&lib)]));
     assert_eq!(
-        last_error(&state, environment),
-        Some(String::from("R timed out after 30 s"))
+        failure_message(&state, environment),
+        Some(String::from("R exited with status 1"))
     );
+    assert!(!is_pending(&state, environment));
     assert_eq!(library_paths(&state), vec![path(&lib)]);
 }
 
@@ -457,7 +480,7 @@ async fn test_failed_default_stays_unresolved() {
     let default = state.world().db().default_environment();
     assert_eq!(resolved_paths(&state, default), None);
     assert_eq!(
-        last_error(&state, default),
+        failure_message(&state, default),
         Some(String::from("R exited with status 1"))
     );
     assert_eq!(library_paths(&state), vec![path(&lib)]);
@@ -479,9 +502,14 @@ async fn test_missing_r_fails_every_environment() {
     for environment in [default, root] {
         assert_eq!(resolved_paths(&state, environment), None);
         assert_eq!(
-            last_error(&state, environment),
-            Some(String::from(NO_R_EXECUTABLE))
+            failure_message(&state, environment),
+            Some(String::from("no R executable was found"))
         );
+        assert_eq!(
+            failure_kind(&state, environment),
+            Some(EnvironmentFailureKind::NoRExecutable)
+        );
+        assert!(!is_pending(&state, environment));
     }
     assert_eq!(library_paths(&state), Vec::<PathBuf>::new());
 }
@@ -505,11 +533,12 @@ async fn test_resolver_panic_records_failure() {
     let environment = workspace_environment(&state, workspace.path());
     assert_eq!(resolved_paths(&state, environment), None);
     assert_eq!(
-        last_error(&state, environment),
+        failure_message(&state, environment),
         Some(String::from(
             "the library resolution job stopped before reporting a result"
         ))
     );
+    assert!(!is_pending(&state, environment));
 }
 
 /// A result that changes the merged list after `initialized` registers the
@@ -716,7 +745,7 @@ async fn test_open_file_diagnostics_follow_environment_failures() {
 
     resolver.set(
         directory(workspace.path()),
-        TestBehavior::Failure("R timed out"),
+        TestBehavior::Failure("R exited with status 1"),
     );
     state
         .handle_event_to_quiescence(sentinel_changed(&[&rprofile]))
@@ -733,7 +762,7 @@ async fn test_open_file_diagnostics_follow_environment_failures() {
             "R startup failed in {dir}, so libraries come from the last successful startup. \
              See {rprofile_shown}.\n\
              \n\
-             R timed out\n\
+             R exited with status 1\n\
              \n\
              {WORKSPACE_ENVIRONMENT_FIXES}"
         )
@@ -959,7 +988,7 @@ async fn test_r_process_resolver_reports_rprofile_that_quits() {
     let environment = workspace_environment(&state, workspace.path());
     assert_eq!(resolved_paths(&state, environment), None);
     assert_eq!(
-        last_error(&state, environment),
+        failure_message(&state, environment),
         Some(String::from(
             "R exited before reporting its library paths, a startup file may have quit R"
         ))
@@ -1190,9 +1219,24 @@ fn resolved_paths(
     }
 }
 
-fn last_error(state: &GlobalState<TestHandlers>, environment: Environment) -> Option<String> {
+fn failure_message(state: &GlobalState<TestHandlers>, environment: Environment) -> Option<String> {
     let db = state.world().db();
-    environment.last_error(db).clone()
+    environment
+        .failure(db)
+        .as_ref()
+        .map(|failure| failure.message.clone())
+}
+
+fn failure_kind(
+    state: &GlobalState<TestHandlers>,
+    environment: Environment,
+) -> Option<EnvironmentFailureKind> {
+    let db = state.world().db();
+    environment.failure(db).as_ref().map(|failure| failure.kind)
+}
+
+fn is_pending(state: &GlobalState<TestHandlers>, environment: Environment) -> bool {
+    environment.library_readiness(state.world().db()).pending
 }
 
 fn is_environment_resolved(event: &Event<TestHandlers>) -> bool {

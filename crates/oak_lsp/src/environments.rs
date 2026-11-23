@@ -26,11 +26,14 @@ use std::time::Duration;
 use aether_path::FilePath;
 use aether_r_process::Profile;
 use aether_r_process::RunOptions;
+use aether_r_process::TimeoutError;
 use anyhow::anyhow;
+use anyhow::Context;
 use camino::Utf8Path;
-use legacy_ide::diagnostics::NO_R_EXECUTABLE;
 use oak_db::DbInputs;
 use oak_db::Environment;
+use oak_db::EnvironmentFailure;
+use oak_db::EnvironmentFailureKind;
 use oak_db::OakDatabase;
 use oak_scan::is_environment_sentinel;
 use oak_scan::list_libraries;
@@ -67,7 +70,10 @@ const STDERR_TAIL_LINES: usize = 5;
 pub trait EnvironmentResolver: Send + Sync {
     /// Return libraries in `.libPaths()` lookup order, each with its package
     /// listing. On failure, the scheduler stores the error message in
-    /// [`Environment::last_error()`] and logs it with the environment name.
+    /// [`Environment::failure()`] and logs it with the environment name.
+    /// Errors whose chain contains [`TimeoutError`] are recorded as
+    /// [`EnvironmentFailureKind::TimedOut`]. All other errors are recorded as
+    /// [`EnvironmentFailureKind::Startup`].
     fn resolve(&self, request: &EnvironmentRequest) -> anyhow::Result<Vec<LibraryListing>>;
 }
 
@@ -137,10 +143,10 @@ impl RProcessResolver {
         };
 
         // A timeout is one of these errors, and its message names the limit.
-        let output = match aether_r_process::run_file(&self.r, &script, &options) {
-            Ok(output) => output,
-            Err(err) => return Err(anyhow!("can't run R at {r}: {err:#}", r = self.r.display())),
-        };
+        // Preserve `TimeoutError` in the error chain so `failure_from_error()`
+        // can classify it after context is added.
+        let output = aether_r_process::run_file(&self.r, &script, &options)
+            .with_context(|| format!("can't run R at {r}", r = self.r.display()))?;
 
         if !output.status.success() {
             let status = match output.status.code() {
@@ -178,7 +184,8 @@ impl EnvironmentResolver for RProcessResolver {
 }
 
 /// Create the production database with its default environment unresolved,
-/// distinguishing pending resolution from a successful run with no libraries.
+/// distinguishing an environment with no successful run from one resolved to no
+/// libraries. `EnvironmentScheduler::submit()` marks it pending when the run starts.
 /// [`OakDatabase::new()`] instead starts with the default resolved to no libraries.
 /// Tests and benchmarks can use that constructor without requiring R startup.
 pub fn unresolved_database() -> OakDatabase {
@@ -233,7 +240,7 @@ impl EnvironmentResolver for FixedEnvironmentResolver {
 #[derive(Debug)]
 pub struct EnvironmentCompleted {
     pub(crate) environment: Environment,
-    pub(crate) result: anyhow::Result<Vec<LibraryListing>>,
+    pub(crate) result: Result<Vec<LibraryListing>, EnvironmentFailure>,
 }
 
 /// State of an environment's job. Environments without a job have no entry.
@@ -253,9 +260,14 @@ enum JobState {
 /// roots in workspace order. Scans add nested environments as they discover
 /// them. Submission order does not determine the merged library order, which
 /// the writers derive from the live environment list.
+///
+/// For each live environment, `pending` must be set exactly when `jobs`
+/// holds an entry. [`Self::submit()`] sets it, and the writer that applies
+/// the result clears it. Every path that starts or drops a job must preserve
+/// this invariant.
 pub struct EnvironmentScheduler {
     /// `None` when no R executable was found. Every environment then fails
-    /// with [`NO_R_EXECUTABLE`].
+    /// with [`no_r_executable()`].
     resolver: Option<Arc<dyn EnvironmentResolver>>,
 
     /// Includes queued and running jobs, even for removed environments. Entries
@@ -273,7 +285,7 @@ impl EnvironmentScheduler {
 
     pub(crate) fn request_default(
         &mut self,
-        db: &OakDatabase,
+        db: &mut OakDatabase,
         pool: &IoPool,
         core_tx: &CoreSender,
     ) {
@@ -296,7 +308,7 @@ impl EnvironmentScheduler {
     /// workspace scan, then added through [`Self::reconcile()`].
     pub(crate) fn rerun_for_sentinels(
         &mut self,
-        db: &OakDatabase,
+        db: &mut OakDatabase,
         paths: &[FilePath],
         pool: &IoPool,
         core_tx: &CoreSender,
@@ -332,7 +344,7 @@ impl EnvironmentScheduler {
     /// requests arrive in the meantime.
     fn request(
         &mut self,
-        db: &OakDatabase,
+        db: &mut OakDatabase,
         environments: impl IntoIterator<Item = Environment>,
         pool: &IoPool,
         core_tx: &CoreSender,
@@ -347,7 +359,7 @@ impl EnvironmentScheduler {
 
     fn submit(
         &mut self,
-        db: &OakDatabase,
+        db: &mut OakDatabase,
         environment: Environment,
         pool: &IoPool,
         core_tx: &CoreSender,
@@ -360,24 +372,31 @@ impl EnvironmentScheduler {
                 Some(path) => Ok(EnvironmentRequest::Directory(
                     path.as_std_path().to_path_buf(),
                 )),
-                None => Err(anyhow!("{dir} is not a file path")),
+                None => Err(EnvironmentFailure::new(
+                    EnvironmentFailureKind::Startup,
+                    format!("{dir} is not a file path"),
+                )),
             },
         };
 
         self.jobs.insert(environment, JobState::Running);
+        db.mark_environment_pending(environment);
 
         let resolver = self.resolver.as_ref().map(Arc::clone);
         let on_abort = CoreEvent::EnvironmentResolved(EnvironmentCompleted {
             environment,
-            result: Err(anyhow!(
-                "the library resolution job stopped before reporting a result"
+            result: Err(EnvironmentFailure::new(
+                EnvironmentFailureKind::Startup,
+                "the library resolution job stopped before reporting a result",
             )),
         });
         pool.submit_reporting(core_tx, on_abort, move || {
             let result = match (&resolver, request) {
-                (_, Err(err)) => Err(err),
-                (Some(resolver), Ok(request)) => resolver.resolve(&request),
-                (None, Ok(_)) => Err(anyhow!(NO_R_EXECUTABLE)),
+                (_, Err(failure)) => Err(failure),
+                (Some(resolver), Ok(request)) => {
+                    resolver.resolve(&request).map_err(failure_from_error)
+                },
+                (None, Ok(_)) => Err(no_r_executable()),
             };
             CoreEvent::EnvironmentResolved(EnvironmentCompleted {
                 environment,
@@ -392,6 +411,8 @@ impl EnvironmentScheduler {
     ///
     /// A success replaces the environment's libraries. A failure records its
     /// error, preserving the libraries from its last successful run, if any.
+    /// Applying either result also clears `pending`. A queued rerun applies
+    /// no result, so `pending` stays set.
     pub(crate) fn finish(
         &mut self,
         db: &mut OakDatabase,
@@ -432,20 +453,14 @@ impl EnvironmentScheduler {
                 );
                 db.resolve_environment(environment, libraries);
             },
-            Err(err) => {
-                let error = format!("{err:#}");
-                log::warn!("Can't resolve R libraries for {name}: {error}");
-                db.record_environment_failure(environment, error);
+            Err(failure) => {
+                log::warn!(
+                    "Can't resolve R libraries for {name}: {message}",
+                    message = failure.message
+                );
+                db.record_environment_failure(environment, failure);
             },
         }
-    }
-
-    /// Whether a run for `environment` is queued or running, so its libraries,
-    /// and the packages they hold, can still change. Checks the job rather
-    /// than [`Environment::status()`], so an environment whose run failed
-    /// counts as settled until a rerun is requested.
-    pub(crate) fn is_pending(&self, environment: Environment) -> bool {
-        self.jobs.contains_key(&environment)
     }
 
     /// Resolution jobs are tracked outside the analysis pool counters, so
@@ -454,6 +469,23 @@ impl EnvironmentScheduler {
     pub(crate) fn has_pending(&self) -> bool {
         !self.jobs.is_empty()
     }
+}
+
+fn no_r_executable() -> EnvironmentFailure {
+    EnvironmentFailure::new(
+        EnvironmentFailureKind::NoRExecutable,
+        "no R executable was found",
+    )
+}
+
+/// Inspect the error chain so resolver context does not hide `TimeoutError`.
+fn failure_from_error(err: anyhow::Error) -> EnvironmentFailure {
+    let kind = if err.chain().any(|cause| cause.is::<TimeoutError>()) {
+        EnvironmentFailureKind::TimedOut
+    } else {
+        EnvironmentFailureKind::Startup
+    };
+    EnvironmentFailure::new(kind, format!("{err:#}"))
 }
 
 fn environment_name(db: &OakDatabase, environment: Environment) -> String {
@@ -466,9 +498,39 @@ fn environment_name(db: &OakDatabase, environment: Environment) -> String {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::time::Duration;
 
+    use aether_r_process::TimeoutError;
+    use anyhow::anyhow;
+    use anyhow::Context;
+    use oak_db::EnvironmentFailure;
+    use oak_db::EnvironmentFailureKind;
+
+    use super::failure_from_error;
     use super::parse_library_paths;
     use super::stderr_tail;
+
+    #[test]
+    fn test_failure_from_error_detects_timeout_under_context() {
+        let timeout = TimeoutError {
+            timeout: Duration::from_secs(30),
+        };
+        let err = Err::<(), _>(anyhow::Error::from(timeout))
+            .context("can't run R at /usr/bin/R")
+            .unwrap_err();
+
+        assert_eq!(
+            failure_from_error(err),
+            EnvironmentFailure::new(
+                EnvironmentFailureKind::TimedOut,
+                "can't run R at /usr/bin/R: R subprocess timed out after 30s"
+            )
+        );
+        assert_eq!(
+            failure_from_error(anyhow!("R exited with status 1")),
+            EnvironmentFailure::new(EnvironmentFailureKind::Startup, "R exited with status 1")
+        );
+    }
 
     #[test]
     fn test_parse_library_paths_skips_empty_lines() {

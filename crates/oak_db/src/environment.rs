@@ -92,8 +92,8 @@ pub(crate) fn file_environment(db: &dyn SourceDb, file: File) -> Environment {
 }
 
 /// Index live workspace environments by directory. Changes to the environment
-/// list or an environment's `dir` invalidate this query. Changes to `status`
-/// or `last_error` do not.
+/// list or an environment's `dir` invalidate this query. Changes to `status`,
+/// `failure` or `pending` do not.
 #[salsa::tracked(returns(ref))]
 fn environments_by_dir(db: &dyn SourceDb) -> FxHashMap<FilePath, Environment> {
     db.workspace_environments()

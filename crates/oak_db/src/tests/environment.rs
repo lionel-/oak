@@ -31,6 +31,7 @@ fn unresolved(db: &TestDb, dir: &str) -> Environment {
         Some(file_path(dir)),
         EnvironmentStatus::Unresolved,
         None,
+        false,
     )
 }
 
@@ -289,5 +290,5 @@ fn test_unmanaged_database_maps_files_to_resolved_default() {
         default.status(&db),
         &EnvironmentStatus::Resolved(Vec::new())
     );
-    assert_eq!(default.last_error(&db), &None);
+    assert_eq!(default.failure(&db), &None);
 }

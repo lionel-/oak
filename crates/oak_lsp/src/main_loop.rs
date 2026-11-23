@@ -20,7 +20,6 @@ use std::time::Duration;
 
 use aether_path::FilePath;
 use anyhow::anyhow;
-use oak_db::Environment;
 use oak_db::OakDatabase;
 use oak_db::Package;
 use oak_db::Root;
@@ -451,30 +450,6 @@ impl LspState {
     ) -> Self {
         self.environment_scheduler = environment_scheduler;
         self
-    }
-
-    /// The environment scheduler's answers about pending work, for request
-    /// handlers.
-    pub(crate) fn readiness(&self) -> Readiness<'_> {
-        Readiness {
-            environment_scheduler: &self.environment_scheduler,
-        }
-    }
-}
-
-/// Reports whether library resolution can still change a request's answer.
-/// Handlers can use this to mark an answer incomplete, but cannot schedule
-/// work through this interface. Oak queries use [`Package::is_pending()`]
-/// to report incompleteness from source fetches and sidecar jobs.
-pub struct Readiness<'a> {
-    environment_scheduler: &'a EnvironmentScheduler,
-}
-
-impl Readiness<'_> {
-    /// Whether library resolution is pending for `environment`, so its set of
-    /// available packages can still change.
-    pub fn libraries_pending(&self, environment: Environment) -> bool {
-        self.environment_scheduler.is_pending(environment)
     }
 }
 
@@ -1200,7 +1175,6 @@ impl<H: Handlers> GlobalState<H> {
         RequestContext {
             world: &self.world,
             capabilities: &self.lsp_state.capabilities,
-            readiness: self.lsp_state.readiness(),
         }
     }
 

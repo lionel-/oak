@@ -21,6 +21,7 @@ mod fuzz;
 mod identifier;
 mod identity;
 mod inputs;
+mod library_readiness;
 mod notebook;
 mod package_resolve;
 mod package_roxygen;

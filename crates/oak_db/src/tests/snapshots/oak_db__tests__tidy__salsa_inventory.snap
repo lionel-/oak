@@ -1,6 +1,5 @@
 ---
 source: crates/oak_db/src/tests/tidy.rs
-assertion_line: 8
 description: "Updating this snapshot means the Salsa query surface changed. Before accepting it, review the changed query by following `doc/oak/salsa.md`."
 expression: "oak_tidy::salsa_inventory(&source_dir)"
 ---
@@ -13,7 +12,8 @@ file.rs: struct File [debug]
 inputs.rs: struct Environment [debug]
   dir: Option<FilePath> [returns(ref)]
   status: EnvironmentStatus [returns(ref)]
-  last_error: Option<String> [returns(ref)]
+  failure: Option<EnvironmentFailure> [returns(ref)]
+  pending: bool [returns(copy)]
 inputs.rs: struct LibraryRoots
   roots: Vec<Root> [returns(ref)]
 inputs.rs: struct Notebook [debug]

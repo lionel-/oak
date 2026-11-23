@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use aether_path::FilePath;
+use salsa::Setter;
 
 use crate::Db;
 use crate::File;
@@ -129,7 +130,8 @@ impl LibraryRoots {
 /// library roots once, in order of first occurrence across
 /// [`WorkspaceEnvironments`], then the default. Update `status` only through
 /// `oak_scan`'s environment writers, which maintain this list and evict roots
-/// that no live environment lists.
+/// that no live environment lists. Write `failure` and `pending` only through
+/// those writers too; see the `pending` field for its invariant.
 #[salsa::input(debug)]
 pub struct Environment {
     /// R startup directory for a workspace environment. `None` for the
@@ -138,16 +140,41 @@ pub struct Environment {
     pub dir: Option<FilePath>,
     #[returns(ref)]
     pub status: EnvironmentStatus,
-    /// Error from the last failed run, cleared on success or when the default
-    /// is marked unresolved. A failed run preserves `status`, so a failed
-    /// rerun can retain libraries from the last success.
+    /// Failure from the last unsuccessful run, cleared on success or when
+    /// the default is marked unresolved. A failed run preserves `status`,
+    /// including any libraries from the last success.
     #[returns(ref)]
-    pub last_error: Option<String>,
+    pub failure: Option<EnvironmentFailure>,
+    /// Whether a resolution run is queued or running. For a live environment,
+    /// this is set exactly when the host's scheduler holds a job for it.
+    ///
+    /// Kept crate-private to avoid analysis queries depending on scheduling.
+    /// Outside [`Environment::update_pending()`], only
+    /// [`Environment::library_readiness()`] reads this field. Hosts write it
+    /// through `oak_scan`'s environment writers.
+    #[returns(copy)]
+    pub(crate) pending: bool,
 }
 
 impl Environment {
     pub(crate) fn new_default(db: &dyn Db) -> Self {
-        Self::new(db, None, EnvironmentStatus::Resolved(Vec::new()), None)
+        Self::new(
+            db,
+            None,
+            EnvironmentStatus::Resolved(Vec::new()),
+            None,
+            false,
+        )
+    }
+
+    /// Set whether a resolution run is queued or running. Skip unchanged
+    /// values to avoid cancelling analysis unnecessarily.
+    /// Call only through `oak_scan`'s environment writers, which keep this
+    /// field consistent with the scheduler's jobs.
+    pub fn update_pending(self, db: &mut dyn Db, pending: bool) {
+        if self.pending(db) != pending {
+            self.set_pending(db).to(pending);
+        }
     }
 
     /// Whether this is the default environment or a member of
@@ -166,7 +193,7 @@ pub enum EnvironmentStatus {
     /// No library roots are available. Workspace environments start here.
     /// Marking the default unresolved or removing a workspace environment
     /// also resets it to this state, even after a successful run.
-    /// See [`Environment::last_error()`] for a failed run.
+    /// See [`Environment::failure()`] for a failed run.
     Unresolved,
     /// Library roots from the last successful resolution, in `.libPaths()`
     /// lookup order. Environments that report the same path share one [`Root`].
@@ -180,6 +207,34 @@ impl EnvironmentStatus {
         match self {
             EnvironmentStatus::Unresolved => &[],
             EnvironmentStatus::Resolved(roots) => roots,
+        }
+    }
+}
+
+/// A failed resolution run of an [`Environment`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct EnvironmentFailure {
+    pub kind: EnvironmentFailureKind,
+    pub message: String,
+}
+
+/// Why a resolution run failed. Hosts choose their hints by kind, not by
+/// message text.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum EnvironmentFailureKind {
+    /// No R executable was found, so no startup file ran.
+    NoRExecutable,
+    /// The R subprocess exceeded the host's resolution timeout.
+    TimedOut,
+    /// Any other failure, such as a startup file that errors or quits R.
+    Startup,
+}
+
+impl EnvironmentFailure {
+    pub fn new(kind: EnvironmentFailureKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
         }
     }
 }

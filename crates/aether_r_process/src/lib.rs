@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::io::Seek;
@@ -57,8 +58,9 @@ pub struct RunOptions<'a> {
     pub working_dir: Option<&'a Path>,
 
     /// Limits the wait after spawning. On expiry, attempts to kill the process
-    /// tree, waits for the direct child to exit, and returns an error.
-    /// Waits indefinitely when `None`.
+    /// tree, waits for the direct child to exit, and returns a
+    /// [`TimeoutError`] once both succeed. If killing the child or waiting for
+    /// it fails, that error is returned instead. Waits indefinitely when `None`.
     pub timeout: Option<Duration>,
 
     /// Available through `commandArgs()` with `trailingOnly = TRUE`.
@@ -68,6 +70,27 @@ pub struct RunOptions<'a> {
     /// snapshot has been captured. R startup files may change these values.
     pub env: &'a [(&'a str, &'a str)],
 }
+
+/// Returned by [`run_file()`] and [`run_text()`] when the subprocess exceeds
+/// [`RunOptions::timeout`] and is then killed and reaped. If killing or waiting
+/// for the child fails, that error is returned instead. Callers can detect it with
+/// `anyhow::Error::downcast_ref()`, even after adding context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeoutError {
+    pub timeout: Duration,
+}
+
+impl fmt::Display for TimeoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "R subprocess timed out after {}s",
+            self.timeout.as_secs_f64()
+        )
+    }
+}
+
+impl std::error::Error for TimeoutError {}
 
 /// Locate an R executable, given an `R_HOME` path
 ///
@@ -300,10 +323,7 @@ fn wait_with_timeout(child: &mut Child, timeout: Duration) -> anyhow::Result<Exi
 
     child.wait()?;
 
-    Err(anyhow::anyhow!(
-        "R subprocess timed out after {}s",
-        timeout.as_secs_f64()
-    ))
+    Err(TimeoutError { timeout }.into())
 }
 
 /// Gives the child a process group identified by its PID so `kill_tree()` can
