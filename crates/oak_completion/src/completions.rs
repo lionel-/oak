@@ -6,6 +6,7 @@ use aether_lsp_utils::proto::PositionEncoding;
 use biome_rowan::TextSize;
 use oak_db::Db;
 use oak_db::File;
+use oak_db::libraries_pending;
 use oak_ide::ArgumentPosition;
 
 use crate::answer::Candidates;
@@ -54,6 +55,10 @@ pub fn completions(
 ///
 /// [ContextKind::Extract] and [StringSite::Subset] get no candidates because
 /// listing an object's names requires a session.
+///
+/// Every context's answer is incomplete while any environment, the default
+/// or a workspace one, has a library resolution run queued or running
+/// ([oak_db::libraries_pending()]), even when its sources read no library.
 pub fn candidates(
     db: &dyn Db,
     file: File,
@@ -61,6 +66,15 @@ pub fn candidates(
     options: &CompletionOptions,
 ) -> Candidates {
     let mut out = Candidates::default();
+
+    // Set for every context rather than per source. Deciding per source which
+    // answers a run can change misses cases such as a local definition that a
+    // package not listed yet would mask, or a re-export whose source isn't
+    // listed yet. The cost is that answers reading no library, such as
+    // keywords and file paths, also retry while a run is queued or running.
+    // `libraries_pending()` documents why any environment counts.
+    out.incompleteness.libraries_resolving = libraries_pending(db);
+
     let items = ItemBuilder::new(
         &context.cursor,
         file.line_index(db),

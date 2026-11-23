@@ -173,11 +173,18 @@ pub struct Incompleteness {
     /// or fact work ([oak_db::Package::is_pending()]). That work can still
     /// add names, change item kinds or supply a callee's formals.
     pub unsettled_packages: bool,
+    /// Some environment, the default or a workspace one, has a library
+    /// resolution run queued or running ([oak_db::libraries_pending()]), so
+    /// the installed packages any answer reads can still change.
+    ///
+    /// Set for every recognized context, including those whose sources read
+    /// no library, such as keywords and file paths.
+    pub libraries_resolving: bool,
 }
 
 impl Incompleteness {
     pub fn is_incomplete(&self) -> bool {
-        self.workspace_tier || self.unsettled_packages
+        self.workspace_tier || self.unsettled_packages || self.libraries_resolving
     }
 }
 

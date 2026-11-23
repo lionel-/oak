@@ -176,6 +176,13 @@ impl Fixture {
         self.db.set_package_facts(package, Default::default());
     }
 
+    /// Sets the pending flag for the default environment used by these files,
+    /// without scheduling or running library resolution.
+    pub fn mark_libraries_pending(&mut self) {
+        let default = self.db.default_environment();
+        self.db.mark_environment_pending(default);
+    }
+
     pub fn project_dir(&self) -> PathBuf {
         self.dir.path().join("project")
     }

@@ -4,6 +4,7 @@ mod documentation;
 mod extract;
 mod formals;
 mod general;
+mod libraries_resolving;
 mod name_usage;
 mod names;
 mod namespace;
