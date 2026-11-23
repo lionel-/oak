@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 #
-# Reject `ark`, `harp` and `libr` anywhere in Oak's dependency graph.
-# These crates talk to R, and Oak must run without it. Dev edges count too:
-# a test that loads R breaks the rule as much as a binary does.
+# Reject `ark`, `harp` and `libr` anywhere in Oak's dependency graph because
+# they embed R, and Oak must run without it. Running R in a subprocess is
+# allowed.
+#
+# Every edge kind counts (`-e all`): a test that embeds R breaks the rule as
+# much as a binary does.
 #
 # Check all workspace features and all targets. `cargo tree` defaults to the
 # host platform, which would miss dependencies for other platforms.
@@ -10,7 +13,7 @@
 set -euo pipefail
 
 forbidden=(ark harp libr)
-tree_args=(--workspace --all-features --target all -e normal,build,dev)
+tree_args=(--workspace --all-features --target all -e all)
 
 cd "$(dirname "$0")/.."
 

@@ -1637,6 +1637,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "oak_help"
+version = "0.1.0"
+dependencies = [
+ "aether_r_process",
+ "anyhow",
+ "log",
+ "oak_cache",
+ "oak_package_metadata",
+ "tempfile",
+]
+
+[[package]]
 name = "oak_ide"
 version = "0.1.0"
 dependencies = [

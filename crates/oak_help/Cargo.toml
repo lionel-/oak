@@ -1,0 +1,21 @@
+[package]
+name = "oak_help"
+version = "0.1.0"
+description = "Help for installed R packages: alias indexes, rendering Rd topics to HTML in R processes, and the on-disk cache"
+publish = false
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aether_r_process.workspace = true
+anyhow.workspace = true
+log.workspace = true
+oak_cache.workspace = true
+oak_package_metadata.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

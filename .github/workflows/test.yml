@@ -35,6 +35,15 @@ jobs:
         with:
           tool: cargo-nextest
 
+      # `oak_help`'s render tests need R on the `PATH`.
+      - name: Install R
+        uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: release
+          # Keep Rtools's MinGW tools off the `PATH` so Rust crate builds do not
+          # select them. The R fixture has no compiled code and needs no Rtools.
+          windows-path-include-rtools: false
+
       - name: Build
         run: cargo build --locked
 

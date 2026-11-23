@@ -16,6 +16,8 @@ Oak's repository holds the server code shared with Ark: the LSP core (`oak_lsp`)
 
 - **No R.** Oak never depends on a crate that talks to R: `ark`, `harp` or `libr`, directly or through another crate, with any feature.
 
+- **`oak_help` runs R in subprocesses.** It renders help in separate R processes through `aether_r_process`. The "No R" rule forbids embedding R, not running it in a subprocess.
+
 - **No second server core.** The stub's service is to be replaced by the shared core in `oak_lsp`. Don't add request handling or server infrastructure to it.
 
 ### Broad `oak_db` accessors
