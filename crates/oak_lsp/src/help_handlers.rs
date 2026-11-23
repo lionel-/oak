@@ -64,6 +64,9 @@ impl SignatureHelpReply {
 /// Answers hover with the documentation that `documentation` supplies for the
 /// topic under the cursor. No result when no topic is recognized, or when the
 /// source supplies none or fails.
+///
+/// Returns an error when the document isn't open, like the other request
+/// handlers.
 pub fn handle_hover(
     params: HoverParams,
     state: &WorldState,
@@ -120,6 +123,9 @@ fn hover_at(
 /// Answers signature help from the callee's static description, which
 /// `documentation` may replace. The static help stands when the source
 /// declines or fails. No result outside a call's parentheses.
+///
+/// Returns an error when the document isn't open, like the other request
+/// handlers.
 pub fn handle_signature_help(
     params: SignatureHelpParams,
     state: &WorldState,

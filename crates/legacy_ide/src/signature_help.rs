@@ -64,7 +64,9 @@ pub fn static_signature_help(
     position: Position,
     encoding: PositionEncoding,
 ) -> anyhow::Result<Option<StaticSignatureHelp>> {
-    let context = DocumentContext::from_position(db, file, position, encoding, None)?;
+    let Some(context) = DocumentContext::from_position(db, file, position, encoding, None)? else {
+        return Ok(None);
+    };
     static_signature_help_in(&context, db, file)
 }
 
@@ -241,6 +243,19 @@ mod tests {
     fn test_no_signature_help_outside_parentheses() {
         assert!(static_signature_help_at_cursor("library@()").is_none());
         assert!(static_signature_help_at_cursor("library()@").is_none());
+    }
+
+    #[test]
+    fn test_no_signature_help_past_end_of_document() {
+        // A stale position from before the buffer shrank to one line
+        let doc = DocumentFixture::new("f()");
+        let help = static_signature_help(
+            doc.db(),
+            doc.file(),
+            Position::new(1, 0),
+            PositionEncoding::Utf8,
+        );
+        assert!(help.unwrap().is_none());
     }
 
     #[test]

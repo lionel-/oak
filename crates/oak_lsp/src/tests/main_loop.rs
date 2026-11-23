@@ -355,6 +355,51 @@ async fn test_host_without_overrides_answers_session_requests_without_documentat
     assert_eq!(resolved, item);
 }
 
+/// A position past the end of the document, as in a request sent before the
+/// buffer shrank, answers no hover or signature help rather than failing.
+#[tokio::test]
+async fn test_host_without_overrides_answers_stale_position_with_no_result() {
+    let _aux = init_aux_for_test();
+    let mut state = GlobalState::from_parts(
+        TestHandlers,
+        test_client(),
+        WorldState::new(OakDatabase::new()),
+        LspState::new(),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("script.R");
+    state.handle_event_once(did_open(&path, "f()")).await;
+
+    let position = TextDocumentPositionParams {
+        text_document: TextDocumentIdentifier {
+            uri: Uri::from_file_path(&path).unwrap(),
+        },
+        position: Position::new(1, 0),
+    };
+
+    let hover = answer(
+        &mut state,
+        LspRequest::Hover(HoverParams {
+            text_document_position_params: position.clone(),
+            work_done_progress_params: Default::default(),
+        }),
+    )
+    .await;
+    assert!(matches!(hover, LspResponse::Hover(None)));
+
+    let signature_help = answer(
+        &mut state,
+        LspRequest::SignatureHelp(SignatureHelpParams {
+            context: None,
+            text_document_position_params: position,
+            work_done_progress_params: Default::default(),
+        }),
+    )
+    .await;
+    assert!(matches!(signature_help, LspResponse::SignatureHelp(None)));
+}
+
 async fn answer(
     state: &mut GlobalState<TestHandlers>,
     request: LspRequest<TestHandlers>,

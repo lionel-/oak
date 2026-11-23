@@ -39,7 +39,9 @@ pub fn hover_topic(
     position: Position,
     encoding: PositionEncoding,
 ) -> anyhow::Result<Option<HoverTopic>> {
-    let context = DocumentContext::from_position(db, file, position, encoding, None)?;
+    let Some(context) = DocumentContext::from_position(db, file, position, encoding, None)? else {
+        return Ok(None);
+    };
     let node = context.closest_node;
 
     if !node.is_identifier_or_string() && !node.is_keyword() {
@@ -170,6 +172,19 @@ mod tests {
     #[test]
     fn test_hover_topic_bare_identifier_is_none() {
         assert_eq!(hover_topic_at_cursor("he@ad").unwrap(), None);
+    }
+
+    #[test]
+    fn test_hover_topic_past_end_of_document_is_none() {
+        // A stale position from before the buffer shrank to one line
+        let doc = DocumentFixture::new("f()");
+        let topic = hover_topic(
+            doc.db(),
+            doc.file(),
+            Position::new(1, 0),
+            PositionEncoding::Utf8,
+        );
+        assert_eq!(topic.unwrap(), None);
     }
 
     #[test]

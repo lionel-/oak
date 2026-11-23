@@ -48,16 +48,20 @@ pub struct DocumentContext<'a> {
 impl<'a> DocumentContext<'a> {
     /// Builds a context at an LSP `position` in `file`, borrowing the
     /// database's cached tree and line index.
+    ///
+    /// Returns `None` when no node spans `position`, such as a position past
+    /// the end of the document. A request can carry such a position when the
+    /// editor sent it against a buffer that has since shrunk.
     pub fn from_position(
         db: &'a dyn LegacyDb,
         file: File,
         position: Position,
         encoding: PositionEncoding,
         trigger: Option<String>,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<Option<Self>> {
         let line_index = file.line_index(db);
         let point = tree_sitter_point_from_lsp_position(position, line_index, encoding)?;
-        Ok(Self::new(
+        Ok(Self::try_new(
             file.tree_sitter(db),
             file.source_text(db).as_str(),
             line_index,
@@ -67,6 +71,8 @@ impl<'a> DocumentContext<'a> {
         ))
     }
 
+    /// Like [`DocumentContext::try_new()`], but panics when no node spans
+    /// `point`.
     pub fn new(
         tree: &'a tree_sitter::Tree,
         contents: &'a str,
@@ -75,18 +81,29 @@ impl<'a> DocumentContext<'a> {
         point: Point,
         trigger: Option<String>,
     ) -> Self {
-        let Some(node) = tree.root_node().find_smallest_spanning_node(point) else {
+        let Some(context) = Self::try_new(tree, contents, line_index, encoding, point, trigger)
+        else {
             panic!(
                 "Failed to find spanning node containing point: {point} with contents '{contents}'"
             );
         };
+        context
+    }
 
-        // find closest node at point
-        let Some(closest_node) = tree.root_node().find_closest_node_to_point(point) else {
-            // TODO: We really want to track this down and figure out what's happening
-            // and fix it in `find_closest_node_to_point()`.
-            panic!("Failed to find closest node to point: {point} with contents '{contents}'");
-        };
+    /// Builds a context at `point`. Returns `None` when no node spans `point`.
+    pub fn try_new(
+        tree: &'a tree_sitter::Tree,
+        contents: &'a str,
+        line_index: &'a biome_line_index::LineIndex,
+        encoding: PositionEncoding,
+        point: Point,
+        trigger: Option<String>,
+    ) -> Option<Self> {
+        let node = tree.root_node().find_smallest_spanning_node(point)?;
+
+        // `find_closest_node_to_point()` descends from the same smallest
+        // spanning node, so it finds a node whenever `node` exists.
+        let closest_node = tree.root_node().find_closest_node_to_point(point)?;
 
         // Fix up node selection in an edge case that arises from how cursor
         // position interacts with node span semantics.
@@ -125,7 +142,7 @@ impl<'a> DocumentContext<'a> {
             node
         };
 
-        DocumentContext {
+        Some(DocumentContext {
             tree,
             contents,
             line_index,
@@ -134,7 +151,7 @@ impl<'a> DocumentContext<'a> {
             closest_node,
             point,
             trigger,
-        }
+        })
     }
 }
 
