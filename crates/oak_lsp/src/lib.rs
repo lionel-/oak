@@ -12,7 +12,7 @@
 //! - Shared request handlers that do not require an embedded R session
 //!   ([`handlers`]).
 //! - Hover and signature help with optional host-supplied documentation
-//!   ([`help_handlers`]), and help page parsing ([`help`], [`markdown`]).
+//!   ([`help_handlers`]), and help page parsing ([`help`]).
 //!
 //! A host implements [`handlers::Handlers`] to handle custom requests and
 //! events and to override standard requests. A host with an embedded R

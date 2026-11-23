@@ -27,7 +27,7 @@ use crate::document_context::DocumentContext;
 use crate::traits::node::NodeExt;
 use crate::treesitter::NodeTypeExt;
 
-/// Signature help from the static pass, which runs on the main loop without R.
+/// Signature help from static analysis of the document and its dependencies.
 pub struct StaticSignatureHelp {
     /// Built from the callee's static description, without parameter
     /// documentation. `None` when oak can't describe the callee.
@@ -35,8 +35,8 @@ pub struct StaticSignatureHelp {
     pub request: SignatureHelpRequest,
 }
 
-/// Owned input for the session pass, which evaluates the callee. It contains
-/// no database handle that an escaping R error could leak.
+/// Owned input for the host's documentation source. Holds no database handle,
+/// so a source running in an embedded R task can't leak one.
 #[derive(Debug)]
 pub struct SignatureHelpRequest {
     pub arguments: CallArguments,
@@ -54,10 +54,11 @@ pub struct HelpTopic {
 }
 
 /// Recognizes the call around the cursor, answers from the callee's static
-/// description, and builds the request for the session pass. `None` outside a
-/// call's parentheses.
+/// description, and builds the request for the host's documentation source.
+/// `None` outside a call's parentheses.
 ///
-/// Doesn't call R, so it can run while R is busy.
+/// Doesn't consult the host, so it can answer while the host's documentation
+/// source is unavailable.
 pub fn static_signature_help(
     db: &dyn LegacyDb,
     file: File,
@@ -101,8 +102,8 @@ fn static_signature_help_in(
 }
 
 /// `None` when the callee text doesn't name a topic, such as an incomplete
-/// `utils::`. The session pass then answers without parameter documentation
-/// rather than discarding the static help.
+/// `utils::`. The documentation source then answers without parameter
+/// documentation rather than discarding the static help.
 fn help_topic(callee: &Node, contents: &str) -> Option<HelpTopic> {
     if !callee.is_namespace_operator() {
         let name = callee.node_to_string(contents).ok()?;
@@ -145,7 +146,8 @@ pub struct SignatureParameter {
     pub documentation: Option<Documentation>,
 }
 
-// Both passes use the same label offsets and argument-matching rules.
+// Static help and the host's documentation source build their help here, so
+// both use the same label offsets and argument-matching rules.
 pub fn signature_help(
     arguments: &CallArguments,
     parameters: Vec<SignatureParameter>,
