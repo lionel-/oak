@@ -85,38 +85,6 @@ impl RHtmlHelp {
         Some(title)
     }
 
-    #[allow(unused)]
-    pub fn section(&self, name: &str) -> Option<Vec<ElementRef<'_>>> {
-        // find all h3 headers in the document
-        let selector = Selector::parse("h3").unwrap();
-        let mut headers = self.html.select(&selector);
-
-        // search for the header with the matching name
-        let needle = format!("<h2>{}</h2>", name);
-        let header = headers.find(|elt| elt.inner_html() == needle);
-
-        let header = header?;
-
-        // start collecting elements
-        let mut elements: Vec<ElementRef> = Vec::new();
-        let mut elt = header;
-
-        loop {
-            elt = match elt_next(elt) {
-                Some(elt) => elt,
-                None => break,
-            };
-
-            if matches!(elt.value().name(), "h1" | "h2" | "h3") {
-                break;
-            }
-
-            elements.push(elt);
-        }
-
-        Some(elements)
-    }
-
     /// Find and parse the arguments in the HTML help
     ///
     /// The help file has the structure:

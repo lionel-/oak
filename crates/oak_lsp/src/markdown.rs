@@ -5,8 +5,6 @@
 //
 //
 
-#![allow(dead_code)]
-
 use ego_tree::NodeRef;
 use scraper::node::Text;
 use scraper::ElementRef;
@@ -17,16 +15,8 @@ pub fn md_codeblock(language: &str, code: &str) -> String {
     join!("``` ", language, "\n", code, "\n", "```", "\n")
 }
 
-pub fn md_bold(text: &str) -> String {
-    join!("**", text, "**")
-}
-
 pub fn md_italic(text: &str) -> String {
     join!("_", text, "_")
-}
-
-pub fn md_h1(text: &str) -> String {
-    join!("# ", text)
 }
 
 pub fn md_h2(text: &str) -> String {
@@ -37,34 +27,12 @@ pub fn md_h3(text: &str) -> String {
     join!("### ", text)
 }
 
-pub fn md_h4(text: &str) -> String {
-    join!("#### ", text)
-}
-
-pub fn md_h5(text: &str) -> String {
-    join!("###### ", text)
-}
-
-pub fn md_h6(text: &str) -> String {
-    join!("###### ", text)
-}
-
 pub fn md_newline() -> String {
     "\n\n".to_string()
 }
 
 pub fn elt_text(node: ElementRef) -> String {
     node.text().collect::<String>()
-}
-
-pub fn elt_prev(node: ElementRef) -> Option<ElementRef> {
-    for sibling in node.prev_siblings() {
-        if let Some(elt) = ElementRef::wrap(sibling) {
-            return Some(elt);
-        }
-    }
-
-    None
 }
 
 pub fn elt_next(node: ElementRef) -> Option<ElementRef> {
@@ -194,12 +162,6 @@ impl<'a> MarkdownConverter<'a> {
 
     fn convert_text(&self, text: &Text, buffer: &mut String) {
         buffer.push_str(text.to_string().as_str())
-    }
-
-    fn convert_tr(&self, element: ElementRef<'a>, buffer: &mut String) {
-        self.convert_row(element, buffer, |cell, buffer| {
-            self.convert_node(*cell, buffer);
-        })
     }
 
     fn convert_row(

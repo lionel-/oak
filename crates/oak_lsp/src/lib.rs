@@ -50,7 +50,7 @@ pub mod help;
 pub mod help_handlers;
 mod io_pool;
 pub mod main_loop;
-pub mod markdown;
+mod markdown;
 pub mod open_file;
 mod panic;
 pub mod rename;
