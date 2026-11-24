@@ -30,6 +30,7 @@ futures.workspace = true
 ignore.workspace = true
 legacy_ide.workspace = true
 log.workspace = true
+oak_cache.workspace = true
 oak_db.workspace = true
 oak_ide.workspace = true
 oak_package_metadata.workspace = true

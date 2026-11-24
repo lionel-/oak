@@ -22,6 +22,8 @@ use crate::analysis::evaluate_fetch_demand;
 use crate::analysis::AnalysisPool;
 use crate::config::OakConfig;
 use crate::config::OAK_SOURCE_FETCHING_ENABLED_ENV_VAR;
+use crate::install_cache::install_dir;
+use crate::install_cache::InstallCache;
 use crate::io_pool::IoPool;
 use crate::main_loop::CoreEvent;
 use crate::main_loop::CoreSender;
@@ -42,9 +44,13 @@ pub trait SourceHandler: Send + Sync {
 /// - CRAN packages come from:
 ///   - A local `srcref`, if available
 ///   - A downloaded CRAN package tarball
+///
+/// Return paths in the package's [`InstallCache`] entry so two installs
+/// of the same version can ingest the same sources without sharing paths.
 pub(crate) struct OakSourceHandler {
     srcref: SrcrefCache,
     source: SourceCache,
+    installs: InstallCache,
 }
 
 impl OakSourceHandler {
@@ -53,6 +59,7 @@ impl OakSourceHandler {
         Ok(Self {
             srcref: SrcrefCache::open(r)?,
             source: SourceCache::open()?,
+            installs: InstallCache::open()?,
         })
     }
 
@@ -63,12 +70,12 @@ impl OakSourceHandler {
         Ok(Self {
             srcref: SrcrefCache::open_in(root.join("srcref"), r)?,
             source: SourceCache::open_in(root.join("source"))?,
+            installs: InstallCache::open_in(root.join("install"))?,
         })
     }
-}
 
-impl SourceHandler for OakSourceHandler {
-    fn handle(&self, request: &SourceRequest) -> SourceResponse {
+    /// Find or populate shared sources before assigning them per-install paths.
+    fn shared_sources(&self, request: &SourceRequest) -> SourceResponse {
         let name = request.name();
         let version = request.version();
 
@@ -108,6 +115,19 @@ impl SourceHandler for OakSourceHandler {
     }
 }
 
+impl SourceHandler for OakSourceHandler {
+    fn handle(&self, request: &SourceRequest) -> SourceResponse {
+        let SourceResponse::Success { directory, origin } = self.shared_sources(request) else {
+            return SourceResponse::Failure;
+        };
+
+        match self.installs.entry(request.install_dir(), &directory) {
+            Some(directory) => SourceResponse::Success { directory, origin },
+            None => SourceResponse::Failure,
+        }
+    }
+}
+
 /// Whether source fetching is disabled due to to CI env.
 pub(crate) fn source_fetching_disabled_by_ci() -> bool {
     is_ci() && !env_flag(OAK_SOURCE_FETCHING_ENABLED_ENV_VAR)
@@ -130,6 +150,7 @@ pub struct SourceRequest {
     built: String,
     priority: Option<Priority>,
     library_path: PathBuf,
+    install_dir: PathBuf,
 }
 
 #[derive(Debug)]
@@ -502,7 +523,7 @@ impl SourceScheduler {
 }
 
 impl SourceRequest {
-    fn from_package(db: &dyn Db, package: &Package) -> anyhow::Result<Self> {
+    pub(crate) fn from_package(db: &dyn Db, package: &Package) -> anyhow::Result<Self> {
         let name = package.name(db).clone();
 
         let Some(version) = package.version(db).to_owned() else {
@@ -526,12 +547,15 @@ impl SourceRequest {
         };
         let library_path = library_path.as_std_path().to_path_buf();
 
+        let install_dir = install_dir(db, *package)?;
+
         Ok(Self {
             name,
             version,
             built,
             priority,
             library_path,
+            install_dir,
         })
     }
 
@@ -553,5 +577,9 @@ impl SourceRequest {
 
     pub(crate) fn library_path(&self) -> &Path {
         &self.library_path
+    }
+
+    pub(crate) fn install_dir(&self) -> &Path {
+        &self.install_dir
     }
 }

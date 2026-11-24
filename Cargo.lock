@@ -1659,6 +1659,7 @@ dependencies = [
  "ignore",
  "legacy_ide",
  "log",
+ "oak_cache",
  "oak_db",
  "oak_ide",
  "oak_package_metadata",

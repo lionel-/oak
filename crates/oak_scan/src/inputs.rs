@@ -798,6 +798,7 @@ impl FileUpserts {
         if old_package != package {
             file.set_package(db).to(package);
             if let Some(old_pkg) = old_package {
+                warn_if_moved_between_installs(db, old_pkg, package, file);
                 remove_from_pkg_files(db, old_pkg, file);
             }
         }
@@ -810,6 +811,31 @@ impl FileUpserts {
         let leaving_orphan = mem::take(&mut self.leaving_orphan);
         remove_all_from_orphan(db, &leaving_orphan);
     }
+}
+
+/// Fetched sources and generated files of an installed package live in that
+/// install's own cache entry, so a file moving from one installed package to
+/// another means two installs were handed the same directory. The losing
+/// package keeps its `sources_revision` and is never refetched, so make the
+/// collision visible.
+fn warn_if_moved_between_installs<DB: Db + DbInputs>(
+    db: &DB,
+    old_package: Package,
+    new_package: Option<Package>,
+    file: File,
+) {
+    let Some(new_package) = new_package else {
+        return;
+    };
+    if !old_package.is_installed(db) || !new_package.is_installed(db) {
+        return;
+    }
+    log::warn!(
+        "File {path} moved from installed package {old} to installed package {new}",
+        path = file.path(db),
+        old = old_package.description_path(db),
+        new = new_package.description_path(db),
+    );
 }
 
 /// A batch dropped before `finish()` leaves its files listed in both their new

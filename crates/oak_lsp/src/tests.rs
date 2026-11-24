@@ -6,6 +6,8 @@ mod find_references;
 #[cfg(test)]
 mod goto_definition;
 #[cfg(test)]
+mod install_cache;
+#[cfg(test)]
 mod main_loop;
 #[cfg(test)]
 mod notebook;

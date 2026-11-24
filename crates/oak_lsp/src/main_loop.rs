@@ -946,8 +946,7 @@ impl<H: Handlers> GlobalState<H> {
                     // Ignore sources for a `package` no live root holds. A library
                     // rescan may have dropped it during the fetch. Ingesting a
                     // late result would list files under a package analysis
-                    // can't see, and could take them from a live package that
-                    // uses the same cached source paths.
+                    // cannot see.
                     if self.world.db().root_by_package(package).is_some() {
                         self.world.db_mut().set_package_sources(package, &directory);
                     }

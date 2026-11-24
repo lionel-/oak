@@ -324,6 +324,61 @@ pub fn short_hash(contents: &str) -> String {
     hash
 }
 
+/// Return the full SHA-256 digest of `contents` in hex. Use this for keys
+/// that identify an owner, where a collision would give one owner
+/// another's entry. [`short_hash()`] keeps only 32 bits.
+pub fn digest(contents: impl AsRef<[u8]>) -> String {
+    hex::encode(Sha256::digest(contents))
+}
+
+/// Hard-link the regular files directly inside `from` into `to`, or copy
+/// them if linking fails (for example, across filesystems). Skip `.lock`
+/// and `.complete` so `from` can be a cache entry.
+///
+/// If `from` does not exist, leave `to` unchanged. Data-only packages can
+/// lack an `R/` directory, so an empty entry represents a package without
+/// R sources.
+pub fn link_files(from: &Path, to: &Path) -> anyhow::Result<()> {
+    link_files_with(from, to, |source, target| {
+        std::fs::hard_link(source, target)
+    })
+}
+
+fn link_files_with(
+    from: &Path,
+    to: &Path,
+    link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
+    let entries = match std::fs::read_dir(from) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        if name == LOCK_FILENAME || name == COMPLETE_FILENAME {
+            continue;
+        }
+
+        let source = entry.path();
+        let target = to.join(&name);
+        if let Err(err) = link(&source, &target) {
+            log::trace!(
+                "Copying {source} because hard-linking failed: {err:?}",
+                source = source.display()
+            );
+            std::fs::copy(&source, &target)?;
+        }
+    }
+
+    Ok(())
+}
+
 /// Mark a file written into an entry as read only. Go-to-definition can open
 /// cached files, and read-only permissions discourage edits that would
 /// silently diverge from what the entry describes.
@@ -341,6 +396,8 @@ mod tests {
 
     use tempfile::TempDir;
 
+    use crate::link_files;
+    use crate::link_files_with;
     use crate::Cache;
     use crate::COMPLETE_FILENAME;
     use crate::DEFAULT_AGE;
@@ -536,5 +593,80 @@ mod tests {
         let (_dir, cache) = new();
         let entry = cache.insert("key", write_file("hello")).unwrap().unwrap();
         assert!(entry.join(COMPLETE_FILENAME).exists());
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn test_link_files_links_entry_content_without_metadata() {
+        let (dir, cache) = new();
+        let entry = cache
+            .insert("key", |dir| {
+                std::fs::write(dir.join("a.R"), "a <- 1")?;
+                std::fs::write(dir.join("b.R"), "b <- 2")?;
+                std::fs::create_dir(dir.join("nested"))?;
+                Ok(true)
+            })
+            .unwrap()
+            .unwrap();
+
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        link_files(&entry, &target).unwrap();
+
+        assert_eq!(file_names(&target), vec!["a.R", "b.R"]);
+        assert_eq!(
+            std::fs::read_to_string(target.join("a.R")).unwrap(),
+            "a <- 1"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let source = std::fs::metadata(entry.join("a.R")).unwrap();
+            let linked = std::fs::metadata(target.join("a.R")).unwrap();
+            assert_eq!(linked.ino(), source.ino());
+        }
+    }
+
+    #[test]
+    fn test_link_files_copies_when_linking_fails() {
+        let dir = TempDir::new().unwrap();
+        let source = dir.path().join("source");
+        let target = dir.path().join("target");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(source.join("a.R"), "a <- 1").unwrap();
+
+        let unsupported = |_: &Path, _: &Path| Err(std::io::ErrorKind::Unsupported.into());
+        link_files_with(&source, &target, unsupported).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(target.join("a.R")).unwrap(),
+            "a <- 1"
+        );
+        std::fs::write(source.join("a.R"), "a <- 2").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(target.join("a.R")).unwrap(),
+            "a <- 1"
+        );
+    }
+
+    #[test]
+    fn test_link_files_from_missing_directory_leaves_target_empty() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+
+        link_files(&dir.path().join("missing"), &target).unwrap();
+
+        assert_eq!(file_names(&target), Vec::<String>::new());
     }
 }

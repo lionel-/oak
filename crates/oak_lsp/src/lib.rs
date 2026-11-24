@@ -7,7 +7,8 @@
 //!   [`config`]).
 //! - Background diagnostics scheduling ([`analysis`]).
 //! - Workspace and library scan scheduling in the main loop, source fetching
-//!   ([`sources`]), package facts from R subprocesses ([`sidecar`]), and R library
+//!   ([`sources`]), package facts from R subprocesses ([`sidecar`]), separate
+//!   source and stub paths per installed copy (`install_cache`), and R library
 //!   resolution ([`environments`]).
 //! - Shared request handlers that do not require an embedded R session
 //!   ([`handlers`]).
@@ -51,6 +52,7 @@ pub mod handlers;
 pub mod harness;
 pub mod help;
 pub mod help_handlers;
+mod install_cache;
 mod io_pool;
 pub mod main_loop;
 mod markdown;

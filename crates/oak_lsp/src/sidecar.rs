@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use anyhow::Context;
 use oak_db::Db;
 use oak_db::FileRevision;
 use oak_db::OakDatabase;
@@ -22,6 +23,8 @@ use oak_sidecar::lazy_data;
 use oak_sidecar::primitives::PrimitivesCache;
 use stdext::result::ResultExt;
 
+use crate::install_cache::install_dir;
+use crate::install_cache::InstallCache;
 use crate::io_pool::IoPool;
 use crate::main_loop::CoreEvent;
 use crate::main_loop::CoreSender;
@@ -34,22 +37,42 @@ pub trait SidecarHandler: Send + Sync {
 }
 
 /// Uses the local R to compute package facts. Primitive stubs are cached on
-/// disk for [`Package::files()`]. Lazy data indexes for all packages in the
+/// disk for [`Package::files()`]. Each `base` install ingests stubs from its
+/// own [`InstallCache`] entry. Lazy data indexes for all packages in the
 /// request are read in a single R process.
 pub struct OakSidecarHandler {
     r: PathBuf,
     primitives: PrimitivesCache,
+
+    /// If the install cache fails to open, omit primitive stubs. Lazy data
+    /// reads do not need the cache.
+    installs: Option<InstallCache>,
 }
 
 impl OakSidecarHandler {
     pub(crate) fn new(r: PathBuf) -> anyhow::Result<Self> {
         let primitives = PrimitivesCache::open(r.clone())?;
-        Ok(Self { r, primitives })
+        let installs = InstallCache::open()
+            .context("Can't open the install cache, primitive stubs are disabled")
+            .log_err();
+        Ok(Self {
+            r,
+            primitives,
+            installs,
+        })
     }
 
+    /// Build the handler with every cache rooted under `root`, so tests don't
+    /// touch the real on-disk cache.
     #[cfg(any(test, feature = "testing"))]
-    pub fn with_primitives(r: PathBuf, primitives: PrimitivesCache) -> Self {
-        Self { r, primitives }
+    pub fn new_in(root: &std::path::Path, r: PathBuf) -> anyhow::Result<Self> {
+        let primitives = PrimitivesCache::open_in(root.join("primitives"), r.clone())?;
+        let installs = InstallCache::open_in(root.join("install"))?;
+        Ok(Self {
+            r,
+            primitives,
+            installs: Some(installs),
+        })
     }
 }
 
@@ -80,13 +103,16 @@ impl SidecarHandler for OakSidecarHandler {
 
 impl OakSidecarHandler {
     /// Find cached primitive stubs for `base`'s version and `Built:`,
-    /// generating them with the local R if needed. `None` for other packages.
+    /// generating them with the local R if needed. Return the per-install
+    /// directory, or `None` for packages other than `base`.
     fn primitive_stubs(&self, package: &SidecarPackage) -> Option<PathBuf> {
         let base = package.base.as_ref()?;
-        if let Some(directory) = self.primitives.get(&base.version, &base.built) {
-            return Some(directory);
-        }
-        self.primitives.insert(&base.version, &base.built)
+        let installs = self.installs.as_ref()?;
+        let shared = match self.primitives.get(&base.version, &base.built) {
+            Some(directory) => directory,
+            None => self.primitives.insert(&base.version, &base.built)?,
+        };
+        installs.entry(&base.install_dir, &shared)
     }
 
     /// Returns one entry per requested `Rdata.rds`, in request order.
@@ -131,11 +157,13 @@ pub struct SidecarPackage {
     lazy_data: Option<PathBuf>,
 }
 
-/// `base`'s `DESCRIPTION` fields, which key its cached primitive stubs.
+/// The build fields select shared primitive stubs. The install directory
+/// keeps the paths ingested by each `base` copy distinct.
 #[derive(Debug, Clone)]
 struct BaseBuild {
     version: String,
     built: String,
+    install_dir: PathBuf,
 }
 
 #[derive(Debug)]
@@ -432,7 +460,8 @@ impl SidecarPackage {
 
 impl BaseBuild {
     /// A missing version or `Built:` field is an error, because both fields
-    /// are required for the primitive-stub cache key.
+    /// are required for the primitive-stub cache key. A virtual `DESCRIPTION`
+    /// also fails because it cannot identify an install directory.
     fn from_package(db: &dyn Db, package: Package) -> anyhow::Result<Self> {
         let name = package.name(db);
 
@@ -448,6 +477,12 @@ impl BaseBuild {
             ));
         };
 
-        Ok(Self { version, built })
+        let install_dir = install_dir(db, package)?;
+
+        Ok(Self {
+            version,
+            built,
+            install_dir,
+        })
     }
 }
