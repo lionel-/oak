@@ -28,9 +28,9 @@ pub struct LibraryReadiness<'db> {
     pub environment: Environment,
     /// The selected environment's library roots from its last successful
     /// resolution, in `.libPaths()` lookup order. They gate semantic checks:
-    /// `None` means unresolved, so hosts run syntax-only checks. They do not
-    /// limit package lookup, which searches the merged `LibraryRoots` of every
-    /// environment (`SourceDb::package_by_name()`).
+    /// `None` means unresolved, so hosts run syntax-only checks.
+    /// [`Environment::package_by_name()`] reads the same libraries via
+    /// [`Environment::status()`], without depending on `pending`.
     /// `Some` permits semantic checks even when the slice is empty, as it is
     /// for a newly created default environment until the host resets it.
     /// A failed or pending rerun retains the roots from the last success.

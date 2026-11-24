@@ -3,6 +3,7 @@ mod cycle_results;
 mod db;
 mod diagnostic_render;
 mod environment;
+mod environment_packages;
 mod file;
 mod file_bindings;
 mod file_cursor_scope;

@@ -129,22 +129,27 @@ fn sourcing_context_conflict_clauses<'db>(
     usage: CalleeUsage,
 ) -> Vec<String> {
     let callee_text = name.text(db);
-    contexts
-        .iter()
-        .filter(|(_, layers)| {
-            !same_effect(
-                resolve_usage(db, layers, callee_text.as_str(), usage),
-                standalone_effect,
-            )
-        })
-        .map(|(sourcing, layers)| {
-            format!(
-                "to {resolution} when sourced by `{sourcing}`",
-                resolution = describe_resolution(db, layers, name),
-                sourcing = file_name(db, *sourcing),
-            )
-        })
-        .collect()
+    let mut clauses: Vec<String> = Vec::new();
+    let differing = contexts.iter().filter(|(_, layers)| {
+        !same_effect(
+            resolve_usage(db, layers, callee_text.as_str(), usage),
+            standalone_effect,
+        )
+    });
+    for (sourcing, layers) in differing {
+        let clause = format!(
+            "to {resolution} when sourced by `{sourcing}`",
+            resolution = describe_resolution(db, layers, name),
+            sourcing = file_name(db, *sourcing),
+        );
+        // A sourcing file run under several search-path tails contributes one
+        // context per tail. Contexts that differ only in a tail the callee
+        // doesn't reach describe the same resolution.
+        if !clauses.contains(&clause) {
+            clauses.push(clause);
+        }
+    }
+    clauses
 }
 
 fn join_clauses(clauses: &[String]) -> String {

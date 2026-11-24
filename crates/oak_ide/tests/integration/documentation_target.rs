@@ -790,7 +790,11 @@ fn test_library_paths_are_none_while_the_environment_is_unresolved() {
     let file = upsert(&mut db, "test.R", "pkg::f()\n");
 
     let target = lookup(&db, file, "pkg::f").target.unwrap();
-    assert_eq!(target.library_paths(&db), Some(Vec::new()));
+    let library = FilePath::from_url(&lib_url("pkg"));
+    assert_eq!(
+        target.library_paths(&db),
+        Some(vec![library.as_path().unwrap().to_path_buf()])
+    );
 
     // The target reads its environment's paths when asked, so a target
     // computed while resolved sees the environment become unresolved.

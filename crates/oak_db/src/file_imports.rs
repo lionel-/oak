@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::iter;
 use std::slice;
 
 use biome_rowan::TextSize;
@@ -20,6 +21,7 @@ use crate::load_context::SearchPathTail;
 use crate::recovery::record;
 use crate::recovery::Recovery;
 use crate::Db;
+use crate::Environment;
 use crate::File;
 use crate::Package;
 use crate::SourceDb;
@@ -49,7 +51,7 @@ pub enum ImportLayer {
     Import(Package),
     /// A search-path package, attached by `library()`, `require()`, or by
     /// default. Exposes exports and lazy data names. [`File::imports()`]
-    /// omits packages absent from the database.
+    /// omits packages absent from the environment that resolves them.
     Package(Package),
 }
 
@@ -129,18 +131,30 @@ impl CrossFileLayers {
         db: &dyn SourceDb,
         own: &'a [ImportLayer],
     ) -> impl Iterator<Item = ImportLayer> + 'a {
-        self.lookup_order_with_coverage(db, own, &NO_PARTIAL_LAYERS)
+        self.lookup_order_with_tail(db, own, self.tail)
+    }
+
+    /// [`Self::lookup_order()`], ending in `tail` instead of `self.tail`.
+    fn lookup_order_with_tail<'a>(
+        &'a self,
+        db: &dyn SourceDb,
+        own: &'a [ImportLayer],
+        tail: SearchPathTail,
+    ) -> impl Iterator<Item = ImportLayer> + 'a {
+        self.lookup_order_with_coverage(db, own, &NO_PARTIAL_LAYERS, tail)
             .map(|(layer, _)| layer)
     }
 
-    /// [`Self::lookup_order()`], pairing each layer with whether every merged
-    /// `source()` call sees it. `partial` indexes into `enclosing` and
-    /// `attaches`; the file's own attaches and the tail are always covered.
+    /// [`Self::lookup_order_with_tail()`], pairing each layer with whether
+    /// every merged `source()` call sees it. `partial` indexes into
+    /// `enclosing` and `attaches`; the file's own attaches and the tail are
+    /// always covered.
     fn lookup_order_with_coverage<'a>(
         &'a self,
         db: &dyn SourceDb,
         own: &'a [ImportLayer],
         partial: &'a PartialLayers,
+        tail: SearchPathTail,
     ) -> impl Iterator<Item = (ImportLayer, bool)> + 'a {
         let covered = |partial: &'a [usize]| {
             move |(position, layer): (usize, &ImportLayer)| {
@@ -158,7 +172,7 @@ impl CrossFileLayers {
                     .enumerate()
                     .map(covered(&partial.attaches)),
             )
-            .chain(self.tail.layers(db).into_iter().map(|layer| (layer, true)))
+            .chain(tail.layers(db).into_iter().map(|layer| (layer, true)))
     }
 }
 
@@ -172,8 +186,8 @@ static NO_PARTIAL_LAYERS: PartialLayers = PartialLayers {
 impl SearchPathTail {
     fn layers(self, db: &dyn SourceDb) -> Vec<ImportLayer> {
         match self {
-            SearchPathTail::Base => base_layer(db).into_iter().collect(),
-            SearchPathTail::Default => default_search_path_layers(db),
+            SearchPathTail::Base(environment) => base_layer(db, environment).into_iter().collect(),
+            SearchPathTail::Default(environment) => default_search_path_layers(db, environment),
         }
     }
 }
@@ -287,11 +301,26 @@ impl AttachView<'_> {
 pub(crate) struct InheritedLayers {
     pub file: File,
     pub layers: CrossFileLayers,
+    /// Search-path tails of the files that source `file`, transitively,
+    /// deduplicated and excluding `layers.tail`. `layers.tail` is `file`'s
+    /// own. Grandparent layers are merged into `layers`, but each tail
+    /// expands in its own environment, so every tail is a separate lookup
+    /// context (see [`InheritedLayers::tails()`]).
+    pub outer_tails: Vec<SearchPathTail>,
     /// Layers not known to be visible at every `source()` call in `file`.
     /// [`File::suppliers_at()`] uses these to keep later suppliers in the report.
     /// Definition lookup ignores them and treats merged layers as visible at
     /// every call, so a later attach can mask an earlier one.
     pub partial: PartialLayers,
+}
+
+impl InheritedLayers {
+    /// The tails of the contexts `file` runs in: standalone, then under each
+    /// distinct tail of the files that source it. A helper sourced from two
+    /// environments passes both tails on to the files it sources.
+    fn tails(&self) -> impl Iterator<Item = SearchPathTail> + '_ {
+        iter::once(self.layers.tail).chain(self.outer_tails.iter().copied())
+    }
 }
 
 /// Indices into [`CrossFileLayers::enclosing`] and
@@ -456,11 +485,13 @@ impl File {
         }
 
         // `LoadKind::Namespace` excludes source-site inheritance, leaving only
-        // contexts with the default session search path.
+        // contexts with the default session search path. The flattened view
+        // expands one tail in this file's environment. Only per-context lookups
+        // can keep each sourcing file's tail separate.
         CrossFileLayers {
             enclosing,
             attaches,
-            tail: SearchPathTail::Default,
+            tail: self.cross_file_layers(db, view).layers.tail,
             recovered_source_cycle: false,
         }
     }
@@ -487,7 +518,8 @@ impl File {
     }
 
     /// One lookup-ordered alternative per file that sources this file (see
-    /// [`File::inherited_layers`]), excluding the loader's own environment.
+    /// [`File::inherited_layers`]) and per search-path tail it runs under
+    /// ([`InheritedLayers::tails()`]), excluding the loader's own environment.
     ///
     /// The alternatives are resolved independently, not as a priority order.
     /// Symbols resolve in each and are returned as a union of results.
@@ -517,8 +549,8 @@ impl File {
         db: &dyn Db,
         view: ImportView<'_>,
     ) -> Vec<Vec<ImportLayer>> {
-        self.map_sourcing_contexts(db, view, |site, own| {
-            site.layers.lookup_order(db, own).collect()
+        self.map_sourcing_contexts(db, view, |site, tail, own| {
+            site.layers.lookup_order_with_tail(db, own, tail).collect()
         })
     }
 
@@ -531,35 +563,42 @@ impl File {
         offset: TextSize,
     ) -> Vec<(File, Vec<(ImportLayer, bool)>)> {
         let view = ImportView::at(db, self, &offset);
-        self.map_sourcing_contexts(db, view, |site, own| {
+        self.map_sourcing_contexts(db, view, |site, tail, own| {
             let layers = site
                 .layers
-                .lookup_order_with_coverage(db, own, &site.partial)
+                .lookup_order_with_coverage(db, own, &site.partial, tail)
                 .collect();
             (site.file, layers)
         })
     }
 
-    /// Map each sourcing context of `view`, passing this file's own attaches,
-    /// which every context splices into its lookup order. The attaches are
-    /// read only when some file sources this one.
+    /// Map each sourcing context of `view`, one per sourcing file and tail,
+    /// passing this file's own attaches, which every context splices into its
+    /// lookup order. The attaches are read only when some file sources this
+    /// one.
     fn map_sourcing_contexts<T>(
         self,
         db: &dyn Db,
         view: ImportView<'_>,
-        map: impl Fn(&InheritedLayers, &[ImportLayer]) -> T,
+        map: impl Fn(&InheritedLayers, SearchPathTail, &[ImportLayer]) -> T,
     ) -> Vec<T> {
         let inherited = self.inherited_layers(db, view.collation);
         if inherited.is_empty() {
             return Vec::new();
         }
         let own = self.attach_layers(db, view.attaches);
-        inherited.iter().map(|site| map(site, &own)).collect()
+        inherited
+            .iter()
+            .flat_map(|site| site.tails().map(move |tail| (site, tail)))
+            .map(|(site, tail)| map(site, tail, &own))
+            .collect()
     }
 
     /// Returns one import chain for each inherited sourcing context, paired with
-    /// its direct sourcing file. It excludes this file's own context because
-    /// callers compare each inherited chain with [`File::standalone_imports()`].
+    /// its direct sourcing file. A sourcing file run under several search-path
+    /// tails yields one chain per tail. It excludes this file's own context
+    /// because callers compare each inherited chain with
+    /// [`File::standalone_imports()`].
     ///
     /// Not tracked. [`File::diagnostics()`] already reads the `no_eq` semantic
     /// index, so this query cannot add a tracked cache boundary.
@@ -570,7 +609,11 @@ impl File {
         let own = self.attach_layers(db, AttachView::Anywhere);
         self.inherited_layers(db, CollationView::Deferred)
             .iter()
-            .map(|site| (site.file, site.layers.lookup_order(db, &own).collect()))
+            .flat_map(|site| site.tails().map(move |tail| (site, tail)))
+            .map(|(site, tail)| {
+                let layers = site.layers.lookup_order_with_tail(db, &own, tail);
+                (site.file, layers.collect())
+            })
             .collect()
     }
 
@@ -626,12 +669,15 @@ impl File {
     /// in LIFO order (latest-attached first), narrowed to what `view` admits.
     /// Reads the file's own semantic index.
     ///
-    /// An attach to a package absent from every root is dropped (no entity).
+    /// Omit attachments whose packages are not found in the file's own
+    /// environment ([`File::package_by_name()`]).
     fn attach_layers(self, db: &dyn Db, view: AttachView<'_>) -> Vec<ImportLayer> {
         let index = self.semantic_index(db);
         attach_calls(index)
             .filter(|(call, _, region)| view.sees(index, call, region))
-            .filter_map(|(_, package, _)| db.package_by_name(package).map(ImportLayer::Package))
+            .filter_map(|(_, package, _)| {
+                self.package_by_name(db, package).map(ImportLayer::Package)
+            })
             .collect()
     }
 
@@ -647,7 +693,7 @@ impl File {
         attach_calls(index)
             .filter(|(call, _, region)| view.sees(index, call, region))
             .filter_map(|(call, package, region)| {
-                let layer = ImportLayer::Package(db.package_by_name(package)?);
+                let layer = ImportLayer::Package(self.package_by_name(db, package)?);
                 let every = offsets.iter().all(|&offset| region.contains(call, offset));
                 Some((layer, every))
             })
@@ -679,7 +725,7 @@ impl File {
             .filter(|member| *member != self)
             .collect();
         let layers = &mut file_layers.layers;
-        let mut attaches = predecessor_attach_layers(db, &visible_files);
+        let mut attaches = predecessor_attach_layers(db, layers.tail.environment(), &visible_files);
         attaches.append(&mut layers.attaches);
         layers.attaches = attaches;
         file_layers
@@ -829,14 +875,23 @@ fn build_inherited_layers(
     );
     attaches.extend(own_cross.layers.attaches.iter().cloned());
 
+    let tail = own_cross.layers.tail;
+    let mut outer_tails: Vec<SearchPathTail> = Vec::new();
+    for outer in grandparents.iter().flat_map(InheritedLayers::tails) {
+        if outer != tail && !outer_tails.contains(&outer) {
+            outer_tails.push(outer);
+        }
+    }
+
     InheritedLayers {
         file: source_site,
         layers: CrossFileLayers {
             enclosing,
             attaches,
-            tail: own_cross.layers.tail,
+            tail,
             recovered_source_cycle: false,
         },
+        outer_tails,
         partial,
     }
 }
@@ -931,6 +986,9 @@ fn attach_calls(
 /// and NAMESPACE imports rank above the file's attaches, and loader-provided
 /// search-path layers rank below them. Predecessor attaches are added only by
 /// the normal query, because reading them can re-enter semantic analysis.
+///
+/// Keep the context's [`LoadKind::environment()`] in the tail so lookup
+/// can expand the tail against the same libraries later.
 pub(crate) fn lower_load_context(
     db: &dyn SourceDb,
     file: File,
@@ -943,16 +1001,22 @@ pub(crate) fn lower_load_context(
         loader: _,
     } = context;
 
+    let environment = kind.environment(db, file);
+
     let mut enclosing = Vec::new();
     if let LoadKind::Namespace(package) = kind {
         let namespace = package.namespace(db);
         extend_with_namespace_imports(*package, namespace, &mut enclosing);
-        extend_with_namespace_package_imports(db, namespace, &mut enclosing);
+        extend_with_namespace_package_imports(db, *package, namespace, &mut enclosing);
     }
 
     let attaches = implicit_attaches
         .iter()
-        .filter_map(|name| db.package_by_name(name).map(ImportLayer::Package))
+        .filter_map(|name| {
+            environment
+                .package_by_name(db, name)
+                .map(ImportLayer::Package)
+        })
         .collect();
 
     FileLoadLayers {
@@ -961,7 +1025,7 @@ pub(crate) fn lower_load_context(
         layers: CrossFileLayers {
             enclosing,
             attaches,
-            tail: kind.search_path_tail(),
+            tail: kind.search_path_tail(environment),
             recovered_source_cycle: false,
         },
     }
@@ -970,8 +1034,13 @@ pub(crate) fn lower_load_context(
 /// The search-path attaches contributed by a set of load-order files, latest
 /// file first (the slice is already LIFO), each file's own attaches latest
 /// first. Reads each file's `attached_packages`, never the caller's own index.
-/// An attach to a package absent from every root is dropped (no entity).
-fn predecessor_attach_layers(db: &dyn Db, files: &[File]) -> Vec<ImportLayer> {
+/// Resolve the attaches in the loader context's `environment`, not each
+/// predecessor's own environment. Omit packages not found there.
+fn predecessor_attach_layers(
+    db: &dyn Db,
+    environment: Environment,
+    files: &[File],
+) -> Vec<ImportLayer> {
     // Warm the indices in forward load order before the LIFO pass below.
     // `files` is LIFO (latest predecessor first). Reading attaches in LIFO
     // order demands the latest predecessor's index first, which recursively
@@ -985,10 +1054,11 @@ fn predecessor_attach_layers(db: &dyn Db, files: &[File]) -> Vec<ImportLayer> {
     files
         .iter()
         .flat_map(|file| {
-            file.attached_packages(db)
-                .iter()
-                .rev()
-                .filter_map(|name| db.package_by_name(name.text(db)).map(ImportLayer::Package))
+            file.attached_packages(db).iter().rev().filter_map(|name| {
+                environment
+                    .package_by_name(db, name.text(db))
+                    .map(ImportLayer::Package)
+            })
         })
         .collect()
 }
@@ -1005,30 +1075,39 @@ fn extend_with_namespace_imports(
     layers.push(ImportLayer::From(package));
 }
 
-/// Missing packages do not contribute a NAMESPACE `import(pkg)` layer.
+/// A missing `import(pkg)` source adds no layer, unlike `importFrom()`,
+/// which names a binding even when its source package is unknown.
 fn extend_with_namespace_package_imports(
     db: &dyn SourceDb,
+    package: Package,
     namespace: &Namespace,
     layers: &mut Vec<ImportLayer>,
 ) {
     for pkg_name in &namespace.package_imports {
-        if let Some(pkg) = db.package_by_name(pkg_name) {
+        if let Some(pkg) = package.dependency(db, pkg_name) {
             layers.push(ImportLayer::Import(pkg));
         }
     }
 }
 
-/// `base`, always the last thing R searches. `None` when it isn't scanned into
-/// any root (the R system library is normally on `.libPaths()`, so it is).
-fn base_layer(db: &dyn SourceDb) -> Option<ImportLayer> {
-    db.package_by_name("base").map(ImportLayer::Package)
+/// `base`, always the last thing R searches. `None` when `environment` has no
+/// `base` (the R system library is normally on `.libPaths()`, so it does once
+/// the environment resolves).
+fn base_layer(db: &dyn SourceDb, environment: Environment) -> Option<ImportLayer> {
+    environment
+        .package_by_name(db, "base")
+        .map(ImportLayer::Package)
 }
 
 /// The default startup search path as `Package` layers, `stats` first through
-/// `base` last. Packages absent from every root drop out.
-fn default_search_path_layers(db: &dyn SourceDb) -> Vec<ImportLayer> {
+/// `base` last in lookup order. Omit packages not found in `environment`.
+fn default_search_path_layers(db: &dyn SourceDb, environment: Environment) -> Vec<ImportLayer> {
     crate::search::DEFAULT_SEARCH_PATH_PACKAGES
         .iter()
-        .filter_map(|name| db.package_by_name(name).map(ImportLayer::Package))
+        .filter_map(|name| {
+            environment
+                .package_by_name(db, name)
+                .map(ImportLayer::Package)
+        })
         .collect()
 }

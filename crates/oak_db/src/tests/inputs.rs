@@ -3,6 +3,7 @@ use salsa::Setter;
 use crate::file_reader::EmptyFileReader;
 use crate::test_path::file_path;
 use crate::tests::test_db::library_root;
+use crate::tests::test_db::set_library_roots;
 use crate::tests::test_db::workspace_root;
 use crate::Db;
 use crate::DbInputs;
@@ -65,7 +66,7 @@ fn test_package_by_name_finds_workspace_package() {
 fn test_package_by_name_falls_back_to_installed() {
     let mut db = OakDatabase::with_file_reader(EmptyFileReader);
     let (libpath, pkg) = make_installed_package(&mut db, "dplyr");
-    db.library_roots().set_roots(&mut db).to(vec![libpath]);
+    set_library_roots(&mut db, vec![libpath]);
 
     assert_eq!(db.package_by_name("dplyr"), Some(pkg));
 }
@@ -76,7 +77,7 @@ fn test_package_by_name_workspace_shadows_installed() {
     let (workspace, workspace_pkg) = make_workspace_package(&mut db, "rlang");
     let (libpath, _installed_pkg) = make_installed_package(&mut db, "rlang");
     db.workspace_roots().set_roots(&mut db).to(vec![workspace]);
-    db.library_roots().set_roots(&mut db).to(vec![libpath]);
+    set_library_roots(&mut db, vec![libpath]);
 
     assert_eq!(db.package_by_name("rlang"), Some(workspace_pkg));
 }

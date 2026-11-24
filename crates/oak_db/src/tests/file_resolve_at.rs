@@ -4,6 +4,7 @@ use salsa::Setter;
 use stdext::SortedVec;
 
 use crate::test_path::file_path;
+use crate::tests::test_db::set_library_roots;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
 use crate::DbInputs;
@@ -545,9 +546,11 @@ fn install_package(
     pkg.set_source_files(db, pkg_files);
     root.set_packages(db).to(vec![pkg]);
     match kind {
-        RootKind::Library => db.library_roots().set_roots(db).to(vec![root]),
-        RootKind::Workspace => db.workspace_roots().set_roots(db).to(vec![root]),
-    };
+        RootKind::Library => set_library_roots(db, vec![root]),
+        RootKind::Workspace => {
+            db.workspace_roots().set_roots(db).to(vec![root]);
+        },
+    }
     (root, pkg)
 }
 
@@ -1074,9 +1077,7 @@ fn install_two_library_packages(
         &format!("library/{}/R/a.R", second.0),
         &bindings(second.1),
     )]);
-    db.library_roots()
-        .set_roots(db)
-        .to(vec![first_root, second_root]);
+    set_library_roots(db, vec![first_root, second_root]);
 
     (first_pkg, second_pkg)
 }

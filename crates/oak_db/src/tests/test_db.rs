@@ -15,12 +15,14 @@ use camino::Utf8PathBuf;
 use oak_package_metadata::namespace::Namespace;
 use rustc_hash::FxHashMap;
 use salsa::plumbing::AsId;
+use salsa::Setter;
 
 use crate::test_path::file_path;
 use crate::Db;
 use crate::DbInputs;
 use crate::EditorBuffers;
 use crate::Environment;
+use crate::EnvironmentStatus;
 use crate::File;
 use crate::FileRevision;
 use crate::IdentityMap;
@@ -215,6 +217,16 @@ pub(super) fn workspace_root(db: &impl Db, path: &str) -> Root {
         vec![],
         vec![],
     )
+}
+
+/// Replace the merged library roots and list them all in the default
+/// environment, keeping `LibraryRoots` the union of the live environments'
+/// libraries as `oak_scan`'s environment writers would.
+pub(super) fn set_library_roots(db: &mut dyn Db, roots: Vec<Root>) {
+    db.default_environment()
+        .set_status(db)
+        .to(EnvironmentStatus::Resolved(roots.clone()));
+    db.library_roots().set_roots(db).to(roots);
 }
 
 /// Build a fresh empty `RootKind::Library` `Root` at `path`.

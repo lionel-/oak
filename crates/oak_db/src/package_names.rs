@@ -116,11 +116,7 @@ fn reexport_kind(
     name: &str,
     sources: &mut Vec<Package>,
 ) -> BindingKind {
-    let Some(source) = package
-        .imported_from(db)
-        .get(name)
-        .and_then(|source| db.package_by_name(source))
-    else {
+    let Some(source) = package.import_source(db, name) else {
         return BindingKind::Unknown;
     };
     for package in source.reexport_chain(db, name, NamespaceVisibility::Exported) {
@@ -146,7 +142,9 @@ fn reexport_kind(
 impl Package {
     /// The packages [`Package::resolve()`] may read for `name`, in resolution
     /// lookup order. The chain starts with this package and follows
-    /// `importFrom()` transitively, stopping before a package repeats.
+    /// `importFrom()` until a package would repeat. Each
+    /// [`Package::import_source()`] lookup uses the current importer's
+    /// environment, which can change from one hop to the next.
     ///
     /// With `Exported` visibility, each importing package must explicitly
     /// export `name` in its `NAMESPACE`. With `Internal` visibility, only the
@@ -179,11 +177,7 @@ impl Package {
             if !follows_imports && !current.export_status(db, name).follows_imports() {
                 break;
             }
-            let Some(next) = current
-                .imported_from(db)
-                .get(name)
-                .and_then(|next| db.package_by_name(next))
-            else {
+            let Some(next) = current.import_source(db, name) else {
                 break;
             };
             if chain.contains(&next) {

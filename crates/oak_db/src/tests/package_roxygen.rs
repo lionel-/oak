@@ -5,6 +5,7 @@ use salsa::Setter;
 
 use crate::file_reader::MapFileReader;
 use crate::test_path::file_path;
+use crate::tests::test_db::set_library_roots;
 use crate::DbInputs;
 use crate::FileRevision;
 use crate::OakDatabase;
@@ -70,7 +71,7 @@ fn register_roxygen2(db: &mut OakDatabase, root_path: FilePath, kind: RootKind) 
             db.workspace_roots().set_roots(db).to(vec![root]);
         },
         RootKind::Library => {
-            db.library_roots().set_roots(db).to(vec![root]);
+            set_library_roots(db, vec![root]);
         },
     }
     package

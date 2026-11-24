@@ -4,6 +4,7 @@ use aether_path::FilePath;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_db::DbInputs;
+use oak_db::EnvironmentStatus;
 use oak_db::File;
 use oak_db::FileRevision;
 use oak_db::OakDatabase;
@@ -242,10 +243,15 @@ fn install_pkg(
     );
     match kind {
         // Append rather than replace, so a test can install several library
-        // packages into the database.
+        // packages into the database. The default environment lists every
+        // library root, as `oak_scan`'s environment writers leave it, so
+        // package lookups in files' environments find them.
         RootKind::Library => {
             let mut roots = db.library_roots().roots(db).clone();
             roots.push(root);
+            db.default_environment()
+                .set_status(db)
+                .to(EnvironmentStatus::Resolved(roots.clone()));
             db.library_roots().set_roots(db).to(roots);
         },
         RootKind::Workspace => {

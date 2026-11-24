@@ -193,7 +193,7 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
     fn binding_package(&mut self, name: &str, attached: &[String]) -> Option<String> {
         let layers = self.db.cross_file_layers(self.file, CollationView::Eager);
         let source_db = self.db.as_source_db();
-        let own = own_attach_layers(source_db, attached);
+        let own = own_attach_layers(source_db, self.file, attached);
 
         let binding = layers
             .lookup_order(source_db, &own)
@@ -214,7 +214,8 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
     }
 
     fn package_exists(&mut self, package: &str) -> bool {
-        self.db.as_source_db().package_by_name(package).is_some()
+        let source_db = self.db.as_source_db();
+        self.file.package_by_name(source_db, package).is_some()
     }
 }
 
@@ -252,7 +253,7 @@ impl<'db> SalsaImportsResolver<'db> {
         // `attached` is the builder's flow-ordered set (latest last), so
         // eager/lazy flow-sensitivity is already applied; reverse it to LIFO so
         // a later attach shadows an earlier one.
-        let own = own_attach_layers(source_db, attached);
+        let own = own_attach_layers(source_db, self.file, attached);
 
         let binding = layers
             .lookup_order(source_db, &own)
@@ -271,7 +272,14 @@ impl<'db> SalsaImportsResolver<'db> {
         if self.indexes_base() {
             return None;
         }
-        let base = self.db.as_source_db().package_by_name("base")?;
+        // Check the same `base` copy that lookup uses for this search-path tail.
+        let environment = self
+            .db
+            .cross_file_layers(self.file, CollationView::Eager)
+            .layers
+            .tail
+            .environment();
+        let base = environment.package_by_name(self.db.as_source_db(), "base")?;
         self.db.base_binds(base, name).then(|| String::from("base"))
     }
 
@@ -285,11 +293,12 @@ impl<'db> SalsaImportsResolver<'db> {
 
 /// Later attachments shadow earlier ones. The builder supplies runtime order
 /// (latest last), while layer lookup needs the most recent attachment first.
-fn own_attach_layers(db: &dyn SourceDb, attached: &[String]) -> Vec<ImportLayer> {
+/// Look up packages in the file's environment, not the loader's.
+fn own_attach_layers(db: &dyn SourceDb, file: File, attached: &[String]) -> Vec<ImportLayer> {
     attached
         .iter()
         .rev()
-        .filter_map(|package| db.package_by_name(package).map(ImportLayer::Package))
+        .filter_map(|package| file.package_by_name(db, package).map(ImportLayer::Package))
         .collect()
 }
 
@@ -403,8 +412,8 @@ fn layer_binding<'db>(
         // package is unavailable or has no registered handlers for `name`.
         ImportLayer::From(importer) => {
             let source = importer.imported_from(source_db).get(name)?;
-            let handlers = source_db
-                .package_by_name(source)
+            let handlers = importer
+                .dependency(source_db, source)
                 .and_then(|package| package_handlers(source_db, package, name));
             Some(LayerBinding::Package {
                 package: source,

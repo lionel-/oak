@@ -35,7 +35,7 @@ pub struct Package {
     #[returns(ref)]
     pub description_path: FilePath,
     // TODO(salsa): Expose a tracked `name_interned(db) -> Name<'db>`
-    // method so `db.package_by_name()` and other lookups key on the
+    // method so `Environment::package_by_name()` and other lookups key on the
     // interned id rather than the string. Can't store `Name<'db>` on
     // `Package` directly because salsa inputs are lifetime-free.
     #[returns(ref)]
@@ -190,7 +190,8 @@ impl Package {
     ///
     /// A workspace package's files come from scans, and edits invalidate
     /// answers directly. It also shadows an installed package of the same
-    /// name ([`SourceDb::package_by_name()`]), so lookup doesn't read that copy.
+    /// name ([`crate::Environment::package_by_name()`]), so lookup doesn't
+    /// read that copy.
     pub fn is_installed(self, db: &dyn SourceDb) -> bool {
         db.root_by_package(self)
             .is_some_and(|root| root.kind(db) == RootKind::Library)
@@ -390,9 +391,10 @@ impl Package {
     /// directly instead of scanning [`Namespace::imports`].
     ///
     /// The value is the source package's name, not a resolved `Package`:
-    /// resolving through [`SourceDb::package_by_name`] depends on which roots are
-    /// live, and baking that in here would invalidate this index on every
-    /// root change. Call sites resolve the name themselves.
+    /// storing a resolved package would make this `NAMESPACE` index depend
+    /// on the importer's environment and its library name indexes. Callers
+    /// can use [`Package::import_source()`] to look up the source package
+    /// directly when they do not need the unresolved package name.
     #[salsa::tracked(returns(ref))]
     pub fn imported_from(self, db: &dyn SourceDb) -> FxHashMap<String, String> {
         self.namespace(db)

@@ -307,10 +307,15 @@ pub trait SourceDb: DbInputs {
     /// actually visited.
     fn file_by_path(&self, path: &FilePath) -> Option<File>;
 
-    /// Look up the `Package` named `name`, applying the following precedence:
+    /// Look up the `Package` named `name` across the merged libraries of every
+    /// environment, applying the following precedence:
     /// - Workspace packages shadow installed ones
     /// - Installed packages in an earlier root shadow later ones
     ///   (mirroring `.libPaths()`).
+    ///
+    /// Legacy entry point for callers outside `oak_db`. Analysis inside
+    /// `oak_db` uses [`Environment::package_by_name()`] with the environment
+    /// of the analyzed file or package.
     fn package_by_name(&self, name: &str) -> Option<Package>;
 
     /// Resolve the live `Root` that contains `pkg`, if any.
@@ -329,8 +334,10 @@ pub trait SourceDb: DbInputs {
     /// root. `root_by_file` applies the same rule at the file level.
     fn root_by_package(&self, pkg: Package) -> Option<Root>;
 
-    /// All live roots in lookup-precedence order: workspace folders first, then
-    /// library paths (mirroring R's `.libPaths()`), then the orphan bucket.
+    /// All live roots: workspace folders first, then the merged library paths
+    /// of every environment, then the orphan bucket. Path lookup and
+    /// membership read this order; package lookup searches one environment's
+    /// libraries instead ([`crate::Environment::package_by_name()`]).
     /// Salsa caches this list. Changes to `WorkspaceRoots.roots` or
     /// `LibraryRoots.roots` invalidate it.
     fn live_roots(&self) -> &[LiveRoot];
@@ -633,7 +640,7 @@ fn orphan_path_index(db: &dyn SourceDb) -> FxHashMap<FilePath, File> {
 /// Per-root name -> Package index. Same granularity as
 /// [`root_path_index`].
 #[salsa::tracked(returns(ref))]
-fn root_package_index(db: &dyn SourceDb, root: Root) -> FxHashMap<String, Package> {
+pub(crate) fn root_package_index(db: &dyn SourceDb, root: Root) -> FxHashMap<String, Package> {
     let mut map = FxHashMap::default();
     for &pkg in root.packages(db) {
         map.insert(pkg.name(db).clone(), pkg);

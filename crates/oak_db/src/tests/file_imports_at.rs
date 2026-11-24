@@ -4,6 +4,7 @@ use salsa::Setter;
 use crate::search::DEFAULT_SEARCH_PATH_PACKAGES;
 use crate::test_path::file_path;
 use crate::tests::test_db::library_root;
+use crate::tests::test_db::set_library_roots;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
 use crate::DbInputs;
@@ -55,7 +56,7 @@ fn install_packages(db: &mut TestDb, names: &[&str]) -> Vec<Package> {
         roots.push(root);
         packages.push(pkg);
     }
-    db.library_roots().set_roots(db).to(roots);
+    set_library_roots(db, roots);
     packages
 }
 

@@ -1,17 +1,20 @@
-use std::collections::BTreeSet;
-
 use rustc_hash::FxHashSet;
 
 use crate::file_imports::CollationView;
 use crate::load_context::load_context;
 use crate::workspace_files;
 use crate::Db;
+use crate::Environment;
 use crate::Package;
 use crate::RootKind;
 
 /// Packages that any workspace root depends on
 ///
-/// Returned sorted on package name and unique, maximizing backdating potential.
+/// Resolve each name in the requesting file's, loader's or package's
+/// environment. Keep distinct installed copies even if they share a name.
+///
+/// Sort unique packages by name, then `DESCRIPTION` path, so a change in
+/// request order alone leaves the query result unchanged.
 ///
 /// Unknown packages (not installed) are dropped, along with those that resolve to a
 /// workspace package (which is currently being worked on).
@@ -32,9 +35,7 @@ pub fn all_package_dependencies(db: &dyn Db) -> Vec<Package> {
     packages.extend(from_packages);
     packages.extend(from_search);
 
-    packages.sort_by_cached_key(|package| package.name(db));
-    packages.dedup_by_key(|package| package.name(db));
-
+    sort_packages(db, &mut packages);
     packages
 }
 
@@ -47,7 +48,8 @@ pub fn all_package_dependencies(db: &dyn Db) -> Vec<Package> {
 /// affect an answer's binding kinds. Fetch demand includes every re-export
 /// source of each demanded package, regardless of which names a caller reads.
 /// Following re-exports reads only `NAMESPACE` files, never the R sources of
-/// installed packages.
+/// installed packages. Each re-export source resolves in the environment of
+/// the package that imports it.
 ///
 /// Kept separate from [`all_package_dependencies()`] so
 /// [`crate::all_used_files()`] does not include files solely because their
@@ -57,7 +59,9 @@ pub fn all_package_dependencies(db: &dyn Db) -> Vec<Package> {
 /// does not call this query recursively, so these cycles need no Salsa cycle
 /// handler.
 ///
-/// Returns unique packages sorted by name.
+/// Returns unique packages sorted by name, then `DESCRIPTION` path. Two
+/// installed copies of one package are both kept, so each is fetched and each
+/// waits for its sources ([`Package::is_pending()`]).
 #[salsa::tracked(returns(ref))]
 pub fn package_fetch_demand(db: &dyn Db) -> Vec<Package> {
     let mut packages: Vec<Package> = all_package_dependencies(db).clone();
@@ -66,14 +70,16 @@ pub fn package_fetch_demand(db: &dyn Db) -> Vec<Package> {
     let mut next = 0;
     while let Some(&package) = packages.get(next) {
         next += 1;
-        for source in as_packages(reexport_source_names(db, package), db) {
+        let environment = package.environment(db);
+        let requests = reexport_source_names(db, package).map(|name| (environment, name));
+        for source in installed_packages(db, requests) {
             if seen.insert(source) {
                 packages.push(source);
             }
         }
     }
 
-    packages.sort_by_cached_key(|package| package.name(db));
+    sort_packages(db, &mut packages);
     packages
 }
 
@@ -89,26 +95,28 @@ fn reexport_source_names(db: &dyn Db, package: Package) -> impl Iterator<Item = 
         .map(String::as_str)
 }
 
-/// Packages used by files / scripts in any workspace root
+/// Packages explicitly used by workspace files, resolved in each file's
+/// environment.
 ///
 /// i.e. `library()` / `require()` / `::` / `:::`
 ///
-/// Returned sorted on package name and unique, maximizing backdating potential.
+/// For result ordering, see [`all_package_dependencies()`].
 #[salsa::tracked(returns(ref))]
 pub(crate) fn all_workspace_file_dependencies(db: &dyn Db) -> Vec<Package> {
     // It's likely that we will have a lot of duplicated package use across workspace
-    // files, so we use a BTreeSet to avoid having to sort and dedup a large vector
-    let mut names: BTreeSet<&str> = BTreeSet::new();
+    // files, so resolve each name only once per environment.
+    let mut requests: FxHashSet<(Environment, &str)> = FxHashSet::default();
 
     for &file in workspace_files(db) {
-        names.extend(
+        let environment = file.environment(db);
+        requests.extend(
             file.used_packages(db)
                 .iter()
-                .map(|name| name.text(db).as_str()),
+                .map(|name| (environment, name.text(db).as_str())),
         );
     }
 
-    as_packages(names, db)
+    installed_packages(db, requests)
 }
 
 /// Packages implicitly attached by loaders, including `shiny` for apps and
@@ -120,43 +128,55 @@ pub(crate) fn all_workspace_file_dependencies(db: &dyn Db) -> Vec<Package> {
 /// Loader detection reads paths, directory listings, and `source_text()` rather
 /// than semantic indexes, so it cannot cycle through index construction.
 ///
-/// Returned sorted on package name and unique, maximizing backdating potential.
+/// Resolve these packages in the same loader environment as
+/// [`File::imports()`](crate::File::imports()). For result ordering, see
+/// [`all_package_dependencies()`].
 #[salsa::tracked(returns(ref))]
 pub(crate) fn all_workspace_loader_dependencies(db: &dyn Db) -> Vec<Package> {
-    let mut names: BTreeSet<&'static str> = BTreeSet::new();
+    let mut requests: FxHashSet<(Environment, &'static str)> = FxHashSet::default();
 
     for &file in workspace_files(db) {
-        names.extend(load_context(db, file, CollationView::Deferred).implicit_attaches);
+        let context = load_context(db, file, CollationView::Deferred);
+        if context.implicit_attaches.is_empty() {
+            continue;
+        }
+        let environment = context.kind.environment(db, file);
+        requests.extend(
+            context
+                .implicit_attaches
+                .into_iter()
+                .map(|name| (environment, name)),
+        );
     }
 
-    as_packages(names, db)
+    installed_packages(db, requests)
 }
 
 /// Packages used by any workspace package's `DESCRIPTION` file
 ///
 /// We take `Depends` and `Imports`, but not `Suggests`, as `Suggests` will
-/// instead be referenced by `::` elsewhere as required
+/// instead be referenced by `::` elsewhere as required. Each name resolves in
+/// the package's environment ([`Package::environment()`]).
 ///
-/// Returned sorted on package name and unique, maximizing backdating potential.
+/// For result ordering, see [`all_package_dependencies()`].
 #[salsa::tracked(returns(ref))]
 pub(crate) fn all_workspace_package_dependencies(db: &dyn Db) -> Vec<Package> {
     // We aren't expecting there to be many duplicates here (probably none for single
     // package workspaces), so a simple Vec is fine
-    let mut names = Vec::new();
+    let mut requests: Vec<(Environment, &str)> = Vec::new();
 
     for root in db.workspace_roots().roots(db).iter() {
         for &package in root.packages(db) {
-            if let Some(description) = package.description(db) {
-                names.extend(description.depends.iter().map(String::as_str));
-                names.extend(description.imports.iter().map(String::as_str));
-            }
+            let Some(description) = package.description(db) else {
+                continue;
+            };
+            let environment = package.environment(db);
+            let names = description.depends.iter().chain(&description.imports);
+            requests.extend(names.map(|name| (environment, name.as_str())));
         }
     }
 
-    names.sort();
-    names.dedup();
-
-    as_packages(names, db)
+    installed_packages(db, requests)
 }
 
 /// Packages implicitly used by a workspace via R's default search path
@@ -170,21 +190,37 @@ pub(crate) fn all_workspace_package_dependencies(db: &dyn Db) -> Vec<Package> {
 ///   it doesn't affect package diagnostics, so it's okay to over approximate for
 ///   simplicity.
 ///
-/// These are effectively static, so we don't need to sort them by name at this point
+/// Resolve these names in the default environment and every live workspace
+/// environment because any of them can run a workspace script.
+///
+/// For result ordering, see [`all_package_dependencies()`].
 #[salsa::tracked(returns(ref))]
 pub(crate) fn default_search_path_packages(db: &dyn Db) -> Vec<Package> {
-    as_packages(crate::search::DEFAULT_SEARCH_PATH_PACKAGES, db)
+    let mut environments = vec![db.default_environment()];
+    environments.extend(db.workspace_environments().environments(db));
+
+    let requests = environments.into_iter().flat_map(|environment| {
+        crate::search::DEFAULT_SEARCH_PATH_PACKAGES
+            .into_iter()
+            .map(move |name| (environment, name))
+    });
+    installed_packages(db, requests)
 }
 
-/// Converts an iterable of `names` into their corresponding `Package`s, throwing out:
+/// Resolves each `(environment, name)` request to its `Package`, throwing out:
 /// - Non-installed packages (untracked by the db)
 /// - Workspace packages (actively being worked on by the user, so `R/` is present
 ///   already)
-fn as_packages<'a>(names: impl IntoIterator<Item = &'a str>, db: &dyn Db) -> Vec<Package> {
+///
+/// Returned unique and sorted, see [`sort_packages()`].
+fn installed_packages<'a>(
+    db: &dyn Db,
+    requests: impl IntoIterator<Item = (Environment, &'a str)>,
+) -> Vec<Package> {
     let mut packages = Vec::new();
 
-    for name in names {
-        let Some(package) = db.package_by_name(name) else {
+    for (environment, name) in requests {
+        let Some(package) = environment.package_by_name(db, name) else {
             continue;
         };
         let Some(root) = db.root_by_package(package) else {
@@ -196,5 +232,18 @@ fn as_packages<'a>(names: impl IntoIterator<Item = &'a str>, db: &dyn Db) -> Vec
         packages.push(package);
     }
 
+    sort_packages(db, &mut packages);
     packages
+}
+
+/// Break ties between copies of the same package by `DESCRIPTION` path
+/// so the result does not depend on which environment requested them first.
+fn sort_packages(db: &dyn Db, packages: &mut Vec<Package>) {
+    packages.sort_by_cached_key(|package| {
+        (
+            package.name(db).as_str(),
+            package.description_path(db).to_string(),
+        )
+    });
+    packages.dedup();
 }

@@ -11,6 +11,7 @@ use camino::Utf8Path;
 use crate::db::notebook_by_cell;
 use crate::directory::collation_basename_key;
 use crate::file_imports::CollationView;
+use crate::Environment;
 use crate::File;
 use crate::Package;
 use crate::SourceDb;
@@ -24,8 +25,8 @@ pub(crate) struct LoadContext {
 
     pub environments: EnvironmentChain,
 
-    /// Packages attached by the loader, omitting packages unavailable in every
-    /// root during lowering.
+    /// Names of packages the loader attaches. Lowering omits names not found
+    /// in the loader's [`LoadKind::environment()`].
     pub implicit_attaches: Vec<&'static str>,
 
     /// Which loader produced this context. Resolution ignores it; diagnostics
@@ -102,20 +103,44 @@ impl LoadKind {
         matches!(self, LoadKind::Namespace(_))
     }
 
-    pub fn search_path_tail(self) -> SearchPathTail {
+    /// Resolve loader-supplied packages in the package's environment for a
+    /// namespace context, or the file's environment for a session context.
+    /// A `testthat` file in a nested environment still sees the same `NAMESPACE`
+    /// imports as the package's `R/` files. Use
+    /// [`File::loader_package_by_name()`] to look up a package for this context
+    /// from a file alone.
+    pub fn environment(self, db: &dyn SourceDb, file: File) -> Environment {
         match self {
-            LoadKind::Namespace(_) => SearchPathTail::Base,
-            LoadKind::Session => SearchPathTail::Default,
+            LoadKind::Namespace(package) => package.environment(db),
+            LoadKind::Session => file.environment(db),
+        }
+    }
+
+    pub fn search_path_tail(self, environment: Environment) -> SearchPathTail {
+        match self {
+            LoadKind::Namespace(_) => SearchPathTail::Base(environment),
+            LoadKind::Session => SearchPathTail::Default(environment),
         }
     }
 }
 
+/// The last part of R's search path and the environment used to resolve
+/// its packages. When two files source the same helper, each context
+/// keeps its sourcing file's tail and resolves it in that environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SearchPathTail {
     /// Only `base`. Package dependencies are supplied by the NAMESPACE.
-    Base,
+    Base(Environment),
 
-    Default,
+    Default(Environment),
+}
+
+impl SearchPathTail {
+    pub(crate) fn environment(self) -> Environment {
+        match self {
+            SearchPathTail::Base(environment) | SearchPathTail::Default(environment) => environment,
+        }
+    }
 }
 
 /// Selects the first matching loader. Classifications overlap, so notebook

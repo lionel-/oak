@@ -51,7 +51,7 @@ pub struct VisibleName<'db> {
     ///   patterns but no fetched sources ([`Package::source_files()`]), so
     ///   whether it binds the name is unknown.
     /// - A NAMESPACE `importFrom()` entry for the name from a package absent
-    ///   from every root. It binds the name, but to nothing the database can
+    ///   from the importer's environment. It binds the name, but to nothing the database can
     ///   list.
     ///
     /// Always false when the name has no package export binding.
@@ -260,9 +260,10 @@ impl<'db> VisibleNamesBuilder<'db> {
                 imports.sort_unstable();
                 for (name, source) in imports {
                     // As in `resolve_import_layer()`, an import from a package
-                    // absent from every root has no binding to list. It still
-                    // binds the name in R, ahead of later package exports.
-                    let Some(package) = db.package_by_name(source) else {
+                    // absent from the importer's environment has no binding to
+                    // list. It still binds the name in R, ahead of later
+                    // package exports.
+                    let Some(package) = importer.dependency(db, source) else {
                         self.unknown_imports.insert(name.as_str());
                         continue;
                     };

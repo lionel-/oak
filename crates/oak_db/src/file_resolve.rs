@@ -105,7 +105,7 @@ pub enum SupplierEvidence<'db> {
     /// ([`Package::source_files()`]), so whether it binds the name is unknown.
     PatternBlocker { package: Package },
     /// An `importFrom()` entry binds the name from a package absent from
-    /// every root. The entry is either the layer's own or, when no
+    /// the importer's environment. The entry comes from the layer itself or, when no
     /// definition resolves, the one at the end of a re-export route.
     UnknownPackage { name: String },
     /// `base` has no `NAMESPACE` ([`ExportStatus::Unrestricted`]) and no
@@ -532,15 +532,13 @@ pub(crate) fn resolve_import_layer<'db>(
 
 /// The package a NAMESPACE import, attach or search-path layer binds `name`
 /// to. `None` for file layers, and for an `importFrom()` layer that doesn't
-/// import `name` or imports it from a package absent from every root.
+/// import `name` or imports it from a package absent from the importer's
+/// environment.
 fn layer_package(db: &dyn Db, layer: &ImportLayer, name: Name) -> Option<Package> {
     match layer {
         ImportLayer::File(_) | ImportLayer::SourcingFile { .. } => None,
         ImportLayer::Import(package) | ImportLayer::Package(package) => Some(*package),
-        ImportLayer::From(importer) => {
-            let source = importer.imported_from(db).get(name.text(db).as_str())?;
-            db.package_by_name(source)
-        },
+        ImportLayer::From(importer) => importer.import_source(db, name.text(db).as_str()),
     }
 }
 
@@ -666,7 +664,7 @@ fn layer_supplier<'db>(
         ImportLayer::Package(package) => package_supplier(db, *package, name, true),
         ImportLayer::From(importer) => {
             let source = importer.imported_from(db).get(name.text(db).as_str())?;
-            let Some(package) = db.package_by_name(source) else {
+            let Some(package) = importer.dependency(db, source) else {
                 return Some(Supplier {
                     evidence: SupplierEvidence::UnknownPackage {
                         name: source.clone(),
@@ -739,15 +737,19 @@ fn package_supplier<'db>(
 }
 
 /// The package that the route's last hop re-exports `name` from, when that
-/// package is absent from every root. [`Package::reexport_chain()`] stops at
-/// such a hop, so the route alone looks like an export of the last package.
+/// package is absent from the last hop's environment.
+/// [`Package::reexport_chain()`] stops there without recording the missing
+/// package, so callers cannot distinguish this case from a local export
+/// using the route alone.
 fn unknown_import_source(db: &dyn Db, route: &[Package], name: &str) -> Option<String> {
     let last = route.last()?;
     if !last.export_status(db, name).follows_imports() {
         return None;
     }
     let source = last.imported_from(db).get(name)?;
-    db.package_by_name(source).is_none().then(|| source.clone())
+    last.dependency(db, source)
+        .is_none()
+        .then(|| source.clone())
 }
 
 /// Keep the route only through the package holding a resolved definition.

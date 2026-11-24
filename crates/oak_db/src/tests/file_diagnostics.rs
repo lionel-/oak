@@ -11,6 +11,7 @@ use crate::tests::diagnostic_render::render;
 use crate::tests::file_imports::shape;
 use crate::tests::resolver::install_packages;
 use crate::tests::test_db::library_root;
+use crate::tests::test_db::set_library_roots;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
 use crate::DbInputs;
@@ -908,7 +909,7 @@ fn install_package_binding(db: &mut TestDb, name: &str, symbols: &[&str]) {
 
     let mut roots = db.library_roots().roots(db).clone();
     roots.push(root);
-    db.library_roots().set_roots(db).to(roots);
+    set_library_roots(db, roots);
 }
 
 /// Two workspace scripts at `w/a.R` and `w/b.R`, whose contents are expected to

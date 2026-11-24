@@ -394,8 +394,9 @@ impl File {
     /// root's environment, then to
     /// [`DbInputs::default_environment()`](crate::DbInputs::default_environment).
     /// Notebook cells select the workspace directory from their notebook's
-    /// path. Library files, files outside every workspace root and other
-    /// virtual documents use the default.
+    /// path. Library files use their library's [`Root::home_environment()`],
+    /// the same as their package. Other files without a workspace root and
+    /// virtual documents other than notebook cells use the default.
     ///
     /// Relative `source()` paths use the same workspace directory, even when
     /// environment lookup falls back. Notebook cells have no `source()` anchor

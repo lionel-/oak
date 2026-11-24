@@ -3,6 +3,7 @@ use salsa::Setter;
 use crate::file_reader::EmptyFileReader;
 use crate::test_path::file_path;
 use crate::tests::test_db::library_root;
+use crate::tests::test_db::set_library_roots;
 use crate::tests::test_db::workspace_root;
 use crate::DbInputs;
 use crate::File;
@@ -79,7 +80,7 @@ fn test_root_dispatches_through_library_package_when_set() {
         Vec::new(),
     );
     pkg_root.set_packages(&mut db).to(vec![pkg]);
-    db.library_roots().set_roots(&mut db).to(vec![pkg_root]);
+    set_library_roots(&mut db, vec![pkg_root]);
 
     // File created with package back-pointer set. `root()` dispatches
     // through `SourceDb::root_by_package` rather than falling back to the URL-

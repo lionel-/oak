@@ -1,0 +1,324 @@
+//! Tests for per-environment package lookup, how files and packages select
+//! an environment, and which installed copies enter fetch demand.
+
+use oak_package_metadata::namespace::Namespace;
+use salsa::Setter;
+
+use crate::package_fetch_demand;
+use crate::test_path::file_path;
+use crate::tests::test_db::library_root;
+use crate::tests::test_db::workspace_root;
+use crate::tests::test_db::TestDb;
+use crate::DbInputs;
+use crate::Environment;
+use crate::EnvironmentStatus;
+use crate::File;
+use crate::FileRevision;
+use crate::ImportLayer;
+use crate::Name;
+use crate::Package;
+use crate::PackageFiles;
+use crate::Root;
+
+/// A package named `name` with its `DESCRIPTION` under `dir`, an empty
+/// `NAMESPACE` unless `namespace` is given, and no files.
+fn package(db: &TestDb, dir: &str, name: &str, namespace: &str) -> Package {
+    let namespace = match Namespace::parse(namespace) {
+        Ok(namespace) => namespace,
+        Err(err) => panic!("Invalid NAMESPACE: {err:?}"),
+    };
+    Package::new(
+        db,
+        file_path(&format!("{dir}/{name}/DESCRIPTION")),
+        name.to_string(),
+        FileRevision::zero(),
+        FileRevision::zero(),
+        None,
+        Some(namespace),
+        PackageFiles::default(),
+        Vec::new(),
+    )
+}
+
+fn library(db: &mut TestDb, path: &str, names: &[&str]) -> (Root, Vec<Package>) {
+    let root = library_root(&*db, path);
+    let packages: Vec<Package> = names
+        .iter()
+        .map(|name| package(db, path, name, ""))
+        .collect();
+    root.set_packages(db).to(packages.clone());
+    (root, packages)
+}
+
+fn script(db: &TestDb, path: &str, contents: &str) -> File {
+    File::new(
+        db,
+        file_path(path),
+        FileRevision::zero(),
+        Some(contents.to_string()),
+        None,
+    )
+}
+
+fn resolved(db: &TestDb, dir: &str, roots: Vec<Root>) -> Environment {
+    Environment::new(
+        db,
+        Some(file_path(dir)),
+        EnvironmentStatus::Resolved(roots),
+        None,
+        false,
+    )
+}
+
+/// Mirror `oak_scan`'s merge order in the fixture. Keep the first occurrence
+/// of each library across the workspace environments, then the default.
+fn set_environments(db: &mut TestDb, workspace: Vec<Environment>, default: Vec<Root>) {
+    db.default_environment()
+        .set_status(db)
+        .to(EnvironmentStatus::Resolved(default));
+    db.workspace_environments()
+        .set_environments(db)
+        .to(workspace.clone());
+
+    let mut merged: Vec<Root> = Vec::new();
+    let mut environments = workspace;
+    environments.push(db.default_environment());
+    for environment in environments {
+        for &root in environment.status(db).library_roots() {
+            if !merged.contains(&root) {
+                merged.push(root);
+            }
+        }
+    }
+    db.library_roots().set_roots(db).to(merged);
+}
+
+fn workspace(db: &mut TestDb, scripts: Vec<File>, dirs: &[&str]) -> Root {
+    let root = workspace_root(&*db, "proj");
+    root.set_scripts(db).to(scripts);
+    root.set_environment_dirs(db)
+        .to(dirs.iter().map(|dir| file_path(dir)).collect());
+    db.workspace_roots().set_roots(db).to(vec![root]);
+    root
+}
+
+#[test]
+fn test_lookup_searches_workspace_then_libraries_in_order() {
+    let mut db = TestDb::new();
+    let root = workspace(&mut db, Vec::new(), &[]);
+    let local = package(&db, "proj", "pkg", "");
+    root.set_packages(&mut db).to(vec![local]);
+    let (first, first_packages) = library(&mut db, "lib1", &["pkg", "a"]);
+    let (second, second_packages) = library(&mut db, "lib2", &["a", "b"]);
+    set_environments(&mut db, Vec::new(), vec![first, second]);
+
+    let default = db.default_environment();
+    assert_eq!(default.package_by_name(&db, "pkg"), Some(local));
+    assert_eq!(default.package_by_name(&db, "a"), Some(first_packages[1]));
+    assert_eq!(default.package_by_name(&db, "b"), Some(second_packages[1]));
+    assert_eq!(default.package_by_name(&db, "missing"), None);
+
+    // An environment without a successful run sees only workspace packages.
+    let unresolved = Environment::new(
+        &db,
+        Some(file_path("proj")),
+        EnvironmentStatus::Unresolved,
+        None,
+        false,
+    );
+    assert_eq!(unresolved.package_by_name(&db, "pkg"), Some(local));
+    assert_eq!(unresolved.package_by_name(&db, "a"), None);
+}
+
+#[test]
+fn test_two_environments_resolve_one_name_to_different_copies() {
+    let mut db = TestDb::new();
+    let inside = script(&db, "proj/a.R", "library(dplyr)");
+    let outside = script(&db, "elsewhere/b.R", "library(dplyr)");
+    workspace(&mut db, vec![inside], &[]);
+    let (project_lib, project_packages) = library(&mut db, "proj/renv/library", &["dplyr"]);
+    let (user_lib, user_packages) = library(&mut db, "user", &["dplyr"]);
+    let project = resolved(&db, "proj", vec![project_lib]);
+    set_environments(&mut db, vec![project], vec![user_lib]);
+
+    assert_eq!(inside.environment(&db), project);
+    assert_eq!(outside.environment(&db), db.default_environment());
+    assert_eq!(inside.imports(&db), &vec![ImportLayer::Package(
+        project_packages[0]
+    )]);
+    assert_eq!(outside.imports(&db), &vec![ImportLayer::Package(
+        user_packages[0]
+    )]);
+}
+
+#[test]
+fn test_home_of_library_listed_by_default_is_default() {
+    let mut db = TestDb::new();
+    workspace(&mut db, Vec::new(), &[]);
+    let (shared, shared_packages) = library(&mut db, "shared", &["pkg"]);
+    let file = script(&db, "shared/pkg/R/a.R", "");
+    file.set_package(&mut db).to(Some(shared_packages[0]));
+    shared_packages[0].set_source_files(&mut db, vec![file]);
+    let project = resolved(&db, "proj", vec![shared]);
+    set_environments(&mut db, vec![project], vec![shared]);
+
+    let default = db.default_environment();
+    assert_eq!(shared.home_environment(&db), default);
+    assert_eq!(shared_packages[0].environment(&db), default);
+    assert_eq!(file.environment(&db), default);
+}
+
+#[test]
+fn test_home_of_library_listed_only_by_a_project_is_that_project() {
+    let mut db = TestDb::new();
+    workspace(&mut db, Vec::new(), &["proj/sub"]);
+    let (project_lib, project_packages) = library(&mut db, "proj/sub/renv/library", &["pkg"]);
+    let (user_lib, _) = library(&mut db, "user", &[]);
+    let file = script(&db, "proj/sub/renv/library/pkg/R/a.R", "");
+    file.set_package(&mut db).to(Some(project_packages[0]));
+    project_packages[0].set_source_files(&mut db, vec![file]);
+    let root_environment = resolved(&db, "proj", vec![user_lib]);
+    let project = resolved(&db, "proj/sub", vec![project_lib, user_lib]);
+    set_environments(&mut db, vec![root_environment, project], vec![user_lib]);
+
+    assert_eq!(project_lib.home_environment(&db), project);
+    assert_eq!(project_packages[0].environment(&db), project);
+    assert_eq!(file.environment(&db), project);
+    assert_eq!(user_lib.home_environment(&db), db.default_environment());
+}
+
+#[test]
+fn test_home_switches_to_default_when_it_lists_the_library() {
+    let mut db = TestDb::new();
+    workspace(&mut db, Vec::new(), &[]);
+    let (shared, shared_packages) = library(&mut db, "shared", &["pkg"]);
+    let project = resolved(&db, "proj", vec![shared]);
+
+    // Only the project lists `shared` at first, so it is the initial home.
+    set_environments(&mut db, vec![project], Vec::new());
+    assert_eq!(shared.home_environment(&db), project);
+    assert_eq!(shared_packages[0].environment(&db), project);
+
+    set_environments(&mut db, vec![project], vec![shared]);
+    let default = db.default_environment();
+    assert_eq!(shared.home_environment(&db), default);
+    assert_eq!(shared_packages[0].environment(&db), default);
+}
+
+#[test]
+fn test_fetch_demand_keeps_both_copies_of_a_package() {
+    let mut db = TestDb::new();
+    let top = script(&db, "proj/a.R", "library(dplyr)");
+    let nested = script(&db, "proj/sub/b.R", "library(dplyr)");
+    workspace(&mut db, vec![top, nested], &["proj/sub"]);
+    let (lib_a, packages_a) = library(&mut db, "lib_a", &["base", "dplyr"]);
+    let (lib_b, packages_b) = library(&mut db, "lib_b", &["base", "dplyr"]);
+    let root_environment = resolved(&db, "proj", vec![lib_a]);
+    let sub_environment = resolved(&db, "proj/sub", vec![lib_b]);
+    set_environments(&mut db, vec![root_environment, sub_environment], Vec::new());
+
+    // Both copies of `base` come from the environments' default search paths.
+    // Each `library(dplyr)` call requests the copy visible to its file.
+    assert_eq!(package_fetch_demand(&db), &vec![
+        packages_a[0],
+        packages_b[0],
+        packages_a[1],
+        packages_b[1],
+    ]);
+}
+
+#[test]
+fn test_inherited_search_path_tail_expands_in_each_sourcing_files_environment() {
+    let mut db = TestDb::new();
+    let helper = script(&db, "proj/shared/helper.R", "");
+    let top = script(&db, "proj/main.R", "source('shared/helper.R')");
+    let nested = script(&db, "proj/sub/main.R", "source('../shared/helper.R')");
+    workspace(&mut db, vec![helper, top, nested], &["proj/sub"]);
+    let (lib_a, packages_a) = library(&mut db, "lib_a", &["base"]);
+    let (lib_b, packages_b) = library(&mut db, "lib_b", &["base"]);
+    let root_environment = resolved(&db, "proj", vec![lib_a]);
+    let sub_environment = resolved(&db, "proj/sub", vec![lib_b]);
+    set_environments(&mut db, vec![root_environment, sub_environment], Vec::new());
+    assert_eq!(helper.sourced_by(&db), &vec![top, nested]);
+
+    let tails: Vec<Option<&ImportLayer>> = helper
+        .imports_by_sourcing_file(&db)
+        .iter()
+        .map(|layers| layers.last())
+        .collect();
+    assert_eq!(tails, vec![
+        Some(&ImportLayer::Package(packages_a[0])),
+        Some(&ImportLayer::Package(packages_b[0])),
+    ]);
+
+    // The flattened view has one tail, from the helper's own environment.
+    assert_eq!(
+        helper.imports(&db).last(),
+        Some(&ImportLayer::Package(packages_a[0]))
+    );
+}
+
+#[test]
+fn test_transitively_sourced_file_keeps_each_launchers_search_path_tail() {
+    let mut db = TestDb::new();
+    // Relative `source()` paths resolve from the environment directory.
+    let helper = script(&db, "proj/shared/helper.R", "source('shared/leaf.R')");
+    let leaf = script(&db, "proj/shared/leaf.R", "foo()");
+    let top = script(&db, "proj/main.R", "source('shared/helper.R')");
+    let nested = script(&db, "proj/sub/main.R", "source('../shared/helper.R')");
+    workspace(&mut db, vec![helper, leaf, top, nested], &["proj/sub"]);
+
+    // Each library has its own `base` copy defining `foo()`.
+    let mut copies = Vec::new();
+    let mut roots = Vec::new();
+    for dir in ["lib_a", "lib_b"] {
+        let base = package(&db, dir, "base", "export(foo)");
+        let file = script(&db, &format!("{dir}/base/R/foo.R"), "foo <- function() 1");
+        file.set_package(&mut db).to(Some(base));
+        base.set_source_files(&mut db, vec![file]);
+        let root = library_root(&db, dir);
+        root.set_packages(&mut db).to(vec![base]);
+        copies.push(file);
+        roots.push(root);
+    }
+    let root_environment = resolved(&db, "proj", vec![roots[0]]);
+    let sub_environment = resolved(&db, "proj/sub", vec![roots[1]]);
+    set_environments(&mut db, vec![root_environment, sub_environment], Vec::new());
+    assert_eq!(leaf.sourced_by(&db), &vec![helper]);
+
+    let definitions: Vec<File> = leaf
+        .resolve(&db, Name::new(&db, "foo"))
+        .iter()
+        .map(|definition| definition.file(&db))
+        .collect();
+    assert_eq!(definitions, copies);
+}
+
+#[test]
+fn test_nested_package_file_resolves_imports_in_the_package_environment() {
+    let mut db = TestDb::new();
+    let root = workspace(&mut db, Vec::new(), &["proj/pkg/tests"]);
+    let local = package(&db, "proj", "pkg", "import(dep)");
+    let test = script(&db, "proj/pkg/tests/testthat/test-a.R", "");
+    test.set_package(&mut db).to(Some(local));
+    local.set_scripts(&mut db).to(vec![test]);
+    root.set_packages(&mut db).to(vec![local]);
+    let (lib_a, packages_a) = library(&mut db, "lib_a", &["dep", "testthat"]);
+    let (lib_b, _) = library(&mut db, "lib_b", &["dep", "testthat"]);
+    let package_environment = resolved(&db, "proj", vec![lib_a]);
+    let tests_environment = resolved(&db, "proj/pkg/tests", vec![lib_b]);
+    // Put `lib_b` first in the merged list as well as in the test file's
+    // environment. Neither order should drive the package's imports.
+    set_environments(
+        &mut db,
+        vec![tests_environment, package_environment],
+        Vec::new(),
+    );
+
+    assert_eq!(test.environment(&db), tests_environment);
+    assert_eq!(local.environment(&db), package_environment);
+    assert_eq!(test.imports(&db), &vec![
+        ImportLayer::Import(packages_a[0]),
+        ImportLayer::Package(packages_a[1]),
+    ]);
+}

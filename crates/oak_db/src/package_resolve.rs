@@ -65,13 +65,11 @@ impl<'db> Package {
 
         // Re-exports. A name brought in by `importFrom()` and surfaced again by
         // `export()` has no binding in this package's own files, so the loop
-        // above returns empty. Follow the import to the source package and
-        // resolve the name among its exports instead.
+        // above finds no definition. The source package must export the name
+        // for lookup to continue.
         if results.is_empty() && follows_imports {
-            if let Some(source_name) = self.imported_from(db).get(name_str) {
-                if let Some(source) = db.package_by_name(source_name) {
-                    results = source.resolve(db, name, NamespaceVisibility::Exported);
-                }
+            if let Some(source) = self.import_source(db, name_str) {
+                results = source.resolve(db, name, NamespaceVisibility::Exported);
             }
         }
 

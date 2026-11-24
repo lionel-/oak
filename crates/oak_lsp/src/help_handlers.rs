@@ -293,6 +293,7 @@ mod tests {
 
     use aether_path::FilePath;
     use oak_db::DbInputs;
+    use oak_db::EnvironmentStatus;
     use oak_db::FileRevision;
     use oak_db::OakDatabase;
     use oak_db::Package;
@@ -447,6 +448,9 @@ mod tests {
             vec![pkg],
             Vec::new(),
         );
+        db.default_environment()
+            .set_status(db)
+            .to(EnvironmentStatus::Resolved(vec![root]));
         db.library_roots().set_roots(db).to(vec![root]);
     }
 

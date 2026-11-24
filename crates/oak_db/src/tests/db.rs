@@ -9,6 +9,7 @@ use crate::all_used_files;
 use crate::db::notebook_by_cell;
 use crate::test_path::file_path;
 use crate::tests::test_db::library_root;
+use crate::tests::test_db::set_library_roots;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
 use crate::DbInputs;
@@ -87,7 +88,7 @@ fn test_file_by_path_finds_library_package_file() {
     );
     pkg.set_source_files(&mut db, vec![file]);
     lib.set_packages(&mut db).to(vec![pkg]);
-    db.library_roots().set_roots(&mut db).to(vec![lib]);
+    set_library_roots(&mut db, vec![lib]);
 
     assert_eq!(db.file_by_path(&file_path("libs/foo/R/a.R")), Some(file));
 }
@@ -203,7 +204,7 @@ fn test_all_used_files_excludes_unrelated_library_files() {
     unused_pkg.set_source_files(&mut db, vec![unused_file]);
 
     lib.set_packages(&mut db).to(vec![used_pkg, unused_pkg]);
-    db.library_roots().set_roots(&mut db).to(vec![lib]);
+    set_library_roots(&mut db, vec![lib]);
 
     let root = workspace_root(&db, "proj");
     let script = File::new(

@@ -5,6 +5,7 @@
 
 use aether_path::FilePath;
 use oak_db::DbInputs;
+use oak_db::EnvironmentStatus;
 use oak_db::File;
 use oak_db::FileRevision;
 use oak_db::OakDatabase;
@@ -523,6 +524,9 @@ fn build_library_package_file(db: &mut OakDatabase, contents: &str) -> File {
 
     let root_url = FilePath::from_url(&Url::parse("file:///lib/").unwrap());
     let root = Root::new(db, root_url, RootKind::Library, vec![], vec![pkg], vec![]);
+    db.default_environment()
+        .set_status(db)
+        .to(EnvironmentStatus::Resolved(vec![root]));
     db.library_roots().set_roots(db).to(vec![root]);
     file
 }
