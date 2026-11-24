@@ -6,9 +6,9 @@
 //! Its sources are unavailable, matching Ark's installed-R fixture.
 
 use oak_completion::ContextKind;
-use oak_completion::PackageBuild;
 use oak_completion::ResolveTarget;
 use oak_completion::resolve_target;
+use oak_ide::DocumentingPackage;
 use oak_scan::DbScan;
 use oak_scan::SuppliedFacts;
 use tower_lsp_server::ls_types::CompletionItemKind;
@@ -16,6 +16,7 @@ use tower_lsp_server::ls_types::CompletionItemKind;
 use super::kind_at;
 use crate::support::Fixture;
 use crate::support::LibraryPackage;
+use crate::support::documenting_packages;
 use crate::support::item;
 use crate::support::labels;
 
@@ -25,13 +26,6 @@ fn utils_fixture() -> Fixture {
         namespace: "export(adist)\nexport(osVersion)\nS3method(as.bibentry, bibentry)\n",
         ..Default::default()
     }])
-}
-
-fn installed_name(package: &Option<PackageBuild>) -> Option<&str> {
-    match package {
-        Some(PackageBuild::Installed { name, .. }) => Some(name),
-        _ => None,
-    }
 }
 
 #[test]
@@ -57,7 +51,8 @@ fn test_namespace_completions_after_colons() {
     assert!(answer.incompleteness.unsettled_packages);
 }
 
-// Oak's topic target identifies a package by `PackageBuild`, not just its name.
+// The candidate's documentation target, not `ResolveTarget::Topic`,
+// identifies the package.
 #[test]
 fn test_namespace_object_resolves_to_topic() {
     let mut fixture = utils_fixture();
@@ -66,14 +61,18 @@ fn test_namespace_object_resolves_to_topic() {
     let answer = fixture.complete("test.R", "utils::<|>");
     let os_version = item(&answer, "osVersion");
     assert_eq!(os_version.kind, Some(CompletionItemKind::STRUCT));
-    let Some(ResolveTarget::Topic {
-        name,
-        package: PackageBuild::Installed { name: package, .. },
-    }) = resolve_target(os_version).unwrap()
-    else {
-        panic!("expected a topic of an installed package");
-    };
-    assert_eq!((name.as_str(), package.as_str()), ("osVersion", "utils"));
+    assert_eq!(
+        resolve_target(os_version).unwrap(),
+        Some(ResolveTarget::Topic {
+            name: "osVersion".to_string()
+        })
+    );
+    assert_eq!(
+        documenting_packages(&answer, "osVersion"),
+        Some(vec![DocumentingPackage::Installed(
+            fixture.package("utils")
+        )])
+    );
 }
 
 #[test]
@@ -92,16 +91,18 @@ fn test_lazy_data_object_resolves_to_topic() {
     let answer = fixture.complete("test.R", "pkg::<|>");
     assert_eq!(labels(&answer), vec!["mtcars"]);
     assert!(!answer.incompleteness.unsettled_packages);
-    let mtcars = &answer.items[0];
+    let mtcars = &answer.documented_items()[0].item;
     assert_eq!(mtcars.kind, Some(CompletionItemKind::STRUCT));
-    let Some(ResolveTarget::Topic {
-        name,
-        package: PackageBuild::Installed { name: package, .. },
-    }) = resolve_target(mtcars).unwrap()
-    else {
-        panic!("expected a topic of an installed package");
-    };
-    assert_eq!((name.as_str(), package.as_str()), ("mtcars", "pkg"));
+    assert_eq!(
+        resolve_target(mtcars).unwrap(),
+        Some(ResolveTarget::Topic {
+            name: "mtcars".to_string()
+        })
+    );
+    assert_eq!(
+        documenting_packages(&answer, "mtcars"),
+        Some(vec![DocumentingPackage::Installed(package)])
+    );
 
     let answer = fixture.complete("test.R", "pkg:::<|>");
     assert_eq!(labels(&answer), Vec::<&str>::new());
@@ -118,7 +119,10 @@ fn test_workspace_package_doesnt_depend_on_sources() {
     let answer = fixture.complete("test.R", "mypkg::<|>");
     assert!(!answer.incompleteness.unsettled_packages);
     assert_eq!(labels(&answer), vec!["f"]);
-    assert_eq!(answer.items[0].kind, Some(CompletionItemKind::FUNCTION));
+    assert_eq!(
+        answer.documented_items()[0].item.kind,
+        Some(CompletionItemKind::FUNCTION)
+    );
 }
 
 // Ark's word/operator sort prefixes put `f` and `x` before `%op%`. Oak's
@@ -140,25 +144,34 @@ fn test_library_package_items_take_kinds_from_sources() {
     assert_eq!(labels(&answer), vec!["f", "x", "%op%"]);
 
     let sort_texts: Vec<_> = answer
-        .items
+        .documented_items()
         .iter()
+        .map(|entry| &entry.item)
         .map(|item| item.sort_text.as_deref())
         .collect();
     assert_eq!(sort_texts, vec![Some("0"), Some("1"), Some("2")]);
 
-    let kinds: Vec<_> = answer.items.iter().map(|item| item.kind).collect();
+    let kinds: Vec<_> = answer
+        .documented_items()
+        .iter()
+        .map(|entry| entry.item.kind)
+        .collect();
     assert_eq!(kinds, vec![
         Some(CompletionItemKind::FUNCTION),
         Some(CompletionItemKind::STRUCT),
         Some(CompletionItemKind::FUNCTION),
     ]);
 
-    let Some(ResolveTarget::Function { name, package }) = resolve_target(&answer.items[0]).unwrap()
-    else {
-        panic!("expected a function");
-    };
-    assert_eq!(name, "f");
-    assert_eq!(installed_name(&package), Some("pkg"));
+    assert_eq!(
+        resolve_target(&answer.documented_items()[0].item).unwrap(),
+        Some(ResolveTarget::Function {
+            name: "f".to_string()
+        })
+    );
+    assert_eq!(
+        documenting_packages(&answer, "f"),
+        Some(vec![DocumentingPackage::Installed(fixture.package("pkg"))])
+    );
 }
 
 #[test]

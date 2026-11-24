@@ -1,5 +1,6 @@
 mod answer;
 mod comment;
+mod documentation;
 mod extract;
 mod formals;
 mod general;

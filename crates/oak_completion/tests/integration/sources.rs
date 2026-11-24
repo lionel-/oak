@@ -1,9 +1,9 @@
 //! The namespace, file path and roxygen tag sources.
 
 use oak_completion::CompletionData;
-use oak_completion::PackageBuild;
 use oak_completion::ResolveTarget;
 use oak_completion::resolve_target;
+use oak_ide::DocumentingPackage;
 use tower_lsp_server::ls_types::CompletionItemKind;
 use tower_lsp_server::ls_types::CompletionTextEdit;
 use tower_lsp_server::ls_types::Documentation;
@@ -17,6 +17,7 @@ use tower_lsp_server::ls_types::TextEdit;
 use crate::support::Fixture;
 use crate::support::LibraryPackage;
 use crate::support::complete;
+use crate::support::documenting_packages;
 use crate::support::item;
 use crate::support::labels;
 
@@ -49,15 +50,16 @@ fn test_namespace_exports() {
     let fun = item(&answer, "fun");
     assert_eq!(fun.kind, Some(CompletionItemKind::FUNCTION));
     assert_eq!(fun.insert_text.as_deref(), Some("fun($0)"));
-    let Some(ResolveTarget::Function {
-        name,
-        package: Some(PackageBuild::Installed { directory, .. }),
-    }) = resolve_target(fun).unwrap()
-    else {
-        panic!("expected a function of an installed package");
-    };
-    assert_eq!(name, "fun");
-    assert!(directory.ends_with("library/pkg"));
+    assert_eq!(
+        resolve_target(fun).unwrap(),
+        Some(ResolveTarget::Function {
+            name: "fun".to_string()
+        })
+    );
+    assert_eq!(
+        documenting_packages(&answer, "fun"),
+        Some(vec![DocumentingPackage::Installed(fixture.package("pkg"))])
+    );
 
     assert_eq!(item(&answer, "obj").kind, Some(CompletionItemKind::STRUCT));
 

@@ -1,6 +1,5 @@
 //! Visible names and top-level workspace names outside the file's reach.
 
-use std::collections::HashMap;
 use std::collections::HashSet;
 
 use oak_db::BindingKind;
@@ -8,10 +7,10 @@ use oak_db::Db;
 use oak_db::Definition;
 use oak_db::File;
 use oak_db::Formal;
-use oak_db::Package;
 use oak_db::VisibleBinding;
 use oak_db::VisibleNames;
 use oak_db::workspace_files;
+use oak_ide::visible_name_documentation_target;
 use stdext::result::ResultExt;
 use tower_lsp_server::ls_types::CompletionItem;
 
@@ -25,13 +24,15 @@ use crate::answer::Relevance;
 use crate::answer::Source;
 use crate::item::CompletionData;
 use crate::item::ItemBuilder;
-use crate::item::PackageBuild;
 use crate::item::markdown;
 use crate::symbol::is_reserved_word;
 
 /// Builds each visible name from its first binding in lookup order. Names
 /// starting with `.` are excluded unless the typed name starts with `.`,
-/// and reserved words are left to the keyword source.
+/// and reserved words are left to the keyword source. Package-help targets
+/// follow [`visible_name_documentation_target()`]. Only a single package-export
+/// binding with no earlier matching `exportPattern()` from a package without
+/// sources gets a target. Earlier means higher priority in lookup order.
 pub(crate) fn add_visible(
     db: &dyn Db,
     file: File,
@@ -40,8 +41,6 @@ pub(crate) fn add_visible(
     out: &mut Candidates,
 ) {
     out.incompleteness.unsettled_packages |= visible.incomplete;
-
-    let mut builds = PackageBuilds::default();
 
     for entry in &visible.entries {
         let name = entry.name.text(db).as_str();
@@ -54,21 +53,19 @@ pub(crate) fn add_visible(
 
         let (item, origin) = match binding {
             VisibleBinding::Definition { definition, kind } => {
-                let item = definition_item(db, file, name, *definition, *kind, items, &mut builds);
+                let item = definition_item(db, file, name, *definition, *kind, items);
                 (item, Origin::File)
             },
             VisibleBinding::PackageExport { package, kind } => {
                 let package_name = package.name(db);
-                let build = builds.get(db, *package);
                 let item = match kind {
                     BindingKind::Function => {
                         let data = CompletionData::Function {
                             name: name.to_string(),
-                            package: build,
                         };
                         items.function(name, Some(package_name), data)
                     },
-                    BindingKind::Unknown => items.namespace_object(name, package_name, build),
+                    BindingKind::Unknown => items.namespace_object(name, package_name),
                 };
                 (item, Origin::Package)
             },
@@ -84,13 +81,11 @@ pub(crate) fn add_visible(
             shape: NameShape::of(name),
             origin,
         };
-        out.push(Source::Names, relevance, item);
+        let documentation = visible_name_documentation_target(db, file, entry);
+        out.push_with_documentation(Source::Names, relevance, item, documentation);
     }
 }
 
-/// Only functions defined in package files carry resolve data for help.
-/// Other local or sourced bindings must not resolve to a same-named
-/// function's help in another package.
 fn definition_item(
     db: &dyn Db,
     file: File,
@@ -98,20 +93,16 @@ fn definition_item(
     definition: Definition,
     kind: BindingKind,
     items: &ItemBuilder,
-    builds: &mut PackageBuilds,
 ) -> anyhow::Result<CompletionItem> {
     let documentation = defined_at(db, file, definition);
 
     match kind {
         BindingKind::Function => {
-            let build = definition
-                .file(db)
-                .package(db)
-                .and_then(|package| builds.get(db, package));
-            let data = match build {
-                Some(build) => CompletionData::Function {
+            // Package-file functions can be resolved by name for parameter
+            // hints even when a local binding has no package help target.
+            let data = match definition.file(db).package(db) {
+                Some(_) => CompletionData::Function {
                     name: name.to_string(),
-                    package: Some(build),
                 },
                 None => CompletionData::ScopeVariable {
                     name: name.to_string(),
@@ -152,7 +143,6 @@ pub(crate) fn add_workspace(
         .map(|entry| entry.name.text(db).as_str())
         .collect();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut builds = PackageBuilds::default();
 
     for &other in workspace_files(db) {
         if other == file {
@@ -170,13 +160,9 @@ pub(crate) fn add_workspace(
 
             let item = match kind {
                 BindingKind::Function => {
-                    let build = other
-                        .package(db)
-                        .and_then(|package| builds.get(db, package));
-                    let data = match build {
-                        Some(build) => CompletionData::Function {
+                    let data = match other.package(db) {
+                        Some(_) => CompletionData::Function {
                             name: name.to_string(),
-                            package: Some(build),
                         },
                         None => CompletionData::Object {
                             name: name.to_string(),
@@ -309,20 +295,4 @@ fn display_path(db: &dyn Db, file: File) -> String {
         .root(db)
         .and_then(|root| absolute.strip_prefix(root.path(db).as_path()?).ok());
     relative.unwrap_or(absolute).to_string()
-}
-
-/// Caches [PackageBuild::of()] per request so names from the same package
-/// share one build lookup.
-#[derive(Default)]
-struct PackageBuilds {
-    builds: HashMap<Package, Option<PackageBuild>>,
-}
-
-impl PackageBuilds {
-    fn get(&mut self, db: &dyn Db, package: Package) -> Option<PackageBuild> {
-        self.builds
-            .entry(package)
-            .or_insert_with(|| PackageBuild::of(db, package))
-            .clone()
-    }
 }

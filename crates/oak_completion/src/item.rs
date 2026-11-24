@@ -8,9 +8,6 @@ use anyhow::anyhow;
 use biome_line_index::LineIndex;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
-use oak_db::Package;
-use oak_db::RootKind;
-use oak_db::SourceDb;
 use oak_ide::FilePathItem;
 use serde::Deserialize;
 use serde::Serialize;
@@ -32,8 +29,10 @@ use crate::symbol::is_valid_symbol;
 use crate::symbol::sym_quote;
 use crate::symbol::sym_quote_invalid;
 
-/// Serialized completion data decoded by [resolve_target()] to identify
-/// documentation.
+/// Serialized completion data decoded by [`resolve_target()`] to select the
+/// kind of documentation to request. The candidate's
+/// [`oak_ide::DocumentationTarget`] identifies the packages to search, so this
+/// data contains no package identity.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum CompletionData {
     Directory {
@@ -44,16 +43,14 @@ pub enum CompletionData {
     },
     Function {
         name: String,
-        package: Option<PackageBuild>,
     },
     Keyword {
         name: String,
     },
-    /// A name of `package` not known to be a function, documented by its help
-    /// topic `name`.
+    /// A package export whose function status is unknown, documented by the
+    /// help topic `name`.
     NamespaceObject {
         name: String,
-        package: Option<PackageBuild>,
     },
     Object {
         name: String,
@@ -62,8 +59,6 @@ pub enum CompletionData {
         name: String,
         /// The callee's name, without its namespace.
         function: String,
-        /// The package the callee comes from.
-        package: Option<PackageBuild>,
     },
     RoxygenTag {
         tag: String,
@@ -76,62 +71,21 @@ pub enum CompletionData {
     },
 }
 
-/// The package build an item comes from, which keys the rendered help, so
-/// that resolve documents the build the completion came from rather than
-/// looking the name up again.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PackageBuild {
-    /// An installed package, identified as the help cache keys it: name,
-    /// version and `Built`, plus the directory it is installed in.
-    Installed {
-        directory: String,
-        name: String,
-        version: Option<String>,
-        built: Option<String>,
-    },
-    /// A workspace package, whose help comes from its `man/` directory.
-    Workspace { directory: String, name: String },
-}
-
-impl PackageBuild {
-    /// Returns `None` when no live root holds the package or its
-    /// `DESCRIPTION` path has no filesystem directory.
-    pub fn of(db: &dyn SourceDb, package: Package) -> Option<PackageBuild> {
-        let kind = db.root_by_package(package)?.kind(db);
-        let directory = package
-            .description_path(db)
-            .as_path()?
-            .parent()?
-            .to_string();
-        let name = package.name(db).clone();
-
-        Some(match kind {
-            RootKind::Library => PackageBuild::Installed {
-                directory,
-                name,
-                version: package.version(db).clone(),
-                built: package.built(db).clone(),
-            },
-            RootKind::Workspace => PackageBuild::Workspace { directory, name },
-        })
-    }
-}
-
 /// A documentation request decoded from [CompletionData] without reading
 /// the database.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ResolveTarget {
     Function {
         name: String,
-        package: Option<PackageBuild>,
     },
     Parameter {
         name: String,
         function: String,
-        package: Option<PackageBuild>,
     },
     /// A package help topic, without requiring function usage information.
-    Topic { name: String, package: PackageBuild },
+    Topic {
+        name: String,
+    },
 }
 
 /// What resolving `item` needs, or `None` when its kind has no documentation
@@ -148,21 +102,9 @@ pub fn resolve_target(item: &CompletionItem) -> anyhow::Result<Option<ResolveTar
         .map_err(|err| anyhow!("Completion `data` can't be deserialized: {err:?}."))?;
 
     let target = match data {
-        CompletionData::Function { name, package } => ResolveTarget::Function { name, package },
-        CompletionData::Parameter {
-            name,
-            function,
-            package,
-        } => ResolveTarget::Parameter {
-            name,
-            function,
-            package,
-        },
-        CompletionData::NamespaceObject {
-            name,
-            package: Some(package),
-        } => ResolveTarget::Topic { name, package },
-        CompletionData::NamespaceObject { package: None, .. } |
+        CompletionData::Function { name } => ResolveTarget::Function { name },
+        CompletionData::Parameter { name, function } => ResolveTarget::Parameter { name, function },
+        CompletionData::NamespaceObject { name } => ResolveTarget::Topic { name },
         CompletionData::Directory { .. } |
         CompletionData::File { .. } |
         CompletionData::Keyword { .. } |
@@ -291,13 +233,11 @@ impl<'a> ItemBuilder<'a> {
         &self,
         name: &str,
         package: &str,
-        build: Option<PackageBuild>,
     ) -> anyhow::Result<CompletionItem> {
         let mut item = completion_item_kind(
             name,
             CompletionData::NamespaceObject {
                 name: name.to_string(),
-                package: build,
             },
             CompletionItemKind::STRUCT,
         )?;
@@ -363,12 +303,10 @@ impl<'a> ItemBuilder<'a> {
         &self,
         parameter: &str,
         function: &str,
-        package: Option<PackageBuild>,
     ) -> anyhow::Result<CompletionItem> {
         let data = CompletionData::Parameter {
             name: parameter.to_string(),
             function: function.to_string(),
-            package,
         };
 
         if parameter == "..." {

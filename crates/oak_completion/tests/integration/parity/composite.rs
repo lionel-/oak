@@ -92,7 +92,7 @@ fn test_get_completions_on_empty_document() {
             no_name(0, Reference::Call)
         )
     );
-    assert!(!complete("<|>").items.is_empty());
+    assert!(!complete("<|>").documented_items().is_empty());
 }
 
 #[test]
@@ -107,7 +107,7 @@ fn test_get_completions_on_empty_line_in_non_empty_document() {
             no_name(9, Reference::Call)
         )
     );
-    assert!(!complete(code).items.is_empty());
+    assert!(!complete(code).documented_items().is_empty());
 }
 
 // Ark keeps a document variable at the search path duplicate's list position.
@@ -133,7 +133,10 @@ fn test_session_search_path_item_is_replaced_by_document_variable() {
 
     let answer = CompletionAnswer::new(candidates);
     assert_eq!(labels(&answer), vec!["outPath", "outer"]);
-    assert_eq!(answer.items[0].kind, Some(CompletionItemKind::VARIABLE));
+    assert_eq!(
+        answer.documented_items()[0].item.kind,
+        Some(CompletionItemKind::VARIABLE)
+    );
 }
 
 #[test]
@@ -151,8 +154,11 @@ fn test_search_path_function_wins_over_workspace_function() {
     );
 
     let answer = CompletionAnswer::new(candidates);
-    assert_eq!(answer.items.len(), 1);
-    assert_eq!(answer.items[0].detail.as_deref(), Some("search path"));
+    assert_eq!(answer.documented_items().len(), 1);
+    assert_eq!(
+        answer.documented_items()[0].item.detail.as_deref(),
+        Some("search path")
+    );
 }
 
 // Ark checks the surviving item's `4-` sort prefix. Oak uses its rank.
@@ -171,7 +177,13 @@ fn test_object_without_variable_collision_keeps_own_sort_bin() {
     );
 
     let answer = CompletionAnswer::new(candidates);
-    assert_eq!(answer.items.len(), 1);
-    assert_eq!(answer.items[0].kind, Some(CompletionItemKind::STRUCT));
-    assert_eq!(answer.items[0].sort_text.as_deref(), Some("0"));
+    assert_eq!(answer.documented_items().len(), 1);
+    assert_eq!(
+        answer.documented_items()[0].item.kind,
+        Some(CompletionItemKind::STRUCT)
+    );
+    assert_eq!(
+        answer.documented_items()[0].item.sort_text.as_deref(),
+        Some("0")
+    );
 }

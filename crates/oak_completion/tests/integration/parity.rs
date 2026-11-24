@@ -18,8 +18,8 @@
 //!
 //! `completions/resolve.rs` -> `resolve`
 //! - Ported: `resolve_target`.
-//! - Differs: packages are `PackageBuild`s, and Ark's `Package` target has no
-//!   counterpart.
+//! - Unlike Ark, serialized items omit the package. The candidate's documentation
+//!   target identifies it. Ark's `Package` target has no counterpart.
 //!
 //! `completions/provide.rs` -> `provide`
 //! - Ported: `dollar_is_empty_without_session`,
@@ -103,8 +103,8 @@
 //!   `expression_after_colon_colon_doesnt_result_in_completions`,
 //!   `empty_set_of_completions_when_not_at_end_of_colons`, with a synthetic
 //!   `utils` in place of R's.
-//! - Differs: topics identify packages by `PackageBuild`, and `sort_text`
-//!   is the rank.
+//! - Unlike Ark, topic targets omit the package. The candidate's documentation
+//!   target identifies it. `sort_text` is the rank.
 //! - Covered: `namespace_completions_need_no_session` by
 //!   `sources::test_namespace_exports`, `unknown_package_ends_search_without_items`
 //!   by `sources::test_namespace_of_unknown_package`,

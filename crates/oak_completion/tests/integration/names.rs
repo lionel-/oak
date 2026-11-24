@@ -1,7 +1,7 @@
 use oak_completion::CompletionData;
-use oak_completion::PackageBuild;
 use oak_completion::ResolveTarget;
 use oak_completion::resolve_target;
+use oak_ide::DocumentingPackage;
 use tower_lsp_server::ls_types::CompletionItemKind;
 use tower_lsp_server::ls_types::CompletionItemLabelDetails;
 use tower_lsp_server::ls_types::Documentation;
@@ -12,6 +12,7 @@ use tower_lsp_server::ls_types::MarkupKind;
 use crate::support::Fixture;
 use crate::support::LibraryPackage;
 use crate::support::complete;
+use crate::support::documenting_packages;
 use crate::support::item;
 use crate::support::labels;
 
@@ -19,8 +20,9 @@ use crate::support::labels;
 fn names(code: &str) -> Vec<String> {
     let answer = complete(code);
     answer
-        .items
+        .documented_items()
         .iter()
+        .map(|entry| &entry.item)
         .filter(|item| {
             !matches!(
                 item.kind,
@@ -58,8 +60,9 @@ fn test_keywords_where_a_name_can_go() {
     );
 
     let kinds: Vec<_> = answer
-        .items
+        .documented_items()
         .iter()
+        .map(|entry| &entry.item)
         .filter(|item| item.label == "for")
         .map(|item| item.kind)
         .collect();
@@ -181,28 +184,24 @@ fn test_attached_package_names() {
             description: Some("{pkg}".to_string()),
         })
     );
-    let Some(ResolveTarget::Function {
-        name,
-        package:
-            Some(PackageBuild::Installed {
-                name: package_name,
-                version,
-                ..
-            }),
-    }) = resolve_target(function).unwrap()
-    else {
-        panic!("expected a function of an installed package");
-    };
-    assert_eq!(name, "pkg_fun");
-    assert_eq!(package_name, "pkg");
-    assert_eq!(version.as_deref(), Some("1.0.0"));
+    assert_eq!(
+        resolve_target(function).unwrap(),
+        Some(ResolveTarget::Function {
+            name: "pkg_fun".to_string()
+        })
+    );
+    let pkg = vec![DocumentingPackage::Installed(fixture.package("pkg"))];
+    assert_eq!(documenting_packages(&answer, "pkg_fun"), Some(pkg.clone()));
 
     let object = item(&answer, "pkg_data");
     assert_eq!(object.kind, Some(CompletionItemKind::STRUCT));
-    assert!(matches!(
+    assert_eq!(
         resolve_target(object).unwrap(),
-        Some(ResolveTarget::Topic { name, .. }) if name == "pkg_data"
-    ));
+        Some(ResolveTarget::Topic {
+            name: "pkg_data".to_string()
+        })
+    );
+    assert_eq!(documenting_packages(&answer, "pkg_data"), Some(pkg));
 }
 
 #[test]
@@ -234,8 +233,9 @@ fn test_local_binding_shadows_a_package_export() {
 
     let answer = fixture.complete("test.R", "library(pkg)\nshared <- 1\n<|>");
     let shared: Vec<_> = answer
-        .items
+        .documented_items()
         .iter()
+        .map(|entry| &entry.item)
         .filter(|item| item.label == "shared")
         .collect();
     assert_eq!(shared.len(), 1);

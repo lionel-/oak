@@ -22,8 +22,9 @@ fn complete_beside_other(code: &str) -> CompletionAnswer {
 /// functions from `OTHER`.
 fn tier(answer: &CompletionAnswer) -> Vec<&str> {
     answer
-        .items
+        .documented_items()
         .iter()
+        .map(|entry| &entry.item)
         .filter(|item| {
             item.kind == Some(CompletionItemKind::VALUE) || item.label == "workspace_fun"
         })
@@ -74,7 +75,10 @@ fn test_backquoted_typed_text_matches_without_its_backquotes() {
         let mut fixture = Fixture::new();
         fixture.open("other.R", "`my fun` <- function(x) x\n");
         let answer = fixture.complete("test.R", code);
-        answer.items.iter().any(|item| item.label == "my fun")
+        answer
+            .documented_items()
+            .iter()
+            .any(|entry| entry.item.label == "my fun")
     };
 
     assert!(offered("my<|>"));
@@ -109,8 +113,9 @@ fn test_names_in_scope_are_left_out() {
     // `wsvar` comes once, as the local variable
     let answer = complete_beside_other("wsvar <- 2\nw<|>");
     let kinds: Vec<_> = answer
-        .items
+        .documented_items()
         .iter()
+        .map(|entry| &entry.item)
         .filter(|item| item.label == "wsvar")
         .map(|item| item.kind)
         .collect();
@@ -121,7 +126,12 @@ fn test_names_in_scope_are_left_out() {
 fn test_request_file_is_left_out() {
     // A top-level name below the cursor is out of scope, and stays out
     let answer = complete_beside_other("w<|>\nwlater <- 1");
-    assert!(!answer.items.iter().any(|item| item.label == "wlater"));
+    assert!(
+        !answer
+            .documented_items()
+            .iter()
+            .any(|entry| entry.item.label == "wlater")
+    );
 }
 
 #[test]

@@ -3,6 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
+use oak_ide::DocumentationTarget;
 use tower_lsp_server::ls_types::CompletionItem;
 use tower_lsp_server::ls_types::CompletionItemKind;
 
@@ -25,11 +26,25 @@ pub struct Candidates {
 }
 
 impl Candidates {
+    /// Add a candidate without a package-help lookup target.
     pub fn push(&mut self, source: Source, relevance: Relevance, item: CompletionItem) {
+        self.push_with_documentation(source, relevance, item, None);
+    }
+
+    /// Add a candidate with an optional package-help lookup target.
+    /// The target can document the name itself or the callee of a formal.
+    pub fn push_with_documentation(
+        &mut self,
+        source: Source,
+        relevance: Relevance,
+        item: CompletionItem,
+        documentation: Option<DocumentationTarget>,
+    ) {
         self.candidates.push(Candidate {
             source,
             relevance,
             item,
+            documentation,
         });
     }
 }
@@ -41,6 +56,9 @@ pub struct Candidate {
     pub relevance: Relevance,
     /// The item without `sort_text`, which the answer writes from the rank.
     pub item: CompletionItem,
+    /// The target for package-help lookup during completion resolve. Kept
+    /// separate from `item` so hosts choose how to encode a reference in its `data`.
+    pub documentation: Option<DocumentationTarget>,
 }
 
 /// Where a candidate comes from.
@@ -163,11 +181,19 @@ impl Incompleteness {
     }
 }
 
-/// The ranked and deduplicated items, with `sort_text` from the rank.
+/// Ranked and deduplicated completion items with rank-based `sort_text` and
+/// optional [documentation targets][Candidate::documentation].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CompletionAnswer {
-    pub items: Vec<CompletionItem>,
+    items: Vec<DocumentedItem>,
     pub incompleteness: Incompleteness,
+}
+
+/// A ranked item with the target for package-help lookup during resolve.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DocumentedItem {
+    pub item: CompletionItem,
+    pub documentation: Option<DocumentationTarget>,
 }
 
 impl CompletionAnswer {
@@ -192,7 +218,10 @@ impl CompletionAnswer {
             .map(|(rank, candidate)| {
                 let mut item = candidate.item;
                 item.sort_text = Some(format!("{rank:0width$}"));
-                item
+                DocumentedItem {
+                    item,
+                    documentation: candidate.documentation,
+                }
             })
             .collect();
 
@@ -200,6 +229,16 @@ impl CompletionAnswer {
             items,
             incompleteness,
         }
+    }
+
+    pub fn documented_items(&self) -> &[DocumentedItem] {
+        &self.items
+    }
+
+    /// Consume the answer, returning its ranked items and the reasons it may
+    /// be incomplete.
+    pub fn into_parts(self) -> (Vec<DocumentedItem>, Incompleteness) {
+        (self.items, self.incompleteness)
     }
 }
 

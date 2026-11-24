@@ -5,6 +5,7 @@ use oak_db::Db;
 use oak_db::File;
 use oak_db::NamespaceVisibility;
 use oak_ide::namespace_completions;
+use oak_ide::namespace_documentation_target;
 use stdext::result::ResultExt;
 
 use crate::answer::Candidates;
@@ -17,10 +18,12 @@ use crate::answer::Relevance;
 use crate::answer::Source;
 use crate::item::CompletionData;
 use crate::item::ItemBuilder;
-use crate::item::PackageBuild;
 
 /// An unknown package adds nothing. The `Namespace` context runs no other
 /// source, so `foo::` for a missing `foo` lists nothing (posit-dev/ark#833).
+///
+/// Each name gets the documentation target of `package::name` or
+/// `package:::name` in `file`, according to `visibility`.
 pub(crate) fn add_names(
     db: &dyn Db,
     file: File,
@@ -34,21 +37,16 @@ pub(crate) fn add_names(
     };
     out.incompleteness.unsettled_packages |= completions.incomplete;
 
-    let build = file
-        .package_by_name(db, package)
-        .and_then(|package| PackageBuild::of(db, package));
-
     for entry in &completions.items {
         let name = entry.name.as_str();
         let item = match entry.kind {
             BindingKind::Function => {
                 let data = CompletionData::Function {
                     name: name.to_string(),
-                    package: build.clone(),
                 };
                 items.function(name, Some(package), data)
             },
-            BindingKind::Unknown => items.namespace_object(name, package, build.clone()),
+            BindingKind::Unknown => items.namespace_object(name, package),
         };
         let Some(item) = item.log_err() else {
             continue;
@@ -61,6 +59,8 @@ pub(crate) fn add_names(
             shape: NameShape::of(name),
             origin: Origin::Package,
         };
-        out.push(Source::Namespace, relevance, item);
+        let documentation =
+            namespace_documentation_target(db, file, completions.package, name, visibility);
+        out.push_with_documentation(Source::Namespace, relevance, item, Some(documentation));
     }
 }

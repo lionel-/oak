@@ -30,6 +30,7 @@ use oak_db::OakDatabase;
 use oak_db::Package;
 use oak_ide::CallArgument;
 use oak_ide::CallSite;
+use oak_ide::DocumentingPackage;
 use oak_scan::DbScan;
 use oak_scan::ScanScheduler;
 use tempfile::TempDir;
@@ -53,15 +54,39 @@ pub fn complete(code: &str) -> CompletionAnswer {
 
 pub fn labels(answer: &CompletionAnswer) -> Vec<&str> {
     answer
-        .items
+        .documented_items()
         .iter()
+        .map(|entry| &entry.item)
         .map(|item| item.label.as_str())
         .collect()
 }
 
 pub fn item<'a>(answer: &'a CompletionAnswer, label: &str) -> &'a CompletionItem {
-    match answer.items.iter().find(|item| item.label == label) {
-        Some(item) => item,
+    match answer
+        .documented_items()
+        .iter()
+        .find(|entry| entry.item.label == label)
+    {
+        Some(entry) => &entry.item,
+        None => panic!("no item {label:?} in {:?}", labels(answer)),
+    }
+}
+
+/// The packages of the documentation target carried by the first item
+/// labelled `label`, or `None` when it has no target.
+pub fn documenting_packages(
+    answer: &CompletionAnswer,
+    label: &str,
+) -> Option<Vec<DocumentingPackage>> {
+    let found = answer
+        .documented_items()
+        .iter()
+        .find(|documented| documented.item.label == label);
+    match found {
+        Some(documented) => documented
+            .documentation
+            .as_ref()
+            .map(|target| target.packages().to_vec()),
         None => panic!("no item {label:?} in {:?}", labels(answer)),
     }
 }

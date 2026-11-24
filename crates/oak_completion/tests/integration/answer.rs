@@ -47,8 +47,9 @@ fn answer(candidates: Vec<(Relevance, CompletionItem)>) -> CompletionAnswer {
 
 fn details(answer: &CompletionAnswer) -> Vec<Option<&str>> {
     answer
-        .items
+        .documented_items()
         .iter()
+        .map(|entry| &entry.item)
         .map(|item| item.detail.as_deref())
         .collect()
 }
@@ -73,7 +74,10 @@ fn test_object_kinds_collide_and_relevance_wins() {
         ),
     ]);
     assert_eq!(details(&answer), vec![Some("file")]);
-    assert_eq!(answer.items[0].kind, Some(CompletionItemKind::VARIABLE));
+    assert_eq!(
+        answer.documented_items()[0].item.kind,
+        Some(CompletionItemKind::VARIABLE)
+    );
 }
 
 #[test]
@@ -106,8 +110,14 @@ fn test_objects_with_different_insert_text_are_kept() {
         ),
     ]);
     assert_eq!(labels(&answer), vec!["x", "x"]);
-    assert_eq!(answer.items[0].insert_text.as_deref(), Some("\"x\""));
-    assert_eq!(answer.items[1].kind, Some(CompletionItemKind::STRUCT));
+    assert_eq!(
+        answer.documented_items()[0].item.insert_text.as_deref(),
+        Some("\"x\"")
+    );
+    assert_eq!(
+        answer.documented_items()[1].item.kind,
+        Some(CompletionItemKind::STRUCT)
+    );
 }
 
 #[test]
@@ -130,7 +140,11 @@ fn test_same_label_with_other_kinds_is_kept() {
             item("glue", CompletionItemKind::FUNCTION),
         ),
     ]);
-    let kinds: Vec<_> = answer.items.iter().map(|item| item.kind).collect();
+    let kinds: Vec<_> = answer
+        .documented_items()
+        .iter()
+        .map(|entry| entry.item.kind)
+        .collect();
     assert_eq!(kinds, vec![
         Some(CompletionItemKind::KEYWORD),
         Some(CompletionItemKind::SNIPPET),
@@ -172,8 +186,9 @@ fn test_sort_text_is_the_rank() {
 
     assert_eq!(labels(&answer), vec!["specific", "general"]);
     let sort_texts: Vec<_> = answer
-        .items
+        .documented_items()
         .iter()
+        .map(|entry| &entry.item)
         .map(|item| item.sort_text.as_deref())
         .collect();
     assert_eq!(sort_texts, vec![Some("0"), Some("1")]);
@@ -190,6 +205,12 @@ fn test_sort_text_is_padded_to_the_rank_width() {
         })
         .collect();
     let answer = answer(candidates);
-    assert_eq!(answer.items[0].sort_text.as_deref(), Some("00"));
-    assert_eq!(answer.items[9].sort_text.as_deref(), Some("09"));
+    assert_eq!(
+        answer.documented_items()[0].item.sort_text.as_deref(),
+        Some("00")
+    );
+    assert_eq!(
+        answer.documented_items()[9].item.sort_text.as_deref(),
+        Some("09")
+    );
 }

@@ -36,8 +36,9 @@ const SNIPPET_LABELS: &[&str] = &["if", "else", "repeat", "while", "fun", "for"]
 fn test_presence_bare_keywords() {
     let answer = complete("<|>");
     let keywords: Vec<_> = answer
-        .items
+        .documented_items()
         .iter()
+        .map(|entry| &entry.item)
         .filter(|item| item.kind == Some(CompletionItemKind::KEYWORD))
         .collect();
 
@@ -59,8 +60,9 @@ fn test_presence_bare_keywords() {
 fn test_presence_keyword_snippets() {
     let answer = complete("<|>");
     let labels: Vec<&str> = answer
-        .items
+        .documented_items()
         .iter()
+        .map(|entry| &entry.item)
         .filter(|item| item.kind == Some(CompletionItemKind::SNIPPET))
         .map(|item| item.label.as_str())
         .collect();

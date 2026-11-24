@@ -44,8 +44,9 @@ fn test_no_call_request_in_value_position() {
         let answer = complete(&format!("match <- function(x, table) NULL\n{code}"));
         assert!(
             answer
-                .items
+                .documented_items()
                 .iter()
+                .map(|entry| &entry.item)
                 .all(|item| item.kind != Some(CompletionItemKind::FIELD))
         );
     }

@@ -4,12 +4,12 @@ use oak_completion::Exactness;
 use oak_completion::Fit;
 use oak_completion::NameShape;
 use oak_completion::Origin;
-use oak_completion::PackageBuild;
 use oak_completion::Reach;
 use oak_completion::Relevance;
 use oak_completion::ResolveTarget;
 use oak_completion::Source;
 use oak_completion::resolve_target;
+use oak_ide::DocumentingPackage;
 use tower_lsp_server::ls_types::CompletionItem;
 use tower_lsp_server::ls_types::CompletionItemKind;
 use tower_lsp_server::ls_types::CompletionTextEdit;
@@ -20,6 +20,7 @@ use tower_lsp_server::ls_types::Range;
 use crate::support::Fixture;
 use crate::support::LibraryPackage;
 use crate::support::complete;
+use crate::support::documenting_packages;
 use crate::support::item;
 use crate::support::labels;
 
@@ -82,9 +83,9 @@ fn test_formal_items() {
         Some(ResolveTarget::Parameter {
             name: "y".to_string(),
             function: "my_fun".to_string(),
-            package: None,
         })
     );
+    assert_eq!(documenting_packages(&answer, "y = "), None);
 }
 
 #[test]
@@ -122,16 +123,17 @@ fn test_namespaced_callee_from_package_sources() {
     assert_eq!(labels(&answer), vec!["x = ", "y = "]);
     assert!(answer.incompleteness.unsettled_packages);
 
-    let Some(ResolveTarget::Parameter {
-        name,
-        function,
-        package: Some(PackageBuild::Installed { name: package, .. }),
-    }) = resolve_target(item(&answer, "x = ")).unwrap()
-    else {
-        panic!("expected a parameter of an installed package");
-    };
-    assert_eq!((name.as_str(), function.as_str()), ("x", "adist"));
-    assert_eq!(package, "pkg");
+    assert_eq!(
+        resolve_target(item(&answer, "x = ")).unwrap(),
+        Some(ResolveTarget::Parameter {
+            name: "x".to_string(),
+            function: "adist".to_string(),
+        })
+    );
+    assert_eq!(
+        documenting_packages(&answer, "x = "),
+        Some(vec![DocumentingPackage::Installed(fixture.package("pkg"))])
+    );
 }
 
 #[test]
@@ -230,9 +232,9 @@ fn test_script_redefinition_of_a_sourced_package_function_has_no_package() {
         Some(ResolveTarget::Parameter {
             name: "local".to_string(),
             function: "foo".to_string(),
-            package: None,
         })
     );
+    assert_eq!(documenting_packages(&answer, "local = "), None);
 
     // Before the redefinition, the sourced package function applies.
     let answer = fixture.complete(
@@ -240,14 +242,10 @@ fn test_script_redefinition_of_a_sourced_package_function_has_no_package() {
         "source(\"R/foo.R\")\nfoo(<|>)\nfoo <- function(local) local\n",
     );
     assert_eq!(labels(&answer), vec!["pkg_arg = "]);
-    let Some(ResolveTarget::Parameter {
-        package: Some(PackageBuild::Workspace { name: package, .. }),
-        ..
-    }) = resolve_target(item(&answer, "pkg_arg = ")).unwrap()
-    else {
-        panic!("expected a parameter of a workspace package");
-    };
-    assert_eq!(package, "pkg");
+    assert_eq!(
+        documenting_packages(&answer, "pkg_arg = "),
+        Some(vec![DocumentingPackage::Workspace(fixture.package("pkg"))])
+    );
 }
 
 #[test]
@@ -266,14 +264,10 @@ fn test_call_before_a_local_definition_has_the_attached_package() {
     assert_eq!(labels(&answer), vec!["pkg_arg = "]);
     assert!(answer.incompleteness.unsettled_packages);
 
-    let Some(ResolveTarget::Parameter {
-        package: Some(PackageBuild::Installed { name: package, .. }),
-        ..
-    }) = resolve_target(item(&answer, "pkg_arg = ")).unwrap()
-    else {
-        panic!("expected a parameter of an installed package");
-    };
-    assert_eq!(package, "pkg");
+    assert_eq!(
+        documenting_packages(&answer, "pkg_arg = "),
+        Some(vec![DocumentingPackage::Installed(fixture.package("pkg"))])
+    );
 }
 
 #[test]
@@ -299,7 +293,6 @@ fn test_formal_data_round_trips() {
     assert_eq!(data, CompletionData::Parameter {
         name: "x".to_string(),
         function: "my_fun".to_string(),
-        package: None,
     });
 }
 
