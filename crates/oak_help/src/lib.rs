@@ -1,6 +1,11 @@
 //! Help for installed R packages.
 //!
 //! [`AliasIndex`] maps help aliases to Rd topics without starting R.
+//! [`HelpCache::lookup()`] searches a [`HelpTarget`] for an alias. The target
+//! snapshots the installed build identities in an [`oak_ide::DocumentationTarget`].
+//! It returns cached HTML, a [`HelpJob`] when rendering is needed, or
+//! [`HelpLookup::NotReady`] if rendering must wait for the environment's
+//! library paths.
 //! [`HelpCache`] renders topics to HTML in separate R processes and stores them
 //! in an [`oak_cache::Cache`] under `help/v2/` in the shared cache directory.
 //! Cached topics can be read without R.
@@ -17,6 +22,7 @@
 
 mod alias_index;
 mod entry;
+mod lookup;
 mod package;
 mod render;
 
@@ -31,6 +37,11 @@ pub use crate::alias_index::AliasIndex;
 use crate::entry::Entry;
 pub use crate::entry::PackageHelp;
 pub use crate::entry::Topic;
+pub use crate::lookup::HelpCandidate;
+pub use crate::lookup::HelpJob;
+pub use crate::lookup::HelpJobId;
+pub use crate::lookup::HelpLookup;
+pub use crate::lookup::HelpTarget;
 pub use crate::package::InstalledPackage;
 
 /// Bump when the manifest format, the key format or the entry layout changes.

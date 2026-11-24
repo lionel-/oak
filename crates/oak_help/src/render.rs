@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use aether_r_process::RunOptions;
-use oak_package_metadata::description::Description;
 
 use crate::InstalledPackage;
 use crate::entry::Entry;
@@ -160,36 +159,12 @@ fn publish(staged: &Entry, dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The requested identity comes from `DESCRIPTION`, so compare fields verbatim.
-///
-/// Decodes leniently: a `DESCRIPTION` in another encoding, such as Latin-1
-/// with an accent in `Title`, still has ASCII `Package`, `Version` and `Built`
-/// fields, which are all this compares.
 fn matches_description(package: &InstalledPackage) -> anyhow::Result<bool> {
-    let path = package.dir().join("DESCRIPTION");
-    let bytes = std::fs::read(&path)
-        .map_err(|err| anyhow::anyhow!("Can't read '{path}': {err}", path = path.display()))?;
-    let description = Description::parse(&String::from_utf8_lossy(&bytes))?;
-
-    let matches = description.name == package.name() &&
-        description.version == package.version() &&
-        description.built.as_deref() == Some(package.built());
-
-    if !matches {
-        log::warn!(
-            "Installed package at '{dir}' is '{installed_name}' {installed_version} built {installed_built:?}, \
-             not the requested '{name}' {version} built {built:?}",
-            dir = package.dir().display(),
-            installed_name = description.name,
-            installed_version = description.version,
-            installed_built = description.built,
-            name = package.name(),
-            version = package.version(),
-            built = package.built(),
-        );
-    }
-
-    Ok(matches)
+    let Some(mismatch) = package.installed_mismatch()? else {
+        return Ok(true);
+    };
+    log::warn!("{mismatch}");
+    Ok(false)
 }
 
 /// The subprocess API accepts only UTF-8 strings for arguments and environment values.

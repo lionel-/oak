@@ -1640,11 +1640,16 @@ dependencies = [
 name = "oak_help"
 version = "0.1.0"
 dependencies = [
+ "aether_path",
  "aether_r_process",
  "anyhow",
+ "biome_rowan",
  "log",
  "oak_cache",
+ "oak_db",
+ "oak_ide",
  "oak_package_metadata",
+ "oak_scan",
  "tempfile",
 ]
 

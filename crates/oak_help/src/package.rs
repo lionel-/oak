@@ -1,6 +1,10 @@
 use std::path::Path;
 use std::path::PathBuf;
 
+use oak_db::Package;
+use oak_db::SourceDb;
+use oak_package_metadata::description::Description;
+
 /// The identity of one installed package build.
 ///
 /// The name and version become part of a cache entry's directory name, and
@@ -55,6 +59,32 @@ impl InstalledPackage {
         })
     }
 
+    /// The installed build identity from the database's current metadata,
+    /// using `package`'s library directory, name, version and `Built` field.
+    ///
+    /// Fails when `package` has no library directory, version or `Built`
+    /// field, as for a workspace package, or when [`InstalledPackage::new()`]
+    /// rejects them.
+    pub fn from_package(db: &dyn SourceDb, package: Package) -> anyhow::Result<Self> {
+        let name = package.name(db);
+        let Some(library) = package.library_path(db) else {
+            return Err(anyhow::anyhow!("Package '{name}' has no library directory"));
+        };
+        let Some(version) = package.version(db) else {
+            return Err(anyhow::anyhow!("Package '{name}' has no version"));
+        };
+        let Some(built) = package.built(db) else {
+            return Err(anyhow::anyhow!("Package '{name}' has no `Built` field"));
+        };
+
+        Self::new(
+            library.as_std_path().to_path_buf(),
+            name.clone(),
+            version.clone(),
+            built,
+        )
+    }
+
     pub fn library(&self) -> &Path {
         &self.library
     }
@@ -74,6 +104,39 @@ impl InstalledPackage {
     /// The package's installed directory, `<library>/<name>`.
     pub fn dir(&self) -> PathBuf {
         self.library.join(&self.name)
+    }
+
+    /// How the `DESCRIPTION` installed at [`Self::dir()`] differs from this
+    /// identity, or `None` when its name, version and `Built` match.
+    ///
+    /// The identity comes from `DESCRIPTION`, so fields compare verbatim.
+    /// Decodes leniently: a `DESCRIPTION` in another encoding, such as Latin-1
+    /// with an accent in `Title`, still has ASCII `Package`, `Version` and
+    /// `Built` fields, which are all this compares.
+    pub(crate) fn installed_mismatch(&self) -> anyhow::Result<Option<String>> {
+        let path = self.dir().join("DESCRIPTION");
+        let bytes = std::fs::read(&path)
+            .map_err(|err| anyhow::anyhow!("Can't read '{path}': {err}", path = path.display()))?;
+        let description = Description::parse(&String::from_utf8_lossy(&bytes))?;
+
+        let matches = description.name == self.name &&
+            description.version == self.version &&
+            description.built.as_deref() == Some(self.built.as_str());
+        if matches {
+            return Ok(None);
+        }
+
+        Ok(Some(format!(
+            "Installed package at '{dir}' is '{installed_name}' {installed_version} built {installed_built:?}, \
+             not the requested '{name}' {version} built {built:?}",
+            dir = self.dir().display(),
+            installed_name = description.name,
+            installed_version = description.version,
+            installed_built = description.built,
+            name = self.name,
+            version = self.version,
+            built = self.built,
+        )))
     }
 }
 
