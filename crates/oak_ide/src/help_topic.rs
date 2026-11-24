@@ -107,7 +107,8 @@ pub fn hover_topic(db: &dyn Db, file: File, offset: TextSize) -> Option<HoverTop
 /// from an identifier, searches preceding siblings and ancestors without
 /// descending into sibling subtrees. Thus, after `1` or `)` in `f(x, 1)`, it
 /// selects `f`, not `x`, and in `pkg::f(1)` it selects `pkg::f`. See
-/// [`preceding_name()`] for where the search starts and stops.
+/// [`search_start()`] for where the search starts and
+/// [`walk_back_to_name()`] for where it stops.
 ///
 /// Returns `None` if the search finds no name or `offset` is past the end of
 /// the file.
@@ -144,10 +145,15 @@ fn syntax_tree_containing(db: &dyn Db, file: File, offset: TextSize) -> Option<R
     (offset <= root.text_range_with_trivia().end()).then_some(root)
 }
 
-/// Searches preceding siblings and then ancestors for an identifier, without
-/// descending into sibling subtrees. In `f(x, 1)`, this skips the argument
-/// `x` and finds `f`. A namespace or extraction sibling is returned whole,
-/// so `pkg::f(1)` and `obj$m(1)` select `pkg::f` and `obj$m`.
+/// The name [`help_topic_range()`] selects when `offset` is away from an
+/// identifier.
+fn preceding_name(root: &RSyntaxNode, offset: TextSize) -> Option<RSyntaxNode> {
+    let start = search_start(root, offset)?;
+    walk_back_to_name(start)
+}
+
+/// Returns the starting token for [`walk_back_to_name()`] at `offset`, or
+/// `None` if no search should run.
 ///
 /// The search starts on the token beginning at `offset` when trivia
 /// separates `offset` from the previous token or the two tokens belong to
@@ -156,44 +162,55 @@ fn syntax_tree_containing(db: &dyn Db, file: File, offset: TextSize) -> Option<R
 /// `g(f(1)<|>)` starts on the inner `)` and selects `f`. The statement check
 /// matters without trivia because Air attaches `;` to the statement it ends.
 /// With no token at `offset`, as on a blank line, the search starts in the
-/// previous statement, so `f(x)\n<|>` selects `f`. A search that would start
-/// on `;` starts on the token before it instead, so `f(x);<|>` and
-/// `f(x);\n<|>` select `f` like `f(x)<|>` does.
+/// previous statement, so `f(x)\n<|>` selects `f`.
+///
+/// A search that would start on `;` starts on the token before it instead.
+/// `;` is the last child of its statement, after the expression it
+/// terminates, so a walk starting on `;` would skip that whole expression,
+/// finding nothing in `f(x);<|>` and `outer` in `outer({ inner(1);<|> })`.
+/// Thus, `f(x);<|>` and `f(x);\n<|>` select `f` like `f(x)<|>` does. An
+/// empty statement has no expression before its `;`, so in `{ x; ;<|> }` the
+/// token before it is in the previous statement and the search selects `x`.
 ///
 /// Comments follow the same rules as blank space when they trail code on
 /// their line, so `f(x) # com<|>ment` selects `f`, as does
-/// `f(x, # com<|>ment\n y)`. A comment alone on its line yields no topic,
+/// `f(x, # com<|>ment\n y)`. A comment alone on its line yields no search,
 /// because it is not about the code before it: `f(x)\n# com<|>ment` gives
 /// nothing.
-///
-/// From its starting token, the search never crosses to a previous
-/// statement, a named argument's label or a parameter's name. With the
-/// cursor after `1`, `x\n(1)` yields no topic, `f(x = 1)` selects `f` rather
-/// than the label `x`, and `function(x = 1) x` yields no topic. The same
-/// applies to an empty value in `f(x = )`.
-fn preceding_name(root: &RSyntaxNode, offset: TextSize) -> Option<RSyntaxNode> {
+fn search_start(root: &RSyntaxNode, offset: TextSize) -> Option<RSyntaxToken> {
     if in_standalone_comment(root, offset) {
         return None;
     }
 
-    let previous_token = last_token_before(root, offset)?;
+    let previous = last_token_before(root, offset)?;
     let start = match token_starting_at(root, offset) {
-        Some(token)
-            if previous_token.text_trimmed_range().end() < offset ||
-                enclosing_statement(&token) != enclosing_statement(&previous_token) =>
+        Some(at_offset)
+            if previous.text_trimmed_range().end() < offset ||
+                enclosing_statement(&at_offset) != enclosing_statement(&previous) =>
         {
-            token
+            at_offset
         },
-        _ => previous_token,
+        _ => previous,
     };
 
-    // `;` is a sibling of the expression it terminates, so a walk starting
-    // on `;` would step over that whole expression and find nothing.
-    let start = if start.kind() == RSyntaxKind::SEMICOLON {
-        start.prev_token()?
+    if start.kind() == RSyntaxKind::SEMICOLON {
+        start.prev_token()
     } else {
-        start
-    };
+        Some(start)
+    }
+}
+
+/// Finds an identifier by walking backward through siblings and up through
+/// ancestors, without descending into sibling subtrees. Namespace and
+/// extraction siblings are returned whole, so `pkg::f(1)` and `obj$m(1)`
+/// select `pkg::f` and `obj$m`.
+///
+/// The search skips named argument labels and parameter names and never
+/// crosses to a previous statement. With the cursor after `1`, `x\n(1)`
+/// yields no topic, `f(x = 1)` selects `f` rather than the label `x`, and
+/// `function(x = 1) x` yields no topic. The same applies to an empty value in
+/// `f(x = )`.
+fn walk_back_to_name(start: RSyntaxToken) -> Option<RSyntaxNode> {
     let mut element = RSyntaxElement::from(start);
 
     loop {

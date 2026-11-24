@@ -143,6 +143,8 @@ fn test_trailing_semicolon() {
         ("mean(1); <|>", Some("mean")),
         ("mean(1) <|>;", Some("mean")),
         ("{ mean(1);<|> }", Some("mean")),
+        ("outer({ inner(1);<|> })", Some("inner")),
+        ("{ x; ;<|> }", Some("x")),
         ("x <- 1;<|>", Some("x")),
     ]);
 }
