@@ -26,6 +26,7 @@ use crate::library::set_installed_packages;
 use crate::scheduler::drain_scheduler;
 use crate::tests::is_case_insensitive;
 use crate::tests::is_normalization_insensitive;
+use crate::CacheExclusion;
 use crate::DbScan;
 use crate::ScanScheduler;
 
@@ -1883,4 +1884,186 @@ fn test_library_rescan_failure_releases_root_and_runs_queued_rescan() {
         scheduler.apply_watcher_events(&mut db, vec![watched_path(&lib.path().join("a"))]);
     drain_scheduler(&mut db, &mut scheduler, requests);
     assert_eq!(root.packages(&db).len(), 1);
+}
+
+fn script_paths(db: &OakDatabase, root: Root) -> Vec<PathBuf> {
+    root.scripts(db)
+        .iter()
+        .map(|file| file.path(db).as_path().unwrap().as_std_path().to_path_buf())
+        .collect()
+}
+
+#[test]
+fn test_scan_skips_excluded_dir_inside_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(cache.join("pkg")).unwrap();
+    fs::write(cache.join("pkg").join("fetched.R"), "f <- 1\n").unwrap();
+    write_package(&cache.join("tree"), "fetched", &[("a.R", "a <- 1\n")]);
+    fs::write(cache.join(".Rprofile"), "").unwrap();
+    let script = tmp.path().join("script.R");
+    fs::write(&script, "x <- 1\n").unwrap();
+
+    let mut db = OakDatabase::new();
+    let mut scheduler =
+        ScanScheduler::new().with_cache_exclusion(CacheExclusion::new(&cache).unwrap());
+    let root = scan_workspace(&mut db, &mut scheduler, &[tmp.path().to_path_buf()])[0];
+
+    assert_eq!(script_paths(&db, root), vec![script]);
+    assert!(root.packages(&db).is_empty());
+    assert!(environment_dirs(&db, root).is_empty());
+}
+
+// Reject a missing directory rather than matching only its configured path.
+#[test]
+fn test_cache_exclusion_of_missing_dir_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(CacheExclusion::new(&tmp.path().join("missing")).is_err());
+}
+
+// Both the canonical and workspace spellings are `real/cache`. The watcher
+// reports `link/cache/fetched.R`, which only matches the configured cache
+// path after lexical normalization removes `other/..`.
+#[cfg(unix)]
+#[test]
+fn test_excluded_dir_matches_its_lexically_normalized_spelling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(tmp.path()).unwrap();
+    let real = workspace.join("real");
+    fs::create_dir_all(real.join("other")).unwrap();
+    fs::create_dir_all(real.join("cache")).unwrap();
+    let link = workspace.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let cache = link.join("other").join("..").join("cache");
+    let mut db = OakDatabase::new();
+    let mut scheduler =
+        ScanScheduler::new().with_cache_exclusion(CacheExclusion::new(&cache).unwrap());
+    let root = scan_workspace(&mut db, &mut scheduler, &[workspace])[0];
+
+    let fetched = link.join("cache").join("fetched.R");
+    fs::write(&fetched, "f <- 1\n").unwrap();
+    let requests = scheduler.apply_watcher_events(&mut db, vec![watched_path(&fetched)]);
+    assert!(requests.is_empty());
+    assert!(root.scripts(&db).is_empty());
+}
+
+#[test]
+fn test_excluded_dir_matches_its_canonical_spelling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(tmp.path()).unwrap();
+    fs::create_dir_all(workspace.join("other")).unwrap();
+    fs::create_dir_all(workspace.join("cache")).unwrap();
+    let fetched = workspace.join("cache").join("fetched.R");
+    fs::write(&fetched, "f <- 1\n").unwrap();
+
+    let cache = workspace.join("other").join("..").join("cache");
+    let mut db = OakDatabase::new();
+    let mut scheduler =
+        ScanScheduler::new().with_cache_exclusion(CacheExclusion::new(&cache).unwrap());
+    let root = scan_workspace(&mut db, &mut scheduler, &[workspace])[0];
+    assert!(root.scripts(&db).is_empty());
+
+    let requests = scheduler.apply_watcher_events(&mut db, vec![watched_path(&fetched)]);
+    assert!(requests.is_empty());
+    assert!(root.scripts(&db).is_empty());
+}
+
+#[test]
+fn test_scan_of_workspace_inside_excluded_dir_lists_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("srcref").join("pkg");
+    write_package(&workspace, "pkg", &[("a.R", "a <- 1\n")]);
+    fs::write(workspace.join("script.R"), "x <- 1\n").unwrap();
+
+    let mut db = OakDatabase::new();
+    let mut scheduler =
+        ScanScheduler::new().with_cache_exclusion(CacheExclusion::new(tmp.path()).unwrap());
+    let root = scan_workspace(&mut db, &mut scheduler, &[workspace])[0];
+
+    assert!(root.scripts(&db).is_empty());
+    assert!(root.packages(&db).is_empty());
+}
+
+#[test]
+fn test_watcher_events_below_excluded_dir_are_dropped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&cache).unwrap();
+
+    let mut db = OakDatabase::new();
+    let mut scheduler =
+        ScanScheduler::new().with_cache_exclusion(CacheExclusion::new(&cache).unwrap());
+    let root = scan_workspace(&mut db, &mut scheduler, &[tmp.path().to_path_buf()])[0];
+
+    let fetched = cache.join("fetched.R");
+    fs::write(&fetched, "f <- 1\n").unwrap();
+    let rprofile = cache.join(".Rprofile");
+    fs::write(&rprofile, "").unwrap();
+    let requests = scheduler.apply_watcher_events(&mut db, vec![
+        watched_path(&fetched),
+        watched_path(&rprofile),
+    ]);
+
+    assert!(requests.is_empty());
+    assert!(root.scripts(&db).is_empty());
+    assert!(db.file_by_path(&watched_path(&fetched)).is_none());
+}
+
+// The configured and canonical paths are both `home/cache`. Scans and
+// watcher events under `link/cache` need the workspace root's spelling.
+#[cfg(unix)]
+#[test]
+fn test_symlinked_root_holding_excluded_dir_skips_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let home = base.join("home");
+    let cache = home.join("cache");
+    write_package(&cache.join("pkg"), "fetched", &[("a.R", "a <- 1\n")]);
+    fs::write(cache.join("fetched.R"), "f <- 1\n").unwrap();
+    fs::write(home.join("script.R"), "x <- 1\n").unwrap();
+    let link = base.join("link");
+    std::os::unix::fs::symlink(&home, &link).unwrap();
+
+    let mut db = OakDatabase::new();
+    let mut scheduler =
+        ScanScheduler::new().with_cache_exclusion(CacheExclusion::new(&cache).unwrap());
+    let root = scan_workspace(&mut db, &mut scheduler, slice::from_ref(&link))[0];
+
+    let script = link.join("script.R");
+    assert_eq!(script_paths(&db, root), vec![script.clone()]);
+    assert!(root.packages(&db).is_empty());
+
+    let fetched = link.join("cache").join("new.R");
+    fs::write(&fetched, "n <- 1\n").unwrap();
+    let description = link.join("cache").join("pkg").join("DESCRIPTION");
+    let requests = scheduler.apply_watcher_events(&mut db, vec![
+        watched_path(&fetched),
+        watched_path(&description),
+    ]);
+
+    assert!(requests.is_empty());
+    assert_eq!(script_paths(&db, root), vec![script]);
+    assert!(db.file_by_path(&watched_path(&fetched)).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_symlinked_root_inside_excluded_dir_lists_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let cache = base.join("cache");
+    let package = cache.join("srcref").join("pkg");
+    write_package(&package, "pkg", &[("a.R", "a <- 1\n")]);
+    fs::write(package.join("script.R"), "x <- 1\n").unwrap();
+    let link = base.join("link");
+    std::os::unix::fs::symlink(&package, &link).unwrap();
+
+    let mut db = OakDatabase::new();
+    let mut scheduler =
+        ScanScheduler::new().with_cache_exclusion(CacheExclusion::new(&cache).unwrap());
+    let root = scan_workspace(&mut db, &mut scheduler, &[link])[0];
+
+    assert!(root.scripts(&db).is_empty());
+    assert!(root.packages(&db).is_empty());
 }

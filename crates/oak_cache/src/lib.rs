@@ -310,7 +310,7 @@ fn remove_file_or_warn(path: &Path) {
 }
 
 /// Base directory for all oak caches: `<cache_dir>/oak/`
-fn cache_dir() -> anyhow::Result<PathBuf> {
+pub fn cache_dir() -> anyhow::Result<PathBuf> {
     use etcetera::BaseStrategy;
     // Can fail if the home directory can't be found
     Ok(etcetera::choose_base_strategy()?.cache_dir().join("oak"))

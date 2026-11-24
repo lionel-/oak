@@ -18,6 +18,7 @@ use oak_db::PackagePlacement;
 use oak_package_metadata::description::Description;
 use stdext::result::ResultExt;
 
+use crate::cache_exclusion::CacheExclusion;
 use crate::inputs::FileEntry;
 
 /// One package discovered on disk: its `DESCRIPTION`-derived metadata
@@ -105,13 +106,16 @@ pub(crate) fn is_r_file(path: &Path) -> bool {
 /// If two `DESCRIPTION` files in the workspace declare the same `Package:`
 /// name, the one whose directory sorts first wins and the rest are dropped with
 /// a warn log. See [`dedup_packages_by_name`] for the rationale.
-pub(crate) fn scan_workspace_packages(root: &Path) -> Vec<PackageEntry> {
-    let mut description_dirs = collect_description_dirs(root);
+pub(crate) fn scan_workspace_packages(
+    root: &Path,
+    cache: Option<&CacheExclusion>,
+) -> Vec<PackageEntry> {
+    let mut description_dirs = collect_description_dirs(root, cache);
     description_dirs.sort();
 
     let pairs: Vec<(PathBuf, PackageEntry)> = description_dirs
         .iter()
-        .filter_map(|dir| read_workspace_package(dir).map(|pkg| (dir.clone(), pkg)))
+        .filter_map(|dir| read_workspace_package(dir, cache).map(|pkg| (dir.clone(), pkg)))
         .collect();
 
     dedup_packages_by_name(pairs)
@@ -125,13 +129,16 @@ pub(crate) fn scan_workspace_packages(root: &Path) -> Vec<PackageEntry> {
 /// below `R/` are dropped. Honouring `.gitignore` here is what keeps `R/` files
 /// and scripts consistent: both come out of the same walk, so a gitignored R
 /// file is excluded either way.
-fn read_workspace_package(package_dir: &Path) -> Option<PackageEntry> {
+fn read_workspace_package(
+    package_dir: &Path,
+    cache: Option<&CacheExclusion>,
+) -> Option<PackageEntry> {
     let mut package = read_package_metadata(package_dir)?;
 
     let mut files: Vec<(PathBuf, FileEntry)> = Vec::new();
     let mut scripts: Vec<FileEntry> = Vec::new();
 
-    for entry in workspace_walker(package_dir).flatten() {
+    for entry in workspace_walker(package_dir, cache).flatten() {
         let path = entry.path();
         if !is_r_file(path) {
             continue;
@@ -300,9 +307,12 @@ fn basename_key(path: &Path) -> Option<std::ffi::OsString> {
 /// is dropped by `scan_workspace_packages`, but its files are still package
 /// internals, not loose scripts. The walk is filename-only, so it's cheap next
 /// to reading every script's contents.
-pub(crate) fn scan_workspace_scripts(root: &Path) -> Vec<FileEntry> {
-    let package_dirs = collect_description_dirs(root);
-    collect_scripts(root, &package_dirs)
+pub(crate) fn scan_workspace_scripts(
+    root: &Path,
+    cache: Option<&CacheExclusion>,
+) -> Vec<FileEntry> {
+    let package_dirs = collect_description_dirs(root, cache);
+    collect_scripts(root, &package_dirs, cache)
 }
 
 /// File names used to identify [`oak_db::Root::environment_dirs()`].
@@ -329,8 +339,11 @@ pub(crate) fn is_environment_dir(dir: &Path) -> bool {
 /// Probe visited directories for `.Rprofile` and `.Renviron` because the walker
 /// excludes these hidden files. Disabling that filter would also traverse
 /// `.git/` and other hidden directories.
-pub(crate) fn scan_workspace_environment_dirs(root: &Path) -> Vec<FilePath> {
-    let mut dirs: Vec<PathBuf> = workspace_walker(root)
+pub(crate) fn scan_workspace_environment_dirs(
+    root: &Path,
+    cache: Option<&CacheExclusion>,
+) -> Vec<FilePath> {
+    let mut dirs: Vec<PathBuf> = workspace_walker(root, cache)
         .flatten()
         .filter(|entry| {
             entry
@@ -378,9 +391,9 @@ fn dedup_packages_by_name(pairs: Vec<(PathBuf, PackageEntry)>) -> Vec<PackageEnt
 
 /// Walk `root` and return every directory that contains a `DESCRIPTION`
 /// file.
-fn collect_description_dirs(root: &Path) -> Vec<PathBuf> {
+fn collect_description_dirs(root: &Path, cache: Option<&CacheExclusion>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    for entry in workspace_walker(root).flatten() {
+    for entry in workspace_walker(root, cache).flatten() {
         let Some(file_type) = entry.file_type() else {
             continue;
         };
@@ -401,9 +414,13 @@ fn collect_description_dirs(root: &Path) -> Vec<PathBuf> {
 /// directory. Files inside `pkg_dir/R/` are owned by that package; files
 /// elsewhere in `pkg_dir` (tests/, inst/, etc.) are skipped entirely to avoid
 /// double-registering package-internal R sources as workspace scripts.
-fn collect_scripts(root: &Path, package_dirs: &[PathBuf]) -> Vec<FileEntry> {
+fn collect_scripts(
+    root: &Path,
+    package_dirs: &[PathBuf],
+    cache: Option<&CacheExclusion>,
+) -> Vec<FileEntry> {
     let mut scripts = Vec::new();
-    for entry in workspace_walker(root).flatten() {
+    for entry in workspace_walker(root, cache).flatten() {
         let path = entry.path();
         if !is_r_file(path) {
             continue;
@@ -451,24 +468,35 @@ pub(crate) fn file_revision(path: &Path) -> FileRevision {
 /// because the walker doesn't follow links. Pruned packages belong to no root
 /// when their library isn't on the library paths.
 ///
+/// Prune Oak's cache so scanning a workspace does not move fetched files
+/// out of their library packages. The hidden-directory filter alone misses
+/// a non-hidden cache path and does not protect a root opened inside the
+/// cache. Apply [`CacheExclusion::contains()`] to the root as well as the
+/// directories the walk encounters.
+///
 /// rust-analyzer takes the opposite approach: walk everything, hardcoded
 /// exclusions for `.git` and `target`. We may want to revisit if the implicit
 /// `.gitignore` filtering surprises users, in which case the natural next step
 /// is an opt-out config (similar to ty's `respect-ignore-files`) and / or a
 /// hardcoded exclusion list.
-fn workspace_walker(root: &Path) -> ignore::Walk {
+fn workspace_walker(root: &Path, cache: Option<&CacheExclusion>) -> ignore::Walk {
+    let is_cached = {
+        let cache = cache.cloned();
+        move |path: &Path| cache.as_ref().is_some_and(|cache| cache.contains(path))
+    };
+
+    // `filter_entry()` does not run on the root. Cap the depth at zero to
+    // keep the root's children out while still yielding the root entry.
+    let skip_root = is_cached(root) || is_installed_package(root);
+
     let mut builder = WalkBuilder::new(root);
-    builder.filter_entry(|entry| {
+    builder.filter_entry(move |entry| {
         let is_dir = entry
             .file_type()
             .is_some_and(|file_type| file_type.is_dir());
-        !(is_dir && is_installed_package(entry.path()))
+        !(is_dir && (is_cached(entry.path()) || is_installed_package(entry.path())))
     });
-
-    // `filter_entry()` never sees the walk's root (depth 0). The root entry
-    // alone carries no `DESCRIPTION` or R file, so capping the depth yields
-    // nothing for an installed package opened as a workspace folder.
-    if is_installed_package(root) {
+    if skip_root {
         builder.max_depth(Some(0));
     }
 

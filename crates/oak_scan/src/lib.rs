@@ -19,6 +19,7 @@
 //! crate are the only intended callers of the placement-affecting
 //! setters on `oak_db`'s input structs.
 
+mod cache_exclusion;
 mod environments;
 mod eviction;
 mod inputs;
@@ -30,6 +31,7 @@ mod watch;
 #[cfg(test)]
 mod tests;
 
+pub use cache_exclusion::CacheExclusion;
 pub use environments::list_libraries;
 pub use environments::LibraryListing;
 pub use inputs::DbScan;

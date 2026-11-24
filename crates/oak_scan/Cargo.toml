@@ -17,6 +17,7 @@ workspace = true
 
 [dependencies]
 aether_path.workspace = true
+anyhow.workspace = true
 camino.workspace = true
 filetime.workspace = true
 ignore.workspace = true

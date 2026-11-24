@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::fs;
 use std::mem::discriminant;
 use std::mem::Discriminant;
 use std::ops::ControlFlow;
@@ -20,10 +21,12 @@ use std::time::Duration;
 
 use aether_path::FilePath;
 use anyhow::anyhow;
+use oak_cache::cache_dir;
 use oak_db::OakDatabase;
 use oak_db::Package;
 use oak_db::Root;
 use oak_db::SourceDb;
+use oak_scan::CacheExclusion;
 use oak_scan::DbScan;
 use oak_scan::ScanCompleted;
 use oak_scan::ScanRequest;
@@ -390,7 +393,7 @@ impl LspState {
 
         Self {
             capabilities: Capabilities::default(),
-            oak_scheduler: ScanScheduler::new(),
+            oak_scheduler: scan_scheduler(),
             source_scheduler: SourceScheduler::new(None),
             sidecar_scheduler: SidecarScheduler::new(None),
             environment_scheduler: EnvironmentScheduler::new(None),
@@ -1247,6 +1250,26 @@ async fn report_request_panic(client: &Client) {
             ),
         )
         .await;
+}
+
+/// Exclude Oak's cache from workspace scans so opening a workspace there
+/// does not reassign fetched sources from library packages to the workspace.
+fn scan_scheduler() -> ScanScheduler {
+    match cache_exclusion() {
+        Ok(cache) => ScanScheduler::new().with_cache_exclusion(cache),
+        Err(err) => {
+            log::warn!("Can't exclude Oak's cache directory from workspace scans: {err:?}");
+            ScanScheduler::new()
+        },
+    }
+}
+
+/// [`CacheExclusion`] needs an existing directory to resolve its canonical
+/// path. Create it even if no source or sidecar handler has opened a cache.
+fn cache_exclusion() -> anyhow::Result<CacheExclusion> {
+    let dir = cache_dir()?;
+    fs::create_dir_all(&dir)?;
+    CacheExclusion::new(&dir)
 }
 
 /// Build the LSP's [`SourceHandler`] around the R executable `r`, or return

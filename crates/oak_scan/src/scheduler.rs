@@ -79,6 +79,7 @@ use oak_db::Root;
 use oak_db::RootKind;
 use salsa::Setter;
 
+use crate::cache_exclusion::CacheExclusion;
 use crate::eviction::root_files;
 use crate::inputs::keep_open_files_visible;
 use crate::inputs::upsert_package;
@@ -110,16 +111,23 @@ pub struct ScanRequest {
     pub path: Utf8PathBuf,
     /// Captured on the main loop because [`Self::run()`] has no database access.
     pub(crate) kind: RootKind,
+    /// Snapshot of the cache paths for this root's workspace scan.
+    pub(crate) cache: Option<CacheExclusion>,
 }
 
 impl ScanRequest {
     /// Return `None` if `root`'s stored URL has no filesystem path to scan.
-    fn for_root<DB: Db + DbInputs>(db: &DB, root: Root) -> Option<Self> {
+    fn for_root<DB: Db + DbInputs>(
+        db: &DB,
+        root: Root,
+        cache: Option<&CacheExclusion>,
+    ) -> Option<Self> {
         let path = root.path(db).as_path()?.to_path_buf();
         Some(Self {
             root,
             path,
             kind: root.kind(db),
+            cache: cache.map(|cache| cache.for_root(root)),
         })
     }
 
@@ -128,11 +136,12 @@ impl ScanRequest {
     /// it directly.
     pub fn run(self) -> ScanCompleted {
         let path = self.path.as_std_path();
+        let cache = self.cache.as_ref();
         let output = match self.kind {
             RootKind::Workspace => ScanOutput::Workspace {
-                packages: scan_workspace_packages(path),
-                scripts: scan_workspace_scripts(path),
-                environment_dirs: scan_workspace_environment_dirs(path),
+                packages: scan_workspace_packages(path, cache),
+                scripts: scan_workspace_scripts(path, cache),
+                environment_dirs: scan_workspace_environment_dirs(path, cache),
             },
             RootKind::Library => ScanOutput::Library {
                 packages: list_library(path),
@@ -247,11 +256,28 @@ pub struct ScanScheduler {
     /// `pkg.files` and `root.scripts` in drain order, and a `HashSet` would make
     /// that order vary from run to run.
     buffered: IndexSet<FilePath>,
+    /// Watcher filtering uses all workspace roots' cache spellings. Each
+    /// scan request gets only the spelling for its own root.
+    cache: Option<CacheExclusion>,
 }
 
 impl ScanScheduler {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Keep workspace scans out of Oak's cache and drop watcher events at or
+    /// below it. See [`CacheExclusion`] for how paths are matched.
+    pub fn with_cache_exclusion(mut self, cache: CacheExclusion) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
+    fn is_excluded(&self, path: &FilePath) -> bool {
+        let (Some(cache), Some(path)) = (&self.cache, path.as_path()) else {
+            return false;
+        };
+        cache.contains(path.as_std_path())
     }
 
     /// Whether any scan is currently in flight.
@@ -274,15 +300,11 @@ impl ScanScheduler {
         db: &mut DB,
         paths: &[PathBuf],
     ) -> Vec<ScanRequest> {
-        let new: Vec<(Utf8PathBuf, FilePath)> = paths
+        let new: Vec<FilePath> = paths
             .iter()
-            .filter_map(|path| {
-                let path = FilePath::from_path_buf(path.clone())?;
-                let scan_path = path.as_path()?.to_path_buf();
-                Some((scan_path, path))
-            })
+            .filter_map(|path| FilePath::from_path_buf(path.clone()))
             .collect();
-        let new_paths: HashSet<FilePath> = new.iter().map(|(_, path)| path.clone()).collect();
+        let new_paths: HashSet<FilePath> = new.iter().cloned().collect();
 
         let old: HashMap<FilePath, Root> = db
             .workspace_roots()
@@ -308,11 +330,14 @@ impl ScanScheduler {
         for &old_root in &removed {
             old_root.evict(db);
             self.state.remove(&old_root);
+            if let Some(cache) = &mut self.cache {
+                cache.remove_root(old_root);
+            }
         }
 
         let mut new_roots = Vec::with_capacity(new.len());
         let mut requests = Vec::new();
-        for (scan_path, path) in new {
+        for path in new {
             let root = match old.get(&path) {
                 Some(&r) => r,
                 None => {
@@ -324,12 +349,12 @@ impl ScanScheduler {
                         Vec::new(),
                         Vec::new(),
                     );
-                    self.state.insert(root, ScanState::Scanning);
-                    requests.push(ScanRequest {
-                        root,
-                        path: scan_path,
-                        kind: RootKind::Workspace,
-                    });
+                    // These roots come from `FilePath::from_path_buf()`, so
+                    // unlike virtual roots they always have a path to scan.
+                    if let Some(request) = self.scan_request(db, root) {
+                        self.state.insert(root, ScanState::Scanning);
+                        requests.push(request);
+                    }
                     root
                 },
             };
@@ -394,12 +419,19 @@ impl ScanScheduler {
     /// because a workspace may track R files or environment sentinels inside a
     /// library. Buffered paths outside all workspace roots are discarded.
     /// Package directory paths match no `File`, so single-file reconciliation
-    /// does not remove their contents.
+    /// does not remove their contents. Paths matched by
+    /// [`CacheExclusion`] are dropped before they can trigger a rescan or
+    /// update a file.
     pub fn apply_watcher_events<DB: Db + DbInputs>(
         &mut self,
         db: &mut DB,
         paths: Vec<FilePath>,
     ) -> Vec<ScanRequest> {
+        let paths: Vec<FilePath> = paths
+            .into_iter()
+            .filter(|path| !self.is_excluded(path))
+            .collect();
+
         let libraries = root_paths(db, db.library_roots().roots(db));
         let roots = root_paths(db, db.workspace_roots().roots(db));
         let mut requests = Vec::new();
@@ -582,7 +614,7 @@ impl ScanScheduler {
                 // would stay pending forever. On success the buffer rides along
                 // and replays when the requeued scan finishes. On failure we
                 // fall back to the idle drain.
-                match ScanRequest::for_root(db, root) {
+                match self.scan_request(db, root) {
                     Some(request) => {
                         self.state.insert(root, ScanState::Scanning);
                         vec![request]
@@ -639,7 +671,7 @@ impl ScanScheduler {
             },
             Some(ScanState::ScanningWithRescanQueued) => None,
             None => {
-                let Some(request) = ScanRequest::for_root(db, root) else {
+                let Some(request) = self.scan_request(db, root) else {
                     log::warn!("Skipping rescan: root path is not a filesystem path");
                     return None;
                 };
@@ -647,6 +679,18 @@ impl ScanScheduler {
                 Some(request)
             },
         }
+    }
+
+    /// Refresh the cache spelling when preparing a workspace scan. If the
+    /// root's symlink target has changed, the new scan and subsequent watcher
+    /// batches use the refreshed spelling.
+    fn scan_request<DB: Db + DbInputs>(&mut self, db: &DB, root: Root) -> Option<ScanRequest> {
+        if let (Some(cache), RootKind::Workspace, Some(root_path)) =
+            (&mut self.cache, root.kind(db), root.path(db).as_path())
+        {
+            cache.update_root(root, root_path);
+        }
+        ScanRequest::for_root(db, root, self.cache.as_ref())
     }
 }
 
@@ -1037,7 +1081,7 @@ mod tests {
     ) -> Root {
         assert_eq!(requests.len(), 1);
         let request = requests.remove(0);
-        let packages = scan_workspace_packages(request.path.as_std_path());
+        let packages = scan_workspace_packages(request.path.as_std_path(), None);
         assert_eq!(packages.len(), 1);
         let scripts = packages[0].files.clone();
         let root = request.root;
