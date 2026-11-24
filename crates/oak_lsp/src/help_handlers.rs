@@ -476,7 +476,7 @@ mod tests {
         assert_eq!(request.topic.topic, HelpTopic {
             name: String::from("head"),
             written_package: Some(String::from("utils")),
-            resolved_package: None,
+            resolved_packages: Vec::new(),
         });
         assert_eq!(u32::from(request.topic.range.start()), 14);
         assert_eq!(u32::from(request.topic.range.end()), 18);
@@ -636,7 +636,7 @@ mod tests {
             Some(HelpTopic {
                 name: String::from("f"),
                 written_package: None,
-                resolved_package: None,
+                resolved_packages: Vec::new(),
             })
         );
     }

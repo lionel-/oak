@@ -1,0 +1,1147 @@
+use aether_path::FilePath;
+use biome_rowan::TextRange;
+use biome_rowan::TextSize;
+use oak_db::DbInputs;
+use oak_db::EnvironmentStatus;
+use oak_db::File;
+use oak_db::FileRevision;
+use oak_db::NamespaceVisibility;
+use oak_db::OakDatabase;
+use oak_db::Package;
+use oak_db::SourceDb;
+use oak_ide::callee_description;
+use oak_ide::callee_help;
+use oak_ide::documentation_target;
+use oak_ide::goto_definition;
+use oak_ide::namespace_documentation_target;
+use oak_ide::visible_name_documentation_target;
+use oak_ide::DocumentationLookup;
+use oak_ide::DocumentingPackage;
+use oak_package_metadata::namespace::Namespace;
+use oak_package_metadata::tests::temp_palmerpenguin;
+use oak_scan::DbScan;
+use salsa::Setter;
+
+use crate::support::install_library_package;
+use crate::support::install_library_package_files;
+use crate::support::install_workspace_package;
+use crate::support::install_workspace_package_files;
+use crate::support::last_unqualified_offset;
+use crate::support::lib_url;
+use crate::support::place_in_workspace_scripts;
+use crate::support::upsert;
+
+// Ignore earlier definitions and uses, and skip the `name` in `pkg::name`
+// so the range spans the whole name expression.
+fn lookup(db: &OakDatabase, file: File, expression: &str) -> DocumentationLookup {
+    let start = last_unqualified_offset(db, file, expression);
+    let range = TextRange::at(start, TextSize::from(expression.len() as u32));
+    documentation_target(db, file, range)
+}
+
+fn definition_count(db: &OakDatabase, file: File, expression: &str) -> usize {
+    let start = last_unqualified_offset(db, file, expression);
+    file.resolve_at(db, start).len()
+}
+
+fn target(db: &OakDatabase, file: File, expression: &str) -> Option<Vec<DocumentingPackage>> {
+    lookup(db, file, expression)
+        .target
+        .map(|target| target.packages().to_vec())
+}
+
+fn package(db: &OakDatabase, name: &str) -> Package {
+    db.package_by_name(name).unwrap()
+}
+
+fn set_package_namespace(db: &mut OakDatabase, package: &str, text: &str) {
+    let package = db.package_by_name(package).unwrap();
+    let namespace = Namespace::parse(text).unwrap();
+    package.set_namespace_override(db).to(Some(namespace));
+}
+
+#[test]
+fn test_namespace_access_uses_written_package() {
+    let mut db = OakDatabase::new();
+    install_library_package(
+        &mut db,
+        "pkg",
+        &["exported"],
+        "a.R",
+        "exported <- function(x) NULL\ninternal <- 1\n",
+    );
+    install_library_package_files(&mut db, "pending", &["foo"], &[]);
+    let pkg = package(&db, "pkg");
+    let pending = package(&db, "pending");
+    let file = upsert(
+        &mut db,
+        "test.R",
+        "pkg::exported\npkg:::internal\npkg::typo\npending::foo\n",
+    );
+
+    let installed = Some(vec![DocumentingPackage::Installed(pkg)]);
+    assert_eq!(target(&db, file, "pkg::exported"), installed);
+    assert_eq!(target(&db, file, "pkg:::internal"), installed);
+    // Help lookup, not name resolution, checks whether the page exists.
+    assert_eq!(target(&db, file, "pkg::typo"), installed);
+
+    let lookup = lookup(&db, file, "pending::foo");
+    assert_eq!(lookup.target.unwrap().packages(), [
+        DocumentingPackage::Installed(pending)
+    ]);
+    assert_eq!(lookup.packages, vec![pending]);
+}
+
+#[test]
+fn test_namespace_access_to_unknown_package_has_no_target() {
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", "nopkg::f()\n");
+
+    assert_eq!(
+        lookup(&db, file, "nopkg::f"),
+        DocumentationLookup::default()
+    );
+}
+
+#[test]
+fn test_namespace_access_to_workspace_package() {
+    let mut db = OakDatabase::new();
+    install_workspace_package(&mut db, "pkg", &["foo"], "foo.R", "foo <- function() 1\n");
+    let pkg = package(&db, "pkg");
+    let file = upsert(&mut db, "test.R", "pkg::foo()\n");
+
+    let lookup = lookup(&db, file, "pkg::foo");
+    assert_eq!(lookup.target.unwrap().packages(), [
+        DocumentingPackage::Workspace(pkg)
+    ]);
+    assert_eq!(lookup.packages, vec![]);
+}
+
+#[test]
+fn test_function_local_binding_has_no_target() {
+    let mut db = OakDatabase::new();
+    install_library_package(&mut db, "pkg", &["f"], "f.R", "f <- function(a) NULL\n");
+    let file = upsert(
+        &mut db,
+        "test.R",
+        "library(pkg)\ng <- function() {\n  f <- function(b) NULL\n  f()\n}\nh <- function(f) f()\n",
+    );
+
+    // The local function shadows `pkg::f()`.
+    let start = file.source_text(&db).find("  f()").unwrap() as u32 + 2;
+    let range = TextRange::at(TextSize::from(start), TextSize::from(1));
+    assert_eq!(documentation_target(&db, file, range).target, None);
+
+    // The last `f` is a parameter use, not a package binding.
+    assert_eq!(target(&db, file, "f"), None);
+}
+
+#[test]
+fn test_function_local_binding_in_package_has_no_target() {
+    let mut db = OakDatabase::new();
+    let file = install_workspace_package(
+        &mut db,
+        "pkg",
+        &["f"],
+        "f.R",
+        "f <- function() {\n  helper <- function() 1\n  helper()\n}\n",
+    );
+
+    assert_eq!(target(&db, file, "helper"), None);
+}
+
+#[test]
+fn test_definition_in_workspace_package() {
+    let mut db = OakDatabase::new();
+    let files = install_workspace_package_files(&mut db, "pkg", &["foo"], &[
+        ("a.R", "foo <- function(x) NULL\n"),
+        ("b.R", "g <- function() foo()\n"),
+    ]);
+    let pkg = package(&db, "pkg");
+    let script = upsert(&mut db, "test.R", "library(pkg)\nfoo()\n");
+
+    let workspace = Some(vec![DocumentingPackage::Workspace(pkg)]);
+    assert_eq!(target(&db, files[1], "foo"), workspace);
+    assert_eq!(target(&db, script, "foo"), workspace);
+}
+
+#[test]
+fn test_definition_in_fetched_sources() {
+    let mut db = OakDatabase::new();
+    install_library_package(
+        &mut db,
+        "pkg",
+        &["foo"],
+        "foo.R",
+        "foo <- function(x) NULL\n",
+    );
+    let pkg = package(&db, "pkg");
+    let file = upsert(&mut db, "test.R", "library(pkg)\nfoo()\n");
+
+    let lookup = lookup(&db, file, "foo");
+    assert_eq!(lookup.target.unwrap().packages(), [
+        DocumentingPackage::Installed(pkg)
+    ]);
+    assert_eq!(lookup.packages, vec![pkg]);
+}
+
+#[test]
+fn test_alias_and_non_function_definitions_have_targets() {
+    // Help covers bindings without usable formals.
+    let mut db = OakDatabase::new();
+    install_library_package(
+        &mut db,
+        "pkg",
+        &["f", "g", "h"],
+        "a.R",
+        "f <- function(x) NULL\ng <- f\nh <- .Primitive(\"h\")\n",
+    );
+    let pkg = package(&db, "pkg");
+    let file = upsert(&mut db, "test.R", "library(pkg)\ng()\nh()\n");
+
+    let installed = Some(vec![DocumentingPackage::Installed(pkg)]);
+    assert_eq!(target(&db, file, "g"), installed);
+    assert_eq!(target(&db, file, "h"), installed);
+}
+
+#[test]
+fn test_several_definitions_in_one_package() {
+    let mut db = OakDatabase::new();
+    install_library_package(
+        &mut db,
+        "pkg",
+        &["f"],
+        "f.R",
+        "if (cond) f <- function(a) 1 else f <- function(b) 2\n",
+    );
+    let pkg = package(&db, "pkg");
+    let file = upsert(&mut db, "test.R", "library(pkg)\nf()\n");
+
+    assert_eq!(
+        target(&db, file, "f"),
+        Some(vec![DocumentingPackage::Installed(pkg)])
+    );
+}
+
+#[test]
+fn test_definition_in_script_has_no_target() {
+    let mut db = OakDatabase::new();
+    install_library_package(&mut db, "pkg", &["f"], "f.R", "f <- function(a) NULL\n");
+    let file = upsert(
+        &mut db,
+        "test.R",
+        "library(pkg)\nf <- function(b) NULL\nf()\nif (cond) g <- 1\ng()\n",
+    );
+
+    assert_eq!(target(&db, file, "f"), None);
+    assert_eq!(target(&db, file, "g"), None);
+}
+
+#[test]
+fn test_script_and_package_definitions_have_no_target() {
+    let mut db = OakDatabase::new();
+    install_library_package(&mut db, "pkg", &["f"], "f.R", "f <- function(a) NULL\n");
+    let file = upsert(
+        &mut db,
+        "test.R",
+        "library(pkg)\nif (cond) f <- function(b) NULL\nf()\n",
+    );
+
+    assert_eq!(definition_count(&db, file, "f"), 2);
+    assert_eq!(target(&db, file, "f"), None);
+}
+
+#[test]
+fn test_attached_package_without_sources() {
+    let mut db = OakDatabase::new();
+    install_library_package_files(&mut db, "pkg", &["foo"], &[]);
+    install_library_package_files(&mut db, "other", &["bar"], &[]);
+    let pkg = package(&db, "pkg");
+    let other = package(&db, "other");
+    let file = upsert(
+        &mut db,
+        "test.R",
+        "library(pkg)\nlibrary(other)\nfoo()\nunknown()\n",
+    );
+
+    // `other` is consulted first but doesn't export `foo`.
+    let lookup_foo = lookup(&db, file, "foo");
+    assert_eq!(lookup_foo.target.unwrap().packages(), [
+        DocumentingPackage::Installed(pkg)
+    ]);
+    assert_eq!(lookup_foo.packages, vec![other, pkg]);
+
+    let lookup_unknown = lookup(&db, file, "unknown");
+    assert_eq!(lookup_unknown.target, None);
+    assert_eq!(lookup_unknown.packages, vec![other, pkg]);
+}
+
+#[test]
+fn test_attach_after_cursor_is_not_consulted() {
+    let mut db = OakDatabase::new();
+    install_library_package_files(&mut db, "pkg", &["foo"], &[]);
+    let file = upsert(&mut db, "test.R", "foo()\nlibrary(pkg)\n");
+
+    assert_eq!(lookup(&db, file, "foo"), DocumentationLookup::default());
+}
+
+#[test]
+fn test_lazy_data_alone_has_no_bare_target() {
+    let mut db = OakDatabase::new();
+    install_library_package_files(&mut db, "pkg", &[], &[]);
+    let pkg = package(&db, "pkg");
+    pkg.set_lazy_data(&mut db, vec![String::from("dataset")]);
+    let file = upsert(&mut db, "test.R", "library(pkg)\ndataset\npkg::dataset\n");
+
+    // Bare names use callee lookup even outside calls, so lazy data is
+    // ignored. A qualified name can still target the dataset's package.
+    assert_eq!(target(&db, file, "dataset"), None);
+    assert_eq!(
+        target(&db, file, "pkg::dataset"),
+        Some(vec![DocumentingPackage::Installed(pkg)])
+    );
+
+    let base = install_base_without_sources(&mut db);
+    assert_eq!(
+        target(&db, file, "dataset"),
+        Some(vec![DocumentingPackage::Installed(base)])
+    );
+}
+
+#[test]
+fn test_nothing_attached_consults_default_search_path() {
+    let mut db = OakDatabase::new();
+    install_library_package_files(&mut db, "utils", &["head"], &[]);
+    install_library_package(
+        &mut db,
+        "base",
+        &[],
+        "base.R",
+        "paste <- function(...) NULL\n",
+    );
+    let utils = package(&db, "utils");
+    let base = package(&db, "base");
+    let file = upsert(&mut db, "test.R", "head()\npaste()\n");
+
+    let lookup_head = lookup(&db, file, "head");
+    assert_eq!(lookup_head.target.unwrap().packages(), [
+        DocumentingPackage::Installed(utils)
+    ]);
+    // `utils` exports `head`, so the walk stops before `base`.
+    assert_eq!(lookup_head.packages, vec![utils]);
+
+    assert_eq!(
+        target(&db, file, "paste"),
+        Some(vec![DocumentingPackage::Installed(base)])
+    );
+}
+
+#[test]
+fn test_base_without_sources_is_the_fallback() {
+    // Without a `NAMESPACE` or indexed files, `base` has no known exports.
+    // Help lookup checks whether the name has a page.
+    let mut db = OakDatabase::new();
+    install_library_package_files(&mut db, "utils", &["head"], &[]);
+    install_library_package_files(&mut db, "base", &[], &[]);
+    let utils = package(&db, "utils");
+    let base = package(&db, "base");
+    let file = upsert(&mut db, "test.R", "paste()\nhead()\n");
+
+    let lookup_paste = lookup(&db, file, "paste");
+    assert_eq!(lookup_paste.target.unwrap().packages(), [
+        DocumentingPackage::Installed(base)
+    ]);
+    assert_eq!(lookup_paste.packages, vec![utils, base]);
+
+    // Known exports take precedence over the `base` fallback.
+    assert_eq!(
+        target(&db, file, "head"),
+        Some(vec![DocumentingPackage::Installed(utils)])
+    );
+}
+
+#[test]
+fn test_base_with_only_primitive_stubs_is_the_fallback() {
+    // Generated stubs cover primitives only, so `base`'s other exports are
+    // still unknown.
+    let mut db = OakDatabase::new();
+    install_library_package_files(&mut db, "base", &[], &[]);
+    let base = package(&db, "base");
+    let stubs = File::new(
+        &db,
+        FilePath::from_url(&lib_url("base/primitives.R")),
+        FileRevision::zero(),
+        Some(String::from("sum <- function(..., na.rm = FALSE) NULL\n")),
+        Some(base),
+    );
+    base.set_generated_files(&mut db, vec![stubs]);
+    let file = upsert(&mut db, "test.R", "paste()\nsum()\n");
+
+    let installed = Some(vec![DocumentingPackage::Installed(base)]);
+    assert_eq!(target(&db, file, "paste"), installed);
+    assert_eq!(target(&db, file, "sum"), installed);
+}
+
+#[test]
+fn test_unknown_name_with_base_sources_has_no_target() {
+    let mut db = OakDatabase::new();
+    install_library_package(
+        &mut db,
+        "base",
+        &[],
+        "base.R",
+        "paste <- function(...) NULL\n",
+    );
+    let base = package(&db, "base");
+    let file = upsert(&mut db, "test.R", "unknown()\n");
+
+    let lookup = lookup(&db, file, "unknown");
+    assert_eq!(lookup.target, None);
+    assert_eq!(lookup.packages, vec![base]);
+}
+
+#[test]
+fn test_packages_from_conditional_attaches_have_no_target() {
+    let mut db = OakDatabase::new();
+    install_library_package(&mut db, "a", &["f"], "f.R", "f <- function(a) NULL\n");
+    install_library_package(&mut db, "b", &["f"], "f.R", "f <- function(b) NULL\n");
+    // `helpers.R` can run with either package attached, so both definitions
+    // reach `f()`.
+    let main_a = upsert(
+        &mut db,
+        "main_a.R",
+        "if (use_a) {\n  library(a)\n  source(\"helpers.R\")\n}\n",
+    );
+    let main_b = upsert(
+        &mut db,
+        "main_b.R",
+        "if (use_b) {\n  library(b)\n  source(\"helpers.R\")\n}\n",
+    );
+    let helpers = upsert(&mut db, "helpers.R", "f()\n");
+    place_in_workspace_scripts(&mut db, vec![main_a, main_b, helpers]);
+
+    assert_eq!(definition_count(&db, helpers, "f"), 2);
+    assert_eq!(target(&db, helpers, "f"), None);
+}
+
+fn reexport_fixture(sources: bool) -> (OakDatabase, File, Package, Package) {
+    let mut db = OakDatabase::new();
+    if sources {
+        install_library_package(
+            &mut db,
+            "source",
+            &["foo"],
+            "foo.R",
+            "foo <- function(x) NULL\n",
+        );
+    } else {
+        install_library_package_files(&mut db, "source", &["foo"], &[]);
+    }
+    install_library_package_files(&mut db, "reexport", &[], &[]);
+    set_package_namespace(
+        &mut db,
+        "reexport",
+        "importFrom(source, foo)\nexport(foo)\n",
+    );
+    let reexport = package(&db, "reexport");
+    let source = package(&db, "source");
+    let file = upsert(
+        &mut db,
+        "test.R",
+        "library(reexport)\nfoo()\nreexport::foo()\n",
+    );
+    (db, file, reexport, source)
+}
+
+#[test]
+fn test_namespace_reexport_lists_defining_then_written_package() {
+    for sources in [false, true] {
+        let (db, file, reexport, source) = reexport_fixture(sources);
+
+        let lookup = lookup(&db, file, "reexport::foo");
+        assert_eq!(lookup.target.unwrap().packages(), [
+            DocumentingPackage::Installed(source),
+            DocumentingPackage::Installed(reexport),
+        ]);
+        assert_eq!(lookup.packages, vec![reexport, source]);
+    }
+}
+
+#[test]
+fn test_bare_reexport_lists_defining_then_attached_package() {
+    // With sources, the definition is in `source`, and the attached
+    // `reexport` doesn't mask it, since it exports the same function.
+    // Without sources, `reexport`'s exports lead to `source`.
+    for sources in [false, true] {
+        let (db, file, reexport, source) = reexport_fixture(sources);
+
+        assert_eq!(
+            target(&db, file, "foo"),
+            Some(vec![
+                DocumentingPackage::Installed(source),
+                DocumentingPackage::Installed(reexport),
+            ])
+        );
+    }
+}
+
+#[test]
+fn test_reexport_chain_lists_every_hop() {
+    for sources in [false, true] {
+        let mut db = OakDatabase::new();
+        if sources {
+            install_library_package(&mut db, "donor", &["f"], "f.R", "f <- function(x) NULL\n");
+        } else {
+            install_library_package_files(&mut db, "donor", &["f"], &[]);
+        }
+        install_library_package_files(&mut db, "relay", &[], &[]);
+        install_library_package_files(&mut db, "wrapper", &[], &[]);
+        set_package_namespace(&mut db, "relay", "importFrom(donor, f)\nexport(f)\n");
+        set_package_namespace(&mut db, "wrapper", "importFrom(relay, f)\nexport(f)\n");
+        let file = upsert(&mut db, "test.R", "library(wrapper)\nf()\nwrapper::f()\n");
+
+        let expected = Some(vec![
+            DocumentingPackage::Installed(package(&db, "donor")),
+            DocumentingPackage::Installed(package(&db, "relay")),
+            DocumentingPackage::Installed(package(&db, "wrapper")),
+        ]);
+        assert_eq!(target(&db, file, "wrapper::f"), expected);
+        assert_eq!(target(&db, file, "f"), expected);
+    }
+}
+
+#[test]
+fn test_namespace_access_to_import_only_lists_written_package() {
+    // `class` imports `dist()` from `stats` without exporting it. The
+    // documentation candidates for both `class::dist` and `class:::dist` are
+    // `class` alone. This tests the documentation contract, not resolution:
+    // `Package::resolve()` under `:::` can still follow the import to
+    // `stats`, but R's `:::` doesn't search imports, so `stats` doesn't
+    // document what the expression names.
+    let mut db = OakDatabase::new();
+    install_library_package_files(&mut db, "stats", &["dist"], &[]);
+    install_library_package_files(&mut db, "class", &["knn"], &[]);
+    set_package_namespace(&mut db, "class", "importFrom(stats, dist)\nexport(knn)\n");
+    let class = package(&db, "class");
+    let file = upsert(&mut db, "test.R", "class::dist\nclass:::dist\n");
+
+    let expected = Some(vec![DocumentingPackage::Installed(class)]);
+    assert_eq!(target(&db, file, "class::dist"), expected);
+    assert_eq!(target(&db, file, "class:::dist"), expected);
+}
+
+#[test]
+fn test_range_must_span_the_whole_name() {
+    let mut db = OakDatabase::new();
+    install_library_package_files(&mut db, "pkg", &["f"], &[]);
+    let file = upsert(&mut db, "test.R", "library(pkg)\n-pkg::f\n-f\n");
+
+    assert_eq!(lookup(&db, file, "-pkg::f"), DocumentationLookup::default());
+    assert_eq!(lookup(&db, file, "-f"), DocumentationLookup::default());
+    assert!(target(&db, file, "pkg::f").is_some());
+}
+
+fn masking_fixture(dplyr_sources: bool) -> (OakDatabase, File) {
+    let mut db = OakDatabase::new();
+    install_library_package(
+        &mut db,
+        "stats",
+        &["filter", "median"],
+        "filter.R",
+        "filter <- function(x) NULL\nmedian <- function(x) NULL\n",
+    );
+    if dplyr_sources {
+        install_library_package(
+            &mut db,
+            "dplyr",
+            &["filter", "mutate"],
+            "dplyr.R",
+            "filter <- function(.data, ...) NULL\nmutate <- function(.data, ...) NULL\n",
+        );
+    } else {
+        install_library_package_files(&mut db, "dplyr", &["filter", "mutate"], &[]);
+    }
+    let file = upsert(
+        &mut db,
+        "test.R",
+        "library(dplyr)\nfilter()\nmutate()\nmedian()\n",
+    );
+    (db, file)
+}
+
+fn callee_formals(db: &OakDatabase, file: File, callee: &str) -> Option<Vec<String>> {
+    let start = last_unqualified_offset(db, file, &format!("{callee}("));
+    let range = TextRange::at(start, TextSize::from(callee.len() as u32));
+    let help = callee_help(db, file, range);
+    assert_eq!(help.documentation, documentation_target(db, file, range));
+    help.callee.description.map(|description| {
+        description
+            .formals
+            .into_iter()
+            .map(|formal| formal.name)
+            .collect()
+    })
+}
+
+#[test]
+fn test_attached_package_without_sources_supplies_masked_name() {
+    // `stats` has sources and `dplyr` doesn't, so resolution reaches
+    // `stats::filter()`, but R calls `dplyr::filter()`.
+    let (db, file) = masking_fixture(false);
+    let stats = package(&db, "stats");
+    let dplyr = package(&db, "dplyr");
+    let installed_dplyr = Some(vec![DocumentingPackage::Installed(dplyr)]);
+
+    let lookup_filter = lookup(&db, file, "filter");
+    assert_eq!(definition_count(&db, file, "filter"), 1);
+    assert_eq!(
+        lookup_filter
+            .target
+            .map(|target| target.packages().to_vec()),
+        installed_dplyr
+    );
+    // `dplyr` stops the walk, so `stats` can't change the answer.
+    assert_eq!(lookup_filter.packages, vec![dplyr]);
+    assert_eq!(callee_formals(&db, file, "filter"), None);
+
+    assert_eq!(target(&db, file, "mutate"), installed_dplyr);
+    assert_eq!(callee_formals(&db, file, "mutate"), None);
+
+    assert_eq!(
+        target(&db, file, "median"),
+        Some(vec![DocumentingPackage::Installed(stats)])
+    );
+    assert_eq!(
+        callee_formals(&db, file, "median"),
+        Some(vec![String::from("x")])
+    );
+}
+
+#[test]
+fn test_attached_package_with_sources_supplies_target_and_formals() {
+    let (db, file) = masking_fixture(true);
+    let installed_dplyr = Some(vec![DocumentingPackage::Installed(package(&db, "dplyr"))]);
+    let dplyr_formals = Some(vec![String::from(".data"), String::from("...")]);
+
+    assert_eq!(target(&db, file, "filter"), installed_dplyr);
+    assert_eq!(callee_formals(&db, file, "filter"), dplyr_formals);
+    assert_eq!(target(&db, file, "mutate"), installed_dplyr);
+    assert_eq!(callee_formals(&db, file, "mutate"), dplyr_formals);
+}
+
+#[test]
+fn test_namespace_documentation_target_for_completions() {
+    let (db, file, reexport, source) = reexport_fixture(false);
+
+    let target =
+        namespace_documentation_target(&db, file, reexport, "foo", NamespaceVisibility::Exported);
+    assert_eq!(target.packages(), [
+        DocumentingPackage::Installed(source),
+        DocumentingPackage::Installed(reexport),
+    ]);
+}
+
+#[test]
+fn test_visible_name_documentation_target_for_completions() {
+    let mut db = OakDatabase::new();
+    install_library_package_files(&mut db, "source", &["foo"], &[]);
+    install_library_package_files(&mut db, "reexport", &["shared", "shadowed"], &[]);
+    set_package_namespace(
+        &mut db,
+        "reexport",
+        "importFrom(source, foo)\nexport(foo, shared, shadowed, blocked)\n",
+    );
+    install_library_package_files(&mut db, "other", &["shared"], &[]);
+    install_library_package_files(&mut db, "pattern", &[], &[]);
+    set_package_namespace(&mut db, "pattern", "exportPattern(\"^blo\")\n");
+    install_workspace_package(&mut db, "pkg", &["bar"], "bar.R", "bar <- function() 1\n");
+    let reexport = package(&db, "reexport");
+    let source = package(&db, "source");
+    let pkg = package(&db, "pkg");
+    let file = upsert(
+        &mut db,
+        "test.R",
+        "library(reexport)\nlibrary(other)\nlibrary(pattern)\nlibrary(pkg)\nshadowed <- function() 1\ng <- function(local) {\n  \n}\n",
+    );
+    let cursor = TextSize::from(file.source_text(&db).rfind("  \n").unwrap() as u32 + 2);
+    let visible = file.visible_names_at(&db, cursor);
+    let visible_target = |name: &str| {
+        let entry = visible
+            .entries
+            .iter()
+            .find(|entry| entry.name.text(&db) == name)
+            .unwrap();
+        visible_name_documentation_target(&db, file, entry).map(|target| target.packages().to_vec())
+    };
+
+    // A single package export can use the donor's documentation.
+    assert_eq!(
+        visible_target("foo"),
+        Some(vec![
+            DocumentingPackage::Installed(source),
+            DocumentingPackage::Installed(reexport),
+        ])
+    );
+    assert_eq!(
+        visible_target("bar"),
+        Some(vec![DocumentingPackage::Workspace(pkg)])
+    );
+
+    // A definition beside an export, multiple package exports, or an earlier
+    // matching pattern without sources prevents a completion target.
+    assert_eq!(visible_target("shadowed"), None);
+    assert_eq!(visible_target("shared"), None);
+    assert_eq!(visible_target("blocked"), None);
+
+    assert_eq!(visible_target("g"), None);
+    assert_eq!(visible_target("local"), None);
+}
+
+#[test]
+fn test_import_without_export_is_not_searched() {
+    // `importer` imports `helper()` from `donor` for its own use, so
+    // `library(importer)` doesn't make it visible.
+    for sources in [false, true] {
+        let mut db = OakDatabase::new();
+        if sources {
+            install_library_package(
+                &mut db,
+                "donor",
+                &["helper"],
+                "helper.R",
+                "helper <- function() NULL\n",
+            );
+        } else {
+            install_library_package_files(&mut db, "donor", &["helper"], &[]);
+        }
+        install_library_package_files(&mut db, "importer", &["main"], &[]);
+        set_package_namespace(
+            &mut db,
+            "importer",
+            "importFrom(donor, helper)\nexport(main)\n",
+        );
+        let importer = package(&db, "importer");
+        let file = upsert(&mut db, "test.R", "library(importer)\nhelper()\n");
+
+        let lookup = lookup(&db, file, "helper");
+        assert_eq!(lookup.target, None);
+        assert_eq!(lookup.packages, vec![importer]);
+    }
+}
+
+#[test]
+fn test_import_without_export_does_not_mask() {
+    let mut db = OakDatabase::new();
+    install_library_package(&mut db, "owner", &["f"], "f.R", "f <- function(x) NULL\n");
+    install_library_package_files(&mut db, "donor", &["f"], &[]);
+    install_library_package_files(&mut db, "importer", &["main"], &[]);
+    set_package_namespace(&mut db, "importer", "importFrom(donor, f)\nexport(main)\n");
+    let owner = package(&db, "owner");
+    let importer = package(&db, "importer");
+    let file = upsert(
+        &mut db,
+        "test.R",
+        "library(owner)\nlibrary(importer)\nf()\n",
+    );
+
+    let lookup = lookup(&db, file, "f");
+    assert_eq!(lookup.target.unwrap().packages(), [
+        DocumentingPackage::Installed(owner)
+    ]);
+    assert_eq!(lookup.packages, vec![importer, owner]);
+}
+
+#[test]
+fn test_callee_help_matches_separate_lookups() {
+    let (db, file, _, _) = reexport_fixture(true);
+    for callee in ["foo", "reexport::foo"] {
+        let start = last_unqualified_offset(&db, file, &format!("{callee}("));
+        let range = TextRange::at(start, TextSize::from(callee.len() as u32));
+
+        let help = callee_help(&db, file, range);
+        assert_eq!(help.callee, callee_description(&db, file, range));
+        assert_eq!(help.documentation, documentation_target(&db, file, range));
+        assert!(help.callee.description.is_some());
+        assert!(help.documentation.target.is_some());
+    }
+}
+
+#[test]
+fn test_library_paths_come_from_the_file_environment() {
+    let library = temp_palmerpenguin();
+    let mut db = OakDatabase::new();
+    db.set_library_paths(&[library.path().to_path_buf()]);
+    let file = upsert(&mut db, "test.R", "penguins::path_to_file()\n");
+    let root = db.library_roots().roots(&db)[0];
+
+    let target = lookup(&db, file, "penguins::path_to_file").target.unwrap();
+    assert_eq!(target.packages(), [DocumentingPackage::Installed(package(
+        &db, "penguins"
+    ))]);
+    assert_eq!(target.environment(), file.environment(&db));
+    let expected = vec![root.path(&db).as_path().unwrap().to_path_buf()];
+    assert_eq!(target.library_paths(&db), Some(expected));
+}
+
+#[test]
+fn test_library_paths_are_none_while_the_environment_is_unresolved() {
+    let mut db = OakDatabase::new();
+    install_library_package_files(&mut db, "pkg", &["f"], &[]);
+    let file = upsert(&mut db, "test.R", "pkg::f()\n");
+
+    let target = lookup(&db, file, "pkg::f").target.unwrap();
+    assert_eq!(target.library_paths(&db), Some(Vec::new()));
+
+    // The target reads its environment's paths when asked, so a target
+    // computed while resolved sees the environment become unresolved.
+    db.default_environment()
+        .set_status(&mut db)
+        .to(EnvironmentStatus::Unresolved);
+    assert_eq!(target.library_paths(&db), None);
+
+    let target = lookup(&db, file, "pkg::f").target.unwrap();
+    assert_eq!(target.packages(), [DocumentingPackage::Installed(package(
+        &db, "pkg"
+    ))]);
+    assert_eq!(target.library_paths(&db), None);
+}
+
+fn install_base_without_sources(db: &mut OakDatabase) -> Package {
+    install_library_package_files(db, "base", &[], &[]);
+    package(db, "base")
+}
+
+#[test]
+fn test_export_without_definition_keeps_help() {
+    // An explicit export can still identify the documentation package when
+    // fetching fails and no definition becomes available.
+    let mut db = OakDatabase::new();
+    let library = temp_palmerpenguin();
+    std::fs::write(
+        library.path().join("penguins/DESCRIPTION"),
+        "Package: penguins\nVersion: 1.0\nBuilt: R 4.5.0; ; 2025-01-01; unix\n",
+    )
+    .unwrap();
+    db.set_library_paths(&[library.path().to_path_buf()]);
+    let failed = package(&db, "penguins");
+    let file = upsert(&mut db, "test.R", "library(penguins)\npath_to_file()\n");
+    place_in_workspace_scripts(&mut db, vec![file]);
+    db.package_jobs()
+        .set_sources_may_be_fetched(&mut db)
+        .to(true);
+    assert!(failed.is_pending(&db));
+    let revision = failed.description_revision(&db);
+    db.record_package_fetch_failure(failed, revision);
+    assert!(!failed.is_pending(&db));
+
+    let lookup = lookup(&db, file, "path_to_file");
+    assert_eq!(lookup.target.unwrap().packages(), [
+        DocumentingPackage::Installed(failed)
+    ]);
+    assert_eq!(lookup.packages, vec![failed]);
+    assert_eq!(callee_formals(&db, file, "path_to_file"), None);
+}
+
+#[test]
+fn test_pattern_package_without_sources_declines() {
+    // `pattern` ranks before `stats`. Its pattern matches `filter`, but
+    // without sources there is no way to check whether it binds that name.
+    let mut db = OakDatabase::new();
+    install_library_package(
+        &mut db,
+        "stats",
+        &["filter"],
+        "filter.R",
+        "filter <- function(x) NULL\n",
+    );
+    install_library_package_files(&mut db, "pattern", &[], &[]);
+    set_package_namespace(&mut db, "pattern", "exportPattern(\"^f\")\n");
+    let pattern = package(&db, "pattern");
+    let file = upsert(&mut db, "test.R", "library(pattern)\nfilter()\n");
+
+    let lookup = lookup(&db, file, "filter");
+    assert_eq!(definition_count(&db, file, "filter"), 1);
+    assert_eq!(lookup.target, None);
+    assert!(lookup.packages.contains(&pattern));
+    assert_eq!(callee_formals(&db, file, "filter"), None);
+}
+
+#[test]
+fn test_import_from_unknown_package_declines() {
+    let mut db = OakDatabase::new();
+    install_library_package(
+        &mut db,
+        "stats",
+        &["filter"],
+        "filter.R",
+        "filter <- function(x) NULL\n",
+    );
+    let file = install_workspace_package(&mut db, "pkg", &[], "a.R", "g <- function() filter()\n");
+    set_package_namespace(&mut db, "pkg", "importFrom(missing, filter)\n");
+
+    assert_eq!(target(&db, file, "filter"), None);
+    assert_eq!(callee_formals(&db, file, "filter"), None);
+}
+
+#[test]
+fn test_helper_keeps_the_target_its_parent_attaches() {
+    // The helper's unknown `base` exports must not override evidence of
+    // dplyr's `mutate()` in the sourcing file's context.
+    for sources in [false, true] {
+        let mut db = OakDatabase::new();
+        if sources {
+            install_library_package(
+                &mut db,
+                "dplyr",
+                &["mutate"],
+                "mutate.R",
+                "mutate <- function(.data, ...) NULL\n",
+            );
+        } else {
+            install_library_package_files(&mut db, "dplyr", &["mutate"], &[]);
+        }
+        install_base_without_sources(&mut db);
+        let dplyr = package(&db, "dplyr");
+        let main = upsert(&mut db, "main.R", "library(dplyr)\nsource(\"helpers.R\")\n");
+        let helpers = upsert(&mut db, "helpers.R", "mutate()\n");
+        place_in_workspace_scripts(&mut db, vec![main, helpers]);
+
+        assert_eq!(
+            target(&db, helpers, "mutate"),
+            Some(vec![DocumentingPackage::Installed(dplyr)])
+        );
+        let formals = sources.then(|| vec![String::from(".data"), String::from("...")]);
+        assert_eq!(callee_formals(&db, helpers, "mutate"), formals);
+    }
+}
+
+#[test]
+fn test_helper_sourced_twice_keeps_base_help() {
+    // `a` is attached before both `source()` calls and `b` before the second
+    // only. Neither exports `paste`, so both sites reach `base`.
+    for base_sources in [false, true] {
+        let mut db = OakDatabase::new();
+        install_library_package(&mut db, "a", &["f"], "f.R", "f <- function(a) NULL\n");
+        install_library_package(&mut db, "b", &["f"], "f.R", "f <- function(b) NULL\n");
+        let base = if base_sources {
+            install_library_package(
+                &mut db,
+                "base",
+                &[],
+                "base.R",
+                "paste <- function(..., sep = \" \") NULL\n",
+            );
+            package(&db, "base")
+        } else {
+            install_base_without_sources(&mut db)
+        };
+        let main = upsert(
+            &mut db,
+            "main.R",
+            "library(a)\nsource(\"helpers.R\")\nlibrary(b)\nsource(\"helpers.R\")\n",
+        );
+        let helpers = upsert(&mut db, "helpers.R", "paste()\n");
+        place_in_workspace_scripts(&mut db, vec![main, helpers]);
+
+        assert_eq!(
+            target(&db, helpers, "paste"),
+            Some(vec![DocumentingPackage::Installed(base)])
+        );
+        let formals = base_sources.then(|| vec![String::from("..."), String::from("sep")]);
+        assert_eq!(callee_formals(&db, helpers, "paste"), formals);
+    }
+}
+
+#[test]
+fn test_lazy_data_does_not_mask_a_callee() {
+    let mut db = OakDatabase::new();
+    install_library_package(&mut db, "stats", &["f"], "f.R", "f <- function(x) NULL\n");
+    install_library_package_files(&mut db, "data", &[], &[]);
+    let stats = package(&db, "stats");
+    package(&db, "data").set_lazy_data(&mut db, vec![String::from("f")]);
+    let file = upsert(&mut db, "test.R", "library(data)\nf()\n");
+
+    assert_eq!(
+        target(&db, file, "f"),
+        Some(vec![DocumentingPackage::Installed(stats)])
+    );
+    assert_eq!(
+        callee_formals(&db, file, "f"),
+        Some(vec![String::from("x")])
+    );
+}
+
+#[test]
+fn test_lazy_data_through_import_does_not_hide_base() {
+    // A bulk `import()` doesn't bring in lazy data, so the `base` fallback
+    // still applies.
+    let mut db = OakDatabase::new();
+    install_library_package_files(&mut db, "data", &["other"], &[]);
+    package(&db, "data").set_lazy_data(&mut db, vec![String::from("paste")]);
+    let base = install_base_without_sources(&mut db);
+    let file = install_workspace_package(&mut db, "pkg", &[], "a.R", "g <- function() paste()\n");
+    set_package_namespace(&mut db, "pkg", "import(data)\n");
+
+    assert_eq!(
+        target(&db, file, "paste"),
+        Some(vec![DocumentingPackage::Installed(base)])
+    );
+    assert_eq!(callee_formals(&db, file, "paste"), None);
+}
+
+#[test]
+fn test_sourcing_files_attaching_different_exporters_have_no_target() {
+    // Without sources, each sourcing file's attach supplies `f` through an
+    // export alone.
+    let mut db = OakDatabase::new();
+    install_library_package_files(&mut db, "a", &["f"], &[]);
+    install_library_package_files(&mut db, "b", &["f"], &[]);
+    let a = package(&db, "a");
+    let b = package(&db, "b");
+    let main_a = upsert(&mut db, "main_a.R", "library(a)\nsource(\"helpers.R\")\n");
+    let main_b = upsert(&mut db, "main_b.R", "library(b)\nsource(\"helpers.R\")\n");
+    let helpers = upsert(&mut db, "helpers.R", "f()\n");
+    place_in_workspace_scripts(&mut db, vec![main_a, main_b, helpers]);
+
+    let lookup = lookup(&db, helpers, "f");
+    assert_eq!(lookup.target, None);
+    assert_eq!(lookup.packages, vec![a, b]);
+    assert_eq!(callee_formals(&db, helpers, "f"), None);
+}
+
+#[test]
+fn test_file_sourced_from_two_sites_with_different_attaches_has_no_target() {
+    let mut db = OakDatabase::new();
+    install_library_package(&mut db, "a", &["f"], "f.R", "f <- function(a) NULL\n");
+    let b_file = install_library_package(&mut db, "b", &["f"], "f.R", "f <- function(b) NULL\n");
+    let main = upsert(
+        &mut db,
+        "main.R",
+        "library(a)\nsource(\"helpers.R\")\nlibrary(b)\nsource(\"helpers.R\")\n",
+    );
+    let helpers = upsert(&mut db, "helpers.R", "f()\n");
+    place_in_workspace_scripts(&mut db, vec![main, helpers]);
+
+    assert_eq!(target(&db, helpers, "f"), None);
+    assert_eq!(callee_formals(&db, helpers, "f"), None);
+
+    // Goto-definition treats merged attaches as visible at both source sites.
+    let targets = goto_definition(&db, helpers, TextSize::from(0));
+    let files: Vec<File> = targets.iter().map(|target| target.file).collect();
+    assert_eq!(files, vec![b_file]);
+}
+
+#[test]
+fn test_partial_attach_can_fall_through_to_unindexed_base() {
+    let mut db = OakDatabase::new();
+    install_base_without_sources(&mut db);
+    install_library_package(&mut db, "overlay", &["f"], "f.R", "f <- function(x) NULL\n");
+    let overlay = package(&db, "overlay");
+    let main = upsert(
+        &mut db,
+        "main.R",
+        "source(\"helpers.R\")\nlibrary(overlay)\nsource(\"helpers.R\")\n",
+    );
+    let helpers = upsert(&mut db, "helpers.R", "f()\n");
+    place_in_workspace_scripts(&mut db, vec![main, helpers]);
+
+    assert_eq!(
+        target(&db, helpers, "f"),
+        Some(vec![DocumentingPackage::Installed(overlay)])
+    );
+    assert_eq!(callee_formals(&db, helpers, "f"), None);
+}
+
+#[test]
+fn test_two_wrappers_reexporting_one_donor_are_one_supplier() {
+    for sources in [false, true] {
+        let mut db = OakDatabase::new();
+        if sources {
+            install_library_package(&mut db, "donor", &["f"], "f.R", "f <- function(x) NULL\n");
+        } else {
+            install_library_package_files(&mut db, "donor", &["f"], &[]);
+        }
+        install_library_package_files(&mut db, "w1", &[], &[]);
+        install_library_package_files(&mut db, "w2", &[], &[]);
+        set_package_namespace(&mut db, "w1", "importFrom(donor, f)\nexport(f)\n");
+        set_package_namespace(&mut db, "w2", "importFrom(donor, f)\nexport(f)\n");
+        let main_a = upsert(&mut db, "main_a.R", "library(w1)\nsource(\"helpers.R\")\n");
+        let main_b = upsert(&mut db, "main_b.R", "library(w2)\nsource(\"helpers.R\")\n");
+        let helpers = upsert(&mut db, "helpers.R", "f()\n");
+        place_in_workspace_scripts(&mut db, vec![main_a, main_b, helpers]);
+
+        assert_eq!(
+            target(&db, helpers, "f"),
+            Some(vec![
+                DocumentingPackage::Installed(package(&db, "donor")),
+                DocumentingPackage::Installed(package(&db, "w1")),
+            ])
+        );
+        let formals = sources.then(|| vec![String::from("x")]);
+        assert_eq!(callee_formals(&db, helpers, "f"), formals);
+    }
+}
+
+#[test]
+fn test_relay_defining_its_own_function_ends_the_route() {
+    // `relay` imports and exports `f`, but its own definition takes
+    // precedence over the imported one.
+    let mut db = OakDatabase::new();
+    install_library_package(&mut db, "donor", &["f"], "f.R", "f <- function(x) NULL\n");
+    install_library_package(&mut db, "relay", &[], "f.R", "f <- function(y) NULL\n");
+    install_library_package_files(&mut db, "wrapper", &[], &[]);
+    set_package_namespace(&mut db, "relay", "importFrom(donor, f)\nexport(f)\n");
+    set_package_namespace(&mut db, "wrapper", "importFrom(relay, f)\nexport(f)\n");
+    let file = upsert(&mut db, "test.R", "library(wrapper)\nf()\n");
+
+    assert_eq!(
+        target(&db, file, "f"),
+        Some(vec![
+            DocumentingPackage::Installed(package(&db, "relay")),
+            DocumentingPackage::Installed(package(&db, "wrapper")),
+        ])
+    );
+    assert_eq!(
+        callee_formals(&db, file, "f"),
+        Some(vec![String::from("y")])
+    );
+}
+
+#[test]
+fn test_script_function_keeps_formals_without_target() {
+    let mut db = OakDatabase::new();
+    install_library_package(&mut db, "pkg", &["f"], "f.R", "f <- function(a) NULL\n");
+    let file = upsert(
+        &mut db,
+        "test.R",
+        "library(pkg)\nf <- function(b) NULL\nf()\n",
+    );
+
+    assert_eq!(target(&db, file, "f"), None);
+    assert_eq!(
+        callee_formals(&db, file, "f"),
+        Some(vec![String::from("b")])
+    );
+}
+
+#[test]
+fn test_workspace_definition_beside_import_from_of_the_same_name() {
+    // The package's own namespace comes before its imports.
+    let mut db = OakDatabase::new();
+    install_library_package(&mut db, "other", &["f"], "f.R", "f <- function(x) NULL\n");
+    let files = install_workspace_package_files(&mut db, "pkg", &[], &[
+        ("a.R", "f <- function(own) NULL\n"),
+        ("b.R", "g <- function() f()\n"),
+    ]);
+    set_package_namespace(&mut db, "pkg", "importFrom(other, f)\n");
+    let pkg = package(&db, "pkg");
+
+    assert_eq!(
+        target(&db, files[1], "f"),
+        Some(vec![DocumentingPackage::Workspace(pkg)])
+    );
+    assert_eq!(
+        callee_formals(&db, files[1], "f"),
+        Some(vec![String::from("own")])
+    );
+}

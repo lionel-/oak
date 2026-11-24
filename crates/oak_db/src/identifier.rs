@@ -36,6 +36,8 @@ pub enum Identifier<'db> {
         package: Name<'db>,
         name: Name<'db>,
         visibility: NamespaceVisibility,
+        /// The range of the whole `pkg::sym` or `pkg:::sym` expression.
+        range: TextRange,
     },
 }
 
@@ -94,11 +96,12 @@ impl<'db> Identifier<'db> {
             });
         }
 
-        if let Some((package, name, visibility)) = classify_namespace(&token) {
+        if let Some((package, name, visibility, range)) = classify_namespace(&token) {
             return Some(Identifier::NamespaceAccess {
                 package: Name::new(db, package.as_str()),
                 name: Name::new(db, name.as_str()),
                 visibility,
+                range,
             });
         }
 
@@ -240,11 +243,15 @@ fn classify_member(token: &RSyntaxToken) -> Option<(String, MemberKind, TextRang
     Some((name, kind, op.text_trimmed_range(), range))
 }
 
-/// Check whether `token` is part of a `pkg::sym` / `pkg:::sym` namespace access. Returns
-/// `(package, name, visibility)` on a match.
-fn classify_namespace(token: &RSyntaxToken) -> Option<(String, String, NamespaceVisibility)> {
-    // For `pkg::sym`: token -> parent `RIdentifier` -> parent `RNamespaceExpression`.
-    // A cursor inside the `::` operator is already snapped onto the RHS.
+/// Return `(package, name, visibility, range)` when `token` is either name
+/// in a `pkg::sym` or `pkg:::sym` expression. The range covers the whole
+/// expression without leading or trailing trivia, so callers can distinguish
+/// it from a name inside a larger expression.
+fn classify_namespace(
+    token: &RSyntaxToken,
+) -> Option<(String, String, NamespaceVisibility, TextRange)> {
+    // `snap_to_name_token()` already moves a cursor inside `::` or `:::`
+    // onto the right-hand name.
     let identifier = token.parent()?;
     let expr = RNamespaceExpression::cast(identifier.parent()?)?;
 
@@ -261,7 +268,12 @@ fn classify_namespace(token: &RSyntaxToken) -> Option<(String, String, Namespace
         _ => return None,
     };
 
-    Some((package, name, visibility))
+    Some((
+        package,
+        name,
+        visibility,
+        expr.syntax().text_trimmed_range(),
+    ))
 }
 
 /// The name token the cursor is on, if any

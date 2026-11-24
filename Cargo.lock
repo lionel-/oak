@@ -1618,6 +1618,7 @@ dependencies = [
  "air_r_syntax",
  "anyhow",
  "biome_rowan",
+ "camino",
  "home",
  "log",
  "oak_core",

@@ -1,9 +1,13 @@
 use oak_db::OakDatabase;
+use oak_db::SourceDb;
 use oak_ide::hover_topic;
 use oak_ide::HelpTopic;
 use oak_ide::HoverTopic;
+use oak_package_metadata::namespace::Namespace;
+use salsa::Setter;
 
 use crate::support::install_library_package;
+use crate::support::install_library_package_files;
 use crate::support::offset;
 use crate::support::range;
 use crate::support::upsert;
@@ -15,11 +19,14 @@ fn hover_topic_at_cursor(code: &str) -> Option<HoverTopic> {
     hover_topic(&db, file, cursor)
 }
 
-fn topic(name: &str, written_package: Option<&str>, resolved_package: Option<&str>) -> HelpTopic {
+fn topic(name: &str, written_package: Option<&str>, resolved_packages: &[&str]) -> HelpTopic {
     HelpTopic {
         name: name.to_string(),
         written_package: written_package.map(str::to_string),
-        resolved_package: resolved_package.map(str::to_string),
+        resolved_packages: resolved_packages
+            .iter()
+            .map(|package| package.to_string())
+            .collect(),
     }
 }
 
@@ -28,7 +35,7 @@ fn test_call() {
     assert_eq!(
         hover_topic_at_cursor("x <- 1\nhe<|>ad(x)"),
         Some(HoverTopic {
-            topic: topic("head", None, None),
+            topic: topic("head", None, &[]),
             range: range(7, 11),
         })
     );
@@ -39,7 +46,7 @@ fn test_namespace() {
     assert_eq!(
         hover_topic_at_cursor("utils::he<|>ad(x)"),
         Some(HoverTopic {
-            topic: topic("head", Some("utils"), None),
+            topic: topic("head", Some("utils"), &[]),
             range: range(7, 11),
         })
     );
@@ -48,7 +55,7 @@ fn test_namespace() {
 #[test]
 fn test_namespace_anywhere_on_it() {
     let expected = Some(HoverTopic {
-        topic: topic("head", Some("utils"), None),
+        topic: topic("head", Some("utils"), &[]),
         range: range(7, 11),
     });
     for code in [
@@ -74,7 +81,7 @@ fn test_namespace_operator_snaps_only_within_its_expression() {
     assert_eq!(
         hover_topic_at_cursor("utils::\n<|>head()"),
         Some(HoverTopic {
-            topic: topic("head", None, None),
+            topic: topic("head", None, &[]),
             range: range(8, 12),
         })
     );
@@ -85,7 +92,7 @@ fn test_keyword_callee() {
     assert_eq!(
         hover_topic_at_cursor("ne<|>xt()"),
         Some(HoverTopic {
-            topic: topic("next", None, None),
+            topic: topic("next", None, &[]),
             range: range(0, 4),
         })
     );
@@ -122,11 +129,11 @@ fn test_member_call_is_none() {
 #[test]
 fn test_backquoted_and_string_callee() {
     let hover = hover_topic_at_cursor("`my f`<|>(1)").unwrap();
-    assert_eq!(hover.topic, topic("my f", None, None));
+    assert_eq!(hover.topic, topic("my f", None, &[]));
     assert_eq!(hover.range, range(0, 6));
 
     let hover = hover_topic_at_cursor("\"f\"<|>(1)").unwrap();
-    assert_eq!(hover.topic, topic("f", None, None));
+    assert_eq!(hover.topic, topic("f", None, &[]));
     assert_eq!(hover.range, range(0, 3));
 }
 
@@ -156,7 +163,7 @@ fn test_call_resolves_package() {
     let (file, cursor) = upsert_at_cursor(&mut db, "library(pkg)\nfo<|>o()\n");
 
     let hover = hover_topic(&db, file, cursor).unwrap();
-    assert_eq!(hover.topic, topic("foo", None, Some("pkg")));
+    assert_eq!(hover.topic, topic("foo", None, &["pkg"]));
     assert_eq!(hover.topic.packages().collect::<Vec<_>>(), vec!["pkg"]);
 }
 
@@ -173,11 +180,11 @@ fn test_namespace_call_resolves_package() {
     let (file, cursor) = upsert_at_cursor(&mut db, "p<|>kg::foo()\n");
 
     let hover = hover_topic(&db, file, cursor).unwrap();
-    assert_eq!(hover.topic, topic("foo", Some("pkg"), Some("pkg")));
+    assert_eq!(hover.topic, topic("foo", Some("pkg"), &["pkg"]));
 }
 
 #[test]
-fn test_namespace_outside_call_has_no_resolved_package() {
+fn test_namespace_outside_call_resolves_package() {
     let mut db = OakDatabase::new();
     install_library_package(
         &mut db,
@@ -189,21 +196,80 @@ fn test_namespace_outside_call_has_no_resolved_package() {
     let (file, cursor) = upsert_at_cursor(&mut db, "pkg::fo<|>o\n");
 
     let hover = hover_topic(&db, file, cursor).unwrap();
-    assert_eq!(hover.topic, topic("foo", Some("pkg"), None));
+    assert_eq!(hover.topic, topic("foo", Some("pkg"), &["pkg"]));
     assert_eq!(hover.topic.packages().collect::<Vec<_>>(), vec!["pkg"]);
 }
 
 #[test]
 fn test_packages_lists_written_then_resolved() {
-    let packages = |written, resolved| {
+    let packages = |written: Option<&str>, resolved: &[&str]| {
         let topic = topic("f", written, resolved);
         topic.packages().map(String::from).collect::<Vec<_>>()
     };
-    assert_eq!(packages(None, None), Vec::<String>::new());
-    assert_eq!(packages(Some("dplyr"), None), vec!["dplyr"]);
-    assert_eq!(packages(None, Some("tibble")), vec!["tibble"]);
-    assert_eq!(packages(Some("dplyr"), Some("tibble")), vec![
+    assert_eq!(packages(None, &[]), Vec::<String>::new());
+    assert_eq!(packages(Some("dplyr"), &[]), vec!["dplyr"]);
+    assert_eq!(packages(None, &["tibble"]), vec!["tibble"]);
+    assert_eq!(packages(Some("dplyr"), &["tibble"]), vec![
         "dplyr", "tibble"
     ]);
-    assert_eq!(packages(Some("pkg"), Some("pkg")), vec!["pkg"]);
+    assert_eq!(packages(Some("pkg"), &["pkg"]), vec!["pkg"]);
+    assert_eq!(
+        packages(Some("wrapper"), &["donor", "relay", "wrapper"]),
+        vec!["wrapper", "donor", "relay"]
+    );
+}
+
+#[test]
+fn test_call_without_sources_resolves_package() {
+    let mut db = OakDatabase::new();
+    install_library_package_files(&mut db, "pkg", &["foo"], &[]);
+    let (file, cursor) = upsert_at_cursor(&mut db, "library(pkg)\nfo<|>o()\n");
+
+    let hover = hover_topic(&db, file, cursor).unwrap();
+    assert_eq!(hover.topic, topic("foo", None, &["pkg"]));
+}
+
+#[test]
+fn test_reexport_resolves_defining_package() {
+    let mut db = OakDatabase::new();
+    install_library_package(
+        &mut db,
+        "source",
+        &["foo"],
+        "foo.R",
+        "foo <- function(x) NULL\n",
+    );
+    install_library_package_files(&mut db, "reexport", &[], &[]);
+    let namespace = Namespace::parse("importFrom(source, foo)\nexport(foo)\n").unwrap();
+    let reexport = db.package_by_name("reexport").unwrap();
+    reexport.set_namespace_override(&mut db).to(Some(namespace));
+    let (file, cursor) = upsert_at_cursor(&mut db, "reexport::fo<|>o\n");
+
+    let hover = hover_topic(&db, file, cursor).unwrap();
+    assert_eq!(
+        hover.topic,
+        topic("foo", Some("reexport"), &["source", "reexport"])
+    );
+    assert_eq!(hover.topic.packages().collect::<Vec<_>>(), vec![
+        "reexport", "source"
+    ]);
+}
+
+#[test]
+fn test_call_to_masked_name_resolves_attached_package() {
+    // `dplyr` has no sources, so resolution reaches `stats::filter()`, but R
+    // calls `dplyr::filter()`.
+    let mut db = OakDatabase::new();
+    install_library_package(
+        &mut db,
+        "stats",
+        &["filter"],
+        "filter.R",
+        "filter <- function(x) NULL\n",
+    );
+    install_library_package_files(&mut db, "dplyr", &["filter"], &[]);
+    let (file, cursor) = upsert_at_cursor(&mut db, "library(dplyr)\nfil<|>ter()\n");
+
+    let hover = hover_topic(&db, file, cursor).unwrap();
+    assert_eq!(hover.topic, topic("filter", None, &["dplyr"]));
 }

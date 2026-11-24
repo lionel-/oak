@@ -11,10 +11,12 @@ use oak_db::File;
 use oak_db::Formal;
 
 use crate::call_site;
-use crate::callee_description;
+use crate::callee_help;
 use crate::enclosing_call;
 use crate::help_topic::expression_topic;
+use crate::help_topic::resolved_packages;
 use crate::CallSite;
+use crate::CalleeHelp;
 use crate::HelpTopic;
 
 /// A recognized call, its help topic, and any statically resolved parameters.
@@ -25,12 +27,14 @@ pub struct StaticSignatureHelp {
     /// arguments against either the static parameters or parameters
     /// supplied by a host.
     pub call: CallSite,
-    /// The callee's help topic, with the package [`callee_description()`]
-    /// resolves it to. `None` when the callee names no topic, such as
-    /// `obj$f` or an incomplete `utils::`.
+    /// The callee's help topic, with the package
+    /// [`documentation_target()`](crate::documentation_target()) finds for
+    /// it. `None` when the callee names no topic, such as `obj$f` or an
+    /// incomplete `utils::`.
     pub topic: Option<HelpTopic>,
-    /// The callee's formals from [`callee_description()`], in order. `None`
-    /// when static analysis can't describe the callee.
+    /// The callee's formals from
+    /// [`callee_description()`](crate::callee_description()), in order.
+    /// `None` when static analysis can't describe the callee.
     pub parameters: Option<Vec<SignatureParameter>>,
 }
 
@@ -73,17 +77,18 @@ pub fn static_signature_help(
     let call_node = enclosing_call(&last, offset)?;
     let call = call_site(&call_node, offset)?;
 
-    let description = callee_description(db, file, call.callee_range).description;
+    let CalleeHelp {
+        callee,
+        documentation,
+    } = callee_help(db, file, call.callee_range);
+    let description = callee.description;
 
     let topic = call_node
         .function()
         .ok()
         .and_then(|callee| expression_topic(&callee))
         .map(|(topic, _range)| HelpTopic {
-            resolved_package: description
-                .as_ref()
-                .and_then(|description| description.package)
-                .map(|package| package.name(db).clone()),
+            resolved_packages: resolved_packages(db, &documentation),
             ..topic
         });
 

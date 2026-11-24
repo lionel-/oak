@@ -3,9 +3,12 @@ use oak_db::Db;
 use oak_db::Definition;
 use oak_db::File;
 use oak_db::Formal;
-use oak_db::Identifier;
 use oak_db::Package;
-use oak_db::Resolution;
+
+use crate::documentation_target::lookup_resolution;
+use crate::name_resolution::resolve_name;
+use crate::name_resolution::NameResolution;
+use crate::DocumentationLookup;
 
 /// What [`callee_description()`] finds for a callee.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -15,9 +18,10 @@ pub struct CalleeLookup<'db> {
     pub description: Option<CalleeDescription<'db>>,
     /// The installed packages resolution consulted
     /// ([`Package::is_installed()`]), in lookup order, whether or not they
-    /// supplied a definition. Pending sources of these packages can
-    /// still supply the callee or change its formals, so a host reports them
-    /// whether or not `description` is `Some`.
+    /// supplied a definition. For bare names, this includes each stopping
+    /// layer and its full re-export chain ([`File::suppliers_at()`]). Pending
+    /// sources can change the callee or its formals, so hosts need this list
+    /// even when `description` is `None`.
     pub packages: Vec<Package>,
 }
 
@@ -29,19 +33,23 @@ pub struct CalleeDescription<'db> {
     /// The definitions the callee resolves to, in lookup order. Each has
     /// these formals.
     pub definitions: Vec<Definition<'db>>,
-    /// The package whose files hold the first definition, whose documentation
-    /// describes the formals. For a re-export, this is the package that
-    /// defines the function, not the one the callee names. `None` for a
-    /// function defined outside any package, such as in a script.
+    /// The package whose files hold the first definition, telling a package
+    /// function from one defined outside any package, such as in a script
+    /// (`None`), for example to rank completions by origin. For a re-export,
+    /// this is the package that defines the function, not the one the callee
+    /// names. It doesn't identify the documentation: use
+    /// [`documentation_target()`](crate::documentation_target()) for that.
     pub package: Option<Package>,
 }
 
 /// Describe the callee whose expression spans `callee` in `file`, such as
-/// `f` in `f(x)` or `pkg::f` in `pkg::f(x)`. This is the one place that
-/// decides which definitions a callee resolves to.
+/// `f` in `f(x)` or `pkg::f` in `pkg::f(x)`. This shares supplier evidence with
+/// [`documentation_target()`], so signature help and documentation lookup
+/// derive their results from the same lookup.
 ///
-/// A bare name resolves through [`File::resolution_at()`]. Qualified names
-/// resolve through [`Package::resolve()`], respecting `::` export
+/// For a bare name, [`File::suppliers_at()`] reports possible suppliers.
+/// Lazy data is ignored because R skips non-functions when looking up a
+/// callee. Qualified names use [`Package::resolve()`], respecting `::` export
 /// visibility, and consult the named package's re-export chain
 /// ([`Package::reexport_chain()`]). Primitives with function-definition
 /// stubs in `base`'s files are described like other functions.
@@ -51,52 +59,63 @@ pub struct CalleeDescription<'db> {
 /// - The callee is another kind of expression, such as `obj$f` or `f()`.
 /// - Nothing reachable binds the name, or the package's sources aren't
 ///   available.
+/// - For a bare name, a possible supplier has no definition, even when a
+///   later layer does. After `library(dplyr)` without dplyr's sources,
+///   formals from `stats::filter()` would describe the wrong function.
+///   Matching export patterns without sources and `importFrom()` entries
+///   naming unknown packages also prevent formals from being shown.
 /// - A definition isn't a function definition. This includes `.Primitive()`
 ///   stubs, aliases such as `f <- g`, and wrapped functions such as
 ///   `f <- memoise(g)`.
 /// - Several definitions reach the call and their formals differ, including
 ///   their defaults' source text. Choosing one could show the wrong formals.
+///
+/// [`documentation_target()`]: crate::documentation_target()
 pub fn callee_description<'db>(
     db: &'db dyn Db,
     file: File,
     callee: TextRange,
 ) -> CalleeLookup<'db> {
-    // At the callee's end, `obj$f` classifies as a member and `f()` has no
-    // name token. Neither has statically resolvable formals here.
-    let Some(identifier) = Identifier::classify(db, file, callee.end()) else {
+    let Some(resolved) = resolve_name(db, file, callee) else {
         return CalleeLookup::default();
     };
-    let resolution = match identifier {
-        // A variable must span the whole callee, not just a subexpression.
-        Identifier::Variable { range, .. } if range == callee => {
-            file.resolution_at(db, range.start())
-        },
-        Identifier::NamespaceAccess {
-            package,
-            name,
-            visibility,
-        } => {
-            let Some(package) = db.package_by_name(package.text(db).as_str()) else {
-                return CalleeLookup::default();
-            };
-            Resolution {
-                definitions: package.resolve(db, name, visibility),
-                packages: package
-                    .reexport_chain(db, name.text(db), visibility)
-                    .into_iter()
-                    .filter(|package| package.is_installed(db))
-                    .collect(),
-            }
-        },
-        Identifier::Variable { .. } | Identifier::Member { .. } => {
-            return CalleeLookup::default();
-        },
-    };
+    describe_resolution(db, resolved)
+}
 
-    let Resolution {
+/// A callee's static description and documentation candidates, computed
+/// from shared name resolution by [`callee_help()`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CalleeHelp<'db> {
+    /// What [`callee_description()`] finds.
+    pub callee: CalleeLookup<'db>,
+    /// What [`documentation_target()`] finds.
+    ///
+    /// [`documentation_target()`]: crate::documentation_target()
+    pub documentation: DocumentationLookup,
+}
+
+/// Describe the callee spanning `callee` in `file` and find its documentation
+/// candidates. Returns the results of [`callee_description()`] and
+/// [`documentation_target()`](crate::documentation_target()) from one name
+/// resolution. Use this when both results are needed to avoid walking the
+/// same lookup layers twice.
+pub fn callee_help<'db>(db: &'db dyn Db, file: File, callee: TextRange) -> CalleeHelp<'db> {
+    let Some(resolved) = resolve_name(db, file, callee) else {
+        return CalleeHelp::default();
+    };
+    let documentation = lookup_resolution(db, file, &resolved);
+    CalleeHelp {
+        callee: describe_resolution(db, resolved),
+        documentation,
+    }
+}
+
+fn describe_resolution<'db>(db: &'db dyn Db, resolved: NameResolution<'db>) -> CalleeLookup<'db> {
+    let NameResolution {
         definitions,
         packages,
-    } = resolution;
+        ..
+    } = resolved;
     let description = agreed_formals(db, &definitions).map(|formals| CalleeDescription {
         formals,
         package: definitions

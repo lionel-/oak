@@ -39,11 +39,9 @@ pub fn find_references(
         Identifier::Member { name, kind, .. } => {
             find_member_references(db, file, name.text(db).as_str(), kind)
         },
-        Identifier::NamespaceAccess {
-            package,
-            name,
-            visibility: _visibility,
-        } => find_namespace_references(db, file, package, name, include_declaration),
+        Identifier::NamespaceAccess { package, name, .. } => {
+            find_namespace_references(db, file, package, name, include_declaration)
+        },
     };
 
     // Installed-package sources are read-only, so references there are noise we

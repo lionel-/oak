@@ -3,10 +3,12 @@ use std::iter;
 use oak_db::BindingKind;
 use oak_db::Db;
 use oak_db::NamespaceVisibility;
+use oak_db::Package;
 
 /// The names that complete after `package::` or `package:::`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamespaceCompletions {
+    pub package: Package,
     /// Whether the completed package or one of its re-export sources
     /// ([`oak_db::PackageNames::reexport_sources`]) is unsettled
     /// ([`oak_db::Package::is_pending()`]). Pending sources can change item
@@ -47,5 +49,9 @@ pub fn namespace_completions(
         .chain(names.reexport_sources.iter().copied())
         .any(|package| package.is_pending(db));
 
-    Some(NamespaceCompletions { incomplete, items })
+    Some(NamespaceCompletions {
+        package,
+        incomplete,
+        items,
+    })
 }

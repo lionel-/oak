@@ -29,6 +29,7 @@ pub fn goto_definition(db: &dyn Db, file: File, offset: TextSize) -> Vec<Navigat
             package,
             name,
             visibility,
+            ..
         }) => goto_namespace_access(db, package, name, visibility),
         Some(Identifier::Member { .. }) => return Vec::new(),
         None => return Vec::new(),

@@ -1,4 +1,5 @@
 use oak_db::OakDatabase;
+use oak_db::SourceDb;
 use oak_ide::signature_label;
 use oak_ide::static_signature_help;
 use oak_ide::HelpTopic;
@@ -7,6 +8,8 @@ use oak_ide::SignatureParameter;
 use oak_ide::StaticSignatureHelp;
 
 use crate::support::install_library_package;
+use crate::support::install_library_package_files;
+use crate::support::install_workspace_package;
 use crate::support::offset;
 use crate::support::range;
 use crate::support::upsert;
@@ -140,7 +143,7 @@ fn test_topic_of_local_function() {
         Some(HelpTopic {
             name: String::from("f"),
             written_package: None,
-            resolved_package: None,
+            resolved_packages: Vec::new(),
         })
     );
     assert_eq!(names(&help), vec!["a", "b"]);
@@ -179,7 +182,7 @@ fn test_bare_call_after_library_resolves_package() {
         Some(HelpTopic {
             name: String::from("foo"),
             written_package: None,
-            resolved_package: Some(String::from("pkg")),
+            resolved_packages: vec![String::from("pkg")],
         })
     );
     let topic = help.topic.unwrap();
@@ -197,7 +200,7 @@ fn test_namespace_call_falls_back_to_written_package() {
     assert_eq!(topic, HelpTopic {
         name: String::from("foo"),
         written_package: Some(String::from("pkg")),
-        resolved_package: None,
+        resolved_packages: Vec::new(),
     });
     assert_eq!(topic.packages().collect::<Vec<_>>(), vec!["pkg"]);
 }
@@ -269,4 +272,75 @@ fn test_cursor_before_argument_name_is_in_that_argument() {
     let code = "ark_sig <- function(a, b, c, d) NULL\nark_sig(<|>b = 1)";
     let help = signature_help_at_cursor(code).unwrap();
     assert_eq!(help.call.active_formal(&names(&help)), Some(1));
+}
+
+#[test]
+fn test_undescribed_callee_resolves_package() {
+    // `foo` has no sources and `bar` is an alias without known formals.
+    // Help lookup still identifies their respective packages.
+    let mut db = OakDatabase::new();
+    install_library_package_files(&mut db, "pkg", &["foo"], &[]);
+    install_library_package(
+        &mut db,
+        "other",
+        &["bar"],
+        "bar.R",
+        "baz <- function(x) NULL\nbar <- baz\n",
+    );
+    for (code, package) in [
+        ("library(pkg)\nfoo(<|>)\n", "pkg"),
+        ("library(other)\nbar(<|>)\n", "other"),
+    ] {
+        let (file, cursor) = upsert_at_cursor(&mut db, code);
+        let help = static_signature_help(&db, file, cursor).unwrap();
+        assert_eq!(help.parameters, None);
+        assert_eq!(help.topic.unwrap().resolved_packages, vec![String::from(
+            package
+        )]);
+    }
+}
+
+#[test]
+fn test_function_local_to_package_function_has_no_resolved_packages() {
+    let mut db = OakDatabase::new();
+    install_workspace_package(
+        &mut db,
+        "pkg",
+        &[],
+        "a.R",
+        "f <- function() {\n  helper <- function(x) 1\n  helper()\n}\n",
+    );
+    let file = db.package_by_name("pkg").unwrap().files(&db)[0];
+    let cursor = file.source_text(&db).rfind("helper()").unwrap() as u32 + 7;
+
+    let help = static_signature_help(&db, file, offset(cursor)).unwrap();
+    assert_eq!(names(&help), vec!["x"]);
+    assert_eq!(help.topic.unwrap().resolved_packages, Vec::<String>::new());
+}
+
+#[test]
+fn test_masked_name_has_attached_package_and_no_parameters() {
+    // `dplyr` has no sources, so `stats::filter()`'s formals would describe
+    // the wrong function.
+    let mut db = OakDatabase::new();
+    install_library_package(
+        &mut db,
+        "stats",
+        &["filter"],
+        "filter.R",
+        "filter <- function(x) NULL\n",
+    );
+    install_library_package_files(&mut db, "dplyr", &["filter"], &[]);
+    let (file, cursor) = upsert_at_cursor(&mut db, "library(dplyr)\nfilter(<|>)\n");
+
+    let help = static_signature_help(&db, file, cursor).unwrap();
+    assert_eq!(
+        help.topic,
+        Some(HelpTopic {
+            name: String::from("filter"),
+            written_package: None,
+            resolved_packages: vec![String::from("dplyr")],
+        })
+    );
+    assert_eq!(help.parameters, None);
 }

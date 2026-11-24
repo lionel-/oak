@@ -80,6 +80,17 @@ pub fn offset_of(db: &OakDatabase, file: File, needle: &str) -> TextSize {
     TextSize::from(file.source_text(db).rfind(needle).unwrap() as u32)
 }
 
+/// The last occurrence of `needle` not immediately preceded by `:`.
+/// This skips `foo` in `pkg::foo` when looking for a bare name.
+pub fn last_unqualified_offset(db: &OakDatabase, file: File, needle: &str) -> TextSize {
+    let text = file.source_text(db);
+    let (start, _) = text
+        .rmatch_indices(needle)
+        .find(|(start, _)| !text[..*start].ends_with(':'))
+        .unwrap();
+    TextSize::from(start as u32)
+}
+
 pub fn offset(n: u32) -> TextSize {
     TextSize::from(n)
 }

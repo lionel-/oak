@@ -18,13 +18,6 @@ use crate::Name;
 use crate::NamespaceVisibility;
 use crate::Package;
 
-/// The definitions from [`File::resolution_at()`], with the packages lookup consulted.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Resolution<'db> {
-    pub definitions: Vec<Definition<'db>>,
-    pub packages: Vec<Package>,
-}
-
 /// What can supply a bare name at a position, from [`File::suppliers_at()`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupplierReport<'db> {
@@ -214,19 +207,6 @@ impl<'db> File {
         let mut lookup = Lookup::default();
         self.lookup_at(db, offset, &mut lookup);
         lookup.definitions
-    }
-
-    /// Resolve the name at `offset` and report the installed packages consulted.
-    pub fn resolution_at(self, db: &'db dyn Db, offset: TextSize) -> Resolution<'db> {
-        let mut lookup = Lookup {
-            definitions: Vec::new(),
-            packages: Some(Vec::new()),
-        };
-        self.lookup_at(db, offset, &mut lookup);
-        Resolution {
-            definitions: lookup.definitions,
-            packages: lookup.packages.unwrap_or_default(),
-        }
     }
 
     /// Report possible suppliers of the bare name at `offset`, grouped by
@@ -591,9 +571,6 @@ fn resolve_import_layers<'db>(
     lookup: &mut Lookup<'db>,
 ) -> bool {
     for layer in layers {
-        if let Some(packages) = &mut lookup.packages {
-            consult_packages(db, layer, name, packages);
-        }
         let defs = resolve_import_layer(db, layer, name);
         if defs.is_empty() {
             continue;
@@ -796,7 +773,6 @@ fn defining_route(
 #[derive(Default)]
 struct Lookup<'db> {
     definitions: Vec<Definition<'db>>,
-    packages: Option<Vec<Package>>,
 }
 
 impl<'db> Lookup<'db> {

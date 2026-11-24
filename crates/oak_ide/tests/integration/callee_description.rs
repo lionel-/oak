@@ -15,16 +15,17 @@ use crate::support::install_library_package;
 use crate::support::install_library_package_files;
 use crate::support::install_workspace_package;
 use crate::support::install_workspace_package_files;
+use crate::support::last_unqualified_offset;
 use crate::support::place_in_workspace_scripts;
 use crate::support::upsert;
 use crate::support::workspace_url;
 
-// Use the last textual occurrence so earlier definitions and calls do not
-// determine the test's lookup position.
+// Ignore earlier definitions and calls, and skip the `callee` in
+// `pkg::callee` so the range spans the whole callee expression.
 fn lookup<'db>(db: &'db OakDatabase, file: File, callee: &str) -> CalleeLookup<'db> {
     let needle = format!("{callee}(");
-    let start = file.source_text(db).rfind(&needle).unwrap() as u32;
-    let range = TextRange::at(TextSize::from(start), TextSize::from(callee.len() as u32));
+    let start = last_unqualified_offset(db, file, &needle);
+    let range = TextRange::at(start, TextSize::from(callee.len() as u32));
     callee_description(db, file, range)
 }
 

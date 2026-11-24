@@ -106,10 +106,12 @@ fn test_classify_on_namespace_symbol() {
             package,
             name,
             visibility,
+            range,
         }) => {
             assert_eq!(package.text(&db).as_str(), "dplyr");
             assert_eq!(name.text(&db).as_str(), "mutate");
             assert_eq!(visibility, NamespaceVisibility::Exported);
+            assert_eq!(range, TextRange::new(offset(0), offset(13)));
         },
         other => panic!("expected NamespaceAccess, got {other:?}"),
     }
@@ -126,6 +128,7 @@ fn test_classify_on_namespace_package() {
             package,
             name,
             visibility,
+            ..
         }) => {
             assert_eq!(package.text(&db).as_str(), "dplyr");
             assert_eq!(name.text(&db).as_str(), "mutate");
@@ -147,6 +150,7 @@ fn test_classify_inside_namespace_operator() {
             package,
             name,
             visibility,
+            ..
         }) => {
             assert_eq!(package.text(&db).as_str(), "dplyr");
             assert_eq!(name.text(&db).as_str(), "mutate");
@@ -168,6 +172,7 @@ fn test_classify_after_namespace_operator_with_whitespace() {
             package,
             name,
             visibility,
+            ..
         }) => {
             assert_eq!(package.text(&db).as_str(), "dplyr");
             assert_eq!(name.text(&db).as_str(), "mutate");

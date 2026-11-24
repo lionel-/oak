@@ -20,7 +20,8 @@ use oak_core::syntax_ext::RIdentifierExt;
 use oak_db::Db;
 use oak_db::File;
 
-use crate::callee_description;
+use crate::documentation_target;
+use crate::DocumentationLookup;
 
 /// A function name and package candidates for finding its help page.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,27 +31,30 @@ pub struct HelpTopic {
     pub name: String,
     /// The package written in `pkg::f`. `None` for a bare name.
     pub written_package: Option<String>,
-    /// The defining package found by [`callee_description()`], such as
-    /// `dplyr` for `mutate()` after `library(dplyr)`. For a re-export, this
-    /// can differ from `written_package`. `None` when the expression is not
-    /// a call's callee or static analysis cannot describe it.
-    pub resolved_package: Option<String>,
+    /// The packages [`documentation_target()`] finds, in help priority order.
+    /// If `wrapper` re-exports `f` from `relay`, which re-exports it from
+    /// `donor`, the order is `donor`, `relay`, `wrapper`. Empty when the lookup
+    /// finds no target, such as for a function defined in a script or local
+    /// to a function. [`Self::packages()`] puts the written package first
+    /// instead.
+    pub resolved_packages: Vec<String>,
 }
 
 impl HelpTopic {
-    /// Packages to search for the topic's help page, in order: the package
-    /// written in `pkg::f`, then the statically resolved package unless it is
-    /// the same.
+    /// Packages to search for the topic's help page, with the written
+    /// package first, followed by resolved packages other than the written
+    /// package, in their existing order.
     ///
-    /// The written package comes first because it is what the code names. A
-    /// package that re-exports a function documents it on a page that isn't
-    /// the function's own, so the resolved defining package is the fallback.
+    /// The written package comes first because it is what the code names.
+    /// If it documents a re-export on a page that isn't the function's own,
+    /// packages further along the re-export chain provide fallbacks.
     pub fn packages(&self) -> impl Iterator<Item = &str> {
         let written = self.written_package.as_deref();
         let resolved = self
-            .resolved_package
-            .as_deref()
-            .filter(|resolved| Some(*resolved) != written);
+            .resolved_packages
+            .iter()
+            .map(String::as_str)
+            .filter(move |resolved| Some(*resolved) != written);
         written.into_iter().chain(resolved)
     }
 }
@@ -83,16 +87,15 @@ pub fn hover_topic(db: &dyn Db, file: File, offset: TextSize) -> Option<HoverTop
     }
     let expression = AnyRExpression::cast(node)?;
 
-    let is_function = is_call_function(&expression);
-    if !is_function && !matches!(expression, AnyRExpression::RNamespaceExpression(_)) {
+    if !is_call_function(&expression) &&
+        !matches!(expression, AnyRExpression::RNamespaceExpression(_))
+    {
         return None;
     }
 
     let (mut topic, range) = expression_topic(&expression)?;
-    if is_function {
-        let callee_range = expression.syntax().text_trimmed_range();
-        topic.resolved_package = resolved_package(db, file, callee_range);
-    }
+    let lookup = documentation_target(db, file, expression.syntax().text_trimmed_range());
+    topic.resolved_packages = resolved_packages(db, &lookup);
 
     Some(HoverTopic { topic, range })
 }
@@ -310,14 +313,20 @@ pub(crate) fn expression_topic(expression: &AnyRExpression) -> Option<(HelpTopic
     let topic = HelpTopic {
         name,
         written_package,
-        resolved_package: None,
+        resolved_packages: Vec::new(),
     };
     Some((topic, range))
 }
 
-pub(crate) fn resolved_package(db: &dyn Db, file: File, callee: TextRange) -> Option<String> {
-    let package = callee_description(db, file, callee).description?.package?;
-    Some(package.name(db).clone())
+pub(crate) fn resolved_packages(db: &dyn Db, lookup: &DocumentationLookup) -> Vec<String> {
+    let Some(target) = &lookup.target else {
+        return Vec::new();
+    };
+    target
+        .packages()
+        .iter()
+        .map(|package| package.package().name(db).clone())
+        .collect()
 }
 
 /// At token boundaries, prefers the name on the left, then a name starting at

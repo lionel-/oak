@@ -62,7 +62,6 @@ pub use file_bindings::Bindings;
 pub use file_exports::ExportEntry;
 pub use file_exports::FileExports;
 pub use file_imports::ImportLayer;
-pub use file_resolve::Resolution;
 pub use file_resolve::Supplier;
 pub use file_resolve::SupplierAlternative;
 pub use file_resolve::SupplierEvidence;
