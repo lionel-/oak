@@ -1,9 +1,10 @@
-//! The help topic under the cursor, for hover and signature help.
+//! Help topics for hover, signature help and host help commands.
 
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRValue;
 use aether_syntax::RCall;
 use aether_syntax::RNamespaceExpression;
+use aether_syntax::RSyntaxElement;
 use aether_syntax::RSyntaxKind;
 use aether_syntax::RSyntaxNode;
 use aether_syntax::RSyntaxToken;
@@ -69,11 +70,7 @@ pub struct HoverTopic {
 /// Returns `None` for bare identifiers outside calls, incomplete names such
 /// as `utils::`, and offsets past the end of the file.
 pub fn hover_topic(db: &dyn Db, file: File, offset: TextSize) -> Option<HoverTopic> {
-    let root = file.syntax_tree(db);
-    if offset > root.text_range_with_trivia().end() {
-        return None;
-    }
-
+    let root = syntax_tree_containing(db, file, offset)?;
     let token = hovered_token(&root, offset)?;
 
     // Use the whole namespace expression so hovering either `pkg` or `f`
@@ -98,6 +95,164 @@ pub fn hover_topic(db: &dyn Db, file: File, offset: TextSize) -> Option<HoverTop
     }
 
     Some(HoverTopic { topic, range })
+}
+
+/// Returns the byte range a host's help command uses at `offset`.
+///
+/// Selects an identifier or its immediate namespace or extraction expression,
+/// such as `pkg::f`, `pkg:::f`, `obj$m` or `obj@m`. Hosts pass the range's
+/// source text to R's help lookup.
+///
+/// Unlike [`hover_topic()`], accepts bare identifiers outside calls. Away
+/// from an identifier, searches preceding siblings and ancestors without
+/// descending into sibling subtrees. Thus, after `1` or `)` in `f(x, 1)`, it
+/// selects `f`, not `x`, and in `pkg::f(1)` it selects `pkg::f`. See
+/// [`preceding_name()`] for where the search starts and stops.
+///
+/// Returns `None` if the search finds no name or `offset` is past the end of
+/// the file.
+pub fn help_topic_range(db: &dyn Db, file: File, offset: TextSize) -> Option<TextRange> {
+    let root = syntax_tree_containing(db, file, offset)?;
+
+    let name = hovered_token(&root, offset)
+        .and_then(|token| token.parent())
+        .filter(|node| node.kind() == RSyntaxKind::R_IDENTIFIER)
+        .or_else(|| preceding_name(&root, offset))?;
+
+    // With the cursor on `pkg` in `pkg::f`, prefer help for `f()` over
+    // package help. `preceding_name()` can return a whole namespace or
+    // extraction expression, which is lifted no further: in `x$y$`, the
+    // topic is `x$y`, not the incomplete `x$y$`.
+    let node = match name.parent() {
+        Some(parent)
+            if name.kind() == RSyntaxKind::R_IDENTIFIER &&
+                matches!(
+                    parent.kind(),
+                    RSyntaxKind::R_NAMESPACE_EXPRESSION | RSyntaxKind::R_EXTRACT_EXPRESSION
+                ) =>
+        {
+            parent
+        },
+        _ => name,
+    };
+
+    Some(node.text_trimmed_range())
+}
+
+fn syntax_tree_containing(db: &dyn Db, file: File, offset: TextSize) -> Option<RSyntaxNode> {
+    let root = file.syntax_tree(db);
+    (offset <= root.text_range_with_trivia().end()).then_some(root)
+}
+
+/// Searches preceding siblings and then ancestors for an identifier, without
+/// descending into sibling subtrees. In `f(x, 1)`, this skips the argument
+/// `x` and finds `f`. A namespace or extraction sibling is returned whole,
+/// so `pkg::f(1)` and `obj$m(1)` select `pkg::f` and `obj$m`.
+///
+/// The search starts on the token beginning at `offset` when trivia
+/// separates `offset` from the previous token or the two tokens belong to
+/// different statements, and on the previous token otherwise. Thus,
+/// `f(1)\n<|>42` and `f;<|>42` start on `42` and yield no topic, while
+/// `g(f(1)<|>)` starts on the inner `)` and selects `f`. The statement check
+/// matters without trivia because Air attaches `;` to the statement it ends.
+/// With no token at `offset`, as on a blank line, the search starts in the
+/// previous statement, so `f(x)\n<|>` selects `f`. A search that would start
+/// on `;` starts on the token before it instead, so `f(x);<|>` and
+/// `f(x);\n<|>` select `f` like `f(x)<|>` does.
+///
+/// Comments follow the same rules as blank space when they trail code on
+/// their line, so `f(x) # com<|>ment` selects `f`, as does
+/// `f(x, # com<|>ment\n y)`. A comment alone on its line yields no topic,
+/// because it is not about the code before it: `f(x)\n# com<|>ment` gives
+/// nothing.
+///
+/// From its starting token, the search never crosses to a previous
+/// statement, a named argument's label or a parameter's name. With the
+/// cursor after `1`, `x\n(1)` yields no topic, `f(x = 1)` selects `f` rather
+/// than the label `x`, and `function(x = 1) x` yields no topic. The same
+/// applies to an empty value in `f(x = )`.
+fn preceding_name(root: &RSyntaxNode, offset: TextSize) -> Option<RSyntaxNode> {
+    if in_standalone_comment(root, offset) {
+        return None;
+    }
+
+    let previous_token = last_token_before(root, offset)?;
+    let start = match token_starting_at(root, offset) {
+        Some(token)
+            if previous_token.text_trimmed_range().end() < offset ||
+                enclosing_statement(&token) != enclosing_statement(&previous_token) =>
+        {
+            token
+        },
+        _ => previous_token,
+    };
+
+    // `;` is a sibling of the expression it terminates, so a walk starting
+    // on `;` would step over that whole expression and find nothing.
+    let start = if start.kind() == RSyntaxKind::SEMICOLON {
+        start.prev_token()?
+    } else {
+        start
+    };
+    let mut element = RSyntaxElement::from(start);
+
+    loop {
+        if let Some(node) = element.as_node() {
+            if node.kind() == RSyntaxKind::R_IDENTIFIER {
+                return Some(node.clone());
+            }
+        }
+
+        let parent = element.parent()?;
+        let previous = match parent.kind() {
+            RSyntaxKind::R_STATEMENT_LIST |
+            RSyntaxKind::R_ARGUMENT_NAME_CLAUSE |
+            RSyntaxKind::R_PARAMETER => None,
+            _ => element.prev_sibling_or_token(),
+        };
+
+        if let Some(node) = previous.as_ref().and_then(|previous| previous.as_node()) {
+            if matches!(
+                node.kind(),
+                RSyntaxKind::R_NAMESPACE_EXPRESSION | RSyntaxKind::R_EXTRACT_EXPRESSION
+            ) {
+                return Some(node.clone());
+            }
+        }
+
+        element = previous.unwrap_or_else(|| parent.into());
+    }
+}
+
+/// Whether `offset` lies inside a comment, or at its end, with only
+/// whitespace before the comment on its line.
+///
+/// Relies on Air's trivia split: a token's trailing trivia runs up to the
+/// next newline, so a comment in leading trivia is never preceded by code on
+/// its line.
+fn in_standalone_comment(root: &RSyntaxNode, offset: TextSize) -> bool {
+    let tokens: Vec<RSyntaxToken> = match root.token_at_offset(offset) {
+        TokenAtOffset::None => return false,
+        TokenAtOffset::Single(token) => vec![token],
+        TokenAtOffset::Between(left, right) => vec![left, right],
+    };
+
+    tokens.iter().any(|token| {
+        token.leading_trivia().pieces().any(|piece| {
+            let range = piece.text_range();
+            piece.is_comments() && range.start() < offset && offset <= range.end()
+        })
+    })
+}
+
+/// The innermost statement containing `token`, in a file's or a braced
+/// expression's statement list. `None` for tokens outside any statement, such
+/// as the end-of-file token.
+fn enclosing_statement(token: &RSyntaxToken) -> Option<RSyntaxNode> {
+    token.ancestors().find(|node| {
+        node.parent()
+            .is_some_and(|parent| parent.kind() == RSyntaxKind::R_STATEMENT_LIST)
+    })
 }
 
 /// The help topic named by a call's function expression, without its
@@ -148,8 +303,9 @@ pub(crate) fn resolved_package(db: &dyn Db, file: File, callee: TextRange) -> Op
     Some(package.name(db).clone())
 }
 
-/// At token boundaries, prefers the name on the left. Namespace operators
-/// select the name on their right in the same namespace expression, matching
+/// At token boundaries, prefers the name on the left, then a name starting at
+/// the cursor. Otherwise, namespace operators select the name on their right
+/// in the same namespace expression, matching
 /// [`oak_db::Identifier::classify()`].
 ///
 /// After a name, allows only spaces and tabs up to the cursor. The gap in
@@ -161,29 +317,36 @@ fn hovered_token(root: &RSyntaxNode, offset: TextSize) -> Option<RSyntaxToken> {
         if is_topic_token(left) && left.text_trimmed_range().end() >= offset {
             return Some(left.clone());
         }
+    }
+
+    // Check the name at the cursor before snapping from a namespace operator,
+    // which can end another expression: in an incomplete `utils::` followed
+    // by a newline, `head()` on the next line is a separate statement.
+    if let Some(right) = token_starting_at(root, offset).filter(is_topic_token) {
+        return Some(right);
+    }
+
+    if let Some(left) = &left {
         if matches!(left.kind(), RSyntaxKind::COLON2 | RSyntaxKind::COLON3) {
-            // The next token can lie outside the operator's expression, as
-            // `head` does in an incomplete `utils::` followed by a newline
-            // and `head()`.
             let namespace = left.parent().and_then(RNamespaceExpression::cast)?;
             let selector = namespace.right().ok()?;
             return single_token(selector.syntax()).filter(is_topic_token);
         }
     }
 
-    let right = match root.token_at_offset(offset) {
-        TokenAtOffset::None => None,
-        TokenAtOffset::Single(token) => Some(token),
-        TokenAtOffset::Between(_, right) => Some(right),
-    };
-    if let Some(right) = right {
-        if is_topic_token(&right) && right.text_trimmed_range().start() == offset {
-            return Some(right);
-        }
-    }
-
     let left = left.filter(is_topic_token)?;
     only_spaces_until(&left, offset).then_some(left)
+}
+
+/// The non-empty token whose trimmed text begins at `offset`, if any.
+fn token_starting_at(root: &RSyntaxNode, offset: TextSize) -> Option<RSyntaxToken> {
+    let token = match root.token_at_offset(offset) {
+        TokenAtOffset::None => return None,
+        TokenAtOffset::Single(token) => token,
+        TokenAtOffset::Between(_, right) => right,
+    };
+    let range = token.text_trimmed_range();
+    (!range.is_empty() && range.start() == offset).then_some(token)
 }
 
 /// Whether only spaces and tabs separate `token`'s trimmed end from `offset`.

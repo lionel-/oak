@@ -36,10 +36,11 @@ use tower_lsp_server::ls_types::HoverParams;
 use tower_lsp_server::ls_types::MarkupContent;
 use tower_lsp_server::ls_types::ParameterInformation;
 use tower_lsp_server::ls_types::ParameterLabel;
+use tower_lsp_server::ls_types::Position;
 use tower_lsp_server::ls_types::SignatureHelp;
 use tower_lsp_server::ls_types::SignatureHelpParams;
 use tower_lsp_server::ls_types::SignatureInformation;
-use tower_lsp_server::ls_types::TextDocumentPositionParams;
+use tower_lsp_server::ls_types::Uri;
 
 use crate::backend::LspResult;
 use crate::state::WorldState;
@@ -107,7 +108,12 @@ pub fn handle_hover(
     state: &WorldState,
     documentation: impl FnOnce(HoverRequest) -> anyhow::Result<Option<MarkupContent>>,
 ) -> LspResult<Option<Hover>> {
-    let Some((file, offset)) = request_offset(&params.text_document_position_params, state)? else {
+    let Some((file, offset)) = request_offset(
+        &params.text_document_position_params.text_document.uri,
+        params.text_document_position_params.position,
+        state,
+    )?
+    else {
         return Ok(None);
     };
 
@@ -144,7 +150,12 @@ pub fn handle_signature_help(
     state: &WorldState,
     documentation: impl FnOnce(SignatureHelpRequest) -> anyhow::Result<SignatureHelpReply>,
 ) -> LspResult<Option<SignatureHelp>> {
-    let Some((file, offset)) = request_offset(&params.text_document_position_params, state)? else {
+    let Some((file, offset)) = request_offset(
+        &params.text_document_position_params.text_document.uri,
+        params.text_document_position_params.position,
+        state,
+    )?
+    else {
         return Ok(None);
     };
 
@@ -227,17 +238,23 @@ pub fn handle_signature_help(
     }))
 }
 
-// An unopened document is an error. `WorldState::request_offset()` treats
-// an invalid position as no result instead, since requests can race edits.
-fn request_offset(
-    params: &TextDocumentPositionParams,
+/// Resolves `uri` to an open file and converts `position` to a byte offset
+/// using the session's position encoding.
+///
+/// Returns `Ok(None)` for a position that doesn't fit the file's text
+/// (`WorldState::request_offset()`), which can occur when a request races an
+/// edit. Returns an error if the document is not open or the URI cannot be
+/// converted to a document path.
+pub fn request_offset(
+    uri: &Uri,
+    position: Position,
     state: &WorldState,
 ) -> LspResult<Option<(File, TextSize)>> {
-    let path = params.text_document.uri.to_document_path()?;
+    let path = uri.to_document_path()?;
     let file = state.open_file(&path)?.file();
 
     Ok(state
-        .request_offset(file, params.position)
+        .request_offset(file, position)
         .map(|offset| (file, offset)))
 }
 
@@ -258,12 +275,16 @@ fn label_offset(label: &str, offset: usize, encoding: PositionEncoding) -> anyho
         .get(..offset)
         .ok_or_else(|| anyhow!("Offset {offset} isn't a character boundary of `{label}`"))?;
 
-    let units = match encoding {
-        PositionEncoding::Utf8 => prefix.len(),
-        PositionEncoding::Wide(WideEncoding::Utf16) => prefix.encode_utf16().count(),
-        PositionEncoding::Wide(WideEncoding::Utf32) => prefix.chars().count(),
-    };
-    Ok(u32::try_from(units)?)
+    Ok(u32::try_from(encoded_len(prefix, encoding))?)
+}
+
+/// The length of `text` in code units of `encoding`.
+fn encoded_len(text: &str, encoding: PositionEncoding) -> usize {
+    match encoding {
+        PositionEncoding::Utf8 => text.len(),
+        PositionEncoding::Wide(WideEncoding::Utf16) => text.encode_utf16().count(),
+        PositionEncoding::Wide(WideEncoding::Utf32) => text.chars().count(),
+    }
 }
 
 #[cfg(test)]
@@ -299,6 +320,7 @@ mod tests {
 
     use crate::help_handlers::handle_hover;
     use crate::help_handlers::handle_signature_help;
+    use crate::help_handlers::request_offset;
     use crate::help_handlers::DocumentedParameter;
     use crate::help_handlers::HoverRequest;
     use crate::help_handlers::SignatureHelpReply;
@@ -513,6 +535,32 @@ mod tests {
             panic!("Expected no documentation request");
         });
         assert_eq!(hover, None);
+    }
+
+    #[test]
+    fn test_hover_huge_column_skips_documentation() {
+        // Unchecked, `u32::MAX` overflows while adding the column to the
+        // start of an ASCII line past the first, and while converting the
+        // column to an offset on a line with a wide character.
+        for (contents, line) in [("\nf()", 1), ("f # \u{1F600}\n(1)", 0)] {
+            let hover = hover_at(contents, line, u32::MAX, |_| {
+                panic!("Expected no documentation request");
+            });
+            assert_eq!(hover, None);
+        }
+    }
+
+    #[test]
+    fn test_request_offset_excludes_crlf_terminator() {
+        // Column 7 lies between `\r` and `\n`, past the end of the line.
+        let (state, uri) = open("mean()\r\n42");
+        let offset = |character| {
+            request_offset(&uri, Position::new(0, character), &state)
+                .unwrap()
+                .map(|(_, offset)| u32::from(offset))
+        };
+        assert_eq!(offset(6), Some(6));
+        assert_eq!(offset(7), None);
     }
 
     #[test]

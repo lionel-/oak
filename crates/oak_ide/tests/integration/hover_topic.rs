@@ -71,6 +71,13 @@ fn test_namespace_anywhere_on_it() {
 fn test_namespace_operator_snaps_only_within_its_expression() {
     assert_eq!(hover_topic_at_cursor("utils:: # no<|>te\nhead()"), None);
     assert_eq!(hover_topic_at_cursor("utils::<|>\nhead()"), None);
+    assert_eq!(
+        hover_topic_at_cursor("utils::\n<|>head()"),
+        Some(HoverTopic {
+            topic: topic("head", None, None),
+            range: range(8, 12),
+        })
+    );
 }
 
 #[test]

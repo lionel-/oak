@@ -22,6 +22,7 @@ pub use file_path_completions::file_path_completions;
 pub use file_path_completions::FilePathItem;
 pub use find_references::find_references;
 pub use goto_definition::goto_definition;
+pub use help_topic::help_topic_range;
 pub use help_topic::hover_topic;
 pub use help_topic::HelpTopic;
 pub use help_topic::HoverTopic;
