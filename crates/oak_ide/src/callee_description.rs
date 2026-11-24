@@ -82,7 +82,7 @@ pub fn callee_description<'db>(
             Resolution {
                 definitions: package.resolve(db, name, visibility),
                 packages: package
-                    .reexport_chain(db, name.text(db))
+                    .reexport_chain(db, name.text(db), visibility)
                     .into_iter()
                     .filter(|package| package.is_installed(db))
                     .collect(),

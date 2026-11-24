@@ -292,6 +292,13 @@ impl Package {
         self.membership(db).files()
     }
 
+    /// The source files in [`Self::files()`], excluding generated files.
+    /// For a library package, this is empty until its sources are fetched,
+    /// even if generated files such as `base`'s primitive stubs are present.
+    pub fn source_files<Db: ?Sized + salsa::Database>(self, db: &Db) -> &[File] {
+        self.membership(db).sources()
+    }
+
     /// Replace the source files, keeping the generated files after them.
     pub fn set_source_files<Db: ?Sized + salsa::Database>(self, db: &mut Db, sources: Vec<File>) {
         if let Some(membership) = self.membership(db).with_sources(sources) {
@@ -628,6 +635,10 @@ impl ExportPatterns {
     /// in the name unless it is anchored.
     pub fn is_match(&self, name: &str) -> bool {
         self.set.is_match(name)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty()
     }
 }
 

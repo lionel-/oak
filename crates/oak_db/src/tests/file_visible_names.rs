@@ -643,3 +643,91 @@ fn test_imports_at_agrees_on_the_cursor_scope() {
         );
     }
 }
+
+/// Each named entry's `export_blocked` flag, in the given order.
+fn export_blocked(db: &TestDb, names: &VisibleNames, wanted: &[&str]) -> Vec<bool> {
+    wanted
+        .iter()
+        .map(|name| {
+            names
+                .entries
+                .iter()
+                .find(|entry| entry.name.text(db) == name)
+                .unwrap()
+                .export_blocked
+        })
+        .collect()
+}
+
+#[test]
+fn test_pattern_package_without_sources_blocks_later_exports_it_matches() {
+    // `pat` is attached last, so it ranks before `exp`. Its pattern matches
+    // `filter` but not `other`.
+    let mut db = TestDb::new();
+    let packages = install_library_packages(&mut db, &[
+        (
+            "exp",
+            "export(filter, other)\n",
+            "filter <- function() 1\nother <- function() 2\n",
+        ),
+        ("pat", "export(own)\nexportPattern(\"^f\")\n", ""),
+    ]);
+    let pat = packages[1];
+    pat.set_source_files(&mut db, Vec::new());
+
+    let (text, offset) = cursor("library(exp)\nlibrary(pat)\n|\n");
+    let file = make_file(&db, "a.R", &text);
+    let names = file.visible_names_at(&db, offset);
+    assert_eq!(
+        export_blocked(&db, &names, &["filter", "other", "own"]),
+        vec![true, false, false]
+    );
+
+    // A pattern package ranking after the export doesn't block it.
+    let (text, offset) = cursor("library(pat)\nlibrary(exp)\n|\n");
+    let file = make_file(&db, "b.R", &text);
+    let names = file.visible_names_at(&db, offset);
+    assert_eq!(export_blocked(&db, &names, &["filter", "other"]), vec![
+        false, false
+    ]);
+}
+
+#[test]
+fn test_pattern_package_with_sources_does_not_block() {
+    let mut db = TestDb::new();
+    install_library_packages(&mut db, &[
+        ("exp", "export(filter)\n", "filter <- function() 1\n"),
+        ("pat", "exportPattern(\"^f\")\n", "fun <- function() 1\n"),
+    ]);
+
+    let (text, offset) = cursor("library(exp)\nlibrary(pat)\n|\n");
+    let file = make_file(&db, "a.R", &text);
+    let names = file.visible_names_at(&db, offset);
+    assert_eq!(export_blocked(&db, &names, &["filter", "fun"]), vec![
+        false, false
+    ]);
+}
+
+#[test]
+fn test_import_from_unknown_package_blocks_later_exports() {
+    // `importFrom(missing, filter)` binds `filter` ahead of `base`'s export,
+    // although the database can't list that binding.
+    let mut db = TestDb::new();
+    install_library_packages(&mut db, &[(
+        "base",
+        "",
+        "filter <- function() 1\nother <- function() 2\n",
+    )]);
+
+    let namespace = Namespace::parse("importFrom(missing, filter)\n").unwrap();
+    let (text, offset) = cursor("f <- function() {\n  |\n}\n");
+    let (package, files) = make_package(&mut db, "pkg", namespace, &[("ws/pkg/R/a.R", &text)]);
+    let root = workspace_root(&db, "ws/pkg");
+    root.set_packages(&mut db).to(vec![package]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+
+    let names = files[0].visible_names_at(&db, offset);
+    assert_eq!(export_blocked(&db, &names, &["filter", "other"]), vec![
+        true, false
+    ]);
+}

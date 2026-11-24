@@ -123,7 +123,7 @@ fn reexport_kind(
     else {
         return BindingKind::Unknown;
     };
-    for package in source.reexport_chain(db, name) {
+    for package in source.reexport_chain(db, name, NamespaceVisibility::Exported) {
         if !sources.contains(&package) {
             sources.push(package);
         }
@@ -144,33 +144,54 @@ fn reexport_kind(
 }
 
 impl Package {
-    /// The packages [`Package::resolve()`] can read for `name`: this package,
-    /// then each package `name` is imported from with `importFrom()`,
-    /// transitively, in lookup order.
+    /// The packages [`Package::resolve()`] may read for `name`, in resolution
+    /// lookup order. The chain starts with this package and follows
+    /// `importFrom()` transitively, stopping before a package repeats.
     ///
-    /// Pending sources can determine whether resolution stops at a package or
-    /// follows its imports, so a caller reporting when its answer can still
-    /// change lists every hop. Over-reporting a dependency only delays the
-    /// caller's settled answer, but omitting one could let the caller reuse an
-    /// answer that later changes.
+    /// With `Exported` visibility, each importing package must explicitly
+    /// export `name` in its `NAMESPACE`. With `Internal` visibility, only the
+    /// first package is exempt from this check. Later hops resolve exports,
+    /// as in `pkg::name`. `exportPattern()` does not apply to imports, so it
+    /// cannot extend the chain. The chain depends only on `NAMESPACE`
+    /// metadata, so pending sources cannot extend it either.
     ///
-    /// A hop is listed even when the importing package also binds `name`, so
-    /// resolution would stop there. Checking that would read
-    /// [`Package::bindings()`], which parses every file of each package on
-    /// the chain, and a lookup that misses walks every attached package.
-    pub fn reexport_chain(self, db: &dyn Db, name: &str) -> Vec<Package> {
+    /// This is a dependency list, not a record of the packages resolution
+    /// actually reads. It includes hops beyond a package that binds `name`
+    /// itself, where resolution would stop. Checking for those bindings would
+    /// read [`Package::bindings()`] and parse every file in each package on
+    /// the chain. A lookup that misses would pay that cost for every attached
+    /// package.
+    ///
+    /// Callers tracking incomplete answers must include every hop because
+    /// pending sources can change where resolution stops. Extra dependencies
+    /// can delay a settled answer, but missing one can leave a changed answer
+    /// marked as settled.
+    pub fn reexport_chain(
+        self,
+        db: &dyn Db,
+        name: &str,
+        visibility: NamespaceVisibility,
+    ) -> Vec<Package> {
         let mut chain = vec![self];
         let mut current = self;
-        while let Some(next) = current
-            .imported_from(db)
-            .get(name)
-            .and_then(|next| db.package_by_name(next))
-        {
+        let mut follows_imports = visibility == NamespaceVisibility::Internal;
+        loop {
+            if !follows_imports && !current.export_status(db, name).follows_imports() {
+                break;
+            }
+            let Some(next) = current
+                .imported_from(db)
+                .get(name)
+                .and_then(|next| db.package_by_name(next))
+            else {
+                break;
+            };
             if chain.contains(&next) {
                 break;
             }
             chain.push(next);
             current = next;
+            follows_imports = false;
         }
         chain
     }

@@ -209,6 +209,16 @@ impl ExportsAtSource {
             .is_some_and(|visible| self.sees(visible))
     }
 
+    /// Whether `name` is visible at every `source()` call represented by this
+    /// view. Unlike [`Self::contains()`], a binding seen at only some merged
+    /// calls does not count.
+    pub fn contains_at_every_source(&self, name: &str) -> bool {
+        self.timeline
+            .visible_at
+            .get(name)
+            .is_some_and(|visible| self.ranks.iter().all(|&rank| visible.contains(rank)))
+    }
+
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.timeline
             .visible_at

@@ -3,10 +3,12 @@ use biome_rowan::TextSize;
 use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::ScopeId;
 use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
 
 use crate::BindingKind;
 use crate::Db;
 use crate::Definition;
+use crate::ExportPatterns;
 use crate::File;
 use crate::ImportLayer;
 use crate::Name;
@@ -41,6 +43,19 @@ pub struct VisibleName<'db> {
     /// anywhere in it first. The first binding may not have run at this
     /// position, and later bindings may be shadowed at runtime.
     pub bindings: Vec<VisibleBinding<'db>>,
+    /// Whether a higher-priority layer may bind this name, in a way the
+    /// bindings can't show, before its first [`VisibleBinding::PackageExport`].
+    /// Two kinds of layers can:
+    ///
+    /// - A NAMESPACE `import()` or attached package with matching export
+    ///   patterns but no fetched sources ([`Package::source_files()`]), so
+    ///   whether it binds the name is unknown.
+    /// - A NAMESPACE `importFrom()` entry for the name from a package absent
+    ///   from every root. It binds the name, but to nothing the database can
+    ///   list.
+    ///
+    /// Always false when the name has no package export binding.
+    pub export_blocked: bool,
 }
 
 /// One binding a visible name can have, with its [`BindingKind`].
@@ -144,6 +159,12 @@ struct VisibleNamesBuilder<'db> {
     entries: Vec<VisibleName<'db>>,
     positions: FxHashMap<Name<'db>, usize>,
     incomplete: bool,
+    /// Patterns from higher-priority packages whose bindings are unknown
+    /// without sources, and names imported from unknown packages. Used to set
+    /// [`VisibleName::export_blocked`] when the name's first package export
+    /// binding is added.
+    pattern_blockers: Vec<&'db ExportPatterns>,
+    unknown_imports: FxHashSet<&'db str>,
 }
 
 impl<'db> VisibleNamesBuilder<'db> {
@@ -153,6 +174,8 @@ impl<'db> VisibleNamesBuilder<'db> {
             entries: Vec::new(),
             positions: FxHashMap::default(),
             incomplete: false,
+            pattern_blockers: Vec::new(),
+            unknown_imports: FxHashSet::default(),
         }
     }
 
@@ -237,8 +260,10 @@ impl<'db> VisibleNamesBuilder<'db> {
                 imports.sort_unstable();
                 for (name, source) in imports {
                     // As in `resolve_import_layer()`, an import from a package
-                    // absent from every root binds nothing.
+                    // absent from every root has no binding to list. It still
+                    // binds the name in R, ahead of later package exports.
                     let Some(package) = db.package_by_name(source) else {
+                        self.unknown_imports.insert(name.as_str());
                         continue;
                     };
                     let names = package.names(db, NamespaceVisibility::Exported);
@@ -286,7 +311,8 @@ impl<'db> VisibleNamesBuilder<'db> {
     }
 
     fn add_package_names(&mut self, package: Package, with_lazy_data: bool) {
-        let names = package.names(self.db, NamespaceVisibility::Exported);
+        let db = self.db;
+        let names = package.names(db, NamespaceVisibility::Exported);
         self.read_package(package);
         self.read_packages(&names.reexport_sources);
         for (name, kind) in names.bindings.iter() {
@@ -298,6 +324,13 @@ impl<'db> VisibleNamesBuilder<'db> {
                 continue;
             }
             self.push(name, VisibleBinding::PackageExport { package, kind });
+        }
+
+        // A package's patterns can block lower-priority layers, not its own
+        // known exports.
+        let patterns = package.export_patterns(db);
+        if !patterns.is_empty() && package.source_files(db).is_empty() {
+            self.pattern_blockers.push(patterns);
         }
     }
 
@@ -311,19 +344,29 @@ impl<'db> VisibleNamesBuilder<'db> {
         }
     }
 
-    fn push(&mut self, name: &str, binding: VisibleBinding<'db>) {
-        let name = Name::new(self.db, name);
+    fn push(&mut self, text: &str, binding: VisibleBinding<'db>) {
+        let name = Name::new(self.db, text);
         let position = *self.positions.entry(name).or_insert_with(|| {
             self.entries.push(VisibleName {
                 name,
                 bindings: Vec::new(),
+                export_blocked: false,
             });
             self.entries.len() - 1
         });
+        let entry = &mut self.entries[position];
+        let is_export =
+            |binding: &VisibleBinding| matches!(binding, VisibleBinding::PackageExport { .. });
+        let is_first_export = is_export(&binding) && !entry.bindings.iter().any(is_export);
+        if is_first_export {
+            entry.export_blocked = self.unknown_imports.contains(text) ||
+                self.pattern_blockers
+                    .iter()
+                    .any(|patterns| patterns.is_match(text));
+        }
         // Deduplicate without changing lookup order. A name has few bindings.
-        let bindings = &mut self.entries[position].bindings;
-        if !bindings.contains(&binding) {
-            bindings.push(binding);
+        if !entry.bindings.contains(&binding) {
+            entry.bindings.push(binding);
         }
     }
 
