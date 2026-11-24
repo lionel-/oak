@@ -4,6 +4,7 @@ mod base_sources;
 mod call_site;
 mod callee_description;
 mod documentation_target;
+mod environment_packages;
 mod file_path_completions;
 mod find_references;
 mod goto_definition;

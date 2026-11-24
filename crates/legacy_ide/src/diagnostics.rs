@@ -1406,6 +1406,7 @@ mod tests {
     use oak_db::OakDatabase;
     use oak_db::Package;
     use oak_db::SourceDb;
+    use oak_scan::list_libraries;
     use oak_scan::DbScan;
     use oak_scan::ScanScheduler;
     use tempfile::TempDir;
@@ -1440,6 +1441,15 @@ mod tests {
         }
 
         fn diagnose(&self, file: File, uri: &Uri) -> Vec<lsp_types::Diagnostic> {
+            self.diagnose_with(file, uri, false)
+        }
+
+        fn diagnose_with(
+            &self,
+            file: File,
+            uri: &Uri,
+            testthat: bool,
+        ) -> Vec<lsp_types::Diagnostic> {
             super::generate_diagnostics(
                 &self.db,
                 file,
@@ -1447,7 +1457,7 @@ mod tests {
                 &self.config,
                 PositionEncoding::Wide(WideEncoding::Utf16),
                 &self.session_scopes,
-                false,
+                testthat,
             )
         }
     }
@@ -2009,5 +2019,139 @@ mod tests {
         std::fs::remove_file(&rprofile).unwrap();
         std::fs::remove_file(&renviron).unwrap();
         assert_eq!(failure_message(&state), message(""));
+    }
+
+    /// Supply one library list per workspace environment, in merge order.
+    /// Leave the default environment's libraries unchanged.
+    fn resolve_workspace_environments(db: &mut OakDatabase, libraries: &[&[&Path]]) {
+        db.reconcile_environments();
+        let environments = db.workspace_environments().environments(db).clone();
+        assert_eq!(environments.len(), libraries.len());
+        for (environment, paths) in environments.into_iter().zip(libraries) {
+            let paths = paths.iter().map(|path| path.to_path_buf()).collect();
+            db.resolve_environment(environment, list_libraries(paths));
+        }
+    }
+
+    fn diagnostic_messages(state: &TestState, path: &Path) -> Vec<String> {
+        diagnostic_messages_with(state, path, false)
+    }
+
+    fn diagnostic_messages_with(state: &TestState, path: &Path, testthat: bool) -> Vec<String> {
+        let file_path = FilePath::from_path_buf(path.to_path_buf()).unwrap();
+        let file = state.db.file_by_path(&file_path).unwrap();
+        let url = url::Url::from_file_path(path).unwrap();
+        let uri: Uri = url.as_str().parse().unwrap();
+        state
+            .diagnose_with(file, &uri, testthat)
+            .into_iter()
+            .map(|diagnostic| diagnostic.message)
+            .collect()
+    }
+
+    #[test]
+    fn test_namespace_package_only_in_another_environment_flagged() {
+        let workspace = TempDir::new().unwrap();
+        let sub = workspace.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join(".Rprofile"), "").unwrap();
+        let top_script = workspace.path().join("a.R");
+        let sub_script = sub.join("b.R");
+        std::fs::write(&top_script, "mockpkg::foo\n").unwrap();
+        std::fs::write(&sub_script, "mockpkg::foo\n").unwrap();
+        let sub_library = TempDir::new().unwrap();
+        install_package(sub_library.path(), "mockpkg", &["foo"]);
+
+        let mut db = OakDatabase::new();
+        set_workspace_paths(&mut db, &[workspace.path().to_path_buf()]);
+        resolve_workspace_environments(&mut db, &[&[], &[sub_library.path()]]);
+        let state = TestState::with_db(db);
+
+        assert_eq!(diagnostic_messages(&state, &top_script), vec![
+            "Package 'mockpkg' is not installed."
+        ]);
+        assert_eq!(
+            diagnostic_messages(&state, &sub_script),
+            Vec::<String>::new()
+        );
+    }
+
+    /// A nested `tests/` environment does not change where the enclosing
+    /// package's `import()` directives resolve. Both the merged library list
+    /// and the `tests/` environment find `tests_library` first. Only the
+    /// package's environment finds the copy of `dep` with `package_fn()`.
+    #[test]
+    fn test_namespace_import_resolves_in_package_environment_from_nested_environment() {
+        let workspace = TempDir::new().unwrap();
+        let package = workspace.path().join("pkg");
+        let tests = package.join("tests");
+        let testthat = tests.join("testthat");
+        std::fs::create_dir_all(&testthat).unwrap();
+        std::fs::write(
+            package.join("DESCRIPTION"),
+            "Package: mypkg\nVersion: 1.0.0\n",
+        )
+        .unwrap();
+        std::fs::write(package.join("NAMESPACE"), "import(dep)\n").unwrap();
+        std::fs::write(package.join(".Rprofile"), "").unwrap();
+        std::fs::write(tests.join(".Rprofile"), "").unwrap();
+        let test_file = testthat.join("test-a.R");
+        std::fs::write(&test_file, "package_fn()\ntests_fn()\n").unwrap();
+        let package_library = TempDir::new().unwrap();
+        install_package(package_library.path(), "dep", &["package_fn"]);
+        let tests_library = TempDir::new().unwrap();
+        install_package(tests_library.path(), "dep", &["tests_fn"]);
+
+        let mut db = OakDatabase::new();
+        set_workspace_paths(&mut db, &[workspace.path().to_path_buf()]);
+        resolve_workspace_environments(&mut db, &[
+            &[tests_library.path()],
+            &[package_library.path()],
+            &[tests_library.path()],
+        ]);
+        let state = TestState::with_db(db);
+
+        assert_eq!(diagnostic_messages(&state, &test_file), vec![
+            "No symbol named 'tests_fn' in scope."
+        ]);
+    }
+
+    /// A test file in a nested `tests/` environment sees the `testthat` copy
+    /// from its package's environment, as Oak's testthat loader resolves it.
+    /// Only the package environment's copy exports `expect_package()`.
+    #[test]
+    fn test_testthat_exports_resolve_in_package_environment_from_nested_environment() {
+        let workspace = TempDir::new().unwrap();
+        let package = workspace.path().join("pkg");
+        let tests = package.join("tests");
+        let testthat = tests.join("testthat");
+        std::fs::create_dir_all(&testthat).unwrap();
+        std::fs::write(
+            package.join("DESCRIPTION"),
+            "Package: mypkg\nVersion: 1.0.0\n",
+        )
+        .unwrap();
+        std::fs::write(package.join("NAMESPACE"), "").unwrap();
+        std::fs::write(package.join(".Rprofile"), "").unwrap();
+        std::fs::write(tests.join(".Rprofile"), "").unwrap();
+        let test_file = testthat.join("test-a.R");
+        std::fs::write(&test_file, "expect_package()\nexpect_tests()\n").unwrap();
+        let package_library = TempDir::new().unwrap();
+        install_package(package_library.path(), "testthat", &["expect_package"]);
+        let tests_library = TempDir::new().unwrap();
+        install_package(tests_library.path(), "testthat", &["expect_tests"]);
+
+        let mut db = OakDatabase::new();
+        set_workspace_paths(&mut db, &[workspace.path().to_path_buf()]);
+        resolve_workspace_environments(&mut db, &[
+            &[tests_library.path()],
+            &[package_library.path()],
+            &[tests_library.path()],
+        ]);
+        let state = TestState::with_db(db);
+
+        assert_eq!(diagnostic_messages_with(&state, &test_file, true), vec![
+            "No symbol named 'expect_tests' in scope."
+        ]);
     }
 }

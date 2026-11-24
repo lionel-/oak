@@ -20,6 +20,8 @@ use serde_json::Value;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tower_lsp_server::ls_types::FileChangeType;
 
+use super::environment_resolver::TestBehavior as EnvironmentBehavior;
+use super::environment_resolver::TestEnvironmentResolver;
 use super::source_handler::gate;
 use super::source_handler::wait_for_entries;
 use super::source_handler::TestBehavior;
@@ -46,6 +48,8 @@ use crate::config::initialization_options;
 use crate::config::LspSettings;
 use crate::config::OAK_SOURCE_FETCHING_ENABLED_ENV_VAR;
 use crate::config::OAK_SOURCE_FETCHING_ENABLED_SETTING;
+use crate::environments::EnvironmentRequest;
+use crate::environments::EnvironmentScheduler;
 use crate::harness::TestHandlers;
 use crate::main_loop::init_aux_for_test;
 use crate::main_loop::CoreEvent;
@@ -1596,4 +1600,88 @@ async fn test_source_pipeline_ingests_real_srcref_sources() {
     assert!(files
         .iter()
         .any(|file| file.source_text(db).contains("UseMethod")));
+}
+
+/// The root and nested environments resolve `donor` to different libraries.
+/// Verify that both copies are fetched and each keeps its own sources.
+#[tokio::test]
+async fn test_each_environment_copy_of_a_package_is_fetched() {
+    let _aux = init_aux_for_test();
+
+    let handler = Arc::new(TestSourceHandler::new(HashMap::from([(
+        String::from("donor"),
+        TestBehavior::Success(vec![("foo.R", "foo <- function() 1\n")]),
+    )])));
+
+    // Sibling libraries, so `libs/a`'s copy sorts first in demand.
+    let libs = tempfile::tempdir().unwrap();
+    let (lib_a, lib_b) = (libs.path().join("a"), libs.path().join("b"));
+    for lib in [&lib_a, &lib_b] {
+        DescriptionWriter::new()
+            .package("donor")
+            .version("0.0.0")
+            .built("dummy")
+            .write_installed(&lib.join("donor"));
+    }
+
+    let workspace = tempfile::tempdir().unwrap();
+    let sub = workspace.path().join("sub");
+    write_sources(workspace.path(), &[("a.R", "donor::foo()\n")]);
+    write_sources(&sub, &[(".Rprofile", ""), ("b.R", "donor::foo()\n")]);
+
+    let resolver = Arc::new(TestEnvironmentResolver::new([
+        (
+            EnvironmentRequest::Default,
+            EnvironmentBehavior::Success(Vec::new()),
+        ),
+        (
+            EnvironmentRequest::Directory(workspace.path().to_path_buf()),
+            EnvironmentBehavior::Success(vec![lib_a.clone()]),
+        ),
+        (
+            EnvironmentRequest::Directory(sub.clone()),
+            EnvironmentBehavior::Success(vec![lib_b.clone()]),
+        ),
+    ]));
+    let mut state = GlobalState::from_parts(
+        TestHandlers,
+        test_client(),
+        world_with_source_fetching(OakDatabase::new()),
+        LspState::new()
+            .with_source_scheduler(source_scheduler_for_test(handler.clone()))
+            .with_environment_scheduler(EnvironmentScheduler::new(Some(resolver))),
+    );
+
+    state
+        .handle_event_to_quiescence(did_change_workspace_folders(workspace.path()))
+        .await;
+
+    let db = state.world().db();
+    let environments = db.workspace_environments().environments(db).clone();
+    let [root_environment, sub_environment] = environments[..] else {
+        panic!("Expected two workspace environments, got {environments:?}");
+    };
+    let copy_a = root_environment.package_by_name(db, "donor").unwrap();
+    let copy_b = sub_environment.package_by_name(db, "donor").unwrap();
+    assert_ne!(copy_a, copy_b);
+    assert_eq!(oak_db::package_fetch_demand(db), &vec![copy_a, copy_b]);
+
+    let mut fetched: Vec<PathBuf> = handler
+        .calls()
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request.library_path().to_path_buf())
+        .collect();
+    fetched.sort();
+    assert_eq!(fetched, vec![lib_a, lib_b]);
+
+    for copy in [copy_a, copy_b] {
+        let files = copy.files(db);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].package(db), Some(copy));
+        assert_eq!(files[0].source_text(db).as_str(), "foo <- function() 1\n");
+        assert!(!copy.is_pending(db));
+    }
+    assert_ne!(copy_a.files(db), copy_b.files(db));
 }

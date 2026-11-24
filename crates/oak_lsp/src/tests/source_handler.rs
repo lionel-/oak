@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
 use std::sync::Mutex;
@@ -14,8 +15,10 @@ use crate::sources::SourceResponse;
 /// `Arc<dyn SourceHandler>` the `SourceScheduler` holds and the clone the test keeps), so
 /// `calls` is a plain `Mutex`.
 pub struct TestSourceHandler {
-    /// Owns the cache directory that `Success` writes per-package sources into.
     sources: tempfile::TempDir,
+    /// Library paths in first-seen order. The index gives each library a
+    /// distinct subdirectory under `sources`.
+    libraries: Mutex<Vec<PathBuf>>,
     /// Per-package canned behavior.
     behavior: HashMap<String, TestBehavior>,
     /// Each request passed to `handle`, in call order.
@@ -89,6 +92,7 @@ impl TestSourceHandler {
     pub fn new(behavior: HashMap<String, TestBehavior>) -> Self {
         Self {
             sources: tempfile::tempdir().unwrap(),
+            libraries: Mutex::new(Vec::new()),
             behavior,
             calls: Mutex::new(Vec::new()),
         }
@@ -98,6 +102,24 @@ impl TestSourceHandler {
     pub fn calls(&self) -> &Mutex<Vec<SourceRequest>> {
         &self.calls
     }
+
+    /// Include the library in the path. If two copies of a package ingest
+    /// the same path, the last one takes ownership of the file.
+    fn source_dir(&self, request: &SourceRequest) -> PathBuf {
+        let mut libraries = self.libraries.lock().unwrap();
+        let library = request.library_path();
+        let index = match libraries.iter().position(|path| path == library) {
+            Some(index) => index,
+            None => {
+                libraries.push(library.to_path_buf());
+                libraries.len() - 1
+            },
+        };
+        self.sources
+            .path()
+            .join(format!("lib{index}"))
+            .join(request.name())
+    }
 }
 
 impl SourceHandler for TestSourceHandler {
@@ -106,7 +128,7 @@ impl SourceHandler for TestSourceHandler {
 
         match self.behavior.get(request.name()) {
             Some(TestBehavior::Success(files)) => {
-                let dir = self.sources.path().join(request.name());
+                let dir = self.source_dir(request);
                 write_sources(&dir, files);
                 SourceResponse::fetched(dir)
             },
@@ -118,7 +140,7 @@ impl SourceHandler for TestSourceHandler {
             },
             Some(TestBehavior::GatedSuccess(gate, files)) => {
                 gate.wait();
-                let dir = self.sources.path().join(request.name());
+                let dir = self.source_dir(request);
                 write_sources(&dir, files);
                 SourceResponse::fetched(dir)
             },
