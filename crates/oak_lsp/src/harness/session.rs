@@ -23,7 +23,6 @@ use std::time::Duration;
 use aether_path::FilePath;
 use anyhow::anyhow;
 use oak_db::DbInputs;
-use oak_db::SourceDb;
 use package_sources::PackageSources;
 pub use requests::RequestAnswer;
 pub use requests::RequestHandle;
@@ -454,14 +453,15 @@ impl<H: Handlers> LspSession<H> {
             .collect()
     }
 
-    /// Source texts ingested for the library package `name`, or `None` if the
-    /// database has no such package. Empty until the package's sources have
-    /// been fetched and ingested.
+    /// Source texts ingested for the library package `name`, as the default
+    /// environment resolves it, or `None` if that environment knows no such
+    /// package. Empty until the package's sources have been fetched and
+    /// ingested.
     pub fn package_sources(&self, name: &str) -> Option<Vec<&str>> {
         let _boundary = panic::test_boundary();
 
         let db = self.state.world().db();
-        let package = db.package_by_name(name)?;
+        let package = db.default_environment().package_by_name(db, name)?;
         Some(
             package
                 .files(db)

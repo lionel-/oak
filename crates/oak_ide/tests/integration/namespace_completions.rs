@@ -4,15 +4,16 @@ use oak_db::File;
 use oak_db::Name;
 use oak_db::NamespaceVisibility;
 use oak_db::OakDatabase;
-use oak_db::SourceDb;
 use oak_ide::namespace_completions;
 use oak_package_metadata::namespace::Namespace;
 use salsa::Setter;
 
+use crate::support::default_package;
 use crate::support::install_library_package;
 use crate::support::install_library_package_files;
 use crate::support::install_workspace_package;
 use crate::support::install_workspace_package_files;
+use crate::support::scratch_file;
 
 fn set_namespace(db: &mut OakDatabase, file: File, text: &str) {
     let package = file.package(db).unwrap();
@@ -25,7 +26,7 @@ fn items(
     package: &str,
     visibility: NamespaceVisibility,
 ) -> Vec<(String, BindingKind)> {
-    namespace_completions(db, package, visibility)
+    namespace_completions(db, scratch_file(db), package, visibility)
         .unwrap()
         .items
         .into_iter()
@@ -62,7 +63,7 @@ fn test_exports_versus_all_bindings() {
 }
 
 fn is_incomplete(db: &OakDatabase, package: &str) -> bool {
-    namespace_completions(db, package, NamespaceVisibility::Exported)
+    namespace_completions(db, scratch_file(db), package, NamespaceVisibility::Exported)
         .unwrap()
         .incomplete
 }
@@ -74,7 +75,7 @@ fn expect_facts(db: &mut OakDatabase) {
 }
 
 fn settle(db: &mut OakDatabase, package: &str) {
-    let package = db.package_by_name(package).unwrap();
+    let package = default_package(db, package).unwrap();
     let revision = package.description_revision(db);
     package.set_facts_revision(db).to(Some(revision));
 }
@@ -98,13 +99,13 @@ fn test_workspace_completions_ignore_settlement() {
     install_workspace_package(&mut db, "pkg", &["exported"], "a.R", SOURCE);
     expect_facts(&mut db);
 
-    let package = db.package_by_name("pkg").unwrap();
+    let package = default_package(&db, "pkg").unwrap();
     assert_eq!(package.facts_revision(&db), None);
     assert!(!is_incomplete(&db, "pkg"));
 }
 
 fn set_package_namespace(db: &mut OakDatabase, package: &str, text: &str) {
-    let package = db.package_by_name(package).unwrap();
+    let package = default_package(db, package).unwrap();
     let namespace = Namespace::parse(text).unwrap();
     package.set_namespace_override(db).to(Some(namespace));
 }
@@ -122,8 +123,8 @@ fn test_reexport_depends_on_its_pending_source() {
         "importFrom(source, foo)\nexport(foo)\n",
     );
 
-    let reexport = db.package_by_name("reexport").unwrap();
-    let source = db.package_by_name("source").unwrap();
+    let reexport = default_package(&db, "reexport").unwrap();
+    let source = default_package(&db, "source").unwrap();
     let names = reexport.names(&db, NamespaceVisibility::Exported);
     assert_eq!(names.bindings.get("foo"), Some(BindingKind::Unknown));
     assert_eq!(names.reexport_sources, vec![source]);
@@ -148,9 +149,9 @@ fn test_reexport_chain_reports_every_hop() {
     install_workspace_package_files(&mut db, "top", &[], &[]);
     set_package_namespace(&mut db, "top", "importFrom(mid, foo)\nexport(foo)\n");
 
-    let top = db.package_by_name("top").unwrap();
-    let mid = db.package_by_name("mid").unwrap();
-    let deep = db.package_by_name("deep").unwrap();
+    let top = default_package(&db, "top").unwrap();
+    let mid = default_package(&db, "mid").unwrap();
+    let deep = default_package(&db, "deep").unwrap();
     let names = top.names(&db, NamespaceVisibility::Exported);
     assert_eq!(names.bindings.get("foo"), Some(BindingKind::Function));
     assert_eq!(names.reexport_sources, vec![mid, deep]);
@@ -172,8 +173,8 @@ fn test_reexport_cycle_reports_the_other_package() {
     install_library_package_files(&mut db, "b", &[], &[]);
     set_package_namespace(&mut db, "b", "importFrom(a, foo)\nexport(foo)\n");
 
-    let a = db.package_by_name("a").unwrap();
-    let b = db.package_by_name("b").unwrap();
+    let a = default_package(&db, "a").unwrap();
+    let b = default_package(&db, "b").unwrap();
     let names = a.names(&db, NamespaceVisibility::Exported);
     assert_eq!(names.bindings.get("foo"), Some(BindingKind::Unknown));
     assert_eq!(names.reexport_sources, vec![b]);
@@ -341,11 +342,21 @@ fn test_lazy_data_under_exports_only() {
 fn test_unknown_package() {
     let db = OakDatabase::new();
     assert_eq!(
-        namespace_completions(&db, "nope", NamespaceVisibility::Exported),
+        namespace_completions(
+            &db,
+            scratch_file(&db),
+            "nope",
+            NamespaceVisibility::Exported
+        ),
         None
     );
     assert_eq!(
-        namespace_completions(&db, "nope", NamespaceVisibility::Internal),
+        namespace_completions(
+            &db,
+            scratch_file(&db),
+            "nope",
+            NamespaceVisibility::Internal
+        ),
         None
     );
 }

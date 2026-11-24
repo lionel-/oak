@@ -911,7 +911,7 @@ async fn test_r_process_resolver_follows_workspace_rprofile() {
         canonical(library.path())
     );
 
-    let package = db.package_by_name("envfixture").unwrap();
+    let package = environment.package_by_name(db, "envfixture").unwrap();
     assert_eq!(db.root_by_package(package), Some(fixture_root));
 
     // Both processes inherit the same isolated startup environment, so the

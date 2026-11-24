@@ -35,6 +35,7 @@ use crate::main_loop::init_aux_for_test;
 use crate::main_loop::GlobalState;
 use crate::main_loop::LspState;
 use crate::state::WorldState;
+use crate::tests::utils::default_package;
 use crate::traits::url::UrlExt;
 
 fn make_params(uri: &Uri, line: u32, character: u32) -> GotoDefinitionParams {
@@ -344,9 +345,7 @@ async fn test_goto_definition_resolves_unqualified_import_into_package() {
         .await;
 
     let world = state.world();
-    let foo_file = world
-        .db()
-        .package_by_name("foopkg")
+    let foo_file = default_package(world.db(), "foopkg")
         .unwrap()
         .files(world.db())[0];
 
@@ -414,9 +413,7 @@ async fn test_goto_definition_resolves_unqualified_import_from_into_package() {
         .await;
 
     let world = state.world();
-    let bar_file = world
-        .db()
-        .package_by_name("barpkg")
+    let bar_file = default_package(world.db(), "barpkg")
         .unwrap()
         .files(world.db())[0];
 
@@ -483,7 +480,9 @@ async fn test_goto_definition_resolves_namespace_accesses() {
         .await;
 
     let world = state.world();
-    let file = world.db().package_by_name("pkg").unwrap().files(world.db())[0];
+    let file = default_package(world.db(), "pkg")
+        .unwrap()
+        .files(world.db())[0];
 
     // `pkg::f<@>oo()`, exported `foo` reached through `::`
     assert_matches!(

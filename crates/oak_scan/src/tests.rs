@@ -13,6 +13,16 @@ mod workspace;
 use std::fs;
 use std::path::Path;
 
+use oak_db::Package;
+use oak_db::SourceDb;
+
+/// The package named `name` as the default environment sees it, for tests
+/// whose libraries come from `set_library_paths()` or that only use
+/// workspace packages.
+fn default_package(db: &dyn SourceDb, name: &str) -> Option<Package> {
+    db.default_environment().package_by_name(db, name)
+}
+
 /// Callers skip their test when this returns `false`. The skip message is only
 /// visible with `--no-capture`, because nextest hides output of passing tests.
 fn is_case_insensitive(dir: &Path) -> bool {

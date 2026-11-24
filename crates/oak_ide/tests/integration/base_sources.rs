@@ -29,11 +29,11 @@ use std::fs;
 use std::path::Path;
 
 use oak_db::OakDatabase;
-use oak_db::SourceDb;
 use oak_package_metadata::tests::mark_installed;
 use oak_scan::DbScan;
 use oak_source::SourceCache;
 
+use crate::support::default_package;
 use crate::support::offset;
 use crate::support::range;
 use crate::support::ranges;
@@ -72,7 +72,7 @@ fn install_default_search_path(db: &mut OakDatabase, r_root: &Path) {
     db.set_library_paths(&[lib.keep()]);
 
     for name in DEFAULT_SEARCH_PATH_PACKAGES {
-        let pkg = db.package_by_name(name).unwrap();
+        let pkg = default_package(db, name).unwrap();
         db.set_package_sources(pkg, &r_root.join(name).join("R"));
     }
 }

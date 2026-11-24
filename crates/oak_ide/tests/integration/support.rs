@@ -12,6 +12,7 @@ use oak_db::Package;
 use oak_db::PackageFiles;
 use oak_db::Root;
 use oak_db::RootKind;
+use oak_db::SourceDb;
 use oak_ide::call_site_at;
 use oak_ide::CallArgument;
 use oak_ide::CallSite;
@@ -39,6 +40,17 @@ pub fn lib_url(name: &str) -> Url {
 
 pub fn workspace_url(name: &str) -> Url {
     Url::parse(&format!("file:///workspace/{name}")).unwrap()
+}
+
+/// A file outside the workspace, so lookup uses the default environment.
+pub fn scratch_file(db: &OakDatabase) -> File {
+    File::new(
+        db,
+        FilePath::from_url(&file_url("scratch.R")),
+        FileRevision::zero(),
+        None,
+        None,
+    )
 }
 
 pub fn upsert(db: &mut OakDatabase, name: &str, contents: &str) -> File {
@@ -243,9 +255,8 @@ fn install_pkg(
     );
     match kind {
         // Append rather than replace, so a test can install several library
-        // packages into the database. The default environment lists every
-        // library root, as `oak_scan`'s environment writers leave it, so
-        // package lookups in files' environments find them.
+        // packages into the database. Also list them in the default environment
+        // so lookups from scratch files can find them.
         RootKind::Library => {
             let mut roots = db.library_roots().roots(db).clone();
             roots.push(root);
@@ -285,4 +296,11 @@ pub fn argument(name: Option<&str>, value: Option<&str>, start: u32, end: u32) -
         value: value.map(str::to_string),
         range: range(start, end),
     }
+}
+
+/// The package named `name` as the default environment sees it, for tests
+/// whose libraries come from `set_library_paths()` or that only use
+/// workspace packages.
+pub fn default_package(db: &dyn SourceDb, name: &str) -> Option<Package> {
+    db.default_environment().package_by_name(db, name)
 }

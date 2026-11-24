@@ -138,8 +138,8 @@ impl DocumentingPackage {
 ///
 /// The target is `None` when the range doesn't span exactly a name or a
 /// namespace access, as with `obj$f` or `-f`, or when the expression names
-/// an unknown package. For a bare name, it is also `None` under any of
-/// these conditions.
+/// a package the file's environment doesn't know. For a bare name, it is
+/// also `None` under any of these conditions.
 ///
 /// - A definition is local to a function, including a parameter. It wins
 ///   over same-named package functions, and its documentation, if any, isn't
@@ -152,7 +152,7 @@ impl DocumentingPackage {
 ///   re-exporting the same donor count as one supplier.
 /// - A possible supplier is unknown. This includes a package with a matching
 ///   `exportPattern()` but no fetched sources, or an `importFrom()` entry
-///   naming a package absent from the database.
+///   naming a package its importer's environment doesn't know.
 /// - Nothing supplies the name, and `base` is either not consulted or
 ///   already has sources.
 ///

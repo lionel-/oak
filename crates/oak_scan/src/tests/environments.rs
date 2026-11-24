@@ -24,6 +24,7 @@ use crate::environments::wanted_environment_dirs;
 use crate::library::list_library;
 use crate::library::InstalledPackageEntry;
 use crate::scheduler::drain_scheduler;
+use crate::tests::default_package;
 use crate::DbScan;
 use crate::LibraryListing;
 use crate::ScanScheduler;
@@ -176,8 +177,7 @@ fn test_removing_environment_evicts_libraries_only_it_listed() {
     assert_eq!(library_paths(&db), vec![shared.path().to_path_buf()]);
     assert_eq!(db.library_roots().roots(&db).clone(), vec![a[1]]);
     assert!(a[0].packages(&db).is_empty());
-    assert!(db.package_by_name("own").is_none());
-    assert!(db.package_by_name("shared").is_some());
+    assert!(envs[1].package_by_name(&db, "shared").is_some());
     assert_eq!(envs[0].status(&db), &EnvironmentStatus::Unresolved);
 }
 
@@ -282,7 +282,7 @@ fn test_resolving_from_listing_walks_no_directory() {
         }],
     }]);
 
-    let ghost = db.package_by_name("ghost").unwrap();
+    let ghost = envs[0].package_by_name(&db, "ghost").unwrap();
     assert_eq!(
         db.root_by_package(ghost),
         Some(resolved_roots(&db, envs[0])[0])
@@ -338,7 +338,7 @@ fn test_library_leaving_merged_list_keeps_open_buffer_visible() {
     let mut db = OakDatabase::new();
     let envs = environments(&mut db, &["a"]);
     db.resolve_environment(envs[0], vec![listing(&lib)]);
-    let pkg = db.package_by_name("pkg").unwrap();
+    let pkg = envs[0].package_by_name(&db, "pkg").unwrap();
     db.set_package_sources(pkg, sources.path());
     let path = file_path(&sources.path().join("a.R"));
     let file = db.upsert_editor(path.clone(), "edited <- 1\n".to_string());
@@ -459,13 +459,13 @@ fn test_rescan_in_flight_for_evicted_library_is_dropped() {
     assert!(requests.is_empty());
     assert!(!scheduler.has_pending_scans());
     assert!(old.packages(&db).is_empty());
-    assert!(db.package_by_name("pkg").is_none());
+    assert!(default_package(&db, "pkg").is_none());
 
     let envs = environments(&mut db, &["a"]);
     db.resolve_environment(envs[0], vec![listing(&lib)]);
     let new = db.library_roots().roots(&db)[0];
     assert_ne!(new, old);
-    assert!(db.package_by_name("pkg").is_some());
+    assert!(envs[0].package_by_name(&db, "pkg").is_some());
 }
 
 #[test]

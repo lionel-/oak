@@ -192,10 +192,6 @@ impl SourceDb for TestDb {
         crate::db::file_by_path_query(self, path)
     }
 
-    fn package_by_name(&self, name: &str) -> Option<crate::Package> {
-        crate::db::package_by_name_query(self, name)
-    }
-
     fn root_by_package(&self, pkg: crate::Package) -> Option<crate::Root> {
         crate::db::root_by_package_query(self, pkg)
     }
@@ -276,6 +272,13 @@ pub(super) fn make_package(
         .collect();
     pkg.set_source_files(db, entities.clone());
     (pkg, entities)
+}
+
+/// The package named `name` as the default environment sees it, for tests
+/// whose libraries come from `set_library_paths()` or that only use
+/// workspace packages.
+pub(crate) fn default_package(db: &dyn SourceDb, name: &str) -> Option<Package> {
+    db.default_environment().package_by_name(db, name)
 }
 
 #[salsa::db]

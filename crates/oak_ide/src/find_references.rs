@@ -9,6 +9,7 @@ use oak_db::Identifier;
 use oak_db::MemberKind;
 use oak_db::Name;
 use oak_db::NamespaceVisibility;
+use oak_db::Package;
 use oak_db::RootKind;
 use oak_semantic::ScopeId;
 
@@ -141,9 +142,13 @@ fn collect_definition_references<'db>(
 /// Bare `name` and `pkg::name` are the same symbol when `name` is defined in
 /// package `pkg`, so a reference search from the bare name should surface the
 /// qualified sites too. We take the symbol's owning package from the target
-/// definitions and scan structurally. The `pkg::` qualifier is itself the
-/// confirmation that it's the right symbol, so unlike the bare-name path this
-/// needs no re-resolution.
+/// definitions and scan structurally. The `pkg::` text alone doesn't confirm
+/// the symbol: each site's file resolves `pkg` in its own environment, and
+/// the site counts only when that selects one of the target packages.
+///
+/// The definitions can span several installed copies of the package, e.g.
+/// when a helper sourced from two environments resolves a bare name in each.
+/// A qualified site that selects any of these copies is a reference.
 ///
 /// The reverse direction (cursor on `pkg::name` also finding bare `name`) runs
 /// through [`find_namespace_references`], which resolves `name` in `pkg` and
@@ -155,20 +160,50 @@ fn collect_package_qualified_uses<'db>(
     name: Name<'db>,
     results: &mut Vec<FileRange>,
 ) {
-    // The cursor resolves to one binding, so its definitions all share a single
-    // owning package. Find the first one.
-    let Some(package) = target_defs.iter().find_map(|def| def.file(db).package(db)) else {
+    let packages: Vec<Package> = target_defs
+        .iter()
+        .filter_map(|def| def.file(db).package(db))
+        .collect();
+    // The cursor resolves to one binding, so its definitions share a single
+    // owning package name, though possibly several installed copies.
+    let Some(package) = packages.first() else {
         // The symbol resolves to a definition in a script, there can't be
         // namespace references to it
         return;
     };
-    let package = package.name(db);
+    let package_name = package.name(db).as_str();
+    let targets: Vec<Option<Package>> = packages
+        .iter()
+        .filter(|package| package.name(db) == package_name)
+        .map(|&package| Some(package))
+        .collect();
 
-    let name = name.text(db);
-    for file in all_matching_files(db, cursor_file, name.as_str()) {
-        for range in file.namespace_uses_of(db, package, name.as_str()) {
-            results.push(FileRange { file, range });
+    let name = name.text(db).as_str();
+    let files = all_matching_files(db, cursor_file, name);
+    collect_namespace_uses(db, files, package_name, name, &targets, results);
+}
+
+/// Collect `package::name` and `package:::name` sites whose
+/// [`File::environment()`] resolves `package` to one of `targets`. The same
+/// name can select different installed copies in different files. A `None`
+/// target keeps sites where lookup also fails.
+fn collect_namespace_uses(
+    db: &dyn Db,
+    files: Vec<File>,
+    package: &str,
+    name: &str,
+    targets: &[Option<Package>],
+    results: &mut Vec<FileRange>,
+) {
+    for file in files {
+        let ranges = file.namespace_uses_of(db, package, name);
+        if ranges.is_empty() {
+            continue;
         }
+        if !targets.contains(&file.package_by_name(db, package)) {
+            continue;
+        }
+        results.extend(ranges.into_iter().map(|range| FileRange { file, range }));
     }
 }
 
@@ -193,9 +228,11 @@ fn find_member_references(db: &dyn Db, file: File, name: &str, kind: MemberKind)
 /// a references search, so we want the definition whether or not it is
 /// exported.
 ///
-/// When `pkg` is unknown (e.g. an installed package not loaded into the db),
-/// there is no definition to compare against, so fall back to a structural scan
-/// that matches `pkg::name` sites by text.
+/// `pkg` resolves in `primary`'s environment, as `::` does at runtime.
+///
+/// If lookup finds no package or no definition of `name`, match qualified
+/// uses by text. Keep only sites that resolve `pkg` to the same copy as
+/// `primary`, or that also fail to resolve `pkg`.
 fn find_namespace_references<'db>(
     db: &'db dyn Db,
     primary: File,
@@ -203,8 +240,11 @@ fn find_namespace_references<'db>(
     name: Name<'db>,
     include_declaration: bool,
 ) -> Vec<FileRange> {
-    if let Some(package) = db.package_by_name(package.text(db).as_str()) {
-        let defs = package.resolve(db, name, NamespaceVisibility::Internal);
+    let package = package.text(db).as_str();
+    let target = primary.package_by_name(db, package);
+
+    if let Some(target) = target {
+        let defs = target.resolve(db, name, NamespaceVisibility::Internal);
         if !defs.is_empty() {
             return collect_definition_references(db, primary, name, defs, include_declaration);
         }
@@ -212,14 +252,9 @@ fn find_namespace_references<'db>(
 
     let mut results = Vec::new();
 
-    let package = package.text(db).as_str();
     let name = name.text(db).as_str();
-
-    for file in all_matching_files(db, primary, name) {
-        for range in file.namespace_uses_of(db, package, name) {
-            results.push(FileRange { file, range });
-        }
-    }
+    let files = all_matching_files(db, primary, name);
+    collect_namespace_uses(db, files, package, name, &[target], &mut results);
 
     sort_file_ranges(&mut results, db, primary);
     results

@@ -24,6 +24,7 @@ use oak_package_metadata::tests::mark_installed;
 use crate::library::list_library;
 use crate::library::set_installed_packages;
 use crate::scheduler::drain_scheduler;
+use crate::tests::default_package;
 use crate::tests::is_case_insensitive;
 use crate::tests::is_normalization_insensitive;
 use crate::CacheExclusion;
@@ -1695,7 +1696,7 @@ fn test_workspace_adoption_resets_sources_revision() {
         .path()
         .to_path_buf()]);
     let workspace = roots[0];
-    let pkg = db.package_by_name("pkg").unwrap();
+    let pkg = default_package(&db, "pkg").unwrap();
     db.set_package_sources(pkg, sources.path());
     assert_eq!(
         pkg.sources_revision(&db),
@@ -1778,7 +1779,7 @@ fn test_workspace_rescan_keeps_fetched_sources_of_nested_installed_package() {
     mark_installed(&pkg_dir);
     let mut db = OakDatabase::new();
     db.set_library_paths(&[workspace_dir.path().join("lib")]);
-    let pkg = db.package_by_name("pkg").unwrap();
+    let pkg = default_package(&db, "pkg").unwrap();
     let mut scheduler = ScanScheduler::new();
     scan_workspace(&mut db, &mut scheduler, &[workspace_dir
         .path()
@@ -1813,7 +1814,7 @@ fn test_installed_package_opened_as_workspace_keeps_fetched_sources() {
     fs::write(pkg_dir.join("doc").join("intro.R"), "shipped <- 1\n").unwrap();
     let mut db = OakDatabase::new();
     db.set_library_paths(&[lib.path().to_path_buf()]);
-    let pkg = db.package_by_name("pkg").unwrap();
+    let pkg = default_package(&db, "pkg").unwrap();
     let sources = tempfile::tempdir().unwrap();
     fs::write(sources.path().join("a.R"), "a <- 1\n").unwrap();
     db.set_package_sources(pkg, sources.path());

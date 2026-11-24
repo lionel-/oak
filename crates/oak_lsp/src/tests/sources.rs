@@ -12,8 +12,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
+use oak_db::DbInputs;
 use oak_db::OakDatabase;
-use oak_db::SourceDb;
 use oak_scan::DbScan;
 use serde_json::json;
 use serde_json::Value;
@@ -61,6 +61,7 @@ use crate::sources::SourceRequest;
 use crate::sources::SourceResponse;
 use crate::sources::SourceScheduler;
 use crate::state::WorldState;
+use crate::tests::utils::default_package;
 
 /// The package names passed to the handler, in call order.
 fn dispatched_names(calls: &Mutex<Vec<SourceRequest>>) -> Vec<String> {
@@ -129,7 +130,7 @@ async fn test_source_pipeline_ingests_package_sources() {
 
     // `donor` now carries the ingested source file, readable from disk.
     let db = state.world().db();
-    let donor = db.package_by_name("donor").unwrap();
+    let donor = default_package(db, "donor").unwrap();
     let files = donor.files(db);
     assert_eq!(files.len(), 1);
     assert!(files[0].source_text(db).contains("foo <- function()"));
@@ -186,7 +187,7 @@ async fn test_disabled_source_fetching_dispatches_nothing() {
 
     // The dependency is indexed even though its sources were not fetched.
     let db = state.world().db();
-    let donor = db.package_by_name("donor").unwrap();
+    let donor = default_package(db, "donor").unwrap();
     assert!(donor.files(db).is_empty());
 }
 
@@ -489,7 +490,7 @@ async fn test_reenabling_fetches_packages_seen_while_off() {
     // now, sources and all.
     assert_eq!(dispatched_names(handler.calls()), vec!["donor"]);
     let db = state.world().db();
-    let donor = db.package_by_name("donor").unwrap();
+    let donor = default_package(db, "donor").unwrap();
     let files = donor.files(db);
     assert_eq!(files.len(), 1);
     assert!(files[0].source_text(db).contains("foo <- function()"));
@@ -576,8 +577,8 @@ async fn test_disabling_stops_fetching_new_packages() {
     // `donor1` keeps the sources it already has.
     assert_eq!(dispatched_names(handler.calls()), vec!["donor1"]);
     let db = state.world().db();
-    assert!(db.package_by_name("donor2").unwrap().files(db).is_empty());
-    assert_eq!(db.package_by_name("donor1").unwrap().files(db).len(), 1);
+    assert!(default_package(db, "donor2").unwrap().files(db).is_empty());
+    assert_eq!(default_package(db, "donor1").unwrap().files(db).len(), 1);
 }
 
 /// Turning the setting off also stops the fetches still sitting in the pool's
@@ -812,7 +813,7 @@ async fn check_fetching_waits_for_initialized(initialize: InitializeRequest) {
     // The initial scan discovered the dependency without fetching its sources.
     assert!(handler.calls().lock().unwrap().is_empty());
     let db = state.world().db();
-    let donor = db.package_by_name("donor").unwrap();
+    let donor = default_package(db, "donor").unwrap();
     assert!(donor.files(db).is_empty());
 
     state.handle_event_to_quiescence(initialized()).await;
@@ -983,7 +984,7 @@ async fn test_panicking_fetch_settles_as_failed() {
     assert!(!state.lsp_state().source_scheduler.has_pending());
 
     let db = state.world().db();
-    let donor = db.package_by_name("donor").unwrap();
+    let donor = default_package(db, "donor").unwrap();
     assert!(oak_db::package_fetch_demand(db).contains(&donor));
     assert_eq!(
         donor.sources_failed_revision(db),
@@ -1035,14 +1036,14 @@ async fn test_late_sources_for_removed_package_are_not_ingested() {
         .handle_event_once(did_change_workspace_folders(workspace.path()))
         .await;
     let late_completion = state.take_event(is_source_completed).await;
-    let removed = state.world().db().package_by_name("donor").unwrap();
+    let removed = default_package(state.world().db(), "donor").unwrap();
 
     fs::remove_dir_all(&donor_dir).unwrap();
     state
         .handle_event_once(did_change_watched_file(&donor_dir, FileChangeType::DELETED))
         .await;
     state.pump_scans_to_quiescence().await;
-    assert!(state.world().db().package_by_name("donor").is_none());
+    assert!(default_package(state.world().db(), "donor").is_none());
 
     write_donor(&donor_dir, "0.0.0", 2_000);
     state
@@ -1052,7 +1053,7 @@ async fn test_late_sources_for_removed_package_are_not_ingested() {
     state.handle_event_once(completion).await;
 
     let db = state.world().db();
-    let reinstalled = db.package_by_name("donor").unwrap();
+    let reinstalled = default_package(db, "donor").unwrap();
     assert_eq!(reinstalled, removed);
     let files = reinstalled.files(db).to_vec();
     assert_eq!(files.len(), 1);
@@ -1077,7 +1078,7 @@ async fn test_reinstall_with_same_revision_refetches_sources() {
         .state
         .handle_event_to_quiescence(did_change_workspace_folders(session.workspace.path()))
         .await;
-    let donor = session.state.world().db().package_by_name("donor").unwrap();
+    let donor = default_package(session.state.world().db(), "donor").unwrap();
     let files = donor.files(session.state.world().db()).to_vec();
     assert_eq!(files.len(), 1);
 
@@ -1089,12 +1090,7 @@ async fn test_reinstall_with_same_revision_refetches_sources() {
             FileChangeType::DELETED,
         ))
         .await;
-    assert!(session
-        .state
-        .world()
-        .db()
-        .package_by_name("donor")
-        .is_none());
+    assert!(default_package(session.state.world().db(), "donor").is_none());
 
     write_donor(&session.donor_dir(), "0.0.0", 1_000);
     session
@@ -1106,7 +1102,7 @@ async fn test_reinstall_with_same_revision_refetches_sources() {
         .await;
 
     let db = session.state.world().db();
-    assert_eq!(db.package_by_name("donor"), Some(donor));
+    assert_eq!(default_package(db, "donor"), Some(donor));
     assert_eq!(donor.files(db), files.as_slice());
     assert_eq!(files[0].package(db), Some(donor));
     assert_eq!(dispatched_names(session.handler.calls()), vec![
@@ -1126,7 +1122,7 @@ async fn test_in_place_upgrade_refetches_sources() {
         .state
         .handle_event_to_quiescence(did_change_workspace_folders(session.workspace.path()))
         .await;
-    let donor = session.state.world().db().package_by_name("donor").unwrap();
+    let donor = default_package(session.state.world().db(), "donor").unwrap();
     let files = donor.files(session.state.world().db()).to_vec();
     assert_eq!(files.len(), 1);
 
@@ -1160,7 +1156,7 @@ async fn test_in_place_upgrade_refetches_sources() {
     assert_eq!(versions, vec!["0.0.0", "1.0.0"]);
 
     let db = session.state.world().db();
-    assert_eq!(db.package_by_name("donor"), Some(donor));
+    assert_eq!(default_package(db, "donor"), Some(donor));
     assert_eq!(donor.version(db), &Some(String::from("1.0.0")));
     assert_eq!(donor.files(db), files.as_slice());
     assert_eq!(files[0].package(db), Some(donor));
@@ -1182,7 +1178,7 @@ async fn test_completion_for_replaced_version_is_ignored() {
         .handle_event_once(did_change_workspace_folders(session.workspace.path()))
         .await;
     let old_completion = session.state.take_event(is_source_completed).await;
-    let donor = session.state.world().db().package_by_name("donor").unwrap();
+    let donor = default_package(session.state.world().db(), "donor").unwrap();
 
     session.upgrade_donor();
     session
@@ -1203,7 +1199,7 @@ async fn test_completion_for_replaced_version_is_ignored() {
     session.state.pump_sources_to_quiescence().await;
 
     let db = session.state.world().db();
-    assert_eq!(db.package_by_name("donor"), Some(donor));
+    assert_eq!(default_package(db, "donor"), Some(donor));
     assert_eq!(donor.files(db).len(), 1);
     assert!(!session.state.lsp_state().source_scheduler.has_pending());
     assert_eq!(dispatched_names(session.handler.calls()), vec![
@@ -1227,7 +1223,7 @@ async fn test_completion_queued_behind_upgrade_is_ignored() {
         .state
         .take_event(|event| matches!(event, Event::Core(CoreEvent::SourceCompleted(_))))
         .await;
-    let donor = session.state.world().db().package_by_name("donor").unwrap();
+    let donor = default_package(session.state.world().db(), "donor").unwrap();
 
     session.upgrade_donor();
     session
@@ -1370,7 +1366,7 @@ async fn test_demand_ready_before_upgrade_is_ignored() {
     let current = session.state.take_event(is_fetch_demand_ready).await;
 
     let db = session.state.world().db();
-    let donor = db.package_by_name("donor").unwrap();
+    let donor = default_package(db, "donor").unwrap();
     assert_eq!(donor.version(db), &Some(String::from("1.0.0")));
 
     session.state.handle_event_once(stale).await;
@@ -1594,7 +1590,7 @@ async fn test_source_pipeline_ingests_real_srcref_sources() {
     // {generics} now carries its recovered sources, readable from disk. {generics} is a
     // package of S3 generics, so every recovered file is full of `UseMethod()` calls.
     let db = state.world().db();
-    let generics = db.package_by_name("generics").unwrap();
+    let generics = default_package(db, "generics").unwrap();
     let files = generics.files(db);
     assert!(!files.is_empty());
     assert!(files

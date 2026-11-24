@@ -4,6 +4,7 @@ use salsa::Setter;
 use crate::all_package_dependencies;
 use crate::package_fetch_demand;
 use crate::test_path::file_path;
+use crate::tests::test_db::default_package;
 use crate::tests::test_db::library_root;
 use crate::tests::test_db::set_library_roots;
 use crate::tests::test_db::workspace_root;
@@ -13,7 +14,6 @@ use crate::File;
 use crate::FileRevision;
 use crate::Package;
 use crate::PackageFiles;
-use crate::SourceDb;
 
 /// Register `names` as installed packages (empty sources) under a single
 /// library root. Each `DESCRIPTION` has the fields a source request needs
@@ -89,7 +89,7 @@ fn package_fetch_demand_names(db: &TestDb) -> Vec<String> {
 }
 
 fn set_namespace(db: &mut TestDb, name: &str, namespace: &str) {
-    let package = db.package_by_name(name).unwrap();
+    let package = default_package(db, name).unwrap();
     let namespace = Namespace::parse(namespace).unwrap();
     package.set_namespace_override(db).to(Some(namespace));
 }
@@ -421,7 +421,7 @@ fn test_fetch_demand_skips_imports_that_are_not_reexported() {
 }
 
 fn is_pending(db: &TestDb, name: &str) -> bool {
-    db.package_by_name(name).unwrap().is_pending(db)
+    default_package(db, name).unwrap().is_pending(db)
 }
 
 #[test]
@@ -458,8 +458,8 @@ fn test_sources_or_a_failed_fetch_at_the_current_revision_settle() {
         .set_sources_may_be_fetched(&mut db)
         .to(true);
 
-    let a = db.package_by_name("a").unwrap();
-    let b = db.package_by_name("b").unwrap();
+    let a = default_package(&db, "a").unwrap();
+    let b = default_package(&db, "b").unwrap();
     let current = Some(FileRevision::zero());
     let stale = Some(FileRevision::from(1));
 
@@ -480,7 +480,7 @@ fn test_fetch_running_after_disable_keeps_package_unsettled() {
     // current revision keeps `a` unsettled.
     let mut db = TestDb::new();
     register_library(&mut db, &["a"]);
-    let a = db.package_by_name("a").unwrap();
+    let a = default_package(&db, "a").unwrap();
     assert!(!a.is_pending(&db));
 
     a.set_fetch_running_after_disable(&mut db)
@@ -496,8 +496,8 @@ fn test_fetch_running_after_disable_keeps_package_unsettled() {
 fn test_package_without_facts_is_pending_while_facts_may_be_computed() {
     let mut db = TestDb::new();
     register_library(&mut db, &["a", "b"]);
-    let a = db.package_by_name("a").unwrap();
-    let b = db.package_by_name("b").unwrap();
+    let a = default_package(&db, "a").unwrap();
+    let b = default_package(&db, "b").unwrap();
     assert!(!a.is_pending(&db));
 
     db.package_jobs()
@@ -562,8 +562,8 @@ fn test_package_without_source_request_fields_is_settled() {
         .set_sources_may_be_fetched(&mut db)
         .to(true);
 
-    let a = db.package_by_name("a").unwrap();
-    let b = db.package_by_name("b").unwrap();
+    let a = default_package(&db, "a").unwrap();
+    let b = default_package(&db, "b").unwrap();
     assert!(!a.can_request_sources(&db));
     assert!(b.can_request_sources(&db));
     assert!(!a.is_pending(&db));

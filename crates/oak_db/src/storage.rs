@@ -170,10 +170,6 @@ impl SourceDb for OakDatabase {
         crate::db::file_by_path_query(self, path)
     }
 
-    fn package_by_name(&self, name: &str) -> Option<crate::Package> {
-        crate::db::package_by_name_query(self, name)
-    }
-
     fn root_by_package(&self, pkg: crate::Package) -> Option<crate::Root> {
         crate::db::root_by_package_query(self, pkg)
     }

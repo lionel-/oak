@@ -6,7 +6,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-#[cfg(any(test, feature = "testing"))]
 use aether_path::FilePath;
 pub use description_writer::DescriptionWriter;
 pub use events::completion;
@@ -17,6 +16,9 @@ pub use events::initialize_with_options;
 pub use events::initialize_without_configuration;
 pub use namespace_writer::NamespaceWriter;
 use oak_db::OakDatabase;
+use oak_db::Package;
+#[cfg(any(test, feature = "testing"))]
+use oak_db::SourceDb;
 #[cfg(any(test, feature = "testing"))]
 use oak_scan::DbScan;
 use tower_lsp_server::ls_types as lsp_types;
@@ -124,4 +126,11 @@ pub fn range(start: (u32, u32), end: (u32, u32)) -> lsp_types::Range {
 pub(crate) fn test_path(file_name: &str) -> url::Url {
     let path = std::env::temp_dir().join(file_name);
     url::Url::from_file_path(&path).unwrap()
+}
+
+/// The package named `name` as the default environment sees it, for tests
+/// whose libraries come from `set_library_paths()` or that only use
+/// workspace packages.
+pub fn default_package(db: &dyn SourceDb, name: &str) -> Option<Package> {
+    db.default_environment().package_by_name(db, name)
 }

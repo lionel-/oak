@@ -4,13 +4,13 @@ use biome_rowan::TextSize;
 use oak_db::File;
 use oak_db::Formal;
 use oak_db::OakDatabase;
-use oak_db::SourceDb;
 use oak_ide::callee_description;
 use oak_ide::CalleeLookup;
 use oak_package_metadata::namespace::Namespace;
 use oak_scan::DbScan;
 use salsa::Setter;
 
+use crate::support::default_package;
 use crate::support::install_library_package;
 use crate::support::install_library_package_files;
 use crate::support::install_workspace_package;
@@ -36,7 +36,7 @@ fn describe(db: &OakDatabase, file: File, callee: &str) -> Option<Vec<Formal>> {
 }
 
 fn set_package_namespace(db: &mut OakDatabase, package: &str, text: &str) {
-    let package = db.package_by_name(package).unwrap();
+    let package = default_package(db, package).unwrap();
     let namespace = Namespace::parse(text).unwrap();
     package.set_namespace_override(db).to(Some(namespace));
 }
@@ -240,8 +240,8 @@ fn test_reexport_reports_its_pending_source() {
         "reexport",
         "importFrom(source, foo)\nexport(foo)\n",
     );
-    let reexport = db.package_by_name("reexport").unwrap();
-    let source = db.package_by_name("source").unwrap();
+    let reexport = default_package(&db, "reexport").unwrap();
+    let source = default_package(&db, "source").unwrap();
     let file = upsert(
         &mut db,
         "test.R",
@@ -272,8 +272,8 @@ fn test_reexport_is_documented_by_its_source() {
         "reexport",
         "importFrom(source, foo)\nexport(foo)\n",
     );
-    let reexport = db.package_by_name("reexport").unwrap();
-    let source = db.package_by_name("source").unwrap();
+    let reexport = default_package(&db, "reexport").unwrap();
+    let source = default_package(&db, "source").unwrap();
     let file = upsert(
         &mut db,
         "test.R",
@@ -299,7 +299,7 @@ fn test_script_function_shadows_sourced_package_function() {
         "foo.R",
         "foo <- function(pkg) pkg\n",
     );
-    let pkg = db.package_by_name("pkg").unwrap();
+    let pkg = default_package(&db, "pkg").unwrap();
     let script = db.upsert_editor(
         FilePath::from_url(&workspace_url("pkg/script.R")),
         "source(\"R/foo.R\")\nfoo()\nfoo <- function(local) local\nfoo()\n".to_string(),
@@ -331,7 +331,7 @@ fn test_function_body_call_before_local_definition_resolves_to_package() {
         "f.R",
         "f <- function(pkg_arg) NULL\n",
     );
-    let pkg = db.package_by_name("pkg").unwrap();
+    let pkg = default_package(&db, "pkg").unwrap();
     let file = upsert(
         &mut db,
         "test.R",
@@ -351,7 +351,7 @@ fn test_export_pattern_package_without_sources_is_reported() {
     let mut db = OakDatabase::new();
     install_library_package_files(&mut db, "pkg", &[], &[]);
     set_package_namespace(&mut db, "pkg", "exportPattern(\"^[^.]\")\n");
-    let pkg = db.package_by_name("pkg").unwrap();
+    let pkg = default_package(&db, "pkg").unwrap();
     let file = upsert(&mut db, "test.R", "library(pkg)\nfoo()\n");
 
     let lookup = lookup(&db, file, "foo");
@@ -366,8 +366,8 @@ fn test_packages_stop_at_the_binding_layer() {
     install_library_package(&mut db, "a", &["f"], "f.R", "f <- function(a) NULL\n");
     install_library_package(&mut db, "b", &["f"], "f.R", "f <- function(b) NULL\n");
     install_library_package_files(&mut db, "pending", &[], &[]);
-    let b = db.package_by_name("b").unwrap();
-    let pending = db.package_by_name("pending").unwrap();
+    let b = default_package(&db, "b").unwrap();
+    let pending = default_package(&db, "pending").unwrap();
     let file = upsert(
         &mut db,
         "test.R",
@@ -390,7 +390,7 @@ fn test_namespace_import_layers_report_their_package() {
             "foo.R",
             "foo <- function(x) NULL\n",
         );
-        let lib = db.package_by_name("lib").unwrap();
+        let lib = default_package(&db, "lib").unwrap();
         let file = install_workspace_package(&mut db, "pkg", &[], "a.R", "g <- function() foo()\n");
         set_package_namespace(&mut db, "pkg", namespace);
 
@@ -408,7 +408,7 @@ fn test_sourcing_file_attach_reports_its_package() {
     // sourcing it.
     let mut db = OakDatabase::new();
     install_library_package_files(&mut db, "lib", &["foo"], &[]);
-    let lib = db.package_by_name("lib").unwrap();
+    let lib = default_package(&db, "lib").unwrap();
     let main = upsert(&mut db, "main.R", "library(lib)\nsource(\"helpers.R\")\n");
     let helpers = upsert(&mut db, "helpers.R", "foo()\n");
     place_in_workspace_scripts(&mut db, vec![main, helpers]);

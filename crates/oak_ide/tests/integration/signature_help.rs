@@ -1,5 +1,4 @@
 use oak_db::OakDatabase;
-use oak_db::SourceDb;
 use oak_ide::signature_label;
 use oak_ide::static_signature_help;
 use oak_ide::HelpTopic;
@@ -7,6 +6,7 @@ use oak_ide::SignatureLabel;
 use oak_ide::SignatureParameter;
 use oak_ide::StaticSignatureHelp;
 
+use crate::support::default_package;
 use crate::support::install_library_package;
 use crate::support::install_library_package_files;
 use crate::support::install_workspace_package;
@@ -310,7 +310,7 @@ fn test_function_local_to_package_function_has_no_resolved_packages() {
         "a.R",
         "f <- function() {\n  helper <- function(x) 1\n  helper()\n}\n",
     );
-    let file = db.package_by_name("pkg").unwrap().files(&db)[0];
+    let file = default_package(&db, "pkg").unwrap().files(&db)[0];
     let cursor = file.source_text(&db).rfind("helper()").unwrap() as u32 + 7;
 
     let help = static_signature_help(&db, file, offset(cursor)).unwrap();

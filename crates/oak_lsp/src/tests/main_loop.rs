@@ -14,7 +14,6 @@ use std::time::Duration;
 use aether_path::AbsPathBuf;
 use oak_db::DbInputs;
 use oak_db::OakDatabase;
-use oak_db::SourceDb;
 use oak_scan::DbScan;
 use tower_lsp_server::ls_types::CompletionItem;
 use tower_lsp_server::ls_types::CompletionParams;
@@ -51,6 +50,7 @@ use crate::main_loop::Event;
 use crate::main_loop::GlobalState;
 use crate::main_loop::LspState;
 use crate::state::WorldState;
+use crate::tests::utils::default_package;
 
 /// Drive `didChangeWorkspaceFolders` through the real `handle_event`, including
 /// the real `OakScanCompleted` arm, to check that the main loop wires scan
@@ -154,7 +154,7 @@ async fn test_start_keeps_the_libraries_the_database_was_built_with() {
         .collect();
     assert_eq!(library_paths, vec![lib.path().to_path_buf()]);
     assert_eq!(db.workspace_environments().environments(db).len(), 1);
-    assert!(db.package_by_name("donor").is_some());
+    assert!(default_package(db, "donor").is_some());
 }
 
 /// Db-holding work (diagnostics, index warmup) and unbounded I/O (package source

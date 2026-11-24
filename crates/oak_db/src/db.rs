@@ -307,17 +307,6 @@ pub trait SourceDb: DbInputs {
     /// actually visited.
     fn file_by_path(&self, path: &FilePath) -> Option<File>;
 
-    /// Look up the `Package` named `name` across the merged libraries of every
-    /// environment, applying the following precedence:
-    /// - Workspace packages shadow installed ones
-    /// - Installed packages in an earlier root shadow later ones
-    ///   (mirroring `.libPaths()`).
-    ///
-    /// Legacy entry point for callers outside `oak_db`. Analysis inside
-    /// `oak_db` uses [`Environment::package_by_name()`] with the environment
-    /// of the analyzed file or package.
-    fn package_by_name(&self, name: &str) -> Option<Package>;
-
     /// Resolve the live `Root` that contains `pkg`, if any.
     ///
     /// Returns `None` when no live root lists the package, including when all
@@ -520,20 +509,6 @@ pub(crate) fn file_by_path_query(db: &dyn SourceDb, path: &FilePath) -> Option<F
         };
         if hit.is_some() {
             return hit;
-        }
-    }
-    None
-}
-
-/// Implementation of [`SourceDb::package_by_name`]. Same shape as
-/// [`file_by_path_query`]; orphan has no packages, so it contributes
-/// nothing to the walk.
-pub(crate) fn package_by_name_query(db: &dyn SourceDb, name: &str) -> Option<Package> {
-    for &root in db.live_roots() {
-        if let LiveRoot::Workspace(r) | LiveRoot::Library(r) = root {
-            if let Some(&pkg) = root_package_index(db, r).get(name) {
-                return Some(pkg);
-            }
         }
     }
     None

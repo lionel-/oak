@@ -3,7 +3,6 @@ use salsa::Setter;
 use crate::file_reader::EmptyFileReader;
 use crate::test_path::file_path;
 use crate::tests::test_db::library_root;
-use crate::tests::test_db::set_library_roots;
 use crate::tests::test_db::workspace_root;
 use crate::Db;
 use crate::DbInputs;
@@ -13,24 +12,6 @@ use crate::OakDatabase;
 use crate::Package;
 use crate::PackageFiles;
 use crate::Root;
-use crate::SourceDb;
-
-fn make_workspace_package(db: &mut OakDatabase, name: &str) -> (Root, Package) {
-    let root = workspace_root(db, &format!("workspace/{name}"));
-    let pkg = Package::new(
-        db,
-        file_path(&format!("workspace/{name}/DESCRIPTION")),
-        name.to_string(),
-        FileRevision::zero(),
-        FileRevision::zero(),
-        None,
-        None,
-        PackageFiles::default(),
-        Vec::new(),
-    );
-    root.set_packages(db).to(vec![pkg]);
-    (root, pkg)
-}
 
 fn make_installed_package(db: &mut OakDatabase, name: &str) -> (Root, Package) {
     let root = library_root(db, &format!("libs/{name}"));
@@ -51,41 +32,6 @@ fn make_installed_package(db: &mut OakDatabase, name: &str) -> (Root, Package) {
 
 fn make_script(db: &mut OakDatabase, name: &str) -> File {
     File::new(db, file_path(name), FileRevision::zero(), None, None)
-}
-
-#[test]
-fn test_package_by_name_finds_workspace_package() {
-    let mut db = OakDatabase::with_file_reader(EmptyFileReader);
-    let (root, pkg) = make_workspace_package(&mut db, "rlang");
-    db.workspace_roots().set_roots(&mut db).to(vec![root]);
-
-    assert_eq!(db.package_by_name("rlang"), Some(pkg));
-}
-
-#[test]
-fn test_package_by_name_falls_back_to_installed() {
-    let mut db = OakDatabase::with_file_reader(EmptyFileReader);
-    let (libpath, pkg) = make_installed_package(&mut db, "dplyr");
-    set_library_roots(&mut db, vec![libpath]);
-
-    assert_eq!(db.package_by_name("dplyr"), Some(pkg));
-}
-
-#[test]
-fn test_package_by_name_workspace_shadows_installed() {
-    let mut db = OakDatabase::with_file_reader(EmptyFileReader);
-    let (workspace, workspace_pkg) = make_workspace_package(&mut db, "rlang");
-    let (libpath, _installed_pkg) = make_installed_package(&mut db, "rlang");
-    db.workspace_roots().set_roots(&mut db).to(vec![workspace]);
-    set_library_roots(&mut db, vec![libpath]);
-
-    assert_eq!(db.package_by_name("rlang"), Some(workspace_pkg));
-}
-
-#[test]
-fn test_package_by_name_returns_none_when_absent() {
-    let db = OakDatabase::with_file_reader(EmptyFileReader);
-    assert_eq!(db.package_by_name("ggplot2"), None);
 }
 
 #[test]

@@ -8,7 +8,6 @@ use oak_db::FileRevision;
 use oak_db::NamespaceVisibility;
 use oak_db::OakDatabase;
 use oak_db::Package;
-use oak_db::SourceDb;
 use oak_ide::callee_description;
 use oak_ide::callee_help;
 use oak_ide::documentation_target;
@@ -22,6 +21,7 @@ use oak_package_metadata::tests::temp_palmerpenguin;
 use oak_scan::DbScan;
 use salsa::Setter;
 
+use crate::support::default_package;
 use crate::support::install_library_package;
 use crate::support::install_library_package_files;
 use crate::support::install_workspace_package;
@@ -51,11 +51,11 @@ fn target(db: &OakDatabase, file: File, expression: &str) -> Option<Vec<Document
 }
 
 fn package(db: &OakDatabase, name: &str) -> Package {
-    db.package_by_name(name).unwrap()
+    default_package(db, name).unwrap()
 }
 
 fn set_package_namespace(db: &mut OakDatabase, package: &str, text: &str) {
-    let package = db.package_by_name(package).unwrap();
+    let package = default_package(db, package).unwrap();
     let namespace = Namespace::parse(text).unwrap();
     package.set_namespace_override(db).to(Some(namespace));
 }
@@ -803,11 +803,8 @@ fn test_library_paths_are_none_while_the_environment_is_unresolved() {
         .to(EnvironmentStatus::Unresolved);
     assert_eq!(target.library_paths(&db), None);
 
-    let target = lookup(&db, file, "pkg::f").target.unwrap();
-    assert_eq!(target.packages(), [DocumentingPackage::Installed(package(
-        &db, "pkg"
-    ))]);
-    assert_eq!(target.library_paths(&db), None);
+    // An unresolved environment lists no libraries, so `pkg` isn't found.
+    assert!(lookup(&db, file, "pkg::f").target.is_none());
 }
 
 fn install_base_without_sources(db: &mut OakDatabase) -> Package {

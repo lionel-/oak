@@ -5,12 +5,20 @@ use std::path::PathBuf;
 use aether_path::FilePath;
 use oak_db::DbInputs;
 use oak_db::OakDatabase;
+use oak_db::Package;
 use oak_db::RootKind;
 use oak_db::SourceDb;
 use oak_package_metadata::namespace::Import;
 use oak_package_metadata::tests::mark_installed;
 use oak_scan::DbScan;
 use salsa::Setter;
+
+/// The package named `name` as the default environment sees it, for tests
+/// whose libraries come from `set_library_paths()` or that only use
+/// workspace packages.
+fn default_package(db: &dyn SourceDb, name: &str) -> Option<Package> {
+    db.default_environment().package_by_name(db, name)
+}
 
 /// Write a minimal installed package under `dir`: a `DESCRIPTION` file
 /// with `Package: {name}, Version: 1.0.0`, the `Meta/package.rds` marker
@@ -369,13 +377,13 @@ fn test_set_library_paths_re_add_preserves_package_identity() {
 
     db.set_library_paths(&[]);
     // Package is not reachable via name lookup while the library is removed.
-    assert!(db.package_by_name("dplyr").is_none());
+    assert!(default_package(&db, "dplyr").is_none());
 
     db.set_library_paths(&[tmp.path().to_path_buf()]);
     let pkg_id_after = db.library_roots().roots(&db)[0].packages(&db)[0].as_id();
 
     assert_eq!(pkg_id_before, pkg_id_after);
-    assert!(db.package_by_name("dplyr").is_some());
+    assert!(default_package(&db, "dplyr").is_some());
 }
 
 #[test]
@@ -387,11 +395,11 @@ fn test_set_library_paths_evicted_package_invisible_to_analysis() {
     let mut db = OakDatabase::new();
 
     db.set_library_paths(&[tmp.path().to_path_buf()]);
-    let pkg = db.package_by_name("dplyr").unwrap();
+    let pkg = default_package(&db, "dplyr").unwrap();
 
     db.set_library_paths(&[]);
 
-    assert!(db.package_by_name("dplyr").is_none());
+    assert!(default_package(&db, "dplyr").is_none());
     let description = FilePath::from_path_buf(tmp.path().join("dplyr/DESCRIPTION")).unwrap();
     assert_eq!(db.interned_package(&description), Some(pkg));
 }

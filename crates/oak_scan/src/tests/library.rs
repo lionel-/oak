@@ -27,6 +27,7 @@ use crate::inputs::RootExt;
 use crate::library::list_library;
 use crate::library::InstalledPackageEntry;
 use crate::scheduler::drain_scheduler;
+use crate::tests::default_package;
 use crate::DbScan;
 use crate::ScanScheduler;
 
@@ -282,7 +283,7 @@ fn test_set_library_paths_eviction_keeps_open_buffer_visible() {
     let mut db = OakDatabase::new();
 
     db.set_library_paths(&[lib.path().to_path_buf()]);
-    let pkg = db.package_by_name("pkg").unwrap();
+    let pkg = default_package(&db, "pkg").unwrap();
     db.set_package_sources(pkg, sources.path());
     let path = FilePath::from_path_buf(sources.path().join("a.R")).unwrap();
     let file = db.upsert_editor(path.clone(), "edited <- 1\n".to_string());
@@ -401,14 +402,14 @@ fn test_rescan_adds_installed_package_and_keeps_existing_entity() {
     let mut db = OakDatabase::new();
     db.set_library_paths(&[lib.path().to_path_buf()]);
     let root = library_root(&db, lib.path());
-    let a = db.package_by_name("a").unwrap();
+    let a = default_package(&db, "a").unwrap();
 
     write_installed_package(lib.path(), "b", "1.0.0");
     rescan(&mut db, root);
 
     assert_eq!(package_names(&db, root), vec!["a", "b"]);
-    assert_eq!(db.package_by_name("a"), Some(a));
-    assert!(db.package_by_name("b").is_some());
+    assert_eq!(default_package(&db, "a"), Some(a));
+    assert!(default_package(&db, "b").is_some());
 }
 
 #[test]
@@ -419,20 +420,20 @@ fn test_rescan_drops_removed_package_and_reinstall_reuses_entity() {
     let mut db = OakDatabase::new();
     db.set_library_paths(&[lib.path().to_path_buf()]);
     let root = library_root(&db, lib.path());
-    let b = db.package_by_name("b").unwrap();
+    let b = default_package(&db, "b").unwrap();
 
     fs::remove_dir_all(lib.path().join("b")).unwrap();
     rescan(&mut db, root);
 
     assert_eq!(package_names(&db, root), vec!["a"]);
-    assert!(db.package_by_name("b").is_none());
+    assert!(default_package(&db, "b").is_none());
 
     // `IdentityMap` keeps one `Package` per `DESCRIPTION` path, so a reinstall
     // reuses the entity with refreshed metadata.
     write_installed_package(lib.path(), "b", "2.0.0");
     rescan(&mut db, root);
 
-    assert_eq!(db.package_by_name("b"), Some(b));
+    assert_eq!(default_package(&db, "b"), Some(b));
     assert_eq!(b.version(&db), &Some("2.0.0".to_string()));
 }
 
@@ -447,7 +448,7 @@ fn test_rescan_in_place_reinstall_refreshes_revisions_on_same_entity() {
     let mut db = OakDatabase::new();
     db.set_library_paths(&[lib.path().to_path_buf()]);
     let root = library_root(&db, lib.path());
-    let pkg = db.package_by_name("pkg").unwrap();
+    let pkg = default_package(&db, "pkg").unwrap();
     assert_eq!(pkg.version(&db), &Some("1.0.0".to_string()));
     assert_eq!(pkg.namespace(&db).exports.to_vec(), vec!["old"]);
 
@@ -460,7 +461,7 @@ fn test_rescan_in_place_reinstall_refreshes_revisions_on_same_entity() {
     set_mtime(&pkg_dir.join("NAMESPACE"), 2_000);
     rescan(&mut db, root);
 
-    assert_eq!(db.package_by_name("pkg"), Some(pkg));
+    assert_eq!(default_package(&db, "pkg"), Some(pkg));
     assert_eq!(pkg.description_revision(&db), revision(2_000));
     assert_eq!(pkg.namespace_revision(&db), revision(2_000));
     assert_eq!(pkg.version(&db), &Some("2.0.0".to_string()));
@@ -477,7 +478,7 @@ fn test_rescan_bumps_index_revision() {
     let mut db = OakDatabase::new();
     db.set_library_paths(&[lib.path().to_path_buf()]);
     let root = library_root(&db, lib.path());
-    let pkg = db.package_by_name("pkg").unwrap();
+    let pkg = default_package(&db, "pkg").unwrap();
     assert_eq!(pkg.index(&db).as_ref().unwrap().names(), &["old"]);
 
     fs::write(&index, "new     New topic\n").unwrap();
@@ -501,7 +502,7 @@ fn test_unchanged_rescan_keeps_sources_and_writes_nothing() {
     db.set_library_paths(&[lib.path().to_path_buf()]);
     let root = library_root(&db, lib.path());
     assert_eq!(package_names(&db, root), vec!["aaa", "pkg", "zzz"]);
-    let pkg = db.package_by_name("pkg").unwrap();
+    let pkg = default_package(&db, "pkg").unwrap();
     db.set_package_sources(pkg, sources.path());
     let files = pkg.files(&db).to_vec();
     assert_eq!(files.len(), 1);
@@ -524,7 +525,7 @@ fn test_rescan_clears_removed_package_sources() {
     let mut db = OakDatabase::new();
     db.set_library_paths(&[lib.path().to_path_buf()]);
     let root = library_root(&db, lib.path());
-    let pkg = db.package_by_name("pkg").unwrap();
+    let pkg = default_package(&db, "pkg").unwrap();
     db.set_package_sources(pkg, sources.path());
     let file = pkg.files(&db)[0];
     let path = file.path(&db).clone();
@@ -541,7 +542,7 @@ fn test_rescan_clears_removed_package_sources() {
     // than minting a second one at the same path.
     write_installed_package(lib.path(), "pkg", "2.0.0");
     rescan(&mut db, root);
-    let reinstalled = db.package_by_name("pkg").unwrap();
+    let reinstalled = default_package(&db, "pkg").unwrap();
     db.set_package_sources(reinstalled, sources.path());
 
     assert_eq!(reinstalled.files(&db), &vec![file]);
@@ -563,7 +564,7 @@ fn test_rescan_removal_resets_sources_revision() {
     let mut db = OakDatabase::new();
     db.set_library_paths(&[lib.path().to_path_buf()]);
     let root = library_root(&db, lib.path());
-    let pkg = db.package_by_name("pkg").unwrap();
+    let pkg = default_package(&db, "pkg").unwrap();
     db.set_package_sources(pkg, sources.path());
     assert_eq!(pkg.sources_revision(&db), Some(revision(1_000)));
 
@@ -575,7 +576,7 @@ fn test_rescan_removal_resets_sources_revision() {
     set_mtime(&pkg_dir.join("DESCRIPTION"), 1_000);
     rescan(&mut db, root);
 
-    assert_eq!(db.package_by_name("pkg"), Some(pkg));
+    assert_eq!(default_package(&db, "pkg"), Some(pkg));
     assert_eq!(pkg.description_revision(&db), revision(1_000));
     assert_eq!(pkg.sources_revision(&db), None);
     assert!(pkg.files(&db).is_empty());
@@ -590,7 +591,7 @@ fn test_rescan_keeps_open_buffer_of_removed_package_visible() {
     let mut db = OakDatabase::new();
     db.set_library_paths(&[lib.path().to_path_buf()]);
     let root = library_root(&db, lib.path());
-    let pkg = db.package_by_name("pkg").unwrap();
+    let pkg = default_package(&db, "pkg").unwrap();
     db.set_package_sources(pkg, sources.path());
     let file = pkg.files(&db)[0];
     let path = file.path(&db).clone();
@@ -628,7 +629,7 @@ fn test_rescan_upgrade_clears_sources() {
     let mut db = OakDatabase::new();
     db.set_library_paths(&[lib.path().to_path_buf()]);
     let root = library_root(&db, lib.path());
-    let pkg = db.package_by_name("pkg").unwrap();
+    let pkg = default_package(&db, "pkg").unwrap();
     db.set_package_sources(pkg, sources.path());
     let file = pkg.files(&db)[0];
     let script = pkg.scripts(&db)[0];
@@ -637,7 +638,7 @@ fn test_rescan_upgrade_clears_sources() {
     set_mtime(&description, 2_000);
     rescan(&mut db, root);
 
-    assert_eq!(db.package_by_name("pkg"), Some(pkg));
+    assert_eq!(default_package(&db, "pkg"), Some(pkg));
     assert_eq!(root.packages(&db), &vec![pkg]);
     assert!(pkg.files(&db).is_empty());
     assert!(pkg.scripts(&db).is_empty());
@@ -665,7 +666,7 @@ fn test_rescan_upgrade_keeps_open_buffer_visible() {
     let mut db = OakDatabase::new();
     db.set_library_paths(&[lib.path().to_path_buf()]);
     let root = library_root(&db, lib.path());
-    let pkg = db.package_by_name("pkg").unwrap();
+    let pkg = default_package(&db, "pkg").unwrap();
     db.set_package_sources(pkg, sources.path());
     let file = pkg.files(&db)[0];
     let path = file.path(&db).clone();
@@ -675,7 +676,7 @@ fn test_rescan_upgrade_keeps_open_buffer_visible() {
     set_mtime(&description, 2_000);
     rescan(&mut db, root);
 
-    assert_eq!(db.package_by_name("pkg"), Some(pkg));
+    assert_eq!(default_package(&db, "pkg"), Some(pkg));
     assert!(pkg.files(&db).is_empty());
     assert_eq!(file.package(&db), None);
     assert!(db.orphan_root().files(&db).contains(&file));
@@ -695,7 +696,7 @@ fn test_rescan_unchanged_description_revision_keeps_sources() {
     let mut db = OakDatabase::new();
     db.set_library_paths(&[lib.path().to_path_buf()]);
     let root = library_root(&db, lib.path());
-    let pkg = db.package_by_name("pkg").unwrap();
+    let pkg = default_package(&db, "pkg").unwrap();
     db.set_package_sources(pkg, sources.path());
     let files = pkg.files(&db).to_vec();
 
@@ -730,7 +731,7 @@ fn library_with_stubbed_base(
     let mut db = OakDatabase::new();
     db.set_library_paths(&[lib.path().to_path_buf()]);
     let root = library_root(&db, lib.path());
-    let pkg = db.package_by_name("base").unwrap();
+    let pkg = default_package(&db, "base").unwrap();
     if let Some(sources) = sources {
         db.set_package_sources(pkg, sources);
     }
@@ -802,7 +803,7 @@ fn test_set_package_facts_records_revision_and_replaces_facts() {
     set_mtime(&lib.path().join("base").join("DESCRIPTION"), 1_000);
     let mut db = OakDatabase::new();
     db.set_library_paths(&[lib.path().to_path_buf()]);
-    let pkg = db.package_by_name("base").unwrap();
+    let pkg = default_package(&db, "base").unwrap();
     db.set_package_sources(pkg, sources.path());
     assert_eq!(pkg.facts_revision(&db), None);
 
@@ -855,7 +856,7 @@ fn test_rescan_removal_resets_facts_revision() {
     set_mtime(&lib.path().join("base").join("DESCRIPTION"), 1_000);
     rescan(&mut db, root);
 
-    assert_eq!(db.package_by_name("base"), Some(pkg));
+    assert_eq!(default_package(&db, "base"), Some(pkg));
     assert_eq!(pkg.description_revision(&db), revision(1_000));
     assert_eq!(pkg.facts_revision(&db), None);
     assert!(pkg.files(&db).is_empty());
@@ -868,14 +869,14 @@ fn test_rescan_renamed_package_dir_mints_new_package() {
     let mut db = OakDatabase::new();
     db.set_library_paths(&[lib.path().to_path_buf()]);
     let root = library_root(&db, lib.path());
-    let old = db.package_by_name("old").unwrap();
+    let old = default_package(&db, "old").unwrap();
 
     // Identity is the `DESCRIPTION` path, which the rename changes.
     fs::rename(lib.path().join("old"), lib.path().join("new")).unwrap();
     rescan(&mut db, root);
 
-    let new = db.package_by_name("new").unwrap();
+    let new = default_package(&db, "new").unwrap();
     assert_ne!(new, old);
     assert_eq!(root.packages(&db), &vec![new]);
-    assert!(db.package_by_name("old").is_none());
+    assert!(default_package(&db, "old").is_none());
 }

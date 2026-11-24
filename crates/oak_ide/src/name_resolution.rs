@@ -36,12 +36,13 @@ pub(crate) struct NameResolution<'db> {
 /// are treated as callees because hover and signature help only look them up
 /// in calls.
 ///
-/// Qualified names use [`Package::resolve()`] and follow
+/// For a qualified name, find the package in [`File::environment()`],
+/// then use [`Package::resolve()`] and follow
 /// [`documentation_target()`](crate::documentation_target()) for help.
 /// Bare names use [`File::suppliers_at()`], reduced by [`bare_resolution()`].
 ///
 /// Returns `None` when `expression` is another kind of expression, such as
-/// `obj$f` or `f()`, or names a package unknown to the database.
+/// `obj$f` or `f()`, or if package lookup in `file`'s environment fails.
 pub(crate) fn resolve_name<'db>(
     db: &'db dyn Db,
     file: File,
@@ -62,7 +63,7 @@ pub(crate) fn resolve_name<'db>(
             visibility,
             range,
         } if range == expression => {
-            let package = db.package_by_name(package.text(db).as_str())?;
+            let package = file.package_by_name(db, package.text(db).as_str())?;
             let text = name.text(db).as_str();
             let definitions = package.resolve(db, name, visibility);
             let documentation =

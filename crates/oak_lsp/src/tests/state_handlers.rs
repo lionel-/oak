@@ -52,6 +52,7 @@ use crate::state_handlers::did_close;
 use crate::state_handlers::did_open;
 use crate::state_handlers::effective_workspace_paths;
 use crate::state_handlers::library_watchers;
+use crate::tests::utils::default_package;
 use crate::traits::url::UriExt;
 use crate::traits::url::UrlExt;
 
@@ -809,7 +810,7 @@ fn test_library_entry_event_makes_installed_package_resolvable() {
     state
         .db_mut()
         .set_library_paths(&[lib.path().to_path_buf()]);
-    assert!(state.db().package_by_name("pkg").is_none());
+    assert!(default_package(state.db(), "pkg").is_none());
 
     write_package(&lib.path().join("pkg"), "pkg", &[]);
     oak_package_metadata::tests::mark_installed(&lib.path().join("pkg"));
@@ -818,7 +819,7 @@ fn test_library_entry_event_makes_installed_package_resolvable() {
     };
     did_change_watched_files(params, &mut state).unwrap();
 
-    let pkg = state.db().package_by_name("pkg").unwrap();
+    let pkg = default_package(state.db(), "pkg").unwrap();
     let root = state.db().library_roots().roots(state.db())[0];
     assert_eq!(root.packages(state.db()), &vec![pkg]);
 }

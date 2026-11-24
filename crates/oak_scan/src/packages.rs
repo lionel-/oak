@@ -364,7 +364,7 @@ pub(crate) fn scan_workspace_environment_dirs(
 /// a warn log naming both directories.
 ///
 /// `Package` identity is the `DESCRIPTION` path, so two same-name packages
-/// would get two entities, but name lookup (`package_by_name()`) indexes one
+/// would get two entities, but the name index used by package lookup keeps one
 /// package per name in a root and would silently keep the later one. Dropping
 /// the duplicate here makes the choice explicit and logged. First-wins gives a
 /// stable, predictable outcome at the cost of ignoring one of the two.

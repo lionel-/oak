@@ -30,7 +30,7 @@ pub fn goto_definition(db: &dyn Db, file: File, offset: TextSize) -> Vec<Navigat
             name,
             visibility,
             ..
-        }) => goto_namespace_access(db, package, name, visibility),
+        }) => goto_namespace_access(db, file, package, name, visibility),
         Some(Identifier::Member { .. }) => return Vec::new(),
         None => return Vec::new(),
     };
@@ -44,13 +44,15 @@ fn goto_local_variable(db: &dyn Db, file: File, range: TextRange) -> Vec<Definit
     file.resolve_at(db, range.start())
 }
 
+/// `package` resolves in `file`'s environment, as `::` does at runtime.
 fn goto_namespace_access<'a>(
     db: &'a dyn Db,
+    file: File,
     package: Name<'a>,
     name: Name<'a>,
     visibility: NamespaceVisibility,
 ) -> Vec<Definition<'a>> {
-    db.package_by_name(package.text(db).as_str())
+    file.package_by_name(db, package.text(db).as_str())
         .map(|package| package.resolve(db, name, visibility))
         .unwrap_or_default()
 }

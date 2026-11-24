@@ -18,6 +18,7 @@ use oak_core::identifier::sym_quote_invalid;
 use oak_db::EnvironmentFailureKind;
 use oak_db::File;
 use oak_db::LibraryReadiness;
+use oak_db::Package;
 use oak_db::RootKind;
 use oak_db::Severity as OakSeverity;
 use stdext::*;
@@ -94,6 +95,12 @@ impl Default for DiagnosticsConfig {
 impl<'a> DiagnosticContext<'a> {
     pub(crate) fn contents(&self) -> &'a str {
         self.file.source_text(self.db).as_str()
+    }
+
+    /// Use the diagnosed file's environment for `library()` and `pkg::`,
+    /// not the environment of the package that owns the file.
+    pub(crate) fn package_by_name(&self, name: &str) -> Option<Package> {
+        self.file.package_by_name(self.db, name)
     }
 
     pub(crate) fn new(
@@ -235,9 +242,10 @@ pub fn generate_diagnostics(
             context.workspace_symbols.insert(import.name.clone());
         }
 
-        // Add symbols from `import()` directives
+        // A nested environment changes what the file can attach, not what
+        // the package imports through `NAMESPACE`.
         for package_import in &namespace.package_imports {
-            if let Some(pkg) = db.package_by_name(package_import) {
+            if let Some(pkg) = package.dependency(db, package_import) {
                 for export in &pkg.namespace(db).exports {
                     context.workspace_symbols.insert(export.clone());
                 }
@@ -253,8 +261,12 @@ pub fn generate_diagnostics(
     // don't special-case how workspace inclusion works for packages). We might
     // want to provide a mechanism for test packages to declare this sort of
     // test files setup.
+    //
+    // Resolve `testthat` as the file's loader supplies it, so a test file in a
+    // nested `tests/` environment agrees with the loader's import layers and
+    // fetch demand.
     if testthat {
-        if let Some(pkg) = db.package_by_name("testthat") {
+        if let Some(pkg) = file.loader_package_by_name(db, "testthat") {
             for export in &pkg.namespace(db).exports {
                 context.workspace_symbols.insert(export.clone());
             }
@@ -913,7 +925,7 @@ fn recurse_namespace(
     // Treat workspace packages as available even when they aren't installed.
     // This applies to `pkg::` references anywhere, not just inside the package.
     let package = lhs.node_as_str(context.contents())?;
-    if context.db.package_by_name(package).is_none() {
+    if context.package_by_name(package).is_none() {
         let range = lhs.range();
         let range = lsp_range_from_tree_sitter_range(
             range,
@@ -1116,7 +1128,6 @@ fn attach_package(package_name: &str, attach_pos: Point, context: &mut Diagnosti
 
     // Also attach packages from `Depends` field, if any
     if let Some(package_names) = context
-        .db
         .package_by_name(package_name)
         .and_then(|package| package.depends(context.db).as_ref())
     {
@@ -1172,7 +1183,7 @@ fn attach_package(package_name: &str, attach_pos: Point, context: &mut Diagnosti
 }
 
 fn insert_package_exports(package_name: &str, attach_pos: Point, context: &mut DiagnosticContext) {
-    let Some(package) = context.db.package_by_name(package_name) else {
+    let Some(package) = context.package_by_name(package_name) else {
         // Package is not installed. This is linted via another path.
         return;
     };
@@ -1393,6 +1404,7 @@ mod tests {
     use oak_db::EnvironmentFailureKind;
     use oak_db::File;
     use oak_db::OakDatabase;
+    use oak_db::Package;
     use oak_db::SourceDb;
     use oak_scan::DbScan;
     use oak_scan::ScanScheduler;
@@ -1404,6 +1416,13 @@ mod tests {
     use super::DiagnosticsConfig;
     use super::DEFAULT_ENVIRONMENT_FIXES;
     use super::WORKSPACE_ENVIRONMENT_FIXES;
+
+    /// The package named `name` as the default environment sees it, for tests
+    /// whose libraries come from `set_library_paths()` or that only use
+    /// workspace packages.
+    fn default_package(db: &dyn SourceDb, name: &str) -> Option<Package> {
+        db.default_environment().package_by_name(db, name)
+    }
 
     #[derive(Default)]
     struct TestState {
@@ -1707,7 +1726,7 @@ mod tests {
         let mut db = OakDatabase::new();
         db.set_library_paths(&[library.path().to_path_buf()]);
 
-        let package = db.package_by_name("mockpkg").unwrap();
+        let package = default_package(&db, "mockpkg").unwrap();
         // The scanner registers installed packages without reading their
         // sources; simulate the Oak cache's `set_package_sources` ingestion.
         db.set_package_sources(package, &pkg_dir.join("R"));

@@ -9,7 +9,6 @@ use std::time::Duration;
 use oak_db::FileRevision;
 use oak_db::OakDatabase;
 use oak_db::Package;
-use oak_db::SourceDb;
 use oak_scan::DbScan;
 use tower_lsp_server::ls_types::FileChangeType;
 
@@ -25,6 +24,7 @@ use crate::main_loop::init_aux_for_test;
 use crate::main_loop::CoreEvent;
 use crate::main_loop::Event;
 use crate::main_loop::GlobalState;
+use crate::tests::utils::default_package;
 
 /// Install each package with `DESCRIPTION` mtime 1000 seconds after the Unix
 /// epoch. The tuple's boolean controls whether `data/Rdata.rds` exists.
@@ -65,7 +65,7 @@ fn batches(
 }
 
 fn package(state: &GlobalState<TestHandlers>, name: &str) -> Package {
-    state.world().db().package_by_name(name).unwrap()
+    default_package(state.world().db(), name).unwrap()
 }
 
 fn revision(state: &GlobalState<TestHandlers>, name: &str) -> FileRevision {
@@ -76,7 +76,7 @@ fn revision(state: &GlobalState<TestHandlers>, name: &str) -> FileRevision {
 /// package unsettled.
 fn may_change(state: &GlobalState<TestHandlers>, name: &str) -> bool {
     let db = state.world().db();
-    let package = db.package_by_name(name).unwrap();
+    let package = default_package(db, name).unwrap();
     assert!(package.is_installed(db));
     package.is_pending(db)
 }
@@ -242,7 +242,7 @@ async fn test_completion_for_removed_package_is_dropped_and_requested_again() {
     let dir = lib.path().join("withdata");
     std::fs::remove_dir_all(&dir).unwrap();
     rescan(&mut state, &dir, FileChangeType::DELETED).await;
-    assert!(state.world().db().package_by_name("withdata").is_none());
+    assert!(default_package(state.world().db(), "withdata").is_none());
 
     release.send(()).unwrap();
     finish_batch(&mut state).await;

@@ -9,6 +9,7 @@ use oak_db::Package;
 use oak_db::SourceDb;
 use oak_package_metadata::tests::mark_installed;
 
+use crate::tests::default_package;
 use crate::DbScan;
 
 /// Write an installed package's `DESCRIPTION` under `lib`
@@ -61,7 +62,7 @@ fn test_set_package_sources_alphabetical() {
 
     let mut db = OakDatabase::new();
     db.set_library_paths(&[lib.path().to_path_buf()]);
-    let pkg = db.package_by_name("mypkg").unwrap();
+    let pkg = default_package(&db, "mypkg").unwrap();
     assert!(pkg.files(&db).is_empty());
 
     let src = tempfile::tempdir().unwrap();
@@ -89,7 +90,7 @@ fn test_set_package_sources_collation_order() {
 
     let mut db = OakDatabase::new();
     db.set_library_paths(&[lib.path().to_path_buf()]);
-    let pkg = db.package_by_name("mypkg").unwrap();
+    let pkg = default_package(&db, "mypkg").unwrap();
     assert!(pkg.files(&db).is_empty());
 
     let src = tempfile::tempdir().unwrap();
@@ -108,7 +109,7 @@ fn test_set_package_sources_leftover_becomes_scripts() {
 
     let mut db = OakDatabase::new();
     db.set_library_paths(&[lib.path().to_path_buf()]);
-    let pkg = db.package_by_name("mypkg").unwrap();
+    let pkg = default_package(&db, "mypkg").unwrap();
     assert!(pkg.files(&db).is_empty());
 
     let src = tempfile::tempdir().unwrap();
@@ -127,7 +128,7 @@ fn library_with_base(collate: Option<&[&str]>) -> (tempfile::TempDir, OakDatabas
 
     let mut db = OakDatabase::new();
     db.set_library_paths(&[lib.path().to_path_buf()]);
-    let pkg = db.package_by_name("base").unwrap();
+    let pkg = default_package(&db, "base").unwrap();
     (lib, db, pkg)
 }
 
@@ -255,7 +256,7 @@ fn test_eviction_clears_generated_files() {
     assert_eq!(pkg.lazy_data(&db), ["obj"]);
 
     db.set_library_paths(&[]);
-    assert!(db.package_by_name("base").is_none());
+    assert!(default_package(&db, "base").is_none());
     assert!(pkg.files(&db).is_empty());
     assert_eq!(pkg.facts_revision(&db), None);
     assert!(pkg.lazy_data(&db).is_empty());
@@ -264,7 +265,7 @@ fn test_eviction_clears_generated_files() {
     }
 
     db.set_library_paths(&[lib.path().to_path_buf()]);
-    assert_eq!(db.package_by_name("base"), Some(pkg));
+    assert_eq!(default_package(&db, "base"), Some(pkg));
     assert!(pkg.files(&db).is_empty());
     assert_eq!(pkg.facts_revision(&db), None);
     assert!(pkg.lazy_data(&db).is_empty());
@@ -284,7 +285,7 @@ fn test_set_package_sources_keeps_dropped_open_buffer_visible() {
 
     let mut db = OakDatabase::new();
     db.set_library_paths(&[lib.path().to_path_buf()]);
-    let pkg = db.package_by_name("mypkg").unwrap();
+    let pkg = default_package(&db, "mypkg").unwrap();
 
     let src = tempfile::tempdir().unwrap();
     write_source_directory(src.path(), &[("a.R", "a <- 1\n"), ("b.R", "b <- 1\n")]);

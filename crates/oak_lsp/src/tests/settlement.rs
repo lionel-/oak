@@ -41,6 +41,7 @@ use crate::main_loop::LspState;
 use crate::sources::SourceCompleted;
 use crate::sources::SourceResponse;
 use crate::sources::SourceScheduler;
+use crate::tests::utils::default_package;
 
 fn library_db(lib: &Path, names: &[&str]) -> OakDatabase {
     for name in names {
@@ -86,7 +87,7 @@ fn workspace_using_donor() -> tempfile::TempDir {
 
 fn is_settled(state: &GlobalState<TestHandlers>, name: &str) -> bool {
     let db = state.world().db();
-    !db.package_by_name(name).unwrap().is_pending(db)
+    !default_package(db, name).unwrap().is_pending(db)
 }
 
 /// The workspace uses `donor`, so it remains unsettled while its source fetch
@@ -136,7 +137,7 @@ async fn test_failed_fetch_settles_package() {
         .await;
 
     let db = state.world().db();
-    assert!(db.package_by_name("donor").unwrap().files(db).is_empty());
+    assert!(default_package(db, "donor").unwrap().files(db).is_empty());
     assert!(is_settled(&state, "donor"));
 }
 
@@ -169,7 +170,7 @@ async fn test_package_without_built_field_is_settled_without_fetching() {
         .await;
 
     let db = state.world().db();
-    let donor = db.package_by_name("donor").unwrap();
+    let donor = default_package(db, "donor").unwrap();
     assert!(handler.calls().lock().unwrap().is_empty());
     assert_eq!(donor.sources_failed_revision(db), None);
     assert!(is_settled(&state, "donor"));
@@ -196,7 +197,7 @@ async fn test_undemanded_package_without_sources_is_settled() {
         .await;
 
     let db = state.world().db();
-    let idle = db.package_by_name("idle").unwrap();
+    let idle = default_package(db, "idle").unwrap();
     assert_eq!(idle.sources_revision(db), None);
     assert!(idle.files(db).is_empty());
     assert!(is_settled(&state, "idle"));
@@ -244,7 +245,7 @@ async fn test_reexport_source_is_fetched_and_settles() {
     assert!(!is_settled(&state, "src"));
 
     let db = state.world().db();
-    let donor = db.package_by_name("donor").unwrap();
+    let donor = default_package(db, "donor").unwrap();
     let event = state
         .take_event(|event| {
             matches!(
@@ -420,7 +421,7 @@ async fn test_source_fetching_setting_toggles_settlement() {
     drop(donor_release);
     state.pump_to_quiescence().await;
     let db = state.world().db();
-    let donor = db.package_by_name("donor").unwrap();
+    let donor = default_package(db, "donor").unwrap();
     assert!(!donor.files(db).is_empty());
     assert_eq!(donor.fetch_running_after_disable(db), None);
     assert!(is_settled(&state, "donor"));
@@ -478,7 +479,7 @@ async fn test_stale_completion_keeps_the_running_fetch_marker() {
     state.handle_event_once(did_change_configuration()).await;
 
     let db = state.world().db();
-    let donor = db.package_by_name("donor").unwrap();
+    let donor = default_package(db, "donor").unwrap();
     let current = donor.description_revision(db);
     assert_eq!(donor.fetch_running_after_disable(db), Some(current));
 

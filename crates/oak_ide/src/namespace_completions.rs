@@ -2,6 +2,7 @@ use std::iter;
 
 use oak_db::BindingKind;
 use oak_db::Db;
+use oak_db::File;
 use oak_db::NamespaceVisibility;
 use oak_db::Package;
 
@@ -26,14 +27,17 @@ pub struct NamespaceItem {
 }
 
 /// List the names of `package` visible through `::` (`Exported`) or `:::`
-/// (`Internal`), as enumerated by [`oak_db::Package::names()`]. `None` when no
-/// package of that name is known.
+/// (`Internal`), as enumerated by [`oak_db::Package::names()`]. `package`
+/// resolves in the environment of `file`, the file being completed
+/// ([`File::environment()`]), as `::` does at runtime. `None` when that
+/// environment knows no package of that name.
 pub fn namespace_completions(
     db: &dyn Db,
+    file: File,
     package: &str,
     visibility: NamespaceVisibility,
 ) -> Option<NamespaceCompletions> {
-    let package = db.package_by_name(package)?;
+    let package = file.package_by_name(db, package)?;
     let names = package.names(db, visibility);
 
     let items = names

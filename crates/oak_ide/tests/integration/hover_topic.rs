@@ -1,11 +1,11 @@
 use oak_db::OakDatabase;
-use oak_db::SourceDb;
 use oak_ide::hover_topic;
 use oak_ide::HelpTopic;
 use oak_ide::HoverTopic;
 use oak_package_metadata::namespace::Namespace;
 use salsa::Setter;
 
+use crate::support::default_package;
 use crate::support::install_library_package;
 use crate::support::install_library_package_files;
 use crate::support::offset;
@@ -241,7 +241,7 @@ fn test_reexport_resolves_defining_package() {
     );
     install_library_package_files(&mut db, "reexport", &[], &[]);
     let namespace = Namespace::parse("importFrom(source, foo)\nexport(foo)\n").unwrap();
-    let reexport = db.package_by_name("reexport").unwrap();
+    let reexport = default_package(&db, "reexport").unwrap();
     reexport.set_namespace_override(&mut db).to(Some(namespace));
     let (file, cursor) = upsert_at_cursor(&mut db, "reexport::fo<|>o\n");
 
