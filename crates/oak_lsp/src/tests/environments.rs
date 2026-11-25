@@ -1236,7 +1236,7 @@ fn failure_kind(
 }
 
 fn is_pending(state: &GlobalState<TestHandlers>, environment: Environment) -> bool {
-    environment.library_readiness(state.world().db()).pending
+    environment.libraries_pending(state.world().db())
 }
 
 fn is_environment_resolved(event: &Event<TestHandlers>) -> bool {

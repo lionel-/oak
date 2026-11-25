@@ -90,6 +90,7 @@ pub use inputs::Root;
 pub use inputs::RootKind;
 pub use inputs::WorkspaceEnvironments;
 pub use inputs::WorkspaceRoots;
+pub use library_readiness::libraries_pending;
 pub use library_readiness::LibraryReadiness;
 pub use name::Name;
 pub use oak_package_metadata::description::Priority;

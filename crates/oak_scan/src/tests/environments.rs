@@ -77,7 +77,7 @@ fn startup_failure(message: &str) -> EnvironmentFailure {
 }
 
 fn is_pending(db: &OakDatabase, environment: Environment) -> bool {
-    environment.library_readiness(db).pending
+    environment.libraries_pending(db)
 }
 
 fn resolved_roots(db: &OakDatabase, environment: Environment) -> Vec<Root> {

@@ -150,8 +150,9 @@ pub struct Environment {
     ///
     /// Kept crate-private to avoid analysis queries depending on scheduling.
     /// Outside [`Environment::update_pending()`], only
-    /// [`Environment::library_readiness()`] reads this field. Hosts write it
-    /// through `oak_scan`'s environment writers.
+    /// [`Environment::libraries_pending()`] and
+    /// [`libraries_pending()`](crate::libraries_pending) read this field.
+    /// Hosts write it through `oak_scan`'s environment writers.
     #[returns(copy)]
     pub(crate) pending: bool,
 }

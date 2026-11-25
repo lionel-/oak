@@ -1,10 +1,12 @@
 //! Library readiness across resolution outcomes and reruns, failure reporting
-//! in notebooks, and semantic-index memo validity after `pending` writes.
+//! in notebooks, semantic-index memo validity after `pending` writes, and
+//! [`libraries_pending()`] across the default and workspace environments.
 
 use aether_path::FilePath;
 use salsa::Setter;
 use url::Url;
 
+use crate::libraries_pending;
 use crate::test_path::file_path;
 use crate::tests::test_db::library_root;
 use crate::tests::test_db::TestDb;
@@ -57,8 +59,8 @@ fn test_first_run_in_flight() {
         environment: default,
         libraries: None,
         failure: None,
-        pending: true,
     });
+    assert!(default.libraries_pending(&db));
 }
 
 #[test]
@@ -71,8 +73,8 @@ fn test_resolved_idle() {
         environment: default,
         libraries: Some(roots.as_slice()),
         failure: None,
-        pending: false,
     });
+    assert!(!default.libraries_pending(&db));
 }
 
 #[test]
@@ -86,8 +88,8 @@ fn test_rerun_in_flight_after_success_keeps_old_roots() {
         environment: default,
         libraries: Some(roots.as_slice()),
         failure: None,
-        pending: true,
     });
+    assert!(default.libraries_pending(&db));
 }
 
 #[test]
@@ -100,8 +102,8 @@ fn test_failed_with_no_earlier_success() {
         environment: default,
         libraries: None,
         failure: Some(&startup_failure()),
-        pending: false,
     });
+    assert!(!default.libraries_pending(&db));
 }
 
 #[test]
@@ -115,8 +117,8 @@ fn test_failed_after_success_keeps_old_roots() {
         environment: default,
         libraries: Some(roots.as_slice()),
         failure: Some(&startup_failure()),
-        pending: false,
     });
+    assert!(!default.libraries_pending(&db));
 }
 
 #[test]
@@ -130,16 +132,16 @@ fn test_rerun_in_flight_after_failure_keeps_failure() {
         environment: default,
         libraries: None,
         failure: Some(&startup_failure()),
-        pending: true,
     });
+    assert!(default.libraries_pending(&db));
 
     let roots = resolve(&mut db, default);
     assert_eq!(file.library_readiness(&db), LibraryReadiness {
         environment: default,
         libraries: Some(roots.as_slice()),
         failure: Some(&startup_failure()),
-        pending: true,
     });
+    assert!(default.libraries_pending(&db));
 }
 
 #[test]
@@ -159,7 +161,7 @@ fn test_no_r_executable() {
         readiness.failure.map(|failure| failure.kind),
         Some(EnvironmentFailureKind::NoRExecutable)
     );
-    assert!(!readiness.pending);
+    assert!(!default.libraries_pending(&db));
 }
 
 #[test]
@@ -203,12 +205,57 @@ fn test_pending_writes_do_not_reexecute_semantic_index() {
     assert_eq!(db.executions_for("semantic_index", file), 1);
 
     default.update_pending(&mut db, true);
-    assert!(file.library_readiness(&db).pending);
+    assert!(default.libraries_pending(&db));
+    assert!(libraries_pending(&db));
     file.semantic_index(&db);
 
     default.update_pending(&mut db, false);
-    assert!(!file.library_readiness(&db).pending);
+    assert!(!default.libraries_pending(&db));
+    assert!(!libraries_pending(&db));
     file.semantic_index(&db);
 
     assert_eq!(db.executions_for("semantic_index", file), 1);
+}
+
+fn workspace_environment(db: &mut TestDb, dir: &str) -> Environment {
+    let environment = Environment::new(
+        db,
+        Some(file_path(dir)),
+        EnvironmentStatus::Unresolved,
+        None,
+        false,
+    );
+    db.workspace_environments()
+        .set_environments(db)
+        .to(vec![environment]);
+    environment
+}
+
+#[test]
+fn test_libraries_pending_without_run() {
+    let mut db = TestDb::new();
+    workspace_environment(&mut db, "proj");
+    assert!(!libraries_pending(&db));
+}
+
+#[test]
+fn test_libraries_pending_when_only_default_is_pending() {
+    let mut db = TestDb::new();
+    workspace_environment(&mut db, "proj");
+    db.default_environment().update_pending(&mut db, true);
+    assert!(libraries_pending(&db));
+}
+
+/// A pending workspace environment makes [`libraries_pending()`] return `true`
+/// even when the file's own default environment is idle.
+#[test]
+fn test_libraries_pending_when_only_workspace_environment_is_pending() {
+    let mut db = TestDb::new();
+    let (file, default) = default_file(&mut db);
+    let environment = workspace_environment(&mut db, "proj");
+    environment.update_pending(&mut db, true);
+
+    assert_eq!(file.environment(&db), default);
+    assert!(!default.libraries_pending(&db));
+    assert!(libraries_pending(&db));
 }
