@@ -3,7 +3,7 @@
 //! pending resolution from outstanding package work.
 
 use aether_path::FilePath;
-use oak_completion::Incompleteness;
+use oak_completion::RetryReasons;
 use oak_db::DbInputs;
 use oak_db::Environment;
 use oak_scan::DbScan;
@@ -32,9 +32,9 @@ fn pkg_fixture() -> Fixture {
     fixture
 }
 
-fn resolving() -> Incompleteness {
-    Incompleteness {
-        libraries_resolving: true,
+fn pending() -> RetryReasons {
+    RetryReasons {
+        libraries_pending: true,
         ..Default::default()
     }
 }
@@ -46,13 +46,12 @@ fn test_visible_names_are_incomplete_while_libraries_resolve() {
 
     let answer = fixture.complete("test.R", code);
     item(&answer, "fun");
-    assert!(!answer.incompleteness.libraries_resolving);
+    assert!(!answer.retry.libraries_pending);
 
     fixture.mark_libraries_pending();
     let answer = fixture.complete("test.R", code);
     item(&answer, "fun");
-    assert!(answer.incompleteness.libraries_resolving);
-    assert!(answer.incompleteness.is_incomplete());
+    assert!(answer.retry.libraries_pending);
 }
 
 #[test]
@@ -60,20 +59,21 @@ fn test_namespace_is_incomplete_while_libraries_resolve() {
     let mut fixture = pkg_fixture();
 
     let answer = fixture.complete("test.R", "pkg::<|>");
-    assert_eq!(answer.incompleteness, Default::default());
+    assert_eq!(answer.retry, Default::default());
     let answer = fixture.complete("test.R", "nopkg::<|>");
-    assert_eq!(answer.incompleteness, Default::default());
+    assert_eq!(answer.retry, Default::default());
 
     fixture.mark_libraries_pending();
 
     let answer = fixture.complete("test.R", "pkg::<|>");
     assert_eq!(labels(&answer), vec!["fun"]);
-    assert_eq!(answer.incompleteness, resolving());
-    assert!(answer.incompleteness.is_incomplete());
+    assert_eq!(answer.retry, pending());
+    // Resolution is the only reason to retry here.
+    assert!(answer.retry.any());
 
     let answer = fixture.complete("test.R", "nopkg::<|>");
     assert_eq!(labels(&answer), Vec::<&str>::new());
-    assert_eq!(answer.incompleteness, resolving());
+    assert_eq!(answer.retry, pending());
 }
 
 #[test]
@@ -83,19 +83,19 @@ fn test_formals_are_incomplete_while_libraries_resolve() {
 
     let answer = fixture.complete("test.R", "pkg::fun(<|>)");
     assert_eq!(labels(&answer), vec!["x = "]);
-    assert_eq!(answer.incompleteness, resolving());
+    assert_eq!(answer.retry, pending());
 
     let answer = fixture.complete("test.R", "library(pkg)\nfun(<|>)");
     assert_eq!(labels(&answer), vec!["x = "]);
-    assert_eq!(answer.incompleteness, resolving());
+    assert_eq!(answer.retry, pending());
 
     let answer = fixture.complete("test.R", "nopkg::fun(<|>)");
     assert_eq!(labels(&answer), Vec::<&str>::new());
-    assert_eq!(answer.incompleteness, resolving());
+    assert_eq!(answer.retry, pending());
 
     let answer = fixture.complete("test.R", "my_fun <- function(y) y\nmy_fun(<|>)");
     assert_eq!(labels(&answer), vec!["y = "]);
-    assert_eq!(answer.incompleteness, resolving());
+    assert_eq!(answer.retry, pending());
 }
 
 #[test]
@@ -105,13 +105,13 @@ fn test_roxygen_tags_are_incomplete_while_libraries_resolve() {
 
     let answer = fixture.complete("test.R", "#' @<|>\nf <- function() 1");
     assert_eq!(labels(&answer), vec!["export"]);
-    assert_eq!(answer.incompleteness, resolving());
+    assert_eq!(answer.retry, pending());
 
     let mut fixture = Fixture::new();
     fixture.mark_libraries_pending();
     let answer = fixture.complete("test.R", "#' @<|>\nf <- function() 1");
     assert_eq!(labels(&answer), Vec::<&str>::new());
-    assert_eq!(answer.incompleteness, resolving());
+    assert_eq!(answer.retry, pending());
 }
 
 #[test]
@@ -122,11 +122,11 @@ fn test_answers_reading_no_library_are_incomplete_while_libraries_resolve() {
 
     let answer = fixture.complete("test.R", "source('R/<|>')");
     assert_eq!(labels(&answer), vec!["utils.R"]);
-    assert_eq!(answer.incompleteness, resolving());
+    assert_eq!(answer.retry, pending());
 
     let answer = fixture.complete("test.R", "x$<|>");
     assert_eq!(labels(&answer), Vec::<&str>::new());
-    assert_eq!(answer.incompleteness, resolving());
+    assert_eq!(answer.retry, pending());
 }
 
 #[test]
@@ -136,15 +136,14 @@ fn test_no_context_has_no_answer_while_libraries_resolve() {
 
     let answer = fixture.complete("test.R", "# comm<|>ent");
     assert_eq!(labels(&answer), Vec::<&str>::new());
-    assert_eq!(answer.incompleteness, Default::default());
+    assert_eq!(answer.retry, Default::default());
 }
 
-/// A scanned workspace whose `project/b.R` uses the workspace environment,
-/// and the path of a file outside the workspace, which uses the default
-/// environment. Returns the default and workspace environments.
+/// Returns a fixture, an outside file's path, and the default and workspace
+/// environments. `project/b.R` uses the workspace environment, and the
+/// outside file uses the default environment.
 fn two_environment_fixture() -> (Fixture, FilePath, Environment, Environment) {
     let mut fixture = Fixture::new();
-    fixture.write(".Rprofile", "");
     fixture.scan_workspace();
     fixture.db.reconcile_environments();
 
@@ -165,9 +164,9 @@ fn test_answers_are_complete_while_no_environment_resolves() {
     let (mut fixture, outside, _, _) = two_environment_fixture();
 
     let answer = fixture.complete_at_path(outside, "nopkg::<|>", None);
-    assert_eq!(answer.incompleteness, Default::default());
+    assert_eq!(answer.retry, Default::default());
     let answer = fixture.complete("b.R", "nopkg::<|>");
-    assert_eq!(answer.incompleteness, Default::default());
+    assert_eq!(answer.retry, Default::default());
 }
 
 #[test]
@@ -176,7 +175,7 @@ fn test_pending_workspace_environment_makes_default_file_incomplete() {
     fixture.db.mark_environment_pending(workspace);
 
     let answer = fixture.complete_at_path(outside, "nopkg::<|>", None);
-    assert_eq!(answer.incompleteness, resolving());
+    assert_eq!(answer.retry, pending());
 }
 
 #[test]
@@ -185,5 +184,5 @@ fn test_pending_default_environment_makes_workspace_file_incomplete() {
     fixture.db.mark_environment_pending(default);
 
     let answer = fixture.complete("b.R", "nopkg::<|>");
-    assert_eq!(answer.incompleteness, resolving());
+    assert_eq!(answer.retry, pending());
 }

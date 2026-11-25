@@ -173,7 +173,7 @@ fn test_attached_package_names() {
     }]);
 
     let answer = fixture.complete("test.R", "library(pkg)\n<|>");
-    assert!(answer.incompleteness.unsettled_packages);
+    assert!(answer.retry.packages_unsettled);
 
     let function = item(&answer, "pkg_fun");
     assert_eq!(function.kind, Some(CompletionItemKind::FUNCTION));
@@ -212,14 +212,14 @@ fn test_unsettled_attached_package_without_names_is_incomplete() {
     }]);
 
     let answer = fixture.complete("test.R", "library(pkg)\n<|>");
-    assert!(answer.incompleteness.unsettled_packages);
+    assert!(answer.retry.packages_unsettled);
 
     // Workspace gating alone makes the answer incomplete once the package
     // has settled.
     fixture.settle("pkg");
     let answer = fixture.complete("test.R", "library(pkg)\n<|>");
-    assert!(!answer.incompleteness.unsettled_packages);
-    assert!(answer.incompleteness.is_incomplete());
+    assert!(!answer.retry.packages_unsettled);
+    assert!(answer.retry.any());
 }
 
 #[test]

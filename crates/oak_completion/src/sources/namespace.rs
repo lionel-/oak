@@ -35,7 +35,7 @@ pub(crate) fn add_names(
     let Some(completions) = namespace_completions(db, file, package, visibility) else {
         return;
     };
-    out.incompleteness.unsettled_packages |= completions.incomplete;
+    out.retry.packages_unsettled |= completions.incomplete;
 
     for entry in &completions.items {
         let name = entry.name.as_str();

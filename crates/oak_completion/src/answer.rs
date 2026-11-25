@@ -9,8 +9,8 @@ use tower_lsp_server::ls_types::CompletionItemKind;
 
 use crate::context::CursorFacts;
 
-/// Candidates collected for one request, with the reasons the answer built
-/// from them might be incomplete.
+/// Candidates collected for one request, with the reasons the editor should
+/// request completions again instead of filtering the answer built from them.
 ///
 /// A host with an R session merges its own candidates here before building
 /// the answer with [CompletionAnswer::new()]. It can replace a source's
@@ -22,7 +22,7 @@ pub struct Candidates {
     /// candidate. Ranking ties preserve the order in which deduplication
     /// keys first appeared.
     pub candidates: Vec<Candidate>,
-    pub incompleteness: Incompleteness,
+    pub retry: RetryReasons,
 }
 
 impl Candidates {
@@ -161,30 +161,31 @@ pub enum Origin {
     File,
 }
 
-/// Why an answer might be incomplete, which the host turns into the LSP
+/// Why the editor should request completions again as the user types instead
+/// of filtering the list it has. Hosts map [RetryReasons::any()] to the LSP
 /// answer's `isIncomplete`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Incompleteness {
+pub struct RetryReasons {
     /// The context allows the workspace tier, which is gated on the typed
     /// text. Set even when the tier contributed nothing, as with empty typed
     /// text, so that the editor asks again as the user types.
-    pub workspace_tier: bool,
+    pub narrowed_by_typed_text: bool,
     /// At least one package consulted for this answer has outstanding source
     /// or fact work ([oak_db::Package::is_pending()]). That work can still
     /// add names, change item kinds or supply a callee's formals.
-    pub unsettled_packages: bool,
-    /// Some environment, the default or a workspace one, has a library
-    /// resolution run queued or running ([oak_db::libraries_pending()]), so
-    /// the installed packages any answer reads can still change.
+    pub packages_unsettled: bool,
+    /// The default environment or any workspace environment has a library
+    /// resolution run queued or running ([oak_db::libraries_pending()]).
+    /// Imports and re-exports can read packages from another environment's
+    /// libraries.
     ///
-    /// Set for every recognized context, including those whose sources read
-    /// no library, such as keywords and file paths.
-    pub libraries_resolving: bool,
+    /// Set for every recognized context, even when no source reads a library.
+    pub libraries_pending: bool,
 }
 
-impl Incompleteness {
-    pub fn is_incomplete(&self) -> bool {
-        self.workspace_tier || self.unsettled_packages || self.libraries_resolving
+impl RetryReasons {
+    pub fn any(&self) -> bool {
+        self.narrowed_by_typed_text || self.packages_unsettled || self.libraries_pending
     }
 }
 
@@ -193,7 +194,7 @@ impl Incompleteness {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CompletionAnswer {
     items: Vec<DocumentedItem>,
-    pub incompleteness: Incompleteness,
+    pub retry: RetryReasons,
 }
 
 /// A ranked item with the target for package-help lookup during resolve.
@@ -208,10 +209,7 @@ impl CompletionAnswer {
     /// objects, insert text. Ties keep the first candidate. Assigns each
     /// survivor a zero-padded rank as `sort_text` for client-side sorting.
     pub fn new(candidates: Candidates) -> CompletionAnswer {
-        let Candidates {
-            candidates,
-            incompleteness,
-        } = candidates;
+        let Candidates { candidates, retry } = candidates;
 
         let mut kept = deduplicate(candidates);
 
@@ -232,20 +230,17 @@ impl CompletionAnswer {
             })
             .collect();
 
-        CompletionAnswer {
-            items,
-            incompleteness,
-        }
+        CompletionAnswer { items, retry }
     }
 
     pub fn documented_items(&self) -> &[DocumentedItem] {
         &self.items
     }
 
-    /// Consume the answer, returning its ranked items and the reasons it may
-    /// be incomplete.
-    pub fn into_parts(self) -> (Vec<DocumentedItem>, Incompleteness) {
-        (self.items, self.incompleteness)
+    /// Consume the answer, returning its ranked items and the reasons the
+    /// editor should request completions again.
+    pub fn into_parts(self) -> (Vec<DocumentedItem>, RetryReasons) {
+        (self.items, self.retry)
     }
 }
 

@@ -41,8 +41,7 @@ pub(crate) fn add_formals(
         },
         documentation,
     } = callee_help(db, file, call.callee_range);
-    out.incompleteness.unsettled_packages |=
-        packages.iter().any(|package| package.is_pending(db));
+    out.retry.packages_unsettled |= packages.iter().any(|package| package.is_pending(db));
 
     let Some(description) = description else {
         return;

@@ -35,7 +35,7 @@ fn test_namespace_completions_after_colons() {
     let answer = fixture.complete("test.R", "utils::<|>");
     let labels = labels(&answer);
     assert!(labels.contains(&"adist"));
-    assert!(answer.incompleteness.unsettled_packages);
+    assert!(answer.retry.packages_unsettled);
 
     // Registering an S3 method does not export it.
     assert!(!labels.contains(&"as.bibentry.bibentry"));
@@ -43,12 +43,12 @@ fn test_namespace_completions_after_colons() {
     // Without fetched sources, internal names are unknown. Exports remain available.
     let answer = fixture.complete("test.R", "utils:::<|>");
     item(&answer, "adist");
-    assert!(answer.incompleteness.unsettled_packages);
+    assert!(answer.retry.packages_unsettled);
 
     // The client filters namespace items. Typed text does not restrict the answer.
     let answer = fixture.complete("test.R", "utils::bl<|>ah");
     item(&answer, "adist");
-    assert!(answer.incompleteness.unsettled_packages);
+    assert!(answer.retry.packages_unsettled);
 }
 
 // The candidate's documentation target, not `ResolveTarget::Topic`,
@@ -90,7 +90,7 @@ fn test_lazy_data_object_resolves_to_topic() {
 
     let answer = fixture.complete("test.R", "pkg::<|>");
     assert_eq!(labels(&answer), vec!["mtcars"]);
-    assert!(!answer.incompleteness.unsettled_packages);
+    assert!(!answer.retry.packages_unsettled);
     let mtcars = &answer.documented_items()[0].item;
     assert_eq!(mtcars.kind, Some(CompletionItemKind::STRUCT));
     assert_eq!(
@@ -117,7 +117,7 @@ fn test_workspace_package_doesnt_depend_on_sources() {
     fixture.scan_workspace();
 
     let answer = fixture.complete("test.R", "mypkg::<|>");
-    assert!(!answer.incompleteness.unsettled_packages);
+    assert!(!answer.retry.packages_unsettled);
     assert_eq!(labels(&answer), vec!["f"]);
     assert_eq!(
         answer.documented_items()[0].item.kind,
@@ -140,7 +140,7 @@ fn test_library_package_items_take_kinds_from_sources() {
     }]);
 
     let answer = fixture.complete("test.R", "pkg::<|>");
-    assert!(answer.incompleteness.unsettled_packages);
+    assert!(answer.retry.packages_unsettled);
     assert_eq!(labels(&answer), vec!["f", "x", "%op%"]);
 
     let sort_texts: Vec<_> = answer

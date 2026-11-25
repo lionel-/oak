@@ -36,14 +36,14 @@ fn tier(answer: &CompletionAnswer) -> Vec<&str> {
 fn test_gated_without_typed_text() {
     let answer = complete_beside_other("<|>");
     assert_eq!(tier(&answer), Vec::<&str>::new());
-    assert!(answer.incompleteness.workspace_tier);
+    assert!(answer.retry.narrowed_by_typed_text);
 }
 
 #[test]
 fn test_prefix_match_under_three_characters() {
     let answer = complete_beside_other("w<|>");
     assert_eq!(tier(&answer), vec!["WideName", "workspace_fun", "wsvar"]);
-    assert!(answer.incompleteness.workspace_tier);
+    assert!(answer.retry.narrowed_by_typed_text);
 
     let answer = complete_beside_other("ws<|>");
     assert_eq!(tier(&answer), vec!["wsvar"]);
@@ -57,7 +57,7 @@ fn test_prefix_match_under_three_characters() {
 fn test_fuzzy_match_from_three_characters() {
     let answer = complete_beside_other("wfn<|>");
     assert_eq!(tier(&answer), vec!["workspace_fun"]);
-    assert!(answer.incompleteness.workspace_tier);
+    assert!(answer.retry.narrowed_by_typed_text);
 }
 
 #[test]
@@ -137,7 +137,7 @@ fn test_request_file_is_left_out() {
 #[test]
 fn test_only_at_plain_name_positions() {
     let answer = complete_beside_other("f <- function(x) 1\nf(<|>)");
-    assert!(!answer.incompleteness.workspace_tier);
+    assert!(!answer.retry.narrowed_by_typed_text);
 
     let mut fixture = Fixture::with_library(&[LibraryPackage {
         name: "pkg",
@@ -146,12 +146,12 @@ fn test_only_at_plain_name_positions() {
     }]);
     fixture.open("other.R", OTHER);
     let answer = fixture.complete("test.R", "pkg::w<|>");
-    assert!(!answer.incompleteness.workspace_tier);
+    assert!(!answer.retry.narrowed_by_typed_text);
     assert_eq!(tier(&answer), Vec::<&str>::new());
 
     let answer = complete_beside_other("foo$w<|>");
-    assert!(!answer.incompleteness.workspace_tier);
+    assert!(!answer.retry.narrowed_by_typed_text);
 
     let answer = complete_beside_other("\"w<|>\"");
-    assert!(!answer.incompleteness.workspace_tier);
+    assert!(!answer.retry.narrowed_by_typed_text);
 }

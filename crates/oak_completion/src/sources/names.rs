@@ -40,7 +40,7 @@ pub(crate) fn add_visible(
     items: &ItemBuilder,
     out: &mut Candidates,
 ) {
-    out.incompleteness.unsettled_packages |= visible.incomplete;
+    out.retry.packages_unsettled |= visible.incomplete;
 
     for entry in &visible.entries {
         let name = entry.name.text(db).as_str();
@@ -131,7 +131,7 @@ pub(crate) fn add_workspace(
     items: &ItemBuilder,
     out: &mut Candidates,
 ) {
-    out.incompleteness.workspace_tier = true;
+    out.retry.narrowed_by_typed_text = true;
 
     let Some(gate) = Gate::new(items.cursor.typed_name()) else {
         return;

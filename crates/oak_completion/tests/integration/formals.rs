@@ -30,7 +30,7 @@ const MY_FUN: &str = "my_fun <- function(y, x = 1, ...) x + y\n";
 fn test_only_formals_at_an_empty_argument() {
     let answer = complete(&format!("{MY_FUN}my_fun(<|>)"));
     assert_eq!(labels(&answer), vec!["y = ", "x = ", "..."]);
-    assert!(!answer.incompleteness.workspace_tier);
+    assert!(!answer.retry.narrowed_by_typed_text);
 
     let answer = complete(&format!("{MY_FUN}my_fun(1, <|>)"));
     assert_eq!(labels(&answer), vec!["y = ", "x = ", "..."]);
@@ -43,7 +43,7 @@ fn test_formals_before_names_at_a_typed_argument() {
     assert_eq!(labels[..3], ["y = ", "x = ", "..."]);
     assert!(labels.contains(&"yy"));
     assert!(labels.contains(&"TRUE"));
-    assert!(answer.incompleteness.workspace_tier);
+    assert!(answer.retry.narrowed_by_typed_text);
 }
 
 #[test]
@@ -121,7 +121,7 @@ fn test_namespaced_callee_from_package_sources() {
 
     let answer = fixture.complete("test.R", "pkg::adist(<|>)");
     assert_eq!(labels(&answer), vec!["x = ", "y = "]);
-    assert!(answer.incompleteness.unsettled_packages);
+    assert!(answer.retry.packages_unsettled);
 
     assert_eq!(
         resolve_target(item(&answer, "x = ")).unwrap(),
@@ -154,11 +154,11 @@ fn test_attached_callee_from_package_sources() {
 
     let answer = fixture.complete("test.R", "library(pkg)\nadist(<|>)");
     assert_eq!(labels(&answer), vec!["x = ", "y = "]);
-    assert!(answer.incompleteness.unsettled_packages);
+    assert!(answer.retry.packages_unsettled);
 
     fixture.settle("pkg");
     let answer = fixture.complete("test.R", "library(pkg)\nadist(<|>)");
-    assert!(!answer.incompleteness.unsettled_packages);
+    assert!(!answer.retry.packages_unsettled);
 }
 
 #[test]
@@ -174,11 +174,11 @@ fn test_unsettled_callee_package_without_formals_keeps_the_answer_incomplete() {
 
     let answer = fixture.complete("test.R", "pkg::adist(<|>)");
     assert_eq!(labels(&answer), Vec::<&str>::new());
-    assert!(answer.incompleteness.unsettled_packages);
+    assert!(answer.retry.packages_unsettled);
 
     let answer = fixture.complete("test.R", "library(pkg)\nadist(<|>)");
     assert_eq!(labels(&answer), Vec::<&str>::new());
-    assert!(answer.incompleteness.unsettled_packages);
+    assert!(answer.retry.packages_unsettled);
 }
 
 #[test]
@@ -201,17 +201,17 @@ fn test_reexport_is_incomplete_until_its_source_settles() {
 
     let answer = fixture.complete("test.R", "library(reexport)\nfoo(<|>)");
     assert_eq!(labels(&answer), Vec::<&str>::new());
-    assert!(answer.incompleteness.unsettled_packages);
+    assert!(answer.retry.packages_unsettled);
 
     let answer = fixture.complete("test.R", "reexport::foo(<|>)");
     assert_eq!(labels(&answer), Vec::<&str>::new());
-    assert!(answer.incompleteness.unsettled_packages);
+    assert!(answer.retry.packages_unsettled);
 
     fixture.settle("source");
     let answer = fixture.complete("test.R", "library(reexport)\nfoo(<|>)");
-    assert!(!answer.incompleteness.unsettled_packages);
+    assert!(!answer.retry.packages_unsettled);
     let answer = fixture.complete("test.R", "reexport::foo(<|>)");
-    assert!(!answer.incompleteness.unsettled_packages);
+    assert!(!answer.retry.packages_unsettled);
 }
 
 #[test]
@@ -262,7 +262,7 @@ fn test_call_before_a_local_definition_has_the_attached_package() {
         "library(pkg)\ng <- function() {\n  f(<|>)\n  f <- function(x) 1\n}\n",
     );
     assert_eq!(labels(&answer), vec!["pkg_arg = "]);
-    assert!(answer.incompleteness.unsettled_packages);
+    assert!(answer.retry.packages_unsettled);
 
     assert_eq!(
         documenting_packages(&answer, "pkg_arg = "),
@@ -282,7 +282,7 @@ fn test_unsettled_export_pattern_package_makes_the_answer_incomplete() {
 
     let answer = fixture.complete("test.R", "library(pkg)\nfoo(<|>)");
     assert_eq!(labels(&answer), Vec::<&str>::new());
-    assert!(answer.incompleteness.is_incomplete());
+    assert!(answer.retry.any());
 }
 
 #[test]

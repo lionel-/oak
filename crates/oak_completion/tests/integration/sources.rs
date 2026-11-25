@@ -39,13 +39,13 @@ fn test_namespace_exports() {
 
     let answer = fixture.complete("test.R", "pkg::<|>");
     assert_eq!(labels(&answer), vec!["fun", "obj"]);
-    assert!(answer.incompleteness.unsettled_packages);
-    assert!(!answer.incompleteness.workspace_tier);
-    assert!(answer.incompleteness.is_incomplete());
+    assert!(answer.retry.packages_unsettled);
+    assert!(!answer.retry.narrowed_by_typed_text);
+    assert!(answer.retry.any());
 
     fixture.settle("pkg");
     let answer = fixture.complete("test.R", "pkg::<|>");
-    assert!(!answer.incompleteness.is_incomplete());
+    assert!(!answer.retry.any());
 
     let fun = item(&answer, "fun");
     assert_eq!(fun.kind, Some(CompletionItemKind::FUNCTION));
@@ -80,7 +80,7 @@ fn test_namespace_before_sources_arrive() {
 fn test_namespace_of_unknown_package() {
     let answer = complete("nopkg::<|>");
     assert_eq!(labels(&answer), Vec::<&str>::new());
-    assert!(!answer.incompleteness.unsettled_packages);
+    assert!(!answer.retry.packages_unsettled);
 }
 
 #[test]
@@ -119,7 +119,7 @@ fn test_file_paths() {
 
     let answer = fixture.complete("test.R", "source('R/<|>')");
     assert_eq!(labels(&answer), vec!["sub/", "utils.R"]);
-    assert_eq!(answer.incompleteness, Default::default());
+    assert_eq!(answer.retry, Default::default());
 
     let directory = item(&answer, "sub/");
     assert_eq!(directory.kind, Some(CompletionItemKind::FOLDER));
@@ -225,7 +225,7 @@ fn test_roxygen_tags() {
     let mut fixture = roxygen_fixture();
     let answer = fixture.complete("test.R", "#' @<|>\nf <- function() 1");
     assert_eq!(labels(&answer), vec!["aliases", "description", "export"]);
-    assert_eq!(answer.incompleteness, Default::default());
+    assert_eq!(answer.retry, Default::default());
 
     let aliases = item(&answer, "aliases");
     assert_eq!(aliases.insert_text.as_deref(), Some("aliases ${1:alias}"));

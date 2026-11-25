@@ -56,9 +56,12 @@ pub fn completions(
 /// [ContextKind::Extract] and [StringSite::Subset] get no candidates because
 /// listing an object's names requires a session.
 ///
-/// Every context's answer is incomplete while any environment, the default
-/// or a workspace one, has a library resolution run queued or running
-/// ([oak_db::libraries_pending()]), even when its sources read no library.
+/// While any environment has library resolution queued or running, every
+/// recognized context's answer is incomplete, even when no source reads a
+/// library. Sources don't decide this individually: whether a run can change
+/// an answer depends on lookups a source doesn't see, such as a re-export
+/// whose source package isn't listed yet. See [oak_db::libraries_pending()]
+/// for why any environment counts.
 pub fn candidates(
     db: &dyn Db,
     file: File,
@@ -67,13 +70,7 @@ pub fn candidates(
 ) -> Candidates {
     let mut out = Candidates::default();
 
-    // Set for every context rather than per source. Deciding per source which
-    // answers a run can change misses cases such as a local definition that a
-    // package not listed yet would mask, or a re-export whose source isn't
-    // listed yet. The cost is that answers reading no library, such as
-    // keywords and file paths, also retry while a run is queued or running.
-    // `libraries_pending()` documents why any environment counts.
-    out.incompleteness.libraries_resolving = libraries_pending(db);
+    out.retry.libraries_pending = libraries_pending(db);
 
     let items = ItemBuilder::new(
         &context.cursor,
