@@ -17,10 +17,9 @@ use tokio::sync::watch;
 
 use crate::lsp::config::OakConfig;
 use crate::lsp::config::OAK_SOURCE_FETCHING_ENABLED_ENV_VAR;
-use crate::lsp::handlers::Handlers;
 use crate::lsp::io_pool::IoPool;
-use crate::lsp::main_loop::Event;
-use crate::lsp::main_loop::TokioUnboundedSender;
+use crate::lsp::main_loop::CoreEvent;
+use crate::lsp::main_loop::CoreSender;
 
 /// Handle source requests to provide R source files for an installed package
 ///
@@ -230,18 +229,18 @@ impl SourceScheduler {
     /// On `pool`, run a fetch for each package that has no sources for its
     /// current `DESCRIPTION` revision and no fetch in flight or failed at that
     /// revision, shipping each [`SourceResponse`] back to the main loop as
-    /// [`Event::SourceCompleted`]. [`Self::finish()`] settles the request and
+    /// [`CoreEvent::SourceCompleted`]. [`Self::finish()`] settles the request and
     /// returns the source directory for the main loop to ingest.
     ///
     /// The job owns no db handle. A download can't be interrupted by a Salsa
     /// cancellation, so a handle in `pool`'s queue would hold up the next
     /// main-loop write for the whole fetch.
-    pub(crate) fn schedule<H: Handlers>(
+    pub(crate) fn schedule(
         &mut self,
         db: &dyn Db,
         config: &OakConfig,
         pool: &IoPool,
-        events_tx: &TokioUnboundedSender<Event<H>>,
+        core_tx: &CoreSender,
     ) {
         // Publish before returning to inform queued jobs of new setting value.
         self.enabled_tx.send_replace(config.source_fetching_enabled);
@@ -294,13 +293,13 @@ impl SourceScheduler {
             self.state
                 .insert(package, (description_revision, SourceState::Pending));
 
-            let on_abort = Event::SourceCompleted(SourceCompleted {
+            let on_abort = CoreEvent::SourceCompleted(SourceCompleted {
                 package,
                 description_revision,
                 response: SourceResponse::Failure,
             });
 
-            pool.submit_reporting(events_tx, on_abort, move || {
+            pool.submit_reporting(core_tx, on_abort, move || {
                 // Copy the value before fetching so the `borrow()` guard does
                 // not span `handle()`.
                 let enabled = *enabled_rx.borrow();
@@ -311,7 +310,7 @@ impl SourceScheduler {
                     SourceResponse::Skipped
                 };
 
-                Event::SourceCompleted(SourceCompleted {
+                CoreEvent::SourceCompleted(SourceCompleted {
                     package,
                     description_revision,
                     response,

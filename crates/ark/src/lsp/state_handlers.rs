@@ -73,10 +73,9 @@ use crate::lsp::config::OAK_SOURCE_FETCHING_ENABLED_ENV_VAR;
 use crate::lsp::content_changes::apply_content_changes;
 use crate::lsp::handlers::Handlers;
 use crate::lsp::main_loop::dispatch_scan_requests;
+use crate::lsp::main_loop::CoreSender;
 use crate::lsp::main_loop::DiagnosticsPublication;
-use crate::lsp::main_loop::Event;
 use crate::lsp::main_loop::LspState;
-use crate::lsp::main_loop::TokioUnboundedSender;
 use crate::lsp::sources::source_fetching_disabled_by_ci;
 use crate::lsp::state::open_file_wire_uris;
 use crate::lsp::state::WorldState;
@@ -95,7 +94,7 @@ pub(crate) fn initialize<H: Handlers>(
     handlers: &H,
     lsp_state: &mut LspState,
     state: &mut WorldState,
-    events_tx: &TokioUnboundedSender<Event<H>>,
+    core_tx: &CoreSender,
 ) -> LspResult<InitializeResult> {
     let workspace_paths = effective_workspace_paths(&params);
     lsp_state.capabilities = Capabilities::new(params.capabilities);
@@ -114,9 +113,9 @@ pub(crate) fn initialize<H: Handlers>(
     lsp_state.environment_scheduler.request_default(
         state.db(),
         &lsp_state.environment_pool,
-        events_tx,
+        core_tx,
     );
-    dispatch_workspace_scan(state, lsp_state, events_tx);
+    dispatch_workspace_scan(state, lsp_state, core_tx);
 
     let result = InitializeResult {
         server_info: Some(handlers.server_info()),
@@ -219,11 +218,11 @@ pub(super) fn effective_workspace_paths(params: &InitializeParams) -> Vec<AbsPat
 }
 
 #[tracing::instrument(level = "info", skip_all)]
-pub(crate) async fn handle_initialized<H: Handlers>(
+pub(crate) async fn handle_initialized(
     client: &tower_lsp_server::Client,
     lsp_state: &mut LspState,
     state: &mut WorldState,
-    events_tx: &TokioUnboundedSender<Event<H>>,
+    core_tx: &CoreSender,
 ) {
     // Register capabilities to the client
     let mut regs: Vec<Registration> = vec![];
@@ -329,7 +328,7 @@ pub(crate) async fn handle_initialized<H: Handlers>(
         state.db(),
         &state.config.oak,
         &lsp_state.source_pool,
-        events_tx,
+        core_tx,
     );
 }
 
@@ -694,11 +693,11 @@ pub(crate) fn did_close_notebook(
 }
 
 #[tracing::instrument(level = "info", skip_all)]
-pub(crate) fn did_change_watched_files<H: Handlers>(
+pub(crate) fn did_change_watched_files(
     params: DidChangeWatchedFilesParams,
     state: &mut WorldState,
     lsp_state: &mut LspState,
-    events_tx: &TokioUnboundedSender<Event<H>>,
+    core_tx: &CoreSender,
 ) -> anyhow::Result<()> {
     // The change type is dropped: the scheduler reconciles each path against
     // the disk when it applies.
@@ -715,23 +714,23 @@ pub(crate) fn did_change_watched_files<H: Handlers>(
         state.db(),
         &paths,
         &lsp_state.environment_pool,
-        events_tx,
+        core_tx,
     );
 
     let requests = lsp_state
         .oak_scheduler
         .apply_watcher_events(state.db_mut(), paths);
-    dispatch_scan_requests(&lsp_state.scan_pool, events_tx, requests);
+    dispatch_scan_requests(&lsp_state.scan_pool, core_tx, requests);
 
     Ok(())
 }
 
 #[tracing::instrument(level = "info", skip_all)]
-pub(crate) fn did_change_workspace_folders<H: Handlers>(
+pub(crate) fn did_change_workspace_folders(
     params: DidChangeWorkspaceFoldersParams,
     state: &mut WorldState,
     lsp_state: &mut LspState,
-    events_tx: &TokioUnboundedSender<Event<H>>,
+    core_tx: &CoreSender,
 ) -> anyhow::Result<()> {
     let removed: HashSet<AbsPathBuf> = params
         .event
@@ -757,29 +756,23 @@ pub(crate) fn did_change_workspace_folders<H: Handlers>(
         }
     }
 
-    dispatch_workspace_scan(state, lsp_state, events_tx);
+    dispatch_workspace_scan(state, lsp_state, core_tx);
     Ok(())
 }
 
 /// Update scan roots from `state.workspace.folders`. Dispatch scans for files
 /// entering or leaving workspace scope, and resolve the environments of new
 /// roots.
-fn dispatch_workspace_scan<H: Handlers>(
-    state: &mut WorldState,
-    lsp_state: &mut LspState,
-    events_tx: &TokioUnboundedSender<Event<H>>,
-) {
+fn dispatch_workspace_scan(state: &mut WorldState, lsp_state: &mut LspState, core_tx: &CoreSender) {
     let folders = to_std_paths(&state.workspace.folders);
     let requests = lsp_state
         .oak_scheduler
         .set_workspace_paths(state.db_mut(), &folders);
-    dispatch_scan_requests(&lsp_state.scan_pool, events_tx, requests);
+    dispatch_scan_requests(&lsp_state.scan_pool, core_tx, requests);
 
-    lsp_state.environment_scheduler.reconcile(
-        state.db_mut(),
-        &lsp_state.environment_pool,
-        events_tx,
-    );
+    lsp_state
+        .environment_scheduler
+        .reconcile(state.db_mut(), &lsp_state.environment_pool, core_tx);
 }
 
 /// Convert workspace folders to the `std::path::PathBuf`s the scan scheduler

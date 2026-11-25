@@ -11,7 +11,7 @@
 //! Like workspace scans and source fetches, resolution jobs hold no database
 //! handle while doing I/O. The main loop submits them to
 //! [`LspState::environment_pool`]. Each job runs R and lists the packages in its
-//! reported libraries. [`Event::EnvironmentResolved`] returns the result to
+//! reported libraries. [`CoreEvent::EnvironmentResolved`] returns the result to
 //! [`EnvironmentScheduler::finish()`] for a main-loop database write.
 //!
 //! [`LspState::environment_pool`]: crate::lsp::main_loop::LspState::environment_pool
@@ -38,10 +38,9 @@ use oak_scan::LibraryListing;
 
 use crate::lsp;
 use crate::lsp::diagnostics::NO_R_EXECUTABLE;
-use crate::lsp::handlers::Handlers;
 use crate::lsp::io_pool::IoPool;
-use crate::lsp::main_loop::Event;
-use crate::lsp::main_loop::TokioUnboundedSender;
+use crate::lsp::main_loop::CoreEvent;
+use crate::lsp::main_loop::CoreSender;
 
 /// Timeout passed to the R subprocess runner. A hung `.Rprofile` would
 /// otherwise block the single `oak-env` thread and all queued resolutions.
@@ -273,27 +272,22 @@ impl EnvironmentScheduler {
         }
     }
 
-    pub(crate) fn request_default<H: Handlers>(
+    pub(crate) fn request_default(
         &mut self,
         db: &OakDatabase,
         pool: &IoPool,
-        events_tx: &TokioUnboundedSender<Event<H>>,
+        core_tx: &CoreSender,
     ) {
         let default = db.default_environment();
-        self.request(db, [default], pool, events_tx);
+        self.request(db, [default], pool, core_tx);
     }
 
     /// Resolve newly added workspace environments. The writer removes
     /// environments whose directories are no longer wanted and evicts libraries
     /// that no remaining environment lists.
-    pub(crate) fn reconcile<H: Handlers>(
-        &mut self,
-        db: &mut OakDatabase,
-        pool: &IoPool,
-        events_tx: &TokioUnboundedSender<Event<H>>,
-    ) {
+    pub(crate) fn reconcile(&mut self, db: &mut OakDatabase, pool: &IoPool, core_tx: &CoreSender) {
         let added = db.reconcile_environments();
-        self.request(db, added, pool, events_tx);
+        self.request(db, added, pool, core_tx);
     }
 
     /// Request one run per live workspace environment whose directory contains
@@ -301,12 +295,12 @@ impl EnvironmentScheduler {
     ///
     /// Directories without a live environment must first be discovered by a
     /// workspace scan, then added through [`Self::reconcile()`].
-    pub(crate) fn rerun_for_sentinels<H: Handlers>(
+    pub(crate) fn rerun_for_sentinels(
         &mut self,
         db: &OakDatabase,
         paths: &[FilePath],
         pool: &IoPool,
-        events_tx: &TokioUnboundedSender<Event<H>>,
+        core_tx: &CoreSender,
     ) {
         let sentinel_dirs: Vec<&Utf8Path> = paths
             .iter()
@@ -331,33 +325,33 @@ impl EnvironmentScheduler {
                     .is_some_and(|dir| sentinel_dirs.contains(&dir))
             })
             .collect();
-        self.request(db, environments, pool, events_tx);
+        self.request(db, environments, pool, core_tx);
     }
 
     /// Coalesce requests while a job is queued or running. Discard that job
     /// result and submit one more run on completion, regardless of how many
     /// requests arrive in the meantime.
-    fn request<H: Handlers>(
+    fn request(
         &mut self,
         db: &OakDatabase,
         environments: impl IntoIterator<Item = Environment>,
         pool: &IoPool,
-        events_tx: &TokioUnboundedSender<Event<H>>,
+        core_tx: &CoreSender,
     ) {
         for environment in environments {
             match self.jobs.get_mut(&environment) {
                 Some(state) => *state = JobState::RunningWithRerunQueued,
-                None => self.submit(db, environment, pool, events_tx),
+                None => self.submit(db, environment, pool, core_tx),
             }
         }
     }
 
-    fn submit<H: Handlers>(
+    fn submit(
         &mut self,
         db: &OakDatabase,
         environment: Environment,
         pool: &IoPool,
-        events_tx: &TokioUnboundedSender<Event<H>>,
+        core_tx: &CoreSender,
     ) {
         // A directory that isn't a file path fails through the job, so the
         // failure is recorded and explained like any other.
@@ -374,19 +368,19 @@ impl EnvironmentScheduler {
         self.jobs.insert(environment, JobState::Running);
 
         let resolver = self.resolver.as_ref().map(Arc::clone);
-        let on_abort = Event::EnvironmentResolved(EnvironmentCompleted {
+        let on_abort = CoreEvent::EnvironmentResolved(EnvironmentCompleted {
             environment,
             result: Err(anyhow!(
                 "the library resolution job stopped before reporting a result"
             )),
         });
-        pool.submit_reporting(events_tx, on_abort, move || {
+        pool.submit_reporting(core_tx, on_abort, move || {
             let result = match (&resolver, request) {
                 (_, Err(err)) => Err(err),
                 (Some(resolver), Ok(request)) => resolver.resolve(&request),
                 (None, Ok(_)) => Err(anyhow!(NO_R_EXECUTABLE)),
             };
-            Event::EnvironmentResolved(EnvironmentCompleted {
+            CoreEvent::EnvironmentResolved(EnvironmentCompleted {
                 environment,
                 result,
             })
@@ -399,12 +393,12 @@ impl EnvironmentScheduler {
     ///
     /// A success replaces the environment's libraries. A failure records its
     /// error, preserving the libraries from its last successful run, if any.
-    pub(crate) fn finish<H: Handlers>(
+    pub(crate) fn finish(
         &mut self,
         db: &mut OakDatabase,
         completed: EnvironmentCompleted,
         pool: &IoPool,
-        events_tx: &TokioUnboundedSender<Event<H>>,
+        core_tx: &CoreSender,
     ) {
         let EnvironmentCompleted {
             environment,
@@ -419,7 +413,7 @@ impl EnvironmentScheduler {
 
         match state {
             Some(JobState::RunningWithRerunQueued) => {
-                self.submit(db, environment, pool, events_tx);
+                self.submit(db, environment, pool, core_tx);
                 return;
             },
             Some(JobState::Running) => {},

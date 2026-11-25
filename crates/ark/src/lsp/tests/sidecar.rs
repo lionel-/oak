@@ -22,6 +22,7 @@ use super::utils::did_open;
 use super::utils::DescriptionWriter;
 use crate::lsp::harness::TestHandlers;
 use crate::lsp::main_loop::init_aux_for_test;
+use crate::lsp::main_loop::CoreEvent;
 use crate::lsp::main_loop::Event;
 use crate::lsp::main_loop::GlobalState;
 
@@ -98,7 +99,7 @@ async fn rescan(state: &mut GlobalState<TestHandlers>, dir: &Path, typ: FileChan
 /// Handle one sidecar completion without waiting for any batch it schedules.
 async fn finish_batch(state: &mut GlobalState<TestHandlers>) {
     let completed = state
-        .take_event(|event| matches!(event, Event::SidecarCompleted(_)))
+        .take_event(|event| matches!(event, Event::Core(CoreEvent::SidecarCompleted(_))))
         .await;
     state.handle_event_once(completed).await;
 }

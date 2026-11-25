@@ -20,10 +20,9 @@ use oak_sidecar::lazy_data;
 use oak_sidecar::primitives::PrimitivesCache;
 use stdext::result::ResultExt;
 
-use crate::lsp::handlers::Handlers;
 use crate::lsp::io_pool::IoPool;
-use crate::lsp::main_loop::Event;
-use crate::lsp::main_loop::TokioUnboundedSender;
+use crate::lsp::main_loop::CoreEvent;
+use crate::lsp::main_loop::CoreSender;
 
 /// Compute package facts without owning a database handle.
 ///
@@ -195,7 +194,7 @@ impl SidecarScheduler {
 
     /// Submit a batch on `pool` for library packages not covered by
     /// [`Package::facts_revision()`] and not pending or failed at their current
-    /// `DESCRIPTION` revision. Results arrive as [`Event::SidecarCompleted`]
+    /// `DESCRIPTION` revision. Results arrive as [`CoreEvent::SidecarCompleted`]
     /// for [`Self::finish()`] to validate before ingestion.
     ///
     /// Includes packages shadowed by an earlier library in R's library search
@@ -210,11 +209,11 @@ impl SidecarScheduler {
     /// The job owns no database handle, so waiting for R cannot block a
     /// main-loop write that needs exclusive database access.
     #[must_use]
-    pub(crate) fn schedule<H: Handlers>(
+    pub(crate) fn schedule(
         &mut self,
         db: &dyn Db,
         pool: &IoPool,
-        events_tx: &TokioUnboundedSender<Event<H>>,
+        core_tx: &CoreSender,
     ) -> Vec<Package> {
         let Some(handler) = &self.handler else {
             return Vec::new();
@@ -261,14 +260,14 @@ impl SidecarScheduler {
 
         // Without a response, `finish()` records every requested package as
         // failed at its requested revision.
-        let on_abort = Event::SidecarCompleted(SidecarCompleted {
+        let on_abort = CoreEvent::SidecarCompleted(SidecarCompleted {
             request: request.clone(),
             response: None,
         });
 
-        pool.submit_reporting(events_tx, on_abort, move || {
+        pool.submit_reporting(core_tx, on_abort, move || {
             let response = handler.handle(&request);
-            Event::SidecarCompleted(SidecarCompleted {
+            CoreEvent::SidecarCompleted(SidecarCompleted {
                 request,
                 response: Some(response),
             })

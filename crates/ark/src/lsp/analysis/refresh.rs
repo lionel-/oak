@@ -8,16 +8,15 @@
 use std::collections::HashMap;
 
 use aether_path::FilePath;
-use stdext::result::ResultExt;
 
 use super::pool::AnalysisPool;
 use super::snapshot::WorldStateSnapshot;
 use crate::lsp;
 use crate::lsp::diagnostics::generate_diagnostics;
 use crate::lsp::handlers::Handlers;
+use crate::lsp::main_loop::CoreEvent;
+use crate::lsp::main_loop::CoreSender;
 use crate::lsp::main_loop::DiagnosticsPublication;
-use crate::lsp::main_loop::Event;
-use crate::lsp::main_loop::TokioUnboundedSender;
 use crate::lsp::open_file::OpenFile;
 use crate::lsp::state::WorldState;
 
@@ -46,12 +45,12 @@ pub(crate) struct DiagnosticsState {
 impl DiagnosticsState {
     /// Queue diagnostics for open files accepted by [`Handlers::should_diagnose()`].
     /// Tag the results with a new generation to distinguish stale results.
-    pub(crate) fn refresh_all<H: Handlers>(
+    pub(crate) fn refresh_all(
         &mut self,
         state: &WorldState,
-        handlers: &H,
+        handlers: &impl Handlers,
         pool: &AnalysisPool,
-        events_tx: &TokioUnboundedSender<Event<H>>,
+        core_tx: &CoreSender,
     ) -> u64 {
         self.generation += 1;
         let generation = self.generation;
@@ -70,7 +69,7 @@ impl DiagnosticsState {
         for (path, open_file) in files {
             let path = path.clone();
             let file = open_file.clone();
-            let events_tx = events_tx.clone();
+            let core_tx = core_tx.clone();
 
             pool.spawn_keyed(path.clone(), state.snapshot(), move |snapshot| {
                 let publication = refresh_diagnostics(path, file, snapshot);
@@ -78,7 +77,7 @@ impl DiagnosticsState {
                     generation,
                     publication,
                 };
-                events_tx.send(Event::DiagnosticsReady(ready)).log_err();
+                core_tx.send(CoreEvent::DiagnosticsReady(ready));
             });
         }
 

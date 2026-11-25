@@ -69,6 +69,7 @@ use crate::lsp::handlers;
 use crate::lsp::handlers::EventContext;
 use crate::lsp::handlers::Handlers;
 use crate::lsp::handlers::RequestContext;
+use crate::lsp::io_pool::EventSender;
 use crate::lsp::io_pool::IoPool;
 use crate::lsp::sidecar::OakSidecarHandler;
 use crate::lsp::sidecar::SidecarCompleted;
@@ -145,12 +146,8 @@ pub(crate) enum Event<H: Handlers> {
     Lsp(LspMessage<H>),
     /// An event the host posts, handled by [`Handlers::event()`].
     Host(H::Event),
-    OakScanCompleted(ScanCompleted),
-    OakScanFailed(Root),
-    SourceCompleted(SourceCompleted),
-    SidecarCompleted(SidecarCompleted),
-    EnvironmentResolved(EnvironmentCompleted),
-    DiagnosticsReady(DiagnosticsReady),
+    /// A result of the core's background work, sent through [`CoreSender`].
+    Core(CoreEvent),
     #[cfg(feature = "testing")]
     TestPanicMainLoop,
 }
@@ -163,15 +160,71 @@ impl<H: Handlers> Event<H> {
         match self {
             Event::Lsp(_) => "lsp",
             Event::Host(_) => "host",
-            Event::OakScanCompleted(_) => "oak_scan_completed",
-            Event::OakScanFailed(_) => "oak_scan_failed",
-            Event::SourceCompleted(_) => "source_completed",
-            Event::SidecarCompleted(_) => "sidecar_completed",
-            Event::EnvironmentResolved(_) => "environment_resolved",
-            Event::DiagnosticsReady(_) => "diagnostics_ready",
+            Event::Core(event) => event.kind(),
             #[cfg(feature = "testing")]
             Event::TestPanicMainLoop => "test_panic_main_loop",
         }
+    }
+}
+
+/// Results that scans, source fetches, sidecar batches, environment
+/// resolutions and diagnostics tasks send back to the main loop.
+#[derive(Debug)]
+pub(crate) enum CoreEvent {
+    OakScanCompleted(ScanCompleted),
+    OakScanFailed(Root),
+    SourceCompleted(SourceCompleted),
+    SidecarCompleted(SidecarCompleted),
+    EnvironmentResolved(EnvironmentCompleted),
+    DiagnosticsReady(DiagnosticsReady),
+}
+
+impl CoreEvent {
+    fn kind(&self) -> &'static str {
+        match self {
+            CoreEvent::OakScanCompleted(_) => "oak_scan_completed",
+            CoreEvent::OakScanFailed(_) => "oak_scan_failed",
+            CoreEvent::SourceCompleted(_) => "source_completed",
+            CoreEvent::SidecarCompleted(_) => "sidecar_completed",
+            CoreEvent::EnvironmentResolved(_) => "environment_resolved",
+            CoreEvent::DiagnosticsReady(_) => "diagnostics_ready",
+        }
+    }
+}
+
+/// Sends [`CoreEvent`]s into the main loop's `Event<H>` channel without naming
+/// `H`, so the schedulers and state handlers that only report core results
+/// don't carry a `Handlers` bound.
+///
+/// Wraps the existing channel rather than opening a second one for core
+/// events. With two channels the main loop would have to choose which to read
+/// first, and core results would no longer arrive in send order relative to
+/// LSP messages and host events.
+#[derive(Clone)]
+pub(crate) struct CoreSender {
+    send: Arc<dyn Fn(CoreEvent) + Send + Sync>,
+}
+
+impl CoreSender {
+    pub(crate) fn new<H: Handlers>(events_tx: TokioUnboundedSender<Event<H>>) -> Self {
+        Self {
+            send: Arc::new(move |event| {
+                events_tx.send(Event::Core(event)).log_err();
+            }),
+        }
+    }
+
+    /// Send `event` to the main loop. A send fails only once the main loop has
+    /// shut down, when no scheduler remains to act on the event, so the
+    /// failure is only logged.
+    pub(crate) fn send(&self, event: CoreEvent) {
+        (self.send)(event);
+    }
+}
+
+impl EventSender<CoreEvent> for CoreSender {
+    fn send_event(&self, event: CoreEvent) {
+        self.send(event);
     }
 }
 
@@ -214,9 +267,10 @@ pub(crate) struct GlobalState<H: Handlers> {
     /// Event channels for the main loop. The tower-lsp methods forward
     /// notifications and requests here via `Event::Lsp`. The host posts its
     /// events via `Event::Host`, and background jobs send their results back
-    /// through the other variants.
+    /// via `Event::Core` through `core_tx`, which wraps `events_tx`.
     events_tx: TokioUnboundedSender<Event<H>>,
     events_rx: TokioUnboundedReceiver<Event<H>>,
+    core_tx: CoreSender,
 
     /// Diagnostics need a refresh whenever the current oak revision differs.
     last_refreshed_revision: salsa::plumbing::Revision,
@@ -484,6 +538,7 @@ impl<H: Handlers> GlobalState<H> {
         // Transmission channel for the main loop events. Shared with the
         // tower-lsp backend and the host.
         let (events_tx, events_rx) = tokio_unbounded_channel::<Event<H>>();
+        let core_tx = CoreSender::new(events_tx.clone());
         let last_refreshed_revision = world.revision();
 
         Self {
@@ -494,6 +549,7 @@ impl<H: Handlers> GlobalState<H> {
             reported_request_panics: HashSet::new(),
             events_tx,
             events_rx,
+            core_tx,
             last_refreshed_revision,
             refresh_deferred_since: None,
         }
@@ -708,16 +764,16 @@ impl<H: Handlers> GlobalState<H> {
 
                     match notif {
                         LspNotification::Initialized(_params) => {
-                            state_handlers::handle_initialized(&self.client, &mut self.lsp_state, &mut self.world, &self.events_tx).await;
+                            state_handlers::handle_initialized(&self.client, &mut self.lsp_state, &mut self.world, &self.core_tx).await;
                         },
                         LspNotification::DidChangeWorkspaceFolders(params) => {
-                            state_handlers::did_change_workspace_folders(params, &mut self.world, &mut self.lsp_state, &self.events_tx)?;
+                            state_handlers::did_change_workspace_folders(params, &mut self.world, &mut self.lsp_state, &self.core_tx)?;
                         },
                         LspNotification::DidChangeConfiguration(params) => {
                             state_handlers::did_change_configuration(params, &self.client, &self.lsp_state.capabilities, &mut self.world).await?;
                         },
                         LspNotification::DidChangeWatchedFiles(params) => {
-                            state_handlers::did_change_watched_files(params, &mut self.world, &mut self.lsp_state, &self.events_tx)?;
+                            state_handlers::did_change_watched_files(params, &mut self.world, &mut self.lsp_state, &self.core_tx)?;
                         },
                         LspNotification::DidOpenTextDocument(params) => {
                             state_handlers::did_open(params, &mut self.world)?;
@@ -755,7 +811,7 @@ impl<H: Handlers> GlobalState<H> {
                     let host = &self.handlers;
                     let outcome = match request {
                         LspRequest::Initialize(params) => {
-                            respond_exclusive(tx, || state_handlers::initialize(params, host, &mut self.lsp_state, &mut self.world, &self.events_tx), LspResponse::Initialize)?
+                            respond_exclusive(tx, || state_handlers::initialize(params, host, &mut self.lsp_state, &mut self.world, &self.core_tx), LspResponse::Initialize)?
                         },
                         LspRequest::WorkspaceSymbol(params) => {
                             respond(tx, || host.workspace_symbol(params, &self.request_context()), LspResponse::WorkspaceSymbol)?
@@ -833,7 +889,30 @@ impl<H: Handlers> GlobalState<H> {
                 self.handlers.event(event, &mut cx)?;
             },
 
-            Event::OakScanCompleted(scan) => {
+            Event::Core(event) => self.dispatch_core_event(event),
+
+            #[cfg(feature = "testing")]
+            Event::TestPanicMainLoop => unreachable!(),
+        }
+
+        // Several handlers can change `LibraryRoots`. Checking here keeps the
+        // watcher registration current without each writer reporting changes.
+        state_handlers::update_library_watchers(&self.client, &mut self.lsp_state, &self.world)
+            .await;
+
+        lsp::log_info!("Finished handling event in {}ms", loop_tick.elapsed().as_millis());
+
+        // TODO: Make this threshold configurable by the client
+        if loop_tick.elapsed() > std::time::Duration::from_millis(50) {
+            lsp::log_info!("Handler took more than 50ms");
+        }
+
+        Ok(())
+    }
+
+    fn dispatch_core_event(&mut self, event: CoreEvent) {
+        match event {
+            CoreEvent::OakScanCompleted(scan) => {
                 lsp::log_info!("Received `OakScanCompleted`");
 
                 // This scan ran on a background task, but it sends its result
@@ -854,7 +933,7 @@ impl<H: Handlers> GlobalState<H> {
                 self.apply_scan_outcome(|scheduler, db| scheduler.apply_scan_completed(db, scan));
             },
 
-            Event::OakScanFailed(root) => {
+            CoreEvent::OakScanFailed(root) => {
                 lsp::log_warn!(
                     "Received `OakScanFailed` for {path}",
                     path = root.path(self.world.db())
@@ -862,7 +941,7 @@ impl<H: Handlers> GlobalState<H> {
                 self.apply_scan_outcome(|scheduler, db| scheduler.apply_scan_failed(db, root));
             },
 
-            Event::SourceCompleted(SourceCompleted {
+            CoreEvent::SourceCompleted(SourceCompleted {
                 package,
                 description_revision,
                 response,
@@ -895,7 +974,7 @@ impl<H: Handlers> GlobalState<H> {
                 }
             },
 
-            Event::SidecarCompleted(completed) => {
+            CoreEvent::SidecarCompleted(completed) => {
                 let packages = self
                     .lsp_state
                     .sidecar_scheduler
@@ -927,23 +1006,30 @@ impl<H: Handlers> GlobalState<H> {
                 self.schedule_sidecar();
             },
 
-            Event::EnvironmentResolved(completed) => {
+            CoreEvent::EnvironmentResolved(completed) => {
                 lsp::log_info!("Received `EnvironmentResolved`");
                 self.lsp_state.environment_scheduler.finish(
                     self.world.db_mut(),
                     completed,
                     &self.lsp_state.environment_pool,
-                    &self.events_tx,
+                    &self.core_tx,
                 );
             },
 
-            Event::DiagnosticsReady(DiagnosticsReady { generation, publication }) => {
+            CoreEvent::DiagnosticsReady(DiagnosticsReady {
+                generation,
+                publication,
+            }) => {
                 lsp::log_info!(
                     "Received `DiagnosticsReady` for {}",
                     publication.uri.as_str()
                 );
 
-                if self.lsp_state.diagnostics.accept(&publication.path, generation) {
+                if self
+                    .lsp_state
+                    .diagnostics
+                    .accept(&publication.path, generation)
+                {
                     self.lsp_state.diagnostics_metrics.record_accepted();
                     lsp::publish_diagnostics(publication);
                 } else {
@@ -959,24 +1045,7 @@ impl<H: Handlers> GlobalState<H> {
                     .diagnostics_metrics
                     .log_snapshot(&self.lsp_state.analysis_pool);
             },
-
-            #[cfg(feature = "testing")]
-            Event::TestPanicMainLoop => unreachable!(),
         }
-
-        // Several handlers can change `LibraryRoots`. Checking here keeps the
-        // watcher registration current without each writer reporting changes.
-        state_handlers::update_library_watchers(&self.client, &mut self.lsp_state, &self.world)
-            .await;
-
-        lsp::log_info!("Finished handling event in {}ms", loop_tick.elapsed().as_millis());
-
-        // TODO: Make this threshold configurable by the client
-        if loop_tick.elapsed() > std::time::Duration::from_millis(50) {
-            lsp::log_info!("Handler took more than 50ms");
-        }
-
-        Ok(())
     }
 
     /// Coalesce refreshes while events are queued to avoid starting diagnostics
@@ -1026,7 +1095,7 @@ impl<H: Handlers> GlobalState<H> {
             &self.world,
             &self.handlers,
             &self.lsp_state.analysis_pool,
-            &self.events_tx,
+            &self.core_tx,
         );
         self.lsp_state.diagnostics_metrics.record_batch(tasks);
 
@@ -1052,7 +1121,7 @@ impl<H: Handlers> GlobalState<H> {
         self.lsp_state.environment_scheduler.reconcile(
             self.world.db_mut(),
             &self.lsp_state.environment_pool,
-            &self.events_tx,
+            &self.core_tx,
         );
 
         lsp::log_info!(
@@ -1061,7 +1130,7 @@ impl<H: Handlers> GlobalState<H> {
             n_holds = self.world.db().outstanding_holds(),
         );
 
-        dispatch_scan_requests(&self.lsp_state.scan_pool, &self.events_tx, followups);
+        dispatch_scan_requests(&self.lsp_state.scan_pool, &self.core_tx, followups);
 
         // Warm the workspace symbol index once scans settle. The oak semantic
         // index is warmed separately, as a side effect of the diagnostics
@@ -1076,7 +1145,7 @@ impl<H: Handlers> GlobalState<H> {
             self.world.db(),
             &self.world.config.oak,
             &self.lsp_state.source_pool,
-            &self.events_tx,
+            &self.core_tx,
         );
     }
 
@@ -1086,7 +1155,7 @@ impl<H: Handlers> GlobalState<H> {
         let covered = self.lsp_state.sidecar_scheduler.schedule(
             self.world.db(),
             &self.lsp_state.sidecar_pool,
-            &self.events_tx,
+            &self.core_tx,
         );
 
         for package in covered {
@@ -1379,20 +1448,20 @@ fn classify_event_unwind(payload: panic::PanicPayload) -> EventUnwind {
 
 /// Run each [`ScanRequest`] on `pool`. Each job runs the pure-I/O
 /// [`ScanRequest::run`] and ships the [`ScanCompleted`] back to the main loop as
-/// [`Event::OakScanCompleted`], where the scheduler then applies it.
+/// [`CoreEvent::OakScanCompleted`], where the scheduler then applies it.
 ///
-/// A scan that panics or never runs reports [`Event::OakScanFailed`]. Without
+/// A scan that panics or never runs reports [`CoreEvent::OakScanFailed`]. Without
 /// that notification, the root would remain `Scanning`, preventing buffered
 /// watcher events under it from applying.
-pub(super) fn dispatch_scan_requests<H: Handlers>(
+pub(super) fn dispatch_scan_requests(
     pool: &IoPool,
-    events_tx: &TokioUnboundedSender<Event<H>>,
+    core_tx: &CoreSender,
     requests: Vec<ScanRequest>,
 ) {
     for req in requests {
-        let on_abort = Event::OakScanFailed(req.root);
-        pool.submit_reporting(events_tx, on_abort, move || {
-            Event::OakScanCompleted(req.run())
+        let on_abort = CoreEvent::OakScanFailed(req.root);
+        pool.submit_reporting(core_tx, on_abort, move || {
+            CoreEvent::OakScanCompleted(req.run())
         });
     }
 }

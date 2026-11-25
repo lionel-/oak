@@ -3,7 +3,7 @@
 //! Where the handler tests in [`super::state_handlers`] reconstruct the scan
 //! pump by hand, this one feeds an event through the production `handle_event`
 //! and lets the loop dispatch the scan, run it on the scan pool, route the
-//! [`Event::OakScanCompleted`] back, and apply it. So it pins the main loop's
+//! [`CoreEvent::OakScanCompleted`] back, and apply it. So it pins the main loop's
 //! own wiring: which arm calls which handler, and the apply-and-redispatch
 //! step. The scheduler's policy is unit tested without tokio in `oak_scan`.
 

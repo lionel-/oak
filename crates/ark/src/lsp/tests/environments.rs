@@ -63,6 +63,7 @@ use crate::lsp::environments::RProcessResolver;
 use crate::lsp::harness::TestHandlers;
 use crate::lsp::main_loop::init_aux_for_test;
 use crate::lsp::main_loop::AuxiliaryEvent;
+use crate::lsp::main_loop::CoreEvent;
 use crate::lsp::main_loop::Event;
 use crate::lsp::main_loop::GlobalState;
 use crate::lsp::main_loop::LspState;
@@ -1195,7 +1196,7 @@ fn last_error(state: &GlobalState<TestHandlers>, environment: Environment) -> Op
 }
 
 fn is_environment_resolved(event: &Event<TestHandlers>) -> bool {
-    matches!(event, Event::EnvironmentResolved(_))
+    matches!(event, Event::Core(CoreEvent::EnvironmentResolved(_)))
 }
 
 fn sentinel_changed(paths: &[&Path]) -> Event<TestHandlers> {

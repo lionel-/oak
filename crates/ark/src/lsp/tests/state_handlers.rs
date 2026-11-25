@@ -42,9 +42,10 @@ use crate::lsp::harness::TestHandlers;
 use crate::lsp::main_loop::dispatch_scan_requests;
 use crate::lsp::main_loop::init_aux_for_test;
 use crate::lsp::main_loop::AuxiliaryEvent;
+use crate::lsp::main_loop::CoreEvent;
+use crate::lsp::main_loop::CoreSender;
 use crate::lsp::main_loop::Event;
 use crate::lsp::main_loop::LspState;
-use crate::lsp::main_loop::TokioUnboundedSender;
 use crate::lsp::state::WorldState;
 use crate::lsp::state_handlers::did_change;
 use crate::lsp::state_handlers::did_close;
@@ -74,8 +75,8 @@ fn did_change_watched_files(
     state: &mut WorldState,
 ) -> anyhow::Result<()> {
     let mut lsp_state = test_lsp_state();
-    run_handler_to_quiescence(state, &mut lsp_state, |state, lsp_state, events_tx| {
-        crate::lsp::state_handlers::did_change_watched_files(params, state, lsp_state, events_tx)
+    run_handler_to_quiescence(state, &mut lsp_state, |state, lsp_state, core_tx| {
+        crate::lsp::state_handlers::did_change_watched_files(params, state, lsp_state, core_tx)
     })
 }
 
@@ -84,10 +85,8 @@ fn did_change_workspace_folders(
     state: &mut WorldState,
 ) -> anyhow::Result<()> {
     let mut lsp_state = test_lsp_state();
-    run_handler_to_quiescence(state, &mut lsp_state, |state, lsp_state, events_tx| {
-        crate::lsp::state_handlers::did_change_workspace_folders(
-            params, state, lsp_state, events_tx,
-        )
+    run_handler_to_quiescence(state, &mut lsp_state, |state, lsp_state, core_tx| {
+        crate::lsp::state_handlers::did_change_workspace_folders(params, state, lsp_state, core_tx)
     })
 }
 
@@ -104,36 +103,33 @@ fn run_handler_to_quiescence<F>(
     handler: F,
 ) -> anyhow::Result<()>
 where
-    F: FnOnce(
-        &mut WorldState,
-        &mut LspState,
-        &TokioUnboundedSender<Event<TestHandlers>>,
-    ) -> anyhow::Result<()>,
+    F: FnOnce(&mut WorldState, &mut LspState, &CoreSender) -> anyhow::Result<()>,
 {
     let _aux = init_aux_for_test();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel::<Event<TestHandlers>>();
+    let core_tx = CoreSender::new(events_tx);
 
     rt.block_on(async {
-        handler(state, lsp_state, &events_tx)?;
+        handler(state, lsp_state, &core_tx)?;
         while lsp_state.oak_scheduler.has_pending_scans() ||
             lsp_state.environment_scheduler.has_pending()
         {
             match events_rx.recv().await {
-                Some(Event::OakScanCompleted(scan)) => {
+                Some(Event::Core(CoreEvent::OakScanCompleted(scan))) => {
                     let followups = lsp_state
                         .oak_scheduler
                         .apply_scan_completed(state.db_mut(), scan);
-                    dispatch_scan_requests(&lsp_state.scan_pool, &events_tx, followups);
+                    dispatch_scan_requests(&lsp_state.scan_pool, &core_tx, followups);
                 },
-                Some(Event::EnvironmentResolved(completed)) => {
+                Some(Event::Core(CoreEvent::EnvironmentResolved(completed))) => {
                     lsp_state.environment_scheduler.finish(
                         state.db_mut(),
                         completed,
                         &lsp_state.environment_pool,
-                        &events_tx,
+                        &core_tx,
                     );
                 },
                 _ => panic!("Expected `OakScanCompleted` or `EnvironmentResolved`"),

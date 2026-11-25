@@ -9,12 +9,10 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use crossbeam::channel::Sender;
-use stdext::result::ResultExt;
 use stdext::spawn_with_stack_size;
 
 use crate::lsp;
 use crate::lsp::main_loop::LspServiceContext;
-use crate::lsp::main_loop::TokioUnboundedSender;
 use crate::panic;
 use crate::panic::Recovery;
 
@@ -85,7 +83,7 @@ impl IoPool {
     /// once the receiver is gone, no scheduler remains to recover.
     pub(crate) fn submit_reporting<E: Debug + Send + 'static>(
         &self,
-        events_tx: &TokioUnboundedSender<E>,
+        events_tx: &impl EventSender<E>,
         on_abort: E,
         job: impl FnOnce() -> E + Send + 'static,
     ) {
@@ -115,9 +113,9 @@ fn run_job(job: Job, service_context: &LspServiceContext) {
 /// The job that [`IoPool::submit_reporting()`] queues. Catches `job`'s panic
 /// itself rather than leaving it to [`run_job()`], so the panic is reported
 /// before `on_abort` is sent.
-fn reporting_job<E: Debug + Send + 'static>(
+fn reporting_job<E: Debug + Send + 'static, S: EventSender<E>>(
     service_context: Arc<LspServiceContext>,
-    events_tx: &TokioUnboundedSender<E>,
+    events_tx: &S,
     on_abort: E,
     job: impl FnOnce() -> E + Send + 'static,
 ) -> impl FnOnce() + Send + 'static {
@@ -139,38 +137,54 @@ fn reporting_job<E: Debug + Send + 'static>(
 /// Sends `on_abort` when dropped, unless [`Self::complete()`] sent the job's
 /// own event. Captured in the queued job, so dropping that job unrun sends
 /// `on_abort` too.
-struct AbortReport<E: Debug> {
-    events_tx: TokioUnboundedSender<E>,
+struct AbortReport<E: Debug, S: EventSender<E>> {
+    events_tx: S,
     on_abort: Option<E>,
 }
 
-impl<E: Debug> AbortReport<E> {
+impl<E: Debug, S: EventSender<E>> AbortReport<E, S> {
     fn complete(mut self, event: E) {
         self.on_abort = None;
-        self.events_tx.send(event).log_err();
+        self.events_tx.send_event(event);
     }
 }
 
-impl<E: Debug> Drop for AbortReport<E> {
+impl<E: Debug, S: EventSender<E>> Drop for AbortReport<E, S> {
     fn drop(&mut self) {
         let Some(on_abort) = self.on_abort.take() else {
             return;
         };
-        // Log with `log_err()`, not `lsp::log_error!`: the latter goes through
-        // the auxiliary channel, which can panic. Queued jobs are dropped when
-        // the last worker exits, possibly while it unwinds, and a panic in
-        // `drop()` during unwinding aborts the process.
-        self.events_tx.send(on_abort).log_err();
+        self.events_tx.send_event(on_abort);
     }
+}
+
+/// Where [`IoPool::submit_reporting()`] sends a job's event: a
+/// [`crate::lsp::main_loop::CoreSender`] in the schedulers, a plain channel in
+/// this module's tests.
+pub(crate) trait EventSender<E>: Clone + Send + 'static {
+    /// Send `event`, logging a failure with `log_err()`, not
+    /// `lsp::log_error!`: the latter goes through the auxiliary channel, which
+    /// can panic. [`AbortReport`] sends from `drop()`. Queued jobs are dropped
+    /// when the last worker exits, possibly while it unwinds, and a panic in
+    /// `drop()` during unwinding aborts the process.
+    fn send_event(&self, event: E);
 }
 
 #[cfg(test)]
 mod tests {
+    use stdext::result::ResultExt;
     use tower_lsp_server::ls_types::MessageType;
 
     use super::*;
     use crate::lsp::main_loop::init_aux_for_test;
     use crate::lsp::main_loop::AuxiliaryEvent;
+    use crate::lsp::main_loop::TokioUnboundedSender;
+
+    impl<E: Debug + Send + 'static> EventSender<E> for TokioUnboundedSender<E> {
+        fn send_event(&self, event: E) {
+            self.send(event).log_err();
+        }
+    }
 
     /// The aborting hook makes a panic outside all recovery boundaries fail the
     /// test process instead of only ending the worker thread.

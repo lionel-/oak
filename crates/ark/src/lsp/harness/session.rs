@@ -567,6 +567,7 @@ mod tests {
     use crate::lsp::config::R_DIAGNOSTICS_ENABLED_SETTING;
     use crate::lsp::harness::LspHarness;
     use crate::lsp::harness::TestHandlers;
+    use crate::lsp::main_loop::CoreEvent;
     use crate::lsp::main_loop::DiagnosticsPublication;
     use crate::lsp::main_loop::Event;
     use crate::lsp::traits::url::UrlExt;
@@ -593,10 +594,10 @@ mod tests {
     }
 
     fn ready(generation: u64, message: &str) -> Event<TestHandlers> {
-        Event::DiagnosticsReady(DiagnosticsReady {
+        Event::Core(CoreEvent::DiagnosticsReady(DiagnosticsReady {
             generation,
             publication: publication(message),
-        })
+        }))
     }
 
     /// Keep the pool busy after its only event is sent, until released.

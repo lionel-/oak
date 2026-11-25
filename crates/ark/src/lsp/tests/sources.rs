@@ -48,6 +48,7 @@ use crate::lsp::config::OAK_SOURCE_FETCHING_ENABLED_ENV_VAR;
 use crate::lsp::config::OAK_SOURCE_FETCHING_ENABLED_SETTING;
 use crate::lsp::harness::TestHandlers;
 use crate::lsp::main_loop::init_aux_for_test;
+use crate::lsp::main_loop::CoreEvent;
 use crate::lsp::main_loop::Event;
 use crate::lsp::main_loop::GlobalState;
 use crate::lsp::main_loop::LspState;
@@ -627,10 +628,10 @@ async fn test_reenabling_before_a_skip_lands_still_fetches() {
         .take_event(|event| {
             matches!(
                 event,
-                Event::SourceCompleted(SourceCompleted {
+                Event::Core(CoreEvent::SourceCompleted(SourceCompleted {
                     response: SourceResponse::Skipped,
                     ..
-                })
+                }))
             )
         })
         .await;
@@ -1026,7 +1027,7 @@ async fn test_late_sources_for_removed_package_are_not_ingested() {
     write_sources(&myproj.join("R"), &[("use.R", "donor::foo()\n")]);
 
     let is_source_completed =
-        |event: &Event<TestHandlers>| matches!(event, Event::SourceCompleted(_));
+        |event: &Event<TestHandlers>| matches!(event, Event::Core(CoreEvent::SourceCompleted(_)));
 
     state
         .handle_event_once(did_change_workspace_folders(workspace.path()))
@@ -1137,7 +1138,7 @@ async fn test_in_place_upgrade_refetches_sources() {
         .await;
     let new_completion = session
         .state
-        .take_event(|event| matches!(event, Event::SourceCompleted(_)))
+        .take_event(|event| matches!(event, Event::Core(CoreEvent::SourceCompleted(_))))
         .await;
 
     let db = session.state.world().db();
@@ -1172,7 +1173,7 @@ async fn test_completion_for_replaced_version_is_ignored() {
     let mut session = upgrade_session();
 
     let is_source_completed =
-        |event: &Event<TestHandlers>| matches!(event, Event::SourceCompleted(_));
+        |event: &Event<TestHandlers>| matches!(event, Event::Core(CoreEvent::SourceCompleted(_)));
 
     session
         .state
@@ -1222,7 +1223,7 @@ async fn test_completion_queued_behind_upgrade_is_ignored() {
         .await;
     let old_completion = session
         .state
-        .take_event(|event| matches!(event, Event::SourceCompleted(_)))
+        .take_event(|event| matches!(event, Event::Core(CoreEvent::SourceCompleted(_))))
         .await;
     let donor = session.state.world().db().package_by_name("donor").unwrap();
 
@@ -1236,14 +1237,14 @@ async fn test_completion_queued_behind_upgrade_is_ignored() {
         .await;
     let scan_completed = session
         .state
-        .take_event(|event| matches!(event, Event::OakScanCompleted(_)))
+        .take_event(|event| matches!(event, Event::Core(CoreEvent::OakScanCompleted(_))))
         .await;
 
     session.state.events_tx().send(old_completion).unwrap();
     session.state.handle_event_once(scan_completed).await;
     let old_completion = session
         .state
-        .take_event(|event| matches!(event, Event::SourceCompleted(_)))
+        .take_event(|event| matches!(event, Event::Core(CoreEvent::SourceCompleted(_))))
         .await;
     session.state.handle_event_once(old_completion).await;
 
