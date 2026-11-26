@@ -1130,7 +1130,10 @@ fn test_partial_attach_with_known_base_names() {
     let helpers = upsert(&mut db, "helpers.R", "f()\n");
     place_in_workspace_scripts(&mut db, vec![main, helpers]);
 
-    base.set_export_names(&mut db, Some(vec![String::from("g")]));
+    base.set_export_names(
+        &mut db,
+        Some(vec![String::from("library"), String::from("source")]),
+    );
     assert_eq!(
         target(&db, helpers, "f"),
         Some(vec![DocumentingPackage::Installed(overlay)])
@@ -1141,7 +1144,14 @@ fn test_partial_attach_with_known_base_names() {
     );
 
     // The two calls now have different suppliers.
-    base.set_export_names(&mut db, Some(vec![String::from("f")]));
+    base.set_export_names(
+        &mut db,
+        Some(vec![
+            String::from("f"),
+            String::from("library"),
+            String::from("source"),
+        ]),
+    );
     assert_eq!(target(&db, helpers, "f"), None);
     assert_eq!(callee_formals(&db, helpers, "f"), None);
 }

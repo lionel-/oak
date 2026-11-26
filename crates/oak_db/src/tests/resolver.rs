@@ -160,6 +160,13 @@ fn test_testthat_test_that_is_nse_without_library() {
         index.scope(test_scope).kind(),
         ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Eager)
     );
+
+    let testthat = db
+        .default_environment()
+        .package_by_name(&db, "testthat")
+        .unwrap();
+    testthat.set_export_names(&mut db, Some(Vec::new()));
+    assert_eq!(files[0].semantic_index(&db).scope_ids().count(), 1);
 }
 
 #[test]
@@ -748,6 +755,14 @@ fn test_base_nse_resolves_with_no_attaches() {
         index.scope(local_scope).kind(),
         ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Eager)
     );
+
+    install_packages(&mut db, &["base"]);
+    let base = db
+        .default_environment()
+        .package_by_name(&db, "base")
+        .unwrap();
+    base.set_export_names(&mut db, Some(Vec::new()));
+    assert_eq!(s.semantic_index(&db).scope_ids().count(), 1);
 }
 
 #[test]

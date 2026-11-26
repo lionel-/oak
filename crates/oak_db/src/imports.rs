@@ -1,3 +1,5 @@
+use std::borrow::Borrow;
+
 use aether_path::FilePath;
 use camino::Utf8Component;
 use camino::Utf8Path;
@@ -256,10 +258,7 @@ impl<'db> SalsaImportsResolver<'db> {
         // a later attach shadows an earlier one.
         let own = own_attach_layers(source_db, self.file, attached);
 
-        let binding = layers
-            .lookup_order(source_db, &own)
-            .find_map(|layer| layer_binding(self.db, &layer, name));
-        binding_handlers(binding, name).copied()
+        effect_in_layers(self.db, layers.lookup_order(source_db, &own), name).copied()
     }
 
     /// Check base's source bindings for locks even when they have no registry
@@ -348,24 +347,32 @@ pub(crate) fn resolve_effect(
     name: &str,
 ) -> Option<&'static FunctionHandlers> {
     let db = ResolverDb::new(db);
-    let binding = layers
-        .iter()
-        .find_map(|layer| layer_binding(db, layer, name));
-    binding_handlers(binding, name)
+    effect_in_layers(db, layers.iter(), name)
 }
 
-/// A binding without handlers shadows any deeper effect. Base's registered
-/// builtins remain available when no layer binds `name`, even when base isn't
-/// scanned into a root, because base is present at the bottom of R's search path.
-fn binding_handlers(
-    binding: Option<LayerBinding<'_>>,
+/// Base is always on R's search path. Fall back to its registry when its
+/// install hasn't been scanned. Once present, its layer decides which
+/// handlers are visible using the same export facts as other packages.
+fn effect_in_layers(
+    db: ResolverDb<'_>,
+    layers: impl Iterator<Item = impl Borrow<ImportLayer>>,
     name: &str,
 ) -> Option<&'static FunctionHandlers> {
-    match binding {
-        Some(LayerBinding::File) => None,
-        Some(LayerBinding::Package { handlers, .. }) => handlers,
-        None => effects::lookup("base", name),
+    let mut fallback = effects::lookup("base", name);
+    for layer in layers {
+        let layer = layer.borrow();
+        match layer_binding(db, layer, name) {
+            Some(LayerBinding::File) => return None,
+            Some(LayerBinding::Package { handlers, .. }) => return handlers,
+            None => {},
+        }
+        if let ImportLayer::Package(package) = layer {
+            if package.name(db.as_source_db()) == "base" {
+                fallback = None;
+            }
+        }
     }
+    fallback
 }
 
 enum LayerBinding<'db> {
@@ -400,14 +407,17 @@ fn layer_binding<'db>(
         } => (exports_so_far.contains(name) && db.exports(*file).get(name).is_some())
             .then_some(LayerBinding::File),
         ImportLayer::Import(package) | ImportLayer::Package(package) => {
+            let status = package.export_status(source_db, name);
+            if package.export_names(source_db).is_some() &&
+                matches!(status, ExportStatus::NotExported)
+            {
+                return None;
+            }
             let handlers = package_handlers(source_db, *package, name);
             // A pattern alone cannot establish a binding here. Consulting
             // the package's file bindings would re-enter semantic indexing.
             if handlers.is_none() &&
-                !matches!(
-                    package.export_status(source_db, name),
-                    ExportStatus::Explicit | ExportStatus::Listed
-                )
+                !matches!(status, ExportStatus::Explicit | ExportStatus::Listed)
             {
                 return None;
             }

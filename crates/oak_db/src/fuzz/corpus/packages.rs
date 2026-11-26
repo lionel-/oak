@@ -280,7 +280,7 @@ pub(super) fn export_name_facts_change_visible_names() -> Scenario {
     initial.packages.push(pattern);
     initial.facts.apply(&FactsEdit::Ingest {
         package: "base".to_string(),
-        export_names: Some(vec!["shared".to_string()]),
+        export_names: Some(vec!["library".to_string(), "shared".to_string()]),
     });
 
     let ingest = |export_names| FactsEdit::Ingest {

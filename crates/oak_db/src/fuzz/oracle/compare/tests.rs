@@ -349,13 +349,13 @@ fn test_replayed_export_facts_change_settlement_and_visible_bindings() -> anyhow
         assert_eq!(*kind, BindingKind::Function);
         let providers: Vec<String> = shared.bindings[1..].iter().map(exports).collect();
         if has_pattern_exports {
-            assert_eq!(names, ["shared", "pattern_only"]);
+            assert_eq!(names, ["shared", "pattern_only", "library"]);
             assert_eq!(providers, [pattern, base]);
             assert_eq!(entries[1].bindings.len(), 1);
             assert_eq!(exports(&entries[1].bindings[0]), pattern);
             assert!(!entries[1].export_blocked);
         } else {
-            assert_eq!(names, ["shared"]);
+            assert_eq!(names, ["shared", "library"]);
             assert_eq!(providers, [base]);
         }
     }
