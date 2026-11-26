@@ -31,7 +31,6 @@ use crate::Package;
 use crate::SourceDb;
 
 mod unknown_names;
-pub use unknown_names::FilePackageScope;
 
 /// A layer in a file's import chain.
 ///
@@ -196,6 +195,14 @@ struct AttachRun {
 }
 
 impl FileLoadLayers {
+    /// For a namespace context, its NAMESPACE imports then the base
+    /// namespace, in lookup order. Empty otherwise. Definitions from the
+    /// other load-environment files are not included (see
+    /// [`Self::lookup_order()`]).
+    pub(crate) fn enclosing(&self) -> &[ImportLayer] {
+        &self.enclosing
+    }
+
     /// The search-path suffix R searches last.
     pub(crate) fn tail(&self) -> SearchPathTail {
         self.tail
@@ -1073,7 +1080,23 @@ fn build_inherited_layers(
     source_site: File,
     view: CollationView,
 ) -> InheritedLayers {
-    let (offsets, lazy) = sourcing_offsets(db, file, source_site, view);
+    // Eager offsets of the calls that source `file`, and whether a call in a
+    // lazy body does.
+    let mut offsets = Vec::new();
+    let mut lazy = false;
+    if view == CollationView::Eager {
+        let index = source_site.semantic_index(db);
+        for site in source_site.source_sites(db) {
+            if site.target() != Some(file) {
+                continue;
+            }
+            if !index.scope_is_eager(site.scope()) {
+                lazy = true;
+            } else if offsets.last() != Some(&site.offset()) {
+                offsets.push(site.offset());
+            }
+        }
+    }
     let direct = |positions: Option<&[TextSize]>| {
         let mut enclosing = Vec::new();
         match positions {
@@ -1096,8 +1119,16 @@ fn build_inherited_layers(
                 enclosing.push(ImportLayer::File(source_site));
             },
         };
+        let attach_view = match positions {
+            Some(positions) => AttachView::Eager(positions),
+            // `file` starts after `source_site` finishes, so it inherits only
+            // `source_site`'s unconditional top-level attaches.
+            None if view == CollationView::Deferred => AttachView::Eof,
+            // A call without a known position may run after any attach.
+            None => AttachView::Anywhere,
+        };
         let band = source_site
-            .own_attaches(db, sourcing_attach_view(view, positions))
+            .own_attaches(db, attach_view)
             .walk_after_tail(db);
         let complete = band.is_complete();
         let layers = SourceCallLayers {
@@ -1159,40 +1190,6 @@ fn build_inherited_layers(
         calls,
         shared_enclosing,
         shared_attaches,
-    }
-}
-
-/// Eager offsets and whether any lazy call can source the target. The
-/// membership check uses the same merged attach view as inherited lookup.
-fn sourcing_offsets(
-    db: &dyn Db,
-    file: File,
-    source_site: File,
-    view: CollationView,
-) -> (Vec<TextSize>, bool) {
-    let mut offsets = Vec::new();
-    let mut lazy = false;
-    if view == CollationView::Eager {
-        let index = source_site.semantic_index(db);
-        for site in source_site.source_sites(db) {
-            if site.target() != Some(file) {
-                continue;
-            }
-            if !index.scope_is_eager(site.scope()) {
-                lazy = true;
-            } else if offsets.last() != Some(&site.offset()) {
-                offsets.push(site.offset());
-            }
-        }
-    }
-    (offsets, lazy)
-}
-
-fn sourcing_attach_view(view: CollationView, positions: Option<&[TextSize]>) -> AttachView<'_> {
-    match positions {
-        Some(positions) => AttachView::Eager(positions),
-        None if view == CollationView::Deferred => AttachView::Eof,
-        None => AttachView::Anywhere,
     }
 }
 
@@ -1305,12 +1302,17 @@ pub(crate) fn lower_load_context(
 fn loader_attach_walk(db: &dyn SourceDb, file: File, context: &LoadContext) -> AttachWalk {
     let attached = context.search_path.attached_names();
     let mut names: Vec<&str> = context.implicit_attaches.clone();
+    let mut own_depends_unknown = None;
     if let LoadKind::Namespace(package) = context.kind {
-        let depends = package.depends(db).as_deref().unwrap_or_default();
-        names.extend(depends.iter().map(String::as_str));
+        match package.depends(db) {
+            Some(depends) => names.extend(depends.iter().map(String::as_str)),
+            None => own_depends_unknown = Some(package),
+        }
     }
     let environment = context.kind.environment(db, file);
-    attach_closure(db, environment, attached, names)
+    let mut walk = attach_closure(db, environment, attached, names);
+    walk.depends_unknown.extend(own_depends_unknown);
+    walk
 }
 
 /// Split the other files in `environments` into earlier and later files,

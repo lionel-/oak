@@ -113,6 +113,9 @@ fn describe(db: &TestDb, suppliers: &[Supplier]) -> Vec<String> {
                 SupplierEvidence::PatternBlocker { package } => {
                     format!("pattern {}", package_name(package))
                 },
+                SupplierEvidence::PossibleExport { package } => {
+                    format!("possible {}", package_name(package))
+                },
                 SupplierEvidence::UnknownPackage { name } => format!("unknown {name}"),
                 SupplierEvidence::Unindexed { package } => {
                     format!("unindexed {}", package_name(package))
@@ -189,6 +192,22 @@ fn test_pattern_package_without_sources_blocks_the_walk() {
     ]);
     let suppliers = script_suppliers(&mut db, "library(pat)\n|filter\n");
     assert_eq!(suppliers, vec!["pattern pat"]);
+}
+
+#[test]
+fn test_conditional_export_is_possible_until_export_names_are_known() {
+    let mut db = TestDb::new();
+    let packages = install_library(&mut db, &[
+        ("cond", "if (unix) export(filter)\n", Some(FILTER_SOURCE)),
+        ("stats", "export(filter)\n", Some(FILTER_SOURCE)),
+    ]);
+    let source = "library(cond)\n|filter\n";
+    let suppliers = script_suppliers(&mut db, source);
+    assert_eq!(suppliers, vec!["possible cond?", "definitions stats"]);
+
+    packages[0].set_export_names(&mut db, Some(Vec::new()));
+    let suppliers = script_suppliers(&mut db, source);
+    assert_eq!(suppliers, vec!["definitions stats"]);
 }
 
 #[test]

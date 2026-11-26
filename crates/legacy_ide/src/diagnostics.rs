@@ -19,7 +19,6 @@ use oak_core::identifier::sym_quote_invalid;
 use oak_db::implied_attach_names;
 use oak_db::EnvironmentFailureKind;
 use oak_db::File;
-use oak_db::FilePackageScope;
 use oak_db::LibraryReadiness;
 use oak_db::Package;
 use oak_db::RootKind;
@@ -57,7 +56,8 @@ pub struct DiagnosticsConfig {
     /// is `true`.
     pub experimental: bool,
 
-    /// Check unknown names against package facts when no session supplies scopes.
+    /// Use Oak's resolver for unknown-name warnings when no session scopes
+    /// are available and [`File::unknown_names_complete()`] returns `true`.
     pub fact_based_unknown_names: bool,
 }
 
@@ -82,7 +82,7 @@ pub struct DiagnosticContext<'a> {
     /// document. Currently global.
     pub library_symbols: BTreeMap<Point, HashSet<String>>,
 
-    unknown_names: UnknownNames<'a>,
+    unknown_names: UnknownNames,
 
     // Whether or not we're inside of a formula.
     pub in_formula: bool,
@@ -92,10 +92,18 @@ pub struct DiagnosticContext<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum UnknownNames<'a> {
+enum UnknownNames {
+    /// No unknown-name check. A live R session always supplies at least the
+    /// search path, so empty session scopes mean none have arrived: R is busy
+    /// before the console's first refresh, or the host has no R session.
+    /// Without scopes, every `base` and `stats` call would be flagged, unless
+    /// the host opts into [`UnknownNames::Facts`].
     Disabled,
+    /// Names come from the session scopes, the workspace index, document
+    /// symbols and `library()` exports.
     Session,
-    Facts(&'a FilePackageScope<'a>),
+    /// The whole-file check passed. Resolve names at each use site.
+    Facts,
 }
 
 impl Default for DiagnosticsConfig {
@@ -265,13 +273,8 @@ pub fn generate_diagnostics(
     // Add a 'root' context for the document.
     context.document_symbols.push(HashMap::new());
 
-    context
-        .workspace_symbols
-        .extend(indexer::workspace_symbol_names(db).iter().cloned());
-
-    let package_scope;
     if config.fact_based_unknown_names && session_scopes.is_empty() {
-        package_scope = file.complete_package_scope(db, |site, package, message| {
+        let complete = file.unknown_names_complete(db, |site, package, message| {
             let range =
                 site.and_then(|site| to_proto::range(site, file.line_index(db), encoding).ok());
             let diagnostic = Diagnostic {
@@ -292,11 +295,14 @@ pub fn generate_diagnostics(
             }
             diagnostics.push(diagnostic);
         });
-        if let Some(scope) = &package_scope {
-            context.unknown_names = UnknownNames::Facts(scope);
+        if complete {
+            context.unknown_names = UnknownNames::Facts;
         }
     } else if !session_scopes.is_empty() {
         context.unknown_names = UnknownNames::Session;
+        context
+            .workspace_symbols
+            .extend(indexer::workspace_symbol_names(db).iter().cloned());
         add_session_package_symbols(&mut context, testthat);
     }
 
@@ -1389,10 +1395,6 @@ fn check_symbol_in_scope(
     context: &mut DiagnosticContext,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<bool> {
-    if matches!(context.unknown_names, UnknownNames::Disabled) {
-        return false.ok();
-    }
-
     // Skip if we're in a formula.
     if context.in_formula {
         return false.ok();
@@ -1421,17 +1423,13 @@ fn check_symbol_in_scope(
 
     // Skip if a symbol with this name is in scope.
     let name = node.node_as_str(context.contents())?;
-    if context.has_definition(name, node.start_position()) {
+    let in_scope = match context.unknown_names {
+        UnknownNames::Disabled => return false.ok(),
+        UnknownNames::Session => context.has_definition(name, node.start_position()),
+        UnknownNames::Facts => resolver_may_bind(node, name, context)?,
+    };
+    if in_scope {
         return false.ok();
-    }
-    if let UnknownNames::Facts(scope) = context.unknown_names {
-        let binding = name
-            .strip_prefix('`')
-            .and_then(|name| name.strip_suffix('`'))
-            .unwrap_or(name);
-        if scope.contains_at(binding, node.start_byte().try_into()?) {
-            return false.ok();
-        }
     }
 
     // No symbol in scope; provide a diagnostic.
@@ -1448,6 +1446,19 @@ fn check_symbol_in_scope(
     diagnostics.push(diagnostic);
 
     true.ok()
+}
+
+/// Treat missing supplier reports as uncheckable, not as lookup misses.
+fn resolver_may_bind(node: Node, name: &str, context: &DiagnosticContext) -> Result<bool> {
+    // The native pipe's `_` placeholder does not require a binding.
+    if name == "_" {
+        return true.ok();
+    }
+    let offset = node.start_byte().try_into()?;
+    let Some(report) = context.file.suppliers_at(context.db, offset) else {
+        return true.ok();
+    };
+    report.has_evidence().ok()
 }
 
 #[cfg(test)]
@@ -1946,11 +1957,9 @@ mod tests {
                     .db
                     .file_by_path(&FilePath::from_path_buf(script.clone()).unwrap())
                     .unwrap();
-                assert!(file
-                    .complete_package_scope(&state.db, |_, _, _| panic!(
-                        "absent workspace NAMESPACE is not an error"
-                    ))
-                    .is_none());
+                assert!(!file.unknown_names_complete(&state.db, |_, _, _| panic!(
+                    "absent workspace NAMESPACE is not an error"
+                )));
             }
         }
         assert_eq!(messages("library(localpkg)\nlocal_fn()\ntypo", &state), [
@@ -2019,6 +2028,202 @@ mod tests {
             diagnostics[1].message,
             "Consider using `is.na()` to check `NA` values."
         );
+    }
+
+    /// At the last occurrence of `name`, return whether lookup found
+    /// evidence and how many definitions it resolved. A package export can
+    /// count as evidence without a definition.
+    fn resolver_at(state: &TestState, path: &Path, name: &str) -> (bool, usize) {
+        let file_path = FilePath::from_path_buf(path.to_path_buf()).unwrap();
+        let file = state.db.file_by_path(&file_path).unwrap();
+        let offset = file.source_text(&state.db).rfind(name).unwrap();
+        let offset = offset.try_into().unwrap();
+        let report = file.suppliers_at(&state.db, offset).unwrap();
+        let definitions = file.resolve_at(&state.db, offset);
+        (report.has_evidence(), definitions.len())
+    }
+
+    #[test]
+    fn standalone_unrelated_workspace_definition_is_not_visible() {
+        let library = TempDir::new().unwrap();
+        let mut state = standalone_with_base(library.path(), &["source"]);
+        let workspace = TempDir::new().unwrap();
+        let root = workspace.path();
+        let analysis = root.join("analysis.R");
+        std::fs::write(root.join("scratch.R"), "helper <- function() 1\n").unwrap();
+        std::fs::write(&analysis, "helper()\n").unwrap();
+        set_workspace_paths(&mut state.db, &[root.to_owned()]);
+        assert_eq!(resolver_at(&state, &analysis, "helper"), (false, 0));
+        assert_eq!(diagnostic_messages(&state, &analysis), [
+            "No symbol named 'helper' in scope."
+        ]);
+
+        let path = FilePath::from_path_buf(analysis.clone()).unwrap();
+        state
+            .db
+            .upsert_editor(path, "source('scratch.R')\nhelper()\n".into());
+        assert_eq!(resolver_at(&state, &analysis, "helper"), (true, 1));
+        assert!(diagnostic_messages(&state, &analysis).is_empty());
+    }
+
+    #[test]
+    fn standalone_unfollowed_sources_close_the_gate() {
+        let library = TempDir::new().unwrap();
+        let mut state = standalone_with_base(library.path(), &["source", "file.path", "paste0"]);
+        assert!(messages("source('nowhere.R')\ntypo", &state).is_empty());
+
+        let workspace = TempDir::new().unwrap();
+        let root = workspace.path();
+        let main = root.join("main.R");
+        let nested = root.join("nested.R");
+        std::fs::write(root.join("utils.R"), "helper <- function() 1\n").unwrap();
+        std::fs::write(&main, "source(file.path('.', 'utils.R'))\nhelper()\n").unwrap();
+        std::fs::write(root.join("dynamic.R"), "source(paste0('utils', '.R'))\n").unwrap();
+        std::fs::write(&nested, "source('dynamic.R')\nhelper()\ntypo\n").unwrap();
+        set_workspace_paths(&mut state.db, &[root.to_owned()]);
+        assert!(diagnostic_messages(&state, &main).is_empty());
+        assert!(diagnostic_messages(&state, &nested).is_empty());
+
+        let path = FilePath::from_path_buf(main.clone()).unwrap();
+        state
+            .db
+            .upsert_editor(path, "source('utils.R')\nhelper()\ntypo\n".into());
+        assert_eq!(diagnostic_messages(&state, &main), [
+            "No symbol named 'typo' in scope."
+        ]);
+    }
+
+    #[test]
+    fn standalone_source_cycle_closes_the_gate() {
+        let library = TempDir::new().unwrap();
+        install_package(library.path(), "pkg", &["attached"]);
+        let mut state = standalone_with_base(library.path(), &["library", "source"]);
+        let workspace = TempDir::new().unwrap();
+        let root = workspace.path();
+        let b = root.join("b.R");
+        let c = root.join("c.R");
+        std::fs::write(root.join("a.R"), "library(pkg)\nsource('b.R')\n").unwrap();
+        std::fs::write(&b, "source('c.R')\nattached()\ntypo\n").unwrap();
+        std::fs::write(&c, "source('a.R')\nattached()\ntypo\n").unwrap();
+        set_workspace_paths(&mut state.db, &[root.to_owned()]);
+        assert!(diagnostic_messages(&state, &b).is_empty());
+        assert!(diagnostic_messages(&state, &c).is_empty());
+    }
+
+    // `b.R` loads after `a.R`, so only `a.R`'s deferred context walks its
+    // attaches, and the file `a.R` sources inherits that walk.
+    #[test]
+    fn standalone_later_collation_files_missing_depends_closes_the_gate() {
+        let library = TempDir::new().unwrap();
+        let lib = library.path();
+        install_package(lib, "lme4", &[]);
+        std::fs::write(
+            lib.join("lme4/DESCRIPTION"),
+            "Package: lme4\nVersion: 1.0\nDepends: Matrix\n",
+        )
+        .unwrap();
+        let mut state = standalone_with_base(lib, &["library", "source"]);
+        let workspace = TempDir::new().unwrap();
+        let root = workspace.path();
+        std::fs::write(root.join("DESCRIPTION"), "Package: localpkg\nVersion: 1\n").unwrap();
+        std::fs::write(root.join("NAMESPACE"), "export(f)\n").unwrap();
+        std::fs::create_dir(root.join("R")).unwrap();
+        std::fs::create_dir(root.join("inst")).unwrap();
+        let a = root.join("R/a.R");
+        let helper = root.join("inst/h.R");
+        std::fs::write(&a, "f <- function() typo\nsource('inst/h.R')\n").unwrap();
+        std::fs::write(root.join("R/b.R"), "library(lme4)\n").unwrap();
+        std::fs::write(&helper, "typo\n").unwrap();
+        set_workspace_paths(&mut state.db, &[root.to_owned()]);
+        assert!(diagnostic_messages(&state, &a).is_empty());
+        assert!(diagnostic_messages(&state, &helper).is_empty());
+
+        install_package(lib, "Matrix", &[]);
+        state.db.set_library_paths(&[lib.to_owned()]);
+        supply_base_names(&mut state, &["library", "source"]);
+        assert_eq!(diagnostic_messages(&state, &a), [
+            "No symbol named 'typo' in scope."
+        ]);
+        assert_eq!(diagnostic_messages(&state, &helper), [
+            "No symbol named 'typo' in scope."
+        ]);
+    }
+
+    #[test]
+    fn standalone_require_guards_attach() {
+        let library = TempDir::new().unwrap();
+        install_package(library.path(), "pkg", &["attached"]);
+        let state = standalone_with_base(library.path(), &["require", "stop"]);
+        for guard in ["if (!require(pkg)) stop()", "require(pkg) || stop()"] {
+            let code = format!("{guard}\nattached()\ntypo");
+            assert_eq!(messages(&code, &state), [
+                "No symbol named 'typo' in scope."
+            ]);
+        }
+    }
+
+    // Bindings inside `local()` do not escape. A function body can see later
+    // top-level definitions, and `assign()` can bind a literal name.
+    #[test]
+    fn standalone_local_scopes_follow_oak() {
+        let library = TempDir::new().unwrap();
+        let state = standalone_with_base(library.path(), &["local", "assign"]);
+        let code =
+            "local({ y <- 1 })\ny\nf <- function() g()\ng <- function() 1\nassign('z', 1)\nz";
+        assert_eq!(messages(code, &state), ["No symbol named 'y' in scope."]);
+    }
+
+    #[test]
+    fn standalone_package_code_sees_depends_like_the_resolver() {
+        let library = TempDir::new().unwrap();
+        install_package(library.path(), "dep", &["from_dep"]);
+        let mut state = standalone_with_base(library.path(), &["mean"]);
+        let workspace = TempDir::new().unwrap();
+        let root = workspace.path();
+        std::fs::write(root.join("NAMESPACE"), "").unwrap();
+        std::fs::create_dir(root.join("R")).unwrap();
+        let script = root.join("R/code.R");
+        std::fs::write(&script, "f <- function() from_dep()\n").unwrap();
+        for (depends, visible) in [("Depends: dep\n", true), ("", false)] {
+            std::fs::write(
+                root.join("DESCRIPTION"),
+                format!("Package: localpkg\nVersion: 1\n{depends}"),
+            )
+            .unwrap();
+            set_workspace_paths(&mut state.db, &[]);
+            set_workspace_paths(&mut state.db, &[root.to_owned()]);
+            assert_eq!(resolver_at(&state, &script, "from_dep"), (visible, 0));
+            let expected: &[&str] = match visible {
+                true => &[],
+                false => &["No symbol named 'from_dep' in scope."],
+            };
+            assert_eq!(diagnostic_messages(&state, &script), expected);
+        }
+    }
+
+    #[test]
+    fn standalone_testthat_sees_default_search_path_like_the_resolver() {
+        let library = TempDir::new().unwrap();
+        install_package(library.path(), "stats", &["median"]);
+        install_package(library.path(), "testthat", &[]);
+        let mut state = standalone_with_base(library.path(), &["mean"]);
+        let workspace = TempDir::new().unwrap();
+        let root = workspace.path();
+        std::fs::write(root.join("DESCRIPTION"), "Package: localpkg\nVersion: 1\n").unwrap();
+        std::fs::write(root.join("NAMESPACE"), "").unwrap();
+        std::fs::create_dir(root.join("R")).unwrap();
+        std::fs::create_dir_all(root.join("tests/testthat")).unwrap();
+        let script = root.join("R/code.R");
+        let test = root.join("tests/testthat/test-code.R");
+        std::fs::write(&script, "median(x)\n").unwrap();
+        std::fs::write(&test, "median(x)\n").unwrap();
+        set_workspace_paths(&mut state.db, &[root.to_owned()]);
+        assert_eq!(resolver_at(&state, &test, "median"), (true, 0));
+        assert!(diagnostic_messages(&state, &test).is_empty());
+        assert_eq!(resolver_at(&state, &script, "median"), (false, 0));
+        assert_eq!(diagnostic_messages(&state, &script), [
+            "No symbol named 'median' in scope."
+        ]);
     }
 
     #[test]

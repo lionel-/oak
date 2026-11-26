@@ -22,7 +22,11 @@ pub struct Namespace {
     /// Literal exports in conditional branches. They may be in scope, but
     /// are not definite exports for completion or resolution.
     pub possible_exports: SortedVec<String>,
-    /// Includes conditional and undecodable patterns omitted from `export_patterns`.
+    /// Whether the file calls `exportPattern()` somewhere, including in a
+    /// conditional branch or with an undecodable argument, while
+    /// `export_patterns` is empty. When `export_patterns` is non-empty this
+    /// is false even if other patterns were omitted, since
+    /// [`Self::has_export_patterns()`] already holds.
     pub has_unexpanded_patterns: bool,
     /// Regular expressions from `exportPattern()`, in file order. Expanding
     /// them requires the package's own bindings, which are unavailable until

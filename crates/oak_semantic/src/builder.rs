@@ -135,6 +135,7 @@ struct SemanticIndexBuilder<R: ImportsResolver> {
 /// eager callee after the call.
 struct ScanState {
     has_dynamic_attach: bool,
+    has_dynamic_source: bool,
     bound_anywhere: IndexVec<ScopeId, BindingSites>,
     bound_so_far: FlowState,
     // Scopes the scan has entered that are not yet allocated in the arena,
@@ -253,6 +254,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             resolver,
             scan: ScanState {
                 has_dynamic_attach: false,
+                has_dynamic_source: false,
                 bound_anywhere,
                 call_resolutions: FxHashMap::default(),
                 super_binding_packages: FxHashMap::default(),
@@ -421,6 +423,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.walk.enclosing_snapshots,
             self.walk.semantic_calls,
             self.scan.has_dynamic_attach,
+            self.scan.has_dynamic_source,
             self.callee_dependencies,
             self.walk.namespace_accesses,
             self.diagnostics,

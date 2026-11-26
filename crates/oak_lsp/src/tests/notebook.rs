@@ -232,6 +232,36 @@ fn test_notebook_diagnostics_ignore_library_in_later_cell() {
     ]);
 }
 
+/// Without session scopes, the fact-based check follows Oak's cell order:
+/// an earlier cell's `library()` is visible, a later cell's is not.
+#[test]
+fn test_notebook_fact_based_diagnostics_follow_cell_order() {
+    let library = oak_package_metadata::tests::temp_palmerpenguin();
+    write_package(&library, "base", "Package: base\nVersion: 1\n", "");
+    let mut db = oak_db::OakDatabase::new();
+    db.set_library_paths(&[library.path().to_path_buf()]);
+    let base = db
+        .default_environment()
+        .package_by_name(&db, "base")
+        .unwrap();
+    base.set_export_names(&mut db, Some(vec!["library".to_string()]));
+    let mut state = WorldState::with_db(db);
+    state.config.diagnostics.fact_based_unknown_names = true;
+
+    open(&mut state, &[0, 1, 2], &[
+        (0, "path_to_file()\n"),
+        (1, "library(penguins)\n"),
+        (2, "path_to_file()\ntypo\n"),
+    ]);
+
+    assert_eq!(cell_diagnostic_messages(&state, 0), vec![
+        "No symbol named 'path_to_file' in scope.".to_string()
+    ]);
+    assert_eq!(cell_diagnostic_messages(&state, 2), vec![
+        "No symbol named 'typo' in scope.".to_string()
+    ]);
+}
+
 fn write_package(library: &tempfile::TempDir, name: &str, description: &str, namespace: &str) {
     let package = library.path().join(name);
     fs::create_dir(&package).unwrap();

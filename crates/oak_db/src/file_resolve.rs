@@ -38,6 +38,23 @@ pub struct SupplierReport<'db> {
     pub packages: Vec<Package>,
 }
 
+impl SupplierReport<'_> {
+    /// Whether the resolver found a binding or evidence that one may exist.
+    /// Uncertain evidence, such as a possible export, counts even without a
+    /// definition. A report with no alternatives means the prefix established
+    /// a binding, even if no definition resolved.
+    ///
+    /// `false` means none of the layers searched supplied evidence. It does
+    /// not check whether the inputs to lookup were complete.
+    pub fn has_evidence(&self) -> bool {
+        !self.prefix.is_empty() ||
+            self.alternatives.is_empty() ||
+            self.alternatives
+                .iter()
+                .any(|alternative| !alternative.suppliers.is_empty())
+    }
+}
+
 /// One lookup alternative of a [`SupplierReport`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupplierAlternative<'db> {
@@ -105,6 +122,12 @@ pub enum SupplierEvidence<'db> {
     /// sources or export names ([`Package::exports_known()`]), so whether it
     /// binds the name is unknown.
     PatternBlocker { package: Package },
+    /// A conditional `NAMESPACE` directive lists the name in
+    /// [`Namespace::possible_exports`], but the package's export list is
+    /// unavailable. This evidence does not stop lookup.
+    ///
+    /// [`Namespace::possible_exports`]: oak_package_metadata::namespace::Namespace::possible_exports
+    PossibleExport { package: Package },
     /// An `importFrom()` entry binds the name from a package absent from
     /// the importer's environment. The entry comes from the layer itself or, when no
     /// definition resolves, the one at the end of a re-export route.
@@ -733,6 +756,11 @@ fn package_supplier<'db>(
                 .binary_search_by(|lazy| lazy.as_str().cmp(text))
                 .is_ok()
     };
+    // When the export list is known, it settles both presence and absence.
+    let is_possible_export = || {
+        package.export_names(db).is_none() &&
+            package.namespace(db).possible_exports.contains_str(text)
+    };
     let evidence = match package.export_status(db, text) {
         ExportStatus::Explicit => match unknown_import_source(db, &route, text) {
             Some(name) => SupplierEvidence::UnknownPackage { name },
@@ -741,12 +769,14 @@ fn package_supplier<'db>(
         ExportStatus::Listed => SupplierEvidence::ExplicitExport { route },
         ExportStatus::Pattern if !exports_known => SupplierEvidence::PatternBlocker { package },
         ExportStatus::Unrestricted if !exports_known => SupplierEvidence::Unindexed { package },
+        _ if is_possible_export() => SupplierEvidence::PossibleExport { package },
         _ if is_lazy_data() => SupplierEvidence::LazyData { package },
         _ => return None,
     };
-    // Unknown `base` exports are fallback evidence, not a known binding, so
-    // they never stop the walk.
-    let definite = !matches!(evidence, SupplierEvidence::Unindexed { .. });
+    let definite = !matches!(
+        evidence,
+        SupplierEvidence::Unindexed { .. } | SupplierEvidence::PossibleExport { .. }
+    );
     Some(Supplier { evidence, definite })
 }
 

@@ -1,323 +1,307 @@
-//! Package-name membership for the standalone unknown-name check. It needs
-//! neither binding kinds nor definitions, so it doesn't follow re-exports.
+//! Check the resolver's inputs before using lookup misses to warn about unknown names.
 
 use biome_rowan::TextRange;
-use biome_rowan::TextSize;
 use oak_package_metadata::namespace::Namespace;
-use oak_semantic::semantic_index::AttachRegion;
-use oak_semantic::semantic_index::SemanticCall;
-use rustc_hash::FxHashMap;
+use oak_semantic::semantic_index::SemanticDiagnostic;
 use rustc_hash::FxHashSet;
 
 use super::attach_calls;
-use super::sourcing_attach_view;
-use super::sourcing_offsets;
+use super::AttachBand;
+use super::AttachView;
 use super::CollationView;
-use super::ImportView;
-use crate::implied_attach_names;
-use crate::load_context::contrib::testthat::is_testthat_file;
+use super::CrossFileLayers;
+use super::FileLoadLayers;
+use super::ImportLayer;
 use crate::load_context::load_context;
-use crate::load_context::LoadContext;
+use crate::load_context::search_path_kind;
 use crate::load_context::LoadKind;
 use crate::load_context::SearchPathTail;
+use crate::search::attach_closure;
 use crate::search::DEFAULT_SEARCH_PATH_PACKAGES;
 use crate::Db;
-use crate::Environment;
 use crate::File;
 use crate::Package;
 
-pub struct FilePackageScope<'db> {
-    db: &'db dyn Db,
-    file: File,
-    eager: Vec<Names<'db>>,
-    deferred: Vec<Names<'db>>,
-    attaches: Vec<(&'db SemanticCall, &'db AttachRegion, Names<'db>)>,
-}
-
-impl FilePackageScope<'_> {
-    pub fn contains_at(&self, name: &str, offset: TextSize) -> bool {
-        let view = ImportView::at(self.db, self.file, &offset);
-        let enclosing = match view.collation {
-            CollationView::Eager => &self.eager,
-            CollationView::Deferred => &self.deferred,
-        };
-        enclosing.iter().any(|layer| layer.contains(name)) ||
-            self.attaches.iter().any(|(call, region, names)| {
-                names.contains(name) &&
-                    view.attaches
-                        .sees(self.file.semantic_index(self.db), call, region)
-            })
-    }
-}
-
-enum Names<'db> {
-    From(&'db FxHashMap<String, String>),
-    Exports {
-        namespace: Option<&'db Namespace>,
-        runtime: &'db [String],
-        data: &'db [String],
-    },
-}
-
-impl Names<'_> {
-    fn contains(&self, name: &str) -> bool {
-        match self {
-            Self::From(imports) => imports.contains_key(name),
-            Self::Exports {
-                namespace,
-                runtime,
-                data,
-            } => {
-                let contains =
-                    |sorted: &[String]| sorted.binary_search_by(|s| s.as_str().cmp(name)).is_ok();
-                namespace.is_some_and(|ns| {
-                    ns.exports.contains_str(name) || ns.possible_exports.contains_str(name)
-                }) || contains(runtime) ||
-                    contains(data)
-            },
-        }
-    }
-}
-
 impl File {
-    /// Prepare both collation views and every attach, including conditional
-    /// and lazy attaches. Never expose a partially checked scope. Keep reading
-    /// after a blocker so an independent metadata failure still gets reported.
-    pub fn complete_package_scope(
+    /// Whether to enable resolver-based unknown-name warnings for this file.
+    /// [`File::suppliers_at()`] determines visibility at each use.
+    ///
+    /// An incomplete input can suppress warnings throughout the file, even
+    /// if it affects only one context. The check covers both collation views,
+    /// the loader fallback, and inherited `source()` contexts. It checks the
+    /// file's conditional attaches and those in function bodies even when a
+    /// particular use cannot see them.
+    ///
+    /// Calls `report` once for each package with a `NAMESPACE` read or parse
+    /// error, even if another input is already incomplete. The range is the
+    /// earliest attach site in this file that reaches the package, if any.
+    pub fn unknown_names_complete(
         self,
         db: &dyn Db,
         mut report: impl FnMut(Option<TextRange>, Package, &str),
-    ) -> Option<FilePackageScope<'_>> {
-        let index = self.semantic_index(db);
-        let mut scope = ScopeBuilder {
-            db,
-            complete: true,
-            report: &mut report,
-            checked_files: FxHashSet::default(),
-        };
-        let eager = scope.enclosing(self, CollationView::Eager);
-        let deferred = scope.enclosing(self, CollationView::Deferred);
-        let mut attaches = Vec::new();
-        for (call, name, region) in attach_calls(index) {
-            scope.attach(
-                self.environment(db),
-                vec![name.as_str()],
-                Some(call.range()),
-                |names| {
-                    attaches.push((call, region, names));
-                },
-            );
-        }
-        scope.complete.then_some(FilePackageScope {
+    ) -> bool {
+        let mut gate = Gate {
             db,
             file: self,
-            eager,
-            deferred,
-            attaches,
-        })
+            complete: true,
+            checked_packages: FxHashSet::default(),
+            checked_files: FxHashSet::default(),
+            checked_tails: Vec::new(),
+            reported: FxHashSet::default(),
+            report: &mut report,
+        };
+
+        let own = self.own_attaches(db, AttachView::Anywhere);
+        gate.attach_band(own.band_after_tail(db));
+
+        for view in [CollationView::Eager, CollationView::Deferred] {
+            gate.load_layers(self.cross_file_layers(db, view));
+            for site in self.inherited_layers(db, view) {
+                gate.layers(&site.layers);
+                for &tail in &site.outer_tails {
+                    gate.tail(tail);
+                }
+                for call in &site.calls {
+                    gate.layer_list(&call.enclosing);
+                    gate.layer_list(&call.attaches);
+                }
+            }
+            gate.contexts(view);
+        }
+        gate.complete
     }
 }
 
-struct ScopeBuilder<'db, 'a> {
+struct Gate<'db, 'a> {
     db: &'db dyn Db,
+    file: File,
     complete: bool,
+    /// An import check cannot stand in for an attach check. Only the latter
+    /// needs complete lazy data.
+    checked_packages: FxHashSet<(Package, bool)>,
     checked_files: FxHashSet<File>,
+    checked_tails: Vec<SearchPathTail>,
+    reported: FxHashSet<Package>,
     report: &'a mut dyn FnMut(Option<TextRange>, Package, &str),
 }
 
-impl<'db> ScopeBuilder<'db, '_> {
-    fn enclosing(&mut self, file: File, view: CollationView) -> Vec<Names<'db>> {
+impl Gate<'_, '_> {
+    fn load_layers(&mut self, context: &FileLoadLayers) {
+        self.complete &= !context.recovered_source_cycle();
+        self.layer_list(context.enclosing());
+        self.attach_band(&context.attaches());
+        self.tail(context.tail());
+    }
+
+    fn layers(&mut self, layers: &CrossFileLayers) {
+        self.layer_list(&layers.enclosing);
+        self.attach_band(&layers.attaches);
+        self.tail(layers.tail);
+    }
+
+    fn attach_band(&mut self, band: &AttachBand) {
+        self.complete &= band.is_complete();
+        self.layer_list(band.layers());
+    }
+
+    fn layer_list(&mut self, layers: &[ImportLayer]) {
+        for layer in layers {
+            self.layer(layer);
+        }
+    }
+
+    fn layer(&mut self, layer: &ImportLayer) {
         let db = self.db;
-        let mut names = Vec::new();
-        // A helper can run under multiple sourcing files (and environments).
-        // Union their names, but resolve each attach before merging contexts.
-        let mut pending = vec![file];
+        match layer {
+            ImportLayer::File(_) | ImportLayer::SourcingFile { .. } => {},
+            ImportLayer::Import(package) => self.package(*package, false),
+            ImportLayer::Package(package) => self.package(*package, true),
+            ImportLayer::From(importer) => {
+                for source in importer.imported_from(db).values() {
+                    match importer.dependency(db, source) {
+                        Some(package) => self.package(package, false),
+                        None => self.complete = false,
+                    }
+                }
+            },
+        }
+    }
+
+    /// Check namespace metadata and effects the resolver could not follow,
+    /// which the lowered layers cannot account for on their own. As in
+    /// [`File::inherited_layers()`], a fixed load order ends inheritance
+    /// from files that source the current file.
+    fn contexts(&mut self, view: CollationView) {
+        let db = self.db;
+        let mut pending = vec![self.file];
         let mut visited = FxHashSet::default();
         while let Some(target) = pending.pop() {
             if !visited.insert(target) {
                 continue;
             }
             let context = load_context(db, target, view);
-            self.loader(target, &context, &mut names);
-            if context.kind.fixes_load_order() {
-                continue;
+            if let LoadKind::Namespace(package) = context.kind {
+                self.namespace(package);
             }
-            for &parent in target.sourced_by(db) {
-                let (offsets, lazy) = sourcing_offsets(db, target, parent, view);
-                let positions = (!lazy && !offsets.is_empty()).then_some(offsets.as_slice());
-                let attaches = sourcing_attach_view(view, positions);
-                let index = parent.semantic_index(db);
-                let packages = attach_calls(index)
-                    .filter(|(call, _, region)| attaches.sees(index, call, region))
-                    .map(|(_, name, _)| name.as_str())
-                    .collect();
-                self.attach(parent.environment(db), packages, None, |layer| {
-                    names.push(layer)
-                });
-                pending.push(parent);
+            // Recovery drops predecessor attaches from this context's layers.
+            self.complete &= !target.cross_file_layers(db, view).recovered_source_cycle();
+            self.unfollowed_effects(target);
+            for member in context.environments.lookup_files() {
+                self.unfollowed_effects(member);
+            }
+            if !context.kind.fixes_load_order() {
+                pending.extend(target.sourced_by(db));
             }
         }
-        names
     }
 
-    /// Inspect the loader's named inputs before best-effort resolver lowering
-    /// drops the unresolved ones. Predecessor attaches run in the loader's
-    /// environment, while imports resolve in the owning package's environment.
-    fn loader(&mut self, file: File, context: &LoadContext, names: &mut Vec<Names<'db>>) {
+    fn namespace(&mut self, package: Package) {
         let db = self.db;
-        let env = context.kind.environment(db, file);
-        let mut packages = context.implicit_attaches.clone();
-        let mut tail = context.search_path.tail(env);
-        if let LoadKind::Namespace(pkg) = context.kind {
-            self.imports(pkg, names);
-            self.complete &= !workspace_data(db, pkg, true);
-            if let Some(depends) = pkg.depends(db) {
-                packages.extend(depends.iter().map(String::as_str));
-            } else {
+        let namespace = match package.read_namespace(db) {
+            Ok(Some(namespace)) => namespace,
+            Ok(None) => {
                 self.complete = false;
-            }
-            if is_testthat_file(file, pkg, db) {
-                tail = SearchPathTail::Default(env);
-            }
-        }
-        self.check_dynamic_attaches(file);
-        for other in context
-            .environments
-            .lookup_files()
-            .filter(|&other| other != file)
-        {
-            self.check_dynamic_attaches(other);
-            for name in other.attached_packages(db) {
-                packages.push(name.text(db));
-            }
-        }
-        self.tail(tail, &mut packages);
-        self.attach(env, packages, None, |layer| names.push(layer));
-    }
-
-    /// Source effects forward static attach names into the caller's index,
-    /// but cannot forward a name for a dynamic attach. Check each source
-    /// file at most once across both collation views, including cycles.
-    fn check_dynamic_attaches(&mut self, file: File) {
-        let db = self.db;
-        let mut pending = vec![file];
-        while let Some(file) = pending.pop() {
-            if self.checked_files.insert(file) {
-                self.complete &= !file.semantic_index(db).has_dynamic_attach();
-                pending.extend(file.source_targets(db));
-            }
-        }
-    }
-
-    fn imports(&mut self, pkg: Package, names: &mut Vec<Names<'db>>) {
-        let db = self.db;
-        let ns = match pkg.read_namespace(db) {
-            Ok(Some(ns)) => ns,
-            other => {
-                if let Err(message) = other {
-                    (self.report)(None, pkg, message);
-                }
+                return;
+            },
+            Err(message) => {
+                self.report_failure(package, message);
                 self.complete = false;
                 return;
             },
         };
-        self.complete &= !ns.has_conditional_imports;
-        for name in &ns.package_imports {
-            if let Some(source) = pkg.dependency(db, name) {
-                names.push(self.exports(source, false, None));
-            } else {
-                self.complete = false;
-            }
-        }
-        let imports = pkg.imported_from(db);
-        for name in imports.values() {
-            if let Some(source) = pkg.dependency(db, name) {
-                self.exports(source, false, None);
-            } else {
-                self.complete = false;
-            }
-        }
-        names.push(Names::From(imports));
+        // Lowering omits conditional imports and unresolved `import()`
+        // packages. Unresolved `importFrom()` packages still have a layer
+        // for `Gate::layer()` to check.
+        self.complete &= !namespace.has_conditional_imports &&
+            namespace
+                .package_imports
+                .iter()
+                .all(|name| package.dependency(db, name).is_some()) &&
+            !workspace_data(db, package, true);
     }
 
-    fn tail(&mut self, tail: SearchPathTail, attached: &mut Vec<&str>) {
+    /// Effects the resolver records nothing for, in `file` and the files it
+    /// sources, transitively:
+    ///
+    /// - A dynamic attach. Source effects forward static attach names into
+    ///   the caller's index, but have no name to forward for it.
+    /// - A dynamic `source()`, or a literal one whose path resolves to no
+    ///   workspace file (outside the workspace, or in a notebook cell, which
+    ///   has no anchor). The unread file's definitions and attaches are
+    ///   missing from lookup.
+    /// - Source-cycle recovery, which rebuilds the index without attaches and
+    ///   source sites.
+    ///
+    /// Check each file at most once across both collation views, including
+    /// cycles.
+    fn unfollowed_effects(&mut self, file: File) {
         let db = self.db;
-        let env = tail.environment();
-        self.complete &= env.library_readiness(db).libraries.is_some();
-        let packages: &[&str] = match tail {
+        let mut pending = vec![file];
+        while let Some(file) = pending.pop() {
+            if !self.checked_files.insert(file) {
+                continue;
+            }
+            let index = file.semantic_index(db);
+            self.complete &= !index.has_dynamic_attach() &&
+                !index.has_dynamic_source() &&
+                !index
+                    .diagnostics()
+                    .contains(&SemanticDiagnostic::SourceCycle) &&
+                file.source_sites(db)
+                    .iter()
+                    .all(|site| site.target().is_some());
+            pending.extend(file.source_targets(db));
+        }
+    }
+
+    /// [`SearchPathTail::layers()`] skips packages missing from the index.
+    /// A missing index entry does not establish that the package is absent.
+    fn tail(&mut self, tail: SearchPathTail) {
+        if self.checked_tails.contains(&tail) {
+            return;
+        }
+        self.checked_tails.push(tail);
+        let db = self.db;
+        let environment = tail.environment();
+        self.complete &= environment.library_readiness(db).libraries.is_some();
+        let names: &[&str] = match tail {
             SearchPathTail::Base(_) => &["base"],
             SearchPathTail::Default(_) => &DEFAULT_SEARCH_PATH_PACKAGES,
         };
-        for &name in packages {
-            if env.package_by_name(db, name).is_some() {
-                attached.push(name);
-            } else {
-                // R always has base. Other default packages need not be
-                // installed. Do not mistake an unindexed installation in
-                // this environment for an absent optional default.
-                self.complete &= name != "base" &&
-                    !env.status(db).library_roots().iter().any(|root| {
-                        root.path(db).as_path().is_some_and(|path| {
-                            path.join(name)
-                                .join("Meta/package.rds")
-                                .try_exists()
-                                .unwrap_or(true)
-                        })
-                    });
+        for &name in names {
+            if let Some(package) = environment.package_by_name(db, name) {
+                self.package(package, true);
+                continue;
             }
+            // `base` is required. For other defaults, disable warnings if
+            // an installation exists or the disk check fails.
+            self.complete &= name != "base" &&
+                !environment.status(db).library_roots().iter().any(|root| {
+                    root.path(db).as_path().is_some_and(|path| {
+                        path.join(name)
+                            .join("Meta/package.rds")
+                            .try_exists()
+                            .unwrap_or(true)
+                    })
+                });
         }
     }
 
-    fn attach(
-        &mut self,
-        env: Environment,
-        mut pending: Vec<&'db str>,
-        site: Option<TextRange>,
-        mut add: impl FnMut(Names<'db>),
-    ) {
-        let db = self.db;
-        let mut visited = FxHashSet::default();
-        while let Some(name) = pending.pop() {
-            if !visited.insert(name) {
-                continue;
-            }
-            let Some(pkg) = env.package_by_name(db, name) else {
-                self.complete = false;
-                continue;
-            };
-            add(self.exports(pkg, true, site));
-            let depends = pkg.depends(db).as_deref();
-            self.complete &= depends.is_some();
-            pending.extend(implied_attach_names(name, depends.unwrap_or_default()));
+    /// If `NAMESPACE` cannot enumerate exports, require an export list.
+    /// Package sources alone can miss bindings created at load time.
+    fn package(&mut self, package: Package, attached: bool) {
+        if !self.checked_packages.insert((package, attached)) {
+            return;
         }
-    }
-
-    fn exports(&mut self, pkg: Package, attached: bool, site: Option<TextRange>) -> Names<'db> {
         let db = self.db;
-        let namespace = match pkg.read_namespace(db) {
+        let namespace = match package.read_namespace(db) {
             Ok(namespace) => namespace.as_ref(),
             Err(message) => {
-                (self.report)(site, pkg, message);
+                self.report_failure(package, message);
                 None
             },
         };
-        let runtime = pkg.export_names(db);
-        let needs_runtime = pkg.name(db) == "base" ||
-            pkg.has_installed_export_patterns(db) ||
+        let needs_export_names = package.name(db) == "base" ||
+            package.has_installed_export_patterns(db) ||
             namespace.is_none_or(Namespace::has_export_patterns);
-        let data = if attached {
-            self.complete &= !workspace_data(db, pkg, false);
-            pkg.complete_lazy_data(db)
-        } else {
-            Some([].as_slice())
-        };
-        self.complete &=
-            !pkg.is_pending(db) && (!needs_runtime || runtime.is_some()) && data.is_some();
-        Names::Exports {
-            namespace,
-            runtime: runtime.unwrap_or_default(),
-            data: data.unwrap_or_default(),
+        if attached {
+            self.complete &=
+                !workspace_data(db, package, false) && package.complete_lazy_data(db).is_some();
         }
+        self.complete &=
+            !package.is_pending(db) && (!needs_export_names || package.export_names(db).is_some());
+    }
+
+    fn report_failure(&mut self, package: Package, message: &str) {
+        if self.reported.insert(package) {
+            let site = self.attach_site(package);
+            (self.report)(site, package, message);
+        }
+    }
+
+    /// The earliest attach site that reaches `package`, even if the call
+    /// names another package that attaches it indirectly.
+    ///
+    /// Each call is walked after the file's own tail only, not with the own
+    /// context's seed, which skips a repeat of an earlier attach. The user's
+    /// `library(p)` line is a more useful anchor for a broken `NAMESPACE`
+    /// than the installed file, even when the call is a no-op. The verdict
+    /// doesn't depend on the site: the band that attached the package first
+    /// still checks it.
+    fn attach_site(&self, package: Package) -> Option<TextRange> {
+        let db = self.db;
+        let environment = self.file.environment(db);
+        let attached = search_path_kind(db, self.file).attached_names();
+        let calls: Vec<_> = attach_calls(self.file.semantic_index(db)).collect();
+        calls
+            .into_iter()
+            .rev()
+            .find(|(_, name, _)| {
+                attach_closure(db, environment, attached, [name.as_str()])
+                    .packages
+                    .contains(&package)
+            })
+            .map(|(call, _, _)| call.range())
     }
 }
 

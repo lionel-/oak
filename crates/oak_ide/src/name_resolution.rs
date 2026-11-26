@@ -167,9 +167,11 @@ fn bare_resolution<'db>(db: &'db dyn Db, report: SupplierReport<'db>) -> NameRes
     }
 }
 
-/// Ignore lazy data in a callee lookup. The report already stops at the first
-/// entry for which [`oak_db::Supplier::stops()`] is true, and `base` fallback
-/// evidence is handled across alternatives by [`bare_resolution()`].
+/// Ignore lazy data and possible exports in a callee lookup. A possible
+/// export has neither a definition nor a definite documentation package.
+/// The report already stops at the first entry for which
+/// [`oak_db::Supplier::stops()`] is true, and `base` fallback evidence is
+/// handled across alternatives by [`bare_resolution()`].
 fn alternative_candidates<'a, 'db>(
     alternative: &'a SupplierAlternative<'db>,
 ) -> impl Iterator<Item = &'a SupplierEvidence<'db>> {
@@ -177,7 +179,12 @@ fn alternative_candidates<'a, 'db>(
         .suppliers
         .iter()
         .map(|supplier| &supplier.evidence)
-        .filter(|evidence| !matches!(evidence, SupplierEvidence::LazyData { .. }))
+        .filter(|evidence| {
+            !matches!(
+                evidence,
+                SupplierEvidence::LazyData { .. } | SupplierEvidence::PossibleExport { .. }
+            )
+        })
 }
 
 /// Package namespace definitions share an identity across files. Definitions
@@ -219,7 +226,9 @@ fn documenting_packages(
             SupplierEvidence::LazyData { package } | SupplierEvidence::Unindexed { package } => {
                 identities.push(SupplierIdentity::Package(*package));
             },
-            SupplierEvidence::PatternBlocker { .. } | SupplierEvidence::UnknownPackage { .. } => {
+            SupplierEvidence::PatternBlocker { .. } |
+            SupplierEvidence::UnknownPackage { .. } |
+            SupplierEvidence::PossibleExport { .. } => {
                 return None;
             },
         }

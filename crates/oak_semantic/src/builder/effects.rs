@@ -51,12 +51,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let source = handlers
             .source
             .and_then(|handler| handler.resolve(call, &mut ctx));
+        let dynamic_source = handlers.source.is_some() && source.is_none();
         let assign = handlers
             .assign
             .and_then(|handler| handler.resolve(EffectSite::Call(call), &mut ctx));
 
         let callee_imports = ctx.into_callee_imports();
         self.record_callee_imports(callee_imports);
+        self.scan.has_dynamic_source |= dynamic_source;
 
         let attach = attach.and_then(|target| match target {
             AttachTarget::Known(name) => Some(name),

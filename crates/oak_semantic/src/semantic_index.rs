@@ -85,6 +85,7 @@ pub struct SemanticIndex {
     // attachments or `source()` injections.
     semantic_calls: Vec<SemanticCall>,
     has_dynamic_attach: bool,
+    has_dynamic_source: bool,
 
     // Imported callees whose resolution influenced effect recognition or
     // static evaluation, including lookups that found no applicable handler.
@@ -246,6 +247,7 @@ impl SemanticIndex {
         >,
         semantic_calls: Vec<SemanticCall>,
         has_dynamic_attach: bool,
+        has_dynamic_source: bool,
         callee_dependencies: Vec<CalleeDependency>,
         namespace_accesses: Vec<NamespaceAccess>,
         diagnostics: Vec<SemanticDiagnostic>,
@@ -263,6 +265,7 @@ impl SemanticIndex {
             enclosing_snapshots,
             semantic_calls,
             has_dynamic_attach,
+            has_dynamic_source,
             callee_dependencies,
             namespace_accesses,
             diagnostics,
@@ -283,6 +286,12 @@ impl SemanticIndex {
     /// A recognized attach in this file has no definite static target.
     pub fn has_dynamic_attach(&self) -> bool {
         self.has_dynamic_attach
+    }
+
+    /// A recognized source call in this file has no static path (or a
+    /// dynamic `local`), so the index records no source site for it.
+    pub fn has_dynamic_source(&self) -> bool {
+        self.has_dynamic_source
     }
 
     pub fn scope(&self, id: ScopeId) -> &Scope {

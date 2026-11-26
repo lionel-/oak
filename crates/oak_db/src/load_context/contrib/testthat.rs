@@ -78,7 +78,7 @@ pub(crate) fn load_context(
 /// [`FileLoadLayers`](crate::file_imports::FileLoadLayers) relies on this:
 /// the files that load after a testthat file are its siblings, which share
 /// its environment.
-pub(crate) fn is_testthat_file(file: File, package: Package, db: &dyn SourceDb) -> bool {
+fn is_testthat_file(file: File, package: Package, db: &dyn SourceDb) -> bool {
     let Some(parent) = file.path(db).as_path().and_then(Utf8Path::parent) else {
         return false;
     };

@@ -84,9 +84,10 @@ pub(crate) struct AttachWalk {
     /// met them. What they would have attached in turn is unknown.
     pub unresolved: Vec<String>,
 
-    /// Attached packages whose `Depends` could not be read because their
-    /// `DESCRIPTION` is missing or unparseable. The walk treats them as having
-    /// no `Depends`, so the search path may lack packages they attach.
+    /// Packages the walk needed `Depends` for but could not read, because
+    /// their `DESCRIPTION` is missing or unparseable. They need not be
+    /// attached themselves. The walk proceeds without their `Depends`, so it
+    /// can miss further attachments.
     pub depends_unknown: Vec<Package>,
 }
 
