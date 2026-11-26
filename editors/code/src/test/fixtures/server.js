@@ -4,6 +4,7 @@
 // run it with `#!/usr/bin/env node`, so these tests need a Unix-like system.
 
 module.exports = function serve({ name, answerShutdown = true }) {
+	let configurationId;
 	let buffer = Buffer.alloc(0);
 
 	process.stdin.on("data", (chunk) => {
@@ -26,9 +27,21 @@ module.exports = function serve({ name, answerShutdown = true }) {
 	});
 
 	function handle(message) {
+		if (message.id === "configuration" && !message.method) {
+			respond(configurationId, message.result);
+			return;
+		}
 		switch (message.method) {
 			case "initialize":
 				respond(message.id, { capabilities: {}, serverInfo: { name } });
+				break;
+			case "test/configuration":
+				configurationId = message.id;
+				send({
+					id: "configuration",
+					method: "workspace/configuration",
+					params: message.params,
+				});
 				break;
 			case "shutdown":
 				if (answerShutdown) {
@@ -41,7 +54,11 @@ module.exports = function serve({ name, answerShutdown = true }) {
 	}
 
 	function respond(id, result) {
-		const body = JSON.stringify({ jsonrpc: "2.0", id, result });
+		send({ id, result });
+	}
+
+	function send(message) {
+		const body = JSON.stringify({ jsonrpc: "2.0", ...message });
 		process.stdout.write(
 			`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
 		);

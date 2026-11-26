@@ -1,8 +1,8 @@
 # Oak
 
-Oak is a language server for R that runs without an R session. It is intended to share the server core of the R language server in [Ark](https://github.com/posit-dev/ark), the R kernel, and to provide the language features that don't need the user's R session. It is for editors other than Positron.
+Oak shares [Ark](https://github.com/posit-dev/ark)'s R language server core. It runs in editors other than Positron without embedding R.
 
-Oak is in early development. The `oak` binary is a stub that answers `initialize` and serves no features yet.
+Oak provides navigation, static completions and diagnostics. Without an R executable, document and workspace features still work, but Oak can't resolve installed libraries and only checks syntax. It doesn't render help pages yet.
 
 ## Building
 
@@ -16,3 +16,19 @@ The server reads LSP messages on stdin, writes them on stdout, and logs to stder
 ## Documentation
 
 The documentation site in `docs/` explains how to try Oak in VS Code and Zed. Read [`docs/editor-vscode.qmd`](docs/editor-vscode.qmd) or [`docs/editor-zed.qmd`](docs/editor-zed.qmd), or preview the site with `quarto preview docs`.
+
+## Local release builds
+
+With `dist` 0.34.0 and the sibling Ark checkout, run `dist plan` to list the archives for macOS, Windows and Linux (arm64 and x86-64). Build on the target platform. For example, on an Apple Silicon Mac:
+
+```sh
+dist build --target aarch64-apple-darwin --artifacts=local
+(cd target/distrib && shasum -a 256 -c oak-aarch64-apple-darwin.tar.gz.sha256)
+smoke=$(mktemp -d)
+tar -xzf target/distrib/oak-aarch64-apple-darwin.tar.gz -C "$smoke"
+export OAK_TEST_BINARY="$smoke/oak-aarch64-apple-darwin/oak"
+cargo nextest run --locked -p oak -E 'test(test_stdio_without_r)'
+(cd editors/code && npm ci && npm run vsix:release -- "$OAK_TEST_BINARY")
+```
+
+The smoke test starts the extracted binary with no R on `PATH`. The packaging command writes a platform-specific VSIX under `editors/code/`, labelled with the target of the archive the binary came from. These commands neither tag nor publish anything.

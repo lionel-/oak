@@ -2,7 +2,7 @@
 title: "Zed"
 ---
 
-The Zed extension in `editors/zed/` registers the `oak` language server for R files and starts `oak language-server`. Oak provides no language features yet, so the extension is for checking that the server starts. It is a development extension: it isn't in Zed's extension registry, and it doesn't download an `oak` binary.
+The Zed extension in `editors/zed/` registers the `oak` language server for R files and starts `oak language-server`. It is a development extension: it isn't in Zed's extension registry, and it doesn't download an `oak` binary.
 
 Oak is not intended for Positron, where Ark, Positron's R kernel, already provides an R language server.
 
@@ -39,7 +39,7 @@ Do one of the following:
 
 While `languages.R.language_servers` is unset, Zed starts every R language server you have installed, including Oak. Once you set it, Zed starts only the servers it names, plus the others that a `"..."` entry stands for. If your settings already have a list without `"..."`, for example `["air"]` from Air's documentation, Oak doesn't start until you add `"oak"` to it.
 
-Zed's R extension starts its own language server for R files, `r_language_server`, backed by the [languageserver](https://github.com/REditorSupport/languageserver) R package. Oak provides no language features yet, so turning languageserver off loses its completions and help. Choose one of these:
+Zed's R extension starts its own language server for R files, `r_language_server`, backed by the [languageserver](https://github.com/REditorSupport/languageserver) R package. Oak offers static completions but doesn't render help pages yet. Choose one of these:
 
 - **Keep languageserver.** Leave `language_servers` unset, or name `"r_language_server"` in your list. If you also use [Air](https://posit-dev.github.io/air/), list `"air"` before `"r_language_server"`, for example `["oak", "air", "r_language_server", "..."]`. Air's documentation explains that otherwise Air doesn't get formatting requests.
 
@@ -65,6 +65,6 @@ If the server fails to start, for example because Zed can't find `oak`, `oak` do
 
 # Logs and restarts
 
-Zed shows the server's stderr in the language server logs from the point the server has finished starting. Lines the server writes while starting, such as `Initializing`, don't appear there. To change how much the server logs, set `OAK_LOG` through `lsp.oak.binary.env`, for example `"env": { "OAK_LOG": "trace" }`.
+Zed shows the server's stderr in the language server logs from the point the server has finished starting. Lines the server writes while starting, such as the R executable path, don't appear there. To change how much the server logs, set `OAK_LOG` through `lsp.oak.binary.env`, for example `"env": { "OAK_LOG": "trace" }`.
 
 After rebuilding `oak` or changing `lsp.oak` settings, focus an R file and run the command `editor: restart language server`, so Zed starts the new binary with the new settings. The command acts on the servers of the focused file, so running it from the language server logs does nothing. On Windows, Cargo can't replace `oak.exe` while the server is running, so focus an R file and run `editor: stop language server` before rebuilding.

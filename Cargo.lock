@@ -1539,14 +1539,24 @@ dependencies = [
 name = "oak"
 version = "0.1.0"
 dependencies = [
+ "aether_lsp_utils",
+ "aether_r_process",
  "anyhow",
  "clap",
  "env_logger",
  "log",
+ "oak_completion",
+ "oak_db",
+ "oak_lsp",
+ "oak_scan",
  "serde_json",
  "stdext",
+ "tempfile",
  "tokio",
  "tower-lsp-server",
+ "url",
+ "which",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3141,6 +3151,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f5f280bbb2b287bc8e7de7e3852945a0ff50d1bbcb5ed42b6c7a568c546df171"
 dependencies = [
  "rustls-pki-types",
+]
+
+[[package]]
+name = "which"
+version = "8.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bae2f2b2b816647a1cab1acc91f5bd20812d53cb344382635ec2181940c8034f"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

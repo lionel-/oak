@@ -8,7 +8,7 @@ export function activate(context: vscode.ExtensionContext) {
 	const channel = vscode.window.createOutputChannel("Oak Language Server", {
 		log: true,
 	});
-	lsp = new Lsp(channel);
+	lsp = new Lsp(channel, context.asAbsolutePath("bin"));
 
 	context.subscriptions.push(
 		channel,

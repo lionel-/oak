@@ -21,7 +21,10 @@ export class Lsp {
 	private client: lc.LanguageClient | undefined;
 	private queue: Promise<void> = Promise.resolve();
 
-	constructor(private readonly channel: vscode.LogOutputChannel) {}
+	constructor(
+		private readonly channel: vscode.LogOutputChannel,
+		private readonly binDir: string,
+	) {}
 
 	/**
 	 * The client from the last successful start, until `stop()` or
@@ -68,6 +71,7 @@ export class Lsp {
 		const config = vscode.workspace.getConfiguration("oak");
 		const executable = await resolveExecutable(
 			config.get<string | null>("executablePath"),
+			this.binDir,
 			this.channel,
 		);
 
@@ -88,6 +92,40 @@ export class Lsp {
 				{ language: "r", scheme: "untitled" },
 			],
 			outputChannel: this.channel,
+			middleware: {
+				workspace: {
+					// The default handler scopes settings by `scopeUri` only, so it
+					// misses language overrides such as `"[r]": { "editor.tabSize": 4 }`.
+					// Reading `editor.*` through the open R document applies them.
+					configuration: async (params, token, next) => {
+						const values = await next(params, token);
+						if (!Array.isArray(values)) {
+							return values;
+						}
+						for (const [
+							index,
+							{ scopeUri, section },
+						] of params.items.entries()) {
+							if (!scopeUri || !section?.startsWith("editor.")) {
+								continue;
+							}
+							const document =
+								vscode.workspace.textDocuments.find(
+									(doc) =>
+										doc.uri.toString() ===
+										vscode.Uri.parse(scopeUri).toString(),
+								);
+							if (document?.languageId === "r") {
+								values[index] =
+									vscode.workspace
+										.getConfiguration(undefined, document)
+										.get(section) ?? null;
+							}
+						}
+						return values;
+					},
+				},
+			},
 		};
 
 		const client = new lc.LanguageClient(

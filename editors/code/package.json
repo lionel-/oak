@@ -21,11 +21,8 @@
 	"main": "./dist/extension.js",
 	"capabilities": {
 		"untrustedWorkspaces": {
-			"supported": "limited",
-			"description": "In untrusted workspaces, `oak.executablePath` is read from user settings only.",
-			"restrictedConfigurations": [
-				"oak.executablePath"
-			]
+			"supported": false,
+			"description": "Oak resolves library paths by starting R with workspace startup files."
 		}
 	},
 	"contributes": {
@@ -34,7 +31,7 @@
 			"properties": {
 				"oak.executablePath": {
 					"default": null,
-					"markdownDescription": "Path to the `oak` executable. When unset, the extension looks for `oak` on the `PATH`. The extension does not bundle an executable.",
+					"markdownDescription": "Path to the `oak` executable. When unset, the extension uses its bundled binary, or looks for `oak` on the `PATH` in a development build.",
 					"scope": "window",
 					"type": "string"
 				},
@@ -50,6 +47,18 @@
 					],
 					"scope": "application",
 					"type": "string"
+				},
+				"oak.sourceFetching.enabled": {
+					"default": true,
+					"markdownDescription": "Recover the R sources of installed packages so navigation, completions and diagnostics can see inside them. Oak reads source references kept by the installation when it can, and otherwise downloads package sources from CRAN and base R sources from GitHub. Set to `false` to stay offline. The `OAK_SOURCE_FETCHING_ENABLED` environment variable overrides this setting.",
+					"scope": "window",
+					"type": "boolean"
+				},
+				"oak.diagnostics.experimental.enabled": {
+					"default": false,
+					"markdownDescription": "Also report experimental diagnostics, such as ambiguous attach order or calls to uninstalled packages.",
+					"scope": "window",
+					"type": "boolean"
 				}
 			}
 		},
@@ -71,7 +80,8 @@
 		"lint": "biome check",
 		"format": "biome check --write --linter-enabled=false",
 		"pretest": "npm run compile && cargo build --manifest-path ../../Cargo.toml --package oak",
-		"test": "vscode-test"
+		"test": "vscode-test",
+		"vsix:release": "npm run package && node package-release.mjs"
 	},
 	"dependencies": {
 		"vscode-languageclient": "^11.0.0",

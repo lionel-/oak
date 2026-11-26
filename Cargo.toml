@@ -49,6 +49,7 @@ memchr = "2.7.4"
 mutatis = { version = "0.5.4", features = ["check"] }
 nix = { version = "0.31", features = ["fs", "poll", "process", "signal"] }
 oak_cache = { path = "crates/oak_cache" }
+oak_completion = { path = "crates/oak_completion" }
 oak_core = { path = "crates/oak_core" }
 oak_db = { path = "crates/oak_db" }
 oak_ide = { path = "crates/oak_ide" }
@@ -93,7 +94,12 @@ ureq = "3.3.0"
 url = "2.5.8"
 uuid = { version = "1.23.1", features = ["v4"] }
 walkdir = "2"
-windows-sys = "0.61.2"
+which = "8"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Registry"] }
 yaml-rust2 = "0.13"
 zed_extension_api = "0.7.0"
 zstd = "0.14"
+
+[profile.dist]
+inherits = "release"
+lto = "thin"

@@ -4,9 +4,9 @@ This file provides guidance to LLM agents and contributors working in this repos
 
 ## Project Overview
 
-Oak is a standalone language server for R. It is intended to use the same server core and request handlers as the language server inside [Ark](https://github.com/posit-dev/ark), the R kernel, but without an R session.
+Oak is a standalone language server for R. It uses the same server core and request handlers as the language server inside [Ark](https://github.com/posit-dev/ark), the R kernel, but without an R session.
 
-The `oak` binary serves LSP over stdio (`oak language-server`) and logs to stderr. It is currently a stub that answers `initialize` with no capabilities.
+The `oak` binary serves LSP over stdio (`oak language-server`) and logs to stderr. It runs `oak_lsp` with static completions from `oak_completion`.
 
 ## Relationship with Ark
 
@@ -18,7 +18,7 @@ Oak's repository holds the server code shared with Ark: the LSP core (`oak_lsp`)
 
 - **`oak_help` runs R in subprocesses.** It renders help in separate R processes through `aether_r_process`. The "No R" rule forbids embedding R, not running it in a subprocess.
 
-- **No second server core.** The stub's service is to be replaced by the shared core in `oak_lsp`. Don't add request handling or server infrastructure to it.
+- **No second server core.** `oak language-server` runs the shared core in `oak_lsp` and supplies only host specifics through `oak_lsp::handlers::Handlers`. Request handling and server infrastructure belong in `oak_lsp`.
 
 ### Broad `oak_db` accessors
 
@@ -39,7 +39,7 @@ The nightly toolchain is needed for formatting because `.rustfmt.toml` uses nigh
 
 ### VS Code extension
 
-The VS Code extension in `editors/code/` is a development build for trying Oak, not a published extension. It is written in TypeScript and bundled with esbuild.
+The VS Code extension in `editors/code/` is a development build for trying Oak, not a published extension. It runs only in trusted workspaces. Set `oak.executablePath` to override the bundled server; development builds without a bundle search `PATH`. The extension is written in TypeScript and bundled with esbuild.
 
 Run these commands from `editors/code/`.
 
@@ -48,7 +48,8 @@ npm ci
 npm run compile    # type check and bundle
 npm run lint       # check with Biome
 npm test           # builds `oak`, then runs the tests in a downloaded VS Code
-npm run vsix       # build a local `.vsix` package
+npm run vsix       # build a local development VSIX
+npm run vsix:release -- /path/to/native/oak   # bundle the release server
 ```
 
 ### Zed extension

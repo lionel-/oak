@@ -1,14 +1,16 @@
 import * as fs from "node:fs";
+import * as path from "node:path";
 
 import * as vscode from "vscode";
 import which from "which";
 
 /**
- * Uses `oak.executablePath` when set, or looks for `oak` on the `PATH` when
- * unset. The extension does not bundle an executable.
+ * A configured executable overrides the bundled one. Development builds
+ * without a bundle use the PATH.
  */
 export async function resolveExecutable(
 	executablePath: string | null | undefined,
+	binDir: string,
 	channel: vscode.LogOutputChannel,
 ): Promise<string> {
 	if (executablePath) {
@@ -19,6 +21,15 @@ export async function resolveExecutable(
 		}
 		channel.info(`Using \`oak.executablePath\`: ${executablePath}`);
 		return executablePath;
+	}
+
+	const bundled = path.join(
+		binDir,
+		process.platform === "win32" ? "oak.exe" : "oak",
+	);
+	if (fs.existsSync(bundled)) {
+		channel.info(`Using bundled Oak: ${bundled}`);
+		return bundled;
 	}
 
 	const found = await which("oak", { nothrow: true });

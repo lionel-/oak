@@ -2,9 +2,9 @@
 title: "Oak"
 ---
 
-Oak is a language server for R that runs without an R session. It is intended to share the server core of the R language server in [Ark](https://github.com/posit-dev/ark), the R kernel that powers Positron, and to provide the language features that don't need the user's R session. It is for editors other than Positron.
+Oak shares [Ark](https://github.com/posit-dev/ark)'s R language server core. It runs in editors other than Positron without embedding R.
 
-Oak is in early development. The `oak` binary is a stub: it answers the editor's `initialize` request but provides no language features yet.
+Oak provides navigation, static completions and diagnostics. Without an R executable, document and workspace features still work, but Oak can't resolve installed libraries and only checks syntax. It doesn't render help pages yet.
 
 To try Oak in an editor, build it as described in [Building Oak](#building-oak), then read the [editors guide](editors.qmd).
 
@@ -21,3 +21,5 @@ Use rustup rather than Rust installed another way, for example through Homebrew.
 This puts the binary at `target/debug/oak`, or `target\debug\oak.exe` on Windows. When an editor setting asks for the path to `oak`, give the absolute path to this file, including the `.exe` extension on Windows. In a JSON settings file, write a Windows path with forward slashes or doubled backslashes, for example `C:/src/oak/target/debug/oak.exe`.
 
 The editor extensions start the binary as `oak language-server`, which exchanges Language Server Protocol messages with the editor through standard input and output, and writes logs to standard error. Set the `OAK_LOG` environment variable to an [`env_logger`](https://docs.rs/env_logger) filter, for example `OAK_LOG=trace`, to change how much it logs.
+
+For library resolution, Oak looks for R under `R_HOME`, then in the Windows registry (where the CRAN installer records the default installation), then on `PATH`, then in standard install locations: `/Library/Frameworks/R.framework`, `/opt/homebrew/bin` and `/usr/local/bin` on macOS, and `/opt/R/current`, `/usr/bin` and `/usr/local/bin` on Linux. The server log names the R it uses. To select an executable explicitly, start `oak language-server --r-executable /absolute/path/to/R`. Resolution starts R in the project's directory and can run its startup files. Open only projects you trust.

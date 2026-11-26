@@ -35,6 +35,47 @@ suite("Oak extension", () => {
 		assert.strictEqual(serverName(), "oak");
 	});
 
+	test("answers workspace/configuration with the open document's R settings", async () => {
+		const document = vscode.window.activeTextEditor?.document;
+		assert.ok(document);
+		const config = vscode.workspace.getConfiguration("editor", document);
+		const section = "tabSize";
+		const previous = config.inspect<number>(section)?.globalLanguageValue;
+		const global = vscode.workspace
+			.getConfiguration("editor", document.uri)
+			.get<number>(section);
+		const tabSize = global === 7 ? 8 : 7;
+		try {
+			await config.update(
+				section,
+				tabSize,
+				vscode.ConfigurationTarget.Global,
+				true,
+			);
+			await setExecutablePath(fixture("fixture-server"));
+			const values = await lsp
+				.getClient()
+				?.sendRequest("test/configuration", {
+					items: [
+						{
+							section: "editor.tabSize",
+							scopeUri: document.uri.toString(),
+						},
+						{ section: "editor.tabSize" },
+					],
+				});
+			assert.deepStrictEqual(values, [tabSize, global]);
+		} finally {
+			await config.update(
+				section,
+				previous,
+				vscode.ConfigurationTarget.Global,
+				true,
+			);
+			await setExecutablePath(undefined);
+		}
+	});
+
 	test("restarts with `oak.executablePath` when it changes", async () => {
 		await setExecutablePath(fixture("fixture-server"));
 		assert.strictEqual(serverName(), "fixture-server");

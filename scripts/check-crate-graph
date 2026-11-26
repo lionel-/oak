@@ -17,6 +17,8 @@ tree_args=(--workspace --all-features --target all -e all)
 
 cd "$(dirname "$0")/.."
 
+status=0
+
 packages=$(cargo tree "${tree_args[@]}" --prefix none --format '{p}' | awk '{ print $1 }' | sort -u)
 
 found=()
@@ -28,11 +30,23 @@ done
 
 if [ ${#found[@]} -eq 0 ]; then
   echo "Crate graph is free of ${forbidden[*]}"
-  exit 0
+else
+  for crate in "${found[@]}"; do
+    echo "error: \`$crate\` is in the dependency graph:" >&2
+    cargo tree "${tree_args[@]}" --invert "$crate" >&2
+  done
+  status=1
 fi
 
-for crate in "${found[@]}"; do
-  echo "error: \`$crate\` is in the dependency graph:" >&2
-  cargo tree "${tree_args[@]}" --invert "$crate" >&2
+# `oak_lsp/testing` registers panic-injection requests. Check that the
+# R-free graph above actually exercises it, but the shipped server never does.
+for edges in normal,build,dev normal,build; do
+  features=$(cargo tree --locked -p oak --target all -e "$edges" --prefix none --format '{p}|{f}' | awk -F'|' '$1 ~ /^oak_lsp v/ {print $2}')
+  if grep -Eq '(^|,)testing(,| |$)' <<<"$features"; then
+    [[ "$edges" == *,dev ]] || { echo 'error: oak_lsp/testing in production graph' >&2; status=1; }
+  else
+    [[ "$edges" != *,dev ]] || { echo 'error: oak_lsp/testing missing in test graph' >&2; status=1; }
+  fi
 done
-exit 1
+
+exit $status

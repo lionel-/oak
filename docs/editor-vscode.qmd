@@ -2,7 +2,7 @@
 title: "VS Code"
 ---
 
-The VS Code extension in `editors/code/` starts `oak language-server` for R files. Oak provides no language features yet, so the extension is for checking that the server starts. It is a development build: it isn't on the VS Code Marketplace or Open VSX, and it doesn't bundle an `oak` binary.
+The VS Code extension in `editors/code/` starts `oak language-server` for R files. It isn't published on the VS Code Marketplace or Open VSX.
 
 Oak is not intended for Positron, where Ark, Positron's R kernel, already provides an R language server.
 
@@ -12,11 +12,11 @@ Build `oak` first (see [Building Oak](index.qmd#building-oak)). You also need [N
 
 - **From source.** Open `editors/code/` in VS Code, run `npm ci` in that directory, and start the "Run Extension" launch configuration (press F5, or pick it in the Run and Debug view). This opens a second VS Code window, the Extension Development Host, with the extension loaded.
 
-- **As a package.** Run `npm ci && npm run vsix` in `editors/code/`, then install the resulting `.vsix` file with the command `Extensions: Install from VSIX...`.
+- **As a package.** Install a locally built VSIX with `Extensions: Install from VSIX...`. A platform-specific release VSIX includes the server. The development VSIX (`npm ci && npm run vsix` in `editors/code/`) needs a separate executable.
 
 # Finding `oak`
 
-When `oak.executablePath` is set, the extension starts that executable. Otherwise, it looks for `oak` on the `PATH`, the list of directories searched for executables. To use the binary you built, do one of the following:
+When `oak.executablePath` is set, the extension starts that executable. Otherwise, it starts the bundled server, or searches `PATH` when running without a bundle. To use the binary you built, do one of the following:
 
 - Add `target/debug` from your Oak checkout to the `PATH` in your shell configuration, then quit and reopen VS Code so it picks up the new `PATH`. If you start VS Code from a terminal, open a new terminal first. On Windows, VS Code doesn't read your shell configuration, so add the directory to the `Path` user environment variable instead.
 
@@ -28,11 +28,18 @@ When `oak.executablePath` is set, the extension starts that executable. Otherwis
   }
   ```
 
-VS Code ignores `oak.executablePath` in the settings of a workspace you haven't trusted, and in the per-folder settings of a workspace with several folders. User settings always work.
+The extension doesn't run in untrusted workspaces because R can run project startup files during library resolution.
+
+# Settings
+
+- `oak.sourceFetching.enabled` (default `true`): recover the R sources of installed packages. Oak reads source references kept by the installation when it can, and otherwise downloads package sources from CRAN and base R sources from GitHub. Set it to `false` to stay offline. The `OAK_SOURCE_FETCHING_ENABLED` environment variable overrides it.
+- `oak.diagnostics.experimental.enabled` (default `false`): also report experimental diagnostics.
+
+The server picks up changes to both settings without a restart.
 
 # Checking that it runs
 
-The extension starts the server when you open an R file. If you installed from source, open the R file in the Extension Development Host window. Then open the Output view (View > Output), pick "Oak Language Server" from its list, and look for an `Initializing` line in the log. The server writes this line at the `info` level, so it doesn't appear when `oak.logLevel` or `OAK_LOG` is set to `warn` or `error`.
+The extension starts the server when you open an R file. If you installed from source, open the R file in the Extension Development Host window. Then open the Output view (View > Output), pick "Oak Language Server" from its list, and look for the line reporting whether Oak found R. The server writes this line at the `info` level, so it doesn't appear when `oak.logLevel` or `OAK_LOG` is set to `warn` or `error`.
 
 VS Code labels every line the server writes with `[error]`, whatever its level. The server's own level, such as `INFO`, follows the label.
 

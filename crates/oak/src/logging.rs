@@ -1,6 +1,7 @@
 use std::backtrace::Backtrace;
 
 use env_logger::Env;
+use stdext::panic::recovers_panic;
 use stdext::panic_message;
 
 /// Logs to stderr, filtered by `OAK_LOG` (an `env_logger` filter such as
@@ -23,5 +24,8 @@ pub(crate) fn init() {
             .unwrap_or_default();
         let backtrace = Backtrace::force_capture();
         log::error!("Panic at {location}: {message}\n{backtrace}");
+        if !recovers_panic() {
+            std::process::abort();
+        }
     }));
 }
