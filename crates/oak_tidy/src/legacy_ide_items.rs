@@ -17,6 +17,10 @@
 //! local name bound to a `legacy_ide` path, renamed or not, binds an allowed
 //! item, so paths written through local names need no alias resolution.
 //!
+//! Inside macro bodies and arguments, use an item imported outside the macro.
+//! `syn` exposes macro contents as tokens, so the check rejects any
+//! `legacy_ide` identifier there.
+//!
 //! This is a syntax check. It does not resolve types or follow method calls
 //! on returned values. Review allowed APIs to ensure they do not expose
 //! tree-sitter types through signatures, public fields, or associated items.
@@ -24,9 +28,7 @@
 use std::fs;
 use std::path::Path;
 
-use proc_macro2::Delimiter;
 use proc_macro2::Ident;
-use proc_macro2::Spacing;
 use proc_macro2::TokenStream;
 use proc_macro2::TokenTree;
 use syn::visit;
@@ -199,64 +201,18 @@ impl PathVisitor {
         }
     }
 
-    /// `syn` leaves macro arguments as tokens, so AST traversal alone misses
-    /// `legacy_ide` paths inside macros such as `assert!()` or the body of a
-    /// `macro_rules!`.
     fn check_tokens(&mut self, tokens: TokenStream) {
-        let tokens: Vec<TokenTree> = tokens.into_iter().collect();
-
-        let mut index = 0;
-        while index < tokens.len() {
-            match &tokens[index] {
-                TokenTree::Group(group) => {
-                    self.check_tokens(group.stream());
-                    index += 1;
+        for token in tokens {
+            match token {
+                TokenTree::Group(group) => self.check_tokens(group.stream()),
+                TokenTree::Ident(ident) if ident_name(&ident) == LEGACY_CRATE => {
+                    self.violations.push(
+                        "`legacy_ide` in a macro (import the item outside the macro)".to_string(),
+                    );
                 },
-                TokenTree::Ident(_) => index = self.check_token_path(&tokens, index),
-                TokenTree::Punct(_) | TokenTree::Literal(_) => index += 1,
+                _ => {},
             }
         }
-    }
-
-    /// Checks the path starting at `tokens[start]` and returns the index after
-    /// it.
-    ///
-    /// A `legacy_ide` path followed by `::{...}` is a grouped import. Its
-    /// prefix alone would read as a module path, so the whole tree is parsed
-    /// as a `UseTree` and its leaves are checked instead.
-    fn check_token_path(&mut self, tokens: &[TokenTree], start: usize) -> usize {
-        let TokenTree::Ident(first) = &tokens[start] else {
-            return start + 1;
-        };
-        let mut segments = vec![ident_name(first)];
-        let mut index = start + 1;
-
-        while is_path_sep(tokens, index) {
-            match tokens.get(index + 2) {
-                Some(TokenTree::Ident(next)) => {
-                    segments.push(ident_name(next));
-                    index += 3;
-                },
-                Some(TokenTree::Group(group))
-                    if group.delimiter() == Delimiter::Brace && segments[0] == LEGACY_CRATE =>
-                {
-                    let end = index + 3;
-                    let use_tokens: TokenStream = tokens[start..end].iter().cloned().collect();
-                    match syn::parse2::<UseTree>(use_tokens) {
-                        Ok(tree) => self.check_use(&tree, &mut Vec::new()),
-                        Err(_) => self.violations.push(format!(
-                            "`{}::{{...}}` in a macro (can't be checked)",
-                            segments.join("::")
-                        )),
-                    }
-                    return end;
-                },
-                _ => break,
-            }
-        }
-
-        self.check_path(&segments);
-        index
     }
 }
 
@@ -268,14 +224,6 @@ fn use_leaf_path(prefix: &[String], ident: &Ident) -> Vec<String> {
         path.push(name);
     }
     path
-}
-
-fn is_path_sep(tokens: &[TokenTree], index: usize) -> bool {
-    matches!(
-        (tokens.get(index), tokens.get(index + 1)),
-        (Some(TokenTree::Punct(first)), Some(TokenTree::Punct(second)))
-            if first.as_char() == ':' && first.spacing() == Spacing::Joint && second.as_char() == ':'
-    )
 }
 
 impl<'ast> Visit<'ast> for PathVisitor {

@@ -97,52 +97,34 @@ use r#legacy_ide::db::FileLegacyExt;
 
 fn f() {
     r#legacy_ide::coordinates::get_line();
-    assert!(r#legacy_ide::treesitter::NodeType::Comment == x);
 }
 ";
     assert_eq!(check(source), vec![
         "src/foo.rs: `legacy_ide::coordinates::get_line`",
         "src/foo.rs: `legacy_ide::db::FileLegacyExt`",
-        "src/foo.rs: `legacy_ide::treesitter::NodeType::Comment`",
     ]);
 }
 
 #[test]
-fn rejects_unlisted_path_in_macro() {
+fn rejects_legacy_ide_identifiers_in_macros() {
+    for source in [
+        "macro_rules! m { () => { use ::legacy_ide::coordinates; }; }",
+        "macro_rules! m { () => { use legacy_ide::indent::IndentStyle::*; }; }",
+        "m!(r#legacy_ide::indent::IndentStyle);",
+    ] {
+        assert_eq!(check(source), vec![
+            "src/foo.rs: `legacy_ide` in a macro (import the item outside the macro)"
+        ]);
+    }
+}
+
+#[test]
+fn allows_imported_items_in_macros() {
     let source = "\
-fn f() {
-    assert!(::legacy_ide::treesitter::NodeType::Comment == x);
-}
+use legacy_ide::indent::IndentStyle;
+m!(IndentStyle, \"legacy_ide\");
 ";
-    assert_eq!(check(source), vec![
-        "src/foo.rs: `legacy_ide::treesitter::NodeType::Comment`"
-    ]);
-}
-
-#[test]
-fn checks_imports_in_macro() {
-    let source = "\
-macro_rules! m {
-    () => {
-        use legacy_ide::db::{FileLegacyExt as _};
-        use legacy_ide::{indent::{IndentStyle, IndentationConfig}, symbols};
-        use legacy_ide::coordinates;
-    };
-}
-";
-    assert_eq!(check(source), vec![
-        "src/foo.rs: `legacy_ide::coordinates`",
-        "src/foo.rs: `legacy_ide::db::FileLegacyExt`",
-        "src/foo.rs: `legacy_ide::symbols`",
-    ]);
-}
-
-#[test]
-fn rejects_unparseable_group_in_macro() {
-    let source = "m!(legacy_ide::db::{FileLegacyExt +});";
-    assert_eq!(check(source), vec![
-        "src/foo.rs: `legacy_ide::db::{...}` in a macro (can't be checked)"
-    ]);
+    assert!(check(source).is_empty());
 }
 
 #[test]
