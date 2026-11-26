@@ -280,7 +280,7 @@ mod with_r {
 
     use super::*;
 
-    const SCRIPT: &str = "fixpkg::fixture_fun()\n";
+    const SCRIPT: &str = "fixpkg::fixture_fun()\nmean(1)\noakmissingfixture::foo\n";
 
     /// Oak started with a real R resolves the project's library through its
     /// `.Rprofile`, and the client's `oak.sourceFetching.enabled` decides
@@ -312,6 +312,21 @@ mod with_r {
 
         let definition = session.wait_for_settled_definition();
         assert_eq!(definition, Value::Null);
+        // The missing package confirms library diagnostics ran for this document.
+        loop {
+            if session.server.diagnostics.iter().any(|params| {
+                params["uri"] == session.uri &&
+                    params["version"] == 1 &&
+                    params["diagnostics"].as_array().is_some_and(|items| {
+                        items.len() == 1 &&
+                            items[0]["message"] ==
+                                "Package 'oakmissingfixture' is not installed."
+                    })
+            }) {
+                break;
+            }
+            session.server.receive();
+        }
         assert_eq!(
             cached_r_files(session.cache_home.path()),
             Vec::<PathBuf>::new()

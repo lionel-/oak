@@ -2,6 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+use oak_db::DbInputs;
 use oak_db::OakDatabase;
 use oak_lsp::backend::LspResponse;
 use oak_lsp::backend::RequestResponse;
@@ -80,13 +81,18 @@ async fn test_namespace_completion_uses_documents_environment() {
 }
 
 #[tokio::test]
-#[ignore = "`base` binds only names from its source files, so `mean` is flagged until base export names arrive as host-supplied facts"]
+#[ignore = "requires Oak's unknown-symbol diagnostic: the legacy check skips hosts without session scopes"]
 async fn test_resolved_library_enables_semantic_diagnostics() {
     let library = tempfile::tempdir().unwrap();
     write_package(library.path(), "envfixture", "known");
     write_package(library.path(), "base", "mean");
     let mut db = OakDatabase::new();
     db.set_library_paths(&[library.path().to_owned()]);
+    let base = db
+        .default_environment()
+        .package_by_name(&db, "base")
+        .unwrap();
+    base.set_export_names(&mut db, Some(vec![String::from("mean")]));
     let mut session = LspHarness::new(db).start_with_handlers(Oak, &[]).await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("script.R");
