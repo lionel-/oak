@@ -1007,12 +1007,16 @@ fn test_imports_at_covers_the_same_layers_as_the_per_sourcing_file_view() {
     db.workspace_roots().set_roots(&mut db).to(vec![root]);
 
     let offset = TextSize::from(0);
-    let contexts = helpers.imports_by_sourcing_file_at(&db, offset);
+    let contexts = helpers.sourcing_alternatives_at(&db, offset);
     assert_eq!(contexts.len(), 2);
 
     let flat = helpers.imports_at(&db, offset);
     let mut grouped = helpers.loader_fallback_at(&db, offset);
-    grouped.extend(contexts.into_iter().flatten());
+    grouped.extend(
+        contexts
+            .into_iter()
+            .flat_map(|(_, layers)| layers.into_iter().map(|(layer, _)| layer)),
+    );
     assert_eq!(layer_keys(&db, &flat), layer_keys(&db, &grouped));
 }
 

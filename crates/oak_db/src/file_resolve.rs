@@ -27,7 +27,7 @@ pub struct SupplierReport<'db> {
     /// file at its load position.
     pub prefix: Vec<Definition<'db>>,
     /// The file's own fallback context, unless the loader environments
-    /// definitely bind the name, then one alternative per sourcing file unless
+    /// definitely bind the name, then the inherited sourcing alternatives unless
     /// the file itself definitely binds the name. The contexts match those
     /// walked by [`File::resolve_at()`].
     pub alternatives: Vec<SupplierAlternative<'db>>,
@@ -55,8 +55,7 @@ pub struct SupplierAlternative<'db> {
 pub struct Supplier<'db> {
     pub evidence: SupplierEvidence<'db>,
     /// Whether the report treats this evidence as unconditional. False for
-    /// conditional file bindings and layers marked partial across merged
-    /// `source()` calls. A definite pattern blocker can still leave the
+    /// conditional bindings and direct layers of function-body sourcing calls. A definite pattern blocker can still leave the
     /// existence of a binding unknown.
     pub definite: bool,
 }
@@ -216,9 +215,8 @@ impl<'db> File {
     /// Unlike [`File::resolve_at()`], this reports evidence without a
     /// definition. Explicit exports, matching export patterns without sources,
     /// and imports from unknown packages can stop an alternative's walk
-    /// ([`Supplier::stops()`]). Layers marked partial across merged `source()`
-    /// calls do not stop it, so later suppliers remain candidates.
-    /// Definition lookup instead treats merged layers as visible at every call.
+    /// ([`Supplier::stops()`]). Direct layers of a function-body sourcing call can contribute
+    /// candidates without stopping lookup.
     ///
     /// Not tracked, like [`File::resolve_at()`], to avoid caching each offset.
     pub fn suppliers_at(self, db: &'db dyn Db, offset: TextSize) -> Option<SupplierReport<'db>> {
@@ -281,12 +279,14 @@ impl<'db> File {
             resolve_import_layers(db, &self.loader_fallback_at(db, offset), name, lookup);
         }
         if !own_bound {
-            resolve_per_sourcing_file(
-                db,
-                &self.imports_by_sourcing_file_at(db, offset),
-                name,
-                lookup,
-            );
+            for (_, layers) in self.sourcing_alternatives_at(db, offset) {
+                resolve_visible_layers(
+                    db,
+                    layers.iter().map(|(layer, certain)| (layer, *certain)),
+                    name,
+                    lookup,
+                );
+            }
         }
     }
 
@@ -568,7 +568,16 @@ fn resolve_import_layers<'db>(
     name: Name<'db>,
     lookup: &mut Lookup<'db>,
 ) -> bool {
-    for layer in layers {
+    resolve_visible_layers(db, layers.iter().map(|layer| (layer, true)), name, lookup)
+}
+
+fn resolve_visible_layers<'a, 'db>(
+    db: &'db dyn Db,
+    layers: impl IntoIterator<Item = (&'a ImportLayer, bool)>,
+    name: Name<'db>,
+    lookup: &mut Lookup<'db>,
+) -> bool {
+    for (layer, certain) in layers {
         let defs = resolve_import_layer(db, layer, name);
         if defs.is_empty() {
             continue;
@@ -578,7 +587,7 @@ fn resolve_import_layers<'db>(
             ImportLayer::File(file) => file.export_is_bound(db, name),
             _ => true,
         };
-        if bound {
+        if bound && certain {
             return true;
         }
     }
@@ -601,7 +610,7 @@ enum Prefix<'db> {
 }
 
 /// Collect supplier evidence until [`Supplier::stops()`] is true. A layer
-/// marked partial across merged `source()` calls cannot stop the walk.
+/// contributed by a function-body sourcing call cannot stop the walk.
 /// `packages` records installed packages and their re-export chains
 /// for tracking pending sources.
 fn report_layers<'a, 'db>(
@@ -611,12 +620,12 @@ fn report_layers<'a, 'db>(
     packages: &mut Vec<Package>,
 ) -> Vec<Supplier<'db>> {
     let mut suppliers = Vec::new();
-    for (layer, every_site) in layers {
+    for (layer, certain) in layers {
         consult_packages(db, layer, name, packages);
         let Some(mut supplier) = layer_supplier(db, layer, name) else {
             continue;
         };
-        supplier.definite &= every_site;
+        supplier.definite &= certain;
         let stops = supplier.stops();
         suppliers.push(supplier);
         if stops {

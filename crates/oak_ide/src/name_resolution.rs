@@ -99,7 +99,7 @@ pub(crate) fn resolve_name<'db>(
 ///   Its generated stubs do not establish its other exports. For formals,
 ///   it is neutral only in an alternative where it is the sole candidate.
 ///   When an alternative's other candidates may not bind the name (a
-///   conditional binding, or a layer only some merged `source()` calls see),
+///   conditional binding, or an attach from a parent with an unknown call position),
 ///   that alternative can fall through to `base`, so formals are withheld.
 /// - A pattern blocker or unknown package withholds both documentation and
 ///   formals because its bindings cannot be checked.

@@ -141,47 +141,14 @@ impl CrossFileLayers {
         own: &'a [ImportLayer],
         tail: SearchPathTail,
     ) -> impl Iterator<Item = ImportLayer> + 'a {
-        self.lookup_order_with_coverage(db, own, &NO_PARTIAL_LAYERS, tail)
-            .map(|(layer, _)| layer)
-    }
-
-    /// [`Self::lookup_order_with_tail()`], pairing each layer with whether
-    /// every merged `source()` call sees it. `partial` indexes into
-    /// `enclosing` and `attaches`; the file's own attaches and the tail are
-    /// always covered.
-    fn lookup_order_with_coverage<'a>(
-        &'a self,
-        db: &dyn SourceDb,
-        own: &'a [ImportLayer],
-        partial: &'a PartialLayers,
-        tail: SearchPathTail,
-    ) -> impl Iterator<Item = (ImportLayer, bool)> + 'a {
-        let covered = |partial: &'a [usize]| {
-            move |(position, layer): (usize, &ImportLayer)| {
-                (layer.clone(), !partial.contains(&position))
-            }
-        };
         self.enclosing
             .iter()
-            .enumerate()
-            .map(covered(&partial.enclosing))
-            .chain(own.iter().map(|layer| (layer.clone(), true)))
-            .chain(
-                self.attaches
-                    .iter()
-                    .enumerate()
-                    .map(covered(&partial.attaches)),
-            )
-            .chain(tail.layers(db).into_iter().map(|layer| (layer, true)))
+            .cloned()
+            .chain(own.iter().cloned())
+            .chain(self.attaches.iter().cloned())
+            .chain(tail.layers(db))
     }
 }
-
-/// Coverage for layers outside a merged sourcing context, which every
-/// lookup sees.
-static NO_PARTIAL_LAYERS: PartialLayers = PartialLayers {
-    enclosing: Vec::new(),
-    attaches: Vec::new(),
-};
 
 impl SearchPathTail {
     fn layers(self, db: &dyn SourceDb) -> Vec<ImportLayer> {
@@ -307,11 +274,18 @@ pub(crate) struct InheritedLayers {
     /// expands in its own environment, so every tail is a separate lookup
     /// context (see [`InheritedLayers::tails()`]).
     pub outer_tails: Vec<SearchPathTail>,
-    /// Layers not known to be visible at every `source()` call in `file`.
-    /// [`File::suppliers_at()`] uses these to keep later suppliers in the report.
-    /// Definition lookup ignores them and treats merged layers as visible at
-    /// every call, so a later attach can mask an earlier one.
-    pub partial: PartialLayers,
+    /// Eager call alternatives replace the direct parent's contribution. The
+    /// remaining layers are shared with the flattened completion view.
+    calls: Vec<SourceCallLayers>,
+    shared_enclosing: usize,
+    shared_attaches: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SourceCallLayers {
+    enclosing: Vec<ImportLayer>,
+    attaches: Vec<ImportLayer>,
+    possible: bool,
 }
 
 impl InheritedLayers {
@@ -321,20 +295,6 @@ impl InheritedLayers {
     fn tails(&self) -> impl Iterator<Item = SearchPathTail> + '_ {
         iter::once(self.layers.tail).chain(self.outer_tails.iter().copied())
     }
-}
-
-/// Indices into [`CrossFileLayers::enclosing`] and
-/// [`CrossFileLayers::attaches`] for layers not known to be visible at every
-/// merged `source()` call. These include attaches and files loaded before
-/// only some calls, and the sourcing file when a call's position is unknown.
-///
-/// Only the direct sourcing file's layers are marked. Layers inherited from
-/// its sourcing files (grandparents) are treated as visible at every call,
-/// even when the grandparents provide different layers.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct PartialLayers {
-    pub enclosing: Vec<usize>,
-    pub attaches: Vec<usize>,
 }
 
 /// The point in a package's load at which a file views its collation siblings.
@@ -531,19 +491,6 @@ impl File {
         self.imports_by_sourcing_file_in(db, ImportView::DEFERRED)
     }
 
-    /// [`File::imports_by_sourcing_file`], narrowed to `offset` the way
-    /// [`File::imports_at`] narrows [`File::imports`].
-    ///
-    /// Not tracked because keying a cache on `(self, offset)` would add an entry
-    /// per cursor position.
-    pub(crate) fn imports_by_sourcing_file_at(
-        self,
-        db: &dyn Db,
-        offset: TextSize,
-    ) -> Vec<Vec<ImportLayer>> {
-        self.imports_by_sourcing_file_in(db, ImportView::at(db, self, &offset))
-    }
-
     fn imports_by_sourcing_file_in(
         self,
         db: &dyn Db,
@@ -554,22 +501,59 @@ impl File {
         })
     }
 
-    /// [`File::imports_by_sourcing_file_at()`] for the supplier report: each
-    /// alternative with its sourcing file, and each layer with whether every
-    /// `source()` call that alternative merges sees it ([`PartialLayers`]).
+    /// Eager calls have independent lookup orders. A function-body call can
+    /// run before the parent's definitions and attaches, so those layers
+    /// contribute candidates without masking a later layer.
     pub(crate) fn sourcing_alternatives_at(
         self,
         db: &dyn Db,
         offset: TextSize,
     ) -> Vec<(File, Vec<(ImportLayer, bool)>)> {
         let view = ImportView::at(db, self, &offset);
-        self.map_sourcing_contexts(db, view, |site, tail, own| {
-            let layers = site
-                .layers
-                .lookup_order_with_coverage(db, own, &site.partial, tail)
-                .collect();
-            (site.file, layers)
-        })
+        let inherited = self.inherited_layers(db, view.collation);
+        if inherited.is_empty() {
+            return Vec::new();
+        }
+        let own = self.attach_layers(db, view.attaches);
+        let mut alternatives = Vec::new();
+        for site in inherited {
+            if site.calls.is_empty() {
+                for tail in site.tails() {
+                    let layers = site
+                        .layers
+                        .lookup_order_with_tail(db, &own, tail)
+                        .map(|layer| (layer, true))
+                        .collect();
+                    alternatives.push((site.file, layers));
+                }
+            }
+            for call in &site.calls {
+                for tail in site.tails() {
+                    let certain = |layer: &ImportLayer| (layer.clone(), true);
+                    let direct = |layer: &ImportLayer| (layer.clone(), !call.possible);
+                    let layers = call
+                        .enclosing
+                        .iter()
+                        .map(direct)
+                        .chain(
+                            site.layers.enclosing[site.shared_enclosing..]
+                                .iter()
+                                .map(certain),
+                        )
+                        .chain(own.iter().map(certain))
+                        .chain(call.attaches.iter().map(direct))
+                        .chain(
+                            site.layers.attaches[site.shared_attaches..]
+                                .iter()
+                                .map(certain),
+                        )
+                        .chain(tail.layers(db).into_iter().map(|layer| (layer, true)))
+                        .collect();
+                    alternatives.push((site.file, layers));
+                }
+            }
+        }
+        alternatives
     }
 
     /// Map each sourcing context of `view`, one per sourcing file and tail,
@@ -681,25 +665,6 @@ impl File {
             .collect()
     }
 
-    /// Eager attaches visible at any of `offsets`, with a boolean indicating
-    /// whether each is visible at all of them.
-    fn attach_layers_with_coverage(
-        self,
-        db: &dyn Db,
-        offsets: &[TextSize],
-    ) -> Vec<(ImportLayer, bool)> {
-        let index = self.semantic_index(db);
-        let view = AttachView::Eager(offsets);
-        attach_calls(index)
-            .filter(|(call, _, region)| view.sees(index, call, region))
-            .filter_map(|(call, package, region)| {
-                let layer = ImportLayer::Package(self.package_by_name(db, package)?);
-                let every = offsets.iter().all(|&offset| region.contains(call, offset));
-                Some((layer, every))
-            })
-            .collect()
-    }
-
     /// The cross-file layers this file sees at load time, excluding its own
     /// attaches (see [`CrossFileLayers`]). Never reads the file's own semantic
     /// index, so it's safe to call while that index is being built.
@@ -792,68 +757,73 @@ fn build_inherited_layers(
     source_site: File,
     view: CollationView,
 ) -> InheritedLayers {
-    let offsets = match view {
-        CollationView::Deferred => None,
-        CollationView::Eager => source_offsets(db, source_site, file),
-    };
-
-    let own_cross = source_site.cross_file_layers(db, view);
-    let grandparents = source_site.inherited_layers(db, view);
-
-    let mut partial = PartialLayers::default();
-
-    let (own_attach, exports_so_far) = match offsets.as_deref() {
-        Some(offsets) => (
-            source_site.attach_layers_with_coverage(db, offsets),
-            source_site.semantic_index(db).exports_at_sources(offsets),
-        ),
-        None => {
-            let attach_view = match view {
-                // `file` starts after `source_site` finishes, so it inherits only
-                // `source_site`'s unconditional top-level attaches.
-                CollationView::Deferred => AttachView::Eof,
-                // A `source()` call in a lazy body has no known call position, so
-                // any attach in `source_site` may have run first.
-                CollationView::Eager => AttachView::Anywhere,
-            };
-            let attaches = source_site.attach_layers(db, attach_view);
-            (
-                attaches.into_iter().map(|layer| (layer, true)).collect(),
-                None,
-            )
-        },
-    };
-
-    // A single `sourceDir()` or `tar_source()` call can load several files.
-    // Earlier targets in that call are visible while later targets load.
-    let mut enclosing: Vec<ImportLayer> = Vec::new();
-    if let Some(offsets) = offsets.as_deref() {
-        for (loaded, every) in loaded_before(db, source_site, file, offsets) {
-            if !every {
-                partial.enclosing.push(enclosing.len());
+    let mut offsets = Vec::new();
+    let mut lazy = false;
+    if view == CollationView::Eager {
+        let index = source_site.semantic_index(db);
+        for site in source_site.source_sites(db) {
+            if site.target() != Some(file) {
+                continue;
             }
-            enclosing.push(ImportLayer::File(loaded));
+            if !index.scope_is_eager(site.scope()) {
+                lazy = true;
+            } else if offsets.last() != Some(&site.offset()) {
+                offsets.push(site.offset());
+            }
         }
     }
-
-    // An unpinned `source()` call may run after any top-level binding, so use
-    // the whole file as an over-approximation. In the eager view, `partial`
-    // distinguishes it from fully loaded files, so the supplier report does
-    // not assume all its bindings have run.
-    let source_layer = match exports_so_far {
-        Some(exports_so_far) => ImportLayer::SourcingFile {
-            file: source_site,
-            exports_so_far,
-        },
-        None => {
-            if view == CollationView::Eager {
-                partial.enclosing.push(enclosing.len());
-            }
-            ImportLayer::File(source_site)
-        },
+    let direct = |positions: Option<&[TextSize]>| {
+        let mut enclosing = Vec::new();
+        let attach_view = match positions {
+            Some(positions) => {
+                enclosing.extend(
+                    loaded_before(db, source_site, file, positions)
+                        .into_iter()
+                        .map(ImportLayer::File),
+                );
+                let snapshot = source_site.semantic_index(db).exports_at_sources(positions);
+                enclosing.push(match snapshot {
+                    Some(exports_so_far) => ImportLayer::SourcingFile {
+                        file: source_site,
+                        exports_so_far,
+                    },
+                    None => ImportLayer::File(source_site),
+                });
+                AttachView::Eager(positions)
+            },
+            None => {
+                enclosing.push(ImportLayer::File(source_site));
+                match view {
+                    CollationView::Eager => AttachView::Anywhere,
+                    CollationView::Deferred => AttachView::Eof,
+                }
+            },
+        };
+        SourceCallLayers {
+            enclosing,
+            attaches: source_site.attach_layers(db, attach_view),
+            possible: positions.is_none() && view == CollationView::Eager,
+        }
     };
-
-    enclosing.push(source_layer);
+    let merged = direct((!lazy && !offsets.is_empty()).then_some(offsets.as_slice()));
+    // A lone pinned call has the same layers and certainty as the flat view.
+    let mut calls = Vec::new();
+    if offsets.len() > 1 || lazy {
+        calls.extend(
+            offsets
+                .iter()
+                .map(|offset| direct(Some(std::slice::from_ref(offset)))),
+        );
+    }
+    if view == CollationView::Eager && (lazy || offsets.is_empty()) {
+        calls.push(merged.clone());
+    }
+    let mut enclosing = merged.enclosing;
+    let mut attaches = merged.attaches;
+    let shared_enclosing = enclosing.len();
+    let shared_attaches = attaches.len();
+    let own_cross = source_site.cross_file_layers(db, view);
+    let grandparents = source_site.inherited_layers(db, view);
     enclosing.extend(own_cross.definition_layers());
     enclosing.extend(
         grandparents
@@ -861,13 +831,6 @@ fn build_inherited_layers(
             .flat_map(|site| site.layers.enclosing.iter().cloned()),
     );
 
-    let mut attaches = Vec::with_capacity(own_attach.len());
-    for (layer, every) in own_attach {
-        if !every {
-            partial.attaches.push(attaches.len());
-        }
-        attaches.push(layer);
-    }
     attaches.extend(
         grandparents
             .iter()
@@ -892,51 +855,21 @@ fn build_inherited_layers(
             recovered_source_cycle: false,
         },
         outer_tails,
-        partial,
-    }
-}
-
-/// Returns source-order offsets for eager `source()` calls from `sourcing_file` to
-/// `file`.
-///
-/// `None` leaves the context unpinned when no calls target `file` or any call is
-/// lazy. A lazy call can run after the rest of `sourcing_file`, so no offset bounds
-/// its imports.
-fn source_offsets(db: &dyn Db, sourcing_file: File, file: File) -> Option<Vec<TextSize>> {
-    let index = sourcing_file.semantic_index(db);
-    let mut offsets = Vec::new();
-
-    for site in sourcing_file.source_sites(db) {
-        if site.target() != Some(file) {
-            continue;
-        }
-        if !index.scope_is_eager(site.scope()) {
-            return None;
-        }
-        offsets.push(site.offset());
-    }
-
-    match offsets.is_empty() {
-        true => None,
-        false => Some(offsets),
+        calls,
+        shared_enclosing,
+        shared_attaches,
     }
 }
 
 /// Files loaded before `file` by the calls at `offsets`, in reverse load
-/// order. Each boolean says whether every call loaded it before `file`.
+/// order.
 ///
 /// One Source effect can expand to several targets (`sourceDir()`), which share
 /// the call's offset. Only the targets ahead of `file` in its own group have run
 /// by the time `file` does.
-fn loaded_before(
-    db: &dyn Db,
-    source_file: File,
-    file: File,
-    offsets: &[TextSize],
-) -> Vec<(File, bool)> {
+fn loaded_before(db: &dyn Db, source_file: File, file: File, offsets: &[TextSize]) -> Vec<File> {
     let sites = source_file.source_sites(db);
-    let mut loaded: Vec<(File, usize)> = Vec::new();
-    let mut calls = 0;
+    let mut loaded = Vec::new();
 
     // Descending, so the latest call's targets rank first.
     for &offset in offsets.iter().rev() {
@@ -948,20 +881,14 @@ fn loaded_before(
         let Some(own) = targets.iter().position(|target| *target == file) else {
             continue;
         };
-        calls += 1;
 
         for &target in targets[..own].iter().rev() {
-            match loaded.iter_mut().find(|(seen, _)| *seen == target) {
-                Some((_, count)) => *count += 1,
-                None => loaded.push((target, 1)),
+            if !loaded.contains(&target) {
+                loaded.push(target);
             }
         }
     }
-
     loaded
-        .into_iter()
-        .map(|(target, count)| (target, count == calls))
-        .collect()
 }
 
 /// The file's `library()` and `require()` calls in lookup priority order

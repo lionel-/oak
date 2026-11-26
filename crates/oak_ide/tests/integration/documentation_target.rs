@@ -1013,7 +1013,7 @@ fn test_sourcing_files_attaching_different_exporters_have_no_target() {
 #[test]
 fn test_file_sourced_from_two_sites_with_different_attaches_has_no_target() {
     let mut db = OakDatabase::new();
-    install_library_package(&mut db, "a", &["f"], "f.R", "f <- function(a) NULL\n");
+    let a_file = install_library_package(&mut db, "a", &["f"], "f.R", "f <- function(a) NULL\n");
     let b_file = install_library_package(&mut db, "b", &["f"], "f.R", "f <- function(b) NULL\n");
     let main = upsert(
         &mut db,
@@ -1026,10 +1026,9 @@ fn test_file_sourced_from_two_sites_with_different_attaches_has_no_target() {
     assert_eq!(target(&db, helpers, "f"), None);
     assert_eq!(callee_formals(&db, helpers, "f"), None);
 
-    // Goto-definition treats merged attaches as visible at both source sites.
     let targets = goto_definition(&db, helpers, TextSize::from(0));
     let files: Vec<File> = targets.iter().map(|target| target.file).collect();
-    assert_eq!(files, vec![b_file]);
+    assert_eq!(files, vec![a_file, b_file]);
 }
 
 #[test]
@@ -1050,7 +1049,10 @@ fn test_partial_attach_can_fall_through_to_unindexed_base() {
         target(&db, helpers, "f"),
         Some(vec![DocumentingPackage::Installed(overlay)])
     );
-    assert_eq!(callee_formals(&db, helpers, "f"), None);
+    assert_eq!(
+        callee_formals(&db, helpers, "f"),
+        Some(vec!["x".to_owned()])
+    );
 }
 
 #[test]

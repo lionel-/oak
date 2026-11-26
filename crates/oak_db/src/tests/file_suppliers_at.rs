@@ -141,6 +141,15 @@ fn sourcing_alternative(db: &TestDb, report: &SupplierReport, sourcing_file: Fil
     describe(db, &alternative.suppliers)
 }
 
+fn call_suppliers(db: &TestDb, report: &SupplierReport, file: File) -> Vec<Vec<String>> {
+    report
+        .alternatives
+        .iter()
+        .filter(|alternative| alternative.sourcing_file == Some(file))
+        .map(|alternative| describe(db, &alternative.suppliers))
+        .collect()
+}
+
 const FILTER_SOURCE: &str = "filter <- function(x) x\n";
 
 #[test]
@@ -298,8 +307,6 @@ fn test_helper_sees_the_parents_attach_in_the_parents_alternative() {
 
 #[test]
 fn test_attach_at_one_of_two_source_sites_is_not_definite() {
-    // Only the second call sees `pkgb`, so the report must also include
-    // `pkga`. Definition lookup treats both attaches as visible at both calls.
     let mut db = TestDb::new();
     let packages = install_library(&mut db, &[
         ("pkga", "export(shared)\n", Some("shared <- function() 1\n")),
@@ -315,14 +322,15 @@ fn test_attach_at_one_of_two_source_sites_is_not_definite() {
     let (main, helpers) = (files[0], files[1]);
 
     let report = helpers.suppliers_at(&db, TextSize::from(0)).unwrap();
-    assert_eq!(sourcing_alternative(&db, &report, main), vec![
-        "definitions pkgb?",
-        "definitions pkga"
+    assert_eq!(call_suppliers(&db, &report, main), vec![
+        vec!["definitions pkga"],
+        vec!["definitions pkgb"]
     ]);
 
     let definitions = helpers.resolve_at(&db, TextSize::from(0));
-    assert_eq!(definitions.len(), 1);
-    assert_eq!(definitions[0].file(&db), packages[1].files(&db)[0]);
+    assert_eq!(definitions.len(), 2);
+    assert_eq!(definitions[0].file(&db), packages[0].files(&db)[0]);
+    assert_eq!(definitions[1].file(&db), packages[1].files(&db)[0]);
 }
 
 #[test]
@@ -338,17 +346,45 @@ fn test_binding_at_one_of_two_source_sites_is_not_definite() {
     let (main, helpers) = (files[0], files[1]);
 
     let report = helpers.suppliers_at(&db, TextSize::from(0)).unwrap();
-    assert_eq!(sourcing_alternative(&db, &report, main), vec![
-        "definitions main.R?"
-    ]);
+    assert_eq!(call_suppliers(&db, &report, main), vec![vec![], vec![
+        "definitions main.R"
+    ]]);
 
     helpers
         .set_source_text_override(&mut db)
         .to(Some("first\n".to_string()));
     let report = helpers.suppliers_at(&db, TextSize::from(0)).unwrap();
-    assert_eq!(sourcing_alternative(&db, &report, main), vec![
-        "definitions main.R"
+    assert_eq!(call_suppliers(&db, &report, main), vec![
+        vec!["definitions main.R"],
+        vec!["definitions main.R"]
     ]);
+}
+
+#[test]
+fn test_eager_and_function_body_calls_keep_distinct_attach_views() {
+    let mut db = TestDb::new();
+    let packages = install_library(&mut db, &[
+        ("pkga", "export(f)\n", Some("f <- function() 1\n")),
+        ("pkgb", "export(f)\n", Some("f <- function() 2\n")),
+    ]);
+    let (_, files) = workspace_scripts(&mut db, &[
+        (
+            "w/main.R",
+            "library(pkga)\nsource(\"h.R\")\nload <- function() source(\"h.R\")\nlibrary(pkgb)\n",
+        ),
+        ("w/h.R", "f()\n"),
+    ]);
+    let offset = TextSize::from(0);
+    let report = files[1].suppliers_at(&db, offset).unwrap();
+    assert_eq!(call_suppliers(&db, &report, files[0]), vec![
+        vec!["definitions pkga"],
+        vec!["definitions pkgb?", "definitions pkga?"],
+    ]);
+    let defs = files[1].resolve_at(&db, offset);
+    assert_eq!(
+        defs.iter().map(|def| def.file(&db)).collect::<Vec<_>>(),
+        vec![packages[0].files(&db)[0], packages[1].files(&db)[0]]
+    );
 }
 
 #[test]
@@ -486,4 +522,27 @@ fn test_no_name_at_offset_has_no_report() {
     let mut db = TestDb::new();
     let (_, files) = workspace_scripts(&mut db, &[("w/main.R", "1 + 2\n")]);
     assert_eq!(files[0].suppliers_at(&db, TextSize::from(0)), None);
+}
+
+#[test]
+fn test_merged_grandparent_binding_keeps_later_supplier() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[(
+        "pkga",
+        "export(f)\n",
+        Some("f <- function() 1\n"),
+    )]);
+    let (_, files) = workspace_scripts(&mut db, &[
+        (
+            "w/main.R",
+            "library(pkga)\nsource(\"mid.R\")\nf <- function() 2\nsource(\"mid.R\")\n",
+        ),
+        ("w/mid.R", "source(\"leaf.R\")\n"),
+        ("w/leaf.R", "f()\n"),
+    ]);
+    let report = files[2].suppliers_at(&db, TextSize::from(0)).unwrap();
+    assert_eq!(sourcing_alternative(&db, &report, files[1]), vec![
+        "definitions main.R?",
+        "definitions pkga"
+    ]);
 }

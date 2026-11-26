@@ -1131,9 +1131,9 @@ fn test_source_call_in_a_function_body_keeps_attaches_after_it() {
 }
 
 #[test]
-fn test_source_call_in_a_function_body_unpins_a_later_top_level_one() {
+fn test_function_body_source_call_can_see_a_later_binding() {
     // A `source()` call in `load()` can run after `after` is defined despite
-    // preceding the top-level call textually, so both calls remain unpinned.
+    // preceding the top-level call textually.
     let mut db = TestDb::new();
     let files = setup_sourced(&mut db, &[
         (
@@ -1177,8 +1177,6 @@ fn test_source_twice_sees_the_definitions_of_both_call_sites() {
 
 #[test]
 fn test_source_twice_with_an_attach_between_keeps_both_packages() {
-    // The combined contexts retain `pkga` for `only_a` and place later-attached
-    // `pkgb` ahead of it for `shared`.
     let mut db = TestDb::new();
     let (pkg_a, pkg_b) = install_two_library_packages(
         &mut db,
@@ -1204,10 +1202,12 @@ fn test_source_twice_with_an_attach_between_keeps_both_packages() {
     helpers
         .set_source_text_override(&mut db)
         .to(Some("shared\n".to_string()));
-    assert_eq!(
-        resolve_one(&db, helpers, TextSize::from(0)).file(&db),
-        file_b
-    );
+    let files: Vec<_> = helpers
+        .resolve_at(&db, TextSize::from(0))
+        .iter()
+        .map(|def| def.file(&db))
+        .collect();
+    assert_eq!(files, vec![file_a, file_b]);
 }
 
 #[test]

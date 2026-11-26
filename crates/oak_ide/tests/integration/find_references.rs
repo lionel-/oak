@@ -688,3 +688,31 @@ fn test_notebook_references_stop_at_shadowing_cell() {
         (cells[1], range(0, 1)),
     ]);
 }
+
+#[test]
+fn test_repeated_source_calls_reference_both_packages() {
+    let mut db = OakDatabase::new();
+    let a = install_library_package(&mut db, "a", &["f"], "f.R", "f <- function() 1\n");
+    let b = install_library_package(&mut db, "b", &["f"], "f.R", "f <- function() 2\n");
+    let main = upsert(
+        &mut db,
+        "main.R",
+        "library(a)\nsource(\"h.R\")\nlibrary(b)\nsource(\"h.R\")\n",
+    );
+    let helper = upsert(&mut db, "h.R", "f()\n");
+    let qualified = upsert(&mut db, "qualified.R", "a::f()\nb::f()\n");
+    place_in_workspace_scripts(&mut db, vec![main, helper, qualified]);
+    let refs = find_references(&db, helper, offset(0), false);
+    assert_eq!(pairs(&refs), vec![
+        (helper, range(0, 1)),
+        (qualified, range(3, 4)),
+        (qualified, range(10, 11))
+    ]);
+    for (definition, qualified_range) in [(a, range(3, 4)), (b, range(10, 11))] {
+        let refs = find_references(&db, definition, offset(0), false);
+        assert_eq!(pairs(&refs), vec![
+            (helper, range(0, 1)),
+            (qualified, qualified_range)
+        ]);
+    }
+}

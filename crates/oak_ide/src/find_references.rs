@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::collections::HashSet;
 
 use biome_rowan::TextSize;
@@ -160,27 +161,24 @@ fn collect_package_qualified_uses<'db>(
     name: Name<'db>,
     results: &mut Vec<FileRange>,
 ) {
-    let packages: Vec<Package> = target_defs
+    let mut packages = BTreeMap::new();
+    for package in target_defs
         .iter()
         .filter_map(|def| def.file(db).package(db))
-        .collect();
-    // The cursor resolves to one binding, so its definitions share a single
-    // owning package name, though possibly several installed copies.
-    let Some(package) = packages.first() else {
-        // The symbol resolves to a definition in a script, there can't be
-        // namespace references to it
+    {
+        packages
+            .entry(package.name(db).as_str())
+            .or_insert_with(Vec::new)
+            .push(Some(package));
+    }
+    if packages.is_empty() {
         return;
-    };
-    let package_name = package.name(db).as_str();
-    let targets: Vec<Option<Package>> = packages
-        .iter()
-        .filter(|package| package.name(db) == package_name)
-        .map(|&package| Some(package))
-        .collect();
-
+    }
     let name = name.text(db).as_str();
     let files = all_matching_files(db, cursor_file, name);
-    collect_namespace_uses(db, files, package_name, name, &targets, results);
+    for (package, targets) in packages {
+        collect_namespace_uses(db, &files, package, name, &targets, results);
+    }
 }
 
 /// Collect `package::name` and `package:::name` sites whose
@@ -189,13 +187,13 @@ fn collect_package_qualified_uses<'db>(
 /// target keeps sites where lookup also fails.
 fn collect_namespace_uses(
     db: &dyn Db,
-    files: Vec<File>,
+    files: &[File],
     package: &str,
     name: &str,
     targets: &[Option<Package>],
     results: &mut Vec<FileRange>,
 ) {
-    for file in files {
+    for &file in files {
         let ranges = file.namespace_uses_of(db, package, name);
         if ranges.is_empty() {
             continue;
@@ -254,7 +252,7 @@ fn find_namespace_references<'db>(
 
     let name = name.text(db).as_str();
     let files = all_matching_files(db, primary, name);
-    collect_namespace_uses(db, files, package, name, &[target], &mut results);
+    collect_namespace_uses(db, &files, package, name, &[target], &mut results);
 
     sort_file_ranges(&mut results, db, primary);
     results
