@@ -323,6 +323,15 @@ pub(crate) fn handle_selection_range(
 ) -> LspResult<Option<Vec<SelectionRange>>> {
     let path = params.text_document.uri.to_document_path()?;
     let file = state.open_file(&path)?.file();
+
+    // `selection_ranges()` answers one range per position or none at all, so a
+    // single stale position answers no result for the whole request.
+    for position in &params.positions {
+        if state.request_offset(file, *position).is_none() {
+            return Ok(None);
+        }
+    }
+
     Ok(selection_ranges(
         state.db(),
         file,
@@ -376,6 +385,12 @@ pub(crate) fn handle_indent(
     let ctxt = params.text_document_position;
     let path = ctxt.text_document.uri.to_document_path()?;
     let open_file = state.open_file(&path)?;
+    if state
+        .request_offset(open_file.file(), ctxt.position)
+        .is_none()
+    {
+        return Ok(None);
+    }
     Ok(on_type_indent(
         state.db(),
         open_file.file(),
@@ -396,10 +411,17 @@ pub(crate) fn handle_code_action(
     let db = state.db();
     let encoding = state.config.position_encoding;
 
+    let range = params.range;
+    if state.request_offset(file.file(), range.start).is_none() ||
+        state.request_offset(file.file(), range.end).is_none()
+    {
+        return Ok(None);
+    }
+
     let actions = code_actions(
         db,
         file.file(),
-        params.range,
+        range,
         encoding,
         capabilities.code_action_literal_support(),
     )?;

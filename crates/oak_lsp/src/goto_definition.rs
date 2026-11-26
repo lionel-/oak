@@ -1,4 +1,3 @@
-use aether_lsp_utils::proto::from_proto;
 use aether_lsp_utils::proto::to_proto;
 use aether_lsp_utils::proto::PositionEncoding;
 use oak_db::SourceDb;
@@ -29,7 +28,9 @@ pub(crate) fn goto_definition(
         return Ok(None);
     };
 
-    let offset = from_proto::offset_from_position(position, file.line_index(db), encoding)?;
+    let Some(offset) = state.request_offset(file, position) else {
+        return Ok(None);
+    };
 
     let targets = oak_ide::goto_definition(db, file, offset);
     if targets.is_empty() {

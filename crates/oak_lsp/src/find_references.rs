@@ -1,4 +1,3 @@
-use aether_lsp_utils::proto::from_proto;
 use aether_lsp_utils::proto::to_proto;
 use oak_db::SourceDb;
 use stdext::result::ResultExt;
@@ -27,7 +26,9 @@ pub(crate) fn find_references(
         return Ok(Vec::new());
     };
 
-    let offset = from_proto::offset_from_position(position, file.line_index(db), encoding)?;
+    let Some(offset) = state.request_offset(file, position) else {
+        return Ok(Vec::new());
+    };
     let file_ranges = oak_ide::find_references(db, file, offset, include_declaration);
 
     // A reference we can't convert is dropped rather than failing the whole

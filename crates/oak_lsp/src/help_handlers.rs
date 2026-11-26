@@ -21,7 +21,6 @@
 
 use std::collections::HashMap;
 
-use aether_lsp_utils::proto::from_proto;
 use aether_lsp_utils::proto::PositionEncoding;
 use anyhow::anyhow;
 use biome_line_index::WideEncoding;
@@ -228,47 +227,18 @@ pub fn handle_signature_help(
     }))
 }
 
-// A request can refer to a deleted line or column if it races an edit. Treat
-// such positions as no result rather than failing the request. An unopened
-// document still produces an error.
-//
-// `from_proto::offset_from_position()` checks that the line exists but not
-// that the column fits it, so a stale column can land on a later line or in
-// the middle of a character. The engines slice source text at the offset,
-// which panics at a non-boundary.
+// An unopened document is an error. `WorldState::request_offset()` treats
+// an invalid position as no result instead, since requests can race edits.
 fn request_offset(
     params: &TextDocumentPositionParams,
     state: &WorldState,
 ) -> LspResult<Option<(File, TextSize)>> {
     let path = params.text_document.uri.to_document_path()?;
     let file = state.open_file(&path)?.file();
-    let line_index = file.line_index(state.db());
-    let encoding = state.config().position_encoding;
 
-    let offset = match from_proto::offset_from_position(params.position, line_index, encoding) {
-        Ok(offset) => offset,
-        Err(err) => {
-            crate::log_trace!("{err:?}");
-            return Ok(None);
-        },
-    };
-
-    let position = params.position;
-    let text = file.source_text(state.db());
-    let line_end = line_index
-        .newlines
-        .get(position.line as usize + 1)
-        .map_or(text.len(), |next_start| usize::from(*next_start) - 1);
-    let index = usize::from(offset);
-
-    if index > line_end || !text.is_char_boundary(index) {
-        crate::log_trace!(
-            "Position {position:?} is past the end of its line or inside a character"
-        );
-        return Ok(None);
-    }
-
-    Ok(Some((file, offset)))
+    Ok(state
+        .request_offset(file, params.position)
+        .map(|offset| (file, offset)))
 }
 
 fn undocumented(parameters: Vec<oak_ide::SignatureParameter>) -> Vec<DocumentedParameter> {

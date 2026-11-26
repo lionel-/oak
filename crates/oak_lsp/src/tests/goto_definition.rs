@@ -137,6 +137,36 @@ fn test_cursor_on_operator_returns_none() {
 }
 
 #[test]
+fn test_position_past_end_of_line_returns_none() {
+    let (state, uri) = make_state(test_path("file.R").as_str(), "foo <- 1\nfoo\n");
+
+    // Without the line bound, column 9 resolves inside line 1's `foo`.
+    let params = make_params(&uri, 0, 9);
+    assert_eq!(goto_definition(params, &state).unwrap(), None);
+}
+
+#[test]
+fn test_position_inside_a_character_returns_none() {
+    // U+1D465 (mathematical italic x) occupies two UTF-16 code units.
+    let (state, uri) = make_state(
+        test_path("file.R").as_str(),
+        "x\u{1D465} <- 1\nx\u{1D465}\n",
+    );
+
+    let params = make_params(&uri, 1, 0);
+    assert_matches!(
+        goto_definition(params, &state).unwrap(),
+        Some(GotoDefinitionResponse::Link(ref links)) => {
+            assert_eq!(links[0].target_range, range((0, 0), (0, 3)));
+        }
+    );
+
+    // Column 2 splits the UTF-16 surrogate pair.
+    let params = make_params(&uri, 1, 2);
+    assert_eq!(goto_definition(params, &state).unwrap(), None);
+}
+
+#[test]
 fn test_unlinked_cross_file_returns_none() {
     // `foo` is defined in another open file, but this file doesn't `source()`
     // it, so R semantics can't reach it. goto-def is precise: it returns `None`

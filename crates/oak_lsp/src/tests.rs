@@ -22,6 +22,8 @@ pub mod source_handler;
 #[cfg(test)]
 mod sources;
 #[cfg(test)]
+mod stale_positions;
+#[cfg(test)]
 mod state;
 #[cfg(test)]
 pub(crate) mod state_handlers;

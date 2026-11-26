@@ -1,11 +1,13 @@
 use std::ops::Range;
 
+use anyhow::anyhow;
 use anyhow::Context;
 use biome_line_index::LineCol;
 use biome_line_index::LineIndex;
 use biome_line_index::WideLineCol;
 use tower_lsp_server::ls_types as lsp_types;
 
+use crate::proto::to_proto;
 use crate::proto::PositionEncoding;
 
 /// The function is used to convert a LSP position to LineCol.
@@ -29,9 +31,73 @@ pub fn line_col_from_position(
     }
 }
 
-/// The function is used to convert a LSP position to TextSize.
-/// From `biome_lsp_converters::from_proto::offset()`.
+/// Converts an LSP position in `text` to an offset.
+///
+/// Rejects missing lines, columns past their line's end, and positions inside
+/// a character. Requests can carry these positions when they race an edit.
+/// Without validation, a stale column can land on a later line or inside a
+/// UTF-8 character, where slicing `text` panics.
+///
+/// [`LineIndex`] does not store the last line's length, so validation also
+/// needs `text`.
+//
+// The column is compared with the line's end in the request's encoding before
+// conversion, because the conversion adds the column to the line's start
+// offset and a large stale column overflows that sum.
 pub fn offset_from_position(
+    position: lsp_types::Position,
+    text: &str,
+    line_index: &LineIndex,
+    position_encoding: PositionEncoding,
+) -> anyhow::Result<biome_text_size::TextSize> {
+    let Some(line) = line_text(text, line_index, position.line) else {
+        return Err(anyhow!(
+            "Position {position:?} is past the end of the document"
+        ));
+    };
+
+    // The line index records each line's wide characters, so converting the
+    // line's end costs one step per wide character rather than a scan of the
+    // line's text.
+    let line_end = LineCol {
+        line: position.line,
+        col: u32::from(biome_text_size::TextSize::of(line)),
+    };
+    let line_end = to_proto::position_from_line_col(line_end, line_index, position_encoding)?;
+    if position.character > line_end.character {
+        return Err(anyhow!("Position {position:?} is past the end of its line"));
+    }
+
+    let offset = unchecked_offset_from_position(position, line_index, position_encoding)?;
+    if !text.is_char_boundary(usize::from(offset)) {
+        return Err(anyhow!("Position {position:?} is inside a character"));
+    }
+
+    Ok(offset)
+}
+
+/// The text of line `line` without its `\n` or `\r\n` terminator. `None` if
+/// the line doesn't exist.
+//
+// Excluding the `\r` keeps a column between `\r` and `\n` out of range, as a
+// column past the end of an LF line is.
+fn line_text<'a>(text: &'a str, line_index: &LineIndex, line: u32) -> Option<&'a str> {
+    let line = usize::try_from(line).ok()?;
+    let start = usize::from(*line_index.newlines.get(line)?);
+    let Some(next_start) = line
+        .checked_add(1)
+        .and_then(|next| line_index.newlines.get(next))
+    else {
+        return text.get(start..);
+    };
+    let end = usize::from(*next_start).checked_sub(1)?;
+    let line_text = text.get(start..end)?;
+    Some(line_text.strip_suffix('\r').unwrap_or(line_text))
+}
+
+/// Converts an LSP position to an offset, checking only that the line exists.
+/// From `biome_lsp_converters::from_proto::offset()`.
+fn unchecked_offset_from_position(
     position: lsp_types::Position,
     line_index: &LineIndex,
     position_encoding: PositionEncoding,
@@ -45,13 +111,20 @@ pub fn offset_from_position(
 
 /// The function is used to convert a LSP range to TextRange.
 /// From `biome_lsp_converters::from_proto::text_range()`.
+///
+/// Unlike [`offset_from_position()`], this does not reject columns past their
+/// line's end or inside a character. Edit application relies on it with ranges
+/// that address the exact text they change. `legacy_ide` also converts
+/// code-action request ranges through it, which can be stale; `oak_lsp`
+/// validates both endpoints with [`offset_from_position()`] first. Do not use it
+/// to validate request positions.
 pub fn text_range(
     range: lsp_types::Range,
     line_index: &LineIndex,
     position_encoding: PositionEncoding,
 ) -> anyhow::Result<biome_text_size::TextRange> {
-    let start = offset_from_position(range.start, line_index, position_encoding)?;
-    let end = offset_from_position(range.end, line_index, position_encoding)?;
+    let start = unchecked_offset_from_position(range.start, line_index, position_encoding)?;
+    let end = unchecked_offset_from_position(range.end, line_index, position_encoding)?;
     Ok(biome_text_size::TextRange::new(start, end))
 }
 
@@ -162,4 +235,80 @@ pub fn apply_text_edits(
         .collect();
 
     apply_text_changes(contents, changes, line_index, position_encoding);
+}
+
+#[cfg(test)]
+mod tests {
+    use biome_line_index::WideEncoding;
+    use biome_text_size::TextSize;
+    use tower_lsp_server::ls_types::Position;
+
+    use super::*;
+
+    const UTF16: PositionEncoding = PositionEncoding::Wide(WideEncoding::Utf16);
+
+    fn offset(text: &str, line: u32, character: u32, encoding: PositionEncoding) -> Option<u32> {
+        let line_index = LineIndex::new(text);
+        offset_from_position(Position::new(line, character), text, &line_index, encoding)
+            .ok()
+            .map(u32::from)
+    }
+
+    #[test]
+    fn test_offset_at_line_ends() {
+        let text = "ab\ncd";
+        assert_eq!(offset(text, 0, 2, UTF16), Some(2));
+        assert_eq!(offset(text, 1, 2, UTF16), Some(5));
+    }
+
+    #[test]
+    fn test_offset_past_end_of_line() {
+        // Without the line bound, column 3 of line 0 lands at the start of line 1.
+        let text = "ab\ncd";
+        assert_eq!(offset(text, 0, 3, UTF16), None);
+        assert_eq!(offset(text, 1, 3, UTF16), None);
+        assert_eq!(offset(text, 0, 3, PositionEncoding::Utf8), None);
+    }
+
+    #[test]
+    fn test_offset_excludes_crlf_terminator() {
+        let text = "ab\r\ncd";
+        assert_eq!(offset(text, 0, 2, UTF16), Some(2));
+        assert_eq!(offset(text, 0, 3, UTF16), None);
+    }
+
+    #[test]
+    fn test_offset_with_huge_column() {
+        assert_eq!(offset("ab\ncd", 1, u32::MAX, UTF16), None);
+        assert_eq!(offset("ab\ncd", 1, u32::MAX, PositionEncoding::Utf8), None);
+    }
+
+    #[test]
+    fn test_offset_past_last_line() {
+        assert_eq!(offset("ab\n", 1, 0, UTF16), Some(3));
+        assert_eq!(offset("ab\n", 2, 0, UTF16), None);
+    }
+
+    #[test]
+    fn test_offset_inside_a_character() {
+        // U+1D465 (mathematical italic x) occupies four UTF-8 bytes and two
+        // UTF-16 code units.
+        let text = "𝑥 <- 1";
+        assert_eq!(offset(text, 0, 1, UTF16), None);
+        assert_eq!(offset(text, 0, 2, UTF16), Some(4));
+
+        // U+00E9 (e with acute) occupies two UTF-8 bytes.
+        let text = "é <- 1";
+        assert_eq!(offset(text, 0, 1, PositionEncoding::Utf8), None);
+        assert_eq!(offset(text, 0, 2, PositionEncoding::Utf8), Some(2));
+    }
+
+    #[test]
+    fn test_text_range_is_unchecked() {
+        let text = "ab\ncd";
+        let line_index = LineIndex::new(text);
+        let range = lsp_types::Range::new(Position::new(0, 3), Position::new(0, 3));
+        let range = text_range(range, &line_index, UTF16).unwrap();
+        assert_eq!(range.start(), TextSize::from(3));
+    }
 }

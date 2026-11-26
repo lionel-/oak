@@ -1,11 +1,14 @@
 use std::collections::HashMap;
 
+use aether_lsp_utils::proto::from_proto;
 use aether_path::AbsPathBuf;
 use aether_path::FilePath;
 use anyhow::anyhow;
+use biome_text_size::TextSize;
 use oak_db::File;
 use oak_db::OakDatabase;
 use salsa::Database;
+use tower_lsp_server::ls_types::Position;
 use tower_lsp_server::ls_types::Uri;
 
 use crate::config::env_settings;
@@ -221,6 +224,29 @@ impl WorldState {
             FilePath::File(abs_path) => Uri::from_file_path(abs_path.as_path())
                 .ok_or_else(|| anyhow!("error building a URI for path {abs_path}")),
             FilePath::Virtual(uri) => uri.as_url().to_uri(),
+        }
+    }
+
+    /// Returns the offset of `position` in `file`, or `None` for a missing
+    /// line, a column past its line's end, or a position inside a character.
+    ///
+    /// Requests can carry invalid positions when they race edits. Handlers
+    /// treat these as no result rather than failing the request.
+    pub(crate) fn request_offset(&self, file: File, position: Position) -> Option<TextSize> {
+        let db = self.db();
+        let offset = from_proto::offset_from_position(
+            position,
+            file.source_text(db),
+            file.line_index(db),
+            self.config.position_encoding,
+        );
+
+        match offset {
+            Ok(offset) => Some(offset),
+            Err(err) => {
+                crate::log_trace!("{err:?}");
+                None
+            },
         }
     }
 
