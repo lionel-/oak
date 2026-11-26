@@ -865,9 +865,11 @@ fn test_rescan_removal_resets_facts_revision() {
     });
     assert_eq!(pkg.facts_revision(&db), Some(revision(1_000)));
 
+    db.record_package_facts_failure(pkg, revision(1_000));
     fs::remove_dir_all(lib.path().join("base")).unwrap();
     rescan(&mut db, root);
     assert_eq!(pkg.facts_revision(&db), None);
+    assert_eq!(pkg.facts_failed_revision(&db), None);
     assert!(pkg.lazy_data(&db).is_empty());
     assert_eq!(pkg.export_names(&db), None);
 

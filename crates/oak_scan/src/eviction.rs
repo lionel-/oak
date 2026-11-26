@@ -71,6 +71,9 @@ pub(crate) fn clear_package_contents<DB: Db + DbInputs>(db: &mut DB, packages: &
         if pkg.facts_revision(db).is_some() {
             pkg.set_facts_revision(db).to(None);
         }
+        if pkg.facts_failed_revision(db).is_some() {
+            pkg.set_facts_failed_revision(db).to(None);
+        }
         pkg.set_lazy_data(db, Vec::new());
         pkg.set_export_names(db, None);
 
