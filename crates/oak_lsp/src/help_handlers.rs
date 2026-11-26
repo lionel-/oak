@@ -13,27 +13,33 @@
 //!
 //! The source receives owned request data without database handles or syntax
 //! nodes. An R error escaping an embedded R task skips destructors, so a
-//! task-owned Salsa handle could leak and block later writes.
+//! task-owned Salsa handle could leak and block later writes. Salsa IDs such
+//! as `File` and `Package` own no database handles and may cross.
 //!
-//! The handlers fall back when the source returns an error. A panic in the
-//! source fails the request instead, as does an R error escaping Ark's
-//! `try_r_task()`, which re-raises it as a panic.
+//! The handlers fall back to the static description when the source supplies
+//! nothing or returns an error. A panic in the source fails the request
+//! instead, as does an R error escaping Ark's `try_r_task()`, which re-raises
+//! it as a panic.
 
 use std::collections::HashMap;
 
 use aether_lsp_utils::proto::PositionEncoding;
 use anyhow::anyhow;
 use biome_line_index::WideEncoding;
+use biome_text_size::TextRange;
 use biome_text_size::TextSize;
 use oak_db::File;
+use oak_ide::DocumentationLookup;
 use oak_ide::HelpTopic;
-use oak_ide::HoverTopic;
+use oak_ide::SignatureParameter;
+use oak_ide::StaticHover;
 use oak_ide::StaticSignatureHelp;
 use tower_lsp_server::ls_types::Documentation;
 use tower_lsp_server::ls_types::Hover;
 use tower_lsp_server::ls_types::HoverContents;
 use tower_lsp_server::ls_types::HoverParams;
 use tower_lsp_server::ls_types::MarkupContent;
+use tower_lsp_server::ls_types::MarkupKind;
 use tower_lsp_server::ls_types::ParameterInformation;
 use tower_lsp_server::ls_types::ParameterLabel;
 use tower_lsp_server::ls_types::Position;
@@ -43,15 +49,29 @@ use tower_lsp_server::ls_types::SignatureInformation;
 use tower_lsp_server::ls_types::Uri;
 
 use crate::backend::LspResult;
+use crate::markdown::md_codeblock;
 use crate::state::WorldState;
 use crate::traits::url::UriExt;
 
-/// A hover topic and its file, so the source can use the name's range for
-/// further lookup rather than relying on its spelling alone.
+/// Owned input for a hover documentation source. The file and name's range
+/// let the source perform further lookup without relying on spelling alone.
 #[derive(Debug, Clone)]
 pub struct HoverRequest {
     pub file: File,
-    pub topic: HoverTopic,
+    /// The hovered help topic, including any statically resolved package.
+    /// [`HelpTopic::packages()`] is the search order for name-based lookup,
+    /// written package first.
+    pub topic: HelpTopic,
+    /// The name's byte range, such as `f` in `pkg::f`, not the range of the
+    /// whole expression that resolution covers.
+    pub range: TextRange,
+    /// The static documentation lookup, so the source need not repeat name
+    /// resolution. Its `target` lists the defining package first for
+    /// re-exports, and is what a cache lookup such as Oak's
+    /// `oak_help::HelpTarget::snapshot()` takes, with `topic.name` as the
+    /// alias. It includes consulted installed packages even when no target is
+    /// found.
+    pub lookup: DocumentationLookup,
 }
 
 /// Owned input for the documentation source of signature help.
@@ -61,10 +81,12 @@ pub struct SignatureHelpRequest {
     /// evaluates to find the function a call would invoke.
     pub callee: String,
     /// The callee's help topic, including any statically resolved package.
-    /// [`HelpTopic::packages()`] gives the order in which to search them.
-    /// `None` for expressions that name no topic, such as `obj$f` or an
-    /// incomplete `utils::`.
+    /// [`HelpTopic::packages()`] is the search order for name-based lookup,
+    /// written package first. `None` for expressions that name no topic, such
+    /// as `obj$f` or an incomplete `utils::`.
     pub topic: Option<HelpTopic>,
+    /// The static documentation lookup, as in [`HoverRequest::lookup`].
+    pub lookup: DocumentationLookup,
 }
 
 /// The documentation source's answer to a [`SignatureHelpRequest`]. The
@@ -97,8 +119,10 @@ pub struct DocumentedParameter {
 }
 
 /// Answers hover with the documentation that `documentation` supplies for the
-/// topic under the cursor. No result when no topic is recognized, or when the
-/// source supplies none or returns an error.
+/// topic under the cursor. If the source supplies no documentation or returns
+/// an error, uses the statically resolved signature as an R code block.
+/// Returns `None` if no topic is recognized or neither source documentation
+/// nor a static signature is available.
 ///
 /// Returns an error when the document isn't open, like the other request
 /// handlers.
@@ -117,17 +141,35 @@ pub fn handle_hover(
         return Ok(None);
     };
 
-    let Some(topic) = oak_ide::hover_topic(state.db(), file, offset) else {
+    let Some(StaticHover {
+        topic,
+        range,
+        callee,
+        parameters,
+        documentation: lookup,
+    }) = oak_ide::static_hover(state.db(), file, offset)
+    else {
         return Ok(None);
     };
 
-    let markup = match documentation(HoverRequest { file, topic }) {
-        Ok(Some(markup)) => markup,
-        Ok(None) => return Ok(None),
-        Err(err) => {
-            crate::log_error!("{err:?}");
-            return Ok(None);
-        },
+    let request = HoverRequest {
+        file,
+        topic,
+        range,
+        lookup,
+    };
+    let supplied = documentation(request).unwrap_or_else(|err| {
+        crate::log_error!("{err:?}");
+        None
+    });
+
+    let fallback = || {
+        parameters
+            .as_deref()
+            .map(|parameters| signature_markup(&callee, parameters))
+    };
+    let Some(markup) = supplied.or_else(fallback) else {
+        return Ok(None);
     };
 
     Ok(Some(Hover {
@@ -163,6 +205,7 @@ pub fn handle_signature_help(
         call,
         topic,
         parameters,
+        documentation: lookup,
     }) = oak_ide::static_signature_help(state.db(), file, offset)
     else {
         return Ok(None);
@@ -171,6 +214,7 @@ pub fn handle_signature_help(
     let request = SignatureHelpRequest {
         callee: call.callee.clone(),
         topic,
+        lookup,
     };
     let reply = documentation(request).unwrap_or_else(|err| {
         crate::log_error!("{err:?}");
@@ -258,7 +302,18 @@ pub fn request_offset(
         .map(|offset| (file, offset)))
 }
 
-fn undocumented(parameters: Vec<oak_ide::SignatureParameter>) -> Vec<DocumentedParameter> {
+fn signature_markup(callee: &str, parameters: &[SignatureParameter]) -> MarkupContent {
+    let label = oak_ide::signature_label(
+        callee,
+        parameters.iter().map(|parameter| parameter.label.as_str()),
+    );
+    MarkupContent {
+        kind: MarkupKind::Markdown,
+        value: md_codeblock("r", &label.text),
+    }
+}
+
+fn undocumented(parameters: Vec<SignatureParameter>) -> Vec<DocumentedParameter> {
     parameters
         .into_iter()
         .map(|parameter| DocumentedParameter {
@@ -300,6 +355,7 @@ mod tests {
     use oak_db::PackageFiles;
     use oak_db::Root;
     use oak_db::RootKind;
+    use oak_ide::DocumentationLookup;
     use oak_ide::HelpTopic;
     use oak_package_metadata::namespace::Namespace;
     use salsa::Setter;
@@ -385,6 +441,35 @@ mod tests {
         }
     }
 
+    fn r_code(signature: &str) -> MarkupContent {
+        markdown(&format!("``` r\n{signature}\n```\n"))
+    }
+
+    fn hover_markup(hover: Option<Hover>) -> Option<MarkupContent> {
+        match hover?.contents {
+            HoverContents::Markup(markup) => Some(markup),
+            _ => panic!("Expected markup contents"),
+        }
+    }
+
+    fn target_packages(state: &WorldState, lookup: &DocumentationLookup) -> Option<Vec<String>> {
+        let target = lookup.target.as_ref()?;
+        let names = target
+            .packages()
+            .iter()
+            .map(|package| package.package().name(state.db()).clone())
+            .collect();
+        Some(names)
+    }
+
+    fn consulted_packages(state: &WorldState, lookup: &DocumentationLookup) -> Vec<String> {
+        lookup
+            .packages
+            .iter()
+            .map(|package| package.name(state.db()).clone())
+            .collect()
+    }
+
     fn signature_label(help: &SignatureHelp) -> &str {
         help.signatures[0].label.as_str()
     }
@@ -455,7 +540,7 @@ mod tests {
     }
 
     #[test]
-    fn test_hover_without_documentation_is_none() {
+    fn test_hover_undescribed_callee_without_documentation_is_none() {
         let hover = hover_at("utils::head(x)", 0, 8, |_| Ok(None));
         assert_eq!(hover, None);
     }
@@ -477,13 +562,13 @@ mod tests {
         assert_eq!(markup, markdown("docs"));
 
         let request = seen.unwrap();
-        assert_eq!(request.topic.topic, HelpTopic {
+        assert_eq!(request.topic, HelpTopic {
             name: String::from("head"),
             written_package: Some(String::from("utils")),
             resolved_packages: Vec::new(),
         });
-        assert_eq!(u32::from(request.topic.range.start()), 14);
-        assert_eq!(u32::from(request.topic.range.end()), 18);
+        assert_eq!(u32::from(request.range.start()), 14);
+        assert_eq!(u32::from(request.range.end()), 18);
 
         let path = uri.to_document_path().unwrap();
         let file = state.open_file(&path).unwrap().file();
@@ -502,9 +587,70 @@ mod tests {
         })
         .unwrap();
 
-        let topic = seen.unwrap().topic.topic;
-        assert_eq!(topic.name, "foo");
-        assert_eq!(topic.packages().collect::<Vec<_>>(), vec!["pkg"]);
+        let request = seen.unwrap();
+        assert_eq!(request.topic.name, "foo");
+        assert_eq!(request.topic.packages().collect::<Vec<_>>(), vec!["pkg"]);
+        assert_eq!(
+            target_packages(&state, &request.lookup),
+            Some(vec![String::from("pkg")])
+        );
+        assert_eq!(consulted_packages(&state, &request.lookup), vec!["pkg"]);
+    }
+
+    #[test]
+    fn test_hover_script_function_has_no_documentation_target() {
+        let (state, uri) = open("f <- function(a) NULL\nf(1)\n");
+
+        let mut seen = None;
+        handle_hover(hover_params(&uri, 1, 0), &state, |request| {
+            seen = Some(request);
+            Ok(None)
+        })
+        .unwrap();
+
+        assert_eq!(target_packages(&state, &seen.unwrap().lookup), None);
+    }
+
+    #[test]
+    fn test_hover_without_documentation_is_static_signature() {
+        let contents = "f <- function(a, b = 1) NULL\nf(1)\n";
+        let hover = hover_at(contents, 1, 0, |_| Ok(None));
+        assert_eq!(hover_markup(hover), Some(r_code("f(a, b = 1)")));
+
+        let hover = hover_at(contents, 1, 0, |_| Err(anyhow::anyhow!("No session")));
+        assert_eq!(hover_markup(hover), Some(r_code("f(a, b = 1)")));
+    }
+
+    #[test]
+    fn test_hover_package_function_without_documentation_is_static_signature() {
+        let (mut state, uri) = open("library(pkg)\nfoo(1)\npkg::foo\n");
+        install_pkg_with_foo(&mut state);
+
+        let hover = handle_hover(hover_params(&uri, 1, 1), &state, |_| Ok(None)).unwrap();
+        assert_eq!(hover_markup(hover), Some(r_code("foo(x, y = 1)")));
+
+        let hover = handle_hover(hover_params(&uri, 1, 1), &state, |_| {
+            Err(anyhow::anyhow!("No session"))
+        })
+        .unwrap();
+        assert_eq!(hover_markup(hover), Some(r_code("foo(x, y = 1)")));
+
+        let hover = handle_hover(hover_params(&uri, 2, 6), &state, |_| Ok(None)).unwrap();
+        assert_eq!(hover_markup(hover), Some(r_code("pkg::foo(x, y = 1)")));
+    }
+
+    #[test]
+    fn test_hover_documentation_replaces_static_signature() {
+        let hover = hover_at("f <- function(a) NULL\nf(1)\n", 1, 0, |_| {
+            Ok(Some(markdown("docs")))
+        });
+        assert_eq!(hover_markup(hover), Some(markdown("docs")));
+    }
+
+    #[test]
+    fn test_hover_non_function_definition_without_documentation_is_none() {
+        let hover = hover_at("g <- function(x) NULL\nf <- g\nf(1)\n", 2, 0, |_| Ok(None));
+        assert_eq!(hover, None);
     }
 
     #[test]
@@ -577,7 +723,7 @@ mod tests {
     }
 
     #[test]
-    fn test_hover_documentation_error_is_none() {
+    fn test_hover_undescribed_callee_documentation_error_is_none() {
         let hover = hover_at("head(x)", 0, 2, |_| Err(anyhow::anyhow!("No session")));
         assert_eq!(hover, None);
     }
@@ -763,8 +909,28 @@ mod tests {
         .unwrap();
 
         assert_eq!(signature_label(&help), "foo(x, y = 1)");
-        let topic = seen.unwrap().topic.unwrap();
+        let request = seen.unwrap();
+        let topic = request.topic.unwrap();
         assert_eq!(topic.name, "foo");
         assert_eq!(topic.packages().collect::<Vec<_>>(), vec!["pkg"]);
+        assert_eq!(
+            target_packages(&state, &request.lookup),
+            Some(vec![String::from("pkg")])
+        );
+        assert_eq!(consulted_packages(&state, &request.lookup), vec!["pkg"]);
+    }
+
+    #[test]
+    fn test_signature_help_script_function_has_no_documentation_target() {
+        let (state, uri) = open("f <- function(a) NULL\nf()\n");
+
+        let mut seen = None;
+        handle_signature_help(signature_help_params(&uri, 1, 2), &state, |request| {
+            seen = Some(request);
+            Ok(SignatureHelpReply::Decline)
+        })
+        .unwrap();
+
+        assert_eq!(target_packages(&state, &seen.unwrap().lookup), None);
     }
 }

@@ -20,8 +20,11 @@ use oak_core::syntax_ext::RIdentifierExt;
 use oak_db::Db;
 use oak_db::File;
 
-use crate::documentation_target;
+use crate::callee_help;
+use crate::signature_help::static_parameters;
+use crate::CalleeHelp;
 use crate::DocumentationLookup;
+use crate::SignatureParameter;
 
 /// A function name and package candidates for finding its help page.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +40,8 @@ pub struct HelpTopic {
     /// finds no target, such as for a function defined in a script or local
     /// to a function. [`Self::packages()`] puts the written package first
     /// instead.
+    ///
+    /// [`documentation_target()`]: crate::documentation_target()
     pub resolved_packages: Vec<String>,
 }
 
@@ -59,13 +64,25 @@ impl HelpTopic {
     }
 }
 
-/// A help topic recognized under the cursor by [`hover_topic()`].
+/// A help topic recognized under the cursor by [`static_hover()`], with any
+/// statically resolved parameters and documentation candidates.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HoverTopic {
+pub struct StaticHover {
+    /// The recognized name and package candidates for its help page.
     pub topic: HelpTopic,
     /// The name's byte range, such as `f` in `pkg::f`. This can differ from
     /// the cursor's location, as in `f  (x)` with the cursor before `(`.
     pub range: TextRange,
+    /// Source text of the hovered expression, `f` or `pkg::f`, as a
+    /// signature label's callee.
+    pub callee: String,
+    /// The function's formals from
+    /// [`callee_description()`](crate::callee_description()), in order.
+    /// `None` when static analysis can't describe the function.
+    pub parameters: Option<Vec<SignatureParameter>>,
+    /// Documentation candidates and consulted installed packages. See
+    /// [`documentation_target()`](crate::documentation_target()) for lookup rules.
+    pub documentation: DocumentationLookup,
 }
 
 /// Recognizes a namespace-qualified name or a call's callee at or beside
@@ -73,7 +90,7 @@ pub struct HoverTopic {
 ///
 /// Returns `None` for bare identifiers outside calls, incomplete names such
 /// as `utils::`, and offsets past the end of the file.
-pub fn hover_topic(db: &dyn Db, file: File, offset: TextSize) -> Option<HoverTopic> {
+pub fn static_hover(db: &dyn Db, file: File, offset: TextSize) -> Option<StaticHover> {
     let root = syntax_tree_containing(db, file, offset)?;
     let token = hovered_token(&root, offset)?;
 
@@ -93,11 +110,57 @@ pub fn hover_topic(db: &dyn Db, file: File, offset: TextSize) -> Option<HoverTop
         return None;
     }
 
-    let (mut topic, range) = expression_topic(&expression)?;
-    let lookup = documentation_target(db, file, expression.syntax().text_trimmed_range());
-    topic.resolved_packages = resolved_packages(db, &lookup);
+    let StaticCallee {
+        topic,
+        parameters,
+        documentation,
+    } = static_callee(db, file, &expression);
+    let (topic, range) = topic?;
 
-    Some(HoverTopic { topic, range })
+    Some(StaticHover {
+        topic,
+        range,
+        callee: expression.syntax().text_trimmed().to_string(),
+        parameters,
+        documentation,
+    })
+}
+
+/// What static analysis finds for a callee expression, shared by hover and
+/// signature help.
+pub(crate) struct StaticCallee {
+    /// The help topic named by the expression, with the packages
+    /// [`documentation_target()`](crate::documentation_target()) finds, and
+    /// the name's range. `None` when the expression names no topic, such as
+    /// `obj$f` or an incomplete `utils::`.
+    pub(crate) topic: Option<(HelpTopic, TextRange)>,
+    /// The callee's formals, `None` when static analysis can't describe it.
+    pub(crate) parameters: Option<Vec<SignatureParameter>>,
+    pub(crate) documentation: DocumentationLookup,
+}
+
+/// Resolves `callee`, a call's function expression or a namespace
+/// expression, once for both its description and its documentation
+/// candidates.
+pub(crate) fn static_callee(db: &dyn Db, file: File, callee: &AnyRExpression) -> StaticCallee {
+    let CalleeHelp {
+        callee: lookup,
+        documentation,
+    } = callee_help(db, file, callee.syntax().text_trimmed_range());
+
+    let topic = expression_topic(callee).map(|(topic, range)| {
+        let topic = HelpTopic {
+            resolved_packages: resolved_packages(db, &documentation),
+            ..topic
+        };
+        (topic, range)
+    });
+
+    StaticCallee {
+        topic,
+        parameters: static_parameters(&lookup),
+        documentation,
+    }
 }
 
 /// Returns the byte range a host's help command uses at `offset`.
@@ -106,7 +169,7 @@ pub fn hover_topic(db: &dyn Db, file: File, offset: TextSize) -> Option<HoverTop
 /// such as `pkg::f`, `pkg:::f`, `obj$m` or `obj@m`. Hosts pass the range's
 /// source text to R's help lookup.
 ///
-/// Unlike [`hover_topic()`], accepts bare identifiers outside calls. Away
+/// Unlike [`static_hover()`], accepts bare identifiers outside calls. Away
 /// from an identifier, searches preceding siblings and ancestors without
 /// descending into sibling subtrees. Thus, after `1` or `)` in `f(x, 1)`, it
 /// selects `f`, not `x`, and in `pkg::f(1)` it selects `pkg::f`. See
@@ -278,7 +341,7 @@ fn enclosing_statement(token: &RSyntaxToken) -> Option<RSyntaxNode> {
 /// The help topic named by a call's function expression, without its
 /// resolved package, and the range of the name. `None` for expressions that
 /// name no topic, such as `obj$f` or an incomplete `utils::`.
-pub(crate) fn expression_topic(expression: &AnyRExpression) -> Option<(HelpTopic, TextRange)> {
+fn expression_topic(expression: &AnyRExpression) -> Option<(HelpTopic, TextRange)> {
     let (name, written_package, range) = match expression {
         AnyRExpression::RNamespaceExpression(namespace) => {
             let package = namespace.left().ok()?.identifier_text()?;
@@ -318,7 +381,7 @@ pub(crate) fn expression_topic(expression: &AnyRExpression) -> Option<(HelpTopic
     Some((topic, range))
 }
 
-pub(crate) fn resolved_packages(db: &dyn Db, lookup: &DocumentationLookup) -> Vec<String> {
+fn resolved_packages(db: &dyn Db, lookup: &DocumentationLookup) -> Vec<String> {
     let Some(target) = &lookup.target else {
         return Vec::new();
     };

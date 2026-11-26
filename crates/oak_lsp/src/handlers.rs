@@ -111,8 +111,8 @@ pub struct DiagnosticsHost {
 /// methods with defaults call shared handlers.
 ///
 /// [`Self::hover()`] and [`Self::signature_help()`] use [`help_handlers`] without
-/// a documentation source. Hover returns no result. When static analysis can
-/// describe the callee, signature help returns its signature without parameter
+/// a documentation source. When static analysis can describe the callee,
+/// hover and signature help return its signature without parameter
 /// documentation. A host with an R session can override these defaults to
 /// provide documentation and use session names.
 pub trait Handlers: Debug + Send + 'static {

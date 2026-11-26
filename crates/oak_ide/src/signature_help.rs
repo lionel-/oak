@@ -11,12 +11,12 @@ use oak_db::File;
 use oak_db::Formal;
 
 use crate::call_site;
-use crate::callee_help;
 use crate::enclosing_call;
-use crate::help_topic::expression_topic;
-use crate::help_topic::resolved_packages;
+use crate::help_topic::static_callee;
+use crate::help_topic::StaticCallee;
 use crate::CallSite;
-use crate::CalleeHelp;
+use crate::CalleeLookup;
+use crate::DocumentationLookup;
 use crate::HelpTopic;
 
 /// A recognized call, its help topic, and any statically resolved parameters.
@@ -36,6 +36,9 @@ pub struct StaticSignatureHelp {
     /// [`callee_description()`](crate::callee_description()), in order.
     /// `None` when static analysis can't describe the callee.
     pub parameters: Option<Vec<SignatureParameter>>,
+    /// Documentation candidates and consulted installed packages. See
+    /// [`documentation_target()`](crate::documentation_target()) for lookup rules.
+    pub documentation: DocumentationLookup,
 }
 
 /// A parameter as signature help displays it.
@@ -76,38 +79,33 @@ pub fn static_signature_help(
     let last = last_token_before(&root, offset)?;
     let call_node = enclosing_call(&last, offset)?;
     let call = call_site(&call_node, offset)?;
+    let function = call_node.function().ok()?;
 
-    let CalleeHelp {
-        callee,
+    let StaticCallee {
+        topic,
+        parameters,
         documentation,
-    } = callee_help(db, file, call.callee_range);
-    let description = callee.description;
-
-    let topic = call_node
-        .function()
-        .ok()
-        .and_then(|callee| expression_topic(&callee))
-        .map(|(topic, _range)| HelpTopic {
-            resolved_packages: resolved_packages(db, &documentation),
-            ..topic
-        });
-
-    let parameters = description.map(|description| {
-        description
-            .formals
-            .iter()
-            .map(|formal| SignatureParameter {
-                name: formal.name.clone(),
-                label: static_parameter_label(formal),
-            })
-            .collect()
-    });
+    } = static_callee(db, file, &function);
 
     Some(StaticSignatureHelp {
         call,
-        topic,
+        topic: topic.map(|(topic, _range)| topic),
         parameters,
+        documentation,
     })
+}
+
+pub(crate) fn static_parameters(callee: &CalleeLookup) -> Option<Vec<SignatureParameter>> {
+    let description = callee.description.as_ref()?;
+    let parameters = description
+        .formals
+        .iter()
+        .map(|formal| SignatureParameter {
+            name: formal.name.clone(),
+            label: static_parameter_label(formal),
+        })
+        .collect();
+    Some(parameters)
 }
 
 /// Builds `callee(label1, label2)` with a byte range for each parameter.

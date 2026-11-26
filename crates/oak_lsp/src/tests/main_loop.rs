@@ -18,7 +18,10 @@ use oak_scan::DbScan;
 use tower_lsp_server::ls_types::CompletionItem;
 use tower_lsp_server::ls_types::CompletionParams;
 use tower_lsp_server::ls_types::DidChangeWorkspaceFoldersParams;
+use tower_lsp_server::ls_types::HoverContents;
 use tower_lsp_server::ls_types::HoverParams;
+use tower_lsp_server::ls_types::MarkupContent;
+use tower_lsp_server::ls_types::MarkupKind;
 use tower_lsp_server::ls_types::Position;
 use tower_lsp_server::ls_types::SignatureHelpParams;
 use tower_lsp_server::ls_types::TextDocumentIdentifier;
@@ -275,8 +278,8 @@ async fn test_settle_reports_a_panicking_source_worker() {
 }
 
 /// Without host overrides, static signature help is available without
-/// parameter documentation. Completion and hover return no result, and
-/// completion resolve leaves the item unchanged.
+/// parameter documentation and hover shows the static signature. Completion
+/// returns no result, and completion resolve leaves the item unchanged.
 #[tokio::test]
 async fn test_host_without_overrides_answers_session_requests_without_documentation() {
     let _aux = init_aux_for_test();
@@ -320,7 +323,16 @@ async fn test_host_without_overrides_answers_session_requests_without_documentat
         }),
     )
     .await;
-    assert!(matches!(hover, LspResponse::Hover(None)));
+    let LspResponse::Hover(Some(hover)) = hover else {
+        panic!("Expected hover, got {hover:?}");
+    };
+    assert_eq!(
+        hover.contents,
+        HoverContents::Markup(MarkupContent {
+            kind: MarkupKind::Markdown,
+            value: String::from("``` r\nf(a, b = 2)\n```\n"),
+        })
+    );
 
     let signature_help = answer(
         &mut state,
