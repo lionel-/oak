@@ -6,12 +6,14 @@ use biome_rowan::TextSize;
 use oak_package_metadata::namespace::Namespace;
 use oak_semantic::semantic_index::AttachRegion;
 use oak_semantic::semantic_index::SemanticCall;
+use oak_semantic::semantic_index::SemanticIndex;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
 use super::attach_calls;
 use super::sourcing_attach_view;
 use super::sourcing_offsets;
+use super::AttachView;
 use super::CollationView;
 use super::ImportView;
 use crate::implied_attach_names;
@@ -30,7 +32,7 @@ pub struct FilePackageScope<'db> {
     file: File,
     eager: Vec<Names<'db>>,
     deferred: Vec<Names<'db>>,
-    attaches: Vec<(&'db SemanticCall, &'db AttachRegion, Names<'db>)>,
+    attaches: Vec<(&'db SemanticCall, Names<'db>)>,
 }
 
 impl FilePackageScope<'_> {
@@ -41,11 +43,19 @@ impl FilePackageScope<'_> {
             CollationView::Deferred => &self.deferred,
         };
         enclosing.iter().any(|layer| layer.contains(name)) ||
-            self.attaches.iter().any(|(call, region, names)| {
+            self.attaches.iter().any(|(call, names)| {
                 names.contains(name) &&
                     view.attaches
-                        .sees(self.file.semantic_index(self.db), call, region)
+                        .may_see(self.file.semantic_index(self.db), call)
             })
+    }
+}
+
+impl AttachView<'_> {
+    /// For an unknown-name warning, consider the path where the attach ran.
+    /// Its branch may have ended, but the call's position and scope still matter.
+    fn may_see(self, index: &SemanticIndex, call: &SemanticCall) -> bool {
+        self.sees(index, call, &AttachRegion::Unconditional)
     }
 }
 
@@ -97,9 +107,9 @@ impl File {
         let eager = scope.enclosing(self, CollationView::Eager);
         let deferred = scope.enclosing(self, CollationView::Deferred);
         let mut attaches = Vec::new();
-        for (call, name, region) in attach_calls(index) {
+        for (call, name, _) in attach_calls(index) {
             scope.attach(self.environment(db), name, Some(call.range()), |names| {
-                attaches.push((call, region, names));
+                attaches.push((call, names));
             });
         }
         scope.complete.then_some(FilePackageScope {
@@ -141,8 +151,8 @@ impl<'db> ScopeBuilder<'db, '_> {
                 let positions = (!lazy && !offsets.is_empty()).then_some(offsets.as_slice());
                 let attaches = sourcing_attach_view(view, positions);
                 let index = parent.semantic_index(db);
-                for (call, name, region) in attach_calls(index) {
-                    if attaches.sees(index, call, region) {
+                for (call, name, _) in attach_calls(index) {
+                    if attaches.may_see(index, call) {
                         self.attach(parent.environment(db), name, None, |layer| {
                             names.push(layer)
                         });

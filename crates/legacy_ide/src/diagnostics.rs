@@ -1662,6 +1662,54 @@ mod tests {
     }
 
     #[test]
+    fn standalone_possible_attaches_count_only_after_the_call_in_eager_code() {
+        let library = TempDir::new().unwrap();
+        install_package(library.path(), "pkg", &["before", "after"]);
+        let state = standalone_with_base(library.path(), &[
+            "interactive",
+            "library",
+            "suppressPackageStartupMessages",
+        ]);
+        for attach in [
+            "if (interactive()) library(pkg)",
+            "for (i in items) { library(pkg) }",
+            "suppressPackageStartupMessages(library(pkg))",
+        ] {
+            let code = format!(
+                "items <- NULL\nf <- function() after()\nbefore()\n{attach}\nafter()\ntypo"
+            );
+            assert_eq!(messages(&code, &state), [
+                "No symbol named 'before' in scope.",
+                "No symbol named 'typo' in scope."
+            ]);
+        }
+    }
+
+    #[test]
+    fn standalone_possible_attach_in_a_lazy_body_stays_in_that_context() {
+        let library = TempDir::new().unwrap();
+        install_package(library.path(), "pkg", &[
+            "before", "after", "nested", "sibling", "outside",
+        ]);
+        let state = standalone_with_base(library.path(), &["library"]);
+        let code = "
+            f <- function(cond) {
+                before()
+                if (cond) library(pkg)
+                after()
+                g <- function() nested()
+            }
+            h <- function() sibling()
+            outside()
+        ";
+        assert_eq!(messages(code, &state), [
+            "No symbol named 'before' in scope.",
+            "No symbol named 'sibling' in scope.",
+            "No symbol named 'outside' in scope."
+        ]);
+    }
+
+    #[test]
     fn standalone_depends_shares_attach_visibility_and_gate() {
         let library = TempDir::new().unwrap();
         let lib = library.path();
@@ -1756,7 +1804,11 @@ mod tests {
         let root = workspace.path();
         let main = root.join("main.R");
         let helper = root.join("helper.R");
-        std::fs::write(&main, "library(parentpkg)\nsource('helper.R')\ntypo").unwrap();
+        std::fs::write(
+            &main,
+            "if (TRUE) library(parentpkg)\nsource('helper.R')\ntypo",
+        )
+        .unwrap();
         std::fs::write(&helper, "visible()\ntypo").unwrap();
         set_workspace_paths(&mut state.db, &[root.to_owned()]);
         assert_eq!(diagnostic_messages(&state, &helper), [
