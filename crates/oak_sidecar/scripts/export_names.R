@@ -5,9 +5,9 @@
 # output file. Results go to a file rather than stdout because loading a
 # namespace runs its `.onLoad` hook, which can print anything to stdout.
 #
-# For each package whose namespace loads, the output has a line with the
-# input's zero-based line number alone, then one `<index>\t<name>` line per
-# export. A package without that first line has unknown exports: its namespace
+# For each package whose namespace loads, the output has a record with the
+# input's zero-based index alone, then one `<index>\t<name>` record per
+# export. A package without that first record has unknown exports: its namespace
 # failed to load, or the loaded namespace came from another directory (an
 # earlier input or dependency with the same name was loaded first). Such a
 # package produces a message on stderr without stopping other reads.
@@ -21,7 +21,7 @@ if (length(args) != 2L) {
 }
 
 dirs <- readLines(args[[1L]], encoding = "UTF-8", warn = FALSE)
-output <- file(args[[2L]], open = "w", encoding = "UTF-8")
+output <- file(args[[2L]], open = "wb")
 
 # Dependencies are looked up in `lib.loc` and then `.libPaths()`. Put the
 # requested packages' libraries first so their dependencies are found where
@@ -55,7 +55,12 @@ for (i in seq_along(dirs)) {
             getNamespaceExports(ns)
         },
         error = function(err) {
-            message("Can't read exports of '", dir, "': ", conditionMessage(err))
+            message(
+                "Can't read exports of '",
+                dir,
+                "': ",
+                conditionMessage(err)
+            )
             NULL
         }
     )
@@ -63,13 +68,11 @@ for (i in seq_along(dirs)) {
         next
     }
 
-    # Omit names that would be split into multiple output fields or records.
-    names <- enc2utf8(names)
-    names <- names[!grepl("[\t\r\n]", names)]
-
-    writeLines(as.character(i - 1L), output, useBytes = TRUE)
+    # `writeBin()` terminates each string with NUL, so names can contain
+    # tabs and newlines without splitting a record.
+    writeBin(as.character(i - 1L), output)
     if (length(names)) {
-        writeLines(paste0(i - 1L, "\t", names), output, useBytes = TRUE)
+        writeBin(enc2utf8(paste0(i - 1L, "\t", names)), output, useBytes = TRUE)
     }
 }
 

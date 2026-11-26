@@ -19,8 +19,7 @@ const SCRIPT: &str = include_str!("../scripts/export_names.R");
 /// the R executable `r`, in one process. Returns one entry per input
 /// directory, in input order: `Some(names)` when the package's namespace
 /// loaded from that directory, `None` when it couldn't be read. A directory
-/// that is not single-line UTF-8 gives `None`. Names containing tabs or line
-/// breaks are omitted because they cannot fit the output format.
+/// that is not single-line UTF-8 gives `None`.
 /// Process or output errors fail the entire batch.
 pub fn read_export_names(
     r: &Path,
@@ -62,12 +61,12 @@ pub fn read_export_names(
     let contents = String::from_utf8(contents)
         .map_err(|err| anyhow::anyhow!("Export names output was not valid UTF-8: {err}"))?;
 
-    for line in contents.lines() {
-        // A line with an index alone marks the package as read, so a package
+    for record in contents.split_terminator('\0') {
+        // An index alone marks the package as read, so a package
         // that exports nothing still gets `Some`.
-        let (index, name) = match line.split_once('\t') {
+        let (index, name) = match record.split_once('\t') {
             Some((index, name)) => (index, Some(name)),
-            None => (line, None),
+            None => (record, None),
         };
         let Some(package_names) = index
             .parse::<usize>()
@@ -75,7 +74,7 @@ pub fn read_export_names(
             .and_then(|index| names.get_mut(index))
         else {
             return Err(anyhow::anyhow!(
-                "Export names output line has an invalid index: {line:?}"
+                "Export names output has an invalid index: {record:?}"
             ));
         };
 
@@ -84,7 +83,7 @@ pub fn read_export_names(
             Some(name) => {
                 let Some(package_names) = package_names else {
                     return Err(anyhow::anyhow!(
-                        "Export names output has a name before its package: {line:?}"
+                        "Export names output has a name before its package: {record:?}"
                     ));
                 };
                 package_names.push(name.to_string());
