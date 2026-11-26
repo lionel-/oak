@@ -62,6 +62,7 @@ pub use file_bindings::BindingKind;
 pub use file_bindings::Bindings;
 pub use file_exports::ExportEntry;
 pub use file_exports::FileExports;
+pub use file_imports::FilePackageScope;
 pub use file_imports::ImportLayer;
 pub use file_resolve::Supplier;
 pub use file_resolve::SupplierAlternative;

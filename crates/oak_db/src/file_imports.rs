@@ -30,6 +30,9 @@ use crate::File;
 use crate::Package;
 use crate::SourceDb;
 
+mod unknown_names;
+pub use unknown_names::FilePackageScope;
+
 /// A layer in a file's import chain.
 ///
 /// Carries salsa entity ids (`File`, `Package`) end-to-end. No URL or

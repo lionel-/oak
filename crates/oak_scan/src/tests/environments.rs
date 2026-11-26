@@ -280,6 +280,7 @@ fn test_resolving_from_listing_walks_no_directory() {
             description_revision: FileRevision::zero(),
             namespace_revision: FileRevision::zero(),
             has_export_patterns: false,
+            has_lazy_data_index: false,
             index_revision: FileRevision::zero(),
         }],
     }]);
@@ -583,7 +584,7 @@ fn test_home_and_library_order_changes_invalidate_facts_without_description_chan
     let unrelated = envs[1].package_by_name(&db, "other").unwrap();
     let revision = package.description_revision(&db);
     db.set_package_facts(package, SuppliedFacts {
-        lazy_data: vec![String::from("dataset")],
+        lazy_data: Some(vec![String::from("dataset")]),
         export_names: Some(vec![String::from("old_export")]),
         ..Default::default()
     });

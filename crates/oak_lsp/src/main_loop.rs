@@ -474,7 +474,15 @@ struct AuxiliaryState {
     /// Last non-empty diagnostics published per file. A refresh re-runs every
     /// open file, but most runs produce the same result, so we skip the publish
     /// when it matches what the client already has.
-    published_diagnostics: HashMap<FilePath, Vec<Diagnostic>>,
+    published_diagnostics: HashMap<FilePath, PublishedDiagnostics>,
+}
+
+/// LSP publications replace the whole set for a URI. Keep the two inputs
+/// separate so a document refresh or close cannot clear a package error.
+#[derive(Default)]
+struct PublishedDiagnostics {
+    document: Vec<Diagnostic>,
+    namespace: Vec<Diagnostic>,
 }
 
 impl<H: Handlers> GlobalState<H> {
@@ -514,6 +522,7 @@ impl<H: Handlers> GlobalState<H> {
         mut world: WorldState,
         mut lsp_state: LspState,
     ) -> Self {
+        world.config.diagnostics.fact_based_unknown_names = H::FACT_BASED_UNKNOWN_NAMES;
         let fetching_enabled = world.config.oak.source_fetching_enabled;
         let db = world.inputs_mut();
         lsp_state
@@ -991,7 +1000,7 @@ impl<H: Handlers> GlobalState<H> {
                         .db_mut()
                         .set_package_facts(facts.package, SuppliedFacts {
                             generated: facts.primitive_stubs.as_deref(),
-                            lazy_data: facts.lazy_data.unwrap_or_default(),
+                            lazy_data: facts.lazy_data,
                             export_names: facts.export_names,
                         });
                 }
@@ -1018,11 +1027,20 @@ impl<H: Handlers> GlobalState<H> {
             CoreEvent::DiagnosticsReady(DiagnosticsReady {
                 generation,
                 publication,
+                namespaces,
             }) => {
                 crate::log_info!(
                     "Received `DiagnosticsReady` for {}",
                     publication.uri.as_str()
                 );
+
+                if self.world.revision() == self.last_refreshed_revision {
+                    self.lsp_state.diagnostics.collect_namespaces(
+                        &self.world,
+                        generation,
+                        namespaces,
+                    );
+                }
 
                 if self
                     .lsp_state
@@ -1705,32 +1723,39 @@ impl AuxiliaryState {
     /// identical to what we last sent for that file. Only non-empty sets are
     /// remembered, and an absent entry counts as empty. So an empty result is
     /// published only when it clears diagnostics the client is currently
-    /// showing, and the map stays bounded by the files on screen with
-    /// diagnostics.
+    /// showing, and the map holds only paths with active diagnostics.
     async fn publish_diagnostics(&mut self, publication: DiagnosticsPublication) {
         let DiagnosticsPublication {
+            origin,
             path,
             uri,
             diagnostics,
             version,
         } = publication;
 
-        let unchanged = match self.published_diagnostics.get(&path) {
-            Some(old) => diagnostics == *old,
-            None => diagnostics.is_empty(),
-        };
-        if unchanged {
+        if diagnostics.is_empty() && !self.published_diagnostics.contains_key(&path) {
             return;
         }
-
+        let entry = self.published_diagnostics.entry(path.clone()).or_default();
+        let component = match origin {
+            DiagnosticOrigin::Document => &mut entry.document,
+            DiagnosticOrigin::Namespace => &mut entry.namespace,
+        };
+        if *component == diagnostics {
+            return;
+        }
+        *component = diagnostics;
+        let combined = entry
+            .document
+            .iter()
+            .chain(&entry.namespace)
+            .cloned()
+            .collect();
         self.client
-            .publish_diagnostics(uri, diagnostics.clone(), version)
+            .publish_diagnostics(uri, combined, version)
             .await;
-
-        if diagnostics.is_empty() {
+        if entry.document.is_empty() && entry.namespace.is_empty() {
             self.published_diagnostics.remove(&path);
-        } else {
-            self.published_diagnostics.insert(path, diagnostics);
         }
     }
 
@@ -1843,7 +1868,14 @@ pub(crate) fn publish_diagnostics(publication: DiagnosticsPublication) {
 }
 
 #[derive(Debug)]
+pub(crate) enum DiagnosticOrigin {
+    Document,
+    Namespace,
+}
+
+#[derive(Debug)]
 pub struct DiagnosticsPublication {
+    pub(crate) origin: DiagnosticOrigin,
     /// Identity for the dedup cache. Two spellings of the same document
     /// have the same identity.
     pub(crate) path: FilePath,
@@ -1874,7 +1906,9 @@ mod tests {
     use super::tokio_unbounded_channel;
     use super::AuxiliaryEvent;
     use super::AuxiliaryState;
+    use super::CoreEvent;
     use super::Diagnostic;
+    use super::DiagnosticOrigin;
     use super::DiagnosticsPublication;
     use super::Event;
     use super::EventUnwind;
@@ -1897,6 +1931,7 @@ mod tests {
     use crate::harness::editor::notifications::did_open;
     use crate::harness::TestHandlers;
     use crate::state::WorldState;
+    use crate::tests::utils::DescriptionWriter;
     use crate::traits::url::UrlExt;
 
     #[tokio::test]
@@ -1966,7 +2001,7 @@ mod tests {
             vec![],
         ] {
             auxiliary
-                .publish_diagnostics(publication(diagnostics))
+                .publish_diagnostics(publication(DiagnosticOrigin::Document, diagnostics))
                 .await;
         }
         client.flush().await;
@@ -1989,6 +2024,115 @@ mod tests {
         assert_eq!(published, vec![vec!["first"], vec!["second"], vec![]]);
     }
 
+    #[tokio::test]
+    async fn shared_namespace_error_is_published_once_and_clears_on_recovery() {
+        let mut rx = init_aux_for_test();
+        let client = TestClient::new(&[]).await;
+        let mut auxiliary =
+            AuxiliaryState::new(client.client(), TestHandlers::HOST_PROFILE.background);
+        let mut state = global_state();
+        state.world.config.diagnostics.fact_based_unknown_names = true;
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library");
+        let package = library.join("utils");
+        DescriptionWriter::new()
+            .package("utils")
+            .version("1.0")
+            .write_installed(&package);
+        let namespace = package.join("NAMESPACE");
+        state
+            .world
+            .db_mut()
+            .set_library_paths(std::slice::from_ref(&library));
+        for script in ["a.R", "b.R"] {
+            let url = Url::from_file_path(dir.path().join(script)).unwrap();
+            let path = FilePath::from_url(&url);
+            let file = state
+                .world
+                .db_mut()
+                .upsert_editor(path.clone(), "x <- 1".to_owned());
+            state
+                .world
+                .insert_open_file(url.to_uri().unwrap(), path, file, None);
+        }
+
+        let ready = |event: &Event<CancellingHandlers>| {
+            matches!(event, Event::Core(CoreEvent::DiagnosticsReady(_)))
+        };
+        state.refresh_if_due();
+        for _ in 0..2 {
+            let event = state.take_event(ready).await;
+            state.handle_event_once(event).await;
+        }
+
+        // Hold a real result from the broken revision. Deliver it while the
+        // recovery batch is still collecting the two documents' results.
+        state.world.bump_revision();
+        state.refresh_if_due();
+        let stale = state.take_event(ready).await;
+        let other = state.take_event(ready).await;
+        state.handle_event_once(other).await;
+        std::fs::write(&namespace, "export(ok)\n").unwrap();
+        state.world.db_mut().set_library_paths(&[library]);
+        state.refresh_if_due();
+        state.handle_event_once(stale).await;
+        for _ in 0..2 {
+            let event = state.take_event(ready).await;
+            state.handle_event_once(event).await;
+        }
+
+        while !rx.is_empty() {
+            let _ = auxiliary.handle_next_event(&mut rx).await;
+        }
+        client.flush().await;
+        let published: Vec<_> = client
+            .notifications()
+            .into_iter()
+            .filter_map(|(method, params)| {
+                (method == "textDocument/publishDiagnostics").then_some(params)
+            })
+            .collect();
+        assert_eq!(published.len(), 2);
+        let uri = Url::from_file_path(namespace).unwrap();
+        assert_eq!(published[0]["uri"], uri.as_str());
+        assert_eq!(messages(&published[0]).len(), 1);
+        assert!(messages(&published[0])[0].starts_with("Failed to read"));
+        assert_eq!(published[0]["diagnostics"][0]["severity"], 1);
+        assert_eq!(published[1]["uri"], uri.as_str());
+        assert!(messages(&published[1]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn document_and_namespace_updates_preserve_each_other() {
+        let client = TestClient::new(&[]).await;
+        let mut auxiliary =
+            AuxiliaryState::new(client.client(), TestHandlers::HOST_PROFILE.background);
+        for (origin, diagnostics) in [
+            (DiagnosticOrigin::Namespace, vec![diagnostic("namespace")]),
+            (DiagnosticOrigin::Document, vec![diagnostic("document")]),
+            (DiagnosticOrigin::Document, vec![]), // document closed
+            (DiagnosticOrigin::Document, vec![diagnostic("document")]),
+            (DiagnosticOrigin::Namespace, vec![]), // namespace recovered
+        ] {
+            auxiliary
+                .publish_diagnostics(publication(origin, diagnostics))
+                .await;
+        }
+        client.flush().await;
+        let notifications = client.notifications();
+        let published: Vec<_> = notifications
+            .iter()
+            .map(|(_, params)| messages(params))
+            .collect();
+        assert_eq!(published, [
+            vec!["namespace"],
+            vec!["document", "namespace"],
+            vec!["namespace"],
+            vec!["document", "namespace"],
+            vec!["document"]
+        ]);
+    }
+
     fn messages(params: &Value) -> Vec<&str> {
         params["diagnostics"]
             .as_array()
@@ -2005,9 +2149,13 @@ mod tests {
         }
     }
 
-    fn publication(diagnostics: Vec<Diagnostic>) -> DiagnosticsPublication {
+    fn publication(
+        origin: DiagnosticOrigin,
+        diagnostics: Vec<Diagnostic>,
+    ) -> DiagnosticsPublication {
         let url = Url::parse("file:///test.R").unwrap();
         DiagnosticsPublication {
+            origin,
             path: FilePath::from_url(&url),
             uri: url.to_uri().unwrap(),
             diagnostics,

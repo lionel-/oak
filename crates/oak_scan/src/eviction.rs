@@ -71,7 +71,7 @@ pub(crate) fn clear_package_contents<DB: Db + DbInputs>(db: &mut DB, packages: &
             pkg.set_sources_revision(db).to(None);
         }
         invalidate_package_facts(db, pkg);
-        pkg.set_lazy_data(db, Vec::new());
+        pkg.set_lazy_data(db, None);
 
         let files: Vec<File> = pkg
             .files(db)

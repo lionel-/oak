@@ -127,7 +127,7 @@ impl OakSidecarHandler {
 
     /// Returns one entry per requested `Rdata.rds`, in request order.
     /// If [`lazy_data::read_object_names()`] returns an error, every entry is
-    /// `None`. An unreadable individual index gives `Some` with no names.
+    /// `None`. An unreadable individual index gives `None` for that package.
     fn lazy_data(&self, request: &SidecarRequest) -> Vec<Option<Vec<String>>> {
         let files: Vec<PathBuf> = request
             .packages
@@ -136,7 +136,7 @@ impl OakSidecarHandler {
             .collect();
 
         match lazy_data::read_object_names(&self.r, &files) {
-            Ok(names) => names.into_iter().map(Some).collect(),
+            Ok(names) => names,
             Err(err) => {
                 log::error!("Failed to read lazy data names: {err:?}");
                 vec![None; files.len()]
@@ -234,8 +234,7 @@ pub struct PackageFacts {
     pub(crate) primitive_stubs: Option<PathBuf>,
 
     /// Lazy data object names, in any order. `None` if no index was requested
-    /// or the batch read failed. An unreadable index gives `Some` with no names
-    /// and counts as an answered lazy data request.
+    /// or the read failed. Only a successful read can give `Some([])`.
     pub lazy_data: Option<Vec<String>>,
 
     /// Export names, in any order. `None` if none were requested or they
@@ -393,11 +392,9 @@ impl SidecarScheduler {
     /// including removals and same-mtime reinstalls. The next batch can request
     /// them again if installed and still needing facts.
     ///
-    /// If a requested primitive stub directory or lazy data list is missing,
-    /// or nothing requested was answered, record failure at the requested
-    /// revision as [`Package::facts_failed_revision()`] instead of returning
-    /// partial facts. This also handles jobs that stop without a response.
-    /// Missing export names alone don't fail a package that has other facts.
+    /// Preserve each successful read. If nothing requested was answered,
+    /// record [`Package::facts_failed_revision()`] instead. This also handles
+    /// jobs that stop without a response.
     /// See [`SidecarPackage::is_answered_by()`].
     #[must_use]
     pub(crate) fn finish(
@@ -538,8 +535,8 @@ impl SidecarPackage {
 
         let lazy_data = package_dir
             .as_deref()
-            .map(lazy_data::rdata_file)
-            .filter(|file| file.is_file());
+            .filter(|_| package.has_lazy_data_index(db))
+            .map(lazy_data::rdata_file);
 
         let export_names =
             package_dir.filter(|_| is_base || package.has_installed_export_patterns(db));
@@ -558,17 +555,11 @@ impl SidecarPackage {
         })
     }
 
-    /// Primitive stubs and lazy data are required: if either was requested
-    /// and is missing, the package fails. Export names are not, so a failed
-    /// read leaves them unknown while the package's other facts are ingested.
-    /// A package that requested only export names and got none fails, so
-    /// [`Package::facts_failed_revision()`] records that nothing was ingested.
+    /// A missing answer for one request doesn't erase another successful read.
     fn is_answered_by(&self, facts: &PackageFacts) -> bool {
-        let required = (self.base.is_none() || facts.primitive_stubs.is_some()) &&
-            (self.lazy_data.is_none() || facts.lazy_data.is_some());
-        let requests_only_export_names = self.base.is_none() && self.lazy_data.is_none();
-
-        required && (!requests_only_export_names || facts.export_names.is_some())
+        (self.base.is_some() && facts.primitive_stubs.is_some()) ||
+            (self.lazy_data.is_some() && facts.lazy_data.is_some()) ||
+            (self.export_names.is_some() && facts.export_names.is_some())
     }
 
     #[cfg(any(test, feature = "testing"))]

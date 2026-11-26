@@ -6,9 +6,12 @@
 //
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use aether_path::FilePath;
 use legacy_ide::diagnostics::generate_diagnostics;
+use tower_lsp_server::ls_types::Diagnostic;
+use tower_lsp_server::ls_types::Uri;
 
 use super::pool::AnalysisPool;
 use super::snapshot::WorldStateSnapshot;
@@ -16,6 +19,7 @@ use crate::handlers::DiagnosticsHost;
 use crate::handlers::Handlers;
 use crate::main_loop::CoreEvent;
 use crate::main_loop::CoreSender;
+use crate::main_loop::DiagnosticOrigin;
 use crate::main_loop::DiagnosticsPublication;
 use crate::open_file::OpenFile;
 use crate::state::WorldState;
@@ -27,6 +31,7 @@ use crate::state::WorldState;
 pub struct DiagnosticsReady {
     pub(crate) generation: u64,
     pub(crate) publication: DiagnosticsPublication,
+    pub(crate) namespaces: HashMap<FilePath, Diagnostic>,
 }
 
 /// Tracks diagnostics staleness across refresh batches, so an out-of-order
@@ -40,6 +45,11 @@ pub(crate) struct DiagnosticsState {
     generation: u64,
     /// Generation of the newest result published per file.
     published: HashMap<FilePath, u64>,
+    /// Union of failed namespace reads in the current batch. Absence means
+    /// recovery only once all of this revision's documents have answered.
+    namespaces: HashMap<FilePath, Diagnostic>,
+    remaining: usize,
+    reported_namespaces: HashSet<FilePath>,
 }
 
 impl DiagnosticsState {
@@ -65,6 +75,11 @@ impl DiagnosticsState {
         crate::log_info!("Queueing {n} diagnostic tasks", n = files.len());
 
         let tasks = files.len() as u64;
+        self.namespaces.clear();
+        self.remaining = files.len();
+        if files.is_empty() {
+            self.publish_namespaces(state);
+        }
 
         for (path, open_file) in files {
             let path = path.clone();
@@ -72,17 +87,56 @@ impl DiagnosticsState {
             let core_tx = core_tx.clone();
 
             pool.spawn_keyed(path.clone(), state.snapshot(), move |snapshot| {
-                let publication =
+                let (publication, namespaces) =
                     refresh_diagnostics(path, file, snapshot, H::HOST_PROFILE.diagnostics);
                 let ready = DiagnosticsReady {
                     generation,
                     publication,
+                    namespaces,
                 };
                 core_tx.send(CoreEvent::DiagnosticsReady(ready));
             });
         }
 
         tasks
+    }
+
+    pub(crate) fn collect_namespaces(
+        &mut self,
+        state: &WorldState,
+        generation: u64,
+        namespaces: HashMap<FilePath, Diagnostic>,
+    ) {
+        if generation != self.generation || self.remaining == 0 {
+            return;
+        }
+        self.namespaces.extend(namespaces);
+        self.remaining -= 1;
+        if self.remaining == 0 {
+            self.publish_namespaces(state);
+        }
+    }
+
+    fn publish_namespaces(&mut self, state: &WorldState) {
+        let previous = std::mem::take(&mut self.reported_namespaces);
+        self.reported_namespaces
+            .extend(self.namespaces.keys().cloned());
+        for path in self.reported_namespaces.union(&previous) {
+            let open = state.open_files.get(path);
+            let Some(uri) = open
+                .map(|file| file.wire_uri().clone())
+                .or_else(|| Uri::from_file_path(path.as_path()?))
+            else {
+                continue;
+            };
+            crate::publish_diagnostics(DiagnosticsPublication {
+                origin: DiagnosticOrigin::Namespace,
+                path: path.clone(),
+                uri,
+                version: open.and_then(OpenFile::version),
+                diagnostics: self.namespaces.remove(path).into_iter().collect(),
+            });
+        }
     }
 
     /// Whether a diagnostics result for `path` computed at `generation`
@@ -121,7 +175,7 @@ fn refresh_diagnostics(
     file: OpenFile,
     state: WorldStateSnapshot,
     host: DiagnosticsHost,
-) -> DiagnosticsPublication {
+) -> (DiagnosticsPublication, HashMap<FilePath, Diagnostic>) {
     let uri = file.wire_uri().clone();
     let version = file.version();
     let _span = tracing::info_span!("diagnostics_refresh", uri = %uri.as_str()).entered();
@@ -153,12 +207,16 @@ fn refresh_diagnostics(
         now.elapsed()
     );
 
-    DiagnosticsPublication {
-        path,
-        uri,
-        diagnostics,
-        version,
-    }
+    (
+        DiagnosticsPublication {
+            origin: DiagnosticOrigin::Document,
+            path,
+            uri,
+            diagnostics: diagnostics.document,
+            version,
+        },
+        diagnostics.namespaces,
+    )
 }
 
 #[cfg(test)]

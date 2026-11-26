@@ -598,6 +598,24 @@ async fn test_failed_export_names_do_not_block_lazy_data() {
 }
 
 #[tokio::test]
+async fn test_failed_lazy_data_does_not_discard_exports() {
+    let _aux = init_aux_for_test();
+    let (_lib, db) = library_with_patterns(&[("pkg", true)], &["pkg"]);
+    let sidecar = Arc::new(
+        TestSidecarHandler::new(vec![])
+            .with_failure("pkg")
+            .with_export_names("pkg", &["exported"]),
+    );
+    let mut state = sidecar_state(db, sidecar);
+    let scratch = tempfile::tempdir().unwrap();
+    state
+        .handle_event_to_quiescence(open_scratch(scratch.path(), "a.R"))
+        .await;
+    assert_eq!(export_names(&state, "pkg"), Some(vec!["exported".into()]));
+    assert!(!may_change(&state, "pkg"));
+}
+
+#[tokio::test]
 async fn test_dependency_changes_refresh_cached_export_results() {
     let _aux = init_aux_for_test();
     let (lib, db) = library_with_patterns(&[("patpkg", false)], &["patpkg"]);

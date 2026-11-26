@@ -11,6 +11,7 @@ use std::collections::HashSet;
 
 use aether_lsp_utils::proto::to_proto;
 use aether_lsp_utils::proto::PositionEncoding;
+use aether_path::FilePath;
 use anyhow::bail;
 use anyhow::Result;
 use camino::Utf8Path;
@@ -18,6 +19,7 @@ use oak_core::identifier::sym_quote_invalid;
 use oak_db::implied_attach_names;
 use oak_db::EnvironmentFailureKind;
 use oak_db::File;
+use oak_db::FilePackageScope;
 use oak_db::LibraryReadiness;
 use oak_db::Package;
 use oak_db::RootKind;
@@ -54,6 +56,9 @@ pub struct DiagnosticsConfig {
     /// Whether to publish diagnostics whose `DiagnosticKind::is_experimental()`
     /// is `true`.
     pub experimental: bool,
+
+    /// Check unknown names against package facts when no session supplies scopes.
+    pub fact_based_unknown_names: bool,
 }
 
 #[derive(Clone)]
@@ -77,9 +82,7 @@ pub struct DiagnosticContext<'a> {
     /// document. Currently global.
     pub library_symbols: BTreeMap<Point, HashSet<String>>,
 
-    /// Whether the host supplied any session scopes. Gates
-    /// `check_symbol_in_scope()`.
-    pub has_session_scopes: bool,
+    unknown_names: UnknownNames<'a>,
 
     // Whether or not we're inside of a formula.
     pub in_formula: bool,
@@ -88,11 +91,19 @@ pub struct DiagnosticContext<'a> {
     pub in_call_like_arguments: bool,
 }
 
+#[derive(Clone, Copy)]
+enum UnknownNames<'a> {
+    Disabled,
+    Session,
+    Facts(&'a FilePackageScope<'a>),
+}
+
 impl Default for DiagnosticsConfig {
     fn default() -> Self {
         Self {
             enable: true,
             experimental: false,
+            fact_based_unknown_names: false,
         }
     }
 }
@@ -123,7 +134,7 @@ impl<'a> DiagnosticContext<'a> {
             session_symbols: HashSet::new(),
             workspace_symbols: HashSet::new(),
             library_symbols: BTreeMap::new(),
-            has_session_scopes: false,
+            unknown_names: UnknownNames::Disabled,
             in_formula: false,
             in_call_like_arguments: false,
         }
@@ -162,12 +173,19 @@ impl<'a> DiagnosticContext<'a> {
     }
 }
 
+#[derive(Default)]
+pub struct FileDiagnostics {
+    pub document: Vec<Diagnostic>,
+    /// Read failures with no attach site, keyed by the offending NAMESPACE.
+    pub namespaces: HashMap<FilePath, Diagnostic>,
+}
+
 /// Diagnose `file`. Related information locations point to `uri`.
 ///
 /// `session_scopes` lists names in the global environment and each environment
 /// on the search path, in that order. All names count as defined symbols,
 /// regardless of their environment. An empty list skips the unknown-symbol
-/// check.
+/// check unless the host opts into fact-based warnings.
 ///
 /// `restart` and `source` come from the host running the language server.
 /// `restart` completes "take effect after you ..." in the environment failure
@@ -184,11 +202,12 @@ pub fn generate_diagnostics(
     encoding: PositionEncoding,
     session_scopes: &[Vec<String>],
     testthat: bool,
-) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
+) -> FileDiagnostics {
+    let mut result = FileDiagnostics::default();
+    let diagnostics = &mut result.document;
 
     if !config.enable {
-        return diagnostics;
+        return result;
     }
 
     // Library files are foreign code the user can't fix (installed packages,
@@ -198,7 +217,7 @@ pub fn generate_diagnostics(
         .root(db)
         .is_some_and(|root| root.kind(db) == RootKind::Library)
     {
-        return diagnostics;
+        return result;
     }
 
     // Check that diagnostics are not disabled in top-level declarations for
@@ -207,7 +226,7 @@ pub fn generate_diagnostics(
     let contents = file.source_text(db).as_str();
     let decls = top_level_declare(tree, contents);
     if !decls.diagnostics {
-        return diagnostics;
+        return result;
     }
 
     let mut context = DiagnosticContext::new(db, file, encoding, uri);
@@ -240,7 +259,7 @@ pub fn generate_diagnostics(
             Ok(mut namespace_diagnostics) => diagnostics.append(&mut namespace_diagnostics),
             Err(err) => log::error!("Error while generating namespace diagnostics: {err:?}"),
         }
-        return diagnostics;
+        return result;
     }
 
     // Add a 'root' context for the document.
@@ -250,7 +269,65 @@ pub fn generate_diagnostics(
         .workspace_symbols
         .extend(indexer::workspace_symbol_names(db).iter().cloned());
 
-    // If this is a package, add imported symbols to workspace
+    let package_scope;
+    if config.fact_based_unknown_names && session_scopes.is_empty() {
+        package_scope = file.complete_package_scope(db, |site, package, message| {
+            let range =
+                site.and_then(|site| to_proto::range(site, file.line_index(db), encoding).ok());
+            let diagnostic = Diagnostic {
+                range: range.unwrap_or_default(),
+                severity: Some(DiagnosticSeverity::ERROR),
+                source: Some(source.to_owned()),
+                message: message.to_owned(),
+                ..Default::default()
+            };
+            if site.is_none() {
+                if let Some(path) = package
+                    .namespace_path(db)
+                    .and_then(|p| FilePath::from_path_buf(p.into_std_path_buf()))
+                {
+                    result.namespaces.insert(path, diagnostic);
+                    return;
+                }
+            }
+            diagnostics.push(diagnostic);
+        });
+        if let Some(scope) = &package_scope {
+            context.unknown_names = UnknownNames::Facts(scope);
+        }
+    } else if !session_scopes.is_empty() {
+        context.unknown_names = UnknownNames::Session;
+        add_session_package_symbols(&mut context, testthat);
+    }
+
+    // Add per-environment session symbols
+    for scope in session_scopes {
+        for name in scope.iter() {
+            context
+                .session_symbols
+                .insert(sym_quote_invalid(name.as_str()));
+        }
+    }
+    context.session_symbols.insert(String::from("_"));
+
+    // Collect semantic related diagnostics
+    match semantic_diagnostics(root, &mut context) {
+        Ok(mut semantic_diagnostics) => diagnostics.append(&mut semantic_diagnostics),
+        Err(err) => log::error!("Error while generating semantic diagnostics: {err:?}"),
+    }
+
+    // Collect diagnostics from `oak_db`'s semantic index
+    match oak_diagnostics(&context, config, source) {
+        Ok(mut oak_diagnostics) => diagnostics.append(&mut oak_diagnostics),
+        Err(err) => log::error!("Error while generating oak diagnostics: {err:?}"),
+    }
+
+    result
+}
+
+fn add_session_package_symbols(context: &mut DiagnosticContext, testthat: bool) {
+    let db = context.db;
+    let file = context.file;
     if let Some(package) = file.package(db) {
         let namespace = package.namespace(db);
 
@@ -290,42 +367,14 @@ pub fn generate_diagnostics(
         }
     }
 
-    // Add per-environment session symbols
-    context.has_session_scopes = !session_scopes.is_empty();
-    for scope in session_scopes {
-        for name in scope.iter() {
-            context
-                .session_symbols
-                .insert(sym_quote_invalid(name.as_str()));
-        }
-    }
-
-    // Add `_` pipe placeholder as a "known" session symbol so we never flag it with
-    // "symbol not found" when it shows up as an `identifier` node
-    context.session_symbols.insert(String::from("_"));
-
     // Unconditional attaches in earlier cells' eager scopes are available
     // from the start of this cell. `File::attached_packages()` excludes
     // guarded attaches such as `if (flag) library(p)`. Later cells don't count.
     for cell in file.earlier_notebook_cells(db) {
         for package in cell.attached_packages(db) {
-            attach_package(package.text(db).as_str(), Point::new(0, 0), &mut context);
+            attach_package(package.text(db).as_str(), Point::new(0, 0), context);
         }
     }
-
-    // Collect semantic related diagnostics
-    match semantic_diagnostics(root, &mut context) {
-        Ok(mut semantic_diagnostics) => diagnostics.append(&mut semantic_diagnostics),
-        Err(err) => log::error!("Error while generating semantic diagnostics: {err:?}"),
-    }
-
-    // Collect diagnostics from `oak_db`'s semantic index
-    match oak_diagnostics(&context, config, source) {
-        Ok(mut oak_diagnostics) => diagnostics.append(&mut oak_diagnostics),
-        Err(err) => log::error!("Error while generating oak diagnostics: {err:?}"),
-    }
-
-    diagnostics
 }
 
 /// Report the environment's last startup failure at the start of the file.
@@ -1125,7 +1174,7 @@ fn recurse_call(
     let fun = callee.node_as_str(context.contents())?;
 
     match fun {
-        "library" | "require" => {
+        "library" | "require" if matches!(context.unknown_names, UnknownNames::Session) => {
             // Track symbols exported by `library()` or `require()` calls
             if let Err(err) = handle_package_attach_call(node, context) {
                 log::warn!("Can't handle attach call: {err:?}");
@@ -1340,11 +1389,7 @@ fn check_symbol_in_scope(
     context: &mut DiagnosticContext,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<bool> {
-    // A live R session always supplies at least the search path, so empty
-    // scopes mean none have arrived: R is busy before the console's first
-    // refresh, or the host has no R session. Without scopes, every `base` and
-    // `stats` call would be flagged.
-    if !context.has_session_scopes {
+    if matches!(context.unknown_names, UnknownNames::Disabled) {
         return false.ok();
     }
 
@@ -1378,6 +1423,15 @@ fn check_symbol_in_scope(
     let name = node.node_as_str(context.contents())?;
     if context.has_definition(name, node.start_position()) {
         return false.ok();
+    }
+    if let UnknownNames::Facts(scope) = context.unknown_names {
+        let binding = name
+            .strip_prefix('`')
+            .and_then(|name| name.strip_suffix('`'))
+            .unwrap_or(name);
+        if scope.contains_at(binding, node.start_byte().try_into()?) {
+            return false.ok();
+        }
     }
 
     // No symbol in scope; provide a diagnostic.
@@ -1415,6 +1469,7 @@ mod tests {
     use oak_scan::list_libraries;
     use oak_scan::DbScan;
     use oak_scan::ScanScheduler;
+    use oak_scan::SuppliedFacts;
     use salsa::Setter;
     use tempfile::TempDir;
     use tower_lsp_server::ls_types as lsp_types;
@@ -1491,6 +1546,7 @@ mod tests {
                 &self.session_scopes,
                 testthat,
             )
+            .document
         }
     }
 
@@ -1537,6 +1593,112 @@ mod tests {
             .collect();
         std::fs::write(package.join("NAMESPACE"), namespace).unwrap();
         oak_package_metadata::tests::mark_installed(&package);
+    }
+
+    fn standalone_state(library: &Path) -> TestState {
+        let mut state = TestState::default();
+        state.db.set_library_paths(&[library.to_path_buf()]);
+        state.session_scopes.clear();
+        state.config.fact_based_unknown_names = true;
+        state
+    }
+
+    fn messages(code: &str, state: &TestState) -> Vec<String> {
+        generate_diagnostics(code, state)
+            .into_iter()
+            .map(|diagnostic| diagnostic.message)
+            .collect()
+    }
+
+    #[test]
+    fn standalone_names_and_conditional_exports() {
+        let library = TempDir::new().unwrap();
+        install_package(library.path(), "base", &[]);
+        std::fs::remove_file(library.path().join("base/NAMESPACE")).unwrap();
+        install_package(library.path(), "pkg", &["attached"]);
+        install_package(library.path(), "utils", &[]);
+        std::fs::write(
+            library.path().join("utils/NAMESPACE"),
+            "if (platform) { if (other) export(foo) else exportMethods('bar') } else export(baz)\n",
+        )
+        .unwrap();
+        install_package(library.path(), "datasets", &[]);
+        let data = library.path().join("datasets/data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("Rdata.rds"), "").unwrap();
+
+        let mut state = standalone_state(library.path());
+        let base = default_package(&state.db, "base").unwrap();
+        base.set_export_names(&mut state.db, Some(vec!["mean".into(), "library".into()]));
+        let datasets = default_package(&state.db, "datasets").unwrap();
+        let code = "x <- 1\nx\nmean(unchecked)\nx$field\nx@slot\n~formula\npkg::attached\nlibrary(pkg)\nattached\nfoo\nbar\nbaz\niris\ntypo\n";
+        let revision = datasets.description_revision(&state.db);
+        state.db.record_package_facts_failure(datasets, revision);
+        assert!(messages(code, &state).is_empty());
+        state.db.set_package_facts(datasets, SuppliedFacts {
+            lazy_data: Some(vec!["iris".into()]),
+            ..Default::default()
+        });
+        assert_eq!(messages(code, &state), ["No symbol named 'typo' in scope."]);
+    }
+
+    #[test]
+    fn standalone_late_attach_gates_the_whole_file() {
+        let library = TempDir::new().unwrap();
+        install_package(library.path(), "pkg", &[]);
+        install_package(library.path(), "base", &[]);
+        std::fs::write(library.path().join("pkg/NAMESPACE"), "exportPattern('^x')").unwrap();
+        let mut state = standalone_state(library.path());
+        let pkg = default_package(&state.db, "pkg").unwrap();
+        let revision = pkg.description_revision(&state.db);
+        let code = "typo\nf <- function() base::library(pkg)\n1 == NA\n";
+        let independent = "Consider using `is.na()` to check `NA` values.";
+        let base = default_package(&state.db, "base").unwrap();
+        state.db.set_package_facts(base, SuppliedFacts {
+            export_names: Some(vec!["library".into()]),
+            ..Default::default()
+        });
+        assert_eq!(messages(code, &state), [independent]); // unresolved pattern
+        pkg.set_export_names(&mut state.db, Some(vec![]));
+        state.db.set_facts_may_be_computed(true);
+        assert!(pkg.is_pending(&state.db));
+        assert_eq!(messages(code, &state), [independent]);
+        state.db.record_package_facts_failure(pkg, revision);
+        assert!(!pkg.is_pending(&state.db));
+        assert_eq!(messages(code, &state), [independent]);
+        state.db.set_package_facts(pkg, SuppliedFacts {
+            export_names: Some(vec![]),
+            ..Default::default()
+        });
+        assert_eq!(messages(code, &state), [
+            "No symbol named 'typo' in scope.",
+            independent
+        ]);
+    }
+
+    #[test]
+    fn standalone_bad_namespace_suppresses_and_reports_at_attach() {
+        let library = TempDir::new().unwrap();
+        install_package(library.path(), "pkg", &[]);
+        std::fs::write(library.path().join("pkg/NAMESPACE"), "export(").unwrap();
+        install_package(library.path(), "base", &[]);
+        let mut state = standalone_state(library.path());
+        let base = default_package(&state.db, "base").unwrap();
+        base.set_export_names(&mut state.db, Some(vec!["library".into()]));
+        let diagnostics = generate_diagnostics("typo\nlibrary(pkg)\nx == NA\n", &state);
+        assert_eq!(diagnostics.len(), 2);
+        assert_eq!(
+            diagnostics[0].severity,
+            Some(lsp_types::DiagnosticSeverity::ERROR)
+        );
+        assert!(diagnostics[0].message.contains("Failed to parse"));
+        assert!(diagnostics[0].message.contains("NAMESPACE"));
+        assert_eq!(diagnostics[0].range.start, Position::new(1, 0));
+        assert_eq!(diagnostics[0].range.end, Position::new(1, 12));
+        assert_eq!(
+            diagnostics[1].message,
+            "Consider using `is.na()` to check `NA` values."
+        );
     }
 
     #[test]
@@ -2254,6 +2416,12 @@ mod tests {
         let state = TestState::with_db(db);
 
         assert_eq!(diagnostic_messages(&state, &test_file), vec![
+            "No symbol named 'tests_fn' in scope."
+        ]);
+        let mut standalone = state;
+        standalone.session_scopes.clear();
+        standalone.config.fact_based_unknown_names = true;
+        assert_eq!(diagnostic_messages(&standalone, &test_file), [
             "No symbol named 'tests_fn' in scope."
         ]);
     }

@@ -161,6 +161,7 @@ fn cell_diagnostic_messages(state: &WorldState, handle: usize) -> Vec<String> {
         state.session_scopes(),
         false,
     )
+    .document
     .into_iter()
     .map(|diagnostic| diagnostic.message)
     .collect()

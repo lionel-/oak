@@ -61,8 +61,8 @@ pub struct SuppliedFacts<'a> {
     /// as `base`'s primitive stubs). `None` clears them.
     pub generated: Option<&'a Path>,
 
-    /// Replaces [`Package::lazy_data()`].
-    pub lazy_data: Vec<String>,
+    /// Replaces [`Package::lazy_data()`]. `None` means no index was read.
+    pub lazy_data: Option<Vec<String>>,
 
     /// Replaces [`Package::export_names()`]. `None` means unknown, not empty.
     pub export_names: Option<Vec<String>>,

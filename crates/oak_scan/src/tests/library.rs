@@ -387,6 +387,7 @@ fn test_list_library_lists_only_package_directories() {
         description_revision: revision(1_000),
         namespace_revision: revision(2_000),
         has_export_patterns: false,
+        has_lazy_data_index: false,
         index_revision: revision(3_000),
     }]);
 }
@@ -872,7 +873,7 @@ fn test_set_package_facts_records_revision_and_replaces_facts() {
 
     db.set_package_facts(pkg, SuppliedFacts {
         generated: Some(stubs.path()),
-        lazy_data: vec![String::from("obj")],
+        lazy_data: Some(vec![String::from("obj")]),
         export_names: Some(vec![String::from("sum"), String::from("mean")]),
     });
     let [file, stub] = pkg.files(&db)[..] else {
@@ -926,7 +927,7 @@ fn test_rescan_removal_resets_facts_revision() {
     let (lib, mut db, root, pkg) = library_with_stubbed_base(stubs.path(), None);
     db.set_package_facts(pkg, SuppliedFacts {
         generated: Some(stubs.path()),
-        lazy_data: vec![String::from("obj")],
+        lazy_data: Some(vec![String::from("obj")]),
         export_names: Some(vec![String::from("mean")]),
     });
     assert_eq!(pkg.facts_revision(&db), Some(revision(1_000)));

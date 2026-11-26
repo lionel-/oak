@@ -577,6 +577,7 @@ mod tests {
     use crate::harness::LspHarness;
     use crate::harness::TestHandlers;
     use crate::main_loop::CoreEvent;
+    use crate::main_loop::DiagnosticOrigin;
     use crate::main_loop::DiagnosticsPublication;
     use crate::main_loop::Event;
     use crate::traits::url::UrlExt;
@@ -592,6 +593,7 @@ mod tests {
     fn publication(message: &str) -> DiagnosticsPublication {
         let url = url::Url::parse("file:///probe.R").unwrap();
         DiagnosticsPublication {
+            origin: DiagnosticOrigin::Document,
             path: FilePath::from_url(&url),
             uri: url.to_uri().unwrap(),
             diagnostics: vec![Diagnostic {
@@ -606,6 +608,7 @@ mod tests {
         Event::Core(CoreEvent::DiagnosticsReady(DiagnosticsReady {
             generation,
             publication: publication(message),
+            namespaces: Default::default(),
         }))
     }
 

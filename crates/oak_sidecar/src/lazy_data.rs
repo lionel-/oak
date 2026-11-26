@@ -23,13 +23,15 @@ pub fn rdata_file(package_dir: &Path) -> PathBuf {
 
 /// Reads lazy data object names with the R executable `r`, in one process.
 /// Returns one list per input file, in input order. An unreadable file or a
-/// path that is not single-line UTF-8 gives an empty list. Names containing
-/// tabs or line breaks are omitted because they cannot fit the output format.
+/// path that is not single-line UTF-8 gives `None`, as does an index with a
+/// name containing a line break. A successfully read empty index gives `Some([])`.
 /// Process or output errors fail the entire batch.
-pub fn read_object_names(r: &Path, rdata_files: &[PathBuf]) -> anyhow::Result<Vec<Vec<String>>> {
-    let mut names = vec![Vec::new(); rdata_files.len()];
+pub fn read_object_names(
+    r: &Path,
+    rdata_files: &[PathBuf],
+) -> anyhow::Result<Vec<Option<Vec<String>>>> {
     if rdata_files.is_empty() {
-        return Ok(names);
+        return Ok(Vec::new());
     }
 
     let paths = crate::write_paths_file(rdata_files, "lazy data")?;
@@ -54,10 +56,15 @@ pub fn read_object_names(r: &Path, rdata_files: &[PathBuf]) -> anyhow::Result<Ve
     let stdout = String::from_utf8(output.stdout)
         .map_err(|err| anyhow::anyhow!("Lazy data script output was not valid UTF-8: {err}"))?;
 
+    parse_names(&stdout, rdata_files.len())
+}
+
+fn parse_names(stdout: &str, count: usize) -> anyhow::Result<Vec<Option<Vec<String>>>> {
+    let mut names = vec![None; count];
     for line in stdout.lines() {
-        let Some((index, name)) = line.split_once('\t') else {
-            return Err(anyhow::anyhow!("Malformed lazy data script line: {line:?}"));
-        };
+        let (index, name) = line
+            .split_once('\t')
+            .map_or((line, None), |(index, name)| (index, Some(name)));
         let Some(package_names) = index
             .parse::<usize>()
             .ok()
@@ -67,8 +74,27 @@ pub fn read_object_names(r: &Path, rdata_files: &[PathBuf]) -> anyhow::Result<Ve
                 "Lazy data script line has an invalid index: {line:?}"
             ));
         };
-        package_names.push(name.to_string());
+        match (name, package_names) {
+            (None, slot @ None) => *slot = Some(Vec::new()),
+            (Some(name), Some(names)) => names.push(name.to_string()),
+            _ => return Err(anyhow::anyhow!("Malformed lazy data script line: {line:?}")),
+        }
     }
 
     Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_names;
+
+    #[test]
+    fn missing_empty_and_populated() {
+        assert_eq!(parse_names("1\n2\n2\tobj\n", 3).unwrap(), [
+            None,
+            Some(vec![]),
+            Some(vec![String::from("obj")])
+        ]);
+        assert!(parse_names("0\tobj", 1).is_err());
+    }
 }

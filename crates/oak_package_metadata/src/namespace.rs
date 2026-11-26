@@ -19,6 +19,11 @@ pub struct Namespace {
     /// `exportMethods()`. Class names from `exportClasses()` aren't bindings
     /// reachable through `pkg::`, so they're left out.
     pub exports: SortedVec<String>,
+    /// Literal exports in conditional branches. They may be in scope, but
+    /// are not definite exports for completion or resolution.
+    pub possible_exports: SortedVec<String>,
+    /// Includes conditional and undecodable patterns omitted from `export_patterns`.
+    pub has_unexpanded_patterns: bool,
     /// Regular expressions from `exportPattern()`, in file order. Expanding
     /// them requires the package's own bindings, which are unavailable until
     /// its sources are indexed. Consumers compile the patterns.
@@ -47,7 +52,10 @@ impl Namespace {
         if !parsed.diagnostics().is_empty() {
             return false;
         }
-        let root = parsed.tree();
+        Self::tree_contains_export_pattern(&parsed.tree())
+    }
+
+    fn tree_contains_export_pattern(root: &aether_syntax::RRoot) -> bool {
         let mut calls = root.syntax().descendants().filter_map(RCall::cast);
         calls.any(|call| {
             let Ok(AnyRExpression::RIdentifier(name)) = call.function() else {
@@ -72,12 +80,20 @@ impl Namespace {
         let root = parsed.tree();
 
         let mut exports = Vec::new();
+        let mut possible_exports = Vec::new();
         let mut export_patterns = Vec::new();
         let mut imports = Vec::new();
         let mut package_imports = Vec::new();
 
         for statement in root.statements().iter() {
-            let Some(AnyRExpression::RCall(call)) = statement.expression() else {
+            let Some(expression) = statement.expression() else {
+                continue;
+            };
+            if matches!(expression, AnyRExpression::RIfStatement(_)) {
+                collect_possible_exports(expression, &mut possible_exports);
+                continue;
+            }
+            let AnyRExpression::RCall(call) = expression else {
                 continue;
             };
             let Ok(AnyRExpression::RIdentifier(fn_ident)) = call.function() else {
@@ -120,14 +136,56 @@ impl Namespace {
         Ok(Namespace {
             imports,
             exports,
+            possible_exports: SortedVec::from_vec(possible_exports),
+            has_unexpanded_patterns: export_patterns.is_empty() &&
+                contents.contains("exportPattern") &&
+                Self::tree_contains_export_pattern(&root),
             export_patterns,
             package_imports,
         })
     }
 
+    pub fn has_export_patterns(&self) -> bool {
+        self.has_unexpanded_patterns || !self.export_patterns.is_empty()
+    }
+
     /// TODO: Take a `Library` and incorporate bulk imports
     pub(crate) fn _resolve_imports(&self) -> &Vec<Import> {
         &self.imports
+    }
+}
+
+fn collect_possible_exports(expression: AnyRExpression, out: &mut Vec<String>) {
+    match expression {
+        AnyRExpression::RIfStatement(branch) => {
+            if let Ok(then) = branch.consequence() {
+                collect_possible_exports(then, out);
+            }
+            if let Some(otherwise) = branch
+                .else_clause()
+                .and_then(|clause| clause.alternative().ok())
+            {
+                collect_possible_exports(otherwise, out);
+            }
+        },
+        AnyRExpression::RBracedStatements(block) => {
+            for statement in block.statements().iter() {
+                if let Some(expression) = statement.expression() {
+                    collect_possible_exports(expression, out);
+                }
+            }
+        },
+        AnyRExpression::RCall(call) => {
+            let Ok(AnyRExpression::RIdentifier(function)) = call.function() else {
+                return;
+            };
+            if matches!(function.name_text().as_str(), "export" | "exportMethods") {
+                if let Ok(args) = call.arguments() {
+                    collect_arg_identifiers(args.items().iter(), out);
+                }
+            }
+        },
+        _ => {},
     }
 }
 
@@ -337,6 +395,15 @@ mod tests {
             "#;
         let parsed = Namespace::parse(ns).unwrap();
         assert_eq!(parsed.exports.to_vec(), vec!["qux"]);
+    }
+
+    #[test]
+    fn conditional_names_are_possible_not_definite_exports() {
+        let ns = "if (export(predicate)) { if (x) export(a) else exportMethods('b') } else { export(c); unrelated(export(argument)) }";
+        let parsed = Namespace::parse(ns).unwrap();
+        assert_eq!(parsed.possible_exports.to_vec(), ["a", "b", "c"]);
+        assert!(parsed.exports.is_empty());
+        assert!(!Namespace::contains_export_pattern(ns));
     }
 
     #[test]

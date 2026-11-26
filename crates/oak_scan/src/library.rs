@@ -40,6 +40,7 @@ pub struct InstalledPackageEntry {
     pub description_revision: FileRevision,
     pub namespace_revision: FileRevision,
     pub has_export_patterns: bool,
+    pub has_lazy_data_index: bool,
     pub index_revision: FileRevision,
 }
 
@@ -105,6 +106,12 @@ fn read_installed_package(package_dir: &Path) -> Option<InstalledPackageEntry> {
         description_revision,
         namespace_revision,
         has_export_patterns,
+        // Don't mistake a permission error for an absent index: let the
+        // sidecar attempt the read and report its outcome.
+        has_lazy_data_index: package_dir
+            .join("data/Rdata.rds")
+            .try_exists()
+            .unwrap_or(true),
         index_revision,
     })
 }
@@ -175,6 +182,12 @@ pub(crate) fn set_installed_packages<DB: Db + DbInputs>(
             package
                 .set_scanned_has_export_patterns(db)
                 .to(entry.has_export_patterns);
+        }
+        if package.has_lazy_data_index(db) != entry.has_lazy_data_index {
+            package
+                .set_has_lazy_data_index(db)
+                .to(entry.has_lazy_data_index);
+            invalidate_package_facts(db, package);
         }
 
         if package.sources_revision(db) != Some(entry.description_revision) {

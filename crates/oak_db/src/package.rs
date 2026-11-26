@@ -1,7 +1,9 @@
 use std::io;
+use std::sync::LazyLock;
 
 use aether_path::FilePath;
 use camino::Utf8Path;
+use camino::Utf8PathBuf;
 use oak_package_metadata::description::Description;
 use oak_package_metadata::description::Priority;
 use oak_package_metadata::index::Index;
@@ -55,6 +57,11 @@ pub struct Package {
     #[default]
     #[returns(copy)]
     pub scanned_has_export_patterns: bool,
+    /// An installed lazy-data index needs a successful sidecar read before
+    /// an attached package's object names can be considered complete.
+    #[default]
+    #[returns(copy)]
+    pub has_lazy_data_index: bool,
     /// See [Package::description_revision]. [None] for workspace packages, which never
     /// have an `INDEX`.
     #[returns(copy)]
@@ -90,7 +97,7 @@ pub struct Package {
     /// unchanged values. See [`Package::lazy_data()`].
     #[default]
     #[returns(ref)]
-    lazy_data_names: Vec<String>,
+    lazy_data_names: Option<Vec<String>>,
     /// Private so writes go through [`Package::set_export_names()`], which
     /// normalizes and skips unchanged values. See [`Package::export_names()`].
     #[default]
@@ -188,16 +195,36 @@ impl Package {
     /// [`Package::facts_revision`]. Hosts do not currently supply names for
     /// workspace packages.
     pub fn lazy_data<Db: ?Sized + salsa::Database>(self, db: &Db) -> &[String] {
-        self.lazy_data_names(db)
+        self.lazy_data_names(db).as_deref().unwrap_or_default()
+    }
+
+    /// Unlike best-effort enumeration, an absence check needs a successful
+    /// read at this revision if the library scan found a lazy-data index.
+    pub(crate) fn complete_lazy_data(self, db: &dyn SourceDb) -> Option<&[String]> {
+        if self.has_lazy_data_index(db) {
+            if self.facts_revision(db) != Some(self.description_revision(db)) {
+                return None;
+            }
+            self.lazy_data_names(db).as_deref()
+        } else {
+            Some(self.lazy_data(db))
+        }
     }
 
     /// Replaces the lazy data object names, sorting and deduplicating the
     /// input. Skips the write when the normalized names are unchanged,
     /// because even an equal input write advances Salsa's revision.
-    pub fn set_lazy_data<Db: ?Sized + salsa::Database>(self, db: &mut Db, mut names: Vec<String>) {
-        names.sort();
-        names.dedup();
-        if self.lazy_data_names(db) != names.as_slice() {
+    pub fn set_lazy_data<Db: ?Sized + salsa::Database>(
+        self,
+        db: &mut Db,
+        names: impl Into<Option<Vec<String>>>,
+    ) {
+        let mut names = names.into();
+        if let Some(names) = &mut names {
+            names.sort();
+            names.dedup();
+        }
+        if self.lazy_data_names(db) != &names {
             self.set_lazy_data_names(db).to(names);
         }
     }
@@ -207,7 +234,7 @@ impl Package {
     /// the scan result, as it does in [`Self::namespace()`].
     pub fn has_installed_export_patterns(self, db: &dyn SourceDb) -> bool {
         match self.namespace_override(db) {
-            Some(namespace) => !namespace.export_patterns.is_empty(),
+            Some(namespace) => namespace.has_export_patterns(),
             None => self.scanned_has_export_patterns(db),
         }
     }
@@ -422,6 +449,15 @@ impl Package {
 
 #[salsa::tracked]
 impl Package {
+    pub fn namespace_path(self, db: &dyn SourceDb) -> Option<Utf8PathBuf> {
+        Some(
+            self.description_path(db)
+                .as_path()?
+                .parent()?
+                .join("NAMESPACE"),
+        )
+    }
+
     /// The package's parsed `NAMESPACE`.
     ///
     /// Returns the in-memory override if one is set
@@ -431,36 +467,35 @@ impl Package {
     /// installed package's `NAMESPACE` eagerly would dominate the cost of
     /// scanning a library with hundreds of packages, so we defer it (#1265).
     ///
-    /// A missing or unparseable `NAMESPACE` yields an empty `Namespace`.
+    /// Only `base` normally lacks a `NAMESPACE`. A failed read must not
+    /// establish that a package exports nothing.
     #[salsa::tracked(returns(ref))]
-    pub fn namespace(self, db: &dyn SourceDb) -> Namespace {
+    pub fn read_namespace(self, db: &dyn SourceDb) -> Result<Namespace, String> {
         if let Some(namespace) = self.namespace_override(db) {
-            return namespace.clone();
+            return Ok(namespace.clone());
         }
 
         // Depend on `namespace_revision()` so a bump forces a re-read
         report_untracked_if_zero(db, self.namespace_revision(db));
 
-        let Some(dir) = self
-            .description_path(db)
-            .as_path()
-            .and_then(|path| path.parent())
-        else {
-            return Namespace::default();
+        let Some(namespace_path) = self.namespace_path(db) else {
+            return Err(format!("No NAMESPACE path for {}", self.name(db)));
         };
 
-        let namespace_path = dir.join("NAMESPACE");
         match db.read_to_string(&namespace_path) {
-            Ok(text) => Namespace::parse(&text).log_err().unwrap_or_default(),
-            // A package needn't ship a `NAMESPACE`, so absence is the normal
-            // case and stays quiet. A file that exists but can't be read is
-            // logged so the failure isn't silently read as "no namespace".
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Namespace::default(),
-            Err(err) => {
-                log::error!("Failed to read `{namespace_path}`: {err:?}");
-                Namespace::default()
+            Ok(text) => Namespace::parse(&text)
+                .map_err(|err| format!("Failed to parse `{namespace_path}`: {err}")),
+            Err(err) if err.kind() == io::ErrorKind::NotFound && self.name(db) == "base" => {
+                Ok(Namespace::default())
             },
+            Err(err) => Err(format!("Failed to read `{namespace_path}`: {err}")),
         }
+    }
+
+    /// Best-effort metadata for queries that can still use partial answers.
+    pub fn namespace(self, db: &dyn SourceDb) -> &Namespace {
+        static EMPTY: LazyLock<Namespace> = LazyLock::new(Namespace::default);
+        self.read_namespace(db).as_ref().unwrap_or(&EMPTY)
     }
 
     /// NAMESPACE `importFrom` entries keyed by imported name, each mapping to

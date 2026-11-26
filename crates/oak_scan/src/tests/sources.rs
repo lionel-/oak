@@ -274,7 +274,7 @@ fn test_eviction_clears_generated_files() {
     db.set_package_sources(pkg, sources.path());
     db.set_package_facts(pkg, SuppliedFacts {
         generated: Some(stubs.path()),
-        lazy_data: vec![String::from("obj")],
+        lazy_data: Some(vec![String::from("obj")]),
         export_names: Some(vec![String::from("mean")]),
     });
     let files = pkg.files(&db).to_vec();
