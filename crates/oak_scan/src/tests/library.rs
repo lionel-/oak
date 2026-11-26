@@ -401,6 +401,7 @@ fn test_list_library_checks_parsed_export_patterns() {
         ("malformed", "exportPattern(\"^[a-z]\")\nexport(\n"),
         ("nested", "if (TRUE) exportPattern(\"^[a-z]\")\n"),
         ("pattern", r#"exportPattern(r"((a)\1)")"#),
+        ("undecoded", r#"exportPattern("\x61")"#),
     ];
     for (name, contents) in namespaces {
         write_installed_package(lib.path(), name, "1.0.0");
@@ -413,7 +414,7 @@ fn test_list_library_checks_parsed_export_patterns() {
         .filter(|entry| entry.has_export_patterns)
         .map(|entry| entry.name)
         .collect();
-    assert_eq!(eligible, ["backticks", "pattern"]);
+    assert_eq!(eligible, ["backticks", "nested", "pattern", "undecoded"]);
 }
 
 #[test]

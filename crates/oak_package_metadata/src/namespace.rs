@@ -2,7 +2,9 @@ use aether_parser::RParserOptions;
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRValue;
 use aether_syntax::RArgument;
+use aether_syntax::RCall;
 use aether_syntax::RSyntaxKind::R_RAW_STRING_LITERAL;
+use biome_rowan::AstNode;
 use biome_rowan::AstNodeList;
 use biome_rowan::AstSeparatedList;
 use biome_rowan::SyntaxResult;
@@ -35,6 +37,27 @@ pub struct Import {
 }
 
 impl Namespace {
+    /// A conditional directive or an undecoded pattern still needs R to
+    /// determine the installed exports.
+    pub fn contains_export_pattern(contents: &str) -> bool {
+        if !contents.contains("exportPattern") {
+            return false;
+        }
+        let parsed = aether_parser::parse(contents, RParserOptions::default());
+        if !parsed.diagnostics().is_empty() {
+            return false;
+        }
+        let root = parsed.tree();
+        let mut calls = root.syntax().descendants().filter_map(RCall::cast);
+        calls.any(|call| {
+            let Ok(AnyRExpression::RIdentifier(name)) = call.function() else {
+                return false;
+            };
+            name.name_text() == "exportPattern" &&
+                call.arguments().is_ok_and(|args| !args.items().is_empty())
+        })
+    }
+
     /// Parse a NAMESPACE file to extract exports and imports.
     pub fn parse(contents: &str) -> anyhow::Result<Self> {
         let parsed = aether_parser::parse(contents, RParserOptions::default());

@@ -22,7 +22,6 @@ use oak_db::Package;
 use oak_db::Root;
 use oak_package_metadata::namespace::Namespace;
 use salsa::Setter;
-use stdext::result::ResultExt;
 use walkdir::WalkDir;
 
 use crate::eviction::clear_package_contents;
@@ -119,13 +118,7 @@ fn namespace_has_export_patterns(path: &Path) -> bool {
         },
     };
 
-    // Namespace::parse matches the literal identifier (with or without
-    // backticks). A text match only decides whether to parse: comments,
-    // strings and malformed directives don't count as export patterns.
-    text.contains("exportPattern") &&
-        Namespace::parse(&text)
-            .log_err()
-            .is_some_and(|namespace| !namespace.export_patterns.is_empty())
+    Namespace::contains_export_pattern(&text)
 }
 
 /// Reconcile `root.packages` with [`list_library()`]'s entries, reusing
