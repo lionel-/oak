@@ -161,7 +161,7 @@ struct VisibleNamesBuilder<'db> {
     positions: FxHashMap<Name<'db>, usize>,
     incomplete: bool,
     /// Patterns from higher-priority packages whose bindings are unknown
-    /// without sources, and names imported from unknown packages. Used to set
+    /// without sources or export-name facts, and names imported from unknown packages. Used to set
     /// [`VisibleName::export_blocked`] when the name's first package export
     /// binding is added.
     pattern_blockers: Vec<&'db ExportPatterns>,

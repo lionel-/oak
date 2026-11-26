@@ -40,8 +40,8 @@ impl<'db> Package {
     /// `if cond x <- 1 else x <- 2`) surfaces here the same way.
     ///
     /// Returns an empty Vec when the name isn't bound anywhere in the package,
-    /// or when `Exported` is requested for a name that is neither in
-    /// `namespace.exports` nor matched by an export pattern.
+    /// or when `Exported` is requested and [`Package::export_status()`]
+    /// excludes the name.
     #[salsa::tracked(returns(clone), cycle_result = resolve_cycle_result)]
     pub fn resolve(
         self,

@@ -558,6 +558,21 @@ fn test_workspace_package_definitions_are_evidence() {
 }
 
 #[test]
+fn test_pattern_export_facts_change_the_source_effect() {
+    let mut db = TestDb::new();
+    let packages = install_library(&mut db, &[("pat", "exportPattern(\"^s\")\n", None)]);
+    let (_, files) = workspace_scripts(&mut db, &[
+        ("w/main.R", "library(pat)\nsource(\"helper.R\")\n"),
+        ("w/helper.R", "x <- 1\n"),
+    ]);
+    assert_eq!(files[0].source_targets(&db), &[files[1]]);
+    packages[0].set_export_names(&mut db, known_names(&["source"]));
+    assert!(files[0].source_targets(&db).is_empty());
+    packages[0].set_export_names(&mut db, known_names(&[]));
+    assert_eq!(files[0].source_targets(&db), &[files[1]]);
+}
+
+#[test]
 fn test_base_without_sources_is_unindexed() {
     let mut db = TestDb::new();
     install_library(&mut db, &[("base", "", None)]);

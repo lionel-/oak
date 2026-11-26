@@ -18,6 +18,7 @@ use crate::recovery::record;
 use crate::recovery::Recovery;
 use crate::resolver_db::ResolverDb;
 use crate::Db;
+use crate::ExportStatus;
 use crate::File;
 use crate::Name;
 use crate::Package;
@@ -400,7 +401,14 @@ fn layer_binding<'db>(
             .then_some(LayerBinding::File),
         ImportLayer::Import(package) | ImportLayer::Package(package) => {
             let handlers = package_handlers(source_db, *package, name);
-            if handlers.is_none() && !package_exports(source_db, *package, name) {
+            // A pattern alone cannot establish a binding here. Consulting
+            // the package's file bindings would re-enter semantic indexing.
+            if handlers.is_none() &&
+                !matches!(
+                    package.export_status(source_db, name),
+                    ExportStatus::Explicit | ExportStatus::Listed
+                )
+            {
                 return None;
             }
             Some(LayerBinding::Package {
@@ -436,31 +444,12 @@ fn package_handlers(
     if let Some(handlers) = effects::lookup(package.name(db), name) {
         return Some(handlers);
     }
-    if !package_exports(db, package, name) {
+    // Only an explicit re-export forwards handlers from an imported name.
+    if !package.namespace(db).exports.contains_str(name) {
         return None;
     }
     let source = package.imported_from(db).get(name)?;
     effects::lookup(source, name)
-}
-
-/// Imported names are invisible to callers unless re-exported, matching
-/// the explicit-export gate in [`Package::resolve()`].
-///
-/// Unlike `resolve()`, this ignores `exportPattern()`. A pattern never
-/// re-exports an import, so `package_handlers()` loses nothing. For
-/// `layer_binding()`, honoring patterns would mean reading another package's
-/// file bindings while building the semantic index, a new dependency edge for
-/// a package that pattern-exports a name with registered effects.
-///
-/// Base has no `NAMESPACE` or full builtin list here, so this check excludes it.
-/// `layer_binding()` recognizes its registry entries separately. Other base
-/// bindings cannot shadow deeper effects because base is last in lookup order,
-/// but lock checks still need them and use `base_binding_package()`.
-fn package_exports(db: &dyn SourceDb, package: Package, name: &str) -> bool {
-    if package.name(db) == "base" {
-        return false;
-    }
-    package.namespace(db).exports.contains_str(name)
 }
 
 /// Resolve `path` (the literal `source("path")` argument) against the anchor
