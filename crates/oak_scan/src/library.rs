@@ -25,6 +25,7 @@ use salsa::Setter;
 use walkdir::WalkDir;
 
 use crate::eviction::clear_package_contents;
+use crate::inputs::invalidate_package_facts;
 use crate::inputs::replace_package_membership;
 use crate::inputs::upsert_package_metadata;
 use crate::packages::file_revision;
@@ -150,6 +151,17 @@ pub(crate) fn set_installed_packages<DB: Db + DbInputs>(
     let mut outdated: Vec<Package> = Vec::new();
     let mut packages: Vec<Package> = Vec::with_capacity(entries.len());
 
+    let installs_changed = root.packages(db).len() != entries.len() ||
+        root.packages(db)
+            .iter()
+            .zip(&entries)
+            .any(|(&package, entry)| {
+                package.description_path(db) != &entry.description_path ||
+                    package.name(db) != &entry.name ||
+                    package.description_revision(db) != entry.description_revision ||
+                    package.namespace_revision(db) != entry.namespace_revision ||
+                    package.index_revision(db) != Some(entry.index_revision)
+            });
     for entry in entries {
         let package = upsert_package_metadata(
             db,
@@ -172,6 +184,25 @@ pub(crate) fn set_installed_packages<DB: Db + DbInputs>(
     }
 
     clear_outdated_sources(db, &outdated);
+
+    if installs_changed {
+        let mut affected = Vec::new();
+        for &library in db.library_roots().roots(db) {
+            if library
+                .home_environment(db)
+                .status(db)
+                .library_roots()
+                .contains(&root)
+            {
+                affected.extend(library.packages(db).iter().copied().filter(|package| {
+                    package.name(db) == "base" || package.has_installed_export_patterns(db)
+                }));
+            }
+        }
+        for package in affected {
+            invalidate_package_facts(db, package);
+        }
+    }
 
     if root.packages(db) == &packages {
         return;

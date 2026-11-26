@@ -894,7 +894,7 @@ fn test_set_package_facts_records_revision_and_replaces_facts() {
 }
 
 #[test]
-fn test_rescan_upgrade_keeps_facts_revision() {
+fn test_rescan_upgrade_invalidates_exports_and_preserves_generated_files() {
     let stubs = primitive_stubs();
     let (lib, mut db, root, pkg) = library_with_stubbed_base(stubs.path(), None);
     db.set_package_facts(pkg, SuppliedFacts {
@@ -910,9 +910,9 @@ fn test_rescan_upgrade_keeps_facts_revision() {
     rescan(&mut db, root);
 
     assert_eq!(pkg.description_revision(&db), revision(2_000));
-    assert_eq!(pkg.facts_revision(&db), Some(revision(1_000)));
+    assert_eq!(pkg.facts_revision(&db), None);
     assert_eq!(pkg.files(&db).len(), 1);
-    assert!(pkg.export_names(&db).is_some());
+    assert_eq!(pkg.export_names(&db), None);
 
     db.record_package_facts_failure(pkg, revision(2_000));
     assert_eq!(pkg.export_names(&db), None);

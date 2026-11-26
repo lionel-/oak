@@ -218,7 +218,10 @@ async fn test_changes_during_batch_go_into_next_batch() {
 
     assert_eq!(batches(&state, &sidecar), vec![
         vec![(String::from("base"), revision(&state, "base"))],
-        vec![(String::from("withdata"), revision(&state, "withdata"))],
+        vec![
+            (String::from("base"), revision(&state, "base")),
+            (String::from("withdata"), revision(&state, "withdata")),
+        ],
     ]);
 
     drop(release);
@@ -592,6 +595,46 @@ async fn test_failed_export_names_do_not_block_lazy_data() {
     );
     assert_eq!(patonly.export_names(db), None);
     assert!(!may_change(&state, "patonly"));
+}
+
+#[tokio::test]
+async fn test_dependency_changes_refresh_cached_export_results() {
+    let _aux = init_aux_for_test();
+    let (lib, db) = library_with_patterns(&[("patpkg", false)], &["patpkg"]);
+    let sidecar = Arc::new(TestSidecarHandler::new(vec![]));
+    let mut state = sidecar_state(db, Arc::clone(&sidecar));
+    let scratch = tempfile::tempdir().unwrap();
+    state
+        .handle_event_to_quiescence(open_scratch(scratch.path(), "a.R"))
+        .await;
+    assert_eq!(export_names(&state, "patpkg"), None);
+    assert!(!may_change(&state, "patpkg"));
+
+    rescan(
+        &mut state,
+        &lib.path().join("patpkg"),
+        FileChangeType::CHANGED,
+    )
+    .await;
+    state.pump_sidecar_to_quiescence().await;
+    assert_eq!(batches(&state, &sidecar).len(), 1);
+
+    let dependency = lib.path().join("dep");
+    for (mtime, event, name) in [
+        (1000, FileChangeType::CREATED, "first"),
+        (2000, FileChangeType::CHANGED, "second"),
+    ] {
+        install_package(lib.path(), "dep", mtime, false);
+        sidecar.set_export_names("patpkg", &[name]);
+        rescan(&mut state, &dependency, event).await;
+        state.pump_sidecar_to_quiescence().await;
+        assert_eq!(export_names(&state, "patpkg"), Some(vec![name.to_string()]));
+    }
+    std::fs::remove_dir_all(&dependency).unwrap();
+    sidecar.set_export_names("patpkg", &[]);
+    rescan(&mut state, &dependency, FileChangeType::DELETED).await;
+    state.pump_sidecar_to_quiescence().await;
+    assert_eq!(export_names(&state, "patpkg"), Some(vec![]));
 }
 
 /// Removing a package forgets its export names, and a reinstall requests them

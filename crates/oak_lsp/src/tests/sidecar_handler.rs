@@ -45,7 +45,7 @@ pub struct TestSidecarHandler {
     failing: HashSet<String>,
     /// Export names by package name. Requested packages missing here get
     /// `None`.
-    export_names: HashMap<String, Vec<String>>,
+    export_names: Mutex<HashMap<String, Vec<String>>>,
     /// Omit `primitive_stubs` from the response for `base`, simulating a
     /// failed stub generation.
     fails_stubs: bool,
@@ -61,7 +61,7 @@ impl TestSidecarHandler {
             stubs,
             lazy_data: Mutex::new(HashMap::new()),
             failing: HashSet::new(),
-            export_names: HashMap::new(),
+            export_names: Mutex::default(),
             fails_stubs: false,
             panics: false,
             gate: None,
@@ -111,10 +111,17 @@ impl TestSidecarHandler {
     /// Answer `names` for package `name` when the request asks for its export
     /// names. Packages not configured here get `None`, simulating a failed
     /// read.
-    pub fn with_export_names(mut self, name: &str, names: &[&str]) -> Self {
-        let names = names.iter().map(|name| name.to_string()).collect();
-        self.export_names.insert(name.to_string(), names);
+    pub fn with_export_names(self, name: &str, names: &[&str]) -> Self {
+        self.set_export_names(name, names);
         self
+    }
+
+    pub fn set_export_names(&self, name: &str, names: &[&str]) {
+        let names = names.iter().map(|name| name.to_string()).collect();
+        self.export_names
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), names);
     }
 
     /// Omit `primitive_stubs` for `base`'s request to simulate failed stub
@@ -185,7 +192,7 @@ impl TestSidecarHandler {
     fn export_names(&self, package: &SidecarPackage) -> Option<Vec<String>> {
         // The directory is `<library>/<name>`.
         let name = package.export_names_dir()?.file_name()?.to_str()?;
-        self.export_names.get(name).cloned()
+        self.export_names.lock().unwrap().get(name).cloned()
     }
 }
 

@@ -540,6 +540,34 @@ fn test_file_lookup_reads_written_environments() {
 }
 
 #[test]
+fn test_library_change_preserves_exports_in_disjoint_home() {
+    let target = library("base");
+    let other = library("base");
+    let dependency = library("dep");
+    let mut db = OakDatabase::new();
+    let envs = environments(&mut db, &["project", "other"]);
+    let libraries = || vec![listing(&target), listing(&dependency)];
+    db.resolve_environment(envs[0], libraries());
+    db.resolve_environment(envs[1], vec![listing(&other)]);
+    let affected = envs[0].package_by_name(&db, "base").unwrap();
+    let unrelated = envs[1].package_by_name(&db, "base").unwrap();
+    for package in [affected, unrelated] {
+        db.set_package_facts(package, SuppliedFacts {
+            export_names: Some(vec![String::from("mean")]),
+            ..Default::default()
+        });
+    }
+    fs::remove_dir_all(dependency.path().join("dep")).unwrap();
+    db.resolve_environment(envs[0], libraries());
+    assert_eq!(affected.export_names(&db), None);
+    assert_eq!(unrelated.export_names(&db).unwrap(), ["mean"]);
+    assert_eq!(
+        unrelated.facts_revision(&db),
+        Some(unrelated.description_revision(&db))
+    );
+}
+
+#[test]
 fn test_home_and_library_order_changes_invalidate_facts_without_description_changes() {
     let target = library("target");
     let dependency = library("dependency");
