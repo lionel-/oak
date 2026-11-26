@@ -506,8 +506,8 @@ fn test_export_patterns_must_round_trip_through_namespace() -> anyhow::Result<()
     scenario.validate()?;
     scenario.initial.packages[0]
         .export_patterns
-        .push("[".to_string());
-    assert!(Scenario::from_json(scenario.to_json()?.as_bytes()).is_err());
+        .push(r"(.)\1".to_string());
+    Scenario::from_json(scenario.to_json()?.as_bytes())?;
     Ok(())
 }
 

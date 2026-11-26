@@ -320,8 +320,8 @@ fn test_replayed_export_facts_change_settlement_and_visible_bindings() -> anyhow
     let states = [
         (false, true, false),  // No handler, names unknown.
         (true, true, false),   // Handler enabled, pattern package pending.
-        (true, true, false),   // Batch failure settles the pattern package only.
-        (false, true, false),  // The other package settles after ingestion without names.
+        (true, true, false),   // Only the pattern package remains pending.
+        (false, true, false),  // Failure settles it and preserves the blocker.
         (false, false, false), // Known empty list removes the blocker.
         (false, false, true),  // Known names show both package bindings in lookup order.
         (false, true, false),  // Replacing names with None restores the blocker.

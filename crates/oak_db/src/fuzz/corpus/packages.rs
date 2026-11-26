@@ -290,12 +290,12 @@ pub(super) fn export_name_facts_change_visible_names() -> Scenario {
     let visible = Query::VisibleNamesAt(FileId(0), Site::Eof);
     let ops = [
         FactsEdit::Jobs(true),
-        FactsEdit::Fail {
-            package: "patternpkg".to_string(),
-        },
         FactsEdit::Ingest {
             package: "coveragepkg".to_string(),
             export_names: None,
+        },
+        FactsEdit::Fail {
+            package: "patternpkg".to_string(),
         },
         ingest(Some(vec![])),
         ingest(Some(vec![

@@ -4,7 +4,6 @@ use std::path::Path;
 
 use anyhow::anyhow;
 use oak_package_metadata::namespace::Namespace;
-use regex::Regex;
 
 use super::Op;
 use super::Scenario;
@@ -141,7 +140,7 @@ fn validate_namespace(package: &PackageSpec) -> anyhow::Result<()> {
     }
 
     for pattern in &package.export_patterns {
-        if pattern.chars().any(char::is_control) || Regex::new(pattern).is_err() {
+        if pattern.chars().any(char::is_control) {
             return Err(anyhow!(
                 "package {} has invalid export pattern {pattern:?}",
                 package.name
