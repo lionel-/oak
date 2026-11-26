@@ -26,7 +26,10 @@
 //! this exclusion, including build and dev-dependencies, with all features
 //! and for all target platforms. It also rejects `tree-sitter` as a direct
 //! dependency of this crate. This constraint does not prohibit separate R
-//! processes used for library resolution and package facts.
+//! processes used for library resolution and package facts. The
+//! `check_oak_lsp_legacy_ide_items()` test in `oak_tidy` limits the `legacy_ide`
+//! items this crate names to an allowlist of APIs that hide tree-sitter types
+//! from callers.
 //!
 //! The `testing` feature exposes `harness` and the helpers in `tests` to
 //! other crates' tests and benchmarks. It also changes the server: `serve()`

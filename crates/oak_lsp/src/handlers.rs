@@ -15,7 +15,8 @@ use legacy_ide::code_action::code_actions;
 use legacy_ide::folding_range::folding_range;
 use legacy_ide::indent::on_type_indent;
 use legacy_ide::selection_range::selection_ranges;
-use legacy_ide::symbols;
+use legacy_ide::symbols::document_symbols as legacy_document_symbols;
+use legacy_ide::symbols::symbols as legacy_workspace_symbols;
 use serde_json::Value;
 use stdext::result::ResultExt;
 use tower_lsp_server::ls_types::CodeActionParams;
@@ -236,7 +237,7 @@ pub(crate) fn handle_symbol(
     params: WorkspaceSymbolParams,
     state: &WorldState,
 ) -> LspResult<Option<Vec<SymbolInformation>>> {
-    symbols::symbols(
+    legacy_workspace_symbols(
         state.db(),
         &params,
         state.config.position_encoding,
@@ -266,7 +267,7 @@ pub(crate) fn handle_document_symbol(
 }
 
 /// Document lookup errors reach `handle_document_symbol()`, which logs them
-/// and returns `None`. `symbols::document_symbols()` logs collection errors
+/// and returns `None`. `legacy_document_symbols()` logs collection errors
 /// itself and returns an empty symbol list.
 fn document_symbols(
     params: &DocumentSymbolParams,
@@ -274,7 +275,7 @@ fn document_symbols(
 ) -> anyhow::Result<Vec<DocumentSymbol>> {
     let path = params.text_document.uri.to_document_path()?;
     let file = state.open_file(&path)?.file();
-    symbols::document_symbols(
+    legacy_document_symbols(
         state.db(),
         file,
         state.config.position_encoding,

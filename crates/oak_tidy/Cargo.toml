@@ -5,7 +5,8 @@ description = """
 Workspace tidy checks. Test-support only: walks crate sources with `syn`
 and renders the salsa query surface and the callers of broad `oak_db`
 accessors for snapshot tests. Its own `check_crate_graph` test checks the
-workspace's dependency graph with `cargo tree`.
+workspace's dependency graph with `cargo tree`, and
+`check_oak_lsp_legacy_ide_items` checks the `legacy_ide` items `oak_lsp` names.
 """
 
 authors.workspace = true

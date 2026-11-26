@@ -5,7 +5,7 @@
 //
 //
 
-use legacy_ide::indexer;
+use legacy_ide::indexer::warm;
 
 use super::pool::AnalysisPool;
 use crate::state::WorldState;
@@ -26,7 +26,7 @@ pub(crate) fn warm_workspace_index(state: &WorldState, pool: &AnalysisPool) {
     pool.spawn(state.snapshot(), |snapshot| {
         let now = std::time::Instant::now();
         crate::log_info!("Starting workspace index warmup");
-        indexer::warm(snapshot.db());
+        warm(snapshot.db());
         crate::log_info!("Finished workspace index warmup ({:.0?})", now.elapsed());
     })
 }

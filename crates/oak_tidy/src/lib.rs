@@ -1,6 +1,8 @@
 mod accessor_callers;
 #[cfg(test)]
 mod crate_graph;
+#[cfg(test)]
+mod legacy_ide_items;
 mod salsa_inventory;
 
 pub use accessor_callers::accessor_callers;
