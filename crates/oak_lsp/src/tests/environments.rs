@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use aether_path::FilePath;
 use legacy_ide::diagnostics::generate_diagnostics;
-use legacy_ide::diagnostics::WORKSPACE_ENVIRONMENT_FIXES;
+use legacy_ide::diagnostics::workspace_environment_fixes;
 use oak_db::DbInputs;
 use oak_db::Environment;
 use oak_db::EnvironmentFailureKind;
@@ -60,6 +60,7 @@ use crate::environments::EnvironmentRequest;
 use crate::environments::EnvironmentResolver;
 use crate::environments::EnvironmentScheduler;
 use crate::environments::RProcessResolver;
+use crate::handlers::Handlers;
 use crate::harness::TestHandlers;
 use crate::main_loop::init_aux_for_test;
 use crate::main_loop::AuxiliaryEvent;
@@ -729,7 +730,8 @@ async fn test_open_file_diagnostics_follow_environment_failures() {
              \n\
              R exited with status 1\n\
              \n\
-             {WORKSPACE_ENVIRONMENT_FIXES}"
+             {fixes}",
+            fixes = workspace_fixes()
         )
     );
     let full = vec![
@@ -764,7 +766,8 @@ async fn test_open_file_diagnostics_follow_environment_failures() {
              \n\
              R exited with status 1\n\
              \n\
-             {WORKSPACE_ENVIRONMENT_FIXES}"
+             {fixes}",
+            fixes = workspace_fixes()
         )
     );
     let rest: Vec<String> = rest
@@ -841,7 +844,8 @@ async fn test_published_diagnostics_follow_environment_resolution() {
              \n\
              R exited with status 1\n\
              \n\
-             {WORKSPACE_ENVIRONMENT_FIXES}",
+             {fixes}",
+            fixes = workspace_fixes(),
             dir = workspace.path().display(),
             rprofile = rprofile.display(),
         )
@@ -962,7 +966,8 @@ async fn test_r_process_resolver_reports_failing_rprofile() {
              Error: boom\n\
              Execution halted\n\
              \n\
-             {WORKSPACE_ENVIRONMENT_FIXES}",
+             {fixes}",
+            fixes = workspace_fixes(),
             dir = workspace.path().display(),
             rprofile = rprofile.display(),
         )
@@ -1075,6 +1080,8 @@ fn open_file_diagnostics(state: &GlobalState<TestHandlers>, path: &Path) -> Vec<
         open_file.file(),
         open_file.wire_uri(),
         &world.config.diagnostics,
+        TestHandlers::HOST_PROFILE.diagnostics.restart,
+        TestHandlers::HOST_PROFILE.diagnostics.source,
         world.config.position_encoding,
         world.session_scopes(),
         false,
@@ -1328,4 +1335,9 @@ fn library_registrations(params: &Value) -> Vec<(String, Vec<Uri>)> {
             Some((registration.id, watched))
         })
         .collect()
+}
+
+/// The fix text the test host's environment diagnostics end with.
+fn workspace_fixes() -> String {
+    workspace_environment_fixes(TestHandlers::HOST_PROFILE.diagnostics.restart)
 }

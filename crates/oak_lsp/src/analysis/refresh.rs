@@ -12,6 +12,7 @@ use legacy_ide::diagnostics::generate_diagnostics;
 
 use super::pool::AnalysisPool;
 use super::snapshot::WorldStateSnapshot;
+use crate::handlers::DiagnosticsHost;
 use crate::handlers::Handlers;
 use crate::main_loop::CoreEvent;
 use crate::main_loop::CoreSender;
@@ -44,10 +45,10 @@ pub(crate) struct DiagnosticsState {
 impl DiagnosticsState {
     /// Queue diagnostics for open files accepted by [`Handlers::should_diagnose()`].
     /// Tag the results with a new generation to distinguish stale results.
-    pub(crate) fn refresh_all(
+    pub(crate) fn refresh_all<H: Handlers>(
         &mut self,
         state: &WorldState,
-        handlers: &impl Handlers,
+        handlers: &H,
         pool: &AnalysisPool,
         core_tx: &CoreSender,
     ) -> u64 {
@@ -71,7 +72,8 @@ impl DiagnosticsState {
             let core_tx = core_tx.clone();
 
             pool.spawn_keyed(path.clone(), state.snapshot(), move |snapshot| {
-                let publication = refresh_diagnostics(path, file, snapshot);
+                let publication =
+                    refresh_diagnostics(path, file, snapshot, H::HOST_PROFILE.diagnostics);
                 let ready = DiagnosticsReady {
                     generation,
                     publication,
@@ -118,6 +120,7 @@ fn refresh_diagnostics(
     path: FilePath,
     file: OpenFile,
     state: WorldStateSnapshot,
+    host: DiagnosticsHost,
 ) -> DiagnosticsPublication {
     let uri = file.wire_uri().clone();
     let version = file.version();
@@ -133,6 +136,8 @@ fn refresh_diagnostics(
         file.file(),
         &uri,
         &state.config.diagnostics,
+        host.restart,
+        host.source,
         state.config.position_encoding,
         &state.session_scopes,
         testthat,
@@ -165,6 +170,8 @@ mod tests {
     use super::refresh_diagnostics;
     use super::DiagnosticsState;
     use crate::analysis::catch_cancellation;
+    use crate::handlers::Handlers;
+    use crate::harness::TestHandlers;
     use crate::state::WorldState;
     use crate::traits::url::UrlExt;
 
@@ -192,6 +199,9 @@ mod tests {
         let snapshot = state.snapshot();
         snapshot.cancellation_token().cancel();
 
-        assert!(catch_cancellation(|| refresh_diagnostics(path, file, snapshot)).is_none());
+        assert!(catch_cancellation(|| {
+            refresh_diagnostics(path, file, snapshot, TestHandlers::HOST_PROFILE.diagnostics)
+        })
+        .is_none());
     }
 }

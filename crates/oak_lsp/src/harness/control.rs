@@ -9,6 +9,8 @@ use tower_lsp_server::ls_types::Diagnostic;
 use super::LspHarness;
 use crate::analysis::is_testthat_path;
 use crate::analysis::WorldStateSnapshot;
+use crate::handlers::Handlers;
+use crate::harness::TestHandlers;
 use crate::panic;
 
 /// Keeps a [`WorldStateSnapshot`] private so snapshot creation remains
@@ -37,6 +39,8 @@ impl LspHarness {
             open_file.file(),
             open_file.wire_uri(),
             &snapshot.config.diagnostics,
+            TestHandlers::HOST_PROFILE.diagnostics.restart,
+            TestHandlers::HOST_PROFILE.diagnostics.source,
             snapshot.config.position_encoding,
             &snapshot.session_scopes,
             is_testthat_path(path),

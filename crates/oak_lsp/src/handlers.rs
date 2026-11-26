@@ -62,6 +62,46 @@ use crate::rename;
 use crate::state::WorldState;
 use crate::traits::url::UriExt;
 
+/// Facts about the host that the shared core needs before the host's state
+/// exists or after it has unwound, such as the wording of user-facing messages
+/// that depend on how the host runs the server. [`Self::request`],
+/// [`Self::request_log`] and [`Self::background`] are complete sentences
+/// appended to shared panic messages, telling the reader where to find logs or
+/// report a crash.
+///
+/// Facts the core can observe at runtime, such as session state a host pushes,
+/// don't belong here.
+#[derive(Debug)]
+pub struct HostProfile {
+    /// The whole message shown before a fatal crash shuts the server down.
+    /// Whether the server comes back depends on the host: Ark's server stays
+    /// down for the rest of the R session, while an editor can restart a
+    /// standalone server.
+    pub fatal: &'static str,
+    /// Shown when a request fails but the server keeps running.
+    pub request: &'static str,
+    /// Written to the LSP log with the request panic message.
+    pub request_log: &'static str,
+    /// Shown when a background task panics.
+    pub background: &'static str,
+    pub diagnostics: DiagnosticsHost,
+}
+
+/// Diagnostic wording that depends on the host running the language server.
+/// Kept apart from the user's diagnostics settings, so settings updates never
+/// touch it.
+#[derive(Clone, Copy, Debug)]
+pub struct DiagnosticsHost {
+    /// Completes "take effect after you ..." in the environment failure
+    /// diagnostic. It names the action that reruns R startup for the default
+    /// environment, such as "restart R".
+    pub restart: &'static str,
+
+    /// The `source` label editors show next to the environment and `oak_db`
+    /// diagnostics.
+    pub source: &'static str,
+}
+
 /// Host hooks for requests, events, initialization and diagnostics.
 /// Request handlers run inside `respond()`'s panic and cancellation recovery.
 /// A host can override individual handlers while keeping the shared defaults.
@@ -83,6 +123,9 @@ pub trait Handlers: Debug + Send + 'static {
 
     /// Events the host posts into the main loop, handled by [`Self::event()`].
     type Event: Debug + Send;
+
+    /// Available to recovery code even after the host's state has unwound.
+    const HOST_PROFILE: HostProfile;
 
     fn server_info(&self) -> ServerInfo;
 

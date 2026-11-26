@@ -468,6 +468,7 @@ impl LspState {
 /// - Background task panic reports.
 struct AuxiliaryState {
     client: Client,
+    background_guidance: &'static str,
     /// Last non-empty diagnostics published per file. A refresh re-runs every
     /// open file, but most runs produce the same result, so we skip the publish
     /// when it matches what the client already has.
@@ -561,7 +562,7 @@ impl<H: Handlers> GlobalState<H> {
         let (auxiliary_event_tx, auxiliary_event_rx) = tokio_unbounded_channel::<AuxiliaryEvent>();
         register_auxiliary_tx(auxiliary_event_tx);
 
-        let aux_state = AuxiliaryState::new(self.client.clone());
+        let aux_state = AuxiliaryState::new(self.client.clone(), H::HOST_PROFILE.background);
         aux.spawn(async move { aux_state.start(auxiliary_event_rx).await });
 
         // Since the main loop owns the Salsa DB and writes to it, we run on its
@@ -596,7 +597,7 @@ impl<H: Handlers> GlobalState<H> {
                 service_context.set_crashed();
 
                 let report = panic::catch_unwind(Recovery::Always, || {
-                    handle.block_on(report_crash(&client))
+                    handle.block_on(report_crash(&client, H::HOST_PROFILE.fatal))
                 });
                 if let Err(message) = report {
                     log::error!("Panic while reporting an LSP crash: {message}");
@@ -648,12 +649,12 @@ impl<H: Handlers> GlobalState<H> {
                             // `handle_event()` absorbs cancellation from handlers.
                             EventUnwind::Cancelled => {},
                             EventUnwind::Panicked(payload) => {
-                                // `report_crash()` reads only the `Client` handle. Drop `self` after
-                                // the panic because a handler may have partially written its state.
+                                // Report through the client without consulting the host or world
+                                // state. The handler may have left either partially updated.
                                 let message = panic::message(&payload);
                                 crate::log_error!("Panic while handling event: {message}");
                                 service_context.set_crashed();
-                                report_crash(&self.client).await;
+                                report_crash(&self.client, H::HOST_PROFILE.fatal).await;
                                 let _ = server_shutdown_tx.send(()).await;
                                 break;
                             },
@@ -869,7 +870,7 @@ impl<H: Handlers> GlobalState<H> {
                     if outcome == RequestOutcome::Panicked &&
                         self.reported_request_panics.insert(request_kind)
                     {
-                        report_request_panic(&self.client).await;
+                        report_request_panic(&self.client, H::HOST_PROFILE.request).await;
                     }
                 },
             },
@@ -1217,16 +1218,10 @@ impl<H: Handlers> GlobalState<H> {
 /// already marked the service as crashed in its [`LspServiceContext`]. We do
 /// bound it with a 5 second timeout just in case the user ignores the message
 /// entirely, so we can still shutdown.
-pub(crate) async fn report_crash(client: &Client) {
-    let user_message = concat!(
-        "The R language server has crashed and has been disabled. ",
-        "Smart features such as completions will no longer work in this session. ",
-        "Please report this crash to https://github.com/posit-dev/positron/issues ",
-        "with full logs (see https://positron.posit.co/troubleshooting.html#python-and-r-logs)."
-    );
+pub(crate) async fn report_crash(client: &Client, message: &str) {
     let request = client.send_request::<request::ShowMessageRequest>(ShowMessageRequestParams {
         typ: MessageType::ERROR,
-        message: String::from(user_message),
+        message: message.to_string(),
         actions: None,
     });
     match tokio::time::timeout(Duration::from_secs(5), request).await {
@@ -1239,14 +1234,13 @@ pub(crate) async fn report_crash(client: &Client) {
     }
 }
 
-async fn report_request_panic(client: &Client) {
+async fn report_request_panic(client: &Client, guidance: &str) {
     client
         .show_message(
             MessageType::ERROR,
-            concat!(
-                "An R language server feature encountered an internal error. ",
-                "The request failed, but the language server is still running. ",
-                "See the R Kernel and R Language Server logs for the panic and backtrace."
+            format!(
+                "An R language server feature encountered an internal error. \
+                 The request failed, but the language server is still running. {guidance}"
             ),
         )
         .await;
@@ -1582,10 +1576,8 @@ fn respond<H: Handlers, T>(
         Err(message) => {
             // The host's panic hook emits the backtrace to the host's log.
             // Mention the panic in the LSP log too for cross-reference.
-            crate::log_error!(
-                "Panic while handling request: {message}. \
-                 See the R kernel log for the full panic backtrace."
-            );
+            let guidance = H::HOST_PROFILE.request_log;
+            crate::log_error!("Panic while handling request: {message}. {guidance}");
             (
                 RequestResponse::Result(Err(LspError::Anyhow(anyhow!(
                     "Panic while handling request: {message}"
@@ -1646,9 +1638,10 @@ fn send_response<H: Handlers>(
 impl AuxiliaryState {
     /// Create the event handler without binding it to a receiver. Tests can
     /// then drive production publication and deduplication one event at a time.
-    fn new(client: Client) -> Self {
+    fn new(client: Client, background_guidance: &'static str) -> Self {
         Self {
             client,
+            background_guidance,
             published_diagnostics: HashMap::new(),
         }
     }
@@ -1689,15 +1682,13 @@ impl AuxiliaryState {
     }
 
     async fn report_background_panic(&self) {
+        let guidance = self.background_guidance;
         self.client
             .show_message(
                 MessageType::ERROR,
-                String::from(
+                format!(
                     "An R language server background task encountered an internal error. \
-                     Some smart features may be temporarily unavailable. \
-                     See https://positron.posit.co/troubleshooting.html#python-and-r-logs \
-                     for full logs and report the problem at \
-                     https://github.com/posit-dev/positron/issues.",
+                     Some smart features may be temporarily unavailable. {guidance}",
                 ),
             )
             .await;
@@ -1826,7 +1817,7 @@ pub fn log(level: lsp_types::MessageType, message: String) {
     }
 
     // Fall back to the `log` crate, which the host routes to its own log
-    log::warn!("LSP channel is closed or not initialized, redirecting messages to Jupyter kernel");
+    log::warn!("LSP channel is closed or not initialized, redirecting messages to the host log");
 
     match level {
         MessageType::ERROR => log::error!("{message}"),
@@ -1891,6 +1882,7 @@ mod tests {
     use crate::backend::RequestResponse;
     use crate::handlers::EventContext;
     use crate::handlers::Handlers;
+    use crate::handlers::HostProfile;
     use crate::handlers::RequestContext;
     use crate::harness::editor::client::test_client;
     use crate::harness::editor::client::TestClient;
@@ -1905,7 +1897,7 @@ mod tests {
         let client = TestClient::new(&[]).await;
         let (auxiliary_event_tx, auxiliary_event_rx) = tokio_unbounded_channel::<AuxiliaryEvent>();
         register_auxiliary_tx(auxiliary_event_tx);
-        let auxiliary = AuxiliaryState::new(client.client());
+        let auxiliary = AuxiliaryState::new(client.client(), TestHandlers::HOST_PROFILE.background);
         // Keep an unexpected loop panic visible through `auxiliary_loop.await`.
         // `panic::spawn()` would log it and return a successful `JoinHandle`.
         #[allow(clippy::disallowed_methods)]
@@ -1925,7 +1917,12 @@ mod tests {
         assert_eq!(notifications[0].0, "window/showMessage");
         assert_eq!(notifications[1].0, "window/showMessage");
         let message = notifications[0].1["message"].as_str().unwrap();
-        assert!(message.contains("background task encountered an internal error"));
+        assert_eq!(
+            message,
+            "An R language server background task encountered an internal error. \
+             Some smart features may be temporarily unavailable. \
+             See the test output for the background panic."
+        );
     }
 
     #[tokio::test]
@@ -1951,7 +1948,8 @@ mod tests {
     #[tokio::test]
     async fn test_only_changed_diagnostics_reach_the_client() {
         let client = TestClient::new(&[]).await;
-        let mut auxiliary = AuxiliaryState::new(client.client());
+        let mut auxiliary =
+            AuxiliaryState::new(client.client(), TestHandlers::HOST_PROFILE.background);
 
         for diagnostics in [
             vec![diagnostic("first")],
@@ -2103,6 +2101,8 @@ mod tests {
         type Response = Infallible;
         type Event = Cancel;
 
+        const HOST_PROFILE: HostProfile = TestHandlers::HOST_PROFILE;
+
         fn server_info(&self) -> ServerInfo {
             ServerInfo {
                 name: String::from("Cancelling test host"),
@@ -2133,6 +2133,8 @@ mod tests {
         type Request = TwoRequests;
         type Response = ();
         type Event = Infallible;
+
+        const HOST_PROFILE: HostProfile = TestHandlers::HOST_PROFILE;
 
         fn server_info(&self) -> ServerInfo {
             ServerInfo {

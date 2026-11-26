@@ -5,8 +5,10 @@ use std::convert::Infallible;
 use tower_lsp_server::ls_types::ServerInfo;
 
 use crate::backend::LspResult;
+use crate::handlers::DiagnosticsHost;
 use crate::handlers::EventContext;
 use crate::handlers::Handlers;
+use crate::handlers::HostProfile;
 use crate::handlers::RequestContext;
 
 /// A test host using the default request handlers. It accepts session scope
@@ -24,6 +26,17 @@ impl Handlers for TestHandlers {
     type Request = Infallible;
     type Response = Infallible;
     type Event = TestEvent;
+
+    const HOST_PROFILE: HostProfile = HostProfile {
+        fatal: "The test language server crashed. Report the crash with the test output.",
+        request: "See the test output for the request panic.",
+        request_log: "See the test output for the backtrace.",
+        background: "See the test output for the background panic.",
+        diagnostics: DiagnosticsHost {
+            restart: "restart the test server",
+            source: "ark",
+        },
+    };
 
     fn server_info(&self) -> ServerInfo {
         ServerInfo {

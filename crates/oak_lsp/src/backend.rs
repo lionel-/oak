@@ -280,16 +280,7 @@ struct CatchServicePanics<S> {
     inner: S,
     client: Client,
     service_context: Arc<LspServiceContext>,
-}
-
-impl<S> CatchServicePanics<S> {
-    fn new(inner: S, client: Client, service_context: Arc<LspServiceContext>) -> Self {
-        Self {
-            inner,
-            client,
-            service_context,
-        }
-    }
+    fatal_message: &'static str,
 }
 
 impl<S> Service<jsonrpc::Request> for CatchServicePanics<S>
@@ -312,6 +303,7 @@ where
 
     fn call(&mut self, request: jsonrpc::Request) -> Self::Future {
         let future = self.inner.call(request);
+        let fatal_message = self.fatal_message;
         let client = self.client.clone();
         let service_context = Arc::clone(&self.service_context);
 
@@ -319,7 +311,8 @@ where
             match panic::catch_unwind_async_payload(Recovery::Always, future).await {
                 Ok(response) => response,
                 Err(payload) => {
-                    report_and_resume_service_panic(client, service_context, payload).await
+                    report_and_resume_service_panic(client, service_context, payload, fatal_message)
+                        .await
                 },
             }
         })
@@ -330,11 +323,12 @@ async fn report_and_resume_service_panic(
     client: Client,
     service_context: Arc<LspServiceContext>,
     payload: panic::PanicPayload,
+    fatal_message: &str,
 ) -> ! {
     let message = panic::message(&payload);
     log::error!("LSP: Panic in the service: {message}");
     service_context.set_crashed();
-    report_crash(&client).await;
+    report_crash(&client, fatal_message).await;
     std::panic::resume_unwind(payload);
 }
 
@@ -650,7 +644,12 @@ pub async fn serve<H: Handlers>(
         log::error!("LSP: Service did not initialize its context");
         return;
     };
-    let service = CatchServicePanics::new(service, client.clone(), service_context);
+    let service = CatchServicePanics {
+        inner: service,
+        client,
+        service_context,
+        fatal_message: H::HOST_PROFILE.fatal,
+    };
 
     // Finite transport concurrency and its pending queue can stop the socket reader while
     // handlers await the serial main loop, which can await a client configuration response.

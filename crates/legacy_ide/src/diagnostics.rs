@@ -161,11 +161,19 @@ impl<'a> DiagnosticContext<'a> {
 /// `session_scopes` lists names in the global environment and each environment
 /// on the search path, in that order. All names count as defined symbols,
 /// regardless of their environment.
+///
+/// `restart` and `source` come from the host running the language server.
+/// `restart` completes "take effect after you ..." in the environment failure
+/// diagnostic, naming the action that reruns R startup for the default
+/// environment, such as "restart R". `source` is the label editors show next to
+/// the environment and `oak_db` diagnostics.
 pub fn generate_diagnostics(
     db: &dyn LegacyDb,
     file: File,
     uri: &Uri,
     config: &DiagnosticsConfig,
+    restart: &str,
+    source: &str,
     encoding: PositionEncoding,
     session_scopes: &[Vec<String>],
     testthat: bool,
@@ -199,7 +207,9 @@ pub fn generate_diagnostics(
 
     let readiness = file.library_readiness(db);
     if file.reports_environment_failure(db) {
-        diagnostics.extend(environment_failure_diagnostic(db, &readiness));
+        diagnostics.extend(environment_failure_diagnostic(
+            db, &readiness, restart, source,
+        ));
     }
 
     // Collect syntax related diagnostics for `ERROR` and `MISSING` nodes
@@ -301,7 +311,7 @@ pub fn generate_diagnostics(
     }
 
     // Collect diagnostics from `oak_db`'s semantic index
-    match oak_diagnostics(&context, config.experimental) {
+    match oak_diagnostics(&context, config, source) {
         Ok(mut oak_diagnostics) => diagnostics.append(&mut oak_diagnostics),
         Err(err) => log::error!("Error while generating oak diagnostics: {err:?}"),
     }
@@ -324,6 +334,8 @@ pub fn generate_diagnostics(
 fn environment_failure_diagnostic(
     db: &dyn LegacyDb,
     readiness: &LibraryReadiness,
+    restart: &str,
+    source: &str,
 ) -> Option<Diagnostic> {
     let failure = readiness.failure?;
 
@@ -341,17 +353,20 @@ fn environment_failure_diagnostic(
             Some(path) => (
                 format!("in {path}"),
                 existing_startup_files(path),
-                WORKSPACE_ENVIRONMENT_FIXES,
+                workspace_environment_fixes(restart),
             ),
-            None => (format!("in {dir}"), Vec::new(), WORKSPACE_ENVIRONMENT_FIXES),
+            None => (
+                format!("in {dir}"),
+                Vec::new(),
+                workspace_environment_fixes(restart),
+            ),
         },
         // Changes to `.Rprofile` and `.Renviron` only rerun workspace
-        // environments. Retrying the default requires restarting R, which
-        // restarts the language server.
+        // environments. Retrying the default requires the host's restart.
         None => (
             String::from("for the default environment (files outside workspace folders)"),
             Vec::new(),
-            DEFAULT_ENVIRONMENT_FIXES,
+            default_environment_fixes(restart),
         ),
     };
 
@@ -360,7 +375,7 @@ fn environment_failure_diagnostic(
         // effect only after a restart.
         EnvironmentFailureKind::NoRExecutable => {
             startup_files.clear();
-            fixes = DEFAULT_ENVIRONMENT_FIXES;
+            fixes = default_environment_fixes(restart);
             None
         },
         // `failure.message` already states the limit, so the hint doesn't repeat it.
@@ -379,12 +394,12 @@ fn environment_failure_diagnostic(
         message.push_str(hint);
         message.push(' ');
     }
-    message.push_str(fixes);
+    message.push_str(&fixes);
 
     // The default range is empty at the start of the file.
     Some(Diagnostic {
         severity: Some(severity),
-        source: Some("ark".to_string()),
+        source: Some(source.to_string()),
         message,
         ..Default::default()
     })
@@ -399,10 +414,19 @@ fn existing_startup_files(dir: &Utf8Path) -> Vec<String> {
         .collect()
 }
 
-pub const WORKSPACE_ENVIRONMENT_FIXES: &str = "Edits to .Rprofile or .Renviron in this directory are picked up automatically. Other fixes, such as installing R or renv, or editing ~/.Rprofile, take effect after you restart R.";
+/// `restart` is the `restart` argument of [`generate_diagnostics()`].
+pub fn workspace_environment_fixes(restart: &str) -> String {
+    format!(
+        "Edits to .Rprofile or .Renviron in this directory are picked up automatically. \
+         Other fixes, such as installing R or renv, or editing ~/.Rprofile, take effect \
+         after you {restart}."
+    )
+}
 
-pub(crate) const DEFAULT_ENVIRONMENT_FIXES: &str =
-    "Fixes, such as installing R or editing ~/.Rprofile, take effect after you restart R.";
+/// `restart` is the `restart` argument of [`generate_diagnostics()`].
+pub(crate) fn default_environment_fixes(restart: &str) -> String {
+    format!("Fixes, such as installing R or editing ~/.Rprofile, take effect after you {restart}.")
+}
 
 pub(crate) const TIMED_OUT_HINT: &str =
     "A startup file that waits, for example on a prompt or the network, is a common cause of timeouts.";
@@ -410,12 +434,13 @@ pub(crate) const TIMED_OUT_HINT: &str =
 /// Convert `oak_db`'s file-level diagnostics into LSP diagnostics.
 fn oak_diagnostics(
     context: &DiagnosticContext,
-    experimental: bool,
+    config: &DiagnosticsConfig,
+    source: &str,
 ) -> anyhow::Result<Vec<Diagnostic>> {
     let mut diagnostics = Vec::new();
 
     for diagnostic in context.file.diagnostics(context.db) {
-        if diagnostic.kind().is_experimental() && !experimental {
+        if diagnostic.kind().is_experimental() && !config.experimental {
             continue;
         }
 
@@ -456,7 +481,7 @@ fn oak_diagnostics(
             code: Some(NumberOrString::String(
                 diagnostic.kind().as_str().to_string(),
             )),
-            source: Some("ark".to_string()),
+            source: Some(source.to_string()),
             message: diagnostic.message().to_string(),
             related_information,
             ..Default::default()
@@ -1414,15 +1439,26 @@ mod tests {
     use tower_lsp_server::ls_types::Position;
     use tower_lsp_server::ls_types::Uri;
 
+    use super::default_environment_fixes;
+    use super::workspace_environment_fixes;
     use super::DiagnosticsConfig;
-    use super::DEFAULT_ENVIRONMENT_FIXES;
-    use super::WORKSPACE_ENVIRONMENT_FIXES;
+
+    const TEST_RESTART: &str = "restart R";
+    const TEST_SOURCE: &str = "ark";
 
     /// The package named `name` as the default environment sees it, for tests
     /// whose libraries come from `set_library_paths()` or that only use
     /// workspace packages.
     fn default_package(db: &dyn SourceDb, name: &str) -> Option<Package> {
         db.default_environment().package_by_name(db, name)
+    }
+
+    fn default_fixes() -> String {
+        default_environment_fixes(TEST_RESTART)
+    }
+
+    fn workspace_fixes() -> String {
+        workspace_environment_fixes(TEST_RESTART)
     }
 
     #[derive(Default)]
@@ -1455,6 +1491,8 @@ mod tests {
                 file,
                 uri,
                 &self.config,
+                TEST_RESTART,
+                TEST_SOURCE,
                 PositionEncoding::Wide(WideEncoding::Utf16),
                 &self.session_scopes,
                 testthat,
@@ -1828,7 +1866,8 @@ mod tests {
                  \n\
                  R is not installed\n\
                  \n\
-                 {DEFAULT_ENVIRONMENT_FIXES}",
+                 {fixes}",
+                fixes = default_fixes(),
                 dir = shown(workspace.path()),
             )
         );
@@ -1871,7 +1910,8 @@ mod tests {
                  can't run R at /usr/bin/R: R subprocess timed out after 30s\n\
                  \n\
                  A startup file that waits, for example on a prompt or the network, \
-                 is a common cause of timeouts. {WORKSPACE_ENVIRONMENT_FIXES}",
+                 is a common cause of timeouts. {fixes}",
+                fixes = workspace_fixes(),
                 dir = shown(workspace.path()),
                 rprofile = shown(&rprofile),
             )

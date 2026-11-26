@@ -28,6 +28,7 @@ use tower_lsp_server::ls_types::VersionedNotebookDocumentIdentifier;
 use tower_lsp_server::ls_types::VersionedTextDocumentIdentifier;
 
 use crate::goto_definition::goto_definition;
+use crate::handlers::Handlers;
 use crate::harness::TestHandlers;
 use crate::main_loop::init_aux_for_test;
 use crate::state::WorldState;
@@ -154,6 +155,8 @@ fn cell_diagnostic_messages(state: &WorldState, handle: usize) -> Vec<String> {
         file,
         &cell_uri(handle),
         &state.config.diagnostics,
+        TestHandlers::HOST_PROFILE.diagnostics.restart,
+        TestHandlers::HOST_PROFILE.diagnostics.source,
         state.config.position_encoding,
         state.session_scopes(),
         false,
