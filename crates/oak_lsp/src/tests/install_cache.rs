@@ -14,6 +14,7 @@ use oak_db::Db;
 use oak_db::OakDatabase;
 use oak_db::Package;
 use oak_scan::DbScan;
+use oak_scan::SuppliedFacts;
 
 use super::sidecar_handler::install_package;
 use crate::sidecar::OakSidecarHandler;
@@ -168,7 +169,10 @@ fn test_sidecar_handler_gives_each_base_install_its_own_stubs() {
     assert_eq!(entries(&primitives_root), 1);
 
     for (package, directory) in packages.iter().zip(&stubs) {
-        db.set_package_facts(*package, Some(directory), Vec::new());
+        db.set_package_facts(*package, SuppliedFacts {
+            generated: Some(directory),
+            ..Default::default()
+        });
     }
 
     let first = file_paths(&db, packages[0]);

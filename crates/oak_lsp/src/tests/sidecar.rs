@@ -29,14 +29,34 @@ use crate::tests::utils::default_package;
 /// Install each package with `DESCRIPTION` mtime 1000 seconds after the Unix
 /// epoch. The tuple's boolean controls whether `data/Rdata.rds` exists.
 fn library(packages: &[(&str, bool)]) -> (tempfile::TempDir, OakDatabase) {
+    library_with_patterns(packages, &[])
+}
+
+/// Like [`library()`], and give each package in `patterns` a `NAMESPACE` with
+/// `exportPattern()`.
+fn library_with_patterns(
+    packages: &[(&str, bool)],
+    patterns: &[&str],
+) -> (tempfile::TempDir, OakDatabase) {
     let lib = tempfile::tempdir().unwrap();
     for (name, rdata) in packages {
         install_package(lib.path(), name, 1_000, *rdata);
+    }
+    for name in patterns {
+        let namespace = lib.path().join(name).join("NAMESPACE");
+        std::fs::write(namespace, "exportPattern(\"^[[:alpha:]]+\")\n").unwrap();
     }
 
     let mut db = OakDatabase::new();
     db.set_library_paths(&[lib.path().to_path_buf()]);
     (lib, db)
+}
+
+fn export_names(state: &GlobalState<TestHandlers>, name: &str) -> Option<Vec<String>> {
+    let db = state.world().db();
+    package(state, name)
+        .export_names(db)
+        .map(<[String]>::to_vec)
 }
 
 /// Each batch's packages with their requested `DESCRIPTION` revisions, in call
@@ -386,10 +406,9 @@ async fn test_failed_stubs_do_not_block_lazy_data_in_same_batch() {
 }
 
 /// A `base` without a `Built:` field can't compute a primitive-stub cache key,
-/// and with no `data/Rdata.rds` it has nothing else to request. It is covered
-/// right away and never reaches a batch.
+/// so its batch requests only export names.
 #[tokio::test]
-async fn test_base_without_built_field_is_covered_without_a_batch() {
+async fn test_base_without_built_field_requests_only_export_names() {
     let _aux = init_aux_for_test();
     let lib = tempfile::tempdir().unwrap();
     DescriptionWriter::new()
@@ -401,7 +420,7 @@ async fn test_base_without_built_field_is_covered_without_a_batch() {
     let mut db = OakDatabase::new();
     db.set_library_paths(&[lib.path().to_path_buf()]);
 
-    let sidecar = Arc::new(TestSidecarHandler::new(vec![]));
+    let sidecar = Arc::new(TestSidecarHandler::new(vec![]).with_export_names("base", &["mean"]));
     let mut state = sidecar_state(db, Arc::clone(&sidecar));
     let scratch = tempfile::tempdir().unwrap();
 
@@ -409,11 +428,152 @@ async fn test_base_without_built_field_is_covered_without_a_batch() {
         .handle_event_to_quiescence(open_scratch(scratch.path(), "a.R"))
         .await;
 
+    let requested = sidecar.calls().lock().unwrap()[0].packages()[0].clone();
+    assert!(!requested.has_primitives());
+    assert!(requested.export_names_dir().is_some());
+
     let base = package(&state, "base");
     let db = state.world().db();
     assert_eq!(base.built(db), None);
     assert_eq!(base.facts_revision(db), Some(base.description_revision(db)));
     assert!(base.files(db).is_empty());
+    assert_eq!(
+        export_names(&state, "base"),
+        Some(vec![String::from("mean")])
+    );
     assert!(!may_change(&state, "base"));
-    assert!(batches(&state, &sidecar).is_empty());
+}
+
+/// `base` and a package with `exportPattern()` request export names. A plain
+/// package lists its exports with `export()` and requests none. Ingested names
+/// land on `Package`, and the plain package's stay unknown.
+#[tokio::test]
+async fn test_export_names_are_requested_for_base_and_pattern_packages() {
+    let _aux = init_aux_for_test();
+    let (_lib, db) =
+        library_with_patterns(&[("base", false), ("patpkg", false), ("plain", true)], &[
+            "patpkg",
+        ]);
+
+    let sidecar = Arc::new(
+        TestSidecarHandler::new(vec![("primitives.R", "`+` <- function(e1, e2) NULL\n")])
+            .with_export_names("base", &["sum", "mean"])
+            .with_export_names("patpkg", &["filter"])
+            .with_export_names("plain", &["unused"]),
+    );
+    let mut state = sidecar_state(db, Arc::clone(&sidecar));
+    let scratch = tempfile::tempdir().unwrap();
+
+    state
+        .handle_event_to_quiescence(open_scratch(scratch.path(), "a.R"))
+        .await;
+
+    let requested: Vec<(String, bool)> = {
+        let db = state.world().db();
+        let calls = sidecar.calls().lock().unwrap();
+        let [request] = &calls[..] else {
+            panic!("expected one batch");
+        };
+        request
+            .packages()
+            .iter()
+            .map(|package| {
+                let name = package.package().name(db).clone();
+                (name, package.export_names_dir().is_some())
+            })
+            .collect()
+    };
+    assert_eq!(requested, vec![
+        (String::from("base"), true),
+        (String::from("patpkg"), true),
+        (String::from("plain"), false),
+    ]);
+
+    assert_eq!(
+        export_names(&state, "base"),
+        Some(vec![String::from("mean"), String::from("sum")])
+    );
+    assert_eq!(
+        export_names(&state, "patpkg"),
+        Some(vec![String::from("filter")])
+    );
+    assert_eq!(export_names(&state, "plain"), None);
+
+    let db = state.world().db();
+    let base = package(&state, "base");
+    assert_eq!(base.facts_revision(db), Some(base.description_revision(db)));
+    assert_eq!(base.files(db).len(), 1);
+    for name in ["base", "patpkg", "plain"] {
+        assert!(!may_change(&state, name));
+    }
+}
+
+/// A failed export-names read leaves the names unknown without failing the
+/// package's lazy data. A package that requested only export names settles
+/// as failed.
+#[tokio::test]
+async fn test_failed_export_names_do_not_block_lazy_data() {
+    let _aux = init_aux_for_test();
+    let (_lib, db) = library_with_patterns(&[("patdata", true), ("patonly", false)], &[
+        "patdata", "patonly",
+    ]);
+
+    let sidecar = Arc::new(TestSidecarHandler::new(vec![]).with_lazy_data("patdata", &["obj"]));
+    let mut state = sidecar_state(db, Arc::clone(&sidecar));
+    let scratch = tempfile::tempdir().unwrap();
+
+    state
+        .handle_event_to_quiescence(open_scratch(scratch.path(), "a.R"))
+        .await;
+
+    let db = state.world().db();
+    let patdata = package(&state, "patdata");
+    assert_eq!(
+        patdata.facts_revision(db),
+        Some(patdata.description_revision(db))
+    );
+    assert_eq!(patdata.lazy_data(db), ["obj"]);
+    assert_eq!(patdata.export_names(db), None);
+    assert!(!may_change(&state, "patdata"));
+
+    let patonly = package(&state, "patonly");
+    assert_eq!(patonly.facts_revision(db), None);
+    assert_eq!(
+        patonly.facts_failed_revision(db),
+        Some(patonly.description_revision(db))
+    );
+    assert_eq!(patonly.export_names(db), None);
+    assert!(!may_change(&state, "patonly"));
+}
+
+/// Removing a package forgets its export names, and a reinstall requests them
+/// again.
+#[tokio::test]
+async fn test_export_names_are_cleared_on_removal() {
+    let _aux = init_aux_for_test();
+    let (lib, db) = library_with_patterns(&[("patpkg", false)], &["patpkg"]);
+
+    let sidecar =
+        Arc::new(TestSidecarHandler::new(vec![]).with_export_names("patpkg", &["filter"]));
+    let mut state = sidecar_state(db, Arc::clone(&sidecar));
+    let scratch = tempfile::tempdir().unwrap();
+
+    state
+        .handle_event_to_quiescence(open_scratch(scratch.path(), "a.R"))
+        .await;
+
+    let patpkg = package(&state, "patpkg");
+    assert_eq!(
+        export_names(&state, "patpkg"),
+        Some(vec![String::from("filter")])
+    );
+
+    let dir = lib.path().join("patpkg");
+    std::fs::remove_dir_all(&dir).unwrap();
+    rescan(&mut state, &dir, FileChangeType::DELETED).await;
+    assert!(default_package(state.world().db(), "patpkg").is_none());
+
+    let db = state.world().db();
+    assert_eq!(patpkg.export_names(db), None);
+    assert_eq!(patpkg.facts_revision(db), None);
 }

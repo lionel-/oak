@@ -24,6 +24,7 @@ use url::Url;
 
 use crate::inputs::FileEntry;
 use crate::inputs::RootExt;
+use crate::inputs::SuppliedFacts;
 use crate::library::list_library;
 use crate::library::InstalledPackageEntry;
 use crate::scheduler::drain_scheduler;
@@ -735,7 +736,10 @@ fn library_with_stubbed_base(
     if let Some(sources) = sources {
         db.set_package_sources(pkg, sources);
     }
-    db.set_package_facts(pkg, Some(stubs), Vec::new());
+    db.set_package_facts(pkg, SuppliedFacts {
+        generated: Some(stubs),
+        ..Default::default()
+    });
     (lib, db, root, pkg)
 }
 
@@ -807,25 +811,37 @@ fn test_set_package_facts_records_revision_and_replaces_facts() {
     db.set_package_sources(pkg, sources.path());
     assert_eq!(pkg.facts_revision(&db), None);
 
-    db.set_package_facts(pkg, Some(stubs.path()), vec![String::from("obj")]);
+    db.set_package_facts(pkg, SuppliedFacts {
+        generated: Some(stubs.path()),
+        lazy_data: vec![String::from("obj")],
+        export_names: Some(vec![String::from("sum"), String::from("mean")]),
+    });
     let [file, stub] = pkg.files(&db)[..] else {
         panic!("expected one source file and one stub");
     };
     assert_eq!(pkg.facts_revision(&db), Some(revision(1_000)));
     assert_eq!(pkg.lazy_data(&db), ["obj"]);
+    assert_eq!(
+        pkg.export_names(&db),
+        Some(&[String::from("mean"), String::from("sum")][..])
+    );
 
-    db.set_package_facts(pkg, None, Vec::new());
+    db.set_package_facts(pkg, SuppliedFacts::default());
     assert_eq!(pkg.facts_revision(&db), Some(revision(1_000)));
     assert_eq!(pkg.files(&db), &vec![file]);
     assert_eq!(stub.package(&db), None);
     assert!(pkg.lazy_data(&db).is_empty());
+    assert_eq!(pkg.export_names(&db), None);
 }
 
 #[test]
 fn test_rescan_upgrade_keeps_facts_revision() {
     let stubs = primitive_stubs();
     let (lib, mut db, root, pkg) = library_with_stubbed_base(stubs.path(), None);
-    db.set_package_facts(pkg, Some(stubs.path()), Vec::new());
+    db.set_package_facts(pkg, SuppliedFacts {
+        generated: Some(stubs.path()),
+        ..Default::default()
+    });
     assert_eq!(pkg.facts_revision(&db), Some(revision(1_000)));
 
     // A source revision mismatch must neither mark facts as current nor
@@ -842,13 +858,18 @@ fn test_rescan_upgrade_keeps_facts_revision() {
 fn test_rescan_removal_resets_facts_revision() {
     let stubs = primitive_stubs();
     let (lib, mut db, root, pkg) = library_with_stubbed_base(stubs.path(), None);
-    db.set_package_facts(pkg, Some(stubs.path()), vec![String::from("obj")]);
+    db.set_package_facts(pkg, SuppliedFacts {
+        generated: Some(stubs.path()),
+        lazy_data: vec![String::from("obj")],
+        export_names: Some(vec![String::from("mean")]),
+    });
     assert_eq!(pkg.facts_revision(&db), Some(revision(1_000)));
 
     fs::remove_dir_all(lib.path().join("base")).unwrap();
     rescan(&mut db, root);
     assert_eq!(pkg.facts_revision(&db), None);
     assert!(pkg.lazy_data(&db).is_empty());
+    assert_eq!(pkg.export_names(&db), None);
 
     // A reinstall with the same `DESCRIPTION` revision revives the `Package`
     // without its generated files, so it must not look covered.

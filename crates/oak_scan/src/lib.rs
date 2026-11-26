@@ -36,6 +36,7 @@ pub use environments::list_libraries;
 pub use environments::LibraryListing;
 pub use inputs::DbScan;
 pub use inputs::FileEntry;
+pub use inputs::SuppliedFacts;
 pub use library::InstalledPackageEntry;
 pub use packages::is_environment_sentinel;
 pub use scheduler::ScanCompleted;

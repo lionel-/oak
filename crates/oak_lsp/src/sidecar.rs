@@ -7,7 +7,9 @@
 //! `oak.sourceFetching.enabled` or the outcome of a source fetch.
 //! For installed `base`, they supply primitive stubs as generated files in
 //! [`Package::files()`]. For installed packages with lazy data, they supply
-//! the object names that `pkg::` lists through [`Package::lazy_data()`].
+//! the object names that `pkg::` lists through [`Package::lazy_data()`]. For
+//! `base` and installed packages with `exportPattern()`, they supply the
+//! export names in [`Package::export_names()`].
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -19,6 +21,7 @@ use oak_db::FileRevision;
 use oak_db::OakDatabase;
 use oak_db::Package;
 use oak_scan::DbScan;
+use oak_sidecar::export_names;
 use oak_sidecar::lazy_data;
 use oak_sidecar::primitives::PrimitivesCache;
 use stdext::result::ResultExt;
@@ -39,7 +42,7 @@ pub trait SidecarHandler: Send + Sync {
 /// Uses the local R to compute package facts. Primitive stubs are cached on
 /// disk for [`Package::files()`]. Each `base` install ingests stubs from its
 /// own [`InstallCache`] entry. Lazy data indexes for all packages in the
-/// request are read in a single R process.
+/// request are read in a single R process, and export names in another.
 pub struct OakSidecarHandler {
     r: PathBuf,
     primitives: PrimitivesCache,
@@ -78,8 +81,10 @@ impl OakSidecarHandler {
 
 impl SidecarHandler for OakSidecarHandler {
     fn handle(&self, request: &SidecarRequest) -> SidecarResponse {
-        // Results follow request order but omit packages without `Rdata.rds`.
+        // Results follow request order but omit packages that didn't request
+        // them.
         let mut lazy_data = self.lazy_data(request).into_iter();
+        let mut export_names = self.export_names(request).into_iter();
 
         let packages = request
             .packages
@@ -89,10 +94,15 @@ impl SidecarHandler for OakSidecarHandler {
                     Some(_) => lazy_data.next().flatten(),
                     None => None,
                 };
+                let export_names = match package.export_names {
+                    Some(_) => export_names.next().flatten(),
+                    None => None,
+                };
                 PackageFacts {
                     package: package.package,
                     primitive_stubs: self.primitive_stubs(package),
                     lazy_data,
+                    export_names,
                 }
             })
             .collect();
@@ -133,6 +143,25 @@ impl OakSidecarHandler {
             },
         }
     }
+
+    /// Returns one entry per requested package directory, in request order.
+    /// If [`export_names::read_export_names()`] returns an error, every entry
+    /// is `None`. A package whose namespace fails to load also gives `None`.
+    fn export_names(&self, request: &SidecarRequest) -> Vec<Option<Vec<String>>> {
+        let dirs: Vec<PathBuf> = request
+            .packages
+            .iter()
+            .filter_map(|package| package.export_names.clone())
+            .collect();
+
+        match export_names::read_export_names(&self.r, &dirs) {
+            Ok(names) => names,
+            Err(err) => {
+                log::error!("Failed to read export names: {err:?}");
+                vec![None; dirs.len()]
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -155,6 +184,11 @@ pub struct SidecarPackage {
     /// The package's `data/Rdata.rds`, which lists its lazy data objects.
     /// `Some` only when the file exists.
     lazy_data: Option<PathBuf>,
+
+    /// The installed package directory whose namespace R loads to list its
+    /// exports. `Some` only for `base` and packages whose `NAMESPACE` has
+    /// `exportPattern()`. Other packages list their exports with `export()`.
+    export_names: Option<PathBuf>,
 }
 
 /// The build fields select shared primitive stubs. The install directory
@@ -183,6 +217,10 @@ pub struct PackageFacts {
     /// or the batch read failed. An unreadable index gives `Some` with no names
     /// and counts as an answered lazy data request.
     pub lazy_data: Option<Vec<String>>,
+
+    /// Export names, in any order. `None` if none were requested or they
+    /// couldn't be read, which leaves [`Package::export_names()`] unknown.
+    pub export_names: Option<Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -311,9 +349,12 @@ impl SidecarScheduler {
     /// changed or removed packages are dropped and their entries cleared.
     /// They can be requested again if installed and still needing facts.
     ///
-    /// If any requested fact is missing, record failure at the requested
+    /// If a requested primitive stub directory or lazy data list is missing,
+    /// or nothing requested was answered, record failure at the requested
     /// revision as [`Package::facts_failed_revision()`] instead of returning
     /// partial facts. This also handles jobs that stop without a response.
+    /// Missing export names alone don't fail a package that has other facts.
+    /// See [`SidecarPackage::is_answered_by()`].
     #[must_use]
     pub(crate) fn finish(
         &mut self,
@@ -399,23 +440,37 @@ impl SidecarRequest {
 
 impl SidecarPackage {
     /// Request primitive stubs for `base` when its cache-key fields are
-    /// available, and lazy data names when `data/Rdata.rds` exists.
-    /// Returns `None` if neither can be requested.
+    /// available, lazy data names when `data/Rdata.rds` exists, and export
+    /// names for `base` and packages with `exportPattern()`. Returns `None`
+    /// if none can be requested.
+    ///
+    /// Reads [`Package::namespace()`] of each package that needs facts at its
+    /// current `DESCRIPTION` revision, parsing its `NAMESPACE` unless that
+    /// query already ran.
     fn from_package(db: &dyn Db, package: Package) -> Option<Self> {
-        let base = if package.name(db) == "base" {
+        let is_base = package.name(db) == "base";
+
+        let base = if is_base {
             BaseBuild::from_package(db, package).log_err()
         } else {
             None
         };
 
-        let lazy_data = package
+        let package_dir = package
             .description_path(db)
             .as_path()
             .and_then(|path| path.parent())
-            .map(|directory| lazy_data::rdata_file(directory.as_std_path()))
+            .map(|directory| directory.as_std_path().to_path_buf());
+
+        let lazy_data = package_dir
+            .as_deref()
+            .map(lazy_data::rdata_file)
             .filter(|file| file.is_file());
 
-        if base.is_none() && lazy_data.is_none() {
+        let export_names =
+            package_dir.filter(|_| is_base || !package.namespace(db).export_patterns.is_empty());
+
+        if base.is_none() && lazy_data.is_none() && export_names.is_none() {
             return None;
         }
 
@@ -424,12 +479,21 @@ impl SidecarPackage {
             description_revision: package.description_revision(db),
             base,
             lazy_data,
+            export_names,
         })
     }
 
+    /// Primitive stubs and lazy data are required: if either was requested
+    /// and is missing, the package fails. Export names are not, so a failed
+    /// read leaves them unknown while the package's other facts are ingested.
+    /// A package that requested only export names and got none fails, so
+    /// [`Package::facts_failed_revision()`] records that nothing was ingested.
     fn is_answered_by(&self, facts: &PackageFacts) -> bool {
-        (self.base.is_none() || facts.primitive_stubs.is_some()) &&
-            (self.lazy_data.is_none() || facts.lazy_data.is_some())
+        let required = (self.base.is_none() || facts.primitive_stubs.is_some()) &&
+            (self.lazy_data.is_none() || facts.lazy_data.is_some());
+        let requests_only_export_names = self.base.is_none() && self.lazy_data.is_none();
+
+        required && (!requests_only_export_names || facts.export_names.is_some())
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -455,6 +519,11 @@ impl SidecarPackage {
     #[cfg(any(test, feature = "testing"))]
     pub fn lazy_data_file(&self) -> Option<&std::path::Path> {
         self.lazy_data.as_deref()
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn export_names_dir(&self) -> Option<&std::path::Path> {
+        self.export_names.as_deref()
     }
 }
 

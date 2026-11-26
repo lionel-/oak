@@ -119,3 +119,37 @@ fn test_package_lazy_data_skips_unchanged_writes() {
     ]);
     assert_eq!(salsa::plumbing::current_revision(&db), before);
 }
+
+#[test]
+fn test_package_export_names_normalize_and_skip_unchanged_writes() {
+    let mut db = OakDatabase::with_file_reader(EmptyFileReader);
+    let (_root, pkg) = make_installed_package(&mut db, "base");
+    assert_eq!(pkg.export_names(&db), None);
+
+    pkg.set_export_names(&mut db, Some(vec![String::from("b"), String::from("a")]));
+    assert_eq!(
+        pkg.export_names(&db),
+        Some(&[String::from("a"), String::from("b")][..])
+    );
+
+    let before = salsa::plumbing::current_revision(&db);
+    pkg.set_export_names(
+        &mut db,
+        Some(vec![
+            String::from("a"),
+            String::from("b"),
+            String::from("a"),
+        ]),
+    );
+    assert_eq!(salsa::plumbing::current_revision(&db), before);
+
+    // Known and empty is distinct from unknown.
+    pkg.set_export_names(&mut db, Some(Vec::new()));
+    assert_eq!(pkg.export_names(&db), Some(&[][..]));
+
+    pkg.set_export_names(&mut db, None);
+    assert_eq!(pkg.export_names(&db), None);
+    let before = salsa::plumbing::current_revision(&db);
+    pkg.set_export_names(&mut db, None);
+    assert_eq!(salsa::plumbing::current_revision(&db), before);
+}

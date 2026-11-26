@@ -25,12 +25,15 @@ use crate::sidecar::SidecarResponse;
 use crate::sidecar::SidecarScheduler;
 use crate::sources::SourceScheduler;
 
-/// Supplies canned primitive stubs and lazy data names, and records requests.
-/// An optional [`Gate`] holds each response so tests can request completions
-/// or change the library while a batch is running.
+/// Supplies canned primitive stubs, lazy data names and export names, and
+/// records requests. An optional [`Gate`] holds each response so tests can
+/// request completions or change the library while a batch is running.
 ///
-/// Lazy data is keyed by package name, so tests can configure packages that
-/// are installed after startup and have no `Package` yet.
+/// Lazy data and export names are keyed by package name, so tests can
+/// configure packages that are installed after startup and have no `Package`
+/// yet. A requested lazy data list defaults to empty, but requested export
+/// names default to `None` (unknown), because an empty list would claim the
+/// package exports nothing.
 pub struct TestSidecarHandler {
     /// Keeps the stub files on disk until the handler is dropped.
     directory: tempfile::TempDir,
@@ -40,6 +43,9 @@ pub struct TestSidecarHandler {
     /// Package names for which the handler returns `None`, simulating a
     /// failed lazy data read.
     failing: HashSet<String>,
+    /// Export names by package name. Requested packages missing here get
+    /// `None`.
+    export_names: HashMap<String, Vec<String>>,
     /// Omit `primitive_stubs` from the response for `base`, simulating a
     /// failed stub generation.
     fails_stubs: bool,
@@ -55,6 +61,7 @@ impl TestSidecarHandler {
             stubs,
             lazy_data: Mutex::new(HashMap::new()),
             failing: HashSet::new(),
+            export_names: HashMap::new(),
             fails_stubs: false,
             panics: false,
             gate: None,
@@ -101,6 +108,15 @@ impl TestSidecarHandler {
         self
     }
 
+    /// Answer `names` for package `name` when the request asks for its export
+    /// names. Packages not configured here get `None`, simulating a failed
+    /// read.
+    pub fn with_export_names(mut self, name: &str, names: &[&str]) -> Self {
+        let names = names.iter().map(|name| name.to_string()).collect();
+        self.export_names.insert(name.to_string(), names);
+        self
+    }
+
     /// Omit `primitive_stubs` for `base`'s request to simulate failed stub
     /// generation.
     pub fn with_stub_failure(mut self) -> Self {
@@ -139,6 +155,7 @@ impl SidecarHandler for TestSidecarHandler {
                     package: package.package(),
                     primitive_stubs,
                     lazy_data: self.lazy_data(package),
+                    export_names: self.export_names(package),
                 }
             })
             .collect();
@@ -163,6 +180,12 @@ impl TestSidecarHandler {
 
         let names = self.lazy_data.lock().unwrap();
         Some(names.get(name).cloned().unwrap_or_default())
+    }
+
+    fn export_names(&self, package: &SidecarPackage) -> Option<Vec<String>> {
+        // The directory is `<library>/<name>`.
+        let name = package.export_names_dir()?.file_name()?.to_str()?;
+        self.export_names.get(name).cloned()
     }
 }
 

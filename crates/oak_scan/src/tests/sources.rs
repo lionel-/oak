@@ -11,6 +11,7 @@ use oak_package_metadata::tests::mark_installed;
 
 use crate::tests::default_package;
 use crate::DbScan;
+use crate::SuppliedFacts;
 
 /// Write an installed package's `DESCRIPTION` under `lib`
 fn write_description(lib: &Path, name: &str, collate: Option<&[&str]>) {
@@ -161,11 +162,17 @@ fn test_generated_files_follow_sources_in_either_order() {
 
     let (_lib, mut db, pkg) = library_with_base(None);
     db.set_package_sources(pkg, sources.path());
-    db.set_package_facts(pkg, Some(stubs.path()), Vec::new());
+    db.set_package_facts(pkg, SuppliedFacts {
+        generated: Some(stubs.path()),
+        ..Default::default()
+    });
     let sources_first = paths(&db, pkg);
 
     let (_lib, mut db, pkg) = library_with_base(None);
-    db.set_package_facts(pkg, Some(stubs.path()), Vec::new());
+    db.set_package_facts(pkg, SuppliedFacts {
+        generated: Some(stubs.path()),
+        ..Default::default()
+    });
     assert_eq!(basenames(&db, pkg.files(&db)), ["primitives.R"]);
     db.set_package_sources(pkg, sources.path());
 
@@ -189,11 +196,17 @@ fn test_redelivered_files_write_nothing() {
 
     let (_lib, mut db, pkg) = library_with_base(None);
     db.set_package_sources(pkg, sources.path());
-    db.set_package_facts(pkg, Some(stubs.path()), Vec::new());
+    db.set_package_facts(pkg, SuppliedFacts {
+        generated: Some(stubs.path()),
+        ..Default::default()
+    });
 
     let before = salsa::plumbing::current_revision(&db);
     db.set_package_sources(pkg, sources.path());
-    db.set_package_facts(pkg, Some(stubs.path()), Vec::new());
+    db.set_package_facts(pkg, SuppliedFacts {
+        generated: Some(stubs.path()),
+        ..Default::default()
+    });
     assert_eq!(salsa::plumbing::current_revision(&db), before);
 }
 
@@ -202,7 +215,10 @@ fn test_source_refetch_keeps_generated_files() {
     let stubs = primitive_stubs();
 
     let (_lib, mut db, pkg) = library_with_base(None);
-    db.set_package_facts(pkg, Some(stubs.path()), Vec::new());
+    db.set_package_facts(pkg, SuppliedFacts {
+        generated: Some(stubs.path()),
+        ..Default::default()
+    });
     let stub = pkg.files(&db)[0];
 
     let sources = base_sources(&[("a.R", "a <- 1\n")]);
@@ -227,14 +243,20 @@ fn test_generated_files_leave_scripts_alone() {
     let (_lib, mut db, pkg) = library_with_base(Some(&["a.R"]));
     db.set_package_sources(pkg, sources.path());
     let scripts = pkg.scripts(&db).clone();
-    db.set_package_facts(pkg, Some(stubs.path()), Vec::new());
+    db.set_package_facts(pkg, SuppliedFacts {
+        generated: Some(stubs.path()),
+        ..Default::default()
+    });
     assert_eq!(basenames(&db, pkg.files(&db)), ["a.R", "primitives.R"]);
     assert_eq!(pkg.scripts(&db), &scripts);
     assert_eq!(basenames(&db, pkg.scripts(&db)), ["c.R"]);
 
     let (_lib, mut db, pkg) = library_with_base(None);
     db.set_package_sources(pkg, sources.path());
-    db.set_package_facts(pkg, Some(stubs.path()), Vec::new());
+    db.set_package_facts(pkg, SuppliedFacts {
+        generated: Some(stubs.path()),
+        ..Default::default()
+    });
     assert_eq!(basenames(&db, pkg.files(&db)), [
         "a.R",
         "c.R",
@@ -250,16 +272,22 @@ fn test_eviction_clears_generated_files() {
 
     let (lib, mut db, pkg) = library_with_base(None);
     db.set_package_sources(pkg, sources.path());
-    db.set_package_facts(pkg, Some(stubs.path()), vec![String::from("obj")]);
+    db.set_package_facts(pkg, SuppliedFacts {
+        generated: Some(stubs.path()),
+        lazy_data: vec![String::from("obj")],
+        export_names: Some(vec![String::from("mean")]),
+    });
     let files = pkg.files(&db).to_vec();
     assert!(pkg.facts_revision(&db).is_some());
     assert_eq!(pkg.lazy_data(&db), ["obj"]);
+    assert_eq!(pkg.export_names(&db), Some(&[String::from("mean")][..]));
 
     db.set_library_paths(&[]);
     assert!(default_package(&db, "base").is_none());
     assert!(pkg.files(&db).is_empty());
     assert_eq!(pkg.facts_revision(&db), None);
     assert!(pkg.lazy_data(&db).is_empty());
+    assert_eq!(pkg.export_names(&db), None);
     for file in &files {
         assert_eq!(file.package(&db), None);
     }
@@ -270,7 +298,10 @@ fn test_eviction_clears_generated_files() {
     assert_eq!(pkg.facts_revision(&db), None);
     assert!(pkg.lazy_data(&db).is_empty());
 
-    db.set_package_facts(pkg, Some(stubs.path()), Vec::new());
+    db.set_package_facts(pkg, SuppliedFacts {
+        generated: Some(stubs.path()),
+        ..Default::default()
+    });
     db.set_package_sources(pkg, sources.path());
     assert_eq!(pkg.files(&db), files);
     for file in &files {

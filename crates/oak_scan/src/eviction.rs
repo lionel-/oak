@@ -52,10 +52,10 @@ pub(crate) fn evict_root<DB: Db + DbInputs>(db: &mut DB, root: Root) {
 /// association is `None`, and a file must not point to a package that no
 /// longer lists it.
 ///
-/// Also empties [`Package::lazy_data()`] and resets
-/// [`Package::sources_revision()`] and [`Package::facts_revision()`], so the
-/// LSP requests sources and facts again if the package returns to a library
-/// root.
+/// Also empties [`Package::lazy_data()`], resets [`Package::export_names()`]
+/// to unknown, and resets [`Package::sources_revision()`] and
+/// [`Package::facts_revision()`], so the LSP requests sources and facts again
+/// if the package returns to a library root.
 ///
 /// Used when eviction or a library rescan removes packages from their root.
 /// The files become invisible to analysis unless another live container lists
@@ -72,6 +72,7 @@ pub(crate) fn clear_package_contents<DB: Db + DbInputs>(db: &mut DB, packages: &
             pkg.set_facts_revision(db).to(None);
         }
         pkg.set_lazy_data(db, Vec::new());
+        pkg.set_export_names(db, None);
 
         let files: Vec<File> = pkg
             .files(db)

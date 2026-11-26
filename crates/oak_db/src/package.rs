@@ -86,6 +86,11 @@ pub struct Package {
     #[default]
     #[returns(ref)]
     lazy_data_names: Vec<String>,
+    /// Private so writes go through [`Package::set_export_names()`], which
+    /// normalizes and skips unchanged values. See [`Package::export_names()`].
+    #[default]
+    #[returns(ref)]
+    export_name_facts: Option<Vec<String>>,
     /// The [`Self::description_revision`] that the source files in
     /// [`Self::files`] and [`Self::scripts`] were fetched for, or [None] when
     /// they don't hold fetched sources: workspace packages, and library
@@ -107,8 +112,9 @@ pub struct Package {
     pub sources_revision: Option<FileRevision>,
     /// The [`Self::description_revision()`] for which host-supplied facts were
     /// ingested, or `None` if no ingestion has been recorded. Facts comprise
-    /// generated files in [`Self::files()`] and names in [`Self::lazy_data()`].
-    /// Coverage can be recorded even when both are empty.
+    /// generated files in [`Self::files()`], names in [`Self::lazy_data()`] and
+    /// names in [`Self::export_names()`]. Coverage can be recorded even when
+    /// all are empty or unknown.
     ///
     /// On an upgrade, this retains the ingested revision until replacement
     /// facts arrive. The LSP sidecar scheduler uses a mismatch with
@@ -181,6 +187,43 @@ impl Package {
         names.dedup();
         if self.lazy_data_names(db) != names.as_slice() {
             self.set_lazy_data_names(db).to(names);
+        }
+    }
+
+    /// The complete list of names the installed package exports, sorted and
+    /// without duplicates, as host-supplied facts report them. The host
+    /// computes them with R for `base`, which has no `NAMESPACE` export list,
+    /// and for packages whose `NAMESPACE` has `exportPattern()`, and supplies
+    /// them through `oak_scan`'s `set_package_facts()`.
+    ///
+    /// - `Some(names)`: the names are known, and `names` is the whole list,
+    ///   possibly empty.
+    /// - `None`: the names are unknown. This is the default, and covers
+    ///   packages that need no export names, failed reads, hosts without a
+    ///   sidecar, and packages whose facts haven't arrived yet. An empty list
+    ///   would claim the package exports nothing, so it can't stand for
+    ///   unknown.
+    ///
+    /// Whether names can still arrive is not encoded here: read
+    /// [`Self::is_pending()`] for that.
+    pub fn export_names<Db: ?Sized + salsa::Database>(self, db: &Db) -> Option<&[String]> {
+        self.export_name_facts(db).as_deref()
+    }
+
+    /// Replaces the export names, sorting and deduplicating known names.
+    /// Skips the write when the normalized value is unchanged, because even
+    /// an equal input write advances Salsa's revision.
+    pub fn set_export_names<Db: ?Sized + salsa::Database>(
+        self,
+        db: &mut Db,
+        mut names: Option<Vec<String>>,
+    ) {
+        if let Some(names) = &mut names {
+            names.sort();
+            names.dedup();
+        }
+        if self.export_name_facts(db) != &names {
+            self.set_export_name_facts(db).to(names);
         }
     }
 

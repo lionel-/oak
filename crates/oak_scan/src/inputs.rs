@@ -52,6 +52,22 @@ pub struct FileEntry {
     pub revision: FileRevision,
 }
 
+/// One package's host-supplied facts, written together by
+/// [`DbScan::set_package_facts()`]. The default value records coverage with
+/// no generated files, no lazy data and unknown export names.
+#[derive(Clone, Debug, Default)]
+pub struct SuppliedFacts<'a> {
+    /// Directory whose `.R` files replace the package's generated files (such
+    /// as `base`'s primitive stubs). `None` clears them.
+    pub generated: Option<&'a Path>,
+
+    /// Replaces [`Package::lazy_data()`].
+    pub lazy_data: Vec<String>,
+
+    /// Replaces [`Package::export_names()`]. `None` means unknown, not empty.
+    pub export_names: Option<Vec<String>>,
+}
+
 /// Extension methods on the database for scanner orchestration and
 /// placement-aware updates that don't have a natural `Root` receiver.
 ///
@@ -185,22 +201,18 @@ pub trait DbScan: Db + DbInputs {
     /// Store `package`'s host-supplied facts for its current `DESCRIPTION`
     /// revision, and record that revision as [`Package::facts_revision()`].
     ///
-    /// The caller must supply facts for the current revision. Generated files
-    /// are replaced with the `.R` files directly under `generated` (such as
-    /// `base`'s primitive stubs), or cleared when it is `None`. In
+    /// The caller must supply facts for the current revision. Every fact in
+    /// `facts` replaces the stored one, so a fact missing from `facts` is
+    /// cleared rather than kept. Generated files are replaced with the `.R`
+    /// files directly under [`SuppliedFacts::generated`]. In
     /// [`Package::files()`], they follow all source files and are ordered by
-    /// basename. `Collate:` does not apply to generated files. Lazy data names
-    /// are replaced with `lazy_data`. Source files and [`Package::scripts()`]
-    /// are preserved, so either ingestion job can finish first.
+    /// basename. `Collate:` does not apply to generated files. Source files
+    /// and [`Package::scripts()`] are preserved, so either ingestion job can
+    /// finish first.
     ///
     /// Open buffers among the dropped generated files stay visible through
     /// [`OrphanRoot`](oak_db::OrphanRoot) if no other live container lists them.
-    fn set_package_facts(
-        &mut self,
-        package: Package,
-        generated: Option<&Path>,
-        lazy_data: Vec<String>,
-    );
+    fn set_package_facts(&mut self, package: Package, facts: SuppliedFacts);
 
     /// Record that fetching `package`'s sources failed at `revision`
     /// ([`Package::sources_failed_revision()`]).
@@ -340,12 +352,13 @@ impl<DB: Db + DbInputs> DbScan for DB {
         keep_open_files_visible(self);
     }
 
-    fn set_package_facts(
-        &mut self,
-        package: Package,
-        generated: Option<&Path>,
-        lazy_data: Vec<String>,
-    ) {
+    fn set_package_facts(&mut self, package: Package, facts: SuppliedFacts) {
+        let SuppliedFacts {
+            generated,
+            lazy_data,
+            export_names,
+        } = facts;
+
         let previous = package.files(self).to_vec();
         match generated {
             Some(directory) => set_generated_files_from(self, package, directory),
@@ -354,6 +367,7 @@ impl<DB: Db + DbInputs> DbScan for DB {
             }),
         }
         package.set_lazy_data(self, lazy_data);
+        package.set_export_names(self, export_names);
 
         // The LSP drops facts computed for an older `DESCRIPTION` revision
         // (`SidecarScheduler::finish()`), so these facts are for the current one.

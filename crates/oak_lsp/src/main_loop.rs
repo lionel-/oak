@@ -30,6 +30,7 @@ use oak_scan::DbScan;
 use oak_scan::ScanCompleted;
 use oak_scan::ScanRequest;
 use oak_scan::ScanScheduler;
+use oak_scan::SuppliedFacts;
 use stdext::result::ResultExt;
 use stdext::spawn;
 use tokio::runtime::Handle;
@@ -972,6 +973,7 @@ impl<H: Handlers> GlobalState<H> {
                     .finish(self.world.db_mut(), completed);
 
                 let mut lazy_data_packages = 0;
+                let mut export_names_packages = 0;
 
                 for facts in packages {
                     if facts.primitive_stubs.is_some() {
@@ -981,15 +983,21 @@ impl<H: Handlers> GlobalState<H> {
                     if facts.lazy_data.is_some() {
                         lazy_data_packages += 1;
                     }
+                    if facts.export_names.is_some() {
+                        export_names_packages += 1;
+                    }
 
-                    self.world.db_mut().set_package_facts(
-                        facts.package,
-                        facts.primitive_stubs.as_deref(),
-                        facts.lazy_data.unwrap_or_default(),
-                    );
+                    self.world
+                        .db_mut()
+                        .set_package_facts(facts.package, SuppliedFacts {
+                            generated: facts.primitive_stubs.as_deref(),
+                            lazy_data: facts.lazy_data.unwrap_or_default(),
+                            export_names: facts.export_names,
+                        });
                 }
 
                 crate::log_info!("Ingested lazy data names for {lazy_data_packages} packages");
+                crate::log_info!("Ingested export names for {export_names_packages} packages");
 
                 // If the revision was already refreshed, a completion with no
                 // facts does not trigger `refresh_if_due()`. Packages that
@@ -1169,7 +1177,7 @@ impl<H: Handlers> GlobalState<H> {
         for package in covered {
             self.world
                 .db_mut()
-                .set_package_facts(package, None, Vec::new());
+                .set_package_facts(package, SuppliedFacts::default());
         }
     }
 

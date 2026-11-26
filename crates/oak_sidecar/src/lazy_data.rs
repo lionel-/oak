@@ -10,7 +10,6 @@
 //! 687-package library, reading its 114 lazy data indexes took 19 ms and
 //! produced 14 KB of names.
 
-use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -33,7 +32,7 @@ pub fn read_object_names(r: &Path, rdata_files: &[PathBuf]) -> anyhow::Result<Ve
         return Ok(names);
     }
 
-    let paths = write_paths_file(rdata_files)?;
+    let paths = crate::write_paths_file(rdata_files, "lazy data")?;
     let paths_arg = paths.path().to_string_lossy();
     let output = aether_r_process::run_text(r, SCRIPT, &aether_r_process::RunOptions {
         args: &[paths_arg.as_ref()],
@@ -72,31 +71,4 @@ pub fn read_object_names(r: &Path, rdata_files: &[PathBuf]) -> anyhow::Result<Ve
     }
 
     Ok(names)
-}
-
-/// Uses a file to avoid Windows' 32,767-character command-line limit when
-/// hundreds of packages have lazy data. Paths that are not single-line UTF-8
-/// become empty lines, preserving input indices while R reports a read error.
-fn write_paths_file(rdata_files: &[PathBuf]) -> anyhow::Result<tempfile::NamedTempFile> {
-    let mut file = tempfile::Builder::new()
-        .suffix(".txt")
-        .tempfile()
-        .map_err(|err| anyhow::anyhow!("Failed to create temporary file: {err}"))?;
-
-    for path in rdata_files {
-        let line = match path.to_str() {
-            Some(line) if !line.contains(['\n', '\r']) => line,
-            _ => {
-                log::warn!("Can't pass {path:?} to the lazy data script");
-                ""
-            },
-        };
-        writeln!(file, "{line}")
-            .map_err(|err| anyhow::anyhow!("Failed to write temporary file: {err}"))?;
-    }
-
-    file.flush()
-        .map_err(|err| anyhow::anyhow!("Failed to write temporary file: {err}"))?;
-
-    Ok(file)
 }
