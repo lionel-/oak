@@ -6,17 +6,16 @@ use biome_rowan::TextSize;
 use oak_package_metadata::namespace::Namespace;
 use oak_semantic::semantic_index::AttachRegion;
 use oak_semantic::semantic_index::SemanticCall;
-use oak_semantic::semantic_index::SemanticIndex;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
 use super::attach_calls;
 use super::sourcing_attach_view;
 use super::sourcing_offsets;
-use super::AttachView;
 use super::CollationView;
 use super::ImportView;
 use crate::implied_attach_names;
+use crate::load_context::contrib::testthat::is_testthat_file;
 use crate::load_context::load_context;
 use crate::load_context::LoadContext;
 use crate::load_context::LoadKind;
@@ -32,7 +31,7 @@ pub struct FilePackageScope<'db> {
     file: File,
     eager: Vec<Names<'db>>,
     deferred: Vec<Names<'db>>,
-    attaches: Vec<(&'db SemanticCall, Names<'db>)>,
+    attaches: Vec<(&'db SemanticCall, &'db AttachRegion, Names<'db>)>,
 }
 
 impl FilePackageScope<'_> {
@@ -43,19 +42,11 @@ impl FilePackageScope<'_> {
             CollationView::Deferred => &self.deferred,
         };
         enclosing.iter().any(|layer| layer.contains(name)) ||
-            self.attaches.iter().any(|(call, names)| {
+            self.attaches.iter().any(|(call, region, names)| {
                 names.contains(name) &&
                     view.attaches
-                        .may_see(self.file.semantic_index(self.db), call)
+                        .sees(self.file.semantic_index(self.db), call, region)
             })
-    }
-}
-
-impl AttachView<'_> {
-    /// For an unknown-name warning, consider the path where the attach ran.
-    /// Its branch may have ended, but the call's position and scope still matter.
-    fn may_see(self, index: &SemanticIndex, call: &SemanticCall) -> bool {
-        self.sees(index, call, &AttachRegion::Unconditional)
     }
 }
 
@@ -107,10 +98,15 @@ impl File {
         let eager = scope.enclosing(self, CollationView::Eager);
         let deferred = scope.enclosing(self, CollationView::Deferred);
         let mut attaches = Vec::new();
-        for (call, name, _) in attach_calls(index) {
-            scope.attach(self.environment(db), name, Some(call.range()), |names| {
-                attaches.push((call, names));
-            });
+        for (call, name, region) in attach_calls(index) {
+            scope.attach(
+                self.environment(db),
+                vec![name.as_str()],
+                Some(call.range()),
+                |names| {
+                    attaches.push((call, region, names));
+                },
+            );
         }
         scope.complete.then_some(FilePackageScope {
             db,
@@ -151,13 +147,13 @@ impl<'db> ScopeBuilder<'db, '_> {
                 let positions = (!lazy && !offsets.is_empty()).then_some(offsets.as_slice());
                 let attaches = sourcing_attach_view(view, positions);
                 let index = parent.semantic_index(db);
-                for (call, name, _) in attach_calls(index) {
-                    if attaches.may_see(index, call) {
-                        self.attach(parent.environment(db), name, None, |layer| {
-                            names.push(layer)
-                        });
-                    }
-                }
+                let packages = attach_calls(index)
+                    .filter(|(call, _, region)| attaches.sees(index, call, region))
+                    .map(|(_, name, _)| name.as_str())
+                    .collect();
+                self.attach(parent.environment(db), packages, None, |layer| {
+                    names.push(layer)
+                });
                 pending.push(parent);
             }
         }
@@ -170,12 +166,19 @@ impl<'db> ScopeBuilder<'db, '_> {
     fn loader(&mut self, file: File, context: &LoadContext, names: &mut Vec<Names<'db>>) {
         let db = self.db;
         let env = context.kind.environment(db, file);
+        let mut packages = context.implicit_attaches.clone();
+        let mut tail = context.search_path.tail(env);
         if let LoadKind::Namespace(pkg) = context.kind {
             self.imports(pkg, names);
             self.complete &= !workspace_data(db, pkg, true);
-        }
-        for name in &context.implicit_attaches {
-            self.attach(env, name, None, |layer| names.push(layer));
+            if let Some(depends) = pkg.depends(db) {
+                packages.extend(depends.iter().map(String::as_str));
+            } else {
+                self.complete = false;
+            }
+            if is_testthat_file(file, pkg, db) {
+                tail = SearchPathTail::Default(env);
+            }
         }
         self.check_dynamic_attaches(file);
         for other in context
@@ -185,10 +188,11 @@ impl<'db> ScopeBuilder<'db, '_> {
         {
             self.check_dynamic_attaches(other);
             for name in other.attached_packages(db) {
-                self.attach(env, name.text(db), None, |layer| names.push(layer));
+                packages.push(name.text(db));
             }
         }
-        self.tail(context.search_path.tail(env), names);
+        self.tail(tail, &mut packages);
+        self.attach(env, packages, None, |layer| names.push(layer));
     }
 
     /// Source effects forward static attach names into the caller's index,
@@ -236,7 +240,7 @@ impl<'db> ScopeBuilder<'db, '_> {
         names.push(Names::From(imports));
     }
 
-    fn tail(&mut self, tail: SearchPathTail, names: &mut Vec<Names<'db>>) {
+    fn tail(&mut self, tail: SearchPathTail, attached: &mut Vec<&str>) {
         let db = self.db;
         let env = tail.environment();
         self.complete &= env.library_readiness(db).libraries.is_some();
@@ -245,8 +249,8 @@ impl<'db> ScopeBuilder<'db, '_> {
             SearchPathTail::Default(_) => &DEFAULT_SEARCH_PATH_PACKAGES,
         };
         for &name in packages {
-            if let Some(pkg) = env.package_by_name(db, name) {
-                names.push(self.exports(pkg, true, None));
+            if env.package_by_name(db, name).is_some() {
+                attached.push(name);
             } else {
                 // R always has base. Other default packages need not be
                 // installed. Do not mistake an unindexed installation in
@@ -267,24 +271,24 @@ impl<'db> ScopeBuilder<'db, '_> {
     fn attach(
         &mut self,
         env: Environment,
-        name: &str,
+        mut pending: Vec<&'db str>,
         site: Option<TextRange>,
         mut add: impl FnMut(Names<'db>),
     ) {
-        let Some(pkg) = env.package_by_name(self.db, name) else {
-            self.complete = false;
-            return;
-        };
-        add(self.exports(pkg, true, site));
         let db = self.db;
-        let depends = pkg.depends(db).as_deref();
-        self.complete &= depends.is_some();
-        for name in implied_attach_names(pkg.name(db), depends.unwrap_or_default()) {
-            if let Some(member) = env.package_by_name(db, name) {
-                add(self.exports(member, true, site));
-            } else {
-                self.complete = false;
+        let mut visited = FxHashSet::default();
+        while let Some(name) = pending.pop() {
+            if !visited.insert(name) {
+                continue;
             }
+            let Some(pkg) = env.package_by_name(db, name) else {
+                self.complete = false;
+                continue;
+            };
+            add(self.exports(pkg, true, site));
+            let depends = pkg.depends(db).as_deref();
+            self.complete &= depends.is_some();
+            pending.extend(implied_attach_names(name, depends.unwrap_or_default()));
         }
     }
 

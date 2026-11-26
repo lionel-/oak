@@ -1662,40 +1662,44 @@ mod tests {
     }
 
     #[test]
-    fn standalone_possible_attaches_count_only_after_the_call_in_eager_code() {
+    fn standalone_guarded_attach_stays_in_its_branch() {
         let library = TempDir::new().unwrap();
-        install_package(library.path(), "pkg", &["before", "after"]);
-        let state = standalone_with_base(library.path(), &[
-            "interactive",
-            "library",
-            "suppressPackageStartupMessages",
-        ]);
-        for attach in [
-            "if (interactive()) library(pkg)",
-            "for (i in items) { library(pkg) }",
-            "suppressPackageStartupMessages(library(pkg))",
-        ] {
-            let code = format!(
-                "items <- NULL\nf <- function() after()\nbefore()\n{attach}\nafter()\ntypo"
-            );
+        install_package(library.path(), "pkg", &["inside", "outside"]);
+        let state = standalone_with_base(library.path(), &["interactive", "library"]);
+        for guard in ["if (interactive())", "for (i in 1)"] {
+            let code = format!("{guard} {{ library(pkg); inside() }}\noutside()");
             assert_eq!(messages(&code, &state), [
-                "No symbol named 'before' in scope.",
-                "No symbol named 'typo' in scope."
+                "No symbol named 'outside' in scope."
             ]);
         }
     }
 
     #[test]
-    fn standalone_possible_attach_in_a_lazy_body_stays_in_that_context() {
+    fn standalone_unconditional_wrapped_attach() {
+        let library = TempDir::new().unwrap();
+        install_package(library.path(), "pkg", &["before", "after"]);
+        let state = standalone_with_base(library.path(), &[
+            "library",
+            "suppressPackageStartupMessages",
+        ]);
+        let code = "f <- function() after()\nbefore()\nsuppressPackageStartupMessages(library(pkg))\nafter()\ntypo";
+        assert_eq!(messages(code, &state), [
+            "No symbol named 'before' in scope.",
+            "No symbol named 'typo' in scope."
+        ]);
+    }
+
+    #[test]
+    fn standalone_guarded_attach_in_a_lazy_body_stays_in_its_branch() {
         let library = TempDir::new().unwrap();
         install_package(library.path(), "pkg", &[
-            "before", "after", "nested", "sibling", "outside",
+            "before", "inside", "after", "nested", "sibling", "outside",
         ]);
         let state = standalone_with_base(library.path(), &["library"]);
         let code = "
             f <- function(cond) {
                 before()
-                if (cond) library(pkg)
+                if (cond) { library(pkg); inside() }
                 after()
                 g <- function() nested()
             }
@@ -1704,6 +1708,8 @@ mod tests {
         ";
         assert_eq!(messages(code, &state), [
             "No symbol named 'before' in scope.",
+            "No symbol named 'after' in scope.",
+            "No symbol named 'nested' in scope.",
             "No symbol named 'sibling' in scope.",
             "No symbol named 'outside' in scope."
         ]);
@@ -1723,9 +1729,21 @@ mod tests {
         let code = "Matrix()\nlibrary(lme4)\nMatrix()\nf <- function() Matrix()\ntypo";
         assert!(messages(code, &state).is_empty());
         install_package(lib, "Matrix", &["Matrix"]);
+        // Matrix and lme4 form a cycle. leaf is only reachable through Matrix.
+        std::fs::write(
+            lib.join("Matrix/DESCRIPTION"),
+            "Package: Matrix\nVersion: 1\nDepends: lme4, leaf\n",
+        )
+        .unwrap();
+        install_package(lib, "leaf", &[]);
+        std::fs::write(lib.join("leaf/NAMESPACE"), "exportPattern('^leaf')").unwrap();
         state.db.set_library_paths(&[lib.to_owned()]);
         supply_base_names(&mut state, &["library"]);
-        assert_eq!(messages(code, &state), [
+        let code = format!("{code}\nleaf_export()");
+        assert!(messages(&code, &state).is_empty());
+        let leaf = default_package(&state.db, "leaf").unwrap();
+        leaf.set_export_names(&mut state.db, Some(vec!["leaf_export".into()]));
+        assert_eq!(messages(&code, &state), [
             "No symbol named 'Matrix' in scope.",
             "No symbol named 'typo' in scope."
         ]);
@@ -1804,14 +1822,20 @@ mod tests {
         let root = workspace.path();
         let main = root.join("main.R");
         let helper = root.join("helper.R");
+        let after = root.join("after.R");
         std::fs::write(
             &main,
-            "if (TRUE) library(parentpkg)\nsource('helper.R')\ntypo",
+            "if (TRUE) { library(parentpkg); source('helper.R') }\nsource('after.R')\ntypo",
         )
         .unwrap();
         std::fs::write(&helper, "visible()\ntypo").unwrap();
+        std::fs::write(&after, "visible()\ntypo").unwrap();
         set_workspace_paths(&mut state.db, &[root.to_owned()]);
         assert_eq!(diagnostic_messages(&state, &helper), [
+            "No symbol named 'typo' in scope."
+        ]);
+        assert_eq!(diagnostic_messages(&state, &after), [
+            "No symbol named 'visible' in scope.",
             "No symbol named 'typo' in scope."
         ]);
         assert_eq!(diagnostic_messages(&state, &main), [
@@ -1839,6 +1863,45 @@ mod tests {
         state.db.set_library_paths(&[library.path().to_owned()]);
         supply_base_names(&mut state, &["mean"]);
         assert_eq!(messages(&format!("{code}median(x)"), &state), expected);
+    }
+
+    #[test]
+    fn standalone_package_depends_and_testthat_defaults() {
+        let library = TempDir::new().unwrap();
+        let lib = library.path();
+        install_package(lib, "dep", &["from_dep"]);
+        install_package(lib, "imported", &["from_import"]);
+        install_package(lib, "stats", &["median"]);
+        install_package(lib, "testthat", &["expect_true"]);
+        let mut state = standalone_with_base(lib, &["mean"]);
+        let workspace = TempDir::new().unwrap();
+        let root = workspace.path();
+        std::fs::write(
+            root.join("DESCRIPTION"),
+            "Package: localpkg\nVersion: 1\nDepends: dep\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("NAMESPACE"), "import(imported)\n").unwrap();
+        std::fs::create_dir(root.join("R")).unwrap();
+        std::fs::create_dir_all(root.join("tests/testthat")).unwrap();
+        let script = root.join("R/code.R");
+        let setup = root.join("tests/testthat/setup.R");
+        for path in [&script, &setup] {
+            std::fs::write(
+                path,
+                "mean\nfrom_dep\nfrom_import\nmedian\nexpect_true\ntypo",
+            )
+            .unwrap();
+        }
+        set_workspace_paths(&mut state.db, &[root.to_owned()]);
+        assert_eq!(diagnostic_messages(&state, &script), [
+            "No symbol named 'median' in scope.",
+            "No symbol named 'expect_true' in scope.",
+            "No symbol named 'typo' in scope."
+        ]);
+        assert_eq!(diagnostic_messages(&state, &setup), [
+            "No symbol named 'typo' in scope."
+        ]);
     }
 
     #[test]
