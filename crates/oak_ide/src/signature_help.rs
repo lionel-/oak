@@ -132,19 +132,13 @@ pub fn signature_label<'a>(
     SignatureLabel { text, parameters }
 }
 
-// Use source text rather than evaluating defaults. Joining trimmed lines
-// is a display approximation, not R's deparsed representation.
+// Use source text rather than evaluating defaults. `Formal::default` is a
+// one-line display approximation, not R's deparsed representation.
 fn static_parameter_label(formal: &Formal) -> String {
     let Some(default) = &formal.default else {
         return formal.name.clone();
     };
-
-    let default: Vec<&str> = default
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    format!("{} = {}", formal.name, default.join(" "))
+    format!("{} = {default}", formal.name)
 }
 
 fn truncate_label(label: &str) -> Cow<'_, str> {

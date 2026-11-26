@@ -80,17 +80,20 @@ fn test_lambda() {
 }
 
 #[test]
-fn test_multiline_default_keeps_source_text() {
+fn test_multiline_default_is_one_line_without_comments() {
     let mut db = OakDatabase::new();
     let file = upsert(
         &mut db,
         "test.R",
-        "f <- function(x = c(1,\n  2)) NULL\nf()\n",
+        "f <- function(x = c(1,\n  2), y = list(a = 1, # note\n  b  =  \"#\")) NULL\nf()\n",
     );
 
     assert_eq!(
         describe(&db, file, "f"),
-        Some(vec![formal("x", Some("c(1,\n  2)"))])
+        Some(vec![
+            formal("x", Some("c(1, 2)")),
+            formal("y", Some("list(a = 1, b = \"#\")")),
+        ])
     );
 }
 

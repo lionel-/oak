@@ -6,6 +6,7 @@ use aether_syntax::RSyntaxKind;
 use aether_syntax::RSyntaxNode;
 use biome_rowan::AstNode;
 use biome_rowan::AstSeparatedList;
+use biome_rowan::Direction;
 use biome_rowan::TextRange;
 use oak_core::syntax_ext::RIdentifierExt;
 use oak_semantic::semantic_index::DefinitionId;
@@ -93,7 +94,11 @@ impl<'db> Definition<'db> {
 pub struct Formal {
     /// The parameter name without backticks, `...` for dots.
     pub name: String,
-    /// Source text of the default expression, `None` without a default.
+    /// Source text of the default expression on one line, `None` without a
+    /// default. Comments are dropped and each run of whitespace or newlines
+    /// between tokens becomes one space, so a signature label can show the
+    /// default inline, and a `#` comment in a multiline default can't turn
+    /// the rest of the label into a comment.
     pub default: Option<String>,
 }
 
@@ -110,9 +115,25 @@ fn formal(parameter: &RParameter) -> Option<Formal> {
     let default = parameter
         .default()
         .and_then(|default| default.value().ok())
-        .map(|value| value.syntax().text_trimmed().to_string());
+        .map(|value| one_line_text(value.syntax()));
 
     Some(Formal { name, default })
+}
+
+/// The tokens of `node` separated by one space wherever the source has trivia
+/// between them. Trivia holds whitespace, newlines and comments, so this
+/// drops comments.
+fn one_line_text(node: &RSyntaxNode) -> String {
+    let mut text = String::new();
+    let mut separated = false;
+    for token in node.descendants_tokens(Direction::Next) {
+        if !text.is_empty() && (separated || !token.leading_trivia().is_empty()) {
+            text.push(' ');
+        }
+        text.push_str(token.text_trimmed());
+        separated = !token.trailing_trivia().is_empty();
+    }
+    text
 }
 
 /// The syntax node of the bound name for `kind`.

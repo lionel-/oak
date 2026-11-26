@@ -672,6 +672,16 @@ mod tests {
     }
 
     #[test]
+    fn test_hover_static_signature_drops_comments_in_defaults() {
+        let contents = "f <- function(x = list(a = 1, # note\n  b = 2), y = 3) NULL\nf(1)\n";
+        let hover = hover_at(contents, 2, 0, |_| Ok(HoverReply::Decline));
+        assert_eq!(
+            hover_markup(hover),
+            Some(r_code("f(x = list(a = 1, b = 2), y = 3)"))
+        );
+    }
+
+    #[test]
     fn test_hover_package_function_without_documentation_is_static_signature() {
         let (mut state, uri) = open("library(pkg)\nfoo(1)\npkg::foo\n");
         install_pkg_with_foo(&mut state);
