@@ -11,6 +11,7 @@ use camino::Utf8Path;
 use crate::db::notebook_by_cell;
 use crate::directory::collation_basename_key;
 use crate::file_imports::CollationView;
+use crate::search::DEFAULT_SEARCH_PATH_PACKAGES;
 use crate::Environment;
 use crate::File;
 use crate::Package;
@@ -28,6 +29,9 @@ pub(crate) struct LoadContext {
     /// Names of packages the loader attaches. Lowering omits names not found
     /// in the loader's [`LoadKind::environment()`].
     pub implicit_attaches: Vec<&'static str>,
+
+    /// Which packages to search after the loader's attachments.
+    pub search_path: SearchPathKind,
 
     /// Which loader produced this context. Resolution ignores it; diagnostics
     /// use it to name what already loads the file.
@@ -77,6 +81,12 @@ const NOTEBOOK_LOADER: LoaderInfo = LoaderInfo {
     loads: "its cells in document order",
 };
 
+/// The search path `file`'s loader ends with. Reads only paths and source
+/// text, so it is safe to call while a semantic index is being built.
+pub(crate) fn search_path_kind(db: &dyn SourceDb, file: File) -> SearchPathKind {
+    load_context(db, file, CollationView::Deferred).search_path
+}
+
 /// The loader that owns `file`, if one does. Reads only paths and source text,
 /// so it is safe to call while a semantic index is being built.
 pub(crate) fn loader(db: &dyn SourceDb, file: File) -> Option<LoaderInfo> {
@@ -85,14 +95,15 @@ pub(crate) fn loader(db: &dyn SourceDb, file: File) -> Option<LoaderInfo> {
 
 /// Resolver context selected by the loader.
 ///
-/// Determines namespace imports, the search-path tail, and whether source-site
-/// inheritance adds alternate lookup contexts.
+/// Separate from [`SearchPathKind`] because testthat uses the package
+/// namespace with the default session search path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LoadKind {
-    /// Resolve package imports from `package`'s NAMESPACE and end at `base`.
+    /// Use the package's `NAMESPACE` imports and add its `Depends` to the
+    /// search path.
     Namespace(Package),
 
-    /// Use the default session search path and allow source-site inheritance.
+    /// Allow source-site inheritance.
     Session,
 }
 
@@ -115,11 +126,32 @@ impl LoadKind {
             LoadKind::Session => file.environment(db),
         }
     }
+}
 
-    pub fn search_path_tail(self, environment: Environment) -> SearchPathTail {
+/// Selects the [`SearchPathTail`] independently of namespace lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SearchPathKind {
+    /// Only `base`. Package code cannot rely on the other packages that R
+    /// attaches at session startup.
+    Base,
+
+    /// A session's default search path.
+    Default,
+}
+
+impl SearchPathKind {
+    /// The packages this search path attaches before any code runs.
+    pub fn attached_names(self) -> &'static [&'static str] {
         match self {
-            LoadKind::Namespace(_) => SearchPathTail::Base(environment),
-            LoadKind::Session => SearchPathTail::Default(environment),
+            SearchPathKind::Base => &["base"],
+            SearchPathKind::Default => &DEFAULT_SEARCH_PATH_PACKAGES,
+        }
+    }
+
+    pub fn tail(self, environment: Environment) -> SearchPathTail {
+        match self {
+            SearchPathKind::Base => SearchPathTail::Base(environment),
+            SearchPathKind::Default => SearchPathTail::Default(environment),
         }
     }
 }
@@ -129,13 +161,26 @@ impl LoadKind {
 /// keeps its sourcing file's tail and resolves it in that environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SearchPathTail {
-    /// Only `base`. Package dependencies are supplied by the NAMESPACE.
+    /// Only `base`. The loader supplies `NAMESPACE` imports and `Depends`
+    /// in separate layers.
     Base(Environment),
 
     Default(Environment),
 }
 
 impl SearchPathTail {
+    pub(crate) fn kind(self) -> SearchPathKind {
+        match self {
+            SearchPathTail::Base(_) => SearchPathKind::Base,
+            SearchPathTail::Default(_) => SearchPathKind::Default,
+        }
+    }
+
+    /// See [`SearchPathKind::attached_names()`].
+    pub(crate) fn attached_names(self) -> &'static [&'static str] {
+        self.kind().attached_names()
+    }
+
     pub(crate) fn environment(self) -> Environment {
         match self {
             SearchPathTail::Base(environment) | SearchPathTail::Default(environment) => environment,
@@ -190,6 +235,7 @@ fn notebook_load_context(
         kind: LoadKind::Session,
         environments: EnvironmentChain(vec![environment]),
         implicit_attaches: Vec::new(),
+        search_path: SearchPathKind::Default,
         loader: Some(NOTEBOOK_LOADER),
     })
 }
@@ -211,6 +257,7 @@ fn package_load_context(db: &dyn SourceDb, file: File, view: CollationView) -> O
         kind: LoadKind::Namespace(package),
         environments: EnvironmentChain(vec![environment]),
         implicit_attaches: Vec::new(),
+        search_path: SearchPathKind::Base,
         loader: Some(PACKAGE_LOADER),
     })
 }
@@ -221,6 +268,7 @@ fn standalone_load_context(file: File) -> LoadContext {
         kind: LoadKind::Session,
         environments: EnvironmentChain::own(file),
         implicit_attaches: Vec::new(),
+        search_path: SearchPathKind::Default,
         loader: None,
     }
 }

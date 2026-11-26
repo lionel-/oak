@@ -15,6 +15,7 @@ use anyhow::bail;
 use anyhow::Result;
 use camino::Utf8Path;
 use oak_core::identifier::sym_quote_invalid;
+use oak_db::implied_attach_names;
 use oak_db::EnvironmentFailureKind;
 use oak_db::File;
 use oak_db::LibraryReadiness;
@@ -1167,58 +1168,12 @@ fn handle_package_attach_call(node: Node, context: &mut DiagnosticContext) -> an
 fn attach_package(package_name: &str, attach_pos: Point, context: &mut DiagnosticContext) {
     insert_package_exports(package_name, attach_pos, context);
 
-    // Also attach packages from `Depends` field, if any
-    if let Some(package_names) = context
+    // Also attach the direct `Depends` and meta-package members, if any
+    let depends = context
         .package_by_name(package_name)
-        .and_then(|package| package.depends(context.db).as_ref())
-    {
-        for package_name in package_names.iter() {
-            insert_package_exports(package_name, attach_pos, context);
-        }
-    }
-
-    // Special handling for the tidyverse and tidymodels packages. Hard-coded
-    // for now but in the future, this should probably be expressed as a
-    // `DESCRIPTION` field like `Config/Needs/attach`.
-    let attach_field = match package_name {
-        // https://github.com/tidyverse/tidyverse/blob/0231aafb/R/attach.R#L1
-        "tidyverse" => {
-            vec![
-                "dplyr",
-                "readr",
-                "forcats",
-                "stringr",
-                "ggplot2",
-                "tibble",
-                "lubridate",
-                "tidyr",
-                "purrr",
-            ]
-        },
-        // https://github.com/tidymodels/tidymodels/blob/aa3f82cf/R/attach.R#L1
-        "tidymodels" => {
-            vec![
-                "broom",
-                "dials",
-                "dplyr",
-                "ggplot2",
-                "infer",
-                "modeldata",
-                "parsnip",
-                "purrr",
-                "recipes",
-                "rsample",
-                "tibble",
-                "tidyr",
-                "tune",
-                "workflows",
-                "workflowsets",
-                "yardstick",
-            ]
-        },
-        _ => vec![],
-    };
-    for package_name in attach_field {
+        .and_then(|package| package.depends(context.db).as_deref())
+        .unwrap_or_default();
+    for package_name in implied_attach_names(package_name, depends) {
         insert_package_exports(package_name, attach_pos, context);
     }
 }

@@ -15,6 +15,7 @@ use crate::load_context::LoadContext;
 use crate::load_context::LoadEnvironment;
 use crate::load_context::LoadKind;
 use crate::load_context::LoaderInfo;
+use crate::load_context::SearchPathKind;
 use crate::File;
 use crate::SourceDb;
 
@@ -63,6 +64,7 @@ fn autoload_context(
         kind: LoadKind::Session,
         environments,
         implicit_attaches: vec!["shiny"],
+        search_path: SearchPathKind::Default,
         loader: Some(LOADER),
     }
 }
@@ -89,6 +91,7 @@ fn entry_context(db: &dyn SourceDb, file: File, autoload: &[File]) -> LoadContex
         kind: LoadKind::Session,
         environments,
         implicit_attaches: vec!["shiny"],
+        search_path: SearchPathKind::Default,
         loader: Some(LOADER),
     }
 }
@@ -98,6 +101,7 @@ fn global_context(file: File) -> LoadContext {
         kind: LoadKind::Session,
         environments: EnvironmentChain::own(file),
         implicit_attaches: vec!["shiny"],
+        search_path: SearchPathKind::Default,
         loader: Some(LOADER),
     }
 }

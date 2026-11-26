@@ -24,6 +24,7 @@ mod identity;
 mod inputs;
 mod library_readiness;
 mod notebook;
+mod package_depends;
 mod package_resolve;
 mod package_roxygen;
 mod recovery;

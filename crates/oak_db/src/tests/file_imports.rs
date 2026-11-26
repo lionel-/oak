@@ -305,10 +305,11 @@ fn test_package_file_includes_predecessor_attaches() {
     workspace.set_packages(&mut db).to(vec![pkg]);
     db.workspace_roots().set_roots(&mut db).to(vec![workspace]);
 
+    // Package code searches the base namespace before anything attached.
     assert_eq!(shape(&db, b.imports(&db)), vec![
         "File(a.R)".to_string(),
-        "Package(dep)".to_string(),
         "Package(base)".to_string(),
+        "Package(dep)".to_string(),
     ]);
 }
 

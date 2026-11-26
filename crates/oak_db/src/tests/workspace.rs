@@ -19,14 +19,22 @@ use crate::PackageFiles;
 /// library root. Each `DESCRIPTION` has the fields a source request needs
 /// ([`Package::can_request_sources()`]).
 fn register_library(db: &mut TestDb, names: &[&str]) {
+    let names: Vec<(&str, &str)> = names.iter().map(|name| (*name, "")).collect();
+    register_library_with_depends(db, &names);
+}
+
+/// Each pair gives a package name and the contents of its `Depends` field.
+fn register_library_with_depends(db: &mut TestDb, packages: &[(&str, &str)]) {
     let lib = library_root(&*db, "libs");
-    let packages: Vec<Package> = names
+    let packages: Vec<Package> = packages
         .iter()
-        .map(|name| {
+        .map(|(name, depends)| {
             let description_path = file_path(&format!("libs/{name}/DESCRIPTION"));
             db.insert_file(
                 description_path.as_path().unwrap().to_path_buf(),
-                format!("Package: {name}\nVersion: 1.0.0\nBuilt: R 4.5.0; ; 2025-01-01; unix\n"),
+                format!(
+                    "Package: {name}\nVersion: 1.0.0\nBuilt: R 4.5.0; ; 2025-01-01; unix\nDepends: {depends}\n"
+                ),
             );
             Package::new(
                 &*db,
@@ -158,6 +166,62 @@ fn test_collects_imports_and_depends_from_workspace_package() {
     // `cli` via `Depends`, `rlang` via `Imports`. The workspace package
     // `mypkg` itself is not included (it resolves to a workspace root).
     assert_eq!(all_package_dependencies_names(&db), vec!["cli", "rlang"]);
+}
+
+#[test]
+fn test_collects_transitive_depends_of_an_attach() {
+    let mut db = TestDb::new();
+    register_library_with_depends(&mut db, &[
+        ("outer", "mid"),
+        ("mid", "inner, ghost"),
+        ("inner", "outer"),
+        ("accessed", "unused"),
+        ("unused", ""),
+    ]);
+    workspace_with_script(&mut db, "library(outer)\naccessed::f()\n");
+
+    // `accessed::f()` requests `accessed` but does not attach `unused`.
+    assert_eq!(all_package_dependencies_names(&db), vec![
+        "accessed", "inner", "mid", "outer"
+    ]);
+    assert_eq!(package_fetch_demand_names(&db), vec![
+        "accessed", "inner", "mid", "outer"
+    ]);
+}
+
+#[test]
+fn test_collects_transitive_depends_of_a_workspace_package() {
+    let description = file_path("proj/DESCRIPTION");
+    let mut db = TestDb::with_files([(
+        description.as_path().unwrap().to_path_buf(),
+        "Package: mypkg\nVersion: 1.0.0\nImports: imported\nDepends: outer\n".to_string(),
+    )]);
+    register_library_with_depends(&mut db, &[
+        ("outer", "inner"),
+        ("inner", ""),
+        ("imported", "unused"),
+        ("unused", ""),
+    ]);
+
+    let root = workspace_root(&db, "proj");
+    let pkg = Package::new(
+        &db,
+        description,
+        "mypkg".to_string(),
+        FileRevision::zero(),
+        FileRevision::zero(),
+        None,
+        None,
+        PackageFiles::default(),
+        Vec::new(),
+    );
+    root.set_packages(&mut db).to(vec![pkg]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+
+    // `Imports` requests `imported` without expanding its `Depends`.
+    assert_eq!(all_package_dependencies_names(&db), vec![
+        "imported", "inner", "outer"
+    ]);
 }
 
 #[test]
@@ -346,6 +410,37 @@ fn test_testthat_file_depends_on_testthat() {
     db.workspace_roots().set_roots(&mut db).to(vec![root]);
 
     assert_eq!(all_package_dependencies_names(&db), vec!["testthat"]);
+}
+
+#[test]
+fn test_loader_attach_brings_its_depends() {
+    let mut db = TestDb::new();
+    register_library_with_depends(&mut db, &[("testthat", "waldo"), ("waldo", "")]);
+
+    let root = workspace_root(&db, "proj");
+    let pkg = Package::new(
+        &db,
+        file_path("proj/DESCRIPTION"),
+        "mypkg".to_string(),
+        FileRevision::zero(),
+        FileRevision::zero(),
+        None,
+        None,
+        PackageFiles::default(),
+        Vec::new(),
+    );
+    let test = File::new(
+        &db,
+        file_path("proj/tests/testthat/test-greet.R"),
+        FileRevision::zero(),
+        Some("expect_equal(1, 1)\n".to_string()),
+        Some(pkg),
+    );
+    pkg.set_scripts(&mut db).to(vec![test]);
+    root.set_packages(&mut db).to(vec![pkg]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+
+    assert_eq!(package_fetch_demand_names(&db), vec!["testthat", "waldo"]);
 }
 
 #[test]

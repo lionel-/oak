@@ -163,9 +163,10 @@ fn test_testthat_file_sees_helpers_package_and_testthat() {
         "File(helper-b.R)".to_string(),
         // Then the package's own R/ code.
         "File(a.R)".to_string(),
-        // testthat is attached, base is always last.
-        "Package(testthat)".to_string(),
+        // The base namespace follows the package namespace, ahead of the
+        // attached testthat.
         "Package(base)".to_string(),
+        "Package(testthat)".to_string(),
     ]);
 }
 
@@ -255,14 +256,14 @@ fn test_testthat_file_includes_top_level_library_calls() {
 
     let _ = (cli, testthat, base);
     assert_eq!(shape(&db, test_foo.imports(&db)), vec![
-        // The package's own R/ code.
+        // The package's own R/ code, then the base namespace.
         "File(a.R)".to_string(),
+        "Package(base)".to_string(),
         // The test file's own `library()` call sits below the package but
         // above testthat (attached more recently than the runner attached
         // testthat).
         "Package(cli)".to_string(),
         "Package(testthat)".to_string(),
-        "Package(base)".to_string(),
     ]);
 }
 
@@ -270,7 +271,7 @@ fn test_testthat_file_includes_top_level_library_calls() {
 fn test_testthat_file_includes_package_namespace_imports() {
     // A test file runs under the package namespace, so the package's
     // `importFrom(rlang, abort)` shows up as a `From` layer, ranked above the
-    // implicit testthat/base attaches.
+    // base namespace and the implicit testthat attach.
     let mut db = TestDb::new();
     install_packages(&mut db, &["testthat", "base"]);
     let workspace = workspace_root(&db, "w");
@@ -305,8 +306,8 @@ fn test_testthat_file_includes_package_namespace_imports() {
 
     assert_eq!(shape(&db, test_foo.imports(&db)), vec![
         "From([(\"abort\", \"rlang\")])".to_string(),
-        "Package(testthat)".to_string(),
         "Package(base)".to_string(),
+        "Package(testthat)".to_string(),
     ]);
 }
 
@@ -358,8 +359,8 @@ fn test_testthat_file_ignores_source_sites() {
     assert_eq!(helper.sourced_by(&db), &vec![test_foo]);
     assert_eq!(shape(&db, helper.imports(&db)), vec![
         "File(a.R)".to_string(),
-        "Package(testthat)".to_string(),
         "Package(base)".to_string(),
+        "Package(testthat)".to_string(),
     ]);
 }
 
@@ -408,13 +409,13 @@ fn test_helper_backward_source_into_setup_cycles() {
 
     assert_eq!(shape(&db, helper.imports(&db)), vec![
         "File(setup.R)".to_string(),
-        "Package(testthat)".to_string(),
         "Package(base)".to_string(),
+        "Package(testthat)".to_string(),
     ]);
     assert_eq!(shape(&db, setup.imports(&db)), vec![
         "File(helper.R)".to_string(),
-        "Package(testthat)".to_string(),
         "Package(base)".to_string(),
+        "Package(testthat)".to_string(),
     ]);
     assert!(helper.sourced_by(&db).is_empty());
     assert!(setup.sourced_by(&db).is_empty());

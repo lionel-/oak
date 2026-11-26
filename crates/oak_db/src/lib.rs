@@ -102,6 +102,7 @@ pub use package_layout::PackagePlacement;
 pub use package_names::PackageNames;
 pub use package_resolve::ExportStatus;
 pub use package_roxygen::RoxygenTag;
+pub use search::implied_attach_names;
 pub use storage::OakDatabase;
 pub use workspace::all_package_dependencies;
 pub use workspace::package_fetch_demand;

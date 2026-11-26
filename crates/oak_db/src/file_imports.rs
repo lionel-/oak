@@ -14,12 +14,15 @@ use oak_semantic::semantic_index::SemanticIndex;
 
 use crate::directory::files_in_directory;
 use crate::load_context::load_context;
+use crate::load_context::search_path_kind;
 use crate::load_context::EnvironmentChain;
 use crate::load_context::LoadContext;
 use crate::load_context::LoadKind;
 use crate::load_context::SearchPathTail;
 use crate::recovery::record;
 use crate::recovery::Recovery;
+use crate::search::attach_closure;
+use crate::search::AttachWalk;
 use crate::Db;
 use crate::Environment;
 use crate::File;
@@ -51,13 +54,16 @@ pub enum ImportLayer {
     Import(Package),
     /// A search-path package, attached by `library()`, `require()`, or by
     /// default. Exposes exports and lazy data names. [`File::imports()`]
-    /// omits packages absent from the environment that resolves them.
+    /// omits packages absent from the environment that resolves them. Package
+    /// code also uses a `base` layer for the base namespace, which its lookup
+    /// reaches before anything attached.
     Package(Package),
 }
 
 /// Cross-file layers visible while a file loads.
 ///
-/// `enclosing` contains definitions and NAMESPACE imports in lookup order.
+/// `enclosing` contains definitions, NAMESPACE imports and, for a namespace
+/// context, the base namespace, in lookup order.
 /// `attaches` holds inherited and loader attaches. `tail` is
 /// the search-path suffix R searches last.
 ///
@@ -141,12 +147,19 @@ impl CrossFileLayers {
         own: &'a [ImportLayer],
         tail: SearchPathTail,
     ) -> impl Iterator<Item = ImportLayer> + 'a {
+        // A namespace context already searched `base` among its enclosing
+        // layers. A repeat can bind nothing new and would only duplicate
+        // reports.
+        let tail = tail
+            .layers(db)
+            .into_iter()
+            .filter(|layer| !self.enclosing.contains(layer));
         self.enclosing
             .iter()
             .cloned()
             .chain(own.iter().cloned())
             .chain(self.attaches.iter().cloned())
-            .chain(tail.layers(db))
+            .chain(tail)
     }
 }
 
@@ -388,7 +401,9 @@ impl File {
     ///
     /// - **Top-level cursor (package)**: only collation predecessors
     ///   of this file. Most recently sourced predecessor comes
-    ///   first. The package imports and base namespace come last.
+    ///   first. The package imports and base namespace follow, then the
+    ///   package's `Depends` and `base` on the search path, which lookup
+    ///   omits as a repeat.
     ///
     /// [`File::cursor_scope()`] determines whether the cursor gets the eager
     /// or lazy view, including between tokens and in unfinished functions.
@@ -649,20 +664,30 @@ impl File {
             .collect()
     }
 
-    /// This file's own `library()` / `require()` attaches as `Package` layers,
-    /// in LIFO order (latest-attached first), narrowed to what `view` admits.
-    /// Reads the file's own semantic index.
-    ///
-    /// Omit attachments whose packages are not found in the file's own
-    /// environment ([`File::package_by_name()`]).
+    /// The packages [`File::attach_walk()`] attaches for `view`, as layers in
+    /// lookup order.
     fn attach_layers(self, db: &dyn Db, view: AttachView<'_>) -> Vec<ImportLayer> {
+        self.attach_walk(db, view).into_layers()
+    }
+
+    /// Walk the `library()` and `require()` calls visible to `view` in call
+    /// order with one [`attach_closure()`] in the file's environment, so a
+    /// package attached by an earlier call is not attached again. Reads the
+    /// file's own semantic index.
+    ///
+    /// Packages the file's search-path tail attaches count as attached
+    /// already. Every lookup context of the file shares that tail's kind:
+    /// source-site inheritance only reaches session contexts.
+    fn attach_walk(self, db: &dyn Db, view: AttachView<'_>) -> AttachWalk {
         let index = self.semantic_index(db);
-        attach_calls(index)
+        let mut names: Vec<&str> = attach_calls(index)
             .filter(|(call, _, region)| view.sees(index, call, region))
-            .filter_map(|(_, package, _)| {
-                self.package_by_name(db, package).map(ImportLayer::Package)
-            })
-            .collect()
+            .map(|(_, package, _)| package.as_str())
+            .collect();
+        // `attach_calls()` yields the latest call first.
+        names.reverse();
+        let attached = search_path_kind(db, self).attached_names();
+        attach_closure(db, self.environment(db), attached, names)
     }
 
     /// The cross-file layers this file sees at load time, excluding its own
@@ -690,7 +715,7 @@ impl File {
             .filter(|member| *member != self)
             .collect();
         let layers = &mut file_layers.layers;
-        let mut attaches = predecessor_attach_layers(db, layers.tail.environment(), &visible_files);
+        let mut attaches = predecessor_attach_walk(db, layers.tail, &visible_files).into_layers();
         attaches.append(&mut layers.attaches);
         layers.attaches = attaches;
         file_layers
@@ -909,10 +934,11 @@ fn attach_calls(
         })
 }
 
-/// Lowers a context while preserving resolver precedence. Visible definitions
-/// and NAMESPACE imports rank above the file's attaches, and loader-provided
-/// search-path layers rank below them. Predecessor attaches are added only by
-/// the normal query, because reading them can re-enter semantic analysis.
+/// Lowers a context while preserving resolver precedence. Visible definitions,
+/// NAMESPACE imports and the base namespace rank above the file's attaches,
+/// and loader-provided search-path layers rank below them. Predecessor
+/// attaches are added only by the normal query, because reading them can
+/// re-enter semantic analysis.
 ///
 /// Keep the context's [`LoadKind::environment()`] in the tail so lookup
 /// can expand the tail against the same libraries later.
@@ -924,7 +950,8 @@ pub(crate) fn lower_load_context(
     let LoadContext {
         kind,
         environments,
-        implicit_attaches,
+        implicit_attaches: _,
+        search_path,
         loader: _,
     } = context;
 
@@ -935,16 +962,18 @@ pub(crate) fn lower_load_context(
         let namespace = package.namespace(db);
         extend_with_namespace_imports(*package, namespace, &mut enclosing);
         extend_with_namespace_package_imports(db, *package, namespace, &mut enclosing);
+
+        // R searches the base namespace right after a namespace's imports,
+        // before anything attached. `base`'s own files already are that
+        // namespace.
+        if let Some(base) = base_layer(db, environment) {
+            if base != ImportLayer::Package(*package) {
+                enclosing.push(base);
+            }
+        }
     }
 
-    let attaches = implicit_attaches
-        .iter()
-        .filter_map(|name| {
-            environment
-                .package_by_name(db, name)
-                .map(ImportLayer::Package)
-        })
-        .collect();
+    let attaches = loader_attach_walk(db, file, context).into_layers();
 
     FileLoadLayers {
         environments: environments.clone(),
@@ -952,42 +981,57 @@ pub(crate) fn lower_load_context(
         layers: CrossFileLayers {
             enclosing,
             attaches,
-            tail: kind.search_path_tail(environment),
+            tail: search_path.tail(environment),
             recovered_source_cycle: false,
         },
     }
 }
 
-/// The search-path attaches contributed by a set of load-order files, latest
-/// file first (the slice is already LIFO), each file's own attaches latest
-/// first. Reads each file's `attached_packages`, never the caller's own index.
-/// Resolve the attaches in the loader context's `environment`, not each
-/// predecessor's own environment. Omit packages not found there.
-fn predecessor_attach_layers(
-    db: &dyn Db,
-    environment: Environment,
-    files: &[File],
-) -> Vec<ImportLayer> {
-    // Warm the indices in forward load order before the LIFO pass below.
-    // `files` is LIFO (latest predecessor first). Reading attaches in LIFO
-    // order demands the latest predecessor's index first, which recursively
-    // demands its own predecessors, and so on. To reduce stack depth, query
-    // attached packages in the reverse order so that each file's own
-    // predecessors are already built when its turn comes in the LIFO pass.
-    for file in files.iter().rev() {
-        file.attached_packages(db);
+/// The packages `context`'s loader attaches for `file`, including those they
+/// attach in turn, resolved in the loader's [`LoadKind::environment()`].
+/// Packages the context's search-path tail attaches count as attached
+/// already, so a `Depends: stats` stays in the tail.
+///
+/// A testthat run (`tests/testthat.R`) attaches `testthat` and then loads the
+/// package, which attaches its `Depends`. Implicit attaches therefore come
+/// first in runtime order, and the package's `Depends` rank above them.
+fn loader_attach_walk(db: &dyn SourceDb, file: File, context: &LoadContext) -> AttachWalk {
+    let attached = context.search_path.attached_names();
+    let mut names: Vec<&str> = context.implicit_attaches.clone();
+    if let LoadKind::Namespace(package) = context.kind {
+        // The package implies its `Depends` rather than naming them in a
+        // `library()` call, so the tail's packages are skipped here as they
+        // are for implied names inside the walk.
+        let depends = package.depends(db).as_deref().unwrap_or_default();
+        names.extend(
+            depends
+                .iter()
+                .map(String::as_str)
+                .filter(|name| !attached.contains(name)),
+        );
     }
+    let environment = context.kind.environment(db, file);
+    attach_closure(db, environment, attached, names)
+}
 
-    files
+/// Walk the predecessors' attachments in the environment of the loader's
+/// search-path `tail`, not the predecessor's, treating the tail's packages as
+/// attached already. `files` must be in lookup order (latest file first).
+/// The files run in one session, so one [`attach_closure()`] covers them all
+/// in runtime order and a package attached by an earlier file is not attached
+/// again. Reads [`File::attached_packages()`] on predecessors, never the
+/// caller's own index.
+fn predecessor_attach_walk(db: &dyn Db, tail: SearchPathTail, files: &[File]) -> AttachWalk {
+    // Runtime order: earliest file first, each file's attaches in call order.
+    // Reading the earliest file first also keeps stack depth low: each
+    // predecessor's index demands its own predecessors' indices, which are
+    // then already built.
+    let names = files
         .iter()
-        .flat_map(|file| {
-            file.attached_packages(db).iter().rev().filter_map(|name| {
-                environment
-                    .package_by_name(db, name.text(db))
-                    .map(ImportLayer::Package)
-            })
-        })
-        .collect()
+        .rev()
+        .flat_map(|file| file.attached_packages(db).iter())
+        .map(|name| name.text(db).as_str());
+    attach_closure(db, tail.environment(), tail.attached_names(), names)
 }
 
 /// Push the `From` layer if `package`'s namespace has any `importFrom` entries.
@@ -1017,9 +1061,10 @@ fn extend_with_namespace_package_imports(
     }
 }
 
-/// `base`, always the last thing R searches. `None` when `environment` has no
-/// `base` (the R system library is normally on `.libPaths()`, so it does once
-/// the environment resolves).
+/// `base`, the last package on R's search path, and also the base namespace
+/// that package code searches right after its imports. `None` when
+/// `environment` has no `base` (the R system library is normally on
+/// `.libPaths()`, so it does once the environment resolves).
 fn base_layer(db: &dyn SourceDb, environment: Environment) -> Option<ImportLayer> {
     environment
         .package_by_name(db, "base")

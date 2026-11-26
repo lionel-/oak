@@ -9,6 +9,7 @@ use crate::load_context::LoadContext;
 use crate::load_context::LoadEnvironment;
 use crate::load_context::LoadKind;
 use crate::load_context::LoaderInfo;
+use crate::load_context::SearchPathKind;
 use crate::File;
 use crate::SourceDb;
 
@@ -19,7 +20,8 @@ const LOADER: LoaderInfo = LoaderInfo {
 
 /// A `tests/testthat/` file. It runs with the package loaded and `testthat`
 /// attached, after testthat has sourced the package's `helper*.R` and
-/// `setup*.R` files into the test environment.
+/// `setup*.R` files into the test environment. Lookup includes the default
+/// session search path for tests, but not for the package's `R/` files.
 ///
 /// Support files form their own collation. An `Eager` view keeps only
 /// source-order predecessors, while a `Deferred` view keeps every support file.
@@ -62,6 +64,7 @@ pub(crate) fn load_context(
         kind: LoadKind::Namespace(package),
         environments,
         implicit_attaches: vec!["testthat"],
+        search_path: SearchPathKind::Default,
         loader: Some(LOADER),
     })
 }

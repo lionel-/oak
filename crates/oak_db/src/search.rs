@@ -1,3 +1,10 @@
+use rustc_hash::FxHashSet;
+
+use crate::Environment;
+use crate::ImportLayer;
+use crate::Package;
+use crate::SourceDb;
+
 /// The default R search path packages always attached at startup
 ///
 /// Listed in the order R's `search()` reports them (last attached = searched first, so
@@ -15,3 +22,170 @@ pub(crate) const DEFAULT_SEARCH_PATH_PACKAGES: [&str; 7] = [
     "methods",
     "base",
 ];
+
+/// Packages that attaching `package_name` attaches in turn: its `Depends`
+/// (passed in as `depends`), then the members that the `tidyverse` and
+/// `tidymodels` meta-packages attach when they are themselves attached.
+/// Members come last because those packages attach them from `.onAttach()`,
+/// after R has attached `Depends`.
+pub fn implied_attach_names<'a>(
+    package_name: &str,
+    depends: &'a [String],
+) -> impl Iterator<Item = &'a str> {
+    // `DESCRIPTION` does not declare the attachments made by these hooks.
+    let members: &[&str] = match package_name {
+        // https://github.com/tidyverse/tidyverse/blob/0231aafb/R/attach.R#L1
+        "tidyverse" => &[
+            "dplyr",
+            "readr",
+            "forcats",
+            "stringr",
+            "ggplot2",
+            "tibble",
+            "lubridate",
+            "tidyr",
+            "purrr",
+        ],
+        // https://github.com/tidymodels/tidymodels/blob/aa3f82cf/R/attach.R#L1
+        "tidymodels" => &[
+            "broom",
+            "dials",
+            "dplyr",
+            "ggplot2",
+            "infer",
+            "modeldata",
+            "parsnip",
+            "purrr",
+            "recipes",
+            "rsample",
+            "tibble",
+            "tidyr",
+            "tune",
+            "workflows",
+            "workflowsets",
+            "yardstick",
+        ],
+        _ => &[],
+    };
+    depends
+        .iter()
+        .map(String::as_str)
+        .chain(members.iter().copied())
+}
+
+/// What attaching a sequence of package names puts on the search path, from
+/// [`attach_closure()`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttachWalk {
+    /// Attached packages in lookup order (latest attached first).
+    pub packages: Vec<Package>,
+
+    /// Names the walk's environment does not resolve, in the order the walk
+    /// met them. What they would have attached in turn is unknown.
+    pub unresolved: Vec<String>,
+
+    /// Attached packages whose `Depends` could not be read because their
+    /// `DESCRIPTION` is missing or unparseable. The walk treats them as having
+    /// no `Depends`, so the search path may lack packages they attach.
+    pub depends_unknown: Vec<Package>,
+}
+
+impl AttachWalk {
+    /// The attached packages as search-path layers, in lookup order.
+    pub(crate) fn into_layers(self) -> Vec<ImportLayer> {
+        self.packages
+            .into_iter()
+            .map(ImportLayer::Package)
+            .collect()
+    }
+}
+
+/// Attach `names` in `environment` in runtime order (first attached first),
+/// following R's `library()`: a name already attached is skipped, otherwise
+/// the packages [`implied_attach_names()`] lists are attached first,
+/// transitively, and then the package itself. Implied names resolve in the
+/// same `environment` because R attaches them through the same `.libPaths()`.
+///
+/// `already_attached` names packages on the search path before the walk
+/// starts, such as the search-path tail's packages
+/// ([`crate::load_context::SearchPathKind::attached_names()`]). When one of
+/// them is an implied name, it is skipped without being resolved, so it stays
+/// where the caller placed it and never counts as unresolved. An explicit
+/// name in `names` is attached even if listed there: an explicit
+/// `library(stats)` stays in the band of its call, whereas R leaves an
+/// attached package where it is.
+///
+/// A package therefore ranks above its dependencies, a later name above an
+/// earlier one, and a dependency shared with an earlier attach keeps the
+/// earlier position. Each package appears once, which also stops `Depends`
+/// cycles.
+///
+/// Two approximations remain. Meta-package members come below the
+/// meta-package, although R attaches them from its `.onAttach()`, after the
+/// meta-package. And callers walk each band of the lookup order (a file's own
+/// attaches, its collation predecessors', its loader's) separately, so a
+/// package attached in one band can appear again in another.
+///
+/// Gaps are reported rather than failing the walk, see [`AttachWalk`].
+pub(crate) fn attach_closure<'a>(
+    db: &'a dyn SourceDb,
+    environment: Environment,
+    already_attached: &[&'a str],
+    names: impl IntoIterator<Item = &'a str>,
+) -> AttachWalk {
+    let mut walk = Walk {
+        db,
+        environment,
+        already_attached,
+        seen: FxHashSet::default(),
+        result: AttachWalk {
+            packages: Vec::new(),
+            unresolved: Vec::new(),
+            depends_unknown: Vec::new(),
+        },
+    };
+    for name in names {
+        walk.attach(name, true);
+    }
+    let mut result = walk.result;
+    result.packages.reverse();
+    result
+}
+
+struct Walk<'a, 'b> {
+    db: &'a dyn SourceDb,
+    environment: Environment,
+    already_attached: &'b [&'a str],
+    seen: FxHashSet<&'a str>,
+    /// `packages` is in attach order until [`attach_closure()`] reverses it.
+    result: AttachWalk,
+}
+
+impl<'a> Walk<'a, '_> {
+    /// Recursion depth is bounded by the length of a `Depends` chain because
+    /// `seen` is marked before descending.
+    fn attach(&mut self, name: &'a str, explicit: bool) {
+        if !explicit && self.already_attached.contains(&name) {
+            return;
+        }
+        if !self.seen.insert(name) {
+            return;
+        }
+        let db = self.db;
+        let Some(package) = self.environment.package_by_name(db, name) else {
+            self.result.unresolved.push(name.to_string());
+            return;
+        };
+        let depends = match package.depends(db) {
+            Some(depends) => depends.as_slice(),
+            None => {
+                self.result.depends_unknown.push(package);
+                &[]
+            },
+        };
+        for implied in implied_attach_names(name, depends) {
+            self.attach(implied, false);
+        }
+        self.result.packages.push(package);
+    }
+}
