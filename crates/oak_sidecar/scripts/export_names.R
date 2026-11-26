@@ -2,32 +2,30 @@
 #
 # The first command-line argument names a UTF-8 file with one installed
 # package directory per line (`<library>/<package>`). The second names the
-# output file. Results go to a file rather than stdout because loading a
+# output file and the third names a UTF-8 file with the environment's
+# ordered library paths. Results go to a file rather than stdout because loading a
 # namespace runs its `.onLoad` hook, which can print anything to stdout.
 #
 # For each package whose namespace loads, the output has a record with the
 # input's zero-based index alone, then one `<index>\t<name>` record per
 # export. A package without that first record has unknown exports: its namespace
-# failed to load, or the loaded namespace came from another directory (an
-# earlier input or dependency with the same name was loaded first). Such a
-# package produces a message on stderr without stopping other reads.
-# Exit with code 1 unless exactly two arguments are supplied.
+# failed to load or is shadowed in this environment. Such a package produces
+# a message on stderr without stopping other reads.
 
 args <- commandArgs(trailingOnly = TRUE)
 
-if (length(args) != 2L) {
-    message("'paths' and 'output' are required arguments.")
+if (length(args) != 3L) {
+    message("'paths', 'output', and 'libraries' are required arguments.")
     quit(status = 1L)
 }
 
 dirs <- readLines(args[[1L]], encoding = "UTF-8", warn = FALSE)
 output <- file(args[[2L]], open = "wb")
 
-# Dependencies are looked up in `lib.loc` and then `.libPaths()`. Put the
-# requested packages' libraries first so their dependencies are found where
-# the packages themselves live.
-libs <- unique(dirname(dirs[nzchar(dirs)]))
-.libPaths(c(libs, .libPaths()))
+# Replace startup library paths rather than inheriting site or user libraries.
+# R always includes its own .Library, which is normally in the resolved list.
+libs <- readLines(args[[3L]], encoding = "UTF-8", warn = FALSE)
+.libPaths(libs[nzchar(libs)], include.site = FALSE)
 
 same_path <- function(x, y) {
     x <- normalizePath(x, winslash = "/", mustWork = FALSE)
@@ -41,7 +39,21 @@ for (i in seq_along(dirs)) {
 
     names <- tryCatch(
         {
-            ns <- loadNamespace(package, lib.loc = dirname(dir))
+            # Never force the requested install by prepending dirname(dir):
+            # that changes import lookup, and a shadowed namespace would stay
+            # cached by name for later packages in this process.
+            selected <- find.package(
+                package,
+                lib.loc = .libPaths(),
+                quiet = TRUE
+            )
+            if (!length(selected)) {
+                stop("not found in the environment's libraries")
+            }
+            if (!same_path(selected, dir)) {
+                stop("environment selects '", selected, "'")
+            }
+            ns <- loadNamespace(package)
             # `getNamespaceInfo()` refuses the base namespace, which always
             # comes from this R's own library.
             path <- if (isBaseNamespace(ns)) {

@@ -28,6 +28,7 @@ use crate::tests::default_package;
 use crate::DbScan;
 use crate::LibraryListing;
 use crate::ScanScheduler;
+use crate::SuppliedFacts;
 
 /// A temporary library holding one installed package named `package`.
 fn library(package: &str) -> TempDir {
@@ -278,6 +279,7 @@ fn test_resolving_from_listing_walks_no_directory() {
             description_path: file_path(&missing.join("ghost/DESCRIPTION")),
             description_revision: FileRevision::zero(),
             namespace_revision: FileRevision::zero(),
+            has_export_patterns: false,
             index_revision: FileRevision::zero(),
         }],
     }]);
@@ -535,4 +537,54 @@ fn test_file_lookup_reads_written_environments() {
         file.environment(&db).status(&db),
         &EnvironmentStatus::Resolved(Vec::new())
     );
+}
+
+#[test]
+fn test_home_and_library_order_changes_invalidate_facts_without_description_changes() {
+    let target = library("target");
+    let dependency = library("dependency");
+    let other = library("other");
+    let mut db = OakDatabase::new();
+    let envs = environments(&mut db, &["project", "other"]);
+    let libraries = || vec![listing(&target), listing(&dependency)];
+    db.resolve_environment(envs[0], libraries());
+    db.resolve_environment(envs[1], vec![listing(&other)]);
+    db.set_facts_may_be_computed(true);
+
+    let package = envs[0].package_by_name(&db, "target").unwrap();
+    let unrelated = envs[1].package_by_name(&db, "other").unwrap();
+    let revision = package.description_revision(&db);
+    db.set_package_facts(package, SuppliedFacts {
+        lazy_data: vec![String::from("dataset")],
+        export_names: Some(vec![String::from("old_export")]),
+        ..Default::default()
+    });
+    db.set_package_facts(unrelated, SuppliedFacts::default());
+    let generation = package.facts_generation(&db);
+
+    db.resolve_environment(envs[0], libraries());
+    assert_eq!(package.facts_generation(&db), generation);
+    assert_eq!(package.export_names(&db).unwrap(), ["old_export"]);
+    assert!(!package.is_pending(&db));
+
+    // Default now claims the same paths in the same order, so only the home
+    // identity changes. The old facts must still lose coverage.
+    let default = db.default_environment();
+    db.resolve_environment(default, libraries());
+    assert_eq!(package.environment(&db), default);
+    assert_eq!(package.description_revision(&db), revision);
+    assert_eq!(package.export_names(&db), None);
+    assert_eq!(package.lazy_data(&db), ["dataset"]);
+    assert!(package.is_pending(&db));
+
+    db.record_package_facts_failure(package, revision);
+    db.record_environment_failure(default, startup_failure("test failure"));
+    assert_eq!(package.facts_failed_revision(&db), Some(revision));
+    assert!(!package.is_pending(&db));
+
+    db.resolve_environment(default, vec![listing(&dependency), listing(&target)]);
+    assert_eq!(package.environment(&db), default);
+    assert_eq!(package.facts_failed_revision(&db), None);
+    assert!(package.is_pending(&db));
+    assert!(!unrelated.is_pending(&db));
 }

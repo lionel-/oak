@@ -15,14 +15,27 @@ use std::path::PathBuf;
 
 const SCRIPT: &str = include_str!("../scripts/export_names.R");
 
-/// Reads the export names of the installed packages in `package_dirs` with
-/// the R executable `r`, in one process. Returns one entry per input
-/// directory, in input order: `Some(names)` when the package's namespace
-/// loaded from that directory, `None` when it couldn't be read. A directory
-/// that is not single-line UTF-8 gives `None`.
-/// Process or output errors fail the entire batch.
+/// Reads export names using the requested directories' parent libraries in
+/// input order. Prefer [`read_export_names_in()`] when the environment's full
+/// ordered library list is known.
 pub fn read_export_names(
     r: &Path,
+    package_dirs: &[PathBuf],
+) -> anyhow::Result<Vec<Option<Vec<String>>>> {
+    let libraries = package_dirs
+        .iter()
+        .filter_map(|directory| directory.parent().map(Path::to_path_buf))
+        .collect::<Vec<_>>();
+    read_export_names_in(r, &libraries, package_dirs)
+}
+
+/// Reads exports in one R process using the environment's ordered libraries.
+/// Returns one entry per directory, in input order. A package's names are
+/// unknown if loading fails or lookup selects a different installation.
+/// Process or output errors fail the entire batch.
+pub fn read_export_names_in(
+    r: &Path,
+    library_paths: &[PathBuf],
     package_dirs: &[PathBuf],
 ) -> anyhow::Result<Vec<Option<Vec<String>>>> {
     let mut names = vec![None; package_dirs.len()];
@@ -32,6 +45,8 @@ pub fn read_export_names(
 
     let paths = crate::write_paths_file(package_dirs, "export names")?;
     let paths_arg = paths.path().to_string_lossy();
+    let libraries = crate::write_paths_file(library_paths, "export names libraries")?;
+    let libraries_arg = libraries.path().to_string_lossy();
 
     let output_file = tempfile::Builder::new()
         .suffix(".txt")
@@ -40,7 +55,13 @@ pub fn read_export_names(
     let output_arg = output_file.path().to_string_lossy();
 
     let output = aether_r_process::run_text(r, SCRIPT, &aether_r_process::RunOptions {
-        args: &[paths_arg.as_ref(), output_arg.as_ref()],
+        args: &[
+            paths_arg.as_ref(),
+            output_arg.as_ref(),
+            libraries_arg.as_ref(),
+        ],
+        // The default packages would load namespaces before we set .libPaths().
+        env: &[("R_DEFAULT_PACKAGES", "NULL")],
         timeout: Some(crate::R_TIMEOUT),
         ..Default::default()
     })?;

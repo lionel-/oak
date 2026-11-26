@@ -2,7 +2,8 @@
 //!
 //! Batches request facts for library packages whose [`Package::facts_revision()`]
 //! differs from their current `DESCRIPTION` revision, unless a request failed
-//! at that revision. Jobs need no network and run independently of source
+//! at that revision. A change in a library's home environment or its ordered
+//! library paths invalidates both outcomes. Jobs run independently of source
 //! fetches in [`crate::sources`], regardless of
 //! `oak.sourceFetching.enabled` or the outcome of a source fetch.
 //! For installed `base`, they supply primitive stubs as generated files in
@@ -17,6 +18,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use oak_db::Db;
+use oak_db::Environment;
 use oak_db::FileRevision;
 use oak_db::OakDatabase;
 use oak_db::Package;
@@ -42,7 +44,9 @@ pub trait SidecarHandler: Send + Sync {
 /// Uses the local R to compute package facts. Primitive stubs are cached on
 /// disk for [`Package::files()`]. Each `base` install ingests stubs from its
 /// own [`InstallCache`] entry. Lazy data indexes for all packages in the
-/// request are read in a single R process, and export names in another.
+/// request are read in a single R process. Export names are read in a
+/// separate R process per home environment, so each namespace and its
+/// dependencies load using that environment's library order.
 pub struct OakSidecarHandler {
     r: PathBuf,
     primitives: PrimitivesCache,
@@ -81,21 +85,17 @@ impl OakSidecarHandler {
 
 impl SidecarHandler for OakSidecarHandler {
     fn handle(&self, request: &SidecarRequest) -> SidecarResponse {
-        // Results follow request order but omit packages that didn't request
-        // them.
+        // Lazy data results omit packages that didn't request them.
         let mut lazy_data = self.lazy_data(request).into_iter();
-        let mut export_names = self.export_names(request).into_iter();
+        let export_names = self.export_names(request);
 
         let packages = request
             .packages
             .iter()
-            .map(|package| {
+            .zip(export_names)
+            .map(|(package, export_names)| {
                 let lazy_data = match package.lazy_data {
                     Some(_) => lazy_data.next().flatten(),
-                    None => None,
-                };
-                let export_names = match package.export_names {
-                    Some(_) => export_names.next().flatten(),
                     None => None,
                 };
                 PackageFacts {
@@ -144,29 +144,46 @@ impl OakSidecarHandler {
         }
     }
 
-    /// Returns one entry per requested package directory, in request order.
-    /// If [`export_names::read_export_names()`] returns an error, every entry
-    /// is `None`. A package whose namespace fails to load also gives `None`.
+    /// Returns one entry per package, in request order. A failed environment
+    /// run leaves its packages' export names unknown and doesn't affect the
+    /// other environments or facts.
     fn export_names(&self, request: &SidecarRequest) -> Vec<Option<Vec<String>>> {
-        let dirs: Vec<PathBuf> = request
-            .packages
-            .iter()
-            .filter_map(|package| package.export_names.clone())
-            .collect();
-
-        match export_names::read_export_names(&self.r, &dirs) {
-            Ok(names) => names,
-            Err(err) => {
-                log::error!("Failed to read export names: {err:?}");
-                vec![None; dirs.len()]
-            },
+        let mut results = vec![None; request.packages.len()];
+        for batch in &request.export_batches {
+            let names = match export_names::read_export_names_in(
+                &self.r,
+                &batch.library_paths,
+                &batch.package_dirs,
+            ) {
+                Ok(names) => names,
+                Err(err) => {
+                    log::error!(
+                        "Failed to read export names in {:?}: {err:?}",
+                        batch.library_paths
+                    );
+                    continue;
+                },
+            };
+            for (&index, names) in batch.package_indices.iter().zip(names) {
+                results[index] = names;
+            }
         }
+        results
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct SidecarRequest {
     packages: Vec<SidecarPackage>,
+    export_batches: Vec<ExportBatch>,
+}
+
+/// Namespaces share an R process only when their packages have the same home.
+#[derive(Debug, Clone)]
+struct ExportBatch {
+    library_paths: Vec<PathBuf>,
+    package_indices: Vec<usize>,
+    package_dirs: Vec<PathBuf>,
 }
 
 /// An installed package with at least one fact to compute.
@@ -176,6 +193,9 @@ pub struct SidecarPackage {
 
     /// The `DESCRIPTION` revision the facts are requested for.
     description_revision: FileRevision,
+
+    /// Invalidates requests even when the `DESCRIPTION` revision is unchanged.
+    facts_generation: u64,
 
     /// The build fields that key the primitive-stub cache. `Some` only for
     /// `base`.
@@ -225,12 +245,14 @@ pub struct PackageFacts {
 
 #[derive(Debug)]
 pub struct SidecarCompleted {
-    /// Retained so [`SidecarScheduler::finish()`] can reject stale revisions
+    batch_id: u64,
+
+    /// Retained so [`SidecarScheduler::finish()`] can reject stale requests
     /// and detect missing facts, even when there is no response.
-    pub(crate) request: SidecarRequest,
+    request: SidecarRequest,
 
     /// `None` when the job stopped before reporting a response.
-    pub(crate) response: Option<SidecarResponse>,
+    response: Option<SidecarResponse>,
 }
 
 /// Schedules sidecar batches and records their outcomes in the database.
@@ -242,9 +264,15 @@ pub struct SidecarCompleted {
 pub struct SidecarScheduler {
     handler: Option<Arc<dyn SidecarHandler>>,
 
-    /// Any entry blocks another batch from starting. Revisions let
-    /// [`Self::finish()`] reject stale completions.
-    in_flight: HashMap<Package, FileRevision>,
+    /// The ID of the one submitted batch, if any. Only its completion can
+    /// clear the slot, even if a later batch requests the same packages.
+    in_flight: Option<InFlight>,
+    last_batch_id: u64,
+}
+
+struct InFlight {
+    id: u64,
+    revisions: HashMap<Package, (FileRevision, u64)>,
 }
 
 impl SidecarScheduler {
@@ -252,7 +280,8 @@ impl SidecarScheduler {
     pub fn new(handler: Option<Arc<dyn SidecarHandler>>) -> Self {
         Self {
             handler,
-            in_flight: HashMap::new(),
+            in_flight: None,
+            last_batch_id: 0,
         }
     }
 
@@ -262,7 +291,7 @@ impl SidecarScheduler {
     }
 
     /// Submit a batch on `pool` for library packages not covered by
-    /// [`Package::facts_revision()`] and not pending or failed at their current
+    /// [`Package::facts_revision()`] and not failed at their current
     /// `DESCRIPTION` revision. Results arrive as [`CoreEvent::SidecarCompleted`]
     /// for [`Self::finish()`] to validate before ingestion.
     ///
@@ -288,8 +317,6 @@ impl SidecarScheduler {
             return Vec::new();
         };
 
-        let in_flight = self.has_pending();
-
         let mut covered = Vec::new();
         let mut packages = Vec::new();
 
@@ -298,7 +325,10 @@ impl SidecarScheduler {
 
             if package.facts_revision(db) == Some(description_revision) ||
                 package.facts_failed_revision(db) == Some(description_revision) ||
-                self.in_flight.get(&package) == Some(&description_revision)
+                self.in_flight.as_ref().is_some_and(|batch| {
+                    batch.revisions.get(&package) ==
+                        Some(&(description_revision, package.facts_generation(db)))
+                })
             {
                 continue;
             }
@@ -307,12 +337,9 @@ impl SidecarScheduler {
                 covered.push(package);
                 continue;
             };
-            if in_flight {
-                continue;
+            if self.in_flight.is_none() {
+                packages.push(sidecar_package);
             }
-
-            self.in_flight.insert(package, description_revision);
-            packages.push(sidecar_package);
         }
 
         if packages.is_empty() {
@@ -320,11 +347,27 @@ impl SidecarScheduler {
         }
 
         let handler = Arc::clone(handler);
-        let request = SidecarRequest { packages };
+        let request = SidecarRequest::new(db, packages);
+        self.last_batch_id += 1;
+        let batch_id = self.last_batch_id;
+        self.in_flight = Some(InFlight {
+            id: batch_id,
+            revisions: request
+                .packages
+                .iter()
+                .map(|package| {
+                    (
+                        package.package,
+                        (package.description_revision, package.facts_generation),
+                    )
+                })
+                .collect(),
+        });
 
         // Without a response, `finish()` records every requested package as
         // failed at its requested revision.
         let on_abort = CoreEvent::SidecarCompleted(SidecarCompleted {
+            batch_id,
             request: request.clone(),
             response: None,
         });
@@ -332,6 +375,7 @@ impl SidecarScheduler {
         pool.submit_reporting(core_tx, on_abort, move || {
             let response = handler.handle(&request);
             CoreEvent::SidecarCompleted(SidecarCompleted {
+                batch_id,
                 request,
                 response: Some(response),
             })
@@ -344,10 +388,10 @@ impl SidecarScheduler {
     /// `DESCRIPTION` revision. The caller must ingest them and record
     /// [`Package::facts_revision()`] before scheduling again.
     ///
-    /// Completions without a matching scheduler entry are ignored, so they
-    /// cannot settle a request for a different revision. For matching entries,
-    /// changed or removed packages are dropped and their entries cleared.
-    /// They can be requested again if installed and still needing facts.
+    /// Completions without a matching batch ID are ignored. Within that batch,
+    /// drop requests for packages whose revision or facts generation changed,
+    /// including removals and same-mtime reinstalls. The next batch can request
+    /// them again if installed and still needing facts.
     ///
     /// If a requested primitive stub directory or lazy data list is missing,
     /// or nothing requested was answered, record failure at the requested
@@ -361,7 +405,15 @@ impl SidecarScheduler {
         db: &mut OakDatabase,
         completed: SidecarCompleted,
     ) -> Vec<PackageFacts> {
-        let SidecarCompleted { request, response } = completed;
+        let SidecarCompleted {
+            batch_id,
+            request,
+            response,
+        } = completed;
+        if self.in_flight.as_ref().map(|batch| batch.id) != Some(batch_id) {
+            return Vec::new();
+        }
+        self.in_flight = None;
 
         let mut facts: HashMap<Package, PackageFacts> = response
             .into_iter()
@@ -375,18 +427,10 @@ impl SidecarScheduler {
             let package = requested.package;
             let description_revision = requested.description_revision;
 
-            if self.in_flight.get(&package) != Some(&description_revision) {
-                continue;
-            }
-            self.in_flight.remove(&package);
-
-            if package.description_revision(db) != description_revision {
-                continue;
-            }
-
-            // Do not restore generated files after removal or eviction cleared
-            // the package's files and coverage.
-            if !package.is_installed(db) {
+            if !package.is_installed(db) ||
+                package.description_revision(db) != description_revision ||
+                package.facts_generation(db) != requested.facts_generation
+            {
                 continue;
             }
 
@@ -405,7 +449,7 @@ impl SidecarScheduler {
     /// Whether a batch is in flight. Test pumps must check this separately
     /// from analysis-pool counters, which do not include the sidecar job.
     pub fn has_pending(&self) -> bool {
-        !self.in_flight.is_empty()
+        self.in_flight.is_some()
     }
 }
 
@@ -422,6 +466,39 @@ fn library_packages(db: &dyn Db) -> impl Iterator<Item = Package> + '_ {
 }
 
 impl SidecarRequest {
+    fn new(db: &dyn Db, packages: Vec<SidecarPackage>) -> Self {
+        let mut batches_by_home: HashMap<Environment, usize> = HashMap::new();
+        let mut export_batches = Vec::new();
+        for (index, package) in packages.iter().enumerate() {
+            let Some(dir) = &package.export_names else {
+                continue;
+            };
+            let home = package.package.environment(db);
+            let batch_index = *batches_by_home.entry(home).or_insert_with(|| {
+                let index = export_batches.len();
+                let library_paths = home
+                    .status(db)
+                    .library_roots()
+                    .iter()
+                    .filter_map(|root| Some(root.path(db).as_path()?.as_std_path().to_path_buf()))
+                    .collect();
+                export_batches.push(ExportBatch {
+                    library_paths,
+                    package_indices: Vec::new(),
+                    package_dirs: Vec::new(),
+                });
+                index
+            });
+            let batch = &mut export_batches[batch_index];
+            batch.package_indices.push(index);
+            batch.package_dirs.push(dir.clone());
+        }
+        Self {
+            packages,
+            export_batches,
+        }
+    }
+
     /// Request facts for every library package that has any to compute.
     #[cfg(any(test, feature = "testing"))]
     pub fn from_db(db: &dyn Db) -> Self {
@@ -429,7 +506,7 @@ impl SidecarRequest {
             .filter_map(|package| SidecarPackage::from_package(db, package))
             .collect();
 
-        Self { packages }
+        Self::new(db, packages)
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -442,11 +519,8 @@ impl SidecarPackage {
     /// Request primitive stubs for `base` when its cache-key fields are
     /// available, lazy data names when `data/Rdata.rds` exists, and export
     /// names for `base` and packages with `exportPattern()`. Returns `None`
-    /// if none can be requested.
-    ///
-    /// Reads [`Package::namespace()`] of each package that needs facts at its
-    /// current `DESCRIPTION` revision, parsing its `NAMESPACE` unless that
-    /// query already ran.
+    /// if none can be requested. Export eligibility comes from the library
+    /// scan or in-memory metadata, without evaluating [`Package::namespace()`].
     fn from_package(db: &dyn Db, package: Package) -> Option<Self> {
         let is_base = package.name(db) == "base";
 
@@ -468,7 +542,7 @@ impl SidecarPackage {
             .filter(|file| file.is_file());
 
         let export_names =
-            package_dir.filter(|_| is_base || !package.namespace(db).export_patterns.is_empty());
+            package_dir.filter(|_| is_base || package.has_installed_export_patterns(db));
 
         if base.is_none() && lazy_data.is_none() && export_names.is_none() {
             return None;
@@ -477,6 +551,7 @@ impl SidecarPackage {
         Some(Self {
             package,
             description_revision: package.description_revision(db),
+            facts_generation: package.facts_generation(db),
             base,
             lazy_data,
             export_names,

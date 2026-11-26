@@ -1,10 +1,9 @@
 //! Environment writers own the merged [`LibraryRoots`](oak_db::LibraryRoots).
 //!
-//! After updating environment state, each writer except
-//! `mark_environment_pending()` calls [`finish_environment_write()`] to
-//! maintain the library list, evict roots that no live environment lists, and
-//! keep open buffers visible. Pending state doesn't affect
-//! [`LibraryRoots`](oak_db::LibraryRoots), so that writer skips it. Roots appear
+//! Writers that can change library membership call [`finish_environment_write()`]
+//! to maintain the library list, evict roots that no live environment lists,
+//! invalidate facts for changed homes, and keep open buffers visible. Pending
+//! state and resolution failures preserve the last resolved libraries. Roots appear
 //! once, in order of first occurrence across workspace environments, then the
 //! default. Within each environment, roots follow `.libPaths()` lookup order.
 //! Writers don't report whether the list changed. Consumers that mirror it,
@@ -19,6 +18,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::iter;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use aether_path::FilePath;
 use oak_db::Db;
@@ -30,6 +30,7 @@ use oak_db::Root;
 use oak_db::RootKind;
 use salsa::Setter;
 
+use crate::inputs::invalidate_package_facts;
 use crate::inputs::keep_open_files_visible;
 use crate::inputs::RootExt;
 use crate::library::list_library;
@@ -109,7 +110,8 @@ pub(crate) fn reconcile_environments_to<DB: Db + DbInputs>(
         environments.push(environment);
     }
 
-    if environments != current {
+    let previous_homes = (environments != current).then(|| LibraryHomes::capture(db));
+    if previous_homes.is_some() {
         // Salsa retains removed environments. Clear their roots so they do
         // not retain references to roots that `sync_library_roots()` evicts.
         // Clear `pending` here because the scheduler discards results for
@@ -125,19 +127,21 @@ pub(crate) fn reconcile_environments_to<DB: Db + DbInputs>(
             .to(environments);
     }
 
-    finish_environment_write(db);
+    finish_environment_write(db, previous_homes);
     added
 }
 
 pub(crate) fn mark_default_environment_unresolved<DB: Db + DbInputs>(db: &mut DB) {
     let default = db.default_environment();
-    if default.status(db) != &EnvironmentStatus::Unresolved {
+    let previous_homes =
+        (default.status(db) != &EnvironmentStatus::Unresolved).then(|| LibraryHomes::capture(db));
+    if previous_homes.is_some() {
         default.set_status(db).to(EnvironmentStatus::Unresolved);
     }
     if default.failure(db).is_some() {
         default.set_failure(db).to(None);
     }
-    finish_environment_write(db)
+    finish_environment_write(db, previous_homes)
 }
 
 pub(crate) fn mark_environment_pending<DB: Db + DbInputs>(db: &mut DB, environment: Environment) {
@@ -191,14 +195,15 @@ pub(crate) fn resolve_environment<DB: Db + DbInputs>(
     }
 
     let status = EnvironmentStatus::Resolved(roots);
-    if environment.status(db) != &status {
+    let previous_homes = (environment.status(db) != &status).then(|| LibraryHomes::capture(db));
+    if previous_homes.is_some() {
         environment.set_status(db).to(status);
     }
     if environment.failure(db).is_some() {
         environment.set_failure(db).to(None);
     }
     environment.update_pending(db, false);
-    finish_environment_write(db)
+    finish_environment_write(db, previous_homes)
 }
 
 pub(crate) fn record_environment_failure<DB: Db + DbInputs>(
@@ -213,7 +218,6 @@ pub(crate) fn record_environment_failure<DB: Db + DbInputs>(
         environment.set_failure(db).to(Some(failure));
     }
     environment.update_pending(db, false);
-    finish_environment_write(db);
 }
 
 /// List the installed packages of each library path, in order, without
@@ -234,9 +238,53 @@ pub(crate) fn set_library_paths<DB: Db + DbInputs>(db: &mut DB, paths: &[PathBuf
     resolve_environment(db, default, libraries);
 }
 
-fn finish_environment_write<DB: Db + DbInputs>(db: &mut DB) {
+fn finish_environment_write<DB: Db + DbInputs>(db: &mut DB, previous_homes: Option<LibraryHomes>) {
     sync_library_roots(db);
+    if let Some(previous_homes) = previous_homes {
+        previous_homes.invalidate_changed_facts(db);
+    }
     keep_open_files_visible(db);
+}
+
+/// Snapshot each live library's home and that home's ordered libraries before
+/// changing the environment inputs. Share the ordered list across libraries
+/// with the same home.
+struct LibraryHomes(HashMap<Root, (Environment, Arc<[Root]>)>);
+
+impl LibraryHomes {
+    fn capture(db: &dyn Db) -> Self {
+        let mut libraries = HashMap::new();
+        let homes = db
+            .library_roots()
+            .roots(db)
+            .iter()
+            .map(|&root| {
+                let home = root.home_environment(db);
+                let roots = libraries
+                    .entry(home)
+                    .or_insert_with(|| Arc::from(home.status(db).library_roots()));
+                (root, (home, Arc::clone(roots)))
+            })
+            .collect();
+        Self(homes)
+    }
+
+    fn invalidate_changed_facts<DB: Db + DbInputs>(self, db: &mut DB) {
+        let mut changed = Vec::new();
+        for &root in db.library_roots().roots(db) {
+            let Some((previous_home, previous_roots)) = self.0.get(&root) else {
+                continue;
+            };
+            let home = root.home_environment(db);
+            if home != *previous_home || home.status(db).library_roots() != previous_roots.as_ref()
+            {
+                changed.extend_from_slice(root.packages(db));
+            }
+        }
+        for package in changed {
+            invalidate_package_facts(db, package);
+        }
+    }
 }
 
 /// Merge roots in [`oak_db::WorkspaceEnvironments`] order, then the default,

@@ -386,8 +386,34 @@ fn test_list_library_lists_only_package_directories() {
         description_path: FilePath::from_path_buf(pkg_dir.join("DESCRIPTION")).unwrap(),
         description_revision: revision(1_000),
         namespace_revision: revision(2_000),
+        has_export_patterns: false,
         index_revision: revision(3_000),
     }]);
+}
+
+#[test]
+fn test_list_library_checks_parsed_export_patterns() {
+    let lib = tempfile::tempdir().unwrap();
+    let namespaces = [
+        ("backticks", "`exportPattern`(\"^[a-z]\")\n"),
+        ("comment", "# exportPattern(\"^[a-z]\")\nexport(f)\n"),
+        ("empty", "exportPattern()\n"),
+        ("malformed", "exportPattern(\"^[a-z]\")\nexport(\n"),
+        ("nested", "if (TRUE) exportPattern(\"^[a-z]\")\n"),
+        ("pattern", r#"exportPattern(r"((a)\1)")"#),
+    ];
+    for (name, contents) in namespaces {
+        write_installed_package(lib.path(), name, "1.0.0");
+        fs::write(lib.path().join(name).join("NAMESPACE"), contents).unwrap();
+    }
+    write_installed_package(lib.path(), "missing", "1.0.0");
+
+    let eligible: Vec<_> = list_library(lib.path())
+        .into_iter()
+        .filter(|entry| entry.has_export_patterns)
+        .map(|entry| entry.name)
+        .collect();
+    assert_eq!(eligible, ["backticks", "pattern"]);
 }
 
 #[test]
@@ -443,7 +469,11 @@ fn test_rescan_in_place_reinstall_refreshes_revisions_on_same_entity() {
     let lib = tempfile::tempdir().unwrap();
     let pkg_dir = lib.path().join("pkg");
     write_installed_package(lib.path(), "pkg", "1.0.0");
-    fs::write(pkg_dir.join("NAMESPACE"), "export(old)\n").unwrap();
+    fs::write(
+        pkg_dir.join("NAMESPACE"),
+        "export(old)\nexportPattern(\"^old\")\n",
+    )
+    .unwrap();
     set_mtime(&pkg_dir.join("DESCRIPTION"), 1_000);
     set_mtime(&pkg_dir.join("NAMESPACE"), 1_000);
     let mut db = OakDatabase::new();
@@ -452,6 +482,7 @@ fn test_rescan_in_place_reinstall_refreshes_revisions_on_same_entity() {
     let pkg = default_package(&db, "pkg").unwrap();
     assert_eq!(pkg.version(&db), &Some("1.0.0".to_string()));
     assert_eq!(pkg.namespace(&db).exports.to_vec(), vec!["old"]);
+    assert!(pkg.has_installed_export_patterns(&db));
 
     // No listing observes the package's absence, as when replacement events
     // from a binary install or renv relink arrive in one watcher batch.
@@ -467,6 +498,33 @@ fn test_rescan_in_place_reinstall_refreshes_revisions_on_same_entity() {
     assert_eq!(pkg.namespace_revision(&db), revision(2_000));
     assert_eq!(pkg.version(&db), &Some("2.0.0".to_string()));
     assert_eq!(pkg.namespace(&db).exports.to_vec(), vec!["new"]);
+    assert!(!pkg.has_installed_export_patterns(&db));
+}
+
+#[test]
+fn test_namespace_only_change_invalidates_export_facts() {
+    let lib = tempfile::tempdir().unwrap();
+    write_installed_package(lib.path(), "pkg", "1.0.0");
+    let namespace = lib.path().join("pkg/NAMESPACE");
+    fs::write(&namespace, "exportPattern(\"^old\")\n").unwrap();
+    set_mtime(&namespace, 1_000);
+    let mut db = OakDatabase::new();
+    db.set_library_paths(&[lib.path().to_path_buf()]);
+    let root = library_root(&db, lib.path());
+    let pkg = default_package(&db, "pkg").unwrap();
+    db.set_package_facts(pkg, SuppliedFacts {
+        export_names: Some(vec![String::from("old")]),
+        ..Default::default()
+    });
+    let generation = pkg.facts_generation(&db);
+
+    fs::write(&namespace, "exportPattern(\"^new\")\n").unwrap();
+    set_mtime(&namespace, 2_000);
+    rescan(&mut db, root);
+
+    assert_eq!(pkg.export_names(&db), None);
+    assert_eq!(pkg.facts_revision(&db), None);
+    assert_ne!(pkg.facts_generation(&db), generation);
 }
 
 #[test]

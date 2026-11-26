@@ -50,6 +50,11 @@ pub struct Package {
     /// See [Package::description_revision].
     #[returns(copy)]
     pub namespace_revision: FileRevision,
+    /// Whether the library scan found any `exportPattern()` entries. Lets the
+    /// sidecar select packages without evaluating [`Self::namespace()`].
+    #[default]
+    #[returns(copy)]
+    pub scanned_has_export_patterns: bool,
     /// See [Package::description_revision]. [None] for workspace packages, which never
     /// have an `INDEX`.
     #[returns(copy)]
@@ -127,10 +132,17 @@ pub struct Package {
     /// without a removal notification.
     ///
     /// Written only by `oak_scan`, through `set_package_facts()` on ingestion
-    /// and `clear_package_contents()` on removal or eviction.
+    /// and by fact invalidation on removal, eviction or a new library context.
     #[default]
     #[returns(copy)]
     pub facts_revision: Option<FileRevision>,
+    /// Changes when the scanner invalidates facts independently of `DESCRIPTION`:
+    /// on removal, eviction or a change in the home environment or its ordered
+    /// libraries. The sidecar checks this generation before applying either
+    /// facts or failure, since `Package` identity survives a same-mtime reinstall.
+    #[default]
+    #[returns(copy)]
+    pub facts_generation: u64,
     /// The [`Self::description_revision()`] at which the host's source fetch
     /// failed, or `None` if none failed. A failure at the current revision
     /// prevents retries. Missing sources at that revision do not keep the
@@ -187,6 +199,16 @@ impl Package {
         names.dedup();
         if self.lazy_data_names(db) != names.as_slice() {
             self.set_lazy_data_names(db).to(names);
+        }
+    }
+
+    /// Whether an installed package has export patterns, without reading disk
+    /// or parsing its `NAMESPACE`. In-memory metadata takes precedence over
+    /// the scan result, as it does in [`Self::namespace()`].
+    pub fn has_installed_export_patterns(self, db: &dyn SourceDb) -> bool {
+        match self.namespace_override(db) {
+            Some(namespace) => !namespace.export_patterns.is_empty(),
+            None => self.scanned_has_export_patterns(db),
         }
     }
 

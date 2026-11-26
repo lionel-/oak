@@ -426,6 +426,21 @@ impl<DB: Db + DbInputs> DbScan for DB {
     }
 }
 
+/// Reset both success and failure coverage so the sidecar can recompute facts
+/// at the same `DESCRIPTION` revision. Only exports depend on the library
+/// context; the caller clears other facts too when the install is removed.
+pub(crate) fn invalidate_package_facts<DB: Db + DbInputs>(db: &mut DB, package: Package) {
+    let generation = package.facts_generation(db) + 1;
+    package.set_facts_generation(db).to(generation);
+    if package.facts_revision(db).is_some() {
+        package.set_facts_revision(db).to(None);
+    }
+    if package.facts_failed_revision(db).is_some() {
+        package.set_facts_failed_revision(db).to(None);
+    }
+    package.set_export_names(db, None);
+}
+
 fn set_generated_files_from<DB: Db + DbInputs>(db: &mut DB, package: Package, directory: &Path) {
     // Generated bindings must be indexed even though `Collate:` omits them.
     let (generated, _) = read_package_sources(directory, None);
@@ -645,10 +660,17 @@ pub(crate) fn upsert_package_metadata<DB: Db + DbInputs>(
     if pkg.name(db) != &name {
         pkg.set_name(db).to(name);
     }
-    if pkg.description_revision(db) != description_revision {
+    let description_changed = pkg.description_revision(db) != description_revision;
+    if description_changed {
         pkg.set_description_revision(db).to(description_revision);
     }
     if pkg.namespace_revision(db) != namespace_revision {
+        // An installed NAMESPACE can change independently of DESCRIPTION.
+        // A pending export read and a settled export list both describe
+        // the previous namespace in that case.
+        if !description_changed && index_revision.is_some() {
+            invalidate_package_facts(db, pkg);
+        }
         pkg.set_namespace_revision(db).to(namespace_revision);
     }
     if pkg.index_revision(db) != index_revision {

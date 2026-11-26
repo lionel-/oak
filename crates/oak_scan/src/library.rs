@@ -10,6 +10,8 @@
 //! watched. Environment listings and rescans share [`list_library()`] and
 //! [`set_installed_packages()`] to keep listing and reconciliation consistent.
 
+use std::fs;
+use std::io;
 use std::path::Path;
 
 use aether_path::FilePath;
@@ -18,7 +20,9 @@ use oak_db::DbInputs;
 use oak_db::FileRevision;
 use oak_db::Package;
 use oak_db::Root;
+use oak_package_metadata::namespace::Namespace;
 use salsa::Setter;
+use stdext::result::ResultExt;
 use walkdir::WalkDir;
 
 use crate::eviction::clear_package_contents;
@@ -35,17 +39,19 @@ pub struct InstalledPackageEntry {
     pub description_path: FilePath,
     pub description_revision: FileRevision,
     pub namespace_revision: FileRevision,
+    pub has_export_patterns: bool,
     pub index_revision: FileRevision,
 }
 
 /// List installed packages without database access so rescans can run off the
-/// main loop. Only direct package directories are visited, not their contents.
+/// main loop. The listing does not recurse into package directories.
 ///
-/// R uses the package name as the directory basename, so no file contents need
-/// reading. A directory qualifies when it is an installed package
-/// ([`is_installed_package()`], which also decides what workspace scans skip).
-/// The mtimes of `DESCRIPTION`, `NAMESPACE`, and `INDEX` drive lazy metadata
-/// queries, which parse their contents on demand. Install locks, source
+/// R uses the directory basename as the package name. A directory qualifies
+/// when it is an installed package ([`is_installed_package()`], which also
+/// decides what workspace scans skip). The mtimes of `DESCRIPTION`,
+/// `NAMESPACE`, and `INDEX` drive lazy metadata queries. The listing also
+/// checks `NAMESPACE` for `exportPattern()` so the sidecar can select export
+/// candidates without reading it on the main loop. Install locks, source
 /// directories, and directories with non-UTF8 names are skipped.
 ///
 /// Stable directory-name order lets [`set_installed_packages()`] skip the
@@ -87,7 +93,9 @@ fn read_installed_package(package_dir: &Path) -> Option<InstalledPackageEntry> {
 
     let name = package_dir.file_name()?.to_str()?.to_string();
     let description_revision = file_revision(&description_file);
-    let namespace_revision = file_revision(&package_dir.join("NAMESPACE"));
+    let namespace_path = package_dir.join("NAMESPACE");
+    let namespace_revision = file_revision(&namespace_path);
+    let has_export_patterns = namespace_has_export_patterns(&namespace_path);
     let index_revision = file_revision(&package_dir.join("INDEX"));
     let description_path = FilePath::from_path_buf(description_file)?;
 
@@ -96,8 +104,28 @@ fn read_installed_package(package_dir: &Path) -> Option<InstalledPackageEntry> {
         description_path,
         description_revision,
         namespace_revision,
+        has_export_patterns,
         index_revision,
     })
+}
+
+fn namespace_has_export_patterns(path: &Path) -> bool {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
+        Err(err) => {
+            log::error!("Failed to read `{}`: {err:?}", path.display());
+            return false;
+        },
+    };
+
+    // Namespace::parse matches the literal identifier (with or without
+    // backticks). A text match only decides whether to parse: comments,
+    // strings and malformed directives don't count as export patterns.
+    text.contains("exportPattern") &&
+        Namespace::parse(&text)
+            .log_err()
+            .is_some_and(|namespace| !namespace.export_patterns.is_empty())
 }
 
 /// Reconcile `root.packages` with [`list_library()`]'s entries, reusing
@@ -138,6 +166,11 @@ pub(crate) fn set_installed_packages<DB: Db + DbInputs>(
             entry.namespace_revision,
             Some(entry.index_revision),
         );
+        if package.scanned_has_export_patterns(db) != entry.has_export_patterns {
+            package
+                .set_scanned_has_export_patterns(db)
+                .to(entry.has_export_patterns);
+        }
 
         if package.sources_revision(db) != Some(entry.description_revision) {
             outdated.push(package);

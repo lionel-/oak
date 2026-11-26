@@ -9,7 +9,9 @@ use std::time::Duration;
 use oak_db::FileRevision;
 use oak_db::OakDatabase;
 use oak_db::Package;
+use oak_package_metadata::namespace::Namespace;
 use oak_scan::DbScan;
+use salsa::Setter;
 use tower_lsp_server::ls_types::FileChangeType;
 
 use super::sidecar_handler::install_package;
@@ -22,8 +24,12 @@ use super::utils::DescriptionWriter;
 use crate::harness::TestHandlers;
 use crate::main_loop::init_aux_for_test;
 use crate::main_loop::CoreEvent;
+use crate::main_loop::CoreSender;
 use crate::main_loop::Event;
 use crate::main_loop::GlobalState;
+use crate::main_loop::LspState;
+use crate::sidecar::SidecarRequest;
+use crate::sidecar::SidecarScheduler;
 use crate::tests::utils::default_package;
 
 /// Install each package with `DESCRIPTION` mtime 1000 seconds after the Unix
@@ -50,6 +56,45 @@ fn library_with_patterns(
     let mut db = OakDatabase::new();
     db.set_library_paths(&[lib.path().to_path_buf()]);
     (lib, db)
+}
+
+#[test]
+fn test_export_eligibility_uses_scan_without_parsing_namespace_query() {
+    let (lib, db) = library_with_patterns(&[("patpkg", false)], &["patpkg"]);
+    let pkg = default_package(&db, "patpkg").unwrap();
+    let namespace = lib.path().join("patpkg/NAMESPACE");
+
+    // Without a rescan, eligibility still comes from the listing. The first
+    // semantic read of NAMESPACE sees what's on disk when the query runs.
+    std::fs::write(&namespace, "export(after_scan)\n").unwrap();
+    let request = SidecarRequest::from_db(&db);
+    let [candidate] = request.packages() else {
+        panic!("expected one export candidate");
+    };
+    assert_eq!(candidate.export_names_dir(), namespace.parent());
+
+    std::fs::write(&namespace, "export(after_request)\n").unwrap();
+    assert_eq!(pkg.namespace(&db).exports.to_vec(), ["after_request"]);
+}
+
+#[test]
+fn test_export_eligibility_prefers_in_memory_namespace() {
+    let (_lib, mut db) =
+        library_with_patterns(&[("scanned", false), ("synthetic", false)], &["scanned"]);
+    let scanned = default_package(&db, "scanned").unwrap();
+    let synthetic = default_package(&db, "synthetic").unwrap();
+    scanned
+        .set_namespace_override(&mut db)
+        .to(Some(Namespace::default()));
+    synthetic
+        .set_namespace_override(&mut db)
+        .to(Some(Namespace::parse("exportPattern(foo)\n").unwrap()));
+
+    let request = SidecarRequest::from_db(&db);
+    let [candidate] = request.packages() else {
+        panic!("expected one export candidate");
+    };
+    assert_eq!(candidate.package(), synthetic);
 }
 
 fn export_names(state: &GlobalState<TestHandlers>, name: &str) -> Option<Vec<String>> {
@@ -238,8 +283,8 @@ async fn test_completion_for_upgraded_package_is_dropped_and_requested_again() {
     assert_eq!(withdata.facts_revision(db), Some(new_revision));
 }
 
-/// A package removed during the batch gets no facts. A reinstall with the
-/// same `DESCRIPTION` revision revives the `Package`, which is requested again.
+/// Removal and reinstall before the old response revive the `Package` at
+/// the same `DESCRIPTION` revision. Only the new request can settle it.
 #[tokio::test]
 async fn test_completion_for_removed_package_is_dropped_and_requested_again() {
     let _aux = init_aux_for_test();
@@ -248,7 +293,7 @@ async fn test_completion_for_removed_package_is_dropped_and_requested_again() {
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let (gate, release) = gate(entered_tx);
     let sidecar =
-        Arc::new(TestSidecarHandler::gated(gate, vec![]).with_lazy_data("withdata", &["obj"]));
+        Arc::new(TestSidecarHandler::gated(gate, vec![]).with_lazy_data("withdata", &["old"]));
     let mut state = sidecar_state(db, Arc::clone(&sidecar));
     let scratch = tempfile::tempdir().unwrap();
     let withdata = package(&state, "withdata");
@@ -264,17 +309,19 @@ async fn test_completion_for_removed_package_is_dropped_and_requested_again() {
     rescan(&mut state, &dir, FileChangeType::DELETED).await;
     assert!(default_package(state.world().db(), "withdata").is_none());
 
+    install_package(lib.path(), "withdata", 1_000, true);
+    rescan(&mut state, &dir, FileChangeType::CREATED).await;
+    assert_eq!(package(&state, "withdata"), withdata);
+    assert_eq!(revision(&state, "withdata"), withdata_revision);
+
     release.send(()).unwrap();
     finish_batch(&mut state).await;
 
     let db = state.world().db();
     assert!(withdata.lazy_data(db).is_empty());
     assert_eq!(withdata.facts_revision(db), None);
-    assert!(!state.lsp_state().sidecar_scheduler.has_pending());
+    assert!(may_change(&state, "withdata"));
 
-    install_package(lib.path(), "withdata", 1_000, true);
-    rescan(&mut state, &dir, FileChangeType::CREATED).await;
-    assert_eq!(package(&state, "withdata"), withdata);
     wait_entered(&entered_rx);
 
     assert_eq!(batches(&state, &sidecar), vec![
@@ -282,11 +329,12 @@ async fn test_completion_for_removed_package_is_dropped_and_requested_again() {
         vec![(String::from("withdata"), withdata_revision)],
     ]);
 
+    sidecar.set_lazy_data("withdata", &["new"]);
     drop(release);
     state.pump_sidecar_to_quiescence().await;
 
     let db = state.world().db();
-    assert_eq!(withdata.lazy_data(db), ["obj"]);
+    assert_eq!(withdata.lazy_data(db), ["new"]);
     assert_eq!(withdata.facts_revision(db), Some(withdata_revision));
 }
 
@@ -576,4 +624,68 @@ async fn test_export_names_are_cleared_on_removal() {
     let db = state.world().db();
     assert_eq!(patpkg.export_names(db), None);
     assert_eq!(patpkg.facts_revision(db), None);
+}
+
+/// While a failed reply waits in the event queue, either evict and re-add the
+/// library or reorder its home's paths and then restore them. Neither old
+/// failure may settle the same DESCRIPTION revision in the restored context.
+#[tokio::test]
+async fn test_stale_failure_cannot_settle_restored_library_context() {
+    let _aux = init_aux_for_test();
+    for evict in [false, true] {
+        let (lib, mut db) = library(&[("withdata", true)]);
+        let dependency = tempfile::tempdir().unwrap();
+        let paths = [lib.path().to_path_buf(), dependency.path().to_path_buf()];
+        db.set_library_paths(&paths);
+        db.set_facts_may_be_computed(true);
+        let package = default_package(&db, "withdata").unwrap();
+        let revision = package.description_revision(&db);
+
+        let sidecar = Arc::new(TestSidecarHandler::new(vec![]).with_failure("withdata"));
+        let mut scheduler = SidecarScheduler::new(Some(sidecar));
+        let lsp = LspState::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event<TestHandlers>>();
+        let core_tx = CoreSender::new(tx);
+        assert!(scheduler
+            .schedule(&db, &lsp.sidecar_pool, &core_tx)
+            .is_empty());
+        let Some(Event::Core(CoreEvent::SidecarCompleted(old))) =
+            tokio::time::timeout(Duration::from_secs(30), rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected sidecar completion");
+        };
+
+        if evict {
+            db.set_library_paths(&paths[1..]);
+            assert!(!package.is_installed(&db));
+        } else {
+            db.set_library_paths(&[paths[1].clone(), paths[0].clone()]);
+        }
+        db.set_library_paths(&paths);
+        assert_eq!(default_package(&db, "withdata"), Some(package));
+        assert_eq!(package.description_revision(&db), revision);
+
+        assert!(scheduler.finish(&mut db, old).is_empty());
+        assert_eq!(package.facts_failed_revision(&db), None);
+        assert!(package.is_pending(&db));
+        assert!(scheduler
+            .schedule(&db, &lsp.sidecar_pool, &core_tx)
+            .is_empty());
+        let Some(Event::Core(CoreEvent::SidecarCompleted(current))) =
+            tokio::time::timeout(Duration::from_secs(30), rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected sidecar completion");
+        };
+        assert!(scheduler.finish(&mut db, current).is_empty());
+        assert_eq!(package.facts_failed_revision(&db), Some(revision));
+        assert!(!package.is_pending(&db));
+        assert!(scheduler
+            .schedule(&db, &lsp.sidecar_pool, &core_tx)
+            .is_empty());
+        assert!(!scheduler.has_pending());
+    }
 }

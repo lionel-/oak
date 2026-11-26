@@ -23,6 +23,8 @@ use oak_db::Package;
 use oak_db::Root;
 use salsa::Setter;
 
+use crate::inputs::invalidate_package_facts;
+
 /// Empty `root`'s containers and clear the backpointers of the files they
 /// listed, as described in the module doc.
 ///
@@ -68,14 +70,8 @@ pub(crate) fn clear_package_contents<DB: Db + DbInputs>(db: &mut DB, packages: &
         if pkg.sources_revision(db).is_some() {
             pkg.set_sources_revision(db).to(None);
         }
-        if pkg.facts_revision(db).is_some() {
-            pkg.set_facts_revision(db).to(None);
-        }
-        if pkg.facts_failed_revision(db).is_some() {
-            pkg.set_facts_failed_revision(db).to(None);
-        }
+        invalidate_package_facts(db, pkg);
         pkg.set_lazy_data(db, Vec::new());
-        pkg.set_export_names(db, None);
 
         let files: Vec<File> = pkg
             .files(db)
