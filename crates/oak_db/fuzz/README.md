@@ -6,7 +6,7 @@ This crate is a nested workspace, so nothing outside `cargo +nightly fuzz` build
 
 ## What it checks
 
-Each scenario must finish without panicking or hanging. The runner does not compare query results with expected values or compare an edited database with a fresh one, so incorrect exports or diagnostics can pass. Focused regression tests remain responsible for semantic assertions.
+Each scenario must finish without panicking or hanging. The semantic campaign also compares selected answers from the edited database with those from a fresh one until either execution recovers from a cycle. It compares definition lists and visible names, including binding order, blockers, and pending package work. Focused regression tests still check expected semantics.
 
 Scenarios cover source cycles, package re-export cycles, and consumer paths into both. Recovery logs identify which handlers ran, but not which query was Salsa's repeated key, which depends on query entry order.
 
@@ -17,7 +17,7 @@ Coverage-guided exploration repeatedly mutates scenarios and observes which code
 | Check                   | Purpose                                                                                                           | Runs automatically                                                             | Run locally                                                                                                          |
 |-------------------------|-------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------|
 | Ordinary `oak_db` tests | Assert semantic results and specific recovery behavior. Includes a short fuzz smoke test.                         | Pull requests and pushes to main.                                              | While developing affected behavior.                                                                                  |
-| `just fuzz`             | Run bounded, fixed-seed mutation blocks. Detects panics and hangs reproducibly but does not verify query results. | Pull requests, pushes to main, and manual fuzz workflows.                      | After changing an `oak_db` query, cycle handler, or dependency path.                                                 |
+| `just fuzz`             | Run fixed-seed mutation and semantic oracle blocks. Detects panics, hangs, and disagreements with fresh answers. | Pull requests, pushes to main, and manual fuzz workflows.                      | After changing an `oak_db` query, cycle handler, or dependency path.                                                 |
 | `just fuzz-explore`     | Use coverage feedback to discover new execution paths and grow the saved corpus.                                  | Pushes to main, Monday/Thursday schedules, and manual fuzz workflows. Not pull requests. | After changing scenario serialization or the mutator: pull request CI type-checks the driver but never runs it.     |
 | Replay and minimization | Reproduce, diagnose, and reduce a discovered failure.                                                             | Never.                                                                         | When deterministic fuzzing or exploration finds a failure.                                                           |
 

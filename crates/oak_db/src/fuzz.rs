@@ -51,8 +51,12 @@
 //! package namespace, leaving it a standalone script; the generator does not
 //! yet draw this layout.
 //!
-//! Library packages are metadata-only. Library-owned sources, `import()` bulk
-//! imports, file renaming, and metadata or revision edits are excluded.
+//! Library packages can declare `exportPattern()` and receive host export-name
+//! facts. Histories can record ingestion or failure and toggle whether facts may
+//! be computed. The fresh-database oracle compares `visible_names_at()` as well
+//! as definition lists, including lookup order, blocking, and `incomplete`.
+//! Library-owned sources, `import()` bulk imports, file renaming, and metadata
+//! or revision edits are excluded.
 //!
 //! Only `Query` variants are cold entries. Layout queries such as
 //! `collation_siblings()`, `source_dir_scripts()`, and `shiny_autoload()` accept
