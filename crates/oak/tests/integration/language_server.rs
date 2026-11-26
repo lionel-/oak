@@ -334,6 +334,7 @@ mod with_r {
     use std::path::PathBuf;
     use std::time::Instant;
 
+    use oak_lsp::tests::utils::DescriptionWriter;
     use tempfile::TempDir;
 
     use super::*;
@@ -371,25 +372,35 @@ mod with_r {
         let definition = session.wait_for_settled_definition();
         assert_eq!(definition, Value::Null);
         // The missing package confirms library diagnostics ran for this document.
-        loop {
-            if session.server.diagnostics.iter().any(|params| {
-                params["uri"] == session.uri &&
-                    params["version"] == 1 &&
-                    params["diagnostics"].as_array().is_some_and(|items| {
-                        items.len() == 1 &&
-                            items[0]["message"] ==
-                                "Package 'oakmissingfixture' is not installed."
-                    })
-            }) {
-                break;
-            }
-            session.server.receive();
-        }
+        session.wait_for_messages(1, &["Package 'oakmissingfixture' is not installed."]);
         assert_eq!(
             cached_r_files(session.cache_home.path()),
             Vec::<PathBuf>::new()
         );
 
+        session.shutdown();
+    }
+
+    #[test]
+    fn test_stdio_incomplete_attach_clears_only_unknown_name() {
+        let original = "unknown_name\n1 == NA\n";
+        let unknown = "No symbol named 'unknown_name' in scope.";
+        let comparison = "Consider using `is.na()` to check `NA` values.";
+        let mut session = Session::start_with(false, original, |_, library| {
+            // Oak can discover this package, but R can't load it to enumerate
+            // the names matched by its export pattern.
+            let package = library.join("oakpatternfixture");
+            DescriptionWriter::new()
+                .package("oakpatternfixture")
+                .version("1.0.0")
+                .write_installed(&package);
+            std::fs::write(package.join("NAMESPACE"), "exportPattern('^x')\n").unwrap();
+        });
+        session.wait_for_messages(1, &[unknown, comparison]);
+        session.change(2, &format!("{original}library(oakpatternfixture)\n"));
+        session.wait_for_messages(2, &[comparison]);
+        session.change(3, original);
+        session.wait_for_messages(3, &[unknown, comparison]);
         session.shutdown();
     }
 
@@ -403,11 +414,19 @@ mod with_r {
 
     impl Session {
         fn start(source_fetching: bool) -> Self {
+            Self::start_with(source_fetching, SCRIPT, install_fixture_package)
+        }
+
+        fn start_with(
+            source_fetching: bool,
+            text: &str,
+            install: impl FnOnce(&Path, &Path),
+        ) -> Self {
             // R is required rather than skipped when absent: CI installs it, and
             // a skip would hide a broken path from the client to R.
             let r = which::which("R").unwrap();
             let library = tempfile::tempdir().unwrap();
-            install_fixture_package(&r, library.path());
+            install(&r, library.path());
 
             let project = tempfile::tempdir().unwrap();
             std::fs::write(
@@ -419,7 +438,7 @@ mod with_r {
             )
             .unwrap();
             let script = project.path().join("script.R");
-            std::fs::write(&script, SCRIPT).unwrap();
+            std::fs::write(&script, text).unwrap();
 
             let cache_home = tempfile::tempdir().unwrap();
             let mut server = Server::start_with_r(&r, project.path(), cache_home.path());
@@ -441,7 +460,7 @@ mod with_r {
             let uri = url::Url::from_file_path(&script).unwrap().to_string();
             server.send(
                 json!({"jsonrpc":"2.0", "method":"textDocument/didOpen", "params":{"textDocument":{
-                    "uri":uri, "version":1, "languageId":"r", "text":SCRIPT
+                    "uri":uri, "version":1, "languageId":"r", "text":text
                 }}}),
             );
 
@@ -451,6 +470,30 @@ mod with_r {
                 cache_home,
                 _library: library,
                 _project: project,
+            }
+        }
+
+        fn change(&mut self, version: i32, text: &str) {
+            self.server.send(json!({"jsonrpc":"2.0", "method":"textDocument/didChange", "params":{
+                "textDocument":{"uri":self.uri,"version":version}, "contentChanges":[{"text":text}]
+            }}));
+        }
+
+        fn wait_for_messages(&mut self, version: i32, expected: &[&str]) {
+            loop {
+                if self.server.diagnostics.iter().any(|params| {
+                    params["uri"] == self.uri &&
+                        params["version"] == version &&
+                        params["diagnostics"].as_array().is_some_and(|items| {
+                            items
+                                .iter()
+                                .map(|item| item["message"].as_str().unwrap())
+                                .eq(expected.iter().copied())
+                        })
+                }) {
+                    return;
+                }
+                self.server.receive();
             }
         }
 

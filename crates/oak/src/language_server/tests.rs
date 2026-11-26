@@ -81,7 +81,6 @@ async fn test_namespace_completion_uses_documents_environment() {
 }
 
 #[tokio::test]
-#[ignore = "requires Oak's unknown-symbol diagnostic: the legacy check skips hosts without session scopes"]
 async fn test_resolved_library_enables_semantic_diagnostics() {
     let library = tempfile::tempdir().unwrap();
     write_package(library.path(), "envfixture", "known");
