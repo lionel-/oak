@@ -76,6 +76,10 @@ pub struct DiagnosticContext<'a> {
     /// document. Currently global.
     pub library_symbols: BTreeMap<Point, HashSet<String>>,
 
+    /// Whether the host supplied any session scopes. Gates
+    /// `check_symbol_in_scope()`.
+    pub has_session_scopes: bool,
+
     // Whether or not we're inside of a formula.
     pub in_formula: bool,
 
@@ -118,6 +122,7 @@ impl<'a> DiagnosticContext<'a> {
             session_symbols: HashSet::new(),
             workspace_symbols: HashSet::new(),
             library_symbols: BTreeMap::new(),
+            has_session_scopes: false,
             in_formula: false,
             in_call_like_arguments: false,
         }
@@ -160,7 +165,8 @@ impl<'a> DiagnosticContext<'a> {
 ///
 /// `session_scopes` lists names in the global environment and each environment
 /// on the search path, in that order. All names count as defined symbols,
-/// regardless of their environment.
+/// regardless of their environment. An empty list skips the unknown-symbol
+/// check.
 ///
 /// `restart` and `source` come from the host running the language server.
 /// `restart` completes "take effect after you ..." in the environment failure
@@ -284,6 +290,7 @@ pub fn generate_diagnostics(
     }
 
     // Add per-environment session symbols
+    context.has_session_scopes = !session_scopes.is_empty();
     for scope in session_scopes {
         for name in scope.iter() {
             context
@@ -1377,6 +1384,14 @@ fn check_symbol_in_scope(
     context: &mut DiagnosticContext,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<bool> {
+    // A live R session always supplies at least the search path, so empty
+    // scopes mean none have arrived: R is busy before the console's first
+    // refresh, or the host has no R session. Without scopes, every `base` and
+    // `stats` call would be flagged.
+    if !context.has_session_scopes {
+        return false.ok();
+    }
+
     // Skip if we're in a formula.
     if context.in_formula {
         return false.ok();
@@ -1470,11 +1485,23 @@ mod tests {
         workspace_environment_fixes(TEST_RESTART)
     }
 
-    #[derive(Default)]
     struct TestState {
         db: OakDatabase,
         session_scopes: Vec<Vec<String>>,
         config: DiagnosticsConfig,
+    }
+
+    /// Defaults to one empty scope, a session whose global environment and
+    /// search path define nothing. Empty `session_scopes` would skip the
+    /// unknown-symbol check that most tests exercise.
+    impl Default for TestState {
+        fn default() -> Self {
+            Self {
+                db: OakDatabase::default(),
+                session_scopes: vec![Vec::new()],
+                config: DiagnosticsConfig::default(),
+            }
+        }
     }
 
     impl TestState {
@@ -1813,6 +1840,42 @@ mod tests {
         assert_eq!(diagnostics.len(), 2);
         assert_eq!(diagnostics[0].range.start, Position::new(1, 2));
         assert_eq!(diagnostics[1].message, "No symbol named 'foo' in scope.");
+    }
+
+    /// Before any session scopes arrive, names from `base` and undefined names
+    /// alike go unflagged. Other semantic checks still run.
+    #[test]
+    fn test_empty_session_scopes_skip_unknown_symbol_check() {
+        let state = TestState {
+            session_scopes: Vec::new(),
+            ..Default::default()
+        };
+
+        let messages: Vec<String> =
+            generate_diagnostics("mean(1)\nundefined_thing\nNA == NA\n", &state)
+                .into_iter()
+                .map(|diagnostic| diagnostic.message)
+                .collect();
+        assert_eq!(messages, vec![
+            "Consider using `is.na()` to check `NA` values.",
+            "Consider using `is.na()` to check `NA` values.",
+        ]);
+    }
+
+    #[test]
+    fn test_session_scopes_flag_unknown_symbols() {
+        let state = TestState {
+            session_scopes: vec![vec!["mean".to_string()]],
+            ..Default::default()
+        };
+
+        let messages: Vec<String> = generate_diagnostics("mean(1)\nundefined_thing\n", &state)
+            .into_iter()
+            .map(|diagnostic| diagnostic.message)
+            .collect();
+        assert_eq!(messages, vec![
+            "No symbol named 'undefined_thing' in scope."
+        ]);
     }
 
     #[test]

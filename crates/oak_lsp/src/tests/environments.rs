@@ -753,7 +753,7 @@ async fn test_open_file_diagnostics_follow_environment_failures() {
             TestBehavior::Failure("R exited with status 1"),
         ),
     ]));
-    let mut state = global_state(Some(resolver.clone()));
+    let mut state = global_state_with_scopes(Some(resolver.clone()), vec![Vec::new()]);
 
     let (event, _response_rx) = initialize(workspace.path());
     state.handle_event_to_quiescence(event).await;
@@ -850,7 +850,7 @@ async fn test_published_diagnostics_follow_environment_resolution() {
             TestBehavior::GatedFailure(Arc::new(workspace_gate), "R exited with status 1"),
         ),
     ]));
-    let mut state = global_state(Some(resolver.clone()));
+    let mut state = global_state_with_scopes(Some(resolver.clone()), vec![Vec::new()]);
 
     // Scanning places `a.R` in the workspace root, so it uses the workspace
     // environment, whose run is then held at the gate.
@@ -1183,12 +1183,18 @@ async fn pump_publications(
 }
 
 fn global_state(resolver: Option<Arc<TestEnvironmentResolver>>) -> GlobalState<TestHandlers> {
-    GlobalState::from_parts(
-        TestHandlers,
-        test_client(),
-        WorldState::new(unresolved_database()),
-        lsp_state(resolver),
-    )
+    global_state_with_scopes(resolver, Vec::new())
+}
+
+/// Tests that expect "No symbol named" diagnostics need non-empty `scopes`,
+/// since empty session scopes skip the unknown-symbol check.
+fn global_state_with_scopes(
+    resolver: Option<Arc<TestEnvironmentResolver>>,
+    scopes: Vec<Vec<String>>,
+) -> GlobalState<TestHandlers> {
+    let mut world = WorldState::new(unresolved_database());
+    world.set_session_scopes(scopes);
+    GlobalState::from_parts(TestHandlers, test_client(), world, lsp_state(resolver))
 }
 
 fn lsp_state(resolver: Option<Arc<TestEnvironmentResolver>>) -> LspState {
