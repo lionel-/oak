@@ -14,6 +14,7 @@ use anyhow::Context;
 use oak_semantic::fuzz::Program;
 
 use crate::file_imports::CollationView;
+use crate::fuzz::spec::FactsEdit;
 use crate::fuzz::spec::FileId;
 use crate::fuzz::spec::PackageId;
 use crate::fuzz::spec::WorkspaceSpec;
@@ -36,6 +37,9 @@ pub struct Scenario {
 pub(crate) enum Op {
     Query(Query),
     Edit(Edit),
+    /// Applied to the spec too, so a fresh database materializes the facts
+    /// the incremental one received.
+    Facts(FactsEdit),
 }
 
 /// Use the same source override as `upsert_editor()` so edits do not bump the
@@ -131,6 +135,7 @@ impl Op {
         match self {
             Op::Query(query) => query.file_mut(),
             Op::Edit(edit) => Some(&mut edit.file),
+            Op::Facts(_) => None,
         }
     }
 
@@ -138,6 +143,7 @@ impl Op {
         match self {
             Op::Query(query) => query.file(),
             Op::Edit(edit) => Some(edit.file),
+            Op::Facts(_) => None,
         }
     }
 
@@ -145,6 +151,7 @@ impl Op {
         match self {
             Op::Query(query) => query.render(),
             Op::Edit(edit) => format!("edit [{}] -> {:?}", edit.file.0, edit.program.render().text),
+            Op::Facts(edit) => edit.render(),
         }
     }
 }

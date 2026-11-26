@@ -17,6 +17,7 @@ use crate::fuzz::build::source;
 use crate::fuzz::corpus;
 use crate::fuzz::corpus::cases;
 use crate::fuzz::seed_corpus;
+use crate::fuzz::spec::FactsEdit;
 use crate::fuzz::spec::FileId;
 use crate::fuzz::spec::Owner;
 use crate::fuzz::spec::PackageId;
@@ -168,6 +169,7 @@ fn test_empty_workspace_is_rejected() {
             installed: vec!["base".to_string()],
             packages: vec![],
             files: vec![],
+            facts: Default::default(),
         },
         cold_entry: Query::AllPackageDependencies,
         ops: vec![],
@@ -478,4 +480,50 @@ fn test_duplicate_reexport_name_is_rejected() {
         error.to_string(),
         "package pkga re-exports exp_a more than once"
     );
+}
+
+#[test]
+fn test_facts_for_unknown_and_workspace_packages_are_rejected() -> anyhow::Result<()> {
+    let original = corpus::scenario("acyclic_reexport_chain_resolves_to_the_definition");
+    for name in ["missingpkg", "pkga"] {
+        let mut scenario = original.clone();
+        let edit = FactsEdit::Fail {
+            package: name.to_string(),
+        };
+        scenario.ops.push(Op::Facts(edit.clone()));
+        assert!(Scenario::from_json(scenario.to_json()?.as_bytes()).is_err());
+        scenario.ops.pop();
+        scenario.initial.facts.apply(&edit);
+        assert!(Scenario::from_json(scenario.to_json()?.as_bytes()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn test_export_patterns_must_round_trip_through_namespace() -> anyhow::Result<()> {
+    let mut scenario = corpus::scenario("export_name_facts_change_visible_names");
+    scenario.initial.packages[0].export_patterns = vec![r#"^\.name|^quote""#.to_string()];
+    scenario.validate()?;
+    scenario.initial.packages[0]
+        .export_patterns
+        .push("[".to_string());
+    assert!(Scenario::from_json(scenario.to_json()?.as_bytes()).is_err());
+    Ok(())
+}
+
+#[test]
+fn test_fact_names_are_bounded_but_allow_non_identifiers() -> anyhow::Result<()> {
+    let mut scenario = corpus::scenario("export_name_facts_change_visible_names");
+    let name = "base".to_string();
+    scenario.ops.push(Op::Facts(FactsEdit::Ingest {
+        package: name.clone(),
+        export_names: Some(vec!["+".to_string(), "a name with spaces".to_string()]),
+    }));
+    scenario.validate()?;
+    scenario.ops.push(Op::Facts(FactsEdit::Ingest {
+        package: name,
+        export_names: Some(vec!["x".repeat(33)]),
+    }));
+    assert!(Scenario::from_json(scenario.to_json()?.as_bytes()).is_err());
+    Ok(())
 }

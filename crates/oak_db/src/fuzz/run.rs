@@ -28,20 +28,26 @@ use crate::fuzz::spec::WorkspaceSpec;
 use crate::recovery;
 use crate::Db;
 use crate::Definition;
+use crate::VisibleNames;
 
-/// Observes definitions after their scheduled resolution query runs on the historical database.
+pub(crate) enum Answer<'db> {
+    Definitions(&'db [Definition<'db>]),
+    VisibleNames(&'db VisibleNames<'db>),
+}
+
+/// Observes answers after their scheduled query runs on the historical database.
 ///
 /// Implementations may run a reference query that appends to the process-global recovery log in [`crate::recovery`]. Return that interval so [`Report`] labels its firings without resetting evidence needed by either execution.
 pub(crate) trait Observe {
-    /// Announces each checkpoint before it runs. Edits never call [`Observe::resolved()`], so observers identify post-edit resolution checkpoints here.
+    /// Announces each checkpoint before it runs. Edits never call [`Observe::answered()`], so observers identify post-edit checkpoints here.
     fn entering(&mut self, _checkpoint: Checkpoint) {}
 
-    fn resolved(
+    fn answered(
         &mut self,
         db: &dyn Db,
         spec: &WorkspaceSpec,
         query: &Query,
-        definitions: &[Definition<'_>],
+        answer: Answer<'_>,
     ) -> Observed;
 
     /// Announces completion after exhausting operations or stopping at a finding. Recovery after the last observed query reaches the observer only here.
@@ -93,12 +99,12 @@ impl Observed {
 pub(crate) struct Unobserved;
 
 impl Observe for Unobserved {
-    fn resolved(
+    fn answered(
         &mut self,
         _db: &dyn Db,
         _spec: &WorkspaceSpec,
         _query: &Query,
-        _definitions: &[Definition<'_>],
+        _answer: Answer<'_>,
     ) -> Observed {
         Observed::proceed(None)
     }

@@ -5,9 +5,9 @@
 
 use salsa::Setter;
 
-use crate::fuzz::oracle::observe::observe;
+use crate::fuzz::oracle::observe::observe_definitions;
 use crate::fuzz::oracle::observe::KindTag;
-use crate::fuzz::oracle::observe::Observation;
+use crate::fuzz::oracle::observe::Resolved;
 use crate::test_path::file_path;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
@@ -35,9 +35,9 @@ fn setup_workspace(db: &mut TestDb, scripts: &[(&str, &str)]) -> Vec<File> {
     files
 }
 
-fn observation(db: &TestDb, file: File, text: &str) -> Observation {
+fn observation(db: &TestDb, file: File, text: &str) -> Vec<Resolved> {
     let definitions = file.resolve(db, Name::new(db, text));
-    observe(db, &definitions)
+    observe_definitions(db, &definitions)
 }
 
 #[test]
@@ -47,11 +47,11 @@ fn test_projects_a_local_binding() {
 
     let observed = observation(&db, files[0], "x");
 
-    assert_eq!(observed.resolved.len(), 1);
-    assert_eq!(observed.resolved[0].path, "w/a.R");
-    assert_eq!(observed.resolved[0].name, "x");
-    assert_eq!(observed.resolved[0].kind, KindTag::Assignment);
-    assert_eq!(observed.resolved[0].forward, None);
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].path, "w/a.R");
+    assert_eq!(observed[0].name, "x");
+    assert_eq!(observed[0].kind, KindTag::Assignment);
+    assert_eq!(observed[0].forward, None);
 }
 
 #[test]
@@ -74,8 +74,8 @@ fn test_separates_the_same_name_in_two_files() {
     let second = observation(&db, files[1], "x");
 
     assert_ne!(first, second);
-    assert_eq!(first.resolved[0].path, "w/a.R");
-    assert_eq!(second.resolved[0].path, "w/b.R");
+    assert_eq!(first[0].path, "w/a.R");
+    assert_eq!(second[0].path, "w/b.R");
 }
 
 #[test]
@@ -89,8 +89,8 @@ fn test_separates_two_binding_kinds() {
     let assignment = observation(&db, files[0], "x");
     let for_variable = observation(&db, files[1], "x");
 
-    assert_eq!(assignment.resolved[0].kind, KindTag::Assignment);
-    assert_eq!(for_variable.resolved[0].kind, KindTag::ForVariable);
+    assert_eq!(assignment[0].kind, KindTag::Assignment);
+    assert_eq!(for_variable[0].kind, KindTag::ForVariable);
 }
 
 /// Only the ranges differ, so a projection without them would report these bindings as equal.
@@ -102,7 +102,7 @@ fn test_separates_a_shifted_range() {
     let first = observation(&db, files[0], "x");
     let second = observation(&db, files[1], "x");
 
-    assert_ne!(first.resolved[0].range, second.resolved[0].range);
+    assert_ne!(first[0].range, second[0].range);
 }
 
 /// Both `if` arms bind `x` at file scope. The same path, name, and kind require
@@ -114,11 +114,11 @@ fn test_keeps_two_bindings_of_one_name_apart() {
 
     let observed = observation(&db, files[0], "x");
 
-    assert_eq!(observed.resolved.len(), 2);
-    assert_eq!(observed.resolved[0].path, observed.resolved[1].path);
-    assert_eq!(observed.resolved[0].name, observed.resolved[1].name);
-    assert_ne!(observed.resolved[0].range, observed.resolved[1].range);
-    assert!(observed.resolved[0].range.start() < observed.resolved[1].range.start());
+    assert_eq!(observed.len(), 2);
+    assert_eq!(observed[0].path, observed[1].path);
+    assert_eq!(observed[0].name, observed[1].name);
+    assert_ne!(observed[0].range, observed[1].range);
+    assert!(observed[0].range.start() < observed[1].range.start());
 }
 
 /// Verify that observation performs no query while a cold query remains
@@ -132,7 +132,7 @@ fn test_projection_executes_no_query() {
     let definitions = files[0].resolve(&db, Name::new(&db, "x"));
     let executions = db.executions("");
 
-    let _ = observe(&db, &definitions);
+    let _ = observe_definitions(&db, &definitions);
 
     assert_eq!(db.executions(""), executions);
 

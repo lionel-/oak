@@ -4,6 +4,7 @@ use super::pick;
 use crate::fuzz::budgets::MAX_OPS;
 use crate::fuzz::choose::observed_file;
 use crate::fuzz::choose::observing_query;
+use crate::fuzz::choose::random_facts_edit;
 use crate::fuzz::choose::random_query;
 use crate::fuzz::choose::Choose;
 use crate::fuzz::choose::Shape;
@@ -11,6 +12,8 @@ use crate::fuzz::scenario::Edit;
 use crate::fuzz::scenario::Op;
 use crate::fuzz::scenario::Query;
 use crate::fuzz::scenario::Scenario;
+use crate::fuzz::scenario::Site;
+use crate::fuzz::spec::FactsEdit;
 use crate::fuzz::spec::FileId;
 
 // == Sampling choices ==
@@ -21,6 +24,9 @@ const QUERY_PERCENT: u32 = 60;
 /// Probability of choosing a direct observer instead of the full query
 /// distribution.
 const OBSERVE_EDIT_PERCENT: u32 = 70;
+
+// Of insertions that are not queries, reserve some for host writes.
+const FACTS_PERCENT: u32 = 25;
 
 // == History ==
 
@@ -49,6 +55,16 @@ pub(super) fn insert_op(rng: &mut impl Choose, scenario: &mut Scenario) {
 
     let index = rng.index(scenario.ops.len() + 1);
     let file = FileId(rng.index(scenario.initial.files.len()));
+    if rng.odds(FACTS_PERCENT) {
+        let edit = random_facts_edit(rng, &scenario.initial);
+        scenario.ops.insert(index, Op::Facts(edit));
+        if scenario.ops.len() < MAX_OPS && rng.odds(OBSERVE_EDIT_PERCENT) {
+            scenario
+                .ops
+                .insert(index + 1, Op::Query(Query::VisibleNamesAt(file, Site::Eof)));
+        }
+        return;
+    }
     scenario.ops.insert(
         index,
         Op::Edit(Edit {
@@ -92,6 +108,7 @@ fn pending_with(ops: &[Op], observer: Option<(usize, FileId)>) -> Vec<FileId> {
                     pending.push(edit.file);
                 }
             },
+            Op::Facts(_) => {},
             Op::Query(query) => {
                 if let Some(observed) = observed_file(query) {
                     pending.retain(|candidate| *candidate != observed);
@@ -126,6 +143,14 @@ pub(super) fn alter_op(rng: &mut impl Choose, scenario: &mut Scenario) {
     };
     match &mut scenario.ops[index] {
         Op::Query(query) => *query = different_query(rng, &shape, query),
+        Op::Facts(edit) => {
+            let replacement = random_facts_edit(rng, &scenario.initial);
+            *edit = if replacement != *edit {
+                replacement
+            } else {
+                FactsEdit::Jobs(!matches!(edit, FactsEdit::Jobs(true)))
+            };
+        },
         Op::Edit(edit) => {
             let others: Vec<usize> = (0..files).filter(|&file| file != edit.file.0).collect();
             let Some(file) = pick(rng, others) else {
@@ -169,7 +194,7 @@ pub(super) fn alterable_ops(scenario: &Scenario) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter(|(_, op)| match op {
-            Op::Query(_) => true,
+            Op::Query(_) | Op::Facts(_) => true,
             Op::Edit(_) => files > 1,
         })
         .map(|(index, _)| index)

@@ -7,6 +7,7 @@ use crate::fuzz::scenario::Op;
 use crate::fuzz::scenario::Query;
 use crate::fuzz::scenario::Scenario;
 use crate::fuzz::spec::is_identifier;
+use crate::fuzz::spec::FactsEdit;
 use crate::fuzz::traversal::count_statements;
 use crate::fuzz::traversal::height;
 use crate::fuzz::traversal::sited_programs;
@@ -18,6 +19,9 @@ const MAX_OPS: usize = 16;
 const MAX_DEPTH: usize = 3;
 const MAX_PACKAGES: usize = 3;
 const MAX_EXPORTS: usize = 3;
+const MAX_EXPORT_PATTERNS: usize = 3;
+const MAX_PATTERN_BYTES: usize = 64;
+const MAX_FACT_NAMES: usize = 8;
 const MAX_REEXPORTS: usize = 3;
 /// Package, export, re-export, and query names, measured in bytes.
 const MAX_NAME: usize = 32;
@@ -43,6 +47,24 @@ pub(super) fn within_bounds(scenario: &Scenario) -> anyhow::Result<()> {
     }
 
     within_package_bounds(scenario)?;
+
+    for (package, facts) in &scenario.initial.facts.packages {
+        within_facts_bounds(package, facts.export_names.as_deref(), "initial facts")?;
+    }
+    for (index, op) in scenario.ops.iter().enumerate() {
+        match op {
+            Op::Facts(FactsEdit::Ingest {
+                package,
+                export_names,
+            }) => {
+                within_facts_bounds(package, export_names.as_deref(), &format!("op {index}"))?;
+            },
+            Op::Facts(FactsEdit::Fail { package }) => {
+                within_facts_bounds(package, None, &format!("op {index}"))?;
+            },
+            _ => {},
+        }
+    }
 
     for (context, name) in sited_query_names(scenario) {
         within_name_bounds(name, &format!("{context} name"))?;
@@ -105,6 +127,18 @@ fn within_package_bounds(scenario: &Scenario) -> anyhow::Result<()> {
             within_identifier_charset(export, &context)?;
         }
 
+        if package.export_patterns.len() > MAX_EXPORT_PATTERNS ||
+            package
+                .export_patterns
+                .iter()
+                .any(|pattern| pattern.len() > MAX_PATTERN_BYTES)
+        {
+            return Err(anyhow::anyhow!(
+                "package {:?} exceeds the replay bounds of {MAX_EXPORT_PATTERNS} export patterns of {MAX_PATTERN_BYTES} bytes each",
+                package.name,
+            ));
+        }
+
         if package.reexports.len() > MAX_REEXPORTS {
             return Err(anyhow::anyhow!(
                 "package {:?} has {} reexports but replay accepts at most {MAX_REEXPORTS}",
@@ -123,6 +157,28 @@ fn within_package_bounds(scenario: &Scenario) -> anyhow::Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn within_facts_bounds(
+    package: &str,
+    names: Option<&[String]>,
+    context: &str,
+) -> anyhow::Result<()> {
+    within_name_bounds(package, &format!("{context} facts package"))?;
+    let Some(names) = names else {
+        return Ok(());
+    };
+    if names.len() > MAX_FACT_NAMES {
+        return Err(anyhow::anyhow!(
+            "{context} has more than {MAX_FACT_NAMES} fact export names"
+        ));
+    }
+    // Names are host data, not R source: operators and non-syntactic names
+    // are allowed, as are duplicate and out-of-order entries.
+    for name in names {
+        within_name_bounds(name, &format!("{context} fact export name"))?;
+    }
     Ok(())
 }
 

@@ -8,6 +8,7 @@ use oak_package_metadata::namespace::Namespace;
 use rustc_hash::FxHashMap;
 use salsa::Setter;
 
+use super::Answer;
 use super::Observe;
 use super::Observed;
 use crate::classify_in_package;
@@ -17,6 +18,7 @@ use crate::fuzz::scenario::Query;
 use crate::fuzz::scenario::Site;
 use crate::fuzz::spec::FileId;
 use crate::fuzz::spec::Owner;
+use crate::fuzz::spec::PackageFacts;
 use crate::fuzz::spec::PackageId;
 use crate::fuzz::spec::PackageKind;
 use crate::fuzz::spec::WorkspaceSpec;
@@ -50,6 +52,8 @@ pub(crate) struct World {
     files: Vec<File>,
     /// Indexed by [`PackageId`] to match [`WorkspaceSpec::packages`].
     packages: Vec<Package>,
+    /// Indexed to match [`WorkspaceSpec::installed`].
+    installed: Vec<Package>,
 }
 
 impl World {
@@ -115,7 +119,7 @@ impl World {
             })
             .collect();
 
-        let mut library_packages = installed;
+        let mut library_packages = installed.clone();
         library_packages.extend(
             spec.packages
                 .iter()
@@ -217,12 +221,18 @@ impl World {
         }
         db.workspace_roots().set_roots(&mut db).to(roots);
 
-        Self {
+        let mut world = Self {
             db,
             spec: spec.clone(),
             files,
             packages,
+            installed,
+        };
+        world.write_facts_jobs();
+        for name in spec.facts.packages.keys() {
+            world.write_package_facts(name);
         }
+        world
     }
 
     pub(crate) fn apply(&mut self, op: &Op, observer: &mut dyn Observe) -> Observed {
@@ -236,6 +246,13 @@ impl World {
                 self.files[edit.file.0]
                     .set_source_text_override(&mut self.db)
                     .to(Some(text));
+            },
+            Op::Facts(edit) => {
+                self.spec.facts.apply(edit);
+                match edit.package() {
+                    Some(name) => self.write_package_facts(name),
+                    None => self.write_facts_jobs(),
+                }
             },
         }
         Observed::proceed(None)
@@ -256,11 +273,13 @@ impl World {
             },
             Query::ResolveAt(id, site) => {
                 let definitions = self.file(*id).resolve_at(db, self.offset(*id, *site));
-                return observer.resolved(db, &self.spec, query, &definitions);
+                let answer = Answer::Definitions(&definitions);
+                return observer.answered(db, &self.spec, query, answer);
             },
             Query::Resolve(id, name) => {
                 let definitions = self.file(*id).resolve(db, Name::new(db, name.as_str()));
-                return observer.resolved(db, &self.spec, query, &definitions);
+                let answer = Answer::Definitions(&definitions);
+                return observer.answered(db, &self.spec, query, answer);
             },
             Query::UsedPackages(id) => {
                 let _ = self.file(*id).used_packages(db);
@@ -269,7 +288,9 @@ impl World {
                 let _ = self.file(*id).sourced_by(db);
             },
             Query::VisibleNamesAt(id, site) => {
-                let _ = self.file(*id).visible_names_at(db, self.offset(*id, *site));
+                let names = self.file(*id).visible_names_at(db, self.offset(*id, *site));
+                let answer = Answer::VisibleNames(&names);
+                return observer.answered(db, &self.spec, query, answer);
             },
             Query::PackageNames(id, visibility) => {
                 let _ = self.package(*id).names(db, *visibility);
@@ -314,10 +335,75 @@ impl World {
                 let definitions =
                     self.package(*id)
                         .resolve(db, Name::new(db, name.as_str()), *visibility);
-                return observer.resolved(db, &self.spec, query, &definitions);
+                let answer = Answer::Definitions(&definitions);
+                return observer.answered(db, &self.spec, query, answer);
             },
         }
         Observed::proceed(None)
+    }
+
+    /// Writes the job capability as `oak_scan`'s `set_facts_may_be_computed()`
+    /// does, skipping an unchanged value.
+    fn write_facts_jobs(&mut self) {
+        let value = self.spec.facts.may_be_computed;
+        let jobs = self.db.package_jobs();
+        if jobs.facts_may_be_computed(&self.db) != value {
+            jobs.set_facts_may_be_computed(&mut self.db).to(value);
+        }
+    }
+
+    /// Writes `name`'s recorded [`PackageFacts`] to its `Package` inputs.
+    /// Materialization and [`Op::Facts`] share this writer, so the fresh and
+    /// incremental databases hold the same inputs. Revision setters skip
+    /// unchanged values, as `oak_scan`'s do.
+    fn write_package_facts(&mut self, name: &str) {
+        let facts = self
+            .spec
+            .facts
+            .packages
+            .get(name)
+            .cloned()
+            .unwrap_or_default();
+        let package = self.facts_target(name);
+        let current = Some(package.description_revision(&self.db));
+        let PackageFacts {
+            export_names,
+            ingested,
+            failed,
+        } = facts;
+
+        package.set_export_names(&mut self.db, export_names);
+        let facts_revision = if ingested { current } else { None };
+        if package.facts_revision(&self.db) != facts_revision {
+            package.set_facts_revision(&mut self.db).to(facts_revision);
+        }
+        let failed_revision = if failed { current } else { None };
+        if package.facts_failed_revision(&self.db) != failed_revision {
+            package
+                .set_facts_failed_revision(&mut self.db)
+                .to(failed_revision);
+        }
+    }
+
+    /// `validate()` rejects facts for other packages, so a miss is a harness bug.
+    fn facts_target(&self, name: &str) -> Package {
+        if let Some(index) = self
+            .spec
+            .installed
+            .iter()
+            .position(|installed| installed == name)
+        {
+            return self.installed[index];
+        }
+        let library = self
+            .spec
+            .packages
+            .iter()
+            .position(|package| package.kind == PackageKind::Library && package.name == name);
+        match library {
+            Some(index) => self.packages[index],
+            None => panic!("harness bug: facts name {name:?}, which is no library package"),
+        }
     }
 
     fn file(&self, id: FileId) -> File {

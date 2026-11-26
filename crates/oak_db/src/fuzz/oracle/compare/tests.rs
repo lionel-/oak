@@ -9,11 +9,14 @@ use super::*;
 use crate::fuzz::build::binding;
 use crate::fuzz::build::source;
 use crate::fuzz::corpus;
+use crate::fuzz::oracle::observe::KindTag;
+use crate::fuzz::oracle::observe::ObservedBinding;
 use crate::fuzz::scenario::Edit;
 use crate::fuzz::spec::FileId;
 use crate::fuzz::spec::FileSpec;
 use crate::fuzz::spec::Owner;
 use crate::fuzz::Runner;
+use crate::BindingKind;
 
 fn script(path: &str, statements: Vec<Stmt>) -> FileSpec {
     FileSpec {
@@ -28,6 +31,7 @@ fn workspace(files: Vec<FileSpec>) -> WorkspaceSpec {
         installed: vec!["base".to_string()],
         packages: Vec::new(),
         files,
+        facts: Default::default(),
     }
 }
 
@@ -80,7 +84,7 @@ impl Reference for RecoveringReference {
         _query: &Query,
     ) -> (Observation, Option<Range<usize>>) {
         self.executions += 1;
-        (Observation { resolved: vec![] }, Some(0..1))
+        (Observation::Definitions(vec![]), Some(0..1))
     }
 }
 
@@ -258,11 +262,102 @@ fn test_a_mismatch_stops_the_scenario() {
     };
     assert_eq!(finding.checkpoint, Checkpoint::ColdEntry);
     assert_eq!(finding.query, resolve(1, "val_0"));
-    assert_eq!(finding.historical.resolved.len(), 1);
-    assert_eq!(finding.historical.resolved[0].name, "val_0");
-    assert!(finding.reference.resolved.is_empty());
+    let Observation::Definitions(definitions) = &finding.historical else {
+        panic!("expected definitions");
+    };
+    assert_eq!(definitions.len(), 1);
+    assert_eq!(definitions[0].name, "val_0");
+    assert_eq!(finding.reference, Observation::Definitions(vec![]));
 
     // The count confirms the cycle-closing edit did not run.
     assert_eq!(observer.counts().resolve.reached, 1);
     assert!(!observer.historical_recovered());
+}
+
+#[derive(Default)]
+struct RecordingFresh(Vec<Observation>);
+
+impl Reference for RecordingFresh {
+    fn observe(
+        &mut self,
+        spec: &WorkspaceSpec,
+        query: &Query,
+    ) -> (Observation, Option<Range<usize>>) {
+        let result = Fresh.observe(spec, query);
+        self.0.push(result.0.clone());
+        result
+    }
+}
+
+#[test]
+fn test_replayed_export_facts_change_settlement_and_visible_bindings() -> anyhow::Result<()> {
+    let original = corpus::scenario("export_name_facts_change_visible_names");
+    let json = original.to_json()?;
+    let scenario = Scenario::from_json(json.as_bytes())?;
+    assert_eq!(scenario.to_json()?, json);
+
+    let observer = run(&scenario, RecordingFresh::default());
+    assert!(observer.finding().is_none());
+    let counts = observer.counts();
+    assert_eq!(counts.visible_names_at, Variant {
+        reached: 7,
+        compared: 7
+    });
+    assert_eq!(counts.compared_after_edit, 6);
+
+    let exports = |binding: &ObservedBinding| match binding {
+        ObservedBinding::PackageExport {
+            description_path,
+            kind,
+        } => {
+            assert_eq!(*kind, BindingKind::Unknown);
+            description_path.clone()
+        },
+        other => panic!("expected a package export, got {other:?}"),
+    };
+    let base = "libs/base/DESCRIPTION";
+    let pattern = "libs/patternpkg/DESCRIPTION";
+    let states = [
+        (false, true, false),  // No handler, names unknown.
+        (true, true, false),   // Handler enabled, pattern package pending.
+        (true, true, false),   // Batch failure settles the pattern package only.
+        (false, true, false),  // The other package settles after ingestion without names.
+        (false, false, false), // Known empty list removes the blocker.
+        (false, false, true),  // Known names show both package bindings in lookup order.
+        (false, true, false),  // Replacing names with None restores the blocker.
+    ];
+    assert_eq!(observer.reference.0.len(), states.len());
+    for (answer, (pending, blocked, has_pattern_exports)) in observer.reference.0.iter().zip(states)
+    {
+        let Observation::VisibleNames {
+            entries,
+            incomplete,
+        } = answer
+        else {
+            panic!("expected visible names, got {answer:?}");
+        };
+        assert_eq!(*incomplete, pending);
+        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        let shared = &entries[0];
+        assert_eq!(shared.export_blocked, blocked);
+        let ObservedBinding::Definition { definition, kind } = &shared.bindings[0] else {
+            panic!("expected a local binding");
+        };
+        assert_eq!(definition.path, "w/a.R");
+        assert_eq!(definition.name, "shared");
+        assert_eq!(definition.kind, KindTag::Assignment);
+        assert_eq!(*kind, BindingKind::Function);
+        let providers: Vec<String> = shared.bindings[1..].iter().map(exports).collect();
+        if has_pattern_exports {
+            assert_eq!(names, ["shared", "pattern_only"]);
+            assert_eq!(providers, [pattern, base]);
+            assert_eq!(entries[1].bindings.len(), 1);
+            assert_eq!(exports(&entries[1].bindings[0]), pattern);
+            assert!(!entries[1].export_blocked);
+        } else {
+            assert_eq!(names, ["shared"]);
+            assert_eq!(providers, [base]);
+        }
+    }
+    Ok(())
 }

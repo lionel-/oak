@@ -64,7 +64,7 @@ impl Summary {
 
 pub(crate) fn render_counts(counts: &Counts) -> String {
     format!(
-        "reached {} (resolve {}/{}, resolve_at {}/{}, package_resolve {}/{}), \
+        "reached {} (resolve {}/{}, resolve_at {}/{}, package_resolve {}/{}, visible_names_at {}/{}), \
          compared {} (after edit {}), skipped {} historical + {} reference",
         counts.reached_total(),
         counts.resolve.compared,
@@ -73,6 +73,8 @@ pub(crate) fn render_counts(counts: &Counts) -> String {
         counts.resolve_at.reached,
         counts.package_resolve.compared,
         counts.package_resolve.reached,
+        counts.visible_names_at.compared,
+        counts.visible_names_at.reached,
         counts.compared_total(),
         counts.compared_after_edit,
         counts.skipped_historical,
@@ -290,6 +292,7 @@ mod tests {
     use super::*;
     use crate::fuzz::corpus;
     use crate::fuzz::oracle::compare::EmptyReference;
+    use crate::fuzz::oracle::observe::Observation;
     use crate::fuzz::panics::catch_quietly;
     use crate::fuzz::run::Checkpoint;
 
@@ -367,9 +370,12 @@ mod tests {
 
         assert_eq!(direct.checkpoint, Checkpoint::ColdEntry);
         assert_eq!(direct.query, scenario.cold_entry);
-        assert_eq!(direct.historical.resolved.len(), 1);
-        assert_eq!(direct.historical.resolved[0].name, "val_0");
-        assert!(direct.reference.resolved.is_empty());
+        let Observation::Definitions(definitions) = &direct.historical else {
+            panic!("expected definitions");
+        };
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].name, "val_0");
+        assert_eq!(direct.reference, Observation::Definitions(vec![]));
 
         assert_eq!(direct, replayed);
     }

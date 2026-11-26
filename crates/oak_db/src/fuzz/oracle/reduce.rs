@@ -144,6 +144,10 @@ enum Target {
         path: String,
         site: Site,
     },
+    VisibleNamesAt {
+        path: String,
+        site: Site,
+    },
     PackageResolve {
         package: String,
         name: String,
@@ -162,12 +166,16 @@ impl Signature {
                 path: spec.absolute_path(*file),
                 site: *site,
             },
+            Query::VisibleNamesAt(file, site) => Target::VisibleNamesAt {
+                path: spec.absolute_path(*file),
+                site: *site,
+            },
             Query::PackageResolve(package, name, visibility) => Target::PackageResolve {
                 package: spec.packages[package.0].name.clone(),
                 name: name.clone(),
                 visibility: *visibility,
             },
-            other => panic!("harness bug: {other:?} is not a resolution query"),
+            other => panic!("harness bug: {other:?} is not an observed query"),
         };
         Signature {
             target,
@@ -183,17 +191,44 @@ enum Difference {
     HistoricalOnly,
     ReferenceOnly,
     BothPresent,
+    VisibleNamesSettlement,
+    VisibleNamesBindings,
+    VisibleNamesBlocking,
 }
 
 impl Difference {
     fn of(historical: &Observation, reference: &Observation) -> Difference {
-        match (
-            historical.resolved.is_empty(),
-            reference.resolved.is_empty(),
-        ) {
-            (false, true) => Difference::HistoricalOnly,
-            (true, false) => Difference::ReferenceOnly,
-            _ => Difference::BothPresent,
+        match (historical, reference) {
+            (Observation::Definitions(historical), Observation::Definitions(reference)) => {
+                match (historical.is_empty(), reference.is_empty()) {
+                    (false, true) => Difference::HistoricalOnly,
+                    (true, false) => Difference::ReferenceOnly,
+                    _ => Difference::BothPresent,
+                }
+            },
+            (
+                Observation::VisibleNames {
+                    entries: historical,
+                    incomplete: historical_incomplete,
+                },
+                Observation::VisibleNames {
+                    entries: reference,
+                    incomplete: reference_incomplete,
+                },
+            ) => {
+                if historical_incomplete != reference_incomplete {
+                    Difference::VisibleNamesSettlement
+                } else if historical
+                    .iter()
+                    .map(|entry| (&entry.name, &entry.bindings))
+                    .ne(reference.iter().map(|entry| (&entry.name, &entry.bindings)))
+                {
+                    Difference::VisibleNamesBindings
+                } else {
+                    Difference::VisibleNamesBlocking
+                }
+            },
+            _ => panic!("harness bug: reference and historical answer kinds differ"),
         }
     }
 }
@@ -226,20 +261,19 @@ mod tests {
                     },
                 })
                 .collect(),
+            facts: Default::default(),
         }
     }
 
     fn mismatch(file: usize, name: &str, historical_present: bool) -> Mismatch {
-        let present = Observation {
-            resolved: vec![crate::fuzz::oracle::observe::Resolved {
-                path: "w/a.R".to_string(),
-                name: name.to_string(),
-                kind: crate::fuzz::oracle::observe::KindTag::Assignment,
-                range: Default::default(),
-                forward: None,
-            }],
-        };
-        let absent = Observation { resolved: vec![] };
+        let present = Observation::Definitions(vec![crate::fuzz::oracle::observe::Resolved {
+            path: "w/a.R".to_string(),
+            name: name.to_string(),
+            kind: crate::fuzz::oracle::observe::KindTag::Assignment,
+            range: Default::default(),
+            forward: None,
+        }]);
+        let absent = Observation::Definitions(vec![]);
         Mismatch {
             checkpoint: Checkpoint::ColdEntry,
             query: Query::Resolve(FileId(file), name.to_string()),
@@ -381,9 +415,9 @@ mod tests {
             _query: &Query,
         ) -> (Observation, Option<Range<usize>>) {
             match self {
-                Flaky::Empty => (Observation { resolved: vec![] }, None),
+                Flaky::Empty => (Observation::Definitions(vec![]), None),
                 Flaky::Panics => panic!("flaky reference: injected panic"),
-                Flaky::Recovers => (Observation { resolved: vec![] }, Some(0..1)),
+                Flaky::Recovers => (Observation::Definitions(vec![]), Some(0..1)),
             }
         }
     }
@@ -416,5 +450,47 @@ mod tests {
             original_signature
         );
         assert!(!reduction.shrink_panics.is_empty());
+    }
+    /// Introduce a settlement mismatch only after reading facts with names.
+    struct StaleSettlement;
+
+    impl Reference for StaleSettlement {
+        fn observe(
+            &mut self,
+            spec: &WorkspaceSpec,
+            query: &Query,
+        ) -> (Observation, Option<Range<usize>>) {
+            let (mut answer, interval) = Fresh.observe(spec, query);
+            if spec.facts.packages.get("patternpkg").is_some_and(|facts| {
+                facts
+                    .export_names
+                    .as_ref()
+                    .is_some_and(|names| !names.is_empty())
+            }) {
+                if let Observation::VisibleNames { incomplete, .. } = &mut answer {
+                    *incomplete = !*incomplete;
+                }
+            }
+            (answer, interval)
+        }
+    }
+
+    #[test]
+    fn test_reduce_preserves_a_visible_names_settlement_mismatch() {
+        let scenario = corpus::scenario("export_name_facts_change_visible_names");
+        let ops_before = scenario.ops.len();
+        let reduction = reduce_with(&Runner::open(), scenario, 0, 100, || StaleSettlement);
+
+        assert_eq!(
+            Signature::of(&reduction.finding, &reduction.scenario.initial),
+            Signature {
+                target: Target::VisibleNamesAt {
+                    path: "w/a.R".to_string(),
+                    site: Site::Eof
+                },
+                difference: Difference::VisibleNamesSettlement,
+            }
+        );
+        assert!(reduction.scenario.ops.len() < ops_before);
     }
 }

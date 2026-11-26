@@ -139,6 +139,7 @@ pub(super) fn library_in_function_body() -> Scenario {
                 binding("val_a"),
             ]),
         )]),
+        facts: Default::default(),
     };
     Scenario::cold(initial, Query::AttachedPackages(FileId(0)), vec![])
 }

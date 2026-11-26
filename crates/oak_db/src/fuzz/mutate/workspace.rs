@@ -15,6 +15,7 @@ use crate::fuzz::choose::random_query;
 use crate::fuzz::choose::Choose;
 use crate::fuzz::choose::Shape;
 use crate::fuzz::choose::EXPORT_NAMES;
+use crate::fuzz::choose::EXPORT_PATTERNS;
 use crate::fuzz::generate::file_path;
 use crate::fuzz::generate::UNINSTALLED;
 use crate::fuzz::scenario::Op;
@@ -153,6 +154,40 @@ pub(super) fn packages_with_exports(scenario: &Scenario) -> Vec<usize> {
         .collect()
 }
 
+pub(super) fn new_export_patterns(scenario: &Scenario) -> Vec<(usize, &'static str)> {
+    scenario
+        .initial
+        .packages
+        .iter()
+        .enumerate()
+        .filter(|(_, package)| package.export_patterns.len() < EXPORT_PATTERNS.len())
+        .flat_map(|(index, package)| {
+            EXPORT_PATTERNS
+                .iter()
+                .copied()
+                .filter(|pattern| {
+                    !package
+                        .export_patterns
+                        .iter()
+                        .any(|existing| existing == pattern)
+                })
+                .map(move |pattern| (index, pattern))
+        })
+        .collect()
+}
+
+pub(super) fn export_pattern_slots(scenario: &Scenario) -> Vec<(usize, usize)> {
+    scenario
+        .initial
+        .packages
+        .iter()
+        .enumerate()
+        .flat_map(|(index, package)| {
+            (0..package.export_patterns.len()).map(move |slot| (index, slot))
+        })
+        .collect()
+}
+
 pub(super) fn add_reexport_edge(rng: &mut impl Choose, scenario: &mut Scenario) {
     let Some(index) = pick(rng, packages_with_reexport_room(scenario)) else {
         return;
@@ -261,6 +296,7 @@ pub(super) fn add_package(rng: &mut impl Choose, scenario: &mut Scenario) {
         exports: Vec::new(),
         reexports: Vec::new(),
         collate: None,
+        export_patterns: Vec::new(),
     });
 }
 
@@ -289,7 +325,11 @@ pub(super) fn remove_package(rng: &mut impl Choose, scenario: &mut Scenario) {
         return;
     };
     remove_owned_files(scenario, removed);
-    scenario.initial.packages.remove(removed);
+    let package = scenario.initial.packages.remove(removed);
+    scenario.initial.facts.packages.remove(&package.name);
+    scenario.ops.retain(
+        |op| !matches!(op, Op::Facts(edit) if edit.package() == Some(package.name.as_str())),
+    );
     repair_package_ids(rng, scenario, removed);
 }
 

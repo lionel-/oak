@@ -5,12 +5,16 @@ use super::package_spec;
 use super::program;
 use super::query;
 use super::replace;
+use super::scripts_with;
 use crate::fuzz::build::binding;
 use crate::fuzz::build::function_def;
 use crate::fuzz::build::library;
 use crate::fuzz::build::source;
+use crate::fuzz::scenario::Op;
 use crate::fuzz::scenario::Query;
 use crate::fuzz::scenario::Scenario;
+use crate::fuzz::scenario::Site;
+use crate::fuzz::spec::FactsEdit;
 use crate::fuzz::spec::FileId;
 use crate::fuzz::spec::Owner;
 use crate::fuzz::spec::PackageId;
@@ -32,6 +36,7 @@ pub(super) fn acyclic_reexport_chain_resolves_to_the_definition() -> Scenario {
             "R/a.R",
             program(vec![function_def("exp_a", vec![])]),
         )]),
+        facts: Default::default(),
     };
     Scenario::cold(
         initial,
@@ -63,6 +68,7 @@ pub(super) fn mutual_reexport_has_no_terminal_definition() -> Scenario {
             "a.R",
             program(vec![binding("val_a")]),
         )]),
+        facts: Default::default(),
     };
     Scenario::cold(
         initial,
@@ -94,6 +100,7 @@ pub(super) fn reexport_chain_terminates_at_a_local_export() -> Scenario {
             "R/a.R",
             program(vec![function_def("exp_a", vec![])]),
         )]),
+        facts: Default::default(),
     };
     Scenario::cold(
         initial,
@@ -125,6 +132,7 @@ pub(super) fn rename_moves_the_end_of_a_reexport_chain() -> Scenario {
             "R/a.R",
             program(vec![function_def("exp_a", vec![])]),
         )]),
+        facts: Default::default(),
     };
     let ops = vec![
         // Warm `exp_b` before the edit so its first resolution cannot observe the renamed definition.
@@ -170,6 +178,7 @@ pub(super) fn attached_package_consumer_resolves_a_reexport() -> Scenario {
             )]));
             files
         },
+        facts: Default::default(),
     };
     Scenario::cold(
         initial,
@@ -192,6 +201,7 @@ pub(super) fn attached_package_consumer_degrades_on_a_reexport_cycle() -> Scenar
             )]),
         ],
         files: file_specs(Owner::Script, vec![("a.R", program(vec![library("lib0")]))]),
+        facts: Default::default(),
     };
     Scenario::cold(
         initial,
@@ -222,6 +232,7 @@ pub(super) fn namespace_import_layer_consumer_resolves_a_reexport() -> Scenario 
             )]));
             files
         },
+        facts: Default::default(),
     };
     Scenario::cold(
         initial,
@@ -248,6 +259,54 @@ pub(super) fn package_export_shadows_the_source_effect() -> Scenario {
             )]));
             files
         },
+        facts: Default::default(),
     };
     Scenario::cold(initial, Query::Diagnostics(FileId(0)), vec![])
+}
+
+/// Warm the same visible-names query across package settlement and changes to
+/// the complete export list. Base supplies lower-priority exports throughout.
+pub(super) fn export_name_facts_change_visible_names() -> Scenario {
+    let mut initial = scripts_with(&["base", "coveragepkg"], vec![(
+        "a.R",
+        program(vec![
+            library("coveragepkg"),
+            library("patternpkg"),
+            function_def("shared", vec![]),
+        ]),
+    )]);
+    let mut pattern = package_spec("patternpkg", PackageKind::Library, &[], &[]);
+    pattern.export_patterns.push("^[[:alpha:]]".to_string());
+    initial.packages.push(pattern);
+    initial.facts.apply(&FactsEdit::Ingest {
+        package: "base".to_string(),
+        export_names: Some(vec!["shared".to_string()]),
+    });
+
+    let ingest = |export_names| FactsEdit::Ingest {
+        package: "patternpkg".to_string(),
+        export_names,
+    };
+    let visible = Query::VisibleNamesAt(FileId(0), Site::Eof);
+    let ops = [
+        FactsEdit::Jobs(true),
+        FactsEdit::Fail {
+            package: "patternpkg".to_string(),
+        },
+        FactsEdit::Ingest {
+            package: "coveragepkg".to_string(),
+            export_names: None,
+        },
+        ingest(Some(vec![])),
+        ingest(Some(vec![
+            "shared".to_string(),
+            "pattern_only".to_string(),
+            "shared".to_string(),
+        ])),
+        ingest(None),
+    ]
+    .into_iter()
+    .flat_map(|edit| [Op::Facts(edit), query(visible.clone())])
+    .collect();
+    Scenario::cold(initial, visible, ops)
 }

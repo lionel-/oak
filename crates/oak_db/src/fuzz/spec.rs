@@ -1,5 +1,6 @@
 //! Keeps failure reports independent of Salsa identities.
 
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use oak_semantic::fuzz::Program;
@@ -68,6 +69,9 @@ pub(crate) struct PackageSpec {
     /// direct `R/` child; omitted entries become standalone scripts.
     #[serde(default)]
     pub(crate) collate: Option<Vec<String>>,
+    /// Rendered as `exportPattern()` directives, after `export()`.
+    #[serde(default)]
+    pub(crate) export_patterns: Vec<String>,
 }
 
 impl PackageSpec {
@@ -86,6 +90,10 @@ impl PackageSpec {
         let mut out = String::new();
         for export in &self.exports {
             let _ = writeln!(out, "export({export})");
+        }
+        for pattern in &self.export_patterns {
+            let escaped = pattern.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(out, "exportPattern(\"{escaped}\")");
         }
         for reexport in &self.reexports {
             let _ = writeln!(out, "importFrom({}, {})", reexport.from, reexport.name);
@@ -114,6 +122,123 @@ pub(crate) struct WorkspaceSpec {
     pub(crate) packages: Vec<PackageSpec>,
     /// Indexed by [`FileId`]. Order is script order or package collation order.
     pub(crate) files: Vec<FileSpec>,
+    #[serde(default)]
+    pub(crate) facts: FactsSpec,
+}
+
+/// Host-supplied package facts, written with the inputs `oak_scan`'s
+/// `set_package_facts()`, `record_package_facts_failure()` and
+/// `set_facts_may_be_computed()` write.
+///
+/// `Package::description_revision()` is always zero in the fuzz model, so a
+/// revision field either matches the current revision or is unset. That
+/// leaves an installed package pending while `may_be_computed` is true and
+/// neither ingestion nor failure has been recorded.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FactsSpec {
+    /// `PackageJobs::facts_may_be_computed()`.
+    #[serde(default)]
+    pub(crate) may_be_computed: bool,
+    /// Keyed by the name of an installed package or a [`PackageKind::Library`]
+    /// package, the packages a host computes facts for. A package without an
+    /// entry has [`PackageFacts::default()`].
+    #[serde(default)]
+    pub(crate) packages: BTreeMap<String, PackageFacts>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PackageFacts {
+    /// `Package::export_names()`: `None` unknown, `Some` the complete list.
+    #[serde(default)]
+    pub(crate) export_names: Option<Vec<String>>,
+    /// Whether `Package::facts_revision()` is the current revision.
+    #[serde(default)]
+    pub(crate) ingested: bool,
+    /// Whether `Package::facts_failed_revision()` is the current revision.
+    #[serde(default)]
+    pub(crate) failed: bool,
+}
+
+/// One host write to [`FactsSpec`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum FactsEdit {
+    /// `set_package_facts()`: replaces the export names and records facts as
+    /// ingested at the current revision.
+    Ingest {
+        package: String,
+        export_names: Option<Vec<String>>,
+    },
+    /// `record_package_facts_failure()` at the current revision. Earlier names
+    /// and ingestion stay recorded, as in `oak_scan`.
+    Fail { package: String },
+    /// `set_facts_may_be_computed()`.
+    Jobs(bool),
+}
+
+impl FactsSpec {
+    pub(super) fn apply(&mut self, edit: &FactsEdit) {
+        match edit {
+            FactsEdit::Ingest {
+                package,
+                export_names,
+            } => {
+                let facts = self.packages.entry(package.clone()).or_default();
+                facts.export_names = export_names.clone();
+                facts.ingested = true;
+            },
+            FactsEdit::Fail { package } => {
+                self.packages.entry(package.clone()).or_default().failed = true;
+            },
+            FactsEdit::Jobs(value) => self.may_be_computed = *value,
+        }
+    }
+
+    fn render(&self, out: &mut String) {
+        if self.may_be_computed {
+            let _ = writeln!(out, "  facts may be computed");
+        }
+        for (name, facts) in &self.packages {
+            let _ = writeln!(out, "  facts {name}: {}", facts.render());
+        }
+    }
+}
+
+impl PackageFacts {
+    fn render(&self) -> String {
+        let names = match &self.export_names {
+            Some(names) => format!("exports {names:?}"),
+            None => "exports unknown".to_string(),
+        };
+        format!(
+            "{names}, ingested {}, failed {}",
+            self.ingested, self.failed
+        )
+    }
+}
+
+impl FactsEdit {
+    /// The package written, `None` for the job capability.
+    pub(super) fn package(&self) -> Option<&str> {
+        match self {
+            FactsEdit::Ingest { package, .. } | FactsEdit::Fail { package } => Some(package),
+            FactsEdit::Jobs(_) => None,
+        }
+    }
+
+    pub(super) fn render(&self) -> String {
+        match self {
+            FactsEdit::Ingest {
+                package,
+                export_names: Some(names),
+            } => format!("facts ingest {package} {names:?}"),
+            FactsEdit::Ingest {
+                package,
+                export_names: None,
+            } => format!("facts ingest {package} unknown"),
+            FactsEdit::Fail { package } => format!("facts fail {package}"),
+            FactsEdit::Jobs(value) => format!("facts jobs {value}"),
+        }
+    }
 }
 
 /// Uses `classify_in_package()` so the fuzz model assigns package files to the
@@ -146,6 +271,22 @@ impl WorkspaceSpec {
         (0..self.files.len()).map(FileId)
     }
 
+    /// Whether a host computes facts for the package named `name`: an
+    /// installed package or a [`PackageKind::Library`] package.
+    pub(super) fn is_facts_target(&self, name: &str) -> bool {
+        self.facts_targets().any(|target| target == name)
+    }
+
+    /// Names of [`Self::is_facts_target()`] packages, installed ones first.
+    pub(super) fn facts_targets(&self) -> impl Iterator<Item = &str> {
+        let library = self
+            .packages
+            .iter()
+            .filter(|package| package.kind == PackageKind::Library)
+            .map(|package| package.name.as_str());
+        self.installed.iter().map(String::as_str).chain(library)
+    }
+
     pub(super) fn root_path(&self, owner: Owner) -> String {
         match owner {
             Owner::Script => SCRIPT_ROOT.to_string(),
@@ -168,6 +309,7 @@ impl WorkspaceSpec {
                 let _ = writeln!(out, "      | {line}");
             }
         }
+        self.facts.render(&mut out);
         for id in self.ids() {
             let _ = writeln!(out, "  [{}] {}", id.0, self.absolute_path(id));
             for line in self.file(id).program.render().text.lines() {

@@ -33,17 +33,21 @@ use crate::fuzz::build::shadow;
 use crate::fuzz::build::source;
 use crate::fuzz::choose::binding_name;
 use crate::fuzz::choose::cold_entries;
+use crate::fuzz::choose::facts_outcome;
 use crate::fuzz::choose::observing_query;
 use crate::fuzz::choose::random_query;
 use crate::fuzz::choose::Shape;
+use crate::fuzz::choose::EXPORT_PATTERNS;
 use crate::fuzz::scenario::Edit;
 use crate::fuzz::scenario::Op;
 use crate::fuzz::scenario::Query;
 use crate::fuzz::scenario::Scenario;
+use crate::fuzz::scenario::Site;
 use crate::fuzz::spec::FileId;
 use crate::fuzz::spec::FileSpec;
 use crate::fuzz::spec::Owner;
 use crate::fuzz::spec::PackageId;
+use crate::fuzz::spec::PackageKind;
 use crate::fuzz::spec::PackageSpec;
 use crate::fuzz::spec::WorkspaceSpec;
 
@@ -84,8 +88,30 @@ pub(crate) fn seed_corpus(seed: u64) -> Vec<Scenario> {
             testthat_shape(seed, index),
             &mut rng,
         );
-        let initial = draft.spec();
-        let ops = draft.history(&mut rng);
+        let mut initial = draft.spec();
+        let facts_target = draft
+            .packages
+            .iter()
+            .find(|package| {
+                package.kind == PackageKind::Library && !package.export_patterns.is_empty()
+            })
+            .map(|package| package.name.as_str())
+            .unwrap_or("base");
+        let facts = rng
+            .random_bool(0.4)
+            .then(|| facts_outcome(&mut rng, &initial, facts_target));
+        if rng.random_bool(0.3) {
+            initial.facts.may_be_computed = true;
+        }
+        let mut ops = draft.history(&mut rng, usize::from(facts.is_some()) * 3);
+        if let Some(facts) = facts {
+            let visible = Query::VisibleNamesAt(FileId(0), Site::Eof);
+            ops.extend([
+                Op::Query(visible.clone()),
+                Op::Facts(facts),
+                Op::Query(visible),
+            ]);
+        }
 
         // File 0 participates in every non-isolated motif; additional files
         // can be disconnected. Demand its index before any history edits.
@@ -356,7 +382,15 @@ impl Draft {
             });
         }
 
-        let (workspace_package, reexport_libs) = reexport_layer(rng, layer, &mut parts);
+        let (workspace_package, mut reexport_libs) = reexport_layer(rng, layer, &mut parts);
+        if let Some(library) = reexport_libs.first_mut() {
+            if rng.random_bool(0.5) {
+                library
+                    .export_patterns
+                    .push(pick(rng, EXPORT_PATTERNS).to_string());
+                parts[0].attaches.push(library.name.clone());
+            }
+        }
         let mut packages = Vec::new();
         match owner {
             Owner::Package(_) => {
@@ -441,10 +475,11 @@ impl Draft {
                     program: file.program.clone(),
                 })
                 .collect(),
+            facts: Default::default(),
         }
     }
 
-    fn history(&mut self, rng: &mut StdRng) -> Vec<Op> {
+    fn history(&mut self, rng: &mut StdRng, reserved_facts: usize) -> Vec<Op> {
         let mut ops = Vec::new();
         // Edits change programs, never the file or package lists the queries
         // draw from, so one shape serves the whole history.
@@ -459,7 +494,7 @@ impl Draft {
             0
         };
         for _ in 0..rng.random_range(1..=3) {
-            if ops.len() + MAX_ROUND_OPS + reserved > MAX_OPS {
+            if ops.len() + MAX_ROUND_OPS + reserved + reserved_facts > MAX_OPS {
                 break;
             }
 

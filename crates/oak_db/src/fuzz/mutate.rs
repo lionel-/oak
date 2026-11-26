@@ -49,6 +49,8 @@ use self::workspace::add_file;
 use self::workspace::add_package;
 use self::workspace::add_reexport_edge;
 use self::workspace::available_package_names;
+use self::workspace::export_pattern_slots;
+use self::workspace::new_export_patterns;
 use self::workspace::packages_with_export_room;
 use self::workspace::packages_with_exports;
 use self::workspace::packages_with_reexport_room;
@@ -117,13 +119,16 @@ enum Step {
     RemoveExport,
     AddPackage,
     RemovePackage,
+    AddExportPattern,
+    RemoveExportPattern,
+    RemoveInitialFacts,
 }
 
 // `mutatis` assigns candidate indices in registration order, so reordering this
 // list changes seeded mutation sequences. The order keeps related mutations
 // adjacent rather than encoding priority. Each applicable step is registered
 // once, so all applicable steps have equal weight.
-const STEPS: [Step; 25] = [
+const STEPS: [Step; 28] = [
     Step::AddSourceEdge,
     Step::RedirectSourceEdge,
     Step::RemoveSourceEdge,
@@ -149,6 +154,9 @@ const STEPS: [Step; 25] = [
     Step::RemoveExport,
     Step::AddPackage,
     Step::RemovePackage,
+    Step::AddExportPattern,
+    Step::RemoveExportPattern,
+    Step::RemoveInitialFacts,
 ];
 
 impl Step {
@@ -164,7 +172,9 @@ impl Step {
                 Step::RemoveOp |
                 Step::RemoveReexportEdge |
                 Step::RemoveExport |
-                Step::RemovePackage
+                Step::RemovePackage |
+                Step::RemoveExportPattern |
+                Step::RemoveInitialFacts
         )
     }
 
@@ -204,6 +214,9 @@ impl Step {
                     !available_package_names(scenario).is_empty()
             },
             Step::RemovePackage => !removable_packages(scenario).is_empty(),
+            Step::AddExportPattern => !new_export_patterns(scenario).is_empty(),
+            Step::RemoveExportPattern => !export_pattern_slots(scenario).is_empty(),
+            Step::RemoveInitialFacts => !scenario.initial.facts.packages.is_empty(),
         }
     }
 
@@ -240,6 +253,26 @@ impl Step {
             Step::RemoveExport => remove_export(rng, scenario),
             Step::AddPackage => add_package(rng, scenario),
             Step::RemovePackage => remove_package(rng, scenario),
+            Step::AddExportPattern => {
+                if let Some((package, pattern)) = pick(rng, new_export_patterns(scenario)) {
+                    scenario.initial.packages[package]
+                        .export_patterns
+                        .push(pattern.to_string());
+                }
+            },
+            Step::RemoveExportPattern => {
+                if let Some((package, slot)) = pick(rng, export_pattern_slots(scenario)) {
+                    scenario.initial.packages[package]
+                        .export_patterns
+                        .remove(slot);
+                }
+            },
+            Step::RemoveInitialFacts => {
+                let entries = &mut scenario.initial.facts.packages;
+                if let Some(name) = entries.keys().nth(rng.index(entries.len())).cloned() {
+                    entries.remove(&name);
+                }
+            },
         }
     }
 }

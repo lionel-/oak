@@ -4,6 +4,7 @@ use std::path::Path;
 
 use anyhow::anyhow;
 use oak_package_metadata::namespace::Namespace;
+use regex::Regex;
 
 use super::Op;
 use super::Scenario;
@@ -70,7 +71,13 @@ impl Scenario {
             }
         }
 
-        let mut names: Vec<&str> = self.initial.installed.iter().map(String::as_str).collect();
+        let mut names = Vec::new();
+        for name in &self.initial.installed {
+            if names.contains(&name.as_str()) {
+                return Err(anyhow!("package name {name:?} is used more than once"));
+            }
+            names.push(name.as_str());
+        }
         for package in &self.initial.packages {
             if package.name == "base" {
                 return Err(anyhow!("package cannot be named \"base\""));
@@ -83,6 +90,30 @@ impl Scenario {
             }
             names.push(&package.name);
             validate_namespace(package)?;
+        }
+
+        for (name, facts) in &self.initial.facts.packages {
+            if !self.initial.is_facts_target(name) {
+                return Err(anyhow!(
+                    "initial facts target {name:?}, not a library package"
+                ));
+            }
+            if facts.export_names.is_some() && !facts.ingested {
+                return Err(anyhow!(
+                    "initial export names for {name:?} require ingested facts"
+                ));
+            }
+        }
+        for (index, op) in self.ops.iter().enumerate() {
+            if let Op::Facts(edit) = op {
+                if let Some(name) = edit.package() {
+                    if !self.initial.is_facts_target(name) {
+                        return Err(anyhow!(
+                            "op {index} facts target {name:?}, not a library package"
+                        ));
+                    }
+                }
+            }
         }
 
         Ok(())
@@ -109,6 +140,15 @@ fn validate_namespace(package: &PackageSpec) -> anyhow::Result<()> {
         reexported.push(&reexport.name);
     }
 
+    for pattern in &package.export_patterns {
+        if pattern.chars().any(char::is_control) || Regex::new(pattern).is_err() {
+            return Err(anyhow!(
+                "package {} has invalid export pattern {pattern:?}",
+                package.name
+            ));
+        }
+    }
+
     let namespace = match Namespace::parse(&package.namespace_text()) {
         Ok(namespace) => namespace,
         Err(err) => {
@@ -119,6 +159,12 @@ fn validate_namespace(package: &PackageSpec) -> anyhow::Result<()> {
         },
     };
 
+    if namespace.export_patterns != package.export_patterns {
+        return Err(anyhow!(
+            "package {} loses export patterns when parsing its NAMESPACE",
+            package.name
+        ));
+    }
     for export in &package.exports {
         if !namespace.exports.contains_str(export) {
             return Err(anyhow!(

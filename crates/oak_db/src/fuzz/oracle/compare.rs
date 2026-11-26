@@ -1,4 +1,4 @@
-//! Compares each scheduled resolution result with a freshly materialized database.
+//! Compares each scheduled observed result with a freshly materialized database.
 //!
 //! Compare only the prefix before either execution recovers. Salsa memoizes a cycle fallback, so later checkpoints can reuse it without another recovery handler firing. The first recovery therefore disables comparison for the rest of the scenario, while panic and hang checks continue.
 //!
@@ -10,6 +10,7 @@ use std::ops::Range;
 
 use crate::fuzz::oracle::observe::observe;
 use crate::fuzz::oracle::observe::Observation;
+use crate::fuzz::run::Answer;
 use crate::fuzz::run::Checkpoint;
 use crate::fuzz::run::Observe;
 use crate::fuzz::run::Observed;
@@ -20,14 +21,14 @@ use crate::fuzz::scenario::Scenario;
 use crate::fuzz::spec::WorkspaceSpec;
 use crate::recovery;
 use crate::Db;
-use crate::Definition;
 
-/// Resolution checkpoint outcomes from a campaign run. Comparisons and skips are disjoint and account for every reached checkpoint.
+/// Observed checkpoint outcomes from a campaign run. Comparisons and skips are disjoint and account for every reached checkpoint.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Counts {
     pub(crate) resolve: Variant,
     pub(crate) resolve_at: Variant,
     pub(crate) package_resolve: Variant,
+    pub(crate) visible_names_at: Variant,
     /// Comparisons after an edit, where incremental evaluation can differ from a fresh database.
     pub(crate) compared_after_edit: usize,
     pub(crate) skipped_historical: usize,
@@ -43,17 +44,24 @@ pub(crate) struct Variant {
 
 impl Counts {
     pub(crate) fn reached_total(&self) -> usize {
-        self.resolve.reached + self.resolve_at.reached + self.package_resolve.reached
+        self.resolve.reached +
+            self.resolve_at.reached +
+            self.package_resolve.reached +
+            self.visible_names_at.reached
     }
 
     pub(crate) fn compared_total(&self) -> usize {
-        self.resolve.compared + self.resolve_at.compared + self.package_resolve.compared
+        self.resolve.compared +
+            self.resolve_at.compared +
+            self.package_resolve.compared +
+            self.visible_names_at.compared
     }
 
     pub(crate) fn add(&mut self, other: &Counts) {
         self.resolve.add(&other.resolve);
         self.resolve_at.add(&other.resolve_at);
         self.package_resolve.add(&other.package_resolve);
+        self.visible_names_at.add(&other.visible_names_at);
         self.compared_after_edit += other.compared_after_edit;
         self.skipped_historical += other.skipped_historical;
         self.skipped_reference += other.skipped_reference;
@@ -64,7 +72,8 @@ impl Counts {
             Query::Resolve(..) => Some(&mut self.resolve),
             Query::ResolveAt(..) => Some(&mut self.resolve_at),
             Query::PackageResolve(..) => Some(&mut self.package_resolve),
-            // Only resolution variants call `Observe::resolved()`.
+            Query::VisibleNamesAt(..) => Some(&mut self.visible_names_at),
+            // Other variants do not call `Observe::answered()`.
             _ => None,
         }
     }
@@ -92,8 +101,8 @@ impl Mismatch {
             "{} at {}\n  historical: {:?}\n  reference:  {:?}",
             self.query.render(),
             self.checkpoint.render(),
-            self.historical.resolved,
-            self.reference.resolved,
+            self.historical,
+            self.reference,
         )
     }
 }
@@ -126,7 +135,7 @@ impl Reference for Fresh {
 
         let observation = match collect.observation {
             Some(observation) => observation,
-            // The identical query variant must invoke `Collect::resolved()`.
+            // The identical query variant must invoke `Collect::answered()`.
             None => panic!("harness bug: reference did not observe {}", query.render()),
         };
         (observation, (start < end).then_some(start..end))
@@ -142,7 +151,7 @@ impl Reference for EmptyReference {
         _spec: &WorkspaceSpec,
         _query: &Query,
     ) -> (Observation, Option<Range<usize>>) {
-        (Observation { resolved: vec![] }, None)
+        (Observation::Definitions(vec![]), None)
     }
 }
 
@@ -153,14 +162,14 @@ pub(crate) struct Collect {
 }
 
 impl Observe for Collect {
-    fn resolved(
+    fn answered(
         &mut self,
         db: &dyn Db,
         _spec: &WorkspaceSpec,
         _query: &Query,
-        definitions: &[Definition<'_>],
+        answer: Answer<'_>,
     ) -> Observed {
-        self.observation = Some(observe(db, definitions));
+        self.observation = Some(observe(db, answer));
         Observed::proceed(None)
     }
 }
@@ -217,7 +226,7 @@ impl<'scenario, R: Reference> Compare<'scenario, R> {
 }
 
 impl<R: Reference> Observe for Compare<'_, R> {
-    /// Attribute recovery after the last resolution checkpoint, which no later `resolved()` call can observe.
+    /// Attribute recovery after the last observed checkpoint, which no later `answered()` call can observe.
     fn finished(&mut self) {
         self.account_historical();
     }
@@ -225,27 +234,30 @@ impl<R: Reference> Observe for Compare<'_, R> {
     fn entering(&mut self, checkpoint: Checkpoint) {
         self.checkpoint = checkpoint;
 
-        // Edits run after `entering()` and never call `resolved()`, so their next resolution checkpoint is the first post-edit comparison.
+        // Edits run after `entering()` and never call `answered()`, so their next observed checkpoint is the first post-edit comparison.
         if let Checkpoint::Op(index) = checkpoint {
-            if matches!(self.scenario.ops.get(index), Some(Op::Edit(_))) {
+            if matches!(
+                self.scenario.ops.get(index),
+                Some(Op::Edit(_) | Op::Facts(_))
+            ) {
                 self.edited = true;
             }
         }
     }
 
-    fn resolved(
+    fn answered(
         &mut self,
         db: &dyn Db,
         spec: &WorkspaceSpec,
         query: &Query,
-        definitions: &[Definition<'_>],
+        answer: Answer<'_>,
     ) -> Observed {
         if let Some(variant) = self.counts.variant(query) {
             variant.reached += 1;
         }
 
         // Capture the historical result before reference work can affect recovery state.
-        let historical = observe(db, definitions);
+        let historical = observe(db, answer);
 
         self.account_historical();
         if self.historical_recovered {

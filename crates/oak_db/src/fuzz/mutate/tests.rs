@@ -53,6 +53,7 @@ use crate::fuzz::scenario::Op;
 use crate::fuzz::scenario::Query;
 use crate::fuzz::scenario::Scenario;
 use crate::fuzz::seed_corpus;
+use crate::fuzz::spec::FactsEdit;
 use crate::fuzz::spec::FileId;
 use crate::fuzz::spec::FileSpec;
 use crate::fuzz::spec::Owner;
@@ -204,6 +205,7 @@ fn test_package_and_file_mutations_rebuild_workspace_ownership() {
 fn test_every_shrink_step_makes_progress() {
     let mut rng = StdRng::seed_from_u64(0);
     let mut corpus = seed_corpus(0);
+    corpus.push(corpus::scenario("export_name_facts_change_visible_names"));
     corpus.push(scenario_with(vec![function_def("outer", vec![
         function_def("inner", vec![binding("value")]),
     ])]));
@@ -230,12 +232,15 @@ fn complexity(scenario: &Scenario) -> (usize, usize) {
     let count = scenario.initial.files.len() +
         scenario.initial.packages.len() +
         scenario.ops.len() +
+        scenario.initial.facts.packages.len() +
         slots.len() +
         scenario
             .initial
             .packages
             .iter()
-            .map(|package| package.exports.len() + package.reexports.len())
+            .map(|package| {
+                package.exports.len() + package.reexports.len() + package.export_patterns.len()
+            })
             .sum::<usize>();
     (count, slots.iter().map(|slot| slot.path.len()).sum())
 }
@@ -306,6 +311,7 @@ fn script_layout() -> WorkspaceSpec {
             file_spec(Owner::Script, "b.R"),
             file_spec(Owner::Script, "sub/c.R"),
         ],
+        facts: Default::default(),
     }
 }
 
@@ -318,6 +324,7 @@ fn package_layout() -> WorkspaceSpec {
             exports: Vec::new(),
             reexports: Vec::new(),
             collate: None,
+            export_patterns: Vec::new(),
         }],
 
         files: vec![
@@ -325,6 +332,7 @@ fn package_layout() -> WorkspaceSpec {
             file_spec(Owner::Package(PackageId(0)), "R/b.R"),
             file_spec(Owner::Package(PackageId(0)), "inst/sub/c.R"),
         ],
+        facts: Default::default(),
     }
 }
 
@@ -775,4 +783,39 @@ fn test_rename_reaches_a_replacement_program() {
         .render()
         .text
     );
+}
+
+#[test]
+fn test_removing_a_package_removes_only_its_facts() -> anyhow::Result<()> {
+    let mut scenario = corpus::scenario("export_name_facts_change_visible_names");
+    scenario.initial.facts.apply(&FactsEdit::Ingest {
+        package: "patternpkg".to_string(),
+        export_names: Some(vec!["shared".to_string()]),
+    });
+    assert!(Step::RemovePackage.applies(&scenario));
+    Step::RemovePackage.apply(&mut FixedChoice(0), &mut scenario);
+    scenario.validate()?;
+
+    assert!(scenario.initial.packages.is_empty());
+    let initial_targets: Vec<&str> = scenario
+        .initial
+        .facts
+        .packages
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(initial_targets, ["base"]);
+    let edits: Vec<&FactsEdit> = scenario
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Facts(edit) => Some(edit),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(edits, [&FactsEdit::Jobs(true), &FactsEdit::Ingest {
+        package: "coveragepkg".to_string(),
+        export_names: None,
+    }]);
+    Ok(())
 }

@@ -75,6 +75,7 @@ pub(super) fn empty_package(name: &str) -> PackageSpec {
         exports: Vec::new(),
         reexports: Vec::new(),
         collate: None,
+        export_patterns: Vec::new(),
     }
 }
 
@@ -99,6 +100,7 @@ pub(super) fn reexport_layer(
             from: REEXPORT_LIBS[1].to_string(),
         }],
         collate: None,
+        export_patterns: Vec::new(),
     };
     let mut lib1 = PackageSpec {
         name: REEXPORT_LIBS[1].to_string(),
@@ -106,6 +108,7 @@ pub(super) fn reexport_layer(
         exports: vec![name.clone()],
         reexports: Vec::new(),
         collate: None,
+        export_patterns: Vec::new(),
     };
 
     let workspace_package = match layer {

@@ -2,11 +2,13 @@
 
 use rand::rngs::StdRng;
 use rand::RngExt;
+use regex::RegexSet;
 
 use crate::file_imports::CollationView;
 use crate::fuzz::budgets::MAX_FILES;
 use crate::fuzz::scenario::Query;
 use crate::fuzz::scenario::Site;
+use crate::fuzz::spec::FactsEdit;
 use crate::fuzz::spec::FileId;
 use crate::fuzz::spec::PackageId;
 use crate::fuzz::spec::WorkspaceSpec;
@@ -58,6 +60,57 @@ pub(super) fn name_vocabulary() -> Vec<String> {
         .collect()
 }
 
+/// A broad blocker plus narrower patterns that overlap the generated names.
+pub(super) const EXPORT_PATTERNS: &[&str] = &["^[[:alpha:]]", "^exp_", "^val_"];
+
+pub(super) fn random_facts_edit(rng: &mut impl Choose, spec: &WorkspaceSpec) -> FactsEdit {
+    let targets: Vec<_> = spec.facts_targets().collect();
+    if targets.is_empty() || rng.odds(20) {
+        return FactsEdit::Jobs(rng.odds(50));
+    }
+    let target = targets[rng.index(targets.len())];
+    facts_outcome(rng, spec, target)
+}
+
+/// Packages without a names request still receive coverage or a batch failure.
+pub(super) fn facts_outcome(rng: &mut impl Choose, spec: &WorkspaceSpec, name: &str) -> FactsEdit {
+    let package = name.to_string();
+    if rng.odds(25) {
+        return FactsEdit::Fail { package };
+    }
+    let patterns = spec
+        .packages
+        .iter()
+        .find(|candidate| candidate.name == name && !candidate.export_patterns.is_empty());
+    let export_names = if (name == "base" || patterns.is_some()) && rng.odds(75) {
+        let mut names = patterns.map_or_else(Vec::new, |candidate| candidate.exports.clone());
+        if rng.odds(75) {
+            // Allow duplicate, unsorted results so the production setter
+            // exercises its normalization path.
+            let mut vocabulary = name_vocabulary();
+            if let Some(candidate) = patterns {
+                if let Ok(set) = RegexSet::new(&candidate.export_patterns) {
+                    vocabulary.retain(|name| set.is_match(name));
+                }
+            }
+            for _ in 0..if vocabulary.is_empty() {
+                0
+            } else {
+                1 + rng.index(3)
+            } {
+                names.push(vocabulary[rng.index(vocabulary.len())].clone());
+            }
+        }
+        Some(names)
+    } else {
+        None
+    };
+    FactsEdit::Ingest {
+        package,
+        export_names,
+    }
+}
+
 /// Includes declared export names so queries can pass the export gate and
 /// follow re-export chains.
 pub(super) struct Shape {
@@ -71,7 +124,15 @@ impl Shape {
         let mut exports: Vec<String> = spec
             .packages
             .iter()
-            .flat_map(|package| package.exports.iter().cloned())
+            .flat_map(|package| &package.exports)
+            .chain(
+                spec.facts
+                    .packages
+                    .values()
+                    .filter_map(|facts| facts.export_names.as_ref())
+                    .flatten(),
+            )
+            .cloned()
             .collect();
         exports.sort();
         exports.dedup();

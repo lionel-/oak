@@ -1,4 +1,4 @@
-//! Projects resolution results onto owned values that can cross database
+//! Projects query results onto owned values that can cross database
 //! boundaries.
 //!
 //! Salsa identities are database-local, so the incremental and fresh results
@@ -14,16 +14,41 @@ use biome_rowan::AstPtr;
 use biome_rowan::TextRange;
 use oak_semantic::semantic_index::DefinitionKind;
 
+use crate::fuzz::run::Answer;
 use crate::test_path::path_name;
+use crate::BindingKind;
 use crate::Db;
 use crate::Definition;
+use crate::VisibleBinding;
 
-/// Preserve resolution order and duplicates: one name can resolve to several
-/// definitions, and `File::resolve()` specifies the last element as R's chosen
-/// binding.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Observation {
-    pub(crate) resolved: Vec<Resolved>,
+pub(crate) enum Observation {
+    /// Preserve order and duplicates: `File::resolve()` places R's chosen
+    /// binding last.
+    Definitions(Vec<Resolved>),
+    VisibleNames {
+        entries: Vec<ObservedName>,
+        incomplete: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ObservedName {
+    pub(crate) name: String,
+    pub(crate) bindings: Vec<ObservedBinding>,
+    pub(crate) export_blocked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ObservedBinding {
+    Definition {
+        definition: Resolved,
+        kind: BindingKind,
+    },
+    PackageExport {
+        description_path: String,
+        kind: BindingKind,
+    },
 }
 
 /// Retains ranges to distinguish same-name bindings of the same kind in one
@@ -56,13 +81,50 @@ pub(crate) struct Forward {
     pub(crate) name: String,
 }
 
-pub(crate) fn observe<'db>(db: &'db dyn Db, definitions: &[Definition<'db>]) -> Observation {
-    Observation {
-        resolved: definitions
-            .iter()
-            .map(|definition| resolved(db, *definition))
-            .collect(),
+pub(crate) fn observe<'db>(db: &'db dyn Db, answer: Answer<'db>) -> Observation {
+    match answer {
+        Answer::Definitions(definitions) => {
+            Observation::Definitions(observe_definitions(db, definitions))
+        },
+        Answer::VisibleNames(names) => Observation::VisibleNames {
+            entries: names
+                .entries
+                .iter()
+                .map(|entry| ObservedName {
+                    name: entry.name.text(db).to_string(),
+                    bindings: entry
+                        .bindings
+                        .iter()
+                        .map(|binding| match *binding {
+                            VisibleBinding::Definition { definition, kind } => {
+                                ObservedBinding::Definition {
+                                    definition: resolved(db, definition),
+                                    kind,
+                                }
+                            },
+                            // The path distinguishes two installs of the same name
+                            // without querying either package's metadata.
+                            VisibleBinding::PackageExport { package, kind } => {
+                                ObservedBinding::PackageExport {
+                                    description_path: path_name(package.description_path(db)),
+                                    kind,
+                                }
+                            },
+                        })
+                        .collect(),
+                    export_blocked: entry.export_blocked,
+                })
+                .collect(),
+            incomplete: names.incomplete,
+        },
     }
+}
+
+pub(crate) fn observe_definitions<'db>(
+    db: &'db dyn Db,
+    definitions: &[Definition<'db>],
+) -> Vec<Resolved> {
+    definitions.iter().map(|def| resolved(db, *def)).collect()
 }
 
 fn resolved<'db>(db: &'db dyn Db, definition: Definition<'db>) -> Resolved {
