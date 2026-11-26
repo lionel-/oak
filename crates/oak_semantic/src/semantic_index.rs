@@ -84,6 +84,7 @@ pub struct SemanticIndex {
     // Cross-file call sites recorded during indexing, such as `library()`
     // attachments or `source()` injections.
     semantic_calls: Vec<SemanticCall>,
+    has_dynamic_attach: bool,
 
     // Imported callees whose resolution influenced effect recognition or
     // static evaluation, including lookups that found no applicable handler.
@@ -244,6 +245,7 @@ impl SemanticIndex {
             SmallVec<[(ScopeId, EnclosingSnapshotId); 1]>,
         >,
         semantic_calls: Vec<SemanticCall>,
+        has_dynamic_attach: bool,
         callee_dependencies: Vec<CalleeDependency>,
         namespace_accesses: Vec<NamespaceAccess>,
         diagnostics: Vec<SemanticDiagnostic>,
@@ -260,6 +262,7 @@ impl SemanticIndex {
             use_def_maps,
             enclosing_snapshots,
             semantic_calls,
+            has_dynamic_attach,
             callee_dependencies,
             namespace_accesses,
             diagnostics,
@@ -275,6 +278,11 @@ impl SemanticIndex {
     pub fn with_diagnostic(mut self, diagnostic: SemanticDiagnostic) -> Self {
         self.diagnostics.push(diagnostic);
         self
+    }
+
+    /// A recognized attach in this file has no definite static target.
+    pub fn has_dynamic_attach(&self) -> bool {
+        self.has_dynamic_attach
     }
 
     pub fn scope(&self, id: ScopeId) -> &Scope {

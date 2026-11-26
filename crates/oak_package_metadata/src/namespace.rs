@@ -28,6 +28,8 @@ pub struct Namespace {
     /// them requires the package's own bindings, which are unavailable until
     /// its sources are indexed. Consumers compile the patterns.
     pub export_patterns: Vec<String>,
+    /// Conditional imports are not part of the resolver's definite imports.
+    pub has_conditional_imports: bool,
     /// Symbols imported with `importFrom()`, with their source package.
     pub imports: Vec<Import>,
     /// Names of packages bulk-imported with `import()`
@@ -81,6 +83,7 @@ impl Namespace {
 
         let mut exports = Vec::new();
         let mut possible_exports = Vec::new();
+        let mut has_conditional_imports = false;
         let mut export_patterns = Vec::new();
         let mut imports = Vec::new();
         let mut package_imports = Vec::new();
@@ -90,7 +93,11 @@ impl Namespace {
                 continue;
             };
             if matches!(expression, AnyRExpression::RIfStatement(_)) {
-                collect_possible_exports(expression, &mut possible_exports);
+                collect_conditional_directives(
+                    expression,
+                    &mut possible_exports,
+                    &mut has_conditional_imports,
+                );
                 continue;
             }
             let AnyRExpression::RCall(call) = expression else {
@@ -135,6 +142,7 @@ impl Namespace {
 
         Ok(Namespace {
             imports,
+            has_conditional_imports,
             exports,
             possible_exports: SortedVec::from_vec(possible_exports),
             has_unexpanded_patterns: export_patterns.is_empty() &&
@@ -155,23 +163,27 @@ impl Namespace {
     }
 }
 
-fn collect_possible_exports(expression: AnyRExpression, out: &mut Vec<String>) {
+fn collect_conditional_directives(
+    expression: AnyRExpression,
+    out: &mut Vec<String>,
+    has_imports: &mut bool,
+) {
     match expression {
         AnyRExpression::RIfStatement(branch) => {
             if let Ok(then) = branch.consequence() {
-                collect_possible_exports(then, out);
+                collect_conditional_directives(then, out, has_imports);
             }
             if let Some(otherwise) = branch
                 .else_clause()
                 .and_then(|clause| clause.alternative().ok())
             {
-                collect_possible_exports(otherwise, out);
+                collect_conditional_directives(otherwise, out, has_imports);
             }
         },
         AnyRExpression::RBracedStatements(block) => {
             for statement in block.statements().iter() {
                 if let Some(expression) = statement.expression() {
-                    collect_possible_exports(expression, out);
+                    collect_conditional_directives(expression, out, has_imports);
                 }
             }
         },
@@ -179,6 +191,10 @@ fn collect_possible_exports(expression: AnyRExpression, out: &mut Vec<String>) {
             let Ok(AnyRExpression::RIdentifier(function)) = call.function() else {
                 return;
             };
+            *has_imports |= matches!(
+                function.name_text().as_str(),
+                "import" | "importFrom" | "importMethodsFrom" | "importClassesFrom"
+            );
             if matches!(function.name_text().as_str(), "export" | "exportMethods") {
                 if let Ok(args) = call.arguments() {
                     collect_arg_identifiers(args.items().iter(), out);

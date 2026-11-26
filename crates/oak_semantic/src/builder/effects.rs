@@ -14,6 +14,7 @@ use super::scan::ScanBindings;
 use super::SemanticIndexBuilder;
 use crate::effects;
 use crate::effects::AssignBinding;
+use crate::effects::AttachTarget;
 use crate::effects::CallContext;
 use crate::effects::CalleeImport;
 use crate::effects::CalleeOrigin;
@@ -56,6 +57,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
         let callee_imports = ctx.into_callee_imports();
         self.record_callee_imports(callee_imports);
+
+        let attach = attach.and_then(|target| match target {
+            AttachTarget::Known(name) => Some(name),
+            AttachTarget::Dynamic(fallback) => {
+                self.scan.has_dynamic_attach = true;
+                fallback
+            },
+        });
 
         Some(Effects {
             arguments,

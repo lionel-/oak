@@ -70,6 +70,14 @@ pub struct Effects {
     pub assign: Option<Vec<AssignBinding>>,
 }
 
+/// A recognized attach can lack a static target. Best-effort lookup keeps
+/// its quoted fallback for an unknown `character.only` flag; an absence
+/// check cannot rely on that fallback.
+pub enum AttachTarget {
+    Known(String),
+    Dynamic(Option<String>),
+}
+
 /// One name an assign call binds, with the syntax handles its consumers need.
 /// - The bound name feeds the symbol table.
 /// - `name_expr` anchors the goto target and carries a trimmed range that can
@@ -121,7 +129,7 @@ impl FunctionHandlers {
 #[derive(Debug, Clone, Copy)]
 pub struct EffectsHandlers {
     pub arguments: Option<&'static dyn EffectHandler<Output = ResolvedArgumentEffects>>,
-    pub attach: Option<&'static dyn EffectHandler<Output = String>>,
+    pub attach: Option<&'static dyn EffectHandler<Output = AttachTarget>>,
     pub source: Option<&'static dyn EffectHandler<Output = Vec<SourcePath>>>,
     pub assign: Option<&'static dyn AssignHandler>,
 }
@@ -492,16 +500,18 @@ fn match_arguments(call: &RCall, formals: Formals) -> Option<Vec<Option<usize>>>
 ///
 /// TODO: Decide whether to support partial matching or rely on linting it.
 fn match_named(arg: &RArgument, formals: Formals) -> Option<usize> {
-    let clause = arg.name_clause()?;
-    let name = clause.name().ok()?;
-    let name_text = match &name {
-        AnyRArgumentName::RIdentifier(ident) => ident.name_text(),
-        AnyRArgumentName::RStringValue(s) => s.inner_string_text().ok()?.to_string(),
-        _ => return None,
-    };
+    let name = argument_name(arg)?;
     formals
         .iter()
-        .position(|formal| *formal != "..." && *formal == name_text.as_str())
+        .position(|formal| *formal != "..." && *formal == name.as_str())
+}
+
+fn argument_name(arg: &RArgument) -> Option<String> {
+    match arg.name_clause()?.name().ok()? {
+        AnyRArgumentName::RIdentifier(ident) => Some(ident.name_text()),
+        AnyRArgumentName::RStringValue(s) => Some(s.inner_string_text().ok()?.to_string()),
+        _ => None,
+    }
 }
 
 /// A call's resolved argument effects: for each argument in call order, the

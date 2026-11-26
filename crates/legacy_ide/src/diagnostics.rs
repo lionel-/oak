@@ -1586,7 +1586,11 @@ mod tests {
     fn install_package(library: &Path, name: &str, exports: &[&str]) {
         let package = library.join(name);
         std::fs::create_dir(&package).unwrap();
-        std::fs::write(package.join("DESCRIPTION"), format!("Package: {name}\n")).unwrap();
+        std::fs::write(
+            package.join("DESCRIPTION"),
+            format!("Package: {name}\nVersion: 1.0\n"),
+        )
+        .unwrap();
         let namespace: String = exports
             .iter()
             .map(|export| format!("export({export})\n"))
@@ -1640,6 +1644,207 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(messages(code, &state), ["No symbol named 'typo' in scope."]);
+    }
+
+    fn standalone_with_base(library: &Path, names: &[&str]) -> TestState {
+        install_package(library, "base", &[]);
+        let mut state = standalone_state(library);
+        supply_base_names(&mut state, names);
+        state
+    }
+
+    fn supply_base_names(state: &mut TestState, names: &[&str]) {
+        let base = default_package(&state.db, "base").unwrap();
+        base.set_export_names(
+            &mut state.db,
+            Some(names.iter().copied().map(String::from).collect()),
+        );
+    }
+
+    #[test]
+    fn standalone_depends_shares_attach_visibility_and_gate() {
+        let library = TempDir::new().unwrap();
+        let lib = library.path();
+        install_package(lib, "lme4", &[]);
+        std::fs::write(
+            lib.join("lme4/DESCRIPTION"),
+            "Package: lme4\nVersion: 1.0\nDepends: R (>= 4.1), Matrix\n",
+        )
+        .unwrap();
+        let mut state = standalone_with_base(lib, &["library"]);
+        let code = "Matrix()\nlibrary(lme4)\nMatrix()\nf <- function() Matrix()\ntypo";
+        assert!(messages(code, &state).is_empty());
+        install_package(lib, "Matrix", &["Matrix"]);
+        state.db.set_library_paths(&[lib.to_owned()]);
+        supply_base_names(&mut state, &["library"]);
+        assert_eq!(messages(code, &state), [
+            "No symbol named 'Matrix' in scope.",
+            "No symbol named 'typo' in scope."
+        ]);
+    }
+
+    #[test]
+    fn standalone_tidy_attaches() {
+        for (suite, member, function) in [
+            ("tidyverse", "dplyr", "mutate"),
+            ("tidymodels", "recipes", "recipe"),
+        ] {
+            let library = TempDir::new().unwrap();
+            let lib = library.path();
+            install_package(lib, suite, &[]);
+            for name in super::implied_attach_names(suite, &[]).filter(|&name| name != member) {
+                install_package(lib, name, &[]);
+            }
+            let mut state = standalone_with_base(lib, &["library"]);
+            let code = format!("typo\nlibrary({suite})\n{function}(x)");
+            assert!(messages(&code, &state).is_empty());
+            install_package(lib, member, &[function]);
+            state.db.set_library_paths(&[lib.to_owned()]);
+            supply_base_names(&mut state, &["library"]);
+            assert_eq!(messages(&code, &state), [
+                "No symbol named 'typo' in scope."
+            ]);
+        }
+    }
+
+    #[test]
+    fn standalone_only_recognized_attaches_block_absence_checks() {
+        let library = TempDir::new().unwrap();
+        install_package(library.path(), "pacman", &["p_load"]);
+        let mut state = standalone_with_base(library.path(), &["library", "require", "lapply"]);
+        state.config.experimental = true;
+        for call in [
+            "for (p in pkgs) library(p, character.only = TRUE)",
+            "base::require(get_name(), character.only = TRUE)",
+            "library(pack = get_name(), character.only = TRUE)",
+            "library(pacman, character.only = flag)",
+            "library(pacman, char = TRUE)",
+        ] {
+            assert!(messages(&format!("typo\n{call}"), &state).is_empty());
+        }
+        assert_eq!(messages("typo\nlibrary(notinstalled)", &state), [
+            "Package `notinstalled` is not installed.\nLanguage analysis will be incomplete."
+        ]);
+        for call in [
+            "pacman::p_load(pkg)",
+            "lapply(pkgs, library, character.only = TRUE)",
+            "library <- function(x) x\nlibrary(p, character.only = TRUE)",
+            "library()",
+            "library(quietly = TRUE)",
+            "library(\"pacman\", character.only = flag)",
+            "library(\"pacman\", character.only = TRUE)",
+        ] {
+            assert_eq!(messages(&format!("typo\n{call}"), &state), [
+                "No symbol named 'typo' in scope."
+            ]);
+        }
+    }
+
+    #[test]
+    fn standalone_source_inherits_implied_attaches_and_forwards_dynamic_blocker() {
+        let library = TempDir::new().unwrap();
+        let lib = library.path();
+        install_package(lib, "parentpkg", &[]);
+        install_package(lib, "dep", &["visible"]);
+        std::fs::write(
+            lib.join("parentpkg/DESCRIPTION"),
+            "Package: parentpkg\nVersion: 1\nDepends: dep\n",
+        )
+        .unwrap();
+        let mut state = standalone_with_base(lib, &["library", "source"]);
+        let workspace = TempDir::new().unwrap();
+        let root = workspace.path();
+        let main = root.join("main.R");
+        let helper = root.join("helper.R");
+        std::fs::write(&main, "library(parentpkg)\nsource('helper.R')\ntypo").unwrap();
+        std::fs::write(&helper, "visible()\ntypo").unwrap();
+        set_workspace_paths(&mut state.db, &[root.to_owned()]);
+        assert_eq!(diagnostic_messages(&state, &helper), [
+            "No symbol named 'typo' in scope."
+        ]);
+        assert_eq!(diagnostic_messages(&state, &main), [
+            "No symbol named 'typo' in scope."
+        ]);
+        let path = FilePath::from_path_buf(helper).unwrap();
+        state
+            .db
+            .upsert_editor(path, "library(p, character.only = TRUE)".into());
+        assert!(diagnostic_messages(&state, &main).is_empty());
+    }
+
+    #[test]
+    fn standalone_optional_defaults_and_host_fixture() {
+        let library = TempDir::new().unwrap();
+        install_package(library.path(), "envfixture", &["known"]);
+        let code = "x <- 1\nmean(x)\nenvfixture::known\nunknown_name\n";
+        assert!(messages(code, &standalone_state(library.path())).is_empty()); // no base facts
+        let mut state = standalone_with_base(library.path(), &["mean"]);
+        let expected = ["No symbol named 'unknown_name' in scope."];
+        assert_eq!(messages(code, &state), expected);
+        // Installed after the scan, so stats isn't in the name index yet.
+        install_package(library.path(), "stats", &["median"]);
+        assert!(messages(code, &state).is_empty());
+        state.db.set_library_paths(&[library.path().to_owned()]);
+        supply_base_names(&mut state, &["mean"]);
+        assert_eq!(messages(&format!("{code}median(x)"), &state), expected);
+    }
+
+    #[test]
+    fn standalone_package_namespace_and_workspace_data() {
+        let library = TempDir::new().unwrap();
+        install_package(library.path(), "stats", &["median"]);
+        let workspace = TempDir::new().unwrap();
+        let root = workspace.path();
+        std::fs::write(
+            root.join("DESCRIPTION"),
+            "Package: localpkg\nVersion: 1.0\nLazyData: true\n",
+        )
+        .unwrap();
+        std::fs::create_dir(root.join("R")).unwrap();
+        let script = root.join("R/code.R");
+        std::fs::write(&script, "median(x)\nmydata\ntypo").unwrap();
+        let mut state = standalone_with_base(library.path(), &["library"]);
+        for namespace in [
+            None,
+            Some("import(missing)"),
+            Some("if (platform) { import(stats) }"),
+            Some("if (a) export(x) else if (b) importFrom(stats, median)"),
+            Some("export(local_fn)"),
+        ] {
+            if let Some(text) = namespace {
+                std::fs::write(root.join("NAMESPACE"), text).unwrap();
+            }
+            set_workspace_paths(&mut state.db, &[]);
+            set_workspace_paths(&mut state.db, &[root.to_owned()]);
+            let messages = diagnostic_messages(&state, &script);
+            if namespace == Some("export(local_fn)") {
+                assert_eq!(messages, [
+                    "No symbol named 'median' in scope.",
+                    "No symbol named 'mydata' in scope.",
+                    "No symbol named 'typo' in scope."
+                ]);
+            } else {
+                assert!(messages.is_empty());
+            }
+            if namespace.is_none() {
+                let file = state
+                    .db
+                    .file_by_path(&FilePath::from_path_buf(script.clone()).unwrap())
+                    .unwrap();
+                assert!(file
+                    .complete_package_scope(&state.db, |_, _, _| panic!(
+                        "absent workspace NAMESPACE is not an error"
+                    ))
+                    .is_none());
+            }
+        }
+        assert_eq!(messages("library(localpkg)\nlocal_fn()\ntypo", &state), [
+            "No symbol named 'typo' in scope."
+        ]);
+        std::fs::create_dir(root.join("data")).unwrap();
+        std::fs::write(root.join("data/mydata.rda"), []).unwrap();
+        assert!(diagnostic_messages(&state, &script).is_empty());
+        assert!(messages("library(localpkg)\nmydata\ntypo", &state).is_empty());
     }
 
     #[test]
@@ -2403,6 +2608,8 @@ mod tests {
         std::fs::write(&test_file, "package_fn()\ntests_fn()\n").unwrap();
         let package_library = TempDir::new().unwrap();
         install_package(package_library.path(), "dep", &["package_fn"]);
+        install_package(package_library.path(), "base", &[]);
+        install_package(package_library.path(), "testthat", &[]);
         let tests_library = TempDir::new().unwrap();
         install_package(tests_library.path(), "dep", &["tests_fn"]);
 
@@ -2413,6 +2620,10 @@ mod tests {
             &[package_library.path()],
             &[tests_library.path()],
         ]);
+        let base = db.workspace_environments().environments(&db)[1]
+            .package_by_name(&db, "base")
+            .unwrap();
+        base.set_export_names(&mut db, Some(vec![]));
         let state = TestState::with_db(db);
 
         assert_eq!(diagnostic_messages(&state, &test_file), vec![

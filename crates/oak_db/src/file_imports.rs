@@ -1073,24 +1073,10 @@ fn build_inherited_layers(
     source_site: File,
     view: CollationView,
 ) -> InheritedLayers {
-    let mut offsets = Vec::new();
-    let mut lazy = false;
-    if view == CollationView::Eager {
-        let index = source_site.semantic_index(db);
-        for site in source_site.source_sites(db) {
-            if site.target() != Some(file) {
-                continue;
-            }
-            if !index.scope_is_eager(site.scope()) {
-                lazy = true;
-            } else if offsets.last() != Some(&site.offset()) {
-                offsets.push(site.offset());
-            }
-        }
-    }
+    let (offsets, lazy) = sourcing_offsets(db, file, source_site, view);
     let direct = |positions: Option<&[TextSize]>| {
         let mut enclosing = Vec::new();
-        let attach_view = match positions {
+        match positions {
             Some(positions) => {
                 enclosing.extend(
                     loaded_before(db, source_site, file, positions)
@@ -1105,18 +1091,13 @@ fn build_inherited_layers(
                     },
                     None => ImportLayer::File(source_site),
                 });
-                AttachView::Eager(positions)
             },
             None => {
                 enclosing.push(ImportLayer::File(source_site));
-                match view {
-                    CollationView::Eager => AttachView::Anywhere,
-                    CollationView::Deferred => AttachView::Eof,
-                }
             },
         };
         let band = source_site
-            .own_attaches(db, attach_view)
+            .own_attaches(db, sourcing_attach_view(view, positions))
             .walk_after_tail(db);
         let complete = band.is_complete();
         let layers = SourceCallLayers {
@@ -1178,6 +1159,40 @@ fn build_inherited_layers(
         calls,
         shared_enclosing,
         shared_attaches,
+    }
+}
+
+/// Eager offsets and whether any lazy call can source the target. The
+/// membership check uses the same merged attach view as inherited lookup.
+fn sourcing_offsets(
+    db: &dyn Db,
+    file: File,
+    source_site: File,
+    view: CollationView,
+) -> (Vec<TextSize>, bool) {
+    let mut offsets = Vec::new();
+    let mut lazy = false;
+    if view == CollationView::Eager {
+        let index = source_site.semantic_index(db);
+        for site in source_site.source_sites(db) {
+            if site.target() != Some(file) {
+                continue;
+            }
+            if !index.scope_is_eager(site.scope()) {
+                lazy = true;
+            } else if offsets.last() != Some(&site.offset()) {
+                offsets.push(site.offset());
+            }
+        }
+    }
+    (offsets, lazy)
+}
+
+fn sourcing_attach_view(view: CollationView, positions: Option<&[TextSize]>) -> AttachView<'_> {
+    match positions {
+        Some(positions) => AttachView::Eager(positions),
+        None if view == CollationView::Deferred => AttachView::Eof,
+        None => AttachView::Anywhere,
     }
 }
 

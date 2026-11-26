@@ -467,12 +467,13 @@ impl Package {
     /// installed package's `NAMESPACE` eagerly would dominate the cost of
     /// scanning a library with hundreds of packages, so we defer it (#1265).
     ///
-    /// Only `base` normally lacks a `NAMESPACE`. A failed read must not
-    /// establish that a package exports nothing.
+    /// `base` normally has no `NAMESPACE`. A source checkout can omit it
+    /// too: installation would supply a default. Return `Ok(None)` there,
+    /// not a read failure or a known empty namespace.
     #[salsa::tracked(returns(ref))]
-    pub fn read_namespace(self, db: &dyn SourceDb) -> Result<Namespace, String> {
+    pub fn read_namespace(self, db: &dyn SourceDb) -> Result<Option<Namespace>, String> {
         if let Some(namespace) = self.namespace_override(db) {
-            return Ok(namespace.clone());
+            return Ok(Some(namespace.clone()));
         }
 
         // Depend on `namespace_revision()` so a bump forces a re-read
@@ -484,18 +485,29 @@ impl Package {
 
         match db.read_to_string(&namespace_path) {
             Ok(text) => Namespace::parse(&text)
+                .map(Some)
                 .map_err(|err| format!("Failed to parse `{namespace_path}`: {err}")),
             Err(err) if err.kind() == io::ErrorKind::NotFound && self.name(db) == "base" => {
-                Ok(Namespace::default())
+                Ok(Some(Namespace::default()))
+            },
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound && self.index_revision(db).is_none() =>
+            {
+                Ok(None)
             },
             Err(err) => Err(format!("Failed to read `{namespace_path}`: {err}")),
         }
+        .inspect_err(|message| log::error!("{message}"))
     }
 
     /// Best-effort metadata for queries that can still use partial answers.
     pub fn namespace(self, db: &dyn SourceDb) -> &Namespace {
         static EMPTY: LazyLock<Namespace> = LazyLock::new(Namespace::default);
-        self.read_namespace(db).as_ref().unwrap_or(&EMPTY)
+        self.read_namespace(db)
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .unwrap_or(&EMPTY)
     }
 
     /// NAMESPACE `importFrom` entries keyed by imported name, each mapping to
