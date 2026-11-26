@@ -16,10 +16,13 @@
 //! task-owned Salsa handle could leak and block later writes. Salsa IDs such
 //! as `File` and `Package` own no database handles and may cross.
 //!
-//! The handlers fall back to the static description when the source supplies
-//! nothing or returns an error. A panic in the source fails the request
-//! instead, as does an R error escaping Ark's `try_r_task()`, which re-raises
-//! it as a panic.
+//! The handlers fall back to the static description when the source declines
+//! or returns an error. A panic in the source fails the request instead, as
+//! does an R error escaping Ark's `try_r_task()`, which re-raises it as a
+//! panic.
+//!
+//! Sources that replace static formals supply parameters rather than
+//! signature text, so hover and signature help share signature formatting.
 
 use std::collections::HashMap;
 
@@ -53,11 +56,15 @@ use crate::markdown::md_codeblock;
 use crate::state::WorldState;
 use crate::traits::url::UriExt;
 
-/// Owned input for a hover documentation source. The file and name's range
-/// let the source perform further lookup without relying on spelling alone.
+/// Owned input for a hover documentation source that returns a [`HoverReply`].
+/// The file and name's range let the source perform further lookup without
+/// relying on spelling alone.
 #[derive(Debug, Clone)]
 pub struct HoverRequest {
     pub file: File,
+    /// Source text of the hovered expression, `f`, `pkg::f` or `pkg:::f`, as
+    /// in [`SignatureHelpRequest::callee`].
+    pub callee: String,
     /// The hovered help topic, including any statically resolved package.
     /// [`HelpTopic::packages()`] is the search order for name-based lookup,
     /// written package first.
@@ -107,6 +114,22 @@ pub enum SignatureHelpReply {
     Describe(HashMap<String, MarkupContent>),
 }
 
+/// The documentation source's answer to a [`HoverRequest`]. Sources supply
+/// formals rather than signature Markdown so hover and signature help share
+/// signature formatting.
+#[derive(Debug)]
+pub enum HoverReply {
+    /// Uses the static signature, or produces no hover if static analysis
+    /// cannot describe the callee.
+    Decline,
+    /// Displays the supplied markup without adding a static signature.
+    Page(MarkupContent),
+    /// Replaces static formals, even when static analysis cannot describe
+    /// the callee. The handler renders the parameter labels as a signature
+    /// with the callee as written. Parameter documentation is ignored.
+    Parameters(Vec<DocumentedParameter>),
+}
+
 /// A parameter supplied by a documentation source.
 #[derive(Debug, Clone)]
 pub struct DocumentedParameter {
@@ -118,11 +141,11 @@ pub struct DocumentedParameter {
     pub documentation: Option<MarkupContent>,
 }
 
-/// Answers hover with the documentation that `documentation` supplies for the
-/// topic under the cursor. If the source supplies no documentation or returns
-/// an error, uses the statically resolved signature as an R code block.
-/// Returns `None` if no topic is recognized or neither source documentation
-/// nor a static signature is available.
+/// Answers hover with a page from `documentation` or a signature rendered
+/// from its parameters as an R code block. If the source declines or returns
+/// an error, uses the static signature instead. Returns `None` if no topic
+/// is recognized, or if neither the source nor static analysis can supply
+/// hover content.
 ///
 /// Returns an error when the document isn't open, like the other request
 /// handlers.
@@ -130,7 +153,7 @@ pub struct DocumentedParameter {
 pub fn handle_hover(
     params: HoverParams,
     state: &WorldState,
-    documentation: impl FnOnce(HoverRequest) -> anyhow::Result<Option<MarkupContent>>,
+    documentation: impl FnOnce(HoverRequest) -> anyhow::Result<HoverReply>,
 ) -> LspResult<Option<Hover>> {
     let Some((file, offset)) = request_offset(
         &params.text_document_position_params.text_document.uri,
@@ -154,22 +177,31 @@ pub fn handle_hover(
 
     let request = HoverRequest {
         file,
+        callee: callee.clone(),
         topic,
         range,
         lookup,
     };
-    let supplied = documentation(request).unwrap_or_else(|err| {
+    let reply = documentation(request).unwrap_or_else(|err| {
         crate::log_error!("{err:?}");
-        None
+        HoverReply::Decline
     });
 
-    let fallback = || {
-        parameters
-            .as_deref()
-            .map(|parameters| signature_markup(&callee, parameters))
-    };
-    let Some(markup) = supplied.or_else(fallback) else {
-        return Ok(None);
+    let markup = match reply {
+        HoverReply::Page(markup) => markup,
+        HoverReply::Parameters(parameters) => signature_markup(
+            &callee,
+            parameters.iter().map(|parameter| parameter.label.as_str()),
+        ),
+        HoverReply::Decline => {
+            let Some(parameters) = parameters else {
+                return Ok(None);
+            };
+            signature_markup(
+                &callee,
+                parameters.iter().map(|parameter| parameter.label.as_str()),
+            )
+        },
     };
 
     Ok(Some(Hover {
@@ -302,11 +334,8 @@ pub fn request_offset(
         .map(|offset| (file, offset)))
 }
 
-fn signature_markup(callee: &str, parameters: &[SignatureParameter]) -> MarkupContent {
-    let label = oak_ide::signature_label(
-        callee,
-        parameters.iter().map(|parameter| parameter.label.as_str()),
-    );
+fn signature_markup<'a>(callee: &str, labels: impl IntoIterator<Item = &'a str>) -> MarkupContent {
+    let label = oak_ide::signature_label(callee, labels);
     MarkupContent {
         kind: MarkupKind::Markdown,
         value: md_codeblock("r", &label.text),
@@ -379,6 +408,7 @@ mod tests {
     use crate::help_handlers::handle_signature_help;
     use crate::help_handlers::request_offset;
     use crate::help_handlers::DocumentedParameter;
+    use crate::help_handlers::HoverReply;
     use crate::help_handlers::HoverRequest;
     use crate::help_handlers::SignatureHelpReply;
     use crate::help_handlers::SignatureHelpRequest;
@@ -417,7 +447,7 @@ mod tests {
         contents: &str,
         line: u32,
         character: u32,
-        documentation: impl FnOnce(HoverRequest) -> anyhow::Result<Option<MarkupContent>>,
+        documentation: impl FnOnce(HoverRequest) -> anyhow::Result<HoverReply>,
     ) -> Option<Hover> {
         let (state, uri) = open(contents);
         handle_hover(hover_params(&uri, line, character), &state, documentation).unwrap()
@@ -541,7 +571,7 @@ mod tests {
 
     #[test]
     fn test_hover_undescribed_callee_without_documentation_is_none() {
-        let hover = hover_at("utils::head(x)", 0, 8, |_| Ok(None));
+        let hover = hover_at("utils::head(x)", 0, 8, |_| Ok(HoverReply::Decline));
         assert_eq!(hover, None);
     }
 
@@ -551,7 +581,7 @@ mod tests {
         let mut seen = None;
         let hover = handle_hover(hover_params(&uri, 1, 8), &state, |request| {
             seen = Some(request);
-            Ok(Some(markdown("docs")))
+            Ok(HoverReply::Page(markdown("docs")))
         })
         .unwrap()
         .unwrap();
@@ -562,6 +592,7 @@ mod tests {
         assert_eq!(markup, markdown("docs"));
 
         let request = seen.unwrap();
+        assert_eq!(request.callee, "utils::head");
         assert_eq!(request.topic, HelpTopic {
             name: String::from("head"),
             written_package: Some(String::from("utils")),
@@ -576,6 +607,25 @@ mod tests {
     }
 
     #[test]
+    fn test_hover_request_carries_callee_as_written() {
+        let cases = [
+            ("stats:::AIC.default()", 9, "stats:::AIC.default"),
+            ("`my f`(1)", 1, "`my f`"),
+            ("pkg::`f`", 6, "pkg::`f`"),
+        ];
+        for (contents, character, expected) in cases {
+            let (state, uri) = open(contents);
+            let mut seen = None;
+            handle_hover(hover_params(&uri, 0, character), &state, |request| {
+                seen = Some(request);
+                Ok(HoverReply::Decline)
+            })
+            .unwrap();
+            assert_eq!(seen.unwrap().callee, expected);
+        }
+    }
+
+    #[test]
     fn test_hover_bare_call_after_library_carries_resolved_package() {
         let (mut state, uri) = open("library(pkg)\nfoo(1)\n");
         install_pkg_with_foo(&mut state);
@@ -583,7 +633,7 @@ mod tests {
         let mut seen = None;
         handle_hover(hover_params(&uri, 1, 1), &state, |request| {
             seen = Some(request);
-            Ok(None)
+            Ok(HoverReply::Decline)
         })
         .unwrap();
 
@@ -604,7 +654,7 @@ mod tests {
         let mut seen = None;
         handle_hover(hover_params(&uri, 1, 0), &state, |request| {
             seen = Some(request);
-            Ok(None)
+            Ok(HoverReply::Decline)
         })
         .unwrap();
 
@@ -614,7 +664,7 @@ mod tests {
     #[test]
     fn test_hover_without_documentation_is_static_signature() {
         let contents = "f <- function(a, b = 1) NULL\nf(1)\n";
-        let hover = hover_at(contents, 1, 0, |_| Ok(None));
+        let hover = hover_at(contents, 1, 0, |_| Ok(HoverReply::Decline));
         assert_eq!(hover_markup(hover), Some(r_code("f(a, b = 1)")));
 
         let hover = hover_at(contents, 1, 0, |_| Err(anyhow::anyhow!("No session")));
@@ -626,7 +676,10 @@ mod tests {
         let (mut state, uri) = open("library(pkg)\nfoo(1)\npkg::foo\n");
         install_pkg_with_foo(&mut state);
 
-        let hover = handle_hover(hover_params(&uri, 1, 1), &state, |_| Ok(None)).unwrap();
+        let hover = handle_hover(hover_params(&uri, 1, 1), &state, |_| {
+            Ok(HoverReply::Decline)
+        })
+        .unwrap();
         assert_eq!(hover_markup(hover), Some(r_code("foo(x, y = 1)")));
 
         let hover = handle_hover(hover_params(&uri, 1, 1), &state, |_| {
@@ -635,21 +688,65 @@ mod tests {
         .unwrap();
         assert_eq!(hover_markup(hover), Some(r_code("foo(x, y = 1)")));
 
-        let hover = handle_hover(hover_params(&uri, 2, 6), &state, |_| Ok(None)).unwrap();
+        let hover = handle_hover(hover_params(&uri, 2, 6), &state, |_| {
+            Ok(HoverReply::Decline)
+        })
+        .unwrap();
         assert_eq!(hover_markup(hover), Some(r_code("pkg::foo(x, y = 1)")));
     }
 
     #[test]
-    fn test_hover_documentation_replaces_static_signature() {
+    fn test_hover_page_replaces_static_signature() {
         let hover = hover_at("f <- function(a) NULL\nf(1)\n", 1, 0, |_| {
-            Ok(Some(markdown("docs")))
+            Ok(HoverReply::Page(markdown("docs")))
         });
         assert_eq!(hover_markup(hover), Some(markdown("docs")));
     }
 
     #[test]
+    fn test_hover_parameters_replace_static_signature() {
+        let hover = hover_at("f <- function(a) NULL\nf(1)\n", 1, 0, |_| {
+            Ok(HoverReply::Parameters(vec![
+                DocumentedParameter {
+                    name: String::from("x"),
+                    label: String::from("x"),
+                    documentation: Some(markdown("The x")),
+                },
+                DocumentedParameter {
+                    name: String::from("y"),
+                    label: String::from("y = 2"),
+                    documentation: None,
+                },
+            ]))
+        });
+        assert_eq!(hover_markup(hover), Some(r_code("f(x, y = 2)")));
+    }
+
+    #[test]
+    fn test_hover_parameters_for_undescribed_callee() {
+        let hover = hover_at("pkg::g", 0, 6, |_| {
+            Ok(HoverReply::Parameters(vec![DocumentedParameter {
+                name: String::from("x"),
+                label: String::from("x"),
+                documentation: None,
+            }]))
+        });
+        assert_eq!(hover_markup(hover), Some(r_code("pkg::g(x)")));
+    }
+
+    #[test]
+    fn test_hover_empty_parameters_is_zero_argument_signature() {
+        let hover = hover_at("f <- function(a) NULL\nf(1)\n", 1, 0, |_| {
+            Ok(HoverReply::Parameters(Vec::new()))
+        });
+        assert_eq!(hover_markup(hover), Some(r_code("f()")));
+    }
+
+    #[test]
     fn test_hover_non_function_definition_without_documentation_is_none() {
-        let hover = hover_at("g <- function(x) NULL\nf <- g\nf(1)\n", 2, 0, |_| Ok(None));
+        let hover = hover_at("g <- function(x) NULL\nf <- g\nf(1)\n", 2, 0, |_| {
+            Ok(HoverReply::Decline)
+        });
         assert_eq!(hover, None);
     }
 

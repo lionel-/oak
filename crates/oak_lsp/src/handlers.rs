@@ -57,6 +57,7 @@ use crate::capabilities::Capabilities;
 use crate::find_references::find_references;
 use crate::goto_definition::goto_definition;
 use crate::help_handlers;
+use crate::help_handlers::HoverReply;
 use crate::help_handlers::SignatureHelpReply;
 use crate::rename;
 use crate::state::WorldState;
@@ -110,11 +111,11 @@ pub struct DiagnosticsHost {
 /// [`Self::completion_resolve()`] returns the item unchanged. The other request
 /// methods with defaults call shared handlers.
 ///
-/// [`Self::hover()`] and [`Self::signature_help()`] use [`help_handlers`] without
-/// a documentation source. When static analysis can describe the callee,
-/// hover and signature help return its signature without parameter
-/// documentation. A host with an R session can override these defaults to
-/// provide documentation and use session names.
+/// [`Self::hover()`] and [`Self::signature_help()`] use [`help_handlers`] with
+/// a documentation source that always declines. When static analysis can
+/// describe the callee, hover and signature help return its signature without
+/// parameter documentation. A host with an R session can override these
+/// defaults to supply help pages, parameter documentation and session formals.
 pub trait Handlers: Debug + Send + 'static {
     /// Requests only this host serves, sent by the custom methods it registers
     /// on the service builder.
@@ -175,7 +176,7 @@ pub trait Handlers: Debug + Send + 'static {
     }
 
     fn hover(&self, params: HoverParams, cx: &RequestContext<'_>) -> LspResult<Option<Hover>> {
-        help_handlers::handle_hover(params, cx.world, |_| Ok(None))
+        help_handlers::handle_hover(params, cx.world, |_| Ok(HoverReply::Decline))
     }
 
     fn signature_help(
