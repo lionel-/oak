@@ -38,6 +38,9 @@ impl Package {
     ///   data or the imports environment. Explicit exports remain available
     ///   without fetched sources, except for `importFrom()` re-exports.
     /// - `base` has no `NAMESPACE`, so every indexed binding is exported.
+    /// - Known export names ([`Package::export_names()`]) replace pattern
+    ///   matching and `base`'s indexed bindings for `Exported`, and both
+    ///   visibilities list them, with unknown kind when no binding is indexed.
     ///
     /// Kinds come from [`Package::bindings()`]. An export with no local
     /// binding takes the merged kind of its `importFrom()` source's
@@ -57,18 +60,25 @@ impl Package {
     pub fn names(self, db: &dyn Db, visibility: NamespaceVisibility) -> PackageNames {
         let bindings = self.bindings(db);
         let is_base = self.name(db) == "base";
+        let export_names = self.export_names(db);
 
         let mut names: BTreeMap<String, BindingKind> = BTreeMap::new();
         let mut reexport_sources = Vec::new();
 
-        if is_base || visibility == NamespaceVisibility::Internal {
+        // Known export names replace `base`'s unrestricted exports and
+        // pattern matching, as in `Package::export_status()`.
+        let all_bindings =
+            visibility == NamespaceVisibility::Internal || (is_base && export_names.is_none());
+        if all_bindings {
             names.extend(bindings.iter().map(|(name, kind)| (name.to_string(), kind)));
         }
 
         if !is_base {
-            let patterns = self.export_patterns(db);
-            let matched = bindings.iter().filter(|(name, _)| patterns.is_match(name));
-            names.extend(matched.map(|(name, kind)| (name.to_string(), kind)));
+            if export_names.is_none() {
+                let patterns = self.export_patterns(db);
+                let matched = bindings.iter().filter(|(name, _)| patterns.is_match(name));
+                names.extend(matched.map(|(name, kind)| (name.to_string(), kind)));
+            }
 
             for name in self.namespace(db).exports.iter() {
                 let kind = match bindings.get(name) {
@@ -85,6 +95,20 @@ impl Package {
                     None => reexport_kind(db, self, name, &mut reexport_sources),
                 };
                 names.insert(name.to_string(), kind);
+            }
+        }
+
+        // The loop above already handled the names listed in `export()`,
+        // including re-exports that `pkg:::name` can't reach. The other known
+        // names are the namespace's own bindings, as pattern exports are, so
+        // one without an indexed binding has unknown kind.
+        if let Some(export_names) = export_names {
+            let explicit = &self.namespace(db).exports;
+            for name in export_names {
+                if !names.contains_key(name) && !explicit.contains_str(name) {
+                    let kind = bindings.get(name).unwrap_or(BindingKind::Unknown);
+                    names.insert(name.clone(), kind);
+                }
             }
         }
 

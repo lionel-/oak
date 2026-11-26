@@ -11,9 +11,10 @@ use crate::SourceDb;
 impl<'db> Package {
     /// Resolve `name` against this package's top-level bindings.
     ///
-    /// - `Exported` (R's `pkg::name`) gates on the package's NAMESPACE `export()`
-    ///   and `exportPattern()` directives: an internal binding is invisible even
-    ///   if it exists.
+    /// - `Exported` (R's `pkg::name`) gates on [`Package::export_status()`]:
+    ///   the package's NAMESPACE `export()` and `exportPattern()` directives,
+    ///   or its known export names. An internal binding is invisible even if
+    ///   it exists.
     /// - `Internal` (R's `pkg:::name`) returns any top-level binding regardless
     ///   of NAMESPACE.
     ///
@@ -102,11 +103,18 @@ pub enum ExportStatus {
     /// Listed in `export()`. The name may be a re-export that the package
     /// brings in with `importFrom()`.
     Explicit,
-    /// Matched by `exportPattern()` but not listed in `export()`. Patterns
-    /// apply only to the namespace's own bindings, not to its imports.
+    /// In the package's known export names ([`Package::export_names()`])
+    /// but not listed in `export()`. The names cover `base` and the matches
+    /// of `exportPattern()`, which apply only to the namespace's own
+    /// bindings, not to its imports. The package exports the name even when
+    /// no definition resolves.
+    Listed,
+    /// Matched by `exportPattern()` but not listed in `export()`, with export
+    /// names unknown. Patterns apply only to the namespace's own bindings,
+    /// not to its imports.
     Pattern,
-    /// The package has no `NAMESPACE` (`base`), so every top-level binding
-    /// is exported.
+    /// The package has no `NAMESPACE` (`base`) and its export names are
+    /// unknown, so every top-level binding is exported.
     Unrestricted,
     NotExported,
 }
@@ -117,21 +125,41 @@ impl ExportStatus {
     pub fn follows_imports(self) -> bool {
         match self {
             ExportStatus::Explicit | ExportStatus::Unrestricted => true,
-            ExportStatus::Pattern | ExportStatus::NotExported => false,
+            ExportStatus::Listed | ExportStatus::Pattern | ExportStatus::NotExported => false,
         }
     }
 }
 
 impl Package {
-    /// Classify how the package exports `name` using metadata alone, without
-    /// fetched sources. [`ExportStatus::Pattern`] is not proof of a binding.
-    /// It permits export only if the package defines the name itself.
+    /// Classify how the package exports `name` using metadata and export
+    /// names alone, without fetched sources. [`ExportStatus::Pattern`] is not
+    /// proof of a binding. It permits export only if the package defines the
+    /// name itself.
+    ///
+    /// Known export names replace pattern matching and `base`'s unrestricted
+    /// exports, even when sources are fetched: they are R's own export list
+    /// for the installed build, while sources can define bindings the build
+    /// doesn't export or miss bindings created at load time. `export()` is
+    /// checked first, so an explicit export keeps following `importFrom()`.
     pub fn export_status(self, db: &dyn SourceDb, name: &str) -> ExportStatus {
+        let listed = self.export_names(db).map(|names| {
+            names
+                .binary_search_by(|listed| listed.as_str().cmp(name))
+                .is_ok()
+        });
+        let listed_status = |listed: bool| match listed {
+            true => ExportStatus::Listed,
+            false => ExportStatus::NotExported,
+        };
+
         if self.name(db) == "base" {
-            return ExportStatus::Unrestricted;
+            return listed.map_or(ExportStatus::Unrestricted, listed_status);
         }
         if self.namespace(db).exports.contains_str(name) {
             return ExportStatus::Explicit;
+        }
+        if let Some(listed) = listed {
+            return listed_status(listed);
         }
         if self.export_patterns(db).is_match(name) {
             return ExportStatus::Pattern;

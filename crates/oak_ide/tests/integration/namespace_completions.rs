@@ -254,6 +254,69 @@ fn test_base_exports_every_binding() {
 }
 
 #[test]
+fn test_base_with_known_names_exports_them() {
+    let mut db = OakDatabase::new();
+    install_library_package_files(&mut db, "base", &[], &[]);
+    let base = default_package(&db, "base").unwrap();
+    base.set_export_names(&mut db, Some(vec![String::from("mean")]));
+
+    let expected = vec![item("mean", BindingKind::Unknown)];
+    assert_eq!(items(&db, "base", NamespaceVisibility::Exported), expected);
+    assert_eq!(items(&db, "base", NamespaceVisibility::Internal), expected);
+}
+
+#[test]
+fn test_base_with_known_names_and_sources_exports_listed_names() {
+    let mut db = OakDatabase::new();
+    install_library_package_files(&mut db, "base", &[], &[(
+        "base.R",
+        "paste <- function(...) NULL\n.unlisted <- 1\n",
+    )]);
+    let base = default_package(&db, "base").unwrap();
+    base.set_export_names(
+        &mut db,
+        Some(vec![String::from("mean"), String::from("paste")]),
+    );
+
+    assert_eq!(items(&db, "base", NamespaceVisibility::Exported), vec![
+        item("mean", BindingKind::Unknown),
+        item("paste", BindingKind::Function),
+    ]);
+    assert_eq!(items(&db, "base", NamespaceVisibility::Internal), vec![
+        item(".unlisted", BindingKind::Unknown),
+        item("mean", BindingKind::Unknown),
+        item("paste", BindingKind::Function),
+    ]);
+}
+
+#[test]
+fn test_export_pattern_with_known_names() {
+    // Known names replace pattern matching: `internal` matches the pattern
+    // but isn't listed, and `runtime` has no indexed binding.
+    let mut db = OakDatabase::new();
+    let file = install_library_package(&mut db, "pkg", &[], "a.R", SOURCE);
+    set_namespace(&mut db, file, "exportPattern(\"^[^\\\\.]\")\n");
+    let package = file.package(&db).unwrap();
+    package.set_export_names(
+        &mut db,
+        Some(vec![String::from("exported"), String::from("runtime")]),
+    );
+
+    assert_eq!(items(&db, "pkg", NamespaceVisibility::Exported), vec![
+        item("exported", BindingKind::Function),
+        item("runtime", BindingKind::Unknown),
+    ]);
+
+    let resolve = |name: &str| {
+        package
+            .resolve(&db, Name::new(&db, name), NamespaceVisibility::Exported)
+            .len()
+    };
+    assert_eq!(resolve("exported"), 1);
+    assert_eq!(resolve("internal"), 0);
+}
+
+#[test]
 fn test_export_pattern_in_completions_and_resolve() {
     let mut db = OakDatabase::new();
     let file = install_library_package(&mut db, "pkg", &[], "a.R", SOURCE);

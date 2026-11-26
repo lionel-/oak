@@ -48,8 +48,9 @@ pub struct VisibleName<'db> {
     /// Two kinds of layers can:
     ///
     /// - A NAMESPACE `import()` or attached package with matching export
-    ///   patterns but no fetched sources ([`Package::source_files()`]), so
-    ///   whether it binds the name is unknown.
+    ///   patterns whose exports aren't known from fetched sources or export
+    ///   names ([`Package::exports_known()`]), so whether it binds the name
+    ///   is unknown.
     /// - A NAMESPACE `importFrom()` entry for the name from a package absent
     ///   from the importer's environment. It binds the name, but to nothing the database can
     ///   list.
@@ -330,7 +331,7 @@ impl<'db> VisibleNamesBuilder<'db> {
         // A package's patterns can block lower-priority layers, not its own
         // known exports.
         let patterns = package.export_patterns(db);
-        if !patterns.is_empty() && package.source_files(db).is_empty() {
+        if !patterns.is_empty() && !package.exports_known(db) {
             self.pattern_blockers.push(patterns);
         }
     }

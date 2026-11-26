@@ -694,6 +694,66 @@ fn test_pattern_package_without_sources_blocks_later_exports_it_matches() {
 }
 
 #[test]
+fn test_pattern_package_with_known_names_does_not_block() {
+    let mut db = TestDb::new();
+    let packages = install_library_packages(&mut db, &[
+        (
+            "exp",
+            "export(filter, other)\n",
+            "filter <- function() 1\nother <- function() 2\n",
+        ),
+        ("pat", "export(own)\nexportPattern(\"^f\")\n", ""),
+    ]);
+    let pat = packages[1];
+    pat.set_source_files(&mut db, Vec::new());
+    pat.set_export_names(
+        &mut db,
+        Some(vec![String::from("fun"), String::from("own")]),
+    );
+
+    let (text, offset) = cursor("library(exp)\nlibrary(pat)\n|\n");
+    let file = make_file(&db, "a.R", &text);
+    let names = file.visible_names_at(&db, offset);
+    assert_eq!(package_export_names(&db, &names, pat), vec!["fun", "own"]);
+    assert_eq!(binding_kinds(&db, &names, "fun"), vec![
+        BindingKind::Unknown
+    ]);
+    assert_eq!(
+        export_blocked(&db, &names, &["filter", "other", "own"]),
+        vec![false, false, false]
+    );
+
+    // Unknown names, as after a failed read, keep the blocker.
+    pat.set_export_names(&mut db, None);
+    let names = file.visible_names_at(&db, offset);
+    assert_eq!(package_export_names(&db, &names, pat), vec!["own"]);
+    assert_eq!(
+        export_blocked(&db, &names, &["filter", "other", "own"]),
+        vec![true, false, false]
+    );
+}
+
+#[test]
+fn test_base_with_known_names_lists_them() {
+    let mut db = TestDb::new();
+    let packages = install_library_packages(&mut db, &[("base", "", "")]);
+    let base = packages[0];
+    base.set_source_files(&mut db, Vec::new());
+
+    let (text, offset) = cursor("|\n");
+    let file = make_file(&db, "a.R", &text);
+    let names = file.visible_names_at(&db, offset);
+    assert_eq!(
+        package_export_names(&db, &names, base),
+        Vec::<String>::new()
+    );
+
+    base.set_export_names(&mut db, Some(vec![String::from("mean")]));
+    let names = file.visible_names_at(&db, offset);
+    assert_eq!(package_export_names(&db, &names, base), vec!["mean"]);
+}
+
+#[test]
 fn test_pattern_package_with_sources_does_not_block() {
     let mut db = TestDb::new();
     install_library_packages(&mut db, &[

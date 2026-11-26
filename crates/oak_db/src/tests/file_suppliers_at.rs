@@ -207,6 +207,73 @@ fn test_pattern_package_with_sources_reports_its_definitions() {
     assert_eq!(suppliers, Vec::<String>::new());
 }
 
+fn known_names(names: &[&str]) -> Option<Vec<String>> {
+    Some(names.iter().map(|name| name.to_string()).collect())
+}
+
+#[test]
+fn test_pattern_package_with_known_names_supplies_only_listed_names() {
+    let mut db = TestDb::new();
+    let packages = install_library(&mut db, &[
+        ("pat", "exportPattern(\"^[a-z]\")\n", None),
+        ("stats", "export(filter)\n", Some(FILTER_SOURCE)),
+    ]);
+    let pat = packages[0];
+
+    // An unlisted name isn't exported, so the walk continues past `pat`.
+    pat.set_export_names(&mut db, known_names(&["mutate"]));
+    let suppliers = script_suppliers(&mut db, "library(pat)\n|filter\n");
+    assert_eq!(suppliers, vec!["definitions stats"]);
+
+    pat.set_export_names(&mut db, known_names(&["filter"]));
+    let suppliers = script_suppliers(&mut db, "library(pat)\n|filter\n");
+    assert_eq!(suppliers, vec!["export pat"]);
+
+    // Unknown names, as after a failed read, keep the blocker.
+    pat.set_export_names(&mut db, None);
+    let suppliers = script_suppliers(&mut db, "library(pat)\n|filter\n");
+    assert_eq!(suppliers, vec!["pattern pat"]);
+}
+
+#[test]
+fn test_pattern_package_with_known_names_and_sources() {
+    // Known names decide the export, sources supply the definitions.
+    let mut db = TestDb::new();
+    let packages = install_library(&mut db, &[
+        ("pat", "exportPattern(\"^[a-z]\")\n", Some(FILTER_SOURCE)),
+        ("stats", "export(filter)\n", Some(FILTER_SOURCE)),
+    ]);
+    packages[0].set_export_names(&mut db, known_names(&["filter", "other"]));
+
+    let suppliers = script_suppliers(&mut db, "library(pat)\n|filter\n");
+    assert_eq!(suppliers, vec!["definitions pat"]);
+    // A listed name without a definition was created at load time.
+    let suppliers = script_suppliers(&mut db, "library(pat)\n|other\n");
+    assert_eq!(suppliers, vec!["export pat"]);
+
+    packages[0].set_export_names(&mut db, known_names(&["other"]));
+    let suppliers = script_suppliers(&mut db, "library(pat)\n|filter\n");
+    assert_eq!(suppliers, vec!["definitions stats"]);
+}
+
+#[test]
+fn test_listed_name_does_not_follow_imports() {
+    // Like a pattern export, a known export name is the namespace's own
+    // binding, whereas `export()` re-exports the import.
+    let mut db = TestDb::new();
+    let packages = install_library(&mut db, &[
+        (
+            "pat",
+            "exportPattern(\"^[a-z]\")\nimportFrom(donor, f)\n",
+            None,
+        ),
+        ("donor", "export(f)\n", Some("f <- function() 1\n")),
+    ]);
+    packages[0].set_export_names(&mut db, known_names(&["f"]));
+    let suppliers = script_suppliers(&mut db, "library(pat)\n|f\n");
+    assert_eq!(suppliers, vec!["export pat"]);
+}
+
 #[test]
 fn test_import_from_unknown_package_is_an_unknown_supplier() {
     let mut db = TestDb::new();
@@ -500,6 +567,18 @@ fn test_base_without_sources_is_unindexed() {
     // With sources, `base` no longer supplies fallback evidence for unknown names.
     install_library(&mut db, &[("base", "", Some("cat <- function() 1\n"))]);
     let suppliers = script_suppliers(&mut db, "|paste\n");
+    assert_eq!(suppliers, Vec::<String>::new());
+}
+
+#[test]
+fn test_base_with_known_names_supplies_only_listed_names() {
+    let mut db = TestDb::new();
+    let packages = install_library(&mut db, &[("base", "", None)]);
+    packages[0].set_export_names(&mut db, known_names(&["paste"]));
+
+    let suppliers = script_suppliers(&mut db, "|paste\n");
+    assert_eq!(suppliers, vec!["export base"]);
+    let suppliers = script_suppliers(&mut db, "|unknown\n");
     assert_eq!(suppliers, Vec::<String>::new());
 }
 

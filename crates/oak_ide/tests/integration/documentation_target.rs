@@ -868,6 +868,65 @@ fn test_pattern_package_without_sources_declines() {
 }
 
 #[test]
+fn test_broad_pattern_package_with_known_names() {
+    // Known names tell whether `pattern` exports `filter`, so its broad
+    // pattern no longer blocks the walk.
+    let mut db = OakDatabase::new();
+    install_library_package(
+        &mut db,
+        "stats",
+        &["filter"],
+        "filter.R",
+        "filter <- function(x) NULL\n",
+    );
+    install_library_package_files(&mut db, "pattern", &[], &[]);
+    set_package_namespace(&mut db, "pattern", "exportPattern(\"^[[:alpha:]]+\")\n");
+    let stats = package(&db, "stats");
+    let pattern = package(&db, "pattern");
+    let file = upsert(&mut db, "test.R", "library(pattern)\nfilter()\n");
+
+    pattern.set_export_names(&mut db, Some(vec![String::from("mutate")]));
+    assert_eq!(
+        target(&db, file, "filter"),
+        Some(vec![DocumentingPackage::Installed(stats)])
+    );
+    assert_eq!(
+        callee_formals(&db, file, "filter"),
+        Some(vec![String::from("x")])
+    );
+
+    pattern.set_export_names(&mut db, Some(vec![String::from("filter")]));
+    assert_eq!(
+        target(&db, file, "filter"),
+        Some(vec![DocumentingPackage::Installed(pattern)])
+    );
+    assert_eq!(callee_formals(&db, file, "filter"), None);
+
+    // Unknown names, as after a failed read, keep the blocker.
+    pattern.set_export_names(&mut db, None);
+    assert_eq!(target(&db, file, "filter"), None);
+    assert_eq!(callee_formals(&db, file, "filter"), None);
+}
+
+#[test]
+fn test_base_with_known_names_is_a_definite_target() {
+    let mut db = OakDatabase::new();
+    let base = install_base_without_sources(&mut db);
+    base.set_export_names(&mut db, Some(vec![String::from("mean")]));
+    let file = upsert(&mut db, "test.R", "mean()\nunknown()\n");
+
+    let lookup_mean = lookup(&db, file, "mean");
+    assert_eq!(lookup_mean.target.unwrap().packages(), [
+        DocumentingPackage::Installed(base)
+    ]);
+    assert_eq!(lookup_mean.packages, vec![base]);
+    // Names carry no signatures.
+    assert_eq!(callee_formals(&db, file, "mean"), None);
+
+    assert_eq!(target(&db, file, "unknown"), None);
+}
+
+#[test]
 fn test_import_from_unknown_package_declines() {
     let mut db = OakDatabase::new();
     install_library_package(
@@ -1053,6 +1112,38 @@ fn test_partial_attach_can_fall_through_to_unindexed_base() {
         callee_formals(&db, helpers, "f"),
         Some(vec!["x".to_owned()])
     );
+}
+
+#[test]
+fn test_partial_attach_with_known_base_names() {
+    // The helper is sourced once before `library(overlay)` and once after.
+    // Known `base` names decide whether the first call can reach `base::f`.
+    let mut db = OakDatabase::new();
+    let base = install_base_without_sources(&mut db);
+    install_library_package(&mut db, "overlay", &["f"], "f.R", "f <- function(x) NULL\n");
+    let overlay = package(&db, "overlay");
+    let main = upsert(
+        &mut db,
+        "main.R",
+        "source(\"helpers.R\")\nlibrary(overlay)\nsource(\"helpers.R\")\n",
+    );
+    let helpers = upsert(&mut db, "helpers.R", "f()\n");
+    place_in_workspace_scripts(&mut db, vec![main, helpers]);
+
+    base.set_export_names(&mut db, Some(vec![String::from("g")]));
+    assert_eq!(
+        target(&db, helpers, "f"),
+        Some(vec![DocumentingPackage::Installed(overlay)])
+    );
+    assert_eq!(
+        callee_formals(&db, helpers, "f"),
+        Some(vec!["x".to_owned()])
+    );
+
+    // The two calls now have different suppliers.
+    base.set_export_names(&mut db, Some(vec![String::from("f")]));
+    assert_eq!(target(&db, helpers, "f"), None);
+    assert_eq!(callee_formals(&db, helpers, "f"), None);
 }
 
 #[test]

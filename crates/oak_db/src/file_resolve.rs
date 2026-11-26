@@ -86,7 +86,8 @@ pub enum SupplierEvidence<'db> {
         route: Vec<Package>,
     },
     /// The layer's package exports the name explicitly
-    /// ([`ExportStatus::Explicit`]), as do the re-exporters along the route,
+    /// ([`ExportStatus::Explicit`]) or lists it in its known export names
+    /// ([`ExportStatus::Listed`]), as do the re-exporters along the route,
     /// but no definition resolves: sources not fetched yet or failed to
     /// fetch, or a binding created at run time. The route's last package is
     /// the `importFrom()` source and isn't checked for an export.
@@ -100,16 +101,19 @@ pub enum SupplierEvidence<'db> {
     /// `import()` doesn't bring in lazy data, so it never reports this.
     LazyData { package: Package },
     /// The package can export the name only through `exportPattern()`
-    /// ([`ExportStatus::Pattern`]) and has no fetched sources
-    /// ([`Package::source_files()`]), so whether it binds the name is unknown.
+    /// ([`ExportStatus::Pattern`]) and its exports aren't known from fetched
+    /// sources or export names ([`Package::exports_known()`]), so whether it
+    /// binds the name is unknown.
     PatternBlocker { package: Package },
     /// An `importFrom()` entry binds the name from a package absent from
     /// the importer's environment. The entry comes from the layer itself or, when no
     /// definition resolves, the one at the end of a re-export route.
     UnknownPackage { name: String },
-    /// `base` has no `NAMESPACE` ([`ExportStatus::Unrestricted`]) and no
-    /// fetched sources. Its generated stubs cover only primitives, so other
-    /// bindings remain unknown. This evidence is never definite.
+    /// `base` has no `NAMESPACE` ([`ExportStatus::Unrestricted`]) and its
+    /// exports aren't known from fetched sources or export names
+    /// ([`Package::exports_known()`]). Its generated stubs cover only
+    /// primitives, so other bindings remain unknown. This evidence is never
+    /// definite.
     Unindexed { package: Package },
 }
 
@@ -721,7 +725,7 @@ fn package_supplier<'db>(
         });
     }
 
-    let has_sources = !package.source_files(db).is_empty();
+    let exports_known = package.exports_known(db);
     let is_lazy_data = || {
         admits_lazy_data &&
             package
@@ -734,8 +738,9 @@ fn package_supplier<'db>(
             Some(name) => SupplierEvidence::UnknownPackage { name },
             None => SupplierEvidence::ExplicitExport { route },
         },
-        ExportStatus::Pattern if !has_sources => SupplierEvidence::PatternBlocker { package },
-        ExportStatus::Unrestricted if !has_sources => SupplierEvidence::Unindexed { package },
+        ExportStatus::Listed => SupplierEvidence::ExplicitExport { route },
+        ExportStatus::Pattern if !exports_known => SupplierEvidence::PatternBlocker { package },
+        ExportStatus::Unrestricted if !exports_known => SupplierEvidence::Unindexed { package },
         _ if is_lazy_data() => SupplierEvidence::LazyData { package },
         _ => return None,
     };

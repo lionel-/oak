@@ -227,6 +227,18 @@ impl Package {
         }
     }
 
+    /// Whether the package's exports are known without falling back on
+    /// `exportPattern()` matching or on `base`'s missing export list: either
+    /// its sources are fetched ([`Self::source_files()`]), so every binding a
+    /// pattern can match is indexed, or its export names are known
+    /// ([`Self::export_names()`]).
+    ///
+    /// Pattern blockers and the `base` fallback apply only while this is
+    /// false. It reads inputs only, so any query can call it.
+    pub fn exports_known<Db: ?Sized + salsa::Database>(self, db: &Db) -> bool {
+        !self.source_files(db).is_empty() || self.export_names(db).is_some()
+    }
+
     /// Whether the package belongs to a library root. Only library packages
     /// can have pending fetched sources or host-supplied lazy data that make
     /// an answer incomplete ([`Self::is_pending()`]).
