@@ -401,6 +401,11 @@ impl<DB: Db + DbInputs> DbScan for DB {
     }
 
     fn record_package_facts_failure(&mut self, package: Package, revision: FileRevision) {
+        // After an upgrade the old export list can serve while the sidecar
+        // runs. A failed refresh settles this revision with unknown exports.
+        if package.facts_revision(self) != Some(revision) {
+            package.set_export_names(self, None);
+        }
         if package.facts_failed_revision(self) != Some(revision) {
             package.set_facts_failed_revision(self).to(Some(revision));
         }

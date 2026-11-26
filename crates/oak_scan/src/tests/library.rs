@@ -840,6 +840,7 @@ fn test_rescan_upgrade_keeps_facts_revision() {
     let (lib, mut db, root, pkg) = library_with_stubbed_base(stubs.path(), None);
     db.set_package_facts(pkg, SuppliedFacts {
         generated: Some(stubs.path()),
+        export_names: Some(vec![String::from("mean")]),
         ..Default::default()
     });
     assert_eq!(pkg.facts_revision(&db), Some(revision(1_000)));
@@ -851,6 +852,12 @@ fn test_rescan_upgrade_keeps_facts_revision() {
 
     assert_eq!(pkg.description_revision(&db), revision(2_000));
     assert_eq!(pkg.facts_revision(&db), Some(revision(1_000)));
+    assert_eq!(pkg.files(&db).len(), 1);
+    assert!(pkg.export_names(&db).is_some());
+
+    db.record_package_facts_failure(pkg, revision(2_000));
+    assert_eq!(pkg.export_names(&db), None);
+    assert_eq!(pkg.facts_failed_revision(&db), Some(revision(2_000)));
     assert_eq!(pkg.files(&db).len(), 1);
 }
 
