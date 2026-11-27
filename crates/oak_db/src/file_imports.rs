@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::iter;
 use std::slice;
 
@@ -11,7 +10,6 @@ use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::SemanticCall;
 use oak_semantic::semantic_index::SemanticCallKind;
 use oak_semantic::semantic_index::SemanticIndex;
-use rustc_hash::FxHashSet;
 
 use crate::directory::files_in_directory;
 use crate::load_context::load_context;
@@ -65,17 +63,15 @@ pub enum ImportLayer {
 ///
 /// `enclosing` contains definitions, NAMESPACE imports and, for a namespace
 /// context, the base namespace, in lookup order.
-/// `attaches` holds inherited and loader attaches. `tail` is
-/// the search-path suffix R searches last.
+/// `attaches` holds inherited, loader, and load-environment attaches in lookup
+/// order. `tail` is the search-path suffix R searches last.
 ///
-/// Keep `tail` unexpanded until [`Self::lookup_order`]. Materializing a sourced
-/// file's tail first would put its caller's attaches below `base`.
+/// Keep `tail` unexpanded until lookup. Materializing a sourced file's tail
+/// first would put its caller's attaches below `base`.
 ///
-/// The file's own attaches are omitted to avoid reading its semantic index while
-/// it is building. [`File::imports`] reads them from the index, while
-/// [`SalsaImportsResolver`] uses the builder's flow-ordered set.
-///
-/// [`SalsaImportsResolver`]: crate::imports::SalsaImportsResolver
+/// The file's own attaches are omitted to avoid reading its semantic index
+/// while it is being built. [`FileLoadLayers`] and [`InheritedLayers`] receive
+/// them as [`OwnAttaches`] names and choose the seed for each walk.
 #[derive(Debug, Clone, PartialEq, Eq, salsa::SalsaValue)]
 pub(crate) struct CrossFileLayers {
     pub enclosing: Vec<ImportLayer>,
@@ -88,60 +84,76 @@ pub(crate) struct CrossFileLayers {
     pub recovered_source_cycle: bool,
 }
 
+/// The layers of a file's own load context.
+///
 /// Loader environments retain the current file's execution position without
 /// reading its semantic index. Its definitions are supplied by the resolver;
 /// import projections omit it to prevent recursive own-index demands.
+///
+/// In lookup order, `layers.attaches` contains the later files' attaches
+/// (deferred view only), the earlier files' attaches, and the loader's
+/// attaches. `later_attaches` marks the prefix to exclude when seeding the
+/// walk over the file's own attaches.
 #[derive(Debug, Clone, PartialEq, Eq, salsa::SalsaValue)]
 pub(crate) struct FileLoadLayers {
     pub environments: EnvironmentChain,
     pub current_file: File,
     pub layers: CrossFileLayers,
+    later_attaches: usize,
 }
 
 impl FileLoadLayers {
     fn definition_layers(&self) -> impl Iterator<Item = ImportLayer> + '_ {
-        self.environments
-            .lookup_files()
-            .filter(|file| *file != self.current_file)
-            .map(ImportLayer::File)
+        self.environment_files()
             .chain(self.layers.enclosing.iter().cloned())
     }
 
-    fn import_layers(&self) -> CrossFileLayers {
-        CrossFileLayers {
-            enclosing: self.definition_layers().collect(),
-            attaches: self.layers.attaches.clone(),
-            tail: self.layers.tail,
-            recovered_source_cycle: false,
-        }
-    }
-
-    pub(crate) fn lookup_order<'a>(
-        &'a self,
-        db: &'a dyn SourceDb,
-        own: &'a [ImportLayer],
-    ) -> impl Iterator<Item = ImportLayer> + 'a {
+    fn environment_files(&self) -> impl Iterator<Item = ImportLayer> + '_ {
         self.environments
             .lookup_files()
             .filter(|file| *file != self.current_file)
             .map(ImportLayer::File)
-            .chain(self.layers.lookup_order(db, own))
+    }
+
+    /// The file's own context in lookup order. Other files in its load
+    /// environments outrank the layers from [`Self::loader_lookup_order()`].
+    pub(crate) fn lookup_order(&self, db: &dyn SourceDb, own: &OwnAttaches) -> Vec<ImportLayer> {
+        self.environment_files()
+            .chain(self.loader_lookup_order(db, own))
+            .collect()
+    }
+
+    /// The file's own context in lookup order, excluding definitions from
+    /// other load-environment files but retaining their attaches.
+    ///
+    /// The walk over `own` is seeded with the tail and
+    /// [`Self::earlier_attaches()`], so repeating an earlier attach leaves
+    /// the package at its earlier search-path position. Later files do not
+    /// seed this walk because they run after the file's top level.
+    pub(crate) fn loader_lookup_order(
+        &self,
+        db: &dyn SourceDb,
+        own: &OwnAttaches,
+    ) -> Vec<ImportLayer> {
+        let mut already_attached = self.layers.tail.attached_names().to_vec();
+        already_attached.extend(package_names(db, self.earlier_attaches()));
+        let own = own.walk(db, &already_attached);
+        self.layers
+            .lookup_order_with_tail(db, &own, self.layers.tail)
+            .collect()
+    }
+
+    /// The attaches of the loader and of the files that load before
+    /// `current_file`, in lookup order.
+    fn earlier_attaches(&self) -> &[ImportLayer] {
+        &self.layers.attaches[self.later_attaches..]
     }
 }
 
 impl CrossFileLayers {
-    /// The layers as a single lookup-ordered list, splicing the file's own
-    /// `library()` attaches into the band between the definition/namespace
-    /// layers (which outrank them) and the rest of the search path.
-    pub(crate) fn lookup_order<'a>(
-        &'a self,
-        db: &dyn SourceDb,
-        own: &'a [ImportLayer],
-    ) -> impl Iterator<Item = ImportLayer> + 'a {
-        self.lookup_order_with_tail(db, own, self.tail)
-    }
-
-    /// [`Self::lookup_order()`], ending in `tail` instead of `self.tail`.
+    /// Assemble layers in lookup order, with `own` below definitions and
+    /// namespace imports but above `attaches` and `tail`. The context types
+    /// choose the seed for walking `own` before calling this method.
     fn lookup_order_with_tail<'a>(
         &'a self,
         db: &dyn SourceDb,
@@ -155,52 +167,54 @@ impl CrossFileLayers {
             .layers(db)
             .into_iter()
             .filter(|layer| !self.enclosing.contains(layer));
-        let attaches = own
+        self.enclosing
             .iter()
-            .chain(self.attaches.iter())
             .cloned()
+            .chain(own.iter().cloned())
+            .chain(self.attaches.iter().cloned())
             .chain(tail)
-            .map(|layer| (layer, true))
-            .collect();
-        self.enclosing.iter().cloned().chain(
-            without_reattaches(attaches)
-                .into_iter()
-                .map(|(layer, _)| layer),
-        )
     }
 }
 
-/// Drop package layers that a lower attach band already put on the search
-/// path. `layers` are the attach bands in lookup order (own attaches,
-/// inherited and loader attaches, tail), each paired with whether it is
-/// certain. R's `library()` leaves a package already in `search()` where it
-/// is, so of a package's occurrences only the lowest, earliest attached, is
-/// real. Each band's [`attach_closure()`] skips packages attached within that
-/// band; this handles packages attached across bands.
-///
-/// An occurrence is dropped only when a lower one is certain. A possible
-/// attach, from a `source()` call that may not run, doesn't remove a higher
-/// certain one, since without it the higher attach is the real one.
-fn without_reattaches(layers: Vec<(ImportLayer, bool)>) -> Vec<(ImportLayer, bool)> {
-    let mut attached = FxHashSet::default();
-    let mut kept: Vec<_> = layers
-        .into_iter()
-        .rev()
-        .filter(|(layer, certain)| {
-            let ImportLayer::Package(package) = layer else {
-                return true;
-            };
-            if attached.contains(package) {
-                return false;
-            }
-            if *certain {
-                attached.insert(*package);
-            }
-            true
-        })
-        .collect();
-    kept.reverse();
-    kept
+/// A file's own `library()` and `require()` names, in call order within
+/// each of the eager and lazy groups. [`FileLoadLayers`] and
+/// [`InheritedLayers`] receive names rather than pre-walked layers so each
+/// context chooses its own seed.
+pub(crate) struct OwnAttaches<'a> {
+    file: File,
+    /// Attaches in eager scopes.
+    top_level: Vec<&'a str>,
+    /// Attaches in lazy scopes (function bodies) that the view sees.
+    in_bodies: Vec<&'a str>,
+}
+
+impl<'a> OwnAttaches<'a> {
+    /// Names from the index builder's attach state, in runtime order (latest
+    /// last). Its [`CollationView::Eager`] context has no later-file attaches
+    /// between top-level and body attaches, so one unsplit walk ranks packages
+    /// as two consecutive walks would.
+    pub(crate) fn from_builder(file: File, names: &'a [String]) -> Self {
+        Self {
+            file,
+            top_level: names.iter().map(String::as_str).collect(),
+            in_bodies: Vec::new(),
+        }
+    }
+
+    /// Walk the names with one [`attach_closure()`] in the file's environment,
+    /// skipping `already_attached` names. The walk processes top-level names
+    /// before function-body names.
+    fn walk(&self, db: &dyn SourceDb, already_attached: &[&str]) -> Vec<ImportLayer> {
+        let names = self.top_level.iter().chain(&self.in_bodies).copied();
+        attach_closure(db, self.file.environment(db), already_attached, names).into_layers()
+    }
+
+    /// Walk with only the file's own search-path tail as the seed, even when
+    /// a sourcing alternative has a different tail. Attaches from sourcing
+    /// files do not seed this walk.
+    fn walk_after_tail(&self, db: &dyn SourceDb) -> Vec<ImportLayer> {
+        self.walk(db, search_path_kind(db, self.file).attached_names())
+    }
 }
 
 impl SearchPathTail {
@@ -285,9 +299,7 @@ impl AttachView<'_> {
     fn sees(&self, index: &SemanticIndex, call: &SemanticCall, region: &AttachRegion) -> bool {
         match *self {
             AttachView::Anywhere => true,
-            AttachView::Eof => {
-                index.scope_is_eager(call.scope()) && matches!(region, AttachRegion::Unconditional)
-            },
+            AttachView::Eof => index.attach_is_certain(call.scope(), region),
             AttachView::Lazy {
                 offset,
                 scope_id: scope,
@@ -347,6 +359,93 @@ impl InheritedLayers {
     /// environments passes both tails on to the files it sources.
     fn tails(&self) -> impl Iterator<Item = SearchPathTail> + '_ {
         iter::once(self.layers.tail).chain(self.outer_tails.iter().copied())
+    }
+
+    /// One lookup order per tail from [`Self::tails()`], including the sourced
+    /// file's `own` attaches.
+    ///
+    /// The walk over `own` is seeded with only the sourced file's own tail.
+    /// Sourcing paths share these names, but an attach from one path may not
+    /// have run in another, so sourcing-file attaches do not seed the walk.
+    fn lookup_orders(&self, db: &dyn SourceDb, own: &OwnAttaches) -> Vec<Vec<ImportLayer>> {
+        let own = own.walk_after_tail(db);
+        self.tails()
+            .map(|tail| self.layers.lookup_order_with_tail(db, &own, tail).collect())
+            .collect()
+    }
+
+    /// Lookup alternatives per tail and `source()` call, with each layer
+    /// paired with whether it is certain. Eager calls have separate lookup
+    /// orders. A function-body call can run before the parent's definitions
+    /// and attaches, so those layers contribute candidates without masking
+    /// lower-priority layers.
+    fn alternatives(&self, db: &dyn SourceDb, own: &OwnAttaches) -> Vec<Vec<(ImportLayer, bool)>> {
+        if self.calls.is_empty() {
+            return self
+                .lookup_orders(db, own)
+                .into_iter()
+                .map(|layers| layers.into_iter().map(|layer| (layer, true)).collect())
+                .collect();
+        }
+        let own = own.walk_after_tail(db);
+        let mut alternatives = Vec::new();
+        for call in &self.calls {
+            for tail in self.tails() {
+                let certain = |layer: &ImportLayer| (layer.clone(), true);
+                let direct = |layer: &ImportLayer| (layer.clone(), !call.possible);
+                let layers = call
+                    .enclosing
+                    .iter()
+                    .map(direct)
+                    .chain(
+                        self.layers.enclosing[self.shared_enclosing..]
+                            .iter()
+                            .map(certain),
+                    )
+                    .chain(own.iter().map(certain))
+                    .chain(call.attaches.iter().map(direct))
+                    .chain(
+                        self.layers.attaches[self.shared_attaches..]
+                            .iter()
+                            .map(certain),
+                    )
+                    .chain(tail.layers(db).into_iter().map(|layer| (layer, true)))
+                    .collect();
+                alternatives.push(layers);
+            }
+        }
+        alternatives
+    }
+
+    /// The sourced file's own context and its sourcing contexts `sites`,
+    /// flattened into one lookup order ending in `context`'s tail. Walks
+    /// `own` as [`Self::lookup_orders()`] does.
+    fn flattened_lookup_order(
+        db: &dyn SourceDb,
+        context: &FileLoadLayers,
+        sites: &[InheritedLayers],
+        own: &OwnAttaches,
+    ) -> Vec<ImportLayer> {
+        let mut enclosing: Vec<ImportLayer> = context.definition_layers().collect();
+        let mut attaches = context.layers.attaches.clone();
+        for site in sites {
+            enclosing.extend(site.layers.enclosing.iter().cloned());
+            attaches.extend(site.layers.attaches.iter().cloned());
+        }
+
+        // The flattened view expands only the sourced file's own tail in
+        // its environment. Per-context lookups preserve the distinct tails
+        // contributed by sourcing files.
+        let layers = CrossFileLayers {
+            enclosing,
+            attaches,
+            tail: context.layers.tail,
+            recovered_source_cycle: false,
+        };
+        let own = own.walk_after_tail(db);
+        layers
+            .lookup_order_with_tail(db, &own, layers.tail)
+            .collect()
     }
 }
 
@@ -435,9 +534,10 @@ impl File {
     ///   the arm that attaches them.
     ///
     /// - **Top-level cursor (script)**: `library()` calls before `offset`,
-    ///   most recently attached first. A script in an `R/` directory also
-    ///   sees its collation predecessors, most recently sourced first, the
-    ///   same convention as a package file and as with `shiny.autoload.r`.
+    ///   most recently attached first. A script that a loader runs, such as a
+    ///   Shiny app's `R/` file or a notebook cell, also sees the files that
+    ///   loader ran before it, most recently run first. A plain script in a
+    ///   directory named `R/` has no loader and sees no siblings.
     ///
     /// - **Top-level cursor (package)**: only collation predecessors
     ///   of this file. Most recently sourced predecessor comes
@@ -478,43 +578,22 @@ impl File {
         (self.imports_in(db, view), own_position)
     }
 
+    /// The own context when no file sources this one, otherwise the own and
+    /// sourcing contexts flattened into one lookup order.
     fn imports_in(self, db: &dyn Db, view: ImportView<'_>) -> Vec<ImportLayer> {
-        let layers = self.resolution_layers(db, view.collation);
-        let own = self.attach_layers(db, view.attaches);
-        layers.lookup_order(db, &own).collect()
-    }
-
-    /// The file's own layers and the layers it inherits from the files that
-    /// source it, flattened into one lookup order.
-    fn resolution_layers(self, db: &dyn Db, view: CollationView) -> CrossFileLayers {
-        let inherited = self.inherited_layers(db, view);
-        if inherited.is_empty() {
-            return self.cross_file_layers(db, view).import_layers();
+        let own = self.own_attaches(db, view.attaches);
+        let context = self.cross_file_layers(db, view.collation);
+        let sites = self.inherited_layers(db, view.collation);
+        if sites.is_empty() {
+            return context.lookup_order(db, &own);
         }
-
-        let mut enclosing = Vec::new();
-        let mut attaches = Vec::new();
-        for layers in self.layers_by_sourcing_file(db, view) {
-            enclosing.extend(layers.enclosing.iter().cloned());
-            attaches.extend(layers.attaches.iter().cloned());
-        }
-
-        // `LoadKind::Namespace` excludes source-site inheritance, leaving only
-        // contexts with the default session search path. The flattened view
-        // expands one tail in this file's environment. Only per-context lookups
-        // can keep each sourcing file's tail separate.
-        CrossFileLayers {
-            enclosing,
-            attaches,
-            tail: self.cross_file_layers(db, view).layers.tail,
-            recovered_source_cycle: false,
-        }
+        InheritedLayers::flattened_lookup_order(db, context, sites, &own)
     }
 
     /// Namespace imports, own attaches, loader attaches, and the search-path
     /// tail, without environment file contributions or sourcing alternatives.
     ///
-    /// Tracked so the `no_eq` semantic index read by `attach_layers()` cannot
+    /// Tracked so the `no_eq` semantic index read by `own_attaches()` cannot
     /// invalidate `resolve()` when the resulting fallback layers are unchanged.
     #[salsa::tracked(returns(ref))]
     pub(crate) fn loader_fallback(self, db: &dyn Db) -> Vec<ImportLayer> {
@@ -527,9 +606,9 @@ impl File {
     }
 
     fn loader_fallback_in(self, db: &dyn Db, view: ImportView<'_>) -> Vec<ImportLayer> {
-        let layers = &self.cross_file_layers(db, view.collation).layers;
-        let own = self.attach_layers(db, view.attaches);
-        layers.lookup_order(db, &own).collect()
+        let own = self.own_attaches(db, view.attaches);
+        self.cross_file_layers(db, view.collation)
+            .loader_lookup_order(db, &own)
     }
 
     /// One lookup-ordered alternative per file that sources this file (see
@@ -540,100 +619,41 @@ impl File {
     /// Symbols resolve in each and are returned as a union of results.
     ///
     /// Tracked query, firewall between `resolve()` and the `no_eq`
-    /// `semantic_index` read by `attach_layers()`.
+    /// `semantic_index()` read by `own_attaches()`. Equal alternative lists
+    /// prevent semantic-index edits from invalidating `resolve()`.
     #[salsa::tracked(returns(ref))]
     pub(crate) fn imports_by_sourcing_file(self, db: &dyn Db) -> Vec<Vec<ImportLayer>> {
-        self.imports_by_sourcing_file_in(db, ImportView::DEFERRED)
+        let view = ImportView::DEFERRED;
+        let sites = self.inherited_layers(db, view.collation);
+        if sites.is_empty() {
+            return Vec::new();
+        }
+        let own = self.own_attaches(db, view.attaches);
+        sites
+            .iter()
+            .flat_map(|site| site.lookup_orders(db, &own))
+            .collect()
     }
 
-    fn imports_by_sourcing_file_in(
-        self,
-        db: &dyn Db,
-        view: ImportView<'_>,
-    ) -> Vec<Vec<ImportLayer>> {
-        self.map_sourcing_contexts(db, view, |site, tail, own| {
-            site.layers.lookup_order_with_tail(db, own, tail).collect()
-        })
-    }
-
-    /// Eager calls have independent lookup orders. A function-body call can
-    /// run before the parent's definitions and attaches, so those layers
-    /// contribute candidates without masking a later layer.
+    /// Sourcing alternatives at `offset`, see [`InheritedLayers::alternatives()`].
     pub(crate) fn sourcing_alternatives_at(
         self,
         db: &dyn Db,
         offset: TextSize,
     ) -> Vec<(File, Vec<(ImportLayer, bool)>)> {
         let view = ImportView::at(db, self, &offset);
-        let inherited = self.inherited_layers(db, view.collation);
-        if inherited.is_empty() {
+        let sites = self.inherited_layers(db, view.collation);
+        if sites.is_empty() {
             return Vec::new();
         }
-        let own = self.attach_layers(db, view.attaches);
-        let mut alternatives = Vec::new();
-        for site in inherited {
-            if site.calls.is_empty() {
-                for tail in site.tails() {
-                    let layers = site
-                        .layers
-                        .lookup_order_with_tail(db, &own, tail)
-                        .map(|layer| (layer, true))
-                        .collect();
-                    alternatives.push((site.file, layers));
-                }
-            }
-            for call in &site.calls {
-                for tail in site.tails() {
-                    let certain = |layer: &ImportLayer| (layer.clone(), true);
-                    let direct = |layer: &ImportLayer| (layer.clone(), !call.possible);
-                    let attaches = own
-                        .iter()
-                        .map(certain)
-                        .chain(call.attaches.iter().map(direct))
-                        .chain(
-                            site.layers.attaches[site.shared_attaches..]
-                                .iter()
-                                .map(certain),
-                        )
-                        .chain(tail.layers(db).into_iter().map(|layer| (layer, true)))
-                        .collect();
-                    let layers = call
-                        .enclosing
-                        .iter()
-                        .map(direct)
-                        .chain(
-                            site.layers.enclosing[site.shared_enclosing..]
-                                .iter()
-                                .map(certain),
-                        )
-                        .chain(without_reattaches(attaches))
-                        .collect();
-                    alternatives.push((site.file, layers));
-                }
-            }
-        }
-        alternatives
-    }
-
-    /// Map each sourcing context of `view`, one per sourcing file and tail,
-    /// passing this file's own attaches, which every context splices into its
-    /// lookup order. The attaches are read only when some file sources this
-    /// one.
-    fn map_sourcing_contexts<T>(
-        self,
-        db: &dyn Db,
-        view: ImportView<'_>,
-        map: impl Fn(&InheritedLayers, SearchPathTail, &[ImportLayer]) -> T,
-    ) -> Vec<T> {
-        let inherited = self.inherited_layers(db, view.collation);
-        if inherited.is_empty() {
-            return Vec::new();
-        }
-        let own = self.attach_layers(db, view.attaches);
-        inherited
+        let own = self.own_attaches(db, view.attaches);
+        sites
             .iter()
-            .flat_map(|site| site.tails().map(move |tail| (site, tail)))
-            .map(|(site, tail)| map(site, tail, &own))
+            .flat_map(|site| {
+                site.alternatives(db, &own)
+                    .into_iter()
+                    .map(|layers| (site.file, layers))
+            })
             .collect()
     }
 
@@ -649,30 +669,15 @@ impl File {
         self,
         db: &dyn Db,
     ) -> Vec<(File, Vec<ImportLayer>)> {
-        let own = self.attach_layers(db, AttachView::Anywhere);
+        let own = self.own_attaches(db, AttachView::Anywhere);
         self.inherited_layers(db, CollationView::Deferred)
             .iter()
-            .flat_map(|site| site.tails().map(move |tail| (site, tail)))
-            .map(|(site, tail)| {
-                let layers = site.layers.lookup_order_with_tail(db, &own, tail);
-                (site.file, layers.collect())
+            .flat_map(|site| {
+                site.lookup_orders(db, &own)
+                    .into_iter()
+                    .map(|layers| (site.file, layers))
             })
             .collect()
-    }
-
-    /// The file's own layers, plus one alternative per file that sources it.
-    fn layers_by_sourcing_file<'db>(
-        self,
-        db: &'db dyn Db,
-        view: CollationView,
-    ) -> Vec<Cow<'db, CrossFileLayers>> {
-        let mut alternatives = vec![Cow::Owned(self.cross_file_layers(db, view).import_layers())];
-        alternatives.extend(
-            self.inherited_layers(db, view)
-                .iter()
-                .map(|site| Cow::Borrowed(&site.layers)),
-        );
-        alternatives
     }
 
     /// The layers `self` inherits from each file that sources it, one entry per
@@ -702,36 +707,35 @@ impl File {
 
     /// Bare [`File::imports`], without inheritance.
     pub(crate) fn standalone_imports(self, db: &dyn Db) -> Vec<ImportLayer> {
-        let own = self.attach_layers(db, AttachView::Anywhere);
+        let own = self.own_attaches(db, AttachView::Anywhere);
         self.cross_file_layers(db, CollationView::Deferred)
             .lookup_order(db, &own)
-            .collect()
     }
 
-    /// The packages [`File::attach_walk()`] attaches for `view`, as layers in
-    /// lookup order.
-    fn attach_layers(self, db: &dyn Db, view: AttachView<'_>) -> Vec<ImportLayer> {
-        self.attach_walk(db, view).into_layers()
-    }
-
-    /// Walk the `library()` and `require()` calls visible to `view` in call
-    /// order with one [`attach_closure()`] in the file's environment, so a
-    /// package attached by an earlier call is not attached again. Reads the
+    /// The `library()` and `require()` calls visible to `view`, in call
+    /// order, split by whether the call sits in a lazy scope. Reads the
     /// file's own semantic index.
-    ///
-    /// Packages the file's search-path tail attaches count as attached
-    /// already. Every lookup context of the file shares that tail's kind:
-    /// source-site inheritance only reaches session contexts.
-    fn attach_walk(self, db: &dyn Db, view: AttachView<'_>) -> AttachWalk {
+    fn own_attaches<'db>(self, db: &'db dyn Db, view: AttachView<'_>) -> OwnAttaches<'db> {
         let index = self.semantic_index(db);
-        let mut names: Vec<&str> = attach_calls(index)
-            .filter(|(call, _, region)| view.sees(index, call, region))
-            .map(|(_, package, _)| package.as_str())
-            .collect();
+        let mut top_level = Vec::new();
+        let mut in_bodies = Vec::new();
+        for (call, package, region) in attach_calls(index) {
+            if !view.sees(index, call, region) {
+                continue;
+            }
+            match index.scope_is_eager(call.scope()) {
+                true => top_level.push(package.as_str()),
+                false => in_bodies.push(package.as_str()),
+            }
+        }
         // `attach_calls()` yields the latest call first.
-        names.reverse();
-        let attached = search_path_kind(db, self).attached_names();
-        attach_closure(db, self.environment(db), attached, names)
+        top_level.reverse();
+        in_bodies.reverse();
+        OwnAttaches {
+            file: self,
+            top_level,
+            in_bodies,
+        }
     }
 
     /// The cross-file layers this file sees at load time, excluding its own
@@ -751,15 +755,28 @@ impl File {
     pub(crate) fn cross_file_layers(self, db: &dyn Db, view: CollationView) -> FileLoadLayers {
         let context = load_context(db, self, view);
         let mut file_layers = lower_load_context(db, self, &context);
-        // Deferred successors should outrank this file's own attaches. Keeping
-        // them below only loses names shadowed by a package a successor reattaches.
-        let visible_files: Vec<File> = context
-            .environments
-            .lookup_files()
-            .filter(|member| *member != self)
-            .collect();
+        let (earlier_files, later_files) = files_around(&context.environments, self);
         let layers = &mut file_layers.layers;
-        let mut attaches = predecessor_attach_walk(db, layers.tail, &visible_files).into_layers();
+
+        // Both walks skip tail and loader packages. The later-files walk
+        // also skips packages attached by earlier files.
+        let mut already_attached = layers.tail.attached_names().to_vec();
+        already_attached.extend(package_names(db, &layers.attaches));
+        let earlier = files_attach_walk(db, layers.tail, &already_attached, &earlier_files);
+        already_attached.extend(
+            earlier
+                .packages
+                .iter()
+                .map(|package| package.name(db).as_str()),
+        );
+        let later = files_attach_walk(db, layers.tail, &already_attached, &later_files);
+
+        // Later files' attaches rank below this file's own attaches in
+        // `FileLoadLayers` lookups, although they run after its top level.
+        // This only loses names shadowed by a package a later file attaches.
+        file_layers.later_attaches = later.packages.len();
+        let mut attaches = later.into_layers();
+        attaches.extend(earlier.into_layers());
         attaches.append(&mut layers.attaches);
         layers.attaches = attaches;
         file_layers
@@ -870,7 +887,9 @@ fn build_inherited_layers(
         };
         SourceCallLayers {
             enclosing,
-            attaches: source_site.attach_layers(db, attach_view),
+            attaches: source_site
+                .own_attaches(db, attach_view)
+                .walk_after_tail(db),
             possible: positions.is_none() && view == CollationView::Eager,
         }
     };
@@ -1028,6 +1047,7 @@ pub(crate) fn lower_load_context(
             tail: search_path.tail(environment),
             recovered_source_cycle: false,
         },
+        later_attaches: 0,
     }
 }
 
@@ -1050,24 +1070,53 @@ fn loader_attach_walk(db: &dyn SourceDb, file: File, context: &LoadContext) -> A
     attach_closure(db, environment, attached, names)
 }
 
-/// Walk the predecessors' attachments in the environment of the loader's
-/// search-path `tail`, not the predecessor's, treating the tail's packages as
-/// attached already. `files` must be in lookup order (latest file first).
-/// The files run in one session, so one [`attach_closure()`] covers them all
-/// in runtime order and a package attached by an earlier file is not attached
-/// again. Reads [`File::attached_packages()`] on predecessors, never the
-/// caller's own index.
-fn predecessor_attach_walk(db: &dyn Db, tail: SearchPathTail, files: &[File]) -> AttachWalk {
-    // Runtime order: earliest file first, each file's attaches in call order.
+/// Split the other files in `environments` into earlier and later files,
+/// each in runtime order. Parent environments run before the file's own
+/// environment. Only files after `file` in its own environment count as later.
+fn files_around(environments: &EnvironmentChain, file: File) -> (Vec<File>, Vec<File>) {
+    let mut earlier = Vec::new();
+    let mut later = Vec::new();
+    for environment in environments.0.iter().rev() {
+        match environment.files.iter().position(|member| *member == file) {
+            Some(position) => {
+                earlier.extend_from_slice(&environment.files[..position]);
+                later.extend_from_slice(&environment.files[position + 1..]);
+            },
+            None => earlier.extend_from_slice(&environment.files),
+        }
+    }
+    (earlier, later)
+}
+
+/// Walk the attaches of `files` in runtime order, resolving packages in the
+/// loader's `tail` environment rather than each file's environment. The files
+/// share a session, so one [`attach_closure()`] skips both `already_attached`
+/// names and repeats across files. Reads [`File::attached_packages()`] on
+/// `files`, never the caller's own index.
+fn files_attach_walk<'db>(
+    db: &'db dyn Db,
+    tail: SearchPathTail,
+    already_attached: &[&'db str],
+    files: &[File],
+) -> AttachWalk {
     // Reading the earliest file first also keeps stack depth low: each
     // predecessor's index demands its own predecessors' indices, which are
     // then already built.
     let names = files
         .iter()
-        .rev()
         .flat_map(|file| file.attached_packages(db).iter())
         .map(|name| name.text(db).as_str());
-    attach_closure(db, tail.environment(), tail.attached_names(), names)
+    attach_closure(db, tail.environment(), already_attached, names)
+}
+
+fn package_names<'db, 'a>(
+    db: &'db dyn SourceDb,
+    layers: &'a [ImportLayer],
+) -> impl Iterator<Item = &'db str> + use<'db, 'a> {
+    layers.iter().filter_map(move |layer| match layer {
+        ImportLayer::Package(package) => Some(package.name(db).as_str()),
+        _ => None,
+    })
 }
 
 /// Push the `From` layer if `package`'s namespace has any `importFrom` entries.

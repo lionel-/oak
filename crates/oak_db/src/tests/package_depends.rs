@@ -9,6 +9,8 @@ use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::ScopeKind;
 use salsa::Setter;
 
+use crate::file_imports::CollationView;
+use crate::file_imports::OwnAttaches;
 use crate::load_context::SearchPathKind;
 use crate::search::attach_closure;
 use crate::test_path::file_path;
@@ -20,6 +22,7 @@ use crate::tests::test_db::TestDb;
 use crate::DbInputs;
 use crate::File;
 use crate::FileRevision;
+use crate::ImportLayer;
 use crate::Package;
 use crate::PackageFiles;
 use crate::Root;
@@ -575,6 +578,253 @@ fn test_reattach_of_a_collation_predecessors_package_keeps_its_position() {
     ]);
 
     assert_eq!(resolved_packages(&db, files[1], offset), vec!["dplyr"]);
+}
+
+/// `p` and `q`, both exporting `f()`.
+const P_AND_Q: [LibrarySpec; 2] = [
+    ("p", "export(f)\n", "f <- function() 1\n", ""),
+    ("q", "export(f)\n", "f <- function() 2\n", ""),
+];
+
+#[test]
+fn test_package_code_repeating_its_depends_leaves_it_in_place() {
+    // The package's `Depends` attaches `p` before `a.R` runs, so `library(p)`
+    // leaves it below `q` in lookup order.
+    let mut db = TestDb::new();
+    install_library(&mut db, &P_AND_Q);
+    let (source, offset) = cursor("library(q)\nlibrary(p)\n|f()\n");
+    let files = workspace_package(&mut db, "p", &[("R/a.R", &source)]);
+
+    assert_eq!(resolved_packages(&db, files[0], offset), vec!["q"]);
+}
+
+#[test]
+fn test_earlier_file_repeating_the_depends_leaves_it_in_place() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &P_AND_Q);
+    let (source, offset) = cursor("|f()\n");
+    let files = workspace_package(&mut db, "p", &[
+        ("R/a.R", "library(q)\nlibrary(p)\n"),
+        ("R/b.R", &source),
+    ]);
+
+    assert_eq!(resolved_packages(&db, files[1], offset), vec!["q"]);
+}
+
+#[test]
+fn test_later_file_does_not_seed_an_earlier_files_own_attaches() {
+    // `a.R` attaches `p` before `b.R` runs, so `b.R`'s `library(p)` is the
+    // no-op and `p` ranks above `q` when `g()` runs.
+    let mut db = TestDb::new();
+    install_library(&mut db, &P_AND_Q);
+    let (source, offset) = cursor("library(q)\nlibrary(p)\ng <- function() |f()\n");
+    let files = workspace_package(&mut db, "", &[
+        ("R/a.R", &source),
+        ("R/b.R", "library(p)\n"),
+    ]);
+
+    assert_eq!(resolved_packages(&db, files[0], offset), vec!["p"]);
+}
+
+#[test]
+fn test_testthat_file_repeating_the_depends_leaves_it_in_place() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &P_AND_Q);
+    let (source, offset) = cursor("library(q)\nlibrary(p)\n|f()\n");
+    let files = workspace_package(&mut db, "p", &[
+        ("R/a.R", "x <- 1\n"),
+        ("tests/testthat/test-a.R", &source),
+    ]);
+
+    assert_eq!(resolved_packages(&db, files[1], offset), vec!["q"]);
+}
+
+#[test]
+fn test_package_file_repeating_the_depends_leaves_it_in_place_for_testthat() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &P_AND_Q);
+    let (source, offset) = cursor("|f()\n");
+    let files = workspace_package(&mut db, "p", &[
+        ("R/a.R", "library(q)\nlibrary(p)\n"),
+        ("tests/testthat/test-a.R", &source),
+    ]);
+
+    assert_eq!(resolved_packages(&db, files[1], offset), vec!["q"]);
+}
+
+#[test]
+fn test_index_time_effects_agree_with_resolution_on_a_repeated_attach() {
+    // `shiny`, attached by the package's `Depends`, stays below `other`, so
+    // `reactive()` is `other`'s plain function both for the index builder's
+    // NSE lookup and for resolution after indexing.
+    let mut db = TestDb::new();
+    install_library(&mut db, &[
+        (
+            "shiny",
+            "export(reactive)\n",
+            "reactive <- function(x) x\n",
+            "",
+        ),
+        (
+            "other",
+            "export(reactive)\n",
+            "reactive <- function(x) x\n",
+            "",
+        ),
+    ]);
+    let (source, offset) = cursor("library(other)\nlibrary(shiny)\n|reactive({\n    x <- 1\n})\n");
+    let files = workspace_package(&mut db, "shiny", &[("R/a.R", &source)]);
+    let file = files[0];
+
+    let index = file.semantic_index(&db);
+    assert!(index
+        .scope_ids()
+        .all(|id| !matches!(index.scope(id).kind(), ScopeKind::Nse(..))));
+    assert_eq!(resolved_packages(&db, file, offset), vec!["other"]);
+}
+
+#[test]
+fn test_index_time_effects_follow_an_attach_above_the_depends() {
+    // With no own attaches, `shiny` from `Depends` supplies `reactive()`,
+    // so the index builder gives its argument an NSE scope.
+    let mut db = TestDb::new();
+    install_library(&mut db, &[(
+        "shiny",
+        "export(reactive)\n",
+        "reactive <- function(x) x\n",
+        "",
+    )]);
+    let source = "reactive({\n    x <- 1\n})\n";
+    let files = workspace_package(&mut db, "shiny", &[("R/a.R", source)]);
+
+    let index = files[0].semantic_index(&db);
+    assert_eq!(
+        index.scope(ScopeId::from(1)).kind(),
+        ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Lazy)
+    );
+}
+
+/// `DT` and `shiny`, both exporting `renderDataTable()`.
+const DT_AND_SHINY: [LibrarySpec; 2] = [
+    (
+        "DT",
+        "export(renderDataTable)\n",
+        "renderDataTable <- function() 1\n",
+        "",
+    ),
+    (
+        "shiny",
+        "export(renderDataTable)\n",
+        "renderDataTable <- function() 2\n",
+        "",
+    ),
+];
+
+#[test]
+fn test_shiny_global_repeating_shiny_leaves_it_in_place() {
+    // `loadSupport()` runs with `shiny` attached, so `global.R`'s
+    // `library(shiny)` leaves it below `DT`.
+    let mut db = TestDb::new();
+    install_library(&mut db, &DT_AND_SHINY);
+    let (source, offset) = cursor("|renderDataTable()\n");
+    let files = workspace_scripts(&mut db, &[
+        ("app.R", "shinyApp(ui, server)\n"),
+        ("global.R", "library(DT)\nlibrary(shiny)\n"),
+        ("R/utils.R", &source),
+    ]);
+
+    assert_eq!(resolved_packages(&db, files[2], offset), vec!["DT"]);
+}
+
+#[test]
+fn test_shiny_file_repeating_shiny_leaves_it_in_place_in_its_own_context() {
+    // In its own context `utils.R` runs with `shiny` attached, so its
+    // `library(shiny)` leaves it below `DT`. Sourced from `app.R`, the
+    // sourcing context walks `utils.R`'s attaches after the search-path tail
+    // only, so `shiny` ranks above `DT` there and both answers are returned.
+    let mut db = TestDb::new();
+    install_library(&mut db, &DT_AND_SHINY);
+    let (source, offset) = cursor("library(DT)\nlibrary(shiny)\n|renderDataTable()\n");
+    let files = workspace_scripts(&mut db, &[
+        ("app.R", "source(\"R/utils.R\")\nshinyApp(ui, server)\n"),
+        ("R/utils.R", &source),
+    ]);
+    let utils = files[1];
+    assert_eq!(utils.sourced_by(&db), &vec![files[0]]);
+
+    let first_package = |layers: Vec<ImportLayer>| {
+        layers.into_iter().find_map(|layer| match layer {
+            ImportLayer::Package(package) => Some(package.name(&db).to_string()),
+            _ => None,
+        })
+    };
+    let own = utils.loader_fallback_at(&db, offset);
+    assert_eq!(first_package(own), Some("DT".to_string()));
+    let sourced: Vec<Option<String>> = utils
+        .sourcing_alternatives_at(&db, offset)
+        .into_iter()
+        .map(|(_, layers)| first_package(layers.into_iter().map(|(layer, _)| layer).collect()))
+        .collect();
+    assert_eq!(sourced, vec![Some("shiny".to_string())]);
+    assert_eq!(resolved_packages(&db, utils, offset), vec!["DT", "shiny"]);
+}
+
+#[test]
+fn test_cycle_recovery_seeds_own_attaches_with_the_loader_only() {
+    // A cold `cross_file_layers()` for `b.R` in `CollationView::Eager`
+    // re-enters through `a.R`'s `source()` call and recovers without `a.R`'s
+    // attaches. The own walk skips the loader's `p` but attaches `r` in
+    // `b.R`'s own band because the recovered seed excludes `a.R`'s `r`.
+    let mut db = TestDb::new();
+    install_library(&mut db, &[
+        ("p", "", "", ""),
+        ("q", "", "", ""),
+        ("r", "", "", ""),
+    ]);
+    let files = workspace_package(&mut db, "p", &[
+        ("R/a.R", "library(r)\nsource(\"pkg/R/b.R\")\n"),
+        ("R/b.R", "library(q)\nlibrary(p)\nlibrary(r)\n"),
+    ]);
+    let b = files[1];
+
+    let layers = b.cross_file_layers(&db, CollationView::Eager);
+    assert!(layers.layers.recovered_source_cycle);
+    let names = ["q", "p", "r"].map(String::from);
+    let own = OwnAttaches::from_builder(b, &names);
+    let packages: Vec<ImportLayer> = layers
+        .lookup_order(&db, &own)
+        .into_iter()
+        .filter(|layer| matches!(layer, ImportLayer::Package(_)))
+        .collect();
+    assert_eq!(shape(&db, &packages), vec![
+        "Package(r)".to_string(),
+        "Package(q)".to_string(),
+        "Package(p)".to_string(),
+    ]);
+}
+
+#[test]
+fn test_pinned_guarded_source_still_sees_the_guarded_attach() {
+    // `h.R` runs from inside the `if`, after `library(p)`, so its sourcing
+    // context includes `p` although `p` is not a certain attach of `main.R`.
+    let mut db = TestDb::new();
+    install_library(&mut db, &[(
+        "p",
+        "export(p_fn)\n",
+        "p_fn <- function() 1\n",
+        "",
+    )]);
+    let (source, offset) = cursor("|p_fn()\n");
+    let files = workspace_scripts(&mut db, &[
+        (
+            "main.R",
+            "if (flag) {\n  library(p)\n  source(\"h.R\")\n}\n",
+        ),
+        ("h.R", &source),
+    ]);
+
+    assert!(files[0].attached_packages(&db).is_empty());
+    assert_eq!(resolved_packages(&db, files[1], offset), vec!["p"]);
 }
 
 #[test]

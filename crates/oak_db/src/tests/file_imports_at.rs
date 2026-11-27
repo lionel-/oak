@@ -1061,12 +1061,12 @@ fn test_inherited_attaches_rank_by_source_position_across_source_calls() {
 }
 
 #[test]
-fn test_possible_inherited_attach_keeps_a_certain_own_reattach() {
-    // The `source()` call sits in a function body, which may run before
-    // `main.R`'s `library(tibble)`. Then `helpers.R`'s own attach of `tibble`
-    // is the real one, above `dplyr`, so the possible inherited `tibble`
-    // below must not remove it. `source()` also forwards `helpers.R`'s own
-    // attaches into `main.R`'s, hence the possible `dplyr`.
+fn test_sourcing_alternative_walks_own_attaches_after_the_tail_only() {
+    // The sourcing context seeds `helpers.R`'s own walk with only its tail,
+    // so `main.R`'s `tibble` does not suppress the own attach. The function-body
+    // `source()` call may run before `main.R`'s `library(tibble)`, so the own
+    // attach can be the one R performs. Forwarded attaches from `helpers.R`
+    // also appear among `main.R`'s possible layers, including `dplyr`.
     let mut db = TestDb::new();
     install_packages(&mut db, &["dplyr", "tibble"]);
     let root = workspace_root(&db, "w");

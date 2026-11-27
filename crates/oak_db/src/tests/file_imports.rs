@@ -4,6 +4,7 @@ use oak_package_metadata::namespace::Namespace;
 use salsa::Setter;
 
 use crate::file_imports::CollationView;
+use crate::file_imports::OwnAttaches;
 use crate::test_path::file_path;
 use crate::tests::test_db::library_root;
 use crate::tests::test_db::make_package;
@@ -360,7 +361,7 @@ fn test_imports_is_cached_per_file() {
 fn test_cross_file_layers_cascade_stays_shallow() {
     // Building a late-collation file resolves its effects, which reaches back
     // through every predecessor's index. Without the forward-prime in
-    // `predecessor_attach_layers` that walk recurses as deep as the collation,
+    // `files_attach_walk()` that walk recurses as deep as the collation,
     // which is what overflowed the stack in the IDE. Assert the nesting stays
     // flat regardless of collation length.
     //
@@ -697,12 +698,14 @@ fn test_inherited_attach_sits_below_sourced_files_own_attaches() {
     // `helpers.R`'s own attach (tibble) outranks the inherited one (dplyr),
     // same as a collation predecessor's attach would.
     //
-    // `source()` forwards a sourced file's own top-level attaches into the
-    // sourcing file's index, so tibble also arrives among the inherited
-    // attaches, indistinguishable from a `library()` written in `main.R`.
-    // Lookup order keeps one tibble, still above dplyr.
+    // `tibble` appears twice because `source()` forwards the sourced file's
+    // top-level attaches into the sourcing file's index. The sourcing context
+    // seeds the own walk with only the tail, so the inherited `tibble` does
+    // not suppress the own attach. The inherited copy cannot bind additional
+    // names because the own copy has higher lookup priority.
     assert_eq!(shape(&db, helpers.imports(&db)), vec![
         "File(main.R)".to_string(),
+        "Package(tibble)".to_string(),
         "Package(tibble)".to_string(),
         "Package(dplyr)".to_string(),
     ]);
@@ -822,7 +825,7 @@ fn test_file_nobody_sources_keeps_its_own_cross_file_layers() {
 fn test_cross_file_layers_never_carries_inherited_layers() {
     // The scan-time resolver walks `cross_file_layers` while a file's own index
     // is still being built, so an inherited layer there would make every file's
-    // index demand the workspace reverse map. `resolution_layers` splices
+    // index demand the workspace reverse map. `imports_in()` splices
     // inheritance in afterwards instead, which is why the read side below sees
     // `main.R` and `cross_file_layers` doesn't.
     //
@@ -878,10 +881,12 @@ fn test_cross_file_layers_never_carries_inherited_layers() {
     for view in [CollationView::Eager, CollationView::Deferred] {
         let scan_side = helpers.cross_file_layers(&db, view);
         assert!(scan_side
-            .lookup_order(&db, &[])
+            .lookup_order(&db, &OwnAttaches::from_builder(helpers, &[]))
+            .into_iter()
             .any(|layer| matches!(layer, ImportLayer::File(file) if file == sibling)));
         assert!(!scan_side
-            .lookup_order(&db, &[])
+            .lookup_order(&db, &OwnAttaches::from_builder(helpers, &[]))
+            .into_iter()
             .any(|layer| matches!(layer, ImportLayer::SourcingFile { .. })));
     }
 }
@@ -1155,7 +1160,8 @@ fn test_cold_entry_to_cross_file_layers_recovers() {
 
     let layers = files[1].cross_file_layers(&db, CollationView::Eager);
     let loaded_files: Vec<ImportLayer> = layers
-        .lookup_order(&db, &[])
+        .lookup_order(&db, &OwnAttaches::from_builder(files[1], &[]))
+        .into_iter()
         .filter(|layer| matches!(layer, ImportLayer::File(_)))
         .collect();
     assert_eq!(shape(&db, &loaded_files), vec!["File(a.R)".to_string()]);
@@ -1533,7 +1539,7 @@ fn test_shadowed_source_call_still_contributes_an_edge() {
 
 #[test]
 fn test_body_edit_in_a_sourcing_file_does_not_invalidate_imports() {
-    // Inheritance reads the sourcing file's `attach_layers`, hence its `no_eq`
+    // Inheritance reads the sourcing file's `own_attaches()`, hence its `no_eq`
     // `semantic_index`, so `inherited_layers` re-executes on any keystroke in
     // `main.R`. The firewall is one level up: an edit that changes no attach and
     // no source edge returns a value-equal `Vec`, so `helpers.R`'s `imports`

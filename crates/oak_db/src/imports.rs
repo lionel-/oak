@@ -16,11 +16,10 @@ use crate::directory::files_in_directory;
 use crate::directory::files_in_directory_recursive;
 use crate::file_imports::CollationView;
 use crate::file_imports::ImportLayer;
-use crate::load_context::SearchPathTail;
+use crate::file_imports::OwnAttaches;
 use crate::recovery::record;
 use crate::recovery::Recovery;
 use crate::resolver_db::ResolverDb;
-use crate::search::attach_closure;
 use crate::Db;
 use crate::ExportStatus;
 use crate::File;
@@ -198,11 +197,12 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
     fn binding_package(&mut self, name: &str, attached: &[String]) -> Option<String> {
         let layers = self.db.cross_file_layers(self.file, CollationView::Eager);
         let source_db = self.db.as_source_db();
-        let own = own_attach_layers(source_db, self.file, layers.layers.tail, attached);
+        let own = OwnAttaches::from_builder(self.file, attached);
 
         let binding = layers
             .lookup_order(source_db, &own)
-            .find_map(|layer| layer_binding(self.db, &layer, name));
+            .iter()
+            .find_map(|layer| layer_binding(self.db, layer, name));
 
         match binding {
             Some(LayerBinding::File) => None,
@@ -253,13 +253,12 @@ impl<'db> SalsaImportsResolver<'db> {
         let layers = self.db.cross_file_layers(self.file, CollationView::Eager);
         let source_db = self.db.as_source_db();
 
-        // The file's own attaches slot between the definition/namespace band
-        // and the rest of the search path, exactly as in `File::imports`.
-        // `attached` is the builder's flow-ordered set, so eager/lazy
-        // flow-sensitivity is already applied.
-        let own = own_attach_layers(source_db, self.file, layers.layers.tail, attached);
+        // `FileLoadLayers::lookup_order()` chooses the seed for this walk,
+        // as it does for post-index own-context lookup. The builder has
+        // already filtered `attached` for eager/lazy visibility.
+        let own = OwnAttaches::from_builder(self.file, attached);
 
-        effect_in_layers(self.db, layers.lookup_order(source_db, &own), name).copied()
+        effect_in_layers(self.db, layers.lookup_order(source_db, &own).iter(), name).copied()
     }
 
     /// Check base's source bindings for locks even when they have no registry
@@ -293,21 +292,6 @@ impl<'db> SalsaImportsResolver<'db> {
             .package(source_db)
             .is_some_and(|package| package.name(source_db) == "base")
     }
-}
-
-/// The builder supplies `attached` in runtime order (latest last), which is
-/// what [`attach_closure()`] takes. As in `File::attach_layers()`, one walk
-/// covers every attachment, using the file's environment rather than the
-/// loader's, and treats the packages of the file's search-path `tail` as
-/// attached already.
-fn own_attach_layers(
-    db: &dyn SourceDb,
-    file: File,
-    tail: SearchPathTail,
-    attached: &[String],
-) -> Vec<ImportLayer> {
-    let names = attached.iter().map(String::as_str);
-    attach_closure(db, file.environment(db), tail.attached_names(), names).into_layers()
 }
 
 /// Base has no `NAMESPACE`, so top-level file bindings stand in for exports.

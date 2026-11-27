@@ -120,17 +120,17 @@ impl AttachWalk {
 ///
 /// Meta-package members come below the meta-package, although R attaches them
 /// from its `.onAttach()`, after the meta-package. Callers walk each band of
-/// the lookup order (a file's own attaches, its collation predecessors', its
-/// loader's) separately, so a package attached in one band can appear again
-/// in another; [`crate::file_imports::CrossFileLayers::lookup_order()`] keeps
-/// only the earliest attach.
+/// the lookup order separately. In a file's own load context, the loader's
+/// and earlier files' packages seed the walk over own attaches. Sourcing
+/// contexts seed that walk with only the sourced file's tail, so packages
+/// can appear in both own and inherited layers.
 ///
 /// Gaps are reported rather than failing the walk, see [`AttachWalk`].
-pub(crate) fn attach_closure<'a>(
+pub(crate) fn attach_closure<'a, 'n: 'a>(
     db: &'a dyn SourceDb,
     environment: Environment,
     already_attached: &[&'a str],
-    names: impl IntoIterator<Item = &'a str>,
+    names: impl IntoIterator<Item = &'n str>,
 ) -> AttachWalk {
     let mut walk = Walk {
         db,

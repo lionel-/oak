@@ -322,3 +322,42 @@ fn test_nested_package_file_resolves_imports_in_the_package_environment() {
         ImportLayer::Package(packages_a[1]),
     ]);
 }
+
+#[test]
+fn test_testthat_repeat_of_a_depends_skips_the_nested_librarys_copy() {
+    // The package's `Depends` attaches `dep` from the package environment.
+    // Seeds compare names rather than package identities, so the test file's
+    // `library(dep)` is skipped even though its environment resolves `dep`
+    // to a different copy. That nested-library copy never enters lookup.
+    let mut db = TestDb::new();
+    let root = workspace(&mut db, Vec::new(), &["proj/pkg/tests"]);
+    let description = file_path("proj/pkg/DESCRIPTION");
+    db.insert_file(
+        description.as_path().unwrap().to_path_buf(),
+        "Package: pkg\nVersion: 1.0.0\nDepends: dep\n".to_string(),
+    );
+    let local = package(&db, "proj", "pkg", "");
+    let test = script(&db, "proj/pkg/tests/testthat/test-a.R", "library(dep)\n");
+    test.set_package(&mut db).to(Some(local));
+    local.set_scripts(&mut db).to(vec![test]);
+    root.set_packages(&mut db).to(vec![local]);
+    let (lib_a, packages_a) = library(&mut db, "lib_a", &["dep", "testthat"]);
+    let (lib_b, packages_b) = library(&mut db, "lib_b", &["dep"]);
+    let package_environment = resolved(&db, "proj", vec![lib_a]);
+    let tests_environment = resolved(&db, "proj/pkg/tests", vec![lib_b]);
+    set_environments(
+        &mut db,
+        vec![tests_environment, package_environment],
+        Vec::new(),
+    );
+
+    assert_eq!(test.environment(&db), tests_environment);
+    assert_eq!(
+        tests_environment.package_by_name(&db, "dep"),
+        Some(packages_b[0])
+    );
+    assert_eq!(test.imports(&db), &vec![
+        ImportLayer::Package(packages_a[0]),
+        ImportLayer::Package(packages_a[1]),
+    ]);
+}

@@ -399,15 +399,22 @@ impl SemanticIndex {
     pub fn attached_packages(&self) -> Vec<&str> {
         self.semantic_calls
             .iter()
-            .filter(|call| self.scope_is_eager(call.scope))
             .filter_map(|call| match &call.kind {
-                SemanticCallKind::Attach {
-                    package,
-                    region: AttachRegion::Unconditional,
-                } => Some(package.as_str()),
+                SemanticCallKind::Attach { package, region }
+                    if self.attach_is_certain(call.scope, region) =>
+                {
+                    Some(package.as_str())
+                },
                 SemanticCallKind::Attach { .. } | SemanticCallKind::Source { .. } => None,
             })
             .collect()
+    }
+
+    /// Whether [`Self::attached_packages()`] counts an attach in `scope` with
+    /// `region` as certain. It must be in an eager scope with an unconditional
+    /// region.
+    pub fn attach_is_certain(&self, scope: ScopeId, region: &AttachRegion) -> bool {
+        self.scope_is_eager(scope) && matches!(region, AttachRegion::Unconditional)
     }
 
     /// Package names from every recorded `library()` / `require()` attach,

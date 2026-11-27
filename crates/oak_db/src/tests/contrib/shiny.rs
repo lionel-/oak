@@ -620,11 +620,14 @@ fn test_forward_source_into_collation_predecessor_does_not_cycle() {
     // Known gap. `a.R`'s own collation view contributes `File(b.R)`, and the
     // context inherited from `b.R` contributes `File(b.R)` again plus
     // `File(a.R)`, since `a.R` is `b.R`'s only sibling. Harmless today because
-    // own bindings resolve before the import list is consulted.
+    // own bindings resolve before the import list is consulted. Both contexts
+    // also contribute the loader's `Package(shiny)`, and the flattened view
+    // keeps both, the second unreachable.
     assert_eq!(shape(&db, a.imports(&db)), vec![
         "File(b.R)".to_string(),
         "File(b.R)".to_string(),
         "File(a.R)".to_string(),
+        "Package(shiny)".to_string(),
         "Package(shiny)".to_string(),
         "Package(base)".to_string(),
     ]);
