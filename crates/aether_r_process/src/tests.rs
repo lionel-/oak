@@ -16,6 +16,7 @@ use nix::errno::Errno;
 #[cfg(unix)]
 use nix::sys::signal::kill;
 use tokio::runtime::Builder;
+use tokio::time::sleep;
 use tokio::time::timeout;
 
 use super::*;
@@ -336,6 +337,27 @@ fn test_cancelled_launch_skips_queued_work() -> anyhow::Result<()> {
     })
 }
 
+#[test]
+fn test_launch_deadline_is_checked_on_delayed_first_poll() {
+    let runtime = Builder::new_current_thread().build().unwrap();
+    let started = Instant::now();
+    let timeout = Duration::from_millis(20);
+    let mut deadline = std::pin::pin!(wait_for_deadline(started, Some(timeout)));
+    std::thread::sleep(timeout);
+    let result = runtime.block_on(poll_fn(|cx| Poll::Ready(deadline.as_mut().poll(cx))));
+    assert_eq!(result, Poll::Ready(TimeoutError { timeout }));
+}
+
+#[test]
+fn test_overflowing_launch_deadline_is_pending_without_a_timer_driver() {
+    let runtime = Builder::new_current_thread().build().unwrap();
+    let started = Instant::now();
+    assert!(started.checked_add(Duration::MAX).is_none());
+    let mut deadline = std::pin::pin!(wait_for_deadline(started, Some(Duration::MAX)));
+    let result = runtime.block_on(poll_fn(|cx| Poll::Ready(deadline.as_mut().poll(cx))));
+    assert!(result.is_pending());
+}
+
 #[tokio::test]
 async fn test_async_timeout_kills_tree() -> anyhow::Result<()> {
     let r = find_r();
@@ -440,23 +462,24 @@ writeLines(enc2utf8(path), 'script-path', useBytes = TRUE)
 writeLines(as.character(Sys.getpid()), 'r-pid')
 if (.Platform$OS.type == 'unix') {
     system("sh -c 'echo $$ > child-pid; exec sleep 30'", wait = FALSE)
+} else {
+    command <- "[IO.File]::WriteAllText('child-pid', [string]$PID); Start-Sleep -Seconds 30"
+    system2('powershell.exe', c('-NoProfile', '-NonInteractive', '-Command', shQuote(command, type = 'cmd')),
+            wait = FALSE, invisible = TRUE)
 }
 Sys.sleep(30)
 "#;
 
 async fn sleeping_tree_ready(dir: &Path) -> anyhow::Result<PathBuf> {
-    #[cfg(unix)]
     wait_for_file(&dir.join("child-pid")).await?;
-    #[cfg(windows)]
-    wait_for_file(&dir.join("r-pid")).await?;
     assert!(process_exists(read_pid(&dir.join("r-pid"))?)?);
+    assert!(process_exists(read_pid(&dir.join("child-pid"))?)?);
     let script = std::fs::read_to_string(dir.join("script-path"))?;
     Ok(PathBuf::from(script.trim_end()))
 }
 
 fn assert_tree_exits(dir: &Path) -> anyhow::Result<()> {
     assert_process_exits(read_pid(&dir.join("r-pid"))?)?;
-    #[cfg(unix)]
     assert_process_exits(read_pid(&dir.join("child-pid"))?)?;
     Ok(())
 }

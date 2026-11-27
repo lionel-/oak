@@ -30,7 +30,7 @@ use nix::unistd::Pid;
 use tempfile::NamedTempFile;
 use tokio::sync::oneshot;
 use tokio::task::spawn_blocking;
-use tokio::time::sleep;
+use tokio::time::sleep_until;
 
 mod exit_wait;
 
@@ -485,19 +485,7 @@ impl PendingScript {
         let Some(process) = self.0.as_mut() else {
             unreachable!("new script has a child");
         };
-        let elapsed = process.started.elapsed();
-        let deadline = async {
-            match timeout {
-                Some(timeout) => {
-                    let remaining = timeout.saturating_sub(elapsed);
-                    if !remaining.is_zero() {
-                        sleep(remaining).await;
-                    }
-                    TimeoutError { timeout }
-                },
-                None => std::future::pending().await,
-            }
-        };
+        let deadline = wait_for_deadline(process.started, timeout);
         let result = tokio::select! {
             biased;
             _ = cancelled => Err(CancelledError.into()),
@@ -559,6 +547,19 @@ impl PendingScript {
         kill_and_wait(&mut process.child)?;
         Ok(None)
     }
+}
+
+async fn wait_for_deadline(started: Instant, timeout: Option<Duration>) -> TimeoutError {
+    let Some((timeout, deadline)) =
+        timeout.and_then(|timeout| Some((timeout, started.checked_add(timeout)?)))
+    else {
+        // A deadline beyond Instant's range cannot expire during this process.
+        return std::future::pending().await;
+    };
+    if deadline > Instant::now() {
+        sleep_until(deadline.into()).await;
+    }
+    TimeoutError { timeout }
 }
 
 impl Drop for PendingScript {
