@@ -633,6 +633,8 @@ fn test_top_level_attach_repeated_by_a_later_file_keeps_its_position() {
     // files outrank `a.R`'s top level, so promoting `p` to `b.R`'s position
     // would put it above `q`, which `a.R` attached after `p`.
     for paths in [R_FILES, HELPER_FILES] {
+        // Control: a top-level cursor gets the Eager view, which never
+        // includes `b.R`, so this holds whatever the later-files walk does.
         let top_level = "library(q)\nlibrary(p)\n|f()\n";
         assert_eq!(
             resolved_in_earlier_file(paths, top_level, "library(p)\n"),

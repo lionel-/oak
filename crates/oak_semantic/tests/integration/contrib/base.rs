@@ -3409,6 +3409,71 @@ g <- function() {
 }
 
 #[test]
+fn test_attach_order_ambiguity_ignores_enclosing_attaches_after_the_call_two_levels_up() {
+    // As above, with `h()` one definition further down. `middle()`'s scan
+    // starts after `g()`'s whole scan, so MASS sits in its attach state when
+    // it defines `h()`, but `g()` attaches MASS only after `middle()` has run.
+    let index = index_with_base(
+        "\
+g <- function() {
+    middle <- function() {
+        h <- function() {
+            if (c) {
+                library(MASS)
+                library(dplyr)
+            } else {
+                library(dplyr)
+                library(MASS)
+            }
+        }
+        h()
+    }
+    result <- middle()
+    library(MASS)
+    result
+}
+",
+    );
+
+    let diagnostics = index.diagnostics();
+    assert_eq!(diagnostics.len(), 1);
+    match &diagnostics[0] {
+        SemanticDiagnostic::AmbiguousAttachOrder { packages, .. } => {
+            assert_eq!(packages, &vec!["dplyr".to_string(), "MASS".to_string()]);
+        },
+        other => panic!("unexpected diagnostic: {other:?}"),
+    }
+}
+
+#[test]
+fn test_attach_order_ambiguity_ignores_repeats_of_attaches_two_levels_up() {
+    // `g()` attaches MASS before defining `middle()`, so MASS is on the search
+    // path whenever `h()` runs and both arms leave it in place.
+    let index = index_with_base(
+        "\
+g <- function() {
+    library(MASS)
+    middle <- function() {
+        h <- function() {
+            if (c) {
+                library(MASS)
+                library(dplyr)
+            } else {
+                library(dplyr)
+                library(MASS)
+            }
+        }
+        h()
+    }
+    middle()
+}
+",
+    );
+
+    assert_eq!(index.diagnostics().len(), 0);
+}
+
+#[test]
 fn test_attach_order_ambiguity_sees_an_attach_rejoined_by_a_nested_if() {
     // cli reaches the outer join on the inner `if`'s `else` call, so it competes
     // with rlang there as if it had been attached directly in the arm.

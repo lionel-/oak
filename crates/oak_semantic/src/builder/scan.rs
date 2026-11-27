@@ -70,15 +70,19 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             None => {
                 self.scan.bound_so_far.clear();
                 self.scan.attached_inherited.clear();
+                self.scan.attached_on_entry.clear();
             },
             Some(BodyScan::Deferred {
                 bound_so_far,
                 attached_inherited,
+                attached_on_entry,
             }) => {
                 let bound_so_far = bound_so_far.clone();
                 let attached_inherited = attached_inherited.clone();
+                let attached_on_entry = attached_on_entry.clone();
                 self.scan.bound_so_far.restore(bound_so_far);
                 self.scan.attached_inherited = attached_inherited;
+                self.scan.attached_on_entry = attached_on_entry;
             },
             Some(BodyScan::Scanned(_)) => {
                 // A body scanned inline by an eager descent is installed by the
@@ -86,6 +90,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 stdext::debug_panic!("`begin_scan()` on an already-scanned body at {range:?}");
                 self.scan.bound_so_far.clear();
                 self.scan.attached_inherited.clear();
+                self.scan.attached_on_entry.clear();
             },
         }
 
@@ -357,28 +362,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
         // Packages attached on entry to the arms keep their positions when
         // `library()` repeats them, so they cannot cause an order disagreement.
-        // Those are the unit's inherited attaches and its own attaches before
-        // the `if`, which `attached_so_far` holds above `attach_entry` because
-        // `join_attaches()` adds `rejoined` after this check. Entries below
-        // `attach_entry` come from the enclosing unit's whole scan, which can
-        // run after this body.
-        let own_before_if = self
-            .scan
-            .attached_so_far
-            .packages()
-            .get(self.scan.attach_entry..)
-            .unwrap_or_default();
-        let attached_on_entry = |package: &str| {
-            own_before_if.iter().any(|entry| entry == package) ||
-                self.scan
-                    .attached_inherited
-                    .iter()
-                    .any(|entry| entry == package)
-        };
+        // `join_attaches()` adds `rejoined` to `attached_so_far` after this
+        // check, so `attached_before_here()` holds only attaches before the
+        // `if`.
+        let before_if: FxHashSet<&str> = self.attached_before_here().map(String::as_str).collect();
         let packages: FxHashSet<&str> = rejoined
             .iter()
             .map(|site| site.package.as_str())
-            .filter(|package| !attached_on_entry(package))
+            .filter(|package| !before_if.contains(package))
             .collect();
         if packages.len() < 2 {
             return;
@@ -393,6 +384,21 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 packages: kept.into_iter().map(String::from).collect(),
                 range,
             });
+    }
+
+    /// Packages certainly attached at the scan's current point, as seen by
+    /// the branch-order diagnostic: the unit's `attached_on_entry` and its own
+    /// attaches so far. `attached_so_far` below `attach_entry` comes from the
+    /// enclosing unit's whole scan, which includes attaches made after this
+    /// body runs, so it's excluded.
+    fn attached_before_here(&self) -> impl Iterator<Item = &String> {
+        let own = self
+            .scan
+            .attached_so_far
+            .packages()
+            .get(self.scan.attach_entry..)
+            .unwrap_or_default();
+        self.scan.attached_on_entry.iter().chain(own)
     }
 
     /// End the effect of each attach in `sites` at `end`, the close of the
@@ -578,6 +584,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                             body: value.clone(),
                             bound_so_far: self.scan.bound_so_far.snapshot(),
                             attached_inherited,
+                            attached_on_entry: self.attached_before_here().cloned().collect(),
                         });
                     },
 
@@ -742,6 +749,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 body,
                 bound_so_far,
                 attached_inherited,
+                attached_on_entry,
             } in batch
             {
                 let old = self.scan.bound_so_far.snapshot();
@@ -749,6 +757,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     std::mem::replace(&mut self.scan.attached_inherited, attached_inherited);
                 let old_entry =
                     std::mem::replace(&mut self.scan.attach_entry, self.scan.attached_so_far.len());
+                let old_on_entry =
+                    std::mem::replace(&mut self.scan.attached_on_entry, attached_on_entry);
                 self.scan.bound_so_far.restore(bound_so_far);
 
                 self.scan.open_scopes.push(OpenScope {
@@ -762,6 +772,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.scan.bound_so_far.restore(old);
                 self.scan.attached_inherited = old_attached;
                 self.scan.attach_entry = old_entry;
+                self.scan.attached_on_entry = old_on_entry;
             }
         }
     }
@@ -953,7 +964,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///
     /// The attaches are captured as the parent's whole search path, so a nested
     /// body inherits a branch-local attach through however many levels of
-    /// definition sit between them.
+    /// definition sit between them. The branch-order diagnostic's entry state
+    /// is captured separately, without the part of `attached_so_far` the
+    /// parent's own scan doesn't own (see `ScanState::attached_on_entry`).
     fn record_enclosing_flow(&mut self, range: TextRange) {
         let attached_inherited = attach_search_path(
             &self.scan.attached_inherited,
@@ -963,6 +976,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.scan.body_scans.insert(range, BodyScan::Deferred {
             bound_so_far: self.scan.bound_so_far.snapshot(),
             attached_inherited,
+            attached_on_entry: self.attached_before_here().cloned().collect(),
         });
     }
 
@@ -1193,6 +1207,7 @@ pub(super) enum BodyScan {
     Deferred {
         bound_so_far: FlowState,
         attached_inherited: Vec<String>,
+        attached_on_entry: Vec<String>,
     },
     /// Already scanned inline by an eager `Nested` descent (e.g. `local()`).
     Scanned(BindingSites),
@@ -1207,6 +1222,9 @@ pub(super) struct DeferredBody {
     pub(super) bound_so_far: FlowState,
     /// The attach search path at the call site, the body's inherited attaches.
     pub(super) attached_inherited: Vec<String>,
+    /// The branch-order diagnostic's entry state at the call site (see
+    /// `ScanState::attached_on_entry`).
+    pub(super) attached_on_entry: Vec<String>,
 }
 
 /// All definitions in a scope, collected by the scan pass before the

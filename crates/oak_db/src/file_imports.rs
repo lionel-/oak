@@ -114,9 +114,12 @@ impl AttachBand {
 /// Keep `tail` unexpanded until lookup. Materializing a sourced file's tail
 /// first would put its caller's attaches below `base`.
 ///
-/// The sourced file's own attaches are omitted to avoid reading its semantic
-/// index while it is being built. [`InheritedLayers`] receives them as
-/// [`OwnAttaches`] names and chooses the seed for the walk.
+/// The sourced file's own attaches are omitted because which of them apply
+/// depends on the cursor's view, which a query keyed on `(file,
+/// CollationView)` can't hold, and reading them would tie
+/// [`File::inherited_layers()`] to the file's `no_eq` semantic index.
+/// [`InheritedLayers`] receives them as [`OwnAttaches`] names and chooses the
+/// seed for the walk.
 #[derive(Debug, Clone, PartialEq, Eq, salsa::SalsaValue)]
 pub(crate) struct CrossFileLayers {
     pub enclosing: Vec<ImportLayer>,
@@ -138,7 +141,8 @@ pub(crate) struct CrossFileLayers {
 ///
 /// The file's own lookups rewalk the later files' names with its own
 /// top-level attaches in the seed (see [`Self::loader_lookup_order()`]).
-/// Every other reader sees the bands through [`Self::attaches()`].
+/// Every other reader sees the bands through [`Self::attaches()`], or
+/// [`Self::attach_coverage()`] to check package facts.
 ///
 /// Like [`CrossFileLayers`], this omits the file's own attaches.
 #[derive(Debug, Clone, PartialEq, Eq, salsa::SalsaValue)]
@@ -161,9 +165,12 @@ struct LaterAttaches {
     runs: Vec<AttachRun>,
     /// `runs` walked after the earlier band, each run seeded with the
     /// packages of the runs before it. Its completeness comes from
-    /// [`runs_complete_alone()`] instead of this chained walk, so that it also
+    /// [`walk_runs_alone()`] instead of this chained walk, so that it also
     /// covers the own lookup's rewalk.
     band: AttachBand,
+    /// The packages [`walk_runs_alone()`] attaches, which include every
+    /// package `band` or the own lookup's rewalk of `runs` can attach.
+    reachable: Vec<Package>,
 }
 
 impl LaterAttaches {
@@ -171,6 +178,40 @@ impl LaterAttaches {
         Self {
             runs: Vec::new(),
             band: AttachBand::empty(),
+            reachable: Vec::new(),
+        }
+    }
+}
+
+/// Packages some lookup can attach, with whether the walks behind them are
+/// complete, in no particular order. Used to check package facts, never as a
+/// lookup order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttachCoverage {
+    packages: Vec<Package>,
+    complete: bool,
+}
+
+impl AttachCoverage {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by the unknown-names gate")
+    )]
+    pub(crate) fn packages(&self) -> &[Package] {
+        &self.packages
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by the unknown-names gate")
+    )]
+    pub(crate) fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    fn push(&mut self, package: Package) {
+        if !self.packages.contains(&package) {
+            self.packages.push(package);
         }
     }
 }
@@ -199,17 +240,56 @@ impl FileLoadLayers {
         self.recovered_source_cycle
     }
 
-    /// Every attach band other files' contexts see, in lookup order: the
-    /// later files' walk, then the earlier files' and the loader's. Complete
-    /// only when both bands are. Sourcing contexts inherit this band because
-    /// they don't know the file's own attaches.
+    /// The stored attach bands as one band in lookup order: the later files'
+    /// chained walk, then the earlier files' and the loader's. Complete only
+    /// when both bands are. This flat projection keeps the file-wide order
+    /// that sourcing contexts inherit: the later files' walk isn't seeded
+    /// with this file's own attaches, which [`build_inherited_layers()`]
+    /// walks separately and places above it.
     ///
     /// The later band's completeness also covers the own context's rewalk of
-    /// the later files' names (see [`runs_complete_alone()`]).
+    /// the later files' names (see [`walk_runs_alone()`]).
     pub(crate) fn attaches(&self) -> AttachBand {
         let mut band = self.later.band.clone();
         band.extend(&self.earlier);
         band
+    }
+
+    /// Every package a lookup in any context built from these layers can
+    /// attach from the stored bands, for checking package facts, with the
+    /// completeness of [`Self::attaches()`].
+    ///
+    /// This is a superset of the packages of [`Self::attaches()`]: the own
+    /// context's lookups rewalk the later files' names seeded with the file's
+    /// own top-level attaches, and with later runs in different
+    /// environments, a repeat can then skip a different copy of a package
+    /// than the stored walk skips, so the rewalk can reach a copy the stored
+    /// band lacks. The coverage adds the packages of each later run walked
+    /// alone (see [`walk_runs_alone()`]). Not a lookup order: adding these
+    /// packages to lookup would attach copies R doesn't.
+    ///
+    /// The file's own attaches aren't included, as in every band here.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by the unknown-names gate")
+    )]
+    pub(crate) fn attach_coverage(&self) -> AttachCoverage {
+        let mut coverage = AttachCoverage {
+            packages: Vec::new(),
+            complete: self.later.band.is_complete() && self.earlier.is_complete(),
+        };
+        let earlier = self
+            .earlier
+            .layers()
+            .iter()
+            .filter_map(|layer| match layer {
+                ImportLayer::Package(package) => Some(*package),
+                _ => None,
+            });
+        for package in self.later.reachable.iter().copied().chain(earlier) {
+            coverage.push(package);
+        }
+        coverage
     }
 
     fn definition_layers(&self) -> impl Iterator<Item = ImportLayer> + '_ {
@@ -372,13 +452,6 @@ impl<'a> OwnAttaches<'a> {
     /// names before function-body names.
     pub(crate) fn band_after_tail(&self, db: &dyn SourceDb) -> &AttachBand {
         self.after_tail.get_or_init(|| self.walk_after_tail(db))
-    }
-
-    fn into_band_after_tail(mut self, db: &dyn SourceDb) -> AttachBand {
-        match self.after_tail.take() {
-            Some(band) => band,
-            None => self.walk_after_tail(db),
-        }
     }
 
     fn walk_after_tail(&self, db: &dyn SourceDb) -> AttachBand {
@@ -714,6 +787,13 @@ impl File {
     /// order for code in function bodies. The first hit in a forward search
     /// then matches R's runtime semantics.
     ///
+    /// That run order holds when no file sources this one. Otherwise the own
+    /// and sourcing contexts are flattened into one list: the file's own
+    /// attaches are walked after its search-path tail alone and placed above
+    /// the stored attach bands ([`FileLoadLayers::attaches()`]) and the
+    /// sourcing contexts' attaches, and the later collation files aren't
+    /// rewalked.
+    ///
     /// Offset-independent and stable across cursor moves. Recomputed only when
     /// the file's package membership, NAMESPACE, or this file's semantic calls
     /// actually change. See [`File::imports_at`] for the position-specific
@@ -749,10 +829,12 @@ impl File {
     /// cache on `(self, offset)`, creating one entry per cursor position.
     /// The body reads already-cached subqueries (`cross_file_layers()`,
     /// `semantic_index()`, `parse()`), filters the file's attaches for the
-    /// cursor, and walks them. In a lazy context the own context also re-walks
-    /// the later collation files' attach names, seeded with the attaches the
-    /// cursor sees, so the cost is a few [`attach_closure()`] walks per call
-    /// rather than a filter over cached layers.
+    /// cursor, and walks them. In a lazy context of a file no other file
+    /// sources, the own context also re-walks the later collation files'
+    /// attach names, seeded with the attaches the cursor sees, so the cost is
+    /// a few [`attach_closure()`] walks per call rather than a filter over
+    /// cached layers. A sourced file gets the flattened view described in
+    /// [`File::imports()`], with one walk of its own attaches.
     pub fn imports_at(self, db: &dyn Db, offset: TextSize) -> Vec<ImportLayer> {
         self.imports_in(db, ImportView::at(db, self, &offset))
     }
@@ -966,7 +1048,7 @@ impl File {
         let mut already_attached = file_layers.tail.attached_names().to_vec();
         already_attached.extend(package_names(db, file_layers.earlier.layers()));
         let earlier = walk_runs(db, &mut already_attached, &earlier_runs);
-        let later_complete = runs_complete_alone(db, &already_attached, &later_runs);
+        let alone = walk_runs_alone(db, &already_attached, &later_runs);
         let later = walk_runs(db, &mut already_attached, &later_runs);
 
         let mut earlier = AttachBand::from_walk(earlier);
@@ -974,7 +1056,8 @@ impl File {
         file_layers.earlier = earlier;
         file_layers.later = LaterAttaches {
             runs: later_runs,
-            band: AttachBand::new(later.into_layers(), later_complete),
+            band: AttachBand::new(later.into_layers(), alone.complete),
+            reachable: alone.packages,
         };
         file_layers
     }
@@ -1055,10 +1138,7 @@ fn build_inherited_layers(
             }
         }
     }
-    // Whether every walk over `source_site`'s own attaches, one per call
-    // alternative, is complete.
-    let mut direct_complete = true;
-    let mut direct = |positions: Option<&[TextSize]>| {
+    let direct = |positions: Option<&[TextSize]>| {
         let mut enclosing = Vec::new();
         let attach_view = match positions {
             Some(positions) => {
@@ -1087,29 +1167,34 @@ fn build_inherited_layers(
         };
         let band = source_site
             .own_attaches(db, attach_view)
-            .into_band_after_tail(db);
-        direct_complete &= band.is_complete();
-        SourceCallLayers {
+            .walk_after_tail(db);
+        let complete = band.is_complete();
+        let layers = SourceCallLayers {
             enclosing,
             attaches: band.layers,
             possible: positions.is_none() && view == CollationView::Eager,
-        }
+        };
+        (layers, complete)
     };
-    let merged = direct((!lazy && !offsets.is_empty()).then_some(offsets.as_slice()));
+    let (merged, merged_complete) =
+        direct((!lazy && !offsets.is_empty()).then_some(offsets.as_slice()));
     // A lone pinned call has the same layers and certainty as the flat view.
+    // Each call alternative walks a subset of the merged walk's names, with
+    // the same seed and in the same environment, so its packages and gaps
+    // are among the merged walk's, and `merged_complete` covers it.
     let mut calls = Vec::new();
     if offsets.len() > 1 || lazy {
         calls.extend(
             offsets
                 .iter()
-                .map(|offset| direct(Some(std::slice::from_ref(offset)))),
+                .map(|offset| direct(Some(std::slice::from_ref(offset))).0),
         );
     }
     if view == CollationView::Eager && (lazy || offsets.is_empty()) {
         calls.push(merged.clone());
     }
     let mut enclosing = merged.enclosing;
-    let mut attaches = AttachBand::new(merged.attaches, direct_complete);
+    let mut attaches = AttachBand::new(merged.attaches, merged_complete);
     let shared_enclosing = enclosing.len();
     let shared_attaches = attaches.layers.len();
     let own_cross = source_site.cross_file_layers(db, view);
@@ -1341,25 +1426,44 @@ fn walk_runs<'db>(
     merged
 }
 
-/// Whether walking each run of `runs` on its own, skipping only
-/// `already_attached`, resolves every name and reads every attached package's
-/// `Depends`.
+/// Walk each run of `runs` on its own, skipping only `already_attached`, and
+/// collect the packages the walks attach and whether every walk resolved
+/// every name and read every attached package's `Depends`.
 ///
 /// [`walk_runs()`] seeds each run with the packages of the runs before it,
 /// and the own context's rewalk ([`FileLoadLayers::loader_lookup_order()`])
 /// also seeds them with the file's own top-level attaches. Neither chained
-/// walk's gaps bound the other's: when runs resolve in different
-/// environments, a repeat can skip a different copy of a package in each
-/// walk, so a `Depends` one walk follows is never followed by the other, and
-/// a later run's `library()` of that dependency can fail in only one of them.
-/// A walk of one run with a smaller seed visits every name a more seeded walk
-/// of that run visits, in the same environment, so it meets all of their
-/// gaps.
-fn runs_complete_alone(db: &dyn SourceDb, already_attached: &[&str], runs: &[AttachRun]) -> bool {
-    runs.iter().all(|run| {
+/// walk bounds the other: when runs resolve in different environments, a
+/// repeat can skip a different copy of a package in each walk, so a `Depends`
+/// one walk follows is never followed by the other, and a later run's
+/// `library()` of that dependency can fail in only one of them or attach a
+/// different copy. A walk of one run with a smaller seed visits every name a
+/// more seeded walk of that run visits, in the same environment, so it meets
+/// all of their gaps and attaches all of their packages.
+///
+/// Later runs span environments only when testthat's `in_testthat_dir()`
+/// accepts a nested `.../tests/testthat/` fixture directory, whose helpers
+/// join the package's helper collation but resolve in the fixture's own
+/// environment. Otherwise the later files form at most one run, whose walk
+/// alone is the stored walk.
+fn walk_runs_alone(
+    db: &dyn SourceDb,
+    already_attached: &[&str],
+    runs: &[AttachRun],
+) -> AttachCoverage {
+    let mut coverage = AttachCoverage {
+        packages: Vec::new(),
+        complete: true,
+    };
+    for run in runs {
         let names = run.names.iter().map(String::as_str);
-        attach_closure(db, run.environment, already_attached, names).is_complete()
-    })
+        let walk = attach_closure(db, run.environment, already_attached, names);
+        coverage.complete &= walk.is_complete();
+        for package in walk.packages {
+            coverage.push(package);
+        }
+    }
+    coverage
 }
 
 fn package_names<'db, 'a>(

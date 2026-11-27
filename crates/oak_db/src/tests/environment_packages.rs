@@ -1,6 +1,7 @@
 //! Tests for per-environment package lookup, how files and packages select
 //! an environment, and which installed copies enter fetch demand.
 
+use biome_rowan::TextSize;
 use oak_package_metadata::namespace::Namespace;
 use salsa::Setter;
 
@@ -442,59 +443,153 @@ fn test_later_helpers_in_mixed_libraries_leave_the_deferred_band_incomplete() {
     // `helper-c.R`'s `library(q)` is a repeat. In `helper-a.R`'s own lookup,
     // its `p` makes `helper-b.R`'s a no-op, so `library(q)` fails in the
     // package library. The deferred band must report that gap.
-    let mut db = TestDb::new();
-    let root = workspace(&mut db, Vec::new(), &["proj/pkg/inst/fixture"]);
-    let local = described_package(&mut db, "proj", "pkg", "", "");
-    let helpers: Vec<File> = [
-        ("proj/pkg/tests/testthat/helper-a.R", "library(p)\n"),
-        (
-            "proj/pkg/inst/fixture/tests/testthat/helper-b.R",
-            "library(p)\n",
-        ),
-        ("proj/pkg/tests/testthat/helper-c.R", "library(q)\n"),
-    ]
-    .iter()
-    .map(|(path, source)| script(&db, path, source))
-    .collect();
-    for helper in &helpers {
-        helper.set_package(&mut db).to(Some(local));
-    }
-    local.set_scripts(&mut db).to(helpers.clone());
-    root.set_packages(&mut db).to(vec![local]);
-
-    let outer_p = described_package(&mut db, "lib_a", "p", "", "");
-    let testthat = described_package(&mut db, "lib_a", "testthat", "", "");
-    let lib_a = library_root(&db, "lib_a");
-    lib_a.set_packages(&mut db).to(vec![outer_p, testthat]);
-    let inner_p = described_package(&mut db, "lib_b", "p", "", "q");
-    let inner_q = described_package(&mut db, "lib_b", "q", "export(q_fn)", "");
-    let q_file = script(&db, "lib_b/q/R/q.R", "q_fn <- function() 1\n");
-    q_file.set_package(&mut db).to(Some(inner_q));
-    inner_q.set_source_files(&mut db, vec![q_file]);
-    let lib_b = library_root(&db, "lib_b");
-    lib_b.set_packages(&mut db).to(vec![inner_p, inner_q]);
-
-    let package_environment = resolved(&db, "proj", vec![lib_a]);
-    let fixture_environment = resolved(&db, "proj/pkg/inst/fixture", vec![lib_b]);
-    set_environments(
-        &mut db,
-        vec![fixture_environment, package_environment],
-        Vec::new(),
-    );
-    assert_eq!(helpers[0].environment(&db), package_environment);
-    assert_eq!(helpers[1].environment(&db), fixture_environment);
-    assert_eq!(helpers[2].environment(&db), package_environment);
-
-    let helper_a = helpers[0];
+    let fixture = MixedLibraryHelpers::new(false);
+    let db = &fixture.db;
+    let helper_a = fixture.helper_a;
     assert!(helper_a
-        .cross_file_layers(&db, CollationView::Eager)
+        .cross_file_layers(db, CollationView::Eager)
         .attaches()
         .is_complete());
     assert!(!helper_a
-        .cross_file_layers(&db, CollationView::Deferred)
+        .cross_file_layers(db, CollationView::Deferred)
         .attaches()
         .is_complete());
-    assert_eq!(resolved_files(&db, helper_a, "q_fn"), Vec::<File>::new());
+    assert_eq!(resolved_files(db, helper_a, "q_fn"), Vec::<File>::new());
+}
+
+#[test]
+fn test_later_helpers_in_mixed_libraries_cover_the_copy_only_the_own_lookup_attaches() {
+    // As above, but the package library also has a `q`. The stored later
+    // band attaches the nested `p` and `q`, and `helper-c.R`'s `library(q)`
+    // is a repeat there. `helper-a.R`'s own lookup skips `helper-b.R`'s `p`,
+    // so `helper-c.R` attaches the package library's `q` instead, which the
+    // stored band lacks. The attach coverage must include that copy so its
+    // facts are checked.
+    let fixture = MixedLibraryHelpers::new(true);
+    let db = &fixture.db;
+    let helper_a = fixture.helper_a;
+    let Some((outer_q, outer_q_file)) = fixture.outer_q else {
+        panic!("Expected the package library's `q`");
+    };
+    let context = helper_a.cross_file_layers(db, CollationView::Deferred);
+
+    let band = context.attaches();
+    assert!(band.is_complete());
+    assert_eq!(band.layers(), &[
+        ImportLayer::Package(fixture.inner_p),
+        ImportLayer::Package(fixture.inner_q),
+        ImportLayer::Package(fixture.testthat),
+    ]);
+
+    let coverage = context.attach_coverage();
+    assert!(coverage.is_complete());
+    assert_eq!(coverage.packages(), &[
+        fixture.inner_p,
+        fixture.inner_q,
+        outer_q,
+        fixture.testthat,
+    ]);
+
+    // The file-level lookup and the lookup in `g()`'s body both run the own
+    // context's rewalk and reach the package library's `q`.
+    assert_eq!(resolved_files(db, helper_a, "q_fn"), vec![outer_q_file]);
+    let offset = HELPER_A_SOURCE
+        .find("q_fn()")
+        .map(|offset| TextSize::from(offset as u32));
+    let Some(offset) = offset else {
+        panic!("Expected a `q_fn()` call");
+    };
+    assert!(helper_a
+        .imports_at(db, offset)
+        .contains(&ImportLayer::Package(outer_q)));
+}
+
+const HELPER_A_SOURCE: &str = "library(p)\ng <- function() q_fn()\n";
+
+/// Three testthat helpers in `pkg`'s helper collation. `helper-a.R` and
+/// `helper-c.R` resolve in the package library `lib_a`, which has a `p`
+/// without `Depends` and, when `with_outer_q` is set, a `q` exporting `q_fn`.
+/// `helper-b.R` sits in a nested fixture `tests/testthat/` directory and
+/// resolves in `lib_b`, whose `p` depends on its `q`, which exports `q_fn`.
+///
+/// - `helper-a.R`: `library(p)` and a body calling `q_fn()`.
+/// - `helper-b.R`: `library(p)`.
+/// - `helper-c.R`: `library(q)`.
+struct MixedLibraryHelpers {
+    db: TestDb,
+    helper_a: File,
+    testthat: Package,
+    inner_p: Package,
+    inner_q: Package,
+    outer_q: Option<(Package, File)>,
+}
+
+impl MixedLibraryHelpers {
+    fn new(with_outer_q: bool) -> Self {
+        let mut db = TestDb::new();
+        let root = workspace(&mut db, Vec::new(), &["proj/pkg/inst/fixture"]);
+        let local = described_package(&mut db, "proj", "pkg", "", "");
+        let helpers: Vec<File> = [
+            ("proj/pkg/tests/testthat/helper-a.R", HELPER_A_SOURCE),
+            (
+                "proj/pkg/inst/fixture/tests/testthat/helper-b.R",
+                "library(p)\n",
+            ),
+            ("proj/pkg/tests/testthat/helper-c.R", "library(q)\n"),
+        ]
+        .iter()
+        .map(|(path, source)| script(&db, path, source))
+        .collect();
+        for helper in &helpers {
+            helper.set_package(&mut db).to(Some(local));
+        }
+        local.set_scripts(&mut db).to(helpers.clone());
+        root.set_packages(&mut db).to(vec![local]);
+
+        let outer_p = described_package(&mut db, "lib_a", "p", "", "");
+        let testthat = described_package(&mut db, "lib_a", "testthat", "", "");
+        let mut lib_a_packages = vec![outer_p, testthat];
+        let outer_q = with_outer_q.then(|| exporting_q(&mut db, "lib_a"));
+        if let Some((package, _)) = outer_q {
+            lib_a_packages.push(package);
+        }
+        let lib_a = library_root(&db, "lib_a");
+        lib_a.set_packages(&mut db).to(lib_a_packages);
+        let inner_p = described_package(&mut db, "lib_b", "p", "", "q");
+        let (inner_q, _) = exporting_q(&mut db, "lib_b");
+        let lib_b = library_root(&db, "lib_b");
+        lib_b.set_packages(&mut db).to(vec![inner_p, inner_q]);
+
+        let package_environment = resolved(&db, "proj", vec![lib_a]);
+        let fixture_environment = resolved(&db, "proj/pkg/inst/fixture", vec![lib_b]);
+        set_environments(
+            &mut db,
+            vec![fixture_environment, package_environment],
+            Vec::new(),
+        );
+        assert_eq!(helpers[0].environment(&db), package_environment);
+        assert_eq!(helpers[1].environment(&db), fixture_environment);
+        assert_eq!(helpers[2].environment(&db), package_environment);
+
+        Self {
+            db,
+            helper_a: helpers[0],
+            testthat,
+            inner_p,
+            inner_q,
+            outer_q,
+        }
+    }
+}
+
+/// A `q` package under `dir` without `Depends`, exporting `q_fn` from its
+/// one source file.
+fn exporting_q(db: &mut TestDb, dir: &str) -> (Package, File) {
+    let q = described_package(db, dir, "q", "export(q_fn)", "");
+    let q_file = script(db, &format!("{dir}/q/R/q.R"), "q_fn <- function() 1\n");
+    q_file.set_package(db).to(Some(q));
+    q.set_source_files(db, vec![q_file]);
+    (q, q_file)
 }
 
 /// A package under `dir` whose `DESCRIPTION` lists `depends`, so its

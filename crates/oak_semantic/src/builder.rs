@@ -168,6 +168,15 @@ struct ScanState {
     // include attaches the enclosing body makes after the function is
     // defined or called. Entries above it are the current unit's own.
     attach_entry: usize,
+    // Packages certainly attached when the current scan unit starts running,
+    // for the branch-order diagnostic: the enclosing unit's own entry state
+    // plus its attaches above its `attach_entry`, up to this unit's
+    // definition point. `attached_inherited` instead copies the enclosing
+    // unit's whole `attached_so_far`, so NSE resolution in a body sees
+    // attaches its ancestors make after defining it. Those must not count
+    // here: an attach an ancestor makes after calling the body would hide a
+    // disagreement, through any number of nested definitions.
+    attached_on_entry: Vec<String>,
     // Every package attached on any eager path, paired with the attaching
     // call's range, in attach order. Unlike `attached_so_far`, this is never
     // dropped or truncated at a branch or loop join. Used to probe whether an
@@ -251,6 +260,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 attach_effect_ends: FxHashMap::default(),
                 attached_inherited: Vec::new(),
                 attach_entry: 0,
+                attached_on_entry: Vec::new(),
                 attached_anywhere: Vec::new(),
                 open_scopes: Vec::new(),
                 deferred_bodies: Vec::new(),
