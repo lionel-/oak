@@ -14,7 +14,9 @@ use std::process::Command;
 use std::process::ExitStatus;
 use std::process::Output;
 use std::process::Stdio;
+use std::sync::mpsc;
 use std::sync::OnceLock;
+use std::thread::Builder as ThreadBuilder;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -24,6 +26,10 @@ use nix::sys::signal::killpg;
 use nix::sys::signal::Signal;
 #[cfg(unix)]
 use nix::unistd::Pid;
+use tempfile::NamedTempFile;
+use tokio::sync::oneshot;
+use tokio::task::spawn_blocking;
+use tokio::time::sleep;
 
 static STARTUP_ENVIRONMENT: OnceLock<Vec<(OsString, OsString)>> = OnceLock::new();
 
@@ -71,10 +77,11 @@ pub struct RunOptions<'a> {
     pub env: &'a [(&'a str, &'a str)],
 }
 
-/// Returned by [`run_file()`] and [`run_text()`] when the subprocess exceeds
-/// [`RunOptions::timeout`] and is then killed and reaped. If killing or waiting
-/// for the child fails, that error is returned instead. Callers can detect it with
-/// `anyhow::Error::downcast_ref()`, even after adding context.
+/// Returned by [`run_file()`], [`run_text()`] and [`run_text_async()`] when the
+/// subprocess exceeds [`RunOptions::timeout`] and is then killed and reaped.
+/// If killing or waiting for the child fails, that error is returned instead.
+/// Callers can detect it with `anyhow::Error::downcast_ref()`, even after adding
+/// context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimeoutError {
     pub timeout: Duration,
@@ -217,8 +224,8 @@ where
     out.unwrap()
 }
 
-/// Captures the base environment for subsequent calls to [`run_file()`] and
-/// [`run_text()`]. The first capture wins.
+/// Captures the base environment for subsequent calls to [`run_file()`],
+/// [`run_text()`] and [`run_text_async()`]. The first capture wins.
 ///
 /// Call after setting `R_HOME` but before starting the embedded R session.
 /// Session changes such as renv setting `R_LIBS_USER` would otherwise leak the
@@ -238,25 +245,105 @@ pub fn capture_startup_environment() {
 /// Stdin is null, so reads reach EOF rather than waiting for frontend input.
 /// This does not guarantee that R input functions return an error.
 pub fn run_file(r: &Path, file: &Path, options: &RunOptions) -> anyhow::Result<Output> {
+    let mut command = script_command(r, options);
+    add_script_args(&mut command, file, options.profile, options.args);
+    let output = CapturedOutput::attach(&mut command)?;
+    let mut child = command.spawn()?;
+
+    let status = match options.timeout {
+        Some(timeout) => wait_with_timeout(&mut child, timeout)?,
+        None => child.wait()?,
+    };
+
+    output.collect(status)
+}
+
+/// Runs a snippet of R code in a subprocess via `R` and returns its output.
+///
+/// Writes the snippet to a temp file, because using `-e` is very unreliable regarding
+/// how things are quoted, particularly on Windows
+pub fn run_text(r: &Path, text: &str, options: &RunOptions) -> anyhow::Result<Output> {
+    let file = write_tempfile(text)?;
+    run_file(r, file.path(), options)
+}
+
+/// Like [`run_text()`], but waits for R without holding a Tokio worker or
+/// blocking-pool thread. Requires a Tokio runtime with time enabled.
+///
+/// Dropping the future prevents a queued launch. Once spawn is underway, the
+/// runner attempts to kill the process tree and reap the child in the background,
+/// even during runtime shutdown. If a cleanup thread cannot start, cleanup runs
+/// inline. The runner holds the temporary script, but not caller-owned files.
+pub async fn run_text_async(
+    r: &Path,
+    text: &str,
+    options: &RunOptions<'_>,
+) -> anyhow::Result<Output> {
+    let prepare = prepare_script(r, text, options);
+    let process = launch_script(prepare).await?;
+    process.wait(options.timeout).await
+}
+
+fn prepare_script(
+    r: &Path,
+    text: &str,
+    options: &RunOptions<'_>,
+) -> impl FnOnce() -> anyhow::Result<(Command, NamedTempFile, CapturedOutput)> + Send + 'static {
+    let mut command = script_command(r, options);
+    let text = text.to_owned();
+    let profile = options.profile;
+    let args = options
+        .args
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect::<Vec<_>>();
+    move || {
+        let script = write_tempfile(&text)?;
+        add_script_args(&mut command, script.path(), profile, &args);
+        let output = CapturedOutput::attach(&mut command)?;
+        Ok((command, script, output))
+    }
+}
+
+async fn launch_script(
+    prepare: impl FnOnce() -> anyhow::Result<(Command, NamedTempFile, CapturedOutput)> + Send + 'static,
+) -> anyhow::Result<PendingScript> {
+    // Dropping the receiver cancels queued work and any launch still in setup.
+    // If spawn is already underway, dropping the result instead cleans up R.
+    let (send, receive) = oneshot::channel();
+    spawn_blocking(move || {
+        if send.is_closed() {
+            return;
+        }
+        let (mut command, script, output) = match prepare() {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                if let Err(Err(err)) = send.send(Err(err)) {
+                    log::trace!("R script preparation failed after cancellation: {err:?}");
+                }
+                return;
+            },
+        };
+        if send.is_closed() {
+            return;
+        }
+        let result = command.spawn().map(|child| {
+            PendingScript(Some(RunningScript {
+                child,
+                script,
+                output,
+                started: Instant::now(),
+            }))
+        });
+        if let Err(Err(err)) = send.send(result.map_err(Into::into)) {
+            log::trace!("R failed to start after cancellation: {err:?}");
+        }
+    });
+    receive.await?
+}
+
+fn script_command(r: &Path, options: &RunOptions) -> Command {
     let mut command = Command::new(r);
-
-    command.arg("-f").arg(file);
-
-    match options.profile {
-        Profile::Vanilla => {
-            // `--no-save`, `--no-restore`, `--no-site-file`, `--no-init-file`, `--no-environ`
-            command.arg("--vanilla");
-        },
-        Profile::Startup => {
-            command.arg("--no-save").arg("--no-restore");
-        },
-    }
-
-    command.arg("--no-echo");
-
-    if !options.args.is_empty() {
-        command.arg("--args").args(options.args);
-    }
 
     if let Some(dir) = options.working_dir {
         command.current_dir(dir);
@@ -269,41 +356,163 @@ pub fn run_file(r: &Path, file: &Path, options: &RunOptions) -> anyhow::Result<O
         command.env(key, value);
     }
 
-    // Temporary files prevent output writes from blocking on a full pipe buffer.
-    // Neither `wait_with_timeout()` nor `Child::wait()` drains output while waiting.
-    let mut stdout = tempfile::tempfile()
-        .map_err(|err| anyhow::anyhow!("Failed to create temporary file: {err}"))?;
-    let mut stderr = tempfile::tempfile()
-        .map_err(|err| anyhow::anyhow!("Failed to create temporary file: {err}"))?;
-
-    command
-        .stdin(Stdio::null())
-        .stdout(stdout.try_clone()?)
-        .stderr(stderr.try_clone()?);
-
+    command.stdin(Stdio::null());
     set_own_process_group(&mut command);
-
-    let mut child = command.spawn()?;
-
-    let status = match options.timeout {
-        Some(timeout) => wait_with_timeout(&mut child, timeout)?,
-        None => child.wait()?,
-    };
-
-    Ok(Output {
-        status,
-        stdout: read_from_start(&mut stdout)?,
-        stderr: read_from_start(&mut stderr)?,
-    })
+    command
 }
 
-/// Runs a snippet of R code in a subprocess via `R` and returns its output.
-///
-/// Writes the snippet to a temp file, because using `-e` is very unreliable regarding
-/// how things are quoted, particularly on Windows
-pub fn run_text(r: &Path, text: &str, options: &RunOptions) -> anyhow::Result<Output> {
-    let file = write_tempfile(text)?;
-    run_file(r, file.path(), options)
+fn add_script_args(command: &mut Command, file: &Path, profile: Profile, args: &[impl AsRef<str>]) {
+    command.arg("-f").arg(file);
+
+    match profile {
+        Profile::Vanilla => {
+            // `--no-save`, `--no-restore`, `--no-site-file`, `--no-init-file`, `--no-environ`
+            command.arg("--vanilla");
+        },
+        Profile::Startup => {
+            command.arg("--no-save").arg("--no-restore");
+        },
+    }
+
+    command.arg("--no-echo");
+    if !args.is_empty() {
+        command.arg("--args").args(args.iter().map(AsRef::as_ref));
+    }
+}
+
+struct CapturedOutput {
+    stdout: File,
+    stderr: File,
+}
+
+impl CapturedOutput {
+    fn attach(command: &mut Command) -> anyhow::Result<Self> {
+        // Temporary files let the child write more than a pipe would hold
+        // without having to drain stdout and stderr while we wait.
+        let create = || {
+            tempfile::tempfile()
+                .map_err(|err| anyhow::anyhow!("Failed to create temporary file: {err}"))
+        };
+        let stdout = create()?;
+        let stderr = create()?;
+        command
+            .stdout(stdout.try_clone()?)
+            .stderr(stderr.try_clone()?);
+        Ok(Self { stdout, stderr })
+    }
+
+    fn collect(mut self, status: ExitStatus) -> anyhow::Result<Output> {
+        Ok(Output {
+            status,
+            stdout: read_from_start(&mut self.stdout)?,
+            stderr: read_from_start(&mut self.stderr)?,
+        })
+    }
+}
+
+async fn wait_async(
+    child: &mut Child,
+    started: Instant,
+    timeout: Option<Duration>,
+) -> anyhow::Result<ExitStatus> {
+    // Use the same Child as the synchronous runner so both paths can kill the
+    // tree before reaping its leader. Only the delay between polls is async.
+    loop {
+        let delay = match timeout {
+            Some(timeout) => {
+                let remaining = timeout.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Err(TimeoutError { timeout }.into());
+                }
+                remaining.min(POLL_INTERVAL)
+            },
+            None => POLL_INTERVAL,
+        };
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        sleep(delay).await;
+    }
+}
+
+struct RunningScript {
+    child: Child,
+    script: NamedTempFile,
+    output: CapturedOutput,
+    started: Instant,
+}
+
+/// Owns the child and its script until the child is reaped or cleanup takes over.
+struct PendingScript(Option<RunningScript>);
+
+impl PendingScript {
+    async fn wait(mut self, timeout: Option<Duration>) -> anyhow::Result<Output> {
+        let Some(process) = self.0.as_mut() else {
+            unreachable!("new script has a child");
+        };
+        match wait_async(&mut process.child, process.started, timeout).await {
+            Ok(status) => {
+                // try_wait() already reaped the child. Disarm cleanup before yielding.
+                let Some(RunningScript { script, output, .. }) = self.0.take() else {
+                    unreachable!("reaped script has a child");
+                };
+                spawn_blocking(move || {
+                    let _script = script;
+                    output.collect(status)
+                })
+                .await?
+            },
+            Err(err) => {
+                if let Some(cleanup) = self.start_cleanup(spawn_cleanup_thread)? {
+                    cleanup.await??;
+                }
+                Err(err)
+            },
+        }
+    }
+
+    fn start_cleanup(
+        &mut self,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    ) -> anyhow::Result<Option<oneshot::Receiver<anyhow::Result<()>>>> {
+        let Some(mut process) = self.0.take() else {
+            return Ok(None);
+        };
+        let (handoff, work) = mpsc::channel::<RunningScript>();
+        let (send, receive) = oneshot::channel();
+        // Keep ownership until a thread accepts the child. On thread creation
+        // failure, killing and reaping inline is better than leaking R.
+        match spawn(Box::new(move || {
+            if let Ok(mut process) = work.recv() {
+                let result = kill_and_wait(&mut process.child);
+                drop(process);
+                if let Err(Err(err)) = send.send(result) {
+                    log::error!("Can't clean up R subprocess: {err:?}");
+                }
+            }
+        })) {
+            Ok(()) => match handoff.send(process) {
+                Ok(()) => return Ok(Some(receive)),
+                Err(err) => process = err.0,
+            },
+            Err(err) => log::warn!("Can't start R subprocess cleanup thread: {err:?}"),
+        }
+        kill_and_wait(&mut process.child)?;
+        Ok(None)
+    }
+}
+
+impl Drop for PendingScript {
+    fn drop(&mut self) {
+        if let Err(err) = self.start_cleanup(spawn_cleanup_thread) {
+            log::error!("Can't clean up R subprocess: {err:?}");
+        }
+    }
+}
+
+fn spawn_cleanup_thread(task: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    // Cleanup can block and must also work during Tokio shutdown.
+    ThreadBuilder::new().spawn(task).map(|_| ())
 }
 
 fn wait_with_timeout(child: &mut Child, timeout: Duration) -> anyhow::Result<ExitStatus> {
@@ -316,14 +525,18 @@ fn wait_with_timeout(child: &mut Child, timeout: Duration) -> anyhow::Result<Exi
         std::thread::sleep(POLL_INTERVAL);
     }
 
+    kill_and_wait(child)?;
+    Err(TimeoutError { timeout }.into())
+}
+
+fn kill_and_wait(child: &mut Child) -> anyhow::Result<()> {
     if let Err(err) = kill_tree(child) {
         log::error!("Can't kill R subprocess tree, killing the direct child only: {err:?}");
         child.kill()?;
     }
 
     child.wait()?;
-
-    Err(TimeoutError { timeout }.into())
+    Ok(())
 }
 
 /// Gives the child a process group identified by its PID so `kill_tree()` can
@@ -376,7 +589,7 @@ fn read_from_start(file: &mut File) -> anyhow::Result<Vec<u8>> {
     Ok(contents)
 }
 
-fn write_tempfile(text: &str) -> anyhow::Result<tempfile::NamedTempFile> {
+fn write_tempfile(text: &str) -> anyhow::Result<NamedTempFile> {
     let mut file = tempfile::Builder::new()
         .suffix(".R")
         .tempfile()
