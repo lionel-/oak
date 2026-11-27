@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
+use std::future::Future;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
@@ -14,16 +15,16 @@ use std::process::Command;
 use std::process::ExitStatus;
 use std::process::Output;
 use std::process::Stdio;
-use std::sync::mpsc;
 use std::sync::OnceLock;
+use std::sync::mpsc;
 use std::thread::Builder as ThreadBuilder;
 use std::time::Duration;
 use std::time::Instant;
 
 #[cfg(unix)]
-use nix::sys::signal::killpg;
-#[cfg(unix)]
 use nix::sys::signal::Signal;
+#[cfg(unix)]
+use nix::sys::signal::killpg;
 #[cfg(unix)]
 use nix::unistd::Pid;
 use tempfile::NamedTempFile;
@@ -98,6 +99,34 @@ impl fmt::Display for TimeoutError {
 }
 
 impl std::error::Error for TimeoutError {}
+
+/// An orderly async cancellation completed without leaving the child running.
+#[derive(Debug)]
+pub struct CancelledError;
+
+impl fmt::Display for CancelledError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("R subprocess cancelled")
+    }
+}
+
+impl std::error::Error for CancelledError {}
+
+/// Async cleanup could not confirm that the subprocess stopped.
+#[derive(Debug)]
+pub struct CleanupError(anyhow::Error);
+
+impl fmt::Display for CleanupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Can't clean up R subprocess: {:#}", self.0)
+    }
+}
+
+impl std::error::Error for CleanupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
 
 /// Locate an R executable, given an `R_HOME` path
 ///
@@ -279,9 +308,29 @@ pub async fn run_text_async(
     text: &str,
     options: &RunOptions<'_>,
 ) -> anyhow::Result<Output> {
+    run_text_async_until_cancelled(r, text, options, std::future::pending()).await
+}
+
+/// Like [`run_text_async()`], but a cancellation signal kills the process tree
+/// and waits to reap the child before returning an error. Keep awaiting this
+/// call after signalling cancellation if R uses files owned by the caller.
+pub async fn run_text_async_until_cancelled(
+    r: &Path,
+    text: &str,
+    options: &RunOptions<'_>,
+    cancelled: impl Future<Output = ()>,
+) -> anyhow::Result<Output> {
+    let mut cancelled = std::pin::pin!(cancelled);
+    tokio::select! {
+        biased;
+        _ = &mut cancelled => return Err(CancelledError.into()),
+        _ = std::future::ready(()) => {},
+    }
     let prepare = prepare_script(r, text, options);
+    // Do not drop the launch future on cancellation: spawn may be underway,
+    // and the caller needs to know R has been reaped before removing its files.
     let process = launch_script(prepare).await?;
-    process.wait(options.timeout).await
+    process.wait(options.timeout, cancelled).await
 }
 
 fn prepare_script(
@@ -446,11 +495,20 @@ struct RunningScript {
 struct PendingScript(Option<RunningScript>);
 
 impl PendingScript {
-    async fn wait(mut self, timeout: Option<Duration>) -> anyhow::Result<Output> {
+    async fn wait(
+        mut self,
+        timeout: Option<Duration>,
+        cancelled: impl Future<Output = ()>,
+    ) -> anyhow::Result<Output> {
         let Some(process) = self.0.as_mut() else {
             unreachable!("new script has a child");
         };
-        match wait_async(&mut process.child, process.started, timeout).await {
+        let result = tokio::select! {
+            biased;
+            _ = cancelled => Err(CancelledError.into()),
+            result = wait_async(&mut process.child, process.started, timeout) => result,
+        };
+        match result {
             Ok(status) => {
                 // try_wait() already reaped the child. Disarm cleanup before yielding.
                 let Some(RunningScript { script, output, .. }) = self.0.take() else {
@@ -463,12 +521,17 @@ impl PendingScript {
                 .await?
             },
             Err(err) => {
-                if let Some(cleanup) = self.start_cleanup(spawn_cleanup_thread)? {
-                    cleanup.await??;
-                }
+                self.cleanup().await.map_err(CleanupError)?;
                 Err(err)
             },
         }
+    }
+
+    async fn cleanup(&mut self) -> anyhow::Result<()> {
+        if let Some(cleanup) = self.start_cleanup(spawn_cleanup_thread)? {
+            cleanup.await??;
+        }
+        Ok(())
     }
 
     fn start_cleanup(
