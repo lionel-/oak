@@ -14,6 +14,8 @@ use windows_sys::Win32::System::Threading::WaitForThreadpoolWaitCallbacks;
 use windows_sys::Win32::System::Threading::PTP_CALLBACK_INSTANCE;
 use windows_sys::Win32::System::Threading::PTP_WAIT;
 
+use crate::ExitDeadline;
+
 pub(crate) struct ExitWait(Registration, oneshot::Receiver<()>);
 
 impl ExitWait {
@@ -32,7 +34,12 @@ impl ExitWait {
         Ok(Self(Registration { wait, context }, receive))
     }
 
-    pub(crate) async fn wait(self, child: &mut Child) -> io::Result<ExitStatus> {
+    pub(crate) async fn wait(
+        self,
+        child: &mut Child,
+        deadline: ExitDeadline,
+    ) -> anyhow::Result<ExitStatus> {
+        deadline.check()?;
         let Self(registration, receive) = self;
         // SAFETY: `child` keeps the process handle open until the registration
         // is dropped, including when this future is cancelled.
@@ -40,7 +47,8 @@ impl ExitWait {
         let result = receive.await;
         drop(registration);
         result.map_err(io::Error::other)?;
-        child.wait()
+        deadline.check()?;
+        Ok(child.wait()?)
     }
 }
 

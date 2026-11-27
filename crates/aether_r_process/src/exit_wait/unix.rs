@@ -6,6 +6,8 @@ use tokio::signal::unix::signal;
 use tokio::signal::unix::Signal;
 use tokio::signal::unix::SignalKind;
 
+use crate::ExitDeadline;
+
 pub(crate) struct ExitWait(Signal);
 
 impl ExitWait {
@@ -15,13 +17,19 @@ impl ExitWait {
         signal(SignalKind::child()).map(Self)
     }
 
-    pub(crate) async fn wait(mut self, child: &mut Child) -> io::Result<ExitStatus> {
+    pub(crate) async fn wait(
+        mut self,
+        child: &mut Child,
+        deadline: ExitDeadline,
+    ) -> anyhow::Result<ExitStatus> {
         loop {
+            // The timer driver may not have observed the deadline yet.
+            deadline.check()?;
             if let Some(status) = child.try_wait()? {
                 return Ok(status);
             }
             if self.0.recv().await.is_none() {
-                return Err(io::Error::other("SIGCHLD listener closed"));
+                return Err(io::Error::other("SIGCHLD listener closed").into());
             }
         }
     }

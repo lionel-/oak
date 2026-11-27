@@ -485,12 +485,12 @@ impl PendingScript {
         let Some(process) = self.0.as_mut() else {
             unreachable!("new script has a child");
         };
-        let deadline = wait_for_deadline(process.started, timeout);
+        let deadline = ExitDeadline::new(process.started, timeout);
         let result = tokio::select! {
             biased;
             _ = cancelled => Err(CancelledError.into()),
-            error = deadline => Err(error.into()),
-            result = exit.wait(&mut process.child) => result.map_err(Into::into),
+            error = deadline.wait() => Err(error.into()),
+            result = exit.wait(&mut process.child, deadline) => result,
         };
         match result {
             Ok(status) => {
@@ -549,17 +549,35 @@ impl PendingScript {
     }
 }
 
-async fn wait_for_deadline(started: Instant, timeout: Option<Duration>) -> TimeoutError {
-    let Some((timeout, deadline)) =
-        timeout.and_then(|timeout| Some((timeout, started.checked_add(timeout)?)))
-    else {
+#[derive(Clone, Copy)]
+struct ExitDeadline(Option<(Instant, TimeoutError)>);
+
+impl ExitDeadline {
+    fn new(started: Instant, timeout: Option<Duration>) -> Self {
         // A deadline beyond Instant's range cannot expire during this process.
-        return std::future::pending().await;
-    };
-    if deadline > Instant::now() {
-        sleep_until(deadline.into()).await;
+        Self(
+            timeout.and_then(|timeout| {
+                Some((started.checked_add(timeout)?, TimeoutError { timeout }))
+            }),
+        )
     }
-    TimeoutError { timeout }
+
+    fn check(self) -> Result<(), TimeoutError> {
+        match self.0 {
+            Some((deadline, error)) if Instant::now() >= deadline => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    async fn wait(self) -> TimeoutError {
+        let Some((deadline, error)) = self.0 else {
+            return std::future::pending().await;
+        };
+        if Instant::now() < deadline {
+            sleep_until(deadline.into()).await;
+        }
+        error
+    }
 }
 
 impl Drop for PendingScript {

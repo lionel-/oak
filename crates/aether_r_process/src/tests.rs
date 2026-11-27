@@ -342,7 +342,7 @@ fn test_launch_deadline_is_checked_on_delayed_first_poll() {
     let runtime = Builder::new_current_thread().build().unwrap();
     let started = Instant::now();
     let timeout = Duration::from_millis(20);
-    let mut deadline = std::pin::pin!(wait_for_deadline(started, Some(timeout)));
+    let mut deadline = std::pin::pin!(ExitDeadline::new(started, Some(timeout)).wait());
     std::thread::sleep(timeout);
     let result = runtime.block_on(poll_fn(|cx| Poll::Ready(deadline.as_mut().poll(cx))));
     assert_eq!(result, Poll::Ready(TimeoutError { timeout }));
@@ -353,9 +353,52 @@ fn test_overflowing_launch_deadline_is_pending_without_a_timer_driver() {
     let runtime = Builder::new_current_thread().build().unwrap();
     let started = Instant::now();
     assert!(started.checked_add(Duration::MAX).is_none());
-    let mut deadline = std::pin::pin!(wait_for_deadline(started, Some(Duration::MAX)));
+    let mut deadline = std::pin::pin!(ExitDeadline::new(started, Some(Duration::MAX)).wait());
     let result = runtime.block_on(poll_fn(|cx| Poll::Ready(deadline.as_mut().poll(cx))));
     assert!(result.is_pending());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_exit_wait_checks_deadline_on_delayed_second_poll() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let gate = dir.path().join("exit");
+    let exit = ExitWait::new()?;
+    let mut signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
+    let working_dir = dir.path().to_owned();
+    let mut process = launch_script(move || {
+        let mut command = Command::new("sh");
+        command
+            .current_dir(working_dir)
+            .args(["-c", "while [ ! -e exit ]; do sleep 0.01; done"]);
+        set_own_process_group(&mut command);
+        let output = CapturedOutput::attach(&mut command)?;
+        Ok((command, tempfile::NamedTempFile::new()?, output))
+    })
+    .await?;
+    let child = &mut process.0.as_mut().unwrap().child;
+    let limit = Duration::from_millis(50);
+    let deadline = ExitDeadline::new(Instant::now(), Some(limit));
+    let result = {
+        let mut wait = std::pin::pin!(exit.wait(child, deadline));
+        assert!(poll_fn(|cx| Poll::Ready(wait.as_mut().poll(cx)))
+            .await
+            .is_pending());
+        sleep(limit).await;
+        std::fs::write(gate, "")?;
+        timeout(Duration::from_secs(5), signal.recv())
+            .await?
+            .unwrap();
+        poll_fn(|cx| Poll::Ready(wait.as_mut().poll(cx))).await
+    };
+    let Poll::Ready(Err(error)) = result else {
+        panic!("Expected timeout instead of reaping: {result:?}");
+    };
+    assert_eq!(
+        error.downcast_ref::<TimeoutError>(),
+        Some(&TimeoutError { timeout: limit })
+    );
+    process.cleanup().await
 }
 
 #[tokio::test]
