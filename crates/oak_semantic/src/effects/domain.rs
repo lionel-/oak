@@ -2,8 +2,9 @@ use crate::effects::Formals;
 
 /// Value categories accepted by selected function arguments, used by
 /// completions to offer candidates at a call site. Domains describe accepted
-/// inputs, not effects or computed results, and are not read by semantic
-/// analysis.
+/// inputs, not effects or computed results, and don't drive semantic analysis.
+/// The `formals` of `library()` and `require()` are shared with the attach
+/// handler, which binds arguments with them.
 #[derive(Debug, Clone, Copy)]
 pub struct ArgumentDomains {
     /// All formal parameter names in declaration order. Argument matching needs

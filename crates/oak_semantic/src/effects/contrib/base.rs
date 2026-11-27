@@ -60,8 +60,8 @@ pub(crate) static ENTRIES: &[Entry] = &[
         }),
     },
     // base attach. `library`/`require` share `LibraryHandler` (below).
-    attach_entry("library", &LIBRARY_DOMAINS),
-    attach_entry("require", &REQUIRE_DOMAINS),
+    attach_entry("library", &LIBRARY_HANDLER, &LIBRARY_DOMAINS),
+    attach_entry("require", &REQUIRE_HANDLER, &REQUIRE_DOMAINS),
     Entry {
         function: "requireNamespace",
         handlers: FunctionHandlers::with_domains(&REQUIRE_NAMESPACE_DOMAINS),
@@ -94,18 +94,30 @@ pub(crate) static ENTRIES: &[Entry] = &[
 ];
 
 /// Build the attach [`Entry`] for a base function served by [`LibraryHandler`].
-const fn attach_entry(function: &'static str, domains: &'static ArgumentDomains) -> Entry {
+const fn attach_entry(
+    function: &'static str,
+    handler: &'static LibraryHandler,
+    domains: &'static ArgumentDomains,
+) -> Entry {
     Entry {
         function,
         handlers: FunctionHandlers {
             domains: Some(domains),
             ..FunctionHandlers::with_effects(EffectsHandlers {
-                attach: Some(&LibraryHandler),
+                attach: Some(handler),
                 ..EffectsHandlers::EMPTY
             })
         },
     }
 }
+
+static LIBRARY_HANDLER: LibraryHandler = LibraryHandler {
+    formals: LIBRARY_DOMAINS.formals,
+};
+
+static REQUIRE_HANDLER: LibraryHandler = LibraryHandler {
+    formals: REQUIRE_DOMAINS.formals,
+};
 
 /// `character.only = TRUE` makes `package` an evaluated expression rather
 /// than an unevaluated package name.

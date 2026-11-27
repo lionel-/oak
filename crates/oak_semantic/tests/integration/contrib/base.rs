@@ -671,6 +671,29 @@ fn test_directive_character_only_false_is_quoted() {
 }
 
 #[test]
+fn test_directive_require_binds_positions_with_its_own_formals() {
+    // `require()`'s second to fourth formals are `lib.loc`, `quietly` and
+    // `warn.conflicts`, so with `quietly` named, the fourth positional value
+    // binds `character.only` and `x` is evaluated. `library()` binds it to
+    // `lib.loc` and attaches `x`.
+    let attaches_x = [&SemanticCallKind::Attach {
+        package: "x".into(),
+        region: AttachRegion::Unconditional,
+    }];
+    let nothing = Vec::<&SemanticCallKind>::new();
+
+    let index = index_with_base("require(x, NULL, NULL, TRUE, quietly = TRUE)");
+    assert_eq!(semantic_call_kinds(&index), nothing);
+    let index = index_with_base("library(x, NULL, NULL, TRUE, quietly = TRUE)");
+    assert_eq!(semantic_call_kinds(&index), attaches_x);
+
+    let index = index_with_base("require(x, NULL, FALSE, TRUE, TRUE)");
+    assert_eq!(semantic_call_kinds(&index), nothing);
+    let index = index_with_base("require(x, NULL)");
+    assert_eq!(semantic_call_kinds(&index), attaches_x);
+}
+
+#[test]
 fn test_directive_no_arguments_ignored() {
     let index = index_with_base("library()");
     assert_eq!(semantic_call_kinds(&index), Vec::<&SemanticCallKind>::new());

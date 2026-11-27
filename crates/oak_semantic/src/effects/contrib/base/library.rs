@@ -17,15 +17,20 @@ use crate::effects::Formals;
 /// argument to standard eval (a value to resolve, `library(pkg, character.only =
 /// TRUE)`), matching R. That flag is specific to these callees, so it lives in
 /// this handler rather than the shared attach vocabulary.
+///
+/// `formals` lists the full formals of the function served. `library()` and
+/// `require()` order them differently, so the `NULL` in `require(pkg, NULL)`
+/// binds `lib.loc` rather than `library()`'s `help`.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct LibraryHandler;
+pub(crate) struct LibraryHandler {
+    pub(crate) formals: Formals,
+}
 
 impl EffectHandler for LibraryHandler {
     type Output = AttachTarget;
 
     fn resolve(&self, call: &RCall, ctx: &mut CallContext<'_>) -> Option<AttachTarget> {
-        let formals: Formals = &["package", "help", "pos", "lib.loc", "character.only"];
-        let bound = BoundArguments::new(call, formals)?;
+        let bound = BoundArguments::new(call, self.formals)?;
 
         let abbreviated = |formal: &str| {
             call.arguments().is_ok_and(|args| {
