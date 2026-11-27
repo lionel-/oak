@@ -228,7 +228,7 @@ impl HelpHost {
         self.schedule
             .withdraw_cancelled(|key| cx.pending.is_waiting(key));
         self.schedule.prefetch(cx.world_mut());
-        self.admit(cx, Vec::new(), true);
+        self.admit(cx, Vec::new(), false);
     }
 
     pub(super) fn event(&mut self, event: HelpEvent, cx: &mut EventContext<'_, Oak>) {
@@ -249,7 +249,11 @@ impl HelpHost {
                     .collect(),
                 false,
             ),
-            HelpEvent::Finished(id, success) => (self.schedule.finish(&id, success), true),
+            HelpEvent::Finished(id, success) => (self.schedule.finish(&id, success), false),
+            HelpEvent::AdmitPrefetch => {
+                self.schedule.prefetch_admission_received();
+                (Vec::new(), true)
+            },
             HelpEvent::Timeout(key) => (
                 self.schedule.remove_waiter(key).into_iter().collect(),
                 false,

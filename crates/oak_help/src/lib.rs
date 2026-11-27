@@ -105,6 +105,13 @@ impl HelpCache {
         }
     }
 
+    /// Check the cache's publication marker without reading the manifest.
+    /// Use this only to skip speculative renders; demand must still validate
+    /// the entry through [`Self::get()`].
+    pub fn is_published(&self, package: &InstalledPackage) -> bool {
+        self.cache.get(&key(package)).is_some()
+    }
+
     fn read_cached(&self, package: &InstalledPackage) -> anyhow::Result<Option<PackageHelp<'_>>> {
         self.cache
             .get(&key(package))
@@ -366,6 +373,8 @@ mod tests {
 
         let r = root.path().join("no-r");
         let err = cache.insert(&r, &package, &[]).unwrap_err();
+        assert!(cache.is_published(&package));
+        assert!(cache.get(&package).is_none());
         assert_eq!(
             err.to_string(),
             "Malformed help manifest line: \"malformed\""

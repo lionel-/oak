@@ -1029,6 +1029,25 @@ mod with_r {
             open_help(&mut server, uri, "fixpkg::fixture_fun(1)\n");
             wait_for_help_item(&mut server, uri);
         }
+        // Make the replacement function's formals available before starting
+        // the queued hover's deadline. This probe neither attaches the package
+        // nor requests help for it.
+        let probe = url::Url::from_file_path(dir.path().join("project-c/probe.R"))
+            .unwrap()
+            .to_string();
+        open_help(&mut server, &probe, "otherp::fixture_fun(1)\n");
+        let sources_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let definition = server.request("textDocument/definition", help_position(&probe, 10));
+            if definition.get(0).is_some() {
+                break;
+            }
+            assert!(
+                Instant::now() < sources_deadline,
+                "Replacement sources did not arrive"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
         for (uri, label) in [(&a, "a"), (&b, "b")] {
             server.send_request("textDocument/hover", help_position(uri, 10));
             backend.wait_for_start(&mut server, label);

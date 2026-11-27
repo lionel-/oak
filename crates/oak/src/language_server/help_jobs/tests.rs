@@ -8,12 +8,15 @@ use oak_db::OakDatabase;
 use oak_help::HelpCache;
 use oak_help::HelpJob;
 use oak_help::InstalledPackage;
+use oak_lsp::main_loop::Event;
+use oak_lsp::state::WorldState;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio::time::timeout;
 
 use super::Demand;
+use super::HelpEvent;
 use super::HelpSchedule;
 use super::HelpWorkers;
 use super::QueuedJob;
@@ -58,6 +61,72 @@ fn test_full_pool_admits_demand_before_prefetch() {
     schedule.running.insert(id, job("4.0").job);
     assert_eq!(schedule.next_job(true), None);
     assert_eq!(schedule.prefetch.len(), 1);
+}
+
+#[tokio::test]
+async fn test_finished_defers_prefetch_behind_demand_already_in_the_event_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(HelpCache::open_in(dir.path().join("cache")).unwrap());
+    let workers = HelpWorkers::new(cache, dir.path().join("unused-r"));
+    let (events, mut receiver) = unbounded_channel();
+    let (_stop, stopping) = watch::channel(false);
+    workers.connect(&events, stopping);
+    let env = OakDatabase::new().default_environment();
+    let job = |version| QueuedJob {
+        job: help_job(dir.path(), version),
+        path: FilePath::from_path_buf(dir.path().join("script.R")).unwrap(),
+        environment: env,
+        selected: None,
+    };
+    let [a, b, c, d] = [job("1.0"), job("2.0"), job("3.0"), job("4.0")];
+    let mut schedule = HelpSchedule::default();
+    schedule
+        .running
+        .extend([(a.job.id(), a.job.clone()), (b.job.id(), b.job)]);
+    schedule.prefetch.push_back(c.clone());
+    events
+        .send(Event::Host(HelpEvent::Finished(a.job.id(), true)))
+        .unwrap();
+    events
+        .send(Event::Host(HelpEvent::Demand(
+            Box::new(d.clone()),
+            None,
+            Instant::now(),
+        )))
+        .unwrap();
+
+    let Event::Host(HelpEvent::Finished(id, success)) = receiver.try_recv().unwrap() else {
+        panic!("Expected completion first");
+    };
+    assert!(schedule.finish(&id, success).is_empty());
+    assert!(
+        schedule
+            .start(&workers, None, &WorldState::default(), false)
+            .is_empty()
+    );
+    assert_eq!(schedule.prefetch.front(), Some(&c));
+    // Even another refresh before the one-shot is received cannot queue a second one.
+    schedule.defer_prefetch_admission(&workers);
+
+    let Event::Host(HelpEvent::Demand(demand, None, _)) = receiver.try_recv().unwrap() else {
+        panic!("Prefetch admission jumped ahead of queued demand");
+    };
+    let id = demand.job.id();
+    assert!(schedule.queue_demand(&id, *demand, None));
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(Event::Host(HelpEvent::AdmitPrefetch))
+    ));
+    schedule.prefetch_admission_received();
+    assert_eq!(
+        schedule.next_job(true),
+        Some(QueuedRender::Demand(Demand {
+            id,
+            origins: vec![(d, None)]
+        }))
+    );
+    assert_eq!(schedule.prefetch.front(), Some(&c));
+    assert!(receiver.try_recv().is_err());
 }
 
 #[test]

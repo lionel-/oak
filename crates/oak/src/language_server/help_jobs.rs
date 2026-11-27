@@ -67,6 +67,7 @@ pub(super) enum HelpEvent {
     Demand(Box<QueuedJob>, Option<Box<Waiter>>, Instant),
     Finished(HelpJobId, bool),
     Timeout(ReplyKey),
+    AdmitPrefetch,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,6 +187,7 @@ enum QueuedRender {
 pub(super) struct HelpSchedule {
     demand: VecDeque<Demand>,
     prefetch: VecDeque<QueuedJob>,
+    prefetch_admission_pending: bool,
     running: HashMap<HelpJobId, HelpJob>,
     waiting: HashMap<ReplyKey, Waiting>,
     failures: HashMap<HelpJobId, HashMap<HelpJob, Failure>>,
@@ -317,6 +319,20 @@ impl HelpSchedule {
         }
     }
 
+    fn defer_prefetch_admission(&mut self, workers: &HelpWorkers) {
+        if !self.prefetch_admission_pending &&
+            self.running.len() < CONCURRENCY &&
+            !self.prefetch.is_empty()
+        {
+            // A demand already in the host queue must get the free slot first.
+            self.prefetch_admission_pending = workers.post_prefetch_admission();
+        }
+    }
+
+    pub(super) fn prefetch_admission_received(&mut self) {
+        self.prefetch_admission_pending = false;
+    }
+
     pub(super) fn start(
         &mut self,
         workers: &HelpWorkers,
@@ -351,7 +367,7 @@ impl HelpSchedule {
                     if self.running.contains_key(&id) ||
                         !self.can_attempt(&id, &queued.job, false) ||
                         !queued.is_current_prefetch(world) ||
-                        workers.cache.get(queued.job.package()).is_some()
+                        workers.cache.is_published(queued.job.package())
                     {
                         continue;
                     }
@@ -363,6 +379,9 @@ impl HelpSchedule {
             } else {
                 ready.extend(self.take_waiters(&id));
             }
+        }
+        if !prefetch {
+            self.defer_prefetch_admission(workers);
         }
         ready
     }
@@ -524,6 +543,13 @@ impl HelpWorkers {
                 }
             }
         }
+    }
+
+    fn post_prefetch_admission(&self) -> bool {
+        self.connection
+            .get()
+            .and_then(|connection| connection.events.upgrade())
+            .is_some_and(|events| events.send(Event::Host(HelpEvent::AdmitPrefetch)).is_ok())
     }
 
     fn start(&self, job: HelpJob, client: Option<&Client>) -> bool {
