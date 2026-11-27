@@ -1,6 +1,8 @@
 //! Tests for per-environment package lookup, how files and packages select
 //! an environment, and which installed copies enter fetch demand.
 
+use std::collections::HashSet;
+
 use biome_rowan::TextSize;
 use oak_package_metadata::namespace::Namespace;
 use salsa::Setter;
@@ -483,12 +485,12 @@ fn test_later_helpers_in_mixed_libraries_cover_the_copy_only_the_own_lookup_atta
 
     let coverage = context.attach_coverage();
     assert!(coverage.is_complete());
-    assert_eq!(coverage.packages(), &[
-        fixture.inner_p,
-        fixture.inner_q,
-        outer_q,
-        fixture.testthat,
-    ]);
+    // Coverage promises no order, and lists each package once.
+    assert_eq!(coverage.packages().len(), 4);
+    assert_eq!(
+        coverage.packages().iter().copied().collect::<HashSet<_>>(),
+        HashSet::from([fixture.inner_p, fixture.inner_q, outer_q, fixture.testthat])
+    );
 
     // The file-level lookup and the lookup in `g()`'s body both run the own
     // context's rewalk and reach the package library's `q`.

@@ -611,6 +611,24 @@ fn test_earlier_file_repeating_the_depends_leaves_it_in_place() {
     assert_eq!(resolved_packages(&db, files[1], offset), vec!["q"]);
 }
 
+#[test]
+fn test_earlier_files_deferred_attach_does_not_make_a_branch_attach_certain() {
+    // The `on_load()` hook runs later, so only the `else` arm attaches `p`
+    // while `a.R` runs. `b.R`'s `library(p)` then attaches `p` above `q`.
+    let mut db = TestDb::new();
+    install_library(&mut db, &P_AND_Q);
+    let (source, offset) = cursor("library(q)\nlibrary(p)\n|f()\n");
+    let files = workspace_package(&mut db, "", &[
+        (
+            "R/a.R",
+            "if (flag) local(rlang::on_load(library(p))) else library(p)\n",
+        ),
+        ("R/b.R", &source),
+    ]);
+
+    assert_eq!(resolved_packages(&db, files[1], offset), vec!["p"]);
+}
+
 /// Each fixture loads its first file before its second, using package
 /// collation or testthat helper order.
 const R_FILES: [&str; 2] = ["R/a.R", "R/b.R"];

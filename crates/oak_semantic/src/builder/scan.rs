@@ -755,8 +755,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 let old = self.scan.bound_so_far.snapshot();
                 let old_attached =
                     std::mem::replace(&mut self.scan.attached_inherited, attached_inherited);
-                let old_entry =
-                    std::mem::replace(&mut self.scan.attach_entry, self.scan.attached_so_far.len());
+                let attached_len = self.scan.attached_so_far.len();
+                let old_entry = std::mem::replace(&mut self.scan.attach_entry, attached_len);
                 let old_on_entry =
                     std::mem::replace(&mut self.scan.attached_on_entry, attached_on_entry);
                 self.scan.bound_so_far.restore(bound_so_far);
@@ -770,6 +770,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
                 self.scan.open_scopes.pop();
                 self.scan.bound_so_far.restore(old);
+                // The body's attaches run only when the hook fires, after the
+                // enclosing unit's code, so a later join or branch-order check
+                // in that unit must not count them. Its attach calls stay in
+                // `call_resolutions` for the walk.
+                self.scan.attached_so_far.truncate(attached_len);
                 self.scan.attached_inherited = old_attached;
                 self.scan.attach_entry = old_entry;
                 self.scan.attached_on_entry = old_on_entry;

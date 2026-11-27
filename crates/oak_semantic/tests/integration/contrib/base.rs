@@ -3474,6 +3474,90 @@ g <- function() {
 }
 
 #[test]
+fn test_attach_order_ambiguity_ignores_a_deferred_attach_before_the_if() {
+    // The deferred `library(MASS)` runs only when the hook fires, after the
+    // `if`, so MASS isn't attached on entry to the arms and they disagree.
+    let index = index_with_base(
+        "\
+f <- function() {
+    local(withr::defer(library(MASS), envir = globalenv()))
+    if (c) {
+        library(MASS)
+        library(dplyr)
+    } else {
+        library(dplyr)
+        library(MASS)
+    }
+}
+",
+    );
+
+    let diagnostics = index.diagnostics();
+    assert_eq!(diagnostics.len(), 1);
+    match &diagnostics[0] {
+        SemanticDiagnostic::AmbiguousAttachOrder { packages, .. } => {
+            assert_eq!(packages, &vec!["dplyr".to_string(), "MASS".to_string()]);
+        },
+        other => panic!("unexpected diagnostic: {other:?}"),
+    }
+}
+
+#[test]
+fn test_attach_order_ambiguity_keeps_the_owners_entry_state_after_a_deferred_body() {
+    // Scanning the deferred body in the middle of `f()`'s scan must leave
+    // `f()`'s own `library(MASS)` counted as attached before the `if`.
+    let index = index_with_base(
+        "\
+f <- function() {
+    library(MASS)
+    local(withr::defer(library(cli)))
+    if (c) {
+        library(MASS)
+        library(dplyr)
+    } else {
+        library(dplyr)
+        library(MASS)
+    }
+}
+",
+    );
+
+    assert_eq!(index.diagnostics().len(), 0);
+}
+
+#[test]
+fn test_attach_order_ambiguity_drops_a_deferred_bodys_entry_state_after_it() {
+    // The deferred body is queued where MASS is attached, but MASS drops at
+    // the first `if`'s join, so the second `if`'s arms disagree.
+    let index = index_with_base(
+        "\
+f <- function() {
+    if (a) {
+        library(MASS)
+        local(withr::defer(library(cli)))
+    }
+    if (c) {
+        library(MASS)
+        library(dplyr)
+    } else {
+        library(dplyr)
+        library(MASS)
+    }
+}
+",
+    );
+
+    let diagnostics = index.diagnostics();
+    assert_eq!(diagnostics.len(), 1);
+    match &diagnostics[0] {
+        SemanticDiagnostic::AmbiguousAttachOrder { packages, .. } => {
+            assert_eq!(packages, &vec!["dplyr".to_string(), "MASS".to_string()]);
+        },
+        other => panic!("unexpected diagnostic: {other:?}"),
+    }
+}
+
+#[test]
 fn test_attach_order_ambiguity_sees_an_attach_rejoined_by_a_nested_if() {
     // cli reaches the outer join on the inner `if`'s `else` call, so it competes
     // with rlang there as if it had been attached directly in the arm.
