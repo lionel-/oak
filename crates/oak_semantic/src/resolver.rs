@@ -46,6 +46,8 @@ pub struct SourceResolution {
 /// - [`binding_package()`](ImportsResolver::binding_package) names the
 ///   package supplying the first cross-file binding of a name on the search
 ///   path.
+/// - [`attached_before_file()`](ImportsResolver::attached_before_file) lists
+///   the packages attached before the file runs.
 /// - [`package_exists`](ImportsResolver::package_exists) tells whether a
 ///   `library()`/`require()` target resolves to an installed package.
 pub trait ImportsResolver {
@@ -91,6 +93,14 @@ pub trait ImportsResolver {
     fn binding_package(&mut self, name: &str, attached: &[String]) -> Option<String> {
         let _ = (name, attached);
         None
+    }
+
+    /// Packages certainly attached before the file's own code runs: the
+    /// default search path, the loader's attaches and earlier collation
+    /// files' unconditional attaches. A `library()` of one of these leaves the
+    /// search path unchanged. Defaults to empty, which only costs precision.
+    fn attached_before_file(&mut self) -> Vec<String> {
+        Vec::new()
     }
 
     /// Whether `package` resolves to an installed package. Defaults to

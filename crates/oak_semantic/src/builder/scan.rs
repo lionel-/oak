@@ -366,11 +366,19 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // check, so `attached_before_here()` holds only attaches before the
         // `if`.
         let before_if: FxHashSet<&str> = self.attached_before_here().map(String::as_str).collect();
-        let packages: FxHashSet<&str> = rejoined
+        let mut packages: FxHashSet<&str> = rejoined
             .iter()
             .map(|site| site.package.as_str())
             .filter(|package| !before_if.contains(package))
             .collect();
+        if packages.len() < 2 {
+            return;
+        }
+        // So are packages attached before the file runs. Asked only here, once
+        // two packages remain, so files without a candidate disagreement
+        // don't depend on the cross-file layers.
+        let before_file = self.resolver.attached_before_file();
+        packages.retain(|package| !before_file.iter().any(|name| name == package));
         if packages.len() < 2 {
             return;
         }

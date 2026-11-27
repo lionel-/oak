@@ -340,7 +340,7 @@ impl FileLoadLayers {
     /// earlier band's. [`File::cross_file_layers()`] seeds its later-files
     /// walk with these, and [`Self::own_attach_layers()`] its rewalk, plus
     /// the file's own top-level attaches.
-    fn attached_before_own<'db>(&self, db: &'db dyn SourceDb) -> Vec<&'db str> {
+    pub(crate) fn attached_before_own<'db>(&self, db: &'db dyn SourceDb) -> Vec<&'db str> {
         let mut names = self.tail.attached_names().to_vec();
         names.extend(package_names(db, self.earlier.layers()));
         names

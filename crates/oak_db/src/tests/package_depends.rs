@@ -7,6 +7,7 @@ use oak_semantic::semantic_index::EvalEnv;
 use oak_semantic::semantic_index::EvalTiming;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::ScopeKind;
+use oak_semantic::semantic_index::SemanticDiagnostic;
 use salsa::Setter;
 
 use crate::file_imports::CollationView;
@@ -1147,4 +1148,79 @@ fn test_testthat_depends_on_a_default_package_stays_below_testthat() {
     assert_eq!(resolved_packages(&db, test, TextSize::from(0)), vec![
         "testthat"
     ]);
+}
+
+const BASE_WITH_LIBRARY: LibrarySpec = ("base", "", "library <- function(...) NULL\n", "");
+const CLI: LibrarySpec = ("cli", "", "", "");
+const RLANG: LibrarySpec = ("rlang", "", "", "");
+
+fn has_attach_order_ambiguity(db: &TestDb, file: File) -> bool {
+    file.semantic_index(db)
+        .diagnostics()
+        .iter()
+        .any(|diagnostic| matches!(diagnostic, SemanticDiagnostic::AmbiguousAttachOrder { .. }))
+}
+
+#[test]
+fn test_attach_order_ambiguity_ignores_a_repeated_default_package() {
+    // `stats` is on the default search path before the script runs, so both
+    // arms leave it in place and search `cli` first.
+    let mut db = TestDb::new();
+    install_library(&mut db, &[STATS, CLI, BASE_WITH_LIBRARY]);
+    let file = workspace_script(
+        &mut db,
+        "\
+if (cond) {
+    library(stats)
+    library(cli)
+    library(stats)
+} else {
+    library(cli)
+    library(stats)
+}
+",
+    );
+
+    assert!(!has_attach_order_ambiguity(&db, file));
+}
+
+#[test]
+fn test_attach_order_ambiguity_ignores_a_repeated_depends() {
+    // The loader attaches `cli` from `Depends` before package code runs.
+    let mut db = TestDb::new();
+    install_library(&mut db, &[CLI, RLANG, BASE_WITH_LIBRARY]);
+    let files = workspace_package(&mut db, "cli", &[(
+        "R/a.R",
+        "\
+if (cond) {
+    library(cli)
+    library(rlang)
+} else {
+    library(rlang)
+    library(cli)
+}
+",
+    )]);
+
+    assert!(!has_attach_order_ambiguity(&db, files[0]));
+}
+
+#[test]
+fn test_attach_order_ambiguity_still_flags_packages_attached_in_the_arms() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[CLI, RLANG, BASE_WITH_LIBRARY]);
+    let files = workspace_package(&mut db, "", &[(
+        "R/a.R",
+        "\
+if (cond) {
+    library(cli)
+    library(rlang)
+} else {
+    library(rlang)
+    library(cli)
+}
+",
+    )]);
+
+    assert!(has_attach_order_ambiguity(&db, files[0]));
 }

@@ -218,6 +218,19 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
         }
     }
 
+    /// Reads the `Eager` context, as index-time callers must. Under cycle
+    /// recovery it holds only the loader's attaches, so the list is shorter,
+    /// never wrong.
+    fn attached_before_file(&mut self) -> Vec<String> {
+        let source_db = self.db.as_source_db();
+        self.db
+            .cross_file_layers(self.file, CollationView::Eager)
+            .attached_before_own(source_db)
+            .into_iter()
+            .map(String::from)
+            .collect()
+    }
+
     fn package_exists(&mut self, package: &str) -> bool {
         let source_db = self.db.as_source_db();
         self.file.package_by_name(source_db, package).is_some()
