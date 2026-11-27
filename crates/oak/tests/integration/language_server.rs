@@ -772,6 +772,79 @@ mod with_r {
         assert!(!dir.path().join("release-a").exists());
     }
 
+    #[test]
+    fn test_stdio_help_shutdown_during_publication_lock_contention() {
+        let r = which::which("R").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let backend = GatedR::new(dir.path(), &r);
+        let (uri, root) = help_project(dir.path(), &r, "a", "1.0.0");
+        let start = || {
+            let mut server = backend.start(true);
+            initialize_help_with_progress(&mut server, std::slice::from_ref(&root), false);
+            open_help(&mut server, &uri, "fixpkg::fixture_fun(1)\n");
+            wait_for_help_item(&mut server, &uri);
+            server
+        };
+        let mut seed = start();
+        backend.release("a");
+        assert_help(
+            &seed.request("textDocument/hover", help_position(&uri, 10))["contents"],
+            "a: fixture_fun",
+        );
+        let cache_root = dir.path().join("cache/oak/help/v2");
+        let entry = std::fs::read_dir(&cache_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.join(".complete").is_file())
+            .unwrap();
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .open(entry.join(".lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        std::fs::remove_file(entry.join(".complete")).unwrap();
+        std::fs::remove_file(dir.path().join("release-a")).unwrap();
+        std::fs::remove_file(dir.path().join("starts-a")).unwrap();
+
+        let mut server = start();
+        let hover = server.send_request("textDocument/hover", help_position(&uri, 10));
+        backend.wait_for_start(&mut server, "a");
+        let [leader, _] = backend.render_pids("a");
+        backend.release("a");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while process_exists(leader) {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while let Ok(message) =
+            server.try_receive(deadline.saturating_duration_since(Instant::now()))
+        {
+            assert_ne!(message["id"], hover);
+            server.inbox.push(message);
+            assert!(Instant::now() < deadline);
+        }
+        assert_eq!(backend.staging_count(), 1);
+        assert!(!entry.join(".complete").exists());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let shutdown = server.send_request("shutdown", Value::Null);
+        assert_eq!(
+            server.response(shutdown, Duration::from_secs(2))["result"],
+            Value::Null
+        );
+        while backend.staging_count() != 0 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        server.send(json!({"jsonrpc":"2.0", "method":"exit"}));
+        wait_for_server_exit(&mut server, deadline);
+        assert!(!entry.join(".complete").exists());
+        drop(lock);
+        stop_help(seed);
+    }
+
     fn wait_for_server_exit(server: &mut Server, deadline: Instant) {
         while Instant::now() < deadline {
             if let Some(status) = server.child.try_wait().unwrap() {

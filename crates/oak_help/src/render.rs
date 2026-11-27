@@ -222,10 +222,25 @@ fn matches_description(package: &InstalledPackage) -> anyhow::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use tempfile::TempDir;
+    use std::future::poll_fn;
+    use std::sync::Arc;
+    use std::task::Poll;
+    use std::time::Duration;
 
+    use tempfile::TempDir;
+    use tokio::sync::Notify;
+    use tokio::sync::oneshot;
+    use tokio::task::spawn_blocking;
+    use tokio::time::timeout;
+
+    use crate::HelpCache;
+    use crate::InstalledPackage;
+    use crate::Topic;
     use crate::entry::Entry;
     use crate::entry::MANIFEST_FILENAME;
+    use crate::key;
+    use crate::render::StagedHelp;
+    use crate::render::Staging;
     use crate::render::check_coverage;
 
     fn staged(manifest: &str) -> (TempDir, Entry) {
@@ -233,6 +248,77 @@ mod tests {
         std::fs::write(dir.path().join(MANIFEST_FILENAME), manifest).unwrap();
         let entry = Entry::read(dir.path().to_path_buf()).unwrap();
         (dir, entry)
+    }
+
+    #[tokio::test]
+    async fn test_async_publication_reuses_winner_after_lock_contention() {
+        let root = TempDir::new().unwrap();
+        let cache = Arc::new(HelpCache::open_in(root.path().to_owned()).unwrap());
+        let package = InstalledPackage::new(
+            root.path().join("library"),
+            "fixture".into(),
+            "1.0.0".into(),
+            "dummy".into(),
+        )
+        .unwrap();
+        let (dir, entry) = staged("html\tplain\t1.html\n");
+        std::fs::write(dir.path().join("1.html"), "loser").unwrap();
+        let staging_path = dir.path().to_owned();
+        let staged = StagedHelp {
+            staging: Staging(dir),
+            entry,
+        };
+
+        let (held, locked) = oneshot::channel();
+        let (release, proceed) = oneshot::channel();
+        let winner = {
+            let cache = Arc::clone(&cache);
+            let key = key(&package);
+            spawn_blocking(move || {
+                cache.cache.insert(&key, |dir| {
+                    held.send(()).unwrap();
+                    proceed.blocking_recv()?;
+                    std::fs::write(dir.join(MANIFEST_FILENAME), "html\tplain\t1.html\n")?;
+                    std::fs::write(dir.join("1.html"), "winner")?;
+                    Ok(true)
+                })
+            })
+        };
+        let busy = Notify::new();
+        let mut polls = 0;
+        let cancelled = poll_fn(|_| {
+            polls += 1;
+            if polls == 2 {
+                // Publication polls again only after the first lock attempt failed.
+                busy.notify_one();
+            }
+            Poll::Pending
+        });
+        timeout(Duration::from_secs(3), async {
+            locked.await.unwrap();
+            let publish = async {
+                assert!(
+                    cache
+                        .publish_async(&package, staged, cancelled)
+                        .await
+                        .unwrap()
+                );
+            };
+            let unlock = async {
+                busy.notified().await;
+                assert!(staging_path.exists());
+                release.send(()).unwrap();
+                winner.await.unwrap().unwrap().unwrap();
+            };
+            tokio::join!(publish, unlock);
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            cache.get(&package).unwrap().topic("plain").unwrap(),
+            Topic::Html("winner".into())
+        );
+        assert!(!staging_path.exists());
     }
 
     #[test]

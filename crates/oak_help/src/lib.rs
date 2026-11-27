@@ -30,13 +30,16 @@ use std::future::Future;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use aether_r_process::CancelledError;
 use oak_cache::Cache;
 use oak_cache::cache_dir;
 use oak_cache::short_hash;
 use tokio::task::spawn_blocking;
+use tokio::time::sleep;
 
 pub use crate::alias_index::AliasIndex;
 use crate::entry::Entry;
@@ -55,6 +58,7 @@ pub use crate::package::InstalledPackage;
 const CACHE_VERSION: &str = "v2";
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+const PUBLICATION_RETRY: Duration = Duration::from_millis(50);
 
 /// Renders and caches help for installed packages.
 ///
@@ -171,14 +175,17 @@ impl HelpCache {
     /// without the entry lock. If another writer publishes first, this job
     /// keeps that entry and discards its own staging.
     ///
-    /// Waiter timeouts should not cancel this future. For orderly shutdown,
-    /// stop starting jobs and await any running jobs before stopping the runtime
-    /// so R is done using staging before we remove it.
+    /// This can wait indefinitely for the entry lock. Use
+    /// [`Self::render_async_until_cancelled()`] for jobs that must stop on shutdown.
     pub async fn render_async(self: &Arc<Self>, r: &Path, job: &HelpJob) -> anyhow::Result<bool> {
         self.render_async_until_cancelled(r, job, std::future::pending())
             .await
     }
 
+    /// Like [`Self::render_async()`], but cancellation stops R or abandons a
+    /// contested publication lock. Keep awaiting after cancellation so R is
+    /// reaped before staging is removed. Publication already under the lock
+    /// finishes normally.
     pub async fn render_async_until_cancelled(
         self: &Arc<Self>,
         r: &Path,
@@ -205,15 +212,50 @@ impl HelpCache {
             ControlFlow::Break(available) => return Ok(available),
         };
 
-        let output = staging.run_async(r, cache.timeout, job, cancelled).await;
-        spawn_blocking(move || {
-            let Some(staged) = staging.validate(output?, &package, &index)? else {
-                return Ok(cache.read_cached(&package)?.is_some());
-            };
+        let mut cancelled = pin!(cancelled);
+        let output = staging
+            .run_async(r, cache.timeout, job, cancelled.as_mut())
+            .await?;
+        let staged = spawn_blocking(move || staging.validate(output, &package, &index)).await??;
+        let Some(staged) = staged else {
+            return Ok(cache.read_cached(job.package())?.is_some());
+        };
+        cache.publish_async(job.package(), staged, cancelled).await
+    }
 
-            Ok(cache.publish(&package, staged)?.is_some())
-        })
-        .await?
+    async fn publish_async(
+        self: &Arc<Self>,
+        package: &InstalledPackage,
+        mut staged: render::StagedHelp,
+        cancelled: impl Future<Output = ()>,
+    ) -> anyhow::Result<bool> {
+        let mut cancelled = pin!(cancelled);
+        let key = Arc::new(key(package));
+        let mut retry = false;
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut cancelled => return Err(CancelledError.into()),
+                _ = async { if retry { sleep(PUBLICATION_RETRY).await } } => {},
+            }
+            let cache = Arc::clone(self);
+            let key = Arc::clone(&key);
+            let attempt = spawn_blocking(move || {
+                match cache.cache.try_insert(&key, |dir| staged.install(dir))? {
+                    ControlFlow::Continue(dir) => {
+                        let entry = dir.map(Entry::read).transpose()?;
+                        Ok::<_, anyhow::Error>(ControlFlow::Continue(entry.is_some()))
+                    },
+                    ControlFlow::Break(()) => Ok(ControlFlow::Break(staged)),
+                }
+            })
+            .await??;
+            match attempt {
+                ControlFlow::Continue(available) => return Ok(available),
+                ControlFlow::Break(busy) => staged = busy,
+            }
+            retry = true;
+        }
     }
 
     /// Install validated output or read the winner. The render and validation
