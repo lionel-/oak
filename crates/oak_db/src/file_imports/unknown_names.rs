@@ -59,7 +59,8 @@ impl File {
             for site in self.inherited_layers(db, view) {
                 // Each call alternative walks a subset of the merged walk's
                 // names with the same seed and environment, so this band's
-                // packages and completeness cover the calls' attaches.
+                // packages cover the calls' attaches. Its completeness
+                // includes each call's walk (see `build_inherited_layers()`).
                 gate.layers(&site.layers);
                 for &tail in &site.outer_tails {
                     gate.tail(tail);

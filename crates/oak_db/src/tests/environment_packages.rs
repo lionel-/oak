@@ -4,6 +4,9 @@
 use oak_package_metadata::namespace::Namespace;
 use salsa::Setter;
 
+use crate::file_imports::CollationView;
+use crate::load_context::load_context;
+use crate::load_context::LoadKind;
 use crate::package_fetch_demand;
 use crate::test_path::file_path;
 use crate::tests::test_db::library_root;
@@ -429,4 +432,61 @@ fn resolved_files(db: &TestDb, file: File, name: &str) -> Vec<File> {
         .iter()
         .map(|definition| definition.file(db))
         .collect()
+}
+
+#[test]
+fn test_unreadable_description_of_the_loading_package_closes_the_gate() {
+    // Package code runs after the loader attaches the package's `Depends`.
+    // While `pkg`'s own `DESCRIPTION` is unreadable, those are unknown, even
+    // though `pkg` itself isn't an attach layer.
+    let mut db = TestDb::new();
+    let root = workspace(&mut db, Vec::new(), &[]);
+    let local = package(&db, "proj", "pkg", "");
+    let file = script(&db, "proj/pkg/R/f.R", "f <- function() 1\n");
+    file.set_package(&mut db).to(Some(local));
+    local.set_source_files(&mut db, vec![file]);
+    root.set_packages(&mut db).to(vec![local]);
+
+    let base = described_package(&mut db, "lib", "base", "", "");
+    base.set_export_names(&mut db, Some(Vec::new()));
+    let lib = library_root(&db, "lib");
+    lib.set_packages(&mut db).to(vec![base]);
+    let environment = resolved(&db, "proj", vec![lib]);
+    set_environments(&mut db, vec![environment], Vec::new());
+
+    for view in [CollationView::Eager, CollationView::Deferred] {
+        assert_eq!(
+            load_context(&db, file, view).kind,
+            LoadKind::Namespace(local)
+        );
+    }
+    let report = |_, _, _: &str| panic!("Unexpected NAMESPACE failure");
+    assert!(!file.unknown_names_complete(&db, report));
+
+    let description = file_path("proj/pkg/DESCRIPTION");
+    db.insert_file(
+        description.as_path().unwrap().to_path_buf(),
+        "Package: pkg\nVersion: 1.0.0\n".to_string(),
+    );
+    local
+        .set_description_revision(&mut db)
+        .to(FileRevision::from(1u128));
+    assert!(file.unknown_names_complete(&db, report));
+}
+
+/// A package under `dir` whose `DESCRIPTION` lists `depends`, so its
+/// `Depends` are known.
+fn described_package(
+    db: &mut TestDb,
+    dir: &str,
+    name: &str,
+    namespace: &str,
+    depends: &str,
+) -> Package {
+    let description = file_path(&format!("{dir}/{name}/DESCRIPTION"));
+    db.insert_file(
+        description.as_path().unwrap().to_path_buf(),
+        format!("Package: {name}\nVersion: 1.0.0\nDepends: {depends}\n"),
+    );
+    package(db, dir, name, namespace)
 }
