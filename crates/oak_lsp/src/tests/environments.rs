@@ -1131,7 +1131,6 @@ fn open_file_diagnostics(state: &GlobalState<TestHandlers>, path: &Path) -> Vec<
         world.session_scopes(),
         false,
     )
-    .document
 }
 
 fn open_file_diagnostic_messages(state: &GlobalState<TestHandlers>, path: &Path) -> Vec<String> {

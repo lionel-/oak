@@ -44,7 +44,6 @@ impl LspHarness {
             snapshot.config.position_encoding,
             &snapshot.session_scopes,
             is_testthat_path(path),
-        )
-        .document)
+        ))
     }
 }

@@ -73,7 +73,6 @@ use crate::content_changes::apply_content_changes;
 use crate::handlers::Handlers;
 use crate::main_loop::dispatch_scan_requests;
 use crate::main_loop::CoreSender;
-use crate::main_loop::DiagnosticOrigin;
 use crate::main_loop::DiagnosticsPublication;
 use crate::main_loop::LspState;
 use crate::sources::source_fetching_disabled_by_ci;
@@ -528,7 +527,6 @@ pub(crate) fn did_close(
 
     // Publish empty set of diagnostics to clear them
     crate::publish_diagnostics(DiagnosticsPublication {
-        origin: DiagnosticOrigin::Document,
         path: path.clone(),
         uri: wire_uri.clone(),
         diagnostics: Vec::new(),

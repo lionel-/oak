@@ -11,7 +11,6 @@ use std::collections::HashSet;
 
 use aether_lsp_utils::proto::to_proto;
 use aether_lsp_utils::proto::PositionEncoding;
-use aether_path::FilePath;
 use anyhow::bail;
 use anyhow::Result;
 use camino::Utf8Path;
@@ -181,13 +180,6 @@ impl<'a> DiagnosticContext<'a> {
     }
 }
 
-#[derive(Default)]
-pub struct FileDiagnostics {
-    pub document: Vec<Diagnostic>,
-    /// Read failures with no attach site, keyed by the offending NAMESPACE.
-    pub namespaces: HashMap<FilePath, Diagnostic>,
-}
-
 /// Diagnose `file`. Related information locations point to `uri`.
 ///
 /// `session_scopes` lists names in the global environment and each environment
@@ -210,12 +202,11 @@ pub fn generate_diagnostics(
     encoding: PositionEncoding,
     session_scopes: &[Vec<String>],
     testthat: bool,
-) -> FileDiagnostics {
-    let mut result = FileDiagnostics::default();
-    let diagnostics = &mut result.document;
+) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
 
     if !config.enable {
-        return result;
+        return diagnostics;
     }
 
     // Library files are foreign code the user can't fix (installed packages,
@@ -225,7 +216,7 @@ pub fn generate_diagnostics(
         .root(db)
         .is_some_and(|root| root.kind(db) == RootKind::Library)
     {
-        return result;
+        return diagnostics;
     }
 
     // Check that diagnostics are not disabled in top-level declarations for
@@ -234,7 +225,7 @@ pub fn generate_diagnostics(
     let contents = file.source_text(db).as_str();
     let decls = top_level_declare(tree, contents);
     if !decls.diagnostics {
-        return result;
+        return diagnostics;
     }
 
     let mut context = DiagnosticContext::new(db, file, encoding, uri);
@@ -267,33 +258,28 @@ pub fn generate_diagnostics(
             Ok(mut namespace_diagnostics) => diagnostics.append(&mut namespace_diagnostics),
             Err(err) => log::error!("Error while generating namespace diagnostics: {err:?}"),
         }
-        return result;
+        return diagnostics;
     }
 
     // Add a 'root' context for the document.
     context.document_symbols.push(HashMap::new());
 
     if config.fact_based_unknown_names && session_scopes.is_empty() {
-        let complete = file.unknown_names_complete(db, |site, package, message| {
+        let complete = file.unknown_names_complete(db, |site, _package, message| {
+            // Without an attach site, the package comes from the default
+            // search path or a loader, and its `NAMESPACE` is an installed
+            // file the user doesn't open and can't fix. The top of this
+            // document is where the unknown-name check went quiet, as for
+            // environment startup failures.
             let range =
                 site.and_then(|site| to_proto::range(site, file.line_index(db), encoding).ok());
-            let diagnostic = Diagnostic {
+            diagnostics.push(Diagnostic {
                 range: range.unwrap_or_default(),
                 severity: Some(DiagnosticSeverity::ERROR),
                 source: Some(source.to_owned()),
                 message: message.to_owned(),
                 ..Default::default()
-            };
-            if site.is_none() {
-                if let Some(path) = package
-                    .namespace_path(db)
-                    .and_then(|p| FilePath::from_path_buf(p.into_std_path_buf()))
-                {
-                    result.namespaces.insert(path, diagnostic);
-                    return;
-                }
-            }
-            diagnostics.push(diagnostic);
+            });
         });
         if complete {
             context.unknown_names = UnknownNames::Facts;
@@ -328,7 +314,7 @@ pub fn generate_diagnostics(
         Err(err) => log::error!("Error while generating oak diagnostics: {err:?}"),
     }
 
-    result
+    diagnostics
 }
 
 fn add_session_package_symbols(context: &mut DiagnosticContext, testthat: bool) {
@@ -1557,7 +1543,6 @@ mod tests {
                 &self.session_scopes,
                 testthat,
             )
-            .document
         }
     }
 
