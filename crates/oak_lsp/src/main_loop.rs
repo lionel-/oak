@@ -747,7 +747,9 @@ impl<H: Handlers> GlobalState<H> {
         // An event that empties the queue must trigger any deferred refresh,
         // even if its handler returns an error or is cancelled. Otherwise,
         // diagnostics could wait indefinitely for another event.
-        self.refresh_if_due();
+        if self.refresh_if_due() {
+            report_request_panic(&self.client, H::HOST_PROFILE.request).await;
+        }
 
         (result, timing)
     }
@@ -1127,17 +1129,17 @@ impl<H: Handlers> GlobalState<H> {
     /// Tracking the last refreshed revision keeps deferred work pending across
     /// failed or interrupted events and prevents duplicate refreshes when the
     /// revision is unchanged.
-    fn refresh_if_due(&mut self) {
+    fn refresh_if_due(&mut self) -> bool {
         let revision = self.world.revision();
         if revision == self.last_refreshed_revision {
-            return;
+            return false;
         }
 
         let deferred_since = *self
             .refresh_deferred_since
             .get_or_insert_with(std::time::Instant::now);
         if !self.events_rx.is_empty() && deferred_since.elapsed() < MAX_REFRESH_DELAY {
-            return;
+            return false;
         }
 
         // Entered only once a refresh fires. Most events return early above,
@@ -1170,6 +1172,17 @@ impl<H: Handlers> GlobalState<H> {
             .log_snapshot(&self.lsp_state.analysis_pool);
 
         self.request_source_schedule();
+
+        // A cancelled host query must not cancel the refresh that dispatched it.
+        let Some((result, report_panic)) =
+            catch_cancellation(|| self.call_host(|host, cx| host.world_changed(cx)))
+        else {
+            return false;
+        };
+        if let Err(err) = result {
+            crate::log_error!("Host world refresh failed: {err:?}");
+        }
+        report_panic
     }
 
     /// Apply a finished or failed scan through `apply`, then dispatch the
@@ -1282,6 +1295,17 @@ impl<H: Handlers> GlobalState<H> {
         &mut self,
         handler: impl FnOnce(&mut H, &mut EventContext<'_, H>) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
+        let (result, report_panic) = self.call_host(handler);
+        if report_panic {
+            report_request_panic(&self.client, H::HOST_PROFILE.request).await;
+        }
+        result
+    }
+
+    fn call_host(
+        &mut self,
+        handler: impl FnOnce(&mut H, &mut EventContext<'_, H>) -> anyhow::Result<()>,
+    ) -> (anyhow::Result<()>, bool) {
         let mut cx = EventContext {
             capabilities: &self.lsp_state.capabilities,
             client: &self.client,
@@ -1293,10 +1317,7 @@ impl<H: Handlers> GlobalState<H> {
             },
         };
         let result = handler(&mut self.handlers, &mut cx);
-        if cx.pending.report_panic {
-            report_request_panic(&self.client, H::HOST_PROFILE.request).await;
-        }
-        result
+        (result, cx.pending.report_panic)
     }
 
     fn log_source_completed(&self, package: Package, response: &SourceResponse) {
@@ -2235,10 +2256,12 @@ mod tests {
             .0
             .unwrap();
         assert_eq!(state.lsp_state.diagnostics_metrics.batches, 0);
+        assert_eq!(state.handlers.refreshes, 0);
 
         let failing = state.next_event().await;
         assert!(state.handle_event(failing).await.0.is_err());
         assert_eq!(state.lsp_state.diagnostics_metrics.batches, 1);
+        assert_eq!(state.handlers.refreshes, 1);
     }
 
     #[tokio::test]
@@ -2257,14 +2280,17 @@ mod tests {
             .0
             .unwrap();
         assert_eq!(state.lsp_state.diagnostics_metrics.batches, 0);
+        assert_eq!(state.handlers.refreshes, 0);
 
         state.refresh_deferred_since = Some(Instant::now() - MAX_REFRESH_DELAY);
         state.refresh_if_due();
         assert_eq!(state.lsp_state.diagnostics_metrics.batches, 1);
+        assert_eq!(state.handlers.refreshes, 1);
         assert!(!state.events_rx.is_empty());
 
         state.refresh_if_due();
         assert_eq!(state.lsp_state.diagnostics_metrics.batches, 1);
+        assert_eq!(state.handlers.refreshes, 1);
     }
 
     /// Cancellation of the last queued event must still trigger the refresh
@@ -2283,15 +2309,17 @@ mod tests {
             .0
             .unwrap();
         assert_eq!(state.lsp_state.diagnostics_metrics.batches, 0);
+        assert_eq!(state.handlers.refreshes, 0);
 
         let cancelled = state.next_event().await;
         state.handle_event(cancelled).await.0.unwrap();
         assert_eq!(state.lsp_state.diagnostics_metrics.batches, 1);
+        assert_eq!(state.handlers.refreshes, 1);
     }
 
     fn global_state() -> GlobalState<CancellingHandlers> {
         GlobalState::from_parts(
-            CancellingHandlers,
+            CancellingHandlers::default(),
             test_client(),
             WorldState::default(),
             LspState::new(),
@@ -2300,8 +2328,10 @@ mod tests {
 
     /// A host whose only event unwinds with a Salsa cancellation, as a handler
     /// does when a database write cancels its query.
-    #[derive(Debug)]
-    struct CancellingHandlers;
+    #[derive(Debug, Default)]
+    struct CancellingHandlers {
+        refreshes: usize,
+    }
 
     #[derive(Debug)]
     struct Cancel;
@@ -2326,6 +2356,11 @@ mod tests {
             _cx: &RequestContext<'_, Cancel>,
         ) -> LspResult<Infallible> {
             match request {}
+        }
+
+        fn world_changed(&mut self, _cx: &mut EventContext<'_, Self>) -> anyhow::Result<()> {
+            self.refreshes += 1;
+            Ok(())
         }
 
         fn event(

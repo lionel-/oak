@@ -84,9 +84,6 @@ pub struct Workspace {
     pub folders: Vec<AbsPathBuf>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WorldRevision(salsa::plumbing::Revision);
-
 impl WorldState {
     pub fn new(db: OakDatabase) -> Self {
         let mut state = Self {
@@ -136,10 +133,6 @@ impl WorldState {
     /// Queries need a recovery boundary for cycle and cancellation panics.
     pub(crate) fn inputs_mut(&mut self) -> &mut OakDatabase {
         &mut self.db
-    }
-
-    pub fn revision_stamp(&self) -> WorldRevision {
-        WorldRevision(self.revision())
     }
 
     /// The oak database's current revision. Unlike [`Self::db()`], this

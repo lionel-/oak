@@ -273,6 +273,15 @@ pub trait Handlers: Debug + Send + 'static {
     where
         Self: Sized;
 
+    /// Called once per coalesced world refresh, inside the main loop's event
+    /// boundary. Schedule work here without waiting for it to finish.
+    fn world_changed(&mut self, _cx: &mut EventContext<'_, Self>) -> anyhow::Result<()>
+    where
+        Self: Sized,
+    {
+        Ok(())
+    }
+
     /// Extra LSP watcher globs registered at initialization. The editor
     /// interprets the patterns; the server does not match them again.
     fn watcher_globs(&self) -> Vec<String> {
