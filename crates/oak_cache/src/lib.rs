@@ -134,6 +134,15 @@ impl Cache {
         Ok(Self { root, root_lock })
     }
 
+    /// Check for a completed entry without refreshing its last-access time.
+    pub fn is_complete(&self, key: &str) -> bool {
+        self.root_lock
+            .parent()
+            .join(key)
+            .join(COMPLETE_FILENAME)
+            .exists()
+    }
+
     /// Returns the entry directory for `key` if it is present and complete, refreshing
     /// its last-access time. Cheap! No locking, just a sentinel check.
     pub fn get(&self, key: &str) -> Option<PathBuf> {
@@ -618,15 +627,19 @@ mod tests {
     }
 
     #[test]
-    fn test_get_refreshes_accessed() {
+    fn test_only_get_refreshes_access_time() {
         let (_dir, cache) = new();
 
         let entry = cache.insert("key", write_file("hello")).unwrap().unwrap();
 
-        // Backdate the access time, then confirm a `get` hit moves it forward.
+        // Backdate the access time so we can distinguish stat from touch.
         let backdated = SystemTime::now() - Duration::from_secs(3600);
         set_accessed(&entry, backdated);
 
+        let before = accessed(&entry);
+        assert!(!cache.is_complete("missing"));
+        assert!(cache.is_complete("key"));
+        assert_eq!(accessed(&entry), before);
         cache.get("key").unwrap();
 
         assert!(accessed(&entry) > backdated);
