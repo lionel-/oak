@@ -350,7 +350,29 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             return;
         }
 
-        let packages: FxHashSet<&str> = rejoined.iter().map(|site| site.package.as_str()).collect();
+        // Packages attached on entry to the arms keep their positions when
+        // `library()` repeats them, so they cannot cause an order disagreement.
+        // `attached_so_far` still holds the entry state because `join_attaches()`
+        // adds `rejoined` after this check.
+        let attached_on_entry = |package: &str| {
+            self.scan
+                .attached_so_far
+                .packages()
+                .iter()
+                .any(|entry| entry == package) ||
+                self.scan
+                    .attached_inherited
+                    .iter()
+                    .any(|entry| entry == package)
+        };
+        let packages: FxHashSet<&str> = rejoined
+            .iter()
+            .map(|site| site.package.as_str())
+            .filter(|package| !attached_on_entry(package))
+            .collect();
+        if packages.len() < 2 {
+            return;
+        }
         let kept = search_order(rejoined, &packages);
         if search_order(consequence, &packages) == kept {
             return;
@@ -1022,18 +1044,17 @@ pub(super) struct AttachSite {
 }
 
 /// Return the selected packages in reverse R lookup order after applying
-/// `sites`. Reattaching a selected package moves it to the end because R searches
-/// its most recent attach first.
+/// `sites`. The first attach sets each package's position, with lower lookup
+/// priority first. Repeated calls leave it there because `library()` returns
+/// early for packages already on the search path.
 fn search_order<'a>(sites: &'a [AttachSite], packages: &FxHashSet<&str>) -> Vec<&'a str> {
     let mut order: Vec<&str> = Vec::new();
 
     for site in sites {
         let package = site.package.as_str();
-        if !packages.contains(package) {
-            continue;
+        if packages.contains(package) && !order.contains(&package) {
+            order.push(package);
         }
-        order.retain(|kept| *kept != package);
-        order.push(package);
     }
 
     order

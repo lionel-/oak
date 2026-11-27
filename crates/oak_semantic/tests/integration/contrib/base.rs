@@ -3311,6 +3311,70 @@ if (cond) {
 }
 
 #[test]
+fn test_attach_order_ambiguity_flagged_when_a_repeat_hides_the_disagreement() {
+    // The repeated `library(cli)` is a no-op, so the `if` arm searches
+    // `rlang` before `cli`, while the `else` arm searches `cli` first.
+    let index = index_with_base(
+        "\
+if (cond) {
+    library(cli)
+    library(rlang)
+    library(cli)
+} else {
+    library(rlang)
+    library(cli)
+}
+",
+    );
+
+    let diagnostics = index.diagnostics();
+    assert_eq!(diagnostics.len(), 1);
+    match &diagnostics[0] {
+        SemanticDiagnostic::AmbiguousAttachOrder { packages, .. } => {
+            assert_eq!(packages, &vec!["rlang".to_string(), "cli".to_string()]);
+        },
+        other => panic!("unexpected diagnostic: {other:?}"),
+    }
+}
+
+#[test]
+fn test_attach_order_ambiguity_not_flagged_for_a_repeat_that_keeps_the_order() {
+    let index = index_with_base(
+        "\
+if (cond) {
+    library(cli)
+    library(rlang)
+    library(cli)
+} else {
+    library(cli)
+    library(rlang)
+}
+",
+    );
+
+    assert!(index.diagnostics().is_empty());
+}
+
+#[test]
+fn test_attach_order_ambiguity_not_flagged_for_a_package_attached_before_the_if() {
+    // `cli` is already attached, so both arms search `rlang` before `cli`.
+    let index = index_with_base(
+        "\
+library(cli)
+if (cond) {
+    library(cli)
+    library(rlang)
+} else {
+    library(rlang)
+    library(cli)
+}
+",
+    );
+
+    assert!(index.diagnostics().is_empty());
+}
+
+#[test]
 fn test_attach_order_ambiguity_sees_an_attach_rejoined_by_a_nested_if() {
     // cli reaches the outer join on the inner `if`'s `else` call, so it competes
     // with rlang there as if it had been attached directly in the arm.
@@ -3352,27 +3416,6 @@ fn test_attach_order_ambiguity_silent_across_a_conditional_attach() {
 if (a) {
     if (b) library(cli)
     library(rlang)
-} else {
-    library(rlang)
-    library(cli)
-}
-",
-    );
-
-    assert!(index.diagnostics().is_empty());
-}
-
-#[test]
-fn test_attach_order_ambiguity_ignores_a_reattach_that_settles_the_order() {
-    // The consequence attaches cli twice. R searches the latest attach of a
-    // package first, so both arms end up finding cli before rlang and the arms
-    // agree after all.
-    let index = index_with_base(
-        "\
-if (cond) {
-    library(cli)
-    library(rlang)
-    library(cli)
 } else {
     library(rlang)
     library(cli)
