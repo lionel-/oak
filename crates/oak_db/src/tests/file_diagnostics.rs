@@ -731,6 +731,31 @@ fn test_diagnostic_inherited_shadow_for_a_loader_only_sibling_attach() {
 }
 
 #[test]
+fn test_diagnostic_no_inherited_shadow_from_a_later_siblings_attach_at_top_level() {
+    // `a.R`'s top-level `tar_source()` runs before `b.R` attaches `other`, so
+    // it resolves to `targets` on its own as when `run.R` sources `a.R`. The
+    // own context's run order, which ranks `b.R`'s `other` above `a.R`'s
+    // `targets` for function bodies, must not leak into this comparison.
+    // `tar_source()` defaults to sourcing `R/`, which would make `a.R` source
+    // itself, hence the explicit path.
+    let mut db = TestDb::new();
+    install_package_binding(&mut db, "base", &["source", "library"]);
+    install_package_binding(&mut db, "targets", &["tar_source"]);
+    install_package_binding(&mut db, "other", &["tar_source"]);
+    let root = workspace_root(&db, "w");
+    let app = new_file(&db, "w/app.R", "shinyApp(ui, server)\n");
+    let run = new_file(&db, "w/run.R", "source(\"R/a.R\")\n");
+    let a_source = "library(targets)\ntar_source(\"none.R\")\n";
+    let a = new_file(&db, "w/R/a.R", a_source);
+    let b = new_file(&db, "w/R/b.R", "library(other)\n");
+    root.set_scripts(&mut db).to(vec![app, run, a, b]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+    assert_eq!(a.sourced_by(&db), &vec![run]);
+
+    assert_eq!(a.diagnostics(&db), &Vec::new());
+}
+
+#[test]
 fn test_diagnostic_inherited_shadow_for_a_nested_value_callee() {
     // Only the nested `c()` call is ambiguous, since `source()` resolves the
     // same way in both contexts. Standalone analysis infers "more.R" through

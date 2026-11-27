@@ -361,3 +361,72 @@ fn test_testthat_repeat_of_a_depends_skips_the_nested_librarys_copy() {
         ImportLayer::Package(packages_a[1]),
     ]);
 }
+
+#[test]
+fn test_testthat_helper_repeating_an_earlier_helpers_attach_keeps_the_nested_librarys_copy() {
+    // `helper-a.R` attaches `p` from the tests library, its own environment,
+    // so `helper-b.R`'s `library(p)` is a no-op that leaves that copy in
+    // place. Resolving `helper-a.R`'s attach in the package environment
+    // instead would put the outer copy, which lacks `f_nested()`, in its
+    // place.
+    let (db, helpers, nested_file) = nested_library_helpers(["library(p)\n", "library(p)\n"]);
+    assert_eq!(resolved_files(&db, helpers[1], "f_nested"), vec![
+        nested_file
+    ]);
+}
+
+#[test]
+fn test_testthat_helpers_later_attach_resolves_in_its_own_environment() {
+    // `helper-a.R`'s deferred lookup rewalks `helper-b.R`'s `library(p)` in
+    // `helper-b.R`'s environment, the tests library.
+    let (db, helpers, nested_file) = nested_library_helpers(["", "library(p)\n"]);
+    assert_eq!(resolved_files(&db, helpers[0], "f_nested"), vec![
+        nested_file
+    ]);
+}
+
+/// `helper-a.R` and `helper-b.R` with the given sources in a package's
+/// `tests/testthat/`, whose `tests/` environment has its own copy of `p`
+/// exporting `f_nested()`. The package environment's copy of `p` exports
+/// nothing. Returns the helpers and the file defining `f_nested()`.
+fn nested_library_helpers(sources: [&str; 2]) -> (TestDb, Vec<File>, File) {
+    let mut db = TestDb::new();
+    let root = workspace(&mut db, Vec::new(), &["proj/pkg/tests"]);
+    let local = package(&db, "proj", "pkg", "");
+    let helpers: Vec<File> = ["helper-a.R", "helper-b.R"]
+        .iter()
+        .zip(sources)
+        .map(|(name, source)| script(&db, &format!("proj/pkg/tests/testthat/{name}"), source))
+        .collect();
+    for helper in &helpers {
+        helper.set_package(&mut db).to(Some(local));
+    }
+    local.set_scripts(&mut db).to(helpers.clone());
+    root.set_packages(&mut db).to(vec![local]);
+
+    let (lib_a, _) = library(&mut db, "lib_a", &["p", "testthat"]);
+    let nested = package(&db, "lib_b", "p", "export(f_nested)");
+    let nested_file = script(&db, "lib_b/p/R/f.R", "f_nested <- function() 1\n");
+    nested_file.set_package(&mut db).to(Some(nested));
+    nested.set_source_files(&mut db, vec![nested_file]);
+    let lib_b = library_root(&db, "lib_b");
+    lib_b.set_packages(&mut db).to(vec![nested]);
+
+    let package_environment = resolved(&db, "proj", vec![lib_a]);
+    let tests_environment = resolved(&db, "proj/pkg/tests", vec![lib_b]);
+    set_environments(
+        &mut db,
+        vec![tests_environment, package_environment],
+        Vec::new(),
+    );
+    assert_eq!(helpers[0].environment(&db), tests_environment);
+    assert_eq!(local.environment(&db), package_environment);
+    (db, helpers, nested_file)
+}
+
+fn resolved_files(db: &TestDb, file: File, name: &str) -> Vec<File> {
+    file.resolve(db, Name::new(db, name))
+        .iter()
+        .map(|definition| definition.file(db))
+        .collect()
+}

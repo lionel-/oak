@@ -361,7 +361,7 @@ fn test_imports_is_cached_per_file() {
 fn test_cross_file_layers_cascade_stays_shallow() {
     // Building a late-collation file resolves its effects, which reaches back
     // through every predecessor's index. Without the forward-prime in
-    // `files_attach_walk()` that walk recurses as deep as the collation,
+    // `attach_runs()` that walk recurses as deep as the collation,
     // which is what overflowed the stack in the IDE. Assert the nesting stays
     // flat regardless of collation length.
     //

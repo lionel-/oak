@@ -611,21 +611,6 @@ fn test_earlier_file_repeating_the_depends_leaves_it_in_place() {
     assert_eq!(resolved_packages(&db, files[1], offset), vec!["q"]);
 }
 
-#[test]
-fn test_later_file_does_not_seed_an_earlier_files_own_attaches() {
-    // `a.R` attaches `p` before `b.R` runs, so `b.R`'s `library(p)` is the
-    // no-op and `p` ranks above `q` when `g()` runs.
-    let mut db = TestDb::new();
-    install_library(&mut db, &P_AND_Q);
-    let (source, offset) = cursor("library(q)\nlibrary(p)\ng <- function() |f()\n");
-    let files = workspace_package(&mut db, "", &[
-        ("R/a.R", &source),
-        ("R/b.R", "library(p)\n"),
-    ]);
-
-    assert_eq!(resolved_packages(&db, files[0], offset), vec!["p"]);
-}
-
 /// Each fixture loads its first file before its second, using package
 /// collation or testthat helper order.
 const R_FILES: [&str; 2] = ["R/a.R", "R/b.R"];
@@ -855,6 +840,25 @@ fn test_shiny_file_repeating_shiny_leaves_it_in_place_in_its_own_context() {
         .collect();
     assert_eq!(sourced, vec![Some("shiny".to_string())]);
     assert_eq!(resolved_packages(&db, utils, offset), vec!["DT", "shiny"]);
+}
+
+#[test]
+fn test_later_files_unresolved_attach_leaves_the_deferred_band_incomplete() {
+    // Only the deferred view of `a.R` includes `b.R`, whose `ghost` is not
+    // installed.
+    let mut db = TestDb::new();
+    install_library(&mut db, &P_AND_Q);
+    let files = workspace_package(&mut db, "", &[
+        ("R/a.R", "library(p)\n"),
+        ("R/b.R", "library(ghost)\n"),
+    ]);
+
+    assert!(files[0]
+        .cross_file_layers(&db, CollationView::Eager)
+        .attaches_complete());
+    assert!(!files[0]
+        .cross_file_layers(&db, CollationView::Deferred)
+        .attaches_complete());
 }
 
 #[test]

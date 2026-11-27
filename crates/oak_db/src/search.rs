@@ -75,7 +75,7 @@ pub fn implied_attach_names<'a>(
 
 /// What attaching a sequence of package names puts on the search path, from
 /// [`attach_closure()`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct AttachWalk {
     /// Attached packages in lookup order (latest attached first).
     pub packages: Vec<Package>,
@@ -91,6 +91,12 @@ pub(crate) struct AttachWalk {
 }
 
 impl AttachWalk {
+    /// Whether the walk resolved every name and read every attached
+    /// package's `Depends`.
+    pub(crate) fn is_complete(&self) -> bool {
+        self.unresolved.is_empty() && self.depends_unknown.is_empty()
+    }
+
     /// The attached packages as search-path layers, in lookup order.
     pub(crate) fn into_layers(self) -> Vec<ImportLayer> {
         self.packages
