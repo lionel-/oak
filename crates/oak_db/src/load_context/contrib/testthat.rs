@@ -11,6 +11,7 @@ use crate::load_context::LoadKind;
 use crate::load_context::LoaderInfo;
 use crate::load_context::SearchPathKind;
 use crate::File;
+use crate::Package;
 use crate::SourceDb;
 
 const LOADER: LoaderInfo = LoaderInfo {
@@ -32,7 +33,7 @@ pub(crate) fn load_context(
     view: CollationView,
 ) -> Option<LoadContext> {
     let package = file.package(db)?;
-    if !is_testthat_file(file, db) {
+    if !is_testthat_file(file, package, db) {
         return None;
     }
 
@@ -40,7 +41,7 @@ pub(crate) fn load_context(
         .scripts(db)
         .iter()
         .copied()
-        .filter(|script| is_testthat_support_file(*script, db))
+        .filter(|script| is_testthat_support_file(*script, package, db))
         .collect();
     support.sort_by_cached_key(|script| testthat_support_key(*script, db));
 
@@ -69,28 +70,29 @@ pub(crate) fn load_context(
     })
 }
 
-/// True when `file` sits directly in a `tests/testthat/` directory, the
-/// layout testthat sources and runs files from. This is what separates a
-/// test file from an ordinary package script under e.g. `tests/` or `inst/`.
-fn is_testthat_file(file: File, db: &dyn SourceDb) -> bool {
-    match file.path(db).as_file() {
-        Some(path) => in_testthat_dir(path.as_path()),
-        None => false,
-    }
-}
-
-fn in_testthat_dir(path: &Utf8Path) -> bool {
-    let Some(parent) = path.parent() else {
+/// True when `file` sits directly in its package's `tests/testthat/`, the
+/// only directory testthat sources and runs files from. testthat lists that
+/// directory without recursing, so files in nested directories, including a
+/// fixture's own `.../tests/testthat/`, are ordinary package scripts.
+///
+/// [`FileLoadLayers`](crate::file_imports::FileLoadLayers) relies on this:
+/// the files that load after a testthat file are its siblings, which share
+/// its environment.
+fn is_testthat_file(file: File, package: Package, db: &dyn SourceDb) -> bool {
+    let Some(parent) = file.path(db).as_path().and_then(Utf8Path::parent) else {
         return false;
     };
-    parent.file_name() == Some("testthat") &&
-        parent.parent().and_then(Utf8Path::file_name) == Some("tests")
+    let description_path = package.description_path(db);
+    let Some(package_dir) = description_path.as_path().and_then(Utf8Path::parent) else {
+        return false;
+    };
+    parent == package_dir.join("tests").join("testthat")
 }
 
 /// `testthat` loads `helper*.R` and `setup*.R` before tests, so their bindings
 /// are visible. Teardown files run afterward and are excluded.
-fn is_testthat_support_file(file: File, db: &dyn SourceDb) -> bool {
-    if !is_testthat_file(file, db) {
+fn is_testthat_support_file(file: File, package: Package, db: &dyn SourceDb) -> bool {
+    if !is_testthat_file(file, package, db) {
         return false;
     }
     match file.path(db).file_name() {

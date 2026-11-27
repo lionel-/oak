@@ -216,6 +216,62 @@ fn test_package_r_file_does_not_take_testthat_path() {
 }
 
 #[test]
+fn test_nested_fixture_helper_is_not_a_testthat_file() {
+    // testthat sources `helper*.R` from the package's own `tests/testthat/`
+    // without recursing, so a fixture's nested `tests/testthat/helper-b.R`
+    // doesn't load before the package's tests and isn't run as a test file
+    // itself.
+    let mut db = TestDb::new();
+    install_packages(&mut db, &["testthat", "base"]);
+    let workspace = workspace_root(&db, "w");
+    let pkg = Package::new(
+        &db,
+        file_path("w/pkg/DESCRIPTION"),
+        "pkg".to_string(),
+        FileRevision::zero(),
+        FileRevision::zero(),
+        None,
+        None,
+        PackageFiles::default(),
+        Vec::new(),
+    );
+    let sources = [
+        ("w/pkg/tests/testthat/helper-a.R", "a <- 1\n"),
+        ("w/pkg/inst/fixture/tests/testthat/helper-b.R", "b <- 1\n"),
+        ("w/pkg/tests/testthat/test-a.R", "a\nb\n"),
+    ];
+    let files: Vec<File> = sources
+        .iter()
+        .map(|(path, source)| {
+            File::new(
+                &db,
+                file_path(path),
+                FileRevision::zero(),
+                Some(source.to_string()),
+                Some(pkg),
+            )
+        })
+        .collect();
+    pkg.set_scripts(&mut db).to(files.clone());
+    workspace.set_packages(&mut db).to(vec![pkg]);
+    db.workspace_roots().set_roots(&mut db).to(vec![workspace]);
+
+    let test = files[2];
+    let resolved_files = |name: &str| -> Vec<File> {
+        test.resolve(&db, Name::new(&db, name))
+            .iter()
+            .map(|definition| definition.file(&db))
+            .collect()
+    };
+    assert_eq!(resolved_files("a"), vec![files[0]]);
+    assert_eq!(resolved_files("b"), Vec::<File>::new());
+
+    assert_eq!(shape(&db, files[1].imports(&db)), vec![
+        "Package(base)".to_string()
+    ]);
+}
+
+#[test]
 fn test_testthat_file_includes_top_level_library_calls() {
     let mut db = TestDb::new();
     let installed = install_packages(&mut db, &["cli", "testthat", "base"]);
