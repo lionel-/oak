@@ -32,6 +32,10 @@ use tokio::sync::oneshot;
 use tokio::task::spawn_blocking;
 use tokio::time::sleep;
 
+mod exit_wait;
+
+use exit_wait::ExitWait;
+
 static STARTUP_ENVIRONMENT: OnceLock<Vec<(OsString, OsString)>> = OnceLock::new();
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -297,7 +301,8 @@ pub fn run_text(r: &Path, text: &str, options: &RunOptions) -> anyhow::Result<Ou
 }
 
 /// Like [`run_text()`], but waits for R without holding a Tokio worker or
-/// blocking-pool thread. Requires a Tokio runtime with time enabled.
+/// blocking-pool thread. Requires a Tokio runtime with I/O enabled on Unix
+/// and time enabled when a timeout is set.
 ///
 /// Dropping the future prevents a queued launch. Once spawn is underway, the
 /// runner attempts to kill the process tree and reap the child in the background,
@@ -326,11 +331,12 @@ pub async fn run_text_async_until_cancelled(
         _ = &mut cancelled => return Err(CancelledError.into()),
         _ = std::future::ready(()) => {},
     }
+    let exit = ExitWait::new()?;
     let prepare = prepare_script(r, text, options);
     // Do not drop the launch future on cancellation: spawn may be underway,
     // and the caller needs to know R has been reaped before removing its files.
     let process = launch_script(prepare).await?;
-    process.wait(options.timeout, cancelled).await
+    process.wait(exit, options.timeout, cancelled).await
 }
 
 fn prepare_script(
@@ -459,31 +465,6 @@ impl CapturedOutput {
     }
 }
 
-async fn wait_async(
-    child: &mut Child,
-    started: Instant,
-    timeout: Option<Duration>,
-) -> anyhow::Result<ExitStatus> {
-    // Use the same Child as the synchronous runner so both paths can kill the
-    // tree before reaping its leader. Only the delay between polls is async.
-    loop {
-        let delay = match timeout {
-            Some(timeout) => {
-                let remaining = timeout.saturating_sub(started.elapsed());
-                if remaining.is_zero() {
-                    return Err(TimeoutError { timeout }.into());
-                }
-                remaining.min(POLL_INTERVAL)
-            },
-            None => POLL_INTERVAL,
-        };
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
-        }
-        sleep(delay).await;
-    }
-}
-
 struct RunningScript {
     child: Child,
     script: NamedTempFile,
@@ -497,20 +478,35 @@ struct PendingScript(Option<RunningScript>);
 impl PendingScript {
     async fn wait(
         mut self,
+        exit: ExitWait,
         timeout: Option<Duration>,
         cancelled: impl Future<Output = ()>,
     ) -> anyhow::Result<Output> {
         let Some(process) = self.0.as_mut() else {
             unreachable!("new script has a child");
         };
+        let elapsed = process.started.elapsed();
+        let deadline = async {
+            match timeout {
+                Some(timeout) => {
+                    let remaining = timeout.saturating_sub(elapsed);
+                    if !remaining.is_zero() {
+                        sleep(remaining).await;
+                    }
+                    TimeoutError { timeout }
+                },
+                None => std::future::pending().await,
+            }
+        };
         let result = tokio::select! {
             biased;
             _ = cancelled => Err(CancelledError.into()),
-            result = wait_async(&mut process.child, process.started, timeout) => result,
+            error = deadline => Err(error.into()),
+            result = exit.wait(&mut process.child) => result.map_err(Into::into),
         };
         match result {
             Ok(status) => {
-                // try_wait() already reaped the child. Disarm cleanup before yielding.
+                // The wait already reaped the child. Disarm cleanup before yielding.
                 let Some(RunningScript { script, output, .. }) = self.0.take() else {
                     unreachable!("reaped script has a child");
                 };

@@ -282,6 +282,26 @@ quit(status = 3)
 }
 
 #[test]
+fn test_async_exits_without_a_timer_driver() -> anyhow::Result<()> {
+    let r = find_r();
+    let runtime = Builder::new_current_thread().enable_io().build()?;
+    runtime.block_on(async {
+        let options = RunOptions::default();
+        let (first, second, third) = tokio::join!(
+            run_text_async(&r, "Sys.sleep(0.2); cat('first')", &options),
+            run_text_async(&r, "cat('second')", &options),
+            run_text_async(&r, "cat('third')", &options),
+        );
+        for (output, expected) in [(first, "first"), (second, "second"), (third, "third")] {
+            let output = output?;
+            assert!(output.status.success());
+            assert_eq!(output.stdout, expected.as_bytes());
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn test_cancelled_launch_skips_queued_work() -> anyhow::Result<()> {
     let runtime = Builder::new_current_thread()
         .enable_all()
@@ -337,6 +357,32 @@ async fn test_async_timeout_kills_tree() -> anyhow::Result<()> {
         err.downcast_ref::<TimeoutError>(),
         Some(&TimeoutError { timeout: limit })
     );
+    assert_tree_exits(dir.path())
+}
+
+#[tokio::test]
+async fn test_async_cancellation_reaps_before_returning() -> anyhow::Result<()> {
+    let r = find_r();
+    let dir = tempfile::tempdir()?;
+    let options = RunOptions {
+        working_dir: Some(dir.path()),
+        ..Default::default()
+    };
+    let (cancel, cancelled) = oneshot::channel();
+    let run = run_text_async_until_cancelled(&r, SLEEPING_TREE, &options, async {
+        let _ = cancelled.await;
+    });
+    let cancel_when_ready = async {
+        let script = sleeping_tree_ready(dir.path()).await?;
+        assert!(cancel.send(()).is_ok());
+        Ok::<_, anyhow::Error>(script)
+    };
+    let (result, script) = timeout(Duration::from_secs(15), async {
+        tokio::join!(run, cancel_when_ready)
+    })
+    .await?;
+    assert!(result.unwrap_err().is::<CancelledError>());
+    assert!(!script?.exists());
     assert_tree_exits(dir.path())
 }
 
