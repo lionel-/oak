@@ -45,13 +45,17 @@ impl Handlers for TestHandlers {
         }
     }
 
-    fn request(&self, request: Infallible, _cx: &RequestContext<'_>) -> LspResult<Infallible> {
+    fn request(
+        &self,
+        request: Infallible,
+        _cx: &RequestContext<'_, TestEvent>,
+    ) -> LspResult<Infallible> {
         match request {}
     }
 
-    fn event(&mut self, event: TestEvent, cx: &mut EventContext<'_>) -> anyhow::Result<()> {
+    fn event(&mut self, event: TestEvent, cx: &mut EventContext<'_, Self>) -> anyhow::Result<()> {
         match event {
-            TestEvent::SessionScopes(scopes) => cx.world.set_session_scopes(scopes),
+            TestEvent::SessionScopes(scopes) => cx.world_mut().set_session_scopes(scopes),
         }
         Ok(())
     }

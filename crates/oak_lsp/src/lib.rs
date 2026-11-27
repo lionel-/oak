@@ -58,6 +58,7 @@ pub mod main_loop;
 mod markdown;
 pub mod open_file;
 mod panic;
+mod pending;
 pub mod rename;
 pub mod sidecar;
 pub mod sources;

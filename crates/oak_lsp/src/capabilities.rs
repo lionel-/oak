@@ -19,6 +19,7 @@ pub(crate) struct Capabilities {
     code_action_literal_support: bool,
     workspace_edit_document_changes: bool,
     relative_pattern_support: bool,
+    work_done_progress: bool,
 }
 
 impl Capabilities {
@@ -61,7 +62,13 @@ impl Capabilities {
             .and_then(|did_change_watched_files| did_change_watched_files.relative_pattern_support)
             .unwrap_or(false);
 
+        let work_done_progress = client_capabilities
+            .window
+            .and_then(|window| window.work_done_progress)
+            .unwrap_or(false);
+
         Self {
+            work_done_progress,
             workspace_configuration,
             dynamic_registration_for_did_change_configuration,
             code_action_literal_support,
@@ -91,6 +98,10 @@ impl Capabilities {
     /// VS Code and Positron require these to watch libraries outside the workspace.
     pub(crate) fn relative_pattern_support(&self) -> bool {
         self.relative_pattern_support
+    }
+
+    pub(crate) fn work_done_progress(&self) -> bool {
+        self.work_done_progress
     }
 
     pub(crate) fn code_action_provider_capability(&self) -> Option<CodeActionProviderCapability> {

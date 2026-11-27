@@ -1,10 +1,11 @@
+use std::collections::HashMap;
+
 //
 // help.rs
 //
 // Copyright (C) 2022 Posit Software, PBC. All rights reserved.
 //
 //
-
 use once_cell::sync::Lazy;
 use regex::Regex;
 use scraper::ElementRef;
@@ -198,6 +199,23 @@ impl RHtmlHelp {
         })?;
 
         Ok(result)
+    }
+
+    pub fn parameter_descriptions(&self) -> anyhow::Result<HashMap<String, MarkupContent>> {
+        let mut descriptions = HashMap::new();
+        self.parameters(|names, node| {
+            let value = MarkdownConverter::new(**node).convert();
+            for name in names {
+                descriptions
+                    .entry((*name).to_owned())
+                    .or_insert_with(|| MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value: value.clone(),
+                    });
+            }
+            Status::KeepGoing
+        })?;
+        Ok(descriptions)
     }
 
     pub fn markdown(&self) -> anyhow::Result<String> {

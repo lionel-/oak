@@ -9,6 +9,7 @@
 //! for requests that do not require an R session.
 
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use aether_path::FilePath;
 use legacy_ide::code_action::code_actions;
@@ -19,11 +20,13 @@ use legacy_ide::symbols::document_symbols as legacy_document_symbols;
 use legacy_ide::symbols::symbols as legacy_workspace_symbols;
 use serde_json::Value;
 use stdext::result::ResultExt;
+use tower_lsp_server::Client;
 use tower_lsp_server::ls_types::CodeActionParams;
 use tower_lsp_server::ls_types::CodeActionResponse;
 use tower_lsp_server::ls_types::CompletionItem;
 use tower_lsp_server::ls_types::CompletionParams;
 use tower_lsp_server::ls_types::CompletionResponse;
+use tower_lsp_server::ls_types::DidChangeWatchedFilesParams;
 use tower_lsp_server::ls_types::DocumentOnTypeFormattingParams;
 use tower_lsp_server::ls_types::DocumentSymbol;
 use tower_lsp_server::ls_types::DocumentSymbolParams;
@@ -50,7 +53,6 @@ use tower_lsp_server::ls_types::TextDocumentPositionParams;
 use tower_lsp_server::ls_types::TextEdit;
 use tower_lsp_server::ls_types::WorkspaceEdit;
 use tower_lsp_server::ls_types::WorkspaceSymbolParams;
-use tower_lsp_server::Client;
 
 use crate::backend::LspResult;
 use crate::capabilities::Capabilities;
@@ -59,6 +61,13 @@ use crate::goto_definition::goto_definition;
 use crate::help_handlers;
 use crate::help_handlers::HoverReply;
 use crate::help_handlers::SignatureHelpReply;
+use crate::main_loop::Event;
+use crate::main_loop::TokioUnboundedSender;
+pub use crate::pending::Answer;
+pub use crate::pending::PendingIds;
+pub use crate::pending::PendingReplies;
+pub use crate::pending::ReplyId;
+pub use crate::pending::ReplyKey;
 use crate::rename;
 use crate::state::WorldState;
 use crate::traits::url::UriExt;
@@ -116,6 +125,8 @@ pub struct DiagnosticsHost {
 /// describe the callee, hover and signature help return its signature without
 /// parameter documentation. A host with an R session can override these
 /// defaults to supply help pages, parameter documentation and session formals.
+/// Hover and completion resolve may also return [`Answer::Pending`], so the
+/// main loop can handle other events until the host completes the reply.
 pub trait Handlers: Debug + Send + 'static {
     /// Requests only this host serves, sent by the custom methods it registers
     /// on the service builder.
@@ -138,7 +149,7 @@ pub trait Handlers: Debug + Send + 'static {
     fn workspace_symbol(
         &self,
         params: WorkspaceSymbolParams,
-        cx: &RequestContext<'_>,
+        cx: &RequestContext<'_, Self::Event>,
     ) -> LspResult<Option<Vec<SymbolInformation>>> {
         handle_symbol(params, cx.world)
     }
@@ -146,7 +157,7 @@ pub trait Handlers: Debug + Send + 'static {
     fn document_symbol(
         &self,
         params: DocumentSymbolParams,
-        cx: &RequestContext<'_>,
+        cx: &RequestContext<'_, Self::Event>,
     ) -> LspResult<Option<DocumentSymbolResponse>> {
         handle_document_symbol(params, cx.world)
     }
@@ -154,7 +165,7 @@ pub trait Handlers: Debug + Send + 'static {
     fn folding_range(
         &self,
         params: FoldingRangeParams,
-        cx: &RequestContext<'_>,
+        cx: &RequestContext<'_, Self::Event>,
     ) -> LspResult<Option<Vec<FoldingRange>>> {
         handle_folding_range(params, cx.world)
     }
@@ -162,7 +173,7 @@ pub trait Handlers: Debug + Send + 'static {
     fn completion(
         &self,
         _params: CompletionParams,
-        _cx: &RequestContext<'_>,
+        _cx: &RequestContext<'_, Self::Event>,
     ) -> LspResult<Option<CompletionResponse>> {
         Ok(None)
     }
@@ -170,19 +181,24 @@ pub trait Handlers: Debug + Send + 'static {
     fn completion_resolve(
         &self,
         item: CompletionItem,
-        _cx: &RequestContext<'_>,
-    ) -> LspResult<CompletionItem> {
-        Ok(item)
+        _cx: &RequestContext<'_, Self::Event>,
+    ) -> LspResult<Answer<CompletionItem>> {
+        Ok(Answer::Ready(item))
     }
 
-    fn hover(&self, params: HoverParams, cx: &RequestContext<'_>) -> LspResult<Option<Hover>> {
+    fn hover(
+        &self,
+        params: HoverParams,
+        cx: &RequestContext<'_, Self::Event>,
+    ) -> LspResult<Answer<Option<Hover>>> {
         help_handlers::handle_hover(params, cx.world, |_| Ok(HoverReply::Decline))
+            .map(Answer::Ready)
     }
 
     fn signature_help(
         &self,
         params: SignatureHelpParams,
-        cx: &RequestContext<'_>,
+        cx: &RequestContext<'_, Self::Event>,
     ) -> LspResult<Option<SignatureHelp>> {
         help_handlers::handle_signature_help(params, cx.world, |_| Ok(SignatureHelpReply::Decline))
     }
@@ -190,7 +206,7 @@ pub trait Handlers: Debug + Send + 'static {
     fn goto_definition(
         &self,
         params: GotoDefinitionParams,
-        cx: &RequestContext<'_>,
+        cx: &RequestContext<'_, Self::Event>,
     ) -> LspResult<Option<GotoDefinitionResponse>> {
         handle_goto_definition(params, cx.world)
     }
@@ -198,7 +214,7 @@ pub trait Handlers: Debug + Send + 'static {
     fn selection_range(
         &self,
         params: SelectionRangeParams,
-        cx: &RequestContext<'_>,
+        cx: &RequestContext<'_, Self::Event>,
     ) -> LspResult<Option<Vec<SelectionRange>>> {
         handle_selection_range(params, cx.world)
     }
@@ -206,7 +222,7 @@ pub trait Handlers: Debug + Send + 'static {
     fn references(
         &self,
         params: ReferenceParams,
-        cx: &RequestContext<'_>,
+        cx: &RequestContext<'_, Self::Event>,
     ) -> LspResult<Option<Vec<Location>>> {
         handle_references(params, cx.world)
     }
@@ -214,7 +230,7 @@ pub trait Handlers: Debug + Send + 'static {
     fn prepare_rename(
         &self,
         params: TextDocumentPositionParams,
-        cx: &RequestContext<'_>,
+        cx: &RequestContext<'_, Self::Event>,
     ) -> LspResult<Option<PrepareRenameResponse>> {
         handle_prepare_rename(params, cx.world)
     }
@@ -222,7 +238,7 @@ pub trait Handlers: Debug + Send + 'static {
     fn rename(
         &self,
         params: RenameParams,
-        cx: &RequestContext<'_>,
+        cx: &RequestContext<'_, Self::Event>,
     ) -> LspResult<Option<WorkspaceEdit>> {
         handle_rename(params, cx.world)
     }
@@ -233,7 +249,7 @@ pub trait Handlers: Debug + Send + 'static {
     fn on_type_formatting(
         &self,
         params: DocumentOnTypeFormattingParams,
-        cx: &RequestContext<'_>,
+        cx: &RequestContext<'_, Self::Event>,
     ) -> LspResult<Option<Vec<TextEdit>>> {
         handle_indent(params, cx.world)
     }
@@ -241,17 +257,47 @@ pub trait Handlers: Debug + Send + 'static {
     fn code_action(
         &self,
         params: CodeActionParams,
-        cx: &RequestContext<'_>,
+        cx: &RequestContext<'_, Self::Event>,
     ) -> LspResult<Option<CodeActionResponse>> {
         handle_code_action(params, cx.capabilities, cx.world)
     }
 
-    fn request(&self, request: Self::Request, cx: &RequestContext<'_>)
-        -> LspResult<Self::Response>;
+    fn request(
+        &self,
+        request: Self::Request,
+        cx: &RequestContext<'_, Self::Event>,
+    ) -> LspResult<Self::Response>;
 
-    /// Handle a host event inside the main loop's event boundary. This is the
-    /// only host method with write access to the world state.
-    fn event(&mut self, event: Self::Event, cx: &mut EventContext<'_>) -> anyhow::Result<()>;
+    /// Handle a host event inside the main loop's event boundary.
+    fn event(&mut self, event: Self::Event, cx: &mut EventContext<'_, Self>) -> anyhow::Result<()>
+    where
+        Self: Sized;
+
+    /// Extra LSP watcher globs registered at initialization. The editor
+    /// interprets the patterns; the server does not match them again.
+    fn watcher_globs(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// If [`Self::watcher_globs()`] is nonempty, receive every watched-files
+    /// notification as delivered by the editor, after the core handles it.
+    /// Notifications do not identify which watcher fired. They can mix host,
+    /// core and library changes or include URIs outside the workspace. The
+    /// host decides which changes matter to it.
+    fn watched_files_changed(
+        &mut self,
+        _params: DidChangeWatchedFilesParams,
+        _cx: &mut EventContext<'_, Self>,
+    ) -> anyhow::Result<()>
+    where
+        Self: Sized,
+    {
+        Ok(())
+    }
+
+    /// Cancellation or server shutdown removed a pending reply. The core has
+    /// discarded its response sender; the host can discard its waiter too.
+    fn pending_reply_cancelled(&mut self, _reply: ReplyKey) {}
 
     /// Called after the main loop applies an editor change to the document at
     /// `path`.
@@ -264,14 +310,52 @@ pub trait Handlers: Debug + Send + 'static {
 }
 
 /// Read-only state for answering a request.
-pub struct RequestContext<'a> {
+pub struct RequestContext<'a, E> {
     pub world: &'a WorldState,
+    pub client: &'a Client,
+    pub events: &'a HostEventSender<E>,
+    pub pending: PendingIds,
     pub(crate) capabilities: &'a Capabilities,
 }
 
+/// A typed sender to the same queue as editor messages. It can be cloned for
+/// use by a host-owned job without keeping a world snapshot alive.
+pub struct HostEventSender<E>(Arc<dyn Fn(E) -> anyhow::Result<()> + Send + Sync>);
+
+impl<E> Clone for HostEventSender<E> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<E: Send> HostEventSender<E> {
+    pub(crate) fn new<H: Handlers<Event = E>>(tx: TokioUnboundedSender<Event<H>>) -> Self {
+        Self(Arc::new(move |event| {
+            tx.send(Event::Host(event))
+                .map_err(|_| anyhow::anyhow!("The LSP main loop has stopped"))
+        }))
+    }
+
+    pub fn send(&self, event: E) -> anyhow::Result<()> {
+        (self.0)(event)
+    }
+}
+
 /// State that a host event may write.
-pub struct EventContext<'a> {
-    pub world: &'a mut WorldState,
+pub struct EventContext<'a, H: Handlers> {
+    pub(crate) capabilities: &'a Capabilities,
+    pub client: &'a Client,
+    pub pending: PendingReplies<'a, H>,
+}
+
+impl<H: Handlers> EventContext<'_, H> {
+    pub fn work_done_progress(&self) -> bool {
+        self.capabilities.work_done_progress()
+    }
+
+    pub fn world_mut(&mut self) -> &mut WorldState {
+        self.pending.world
+    }
 }
 
 #[tracing::instrument(level = "info", skip_all)]

@@ -222,6 +222,7 @@ pub(crate) async fn handle_initialized(
     lsp_state: &mut LspState,
     state: &mut WorldState,
     core_tx: &CoreSender,
+    host_watcher_globs: &[String],
 ) {
     // Register capabilities to the client
     let mut regs: Vec<Registration> = vec![];
@@ -230,7 +231,7 @@ pub(crate) async fn handle_initialized(
     // disk events still register files that exist on disk, but never remove
     // them while open. `DESCRIPTION` and environment sentinels trigger rescans
     // even when open in the editor.
-    let watchers = vec![
+    let mut watchers = vec![
         FileSystemWatcher {
             glob_pattern: GlobPattern::String("**/*.{R,r}".to_string()),
             kind: None,
@@ -244,6 +245,10 @@ pub(crate) async fn handle_initialized(
             kind: None,
         },
     ];
+    watchers.extend(host_watcher_globs.iter().map(|glob| FileSystemWatcher {
+        glob_pattern: GlobPattern::String(glob.clone()),
+        kind: None,
+    }));
     regs.push(Registration {
         id: uuid::Uuid::new_v4().to_string(),
         method: String::from(DID_CHANGE_WATCHED_FILES),
@@ -695,7 +700,7 @@ pub(crate) fn did_close_notebook(
 
 #[tracing::instrument(level = "info", skip_all)]
 pub(crate) fn did_change_watched_files(
-    params: DidChangeWatchedFilesParams,
+    params: &DidChangeWatchedFilesParams,
     state: &mut WorldState,
     lsp_state: &mut LspState,
     core_tx: &CoreSender,

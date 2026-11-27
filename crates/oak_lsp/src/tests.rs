@@ -12,6 +12,8 @@ mod main_loop;
 #[cfg(test)]
 mod notebook;
 #[cfg(test)]
+mod pending;
+#[cfg(test)]
 mod rename;
 #[cfg(test)]
 mod settings;
@@ -29,4 +31,6 @@ mod stale_positions;
 mod state;
 #[cfg(test)]
 pub(crate) mod state_handlers;
+#[cfg(test)]
+mod transport;
 pub mod utils;

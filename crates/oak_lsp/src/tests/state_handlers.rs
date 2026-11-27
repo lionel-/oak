@@ -77,7 +77,7 @@ fn did_change_watched_files(
 ) -> anyhow::Result<()> {
     let mut lsp_state = test_lsp_state();
     run_handler_to_quiescence(state, &mut lsp_state, |state, lsp_state, core_tx| {
-        crate::state_handlers::did_change_watched_files(params, state, lsp_state, core_tx)
+        crate::state_handlers::did_change_watched_files(&params, state, lsp_state, core_tx)
     })
 }
 

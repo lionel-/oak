@@ -9,6 +9,7 @@
 
 use std::any::type_name;
 use std::future::Future;
+use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -18,31 +19,33 @@ use std::task::Poll;
 use serde_json::Value;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
+use tokio::io::ReadBuf;
 use tokio::sync::mpsc::unbounded_channel as tokio_unbounded_channel;
+use tokio::sync::watch;
 use tower::Service;
-use tower_lsp_server::jsonrpc;
-use tower_lsp_server::jsonrpc::Result;
-use tower_lsp_server::ls_types::request::GotoImplementationParams;
-use tower_lsp_server::ls_types::request::GotoImplementationResponse;
-use tower_lsp_server::ls_types::FoldingRange;
-use tower_lsp_server::ls_types::SelectionRange;
-use tower_lsp_server::ls_types::*;
 use tower_lsp_server::Client;
 use tower_lsp_server::LanguageServer;
 use tower_lsp_server::LspService;
 use tower_lsp_server::LspServiceBuilder;
 use tower_lsp_server::Server;
+use tower_lsp_server::jsonrpc;
+use tower_lsp_server::jsonrpc::Result;
+use tower_lsp_server::ls_types::FoldingRange;
+use tower_lsp_server::ls_types::SelectionRange;
+use tower_lsp_server::ls_types::request::GotoImplementationParams;
+use tower_lsp_server::ls_types::request::GotoImplementationResponse;
+use tower_lsp_server::ls_types::*;
 
 use super::main_loop::LspServiceContext;
 use crate::environments::RExecutable;
 use crate::handlers::Handlers;
-#[cfg(feature = "testing")]
-use crate::main_loop::panic_auxiliary_loop;
-use crate::main_loop::report_crash;
 use crate::main_loop::Event;
 use crate::main_loop::GlobalState;
 use crate::main_loop::LoopHandles;
 use crate::main_loop::TokioUnboundedSender;
+#[cfg(feature = "testing")]
+use crate::main_loop::panic_auxiliary_loop;
+use crate::main_loop::report_crash;
 use crate::panic;
 use crate::panic::Recovery;
 
@@ -345,8 +348,8 @@ impl<H: Handlers> LanguageServer for Backend<H> {
     }
 
     async fn shutdown(&self) -> Result<()> {
-        // Don't go through the main loop because we want this request to
-        // succeed even when the LSP has crashed and has been disabled.
+        // Shutdown must succeed even if the main loop has already crashed.
+        stop_pending_replies(&self.events_tx);
         Ok(())
     }
 
@@ -600,12 +603,14 @@ pub async fn serve<H: Handlers>(
     custom_methods: impl FnOnce(LspServiceBuilder<Backend<H>>) -> LspServiceBuilder<Backend<H>>,
 ) {
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let (input_closed_tx, input_closed_rx) = watch::channel(false);
     let crash_client = OnceLock::<Client>::new();
     let crash_service_context = OnceLock::<Arc<LspServiceContext>>::new();
 
     let init = |client: Client| {
         let _ = crash_client.set(client.clone());
-        let state = GlobalState::new(handlers, client, r_executable);
+        let mut state = GlobalState::new(handlers, client, r_executable);
+        state.input_closed = Some(input_closed_rx);
         let events_tx = state.events_tx();
         let service_context = Arc::clone(state.service_context());
         let _ = crash_service_context.set(Arc::clone(&service_context));
@@ -644,6 +649,11 @@ pub async fn serve<H: Handlers>(
         log::error!("LSP: Service did not initialize its context");
         return;
     };
+    let read = StopPendingOnDisconnect {
+        inner: read,
+        input_closed: input_closed_tx,
+        events_tx: Some(service.inner().events_tx.clone()),
+    };
     let service = CatchServicePanics {
         inner: service,
         client,
@@ -659,7 +669,7 @@ pub async fn serve<H: Handlers>(
     let serving = async {
         tokio::select! {
             _ = server.serve(service) => {
-                log::trace!("LSP: Thread exiting gracefully after connection closed.");
+                log::trace!("LSP: Thread exiting after the transport stopped.");
             },
             _ = shutdown_rx.recv() => {
                 log::trace!("LSP: Thread exiting after receiving a shutdown request.");
@@ -671,6 +681,49 @@ pub async fn serve<H: Handlers>(
     // handler.
     if let Err(msg) = panic::catch_unwind_async(Recovery::Always, serving).await {
         log::error!("LSP: Panic in the service: {msg}");
+    }
+}
+
+/// At input EOF, tower-lsp drains in-flight requests rather than cancelling
+/// them as it does on `exit`. Stop pending replies so that drain can finish,
+/// while leaving immediate replies to be flushed as usual.
+struct StopPendingOnDisconnect<R, H: Handlers> {
+    inner: R,
+    input_closed: watch::Sender<bool>,
+    events_tx: Option<TokioUnboundedSender<Event<H>>>,
+}
+
+impl<R: AsyncRead + Unpin, H: Handlers> AsyncRead for StopPendingOnDisconnect<R, H> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let remaining = buf.remaining();
+        let result = Pin::new(&mut this.inner).poll_read(cx, buf);
+        let disconnected = match &result {
+            Poll::Ready(Ok(())) => remaining > 0 && buf.remaining() == remaining,
+            Poll::Ready(Err(err)) => {
+                log::trace!("LSP: Input read failed: {err:?}");
+                true
+            },
+            Poll::Pending => false,
+        };
+        if !disconnected {
+            return result;
+        }
+        if let Some(events_tx) = this.events_tx.take() {
+            this.input_closed.send_replace(true);
+            stop_pending_replies(&events_tx);
+        }
+        result
+    }
+}
+
+fn stop_pending_replies<H: Handlers>(events_tx: &TokioUnboundedSender<Event<H>>) {
+    if events_tx.send(Event::ShutdownPendingReplies).is_err() {
+        log::trace!("LSP: Main loop has already stopped at shutdown");
     }
 }
 

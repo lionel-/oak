@@ -8,14 +8,15 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
-use std::mem::discriminant;
+use std::future::Future;
 use std::mem::Discriminant;
+use std::mem::discriminant;
 use std::ops::ControlFlow;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::RwLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use aether_path::FilePath;
@@ -34,26 +35,26 @@ use oak_scan::SuppliedFacts;
 use stdext::result::ResultExt;
 use stdext::spawn;
 use tokio::runtime::Handle;
-use tokio::sync::mpsc::unbounded_channel as tokio_unbounded_channel;
 use tokio::sync::mpsc::Sender;
+use tokio::sync::mpsc::unbounded_channel as tokio_unbounded_channel;
 use tokio::sync::oneshot;
+use tokio::sync::watch;
+use tower_lsp_server::Client;
 use tower_lsp_server::jsonrpc;
 use tower_lsp_server::ls_types as lsp_types;
-use tower_lsp_server::ls_types::request;
 use tower_lsp_server::ls_types::Diagnostic;
 use tower_lsp_server::ls_types::MessageType;
 use tower_lsp_server::ls_types::ShowMessageRequestParams;
 use tower_lsp_server::ls_types::Uri;
-use tower_lsp_server::Client;
+use tower_lsp_server::ls_types::request;
 
 use super::backend::RequestResponse;
 use crate::analysis;
-use crate::analysis::catch_cancellation;
 use crate::analysis::AnalysisPool;
 use crate::analysis::DiagnosticsMetrics;
 use crate::analysis::DiagnosticsReady;
 use crate::analysis::DiagnosticsState;
-use crate::backend::LspError;
+use crate::analysis::catch_cancellation;
 use crate::backend::LspMessage;
 use crate::backend::LspNotification;
 use crate::backend::LspRequest;
@@ -61,29 +62,35 @@ use crate::backend::LspResponse;
 use crate::backend::LspResult;
 use crate::capabilities::Capabilities;
 use crate::config::OAK_SOURCE_FETCHING_ENABLED_ENV_VAR;
-use crate::environments::unresolved_database;
 use crate::environments::EnvironmentCompleted;
 use crate::environments::EnvironmentScheduler;
 use crate::environments::RExecutable;
+use crate::environments::unresolved_database;
 use crate::handlers;
 use crate::handlers::EventContext;
 use crate::handlers::Handlers;
+use crate::handlers::HostEventSender;
 use crate::handlers::RequestContext;
 use crate::io_pool::EventSender;
 use crate::io_pool::IoPool;
 use crate::panic;
 use crate::panic::Recovery;
+use crate::pending::Answer;
+use crate::pending::PendingIds;
+use crate::pending::PendingReplies;
+use crate::pending::PendingResponses;
+use crate::pending::ReplyKey;
 use crate::sidecar::OakSidecarHandler;
 use crate::sidecar::SidecarCompleted;
 use crate::sidecar::SidecarHandler;
 use crate::sidecar::SidecarScheduler;
-use crate::sources::source_fetching_disabled_by_ci;
 use crate::sources::OakSourceHandler;
 use crate::sources::SourceCompleted;
 use crate::sources::SourceHandler;
 use crate::sources::SourceOrigin;
 use crate::sources::SourceResponse;
 use crate::sources::SourceScheduler;
+use crate::sources::source_fetching_disabled_by_ci;
 use crate::state::WorldState;
 use crate::state_handlers;
 use crate::state_handlers::LibraryWatcherRegistration;
@@ -146,6 +153,10 @@ pub enum Event<H: Handlers> {
     Lsp(LspMessage<H>),
     /// An event the host posts, handled by [`Handlers::event()`].
     Host(H::Event),
+    CancelPendingReply(ReplyKey),
+    /// Reject a reply after its host has received the waiter event.
+    RejectPendingReply(ReplyKey, TokioUnboundedSender<RequestResponse<H>>),
+    ShutdownPendingReplies,
     /// A result of the core's background work, sent through [`CoreSender`].
     Core(CoreEvent),
     #[cfg(feature = "testing")]
@@ -160,6 +171,9 @@ impl<H: Handlers> Event<H> {
         match self {
             Event::Lsp(_) => "lsp",
             Event::Host(_) => "host",
+            Event::CancelPendingReply(_) => "cancel_pending_reply",
+            Event::RejectPendingReply(..) => "reject_pending_reply",
+            Event::ShutdownPendingReplies => "shutdown_pending_replies",
             Event::Core(event) => event.kind(),
             #[cfg(feature = "testing")]
             Event::TestPanicMainLoop => "test_panic_main_loop",
@@ -254,6 +268,7 @@ pub enum AuxiliaryEvent {
 /// the main loop through the `Event` channel that is passed on construction.
 /// The host answers requests and handles its own events through `H`.
 pub struct GlobalState<H: Handlers> {
+    pub(crate) input_closed: Option<watch::Receiver<bool>>,
     /// The global world state containing all inputs for LSP analysis lives
     /// here. The dispatcher provides refs, exclusive refs, or snapshots to
     /// handlers.
@@ -271,6 +286,9 @@ pub struct GlobalState<H: Handlers> {
 
     /// Request handlers whose panic has already been reported to the user.
     reported_request_panics: HashSet<RequestKind<H>>,
+    pending_responses: PendingResponses<H>,
+    host_watcher_globs: Vec<String>,
+    host_events: HostEventSender<H::Event>,
 
     /// Event channels for the main loop. The tower-lsp methods forward
     /// notifications and requests here via `Event::Lsp`. The host posts its
@@ -525,14 +543,20 @@ impl<H: Handlers> GlobalState<H> {
         // tower-lsp backend and the host.
         let (events_tx, events_rx) = tokio_unbounded_channel::<Event<H>>();
         let core_tx = CoreSender::new(events_tx.clone());
+        let host_events = HostEventSender::new(events_tx.clone());
+        let host_watcher_globs = handlers.watcher_globs();
         let last_refreshed_revision = world.revision();
 
         Self {
+            input_closed: None,
             world,
             lsp_state,
             handlers,
             client,
             reported_request_panics: HashSet::new(),
+            pending_responses: PendingResponses::default(),
+            host_watcher_globs,
+            host_events,
             events_tx,
             events_rx,
             core_tx,
@@ -654,6 +678,9 @@ impl<H: Handlers> GlobalState<H> {
                                 let message = panic::message(&payload);
                                 crate::log_error!("Panic while handling event: {message}");
                                 service_context.set_crashed();
+                                for (_, tx) in self.pending_responses.shutdown() {
+                                    send_response(tx, Err(jsonrpc::Error::request_cancelled().into()));
+                                }
                                 report_crash(&self.client, H::HOST_PROFILE.fatal).await;
                                 let _ = server_shutdown_tx.send(()).await;
                                 break;
@@ -750,20 +777,23 @@ impl<H: Handlers> GlobalState<H> {
 
                     match notif {
                         LspNotification::Initialized(_params) => {
-                            state_handlers::handle_initialized(&self.client, &mut self.lsp_state, &mut self.world, &self.core_tx).await;
+                            while_input_open(&mut self.input_closed, state_handlers::handle_initialized(&self.client, &mut self.lsp_state, &mut self.world, &self.core_tx, &self.host_watcher_globs)).await;
                         },
                         LspNotification::DidChangeWorkspaceFolders(params) => {
                             state_handlers::did_change_workspace_folders(params, &mut self.world, &mut self.lsp_state, &self.core_tx)?;
                         },
                         LspNotification::DidChangeConfiguration(params) => {
-                            let result = state_handlers::did_change_configuration(params, &self.client, &self.lsp_state.capabilities, &mut self.world).await;
+                            let result = while_input_open(&mut self.input_closed, state_handlers::did_change_configuration(params, &self.client, &self.lsp_state.capabilities, &mut self.world)).await;
                             // Configuration can change before the handler returns an error.
                             let fetching_enabled = self.world.config.oak.source_fetching_enabled;
                             self.lsp_state.source_scheduler.set_fetching_enabled(self.world.db_mut(), fetching_enabled);
-                            result?;
+                            result.transpose()?;
                         },
                         LspNotification::DidChangeWatchedFiles(params) => {
-                            state_handlers::did_change_watched_files(params, &mut self.world, &mut self.lsp_state, &self.core_tx)?;
+                            state_handlers::did_change_watched_files(&params, &mut self.world, &mut self.lsp_state, &self.core_tx)?;
+                            if !self.host_watcher_globs.is_empty() {
+                                self.handle_host_event(|host, cx| host.watched_files_changed(params, cx)).await?;
+                            }
                         },
                         LspNotification::DidOpenTextDocument(params) => {
                             state_handlers::did_open(params, &mut self.world)?;
@@ -802,68 +832,69 @@ impl<H: Handlers> GlobalState<H> {
                     let host = &self.handlers;
                     let outcome = match request {
                         LspRequest::Initialize(params) => {
-                            respond_exclusive(tx, || state_handlers::initialize(params, host, &mut self.lsp_state, &mut self.world, &self.core_tx), LspResponse::Initialize)?
+                            respond_exclusive(tx, || state_handlers::initialize(params, host, &mut self.lsp_state, &mut self.world, &self.core_tx), LspResponse::Initialize)
                         },
                         LspRequest::WorkspaceSymbol(params) => {
-                            respond(tx, || host.workspace_symbol(params, &self.request_context()), LspResponse::WorkspaceSymbol)?
+                            respond(tx, || host.workspace_symbol(params, &self.request_context()), LspResponse::WorkspaceSymbol)
                         },
                         LspRequest::DocumentSymbol(params) => {
-                            respond(tx, || host.document_symbol(params, &self.request_context()), LspResponse::DocumentSymbol)?
+                            respond(tx, || host.document_symbol(params, &self.request_context()), LspResponse::DocumentSymbol)
                         },
                         LspRequest::FoldingRange(params) => {
-                            respond(tx, || host.folding_range(params, &self.request_context()), LspResponse::FoldingRange)?
+                            respond(tx, || host.folding_range(params, &self.request_context()), LspResponse::FoldingRange)
                         },
                         LspRequest::ExecuteCommand(_params) => {
-                            let response = handlers::handle_execute_command(&self.client).await;
-                            respond(tx, || response, LspResponse::ExecuteCommand)?
+                            let response = while_input_open(&mut self.input_closed, handlers::handle_execute_command(&self.client)).await
+                                .unwrap_or_else(|| Err(jsonrpc::Error::request_cancelled().into()));
+                            respond(tx, || response, LspResponse::ExecuteCommand)
                         },
                         LspRequest::Completion(params) => {
-                            respond(tx, || host.completion(params, &self.request_context()), LspResponse::Completion)?
+                            respond(tx, || host.completion(params, &self.request_context()), LspResponse::Completion)
                         },
                         LspRequest::CompletionResolve(params) => {
-                            respond(tx, || host.completion_resolve(params, &self.request_context()), LspResponse::CompletionResolve)?
+                            self.respond_pending(tx, request_kind, |host, cx| host.completion_resolve(params, cx), LspResponse::CompletionResolve)
                         },
                         LspRequest::Hover(params) => {
-                            respond(tx, || host.hover(params, &self.request_context()), LspResponse::Hover)?
+                            self.respond_pending(tx, request_kind, |host, cx| host.hover(params, cx), LspResponse::Hover)
                         },
                         LspRequest::SignatureHelp(params) => {
-                            respond(tx, || host.signature_help(params, &self.request_context()), LspResponse::SignatureHelp)?
+                            respond(tx, || host.signature_help(params, &self.request_context()), LspResponse::SignatureHelp)
                         },
                         LspRequest::GotoDefinition(params) => {
-                            respond(tx, || host.goto_definition(params, &self.request_context()), LspResponse::GotoDefinition)?
+                            respond(tx, || host.goto_definition(params, &self.request_context()), LspResponse::GotoDefinition)
                         },
                         LspRequest::GotoImplementation(_params) => {
                             // TODO
-                            respond(tx, || Ok(None), LspResponse::GotoImplementation)?
+                            respond(tx, || Ok(None), LspResponse::GotoImplementation)
                         },
                         LspRequest::SelectionRange(params) => {
-                            respond(tx, || host.selection_range(params, &self.request_context()), LspResponse::SelectionRange)?
+                            respond(tx, || host.selection_range(params, &self.request_context()), LspResponse::SelectionRange)
                         },
                         LspRequest::References(params) => {
-                            respond(tx, || host.references(params, &self.request_context()), LspResponse::References)?
+                            respond(tx, || host.references(params, &self.request_context()), LspResponse::References)
                         },
                         LspRequest::PrepareRename(params) => {
-                            respond(tx, || host.prepare_rename(params, &self.request_context()), LspResponse::PrepareRename)?
+                            respond(tx, || host.prepare_rename(params, &self.request_context()), LspResponse::PrepareRename)
                         },
                         LspRequest::Rename(params) => {
-                            respond(tx, || host.rename(params, &self.request_context()), LspResponse::Rename)?
+                            respond(tx, || host.rename(params, &self.request_context()), LspResponse::Rename)
                         },
                         LspRequest::OnTypeFormatting(params) => {
                             if let Some(path) = params.text_document_position.text_document.uri.to_document_path().log_err() {
                                 state_handlers::did_change_formatting_options(&path, &params.options, &mut self.world);
                             }
-                            respond(tx, || host.on_type_formatting(params, &self.request_context()), LspResponse::OnTypeFormatting)?
+                            respond(tx, || host.on_type_formatting(params, &self.request_context()), LspResponse::OnTypeFormatting)
                         },
                         LspRequest::CodeAction(params) => {
-                            respond(tx, || host.code_action(params, &self.request_context()), LspResponse::CodeAction)?
+                            respond(tx, || host.code_action(params, &self.request_context()), LspResponse::CodeAction)
                         },
                         LspRequest::Host(request) => {
-                            respond(tx, || host.request(request, &self.request_context()), LspResponse::Host)?
+                            respond(tx, || host.request(request, &self.request_context()), LspResponse::Host)
                         },
 
                         #[cfg(feature = "testing")]
                         LspRequest::TestPanic => {
-                            respond(tx, || -> LspResult<()> { panic!("Test panic in a request handler") }, LspResponse::TestPanic)?
+                            respond(tx, || -> LspResult<()> { panic!("Test panic in a request handler") }, LspResponse::TestPanic)
                         },
                     };
 
@@ -876,8 +907,23 @@ impl<H: Handlers> GlobalState<H> {
             },
 
             Event::Host(event) => {
-                let mut cx = EventContext { world: &mut self.world };
-                self.handlers.event(event, &mut cx)?;
+                self.handle_host_event(|host, cx| host.event(event, cx)).await?;
+            },
+            Event::CancelPendingReply(key) => {
+                if self.pending_responses.cancel(key) {
+                    self.handlers.pending_reply_cancelled(key);
+                }
+            },
+            Event::RejectPendingReply(key, tx) => {
+                self.handlers.pending_reply_cancelled(key);
+                send_response(tx, Err(jsonrpc::Error::request_cancelled().into()));
+            },
+            Event::ShutdownPendingReplies => {
+                // EOF may have raced a request handler and reached the queue
+                // before that handler's waiter event. Cancel behind the waiter.
+                for (key, tx) in self.pending_responses.shutdown() {
+                    queue_rejected_reply(&self.events_tx, key, tx);
+                }
             },
 
             Event::Core(event) => self.dispatch_core_event(event),
@@ -888,8 +934,10 @@ impl<H: Handlers> GlobalState<H> {
 
         // Several handlers can change `LibraryRoots`. Checking here keeps the
         // watcher registration current without each writer reporting changes.
-        state_handlers::update_library_watchers(&self.client, &mut self.lsp_state, &self.world)
-            .await;
+        while_input_open(
+            &mut self.input_closed,
+            state_handlers::update_library_watchers(&self.client, &mut self.lsp_state, &self.world),
+        ).await;
 
         crate::log_info!("Finished handling event in {}ms", loop_tick.elapsed().as_millis());
 
@@ -1181,11 +1229,74 @@ impl<H: Handlers> GlobalState<H> {
         }
     }
 
-    fn request_context(&self) -> RequestContext<'_> {
+    fn respond_pending<T: 'static>(
+        &mut self,
+        tx: TokioUnboundedSender<RequestResponse<H>>,
+        kind: RequestKind<H>,
+        handler: impl FnOnce(&H, &RequestContext<'_, H::Event>) -> LspResult<Answer<T>>,
+        convert: fn(T) -> LspResponse<H>,
+    ) -> RequestOutcome {
+        if tx.is_closed() {
+            return RequestOutcome::Handled;
+        }
+        // A request decoded before EOF can reach the loop after it has
+        // stopped accepting pending replies. It may still answer immediately.
+        let (answer, outcome) = recover_request::<H, _>(|| {
+            let cx = self.request_context();
+            let answer = handler(&self.handlers, &cx)?;
+            if let Answer::Pending(id) = &answer {
+                assert!(
+                    cx.pending.issued(*id),
+                    "Pending reply ID was not issued by this request"
+                );
+            }
+            Ok(answer)
+        });
+        match answer {
+            Ok(Answer::Pending(id)) if self.pending_responses.is_shut_down() => {
+                // The handler already queued its waiter. Reject the reply
+                // after that event so the host can remove the waiter.
+                queue_rejected_reply(&self.events_tx, id.key(), tx);
+            },
+            Ok(Answer::Pending(id)) => {
+                self.pending_responses
+                    .register(id, tx, kind, convert, &self.events_tx);
+            },
+            Ok(Answer::Ready(value)) => send_response(tx, Ok(convert(value))),
+            Err(error) => send_response(tx, Err(error)),
+        }
+        outcome
+    }
+
+    fn request_context(&self) -> RequestContext<'_, H::Event> {
         RequestContext {
             world: &self.world,
+            client: &self.client,
+            events: &self.host_events,
+            pending: PendingIds::new(),
             capabilities: &self.lsp_state.capabilities,
         }
+    }
+
+    async fn handle_host_event(
+        &mut self,
+        handler: impl FnOnce(&mut H, &mut EventContext<'_, H>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let mut cx = EventContext {
+            capabilities: &self.lsp_state.capabilities,
+            client: &self.client,
+            pending: PendingReplies {
+                world: &mut self.world,
+                responses: &mut self.pending_responses,
+                reported_panics: &mut self.reported_request_panics,
+                report_panic: false,
+            },
+        };
+        let result = handler(&mut self.handlers, &mut cx);
+        if cx.pending.report_panic {
+            report_request_panic(&self.client, H::HOST_PROFILE.request).await;
+        }
+        result
     }
 
     fn log_source_completed(&self, package: Package, response: &SourceResponse) {
@@ -1238,6 +1349,22 @@ pub(crate) async fn report_crash(client: &Client, message: &str) {
         Err(_) => {
             log::warn!("Timed out waiting for frontend to acknowledge LSP crash notification");
         },
+    }
+}
+
+// Outbound requests can't receive replies once the reader reaches EOF. Release
+// the main loop so it can still drain inbound replies over the write half.
+async fn while_input_open<T>(
+    input_closed: &mut Option<watch::Receiver<bool>>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    let Some(input_closed) = input_closed else {
+        return Some(work.await);
+    };
+    tokio::select! {
+        biased;
+        _ = input_closed.wait_for(|closed| *closed) => None,
+        result = work => Some(result),
     }
 }
 
@@ -1521,7 +1648,7 @@ pub(super) fn dispatch_scan_requests(
 
 /// Deduplication key for request panic reports. For [`LspRequest::Host`],
 /// include the host request's discriminant to distinguish its enum variants.
-type RequestKind<H> = (
+pub(crate) type RequestKind<H> = (
     Discriminant<LspRequest<H>>,
     Option<Discriminant<<H as Handlers>::Request>>,
 );
@@ -1535,67 +1662,44 @@ fn request_kind<H: Handlers>(request: &LspRequest<H>) -> RequestKind<H> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RequestOutcome {
+pub(crate) enum RequestOutcome {
     Handled,
     Panicked,
 }
 
-/// Respond to a request from the LSP
-///
-/// We receive requests from the LSP client with a response channel. Once we
-/// have a response, we send it to tower-lsp which will forward it to the
-/// client.
-///
-/// The response channel will be closed if the request has been cancelled on
-/// the tower-lsp side. In that case the future of the async request method
-/// has been dropped, along with the receiving side of this channel. It's
-/// unclear whether we want to support this sort of client-side cancellation
-/// better. We should probably focus on cancellation of expensive tasks
-/// running on side threads when the world state has changed.
-///
-/// # Arguments
-///
-/// * - `response_tx`: A response channel for the tower-lsp request handler.
-/// * - `response`: A closure producing a response wrapped in a `LspResult`. Errors are logged.
-/// * - `into_lsp_response`: A constructor for the relevant `LspResponse` variant.
-fn respond<H: Handlers, T>(
+/// Respond through tower-lsp. Used by immediate handlers and resumed replies.
+pub(crate) fn respond<H: Handlers, T>(
     response_tx: TokioUnboundedSender<RequestResponse<H>>,
     response: impl FnOnce() -> LspResult<T>,
     into_lsp_response: impl FnOnce(T) -> LspResponse<H>,
-) -> anyhow::Result<RequestOutcome> {
-    let (response, outcome) = match panic::catch_unwind(Recovery::Always, || {
-        catch_cancellation(response)
-    }) {
-        Ok(Some(Ok(value))) => (
-            RequestResponse::Result(Ok(into_lsp_response(value))),
+) -> RequestOutcome {
+    let (response, outcome) = recover_request::<H, _>(response);
+    send_response(response_tx, response.map(into_lsp_response));
+    outcome
+}
+
+fn recover_request<H: Handlers, T>(
+    response: impl FnOnce() -> LspResult<T>,
+) -> (LspResult<T>, RequestOutcome) {
+    match panic::catch_unwind(Recovery::Always, || catch_cancellation(response)) {
+        Ok(Some(result)) => (result, RequestOutcome::Handled),
+        // A Salsa write cancelled a query while the handler ran. Ask the
+        // client to re-request against the new content.
+        Ok(None) => (
+            Err(jsonrpc::Error::content_modified().into()),
             RequestOutcome::Handled,
         ),
-        Ok(Some(Err(err))) => (RequestResponse::Result(Err(err)), RequestOutcome::Handled),
-        Ok(None) => {
-            // A salsa write cancelled an oak query while the handler ran.
-            // Report `ContentModified` so the client knows the content moved
-            // under us and re-requests.
-            (
-                RequestResponse::Result(Err(LspError::JsonRpc(jsonrpc::Error::content_modified()))),
-                RequestOutcome::Handled,
-            )
-        },
         Err(message) => {
             // The host's panic hook emits the backtrace to the host's log.
             // Mention the panic in the LSP log too for cross-reference.
             let guidance = H::HOST_PROFILE.request_log;
             crate::log_error!("Panic while handling request: {message}. {guidance}");
             (
-                RequestResponse::Result(Err(LspError::Anyhow(anyhow!(
-                    "Panic while handling request: {message}"
-                )))),
+                Err(anyhow!("Panic while handling request: {message}").into()),
                 RequestOutcome::Panicked,
             )
         },
-    };
-
-    send_response(response_tx, response)?;
-    Ok(outcome)
+    }
 }
 
 /// Run a handler that holds an exclusive world-state borrow.
@@ -1607,39 +1711,38 @@ fn respond_exclusive<H: Handlers, T>(
     response_tx: TokioUnboundedSender<RequestResponse<H>>,
     response: impl FnOnce() -> LspResult<T>,
     into_lsp_response: impl FnOnce(T) -> LspResponse<H>,
-) -> anyhow::Result<RequestOutcome> {
+) -> RequestOutcome {
     let response = match catch_cancellation(response) {
-        Some(Ok(value)) => RequestResponse::Result(Ok(into_lsp_response(value))),
-        Some(Err(err)) => RequestResponse::Result(Err(err)),
-        None => RequestResponse::Result(Err(LspError::JsonRpc(jsonrpc::Error::content_modified()))),
+        Some(result) => result.map(into_lsp_response),
+        None => Err(jsonrpc::Error::content_modified().into()),
     };
 
-    send_response(response_tx, response)?;
-    Ok(RequestOutcome::Handled)
+    send_response(response_tx, response);
+    RequestOutcome::Handled
+}
+
+fn queue_rejected_reply<H: Handlers>(
+    events_tx: &TokioUnboundedSender<Event<H>>,
+    key: ReplyKey,
+    tx: TokioUnboundedSender<RequestResponse<H>>,
+) {
+    if events_tx.send(Event::RejectPendingReply(key, tx)).is_err() {
+        log::trace!("LSP: Main loop stopped before pending reply rejection");
+    }
 }
 
 fn send_response<H: Handlers>(
     response_tx: TokioUnboundedSender<RequestResponse<H>>,
-    response: RequestResponse<H>,
-) -> anyhow::Result<()> {
-    let out = match response {
-        RequestResponse::Result(Ok(_)) => Ok(()),
-        RequestResponse::Result(Err(ref error)) => {
-            // The error has already been sent to the client on `response_tx`
-            // as a jsonrpc error, so the user sees the popup. Log here at
-            // info level (with `{:?}` for the full debug format including a
-            // backtrace) so server logs keep diagnostic context.
-            crate::log_info!("Error while handling request:\n{error:?}");
-            Ok(())
-        },
-        RequestResponse::Disabled => Err(anyhow!("Received impossible `Disabled` response state")),
-    };
-
-    // Ignore errors from a closed channel. This indicates the request has
-    // been cancelled on the tower-lsp side.
-    let _ = response_tx.send(response);
-
-    out
+    response: LspResult<LspResponse<H>>,
+) {
+    // The client gets the JSON-RPC error. Keep the full diagnostic context
+    // (including any backtrace) in the log.
+    if let Err(error) = &response {
+        crate::log_info!("Error while handling request:\n{error:?}");
+    }
+    if response_tx.send(RequestResponse::Result(response)).is_err() {
+        log::trace!("LSP: Client stopped waiting before the response was sent");
+    }
 }
 
 impl AuxiliaryState {
@@ -1865,13 +1968,6 @@ mod tests {
     use tower_lsp_server::ls_types::ServerInfo;
     use url::Url;
 
-    use super::classify_event_unwind;
-    use super::init_aux_for_test;
-    use super::register_auxiliary_tx;
-    use super::request_kind;
-    use super::respond;
-    use super::send_auxiliary;
-    use super::tokio_unbounded_channel;
     use super::AuxiliaryEvent;
     use super::AuxiliaryState;
     use super::CoreEvent;
@@ -1883,6 +1979,13 @@ mod tests {
     use super::LspServiceContext;
     use super::LspState;
     use super::MAX_REFRESH_DELAY;
+    use super::classify_event_unwind;
+    use super::init_aux_for_test;
+    use super::register_auxiliary_tx;
+    use super::request_kind;
+    use super::respond;
+    use super::send_auxiliary;
+    use super::tokio_unbounded_channel;
     use crate::backend::LspError;
     use crate::backend::LspRequest;
     use crate::backend::LspResponse;
@@ -1892,11 +1995,11 @@ mod tests {
     use crate::handlers::Handlers;
     use crate::handlers::HostProfile;
     use crate::handlers::RequestContext;
-    use crate::harness::editor::client::test_client;
+    use crate::harness::TestHandlers;
     use crate::harness::editor::client::TestClient;
+    use crate::harness::editor::client::test_client;
     use crate::harness::editor::notifications::did_change;
     use crate::harness::editor::notifications::did_open;
-    use crate::harness::TestHandlers;
     use crate::state::WorldState;
     use crate::tests::utils::DescriptionWriter;
     use crate::traits::url::UrlExt;
@@ -2217,11 +2320,19 @@ mod tests {
             }
         }
 
-        fn request(&self, request: Infallible, _cx: &RequestContext<'_>) -> LspResult<Infallible> {
+        fn request(
+            &self,
+            request: Infallible,
+            _cx: &RequestContext<'_, Cancel>,
+        ) -> LspResult<Infallible> {
             match request {}
         }
 
-        fn event(&mut self, _event: Cancel, _cx: &mut EventContext<'_>) -> anyhow::Result<()> {
+        fn event(
+            &mut self,
+            _event: Cancel,
+            _cx: &mut EventContext<'_, Self>,
+        ) -> anyhow::Result<()> {
             std::panic::resume_unwind(Box::new(salsa::Cancelled::PendingWrite))
         }
     }
@@ -2250,11 +2361,19 @@ mod tests {
             }
         }
 
-        fn request(&self, _request: TwoRequests, _cx: &RequestContext<'_>) -> LspResult<()> {
+        fn request(
+            &self,
+            _request: TwoRequests,
+            _cx: &RequestContext<'_, Infallible>,
+        ) -> LspResult<()> {
             Ok(())
         }
 
-        fn event(&mut self, event: Infallible, _cx: &mut EventContext<'_>) -> anyhow::Result<()> {
+        fn event(
+            &mut self,
+            event: Infallible,
+            _cx: &mut EventContext<'_, Self>,
+        ) -> anyhow::Result<()> {
             match event {}
         }
     }
@@ -2315,8 +2434,7 @@ mod tests {
                 Ok(LspResponse::Hover(None))
             },
             |response| response,
-        )
-        .unwrap();
+        );
 
         let response = response_rx.try_recv().unwrap();
         let RequestResponse::Result(Err(LspError::JsonRpc(error))) = response else {
