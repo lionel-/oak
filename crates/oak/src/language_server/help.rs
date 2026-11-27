@@ -2,7 +2,6 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +13,6 @@ use oak_completion::resolve_target;
 use oak_db::Environment;
 use oak_help::HelpCache;
 use oak_help::HelpCandidate;
-use oak_help::HelpJob;
 use oak_help::HelpLookup;
 use oak_help::HelpTarget;
 use oak_help::InstalledPackage;
@@ -25,7 +23,6 @@ use oak_lsp::handlers::EventContext;
 use oak_lsp::handlers::ReplyKey;
 use oak_lsp::handlers::RequestContext;
 use oak_lsp::help::RHtmlHelp;
-use oak_lsp::help::Status;
 use oak_lsp::help_handlers::HoverReply;
 use oak_lsp::help_handlers::SignatureHelpReply;
 use oak_lsp::help_handlers::handle_hover;
@@ -48,6 +45,7 @@ use super::Oak;
 use super::help_jobs::HelpEvent;
 use super::help_jobs::HelpSchedule;
 use super::help_jobs::HelpWorkers;
+use super::help_jobs::QueuedJob;
 use super::help_jobs::Waiter;
 
 const WAITER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -89,7 +87,7 @@ impl HelpHost {
         };
         let id = cx.pending.next_id();
         cx.events.send(HelpEvent::Demand(
-            job,
+            Box::new(job),
             Some(Box::new(Waiter::Hover(id, params))),
             deadline,
         ))?;
@@ -100,16 +98,16 @@ impl HelpHost {
         &self,
         params: HoverParams,
         world: &WorldState,
-        miss: &mut Option<HelpJob>,
+        miss: &mut Option<QueuedJob>,
     ) -> LspResult<Option<Hover>> {
         handle_hover(params, world, |request| {
             let Some(html) = self.lookup(
                 world,
+                request.file.path(world.db()),
                 request.lookup.target.as_ref(),
                 &request.topic.name,
                 miss,
-            )?
-            else {
+            ) else {
                 return Ok(HoverReply::Decline);
             };
             Ok(HoverReply::Page(page(&RHtmlHelp::from_html(&html))?))
@@ -122,25 +120,32 @@ impl HelpHost {
         cx: &RequestContext<'_, HelpEvent>,
     ) -> LspResult<Option<SignatureHelp>> {
         let mut miss = None;
+        let path = params
+            .text_document_position_params
+            .text_document
+            .uri
+            .to_document_path()?;
         let result = handle_signature_help(params, cx.world, |request| {
             let Some(topic) = request.topic else {
                 return Ok(SignatureHelpReply::Decline);
             };
             let Some(html) = self.lookup(
                 cx.world,
+                &path,
                 request.lookup.target.as_ref(),
                 &topic.name,
                 &mut miss,
-            )?
-            else {
+            ) else {
                 return Ok(SignatureHelpReply::Decline);
             };
             let help = RHtmlHelp::from_html(&html);
-            Ok(SignatureHelpReply::Describe(parameter_descriptions(&help)))
+            Ok(SignatureHelpReply::Describe(
+                help.parameter_descriptions().unwrap_or_default(),
+            ))
         })?;
         if let (Some(job), true) = (miss, self.workers.is_some()) {
             cx.events
-                .send(HelpEvent::Demand(job, None, Instant::now()))
+                .send(HelpEvent::Demand(Box::new(job), None, Instant::now()))
                 .log_err();
         }
         Ok(result)
@@ -149,16 +154,18 @@ impl HelpHost {
     fn lookup(
         &self,
         world: &WorldState,
+        path: &FilePath,
         target: Option<&DocumentationTarget>,
         alias: &str,
-        miss: &mut Option<HelpJob>,
-    ) -> anyhow::Result<Option<String>> {
+        miss: &mut Option<QueuedJob>,
+    ) -> Option<String> {
         let (Some(cache), Some(target)) = (&self.cache, target) else {
-            return Ok(None);
+            return None;
         };
         lookup_html(
             cache,
             world,
+            path,
             &HelpTarget::snapshot(world.db(), target),
             alias,
             miss,
@@ -211,7 +218,7 @@ impl HelpHost {
         };
         let id = cx.pending.next_id();
         cx.events.send(HelpEvent::Demand(
-            job,
+            Box::new(job),
             Some(Box::new(Waiter::Resolve(id, Box::new(item), data.clone()))),
             deadline,
         ))?;
@@ -223,7 +230,7 @@ impl HelpHost {
         item: &mut CompletionItem,
         data: &ResolveData,
         world: &WorldState,
-        miss: &mut Option<HelpJob>,
+        miss: &mut Option<QueuedJob>,
     ) -> anyhow::Result<()> {
         let Some(cache) = &self.cache else {
             return Ok(());
@@ -235,7 +242,7 @@ impl HelpHost {
             ResolveTarget::Parameter { function, .. } => function,
             ResolveTarget::Function { name } | ResolveTarget::Topic { name } => name,
         };
-        let Some(html) = lookup_html(cache, world, &data.help, alias, miss)? else {
+        let Some(html) = lookup_html(cache, world, &data.path, &data.help, alias, miss) else {
             return Ok(());
         };
         let help = RHtmlHelp::from_html(&html);
@@ -251,10 +258,13 @@ impl HelpHost {
         let Some(workers) = &self.workers else {
             return;
         };
+        self.schedule
+            .withdraw_cancelled(|key| cx.pending.is_waiting(key));
         let (mut ready, prefetch) = match event {
+            HelpEvent::Demand(_, Some(waiter), _) if !cx.pending.is_waiting(waiter.key()) => return,
             HelpEvent::Demand(job, waiter, deadline) => (
                 self.schedule
-                    .demand(workers, job, waiter.map(|waiter| *waiter), deadline)
+                    .demand(workers, *job, waiter.map(|waiter| *waiter), deadline)
                     .into_iter()
                     .collect(),
                 false,
@@ -272,9 +282,10 @@ impl HelpHost {
                 (Vec::new(), true)
             },
         };
+        let client = cx.work_done_progress().then_some(cx.client);
         ready.extend(
             self.schedule
-                .start(workers, cx.client, cx.world_mut(), prefetch),
+                .start(workers, client, cx.world_mut(), prefetch),
         );
         for waiter in ready {
             match waiter {
@@ -306,17 +317,23 @@ impl HelpHost {
 fn lookup_html(
     cache: &HelpCache,
     world: &WorldState,
+    path: &FilePath,
     target: &HelpTarget,
     alias: &str,
-    miss: &mut Option<HelpJob>,
-) -> anyhow::Result<Option<String>> {
-    match cache.lookup(world.db(), target, alias)? {
-        HelpLookup::Html(html) => Ok(Some(html)),
+    miss: &mut Option<QueuedJob>,
+) -> Option<String> {
+    match cache.lookup(world.db(), target, alias).log_err()? {
+        HelpLookup::Html(html) => Some(html),
         HelpLookup::Render(job) => {
-            *miss = Some(job);
-            Ok(None)
+            *miss = Some(QueuedJob::new(
+                job,
+                world,
+                path.clone(),
+                target.environment(),
+            ));
+            None
         },
-        _ => Ok(None),
+        _ => None,
     }
 }
 
@@ -325,27 +342,6 @@ fn page(help: &RHtmlHelp) -> anyhow::Result<MarkupContent> {
         kind: MarkupKind::Markdown,
         value: help.markdown()?,
     })
-}
-
-fn parameter_descriptions(help: &RHtmlHelp) -> HashMap<String, MarkupContent> {
-    let mut names = Vec::new();
-    // The shared parser handles grouped argument names and HTML conversion.
-    if help
-        .parameters(|parameters, _| {
-            names.extend(parameters.iter().map(|name| (*name).to_owned()));
-            Status::KeepGoing
-        })
-        .is_err()
-    {
-        return HashMap::new();
-    }
-    names
-        .into_iter()
-        .filter_map(|name| {
-            let doc = help.parameter(&name).log_err().flatten()?;
-            Some((name, doc))
-        })
-        .collect()
 }
 
 #[derive(Debug, Default)]

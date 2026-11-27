@@ -82,7 +82,12 @@ export class Lsp {
 		}
 
 		const renderHelp = config.get<boolean | null>("helpRendering.enabled");
-		if (typeof renderHelp === "boolean") {
+		const helpOverride =
+			env.OAK_HELP_RENDERING_ENABLED?.trim().toLowerCase();
+		if (
+			typeof renderHelp === "boolean" &&
+			!["1", "true", "0", "false"].includes(helpOverride ?? "")
+		) {
 			env.OAK_HELP_RENDERING_ENABLED = renderHelp ? "1" : "0";
 		}
 

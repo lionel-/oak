@@ -32,7 +32,7 @@ The extension doesn't run in untrusted workspaces because R can run project star
 
 # Settings
 
-- `oak.helpRendering.enabled` (unset by default): render and cache installed-package help for hover, signature help and completion documentation. Set it to `false` to read existing cached help without starting new renders. When unset, Oak uses `OAK_HELP_RENDERING_ENABLED`, or enables rendering if that variable is unset.
+- `oak.helpRendering.enabled` (unset by default): render and cache installed-package help for hover, signature help and completion documentation. Set it to `false` to read existing cached help without starting new renders. Reading the cache still requires Oak to identify the installed build, normally through R library discovery. The `OAK_HELP_RENDERING_ENABLED` environment variable overrides the setting.
 - `oak.sourceFetching.enabled` (default `true`): recover the R sources of installed packages. Oak reads source references kept by the installation when it can, and otherwise downloads package sources from CRAN and base R sources from GitHub. Set it to `false` to stay offline. The `OAK_SOURCE_FETCHING_ENABLED` environment variable overrides it.
 - `oak.diagnostics.experimental.enabled` (default `false`): also report experimental diagnostics.
 

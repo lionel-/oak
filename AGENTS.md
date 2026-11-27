@@ -41,6 +41,8 @@ The nightly toolchain is needed for formatting because `.rustfmt.toml` uses nigh
 
 The VS Code extension in `editors/code/` is a development build for trying Oak, not a published extension. It runs only in trusted workspaces. Set `oak.executablePath` to override the bundled server; development builds without a bundle search `PATH`. The extension is written in TypeScript and bundled with esbuild.
 
+Set `oak.helpRendering.enabled` to `false` to read cached help without new renders. A valid `OAK_HELP_RENDERING_ENABLED` environment value overrides the setting. Cache reads still require a known installed build, normally identified through R library discovery.
+
 Run these commands from `editors/code/`.
 
 ```sh
@@ -61,6 +63,8 @@ cargo build --release --target wasm32-wasip2 --package zed_oak
 ```
 
 To try Oak in Zed, install `editors/zed/` with "Install Dev Extension" in Zed's extensions view. Install Zed's R extension too, because it defines the `R` language. The Oak extension starts `oak language-server` from the `PATH`. To use another binary, set `lsp.oak.binary` to `{ "path": "<path to oak>", "arguments": ["language-server"] }` in Zed's settings: when a path is configured, Zed bypasses the extension's command, so the arguments are needed.
+
+Set `OAK_HELP_RENDERING_ENABLED=0` through `lsp.oak.binary.env` to disable help renders without disabling cache reads or package discovery.
 
 ### Writing Tests
 

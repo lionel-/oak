@@ -145,7 +145,7 @@ impl HelpCache {
                 continue;
             }
 
-            let Some(help) = self.get(package) else {
+            let Some(help) = self.read_cached(package)? else {
                 let Some(library_paths) = target.library_paths(db) else {
                     return Ok(HelpLookup::NotReady);
                 };
@@ -231,6 +231,10 @@ impl HelpTarget {
             candidates,
             environment: target.environment(),
         }
+    }
+
+    pub fn environment(&self) -> Environment {
+        self.environment
     }
 
     pub fn candidates(&self) -> &[HelpCandidate] {

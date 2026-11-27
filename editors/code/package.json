@@ -50,7 +50,7 @@
 				},
 				"oak.helpRendering.enabled": {
 					"default": null,
-					"markdownDescription": "Render documentation for installed packages in a separate R process. Turn this off to use existing cached help without starting new help renders. When unset, Oak uses `OAK_HELP_RENDERING_ENABLED`, or enables rendering if that variable is unset.",
+					"markdownDescription": "Render documentation for installed packages in a separate R process. Turn this off to use existing cached help without starting new help renders. Reading the cache still requires Oak to identify the installed build, normally through R library discovery. The `OAK_HELP_RENDERING_ENABLED` environment variable overrides this setting.",
 					"scope": "window",
 					"type": [
 						"boolean",

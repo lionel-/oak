@@ -65,7 +65,7 @@ If the server fails to start, for example because Zed can't find `oak`, `oak` do
 
 # Installed-package help
 
-Oak renders installed-package help in separate R processes. To use existing cached help without starting new renders, set `"env": { "OAK_HELP_RENDERING_ENABLED": "0" }` under `lsp.oak.binary` and restart the language server.
+Oak renders installed-package help in separate R processes. To use existing cached help without starting new renders, set `"env": { "OAK_HELP_RENDERING_ENABLED": "0" }` under `lsp.oak.binary` and restart the language server. Oak still needs to identify the installed build, normally through R library discovery.
 
 # Logs and restarts
 

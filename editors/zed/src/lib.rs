@@ -19,7 +19,9 @@ impl zed::Extension for OakExtension {
     /// `path` bypasses `language_server_command()`, so its `arguments` must
     /// include `language-server`. Without `path`, configured `arguments`
     /// replace the returned `args`, and Zed adds configured `env` on top of
-    /// the shell environment and the returned `env`.
+    /// the shell environment and the returned `env`. Setting
+    /// `OAK_HELP_RENDERING_ENABLED=0` there disables new help renders but
+    /// leaves cache reads and package discovery enabled.
     fn language_server_command(
         &mut self,
         _language_server_id: &LanguageServerId,

@@ -1,11 +1,13 @@
+use std::future::Future;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 use std::time::Duration;
 
+use aether_r_process::CleanupError;
 use aether_r_process::RunOptions;
 use aether_r_process::run_text;
-use aether_r_process::run_text_async;
+use aether_r_process::run_text_async_until_cancelled;
 use anyhow::anyhow;
 use tempfile::TempDir;
 
@@ -59,6 +61,7 @@ impl Staging {
         r: &Path,
         timeout: Duration,
         job: &HelpJob,
+        cancelled: impl Future<Output = ()>,
     ) -> anyhow::Result<Output> {
         let package_dir = job.package().dir();
         let args = render_args(job.package().name(), &package_dir, job.library_paths())?;
@@ -68,8 +71,12 @@ impl Staging {
         // keep caller-owned files alive. When awaited, it waits for cleanup on
         // timeout before returning, so we can remove staging normally.
         self.0.disable_cleanup(true);
-        let output = run_text_async(r, SCRIPT, &self.options(timeout, &args)).await;
-        self.0.disable_cleanup(false);
+        let output =
+            run_text_async_until_cancelled(r, SCRIPT, &self.options(timeout, &args), cancelled)
+                .await;
+        if !output.as_ref().is_err_and(|err| err.is::<CleanupError>()) {
+            self.0.disable_cleanup(false);
+        }
         output
     }
 

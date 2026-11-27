@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -13,8 +12,10 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use futures_util::FutureExt;
+use aether_path::FilePath;
+use aether_r_process::CancelledError;
 use oak_db::DbInputs;
+use oak_db::Environment;
 use oak_help::HelpCache;
 use oak_help::HelpJob;
 use oak_help::HelpJobId;
@@ -24,8 +25,9 @@ use oak_lsp::handlers::ReplyId;
 use oak_lsp::handlers::ReplyKey;
 use oak_lsp::main_loop::Event;
 use oak_lsp::state::WorldState;
-use salsa::plumbing::Revision;
-use salsa::plumbing::current_revision;
+use stdext::panic::Recovery;
+use stdext::panic::catch_unwind;
+use stdext::panic::catch_unwind_async;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::WeakUnboundedSender;
 use tokio::sync::oneshot;
@@ -61,10 +63,62 @@ const PROGRESS_CREATE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 pub(super) enum HelpEvent {
-    Demand(HelpJob, Option<Box<Waiter>>, Instant),
+    Demand(Box<QueuedJob>, Option<Box<Waiter>>, Instant),
     Finished(HelpJobId, bool),
     Timeout(ReplyKey),
     Prefetch(oneshot::Sender<()>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct QueuedJob {
+    job: HelpJob,
+    path: FilePath,
+    environment: Environment,
+    selected: Option<InstalledPackage>,
+}
+
+impl QueuedJob {
+    pub(super) fn new(
+        job: HelpJob,
+        world: &WorldState,
+        path: FilePath,
+        environment: Environment,
+    ) -> Self {
+        let selected = selected_package(world, environment, job.package().name());
+        Self {
+            job,
+            path,
+            environment,
+            selected,
+        }
+    }
+
+    fn is_current(&self, world: &WorldState) -> bool {
+        let db = world.db();
+        self.environment.is_live(db) &&
+            world
+                .open_file(&self.path)
+                .is_ok_and(|open| open.file().environment(db) == self.environment) &&
+            environment_library_paths(db, self.environment).is_some_and(|paths| {
+                paths.iter().map(|path| path.as_std_path()).eq(self
+                    .job
+                    .library_paths()
+                    .iter()
+                    .map(PathBuf::as_path))
+            }) &&
+            selected_package(world, self.environment, self.job.package().name()) == self.selected
+    }
+}
+
+fn selected_package(
+    world: &WorldState,
+    environment: Environment,
+    name: &str,
+) -> Option<InstalledPackage> {
+    let db = world.db();
+    environment
+        .package_by_name(db, name)
+        .and_then(|package| InstalledPackage::from_package(db, package).ok())
 }
 
 #[derive(Debug)]
@@ -74,7 +128,7 @@ pub(super) enum Waiter {
 }
 
 impl Waiter {
-    fn key(&self) -> ReplyKey {
+    pub(super) fn key(&self) -> ReplyKey {
         match self {
             Self::Hover(id, _) => id.key(),
             Self::Resolve(id, _, _) => id.key(),
@@ -86,6 +140,7 @@ impl Waiter {
 struct Waiting {
     job: HelpJobId,
     waiter: Waiter,
+    deadline: Instant,
     _timer: Timer,
 }
 
@@ -98,12 +153,23 @@ impl Drop for Timer {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Demand {
+    id: HelpJobId,
+    origins: Vec<(QueuedJob, Option<ReplyKey>)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum QueuedRender {
+    Demand(Demand),
+    Prefetch(Box<QueuedJob>),
+}
+
 /// All scheduling decisions are serial, on the LSP main loop.
 #[derive(Debug, Default)]
 pub(super) struct HelpSchedule {
-    demand: VecDeque<(HelpJobId, HelpJob)>,
-    prefetch: VecDeque<HelpJob>,
-    prefetched_revision: Option<Revision>,
+    demand: VecDeque<Demand>,
+    prefetch: VecDeque<QueuedJob>,
     running: HashSet<HelpJobId>,
     waiting: HashMap<ReplyKey, Waiting>,
     failures: HashMap<HelpJobId, Failure>,
@@ -120,26 +186,26 @@ impl HelpSchedule {
     pub(super) fn demand(
         &mut self,
         workers: &HelpWorkers,
-        job: HelpJob,
+        job: QueuedJob,
         waiter: Option<Waiter>,
         deadline: Instant,
     ) -> Option<Waiter> {
-        let id = job.id();
-        if workers.cache.get(job.package()).is_some() ||
+        let id = job.job.id();
+        if workers.cache.get(job.job.package()).is_some() ||
             !self.can_attempt(&id, true) ||
             (waiter.is_some() &&
                 (deadline <= Instant::now() || self.waiting.len() == MAX_WAITERS))
         {
             return waiter;
         }
-        if !self.queue_demand(&id, job) {
+        let Some(events) = workers.events.get().cloned() else {
+            return waiter;
+        };
+        if !self.queue_demand(&id, job, waiter.as_ref().map(Waiter::key)) {
             return waiter;
         }
         if let Some(waiter) = waiter {
             let key = waiter.key();
-            let Some(events) = workers.events.get().cloned() else {
-                return Some(waiter);
-            };
             let timer = tokio::spawn(async move {
                 tokio::time::sleep_until(deadline).await;
                 post(&events, HelpEvent::Timeout(key));
@@ -147,81 +213,110 @@ impl HelpSchedule {
             self.waiting.insert(key, Waiting {
                 job: id,
                 waiter,
+                deadline,
                 _timer: Timer(timer),
             });
         }
         None
     }
 
-    fn queue_demand(&mut self, id: &HelpJobId, job: HelpJob) -> bool {
-        if self.running.contains(id) || self.demand.iter().any(|(queued, _)| queued == id) {
+    fn queue_demand(&mut self, id: &HelpJobId, job: QueuedJob, key: Option<ReplyKey>) -> bool {
+        if self.running.contains(id) {
+            return true;
+        }
+        if let Some(demand) = self.demand.iter_mut().find(|demand| demand.id == *id) {
+            if key.is_some() || !demand.origins.iter().any(|(_, key)| key.is_none()) {
+                demand.origins.push((job, key));
+            }
             return true;
         }
         if self.demand.len() == MAX_DEMAND {
             return false;
         }
-        self.demand.push_back((id.clone(), job));
+        self.demand.push_back(Demand {
+            id: id.clone(),
+            origins: vec![(job, key)],
+        });
         true
     }
 
+    pub(super) fn withdraw_cancelled(&mut self, is_waiting: impl Fn(ReplyKey) -> bool) {
+        self.waiting.retain(|key, _| is_waiting(*key));
+        self.prune_demand();
+    }
+
+    fn prune_demand(&mut self) {
+        self.demand.retain_mut(|demand| {
+            demand
+                .origins
+                .retain(|(_, key)| key.is_none_or(|key| self.waiting.contains_key(&key)));
+            !demand.origins.is_empty()
+        });
+    }
+
     pub(super) fn prefetch(&mut self, world: &mut WorldState) {
-        let revision = current_revision(world.db());
-        if self.prefetched_revision == Some(revision) {
-            return;
-        }
         // Arc-free file IDs from the write-side editor registry. In
         // particular, a closed workspace script is not a prefetch source.
         let files = world.db_mut().editor_buffer_files();
         let db = world.db();
-        let mut seen = HashSet::new();
         self.prefetch.clear();
+        let mut seen = HashSet::new();
         for file in files {
-            let env = file.environment(db);
-            let Some(paths) = environment_library_paths(db, env) else {
-                continue;
-            };
-            let paths: Vec<_> = paths
-                .into_iter()
-                .map(|path| path.into_std_path_buf())
-                .collect();
-            for name in file.attached_packages_anywhere(db) {
-                let Some(package) = env.package_by_name(db, name.text(db).as_str()) else {
-                    continue;
+            let jobs = catch_unwind(Recovery::Always, || {
+                let env = file.environment(db);
+                let Some(paths) = environment_library_paths(db, env) else {
+                    return Vec::new();
                 };
-                let Ok(package) = InstalledPackage::from_package(db, package) else {
-                    continue;
-                };
-                let job = HelpJob::new(package, paths.clone());
-                if seen.insert(job.id()) {
-                    self.prefetch.push_back(job);
-                }
+                let paths: Vec<_> = paths
+                    .into_iter()
+                    .map(|path| path.into_std_path_buf())
+                    .collect();
+                file.attached_packages_anywhere(db)
+                    .iter()
+                    .filter_map(|name| {
+                        let package = env.package_by_name(db, name.text(db).as_str())?;
+                        let package = InstalledPackage::from_package(db, package).ok()?;
+                        let job = HelpJob::new(package, paths.clone());
+                        Some(QueuedJob::new(job, world, file.path(db).clone(), env))
+                    })
+                    .collect::<Vec<_>>()
+            });
+            match jobs {
+                Ok(jobs) => self
+                    .prefetch
+                    .extend(jobs.into_iter().filter(|job| seen.insert(job.job.id()))),
+                Err(err) => {
+                    log::warn!("Skipping help prefetch for a file after a failed query: {err}")
+                },
             }
         }
-        self.prefetched_revision = Some(revision);
     }
 
     pub(super) fn start(
         &mut self,
         workers: &HelpWorkers,
-        client: &Client,
+        client: Option<&Client>,
         world: &WorldState,
         prefetch: bool,
     ) -> Vec<Waiter> {
         let mut ready = Vec::new();
-        while let Some((id, job, demand)) = self.next_job(prefetch) {
-            if self.running.contains(&id) {
-                continue;
-            }
-            // A different process could have populated this build while it
-            // waited. An evicted library must not start another render either.
-            let db = world.db();
-            let live = db.library_roots().roots(db).iter().any(|root| {
-                root.path(db)
-                    .as_path()
-                    .is_some_and(|path| path.as_std_path() == job.package().library())
-            });
-            if !live || !self.can_attempt(&id, demand) || workers.cache.get(job.package()).is_some()
-            {
+        while let Some(queued) = self.next_job(prefetch) {
+            let (id, job, demand) = match queued {
+                QueuedRender::Demand(demand) => {
+                    let Some(job) = self.live_demand(demand.origins, world, &mut ready) else {
+                        continue;
+                    };
+                    (demand.id, job, true)
+                },
+                QueuedRender::Prefetch(queued) => {
+                    let id = queued.job.id();
+                    if self.running.contains(&id) || !queued.is_current(world) {
+                        continue;
+                    }
+                    (id, queued.job, false)
+                },
+            };
+            if !self.can_attempt(&id, demand) || workers.cache.get(job.package()).is_some() {
                 ready.extend(self.take_waiters(&id));
                 continue;
             }
@@ -234,15 +329,40 @@ impl HelpSchedule {
         ready
     }
 
-    fn next_job(&mut self, prefetch: bool) -> Option<(HelpJobId, HelpJob, bool)> {
+    fn live_demand(
+        &mut self,
+        origins: Vec<(QueuedJob, Option<ReplyKey>)>,
+        world: &WorldState,
+        ready: &mut Vec<Waiter>,
+    ) -> Option<HelpJob> {
+        for (queued, key) in origins {
+            let live = key.is_none_or(|key| {
+                self.waiting
+                    .get(&key)
+                    .is_some_and(|waiting| waiting.deadline > Instant::now())
+            });
+            if live && queued.is_current(world) {
+                return Some(queued.job);
+            }
+            if let Some(key) = key {
+                ready.extend(self.remove_waiter(key));
+            }
+        }
+        None
+    }
+
+    fn next_job(&mut self, prefetch: bool) -> Option<QueuedRender> {
         if self.running.len() >= CONCURRENCY {
             return None;
         }
-        if let Some((id, job)) = self.demand.pop_front() {
-            return Some((id, job, true));
+        if let Some(demand) = self.demand.pop_front() {
+            return Some(QueuedRender::Demand(demand));
         }
-        if prefetch && let Some(job) = self.prefetch.pop_front() {
-            return Some((job.id(), job, false));
+        if prefetch {
+            return self
+                .prefetch
+                .pop_front()
+                .map(|job| QueuedRender::Prefetch(Box::new(job)));
         }
         None
     }
@@ -273,7 +393,9 @@ impl HelpSchedule {
     }
 
     pub(super) fn remove_waiter(&mut self, key: ReplyKey) -> Option<Waiter> {
-        self.waiting.remove(&key).map(|waiting| waiting.waiter)
+        let waiting = self.waiting.remove(&key)?;
+        self.prune_demand();
+        Some(waiting.waiter)
     }
 
     fn can_attempt(&self, id: &HelpJobId, demand: bool) -> bool {
@@ -348,23 +470,29 @@ impl HelpWorkers {
         }
     }
 
-    fn start(&self, job: HelpJob, client: &Client) -> bool {
+    fn start(&self, job: HelpJob, client: Option<&Client>) -> bool {
         let Some(events) = self.events.get().cloned() else {
             return false;
         };
         let cache = Arc::clone(&self.cache);
         let r = self.r.clone();
-        let client = client.clone();
-        let stopping = self.stopping.subscribe();
+        let client = client.cloned();
+        let mut stopping = self.stopping.subscribe();
+        let progress_stopping = stopping.clone();
         self.spawn(async move {
             let (finished, rendered) = oneshot::channel();
             let name = job.package().name().to_owned();
             let render = async {
-                let success = match AssertUnwindSafe(cache.render_async(&r, &job))
-                    .catch_unwind()
-                    .await
+                let success = match catch_unwind_async(
+                    Recovery::Always,
+                    cache.render_async_until_cancelled(&r, &job, async {
+                        let _ = stopping.changed().await;
+                    }),
+                )
+                .await
                 {
                     Ok(Ok(cached)) => cached,
+                    Ok(Err(err)) if err.is::<CancelledError>() => false,
                     Ok(Err(err)) => {
                         log::warn!("Can't render help for '{name}': {err:?}");
                         false
@@ -379,7 +507,19 @@ impl HelpWorkers {
                 }
                 post(&events, HelpEvent::Finished(job.id(), success));
             };
-            tokio::join!(render, report_progress(client, &name, rendered, stopping));
+            let progress = async {
+                if let Some(client) = client &&
+                    catch_unwind_async(
+                        Recovery::Always,
+                        report_progress(client, &name, rendered, progress_stopping),
+                    )
+                    .await
+                    .is_err()
+                {
+                    log::error!("Help progress observer panicked for '{name}'");
+                }
+            };
+            tokio::join!(render, progress);
         })
     }
 
@@ -428,28 +568,28 @@ async fn report_progress(
     let create = client.send_request::<WorkDoneProgressCreate>(WorkDoneProgressCreateParams {
         token: token.clone(),
     });
-    let creation = tokio::time::timeout(PROGRESS_CREATE_TIMEOUT, create).await;
-    if matches!(creation, Ok(Err(_))) {
-        // Older clients can reject progress requests. Help does not depend on them.
-        return;
+    tokio::select! {
+        biased;
+        _ = &mut rendered => return,
+        _ = stopping.changed() => return,
+        result = tokio::time::timeout(PROGRESS_CREATE_TIMEOUT, create) => {
+            if !matches!(result, Ok(Ok(()))) {
+                return;
+            }
+        },
     }
-    if creation.is_ok() {
-        client
-            .send_notification::<Progress>(ProgressParams {
-                token: token.clone(),
-                value: ProgressParamsValue::WorkDone(WorkDoneProgress::Begin(
-                    WorkDoneProgressBegin {
-                        title: format!("Rendering help for {name}"),
-                        cancellable: Some(false),
-                        message: None,
-                        percentage: None,
-                    },
-                )),
-            })
-            .await;
-        tokio::select! { _ = rendered => {}, _ = stopping.changed() => {} }
-    }
-    // Even a late create acknowledgement must not leave a token behind.
+    client
+        .send_notification::<Progress>(ProgressParams {
+            token: token.clone(),
+            value: ProgressParamsValue::WorkDone(WorkDoneProgress::Begin(WorkDoneProgressBegin {
+                title: format!("Rendering help for {name}"),
+                cancellable: Some(false),
+                message: None,
+                percentage: None,
+            })),
+        })
+        .await;
+    tokio::select! { _ = rendered => {}, _ = stopping.changed() => {} }
     client
         .send_notification::<Progress>(ProgressParams {
             token,

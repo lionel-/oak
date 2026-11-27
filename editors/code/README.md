@@ -14,7 +14,7 @@ Build the server from the repository root with `cargo build`. The extension uses
 
 The server logs to stderr, which the language client shows in the "Oak Language Server" output channel. Set `oak.logLevel` to `trace` for more detail. When `oak.logLevel` is set, it overrides the server's `OAK_LOG` filter. When the setting is unset, the server uses the inherited `OAK_LOG` filter, or `info` if that variable is unset.
 
-Set `oak.helpRendering.enabled` to `false` to read existing cached help without starting new renders. When unset, Oak uses `OAK_HELP_RENDERING_ENABLED`, or enables rendering if that variable is unset. Changing this setting restarts the server.
+Set `oak.helpRendering.enabled` to `false` to read existing cached help without starting new renders. Reading the cache still requires Oak to identify the installed build, normally through R library discovery. The `OAK_HELP_RENDERING_ENABLED` environment variable overrides the setting. Changing this setting restarts the server.
 
 Run "Oak: Restart Server" after rebuilding `oak`. If the server hangs before answering `initialize`, the restart command can't stop it; run "Developer: Reload Window" instead.
 

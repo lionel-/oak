@@ -26,6 +26,7 @@ mod lookup;
 mod package;
 mod render;
 
+use std::future::Future;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::path::PathBuf;
@@ -91,15 +92,20 @@ impl HelpCache {
     /// Never starts R or waits on a lock. Every environment reuses the entry,
     /// regardless of the library paths used to render it.
     pub fn get(&self, package: &InstalledPackage) -> Option<PackageHelp<'_>> {
-        let dir = self.cache.get(&key(package))?;
-
-        match Entry::read(dir) {
-            Ok(entry) => Some(PackageHelp::new(self, entry)),
+        match self.read_cached(package) {
+            Ok(help) => help,
             Err(err) => {
                 log::error!("Can't read cached help: {err:?}");
                 None
             },
         }
+    }
+
+    fn read_cached(&self, package: &InstalledPackage) -> anyhow::Result<Option<PackageHelp<'_>>> {
+        self.cache
+            .get(&key(package))
+            .map(|dir| Ok(PackageHelp::new(self, Entry::read(dir)?)))
+            .transpose()
     }
 
     /// Render and cache a package build, unless its entry already exists.
@@ -138,18 +144,13 @@ impl HelpCache {
         package: &InstalledPackage,
         library_paths: &[PathBuf],
     ) -> anyhow::Result<Option<PackageHelp<'_>>> {
-        if let Some(help) = self.get(package) {
+        if let Some(help) = self.read_cached(package)? {
             return Ok(Some(help));
         }
 
         let Some(index) = read_index(package)? else {
             return Ok(None);
         };
-        // A complete entry with an unreadable manifest is an error, not a
-        // cache miss that we can fix by rendering.
-        if let Some(dir) = self.cache.get(&key(package)) {
-            return Ok(Some(PackageHelp::new(self, Entry::read(dir)?)));
-        }
         let Some(staging) = render::Staging::new(&self.root, package)? else {
             return Ok(None);
         };
@@ -174,10 +175,20 @@ impl HelpCache {
     /// stop starting jobs and await any running jobs before stopping the runtime
     /// so R is done using staging before we remove it.
     pub async fn render_async(self: &Arc<Self>, r: &Path, job: &HelpJob) -> anyhow::Result<bool> {
+        self.render_async_until_cancelled(r, job, std::future::pending())
+            .await
+    }
+
+    pub async fn render_async_until_cancelled(
+        self: &Arc<Self>,
+        r: &Path,
+        job: &HelpJob,
+        cancelled: impl Future<Output = ()>,
+    ) -> anyhow::Result<bool> {
         let cache = Arc::clone(self);
         let package = job.package().clone();
         let prepared = spawn_blocking(move || {
-            if cache.get(&package).is_some() {
+            if cache.read_cached(&package)?.is_some() {
                 return Ok(ControlFlow::Break(true));
             }
             let Some(index) = read_index(&package)? else {
@@ -194,10 +205,10 @@ impl HelpCache {
             ControlFlow::Break(available) => return Ok(available),
         };
 
-        let output = staging.run_async(r, cache.timeout, job).await;
+        let output = staging.run_async(r, cache.timeout, job, cancelled).await;
         spawn_blocking(move || {
             let Some(staged) = staging.validate(output?, &package, &index)? else {
-                return Ok(cache.get(&package).is_some());
+                return Ok(cache.read_cached(&package)?.is_some());
             };
 
             Ok(cache.publish(&package, staged)?.is_some())
@@ -260,10 +271,12 @@ fn key(package: &InstalledPackage) -> String {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     use tempfile::TempDir;
 
     use crate::HelpCache;
+    use crate::HelpJob;
     use crate::InstalledPackage;
     use crate::entry::MANIFEST_FILENAME;
     use crate::key;
@@ -287,8 +300,8 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn test_insert_reports_malformed_cached_manifest() {
+    #[tokio::test]
+    async fn test_render_reports_malformed_cached_manifest_before_starting_r() {
         let root = TempDir::new().unwrap();
         let package = InstalledPackage::new(
             root.path().join("library"),
@@ -300,7 +313,7 @@ mod tests {
         let help = package.dir().join("help");
         std::fs::create_dir_all(&help).unwrap();
         std::fs::write(help.join("AnIndex"), "plain\tplain\n").unwrap();
-        let cache = HelpCache::open_in(root.path().join("cache")).unwrap();
+        let cache = Arc::new(HelpCache::open_in(root.path().join("cache")).unwrap());
         cache
             .cache
             .insert(&key(&package), |dir| {
@@ -309,9 +322,14 @@ mod tests {
             })
             .unwrap();
 
-        let err = cache
-            .insert(&root.path().join("no-r"), &package, &[])
-            .unwrap_err();
+        let r = root.path().join("no-r");
+        let err = cache.insert(&r, &package, &[]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Malformed help manifest line: \"malformed\""
+        );
+        let job = HelpJob::new(package, Vec::new());
+        let err = cache.render_async(&r, &job).await.unwrap_err();
         assert_eq!(
             err.to_string(),
             "Malformed help manifest line: \"malformed\""
