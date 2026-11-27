@@ -11,6 +11,7 @@ use oak_help::InstalledPackage;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::watch;
 use tokio::time::Instant;
+use tokio::time::timeout;
 
 use super::Demand;
 use super::HelpSchedule;
@@ -93,6 +94,25 @@ fn test_retry_is_bounded_and_requires_later_demand() {
     assert!(!schedule.can_attempt(&id, &job, true));
     assert!(schedule.can_attempt(&id, &different_install, true));
     assert!(schedule.can_attempt(&id, &different_paths, true));
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_idle_workers_do_not_post_prefetch_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(HelpCache::open_in(dir.path().join("cache")).unwrap());
+    let workers = HelpWorkers::new(cache, dir.path().join("unused-r"));
+    let (events, mut receiver) = unbounded_channel();
+    let (stop, stopping) = watch::channel(false);
+    workers.connect(&events, stopping);
+
+    assert!(
+        timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .is_err()
+    );
+
+    stop.send_replace(true);
+    workers.shutdown().await;
 }
 
 #[tokio::test]

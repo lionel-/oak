@@ -214,6 +214,11 @@ impl Handlers for Oak {
         match request {}
     }
 
+    fn world_changed(&mut self, cx: &mut EventContext<'_, Self>) -> anyhow::Result<()> {
+        self.help.world_changed(cx);
+        Ok(())
+    }
+
     fn event(&mut self, event: HelpEvent, cx: &mut EventContext<'_, Self>) -> anyhow::Result<()> {
         self.help.event(event, cx);
         Ok(())

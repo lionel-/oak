@@ -218,6 +218,19 @@ impl HelpHost {
         Ok(())
     }
 
+    pub(super) fn world_changed(&mut self, cx: &mut EventContext<'_, Oak>) {
+        let Some(workers) = &self.workers else {
+            return;
+        };
+        if workers.is_stopping() {
+            return;
+        }
+        self.schedule
+            .withdraw_cancelled(|key| cx.pending.is_waiting(key));
+        self.schedule.prefetch(cx.world_mut());
+        self.admit(cx, Vec::new(), true);
+    }
+
     pub(super) fn event(&mut self, event: HelpEvent, cx: &mut EventContext<'_, Oak>) {
         let Some(workers) = &self.workers else {
             return;
@@ -227,7 +240,7 @@ impl HelpHost {
         }
         self.schedule
             .withdraw_cancelled(|key| cx.pending.is_waiting(key));
-        let (mut ready, prefetch) = match event {
+        let (ready, prefetch) = match event {
             HelpEvent::Demand(_, Some(waiter), _) if !cx.pending.is_waiting(waiter.key()) => return,
             HelpEvent::Demand(job, waiter, deadline) => (
                 self.schedule
@@ -236,18 +249,18 @@ impl HelpHost {
                     .collect(),
                 false,
             ),
-            HelpEvent::Finished(id, success) => (self.schedule.finish(&id, success), false),
+            HelpEvent::Finished(id, success) => (self.schedule.finish(&id, success), true),
             HelpEvent::Timeout(key) => (
                 self.schedule.remove_waiter(key).into_iter().collect(),
                 false,
             ),
-            HelpEvent::Prefetch(ack) => {
-                self.schedule.prefetch(cx.world_mut());
-                if ack.send(()).is_err() {
-                    log::trace!("Help prefetch timer already stopped");
-                }
-                (Vec::new(), true)
-            },
+        };
+        self.admit(cx, ready, prefetch);
+    }
+
+    fn admit(&mut self, cx: &mut EventContext<'_, Oak>, mut ready: Vec<Waiter>, prefetch: bool) {
+        let Some(workers) = &self.workers else {
+            return;
         };
         let client = cx.work_done_progress().then_some(cx.client);
         ready.extend(

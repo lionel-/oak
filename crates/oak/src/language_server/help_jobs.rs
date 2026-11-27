@@ -59,7 +59,6 @@ const MAX_WAITERS: usize = 256;
 const MAX_DEMAND: usize = 128;
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_ATTEMPTS: u8 = 2;
-const PREFETCH_INTERVAL: Duration = Duration::from_millis(400);
 const PROGRESS_DELAY: Duration = Duration::from_millis(500);
 const PROGRESS_CREATE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -68,7 +67,6 @@ pub(super) enum HelpEvent {
     Demand(Box<QueuedJob>, Option<Box<Waiter>>, Instant),
     Finished(HelpJobId, bool),
     Timeout(ReplyKey),
-    Prefetch(oneshot::Sender<()>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,6 +111,18 @@ impl QueuedJob {
                     .map(PathBuf::as_path))
             }) &&
             selected_package(world, self.environment, self.job.package().name()) == self.selected
+    }
+
+    fn is_current_prefetch(&self, world: &WorldState) -> bool {
+        // A render may finish while the refresh for an editor change is deferred.
+        self.is_current(world) &&
+            world.open_file(&self.path).is_ok_and(|open| {
+                let db = world.db();
+                open.file()
+                    .attached_packages_anywhere(db)
+                    .iter()
+                    .any(|name| name.text(db).as_str() == self.job.package().name())
+            })
     }
 }
 
@@ -340,7 +350,7 @@ impl HelpSchedule {
                     let id = queued.job.id();
                     if self.running.contains_key(&id) ||
                         !self.can_attempt(&id, &queued.job, false) ||
-                        !queued.is_current(world) ||
+                        !queued.is_current_prefetch(world) ||
                         workers.cache.get(queued.job.package()).is_some()
                     {
                         continue;
@@ -489,36 +499,16 @@ impl HelpWorkers {
         events: &UnboundedSender<Event<Oak>>,
         stopping: watch::Receiver<bool>,
     ) {
-        let events = events.downgrade();
         if self
             .connection
             .set(Connection {
-                events: events.clone(),
-                stopping: stopping.clone(),
+                events: events.downgrade(),
+                stopping,
             })
             .is_err()
         {
             log::warn!("Help workers already connected");
-            return;
         }
-        self.spawn(async move {
-            // The shared loop doesn't notify hosts of opens, closes or library
-            // resolution. Reconcile at most once per interval, only if the
-            // revision changed. The acknowledgement prevents a tick backlog.
-            let prefetch = async {
-                loop {
-                    tokio::time::sleep(PREFETCH_INTERVAL).await;
-                    let (ack, done) = oneshot::channel();
-                    if !post(&events, HelpEvent::Prefetch(ack)) {
-                        break;
-                    }
-                    if done.await.is_err() {
-                        break;
-                    }
-                }
-            };
-            tokio::select! { biased; _ = wait_until_stopping(stopping) => {}, _ = prefetch => {} }
-        });
     }
 
     pub(super) async fn shutdown(&self) {
@@ -616,10 +606,10 @@ impl HelpWorkers {
     }
 }
 
-fn post(events: &WeakUnboundedSender<Event<Oak>>, event: HelpEvent) -> bool {
-    events
-        .upgrade()
-        .is_some_and(|events| events.send(Event::Host(event)).is_ok())
+fn post(events: &WeakUnboundedSender<Event<Oak>>, event: HelpEvent) {
+    if let Some(events) = events.upgrade() {
+        let _ = events.send(Event::Host(event));
+    }
 }
 
 #[cfg(test)]

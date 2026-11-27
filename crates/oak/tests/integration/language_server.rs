@@ -689,14 +689,45 @@ mod with_r {
     }
 
     #[test]
-    fn test_stdio_help_prefetch_reports_progress_without_help_requests() {
+    fn test_stdio_help_prefetch_after_library_resolution_without_help_requests() {
         let r = which::which("R").unwrap();
         let dir = tempfile::tempdir().unwrap();
         let backend = GatedR::new(dir.path(), &r);
         let (uri, root) = help_project(dir.path(), &r, "a", "1.0.0");
+        let project = dir.path().join("project-a");
+        let profile = project.join(".Rprofile");
+        let libs = std::fs::read_to_string(&profile).unwrap();
+        std::fs::write(
+            profile,
+            format!(
+                "writeLines('ready', 'resolving')\n\
+                 for (i in seq_len(400L)) {{\n\
+                     if (file.exists('resolve')) break\n\
+                     Sys.sleep(0.025)\n\
+                 }}\n\
+                 stopifnot(file.exists('resolve'))\n{libs}"
+            ),
+        )
+        .unwrap();
         let mut server = backend.start(true);
         initialize_help(&mut server, &[root]);
         open_help(&mut server, &uri, "library(fixpkg)\n");
+
+        // The server processes the open while R is still discovering libraries.
+        server.request(
+            "textDocument/documentSymbol",
+            json!({"textDocument":{"uri":uri}}),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !project.join("resolving").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "Library resolution did not start"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(backend.starts("a"), 0);
+        std::fs::write(project.join("resolve"), "").unwrap();
 
         backend.wait_for_start(&mut server, "a");
         let token = progress_token(&mut server, "begin", None);
