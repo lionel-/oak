@@ -8,6 +8,8 @@ use rustc_hash::FxHashSet;
 
 use crate::diagnostic::Diagnostic;
 use crate::diagnostic::DiagnosticKind;
+use crate::file_imports::CollationView;
+use crate::file_imports::ContextLookupsAt;
 use crate::file_imports::ImportLayer;
 use crate::file_resolve::resolve_import_layer;
 use crate::imports::resolve_effect;
@@ -29,17 +31,20 @@ use crate::Name;
 /// We report this ambiguity with a diagnostic.
 ///
 /// A call is ambiguous when any sourcing context resolves it to an effect
-/// different from [`File::standalone_imports()`]. A callee consulted for its
-/// value, such as `c()` in `source(c("helpers.R"))`, is ambiguous when the
-/// contexts disagree on its value handler.
+/// different from the file's own context. Both are taken at the call's
+/// position (see [`ContextLookupsAt`]), so a top-level call doesn't see
+/// collation files that load after it, while a function body does. A callee
+/// consulted for its value, such as `c()` in `source(c("helpers.R"))`, is
+/// ambiguous when the contexts disagree on its value handler.
 pub(crate) fn inherited_shadow_diagnostics(db: &dyn Db, file: File) -> Vec<Diagnostic> {
-    let contexts = file.inherited_imports_by_sourcing_file(db);
-    if contexts.is_empty() {
+    if file
+        .inherited_layers(db, CollationView::Deferred)
+        .is_empty()
+    {
         return Vec::new();
     }
 
-    let standalone = file.standalone_imports(db);
-
+    let mut lookups_at = ContextLookupsAt::new(file);
     let mut reported = FxHashSet::default();
     let mut diagnostics = Vec::new();
 
@@ -69,9 +74,15 @@ pub(crate) fn inherited_shadow_diagnostics(db: &dyn Db, file: File) -> Vec<Diagn
             continue;
         }
 
-        let standalone_effect = resolve_usage(db, &standalone, callee, usage);
-        let clauses =
-            sourcing_context_conflict_clauses(db, &contexts, standalone_effect, name, usage);
+        let lookups = lookups_at.at(db, dependency.range().start());
+        let standalone_effect = resolve_usage(db, &lookups.own, callee, usage);
+        let clauses = sourcing_context_conflict_clauses(
+            db,
+            &lookups.sourcing,
+            standalone_effect,
+            name,
+            usage,
+        );
         if clauses.is_empty() {
             continue;
         }
@@ -89,7 +100,7 @@ pub(crate) fn inherited_shadow_diagnostics(db: &dyn Db, file: File) -> Vec<Diagn
             format!(
                 "{summary}\nIt resolves through {alone} when the file is sourced on its own, \
                  {clauses}.",
-                alone = describe_resolution(db, &standalone, name),
+                alone = describe_resolution(db, &lookups.own, name),
                 clauses = join_clauses(&clauses),
             ),
             dependency.range(),

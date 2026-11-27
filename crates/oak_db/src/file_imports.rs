@@ -11,6 +11,7 @@ use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::SemanticCall;
 use oak_semantic::semantic_index::SemanticCallKind;
 use oak_semantic::semantic_index::SemanticIndex;
+use rustc_hash::FxHashMap;
 
 use crate::directory::files_in_directory;
 use crate::load_context::load_context;
@@ -262,24 +263,6 @@ impl FileLoadLayers {
             self.tail,
         )
         .collect()
-    }
-
-    /// The file's own context in the shape of its sourcing contexts: the
-    /// file's own attaches walked after its tail alone and ranked above the
-    /// whole of [`Self::attaches()`], visible file-wide. A comparison with
-    /// the sourcing contexts then differs only by what the sourcing files
-    /// contribute.
-    ///
-    /// [`Self::lookup_order()`] is R's order for a function body, where later
-    /// collation files outrank the file's own top-level attaches, but not
-    /// for a top-level call, and a file-wide comparison can't tell them
-    /// apart.
-    fn sourcing_shaped_lookup_order(
-        &self,
-        db: &dyn SourceDb,
-        own: &OwnAttaches,
-    ) -> Vec<ImportLayer> {
-        self.flattened_lookup_order(db, &[], own)
     }
 
     /// The file's own context and its sourcing contexts `sites`, flattened
@@ -704,6 +687,45 @@ impl<'a> ImportView<'a> {
     }
 }
 
+/// A file's own context and each of its sourcing contexts in lookup order,
+/// as seen from one position. Comparing a call's resolution across them finds
+/// calls whose effect depends on how the file runs.
+pub(crate) struct ContextLookups {
+    pub own: Vec<ImportLayer>,
+    /// One entry per sourcing file and search-path tail it runs under.
+    pub sourcing: Vec<(File, Vec<ImportLayer>)>,
+}
+
+/// [`ContextLookups`] for positions in one file, memoized by what decides
+/// them: the collation view and the own attaches the position sees. Calls in
+/// one scope share both, and each computation runs one attach walk per
+/// context.
+pub(crate) struct ContextLookupsAt<'db> {
+    file: File,
+    entries: FxHashMap<(CollationView, Vec<&'db str>, Vec<&'db str>), ContextLookups>,
+}
+
+impl<'db> ContextLookupsAt<'db> {
+    pub(crate) fn new(file: File) -> Self {
+        Self {
+            file,
+            entries: FxHashMap::default(),
+        }
+    }
+
+    /// A call at `offset` sees what [`File::imports_at()`] sees, but with the
+    /// own and sourcing contexts kept apart.
+    pub(crate) fn at(&mut self, db: &'db dyn Db, offset: TextSize) -> &ContextLookups {
+        let file = self.file;
+        let view = ImportView::at(db, file, &offset);
+        let own = file.own_attaches(db, view.attaches);
+        let key = (view.collation, own.top_level.clone(), own.in_bodies.clone());
+        self.entries
+            .entry(key)
+            .or_insert_with(|| file.context_lookups(db, view.collation, &own))
+    }
+}
+
 #[salsa::tracked]
 impl File {
     /// Every import layer this file could see, in R's lookup (LIFO) priority
@@ -874,29 +896,6 @@ impl File {
             .collect()
     }
 
-    /// Returns one import chain for each inherited sourcing context, paired with
-    /// its direct sourcing file. A sourcing file run under several search-path
-    /// tails yields one chain per tail. It excludes this file's own context
-    /// because callers compare each inherited chain with
-    /// [`File::standalone_imports()`].
-    ///
-    /// Not tracked. [`File::diagnostics()`] already reads the `no_eq` semantic
-    /// index, so this query cannot add a tracked cache boundary.
-    pub(crate) fn inherited_imports_by_sourcing_file(
-        self,
-        db: &dyn Db,
-    ) -> Vec<(File, Vec<ImportLayer>)> {
-        let own = self.own_attaches(db, AttachView::Anywhere);
-        self.inherited_layers(db, CollationView::Deferred)
-            .iter()
-            .flat_map(|site| {
-                site.lookup_orders(db, &own)
-                    .into_iter()
-                    .map(|layers| (site.file, layers))
-            })
-            .collect()
-    }
-
     /// The layers `self` inherits from each file that sources it, one entry per
     /// file in `self.sourced_by(db)`, each recursively including what that file
     /// itself inherits. That recursion is what makes inheritance transitive
@@ -922,14 +921,28 @@ impl File {
             .collect()
     }
 
-    /// The file's own deferred context in the shape of its sourcing contexts
-    /// (see [`File::inherited_imports_by_sourcing_file()`] and
-    /// [`FileLoadLayers::sourcing_shaped_lookup_order()`]), with every own
-    /// attach visible.
-    pub(crate) fn standalone_imports(self, db: &dyn Db) -> Vec<ImportLayer> {
-        let own = self.own_attaches(db, AttachView::Anywhere);
-        self.cross_file_layers(db, CollationView::Deferred)
-            .sourcing_shaped_lookup_order(db, &own)
+    /// The file's own context and each sourcing context, both as seen by a
+    /// call in the view `collation` that sees the `own` attaches.
+    fn context_lookups(
+        self,
+        db: &dyn Db,
+        collation: CollationView,
+        own: &OwnAttaches,
+    ) -> ContextLookups {
+        let own_lookup = self.cross_file_layers(db, collation).lookup_order(db, own);
+        let sourcing = self
+            .inherited_layers(db, collation)
+            .iter()
+            .flat_map(|site| {
+                site.lookup_orders(db, own)
+                    .into_iter()
+                    .map(|layers| (site.file, layers))
+            })
+            .collect();
+        ContextLookups {
+            own: own_lookup,
+            sourcing,
+        }
     }
 
     /// The `library()` and `require()` calls visible to `view`, in call

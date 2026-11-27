@@ -487,10 +487,40 @@ fn test_diagnostic_inherited_attach_shadows_a_callee() {
 fn test_diagnostic_no_inherited_shadow_when_neither_binding_is_effectful() {
     // `zzz-shadow.R` (autoloaded alongside `helpers.R` by the Shiny app) and
     // `main.R` both bind `library` to a plain function, so either winner leaves
-    // the call equally non-NSE.
+    // the call equally non-NSE. The call is in a function body, which runs
+    // after `zzz-shadow.R` has loaded.
     //
     // The shadow must be a successor. A predecessor prevents `library(dplyr)`
     // from reaching `semantic_calls()` during the eager scan.
+    let mut db = TestDb::new();
+    install_package_binding(&mut db, "base", &["source", "library"]);
+    install_package_binding(&mut db, "dplyr", &[]);
+    let root = workspace_root(&db, "w");
+    let app = new_file(&db, "w/app.R", "shinyApp(ui, server)\n");
+    let main = new_file(
+        &db,
+        "w/main.R",
+        "library <- identity\nsource(\"R/helpers.R\")\n",
+    );
+    let helpers_source = "f <- function() library(dplyr)\n";
+    let helpers = new_file(&db, "w/R/helpers.R", helpers_source);
+    let shadow = new_file(&db, "w/R/zzz-shadow.R", "library <- function(...) NULL\n");
+    root.set_scripts(&mut db)
+        .to(vec![app, main, helpers, shadow]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+
+    insta::assert_snapshot!(render(
+        "w/R/helpers.R",
+        helpers_source,
+        helpers.diagnostics(&db)
+    ));
+}
+
+#[test]
+fn test_diagnostic_inherited_shadow_at_top_level_before_a_later_siblings_binding() {
+    // As above, but the call is at top level. Run by the Shiny app, it runs
+    // before `zzz-shadow.R` and attaches `dplyr` through base's `library()`.
+    // Sourced by `main.R`, it calls `identity()`.
     let mut db = TestDb::new();
     install_package_binding(&mut db, "base", &["source", "library"]);
     install_package_binding(&mut db, "dplyr", &[]);
@@ -683,15 +713,16 @@ fn test_diagnostic_inherited_shadow_names_every_differing_context() {
 
 #[test]
 fn test_diagnostic_inherited_shadow_when_only_the_standalone_view_binds() {
-    // Standalone `helpers.R` resolves `library` through its Shiny-autoloaded
-    // `R/` sibling. The `main.R` source-site context excludes that sibling and
-    // reaches base's builtin without a scanned base root.
+    // In a function body, standalone `helpers.R` resolves `library` through
+    // its Shiny-autoloaded `R/` sibling. The `main.R` source-site context
+    // excludes that sibling and reaches base's builtin without a scanned base
+    // root.
     let mut db = TestDb::new();
     install_package_binding(&mut db, "dplyr", &[]);
     let root = workspace_root(&db, "w");
     let app = new_file(&db, "w/app.R", "shinyApp(ui, server)\n");
     let main = new_file(&db, "w/main.R", "source(\"R/helpers.R\")\n");
-    let helpers_source = "library(dplyr)\n";
+    let helpers_source = "f <- function() library(dplyr)\n";
     let helpers = new_file(&db, "w/R/helpers.R", helpers_source);
     let shadow = new_file(&db, "w/R/zzz-shadow.R", "library <- function(...) NULL\n");
     root.set_scripts(&mut db)
@@ -707,9 +738,9 @@ fn test_diagnostic_inherited_shadow_when_only_the_standalone_view_binds() {
 
 #[test]
 fn test_diagnostic_inherited_shadow_for_a_loader_only_sibling_attach() {
-    // Standalone `helpers.R` sees `shadowr` through `loadSupport()` and its `R/`
-    // sibling. The `run.R` context excludes that sibling and falls through to
-    // base.
+    // In a function body, standalone `helpers.R` sees `shadowr` through
+    // `loadSupport()` and its `R/` sibling. The `run.R` context excludes that
+    // sibling and falls through to base.
     let mut db = TestDb::new();
     install_package_binding(&mut db, "base", &["source", "library"]);
     install_package_binding(&mut db, "shadowr", &["library"]);
@@ -717,7 +748,7 @@ fn test_diagnostic_inherited_shadow_for_a_loader_only_sibling_attach() {
     let root = workspace_root(&db, "w");
     let app = new_file(&db, "w/app.R", "shinyApp(ui, server)\n");
     let run = new_file(&db, "w/run.R", "source(\"R/helpers.R\")\n");
-    let helpers_source = "library(dplyr)\n";
+    let helpers_source = "f <- function() library(dplyr)\n";
     let helpers = new_file(&db, "w/R/helpers.R", helpers_source);
     let zzz = new_file(&db, "w/R/zzz.R", "library(shadowr)\n");
     root.set_scripts(&mut db).to(vec![app, run, helpers, zzz]);
@@ -728,6 +759,25 @@ fn test_diagnostic_inherited_shadow_for_a_loader_only_sibling_attach() {
         helpers_source,
         helpers.diagnostics(&db)
     ));
+}
+
+#[test]
+fn test_diagnostic_no_inherited_shadow_at_top_level_before_a_later_siblings_binding() {
+    // A top-level call runs before the Shiny app loads `zzz-shadow.R`, so it
+    // reaches base's `library()` in both contexts.
+    let mut db = TestDb::new();
+    install_package_binding(&mut db, "base", &["source", "library"]);
+    install_package_binding(&mut db, "dplyr", &[]);
+    let root = workspace_root(&db, "w");
+    let app = new_file(&db, "w/app.R", "shinyApp(ui, server)\n");
+    let main = new_file(&db, "w/main.R", "source(\"R/helpers.R\")\n");
+    let helpers = new_file(&db, "w/R/helpers.R", "library(dplyr)\n");
+    let shadow = new_file(&db, "w/R/zzz-shadow.R", "library <- function(...) NULL\n");
+    root.set_scripts(&mut db)
+        .to(vec![app, main, helpers, shadow]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+
+    assert_eq!(helpers.diagnostics(&db), &Vec::new());
 }
 
 #[test]

@@ -1,10 +1,11 @@
 ---
 source: crates/oak_db/src/tests/file_diagnostics.rs
+assertion_line: 732
 expression: "render(\"w/R/helpers.R\", helpers_source, helpers.diagnostics(&db))"
 ---
 info[inherited-shadow]: This `library` call has an ambiguous effect.
                         It resolves through a binding in `zzz-shadow.R` when the file is sourced on its own, and to package `base` when sourced by `main.R`.
- --> w/R/helpers.R:1:1
+ --> w/R/helpers.R:1:17
   |
-1 | library(dplyr)
-  | ^^^^^^^^^^^^^^
+1 | f <- function() library(dplyr)
+  |                 ^^^^^^^^^^^^^^
