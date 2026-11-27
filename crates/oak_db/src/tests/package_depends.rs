@@ -628,17 +628,19 @@ fn resolved_in_earlier_file(paths: [&str; 2], a: &str, b: &str) -> Vec<String> {
 
 #[test]
 fn test_top_level_attach_repeated_by_a_later_file_keeps_its_position() {
-    // The first `library(p)` in `a.R` puts `p` above `q` in lookup
-    // priority. `b.R`'s repeat leaves that position unchanged.
+    // `b.R`'s repeat of `a.R`'s `library(p)` leaves `p` where `a.R` put it.
+    // At top level, `p` is attached after `q`. In a function body, later
+    // files outrank `a.R`'s top level, so promoting `p` to `b.R`'s position
+    // would put it above `q`, which `a.R` attached after `p`.
     for paths in [R_FILES, HELPER_FILES] {
         let top_level = "library(q)\nlibrary(p)\n|f()\n";
         assert_eq!(
             resolved_in_earlier_file(paths, top_level, "library(p)\n"),
             vec!["p"]
         );
-        let body = "library(q)\nlibrary(p)\ng <- function() |f()\n";
+        let body = "library(p)\nlibrary(q)\ng <- function() |f()\n";
         assert_eq!(resolved_in_earlier_file(paths, body, "library(p)\n"), vec![
-            "p"
+            "q"
         ]);
     }
 }
@@ -855,10 +857,81 @@ fn test_later_files_unresolved_attach_leaves_the_deferred_band_incomplete() {
 
     assert!(files[0]
         .cross_file_layers(&db, CollationView::Eager)
-        .attaches_complete());
+        .attaches()
+        .is_complete());
     assert!(!files[0]
         .cross_file_layers(&db, CollationView::Deferred)
-        .attaches_complete());
+        .attaches()
+        .is_complete());
+}
+
+/// Whether the band `file` inherits from each file that sources it is
+/// complete, per [`CollationView`].
+fn inherited_complete(db: &TestDb, file: File) -> [Vec<bool>; 2] {
+    [CollationView::Eager, CollationView::Deferred].map(|view| {
+        file.inherited_layers(db, view)
+            .iter()
+            .map(|site| site.layers.attaches.is_complete())
+            .collect()
+    })
+}
+
+#[test]
+fn test_sourcing_files_unresolved_attach_leaves_the_inherited_band_incomplete() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &P_AND_Q);
+    let files = workspace_scripts(&mut db, &[
+        ("main.R", "library(ghost)\nsource(\"h.R\")\n"),
+        ("h.R", ""),
+    ]);
+    assert_eq!(inherited_complete(&db, files[1]), [vec![false], vec![
+        false
+    ]]);
+
+    let files = workspace_scripts(&mut db, &[
+        ("main.R", "library(p)\nsource(\"h.R\")\n"),
+        ("h.R", ""),
+    ]);
+    assert_eq!(inherited_complete(&db, files[1]), [vec![true], vec![true]]);
+}
+
+#[test]
+fn test_grandparents_unresolved_attach_leaves_the_inherited_band_incomplete() {
+    // `mid.R` attaches nothing itself, so only the band it inherits from
+    // `main.R` carries the gap to `leaf.R`.
+    let mut db = TestDb::new();
+    install_library(&mut db, &P_AND_Q);
+    let files = workspace_scripts(&mut db, &[
+        ("main.R", "library(ghost)\nsource(\"mid.R\")\n"),
+        ("mid.R", "source(\"leaf.R\")\n"),
+        ("leaf.R", ""),
+    ]);
+    assert_eq!(inherited_complete(&db, files[2]), [vec![false], vec![
+        false
+    ]]);
+
+    let files = workspace_scripts(&mut db, &[
+        ("main.R", "library(p)\nsource(\"mid.R\")\n"),
+        ("mid.R", "source(\"leaf.R\")\n"),
+        ("leaf.R", ""),
+    ]);
+    assert_eq!(inherited_complete(&db, files[2]), [vec![true], vec![true]]);
+}
+
+#[test]
+fn test_sourcing_files_later_collation_gap_leaves_the_inherited_band_incomplete() {
+    // Only `a.R`'s deferred context includes `b.R`, whose `ghost` is not
+    // installed.
+    let mut db = TestDb::new();
+    install_library(&mut db, &P_AND_Q);
+    let files = workspace_package(&mut db, "", &[
+        ("R/a.R", "source(\"pkg/inst/h.R\")\n"),
+        ("R/b.R", "library(ghost)\n"),
+        ("inst/h.R", ""),
+    ]);
+    let h = files[2];
+    assert_eq!(h.sourced_by(&db), &vec![files[0]]);
+    assert_eq!(inherited_complete(&db, h), [vec![true], vec![false]]);
 }
 
 #[test]
@@ -880,7 +953,7 @@ fn test_cycle_recovery_seeds_own_attaches_with_the_loader_only() {
     let b = files[1];
 
     let layers = b.cross_file_layers(&db, CollationView::Eager);
-    assert!(layers.layers.recovered_source_cycle);
+    assert!(layers.recovered_source_cycle());
     let names = ["q", "p", "r"].map(String::from);
     let own = OwnAttaches::from_builder(b, &names);
     let packages: Vec<ImportLayer> = layers

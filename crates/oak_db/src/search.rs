@@ -138,7 +138,7 @@ impl AttachWalk {
 /// Meta-package members come below the meta-package, although R attaches them
 /// from its `.onAttach()`, after the meta-package. Callers walk each band of
 /// the lookup order separately. In a file's own load context,
-/// [`crate::file_imports::FileLoadLayers::own_attach_walks()`] seeds the
+/// [`crate::file_imports::FileLoadLayers::loader_lookup_order()`] seeds the
 /// top-level, later-files and function-body walks in runtime order. Each seed
 /// includes the tail, loader, earlier files and preceding walks' packages.
 /// Sourcing contexts seed the walk over own attaches with only the sourced

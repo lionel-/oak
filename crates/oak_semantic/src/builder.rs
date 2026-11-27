@@ -162,6 +162,12 @@ struct ScanState {
     // `if (cond) { library(shiny); f <- function() reactive({ ... }) }`. Empty
     // for the file scope and for any unit defined outside a branch.
     attached_inherited: Vec<String>,
+    // Length of `attached_so_far` when the current scan unit started, set by
+    // `begin_scan()` and for each deferred body. A function body is scanned
+    // after its enclosing unit's whole scan, so entries below this mark
+    // include attaches the enclosing body makes after the function is
+    // defined or called. Entries above it are the current unit's own.
+    attach_entry: usize,
     // Every package attached on any eager path, paired with the attaching
     // call's range, in attach order. Unlike `attached_so_far`, this is never
     // dropped or truncated at a branch or loop join. Used to probe whether an
@@ -244,6 +250,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 attached_so_far: FlowAttaches::default(),
                 attach_effect_ends: FxHashMap::default(),
                 attached_inherited: Vec::new(),
+                attach_entry: 0,
                 attached_anywhere: Vec::new(),
                 open_scopes: Vec::new(),
                 deferred_bodies: Vec::new(),

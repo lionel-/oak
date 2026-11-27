@@ -3375,6 +3375,40 @@ if (cond) {
 }
 
 #[test]
+fn test_attach_order_ambiguity_ignores_enclosing_attaches_after_the_call() {
+    // `g()` attaches MASS only after `h()` has run, so the arms disagree when
+    // `h()` runs. `h()`'s body is scanned after `g()`'s whole body, which
+    // must not count as attached on entry.
+    let index = index_with_base(
+        "\
+g <- function() {
+    h <- function() {
+        if (c) {
+            library(MASS)
+            library(dplyr)
+        } else {
+            library(dplyr)
+            library(MASS)
+        }
+    }
+    result <- h()
+    library(MASS)
+    result
+}
+",
+    );
+
+    let diagnostics = index.diagnostics();
+    assert_eq!(diagnostics.len(), 1);
+    match &diagnostics[0] {
+        SemanticDiagnostic::AmbiguousAttachOrder { packages, .. } => {
+            assert_eq!(packages, &vec!["dplyr".to_string(), "MASS".to_string()]);
+        },
+        other => panic!("unexpected diagnostic: {other:?}"),
+    }
+}
+
+#[test]
 fn test_attach_order_ambiguity_sees_an_attach_rejoined_by_a_nested_if() {
     // cli reaches the outer join on the inner `if`'s `else` call, so it competes
     // with rlang there as if it had been attached directly in the arm.

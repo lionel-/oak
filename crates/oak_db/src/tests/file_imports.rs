@@ -1165,7 +1165,7 @@ fn test_cold_entry_to_cross_file_layers_recovers() {
         .filter(|layer| matches!(layer, ImportLayer::File(_)))
         .collect();
     assert_eq!(shape(&db, &loaded_files), vec!["File(a.R)".to_string()]);
-    assert_eq!(shape(&db, &layers.layers.attaches), Vec::<String>::new());
+    assert_eq!(shape(&db, layers.attaches().layers()), Vec::<String>::new());
 
     let diagnostics = files[1].diagnostics(&db);
     assert_eq!(diagnostics.len(), 1);

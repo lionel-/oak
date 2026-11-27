@@ -63,6 +63,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// the formals instead.
     pub(super) fn begin_scan(&mut self) {
         let range = self.scopes[self.current_scope].range;
+        self.scan.attach_entry = self.scan.attached_so_far.len();
 
         match self.scan.body_scans.get(&range) {
             // The file scope has no entry: nothing is inherited, so start clean.
@@ -338,6 +339,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Compare only packages attached on every path through both arms. A package
     /// attached conditionally within an arm may still reorder another on some path,
     /// but this join cannot distinguish that from exclusive sibling arms.
+    ///
+    /// Packages attached by the session's default search path, the loader or
+    /// earlier files are not known here, so arms that agree only because one
+    /// of those packages is already attached are still flagged.
     /// TODO(diagnostics): Resolution should detect and lint a use outside the
     /// package's effect region.
     fn record_attach_order_ambiguity(
@@ -352,14 +357,19 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
         // Packages attached on entry to the arms keep their positions when
         // `library()` repeats them, so they cannot cause an order disagreement.
-        // `attached_so_far` still holds the entry state because `join_attaches()`
-        // adds `rejoined` after this check.
+        // Those are the unit's inherited attaches and its own attaches before
+        // the `if`, which `attached_so_far` holds above `attach_entry` because
+        // `join_attaches()` adds `rejoined` after this check. Entries below
+        // `attach_entry` come from the enclosing unit's whole scan, which can
+        // run after this body.
+        let own_before_if = self
+            .scan
+            .attached_so_far
+            .packages()
+            .get(self.scan.attach_entry..)
+            .unwrap_or_default();
         let attached_on_entry = |package: &str| {
-            self.scan
-                .attached_so_far
-                .packages()
-                .iter()
-                .any(|entry| entry == package) ||
+            own_before_if.iter().any(|entry| entry == package) ||
                 self.scan
                     .attached_inherited
                     .iter()
@@ -737,6 +747,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 let old = self.scan.bound_so_far.snapshot();
                 let old_attached =
                     std::mem::replace(&mut self.scan.attached_inherited, attached_inherited);
+                let old_entry =
+                    std::mem::replace(&mut self.scan.attach_entry, self.scan.attached_so_far.len());
                 self.scan.bound_so_far.restore(bound_so_far);
 
                 self.scan.open_scopes.push(OpenScope {
@@ -749,6 +761,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.scan.open_scopes.pop();
                 self.scan.bound_so_far.restore(old);
                 self.scan.attached_inherited = old_attached;
+                self.scan.attach_entry = old_entry;
             }
         }
     }

@@ -279,8 +279,7 @@ impl<'db> SalsaImportsResolver<'db> {
         let environment = self
             .db
             .cross_file_layers(self.file, CollationView::Eager)
-            .layers
-            .tail
+            .tail()
             .environment();
         let base = environment.package_by_name(self.db.as_source_db(), "base")?;
         self.db.base_binds(base, name).then(|| String::from("base"))
