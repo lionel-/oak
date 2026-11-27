@@ -697,13 +697,12 @@ fn test_inherited_attach_sits_below_sourced_files_own_attaches() {
     // `helpers.R`'s own attach (tibble) outranks the inherited one (dplyr),
     // same as a collation predecessor's attach would.
     //
-    // Tibble appears twice because `source()` forwards a sourced file's own
-    // top-level attaches into the sourcing file's index, and that copy is
-    // indistinguishable from a `library()` written in `main.R`. The echo is
-    // unreachable under `resolve()`'s first-hit-wins search.
+    // `source()` forwards a sourced file's own top-level attaches into the
+    // sourcing file's index, so tibble also arrives among the inherited
+    // attaches, indistinguishable from a `library()` written in `main.R`.
+    // Lookup order keeps one tibble, still above dplyr.
     assert_eq!(shape(&db, helpers.imports(&db)), vec![
         "File(main.R)".to_string(),
-        "Package(tibble)".to_string(),
         "Package(tibble)".to_string(),
         "Package(dplyr)".to_string(),
     ]);
@@ -967,11 +966,12 @@ fn test_collation_attach_outranks_the_search_path_under_inheritance() {
 }
 
 #[test]
-fn test_attach_to_a_default_search_path_package_keeps_its_priority() {
-    // `stats` is already on the default search path. Removing that path by
-    // value would also remove `b.R`'s explicit attach and let `tibble` outrank it.
+fn test_attach_of_a_default_search_path_package_stays_in_the_tail() {
+    // `stats` is already on the default search path, so R's `library(stats)`
+    // leaves it there, below `tibble`. Dropping that repeat must not also drop
+    // `b.R`'s attach of `dplyr`, which nothing attached before.
     let mut db = TestDb::new();
-    install_packages(&mut db, &["base", "shiny", "stats", "tibble"]);
+    install_packages(&mut db, &["base", "dplyr", "shiny", "stats", "tibble"]);
     let root = workspace_root(&db, "ws");
     let app = File::new(
         &db,
@@ -991,7 +991,7 @@ fn test_attach_to_a_default_search_path_package_keeps_its_priority() {
         &db,
         file_path("ws/R/b.R"),
         FileRevision::zero(),
-        Some("library(stats)\n".to_string()),
+        Some("library(stats)\nlibrary(dplyr)\n".to_string()),
         None,
     );
     let main = File::new(
@@ -1007,7 +1007,7 @@ fn test_attach_to_a_default_search_path_package_keeps_its_priority() {
     assert_eq!(shape(&db, a.imports(&db)), vec![
         "File(b.R)".to_string(),
         "File(main.R)".to_string(),
-        "Package(stats)".to_string(),
+        "Package(dplyr)".to_string(),
         "Package(shiny)".to_string(),
         "Package(tibble)".to_string(),
         "Package(stats)".to_string(),

@@ -626,7 +626,6 @@ fn test_forward_source_into_collation_predecessor_does_not_cycle() {
         "File(b.R)".to_string(),
         "File(a.R)".to_string(),
         "Package(shiny)".to_string(),
-        "Package(shiny)".to_string(),
         "Package(base)".to_string(),
     ]);
     assert_eq!(shape(&db, b.imports(&db)), vec![

@@ -11,6 +11,7 @@ use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::SemanticCall;
 use oak_semantic::semantic_index::SemanticCallKind;
 use oak_semantic::semantic_index::SemanticIndex;
+use rustc_hash::FxHashSet;
 
 use crate::directory::files_in_directory;
 use crate::load_context::load_context;
@@ -154,13 +155,52 @@ impl CrossFileLayers {
             .layers(db)
             .into_iter()
             .filter(|layer| !self.enclosing.contains(layer));
-        self.enclosing
+        let attaches = own
             .iter()
+            .chain(self.attaches.iter())
             .cloned()
-            .chain(own.iter().cloned())
-            .chain(self.attaches.iter().cloned())
             .chain(tail)
+            .map(|layer| (layer, true))
+            .collect();
+        self.enclosing.iter().cloned().chain(
+            without_reattaches(attaches)
+                .into_iter()
+                .map(|(layer, _)| layer),
+        )
     }
+}
+
+/// Drop package layers that a lower attach band already put on the search
+/// path. `layers` are the attach bands in lookup order (own attaches,
+/// inherited and loader attaches, tail), each paired with whether it is
+/// certain. R's `library()` leaves a package already in `search()` where it
+/// is, so of a package's occurrences only the lowest, earliest attached, is
+/// real. Each band's [`attach_closure()`] skips packages attached within that
+/// band; this handles packages attached across bands.
+///
+/// An occurrence is dropped only when a lower one is certain. A possible
+/// attach, from a `source()` call that may not run, doesn't remove a higher
+/// certain one, since without it the higher attach is the real one.
+fn without_reattaches(layers: Vec<(ImportLayer, bool)>) -> Vec<(ImportLayer, bool)> {
+    let mut attached = FxHashSet::default();
+    let mut kept: Vec<_> = layers
+        .into_iter()
+        .rev()
+        .filter(|(layer, certain)| {
+            let ImportLayer::Package(package) = layer else {
+                return true;
+            };
+            if attached.contains(package) {
+                return false;
+            }
+            if *certain {
+                attached.insert(*package);
+            }
+            true
+        })
+        .collect();
+    kept.reverse();
+    kept
 }
 
 impl SearchPathTail {
@@ -546,6 +586,17 @@ impl File {
                 for tail in site.tails() {
                     let certain = |layer: &ImportLayer| (layer.clone(), true);
                     let direct = |layer: &ImportLayer| (layer.clone(), !call.possible);
+                    let attaches = own
+                        .iter()
+                        .map(certain)
+                        .chain(call.attaches.iter().map(direct))
+                        .chain(
+                            site.layers.attaches[site.shared_attaches..]
+                                .iter()
+                                .map(certain),
+                        )
+                        .chain(tail.layers(db).into_iter().map(|layer| (layer, true)))
+                        .collect();
                     let layers = call
                         .enclosing
                         .iter()
@@ -555,14 +606,7 @@ impl File {
                                 .iter()
                                 .map(certain),
                         )
-                        .chain(own.iter().map(certain))
-                        .chain(call.attaches.iter().map(direct))
-                        .chain(
-                            site.layers.attaches[site.shared_attaches..]
-                                .iter()
-                                .map(certain),
-                        )
-                        .chain(tail.layers(db).into_iter().map(|layer| (layer, true)))
+                        .chain(without_reattaches(attaches))
                         .collect();
                     alternatives.push((site.file, layers));
                 }
@@ -999,16 +1043,8 @@ fn loader_attach_walk(db: &dyn SourceDb, file: File, context: &LoadContext) -> A
     let attached = context.search_path.attached_names();
     let mut names: Vec<&str> = context.implicit_attaches.clone();
     if let LoadKind::Namespace(package) = context.kind {
-        // The package implies its `Depends` rather than naming them in a
-        // `library()` call, so the tail's packages are skipped here as they
-        // are for implied names inside the walk.
         let depends = package.depends(db).as_deref().unwrap_or_default();
-        names.extend(
-            depends
-                .iter()
-                .map(String::as_str)
-                .filter(|name| !attached.contains(name)),
-        );
+        names.extend(depends.iter().map(String::as_str));
     }
     let environment = context.kind.environment(db, file);
     attach_closure(db, environment, attached, names)

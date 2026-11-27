@@ -108,23 +108,22 @@ impl AttachWalk {
 ///
 /// `already_attached` names packages on the search path before the walk
 /// starts, such as the search-path tail's packages
-/// ([`crate::load_context::SearchPathKind::attached_names()`]). When one of
-/// them is an implied name, it is skipped without being resolved, so it stays
-/// where the caller placed it and never counts as unresolved. An explicit
-/// name in `names` is attached even if listed there: an explicit
-/// `library(stats)` stays in the band of its call, whereas R leaves an
-/// attached package where it is.
+/// ([`crate::load_context::SearchPathKind::attached_names()`]). A name listed
+/// there, explicit or implied, is skipped without being resolved, so it stays
+/// where the caller placed it and never counts as unresolved. R's `library()`
+/// likewise returns early for a package already in `search()`, without
+/// moving it or attaching its `Depends`.
 ///
 /// A package therefore ranks above its dependencies, a later name above an
-/// earlier one, and a dependency shared with an earlier attach keeps the
-/// earlier position. Each package appears once, which also stops `Depends`
-/// cycles.
+/// earlier one, and a package attached earlier keeps the earlier position.
+/// Each package appears once, which also stops `Depends` cycles.
 ///
-/// Two approximations remain. Meta-package members come below the
-/// meta-package, although R attaches them from its `.onAttach()`, after the
-/// meta-package. And callers walk each band of the lookup order (a file's own
-/// attaches, its collation predecessors', its loader's) separately, so a
-/// package attached in one band can appear again in another.
+/// Meta-package members come below the meta-package, although R attaches them
+/// from its `.onAttach()`, after the meta-package. Callers walk each band of
+/// the lookup order (a file's own attaches, its collation predecessors', its
+/// loader's) separately, so a package attached in one band can appear again
+/// in another; [`crate::file_imports::CrossFileLayers::lookup_order()`] keeps
+/// only the earliest attach.
 ///
 /// Gaps are reported rather than failing the walk, see [`AttachWalk`].
 pub(crate) fn attach_closure<'a>(
@@ -145,7 +144,7 @@ pub(crate) fn attach_closure<'a>(
         },
     };
     for name in names {
-        walk.attach(name, true);
+        walk.attach(name);
     }
     let mut result = walk.result;
     result.packages.reverse();
@@ -164,8 +163,8 @@ struct Walk<'a, 'b> {
 impl<'a> Walk<'a, '_> {
     /// Recursion depth is bounded by the length of a `Depends` chain because
     /// `seen` is marked before descending.
-    fn attach(&mut self, name: &'a str, explicit: bool) {
-        if !explicit && self.already_attached.contains(&name) {
+    fn attach(&mut self, name: &'a str) {
+        if self.already_attached.contains(&name) {
             return;
         }
         if !self.seen.insert(name) {
@@ -184,7 +183,7 @@ impl<'a> Walk<'a, '_> {
             },
         };
         for implied in implied_attach_names(name, depends) {
-            self.attach(implied, false);
+            self.attach(implied);
         }
         self.result.packages.push(package);
     }

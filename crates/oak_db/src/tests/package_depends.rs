@@ -513,6 +513,76 @@ fn test_depends_on_a_default_package_keeps_it_in_the_tail() {
 }
 
 #[test]
+fn test_explicit_attach_of_a_default_package_keeps_it_in_the_tail() {
+    // R's `library(stats)` returns early because `stats` is already in
+    // `search()`, so `filter` still finds `dplyr`.
+    let mut db = TestDb::new();
+    install_library(&mut db, &[
+        ("stats", "export(filter)\n", "filter <- function(x) x\n", ""),
+        ("dplyr", "export(filter)\n", "filter <- function(x) x\n", ""),
+        BASE,
+    ]);
+    let (source, offset) = cursor("library(dplyr)\nlibrary(stats)\n|filter()\n");
+    let file = workspace_script(&mut db, &source);
+
+    assert_eq!(shape(&db, &file.imports_at(&db, offset)), vec![
+        "Package(dplyr)".to_string(),
+        "Package(stats)".to_string(),
+        "Package(base)".to_string(),
+    ]);
+    assert_eq!(resolved_packages(&db, file, offset), vec!["dplyr"]);
+}
+
+#[test]
+fn test_reattach_in_the_same_file_keeps_the_first_position() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[
+        ("tibble", "export(f)\n", "f <- function() 1\n", ""),
+        ("dplyr", "export(f)\n", "f <- function() 2\n", ""),
+    ]);
+    let (source, offset) = cursor("library(tibble)\nlibrary(dplyr)\nlibrary(tibble)\n|f()\n");
+    let file = workspace_script(&mut db, &source);
+
+    assert_eq!(shape(&db, &file.imports_at(&db, offset)), vec![
+        "Package(dplyr)".to_string(),
+        "Package(tibble)".to_string(),
+    ]);
+    assert_eq!(resolved_packages(&db, file, offset), vec!["dplyr"]);
+}
+
+#[test]
+fn test_reattach_of_a_collation_predecessors_package_keeps_its_position() {
+    // `a.R` runs first and attaches `tibble`, so `b.R`'s `library(tibble)`
+    // leaves it below `dplyr`.
+    let mut db = TestDb::new();
+    install_library(&mut db, &[
+        ("tibble", "export(f)\n", "f <- function() 1\n", ""),
+        ("dplyr", "export(f)\n", "f <- function() 2\n", ""),
+    ]);
+    let (source, offset) = cursor("library(dplyr)\nlibrary(tibble)\ng <- function() |f()\n");
+    let files = workspace_package(&mut db, "", &[
+        ("R/a.R", "library(tibble)\n"),
+        ("R/b.R", &source),
+    ]);
+
+    assert_eq!(resolved_packages(&db, files[1], offset), vec!["dplyr"]);
+}
+
+#[test]
+fn test_attach_walk_skips_an_explicit_name_already_attached() {
+    // R's `library()` returns early for a package in `search()`, so neither
+    // the package nor its `Depends` are resolved again.
+    let mut db = TestDb::new();
+    let (plot_root, _) = library_package(&mut db, ("plot", "", "", "ghost"), true);
+    set_library_roots(&mut db, vec![plot_root]);
+    let environment = db.default_environment();
+
+    let walk = attach_closure(&db, environment, &["plot"], ["plot"]);
+    assert_eq!(walk.packages, Vec::<Package>::new());
+    assert_eq!(walk.unresolved, Vec::<String>::new());
+}
+
+#[test]
 fn test_testthat_depends_on_a_default_package_stays_below_testthat() {
     let mut db = TestDb::new();
     install_library(&mut db, &[

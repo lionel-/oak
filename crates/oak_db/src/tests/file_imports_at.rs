@@ -1059,3 +1059,46 @@ fn test_inherited_attaches_rank_by_source_position_across_source_calls() {
 
     assert_eq!(attaches, vec!["pkgb".to_string(), "pkga".to_string()]);
 }
+
+#[test]
+fn test_possible_inherited_attach_keeps_a_certain_own_reattach() {
+    // The `source()` call sits in a function body, which may run before
+    // `main.R`'s `library(tibble)`. Then `helpers.R`'s own attach of `tibble`
+    // is the real one, above `dplyr`, so the possible inherited `tibble`
+    // below must not remove it. `source()` also forwards `helpers.R`'s own
+    // attaches into `main.R`'s, hence the possible `dplyr`.
+    let mut db = TestDb::new();
+    install_packages(&mut db, &["dplyr", "tibble"]);
+    let root = workspace_root(&db, "w");
+    let main = make_file(
+        &mut db,
+        "w/main.R",
+        "library(tibble)\nf <- function() source(\"helpers.R\")\n",
+    );
+    let helpers_source = "library(dplyr)\nlibrary(tibble)\ntop\n";
+    let helpers = make_file(&mut db, "w/helpers.R", helpers_source);
+    root.set_scripts(&mut db).to(vec![main, helpers]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+
+    let offset = TextSize::from(helpers_source.find("top").unwrap() as u32);
+    let contexts = helpers.sourcing_alternatives_at(&db, offset);
+    let packages: Vec<Vec<(String, bool)>> = contexts
+        .into_iter()
+        .map(|(_, layers)| {
+            layers
+                .into_iter()
+                .filter_map(|(layer, certain)| match layer {
+                    ImportLayer::Package(package) => Some((package.name(&db).to_string(), certain)),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect();
+
+    assert_eq!(packages, vec![vec![
+        ("tibble".to_string(), true),
+        ("dplyr".to_string(), true),
+        ("dplyr".to_string(), false),
+        ("tibble".to_string(), false),
+    ]]);
+}
