@@ -1,9 +1,16 @@
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Output;
 use std::time::Duration;
 
 use aether_r_process::RunOptions;
+use aether_r_process::run_text;
+use aether_r_process::run_text_async;
+use anyhow::anyhow;
+use tempfile::TempDir;
 
+use crate::AliasIndex;
+use crate::HelpJob;
 use crate::InstalledPackage;
 use crate::entry::Entry;
 use crate::entry::MANIFEST_FILENAME;
@@ -16,144 +23,183 @@ pub(crate) const SCRIPT: &str = include_str!("../scripts/render.R");
 /// 2 on a fatal error.
 const STATUS_UNAVAILABLE: i32 = 10;
 
-/// Check the installed name, version and `Built` before and after R runs.
-/// If either check differs from `package`, return `Ok(false)` so the cache does
-/// not commit this entry. Also return `Ok(false)` when R would read the package
-/// from another directory than `package.dir()`, or when its library paths
-/// don't come out as `package.library()`, then `library_paths`, then its
-/// `.Library`.
-///
-/// Before publishing, checks that the manifest has an `html` or `failed` line
-/// for every stem in `stems`. A run that misses one is an error and commits
-/// nothing.
-///
-/// R writes into a staging directory beside the entry, unique to this call, and
-/// this function moves the files into `dir` after validating them. An R process
-/// that outlives a killed Oak can then only write into its own staging
-/// directory, never into an entry another process committed since. A staging
-/// directory left by a crash has no `.complete` file, so `Cache::clean()`
-/// removes it like a crashed partial entry.
-///
-/// R starts without loading any package and with only `.Library` as library
-/// path, and the script sets the library paths from its arguments before it
-/// attaches the default packages. R runs in the empty staging directory and
-/// writes its output there, also because `Rd2HTML()` first looks for
-/// `./<name>/DESCRIPTION`.
-pub(crate) fn populate(
-    r: &Path,
-    timeout: Duration,
-    package: &InstalledPackage,
-    library_paths: &[PathBuf],
-    stems: &[&str],
-    dir: &Path,
-) -> anyhow::Result<bool> {
-    if !matches_description(package)? {
-        return Ok(false);
+/// R writes to a private directory on the same filesystem as the entry.
+/// An R process that outlives Oak can write only to its own staging directory,
+/// not to another process's entry. Staging left after a crash has no `.complete`
+/// file, so the cache cleaner treats it like any crashed partial entry.
+pub(crate) struct Staging(TempDir);
+
+impl Staging {
+    pub(crate) fn new(root: &Path, package: &InstalledPackage) -> anyhow::Result<Option<Self>> {
+        if !matches_description(package)? {
+            return Ok(None);
+        }
+
+        let dir = tempfile::Builder::new()
+            .prefix(".staging-")
+            .tempdir_in(root)
+            .map_err(|err| anyhow!("Can't create staging directory: {err}"))?;
+        Ok(Some(Self(dir)))
     }
 
-    let name = package.name();
-    let version = package.version();
-
-    let root = dir
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("Cache entry '{dir}' has no parent", dir = dir.display()))?;
-    let staging = tempfile::Builder::new()
-        .prefix(".staging-")
-        .tempdir_in(root)
-        .map_err(|err| anyhow::anyhow!("Can't create staging directory: {err}"))?;
-
-    let package_dir = package.dir();
-    let package_dir = path_str(&package_dir)?;
-    let mut args = vec![name, package_dir];
-    for path in library_paths {
-        args.push(path_str(path)?);
+    pub(crate) fn run(
+        &self,
+        r: &Path,
+        timeout: Duration,
+        package: &InstalledPackage,
+        library_paths: &[PathBuf],
+    ) -> anyhow::Result<Output> {
+        let package_dir = package.dir();
+        let args = render_args(package.name(), &package_dir, library_paths)?;
+        run_text(r, SCRIPT, &self.options(timeout, &args))
     }
 
-    let output = aether_r_process::run_text(r, SCRIPT, &RunOptions {
-        working_dir: Some(staging.path()),
-        timeout: Some(timeout),
-        args: &args,
-        env: &[
-            ("R_LIBS", ""),
-            ("R_LIBS_USER", "NULL"),
-            ("R_LIBS_SITE", "NULL"),
-            ("R_DEFAULT_PACKAGES", "NULL"),
-        ],
-        ..Default::default()
-    })?;
+    pub(crate) async fn run_async(
+        &mut self,
+        r: &Path,
+        timeout: Duration,
+        job: &HelpJob,
+    ) -> anyhow::Result<Output> {
+        let package_dir = job.package().dir();
+        let args = render_args(job.package().name(), &package_dir, job.library_paths())?;
 
-    if output.status.code() == Some(STATUS_UNAVAILABLE) {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        log::warn!("Can't render help for '{name}' {version} from '{package_dir}': {stderr}");
-        return Ok(false);
+        // If the task is dropped while R may still be using staging, let the
+        // cache cleaner reclaim it later. Ark cleans up the process, but cannot
+        // keep caller-owned files alive. When awaited, it waits for cleanup on
+        // timeout before returning, so we can remove staging normally.
+        self.0.disable_cleanup(true);
+        let output = run_text_async(r, SCRIPT, &self.options(timeout, &args)).await;
+        self.0.disable_cleanup(false);
+        output
     }
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow::anyhow!(
-            "Help render failed with {status} for '{name}' {version}: {stderr}",
-            status = output.status
-        ));
-    }
-
-    if !matches_description(package)? {
-        return Ok(false);
-    }
-
-    let staged = Entry::read(staging.path().to_path_buf())?;
-
-    for (stem, status) in staged.statuses() {
-        match status {
-            Status::Html(file) => {
-                if !staged.dir().join(file).is_file() {
-                    return Err(anyhow::anyhow!(
-                        "Help render for '{name}' {version} listed missing file '{file}' for '{stem}'"
-                    ));
-                }
-            },
-            Status::Failed(message) => {
-                log::warn!("Can't render help topic '{stem}' of '{name}' {version}: {message}");
-            },
+    fn options<'a>(&'a self, timeout: Duration, args: &'a [&'a str]) -> RunOptions<'a> {
+        // Rd2HTML() first looks for ./<name>/DESCRIPTION, so run in empty staging.
+        // The script sets its library paths before attaching the default packages.
+        RunOptions {
+            working_dir: Some(self.0.path()),
+            timeout: Some(timeout),
+            args,
+            env: &[
+                ("R_LIBS", ""),
+                ("R_LIBS_USER", "NULL"),
+                ("R_LIBS_SITE", "NULL"),
+                ("R_DEFAULT_PACKAGES", "NULL"),
+            ],
+            ..Default::default()
         }
     }
 
-    check_coverage(&staged, stems)?;
+    /// Reject a changed build or incomplete render before it can be installed.
+    /// R reports an unavailable build when the package location or library
+    /// path order doesn't match what was requested.
+    pub(crate) fn validate(
+        self,
+        output: Output,
+        package: &InstalledPackage,
+        index: &AliasIndex,
+    ) -> anyhow::Result<Option<StagedHelp>> {
+        let name = package.name();
+        let version = package.version();
 
-    publish(&staged, dir)?;
+        if output.status.code() == Some(STATUS_UNAVAILABLE) {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let package_dir = package.dir();
+            log::warn!(
+                "Can't render help for '{name}' {version} from '{package_dir}': {stderr}",
+                package_dir = package_dir.display()
+            );
+            return Ok(None);
+        }
 
-    Ok(true)
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(anyhow!(
+                "Help render failed with {status} for '{name}' {version}: {stderr}",
+                status = output.status
+            ));
+        }
+
+        if !matches_description(package)? {
+            return Ok(None);
+        }
+
+        let entry = Entry::read(self.0.path().to_path_buf())?;
+        for (stem, status) in entry.statuses() {
+            match status {
+                Status::Html(file) => {
+                    if !entry.dir().join(file).is_file() {
+                        return Err(anyhow!(
+                            "Help render for '{name}' {version} listed missing file '{file}' for '{stem}'"
+                        ));
+                    }
+                },
+                Status::Failed(message) => {
+                    log::warn!("Can't render help topic '{stem}' of '{name}' {version}: {message}");
+                },
+            }
+        }
+        check_coverage(&entry, index.stems())?;
+        Ok(Some(StagedHelp {
+            staging: self,
+            entry,
+        }))
+    }
 }
 
-fn check_coverage(staged: &Entry, stems: &[&str]) -> anyhow::Result<()> {
-    let missing: Vec<&str> = stems
-        .iter()
-        .copied()
-        .filter(|stem| staged.status(stem).is_none())
-        .collect();
+/// Validated output. Owning staging keeps the files alive until publication
+/// finishes, or removes them if another writer won.
+pub(crate) struct StagedHelp {
+    staging: Staging,
+    entry: Entry,
+}
+
+impl StagedHelp {
+    /// Move the listed HTML files into the entry, then the manifest. Files the
+    /// manifest doesn't list stay behind and are removed with staging.
+    pub(crate) fn install(&self, dir: &Path) -> anyhow::Result<bool> {
+        let files = self
+            .entry
+            .statuses()
+            .filter_map(|(_, status)| match status {
+                Status::Html(file) => Some(file.as_str()),
+                Status::Failed(_) => None,
+            });
+
+        for file in files.chain(std::iter::once(MANIFEST_FILENAME)) {
+            std::fs::rename(self.staging.0.path().join(file), dir.join(file))
+                .map_err(|err| anyhow!("Can't move help file '{file}' into the cache: {err}"))?;
+        }
+        Ok(true)
+    }
+}
+
+fn render_args<'a>(
+    name: &'a str,
+    package_dir: &'a Path,
+    library_paths: &'a [PathBuf],
+) -> anyhow::Result<Vec<&'a str>> {
+    let mut args = vec![name, path_str(package_dir)?];
+    for path in library_paths {
+        args.push(path_str(path)?);
+    }
+    Ok(args)
+}
+
+/// The subprocess API accepts only UTF-8 strings for arguments and environment values.
+fn path_str(path: &Path) -> anyhow::Result<&str> {
+    path.to_str()
+        .ok_or_else(|| anyhow!("Path '{path}' isn't valid UTF-8", path = path.display()))
+}
+
+fn check_coverage<'a>(staged: &Entry, stems: impl Iterator<Item = &'a str>) -> anyhow::Result<()> {
+    let missing: Vec<&str> = stems.filter(|stem| staged.status(stem).is_none()).collect();
 
     if !missing.is_empty() {
-        return Err(anyhow::anyhow!(
+        return Err(anyhow!(
             "Help render didn't account for topics: {missing}",
             missing = missing.join(", ")
         ));
-    }
-
-    Ok(())
-}
-
-/// Move the staged HTML files into the entry directory, then the manifest.
-/// Files the manifest doesn't list stay behind and are removed with the
-/// staging directory.
-fn publish(staged: &Entry, dir: &Path) -> anyhow::Result<()> {
-    let files = staged.statuses().filter_map(|(_, status)| match status {
-        Status::Html(file) => Some(file.as_str()),
-        Status::Failed(_) => None,
-    });
-
-    for file in files.chain(std::iter::once(MANIFEST_FILENAME)) {
-        std::fs::rename(staged.dir().join(file), dir.join(file)).map_err(|err| {
-            anyhow::anyhow!("Can't move help file '{file}' into the cache: {err}")
-        })?;
     }
 
     Ok(())
@@ -165,12 +211,6 @@ fn matches_description(package: &InstalledPackage) -> anyhow::Result<bool> {
     };
     log::warn!("{mismatch}");
     Ok(false)
-}
-
-/// The subprocess API accepts only UTF-8 strings for arguments and environment values.
-fn path_str(path: &Path) -> anyhow::Result<&str> {
-    path.to_str()
-        .ok_or_else(|| anyhow::anyhow!("Path '{path}' isn't valid UTF-8", path = path.display()))
 }
 
 #[cfg(test)]
@@ -191,7 +231,7 @@ mod tests {
     #[test]
     fn test_check_coverage_requires_a_line_per_stem() {
         let (_dir, entry) = staged("html\ta\t1.html\nfailed\tb\toops\n");
-        assert!(check_coverage(&entry, &["a", "b"]).is_ok());
-        assert!(check_coverage(&entry, &["a", "c"]).is_err());
+        assert!(check_coverage(&entry, ["a", "b"].into_iter()).is_ok());
+        assert!(check_coverage(&entry, ["a", "c"].into_iter()).is_err());
     }
 }

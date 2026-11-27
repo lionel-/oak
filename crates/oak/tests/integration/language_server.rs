@@ -1,5 +1,8 @@
+use std::fs::File;
 use std::io::BufRead;
 use std::io::BufReader;
+use std::io::Read;
+use std::io::Seek;
 use std::io::Write;
 use std::path::Path;
 use std::process::Child;
@@ -19,8 +22,10 @@ use serde_json::json;
 struct Server {
     child: Child,
     stdin: ChildStdin,
+    stderr: File,
     messages: mpsc::Receiver<Value>,
     diagnostics: Vec<Value>,
+    inbox: Vec<Value>,
     next_id: i32,
 }
 
@@ -59,10 +64,13 @@ impl Server {
     }
 
     fn spawn(mut command: Command) -> Self {
+        // A subprocess can briefly outlive the server during shutdown. Keep
+        // its log off nextest's output pipe so it cannot delay EOF for the test.
+        let stderr = tempfile::tempfile().unwrap();
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(stderr.try_clone().unwrap())
             .spawn()
             .unwrap();
         let stdin = child.stdin.take().unwrap();
@@ -78,8 +86,10 @@ impl Server {
         Self {
             child,
             stdin,
+            stderr,
             messages,
             diagnostics: Vec::new(),
+            inbox: Vec::new(),
             next_id: 0,
         }
     }
@@ -91,14 +101,39 @@ impl Server {
     }
 
     fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send_request(method, params);
+        let message = self.response(id, Duration::from_secs(15));
+        assert_eq!(message.get("error"), None);
+        message["result"].clone()
+    }
+
+    fn send_request(&mut self, method: &str, params: Value) -> i32 {
         self.next_id += 1;
         self.send(json!({ "jsonrpc":"2.0", "id":self.next_id,"method":method,"params":params }));
+        self.next_id
+    }
+
+    #[track_caller]
+    fn response(&mut self, id: i32, timeout: Duration) -> Value {
+        self.wait_message(timeout, |message| {
+            message.get("method").is_none() && message["id"] == id
+        })
+    }
+
+    #[track_caller]
+    fn wait_message(&mut self, timeout: Duration, wanted: impl Fn(&Value) -> bool) -> Value {
+        let deadline = std::time::Instant::now() + timeout;
+        if let Some(index) = self.inbox.iter().position(&wanted) {
+            return self.inbox.remove(index);
+        }
         loop {
-            let message = self.receive();
-            if message.get("method").is_none() && message["id"] == self.next_id {
-                assert_eq!(message.get("error"), None);
-                return message["result"].clone();
+            let message = self.receive_with_timeout(
+                deadline.saturating_duration_since(std::time::Instant::now()),
+            );
+            if wanted(&message) {
+                return message;
             }
+            self.inbox.push(message);
         }
     }
 
@@ -115,9 +150,25 @@ impl Server {
     }
 
     fn receive(&mut self) -> Value {
-        let message = self.messages.recv_timeout(Duration::from_secs(15)).unwrap();
+        self.receive_with_timeout(Duration::from_secs(15))
+    }
+
+    #[track_caller]
+    fn receive_with_timeout(&mut self, timeout: Duration) -> Value {
+        match self.try_receive(timeout) {
+            Ok(message) => message,
+            Err(err) => panic!("Waiting for an LSP message: {err}"),
+        }
+    }
+
+    fn try_receive(&mut self, timeout: Duration) -> Result<Value, mpsc::RecvTimeoutError> {
+        let message = self.messages.recv_timeout(timeout)?;
         match message["method"].as_str() {
-            Some("client/registerCapability" | "client/unregisterCapability") => {
+            Some(
+                "client/registerCapability" |
+                "client/unregisterCapability" |
+                "window/workDoneProgress/create",
+            ) => {
                 self.send(json!({ "jsonrpc":"2.0", "id":message["id"], "result":null }));
             },
             Some("textDocument/publishDiagnostics") => {
@@ -125,7 +176,7 @@ impl Server {
             },
             _ => {},
         }
-        message
+        Ok(message)
     }
 }
 
@@ -146,6 +197,16 @@ impl Drop for Server {
         }
         if let Err(err) = self.child.wait() {
             eprintln!("Failed to wait for the language server: {err}");
+        }
+        let mut log = Vec::new();
+        match self
+            .stderr
+            .rewind()
+            .and_then(|()| self.stderr.read_to_end(&mut log))
+        {
+            Ok(_) if !log.is_empty() => eprint!("{}", String::from_utf8_lossy(&log)),
+            Ok(_) => {},
+            Err(err) => eprintln!("Failed to read the language server's stderr: {err:?}"),
         }
     }
 }
@@ -407,6 +468,428 @@ mod with_r {
         session.change(3, original);
         session.wait_for_messages(3, &[unknown, comparison]);
         session.shutdown();
+    }
+
+    #[test]
+    fn test_stdio_installed_help_two_builds() {
+        let r = which::which("R").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let backend = GatedR::new(dir.path(), &r);
+        let (a, root_a) = help_project(dir.path(), &r, "a", "1.0.0");
+        let (b, root_b) = help_project(dir.path(), &r, "b", "2.0.0");
+        let mut server = backend.start(true);
+        initialize_help(&mut server, &[root_a.clone(), root_b.clone()]);
+        open_help(
+            &mut server,
+            &a,
+            "fixpkg::fixture_fun(1)\nbefore <- function() 1\n",
+        );
+        open_help(&mut server, &b, "fixpkg::fixture_fun(1)\n");
+        let item_a = wait_for_help_item(&mut server, &a);
+        let item_b = wait_for_help_item(&mut server, &b);
+
+        let a_hover = server.send_request("textDocument/hover", help_position(&a, 10));
+        backend.wait_for_start(&mut server, "a");
+        let cancelled = server.send_request("textDocument/hover", help_position(&a, 10));
+        let resolve = server.send_request("completionItem/resolve", item_a);
+        let signature = server.send_request("textDocument/signatureHelp", help_position(&a, 20));
+        let sig = server.response(signature, Duration::from_secs(2));
+        assert_eq!(
+            sig["result"]["signatures"][0]["label"],
+            "fixpkg::fixture_fun(x)"
+        );
+        assert_eq!(
+            sig["result"]["signatures"][0]["parameters"][0].get("documentation"),
+            None
+        );
+        server
+            .send(json!({"jsonrpc":"2.0", "method":"$/cancelRequest", "params":{"id":cancelled}}));
+        assert_eq!(
+            server.response(cancelled, Duration::from_secs(2))["error"]["code"],
+            -32800
+        );
+
+        let b_hover = server.send_request("textDocument/hover", help_position(&b, 10));
+        backend.wait_for_start(&mut server, "b");
+        server.send(
+            json!({"jsonrpc":"2.0", "method":"textDocument/didChange", "params":{
+                "textDocument":{"uri":a,"version":2},
+                "contentChanges":[{"text":"fixpkg::fixture_alt(1)\nafter <- function() 1\n"}]
+            }}),
+        );
+        let symbols = server.send_request(
+            "textDocument/documentSymbol",
+            json!({"textDocument":{"uri":a}}),
+        );
+        let symbols = server.response(symbols, Duration::from_secs(2));
+        assert_eq!(symbols["result"][0]["name"], "after");
+        assert!(!server.inbox.iter().any(|message| {
+            message.get("method").is_none() &&
+                [a_hover, b_hover, resolve]
+                    .iter()
+                    .any(|id| message["id"] == *id)
+        }));
+
+        let token_a = progress_token(&mut server, "begin", None);
+        let token_b = progress_token(&mut server, "begin", None);
+        assert_ne!(token_a, token_b);
+        backend.release("a");
+        backend.release("b");
+        let deadline = Duration::from_secs(3);
+        assert_help(
+            &server.response(a_hover, deadline)["result"]["contents"],
+            "a: fixture_alt",
+        );
+        assert_help(
+            &server.response(b_hover, deadline)["result"]["contents"],
+            "b: fixture_fun",
+        );
+        assert_help(
+            &server.response(resolve, deadline)["result"]["documentation"],
+            "a: fixture_fun",
+        );
+        progress_token(&mut server, "end", Some(&token_a));
+        progress_token(&mut server, "end", Some(&token_b));
+        assert_help(
+            &server.request("completionItem/resolve", item_b.clone())["documentation"],
+            "b: fixture_fun",
+        );
+        let warm = server.request("textDocument/signatureHelp", help_position(&b, 20));
+        assert_help(
+            &warm["signatures"][0]["parameters"][0]["documentation"],
+            "Input for b.",
+        );
+        // The client may resolve an old item before library-watch events catch
+        // up with an in-place package replacement.
+        let description = dir.path().join("library-b/fixpkg/DESCRIPTION");
+        let upgraded = std::fs::read_to_string(&description)
+            .unwrap()
+            .replace("Version: 2.0.0", "Version: 2.1.0");
+        std::fs::write(description, upgraded).unwrap();
+        assert_eq!(
+            server.request("completionItem/resolve", item_b.clone()),
+            item_b
+        );
+        assert_eq!(backend.starts("a"), 1);
+        assert_eq!(backend.starts("b"), 1);
+        stop_help(server);
+
+        // Restart with a fresh in-memory scheduler but the same disk cache.
+        let mut server = backend.start(false);
+        initialize_help(&mut server, &[root_a, root_b]);
+        open_help(&mut server, &a, "fixpkg::fixture_fun(1)\n");
+        wait_for_help_item(&mut server, &a);
+        assert_help(
+            &server.request("textDocument/hover", help_position(&a, 10))["contents"],
+            "a: fixture_fun",
+        );
+        stop_help(server);
+        assert_eq!(backend.starts("a"), 1);
+    }
+
+    #[test]
+    fn test_stdio_help_render_failure_ends_progress_and_retries() {
+        let r = which::which("R").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let backend = GatedR::new(dir.path(), &r);
+        let (a, root) = help_project(dir.path(), &r, "a", "1.0.0");
+        let mut server = backend.start(true);
+        initialize_help(&mut server, &[root]);
+        open_help(&mut server, &a, "fixpkg::fixture_fun(1)\n");
+        let item = wait_for_help_item(&mut server, &a);
+        let resolve = server.send_request("completionItem/resolve", item.clone());
+        backend.wait_for_start(&mut server, "a");
+        let token = progress_token(&mut server, "begin", None);
+        std::fs::write(dir.path().join("fail-a"), "").unwrap();
+        backend.release("a");
+        assert_eq!(
+            server.response(resolve, Duration::from_secs(3))["result"],
+            item
+        );
+        progress_token(&mut server, "end", Some(&token));
+        assert_eq!(backend.starts("a"), 1);
+
+        thread::sleep(Duration::from_millis(1100));
+        let hover = server.request("textDocument/hover", help_position(&a, 10));
+        assert_eq!(
+            hover["contents"]["value"],
+            "``` r\nfixpkg::fixture_fun(x)\n```\n"
+        );
+        assert_eq!(backend.starts("a"), 2);
+        stop_help(server);
+    }
+
+    #[test]
+    fn test_stdio_help_prefetch_reports_progress_without_help_requests() {
+        let r = which::which("R").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let backend = GatedR::new(dir.path(), &r);
+        let (uri, root) = help_project(dir.path(), &r, "a", "1.0.0");
+        let mut server = backend.start(true);
+        initialize_help(&mut server, &[root]);
+        open_help(&mut server, &uri, "library(fixpkg)\n");
+
+        backend.wait_for_start(&mut server, "a");
+        let token = progress_token(&mut server, "begin", None);
+        backend.release("a");
+        progress_token(&mut server, "end", Some(&token));
+        assert_eq!(backend.starts("a"), 1);
+        stop_help(server);
+    }
+
+    #[test]
+    fn test_stdio_help_waiter_timeout_and_shutdown_drain() {
+        let r = which::which("R").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let backend = GatedR::new(dir.path(), &r);
+        let (a, root) = help_project(dir.path(), &r, "a", "1.0.0");
+        let mut server = backend.start(true);
+        initialize_help(&mut server, &[root]);
+        open_help(&mut server, &a, "fixpkg::fixture_fun(1)\nlibrary(fixpkg)\n");
+        // The attachment starts prefetch without any help request.
+        backend.wait_for_start(&mut server, "a");
+        wait_for_help_item(&mut server, &a);
+        let hover = server.send_request("textDocument/hover", help_position(&a, 10));
+        let timed_out = server.response(hover, Duration::from_secs(8));
+        assert_eq!(
+            timed_out["result"]["contents"]["value"],
+            "``` r\nfixpkg::fixture_fun(x)\n```\n"
+        );
+        assert_eq!(backend.starts("a"), 1);
+        assert_eq!(server.request("shutdown", Value::Null), Value::Null);
+        server.send(json!({"jsonrpc":"2.0", "method":"exit"}));
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(server.child.try_wait().unwrap(), None);
+        backend.release("a");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = server.child.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(backend.starts("a"), 1);
+    }
+
+    fn assert_help(doc: &Value, text: &str) {
+        assert_eq!(doc["kind"], "markdown");
+        let value = doc["value"].as_str().unwrap();
+        assert!(value.contains(text), "Expected {text:?} in help: {value:?}");
+    }
+
+    #[track_caller]
+    fn progress_token(server: &mut Server, kind: &str, token: Option<&Value>) -> Value {
+        // Ending progress can require a real R render after the gate opens.
+        let timeout = if kind == "end" { 10 } else { 2 };
+        server.wait_message(Duration::from_secs(timeout), |message| {
+            message["method"] == "$/progress" &&
+                message["params"]["value"]["kind"] == kind &&
+                token.is_none_or(|token| message["params"]["token"] == *token)
+        })["params"]["token"]
+            .clone()
+    }
+
+    fn help_position(uri: &str, character: u32) -> Value {
+        json!({"textDocument":{"uri":uri},"position":{"line":0,"character":character}})
+    }
+
+    fn initialize_help(server: &mut Server, roots: &[String]) {
+        let folders: Vec<_> = roots
+            .iter()
+            .map(|uri| json!({"uri":uri,"name":uri}))
+            .collect();
+        server.request(
+            "initialize",
+            json!({"processId":null,
+                "capabilities":{"window":{"workDoneProgress":true}}, "workspaceFolders":folders
+            }),
+        );
+        server.send(json!({"jsonrpc":"2.0", "method":"initialized", "params":{}}));
+    }
+
+    fn open_help(server: &mut Server, uri: &str, text: &str) {
+        server.send(
+            json!({"jsonrpc":"2.0", "method":"textDocument/didOpen", "params":{
+                "textDocument":{"uri":uri, "version":1, "languageId":"r", "text":text}
+            }}),
+        );
+    }
+
+    fn stop_help(mut server: Server) {
+        assert_eq!(server.request("shutdown", Value::Null), Value::Null);
+        server.send(json!({"jsonrpc":"2.0", "method":"exit"}));
+        assert!(server.child.wait().unwrap().success());
+    }
+
+    fn wait_for_help_item(server: &mut Server, uri: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(25);
+        loop {
+            let result = server.request("textDocument/completion", help_position(uri, 8));
+            if result["isIncomplete"] == false &&
+                let Some(item) = result["items"].as_array().unwrap().iter().find(|item| {
+                    item["label"] == "fixture_fun" &&
+                        item["data"]["oakHelp"].is_u64() &&
+                        item["kind"] == 3
+                })
+            {
+                return item.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Completion did not settle: {result}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn help_project(dir: &Path, r: &Path, label: &str, version: &str) -> (String, String) {
+        let project = dir.join(format!("project-{label}"));
+        let library = dir.join(format!("library-{label}"));
+        std::fs::create_dir(&library).unwrap();
+        std::fs::create_dir(&project).unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let package = source.path().join("fixpkg");
+        std::fs::create_dir_all(package.join("R")).unwrap();
+        std::fs::create_dir_all(package.join("man")).unwrap();
+        std::fs::write(package.join("DESCRIPTION"), format!("Package: fixpkg\nVersion: {version}\nTitle: Fixture\nDescription: Fixture.\nLicense: MIT\nAuthor: Oak\nMaintainer: Oak <oak@example.com>\n")).unwrap();
+        std::fs::write(
+            package.join("NAMESPACE"),
+            "export(fixture_fun, fixture_alt)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("R/fixture.R"),
+            "fixture_fun <- function(x) x\nfixture_alt <- function(x) x\n",
+        )
+        .unwrap();
+        for name in ["fixture_fun", "fixture_alt"] {
+            std::fs::write(
+                package.join(format!("man/{name}.Rd")),
+                format!(
+                    r"\name{{{name}}}
+\alias{{{name}}}
+\title{{{label}: {name}}}
+\description{{Fixture.}}
+\usage{{{name}(x)}}
+\arguments{{\item{{x}}{{Input for {label}.}}}}
+"
+                ),
+            )
+            .unwrap();
+        }
+        let output = Command::new(r)
+            .args(["CMD", "INSTALL", "--with-keep.source", "--no-test-load"])
+            .arg(format!("--library={}", library.display()))
+            .arg(&package)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::write(
+            project.join(".Rprofile"),
+            format!(".libPaths(c(\"{}\", .libPaths()))\n", library.display()),
+        )
+        .unwrap();
+        (
+            url::Url::from_file_path(project.join("script.R"))
+                .unwrap()
+                .to_string(),
+            url::Url::from_directory_path(project).unwrap().to_string(),
+        )
+    }
+
+    struct GatedR {
+        real_r: PathBuf,
+        wrapper: PathBuf,
+        dir: PathBuf,
+    }
+
+    impl GatedR {
+        fn new(dir: &Path, r: &Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let wrapper = dir.join("gated-r");
+            std::fs::write(
+                &wrapper,
+                r#"#!/bin/sh
+case "$PWD" in
+    */.staging-*)
+        case " $* " in
+            *"/library-a/fixpkg"*) label=a ;;
+            *"/library-b/fixpkg"*) label=b ;;
+            *) exit 2 ;;
+        esac
+        echo start >> "$OAK_TEST_HELP_DIR/starts-$label"
+        elapsed=0
+        while [ ! -f "$OAK_TEST_HELP_DIR/release-$label" ]; do
+            [ "$elapsed" -lt 800 ] || exit 3
+            elapsed=$((elapsed + 1))
+            sleep 0.025
+        done
+        [ ! -f "$OAK_TEST_HELP_DIR/fail-$label" ] || exit 4
+        ;;
+esac
+exec "$OAK_TEST_REAL_R" "$@"
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Self {
+                real_r: r.to_owned(),
+                wrapper,
+                dir: dir.to_owned(),
+            }
+        }
+
+        fn start(&self, enabled: bool) -> Server {
+            let mut command = oak_command();
+            command
+                .arg("--r-executable")
+                .arg(&self.wrapper)
+                .env("XDG_CACHE_HOME", self.dir.join("cache"))
+                .env("OAK_TEST_REAL_R", &self.real_r)
+                .env("OAK_TEST_HELP_DIR", &self.dir)
+                .env(
+                    "OAK_HELP_RENDERING_ENABLED",
+                    if enabled { "1" } else { "0" },
+                )
+                .env("OAK_SOURCE_FETCHING_ENABLED", "1")
+                .current_dir(&self.dir);
+            Server::spawn(command)
+        }
+
+        fn wait_for_start(&self, server: &mut Server, label: &str) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while self.starts(label) == 0 {
+                assert!(Instant::now() < deadline, "No help render for {label}");
+                match server.try_receive(Duration::from_millis(25)) {
+                    Ok(message) => server.inbox.push(message),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {},
+                    Err(err) => panic!("Language server disconnected: {err}"),
+                }
+            }
+        }
+
+        fn starts(&self, label: &str) -> usize {
+            std::fs::read_to_string(self.dir.join(format!("starts-{label}")))
+                .map_or(0, |text| text.lines().count())
+        }
+
+        fn release(&self, label: &str) {
+            std::fs::write(self.dir.join(format!("release-{label}")), "").unwrap();
+        }
+    }
+
+    impl Drop for GatedR {
+        fn drop(&mut self) {
+            // Don't strand the wrapper at the gate on an assertion failure.
+            self.release("a");
+            self.release("b");
+        }
     }
 
     struct Session {

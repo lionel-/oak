@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use aether_path::FilePath;
 use biome_rowan::TextRange;
@@ -43,7 +44,7 @@ struct FakePackage<'a> {
 /// `project/`, with a help cache in `cache/`.
 struct Fixture {
     db: OakDatabase,
-    cache: HelpCache,
+    cache: Arc<HelpCache>,
     dir: TempDir,
 }
 
@@ -61,7 +62,7 @@ impl Fixture {
         std::fs::create_dir_all(dir.path().join("project")).unwrap();
         let mut db = OakDatabase::new();
         db.set_library_paths(libraries);
-        let cache = HelpCache::open_in(dir.path().join("cache")).unwrap();
+        let cache = Arc::new(HelpCache::open_in(dir.path().join("cache")).unwrap());
         Self { db, cache, dir }
     }
 
@@ -384,8 +385,8 @@ fn test_job_id_is_the_build_not_the_location() {
     assert_ne!(here.id(), rebuilt.id());
 }
 
-#[test]
-fn test_lookup_reads_cached_html_and_failed_topics() {
+#[tokio::test]
+async fn test_lookup_reads_async_rendered_html_and_failed_topics() {
     let r = find_r();
     let dir = TempDir::new().unwrap();
     let library = dir.path().join("library");
@@ -410,7 +411,7 @@ fn test_lookup_reads_cached_html_and_failed_topics() {
 
     let job = job(fixture.cache.lookup(&fixture.db, &target, "plain").unwrap());
     let job = HelpJob::new(job.package().clone(), vec![base_library(&r)]);
-    fixture.cache.render(&r, &job).unwrap().unwrap();
+    assert!(fixture.cache.render_async(&r, &job).await.unwrap());
 
     let HelpLookup::Html(html) = fixture.cache.lookup(&fixture.db, &target, "plain").unwrap()
     else {

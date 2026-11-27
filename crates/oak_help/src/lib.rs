@@ -12,12 +12,12 @@
 //!
 //! One entry holds every topic of one package build, keyed by the build alone.
 //! A render-stage `\Sexpr` runs R code during rendering and can load the
-//! package's namespace, so the render runs with the library paths of the
-//! environment that first asks for the build, and every environment reuses the
-//! entry. Render-stage code can read the library paths directly, but in the
-//! installed packages measured, its output in a fresh R process depends on them
-//! only through whether the package's imports load and which versions load.
-//! When they don't load in that first environment, the topics that need them
+//! package's namespace, so each render uses the requesting environment's
+//! library paths. Every environment reuses the first published entry.
+//! Render-stage code can read the library paths directly, but in the installed
+//! packages measured, its output in a fresh R process depends on them only
+//! through whether the package's imports load and which versions load. If they
+//! don't load in the render that publishes the entry, the topics that need them
 //! stay [`Topic::Failed`] until the build changes or the entry is evicted.
 
 mod alias_index;
@@ -26,12 +26,16 @@ mod lookup;
 mod package;
 mod render;
 
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use oak_cache::Cache;
+use oak_cache::cache_dir;
 use oak_cache::short_hash;
+use tokio::task::spawn_blocking;
 
 pub use crate::alias_index::AliasIndex;
 use crate::entry::Entry;
@@ -59,21 +63,20 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct HelpCache {
     timeout: Duration,
     cache: Cache,
+    root: PathBuf,
 }
 
 impl HelpCache {
     pub fn open() -> anyhow::Result<Self> {
-        Ok(Self {
-            timeout: DEFAULT_TIMEOUT,
-            cache: Cache::open(&Path::new("help").join(CACHE_VERSION))?,
-        })
+        Self::open_in(cache_dir()?.join("help").join(CACHE_VERSION))
     }
 
     /// Open a [`HelpCache`] at an explicit directory instead of the shared cache.
     pub fn open_in(root: PathBuf) -> anyhow::Result<Self> {
         Ok(Self {
             timeout: DEFAULT_TIMEOUT,
-            cache: Cache::open_in(root)?,
+            cache: Cache::open_in(root.clone())?,
+            root,
         })
     }
 
@@ -101,9 +104,10 @@ impl HelpCache {
 
     /// Render and cache a package build, unless its entry already exists.
     ///
-    /// This blocks while one R process runs, limited by the timeout.
-    /// [`Cache::insert()`] can also wait for another process rendering the same
-    /// entry. Keep this work off request-handling threads.
+    /// This blocks while one R process runs, limited by the timeout, and may
+    /// wait for the entry lock at publication. Keep this work off
+    /// request-handling threads. Concurrent callers can render the same build;
+    /// each uses private staging and reuses the first entry published.
     ///
     /// `r` is the R executable used for rendering. `library_paths` are the
     /// environment's resolved library paths in search order, such as its
@@ -138,25 +142,92 @@ impl HelpCache {
             return Ok(Some(help));
         }
 
-        let dir = package.dir();
-        let index = AliasIndex::read(&dir)?;
-        if index.is_empty() {
-            log::trace!("No help topics in '{dir}'", dir = dir.display());
+        let Some(index) = read_index(package)? else {
             return Ok(None);
+        };
+        // A complete entry with an unreadable manifest is an error, not a
+        // cache miss that we can fix by rendering.
+        if let Some(dir) = self.cache.get(&key(package)) {
+            return Ok(Some(PackageHelp::new(self, Entry::read(dir)?)));
         }
-
-        let stems: Vec<&str> = index.stems().collect();
-
-        let dir = self.cache.insert(&key(package), |dir| {
-            render::populate(r, self.timeout, package, library_paths, &stems, dir)
-        })?;
-
-        let Some(dir) = dir else {
+        let Some(staging) = render::Staging::new(&self.root, package)? else {
+            return Ok(None);
+        };
+        let output = staging.run(r, self.timeout, package, library_paths)?;
+        let Some(staged) = staging.validate(output, package, &index)? else {
             return Ok(None);
         };
 
-        Ok(Some(PackageHelp::new(self, Entry::read(dir)?)))
+        Ok(self
+            .publish(package, staged)?
+            .map(|entry| PackageHelp::new(self, entry)))
     }
+
+    /// Render a job and report whether its build has a cache entry. Call
+    /// [`HelpCache::get()`] or [`HelpCache::lookup()`] to read it.
+    ///
+    /// Requires a Tokio runtime with time enabled. R runs in private staging
+    /// without the entry lock. If another writer publishes first, this job
+    /// keeps that entry and discards its own staging.
+    ///
+    /// Waiter timeouts should not cancel this future. For orderly shutdown,
+    /// stop starting jobs and await any running jobs before stopping the runtime
+    /// so R is done using staging before we remove it.
+    pub async fn render_async(self: &Arc<Self>, r: &Path, job: &HelpJob) -> anyhow::Result<bool> {
+        let cache = Arc::clone(self);
+        let package = job.package().clone();
+        let prepared = spawn_blocking(move || {
+            if cache.get(&package).is_some() {
+                return Ok(ControlFlow::Break(true));
+            }
+            let Some(index) = read_index(&package)? else {
+                return Ok(ControlFlow::Break(false));
+            };
+            let Some(staging) = render::Staging::new(&cache.root, &package)? else {
+                return Ok(ControlFlow::Break(false));
+            };
+            Ok::<_, anyhow::Error>(ControlFlow::Continue((cache, package, index, staging)))
+        })
+        .await??;
+        let (cache, package, index, mut staging) = match prepared {
+            ControlFlow::Continue(prepared) => prepared,
+            ControlFlow::Break(available) => return Ok(available),
+        };
+
+        let output = staging.run_async(r, cache.timeout, job).await;
+        spawn_blocking(move || {
+            let Some(staged) = staging.validate(output?, &package, &index)? else {
+                return Ok(cache.get(&package).is_some());
+            };
+
+            Ok(cache.publish(&package, staged)?.is_some())
+        })
+        .await?
+    }
+
+    /// Install validated output or read the winner. The render and validation
+    /// are already done, so the holder of the entry lock can finish without
+    /// waiting for R or another blocking task.
+    fn publish(
+        &self,
+        package: &InstalledPackage,
+        staged: render::StagedHelp,
+    ) -> anyhow::Result<Option<Entry>> {
+        self.cache
+            .insert(&key(package), |dir| staged.install(dir))?
+            .map(Entry::read)
+            .transpose()
+    }
+}
+
+fn read_index(package: &InstalledPackage) -> anyhow::Result<Option<AliasIndex>> {
+    let dir = package.dir();
+    let index = AliasIndex::read(&dir)?;
+    if index.is_empty() {
+        log::trace!("No help topics in '{dir}'", dir = dir.display());
+        return Ok(None);
+    }
+    Ok(Some(index))
 }
 
 /// `{name}_{version}_{hash}`, with a hash of the render script, the exact name
@@ -190,7 +261,11 @@ fn key(package: &InstalledPackage) -> String {
 mod tests {
     use std::path::PathBuf;
 
+    use tempfile::TempDir;
+
+    use crate::HelpCache;
     use crate::InstalledPackage;
+    use crate::entry::MANIFEST_FILENAME;
     use crate::key;
 
     fn package(built: &str) -> InstalledPackage {
@@ -210,6 +285,37 @@ mod tests {
             String::from(built),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_insert_reports_malformed_cached_manifest() {
+        let root = TempDir::new().unwrap();
+        let package = InstalledPackage::new(
+            root.path().join("library"),
+            String::from("fixture"),
+            String::from("1.0.0"),
+            String::from("dummy"),
+        )
+        .unwrap();
+        let help = package.dir().join("help");
+        std::fs::create_dir_all(&help).unwrap();
+        std::fs::write(help.join("AnIndex"), "plain\tplain\n").unwrap();
+        let cache = HelpCache::open_in(root.path().join("cache")).unwrap();
+        cache
+            .cache
+            .insert(&key(&package), |dir| {
+                std::fs::write(dir.join(MANIFEST_FILENAME), "malformed")?;
+                Ok(true)
+            })
+            .unwrap();
+
+        let err = cache
+            .insert(&root.path().join("no-r"), &package, &[])
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Malformed help manifest line: \"malformed\""
+        );
     }
 
     #[test]

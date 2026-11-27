@@ -4,21 +4,37 @@ use std::path::PathBuf;
 use aether_lsp_utils::proto::from_proto;
 use oak_completion::CompletionOptions;
 use oak_completion::completions;
+use oak_help::HelpCache;
 use oak_lsp::backend::LspResult;
 use oak_lsp::backend::serve;
 use oak_lsp::environments::RExecutable;
+use oak_lsp::handlers::Answer;
 use oak_lsp::handlers::DiagnosticsHost;
 use oak_lsp::handlers::EventContext;
 use oak_lsp::handlers::Handlers;
 use oak_lsp::handlers::HostProfile;
+use oak_lsp::handlers::ReplyKey;
 use oak_lsp::handlers::RequestContext;
 use oak_lsp::traits::url::UriExt;
+use stdext::env_flag_opt;
+use tokio::io::AsyncRead;
+use tokio::io::AsyncWrite;
+use tower_lsp_server::ls_types::CompletionItem;
 use tower_lsp_server::ls_types::CompletionList;
 use tower_lsp_server::ls_types::CompletionParams;
 use tower_lsp_server::ls_types::CompletionResponse;
+use tower_lsp_server::ls_types::Hover;
+use tower_lsp_server::ls_types::HoverParams;
 use tower_lsp_server::ls_types::ServerInfo;
+use tower_lsp_server::ls_types::SignatureHelp;
+use tower_lsp_server::ls_types::SignatureHelpParams;
 
+use self::help::HelpHost;
+use self::help_jobs::HelpEvent;
 use crate::find_r::find_r;
+
+mod help;
+mod help_jobs;
 
 pub(crate) fn run(configured_r: Option<PathBuf>, without_r: bool) -> anyhow::Result<()> {
     let r = match without_r {
@@ -31,18 +47,52 @@ pub(crate) fn run(configured_r: Option<PathBuf>, without_r: bool) -> anyhow::Res
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async {
-        serve(
-            tokio::io::stdin(),
-            tokio::io::stdout(),
-            Oak,
-            r,
-            |_, _| {},
-            |builder| builder,
-        )
-        .await;
-    });
+    let render_help = env_flag_opt("OAK_HELP_RENDERING_ENABLED").unwrap_or(true);
+    let help = match r.path() {
+        // Without R no environment resolves its libraries, so no installed
+        // package can be identified. Opening the cache can clean entries and
+        // wait on its lock, which would only delay the `initialize` reply.
+        None => HelpHost::default(),
+        Some(path) => match HelpCache::open() {
+            Ok(cache) => HelpHost::new(cache, render_help.then(|| path.to_path_buf())),
+            Err(err) => {
+                log::warn!("Can't open the installed-package help cache: {err:?}");
+                HelpHost::default()
+            },
+        },
+    };
+    runtime.block_on(serve_oak(
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        Oak { help },
+        r,
+    ));
     Ok(())
+}
+
+async fn serve_oak(
+    read: impl AsyncRead + Unpin,
+    write: impl AsyncWrite,
+    host: Oak,
+    r: RExecutable,
+) {
+    let workers = host.help.workers();
+    serve(
+        read,
+        write,
+        host,
+        r,
+        |events, _stopping| {
+            if let Some(workers) = &workers {
+                workers.connect(events);
+            }
+        },
+        |builder| builder,
+    )
+    .await;
+    if let Some(workers) = workers {
+        workers.shutdown().await;
+    }
 }
 
 fn chosen_r(configured_r: Option<PathBuf>) -> anyhow::Result<RExecutable> {
@@ -59,13 +109,15 @@ fn chosen_r(configured_r: Option<PathBuf>) -> anyhow::Result<RExecutable> {
     Ok(RExecutable::Found(path))
 }
 
-#[derive(Debug)]
-struct Oak;
+#[derive(Debug, Default)]
+struct Oak {
+    help: HelpHost,
+}
 
 impl Handlers for Oak {
     type Request = Infallible;
     type Response = Infallible;
-    type Event = Infallible;
+    type Event = HelpEvent;
 
     const HOST_PROFILE: HostProfile = HostProfile {
         fatal: "The Oak language server crashed. If your editor doesn't restart it, \
@@ -92,7 +144,7 @@ impl Handlers for Oak {
     fn completion(
         &self,
         params: CompletionParams,
-        cx: &RequestContext<'_, Infallible>,
+        cx: &RequestContext<'_, HelpEvent>,
     ) -> LspResult<Option<CompletionResponse>> {
         let position = params.text_document_position;
         let path = position.text_document.uri.to_document_path()?;
@@ -123,16 +175,52 @@ impl Handlers for Oak {
         let (items, retry) = completions(db, file, offset, trigger, &options).into_parts();
         Ok(Some(CompletionResponse::List(CompletionList {
             is_incomplete: retry.any(),
-            items: items.into_iter().map(|item| item.item).collect(),
+            items: items
+                .into_iter()
+                .map(|item| self.help.completion_item(item, &path, cx))
+                .collect(),
         })))
     }
 
-    fn request(&self, request: Infallible, _: &RequestContext<'_, Infallible>) -> LspResult<Infallible> {
+    fn hover(
+        &self,
+        params: HoverParams,
+        cx: &RequestContext<'_, HelpEvent>,
+    ) -> LspResult<Answer<Option<Hover>>> {
+        self.help.hover(params, cx)
+    }
+
+    fn signature_help(
+        &self,
+        params: SignatureHelpParams,
+        cx: &RequestContext<'_, HelpEvent>,
+    ) -> LspResult<Option<SignatureHelp>> {
+        self.help.signature_help(params, cx)
+    }
+
+    fn completion_resolve(
+        &self,
+        item: CompletionItem,
+        cx: &RequestContext<'_, HelpEvent>,
+    ) -> LspResult<Answer<CompletionItem>> {
+        self.help.completion_resolve(item, cx)
+    }
+
+    fn request(
+        &self,
+        request: Infallible,
+        _: &RequestContext<'_, HelpEvent>,
+    ) -> LspResult<Infallible> {
         match request {}
     }
 
-    fn event(&mut self, event: Infallible, _: &mut EventContext<'_, Self>) -> anyhow::Result<()> {
-        match event {}
+    fn event(&mut self, event: HelpEvent, cx: &mut EventContext<'_, Self>) -> anyhow::Result<()> {
+        self.help.event(event, cx);
+        Ok(())
+    }
+
+    fn pending_reply_cancelled(&mut self, reply: ReplyKey) {
+        self.help.cancel(reply);
     }
 }
 

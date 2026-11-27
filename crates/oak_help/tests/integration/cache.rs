@@ -1,10 +1,13 @@
 //! Rendering into the help cache. Tests that render need R on the `PATH`.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
+use aether_r_process::TimeoutError;
 use oak_help::AliasIndex;
 use oak_help::HelpCache;
+use oak_help::HelpJob;
 use oak_help::InstalledPackage;
 use oak_help::Topic;
 use tempfile::TempDir;
@@ -33,16 +36,21 @@ fn html(topic: Topic) -> String {
     }
 }
 
-#[test]
-fn test_render_base_covers_every_alias_stem() {
+#[tokio::test]
+async fn test_render_base_async_covers_every_alias_stem() {
     let r = find_r();
     let root = TempDir::new().unwrap();
-    let cache = HelpCache::open_in(root.path().to_path_buf()).unwrap();
+    let cache = Arc::new(HelpCache::open_in(root.path().to_path_buf()).unwrap());
 
     let library = base_library(&r);
     let base = installed_package(&library.join("base"));
+    let job = HelpJob::new(base.clone(), vec![library]);
 
-    let help = cache.insert(&r, &base, &[library]).unwrap().unwrap();
+    assert!(cache.render_async(&r, &job).await.unwrap());
+    assert!(cache.render_async(&no_r(), &job).await.unwrap());
+    assert!(staging_dirs(root.path()).is_empty());
+
+    let help = cache.get(&base).unwrap();
 
     let index = AliasIndex::read(&base.dir()).unwrap();
     for stem in index.stems() {
@@ -155,16 +163,16 @@ fn test_upgrade_renders_into_new_entry() {
 }
 
 #[cfg(unix)]
-#[test]
-fn test_description_changed_during_render_leaves_no_entry() {
+#[tokio::test]
+async fn test_description_changed_during_async_render_leaves_no_entry() {
     let r = find_r();
     let library = TempDir::new().unwrap();
     let root = TempDir::new().unwrap();
     let bin = TempDir::new().unwrap();
-    let cache = HelpCache::open_in(root.path().to_path_buf()).unwrap();
+    let cache = Arc::new(HelpCache::open_in(root.path().to_path_buf()).unwrap());
 
     let package = install_fixture(&r, library.path());
-    let paths = vec![base_library(&r)];
+    let job = HelpJob::new(package.clone(), vec![base_library(&r)]);
 
     // R produces its output, then a reinstall changes `Built` before the driver
     // publishes it
@@ -175,7 +183,7 @@ fn test_description_changed_during_render_leaves_no_entry() {
     std::fs::write(&reinstalled, contents.replace(package.built(), &rebuilt)).unwrap();
     let wrapper = r_then_copying(&r, bin.path(), &reinstalled, &description);
 
-    assert!(cache.insert(&wrapper, &package, &paths).unwrap().is_none());
+    assert!(!cache.render_async(&wrapper, &job).await.unwrap());
     assert!(cache.get(&package).is_none());
     assert!(staging_dirs(root.path()).is_empty());
 }
@@ -325,7 +333,7 @@ fn test_render_with_sandbox_in_place_of_r_library() {
     ]);
 }
 
-/// Cached render-stage output still reflects the first render's library paths.
+/// Cached render-stage output reflects the publishing render's library paths.
 #[test]
 fn test_entry_is_shared_across_library_paths() {
     let r = find_r();
@@ -404,21 +412,25 @@ fn test_render_uses_caller_library_paths_package_library_first() {
     ]);
 }
 
-#[test]
-fn test_render_timeout_leaves_no_entry() {
+#[tokio::test]
+async fn test_render_async_timeout_leaves_no_entry() {
     let r = find_r();
-    let library = TempDir::new().unwrap();
     let root = TempDir::new().unwrap();
+    let library = base_library(&r);
+    let package = installed_package(&library.join("base"));
+    let job = HelpJob::new(package.clone(), vec![library]);
 
-    let package = install_fixture(&r, library.path());
-    let paths = vec![base_library(&r)];
+    let cache = Arc::new(
+        HelpCache::open_in(root.path().to_path_buf())
+            .unwrap()
+            .with_timeout(Duration::from_millis(1)),
+    );
 
-    let cache = HelpCache::open_in(root.path().to_path_buf())
-        .unwrap()
-        .with_timeout(Duration::from_millis(1));
-
-    let err = cache.insert(&r, &package, &paths).unwrap_err();
-    assert!(format!("{err:?}").contains("timed out"));
+    let err = cache.render_async(&r, &job).await.unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<TimeoutError>().unwrap().timeout,
+        Duration::from_millis(1)
+    );
     assert!(cache.get(&package).is_none());
 
     // `taskkill` ends R asynchronously while the staging directory is its

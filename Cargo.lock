@@ -1540,15 +1540,20 @@ name = "oak"
 version = "0.1.0"
 dependencies = [
  "aether_lsp_utils",
+ "aether_path",
  "aether_r_process",
  "anyhow",
  "clap",
  "env_logger",
+ "futures-util",
  "log",
  "oak_completion",
  "oak_db",
+ "oak_help",
+ "oak_ide",
  "oak_lsp",
  "oak_scan",
+ "salsa",
  "serde_json",
  "stdext",
  "tempfile",
@@ -1661,6 +1666,7 @@ dependencies = [
  "oak_package_metadata",
  "oak_scan",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

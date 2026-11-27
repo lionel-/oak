@@ -159,8 +159,8 @@ impl HelpCache {
         Ok(HelpLookup::NotDocumented)
     }
 
-    /// Run `job` with [`HelpCache::insert()`]. This can wait for another
-    /// render or an R process, so keep it off request-handling threads.
+    /// Run `job` with [`HelpCache::insert()`]. This can wait for R or the
+    /// publication lock, so keep it off request-handling threads.
     pub fn render(&self, r: &Path, job: &HelpJob) -> anyhow::Result<Option<PackageHelp<'_>>> {
         self.insert(r, &job.package, &job.library_paths)
     }

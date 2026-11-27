@@ -1,0 +1,404 @@
+//! Connect the shared request handlers to Oak's installed-package cache.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use aether_path::FilePath;
+use oak_completion::DocumentedItem;
+use oak_completion::ResolveTarget;
+use oak_completion::resolve_target;
+use oak_db::Environment;
+use oak_help::HelpCache;
+use oak_help::HelpCandidate;
+use oak_help::HelpJob;
+use oak_help::HelpLookup;
+use oak_help::HelpTarget;
+use oak_help::InstalledPackage;
+use oak_ide::DocumentationTarget;
+use oak_lsp::backend::LspResult;
+use oak_lsp::handlers::Answer;
+use oak_lsp::handlers::EventContext;
+use oak_lsp::handlers::ReplyKey;
+use oak_lsp::handlers::RequestContext;
+use oak_lsp::help::RHtmlHelp;
+use oak_lsp::help::Status;
+use oak_lsp::help_handlers::HoverReply;
+use oak_lsp::help_handlers::SignatureHelpReply;
+use oak_lsp::help_handlers::handle_hover;
+use oak_lsp::help_handlers::handle_signature_help;
+use oak_lsp::state::WorldState;
+use oak_lsp::traits::url::UriExt;
+use serde_json::json;
+use stdext::result::ResultExt;
+use tokio::time::Instant;
+use tower_lsp_server::ls_types::CompletionItem;
+use tower_lsp_server::ls_types::Documentation;
+use tower_lsp_server::ls_types::Hover;
+use tower_lsp_server::ls_types::HoverParams;
+use tower_lsp_server::ls_types::MarkupContent;
+use tower_lsp_server::ls_types::MarkupKind;
+use tower_lsp_server::ls_types::SignatureHelp;
+use tower_lsp_server::ls_types::SignatureHelpParams;
+
+use super::Oak;
+use super::help_jobs::HelpEvent;
+use super::help_jobs::HelpSchedule;
+use super::help_jobs::HelpWorkers;
+use super::help_jobs::Waiter;
+
+const WAITER_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_RESOLVE_ITEMS: usize = 8192;
+
+#[derive(Debug, Default)]
+pub(super) struct HelpHost {
+    cache: Option<Arc<HelpCache>>,
+    workers: Option<Arc<HelpWorkers>>,
+    schedule: HelpSchedule,
+    resolve_items: RefCell<ResolveItems>,
+}
+
+impl HelpHost {
+    pub(super) fn new(cache: HelpCache, r: Option<PathBuf>) -> Self {
+        let cache = Arc::new(cache);
+        let workers = r.map(|r| Arc::new(HelpWorkers::new(Arc::clone(&cache), r)));
+        Self {
+            cache: Some(cache),
+            workers,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn workers(&self) -> Option<Arc<HelpWorkers>> {
+        self.workers.as_ref().map(Arc::clone)
+    }
+
+    pub(super) fn hover(
+        &self,
+        params: HoverParams,
+        cx: &RequestContext<'_, HelpEvent>,
+    ) -> LspResult<Answer<Option<Hover>>> {
+        let mut miss = None;
+        let deadline = Instant::now() + WAITER_TIMEOUT;
+        let result = self.hover_reply(params.clone(), cx.world, &mut miss)?;
+        let (Some(job), true) = (miss, self.workers.is_some()) else {
+            return Ok(Answer::Ready(result));
+        };
+        let id = cx.pending.next_id();
+        cx.events.send(HelpEvent::Demand(
+            job,
+            Some(Box::new(Waiter::Hover(id, params))),
+            deadline,
+        ))?;
+        Ok(Answer::Pending(id))
+    }
+
+    fn hover_reply(
+        &self,
+        params: HoverParams,
+        world: &WorldState,
+        miss: &mut Option<HelpJob>,
+    ) -> LspResult<Option<Hover>> {
+        handle_hover(params, world, |request| {
+            let Some(html) = self.lookup(
+                world,
+                request.lookup.target.as_ref(),
+                &request.topic.name,
+                miss,
+            )?
+            else {
+                return Ok(HoverReply::Decline);
+            };
+            Ok(HoverReply::Page(page(&RHtmlHelp::from_html(&html))?))
+        })
+    }
+
+    pub(super) fn signature_help(
+        &self,
+        params: SignatureHelpParams,
+        cx: &RequestContext<'_, HelpEvent>,
+    ) -> LspResult<Option<SignatureHelp>> {
+        let mut miss = None;
+        let result = handle_signature_help(params, cx.world, |request| {
+            let Some(topic) = request.topic else {
+                return Ok(SignatureHelpReply::Decline);
+            };
+            let Some(html) = self.lookup(
+                cx.world,
+                request.lookup.target.as_ref(),
+                &topic.name,
+                &mut miss,
+            )?
+            else {
+                return Ok(SignatureHelpReply::Decline);
+            };
+            let help = RHtmlHelp::from_html(&html);
+            Ok(SignatureHelpReply::Describe(parameter_descriptions(&help)))
+        })?;
+        if let (Some(job), true) = (miss, self.workers.is_some()) {
+            cx.events
+                .send(HelpEvent::Demand(job, None, Instant::now()))
+                .log_err();
+        }
+        Ok(result)
+    }
+
+    fn lookup(
+        &self,
+        world: &WorldState,
+        target: Option<&DocumentationTarget>,
+        alias: &str,
+        miss: &mut Option<HelpJob>,
+    ) -> anyhow::Result<Option<String>> {
+        let (Some(cache), Some(target)) = (&self.cache, target) else {
+            return Ok(None);
+        };
+        lookup_html(
+            cache,
+            world,
+            &HelpTarget::snapshot(world.db(), target),
+            alias,
+            miss,
+        )
+    }
+
+    pub(super) fn completion_item(
+        &self,
+        candidate: DocumentedItem,
+        path: &FilePath,
+        cx: &RequestContext<'_, HelpEvent>,
+    ) -> CompletionItem {
+        let mut item = candidate.item;
+        let (Some(_), Some(target)) = (&self.cache, candidate.documentation) else {
+            return item;
+        };
+        let help = HelpTarget::snapshot(cx.world.db(), &target);
+        if !matches!(help.candidates().first(), Some(HelpCandidate::Installed(_))) {
+            return item;
+        }
+        let Some(request) = resolve_target(&item).log_err().flatten() else {
+            return item;
+        };
+        let id = self.resolve_items.borrow_mut().insert(ResolveData {
+            path: path.clone(),
+            environment: target.environment(),
+            help,
+            request,
+        });
+        // Never deserialize a library path or a Salsa ID supplied by the client.
+        item.data = Some(json!({ "oakHelp": id }));
+        item
+    }
+
+    pub(super) fn completion_resolve(
+        &self,
+        mut item: CompletionItem,
+        cx: &RequestContext<'_, HelpEvent>,
+    ) -> LspResult<Answer<CompletionItem>> {
+        let items = self.resolve_items.borrow();
+        let Some(data) = items.get(&item) else {
+            return Ok(Answer::Ready(item));
+        };
+        let mut miss = None;
+        let deadline = Instant::now() + WAITER_TIMEOUT;
+        self.resolve_reply(&mut item, data, cx.world, &mut miss)
+            .log_err();
+        let (Some(job), true) = (miss, self.workers.is_some()) else {
+            return Ok(Answer::Ready(item));
+        };
+        let id = cx.pending.next_id();
+        cx.events.send(HelpEvent::Demand(
+            job,
+            Some(Box::new(Waiter::Resolve(id, Box::new(item), data.clone()))),
+            deadline,
+        ))?;
+        Ok(Answer::Pending(id))
+    }
+
+    fn resolve_reply(
+        &self,
+        item: &mut CompletionItem,
+        data: &ResolveData,
+        world: &WorldState,
+        miss: &mut Option<HelpJob>,
+    ) -> anyhow::Result<()> {
+        let Some(cache) = &self.cache else {
+            return Ok(());
+        };
+        if item.documentation.is_some() || !data.is_current(world) {
+            return Ok(());
+        }
+        let alias = match &data.request {
+            ResolveTarget::Parameter { function, .. } => function,
+            ResolveTarget::Function { name } | ResolveTarget::Topic { name } => name,
+        };
+        let Some(html) = lookup_html(cache, world, &data.help, alias, miss)? else {
+            return Ok(());
+        };
+        let help = RHtmlHelp::from_html(&html);
+        let doc = match &data.request {
+            ResolveTarget::Parameter { name, .. } => help.parameter(name)?,
+            ResolveTarget::Function { .. } | ResolveTarget::Topic { .. } => Some(page(&help)?),
+        };
+        item.documentation = doc.map(Documentation::MarkupContent);
+        Ok(())
+    }
+
+    pub(super) fn event(&mut self, event: HelpEvent, cx: &mut EventContext<'_, Oak>) {
+        let Some(workers) = &self.workers else {
+            return;
+        };
+        let (mut ready, prefetch) = match event {
+            HelpEvent::Demand(job, waiter, deadline) => (
+                self.schedule
+                    .demand(workers, job, waiter.map(|waiter| *waiter), deadline)
+                    .into_iter()
+                    .collect(),
+                false,
+            ),
+            HelpEvent::Finished(id, success) => (self.schedule.finish(&id, success), false),
+            HelpEvent::Timeout(key) => (
+                self.schedule.remove_waiter(key).into_iter().collect(),
+                false,
+            ),
+            HelpEvent::Prefetch(ack) => {
+                self.schedule.prefetch(cx.world_mut());
+                if ack.send(()).is_err() {
+                    log::trace!("Help prefetch timer already stopped");
+                }
+                (Vec::new(), true)
+            },
+        };
+        ready.extend(
+            self.schedule
+                .start(workers, cx.client, cx.world_mut(), prefetch),
+        );
+        for waiter in ready {
+            match waiter {
+                Waiter::Hover(id, params) => cx.pending.complete(id, |world| {
+                    let path = params
+                        .text_document_position_params
+                        .text_document
+                        .uri
+                        .to_document_path()?;
+                    if world.open_file(&path).is_err() {
+                        return Ok(None);
+                    }
+                    self.hover_reply(params, world, &mut None)
+                }),
+                Waiter::Resolve(id, mut item, data) => cx.pending.complete(id, |world| {
+                    self.resolve_reply(&mut item, &data, world, &mut None)
+                        .log_err();
+                    Ok(*item)
+                }),
+            }
+        }
+    }
+
+    pub(super) fn cancel(&mut self, key: ReplyKey) {
+        self.schedule.remove_waiter(key);
+    }
+}
+
+fn lookup_html(
+    cache: &HelpCache,
+    world: &WorldState,
+    target: &HelpTarget,
+    alias: &str,
+    miss: &mut Option<HelpJob>,
+) -> anyhow::Result<Option<String>> {
+    match cache.lookup(world.db(), target, alias)? {
+        HelpLookup::Html(html) => Ok(Some(html)),
+        HelpLookup::Render(job) => {
+            *miss = Some(job);
+            Ok(None)
+        },
+        _ => Ok(None),
+    }
+}
+
+fn page(help: &RHtmlHelp) -> anyhow::Result<MarkupContent> {
+    Ok(MarkupContent {
+        kind: MarkupKind::Markdown,
+        value: help.markdown()?,
+    })
+}
+
+fn parameter_descriptions(help: &RHtmlHelp) -> HashMap<String, MarkupContent> {
+    let mut names = Vec::new();
+    // The shared parser handles grouped argument names and HTML conversion.
+    if help
+        .parameters(|parameters, _| {
+            names.extend(parameters.iter().map(|name| (*name).to_owned()));
+            Status::KeepGoing
+        })
+        .is_err()
+    {
+        return HashMap::new();
+    }
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let doc = help.parameter(&name).log_err().flatten()?;
+            Some((name, doc))
+        })
+        .collect()
+}
+
+#[derive(Debug, Default)]
+struct ResolveItems {
+    next: u64,
+    entries: BTreeMap<u64, ResolveData>,
+}
+
+impl ResolveItems {
+    fn insert(&mut self, data: ResolveData) -> u64 {
+        let id = self.next;
+        self.next += 1;
+        if self.entries.len() == MAX_RESOLVE_ITEMS {
+            self.entries.pop_first();
+        }
+        self.entries.insert(id, data);
+        id
+    }
+
+    fn get(&self, item: &CompletionItem) -> Option<&ResolveData> {
+        self.entries
+            .get(&item.data.as_ref()?.get("oakHelp")?.as_u64()?)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ResolveData {
+    path: FilePath,
+    environment: Environment,
+    help: HelpTarget,
+    request: ResolveTarget,
+}
+
+impl ResolveData {
+    fn is_current(&self, world: &WorldState) -> bool {
+        let db = world.db();
+        let Ok(open) = world.open_file(&self.path) else {
+            return false;
+        };
+        self.environment.is_live(db) &&
+            open.file().environment(db) == self.environment &&
+            self.help
+                .candidates()
+                .iter()
+                .all(|candidate| match candidate {
+                    HelpCandidate::Workspace => true,
+                    HelpCandidate::Installed(recorded) => {
+                        self.environment
+                            .package_by_name(db, recorded.name())
+                            .and_then(|pkg| InstalledPackage::from_package(db, pkg).ok())
+                            .as_ref() ==
+                            Some(recorded)
+                    },
+                })
+    }
+}

@@ -81,6 +81,11 @@ export class Lsp {
 			env.OAK_LOG = logLevel;
 		}
 
+		const renderHelp = config.get<boolean | null>("helpRendering.enabled");
+		if (typeof renderHelp === "boolean") {
+			env.OAK_HELP_RENDERING_ENABLED = renderHelp ? "1" : "0";
+		}
+
 		const serverOptions: lc.ServerOptions = {
 			command: executable,
 			args: ["language-server"],

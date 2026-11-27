@@ -2,7 +2,7 @@
 
 Oak shares [Ark](https://github.com/posit-dev/ark)'s R language server core. It runs in editors other than Positron without embedding R.
 
-Oak provides navigation, static completions and diagnostics. It doesn't render help pages yet. Without an R executable, navigation, completions and other features that read your project's files still work. Installed packages aren't available, and diagnostics check only syntax. Oak also adds a notice that R wasn't found. `--without-r` serves the same way without that notice.
+Oak provides navigation, static completions, diagnostics and help for installed packages. It renders help in separate R processes and caches it on disk. Without an R executable, navigation, completions and other features that read your project's files still work. Installed packages and help aren't available, and diagnostics check only syntax. Oak also adds a notice that R wasn't found. `--without-r` serves the same way without that notice.
 
 ## Building
 

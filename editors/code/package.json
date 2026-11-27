@@ -48,6 +48,15 @@
 					"scope": "application",
 					"type": "string"
 				},
+				"oak.helpRendering.enabled": {
+					"default": null,
+					"markdownDescription": "Render documentation for installed packages in a separate R process. Turn this off to use existing cached help without starting new help renders. When unset, Oak uses `OAK_HELP_RENDERING_ENABLED`, or enables rendering if that variable is unset.",
+					"scope": "window",
+					"type": [
+						"boolean",
+						"null"
+					]
+				},
 				"oak.sourceFetching.enabled": {
 					"default": true,
 					"markdownDescription": "Recover the R sources of installed packages so navigation, completions and diagnostics can see inside them. Oak reads source references kept by the installation when it can, and otherwise downloads package sources from CRAN and base R sources from GitHub. Set to `false` to stay offline. The `OAK_SOURCE_FETCHING_ENABLED` environment variable overrides this setting.",

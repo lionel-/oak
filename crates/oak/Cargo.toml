@@ -11,13 +11,20 @@ rust-version.workspace = true
 
 [dependencies]
 aether_lsp_utils.workspace = true
+aether_path.workspace = true
 aether_r_process.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 env_logger.workspace = true
+futures-util.workspace = true
 log.workspace = true
 oak_completion.workspace = true
+oak_db.workspace = true
+oak_help.workspace = true
+oak_ide.workspace = true
 oak_lsp.workspace = true
+salsa.workspace = true
+serde_json.workspace = true
 stdext.workspace = true
 tokio.workspace = true
 tower-lsp-server.workspace = true
@@ -27,10 +34,8 @@ which.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]
-oak_db.workspace = true
 oak_lsp = { workspace = true, features = ["testing"] }
 oak_scan.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
 url.workspace = true
 

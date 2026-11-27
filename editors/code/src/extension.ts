@@ -14,9 +14,10 @@ export function activate(context: vscode.ExtensionContext) {
 		channel,
 		vscode.commands.registerCommand("oak.restart", () => lsp?.restart()),
 		vscode.workspace.onDidChangeConfiguration((event) => {
-			// Settings changes require a restart because both settings are read at startup.
+			// These settings are read when the server starts.
 			if (
 				event.affectsConfiguration("oak.executablePath") ||
+				event.affectsConfiguration("oak.helpRendering.enabled") ||
 				event.affectsConfiguration("oak.logLevel")
 			) {
 				lsp?.restart();

@@ -48,7 +48,7 @@ async fn test_namespace_completion_uses_documents_environment() {
         ),
     ]);
     let mut state = GlobalState::from_parts(
-        Oak,
+        Oak::default(),
         test_client(),
         WorldState::with_db(unresolved_database()),
         LspState::new()
@@ -92,7 +92,9 @@ async fn test_resolved_library_enables_semantic_diagnostics() {
         .package_by_name(&db, "base")
         .unwrap();
     base.set_export_names(&mut db, Some(vec![String::from("mean")]));
-    let mut session = LspHarness::new(db).start_with_handlers(Oak, &[]).await;
+    let mut session = LspHarness::new(db)
+        .start_with_handlers(Oak::default(), &[])
+        .await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("script.R");
     session.send_did_open(&path, "x <- 1\nmean(x)\nenvfixture::known\nunknown_name\n");

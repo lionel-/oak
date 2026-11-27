@@ -32,6 +32,7 @@ The extension doesn't run in untrusted workspaces because R can run project star
 
 # Settings
 
+- `oak.helpRendering.enabled` (unset by default): render and cache installed-package help for hover, signature help and completion documentation. Set it to `false` to read existing cached help without starting new renders. When unset, Oak uses `OAK_HELP_RENDERING_ENABLED`, or enables rendering if that variable is unset.
 - `oak.sourceFetching.enabled` (default `true`): recover the R sources of installed packages. Oak reads source references kept by the installation when it can, and otherwise downloads package sources from CRAN and base R sources from GitHub. Set it to `false` to stay offline. The `OAK_SOURCE_FETCHING_ENABLED` environment variable overrides it.
 - `oak.diagnostics.experimental.enabled` (default `false`): also report experimental diagnostics.
 
@@ -47,6 +48,6 @@ VS Code labels every line the server writes with `[error]`, whatever its level. 
 
 The server's log appears in the "Oak Language Server" output channel. Set `oak.logLevel` to `error`, `warn`, `info`, `debug` or `trace` to change how much it logs. When set, `oak.logLevel` overrides `OAK_LOG`. When `oak.logLevel` is unset, the server uses the `OAK_LOG` environment variable it inherits, or `info` if that is unset too. VS Code reads `oak.logLevel` only from your user settings.
 
-Run `Oak: Restart Server` after rebuilding `oak`. The extension also restarts the server when `oak.executablePath` or `oak.logLevel` changes. If the server hangs before answering `initialize`, the restart command can't stop it; run `Developer: Reload Window` instead.
+Run `Oak: Restart Server` after rebuilding `oak`. The extension also restarts the server when `oak.executablePath`, `oak.helpRendering.enabled` or `oak.logLevel` changes. If the server hangs before answering `initialize`, the restart command can't stop it; run `Developer: Reload Window` instead.
 
 On Windows, Cargo can't replace `oak.exe` while the server is running, so close the VS Code window that runs it before rebuilding.
