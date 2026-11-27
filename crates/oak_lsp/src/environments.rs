@@ -4,14 +4,17 @@
 //! (holding `.Rprofile` or `.Renviron`), or the default for files outside
 //! every root. Workspace environments get their library paths from a fresh R
 //! subprocess started in their directory. The default runs in an empty temporary
-//! directory. Neither uses the embedded R session's `.libPaths()`. The
-//! `oak_scan` environment writers maintain the merged
-//! [`LibraryRoots`](oak_db::LibraryRoots).
+//! directory, unless the host supplies its own session's library paths through
+//! [`EventContext::set_default_library_paths()`]. The `oak_scan` environment
+//! writers maintain the merged [`LibraryRoots`](oak_db::LibraryRoots).
+//!
+//! [`EventContext::set_default_library_paths()`]: crate::handlers::EventContext::set_default_library_paths
 //!
 //! Like workspace scans and source fetches, resolution jobs hold no database
 //! handle while doing I/O. The main loop submits them to
-//! [`LspState::environment_pool`]. Each job runs R and lists the packages in its
-//! reported libraries. [`CoreEvent::EnvironmentResolved`] returns the result to
+//! [`LspState::environment_pool`]. Each job runs R, or takes the host's paths,
+//! and lists the packages in the resulting libraries.
+//! [`CoreEvent::EnvironmentResolved`] returns the result to
 //! [`EnvironmentScheduler::finish()`] for a main-loop database write.
 //!
 //! [`LspState::environment_pool`]: crate::main_loop::LspState::environment_pool
@@ -254,8 +257,23 @@ enum JobState {
     RunningWithRerunQueued,
 }
 
+/// The work one resolution job does on the `oak-env` pool.
+enum Job {
+    /// Start R through the resolver.
+    Resolve {
+        resolver: Arc<dyn EnvironmentResolver>,
+        request: EnvironmentRequest,
+    },
+    /// List host-supplied library paths.
+    List(Vec<PathBuf>),
+    /// Record a failure without I/O, when the job needs R and the scheduler
+    /// has no resolver, or the environment's directory isn't a file path.
+    Fail(EnvironmentFailure),
+}
+
 /// Controls R subprocesses for source fetching, sidecar jobs and library
-/// resolution. Without an executable, these are disabled.
+/// resolution. Without an executable, these are disabled, but the host can
+/// still supply library paths for the default environment.
 #[derive(Clone, Debug)]
 pub enum RExecutable {
     Found(PathBuf),
@@ -290,21 +308,29 @@ impl RExecutable {
 /// holds an entry. [`Self::submit()`] sets it, and the writer that applies
 /// the result clears it. Every path that starts or drops a job must preserve
 /// this invariant.
+///
+/// A host with its own R session can supply the default's library paths
+/// with [`Self::set_host_default_paths()`]. From then on the default's jobs
+/// list those paths instead of starting R.
 pub struct EnvironmentScheduler {
-    /// When R is unavailable, stores the failure that every environment's
-    /// job returns.
+    /// When R is unavailable, stores the failure returned by jobs that need R.
+    /// Host-supplied paths still allow the default environment to resolve.
     resolver: Result<Arc<dyn EnvironmentResolver>, EnvironmentFailure>,
 
     /// Includes queued and running jobs, even for removed environments. Entries
     /// remain until completion so settlement waits for those jobs too.
     jobs: HashMap<Environment, JobState>,
+
+    /// The default's library paths as the host last supplied them, in
+    /// `.libPaths()` order.
+    host_default_paths: Option<Vec<PathBuf>>,
 }
 
 impl EnvironmentScheduler {
     /// Create a scheduler that resolves environments in fresh R subprocesses.
-    /// Jobs fail with [`EnvironmentFailureKind::NoRExecutable`] for
-    /// [`RExecutable::NotFound`], or [`EnvironmentFailureKind::RDisabled`] for
-    /// [`RExecutable::Disabled`].
+    /// Jobs that need R fail with [`EnvironmentFailureKind::NoRExecutable`]
+    /// for [`RExecutable::NotFound`], or [`EnvironmentFailureKind::RDisabled`]
+    /// for [`RExecutable::Disabled`]. Host-supplied default paths need no R.
     pub fn new(r_executable: RExecutable) -> Self {
         let resolver = match r_executable {
             RExecutable::Found(r) => {
@@ -332,15 +358,40 @@ impl EnvironmentScheduler {
         Self {
             resolver,
             jobs: HashMap::new(),
+            host_default_paths: None,
         }
     }
 
+    /// A host that supplied paths before `initialize` already scheduled the
+    /// default's job.
     pub(crate) fn request_default(
         &mut self,
         db: &mut OakDatabase,
         pool: &IoPool,
         core_tx: &CoreSender,
     ) {
+        if self.host_default_paths.is_some() {
+            return;
+        }
+        let default = db.default_environment();
+        self.request(db, [default], pool, core_tx);
+    }
+
+    /// Resolve the default environment to `paths` without starting R, and
+    /// keep doing so for every later run of the default. Unchanged paths
+    /// schedule nothing. A subprocess run still in flight is superseded
+    /// through [`Self::request()`], so its result is never applied.
+    pub(crate) fn set_host_default_paths(
+        &mut self,
+        db: &mut OakDatabase,
+        paths: Vec<PathBuf>,
+        pool: &IoPool,
+        core_tx: &CoreSender,
+    ) {
+        if self.host_default_paths.as_ref() == Some(&paths) {
+            return;
+        }
+        self.host_default_paths = Some(paths);
         let default = db.default_environment();
         self.request(db, [default], pool, core_tx);
     }
@@ -416,25 +467,11 @@ impl EnvironmentScheduler {
         pool: &IoPool,
         core_tx: &CoreSender,
     ) {
-        // A directory that isn't a file path fails through the job, so the
-        // failure is recorded and explained like any other.
-        let request = match environment.dir(db) {
-            None => Ok(EnvironmentRequest::Default),
-            Some(dir) => match dir.as_path() {
-                Some(path) => Ok(EnvironmentRequest::Directory(
-                    path.as_std_path().to_path_buf(),
-                )),
-                None => Err(EnvironmentFailure::new(
-                    EnvironmentFailureKind::Startup,
-                    format!("{dir} is not a file path"),
-                )),
-            },
-        };
+        let job = self.job(db, environment);
 
         self.jobs.insert(environment, JobState::Running);
         db.mark_environment_pending(environment);
 
-        let resolver = self.resolver.clone();
         let on_abort = CoreEvent::EnvironmentResolved(EnvironmentCompleted {
             environment,
             result: Err(EnvironmentFailure::new(
@@ -443,18 +480,45 @@ impl EnvironmentScheduler {
             )),
         });
         pool.submit_reporting(core_tx, on_abort, move || {
-            let result = match (resolver, request) {
-                (_, Err(failure)) => Err(failure),
-                (Ok(resolver), Ok(request)) => {
+            let result = match job {
+                Job::Resolve { resolver, request } => {
                     resolver.resolve(&request).map_err(failure_from_error)
                 },
-                (Err(failure), Ok(_)) => Err(failure),
+                Job::List(paths) => Ok(list_libraries(paths)),
+                Job::Fail(failure) => Err(failure),
             };
             CoreEvent::EnvironmentResolved(EnvironmentCompleted {
                 environment,
                 result,
             })
         });
+    }
+
+    fn job(&self, db: &OakDatabase, environment: Environment) -> Job {
+        let request = match environment.dir(db) {
+            None => match &self.host_default_paths {
+                Some(paths) => return Job::List(paths.clone()),
+                None => EnvironmentRequest::Default,
+            },
+            Some(dir) => match dir.as_path() {
+                Some(path) => EnvironmentRequest::Directory(path.as_std_path().to_path_buf()),
+                // A directory that isn't a file path fails through the job, so
+                // the failure is recorded and explained like any other.
+                None => {
+                    return Job::Fail(EnvironmentFailure::new(
+                        EnvironmentFailureKind::Startup,
+                        format!("{dir} is not a file path"),
+                    ));
+                },
+            },
+        };
+        match &self.resolver {
+            Ok(resolver) => Job::Resolve {
+                resolver: Arc::clone(resolver),
+                request,
+            },
+            Err(failure) => Job::Fail(failure.clone()),
+        }
     }
 
     /// Apply results only for live environments with no queued rerun. A removed

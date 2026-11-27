@@ -62,6 +62,7 @@ use crate::environments::EnvironmentScheduler;
 use crate::environments::RExecutable;
 use crate::environments::RProcessResolver;
 use crate::handlers::Handlers;
+use crate::harness::TestEvent;
 use crate::harness::TestHandlers;
 use crate::main_loop::init_aux_for_test;
 use crate::main_loop::AuxiliaryEvent;
@@ -558,6 +559,105 @@ async fn test_disabled_r_fails_every_environment_without_diagnostic() {
         open_file_diagnostic_messages(&state, &script),
         Vec::<String>::new()
     );
+}
+
+/// Host paths list libraries without R, so they resolve the default even when
+/// no R executable was found, and their success clears the `NoRExecutable`
+/// failure that the default's job at `initialize` recorded.
+#[tokio::test]
+async fn test_host_default_paths_resolve_default_without_r() {
+    let _aux = init_aux_for_test();
+    let workspace = tempfile::tempdir().unwrap();
+    let [lib, _, _] = libraries();
+    let mut state = global_state(None);
+
+    let (event, _response_rx) = initialize(workspace.path());
+    state.handle_event_to_quiescence(event).await;
+    let default = state.world().db().default_environment();
+    assert_eq!(
+        failure_kind(&state, default),
+        Some(EnvironmentFailureKind::NoRExecutable)
+    );
+
+    state
+        .handle_event_to_quiescence(default_library_paths(&[&lib]))
+        .await;
+
+    assert_eq!(resolved_paths(&state, default), Some(vec![path(&lib)]));
+    assert_eq!(failure_message(&state, default), None);
+    assert!(!is_pending(&state, default));
+    assert_eq!(library_paths(&state), vec![path(&lib)]);
+}
+
+/// Host paths that arrive while the default's subprocess runs supersede it:
+/// its result is never applied, and the rerun lists the host paths.
+#[tokio::test]
+async fn test_host_default_paths_supersede_running_subprocess() {
+    let _aux = init_aux_for_test();
+    let workspace = tempfile::tempdir().unwrap();
+    let [subprocess_lib, host_lib, _] = libraries();
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (default_gate, release) = gate(entered_tx);
+    let resolver = Arc::new(TestEnvironmentResolver::new([
+        (
+            EnvironmentRequest::Default,
+            TestBehavior::Gated(Arc::new(default_gate), vec![path(&subprocess_lib)]),
+        ),
+        (directory(workspace.path()), TestBehavior::Success(vec![])),
+    ]));
+    let mut state = global_state(Some(resolver.clone()));
+
+    let (event, _response_rx) = initialize(workspace.path());
+    state.handle_event_once(event).await;
+    wait_for_entries(&entered_rx, 1);
+
+    state
+        .handle_event_once(default_library_paths(&[&host_lib]))
+        .await;
+
+    drop(release);
+    let superseded = state.take_event(is_environment_resolved).await;
+    state.handle_event_once(superseded).await;
+    let default = state.world().db().default_environment();
+    assert_eq!(resolved_paths(&state, default), None);
+    assert!(is_pending(&state, default));
+
+    state.pump_to_quiescence().await;
+
+    assert_eq!(resolver.call_count(&EnvironmentRequest::Default), 1);
+    assert_eq!(resolved_paths(&state, default), Some(vec![path(&host_lib)]));
+    assert!(!is_pending(&state, default));
+}
+
+/// Host paths supplied before `initialize` keep it from starting the
+/// default's subprocess, and repeating the same paths schedules no job.
+#[tokio::test]
+async fn test_host_default_paths_before_initialize_and_repeated() {
+    let _aux = init_aux_for_test();
+    let workspace = tempfile::tempdir().unwrap();
+    let [lib, _, _] = libraries();
+
+    let resolver = Arc::new(TestEnvironmentResolver::new([
+        (EnvironmentRequest::Default, TestBehavior::Success(vec![])),
+        (directory(workspace.path()), TestBehavior::Success(vec![])),
+    ]));
+    let mut state = global_state(Some(resolver.clone()));
+
+    state
+        .handle_event_to_quiescence(default_library_paths(&[&lib]))
+        .await;
+    let (event, _response_rx) = initialize(workspace.path());
+    state.handle_event_to_quiescence(event).await;
+
+    assert_eq!(resolver.call_count(&EnvironmentRequest::Default), 0);
+    let default = state.world().db().default_environment();
+    assert_eq!(resolved_paths(&state, default), Some(vec![path(&lib)]));
+
+    state
+        .handle_event_once(default_library_paths(&[&lib]))
+        .await;
+    assert!(!is_pending(&state, default));
 }
 
 /// The pool's abort event reports a generic failure after a resolver panic, allowing
@@ -1389,6 +1489,11 @@ fn library_registrations(params: &Value) -> Vec<(String, Vec<Uri>)> {
             Some((registration.id, watched))
         })
         .collect()
+}
+
+fn default_library_paths(libs: &[&TempDir]) -> Event<TestHandlers> {
+    let paths = libs.iter().map(|lib| path(lib)).collect();
+    Event::Host(TestEvent::DefaultLibraryPaths(paths))
 }
 
 /// The fix text the test host's environment diagnostics end with.

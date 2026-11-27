@@ -9,6 +9,7 @@
 //! for requests that do not require an R session.
 
 use std::fmt::Debug;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use aether_path::FilePath;
@@ -61,7 +62,9 @@ use crate::goto_definition::goto_definition;
 use crate::help_handlers;
 use crate::help_handlers::HoverReply;
 use crate::help_handlers::SignatureHelpReply;
+use crate::main_loop::CoreSender;
 use crate::main_loop::Event;
+use crate::main_loop::LspState;
 use crate::main_loop::TokioUnboundedSender;
 pub use crate::pending::Answer;
 pub use crate::pending::PendingIds;
@@ -104,7 +107,8 @@ pub struct HostProfile {
 pub struct DiagnosticsHost {
     /// Completes "take effect after you ..." in the environment failure
     /// diagnostic. It names the action that reruns R startup for the default
-    /// environment, such as "restart R".
+    /// environment, such as "restart R". For a host that supplies the
+    /// default's paths, that is its own session's startup.
     pub restart: &'static str,
 
     /// The `source` label editors show next to the environment and `oak_db`
@@ -352,18 +356,35 @@ impl<E: Send> HostEventSender<E> {
 
 /// State that a host event may write.
 pub struct EventContext<'a, H: Handlers> {
-    pub(crate) capabilities: &'a Capabilities,
+    pub(crate) lsp_state: &'a mut LspState,
+    pub(crate) core_tx: &'a CoreSender,
     pub client: &'a Client,
     pub pending: PendingReplies<'a, H>,
 }
 
 impl<H: Handlers> EventContext<'_, H> {
     pub fn work_done_progress(&self) -> bool {
-        self.capabilities.work_done_progress()
+        self.lsp_state.capabilities.work_done_progress()
     }
 
     pub fn world_mut(&mut self) -> &mut WorldState {
         self.pending.world
+    }
+
+    /// Resolve the default environment, used by files outside every workspace
+    /// root and by virtual documents such as console input, to the host's
+    /// library paths in `.libPaths()` order. From the first call on, the
+    /// default no longer starts an R subprocess, and a subprocess result
+    /// still in flight is dropped. Repeating the last paths does nothing, so
+    /// a host can call this after every evaluation.
+    pub fn set_default_library_paths(&mut self, paths: Vec<PathBuf>) {
+        let lsp_state = &mut *self.lsp_state;
+        lsp_state.environment_scheduler.set_host_default_paths(
+            self.pending.world.db_mut(),
+            paths,
+            &lsp_state.environment_pool,
+            self.core_tx,
+        );
     }
 }
 

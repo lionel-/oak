@@ -419,7 +419,9 @@ fn environment_failure_diagnostic(
             ),
         },
         // Changes to `.Rprofile` and `.Renviron` only rerun workspace
-        // environments. Retrying the default requires the host's restart.
+        // environments. Retrying the default's R startup requires the host's
+        // restart. A host that supplies the default's paths replaces this
+        // failure with its first push.
         None => (
             String::from("for the default environment (files outside workspace folders)"),
             Vec::new(),

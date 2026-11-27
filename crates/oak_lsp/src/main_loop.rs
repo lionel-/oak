@@ -403,7 +403,7 @@ impl LspState {
     /// or [`Self::with_environment_scheduler()`] installs one. The default
     /// environment scheduler still accepts jobs: it marks environments pending
     /// and records [`NoRExecutable`](oak_db::EnvironmentFailureKind::NoRExecutable)
-    /// failures.
+    /// failures, or lists host-supplied default paths.
     #[expect(
         clippy::new_without_default,
         reason = "`new()` spawns the analysis and I/O pool threads"
@@ -1307,7 +1307,8 @@ impl<H: Handlers> GlobalState<H> {
         handler: impl FnOnce(&mut H, &mut EventContext<'_, H>) -> anyhow::Result<()>,
     ) -> (anyhow::Result<()>, bool) {
         let mut cx = EventContext {
-            capabilities: &self.lsp_state.capabilities,
+            lsp_state: &mut self.lsp_state,
+            core_tx: &self.core_tx,
             client: &self.client,
             pending: PendingReplies {
                 world: &mut self.world,

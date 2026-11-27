@@ -1,6 +1,7 @@
 //! A host for sessions and tests that need no host-specific behavior.
 
 use std::convert::Infallible;
+use std::path::PathBuf;
 
 use tower_lsp_server::ls_types::ServerInfo;
 
@@ -20,6 +21,8 @@ pub struct TestHandlers;
 pub enum TestEvent {
     /// Supply names visible in the session without evaluating a command in R.
     SessionScopes(Vec<Vec<String>>),
+    /// Supply the default environment's library paths as a host session would.
+    DefaultLibraryPaths(Vec<PathBuf>),
 }
 
 impl Handlers for TestHandlers {
@@ -56,6 +59,7 @@ impl Handlers for TestHandlers {
     fn event(&mut self, event: TestEvent, cx: &mut EventContext<'_, Self>) -> anyhow::Result<()> {
         match event {
             TestEvent::SessionScopes(scopes) => cx.world_mut().set_session_scopes(scopes),
+            TestEvent::DefaultLibraryPaths(paths) => cx.set_default_library_paths(paths),
         }
         Ok(())
     }
