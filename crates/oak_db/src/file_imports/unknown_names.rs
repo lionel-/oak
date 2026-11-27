@@ -57,13 +57,12 @@ impl File {
         for view in [CollationView::Eager, CollationView::Deferred] {
             gate.load_layers(self.cross_file_layers(db, view));
             for site in self.inherited_layers(db, view) {
+                // Each call alternative walks a subset of the merged walk's
+                // names with the same seed and environment, so this band's
+                // packages and completeness cover the calls' attaches.
                 gate.layers(&site.layers);
                 for &tail in &site.outer_tails {
                     gate.tail(tail);
-                }
-                for call in &site.calls {
-                    gate.layer_list(&call.enclosing);
-                    gate.layer_list(&call.attaches);
                 }
             }
             gate.contexts(view);
@@ -89,6 +88,8 @@ impl Gate<'_, '_> {
     fn load_layers(&mut self, context: &FileLoadLayers) {
         self.complete &= !context.recovered_source_cycle();
         self.layer_list(context.enclosing());
+        // The own context's rewalk of the later files' names attaches a
+        // subset of this band's packages and meets a subset of its gaps.
         self.attach_band(&context.attaches());
         self.tail(context.tail());
     }

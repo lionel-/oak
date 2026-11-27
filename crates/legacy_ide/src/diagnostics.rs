@@ -2116,12 +2116,7 @@ mod tests {
     fn standalone_later_collation_files_missing_depends_closes_the_gate() {
         let library = TempDir::new().unwrap();
         let lib = library.path();
-        install_package(lib, "lme4", &[]);
-        std::fs::write(
-            lib.join("lme4/DESCRIPTION"),
-            "Package: lme4\nVersion: 1.0\nDepends: Matrix\n",
-        )
-        .unwrap();
+        install_lme4_without_matrix(lib);
         let mut state = standalone_with_base(lib, &["library", "source"]);
         let workspace = TempDir::new().unwrap();
         let root = workspace.path();
@@ -2149,8 +2144,8 @@ mod tests {
         ]);
     }
 
-    // The gap is in the sourcing file's own attaches, which only the walk
-    // `build_inherited_layers()` runs for the sourced file sees.
+    // The gap is in `main.R`'s own attaches. The gate sees it only through
+    // the band `build_inherited_layers()` walks for `helper.R`.
     #[test]
     fn standalone_sourcing_files_missing_depends_closes_the_gate() {
         let library = TempDir::new().unwrap();
