@@ -306,6 +306,8 @@ fn test_import_from_unknown_package_is_an_unknown_supplier() {
 
     let report = files[0].suppliers_at(&db, offset).unwrap();
     assert_eq!(own_alternative(&db, &report), vec!["unknown missing"]);
+    // The import names the supplier although `missing` is not installed.
+    assert_eq!(report.supplying_package(&db), Some("missing"));
 }
 
 #[test]
@@ -412,6 +414,8 @@ fn test_attach_at_one_of_two_source_sites_is_not_definite() {
         vec!["definitions pkga"],
         vec!["definitions pkgb"]
     ]);
+    // The two sourcing alternatives name different packages.
+    assert_eq!(report.supplying_package(&db), None);
 
     let definitions = helpers.resolve_at(&db, TextSize::from(0));
     assert_eq!(definitions.len(), 2);
@@ -435,6 +439,9 @@ fn test_binding_at_one_of_two_source_sites_is_not_definite() {
     assert_eq!(call_suppliers(&db, &report, main), vec![vec![], vec![
         "definitions main.R"
     ]]);
+    // A file layer in one sourcing alternative means user code may supply the
+    // name, although the other alternative has no evidence.
+    assert_eq!(report.supplying_package(&db), None);
 
     helpers
         .set_source_text_override(&mut db)
@@ -553,6 +560,7 @@ fn test_two_wrappers_of_one_donor_report_the_same_supplying_package() {
     assert_eq!(sourcing_alternative(&db, &report, main2), vec![
         "definitions wrap2>donor"
     ]);
+    assert_eq!(report.supplying_package(&db), Some("donor"));
 }
 
 #[test]

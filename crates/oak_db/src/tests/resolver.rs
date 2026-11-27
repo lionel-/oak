@@ -1283,6 +1283,23 @@ fn test_fixme_top_level_super_assignment_to_shiny_sibling_binding_is_not_locked(
     assert!(index.diagnostics().is_empty());
 }
 
+#[test]
+fn test_super_assignment_to_domain_only_base_function_is_not_locked() {
+    // `base` has no sources or export names, so only registry entries with
+    // effects establish its bindings. `loadNamespace()` declares argument
+    // domains only, while `library()` has an attach effect.
+    let mut db = TestDb::new();
+    let (base, _) = make_package(&mut db, "base", Namespace::default(), &[]);
+    install(&mut db, &[base]);
+    let (_, scripts) = setup_workspace(&mut db, &[
+        ("a.R", "loadNamespace <<- identity\n"),
+        ("b.R", "library <<- identity\n"),
+    ]);
+
+    assert!(scripts[0].semantic_index(&db).diagnostics().is_empty());
+    assert_locked_super_assignment(scripts[1].semantic_index(&db), "library", "base");
+}
+
 fn package_with_script(db: &mut TestDb, namespace: Namespace, contents: &str) -> (Package, File) {
     let (mypkg, _) = make_package(db, "mypkg", namespace, &[]);
     let script = File::new(

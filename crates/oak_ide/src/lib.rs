@@ -1,3 +1,4 @@
+mod argument_values;
 mod call_site;
 mod callee_description;
 mod documentation_target;
@@ -10,6 +11,9 @@ mod namespace_completions;
 mod rename;
 mod signature_help;
 
+pub use argument_values::argument_values;
+pub use argument_values::ArgumentValues;
+pub use argument_values::ValueSyntax;
 use biome_rowan::TextRange;
 pub use call_site::call_site;
 pub use call_site::call_site_at;

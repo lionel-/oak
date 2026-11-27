@@ -19,12 +19,17 @@ use crate::semantic_index::AmbiguityReason;
 use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
 
-/// Per-package tables of which functions carry effects. Private data behind the
-/// `lookup`/`annotates` query API below.
+/// Per-package tables of the functions that carry effects, static value
+/// handlers or argument domains. Private data behind the `lookup()`,
+/// `lookup_domains()` and `annotates()` query API below.
 mod contrib;
+mod domain;
 mod value;
 mod value_eval;
 
+pub use domain::ArgumentDomain;
+pub use domain::ArgumentDomains;
+pub use domain::Domain;
 pub use value::StaticValue;
 pub use value_eval::CalleeImport;
 pub use value_eval::ValueHandler;
@@ -93,12 +98,14 @@ pub struct AssignBinding {
     pub target: TargetAccess,
 }
 
-/// Effect handling and static evaluation are independent. For example, `c()`
-/// has a value handler but no effects.
+/// Effect handling, static evaluation and argument domains are independent.
+/// For example, `c()` has a value handler but no effects, and
+/// `requireNamespace()` has argument domains only.
 #[derive(Debug, Clone, Copy)]
 pub struct FunctionHandlers {
     pub effects: EffectsHandlers,
     pub value: Option<&'static dyn ValueHandler>,
+    pub domains: Option<&'static ArgumentDomains>,
 }
 
 impl FunctionHandlers {
@@ -106,6 +113,7 @@ impl FunctionHandlers {
         Self {
             effects,
             value: None,
+            domains: None,
         }
     }
 
@@ -113,6 +121,15 @@ impl FunctionHandlers {
         Self {
             effects: EffectsHandlers::EMPTY,
             value: Some(value),
+            domains: None,
+        }
+    }
+
+    pub const fn with_domains(domains: &'static ArgumentDomains) -> Self {
+        Self {
+            effects: EffectsHandlers::EMPTY,
+            value: None,
+            domains: Some(domains),
         }
     }
 
@@ -122,6 +139,12 @@ impl FunctionHandlers {
 
     pub fn has_value(&self) -> bool {
         self.value.is_some()
+    }
+
+    /// Whether this entry has effects or a static value handler. Argument
+    /// domains alone do not participate in semantic analysis.
+    pub fn is_semantic(&self) -> bool {
+        self.has_effects() || self.has_value()
     }
 }
 
@@ -241,8 +264,24 @@ impl CalleeResolution {
     }
 }
 
-/// Look up the handlers of a `(package, function)` pair.
+/// Look up the handlers of a `(package, function)` pair for semantic analysis.
+///
+/// Entries without effects or a value handler
+/// ([`FunctionHandlers::is_semantic()`]) are excluded. Semantic consumers
+/// treat a registry hit as evidence that the package binds the function, and
+/// argument domains alone say nothing about semantics. Use
+/// [`lookup_domains()`] for argument domains.
 pub fn lookup(package: &str, function: &str) -> Option<&'static FunctionHandlers> {
+    lookup_entry(package, function).filter(|handlers| handlers.is_semantic())
+}
+
+/// Look up the argument domains of a `(package, function)` pair, including
+/// entries that [`lookup()`] excludes.
+pub fn lookup_domains(package: &str, function: &str) -> Option<&'static ArgumentDomains> {
+    lookup_entry(package, function)?.domains
+}
+
+fn lookup_entry(package: &str, function: &str) -> Option<&'static FunctionHandlers> {
     INDEX
         .get(function)?
         .iter()
@@ -250,11 +289,14 @@ pub fn lookup(package: &str, function: &str) -> Option<&'static FunctionHandlers
         .map(|(_, effects)| *effects)
 }
 
-/// Whether any registry entry annotates `name`. This is the bare-callee front
-/// gate: an unannotated name can't resolve to an effect no matter which provider
-/// wins, so recognition skips resolution entirely.
+/// Whether any package registers effects or a value handler for `name`
+/// ([`FunctionHandlers::is_semantic()`]). A `false` result skips package
+/// lookup during semantic callee resolution, so domain-only entries do not
+/// trigger semantic resolution or inherited-shadow diagnostics.
 pub fn annotates(name: &str) -> bool {
-    INDEX.contains_key(name)
+    INDEX
+        .get(name)
+        .is_some_and(|entries| entries.iter().any(|(_, handlers)| handlers.is_semantic()))
 }
 
 /// HACK: This matches a `sourceDir()` call syntactically. See `?source` for the

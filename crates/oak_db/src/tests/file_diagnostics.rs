@@ -517,6 +517,36 @@ fn test_diagnostic_no_inherited_shadow_when_neither_binding_is_effectful() {
 }
 
 #[test]
+fn test_diagnostic_no_inherited_shadow_for_domain_only_callees() {
+    // `requireNamespace()` and `loadNamespace()` declare only argument domains,
+    // so shadowing them produces no inherited-shadow diagnostic. This also
+    // applies to `requireNamespace()` inside `library()`'s `package` expression.
+    let mut db = TestDb::new();
+    install_package_binding(&mut db, "base", &[
+        "source",
+        "library",
+        "requireNamespace",
+        "loadNamespace",
+    ]);
+    let root = workspace_root(&db, "w");
+    let main = new_file(
+        &db,
+        "w/main.R",
+        "requireNamespace <- function(...) NULL\nloadNamespace <- identity\nsource(\"helpers.R\")\n",
+    );
+    let helpers_source = "\
+requireNamespace(\"dplyr\")
+f <- function() loadNamespace(\"dplyr\")
+library(requireNamespace(\"dplyr\"), character.only = TRUE)
+";
+    let helpers = new_file(&db, "w/helpers.R", helpers_source);
+    root.set_scripts(&mut db).to(vec![main, helpers]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+
+    assert_eq!(helpers.diagnostics(&db), &Vec::new());
+}
+
+#[test]
 fn test_diagnostic_inherited_shadow_at_top_level_before_a_later_siblings_binding() {
     // As above, but the call is at top level. Run by the Shiny app, it runs
     // before `zzz-shadow.R` and attaches `dplyr` through base's `library()`.

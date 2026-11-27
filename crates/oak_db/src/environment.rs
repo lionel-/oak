@@ -12,6 +12,8 @@
 //! [`Root::home_environment()`]. A workspace package uses the environment
 //! of its `DESCRIPTION` directory ([`Package::environment()`]).
 
+use std::collections::BTreeMap;
+
 use aether_path::FilePath;
 use camino::Utf8Path;
 use rustc_hash::FxHashMap;
@@ -47,11 +49,37 @@ impl Environment {
     /// [`Package::dependency()`] and [`Package::import_source()`] for package
     /// imports and dependencies.
     pub fn package_by_name(self, db: &dyn SourceDb, name: &str) -> Option<Package> {
+        self.package_roots(db)
+            .find_map(|root| root_package_index(db, root).get(name).copied())
+    }
+
+    /// List the packages the index knows for this environment: workspace
+    /// packages, then the packages of its resolved libraries. Workspace
+    /// packages may not be installed, so a session is not guaranteed to load
+    /// every listed package. Sorted by name. Each name occurs once and
+    /// identifies the package returned by [`Environment::package_by_name()`].
+    ///
+    /// Besides workspace scans, the list depends only on this environment's
+    /// resolution, read through
+    /// [`Environment::status()`], so its own pending flag
+    /// ([`Environment::libraries_pending()`]) decides whether the list can
+    /// still change. Pending resolutions of other environments cannot.
+    pub fn loadable_packages(self, db: &dyn SourceDb) -> Vec<Package> {
+        let mut packages: BTreeMap<&str, Package> = BTreeMap::new();
+        for root in self.package_roots(db) {
+            for (name, package) in root_package_index(db, root) {
+                packages.entry(name.as_str()).or_insert(*package);
+            }
+        }
+        packages.into_values().collect()
+    }
+
+    /// Package lookup order, with workspace roots taking precedence over
+    /// resolved libraries in `.libPaths()` order.
+    fn package_roots(self, db: &dyn SourceDb) -> impl Iterator<Item = Root> + '_ {
         let workspace = db.workspace_roots().roots(db).iter();
         let libraries = self.status(db).library_roots().iter();
-        workspace
-            .chain(libraries)
-            .find_map(|&root| root_package_index(db, root).get(name).copied())
+        workspace.chain(libraries).copied()
     }
 }
 

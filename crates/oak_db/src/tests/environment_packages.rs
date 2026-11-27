@@ -134,6 +134,63 @@ fn test_lookup_searches_workspace_then_libraries_in_order() {
 }
 
 #[test]
+fn test_loadable_packages_keep_the_copy_lookup_finds() {
+    let mut db = TestDb::new();
+    let root = workspace(&mut db, Vec::new(), &[]);
+    let local = package(&db, "proj", "pkg", "");
+    root.set_packages(&mut db).to(vec![local]);
+    let (first, first_packages) = library(&mut db, "lib1", &["pkg", "b"]);
+    let (second, second_packages) = library(&mut db, "lib2", &["b", "a"]);
+    set_environments(&mut db, Vec::new(), vec![first, second]);
+
+    // The workspace copy of `pkg` shadows the library copy, and `lib1`'s
+    // `b` shadows `lib2`'s.
+    let default = db.default_environment();
+    let packages = default.loadable_packages(&db);
+    assert_eq!(packages, vec![second_packages[1], first_packages[1], local]);
+    for package in packages {
+        let name = package.name(&db);
+        assert_eq!(default.package_by_name(&db, name), Some(package));
+    }
+
+    // An unresolved environment lists only workspace packages.
+    let unresolved = Environment::new(
+        &db,
+        Some(file_path("proj")),
+        EnvironmentStatus::Unresolved,
+        None,
+        false,
+    );
+    assert_eq!(unresolved.loadable_packages(&db), vec![local]);
+}
+
+#[test]
+fn test_file_lists_the_packages_of_its_own_environment() {
+    let mut db = TestDb::new();
+    let top = script(&db, "proj/a.R", "");
+    let nested = script(&db, "proj/sub/b.R", "");
+    let outside = script(&db, "elsewhere/c.R", "");
+    workspace(&mut db, vec![top, nested], &["proj/sub"]);
+    let (lib_a, packages_a) = library(&mut db, "lib_a", &["dplyr", "shared"]);
+    let (lib_b, packages_b) = library(&mut db, "lib_b", &["shared", "tidyr"]);
+    let (user_lib, user_packages) = library(&mut db, "user", &["usethis"]);
+    let root_environment = resolved(&db, "proj", vec![lib_a]);
+    let sub_environment = resolved(&db, "proj/sub", vec![lib_b, lib_a]);
+    set_environments(&mut db, vec![root_environment, sub_environment], vec![
+        user_lib,
+    ]);
+
+    let loadable = |file: File| file.environment(&db).loadable_packages(&db);
+    assert_eq!(loadable(top), packages_a);
+    assert_eq!(loadable(nested), vec![
+        packages_a[0],
+        packages_b[0],
+        packages_b[1],
+    ]);
+    assert_eq!(loadable(outside), user_packages);
+}
+
+#[test]
 fn test_two_environments_resolve_one_name_to_different_copies() {
     let mut db = TestDb::new();
     let inside = script(&db, "proj/a.R", "library(dplyr)");

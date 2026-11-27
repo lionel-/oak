@@ -13,6 +13,9 @@ use crate::effects::contrib::nse;
 use crate::effects::contrib::quoted;
 use crate::effects::contrib::source;
 use crate::effects::contrib::Entry;
+use crate::effects::ArgumentDomain;
+use crate::effects::ArgumentDomains;
+use crate::effects::Domain;
 use crate::effects::EffectsHandlers;
 use crate::effects::FunctionHandlers;
 use crate::semantic_index::EvalEnv::Current;
@@ -57,8 +60,16 @@ pub(crate) static ENTRIES: &[Entry] = &[
         }),
     },
     // base attach. `library`/`require` share `LibraryHandler` (below).
-    attach_entry("library"),
-    attach_entry("require"),
+    attach_entry("library", &LIBRARY_DOMAINS),
+    attach_entry("require", &REQUIRE_DOMAINS),
+    Entry {
+        function: "requireNamespace",
+        handlers: FunctionHandlers::with_domains(&REQUIRE_NAMESPACE_DOMAINS),
+    },
+    Entry {
+        function: "loadNamespace",
+        handlers: FunctionHandlers::with_domains(&LOAD_NAMESPACE_DOMAINS),
+    },
     // base source
     source!("source", ["file", "local"], "file"),
     // base assign
@@ -83,12 +94,82 @@ pub(crate) static ENTRIES: &[Entry] = &[
 ];
 
 /// Build the attach [`Entry`] for a base function served by [`LibraryHandler`].
-const fn attach_entry(function: &'static str) -> Entry {
+const fn attach_entry(function: &'static str, domains: &'static ArgumentDomains) -> Entry {
     Entry {
         function,
-        handlers: FunctionHandlers::with_effects(EffectsHandlers {
-            attach: Some(&LibraryHandler),
-            ..EffectsHandlers::EMPTY
-        }),
+        handlers: FunctionHandlers {
+            domains: Some(domains),
+            ..FunctionHandlers::with_effects(EffectsHandlers {
+                attach: Some(&LibraryHandler),
+                ..EffectsHandlers::EMPTY
+            })
+        },
     }
 }
+
+/// `character.only = TRUE` makes `package` an evaluated expression rather
+/// than an unevaluated package name.
+const ATTACHED_PACKAGE: &[ArgumentDomain] = &[ArgumentDomain {
+    name: "package",
+    domain: Domain::Package { quoted: true },
+    disabled_by: Some("character.only"),
+}];
+
+static LIBRARY_DOMAINS: ArgumentDomains = ArgumentDomains {
+    formals: &[
+        "package",
+        "help",
+        "pos",
+        "lib.loc",
+        "character.only",
+        "logical.return",
+        "warn.conflicts",
+        "quietly",
+        "verbose",
+        "mask.ok",
+        "exclude",
+        "include.only",
+        "attach.required",
+    ],
+    arguments: ATTACHED_PACKAGE,
+};
+
+static REQUIRE_DOMAINS: ArgumentDomains = ArgumentDomains {
+    formals: &[
+        "package",
+        "lib.loc",
+        "quietly",
+        "warn.conflicts",
+        "character.only",
+        "mask.ok",
+        "exclude",
+        "include.only",
+        "attach.required",
+    ],
+    arguments: ATTACHED_PACKAGE,
+};
+
+/// Namespace loaders evaluate `package`, so a bare name refers to a variable
+/// rather than naming the package.
+const LOADED_PACKAGE: &[ArgumentDomain] = &[ArgumentDomain {
+    name: "package",
+    domain: Domain::Package { quoted: false },
+    disabled_by: None,
+}];
+
+static REQUIRE_NAMESPACE_DOMAINS: ArgumentDomains = ArgumentDomains {
+    formals: &["package", "...", "quietly"],
+    arguments: LOADED_PACKAGE,
+};
+
+static LOAD_NAMESPACE_DOMAINS: ArgumentDomains = ArgumentDomains {
+    formals: &[
+        "package",
+        "lib.loc",
+        "keep.source",
+        "partial",
+        "versionCheck",
+        "keep.parse.data",
+    ],
+    arguments: LOADED_PACKAGE,
+};

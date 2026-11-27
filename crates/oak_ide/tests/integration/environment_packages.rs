@@ -18,6 +18,7 @@ use oak_db::Package;
 use oak_db::PackageFiles;
 use oak_db::Root;
 use oak_db::RootKind;
+use oak_ide::argument_values;
 use oak_ide::find_references;
 use oak_ide::goto_definition;
 use oak_ide::namespace_completions;
@@ -424,4 +425,24 @@ fn test_references_from_bare_name_in_helper_sourced_from_two_environments_keep_b
         (other, range(5, 6)),
         (sub_other, range(5, 6)),
     ]);
+}
+
+#[test]
+fn test_package_names_come_from_the_file_environment() {
+    let mut db = OakDatabase::new();
+    let (dplyr, _) = install(&mut db, LIB_A, "dplyr", "", &[]);
+    let (shared_a, _) = install(&mut db, LIB_A, "shared", "", &[]);
+    let (shared_b, _) = install(&mut db, LIB_B, "shared", "", &[]);
+    let (tidyr, _) = install(&mut db, LIB_B, "tidyr", "", &[]);
+    let scripts = set_up(&mut db, vec![dplyr, shared_a], vec![shared_b, tidyr], &[
+        ("main.R", "library()\n"),
+        ("sub/main.R", "library()\n"),
+    ]);
+
+    let names = |file: File| {
+        let cursor = offset_of(&db, file, ")");
+        argument_values(&db, file, cursor).unwrap().values
+    };
+    assert_eq!(names(scripts[0]), vec!["dplyr", "shared"]);
+    assert_eq!(names(scripts[1]), vec!["dplyr", "shared", "tidyr"]);
 }

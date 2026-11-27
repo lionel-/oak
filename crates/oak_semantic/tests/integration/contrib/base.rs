@@ -4375,3 +4375,33 @@ fn test_parameter_shadows_body_callee() {
         SymbolFlags::IS_BOUND
     );
 }
+
+#[test]
+fn test_domain_only_entries_are_hidden_from_semantic_lookup() {
+    for function in ["requireNamespace", "loadNamespace"] {
+        assert!(effects::lookup("base", function).is_none());
+        assert!(effects::lookup_domains("base", function).is_some());
+        assert!(!effects::annotates(function));
+    }
+}
+
+#[test]
+fn test_domain_only_callee_has_no_effects_or_ambiguity() {
+    // A lazily shadowed function with semantic handlers can cause an ambiguity
+    // diagnostic. Domain-only entries produce no semantic calls, ambiguity
+    // diagnostics, or callee dependencies.
+    let index = index_with_base(
+        "\
+requireNamespace(\"a\")
+f <- function() {
+    requireNamespace(\"b\")
+    loadNamespace(\"c\")
+}
+requireNamespace <- function(...) NULL
+loadNamespace <- identity
+",
+    );
+    assert_eq!(semantic_call_kinds(&index), Vec::<&SemanticCallKind>::new());
+    assert_eq!(index.diagnostics(), Vec::<SemanticDiagnostic>::new());
+    assert_eq!(index.callee_dependencies(), &[]);
+}

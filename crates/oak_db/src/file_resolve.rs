@@ -53,6 +53,91 @@ impl SupplierReport<'_> {
                 .iter()
                 .any(|alternative| !alternative.suppliers.is_empty())
     }
+
+    /// The package that supplies the bare name according to effect
+    /// resolution's rule, which registry lookups by package name use. Unlike
+    /// help candidates, this skips evidence that may not bind the name instead
+    /// of declining.
+    ///
+    /// - A definition in the prefix or in a file layer, or a binding the
+    ///   prefix establishes, gives `None`: user code supplies the name.
+    /// - In each alternative, evidence that is not definite, pattern
+    ///   blockers and lazy data are skipped, as effect resolution skips a
+    ///   package layer that doesn't certainly bind the name. The first other
+    ///   evidence names the package at the end of its route, or the
+    ///   `importFrom()` source when that package is unknown.
+    /// - An alternative without such evidence is neutral. Alternatives that
+    ///   name different packages give `None`.
+    /// - When no alternative names a package, the result is `base`, which is
+    ///   always on the search path, unless a consulted `base` with known
+    ///   exports does not bind the name.
+    ///
+    /// A pattern blocker stops its alternative's walk, so this cannot see a
+    /// later layer that exports the name, and gives `base` where effect
+    /// resolution would reach that layer.
+    pub fn supplying_package<'a>(&'a self, db: &'a dyn Db) -> Option<&'a str> {
+        if !self.prefix.is_empty() || self.alternatives.is_empty() {
+            return None;
+        }
+
+        let mut supplier = None;
+        for alternative in &self.alternatives {
+            let Some(package) = alternative_package(db, alternative)? else {
+                continue;
+            };
+            match supplier {
+                Some(previous) if previous != package => return None,
+                _ => supplier = Some(package),
+            }
+        }
+        if supplier.is_some() {
+            return supplier;
+        }
+
+        let base_consulted = self
+            .packages
+            .iter()
+            .any(|package| package.name(db) == "base");
+        let base_unindexed = self
+            .alternatives
+            .iter()
+            .flat_map(|alternative| &alternative.suppliers)
+            .any(|supplier| {
+                matches!(
+                    supplier.evidence,
+                    SupplierEvidence::Unindexed { package } if package.name(db) == "base"
+                )
+            });
+        if base_consulted && !base_unindexed {
+            return None;
+        }
+        Some("base")
+    }
+}
+
+/// The package that supplies the name in `alternative` for
+/// [`SupplierReport::supplying_package()`]. `None` when a file layer supplies
+/// it, `Some(None)` when no package evidence counts.
+fn alternative_package<'a>(
+    db: &'a dyn Db,
+    alternative: &'a SupplierAlternative<'_>,
+) -> Option<Option<&'a str>> {
+    for supplier in &alternative.suppliers {
+        match &supplier.evidence {
+            SupplierEvidence::Definitions { route, .. } if route.is_empty() => return None,
+            _ if !supplier.definite => {},
+            SupplierEvidence::Definitions { route, .. } |
+            SupplierEvidence::ExplicitExport { route } => {
+                return Some(route.last().map(|package| package.name(db).as_str()));
+            },
+            SupplierEvidence::UnknownPackage { name } => return Some(Some(name.as_str())),
+            SupplierEvidence::LazyData { .. } |
+            SupplierEvidence::PatternBlocker { .. } |
+            SupplierEvidence::PossibleExport { .. } |
+            SupplierEvidence::Unindexed { .. } => {},
+        }
+    }
+    Some(None)
 }
 
 /// One lookup alternative of a [`SupplierReport`].
