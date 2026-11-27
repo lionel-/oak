@@ -192,7 +192,7 @@ fn test_stdio_without_r() {
         .to_string();
     let doc = json!({"uri":uri});
     server.send(json!({"jsonrpc":"2.0", "method":"textDocument/didOpen", "params":{"textDocument":{
-        "uri":uri,"version":1,"languageId":"r","text":"oak_local <- 1\noak_local\nunknown_name\n\nfold_me <- function(x) {\n  x\n}\n"
+        "uri":uri,"version":1,"languageId":"r","text":"oak_local <- 1\noak_local\nunknown_name\n\nfold_me <- function(x) {\n  x\n}\nfold_me(1)\n"
     }}}));
     let position = json!({"textDocument":doc, "position":{"line":1,"character":3}});
     let definition = server.request("textDocument/definition", position.clone());
@@ -231,6 +231,11 @@ fn test_stdio_without_r() {
     assert_eq!(
         server.request("textDocument/hover", position.clone()),
         Value::Null
+    );
+    let call = json!({"textDocument":doc, "position":{"line":7,"character":2}});
+    assert_eq!(
+        server.request("textDocument/hover", call),
+        json!({"contents":{"kind":"markdown","value":"``` r\nfold_me(x)\n```\n"}})
     );
     assert_eq!(
         server.request("textDocument/signatureHelp", position.clone()),
