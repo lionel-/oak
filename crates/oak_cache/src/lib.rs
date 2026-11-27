@@ -13,6 +13,7 @@
 
 mod file_lock;
 
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -167,6 +168,27 @@ impl Cache {
 
         // Take exclusive lock on per-key folder to avoid contention with another writer
         let lock = key.open_rw_exclusive_create(LOCK_FILENAME)?;
+        Self::populate(lock, populate)
+    }
+
+    /// Like [`Self::insert()`], but returns `Break` if the entry lock is held.
+    pub fn try_insert(
+        &self,
+        key: &str,
+        populate: impl FnOnce(&Path) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<ControlFlow<(), Option<PathBuf>>> {
+        let key = self.root.join(key);
+        key.create_dir()?;
+        let Some(lock) = key.try_open_rw_exclusive_create(LOCK_FILENAME)? else {
+            return Ok(ControlFlow::Break(()));
+        };
+        Ok(ControlFlow::Continue(Self::populate(lock, populate)?))
+    }
+
+    fn populate(
+        lock: FileLock,
+        populate: impl FnOnce(&Path) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<Option<PathBuf>> {
         let dir = lock.parent().to_path_buf();
 
         // Another writer may have completed this key while we waited for the lock
@@ -390,6 +412,7 @@ pub fn set_readonly(path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::ControlFlow;
     use std::path::Path;
     use std::time::Duration;
     use std::time::SystemTime;
@@ -402,6 +425,7 @@ mod tests {
     use crate::COMPLETE_FILENAME;
     use crate::DEFAULT_AGE;
     use crate::DEFAULT_CAPACITY;
+    use crate::LOCK_FILENAME;
 
     /// Creates a cache rooted in a fresh temp dir, returning both so the temp dir stays
     /// alive for the test.
@@ -452,6 +476,26 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(got.join("content.txt")).unwrap(),
             "hello"
+        );
+    }
+
+    #[test]
+    fn test_try_insert_does_not_populate_while_entry_lock_is_held() {
+        let (_dir, cache) = new();
+        let mut attempt = None;
+        let winner = cache
+            .insert("key", |dir| {
+                assert!(dir.join(LOCK_FILENAME).is_file());
+                attempt = Some(cache.try_insert("key", |_| panic!("Entry lock is held"))?);
+                write_file("winner")(dir)
+            })
+            .unwrap();
+        assert_eq!(attempt, Some(ControlFlow::Break(())));
+        assert_eq!(
+            cache
+                .try_insert("key", |_| panic!("Entry is already complete"))
+                .unwrap(),
+            ControlFlow::Continue(winner)
         );
     }
 
