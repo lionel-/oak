@@ -206,14 +206,17 @@ impl File {
         build_semantic_index(self, db)
     }
 
-    /// Package names from `library()` / `require()` calls that run at the
-    /// file's own top level, including those propagated transitively through
-    /// `source()` chains. Ordered by call-site position, which preserves R's
-    /// search-path semantics: a later `library(b)` shadows an earlier
-    /// `library(a)` when both export the same name.
+    /// Package names from unconditional `library()` / `require()` attaches in
+    /// eager scopes, including those propagated through `source()` chains (see
+    /// [`SemanticIndex::attached_packages()`]). Results follow call-site order,
+    /// not lookup order. A newly attached package shadows earlier packages
+    /// that export the same name.
     ///
-    /// A `library()` in a function body does not count here; for every attach
-    /// regardless of context see [`Self::attached_packages_anywhere`].
+    /// Collation successors, `source()` callers, and later notebook cells use
+    /// this query, so guarded attaches such as `if (flag) library(p)` and
+    /// attaches in lazy scopes do not contribute to their search paths.
+    /// For dependency discovery regardless of context, use
+    /// [`Self::attached_packages_anywhere()`].
     ///
     /// In `R/` collation, `cross_file_layers()` queries each predecessor's
     /// `attached_packages()`. Resolving a predecessor's `source()` can re-enter
@@ -227,13 +230,14 @@ impl File {
             .collect()
     }
 
-    /// Every `library()` / `require()` package in the file, including attaches
-    /// in function bodies and other lazy contexts (see
-    /// [`SemanticIndex::attached_packages_anywhere`]).
+    /// Package names from every recorded `library()` / `require()` attach,
+    /// including guarded attaches and those in lazy scopes (see
+    /// [`SemanticIndex::attached_packages_anywhere()`]).
     ///
-    /// Over-approximates the load-time search path. Used for workspace
+    /// Includes calls that may not run. Used for workspace
     /// dependency discovery, where a package attached only inside a function
-    /// still counts as a dependency.
+    /// or an `if` arm still counts as a dependency. For unconditional attaches
+    /// in eager scopes, use [`Self::attached_packages()`].
     ///
     /// Defensive fallback. [`Self::semantic_index`] and [`Self::cross_file_layers`]
     /// do not read this query, so it cannot currently be Salsa's repeated key.

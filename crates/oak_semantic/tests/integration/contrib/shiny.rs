@@ -179,9 +179,8 @@ if (cond) {
     );
     let file = ScopeId::from(0);
 
-    // The public attach list reports shiny (it's emitted per attach call, so it
-    // sees the attach on the `if` path), but the `else` scan never saw shiny.
-    assert_eq!(index.attached_packages(), vec!["shiny"]);
+    assert!(index.attached_packages().is_empty());
+    assert_eq!(index.attached_packages_anywhere(), vec!["shiny"]);
     assert_eq!(index.scope_ids().count(), 1);
     assert_eq!(
         index.symbols(file).get("x").unwrap().flags(),
@@ -210,9 +209,8 @@ reactive({
         index.symbols(file).get("x").unwrap().flags(),
         SymbolFlags::IS_BOUND
     );
-    // The public attach list still reports shiny (emitted per attach call,
-    // independent of the flow-join drop).
-    assert_eq!(index.attached_packages(), vec!["shiny"]);
+    assert!(index.attached_packages().is_empty());
+    assert_eq!(index.attached_packages_anywhere(), vec!["shiny"]);
 }
 
 #[test]

@@ -304,8 +304,9 @@ pub fn generate_diagnostics(
     // "symbol not found" when it shows up as an `identifier` node
     context.session_symbols.insert(String::from("_"));
 
-    // In a notebook cell, packages that earlier cells attach are available
-    // from the start of this cell. Later cells don't count.
+    // Unconditional attaches in earlier cells' eager scopes are available
+    // from the start of this cell. `File::attached_packages()` excludes
+    // guarded attaches such as `if (flag) library(p)`. Later cells don't count.
     for cell in file.earlier_notebook_cells(db) {
         for package in cell.attached_packages(db) {
             attach_package(package.text(db).as_str(), Point::new(0, 0), &mut context);
@@ -1407,12 +1408,14 @@ mod tests {
     use oak_db::EnvironmentFailure;
     use oak_db::EnvironmentFailureKind;
     use oak_db::File;
+    use oak_db::Notebook;
     use oak_db::OakDatabase;
     use oak_db::Package;
     use oak_db::SourceDb;
     use oak_scan::list_libraries;
     use oak_scan::DbScan;
     use oak_scan::ScanScheduler;
+    use salsa::Setter;
     use tempfile::TempDir;
     use tower_lsp_server::ls_types as lsp_types;
     use tower_lsp_server::ls_types::Position;
@@ -1671,6 +1674,61 @@ mod tests {
             .iter()
             .any(|d| d.message.contains("No symbol named 'foo'")));
         assert_eq!(diagnostics.len(), 1);
+    }
+
+    fn open_notebook(db: &mut OakDatabase, name: &str, sources: &[&str]) -> Vec<(File, Uri)> {
+        let cells: Vec<(File, Uri)> = sources
+            .iter()
+            .enumerate()
+            .map(|(handle, contents)| {
+                let url =
+                    url::Url::parse(&format!("vscode-notebook-cell:/{name}.ipynb#W{handle}s"))
+                        .unwrap();
+                let file = File::new(
+                    &*db,
+                    FilePath::from_url(&url),
+                    oak_db::FileRevision::zero(),
+                    Some(contents.to_string()),
+                    None,
+                );
+                (file, url.as_str().parse().unwrap())
+            })
+            .collect();
+        let notebook = Notebook::new(
+            &*db,
+            FilePath::parse(&format!("file:///{name}.ipynb")).unwrap(),
+            cells.iter().map(|(file, _)| *file).collect(),
+        );
+        let mut notebooks = db.open_notebooks().notebooks(&*db).clone();
+        notebooks.push(notebook);
+        db.open_notebooks().set_notebooks(db).to(notebooks);
+        cells
+    }
+
+    #[test]
+    fn test_notebook_cell_sees_only_certain_attaches_of_earlier_cells() {
+        let library = TempDir::new().unwrap();
+        install_package(library.path(), "mockpkg", &["foo"]);
+
+        let mut db = OakDatabase::new();
+        db.set_library_paths(&[library.path().to_path_buf()]);
+        let certain = open_notebook(&mut db, "certain", &["library(mockpkg)\n", "foo()\n"]);
+        let guarded = open_notebook(&mut db, "guarded", &[
+            "if (flag) library(mockpkg)\n",
+            "foo()\n",
+        ]);
+
+        let mut state = TestState::with_db(db);
+        state.session_scopes = vec![vec!["library".to_string()]];
+
+        let (cell, uri) = &certain[1];
+        assert_eq!(state.diagnose(*cell, uri).len(), 0);
+
+        // The guarded attach may not run, so `foo()` is unknown in the next cell.
+        let (cell, uri) = &guarded[1];
+        let diagnostics = state.diagnose(*cell, uri);
+        assert_eq!(diagnostics.len(), 1);
+        assert!(diagnostics[0].message.contains("No symbol named 'foo'"));
     }
 
     #[test]

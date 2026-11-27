@@ -143,17 +143,26 @@ fn workspace_package(db: &mut TestDb, depends: &str, sources: &[(&str, &str)]) -
 }
 
 fn workspace_script(db: &mut TestDb, source: &str) -> File {
-    let file = File::new(
-        &*db,
-        file_path("w/main.R"),
-        FileRevision::zero(),
-        Some(source.to_string()),
-        None,
-    );
+    workspace_scripts(db, &[("main.R", source)])[0]
+}
+
+fn workspace_scripts(db: &mut TestDb, sources: &[(&str, &str)]) -> Vec<File> {
+    let files: Vec<File> = sources
+        .iter()
+        .map(|(path, source)| {
+            File::new(
+                &*db,
+                file_path(&format!("w/{path}")),
+                FileRevision::zero(),
+                Some(source.to_string()),
+                None,
+            )
+        })
+        .collect();
     let root = workspace_root(&*db, "w");
-    root.set_scripts(db).to(vec![file]);
+    root.set_scripts(db).to(files.clone());
     db.workspace_roots().set_roots(db).to(vec![root]);
-    file
+    files
 }
 
 /// The names of the packages whose files define the name at `offset`.
@@ -566,6 +575,99 @@ fn test_reattach_of_a_collation_predecessors_package_keeps_its_position() {
     ]);
 
     assert_eq!(resolved_packages(&db, files[1], offset), vec!["dplyr"]);
+}
+
+#[test]
+fn test_guarded_attach_in_an_earlier_file_does_not_count_as_attached() {
+    // `a.R`'s guarded attach is excluded from `b.R`'s inherited search path,
+    // so `b.R`'s `library(p)` puts `p` ahead of `q` in lookup order.
+    // This matches R's search path when `flag` is false.
+    let mut db = TestDb::new();
+    install_library(&mut db, &[
+        ("p", "export(f)\n", "f <- function() 1\n", ""),
+        ("q", "export(f)\n", "f <- function() 2\n", ""),
+    ]);
+    let (b_source, b_offset) = cursor("library(q)\nlibrary(p)\n|f()\n");
+    let (c_source, c_offset) = cursor("|f()\n");
+    let files = workspace_package(&mut db, "", &[
+        ("R/a.R", "if (flag) library(p)\n"),
+        ("R/b.R", &b_source),
+        ("R/c.R", &c_source),
+    ]);
+
+    assert!(files[0].attached_packages(&db).is_empty());
+    assert_eq!(resolved_packages(&db, files[1], b_offset), vec!["p"]);
+    assert_eq!(resolved_packages(&db, files[2], c_offset), vec!["p"]);
+}
+
+#[test]
+fn test_require_in_a_condition_counts_as_attached_for_later_files() {
+    // `require(p)` runs regardless of which arm is taken. Since `p` is already
+    // attached, `b.R`'s `library(p)` leaves `q` ahead of `p` in lookup order.
+    let mut db = TestDb::new();
+    install_library(&mut db, &[
+        ("p", "export(f)\n", "f <- function() 1\n", ""),
+        ("q", "export(f)\n", "f <- function() 2\n", ""),
+    ]);
+    let (b_source, b_offset) = cursor("library(q)\nlibrary(p)\n|f()\n");
+    let files = workspace_package(&mut db, "", &[
+        ("R/a.R", "if (!require(p)) install.packages(\"p\")\n"),
+        ("R/b.R", &b_source),
+    ]);
+
+    let attached: Vec<&str> = files[0]
+        .attached_packages(&db)
+        .iter()
+        .map(|name| name.text(&db).as_str())
+        .collect();
+    assert_eq!(attached, vec!["p"]);
+    assert_eq!(resolved_packages(&db, files[1], b_offset), vec!["q"]);
+}
+
+#[test]
+fn test_guarded_attach_in_a_sourced_helper_is_not_forwarded() {
+    // `h.R`'s guarded attach is not forwarded through `source()`, so
+    // `main.R`'s `library(p)` puts `p` ahead of `q` in lookup order.
+    let mut db = TestDb::new();
+    install_library(&mut db, &[
+        ("p", "export(f)\n", "f <- function() 1\n", ""),
+        ("q", "export(f)\n", "f <- function() 2\n", ""),
+    ]);
+    let (main_source, offset) = cursor("source(\"h.R\")\nlibrary(q)\nlibrary(p)\n|f()\n");
+    let files = workspace_scripts(&mut db, &[
+        ("main.R", &main_source),
+        ("h.R", "if (flag) library(p)\n"),
+    ]);
+    let main = files[0];
+
+    assert_eq!(main.source_targets(&db), &[files[1]]);
+    let attached: Vec<&str> = main
+        .attached_packages(&db)
+        .iter()
+        .map(|name| name.text(&db).as_str())
+        .collect();
+    assert_eq!(attached, vec!["q", "p"]);
+    assert_eq!(resolved_packages(&db, main, offset), vec!["p"]);
+}
+
+#[test]
+fn test_guarded_attach_counts_as_a_dependency() {
+    let mut db = TestDb::new();
+    let file = workspace_script(&mut db, "if (flag) library(p)\n");
+
+    assert!(file.attached_packages(&db).is_empty());
+    let anywhere: Vec<&str> = file
+        .attached_packages_anywhere(&db)
+        .iter()
+        .map(|name| name.text(&db).as_str())
+        .collect();
+    assert_eq!(anywhere, vec!["p"]);
+    let used: Vec<&str> = file
+        .used_packages(&db)
+        .iter()
+        .map(|name| name.text(&db).as_str())
+        .collect();
+    assert_eq!(used, vec!["p"]);
 }
 
 #[test]

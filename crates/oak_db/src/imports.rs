@@ -37,9 +37,9 @@ use crate::SourceDb;
 /// - `target.exports(db)` for the names `source()` injects into the
 ///   calling scope.
 ///
-/// - `target.attached_packages(db)` for the target's top-level `library()`
-///   calls, the ones `source()` actually runs. A `library()` buried in a
-///   function body has not run at source time, so it is excluded.
+/// - `target.attached_packages(db)` for unconditional `library()` / `require()`
+///   attaches in the target's eager scopes. Lazy or conditional attaches may
+///   not run when the target is sourced, so they are excluded.
 ///
 /// Both return PartialEq-stable values (a `FileExports` map and a
 /// `Vec<String>` respectively), so body-only edits to the target backdate

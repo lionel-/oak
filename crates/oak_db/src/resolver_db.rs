@@ -40,7 +40,8 @@ impl<'db> ResolverDb<'db> {
         file.exports(self.db)
     }
 
-    /// Includes only top-level `library()` calls. Returning text keeps interned
+    /// Includes only unconditional attaches in eager scopes (see
+    /// [`File::attached_packages()`]). Returning text keeps interned
     /// [`Name`](crate::Name) handles and their database access inside this wrapper.
     pub(crate) fn attached_package_names(self, file: File) -> Vec<String> {
         file.attached_packages(self.db)

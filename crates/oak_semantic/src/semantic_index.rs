@@ -382,34 +382,40 @@ impl SemanticIndex {
             .map(move |&def_id| (def_id, &defs[def_id]))
     }
 
-    /// Package names from `library()` / `require()` calls that run at the
-    /// file's own top level.
+    /// Package names from unconditional `library()` / `require()` attaches in
+    /// eager scopes (see [`Self::scope_is_eager()`]).
     ///
     /// A `library()` reached only by running a lazy body attaches only if that
     /// body runs, which may be never, so it does not count here. That covers a
     /// function body, a lazy NSE argument, and an eager `local()` *nested*
-    /// inside one (see [`Self::scope_is_eager`]). This is the load-time
-    /// search-path view: what another file sees after `source()`-ing this one,
-    /// and what an eager callee resolves against. For every `library()`
-    /// regardless of context, see [`Self::attached_packages_anywhere`].
+    /// inside one (see [`Self::scope_is_eager()`]). A conditional attach such as
+    /// `if (flag) library(p)` is excluded because its arm may not run.
+    /// In an eager scope, the `require(p)` in `if (!require(p))` counts
+    /// because it runs before either arm is selected.
+    ///
+    /// Cross-file search-path resolution uses this list. Dependency discovery
+    /// also needs attaches that may not run, so it uses
+    /// [`Self::attached_packages_anywhere()`].
     pub fn attached_packages(&self) -> Vec<&str> {
         self.semantic_calls
             .iter()
             .filter(|call| self.scope_is_eager(call.scope))
             .filter_map(|call| match &call.kind {
-                SemanticCallKind::Attach { package, .. } => Some(package.as_str()),
-                SemanticCallKind::Source { .. } => None,
+                SemanticCallKind::Attach {
+                    package,
+                    region: AttachRegion::Unconditional,
+                } => Some(package.as_str()),
+                SemanticCallKind::Attach { .. } | SemanticCallKind::Source { .. } => None,
             })
             .collect()
     }
 
-    /// Every `library()` / `require()` call in the file, including those in
-    /// function bodies and other lazy contexts.
+    /// Package names from every recorded `library()` / `require()` attach,
+    /// including guarded attaches and those in lazy scopes.
     ///
-    /// Over-approximates the load-time search path, since a lazy body may never
-    /// run, so most callers want [`Self::attached_packages`]. Use this only
-    /// where a lazy attach still counts, e.g. "which packages does this file
-    /// depend on" for workspace dependency discovery.
+    /// For dependency discovery, an attach counts even if its guarded arm or
+    /// lazy body never runs. For unconditional attaches in eager scopes, see
+    /// [`Self::attached_packages()`].
     pub fn attached_packages_anywhere(&self) -> Vec<&str> {
         self.semantic_calls
             .iter()
