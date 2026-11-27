@@ -18,6 +18,7 @@ use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
+use tokio::sync::watch;
 use tokio::time::timeout;
 use tower_lsp_server::jsonrpc::ErrorCode;
 use tower_lsp_server::ls_types::CompletionItem;
@@ -38,7 +39,7 @@ use crate::main_loop::Event;
 
 #[tokio::test]
 async fn transport_eof_does_not_wait_for_pending_reply() {
-    with_server(async |mut client, mut observed, _events| {
+    with_server(async |mut client, mut observed, _events, mut stopping| {
         client.resolve(2, "never resumed").await;
         let job = waiting(&mut observed).await;
         assert_eq!(job.item.label, "never resumed");
@@ -46,6 +47,7 @@ async fn transport_eof_does_not_wait_for_pending_reply() {
         // Signal real input EOF without `shutdown` or `exit` on the wire.
         // Keep reading so a broken stdout cannot cause an early return.
         client.write.shutdown().await.unwrap();
+        stopping.wait_for(|stopping| *stopping).await.unwrap();
         let response = client.response().await;
         assert_eq!(response["id"], 2);
         assert_eq!(
@@ -63,7 +65,7 @@ async fn transport_eof_does_not_wait_for_pending_reply() {
 
 #[tokio::test]
 async fn transport_eof_unblocks_outbound_registration() {
-    with_server(async |mut client, mut observed, _events| {
+    with_server(async |mut client, mut observed, _events, mut stopping| {
         client.resolve(2, "never resumed").await;
         let job = waiting(&mut observed).await;
         client
@@ -76,6 +78,7 @@ async fn transport_eof_unblocks_outbound_registration() {
 
         client.resolve(3, "immediate").await;
         client.write.shutdown().await.unwrap();
+        stopping.wait_for(|stopping| *stopping).await.unwrap();
         let mut replies = [client.response().await, client.response().await];
         replies.sort_by_key(|reply| reply["id"].as_u64());
         assert_eq!(replies[0]["id"], 2);
@@ -94,8 +97,41 @@ async fn transport_eof_unblocks_outbound_registration() {
 }
 
 #[tokio::test]
+async fn transport_shutdown_signals_host_while_registration_is_unanswered() {
+    with_server(async |mut client, mut observed, _events, mut stopping| {
+        client.resolve(2, "never resumed").await;
+        let job = waiting(&mut observed).await;
+        client
+            .send(json!({"jsonrpc":"2.0", "method":"initialized", "params":{}}))
+            .await;
+        assert_eq!(
+            client.response().await["method"],
+            "client/registerCapability"
+        );
+        client
+            .send(json!({"jsonrpc":"2.0", "id":3, "method":"shutdown"}))
+            .await;
+        stopping.wait_for(|stopping| *stopping).await.unwrap();
+        let mut replies = [client.response().await, client.response().await];
+        replies.sort_by_key(|reply| reply["id"].as_u64());
+        assert_eq!(replies[0]["id"], 2);
+        assert_eq!(
+            replies[0]["error"]["code"],
+            ErrorCode::RequestCancelled.code()
+        );
+        assert_eq!(replies[1], json!({"jsonrpc":"2.0", "id":3, "result":null}));
+        let Some(Observation::Cancelled(key)) = observed.recv().await else {
+            panic!("Expected host cancellation at shutdown");
+        };
+        assert_eq!(key, job.id.key());
+        client.send(json!({"jsonrpc":"2.0", "method":"exit"})).await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn transport_eof_flushes_a_pipelined_immediate_reply() {
-    with_server(async |mut client, _observed, _events| {
+    with_server(async |mut client, _observed, _events, _stopping| {
         client.resolve(2, "immediate").await;
         client.write.shutdown().await.unwrap();
 
@@ -108,7 +144,7 @@ async fn transport_eof_flushes_a_pipelined_immediate_reply() {
 
 #[tokio::test]
 async fn transport_cancel_request_only_cancels_one_pending_resolve() {
-    with_server(async |mut client, mut observed, events| {
+    with_server(async |mut client, mut observed, events, _stopping| {
         client.resolve(2, "cancelled").await;
         let cancelled = waiting(&mut observed).await;
         client.resolve(3, "kept").await;
@@ -149,6 +185,7 @@ async fn with_server(
         WireClient,
         UnboundedReceiver<Observation>,
         UnboundedSender<Event<ResolveHost>>,
+        watch::Receiver<bool>,
     ),
 ) {
     let (client, server) = duplex(64 * 1024);
@@ -165,18 +202,18 @@ async fn with_server(
         write,
         ResolveHost { observations },
         RExecutable::NotFound,
-        |events| {
-            started_tx.send(events.clone()).unwrap();
+        |events, stopping| {
+            started_tx.send((events.clone(), stopping)).unwrap();
         },
         |builder| builder,
     );
     let client = async move {
-        let events = started_rx.await.unwrap();
+        let (events, stopping) = started_rx.await.unwrap();
         client.send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})).await;
         let response = client.response().await;
         assert_eq!(response["id"], 1);
         assert!(response["result"]["capabilities"].is_object());
-        run(client, observed, events).await;
+        run(client, observed, events, stopping).await;
     };
     timeout(Duration::from_secs(5), async {
         tokio::join!(server, client)

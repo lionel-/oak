@@ -268,7 +268,7 @@ pub enum AuxiliaryEvent {
 /// the main loop through the `Event` channel that is passed on construction.
 /// The host answers requests and handles its own events through `H`.
 pub struct GlobalState<H: Handlers> {
-    pub(crate) input_closed: Option<watch::Receiver<bool>>,
+    pub(crate) stopping: Option<watch::Receiver<bool>>,
     /// The global world state containing all inputs for LSP analysis lives
     /// here. The dispatcher provides refs, exclusive refs, or snapshots to
     /// handlers.
@@ -548,7 +548,7 @@ impl<H: Handlers> GlobalState<H> {
         let last_refreshed_revision = world.revision();
 
         Self {
-            input_closed: None,
+            stopping: None,
             world,
             lsp_state,
             handlers,
@@ -779,13 +779,13 @@ impl<H: Handlers> GlobalState<H> {
 
                     match notif {
                         LspNotification::Initialized(_params) => {
-                            while_input_open(&mut self.input_closed, state_handlers::handle_initialized(&self.client, &mut self.lsp_state, &mut self.world, &self.core_tx, &self.host_watcher_globs)).await;
+                            while_session_active(&mut self.stopping, state_handlers::handle_initialized(&self.client, &mut self.lsp_state, &mut self.world, &self.core_tx, &self.host_watcher_globs)).await;
                         },
                         LspNotification::DidChangeWorkspaceFolders(params) => {
                             state_handlers::did_change_workspace_folders(params, &mut self.world, &mut self.lsp_state, &self.core_tx)?;
                         },
                         LspNotification::DidChangeConfiguration(params) => {
-                            let result = while_input_open(&mut self.input_closed, state_handlers::did_change_configuration(params, &self.client, &self.lsp_state.capabilities, &mut self.world)).await;
+                            let result = while_session_active(&mut self.stopping, state_handlers::did_change_configuration(params, &self.client, &self.lsp_state.capabilities, &mut self.world)).await;
                             // Configuration can change before the handler returns an error.
                             let fetching_enabled = self.world.config.oak.source_fetching_enabled;
                             self.lsp_state.source_scheduler.set_fetching_enabled(self.world.db_mut(), fetching_enabled);
@@ -846,7 +846,7 @@ impl<H: Handlers> GlobalState<H> {
                             respond(tx, || host.folding_range(params, &self.request_context()), LspResponse::FoldingRange)
                         },
                         LspRequest::ExecuteCommand(_params) => {
-                            let response = while_input_open(&mut self.input_closed, handlers::handle_execute_command(&self.client)).await
+                            let response = while_session_active(&mut self.stopping, handlers::handle_execute_command(&self.client)).await
                                 .unwrap_or_else(|| Err(jsonrpc::Error::request_cancelled().into()));
                             respond(tx, || response, LspResponse::ExecuteCommand)
                         },
@@ -936,8 +936,8 @@ impl<H: Handlers> GlobalState<H> {
 
         // Several handlers can change `LibraryRoots`. Checking here keeps the
         // watcher registration current without each writer reporting changes.
-        while_input_open(
-            &mut self.input_closed,
+        while_session_active(
+            &mut self.stopping,
             state_handlers::update_library_watchers(&self.client, &mut self.lsp_state, &self.world),
         ).await;
 
@@ -1373,18 +1373,18 @@ pub(crate) async fn report_crash(client: &Client, message: &str) {
     }
 }
 
-// Outbound requests can't receive replies once the reader reaches EOF. Release
-// the main loop so it can still drain inbound replies over the write half.
-async fn while_input_open<T>(
-    input_closed: &mut Option<watch::Receiver<bool>>,
+// Stop waiting on outbound requests at shutdown or input EOF, so the main
+// loop can still drain inbound replies over the write half.
+async fn while_session_active<T>(
+    stopping: &mut Option<watch::Receiver<bool>>,
     work: impl Future<Output = T>,
 ) -> Option<T> {
-    let Some(input_closed) = input_closed else {
+    let Some(stopping) = stopping else {
         return Some(work.await);
     };
     tokio::select! {
         biased;
-        _ = input_closed.wait_for(|closed| *closed) => None,
+        _ = stopping.wait_for(|stopping| *stopping) => None,
         result = work => Some(result),
     }
 }

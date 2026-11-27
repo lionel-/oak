@@ -206,6 +206,7 @@ pub struct Backend<H: Handlers> {
     /// Handle to the LSP loops. Drop it to shut the loops down and drop all
     /// owned state.
     _main_loop: LoopHandles,
+    stopping: watch::Sender<bool>,
 }
 
 impl<H: Handlers> Backend<H> {
@@ -349,7 +350,7 @@ impl<H: Handlers> LanguageServer for Backend<H> {
 
     async fn shutdown(&self) -> Result<()> {
         // Shutdown must succeed even if the main loop has already crashed.
-        stop_pending_replies(&self.events_tx);
+        stop_session(&self.stopping, &self.events_tx);
         Ok(())
     }
 
@@ -591,26 +592,27 @@ pub(crate) static ARK_TEST_PANIC_SERVICE: &str = "ark/testPanicService";
 ///
 /// `handlers` handles requests and host events. `r_executable` selects the R
 /// executable, if any, as described in [`RExecutable`]. `on_start()` receives
-/// the event channel after the main loop is started, so the host can post
-/// events. `custom_methods()` registers host methods that can use
-/// [`Backend::host_request()`] and [`Backend::notify_host()`].
+/// the event channel after the main loop is started, and a signal that becomes
+/// true on shutdown, input EOF, or transport exit. `custom_methods()` registers
+/// host methods that can use [`Backend::host_request()`] and
+/// [`Backend::notify_host()`].
 pub async fn serve<H: Handlers>(
     read: impl AsyncRead + Unpin,
     write: impl AsyncWrite,
     handlers: H,
     r_executable: RExecutable,
-    on_start: impl FnOnce(&TokioUnboundedSender<Event<H>>),
+    on_start: impl FnOnce(&TokioUnboundedSender<Event<H>>, watch::Receiver<bool>),
     custom_methods: impl FnOnce(LspServiceBuilder<Backend<H>>) -> LspServiceBuilder<Backend<H>>,
 ) {
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
-    let (input_closed_tx, input_closed_rx) = watch::channel(false);
+    let (stopping_tx, stopping_rx) = watch::channel(false);
     let crash_client = OnceLock::<Client>::new();
     let crash_service_context = OnceLock::<Arc<LspServiceContext>>::new();
 
     let init = |client: Client| {
         let _ = crash_client.set(client.clone());
         let mut state = GlobalState::new(handlers, client, r_executable);
-        state.input_closed = Some(input_closed_rx);
+        state.stopping = Some(stopping_rx.clone());
         let events_tx = state.events_tx();
         let service_context = Arc::clone(state.service_context());
         let _ = crash_service_context.set(Arc::clone(&service_context));
@@ -618,12 +620,13 @@ pub async fn serve<H: Handlers>(
         // Start main loop and hold onto the handle that keeps it alive
         let main_loop = state.start(shutdown_tx);
 
-        on_start(&events_tx);
+        on_start(&events_tx, stopping_rx);
 
         Backend {
             events_tx,
             service_context,
             _main_loop: main_loop,
+            stopping: stopping_tx.clone(),
         }
     };
 
@@ -651,7 +654,7 @@ pub async fn serve<H: Handlers>(
     };
     let read = StopPendingOnDisconnect {
         inner: read,
-        input_closed: input_closed_tx,
+        stopping: stopping_tx.clone(),
         events_tx: Some(service.inner().events_tx.clone()),
     };
     let service = CatchServicePanics {
@@ -682,6 +685,7 @@ pub async fn serve<H: Handlers>(
     if let Err(msg) = panic::catch_unwind_async(Recovery::Always, serving).await {
         log::error!("LSP: Panic in the service: {msg}");
     }
+    stopping_tx.send_replace(true);
 }
 
 /// At input EOF, tower-lsp drains in-flight requests rather than cancelling
@@ -689,7 +693,7 @@ pub async fn serve<H: Handlers>(
 /// while leaving immediate replies to be flushed as usual.
 struct StopPendingOnDisconnect<R, H: Handlers> {
     inner: R,
-    input_closed: watch::Sender<bool>,
+    stopping: watch::Sender<bool>,
     events_tx: Option<TokioUnboundedSender<Event<H>>>,
 }
 
@@ -714,14 +718,19 @@ impl<R: AsyncRead + Unpin, H: Handlers> AsyncRead for StopPendingOnDisconnect<R,
             return result;
         }
         if let Some(events_tx) = this.events_tx.take() {
-            this.input_closed.send_replace(true);
-            stop_pending_replies(&events_tx);
+            stop_session(&this.stopping, &events_tx);
         }
         result
     }
 }
 
-fn stop_pending_replies<H: Handlers>(events_tx: &TokioUnboundedSender<Event<H>>) {
+fn stop_session<H: Handlers>(
+    stopping: &watch::Sender<bool>,
+    events_tx: &TokioUnboundedSender<Event<H>>,
+) {
+    if !stopping.send_if_modified(|stopping| !std::mem::replace(stopping, true)) {
+        return;
+    }
     if events_tx.send(Event::ShutdownPendingReplies).is_err() {
         log::trace!("LSP: Main loop has already stopped at shutdown");
     }
