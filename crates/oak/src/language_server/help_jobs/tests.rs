@@ -16,6 +16,7 @@ use tokio::time::Instant;
 use tokio::time::timeout;
 
 use super::Demand;
+use super::DemandEvent;
 use super::HelpEvent;
 use super::HelpSchedule;
 use super::HelpWorkers;
@@ -88,11 +89,12 @@ async fn test_finished_defers_prefetch_behind_demand_already_in_the_event_queue(
         .send(Event::Host(HelpEvent::Finished(a.job.id(), true)))
         .unwrap();
     events
-        .send(Event::Host(HelpEvent::Demand(
-            Box::new(d.clone()),
-            None,
-            Instant::now(),
-        )))
+        .send(Event::Host(HelpEvent::Demand(Box::new(DemandEvent {
+            job: d.clone(),
+            waiter: None,
+            deadline: Instant::now(),
+            _posted: Arc::new(()),
+        }))))
         .unwrap();
 
     let Event::Host(HelpEvent::Finished(id, success)) = receiver.try_recv().unwrap() else {
@@ -108,11 +110,11 @@ async fn test_finished_defers_prefetch_behind_demand_already_in_the_event_queue(
     // Even another refresh before the one-shot is received cannot queue a second one.
     schedule.defer_prefetch_admission(&workers);
 
-    let Event::Host(HelpEvent::Demand(demand, None, _)) = receiver.try_recv().unwrap() else {
+    let Event::Host(HelpEvent::Demand(demand)) = receiver.try_recv().unwrap() else {
         panic!("Prefetch admission jumped ahead of queued demand");
     };
-    let id = demand.job.id();
-    assert!(schedule.queue_demand(&id, *demand, None));
+    let id = demand.job.job.id();
+    assert!(schedule.queue_demand(&id, demand.job, None));
     assert!(matches!(
         receiver.try_recv(),
         Ok(Event::Host(HelpEvent::AdmitPrefetch))

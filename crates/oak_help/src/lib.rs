@@ -109,7 +109,7 @@ impl HelpCache {
     /// Use this only to skip speculative renders; demand must still validate
     /// the entry through [`Self::get()`].
     pub fn is_published(&self, package: &InstalledPackage) -> bool {
-        self.cache.get(&key(package)).is_some()
+        self.cache.is_complete(&key(package))
     }
 
     fn read_cached(&self, package: &InstalledPackage) -> anyhow::Result<Option<PackageHelp<'_>>> {
@@ -178,9 +178,9 @@ impl HelpCache {
     /// Render a job and report whether its build has a cache entry. Call
     /// [`HelpCache::get()`] or [`HelpCache::lookup()`] to read it.
     ///
-    /// Requires a Tokio runtime with time enabled. R runs in private staging
-    /// without the entry lock. If another writer publishes first, this job
-    /// keeps that entry and discards its own staging.
+    /// Requires a Tokio runtime with time enabled and, on Unix, I/O enabled.
+    /// R runs in private staging without the entry lock. If another writer
+    /// publishes first, this job keeps that entry and discards its own staging.
     ///
     /// This can wait indefinitely for the entry lock. Use
     /// [`Self::render_async_until_cancelled()`] for jobs that must stop on shutdown.

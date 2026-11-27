@@ -64,10 +64,19 @@ const PROGRESS_CREATE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 pub(super) enum HelpEvent {
-    Demand(Box<QueuedJob>, Option<Box<Waiter>>, Instant),
+    Demand(Box<DemandEvent>),
     Finished(HelpJobId, bool),
     Timeout(ReplyKey),
     AdmitPrefetch,
+}
+
+#[derive(Debug)]
+pub(super) struct DemandEvent {
+    pub(super) job: QueuedJob,
+    pub(super) waiter: Option<Waiter>,
+    pub(super) deadline: Instant,
+    // The host can see posted demands until their events are consumed or dropped.
+    pub(super) _posted: Arc<()>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -548,8 +557,7 @@ impl HelpWorkers {
     fn post_prefetch_admission(&self) -> bool {
         self.connection
             .get()
-            .and_then(|connection| connection.events.upgrade())
-            .is_some_and(|events| events.send(Event::Host(HelpEvent::AdmitPrefetch)).is_ok())
+            .is_some_and(|connection| post(&connection.events, HelpEvent::AdmitPrefetch))
     }
 
     fn start(&self, job: HelpJob, client: Option<&Client>) -> bool {
@@ -632,10 +640,10 @@ impl HelpWorkers {
     }
 }
 
-fn post(events: &WeakUnboundedSender<Event<Oak>>, event: HelpEvent) {
-    if let Some(events) = events.upgrade() {
-        let _ = events.send(Event::Host(event));
-    }
+fn post(events: &WeakUnboundedSender<Event<Oak>>, event: HelpEvent) -> bool {
+    events
+        .upgrade()
+        .is_some_and(|events| events.send(Event::Host(event)).is_ok())
 }
 
 #[cfg(test)]

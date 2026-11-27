@@ -1,15 +1,22 @@
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use oak_db::DbInputs;
 use oak_db::OakDatabase;
+use oak_help::HelpCache;
+use oak_help::HelpJob;
+use oak_help::InstalledPackage;
+use oak_lsp::backend::LspMessage;
+use oak_lsp::backend::LspRequest;
 use oak_lsp::backend::LspResponse;
 use oak_lsp::backend::RequestResponse;
 use oak_lsp::environments::EnvironmentRequest;
 use oak_lsp::environments::EnvironmentScheduler;
 use oak_lsp::environments::unresolved_database;
 use oak_lsp::harness::LspHarness;
+use oak_lsp::main_loop::Event;
 use oak_lsp::main_loop::GlobalState;
 use oak_lsp::main_loop::LspState;
 use oak_lsp::main_loop::init_aux_for_test;
@@ -23,10 +30,16 @@ use oak_lsp::tests::utils::did_open;
 use oak_lsp::tests::utils::initialize_without_configuration;
 use oak_lsp::tests::utils::test_client;
 use oak_scan::DbScan;
+use serde_json::json;
+use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::watch;
+use tokio::time::timeout;
 use tower_lsp_server::ls_types::CompletionResponse;
 use tower_lsp_server::ls_types::Position;
 
 use super::Oak;
+use super::help::HelpHost;
+use super::help_jobs::HelpEvent;
 
 #[tokio::test]
 async fn test_namespace_completion_uses_documents_environment() {
@@ -105,6 +118,93 @@ async fn test_resolved_library_enables_semantic_diagnostics() {
         .collect();
     assert_eq!(messages, ["No symbol named 'unknown_name' in scope."]);
     session.settle().await;
+}
+
+#[tokio::test]
+async fn test_hover_before_prefetch_admission_gets_the_last_slot() {
+    const BUILT: &str = "R 4.5.0";
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("library");
+    for package in ["busy", "speculative", "wanted"] {
+        let package_dir = library.join(package);
+        DescriptionWriter::new()
+            .package(package)
+            .version("1.0.0")
+            .built(BUILT)
+            .write_installed(&package_dir);
+        NamespaceWriter::new().export("topic").write(&package_dir);
+        fs::create_dir_all(package_dir.join("help")).unwrap();
+        fs::write(package_dir.join("help/AnIndex"), "topic\ttopic\n").unwrap();
+    }
+    let job_id = |name: &str| {
+        HelpJob::new(
+            InstalledPackage::new(library.clone(), name.into(), "1.0.0".into(), BUILT.into())
+                .unwrap(),
+            vec![library.clone()],
+        )
+        .id()
+    };
+    let mut db = OakDatabase::new();
+    db.set_library_paths(std::slice::from_ref(&library));
+    let cache = HelpCache::open_in(dir.path().join("cache")).unwrap();
+    let help = HelpHost::new(cache, Some(dir.path().join("missing-r")));
+    let workers = help.workers().unwrap();
+    let mut session = LspHarness::new(db)
+        .start_with_handlers(Oak { help }, &[])
+        .await;
+    let (events, mut receiver) = unbounded_channel();
+    let (_stop, stopping) = watch::channel(false);
+    workers.connect(&events, stopping);
+    let busy = dir.path().join("busy.R");
+    let wanted = dir.path().join("wanted.R");
+    session.send_did_open(&busy, "busy::topic()\n");
+    session.send_did_open(&wanted, "wanted::topic()\n");
+    session.settle().await;
+    let hover = |path: &Path, character| {
+        let params = serde_json::from_value(json!({
+            "textDocument": { "uri": url::Url::from_file_path(path).unwrap().as_str() },
+            "position": { "line": 0, "character": character }
+        }))
+        .unwrap();
+        let (send, reply) = unbounded_channel();
+        (
+            Event::Lsp(LspMessage::Request(LspRequest::Hover(params), send)),
+            reply,
+        )
+    };
+    let (busy_hover, _busy_reply) = hover(&busy, 7);
+    session.enqueue(busy_hover);
+    session.settle().await;
+    // Keep the completion out of the main-loop queue so this job holds its slot.
+    let finished = timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .unwrap();
+    assert!(
+        matches!(finished, Some(Event::Host(HelpEvent::Finished(id, false))) if id == job_id("busy"))
+    );
+
+    session.send_did_open(&dir.path().join("speculative.R"), "library(speculative)\n");
+    session.settle().await;
+    let admit = receiver.try_recv().unwrap();
+    assert!(matches!(admit, Event::Host(HelpEvent::AdmitPrefetch)));
+    let (wanted_hover, _wanted_reply) = hover(&wanted, 9);
+    session.enqueue(wanted_hover);
+    session.enqueue(admit);
+    session.settle().await;
+
+    // Hover posted its demand behind admission; admission yielded to it.
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(Event::Host(HelpEvent::AdmitPrefetch))
+    ));
+    let finished = timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .unwrap();
+    assert!(
+        matches!(finished, Some(Event::Host(HelpEvent::Finished(id, false))) if id == job_id("wanted"))
+    );
+    workers.shutdown().await;
+    assert!(receiver.try_recv().is_err());
 }
 
 fn write_package(library: &Path, name: &str, export: &str) {

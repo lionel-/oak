@@ -46,6 +46,7 @@ use tower_lsp_server::ls_types::SignatureHelp;
 use tower_lsp_server::ls_types::SignatureHelpParams;
 
 use super::Oak;
+use super::help_jobs::DemandEvent;
 use super::help_jobs::HelpEvent;
 use super::help_jobs::HelpSchedule;
 use super::help_jobs::HelpWorkers;
@@ -60,6 +61,7 @@ pub(super) struct HelpHost {
     cache: Option<Arc<HelpCache>>,
     workers: Option<Arc<HelpWorkers>>,
     schedule: HelpSchedule,
+    posted_demand: Arc<()>,
     resolve_items: RefCell<ResolveItems>,
 }
 
@@ -90,11 +92,7 @@ impl HelpHost {
             return Ok(Answer::Ready(result));
         };
         let id = cx.pending.next_id();
-        cx.events.send(HelpEvent::Demand(
-            Box::new(job),
-            Some(Box::new(Waiter::Hover(id, params))),
-            deadline,
-        ))?;
+        self.post_demand(cx, job, Some(Waiter::Hover(id, params)), deadline)?;
         Ok(Answer::Pending(id))
     }
 
@@ -129,9 +127,7 @@ impl HelpHost {
             ))
         })?;
         if let (Some(job), true) = (miss, self.workers.is_some()) {
-            cx.events
-                .send(HelpEvent::Demand(Box::new(job), None, Instant::now()))
-                .log_err();
+            self.post_demand(cx, job, None, Instant::now()).log_err();
         }
         Ok(result)
     }
@@ -181,12 +177,28 @@ impl HelpHost {
             return Ok(Answer::Ready(item));
         };
         let id = cx.pending.next_id();
-        cx.events.send(HelpEvent::Demand(
-            Box::new(job),
-            Some(Box::new(Waiter::Resolve(id, Box::new(item), data.clone()))),
+        self.post_demand(
+            cx,
+            job,
+            Some(Waiter::Resolve(id, Box::new(item), data.clone())),
             deadline,
-        ))?;
+        )?;
         Ok(Answer::Pending(id))
+    }
+
+    fn post_demand(
+        &self,
+        cx: &RequestContext<'_, HelpEvent>,
+        job: QueuedJob,
+        waiter: Option<Waiter>,
+        deadline: Instant,
+    ) -> anyhow::Result<()> {
+        cx.events.send(HelpEvent::Demand(Box::new(DemandEvent {
+            job,
+            waiter,
+            deadline,
+            _posted: Arc::clone(&self.posted_demand),
+        })))
     }
 
     fn resolve_reply(
@@ -241,18 +253,28 @@ impl HelpHost {
         self.schedule
             .withdraw_cancelled(|key| cx.pending.is_waiting(key));
         let (ready, prefetch) = match event {
-            HelpEvent::Demand(_, Some(waiter), _) if !cx.pending.is_waiting(waiter.key()) => return,
-            HelpEvent::Demand(job, waiter, deadline) => (
-                self.schedule
-                    .demand(workers, *job, waiter.map(|waiter| *waiter), deadline)
-                    .into_iter()
-                    .collect(),
-                false,
-            ),
+            HelpEvent::Demand(demand) => {
+                let DemandEvent {
+                    job,
+                    waiter,
+                    deadline,
+                    ..
+                } = *demand;
+                let ready = if waiter
+                    .as_ref()
+                    .is_some_and(|waiter| !cx.pending.is_waiting(waiter.key()))
+                {
+                    None
+                } else {
+                    self.schedule.demand(workers, job, waiter, deadline)
+                };
+                (ready.into_iter().collect(), false)
+            },
             HelpEvent::Finished(id, success) => (self.schedule.finish(&id, success), false),
             HelpEvent::AdmitPrefetch => {
                 self.schedule.prefetch_admission_received();
-                (Vec::new(), true)
+                // An earlier request can post demand behind this admission event.
+                (Vec::new(), Arc::strong_count(&self.posted_demand) == 1)
             },
             HelpEvent::Timeout(key) => (
                 self.schedule.remove_waiter(key).into_iter().collect(),
