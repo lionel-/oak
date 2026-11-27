@@ -23,29 +23,29 @@ use tokio::io::ReadBuf;
 use tokio::sync::mpsc::unbounded_channel as tokio_unbounded_channel;
 use tokio::sync::watch;
 use tower::Service;
+use tower_lsp_server::jsonrpc;
+use tower_lsp_server::jsonrpc::Result;
+use tower_lsp_server::ls_types::request::GotoImplementationParams;
+use tower_lsp_server::ls_types::request::GotoImplementationResponse;
+use tower_lsp_server::ls_types::FoldingRange;
+use tower_lsp_server::ls_types::SelectionRange;
+use tower_lsp_server::ls_types::*;
 use tower_lsp_server::Client;
 use tower_lsp_server::LanguageServer;
 use tower_lsp_server::LspService;
 use tower_lsp_server::LspServiceBuilder;
 use tower_lsp_server::Server;
-use tower_lsp_server::jsonrpc;
-use tower_lsp_server::jsonrpc::Result;
-use tower_lsp_server::ls_types::FoldingRange;
-use tower_lsp_server::ls_types::SelectionRange;
-use tower_lsp_server::ls_types::request::GotoImplementationParams;
-use tower_lsp_server::ls_types::request::GotoImplementationResponse;
-use tower_lsp_server::ls_types::*;
 
 use super::main_loop::LspServiceContext;
 use crate::environments::RExecutable;
 use crate::handlers::Handlers;
+#[cfg(feature = "testing")]
+use crate::main_loop::panic_auxiliary_loop;
+use crate::main_loop::report_crash;
 use crate::main_loop::Event;
 use crate::main_loop::GlobalState;
 use crate::main_loop::LoopHandles;
 use crate::main_loop::TokioUnboundedSender;
-#[cfg(feature = "testing")]
-use crate::main_loop::panic_auxiliary_loop;
-use crate::main_loop::report_crash;
 use crate::panic;
 use crate::panic::Recovery;
 

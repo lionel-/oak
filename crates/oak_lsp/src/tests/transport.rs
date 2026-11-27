@@ -3,8 +3,10 @@
 use std::convert::Infallible;
 use std::time::Duration;
 
-use serde_json::Value;
 use serde_json::json;
+use serde_json::Value;
+use tokio::io::duplex;
+use tokio::io::split;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
@@ -12,19 +14,17 @@ use tokio::io::BufReader;
 use tokio::io::DuplexStream;
 use tokio::io::ReadHalf;
 use tokio::io::WriteHalf;
-use tokio::io::duplex;
-use tokio::io::split;
+use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tower_lsp_server::jsonrpc::ErrorCode;
 use tower_lsp_server::ls_types::CompletionItem;
 use tower_lsp_server::ls_types::ServerInfo;
 
-use crate::backend::LspResult;
 use crate::backend::serve;
+use crate::backend::LspResult;
 use crate::environments::RExecutable;
 use crate::handlers::Answer;
 use crate::handlers::EventContext;

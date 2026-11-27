@@ -15,16 +15,16 @@ use std::process::Command;
 use std::process::ExitStatus;
 use std::process::Output;
 use std::process::Stdio;
-use std::sync::OnceLock;
 use std::sync::mpsc;
+use std::sync::OnceLock;
 use std::thread::Builder as ThreadBuilder;
 use std::time::Duration;
 use std::time::Instant;
 
 #[cfg(unix)]
-use nix::sys::signal::Signal;
-#[cfg(unix)]
 use nix::sys::signal::killpg;
+#[cfg(unix)]
+use nix::sys::signal::Signal;
 #[cfg(unix)]
 use nix::unistd::Pid;
 use tempfile::NamedTempFile;

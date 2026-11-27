@@ -20,7 +20,6 @@ use legacy_ide::symbols::document_symbols as legacy_document_symbols;
 use legacy_ide::symbols::symbols as legacy_workspace_symbols;
 use serde_json::Value;
 use stdext::result::ResultExt;
-use tower_lsp_server::Client;
 use tower_lsp_server::ls_types::CodeActionParams;
 use tower_lsp_server::ls_types::CodeActionResponse;
 use tower_lsp_server::ls_types::CompletionItem;
@@ -53,6 +52,7 @@ use tower_lsp_server::ls_types::TextDocumentPositionParams;
 use tower_lsp_server::ls_types::TextEdit;
 use tower_lsp_server::ls_types::WorkspaceEdit;
 use tower_lsp_server::ls_types::WorkspaceSymbolParams;
+use tower_lsp_server::Client;
 
 use crate::backend::LspResult;
 use crate::capabilities::Capabilities;

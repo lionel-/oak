@@ -11,9 +11,9 @@ use salsa::Database;
 use tower_lsp_server::ls_types::Position;
 use tower_lsp_server::ls_types::Uri;
 
+use crate::config::env_settings;
 use crate::config::LspConfig;
 use crate::config::LspSettings;
-use crate::config::env_settings;
 use crate::open_file::OpenFile;
 use crate::traits::url::UrlExt;
 

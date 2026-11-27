@@ -16,11 +16,11 @@ use crate::backend::LspResponse;
 use crate::backend::LspResult;
 use crate::backend::RequestResponse;
 use crate::handlers::Handlers;
+use crate::main_loop::respond;
 use crate::main_loop::Event;
 use crate::main_loop::RequestKind;
 use crate::main_loop::RequestOutcome;
 use crate::main_loop::TokioUnboundedSender;
-use crate::main_loop::respond;
 use crate::state::WorldState;
 
 /// A response now, or a promise to complete it from a host event later.
