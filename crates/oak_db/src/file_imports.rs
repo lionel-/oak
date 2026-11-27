@@ -1069,8 +1069,8 @@ fn inherited_layers_cycle_result(
     Vec::new()
 }
 
-/// What `sourcing_file` contributes to `target`, its own bands plus what it
-/// inherits in turn.
+/// What `source_site` contributes to `file`, which it sources: its own bands
+/// plus what it inherits in turn.
 ///
 /// Collation predecessors rank below inherited attaches because they run
 /// outside the sourcing chain.
@@ -1099,7 +1099,7 @@ fn build_inherited_layers(
     }
     let direct = |positions: Option<&[TextSize]>| {
         let mut enclosing = Vec::new();
-        match positions {
+        let attach_view = match positions {
             Some(positions) => {
                 enclosing.extend(
                     loaded_before(db, source_site, file, positions)
@@ -1114,18 +1114,20 @@ fn build_inherited_layers(
                     },
                     None => ImportLayer::File(source_site),
                 });
+                AttachView::Eager(positions)
             },
             None => {
                 enclosing.push(ImportLayer::File(source_site));
+                match view {
+                    // A call without a known position may run after any
+                    // attach.
+                    CollationView::Eager => AttachView::Anywhere,
+                    // Deferred lookup assumes `source_site`'s end-of-file
+                    // state, whose certain attaches are its unconditional
+                    // top-level ones.
+                    CollationView::Deferred => AttachView::Eof,
+                }
             },
-        };
-        let attach_view = match positions {
-            Some(positions) => AttachView::Eager(positions),
-            // `file` starts after `source_site` finishes, so it inherits only
-            // `source_site`'s unconditional top-level attaches.
-            None if view == CollationView::Deferred => AttachView::Eof,
-            // A call without a known position may run after any attach.
-            None => AttachView::Anywhere,
         };
         let band = source_site
             .own_attaches(db, attach_view)

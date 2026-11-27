@@ -2149,6 +2149,64 @@ mod tests {
         ]);
     }
 
+    // The gap is in the sourcing file's own attaches, which only the walk
+    // `build_inherited_layers()` runs for the sourced file sees.
+    #[test]
+    fn standalone_sourcing_files_missing_depends_closes_the_gate() {
+        let library = TempDir::new().unwrap();
+        let lib = library.path();
+        install_lme4_without_matrix(lib);
+        let mut state = standalone_with_base(lib, &["library", "source"]);
+        let workspace = TempDir::new().unwrap();
+        let root = workspace.path();
+        let helper = root.join("helper.R");
+        std::fs::write(root.join("main.R"), "library(lme4)\nsource('helper.R')\n").unwrap();
+        std::fs::write(&helper, "typo\n").unwrap();
+        set_workspace_paths(&mut state.db, &[root.to_owned()]);
+        assert!(diagnostic_messages(&state, &helper).is_empty());
+
+        install_package(lib, "Matrix", &[]);
+        state.db.set_library_paths(&[lib.to_owned()]);
+        supply_base_names(&mut state, &["library", "source"]);
+        assert_eq!(diagnostic_messages(&state, &helper), [
+            "No symbol named 'typo' in scope."
+        ]);
+    }
+
+    // `helper.R` sees `main.R`'s gap only through the band `setup.R` inherits
+    // from `main.R`.
+    #[test]
+    fn standalone_grandparents_missing_depends_closes_the_gate() {
+        let library = TempDir::new().unwrap();
+        let lib = library.path();
+        install_lme4_without_matrix(lib);
+        let mut state = standalone_with_base(lib, &["library", "source"]);
+        let workspace = TempDir::new().unwrap();
+        let root = workspace.path();
+        let helper = root.join("helper.R");
+        std::fs::write(root.join("main.R"), "library(lme4)\nsource('setup.R')\n").unwrap();
+        std::fs::write(root.join("setup.R"), "source('helper.R')\n").unwrap();
+        std::fs::write(&helper, "typo\n").unwrap();
+        set_workspace_paths(&mut state.db, &[root.to_owned()]);
+        assert!(diagnostic_messages(&state, &helper).is_empty());
+
+        install_package(lib, "Matrix", &[]);
+        state.db.set_library_paths(&[lib.to_owned()]);
+        supply_base_names(&mut state, &["library", "source"]);
+        assert_eq!(diagnostic_messages(&state, &helper), [
+            "No symbol named 'typo' in scope."
+        ]);
+    }
+
+    fn install_lme4_without_matrix(lib: &Path) {
+        install_package(lib, "lme4", &[]);
+        std::fs::write(
+            lib.join("lme4/DESCRIPTION"),
+            "Package: lme4\nVersion: 1.0\nDepends: Matrix\n",
+        )
+        .unwrap();
+    }
+
     #[test]
     fn standalone_require_guards_attach() {
         let library = TempDir::new().unwrap();
