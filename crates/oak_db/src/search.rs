@@ -98,6 +98,17 @@ impl AttachWalk {
             .map(ImportLayer::Package)
             .collect()
     }
+
+    /// The attached packages' names, in lookup order, for seeding a walk
+    /// that runs after this one.
+    pub(crate) fn package_names<'db>(
+        &self,
+        db: &'db dyn SourceDb,
+    ) -> impl Iterator<Item = &'db str> + use<'db, '_> {
+        self.packages
+            .iter()
+            .map(move |package| package.name(db).as_str())
+    }
 }
 
 /// Attach `names` in `environment` in runtime order (first attached first),
@@ -120,10 +131,12 @@ impl AttachWalk {
 ///
 /// Meta-package members come below the meta-package, although R attaches them
 /// from its `.onAttach()`, after the meta-package. Callers walk each band of
-/// the lookup order separately. In a file's own load context, the loader's
-/// and earlier files' packages seed the walk over own attaches. Sourcing
-/// contexts seed that walk with only the sourced file's tail, so packages
-/// can appear in both own and inherited layers.
+/// the lookup order separately. In a file's own load context,
+/// [`crate::file_imports::FileLoadLayers::own_attach_walks()`] seeds the
+/// top-level, later-files and function-body walks in runtime order. Each seed
+/// includes the tail, loader, earlier files and preceding walks' packages.
+/// Sourcing contexts seed the walk over own attaches with only the sourced
+/// file's tail, so packages can appear in both own and inherited layers.
 ///
 /// Gaps are reported rather than failing the walk, see [`AttachWalk`].
 pub(crate) fn attach_closure<'a, 'n: 'a>(

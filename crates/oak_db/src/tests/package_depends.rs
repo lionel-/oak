@@ -626,6 +626,94 @@ fn test_later_file_does_not_seed_an_earlier_files_own_attaches() {
     assert_eq!(resolved_packages(&db, files[0], offset), vec!["p"]);
 }
 
+/// Each fixture loads its first file before its second, using package
+/// collation or testthat helper order.
+const R_FILES: [&str; 2] = ["R/a.R", "R/b.R"];
+const HELPER_FILES: [&str; 2] = ["tests/testthat/helper-a.R", "tests/testthat/helper-b.R"];
+
+/// Resolve the name at the cursor in source `a` at `paths[0]`, with `p` and
+/// `q` installed and source `b` at the later `paths[1]`.
+fn resolved_in_earlier_file(paths: [&str; 2], a: &str, b: &str) -> Vec<String> {
+    let mut db = TestDb::new();
+    install_library(&mut db, &P_AND_Q);
+    let (source, offset) = cursor(a);
+    let files = workspace_package(&mut db, "", &[(paths[0], &source), (paths[1], b)]);
+    resolved_packages(&db, files[0], offset)
+}
+
+#[test]
+fn test_top_level_attach_repeated_by_a_later_file_keeps_its_position() {
+    // The first `library(p)` in `a.R` puts `p` above `q` in lookup
+    // priority. `b.R`'s repeat leaves that position unchanged.
+    for paths in [R_FILES, HELPER_FILES] {
+        let top_level = "library(q)\nlibrary(p)\n|f()\n";
+        assert_eq!(
+            resolved_in_earlier_file(paths, top_level, "library(p)\n"),
+            vec!["p"]
+        );
+        let body = "library(q)\nlibrary(p)\ng <- function() |f()\n";
+        assert_eq!(resolved_in_earlier_file(paths, body, "library(p)\n"), vec![
+            "p"
+        ]);
+    }
+}
+
+#[test]
+fn test_function_body_repeating_a_later_files_attach_leaves_it_in_place() {
+    // With `g()` called after collation, `b.R`'s `p` is already attached.
+    // The body's `library(p)` leaves it below the body's `q` in lookup order.
+    let a = "g <- function() {\n  library(q)\n  library(p)\n  |f()\n}\n";
+    for paths in [R_FILES, HELPER_FILES] {
+        assert_eq!(resolved_in_earlier_file(paths, a, "library(p)\n"), vec![
+            "q"
+        ]);
+    }
+}
+
+#[test]
+fn test_later_files_attach_outranks_own_top_level_attach_in_a_function_body() {
+    // `b.R` attaches `p` after `a.R` attaches `q`, so `p` has higher lookup
+    // priority. The body's `library(p)` leaves that order unchanged.
+    let a = "library(q)\ng <- function() {\n  library(p)\n  |f()\n}\n";
+    for paths in [R_FILES, HELPER_FILES] {
+        assert_eq!(resolved_in_earlier_file(paths, a, "library(p)\n"), vec![
+            "p"
+        ]);
+    }
+}
+
+#[test]
+fn test_sourcing_context_keeps_the_sourcing_files_later_attaches() {
+    // For `g()`'s deferred lookup in `h.R`, the context inherited from
+    // `a.R` includes `p` from the later `b.R`.
+    let mut db = TestDb::new();
+    install_library(&mut db, &P_AND_Q);
+    let (source, offset) = cursor("g <- function() |f()\n");
+    let files = workspace_package(&mut db, "", &[
+        ("R/a.R", "source(\"pkg/inst/h.R\")\n"),
+        ("R/b.R", "library(p)\n"),
+        ("inst/h.R", &source),
+    ]);
+    let h = files[2];
+    assert_eq!(h.sourced_by(&db), &vec![files[0]]);
+
+    let sourced: Vec<Vec<String>> = h
+        .sourcing_alternatives_at(&db, offset)
+        .into_iter()
+        .map(|(_, layers)| {
+            layers
+                .into_iter()
+                .filter_map(|(layer, _)| match layer {
+                    ImportLayer::Package(package) => Some(package.name(&db).to_string()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect();
+    assert_eq!(sourced, vec![vec!["p".to_string()]]);
+    assert_eq!(resolved_packages(&db, h, offset), vec!["p"]);
+}
+
 #[test]
 fn test_testthat_file_repeating_the_depends_leaves_it_in_place() {
     let mut db = TestDb::new();
