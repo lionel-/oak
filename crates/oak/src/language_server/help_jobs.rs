@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -51,6 +52,7 @@ use tower_lsp_server::ls_types::request::WorkDoneProgressCreate;
 
 use super::Oak;
 use super::help::ResolveData;
+use super::help::hover_job;
 
 const CONCURRENCY: usize = 2;
 const MAX_WAITERS: usize = 256;
@@ -91,6 +93,10 @@ impl QueuedJob {
             environment,
             selected,
         }
+    }
+
+    pub(super) fn into_job(self) -> HelpJob {
+        self.job
     }
 
     fn is_current(&self, world: &WorldState) -> bool {
@@ -170,9 +176,9 @@ enum QueuedRender {
 pub(super) struct HelpSchedule {
     demand: VecDeque<Demand>,
     prefetch: VecDeque<QueuedJob>,
-    running: HashSet<HelpJobId>,
+    running: HashMap<HelpJobId, HelpJob>,
     waiting: HashMap<ReplyKey, Waiting>,
-    failures: HashMap<HelpJobId, Failure>,
+    failures: HashMap<HelpJobId, HashMap<HelpJob, Failure>>,
 }
 
 #[derive(Debug)]
@@ -192,13 +198,18 @@ impl HelpSchedule {
     ) -> Option<Waiter> {
         let id = job.job.id();
         if workers.cache.get(job.job.package()).is_some() ||
-            !self.can_attempt(&id, true) ||
+            (!self.can_attempt(&id, &job.job, true) &&
+                !(waiter.is_some() && self.has_demand(&id))) ||
             (waiter.is_some() &&
                 (deadline <= Instant::now() || self.waiting.len() == MAX_WAITERS))
         {
             return waiter;
         }
-        let Some(events) = workers.events.get().cloned() else {
+        let Some(events) = workers
+            .connection
+            .get()
+            .map(|connection| connection.events.clone())
+        else {
             return waiter;
         };
         if !self.queue_demand(&id, job, waiter.as_ref().map(Waiter::key)) {
@@ -220,8 +231,12 @@ impl HelpSchedule {
         None
     }
 
+    fn has_demand(&self, id: &HelpJobId) -> bool {
+        self.running.contains_key(id) || self.demand.iter().any(|demand| demand.id == *id)
+    }
+
     fn queue_demand(&mut self, id: &HelpJobId, job: QueuedJob, key: Option<ReplyKey>) -> bool {
-        if self.running.contains(id) {
+        if self.running.contains_key(id) {
             return true;
         }
         if let Some(demand) = self.demand.iter_mut().find(|demand| demand.id == *id) {
@@ -301,27 +316,40 @@ impl HelpSchedule {
     ) -> Vec<Waiter> {
         let mut ready = Vec::new();
         while let Some(queued) = self.next_job(prefetch) {
-            let (id, job, demand) = match queued {
+            let (id, job) = match queued {
                 QueuedRender::Demand(demand) => {
-                    let Some(job) = self.live_demand(demand.origins, world, &mut ready) else {
+                    if demand.origins.first().is_some_and(|(queued, _)| {
+                        workers.cache.get(queued.job.package()).is_some()
+                    }) {
+                        ready.extend(self.take_waiters(&demand.id));
+                        continue;
+                    }
+                    let Some(job) = self.live_demand(
+                        &demand.id,
+                        demand.origins,
+                        world,
+                        &workers.cache,
+                        &mut ready,
+                    ) else {
+                        ready.extend(self.take_waiters(&demand.id));
                         continue;
                     };
-                    (demand.id, job, true)
+                    (demand.id, job)
                 },
                 QueuedRender::Prefetch(queued) => {
                     let id = queued.job.id();
-                    if self.running.contains(&id) || !queued.is_current(world) {
+                    if self.running.contains_key(&id) ||
+                        !self.can_attempt(&id, &queued.job, false) ||
+                        !queued.is_current(world) ||
+                        workers.cache.get(queued.job.package()).is_some()
+                    {
                         continue;
                     }
-                    (id, queued.job, false)
+                    (id, queued.job)
                 },
             };
-            if !self.can_attempt(&id, demand) || workers.cache.get(job.package()).is_some() {
-                ready.extend(self.take_waiters(&id));
-                continue;
-            }
-            if workers.start(job, client) {
-                self.running.insert(id);
+            if workers.start(job.clone(), client) {
+                self.running.insert(id, job);
             } else {
                 ready.extend(self.take_waiters(&id));
             }
@@ -331,24 +359,43 @@ impl HelpSchedule {
 
     fn live_demand(
         &mut self,
+        id: &HelpJobId,
         origins: Vec<(QueuedJob, Option<ReplyKey>)>,
         world: &WorldState,
+        cache: &HelpCache,
         ready: &mut Vec<Waiter>,
     ) -> Option<HelpJob> {
+        let mut candidates = Vec::new();
         for (queued, key) in origins {
-            let live = key.is_none_or(|key| {
+            let current = match key {
+                Some(key) => self.waiting.get(&key).is_some_and(|waiting| {
+                    waiting.deadline > Instant::now() &&
+                        match &waiting.waiter {
+                            Waiter::Hover(_, params) => {
+                                hover_job(cache, params, world).is_some_and(|job| job == queued.job)
+                            },
+                            Waiter::Resolve(..) => queued.is_current(world),
+                        }
+                }),
+                None => queued.is_current(world),
+            };
+            if !current {
+                if let Some(key) = key {
+                    ready.extend(self.waiting.remove(&key).map(|waiting| waiting.waiter));
+                }
+            } else if self.can_attempt(id, &queued.job, true) {
+                candidates.push((queued.job, key));
+            }
+        }
+        // Lookup can read installed files. Check the deadline again after all lookups.
+        candidates.into_iter().find_map(|(job, key)| {
+            key.is_none_or(|key| {
                 self.waiting
                     .get(&key)
                     .is_some_and(|waiting| waiting.deadline > Instant::now())
-            });
-            if live && queued.is_current(world) {
-                return Some(queued.job);
-            }
-            if let Some(key) = key {
-                ready.extend(self.remove_waiter(key));
-            }
-        }
-        None
+            })
+            .then_some(job)
+        })
     }
 
     fn next_job(&mut self, prefetch: bool) -> Option<QueuedRender> {
@@ -368,18 +415,21 @@ impl HelpSchedule {
     }
 
     pub(super) fn finish(&mut self, id: &HelpJobId, success: bool) -> Vec<Waiter> {
-        if self.running.remove(id) {
+        if let Some(origin) = self.running.remove(id) {
             if success {
                 self.failures.remove(id);
             } else {
-                let attempts = self
+                let failure = self
                     .failures
-                    .get(id)
-                    .map_or(1, |failure| failure.attempts + 1);
-                self.failures.insert(id.clone(), Failure {
-                    attempts,
-                    retry_at: Instant::now() + RETRY_DELAY,
-                });
+                    .entry(id.clone())
+                    .or_default()
+                    .entry(origin)
+                    .or_insert(Failure {
+                        attempts: 0,
+                        retry_at: Instant::now(),
+                    });
+                failure.attempts += 1;
+                failure.retry_at = Instant::now() + RETRY_DELAY;
             }
         }
         self.take_waiters(id)
@@ -398,10 +448,13 @@ impl HelpSchedule {
         Some(waiting.waiter)
     }
 
-    fn can_attempt(&self, id: &HelpJobId, demand: bool) -> bool {
-        self.failures.get(id).is_none_or(|failure| {
-            demand && failure.attempts < MAX_ATTEMPTS && Instant::now() >= failure.retry_at
-        })
+    fn can_attempt(&self, id: &HelpJobId, job: &HelpJob, demand: bool) -> bool {
+        self.failures
+            .get(id)
+            .and_then(|origins| origins.get(job))
+            .is_none_or(|failure| {
+                demand && failure.attempts < MAX_ATTEMPTS && Instant::now() >= failure.retry_at
+            })
     }
 }
 
@@ -411,9 +464,14 @@ impl HelpSchedule {
 pub(super) struct HelpWorkers {
     cache: Arc<HelpCache>,
     r: PathBuf,
-    events: OnceLock<WeakUnboundedSender<Event<Oak>>>,
-    stopping: watch::Sender<()>,
+    connection: OnceLock<Connection>,
     tasks: Mutex<Option<JoinSet<()>>>,
+}
+
+#[derive(Debug)]
+struct Connection {
+    events: WeakUnboundedSender<Event<Oak>>,
+    stopping: watch::Receiver<bool>,
 }
 
 impl HelpWorkers {
@@ -421,19 +479,28 @@ impl HelpWorkers {
         Self {
             cache,
             r,
-            events: OnceLock::new(),
-            stopping: watch::channel(()).0,
+            connection: OnceLock::new(),
             tasks: Mutex::new(Some(JoinSet::new())),
         }
     }
 
-    pub(super) fn connect(&self, events: &UnboundedSender<Event<Oak>>) {
+    pub(super) fn connect(
+        &self,
+        events: &UnboundedSender<Event<Oak>>,
+        stopping: watch::Receiver<bool>,
+    ) {
         let events = events.downgrade();
-        if self.events.set(events.clone()).is_err() {
+        if self
+            .connection
+            .set(Connection {
+                events: events.clone(),
+                stopping: stopping.clone(),
+            })
+            .is_err()
+        {
             log::warn!("Help workers already connected");
             return;
         }
-        let mut stopping = self.stopping.subscribe();
         self.spawn(async move {
             // The shared loop doesn't notify hosts of opens, closes or library
             // resolution. Reconcile at most once per interval, only if the
@@ -450,7 +517,7 @@ impl HelpWorkers {
                     }
                 }
             };
-            tokio::select! { _ = stopping.changed() => {}, _ = prefetch => {} }
+            tokio::select! { biased; _ = wait_until_stopping(stopping) => {}, _ = prefetch => {} }
         });
     }
 
@@ -460,7 +527,6 @@ impl HelpWorkers {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        self.stopping.send_replace(());
         if let Some(mut tasks) = tasks {
             while let Some(result) = tasks.join_next().await {
                 if let Err(err) = result {
@@ -471,13 +537,14 @@ impl HelpWorkers {
     }
 
     fn start(&self, job: HelpJob, client: Option<&Client>) -> bool {
-        let Some(events) = self.events.get().cloned() else {
+        let Some(connection) = self.connection.get() else {
             return false;
         };
+        let events = connection.events.clone();
         let cache = Arc::clone(&self.cache);
         let r = self.r.clone();
         let client = client.cloned();
-        let mut stopping = self.stopping.subscribe();
+        let stopping = connection.stopping.clone();
         let progress_stopping = stopping.clone();
         self.spawn(async move {
             let (finished, rendered) = oneshot::channel();
@@ -485,9 +552,7 @@ impl HelpWorkers {
             let render = async {
                 let success = match catch_unwind_async(
                     Recovery::Always,
-                    cache.render_async_until_cancelled(&r, &job, async {
-                        let _ = stopping.changed().await;
-                    }),
+                    cache.render_async_until_cancelled(&r, &job, wait_until_stopping(stopping)),
                 )
                 .await
                 {
@@ -523,11 +588,24 @@ impl HelpWorkers {
         })
     }
 
+    pub(super) fn is_stopping(&self) -> bool {
+        self.connection
+            .get()
+            .is_none_or(|connection| *connection.stopping.borrow())
+    }
+
     fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) -> bool {
         let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(tasks) = tasks.as_mut() else {
             return false;
         };
+        let Some(connection) = self.connection.get() else {
+            return false;
+        };
+        let stopping = connection.stopping.borrow();
+        if *stopping {
+            return false;
+        }
         while let Some(result) = tasks.try_join_next() {
             if let Err(err) = result {
                 log::error!("Help task failed: {err:?}");
@@ -551,12 +629,13 @@ async fn report_progress(
     client: Client,
     name: &str,
     mut rendered: oneshot::Receiver<()>,
-    mut stopping: watch::Receiver<()>,
+    stopping: watch::Receiver<bool>,
 ) {
+    let mut stopped = pin!(wait_until_stopping(stopping));
     tokio::select! {
         biased;
         _ = &mut rendered => return,
-        _ = stopping.changed() => return,
+        _ = &mut stopped => return,
         _ = tokio::time::sleep(PROGRESS_DELAY) => {},
     }
 
@@ -571,7 +650,7 @@ async fn report_progress(
     tokio::select! {
         biased;
         _ = &mut rendered => return,
-        _ = stopping.changed() => return,
+        _ = &mut stopped => return,
         result = tokio::time::timeout(PROGRESS_CREATE_TIMEOUT, create) => {
             if !matches!(result, Ok(Ok(()))) {
                 return;
@@ -589,7 +668,7 @@ async fn report_progress(
             })),
         })
         .await;
-    tokio::select! { _ = rendered => {}, _ = stopping.changed() => {} }
+    tokio::select! { _ = rendered => {}, _ = &mut stopped => {} }
     client
         .send_notification::<Progress>(ProgressParams {
             token,
@@ -598,4 +677,8 @@ async fn report_progress(
             })),
         })
         .await;
+}
+
+async fn wait_until_stopping(mut stopping: watch::Receiver<bool>) {
+    let _ = stopping.wait_for(|stopping| *stopping).await;
 }

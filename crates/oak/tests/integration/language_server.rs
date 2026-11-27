@@ -21,7 +21,7 @@ use serde_json::json;
 /// `Content-Length` framing.
 struct Server {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stderr: File,
     messages: mpsc::Receiver<Value>,
     diagnostics: Vec<Value>,
@@ -74,7 +74,7 @@ impl Server {
             .stderr(stderr.try_clone().unwrap())
             .spawn()
             .unwrap();
-        let stdin = child.stdin.take().unwrap();
+        let stdin = child.stdin.take();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let (tx, messages) = mpsc::channel();
         thread::spawn(move || {
@@ -98,8 +98,9 @@ impl Server {
 
     fn send(&mut self, message: Value) {
         let body = message.to_string();
-        write!(self.stdin, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-        self.stdin.flush().unwrap();
+        let stdin = self.stdin.as_mut().unwrap();
+        write!(stdin, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        stdin.flush().unwrap();
     }
 
     fn request(&mut self, method: &str, params: Value) -> Value {
@@ -633,6 +634,61 @@ mod with_r {
     }
 
     #[test]
+    fn test_stdio_help_retry_budget_is_per_installation_of_same_build() {
+        let r = which::which("R").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let backend = GatedR::new(dir.path(), &r);
+        let (a, root_a) = help_project(dir.path(), &r, "a", "1.0.0");
+        let (b, root_b) = help_project(dir.path(), &r, "b", "1.0.0");
+        let desc = |label| {
+            dir.path()
+                .join(format!("library-{label}/fixpkg/DESCRIPTION"))
+        };
+        std::fs::copy(desc("a"), desc("b")).unwrap();
+        std::fs::write(dir.path().join("fail-a"), "").unwrap();
+        backend.release("a");
+
+        let mut server = backend.start(true);
+        initialize_help_with_progress(&mut server, &[root_a, root_b], false);
+        for uri in [&a, &b] {
+            open_help(&mut server, uri, "fixpkg::fixture_fun(1)\n");
+            wait_for_help_item(&mut server, uri);
+        }
+        let hover = |server: &mut Server, uri: &str| {
+            server.request("textDocument/hover", help_position(uri, 10))
+        };
+        for attempts in [1, 2, 2] {
+            let reply = hover(&mut server, &a);
+            assert_eq!(
+                reply["contents"]["value"],
+                "``` r\nfixpkg::fixture_fun(x)\n```\n"
+            );
+            assert_eq!(backend.starts("a"), attempts);
+            if attempts == 1 {
+                thread::sleep(Duration::from_millis(1100));
+            }
+        }
+        let from_b = server.send_request("textDocument/hover", help_position(&b, 10));
+        backend.wait_for_start(&mut server, "b");
+        let from_a = server.send_request("textDocument/hover", help_position(&a, 10));
+        server.request(
+            "textDocument/documentSymbol",
+            json!({"textDocument":{"uri":a}}),
+        );
+        backend.release("b");
+        for request in [from_a, from_b] {
+            assert_help(
+                &server.response(request, Duration::from_secs(3))["result"]["contents"],
+                "b: fixture_fun",
+            );
+        }
+        assert_help(&hover(&mut server, &a)["contents"], "b: fixture_fun");
+        assert_eq!(backend.starts("a"), 2);
+        assert_eq!(backend.starts("b"), 1);
+        stop_help(server);
+    }
+
+    #[test]
     fn test_stdio_help_prefetch_reports_progress_without_help_requests() {
         let r = which::which("R").unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -680,22 +736,62 @@ mod with_r {
             server.response(shutdown, Duration::from_secs(2))["result"],
             Value::Null
         );
+        wait_for_render_cleanup(&backend, [leader, descendant], deadline);
+        assert!(server.child.try_wait().unwrap().is_none());
+        assert_eq!(backend.starts("a"), 1);
+        assert!(!dir.path().join("release-a").exists());
         server.send(json!({"jsonrpc":"2.0", "method":"exit"}));
-        loop {
+        wait_for_server_exit(&mut server, Instant::now() + Duration::from_secs(2));
+    }
+
+    #[test]
+    fn test_stdio_help_eof_cancels_gated_render_with_unanswered_progress_request() {
+        let r = which::which("R").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let backend = GatedR::new(dir.path(), &r);
+        let (uri, root) = help_project(dir.path(), &r, "a", "1.0.0");
+        let mut server = backend.start(true);
+        server.ack_progress = false;
+        initialize_help(&mut server, &[root]);
+        open_help(&mut server, &uri, "fixpkg::fixture_fun(1)\n");
+        wait_for_help_item(&mut server, &uri);
+        let hover = server.send_request("textDocument/hover", help_position(&uri, 10));
+        backend.wait_for_start(&mut server, "a");
+        server.wait_message(Duration::from_secs(2), |message| {
+            message["method"] == "window/workDoneProgress/create"
+        });
+        let pids = backend.render_pids("a");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        drop(server.stdin.take());
+        assert_eq!(
+            server.response(hover, Duration::from_secs(2))["error"]["code"],
+            -32800
+        );
+        wait_for_render_cleanup(&backend, pids, deadline);
+        wait_for_server_exit(&mut server, deadline);
+        assert!(!dir.path().join("release-a").exists());
+    }
+
+    fn wait_for_server_exit(server: &mut Server, deadline: Instant) {
+        while Instant::now() < deadline {
             if let Some(status) = server.child.try_wait().unwrap() {
                 assert!(status.success());
-                break;
+                return;
             }
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(25));
+            thread::sleep(Duration::from_millis(10));
         }
-        while process_exists(leader) || process_exists(descendant) {
+        panic!("Language server did not exit");
+    }
+
+    fn wait_for_render_cleanup(
+        backend: &GatedR,
+        [leader, descendant]: [u32; 2],
+        deadline: Instant,
+    ) {
+        while process_exists(leader) || process_exists(descendant) || backend.staging_count() != 0 {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(backend.staging_count(), 0);
-        assert_eq!(backend.starts("a"), 1);
-        assert!(!dir.path().join("release-a").exists());
     }
 
     fn process_exists(pid: u32) -> bool {
@@ -811,6 +907,56 @@ mod with_r {
         // The next slot must go to d; c would keep it gated if it got admitted.
         backend.wait_for_start(&mut server, "d");
         assert_eq!(backend.starts("c"), 0);
+        stop_help(server);
+    }
+
+    #[test]
+    fn test_stdio_help_rechecks_queued_hover_package_after_edit() {
+        let r = which::which("R").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let backend = GatedR::new(dir.path(), &r);
+        let [(a, root_a), (b, root_b), (c, root_c)] =
+            [("a", "1.0.0"), ("b", "2.0.0"), ("c", "3.0.0")]
+                .map(|(label, version)| help_project(dir.path(), &r, label, version));
+        install_help_package(&r, &dir.path().join("library-c"), "c", "otherp", "1.0.0");
+        let mut server = backend.start(true);
+        initialize_help_with_progress(&mut server, &[root_a, root_b, root_c], false);
+        for uri in [&a, &b, &c] {
+            open_help(&mut server, uri, "fixpkg::fixture_fun(1)\n");
+            wait_for_help_item(&mut server, uri);
+        }
+        for (uri, label) in [(&a, "a"), (&b, "b")] {
+            server.send_request("textDocument/hover", help_position(uri, 10));
+            backend.wait_for_start(&mut server, label);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let queued = server.send_request("textDocument/hover", help_position(&c, 10));
+        server.request(
+            "textDocument/documentSymbol",
+            json!({"textDocument":{"uri":c}}),
+        );
+        server.send(
+            json!({"jsonrpc":"2.0", "method":"textDocument/didChange", "params":{
+                "textDocument":{"uri":c,"version":2},
+                "contentChanges":[{"text":"otherp::fixture_fun(1)\n"}]
+            }}),
+        );
+        server.request(
+            "textDocument/documentSymbol",
+            json!({"textDocument":{"uri":c}}),
+        );
+        assert_eq!(backend.starts("c"), 0);
+        assert_eq!(backend.staging_count(), 2);
+        backend.release("a");
+
+        let fallback = server.response(queued, deadline.saturating_duration_since(Instant::now()));
+        assert!(Instant::now() < deadline);
+        assert_eq!(
+            fallback["result"]["contents"]["value"],
+            "``` r\notherp::fixture_fun(x)\n```\n"
+        );
+        assert_eq!(backend.starts("c"), 0);
+        assert_eq!(backend.staging_count(), 1);
         stop_help(server);
     }
 
@@ -970,11 +1116,26 @@ mod with_r {
         let library = dir.join(format!("library-{label}"));
         std::fs::create_dir(&library).unwrap();
         std::fs::create_dir(&project).unwrap();
+        install_help_package(r, &library, label, "fixpkg", version);
+        std::fs::write(
+            project.join(".Rprofile"),
+            format!(".libPaths(c(\"{}\", .libPaths()))\n", library.display()),
+        )
+        .unwrap();
+        (
+            url::Url::from_file_path(project.join("script.R"))
+                .unwrap()
+                .to_string(),
+            url::Url::from_directory_path(project).unwrap().to_string(),
+        )
+    }
+
+    fn install_help_package(r: &Path, library: &Path, label: &str, name: &str, version: &str) {
         let source = tempfile::tempdir().unwrap();
-        let package = source.path().join("fixpkg");
+        let package = source.path().join(name);
         std::fs::create_dir_all(package.join("R")).unwrap();
         std::fs::create_dir_all(package.join("man")).unwrap();
-        std::fs::write(package.join("DESCRIPTION"), format!("Package: fixpkg\nVersion: {version}\nTitle: Fixture\nDescription: Fixture.\nLicense: MIT\nAuthor: Oak\nMaintainer: Oak <oak@example.com>\n")).unwrap();
+        std::fs::write(package.join("DESCRIPTION"), format!("Package: {name}\nVersion: {version}\nTitle: Fixture\nDescription: Fixture.\nLicense: MIT\nAuthor: Oak\nMaintainer: Oak <oak@example.com>\n")).unwrap();
         std::fs::write(
             package.join("NAMESPACE"),
             format!("export(fixture_fun, fixture_alt, only_{label})\n"),
@@ -1011,17 +1172,6 @@ mod with_r {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        std::fs::write(
-            project.join(".Rprofile"),
-            format!(".libPaths(c(\"{}\", .libPaths()))\n", library.display()),
-        )
-        .unwrap();
-        (
-            url::Url::from_file_path(project.join("script.R"))
-                .unwrap()
-                .to_string(),
-            url::Url::from_directory_path(project).unwrap().to_string(),
-        )
     }
 
     struct GatedR {
@@ -1041,8 +1191,8 @@ case "$PWD" in
     */.staging-*)
         for arg; do
             case "$arg" in
-                */library-?/fixpkg)
-                    label="${arg%/fixpkg}"
+                */library-?/fixpkg|*/library-?/otherp)
+                    label="${arg%/*}"
                     label="${label##*/library-}"
                     break ;;
             esac

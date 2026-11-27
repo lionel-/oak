@@ -13,6 +13,7 @@ use oak_completion::resolve_target;
 use oak_db::Environment;
 use oak_help::HelpCache;
 use oak_help::HelpCandidate;
+use oak_help::HelpJob;
 use oak_help::HelpLookup;
 use oak_help::HelpTarget;
 use oak_help::InstalledPackage;
@@ -24,12 +25,15 @@ use oak_lsp::handlers::ReplyKey;
 use oak_lsp::handlers::RequestContext;
 use oak_lsp::help::RHtmlHelp;
 use oak_lsp::help_handlers::HoverReply;
+use oak_lsp::help_handlers::HoverRequest;
 use oak_lsp::help_handlers::SignatureHelpReply;
 use oak_lsp::help_handlers::handle_hover;
 use oak_lsp::help_handlers::handle_signature_help;
 use oak_lsp::state::WorldState;
 use oak_lsp::traits::url::UriExt;
 use serde_json::json;
+use stdext::panic::Recovery;
+use stdext::panic::catch_unwind;
 use stdext::result::ResultExt;
 use tokio::time::Instant;
 use tower_lsp_server::ls_types::CompletionItem;
@@ -81,7 +85,7 @@ impl HelpHost {
     ) -> LspResult<Answer<Option<Hover>>> {
         let mut miss = None;
         let deadline = Instant::now() + WAITER_TIMEOUT;
-        let result = self.hover_reply(params.clone(), cx.world, &mut miss)?;
+        let result = hover_reply(self.cache.as_deref(), params.clone(), cx.world, &mut miss)?;
         let (Some(job), true) = (miss, self.workers.is_some()) else {
             return Ok(Answer::Ready(result));
         };
@@ -92,26 +96,6 @@ impl HelpHost {
             deadline,
         ))?;
         Ok(Answer::Pending(id))
-    }
-
-    fn hover_reply(
-        &self,
-        params: HoverParams,
-        world: &WorldState,
-        miss: &mut Option<QueuedJob>,
-    ) -> LspResult<Option<Hover>> {
-        handle_hover(params, world, |request| {
-            let Some(html) = self.lookup(
-                world,
-                request.file.path(world.db()),
-                request.lookup.target.as_ref(),
-                &request.topic.name,
-                miss,
-            ) else {
-                return Ok(HoverReply::Decline);
-            };
-            Ok(HoverReply::Page(page(&RHtmlHelp::from_html(&html))?))
-        })
     }
 
     pub(super) fn signature_help(
@@ -129,7 +113,8 @@ impl HelpHost {
             let Some(topic) = request.topic else {
                 return Ok(SignatureHelpReply::Decline);
             };
-            let Some(html) = self.lookup(
+            let Some(html) = lookup(
+                self.cache.as_deref(),
                 cx.world,
                 &path,
                 request.lookup.target.as_ref(),
@@ -149,27 +134,6 @@ impl HelpHost {
                 .log_err();
         }
         Ok(result)
-    }
-
-    fn lookup(
-        &self,
-        world: &WorldState,
-        path: &FilePath,
-        target: Option<&DocumentationTarget>,
-        alias: &str,
-        miss: &mut Option<QueuedJob>,
-    ) -> Option<String> {
-        let (Some(cache), Some(target)) = (&self.cache, target) else {
-            return None;
-        };
-        lookup_html(
-            cache,
-            world,
-            path,
-            &HelpTarget::snapshot(world.db(), target),
-            alias,
-            miss,
-        )
     }
 
     pub(super) fn completion_item(
@@ -258,6 +222,9 @@ impl HelpHost {
         let Some(workers) = &self.workers else {
             return;
         };
+        if workers.is_stopping() {
+            return;
+        }
         self.schedule
             .withdraw_cancelled(|key| cx.pending.is_waiting(key));
         let (mut ready, prefetch) = match event {
@@ -298,7 +265,7 @@ impl HelpHost {
                     if world.open_file(&path).is_err() {
                         return Ok(None);
                     }
-                    self.hover_reply(params, world, &mut None)
+                    hover_reply(self.cache.as_deref(), params, world, &mut None)
                 }),
                 Waiter::Resolve(id, mut item, data) => cx.pending.complete(id, |world| {
                     self.resolve_reply(&mut item, &data, world, &mut None)
@@ -312,6 +279,72 @@ impl HelpHost {
     pub(super) fn cancel(&mut self, key: ReplyKey) {
         self.schedule.remove_waiter(key);
     }
+}
+
+fn hover_reply(
+    cache: Option<&HelpCache>,
+    params: HoverParams,
+    world: &WorldState,
+    miss: &mut Option<QueuedJob>,
+) -> LspResult<Option<Hover>> {
+    handle_hover(params, world, |request| {
+        let Some(html) = hover_html(cache, world, request, miss) else {
+            return Ok(HoverReply::Decline);
+        };
+        Ok(HoverReply::Page(page(&RHtmlHelp::from_html(&html))?))
+    })
+}
+
+pub(super) fn hover_job(
+    cache: &HelpCache,
+    params: &HoverParams,
+    world: &WorldState,
+) -> Option<HelpJob> {
+    catch_unwind(Recovery::Always, || -> LspResult<Option<HelpJob>> {
+        let mut miss = None;
+        handle_hover(params.clone(), world, |request| {
+            hover_html(Some(cache), world, request, &mut miss);
+            Ok(HoverReply::Decline)
+        })?;
+        Ok(miss.map(QueuedJob::into_job))
+    })
+    .ok()?
+    .ok()
+    .flatten()
+}
+
+fn hover_html(
+    cache: Option<&HelpCache>,
+    world: &WorldState,
+    request: HoverRequest,
+    miss: &mut Option<QueuedJob>,
+) -> Option<String> {
+    lookup(
+        cache,
+        world,
+        request.file.path(world.db()),
+        request.lookup.target.as_ref(),
+        &request.topic.name,
+        miss,
+    )
+}
+
+fn lookup(
+    cache: Option<&HelpCache>,
+    world: &WorldState,
+    path: &FilePath,
+    target: Option<&DocumentationTarget>,
+    alias: &str,
+    miss: &mut Option<QueuedJob>,
+) -> Option<String> {
+    lookup_html(
+        cache?,
+        world,
+        path,
+        &HelpTarget::snapshot(world.db(), target?),
+        alias,
+        miss,
+    )
 }
 
 fn lookup_html(

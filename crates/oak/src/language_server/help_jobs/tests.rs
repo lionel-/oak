@@ -1,15 +1,20 @@
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use aether_path::FilePath;
 use oak_db::DbInputs;
 use oak_db::OakDatabase;
+use oak_help::HelpCache;
 use oak_help::HelpJob;
 use oak_help::InstalledPackage;
+use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::Demand;
 use super::HelpSchedule;
+use super::HelpWorkers;
 use super::QueuedJob;
 use super::QueuedRender;
 
@@ -27,7 +32,10 @@ fn test_full_pool_admits_demand_before_prefetch() {
     let mut schedule = HelpSchedule::default();
     let running_a = job("1.0").job.id();
     let running_b = job("2.0").job.id();
-    schedule.running.extend([running_a.clone(), running_b]);
+    schedule.running.extend([
+        (running_a.clone(), job("1.0").job),
+        (running_b, job("2.0").job),
+    ]);
     schedule.prefetch.push_back(job("3.0"));
 
     let demand = job("4.0");
@@ -46,7 +54,7 @@ fn test_full_pool_admits_demand_before_prefetch() {
             origins: vec![(demand, None)]
         }))
     );
-    schedule.running.insert(id);
+    schedule.running.insert(id, job("4.0").job);
     assert_eq!(schedule.next_job(true), None);
     assert_eq!(schedule.prefetch.len(), 1);
 }
@@ -54,22 +62,50 @@ fn test_full_pool_admits_demand_before_prefetch() {
 #[test]
 fn test_retry_is_bounded_and_requires_later_demand() {
     let dir = tempfile::tempdir().unwrap();
-    let id = help_job(dir.path(), "1.0").id();
+    let job = help_job(dir.path(), "1.0");
+    let id = job.id();
+    let different_install = help_job(&dir.path().join("other"), "1.0");
+    let different_paths = HelpJob::new(job.package().clone(), vec![dir.path().join("deps")]);
+    assert_eq!(different_install.id(), id);
+    assert_eq!(different_paths.id(), id);
     let mut schedule = HelpSchedule::default();
-    assert!(schedule.can_attempt(&id, false));
-    schedule.running.insert(id.clone());
+    assert!(schedule.can_attempt(&id, &job, false));
+    schedule.running.insert(id.clone(), job.clone());
     assert!(schedule.finish(&id, false).is_empty());
-    assert!(!schedule.can_attempt(&id, true));
+    assert!(!schedule.can_attempt(&id, &job, true));
 
-    schedule.failures.get_mut(&id).unwrap().retry_at = Instant::now() - Duration::from_secs(1);
-    assert!(!schedule.can_attempt(&id, false));
-    assert!(schedule.can_attempt(&id, true));
-    schedule.running.insert(id.clone());
+    let allow_retry = |schedule: &mut HelpSchedule| {
+        schedule
+            .failures
+            .get_mut(&id)
+            .unwrap()
+            .get_mut(&job)
+            .unwrap()
+            .retry_at = Instant::now() - Duration::from_secs(1);
+    };
+    allow_retry(&mut schedule);
+    assert!(!schedule.can_attempt(&id, &job, false));
+    assert!(schedule.can_attempt(&id, &job, true));
+    schedule.running.insert(id.clone(), job.clone());
     assert!(schedule.finish(&id, false).is_empty());
 
-    schedule.failures.get_mut(&id).unwrap().retry_at = Instant::now() - Duration::from_secs(1);
-    assert!(!schedule.can_attempt(&id, true));
-    assert!(schedule.can_attempt(&help_job(dir.path(), "2.0").id(), false));
+    allow_retry(&mut schedule);
+    assert!(!schedule.can_attempt(&id, &job, true));
+    assert!(schedule.can_attempt(&id, &different_install, true));
+    assert!(schedule.can_attempt(&id, &different_paths, true));
+}
+
+#[tokio::test]
+async fn test_workers_reject_new_jobs_after_stop_signal() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(HelpCache::open_in(dir.path().join("cache")).unwrap());
+    let workers = HelpWorkers::new(cache, dir.path().join("unused-r"));
+    let (events, _receiver) = unbounded_channel();
+    let (stop, stopping) = watch::channel(false);
+    workers.connect(&events, stopping);
+    stop.send_replace(true);
+    assert!(!workers.start(help_job(dir.path(), "1.0"), None));
+    workers.shutdown().await;
 }
 
 fn help_job(library: &Path, version: &str) -> HelpJob {

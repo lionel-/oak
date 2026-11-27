@@ -77,7 +77,7 @@ pub enum HelpCandidate {
 
 /// A render of one installed package build, with the library paths of the
 /// environment that asked for it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HelpJob {
     package: InstalledPackage,
     library_paths: Vec<PathBuf>,

@@ -82,9 +82,9 @@ async fn serve_oak(
         write,
         host,
         r,
-        |events, _stopping| {
+        |events, stopping| {
             if let Some(workers) = &workers {
-                workers.connect(events);
+                workers.connect(events, stopping);
             }
         },
         |builder| builder,
