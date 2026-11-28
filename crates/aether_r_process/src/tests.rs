@@ -15,6 +15,22 @@ use std::time::Instant;
 use nix::errno::Errno;
 #[cfg(unix)]
 use nix::sys::signal::kill;
+#[cfg(target_os = "linux")]
+use nix::sys::signal::signal;
+#[cfg(target_os = "linux")]
+use nix::sys::signal::SigHandler;
+#[cfg(target_os = "linux")]
+use rustix::process::pidfd_open;
+#[cfg(target_os = "linux")]
+use rustix::process::waitid;
+#[cfg(target_os = "linux")]
+use rustix::process::Pid as RustixPid;
+#[cfg(target_os = "linux")]
+use rustix::process::PidfdFlags;
+#[cfg(target_os = "linux")]
+use rustix::process::WaitId;
+#[cfg(target_os = "linux")]
+use rustix::process::WaitIdOptions;
 use tokio::runtime::Builder;
 use tokio::time::sleep;
 use tokio::time::timeout;
@@ -300,6 +316,94 @@ fn test_async_exits_without_a_timer_driver() -> anyhow::Result<()> {
         }
         Ok(())
     })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_exit_wait_preserves_status_of_already_exited_child() -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    // SAFETY: No other test runs in this process, and SIG_IGN runs no handler.
+    unsafe {
+        signal(Signal::SIGCHLD, SigHandler::SigIgn)?;
+    }
+    let exit = ExitWait::new()?;
+    #[cfg(not(target_os = "linux"))]
+    let mut signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
+    let process = launch_script(|| {
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf started; exit 23"]);
+        set_own_process_group(&mut command);
+        let output = CapturedOutput::attach(&mut command)?;
+        Ok((command, tempfile::NamedTempFile::new()?, output))
+    })
+    .await?;
+
+    // Wait for exit without reaping or installing another SIGCHLD handler.
+    #[cfg(target_os = "linux")]
+    {
+        let Some(running) = &process.0 else {
+            unreachable!("new script has a child");
+        };
+        waitid(
+            WaitId::Pid(RustixPid::from_child(&running.child)),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        )?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(
+        timeout(Duration::from_secs(5), signal.recv()).await?,
+        Some(())
+    );
+    let output = process
+        .wait(exit, Some(Duration::from_secs(5)), std::future::pending())
+        .await?;
+    assert_eq!(output.status.code(), Some(23));
+    assert_eq!(output.stdout, b"started");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_pidfd_observes_exit_without_sigchld_delivery() -> anyhow::Result<()> {
+    let exit = ExitWait::new()?;
+    let mut child = Command::new("sh")
+        .args(["-c", "read line; exit 23"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    let input = child.stdin.take();
+    // Probe the kernel independently so a regression to signal-only waiting
+    // still fails on hosts that support pidfds.
+    let probe = pidfd_open(RustixPid::from_child(&child), PidfdFlags::empty())
+        .map_err(std::io::Error::from)
+        .and_then(|fd| {
+            // SAFETY: The registration owns the open descriptor.
+            unsafe {
+                tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE)
+            }
+            .map_err(std::io::Error::from)
+        });
+    if let Err(err) = probe {
+        eprintln!("Skipping pidfd-only test because registration failed: {err}");
+        drop(input);
+        child.wait()?;
+        return Ok(());
+    }
+    drop(probe);
+    // SAFETY: nextest isolates the process. SIG_DFL leaves the child waitable
+    // while preventing Tokio's signal handler from observing its exit.
+    unsafe { signal(Signal::SIGCHLD, SigHandler::SigDfl)? };
+    let deadline = ExitDeadline::new(Instant::now(), None);
+    let result = {
+        let mut wait = std::pin::pin!(exit.wait(&mut child, deadline));
+        assert!(poll_fn(|cx| Poll::Ready(wait.as_mut().poll(cx)))
+            .await
+            .is_pending());
+        drop(input);
+        timeout(Duration::from_secs(5), wait).await
+    };
+    child.wait()?;
+    assert_eq!(result??.code(), Some(23));
+    Ok(())
 }
 
 #[test]

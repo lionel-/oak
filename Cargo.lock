@@ -50,6 +50,7 @@ dependencies = [
  "anyhow",
  "log",
  "nix",
+ "rustix",
  "tempfile",
  "tokio",
  "windows-sys 0.61.2",

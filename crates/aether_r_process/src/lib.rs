@@ -303,6 +303,8 @@ pub fn run_text(r: &Path, text: &str, options: &RunOptions) -> anyhow::Result<Ou
 /// Like [`run_text()`], but waits for R without holding a Tokio worker or
 /// blocking-pool thread. Requires a Tokio runtime with I/O enabled on Unix
 /// and time enabled when a timeout is set.
+/// On Unix, Tokio installs a process-wide `SIGCHLD` handler before launch.
+/// Signal-based waits require that handler to remain installed.
 ///
 /// Dropping the future prevents a queued launch. Once spawn is underway, the
 /// runner attempts to kill the process tree and reap the child in the background,
