@@ -1591,6 +1591,7 @@ dependencies = [
  "oak_db",
  "oak_ide",
  "oak_scan",
+ "oak_semantic",
  "regex",
  "serde",
  "serde_json",

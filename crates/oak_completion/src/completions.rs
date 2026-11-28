@@ -14,9 +14,11 @@ use crate::answer::CompletionAnswer;
 use crate::context::CompletionContext;
 use crate::context::ContextKind;
 use crate::context::GeneralContext;
+use crate::context::StringContext;
 use crate::context::StringSite;
 use crate::item::ItemBuilder;
 use crate::recognize::recognize;
+use crate::sources::argument_values;
 use crate::sources::file_paths;
 use crate::sources::formals;
 use crate::sources::keywords;
@@ -79,6 +81,12 @@ pub fn candidates(
     );
 
     match &context.kind {
+        ContextKind::General(GeneralContext { call: Some(_), .. }) |
+        ContextKind::String(StringContext {
+            site: StringSite::Other { call: Some(_) },
+            trigger: None,
+            ..
+        }) if argument_values::add(db, file, &items, &mut out) => {},
         ContextKind::Roxygen { typed_tag } => {
             if typed_tag.is_some() {
                 roxygen::add_tags(db, file, &items, &mut out);

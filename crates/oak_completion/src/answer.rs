@@ -64,6 +64,7 @@ pub struct Candidate {
 /// Where a candidate comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
+    ArgumentValues,
     /// The formals of the call at the cursor, from its static description.
     Formals,
     /// Keywords and keyword snippets.

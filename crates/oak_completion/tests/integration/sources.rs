@@ -4,6 +4,8 @@ use oak_completion::CompletionData;
 use oak_completion::ResolveTarget;
 use oak_completion::resolve_target;
 use oak_ide::DocumentingPackage;
+use oak_scan::DbScan;
+use oak_scan::list_libraries;
 use tower_lsp_server::ls_types::CompletionItemKind;
 use tower_lsp_server::ls_types::CompletionTextEdit;
 use tower_lsp_server::ls_types::Documentation;
@@ -32,6 +34,74 @@ fn pkg_fixture(sources: &'static [(&'static str, &'static str)]) -> Fixture {
 
 const PKG_SOURCES: &[(&str, &str)] =
     &[("pkg.R", "fun <- function(x) x\nobj <- 1\ninternal <- 2\n")];
+
+#[test]
+fn test_package_argument_values() {
+    let mut fixture = pkg_fixture(PKG_SOURCES);
+    for code in [
+        "library(<|>)",
+        "library(pk<|>)",
+        "library(package = pk<|>)",
+        "require(pk<|>)",
+        "requireNamespace('pk<|>')",
+        "loadNamespace(\"pk<|>\")",
+        "library('pk<|>', character.only = TRUE)",
+    ] {
+        let answer = fixture.complete("test.R", code);
+        assert_eq!((code, labels(&answer)), (code, vec!["pkg"]));
+        let package = item(&answer, "pkg");
+        assert_eq!(package.kind, Some(CompletionItemKind::MODULE));
+        assert_eq!(package.insert_text.as_deref(), Some("pkg"));
+        assert_eq!(resolve_target(package).unwrap(), None);
+    }
+    for code in [
+        "requireNamespace(pk<|>)",
+        "library(pk<|>, character.only = TRUE)",
+        "library <- function(package) NULL\nlibrary(pk<|>)",
+    ] {
+        let answer = fixture.complete("test.R", code);
+        assert!(
+            !answer
+                .documented_items()
+                .iter()
+                .any(|entry| entry.item.kind == Some(CompletionItemKind::MODULE))
+        );
+    }
+    fixture.mark_libraries_pending();
+    assert!(
+        fixture
+            .complete("test.R", "library(<|>)")
+            .retry
+            .libraries_pending
+    );
+}
+
+#[test]
+fn test_package_arguments_use_the_files_environment() {
+    let mut fixture = pkg_fixture(PKG_SOURCES);
+    fixture.write("DESCRIPTION", "Package: workspacepkg\nVersion: 1.0.0\n");
+    fixture.write("R/work.R", "work <- TRUE\n");
+    fixture.write("nested/.Rprofile", "");
+    fixture.write("nested/script.R", "");
+    fixture.scan_workspace();
+    fixture.db.reconcile_environments();
+    let outer = fixture.open("script.R", "").environment(&fixture.db);
+    let inner = fixture.open("nested/script.R", "").environment(&fixture.db);
+    assert_ne!(outer, inner);
+    let library = fixture.project_dir().with_file_name("library");
+    fixture
+        .db
+        .resolve_environment(outer, list_libraries(vec![library]));
+    fixture.db.resolve_environment(inner, Vec::new());
+    assert_eq!(labels(&fixture.complete("script.R", "library(<|>)")), vec![
+        "pkg",
+        "workspacepkg"
+    ]);
+    assert_eq!(
+        labels(&fixture.complete("nested/script.R", "library(<|>)")),
+        vec!["workspacepkg"]
+    );
+}
 
 #[test]
 fn test_namespace_exports() {

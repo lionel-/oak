@@ -9,6 +9,7 @@ use biome_line_index::LineIndex;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_ide::FilePathItem;
+use oak_ide::ValueSyntax;
 use serde::Deserialize;
 use serde::Serialize;
 use tower_lsp_server::ls_types::Command;
@@ -35,6 +36,7 @@ use crate::symbol::sym_quote_invalid;
 /// data contains no package identity.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum CompletionData {
+    Package,
     Directory {
         path: PathBuf,
     },
@@ -105,6 +107,7 @@ pub fn resolve_target(item: &CompletionItem) -> anyhow::Result<Option<ResolveTar
         CompletionData::Function { name } => ResolveTarget::Function { name },
         CompletionData::Parameter { name, function } => ResolveTarget::Parameter { name, function },
         CompletionData::NamespaceObject { name } => ResolveTarget::Topic { name },
+        CompletionData::Package |
         CompletionData::Directory { .. } |
         CompletionData::File { .. } |
         CompletionData::Keyword { .. } |
@@ -136,6 +139,24 @@ impl<'a> ItemBuilder<'a> {
             line_index,
             encoding,
         }
+    }
+
+    pub(crate) fn package(
+        &self,
+        name: &str,
+        syntax: ValueSyntax,
+    ) -> anyhow::Result<CompletionItem> {
+        let mut item =
+            completion_item_kind(name, CompletionData::Package, CompletionItemKind::MODULE)?;
+        item.insert_text = Some(match syntax {
+            ValueSyntax::Name => sym_quote_invalid(name),
+            ValueSyntax::String => name.to_string(),
+        });
+        item.label_details = Some(CompletionItemLabelDetails {
+            detail: Some("::".to_string()),
+            description: None,
+        });
+        Ok(item)
     }
 
     pub(crate) fn file_path(&self, entry: FilePathItem) -> anyhow::Result<CompletionItem> {

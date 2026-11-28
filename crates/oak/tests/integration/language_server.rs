@@ -404,6 +404,7 @@ mod with_r {
 
     use oak_lsp::tests::utils::DescriptionWriter;
     use tempfile::TempDir;
+    use tower_lsp_server::ls_types::CompletionItemKind;
 
     use super::*;
 
@@ -446,6 +447,24 @@ mod with_r {
             Vec::<PathBuf>::new()
         );
 
+        session.shutdown();
+    }
+
+    #[test]
+    fn test_stdio_package_name_completion() {
+        let mut session = Session::start(false);
+        session.wait_for_settled_definition();
+        session.change(2, "requireNamespace(\"fix\")\n");
+        let position =
+            json!({"textDocument": {"uri": session.uri}, "position": {"line": 0, "character": 21}});
+        let completion = session.server.request("textDocument/completion", position);
+        let items = completion["items"].as_array().unwrap();
+        assert!(items.iter().any(|item| item["label"] == "fixpkg"));
+        assert!(
+            items
+                .iter()
+                .all(|item| item["kind"] == json!(CompletionItemKind::MODULE))
+        );
         session.shutdown();
     }
 
