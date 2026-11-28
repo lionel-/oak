@@ -245,7 +245,6 @@ fn test_notebook_fact_based_diagnostics_follow_cell_order() {
         .unwrap();
     base.set_export_names(&mut db, Some(vec!["library".to_string()]));
     let mut state = WorldState::with_db(db);
-    state.config.diagnostics.fact_based_unknown_names = true;
 
     open(&mut state, &[0, 1, 2], &[
         (0, "path_to_file()\n"),

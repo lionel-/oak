@@ -103,12 +103,6 @@ impl LspHarness {
         self.state.set_session_scopes(scopes);
     }
 
-    /// Check unknown names against Oak's package facts, as standalone hosts
-    /// do. Takes effect only while no session scopes are set.
-    pub fn set_fact_based_unknown_names(&mut self, enabled: bool) {
-        self.state.config.diagnostics.fact_based_unknown_names = enabled;
-    }
-
     /// Register an editor buffer without scheduling the work that a `didOpen`
     /// notification would trigger.
     pub fn prepare_document(&mut self, path: &FilePath, contents: String) -> anyhow::Result<()> {

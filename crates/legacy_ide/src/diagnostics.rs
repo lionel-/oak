@@ -54,10 +54,6 @@ pub struct DiagnosticsConfig {
     /// Whether to publish diagnostics whose `DiagnosticKind::is_experimental()`
     /// is `true`.
     pub experimental: bool,
-
-    /// Use Oak's resolver for unknown-name warnings when no session scopes
-    /// are available and [`File::unknown_names_complete()`] returns `true`.
-    pub fact_based_unknown_names: bool,
 }
 
 #[derive(Clone)]
@@ -92,16 +88,17 @@ pub struct DiagnosticContext<'a> {
 
 #[derive(Clone, Copy)]
 enum UnknownNames {
-    /// No unknown-name check. A live R session always supplies at least the
-    /// search path, so empty session scopes mean none have arrived: R is busy
-    /// before the console's first refresh, or the host has no R session.
-    /// Without scopes, every `base` and `stats` call would be flagged, unless
-    /// the host opts into [`UnknownNames::Facts`].
+    /// No unknown-name check: no session scopes have arrived and
+    /// [`File::unknown_names_complete()`] returned `false`, so the facts can't
+    /// rule out a binding.
     Disabled,
     /// Names come from the session scopes, the workspace index, document
     /// symbols and `library()` exports.
     Session,
-    /// The whole-file check passed. Resolve names at each use site.
+    /// No session scopes have arrived, either because R is busy before the
+    /// console's first refresh or because the host has no R session, and the
+    /// whole-file check passed. Resolve names at each use site against Oak's
+    /// package facts.
     Facts,
 }
 
@@ -110,7 +107,6 @@ impl Default for DiagnosticsConfig {
         Self {
             enable: true,
             experimental: false,
-            fact_based_unknown_names: false,
         }
     }
 }
@@ -184,8 +180,8 @@ impl<'a> DiagnosticContext<'a> {
 ///
 /// `session_scopes` lists names in the global environment and each environment
 /// on the search path, in that order. All names count as defined symbols,
-/// regardless of their environment. An empty list skips the unknown-symbol
-/// check unless the host opts into fact-based warnings.
+/// regardless of their environment. An empty list means no session has pushed
+/// scopes, and unknown names are checked against package facts instead.
 ///
 /// `restart` and `source` come from the host running the language server.
 /// `restart` completes "take effect after you ..." in the environment failure
@@ -264,7 +260,10 @@ pub fn generate_diagnostics(
     // Add a 'root' context for the document.
     context.document_symbols.push(HashMap::new());
 
-    if config.fact_based_unknown_names && session_scopes.is_empty() {
+    // A host with an R session pushes its scopes, and those name what the
+    // session can actually see. Until a host pushes, or for a host without a
+    // session, Oak's package facts stand in.
+    if session_scopes.is_empty() {
         let complete = file.unknown_names_complete(db, |site, _package, message| {
             // Without an attach site, the package comes from the default
             // search path or a loader, and its `NAMESPACE` is an installed
@@ -284,7 +283,7 @@ pub fn generate_diagnostics(
         if complete {
             context.unknown_names = UnknownNames::Facts;
         }
-    } else if !session_scopes.is_empty() {
+    } else {
         context.unknown_names = UnknownNames::Session;
         context
             .workspace_symbols
@@ -1599,7 +1598,6 @@ mod tests {
         let mut state = TestState::default();
         state.db.set_library_paths(&[library.to_path_buf()]);
         state.session_scopes.clear();
-        state.config.fact_based_unknown_names = true;
         state
     }
 
@@ -2989,7 +2987,6 @@ mod tests {
         ]);
         let mut standalone = state;
         standalone.session_scopes.clear();
-        standalone.config.fact_based_unknown_names = true;
         assert_eq!(diagnostic_messages(&standalone, &test_file), [
             "No symbol named 'tests_fn' in scope."
         ]);

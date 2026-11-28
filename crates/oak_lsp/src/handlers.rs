@@ -127,9 +127,6 @@ pub trait Handlers: Debug + Send + 'static {
     /// Available to recovery code even after the host's state has unwound.
     const HOST_PROFILE: HostProfile;
 
-    /// Use package facts for unknown-name diagnostics when no session supplies scopes.
-    const FACT_BASED_UNKNOWN_NAMES: bool = false;
-
     fn server_info(&self) -> ServerInfo;
 
     /// Adjust the capabilities advertised in the `initialize` response.

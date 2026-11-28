@@ -514,7 +514,6 @@ impl<H: Handlers> GlobalState<H> {
         mut world: WorldState,
         mut lsp_state: LspState,
     ) -> Self {
-        world.config.diagnostics.fact_based_unknown_names = H::FACT_BASED_UNKNOWN_NAMES;
         let fetching_enabled = world.config.oak.source_fetching_enabled;
         let db = world.inputs_mut();
         lsp_state
@@ -2002,7 +2001,6 @@ mod tests {
         let mut auxiliary =
             AuxiliaryState::new(client.client(), TestHandlers::HOST_PROFILE.background);
         let mut state = global_state();
-        state.world.config.diagnostics.fact_based_unknown_names = true;
         let dir = tempfile::tempdir().unwrap();
         let library = dir.path().join("library");
         let package = library.join("utils");
