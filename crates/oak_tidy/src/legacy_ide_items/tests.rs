@@ -7,14 +7,14 @@ fn check(source: &str) -> Vec<String> {
 #[test]
 fn allows_listed_items() {
     let source = "\
-use legacy_ide::diagnostics::generate_diagnostics;
-use legacy_ide::indent::{IndentStyle, IndentationConfig};
-use legacy_ide::indent::IndentStyle::{self as Style, Space};
+use legacy_ide::diagnostics::{generate_diagnostics, workspace_environment_fixes};
+use legacy_ide::diagnostics::DiagnosticsConfig::{self as Config};
 use legacy_ide::folding_range::folding_range as folds;
 
-fn f(config: legacy_ide::diagnostics::DiagnosticsConfig) {
-    let style = IndentStyle::Space;
-    let style = Style::Tab;
+fn f(config: legacy_ide::diagnostics::DiagnosticsConfig, db: &dyn legacy_ide::db::LegacyDb) {
+    let config = Config::default();
+    let config = legacy_ide::diagnostics::DiagnosticsConfig::default();
+    workspace_environment_fixes();
     folds();
     legacy_ide::symbols::document_symbols();
     generate_diagnostics();
@@ -121,8 +121,8 @@ fn rejects_legacy_ide_identifiers_in_macros() {
 #[test]
 fn allows_imported_items_in_macros() {
     let source = "\
-use legacy_ide::indent::IndentStyle;
-m!(IndentStyle, \"legacy_ide\");
+use legacy_ide::diagnostics::DiagnosticsConfig;
+m!(DiagnosticsConfig, \"legacy_ide\");
 ";
     assert!(check(source).is_empty());
 }

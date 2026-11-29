@@ -62,8 +62,8 @@ use tower_lsp_server::ls_types::WorkspaceServerCapabilities;
 use crate::backend::LspResult;
 use crate::capabilities::Capabilities;
 use crate::config::combine_diagnostics_enable_settings;
-use crate::config::indent_style_from_lsp;
 use crate::config::initialization_options;
+use crate::config::IndentStyle;
 use crate::config::LspSettings;
 use crate::config::DOCUMENT_SETTINGS;
 use crate::config::GLOBAL_SETTINGS;
@@ -845,7 +845,7 @@ pub(crate) fn did_change_formatting_options(
     let indent = &mut doc.config_mut().indent;
     indent.indent_size = opts.tab_size as usize;
     indent.tab_width = opts.tab_size as usize;
-    indent.indent_style = indent_style_from_lsp(opts.insert_spaces);
+    indent.indent_style = IndentStyle::from_insert_spaces(opts.insert_spaces);
 
     // TODO:
     // `trim_trailing_whitespace`

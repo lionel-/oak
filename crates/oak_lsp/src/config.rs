@@ -1,8 +1,6 @@
 use aether_lsp_utils::proto::PositionEncoding;
 use biome_line_index::WideEncoding;
 use legacy_ide::diagnostics::DiagnosticsConfig;
-use legacy_ide::indent::IndentStyle;
-use legacy_ide::indent::IndentationConfig;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -144,14 +142,9 @@ pub static DOCUMENT_SETTINGS: &[Setting<DocumentConfig>] = &[
     Setting {
         key: "editor.insertSpaces",
         set: |cfg, v| {
-            let default_style = IndentationConfig::default().indent_style;
-            cfg.indent.indent_style = if v
-                .as_bool()
-                .unwrap_or_else(|| default_style == IndentStyle::Space)
-            {
-                IndentStyle::Space
-            } else {
-                IndentStyle::Tab
+            cfg.indent.indent_style = match v.as_bool() {
+                Some(insert_spaces) => IndentStyle::from_insert_spaces(insert_spaces),
+                None => Indentation::default().indent_style,
             }
         },
     },
@@ -161,7 +154,7 @@ pub static DOCUMENT_SETTINGS: &[Setting<DocumentConfig>] = &[
             cfg.indent.indent_size = v
                 .as_u64()
                 .map(|n| n as usize)
-                .unwrap_or_else(|| IndentationConfig::default().indent_size)
+                .unwrap_or_else(|| Indentation::default().indent_size)
         },
     },
     Setting {
@@ -170,7 +163,7 @@ pub static DOCUMENT_SETTINGS: &[Setting<DocumentConfig>] = &[
             cfg.indent.tab_width = v
                 .as_u64()
                 .map(|n| n as usize)
-                .unwrap_or_else(|| IndentationConfig::default().tab_width)
+                .unwrap_or_else(|| Indentation::default().tab_width)
         },
     },
 ];
@@ -232,13 +225,46 @@ pub struct WorkspaceSymbolsConfig {
 /// The naming follows <https://editorconfig.org/> where possible.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct DocumentConfig {
-    pub indent: IndentationConfig,
+    pub indent: Indentation,
 }
 
-pub(crate) fn indent_style_from_lsp(insert_spaces: bool) -> IndentStyle {
-    if insert_spaces {
-        IndentStyle::Space
-    } else {
-        IndentStyle::Tab
+/// A document's indentation, from the editor's `editor.*` settings and from
+/// the formatting options of on-type formatting requests.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Indentation {
+    pub indent_style: IndentStyle,
+
+    /// The number of columns of one level of indentation.
+    pub indent_size: usize,
+
+    /// The width of a tab, which can differ from `indent_size`: R's own
+    /// sources indent by 4 with 8-column tabs.
+    pub tab_width: usize,
+}
+
+impl Default for Indentation {
+    fn default() -> Self {
+        Self {
+            indent_style: IndentStyle::Space,
+            indent_size: 2,
+            tab_width: 2,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndentStyle {
+    Tab,
+    Space,
+}
+
+impl IndentStyle {
+    /// Maps LSP's `insertSpaces` formatting option and setting.
+    pub(crate) fn from_insert_spaces(insert_spaces: bool) -> Self {
+        if insert_spaces {
+            IndentStyle::Space
+        } else {
+            IndentStyle::Tab
+        }
     }
 }
