@@ -81,14 +81,20 @@ export class Lsp {
 			env.OAK_LOG = logLevel;
 		}
 
+		// The server renders help by default, so only a `false` setting needs
+		// to be passed on. Read inherited overrides from `process.env`, which
+		// matches names case-insensitively on Windows, unlike the copied `env`.
+		// Otherwise, we could miss a valid mixed-case override and add an
+		// uppercase duplicate, which Node's Windows spawn would keep as the
+		// first name in sort order.
 		const renderHelp = config.get<boolean | null>("helpRendering.enabled");
 		const helpOverride =
-			env.OAK_HELP_RENDERING_ENABLED?.trim().toLowerCase();
+			process.env.OAK_HELP_RENDERING_ENABLED?.trim().toLowerCase();
 		if (
-			typeof renderHelp === "boolean" &&
+			renderHelp === false &&
 			!["1", "true", "0", "false"].includes(helpOverride ?? "")
 		) {
-			env.OAK_HELP_RENDERING_ENABLED = renderHelp ? "1" : "0";
+			env.OAK_HELP_RENDERING_ENABLED = "0";
 		}
 
 		const serverOptions: lc.ServerOptions = {

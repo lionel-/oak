@@ -49,13 +49,10 @@
 					"type": "string"
 				},
 				"oak.helpRendering.enabled": {
-					"default": null,
+					"default": true,
 					"markdownDescription": "Render documentation for installed packages and saved workspace Rd topics in a separate R process. Turn this off to use existing cached help without starting new help renders. Workspace pages are cached in memory until the server exits. Reading installed help still requires Oak to identify the build, normally through R library discovery. The `OAK_HELP_RENDERING_ENABLED` environment variable overrides this setting.",
 					"scope": "window",
-					"type": [
-						"boolean",
-						"null"
-					]
+					"type": "boolean"
 				},
 				"oak.sourceFetching.enabled": {
 					"default": true,
