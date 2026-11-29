@@ -5,6 +5,7 @@
 //
 //
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -61,13 +62,12 @@ use tower_lsp_server::ls_types::WorkspaceServerCapabilities;
 
 use crate::backend::LspResult;
 use crate::capabilities::Capabilities;
-use crate::config::combine_diagnostics_enable_settings;
+use crate::config::global_sections;
 use crate::config::initialization_options;
+use crate::config::pulled_settings;
 use crate::config::IndentStyle;
 use crate::config::LspSettings;
 use crate::config::DOCUMENT_SETTINGS;
-use crate::config::GLOBAL_SETTINGS;
-use crate::config::LEGACY_R_DIAGNOSTICS_ENABLE_SETTING;
 use crate::config::OAK_SOURCE_FETCHING_ENABLED_ENV_VAR;
 use crate::content_changes::apply_content_changes;
 use crate::environments::ENVIRONMENT_REFRESH_PATHS;
@@ -286,27 +286,17 @@ pub(crate) async fn handle_initialized(
         // changed by extensions or by the user without changing the actual
         // underlying setting. Unfortunately we don't receive updates in that case.
 
-        for setting in GLOBAL_SETTINGS {
-            regs.push(Registration {
-                id: uuid::Uuid::new_v4().to_string(),
-                method: String::from("workspace/didChangeConfiguration"),
-                register_options: Some(serde_json::json!({ "section": setting.key })),
-            });
-        }
+        // `vscode-languageclient` sends a `didChangeConfiguration` notification
+        // upon each registration with a `section` option. Group the sections
+        // in one registration to avoid a separate configuration pull for each.
+        let sections: Vec<&str> = global_sections()
+            .chain(DOCUMENT_SETTINGS.iter().map(|setting| setting.key))
+            .collect();
         regs.push(Registration {
             id: uuid::Uuid::new_v4().to_string(),
             method: String::from("workspace/didChangeConfiguration"),
-            register_options: Some(
-                serde_json::json!({ "section": LEGACY_R_DIAGNOSTICS_ENABLE_SETTING }),
-            ),
+            register_options: Some(serde_json::json!({ "section": sections })),
         });
-        for setting in DOCUMENT_SETTINGS {
-            regs.push(Registration {
-                id: uuid::Uuid::new_v4().to_string(),
-                method: String::from("workspace/didChangeConfiguration"),
-                register_options: Some(serde_json::json!({ "section": setting.key })),
-            });
-        }
     }
 
     client.register_capability(regs).await.log_err();
@@ -912,17 +902,12 @@ async fn pull_config(
 
     // This should be first because we first handle the global settings below,
     // splitting them off the response array
-    let mut global_items: Vec<_> = GLOBAL_SETTINGS
-        .iter()
-        .map(|mapping| lsp_types::ConfigurationItem {
+    let mut global_items: Vec<_> = global_sections()
+        .map(|section| lsp_types::ConfigurationItem {
             scope_uri: None,
-            section: Some(mapping.key.to_string()),
+            section: Some(section.to_string()),
         })
         .collect();
-    global_items.push(lsp_types::ConfigurationItem {
-        scope_uri: None,
-        section: Some(LEGACY_R_DIAGNOSTICS_ENABLE_SETTING.to_string()),
-    });
     let global_items_len = global_items.len();
 
     // For document items we create a n_uris * n_document_settings array that we'll
@@ -959,18 +944,8 @@ async fn pull_config(
     let document_configs = configs.split_off(global_items_len);
     let global_configs = configs;
 
-    let mut global_options = LspSettings::default();
-    let mut global_config_values = global_configs.into_iter();
-    for setting in GLOBAL_SETTINGS {
-        let Some(value) = global_config_values.next() else {
-            break;
-        };
-        (setting.set)(&mut global_options, value);
-    }
-    let legacy_diagnostics_enabled = global_config_values
-        .next()
-        .and_then(|value| value.as_bool());
-    combine_diagnostics_enable_settings(&mut global_options, legacy_diagnostics_enabled);
+    let global_answers: HashMap<&str, _> = global_sections().zip(global_configs).collect();
+    let global_settings = pulled_settings(&global_answers);
 
     let mut remaining = document_configs;
 
@@ -987,5 +962,5 @@ async fn pull_config(
         }
     }
 
-    Ok(global_options)
+    Ok(global_settings)
 }

@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::iter::once;
+
 use aether_lsp_utils::proto::PositionEncoding;
 use biome_line_index::WideEncoding;
 use legacy_ide::diagnostics::DiagnosticsConfig;
@@ -12,10 +15,11 @@ pub struct Setting<T> {
 }
 
 /// Declare global settings with their [`LspSettings`] and [`LspConfig`] fields.
-/// Keeping the mapping here synchronizes the request, layering, and resolution
-/// code. All global settings are (currently) booleans.
+/// Keeping the mapping here synchronizes the layering and resolution code, and
+/// [`decode_settings()`] builds `LspSettings` with a struct literal, so a new
+/// field doesn't compile until it's decoded. All global settings are booleans.
 macro_rules! global_settings {
-    ($($key:expr => $field:ident : $($config:ident).+),+ $(,)?) => {
+    ($($field:ident : $($config:ident).+),+ $(,)?) => {
         /// A partial settings layer. `None` lets a lower-priority layer or a
         /// default supply the setting.
         #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -42,57 +46,112 @@ macro_rules! global_settings {
                 )+
             }
         }
-
-        /// Global settings requested through `workspace/configuration` and
-        /// registered for `didChangeConfiguration` notifications.
-        pub(crate) static GLOBAL_SETTINGS: &[Setting<LspSettings>] = &[
-            $(Setting {
-                key: $key,
-                set: |settings, value| settings.$field = value.as_bool(),
-            },)+
-        ];
     };
 }
 
-// Each row is `key => field: config.path`. It maps an LSP setting key to the
-// corresponding fields in [`LspSettings`] and [`LspConfig`].
+// Each row is `field: config.path`. It maps an [`LspSettings`] field to the
+// corresponding field of [`LspConfig`].
 global_settings! {
-    OAK_DIAGNOSTICS_EXPERIMENTAL_ENABLED_SETTING
-        => diagnostics_experimental: diagnostics.experimental,
-    OAK_SOURCE_FETCHING_ENABLED_SETTING => source_fetching_enabled: oak.source_fetching_enabled,
-    R_DIAGNOSTICS_ENABLED_SETTING => diagnostics_enable: diagnostics.enable,
-    "positron.r.symbols.includeAssignmentsInBlocks"
-        => include_assignments_in_blocks: symbols.include_assignments_in_blocks,
-    "positron.r.workspaceSymbols.includeCommentSections"
-        => include_comment_sections: workspace_symbols.include_comment_sections,
+    diagnostics_experimental: diagnostics.experimental,
+    source_fetching_enabled: oak.source_fetching_enabled,
+    diagnostics_enable: diagnostics.enable,
+    include_assignments_in_blocks: symbols.include_assignments_in_blocks,
+    include_comment_sections: workspace_symbols.include_comment_sections,
+}
+
+/// The section holding the core's own settings. It's pulled as one item and
+/// the client answers with the nested object, so `oak.sourceFetching.enabled`
+/// is read from `{ "sourceFetching": { "enabled": ... } }`.
+pub(crate) const OAK_SECTION: &str = "oak";
+
+pub(crate) const OAK_DIAGNOSTICS_EXPERIMENTAL_ENABLED_SETTING: &str =
+    "oak.diagnostics.experimental.enabled";
+pub const OAK_SOURCE_FETCHING_ENABLED_SETTING: &str = "oak.sourceFetching.enabled";
+pub(crate) const R_DIAGNOSTICS_ENABLED_SETTING: &str = "positron.r.diagnostics.enabled";
+pub(crate) const LEGACY_R_DIAGNOSTICS_ENABLE_SETTING: &str = "positron.r.diagnostics.enable";
+pub(crate) const R_SYMBOLS_INCLUDE_ASSIGNMENTS_IN_BLOCKS_SETTING: &str =
+    "positron.r.symbols.includeAssignmentsInBlocks";
+pub(crate) const R_WORKSPACE_SYMBOLS_INCLUDE_COMMENT_SECTIONS_SETTING: &str =
+    "positron.r.workspaceSymbols.includeCommentSections";
+
+/// Keys outside [`OAK_SECTION`] that [`decode_settings()`] reads. They're
+/// requested and registered one by one rather than as the `positron.r`
+/// section, because that section also holds keys the core doesn't read, such
+/// as `positron.r.kernel.env`, a map of environment variables that can hold
+/// credentials. Whatever the core requests or registers for appears in LSP
+/// traces.
+pub(crate) const POSITRON_SETTINGS: &[&str] = &[
+    R_DIAGNOSTICS_ENABLED_SETTING,
+    LEGACY_R_DIAGNOSTICS_ENABLE_SETTING,
+    R_SYMBOLS_INCLUDE_ASSIGNMENTS_IN_BLOCKS_SETTING,
+    R_WORKSPACE_SYMBOLS_INCLUDE_COMMENT_SECTIONS_SETTING,
+];
+
+/// The global sections, requested without a scope through
+/// `workspace/configuration` and registered for `didChangeConfiguration`.
+pub(crate) fn global_sections() -> impl Iterator<Item = &'static str> {
+    once(OAK_SECTION).chain(POSITRON_SETTINGS.iter().copied())
 }
 
 /// Read global settings from the client's `initializationOptions`.
 ///
-/// Dotted keys from [`GLOBAL_SETTINGS`] follow nested objects. For example,
-/// `oak.sourceFetching.enabled` reads `{oak: {sourceFetching: {enabled: ...}}}`.
+/// Dotted keys follow nested objects. For example, `oak.sourceFetching.enabled`
+/// reads `{oak: {sourceFetching: {enabled: ...}}}`.
 pub(crate) fn initialization_options(options: &Value) -> LspSettings {
-    let mut layer = LspSettings::default();
-    for setting in GLOBAL_SETTINGS {
-        if let Some(value) = nested_setting(options, setting.key) {
-            (setting.set)(&mut layer, value.clone());
-        }
-    }
-    let legacy_diagnostics_enable =
-        nested_setting(options, LEGACY_R_DIAGNOSTICS_ENABLE_SETTING).and_then(Value::as_bool);
-    combine_diagnostics_enable_settings(&mut layer, legacy_diagnostics_enable);
-    layer
+    decode_settings(|key| nested_setting(options, key))
 }
 
-pub(crate) fn combine_diagnostics_enable_settings(
-    settings: &mut LspSettings,
-    legacy_enable: Option<bool>,
-) {
-    settings.diagnostics_enable = match (settings.diagnostics_enable, legacy_enable) {
+/// Read global settings from a `workspace/configuration` response, given as
+/// the value answered for each of [`global_sections()`]. Keys under
+/// [`OAK_SECTION`] are read from the nested `oak` object, other keys from
+/// their own answer.
+pub(crate) fn pulled_settings(answers: &HashMap<&str, Value>) -> LspSettings {
+    decode_settings(|key| {
+        let oak_path = key
+            .strip_prefix(OAK_SECTION)
+            .and_then(|rest| rest.strip_prefix('.'));
+        match oak_path {
+            Some(path) => answers
+                .get(OAK_SECTION)
+                .and_then(|oak| nested_setting(oak, path)),
+            None => answers.get(key),
+        }
+    })
+}
+
+/// Decode global settings through `lookup`, which maps a dotted key such as
+/// `oak.sourceFetching.enabled` to its value.
+///
+/// Each key is read on its own with `Value::as_bool()`. A missing key, `null`
+/// and a value of the wrong type all leave their setting unset without
+/// affecting the others, so a lower-priority layer or the default supplies it.
+/// A strict decode of the whole object would let one malformed value discard
+/// its valid siblings.
+pub(crate) fn decode_settings<'value>(
+    lookup: impl Fn(&str) -> Option<&'value Value>,
+) -> LspSettings {
+    let flag = |key: &str| lookup(key).and_then(Value::as_bool);
+
+    LspSettings {
+        diagnostics_experimental: flag(OAK_DIAGNOSTICS_EXPERIMENTAL_ENABLED_SETTING),
+        source_fetching_enabled: flag(OAK_SOURCE_FETCHING_ENABLED_SETTING),
+        diagnostics_enable: all_enabled(
+            flag(R_DIAGNOSTICS_ENABLED_SETTING),
+            flag(LEGACY_R_DIAGNOSTICS_ENABLE_SETTING),
+        ),
+        include_assignments_in_blocks: flag(R_SYMBOLS_INCLUDE_ASSIGNMENTS_IN_BLOCKS_SETTING),
+        include_comment_sections: flag(R_WORKSPACE_SYMBOLS_INCLUDE_COMMENT_SECTIONS_SETTING),
+    }
+}
+
+/// When both keys are set, both must allow the setting, so either can disable
+/// it. When only one is set, it decides.
+fn all_enabled(enabled: Option<bool>, legacy_enabled: Option<bool>) -> Option<bool> {
+    match (enabled, legacy_enabled) {
         (Some(enabled), Some(legacy_enabled)) => Some(enabled && legacy_enabled),
-        (None, legacy_enabled) => legacy_enabled,
         (enabled, None) => enabled,
-    };
+        (None, legacy_enabled) => legacy_enabled,
+    }
 }
 
 fn nested_setting<'options>(options: &'options Value, key: &str) -> Option<&'options Value> {
@@ -102,12 +161,6 @@ fn nested_setting<'options>(options: &'options Value, key: &str) -> Option<&'opt
     }
     Some(value)
 }
-
-pub(crate) const OAK_DIAGNOSTICS_EXPERIMENTAL_ENABLED_SETTING: &str =
-    "oak.diagnostics.experimental.enabled";
-pub const OAK_SOURCE_FETCHING_ENABLED_SETTING: &str = "oak.sourceFetching.enabled";
-pub(crate) const R_DIAGNOSTICS_ENABLED_SETTING: &str = "positron.r.diagnostics.enabled";
-pub(crate) const LEGACY_R_DIAGNOSTICS_ENABLE_SETTING: &str = "positron.r.diagnostics.enable";
 
 /// Overrides [`OAK_SOURCE_FETCHING_ENABLED_SETTING`] when set to `1`, `true`,
 /// `0`, or `false`. Set to `1` or `true` to enable source fetching on CI.

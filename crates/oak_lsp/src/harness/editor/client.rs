@@ -43,7 +43,7 @@ pub fn test_client() -> Client {
 pub struct TestClient {
     client: Client,
     #[cfg(test)]
-    settings: Arc<Mutex<HashMap<String, Value>>>,
+    settings: Arc<Mutex<Settings>>,
     requests: Arc<Mutex<Vec<AnsweredRequest>>>,
     #[cfg(test)]
     notifications: Arc<Mutex<Vec<(String, Value)>>>,
@@ -61,8 +61,10 @@ struct AnsweredRequest {
 }
 
 impl TestClient {
-    /// Build a client whose peer answers `settings`, given as `(section, value)`
-    /// pairs.
+    /// Build a client that answers `workspace/configuration` from `settings`.
+    /// Each pair supplies a section value, such as an `oak` object, or a dotted
+    /// setting, such as `oak.sourceFetching.enabled`. Exact section entries take
+    /// precedence over objects assembled from dotted settings.
     pub async fn new(settings: &[(&str, Value)]) -> Self {
         let (mut service, socket, client) = service();
 
@@ -81,12 +83,13 @@ impl TestClient {
             .await
             .unwrap();
 
-        let settings = Arc::new(Mutex::new(
-            settings
+        let settings = Arc::new(Mutex::new(Settings {
+            global: settings
                 .iter()
                 .map(|(section, value)| ((*section).to_string(), value.clone()))
                 .collect(),
-        ));
+            ..Default::default()
+        }));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let notifications = Arc::new(Mutex::new(Vec::new()));
 
@@ -121,7 +124,26 @@ impl TestClient {
         self.settings
             .lock()
             .unwrap()
+            .global
             .insert(section.to_string(), value);
+    }
+
+    /// Override the response for an exact `(scope, section)` pair. Requests
+    /// without a matching scoped entry fall back to the global settings.
+    #[cfg(test)]
+    pub(crate) fn set_scoped_setting(&self, scope: &lsp_types::Uri, section: &str, value: Value) {
+        self.settings
+            .lock()
+            .unwrap()
+            .scoped
+            .insert((scope.as_str().to_string(), section.to_string()), value);
+    }
+
+    /// Return `result` unchanged for all `workspace/configuration` requests,
+    /// ignoring the requested items, to simulate malformed responses.
+    #[cfg(test)]
+    pub(crate) fn set_configuration_result(&self, result: Value) {
+        self.settings.lock().unwrap().result = Some(result);
     }
 
     /// Request methods in arrival order. Supported methods are `Ok`, and
@@ -173,7 +195,7 @@ impl TestClient {
 /// Answer every request the server sends until it drops its [`Client`].
 async fn answer_requests(
     socket: ClientSocket,
-    settings: Arc<Mutex<HashMap<String, Value>>>,
+    settings: Arc<Mutex<Settings>>,
     requests: Arc<Mutex<Vec<AnsweredRequest>>>,
     notifications: Arc<Mutex<Vec<(String, Value)>>>,
 ) {
@@ -220,9 +242,22 @@ async fn answer_requests(
     }
 }
 
+#[derive(Default)]
+struct Settings {
+    global: HashMap<String, Value>,
+    /// Exact `(scope URI, section)` overrides take precedence over `global`.
+    scoped: HashMap<(String, String), Value>,
+    /// Bypasses both global and scoped lookup to simulate malformed responses.
+    result: Option<Value>,
+}
+
 /// One value per requested item, in the order asked, since `update_config()`
 /// zips the response against the items it sent.
-fn configuration_result(params: Option<&Value>, settings: &HashMap<String, Value>) -> Value {
+fn configuration_result(params: Option<&Value>, settings: &Settings) -> Value {
+    if let Some(result) = &settings.result {
+        return result.clone();
+    }
+
     let Some(items) = params
         .and_then(|params| params.get("items"))
         .and_then(Value::as_array)
@@ -233,12 +268,47 @@ fn configuration_result(params: Option<&Value>, settings: &HashMap<String, Value
     items
         .iter()
         .map(|item| {
-            item.get("section")
+            let Some(section) = item.get("section").and_then(Value::as_str) else {
+                return Value::Null;
+            };
+            let scoped = item
+                .get("scopeUri")
                 .and_then(Value::as_str)
-                .and_then(|section| settings.get(section).cloned())
-                .unwrap_or(Value::Null)
+                .and_then(|scope| {
+                    settings
+                        .scoped
+                        .get(&(scope.to_string(), section.to_string()))
+                });
+            match scoped {
+                Some(value) => value.clone(),
+                None => section_value(&settings.global, section),
+            }
         })
         .collect()
+}
+
+/// Match VS Code's nested section responses for dotted settings. An exact
+/// `section` entry takes precedence, including `null`. Otherwise, nest the
+/// entries beneath `section`, or return `null` if none match.
+fn section_value(settings: &HashMap<String, Value>, section: &str) -> Value {
+    if let Some(value) = settings.get(section) {
+        return value.clone();
+    }
+
+    let prefix = format!("{section}.");
+    let mut object = Value::Null;
+    for (key, value) in settings {
+        let Some(path) = key.strip_prefix(&prefix) else {
+            continue;
+        };
+        // Indexing `null` by a string turns it into an object.
+        let mut slot = &mut object;
+        for segment in path.split('.') {
+            slot = &mut slot[segment];
+        }
+        *slot = value.clone();
+    }
+    object
 }
 
 /// A service, its loopback socket, and the server's `Client` handle from its
