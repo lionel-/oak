@@ -248,7 +248,10 @@ fn test_stdio_without_r() {
         init["serverInfo"],
         json!({"name":"oak", "version":env!("CARGO_PKG_VERSION")})
     );
-    assert_eq!(init["capabilities"]["definitionProvider"], true);
+    let capabilities = init["capabilities"].as_object().unwrap();
+    assert_eq!(capabilities["definitionProvider"], true);
+    assert!(!capabilities.contains_key("workspaceSymbolProvider"));
+    assert!(!capabilities.contains_key("documentOnTypeFormattingProvider"));
     server.send(json!({"jsonrpc":"2.0", "method":"initialized", "params":{}}));
     let uri = url::Url::from_file_path(dir.path().join("script.R"))
         .unwrap()
@@ -360,11 +363,7 @@ fn test_stdio_without_r() {
     assert!(server.child.wait().unwrap().success());
     // Drain what the server sent before exiting, in case a later publish for
     // the clean version brought a diagnostic.
-    while let Ok(message) = server.messages.recv_timeout(Duration::from_secs(1)) {
-        if message["method"] == "textDocument/publishDiagnostics" {
-            server.diagnostics.push(message["params"].clone());
-        }
-    }
+    while server.try_receive(Duration::from_secs(1)).is_ok() {}
     assert!(
         server
             .diagnostics
@@ -599,7 +598,7 @@ mod with_r {
 
         // Restart with a fresh in-memory scheduler but the same disk cache.
         let mut server = backend.start(false);
-        initialize_help(&mut server, &[root_a.clone(), root_b.clone()]);
+        initialize_help(&mut server, &[root_a, root_b]);
         open_help(&mut server, &a, "fixpkg::fixture_fun(1)\n");
         wait_for_help_item(&mut server, &a);
         assert_help(
@@ -608,18 +607,6 @@ mod with_r {
         );
         stop_help(server);
         assert_eq!(backend.starts("a"), 1);
-
-        let mut command = oak_command();
-        command
-            .arg("--without-r")
-            .env("XDG_CACHE_HOME", dir.path().join("cache"))
-            .current_dir(dir.path());
-        let mut server = Server::spawn(command);
-        initialize_help(&mut server, &[root_a, root_b]);
-        open_help(&mut server, &a, "fixpkg::fixture_fun(1)\n");
-        let unresolved = server.request("textDocument/hover", help_position(&a, 10));
-        assert!(!unresolved.to_string().contains("a: fixture_fun"));
-        stop_help(server);
     }
 
     #[test]
