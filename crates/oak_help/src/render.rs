@@ -12,7 +12,6 @@ use anyhow::anyhow;
 use tempfile::TempDir;
 
 use crate::AliasIndex;
-use crate::HelpJob;
 use crate::InstalledPackage;
 use crate::entry::Entry;
 use crate::entry::MANIFEST_FILENAME;
@@ -23,7 +22,16 @@ pub(crate) const SCRIPT: &str = include_str!("../scripts/render.R");
 /// The script's exit status when the package can't be rendered as requested,
 /// with the reason on stderr. R itself never exits with it, while it exits with
 /// 2 on a fatal error.
-const STATUS_UNAVAILABLE: i32 = 10;
+pub(crate) const STATUS_UNAVAILABLE: i32 = 10;
+
+/// R's environment for renders. Scripts set their library paths before
+/// attaching the default packages.
+pub(crate) const R_ENV: &[(&str, &str)] = &[
+    ("R_LIBS", ""),
+    ("R_LIBS_USER", "NULL"),
+    ("R_LIBS_SITE", "NULL"),
+    ("R_DEFAULT_PACKAGES", "NULL"),
+];
 
 /// R writes to a private directory on the same filesystem as the entry.
 /// An R process that outlives Oak can write only to its own staging directory,
@@ -53,48 +61,22 @@ impl Staging {
     ) -> anyhow::Result<Output> {
         let package_dir = package.dir();
         let args = render_args(package.name(), &package_dir, library_paths)?;
-        run_text(r, SCRIPT, &self.options(timeout, &args))
+        run_text(r, SCRIPT, &options(self.0.path(), timeout, &args))
     }
 
     pub(crate) async fn run_async(
         &mut self,
         r: &Path,
         timeout: Duration,
-        job: &HelpJob,
+        package: &InstalledPackage,
+        library_paths: &[PathBuf],
         cancelled: impl Future<Output = ()>,
     ) -> anyhow::Result<Output> {
-        let package_dir = job.package().dir();
-        let args = render_args(job.package().name(), &package_dir, job.library_paths())?;
-
-        // If the task is dropped while R may still be using staging, let the
-        // cache cleaner reclaim it later. Ark cleans up the process, but cannot
-        // keep caller-owned files alive. When awaited, it waits for cleanup on
-        // timeout before returning, so we can remove staging normally.
-        self.0.disable_cleanup(true);
-        let output =
-            run_text_async_until_cancelled(r, SCRIPT, &self.options(timeout, &args), cancelled)
-                .await;
-        if !output.as_ref().is_err_and(|err| err.is::<CleanupError>()) {
-            self.0.disable_cleanup(false);
-        }
-        output
-    }
-
-    fn options<'a>(&'a self, timeout: Duration, args: &'a [&'a str]) -> RunOptions<'a> {
-        // Rd2HTML() first looks for ./<name>/DESCRIPTION, so run in empty staging.
-        // The script sets its library paths before attaching the default packages.
-        RunOptions {
-            working_dir: Some(self.0.path()),
-            timeout: Some(timeout),
-            args,
-            env: &[
-                ("R_LIBS", ""),
-                ("R_LIBS_USER", "NULL"),
-                ("R_LIBS_SITE", "NULL"),
-                ("R_DEFAULT_PACKAGES", "NULL"),
-            ],
-            ..Default::default()
-        }
+        let package_dir = package.dir();
+        let args = render_args(package.name(), &package_dir, library_paths)?;
+        let dir = self.0.path().to_path_buf();
+        let options = options(&dir, timeout, &args);
+        run_in_staging(&mut self.0, r, SCRIPT, &options, cancelled).await
     }
 
     /// Reject a changed build or incomplete render before it can be installed.
@@ -181,6 +163,39 @@ impl StagedHelp {
     }
 }
 
+fn options<'a>(staging: &'a Path, timeout: Duration, args: &'a [&'a str]) -> RunOptions<'a> {
+    // Rd2HTML() first looks for ./<name>/DESCRIPTION, so run in empty staging.
+    // The script sets its library paths before attaching the default packages.
+    RunOptions {
+        working_dir: Some(staging),
+        timeout: Some(timeout),
+        args,
+        env: R_ENV,
+        ..Default::default()
+    }
+}
+
+/// Run `script` while R may write to `staging`.
+///
+/// If the task is dropped while R may still be using staging, let the cache
+/// cleaner reclaim it later. Ark cleans up the process, but cannot keep
+/// caller-owned files alive. When awaited, it waits for cleanup on timeout or
+/// cancellation before returning, so we can remove staging normally.
+pub(crate) async fn run_in_staging(
+    staging: &mut TempDir,
+    r: &Path,
+    script: &str,
+    options: &RunOptions<'_>,
+    cancelled: impl Future<Output = ()>,
+) -> anyhow::Result<Output> {
+    staging.disable_cleanup(true);
+    let output = run_text_async_until_cancelled(r, script, options, cancelled).await;
+    if !output.as_ref().is_err_and(|err| err.is::<CleanupError>()) {
+        staging.disable_cleanup(false);
+    }
+    output
+}
+
 fn render_args<'a>(
     name: &'a str,
     package_dir: &'a Path,
@@ -194,7 +209,7 @@ fn render_args<'a>(
 }
 
 /// The subprocess API accepts only UTF-8 strings for arguments and environment values.
-fn path_str(path: &Path) -> anyhow::Result<&str> {
+pub(crate) fn path_str(path: &Path) -> anyhow::Result<&str> {
     path.to_str()
         .ok_or_else(|| anyhow!("Path '{path}' isn't valid UTF-8", path = path.display()))
 }

@@ -1,5 +1,6 @@
-use std::path::Path;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use oak_db::Db;
 use oak_db::Environment;
@@ -13,6 +14,9 @@ use crate::InstalledPackage;
 use crate::PackageHelp;
 use crate::Topic;
 use crate::key;
+use crate::workspace::WorkspaceJob;
+use crate::workspace::WorkspaceKey;
+use crate::workspace::WorkspacePackage;
 
 /// What [`HelpCache::lookup()`] finds for an alias.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,33 +24,54 @@ pub enum HelpLookup {
     /// The topic's rendered HTML, read from the cache.
     Html(String),
 
-    /// The cached entry has no rendered HTML for the topic. Rendering failed,
-    /// or the installed alias index now names a stem absent from the entry.
-    /// Rendering the same build returns the existing entry, so lookup keeps
-    /// returning `Failed` until the build changes or the entry is evicted.
+    /// The cache has a render failure for the topic.
+    ///
+    /// For an installed build, rendering failed or the installed alias index
+    /// now names a stem absent from the entry. Rendering the same build
+    /// returns the existing entry, so lookup keeps returning `Failed` until the
+    /// build changes or the entry is evicted.
+    ///
+    /// For a workspace topic, rendering these inputs failed. A change to any
+    /// input gives a new key and a new render.
     Failed,
 
-    /// No candidate still installed as the snapshotted build has the alias in
-    /// its index.
+    /// No candidate has a topic for the alias: no installed build still
+    /// installed as the snapshotted build has it in its index, and no
+    /// workspace package still in the workspace has it in its saved Rd files.
     NotDocumented,
 
-    /// The first installed build whose index contains the alias has no cached
-    /// entry. Run the job, then call [`HelpCache::lookup()`] again.
+    /// The first candidate with a topic for the alias has no cached result.
+    /// Run the job, then call [`HelpCache::lookup()`] again.
     Render(HelpJob),
 
-    /// The first installed build whose index contains the alias has no cached
-    /// entry, and the target's environment is unresolved. Retry
-    /// [`HelpCache::lookup()`] with the same target once its library paths resolve.
-    /// Rendering without dependency paths can cache topic failures for all
-    /// environments until the build changes or the entry is evicted.
+    /// The first candidate with a topic for the alias has no cached result,
+    /// and the target's environment is unresolved. Retry
+    /// [`HelpCache::lookup()`] with the same target once its library paths
+    /// resolve.
+    ///
+    /// For an installed build, rendering without dependency paths can cache
+    /// topic failures for all environments until the build changes or the
+    /// entry is evicted. A workspace topic's key includes the library paths,
+    /// so even its cached pages wait for resolution.
     NotReady,
 
-    /// A workspace package is the next documentation candidate. Lookup stops
-    /// because this cache does not read its `man/*.Rd` files.
-    Workspace,
+    /// A workspace topic matches, but an input to its render is unavailable.
+    /// Stop the candidate search so the host can return static help until the
+    /// indexed inputs are usable.
+    ///
+    /// The selected Rd file is checked first, even while the environment is
+    /// unresolved: it is unavailable when it can't be read or no longer has
+    /// its indexed bytes, as after a save or deletion without a processed
+    /// watcher update. The other inputs are checked only once the library
+    /// paths resolve, so [`HelpLookup::NotReady`] comes first for them. They
+    /// are unavailable when the package's `DESCRIPTION` can't be read, a
+    /// local macro file is unavailable like the Rd file, the topic or a macro
+    /// file lies outside the package directory, or an installed `RdMacros`
+    /// dependency's metadata can't be read.
+    Unavailable,
 }
 
-/// Documentation candidates with installed build identities captured by
+/// Documentation candidates with identities captured by
 /// [`HelpTarget::snapshot()`].
 ///
 /// A [`DocumentationTarget`] holds live [`oak_db::Package`] handles that read
@@ -54,7 +79,8 @@ pub enum HelpLookup {
 /// keeps later cache lookups keyed by that build, even after an in-place
 /// upgrade. [`HelpCache::lookup()`] skips a candidate whose installed build no
 /// longer matches, and [`HelpCache::insert()`] checks the identity before and
-/// after rendering.
+/// after rendering. A workspace candidate is skipped when its package is no
+/// longer in a live workspace root with the same name and directory.
 ///
 /// The snapshot keeps the originating [`Environment`], not its paths, so
 /// [`HelpCache::lookup()`] can use paths resolved after the snapshot was taken.
@@ -67,52 +93,90 @@ pub struct HelpTarget {
 }
 
 /// A documentation candidate, searched in [`HelpTarget::candidates()`] order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum HelpCandidate {
     /// An installed build, documented by its installed help.
     Installed(InstalledPackage),
-    /// A workspace package, documented by its `man/*.Rd` files.
-    Workspace,
+    /// A workspace package, documented by its saved `man/*.Rd` files.
+    Workspace(WorkspacePackage),
 }
 
-/// A render of one installed package build, with the library paths of the
-/// environment that asked for it.
+/// A render of one installed package build or one workspace topic.
+///
+/// Workspace jobs own the bytes R renders. Use [`Self::id()`] or
+/// [`Self::attempt()`] for bookkeeping that outlives the job, so those bytes
+/// aren't retained.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct HelpJob {
-    package: InstalledPackage,
-    library_paths: Vec<PathBuf>,
+pub struct HelpJob(Job);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Job {
+    /// Renders every topic of the build, with the library paths of the
+    /// environment that asked for it.
+    Installed {
+        package: InstalledPackage,
+        library_paths: Vec<PathBuf>,
+    },
+    Workspace(WorkspaceJob),
 }
 
-/// The cache-entry key of a [`HelpJob`]. Jobs for the same build share an ID
-/// regardless of installation directory or render library paths, so a scheduler
-/// can deduplicate them. The key includes the package's name, version and
-/// `Built` field, and the render script.
+/// The cache key of a [`HelpJob`], so a scheduler can deduplicate jobs.
+///
+/// Installed jobs for the same build share an ID regardless of installation
+/// directory or render library paths. The key includes the package's name,
+/// version and `Built` field, and the render script. A workspace job's ID
+/// covers all its inputs, including the library paths, but holds no file
+/// contents.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct HelpJobId(String);
+pub struct HelpJobId(JobId);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum JobId {
+    Installed(String),
+    Workspace(Arc<WorkspaceKey>),
+}
+
+/// What distinguishes attempts at a [`HelpJob`] for retry bookkeeping: the
+/// installed build with its location and render library paths, or a workspace
+/// job's ID. Holds no file contents.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HelpAttempt(Attempt);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Attempt {
+    Installed(InstalledPackage, Vec<PathBuf>),
+    Workspace(Arc<WorkspaceKey>),
+}
 
 impl HelpCache {
     /// Search `target`'s packages for `alias` in priority order, without starting R.
     ///
-    /// The first installed build whose alias index contains `alias` wins.
-    /// For a re-export, [`DocumentationTarget::packages()`] lists the defining
-    /// package first. Its page takes precedence over the re-exporting package's
-    /// `reexports` page, which has no usage or arguments. Later candidates are
-    /// searched only when an earlier build's index is empty, missing,
+    /// The first candidate with a topic for `alias` answers. For a re-export,
+    /// [`DocumentationTarget::packages()`] lists the defining package first.
+    /// Its page takes precedence over the re-exporting package's `reexports`
+    /// page, which has no usage or arguments.
+    ///
+    /// An installed build is skipped when its index is empty, missing,
     /// unreadable or lacks `alias`, or when its installed `DESCRIPTION` no
     /// longer matches the snapshot's build, so a stale target answers
     /// [`HelpLookup::NotDocumented`] rather than another build's page.
     ///
-    /// A workspace candidate stops the search with [`HelpLookup::Workspace`].
-    /// This cache cannot check its `man/*.Rd` files, so falling back to an
-    /// installed package could skip a page provided by the workspace package.
+    /// A workspace package is skipped when it's no longer in a live workspace
+    /// root or none of its saved topics has `alias`, either as a literal alias
+    /// or as the file name `<alias>.Rd`. It never falls back to a same-name
+    /// installed copy that the target doesn't list. A matching topic answers
+    /// [`HelpLookup::Unavailable`] under the conditions listed there.
     ///
-    /// Cached topics are served even while `target`'s environment is unresolved.
-    /// When a matching alias needs a render, an unresolved environment returns
-    /// [`HelpLookup::NotReady`]. Otherwise, the job uses the environment's current
-    /// library paths from `db`.
+    /// Cached installed topics are served even while `target`'s environment is
+    /// unresolved. Workspace topics and renders wait for resolution with
+    /// [`HelpLookup::NotReady`], except that an unavailable workspace Rd file
+    /// answers [`HelpLookup::Unavailable`] first. Render jobs use the
+    /// environment's current library paths from `db`.
     ///
-    /// Reads each visited build's `DESCRIPTION` and `help/AnIndex` on every
-    /// call. Returns an error if reading cached HTML fails.
+    /// Reads each visited installed build's `DESCRIPTION` and `help/AnIndex`
+    /// on every call. Workspace topics are read through `db`, which reads
+    /// saved files from disk the first time and after a watcher update.
+    /// Returns an error if reading cached installed HTML fails.
     pub fn lookup(
         &self,
         db: &dyn Db,
@@ -122,7 +186,12 @@ impl HelpCache {
         for candidate in &target.candidates {
             let package = match candidate {
                 HelpCandidate::Installed(package) => package,
-                HelpCandidate::Workspace => return Ok(HelpLookup::Workspace),
+                HelpCandidate::Workspace(package) => {
+                    match self.lookup_workspace(db, target.environment, package, alias) {
+                        ControlFlow::Continue(()) => continue,
+                        ControlFlow::Break(lookup) => return Ok(lookup),
+                    }
+                },
             };
 
             if !matches_build(package, alias) {
@@ -159,10 +228,14 @@ impl HelpCache {
         Ok(HelpLookup::NotDocumented)
     }
 
-    /// Run `job` with [`HelpCache::insert()`]. This can wait for R or the
-    /// publication lock, so keep it off request-handling threads.
-    pub fn render(&self, r: &Path, job: &HelpJob) -> anyhow::Result<Option<PackageHelp<'_>>> {
-        self.insert(r, &job.package, &job.library_paths)
+    /// Whether the cache has a result for `job`: a complete installed entry
+    /// for its build, or a page or render failure for its workspace key.
+    /// Never starts R or waits on a lock held during rendering.
+    pub fn is_cached(&self, job: &HelpJob) -> bool {
+        match &job.0 {
+            Job::Installed { package, .. } => self.get(package).is_some(),
+            Job::Workspace(job) => self.workspace.contains(job.key()),
+        }
     }
 }
 
@@ -205,10 +278,11 @@ fn cached_topic(
 }
 
 impl HelpTarget {
-    /// Capture `target`'s current installed build identities and
-    /// environment, preserving candidate order and workspace candidates.
+    /// Capture `target`'s current installed build identities, workspace
+    /// package directories and environment, preserving candidate order.
     /// Omit installed packages that [`InstalledPackage::from_package()`] rejects,
-    /// such as those without `Built`, because they cannot identify a cache entry.
+    /// such as those without `Built`, because they cannot identify a cache
+    /// entry, and workspace packages without a local `DESCRIPTION` path.
     pub fn snapshot(db: &dyn Db, target: &DocumentationTarget) -> Self {
         let candidates = target
             .packages()
@@ -223,7 +297,9 @@ impl HelpTarget {
                         },
                     }
                 },
-                DocumentingPackage::Workspace(_) => Some(HelpCandidate::Workspace),
+                DocumentingPackage::Workspace(package) => {
+                    WorkspacePackage::from_package(db, package).map(HelpCandidate::Workspace)
+                },
             })
             .collect();
 
@@ -247,35 +323,131 @@ impl HelpTarget {
     /// environment is unresolved, distinct from a resolved environment with no
     /// library paths.
     pub fn library_paths(&self, db: &dyn Db) -> Option<Vec<PathBuf>> {
-        let paths = environment_library_paths(db, self.environment)?;
-        Some(
-            paths
-                .into_iter()
-                .map(|path| path.into_std_path_buf())
-                .collect(),
-        )
+        library_paths(db, self.environment)
+    }
+}
+
+pub(crate) fn library_paths(db: &dyn Db, environment: Environment) -> Option<Vec<PathBuf>> {
+    let paths = environment_library_paths(db, environment)?;
+    Some(
+        paths
+            .into_iter()
+            .map(|path| path.into_std_path_buf())
+            .collect(),
+    )
+}
+
+impl HelpCandidate {
+    /// The candidate `environment` currently selects for the package `name`:
+    /// a workspace package, or an installed build that
+    /// [`InstalledPackage::from_package()`] accepts. Holds no file contents,
+    /// so hosts can keep it to check later that a selection is unchanged.
+    pub fn selected(db: &dyn Db, environment: Environment, name: &str) -> Option<Self> {
+        let package = environment.package_by_name(db, name)?;
+        if package.is_installed(db) {
+            InstalledPackage::from_package(db, package)
+                .ok()
+                .map(Self::Installed)
+        } else {
+            WorkspacePackage::from_package(db, package).map(Self::Workspace)
+        }
+    }
+
+    /// The candidate a render of `job` serves: the workspace package it
+    /// renders while that package is live, or the installed build
+    /// [`Self::selected()`] gives for its package name. Holds no file
+    /// contents, so hosts can keep it to check later that a queued job's
+    /// selection is unchanged.
+    pub fn for_job(db: &dyn Db, environment: Environment, job: &HelpJob) -> Option<Self> {
+        match &job.0 {
+            Job::Installed { package, .. } => Self::selected(db, environment, package.name()),
+            Job::Workspace(job) => {
+                let package = job.package();
+                package.live(db)?;
+                Some(Self::Workspace(package.clone()))
+            },
+        }
+    }
+
+    /// Whether `environment` can still use this candidate: it still selects
+    /// this installed build for the name, or this workspace package is still
+    /// live with the same name and directory. A workspace candidate is never
+    /// looked up by name again, because documentation resolution can select
+    /// a workspace package that another live checkout shadows by name.
+    pub fn is_current(&self, db: &dyn Db, environment: Environment) -> bool {
+        match self {
+            Self::Installed(_) => {
+                Self::selected(db, environment, self.name()).as_ref() == Some(self)
+            },
+            Self::Workspace(package) => package.live(db).is_some(),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Installed(package) => package.name(),
+            Self::Workspace(package) => package.name(),
+        }
     }
 }
 
 impl HelpJob {
-    /// `library_paths` are the environment's resolved library paths in search
-    /// order, as [`HelpCache::insert()`] takes them.
+    /// A render of an installed build. `library_paths` are the environment's
+    /// resolved library paths in search order, as [`HelpCache::insert()`]
+    /// takes them.
     pub fn new(package: InstalledPackage, library_paths: Vec<PathBuf>) -> Self {
-        Self {
+        Self(Job::Installed {
             package,
             library_paths,
+        })
+    }
+
+    pub(crate) fn workspace(job: WorkspaceJob) -> Self {
+        Self(Job::Workspace(job))
+    }
+
+    pub(crate) fn job(&self) -> &Job {
+        &self.0
+    }
+
+    /// The installed build this job renders, or `None` for a workspace topic.
+    pub fn installed(&self) -> Option<&InstalledPackage> {
+        match &self.0 {
+            Job::Installed { package, .. } => Some(package),
+            Job::Workspace(_) => None,
         }
     }
 
-    pub fn package(&self) -> &InstalledPackage {
-        &self.package
+    /// The name of the package whose help this job renders.
+    pub fn package_name(&self) -> &str {
+        match &self.0 {
+            Job::Installed { package, .. } => package.name(),
+            Job::Workspace(job) => job.package().name(),
+        }
     }
 
+    /// The environment's library paths the render uses, in search order.
     pub fn library_paths(&self) -> &[PathBuf] {
-        &self.library_paths
+        match &self.0 {
+            Job::Installed { library_paths, .. } => library_paths,
+            Job::Workspace(job) => job.library_paths(),
+        }
     }
 
     pub fn id(&self) -> HelpJobId {
-        HelpJobId(key(&self.package))
+        match &self.0 {
+            Job::Installed { package, .. } => HelpJobId(JobId::Installed(key(package))),
+            Job::Workspace(job) => HelpJobId(JobId::Workspace(Arc::clone(job.key()))),
+        }
+    }
+
+    pub fn attempt(&self) -> HelpAttempt {
+        match &self.0 {
+            Job::Installed {
+                package,
+                library_paths,
+            } => HelpAttempt(Attempt::Installed(package.clone(), library_paths.clone())),
+            Job::Workspace(job) => HelpAttempt(Attempt::Workspace(Arc::clone(job.key()))),
+        }
     }
 }

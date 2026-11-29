@@ -39,7 +39,7 @@ Do one of the following:
 
 While `languages.R.language_servers` is unset, Zed starts every R language server you have installed, including Oak. Once you set it, Zed starts only the servers it names, plus the others that a `"..."` entry stands for. If your settings already have a list without `"..."`, for example `["air"]` from Air's documentation, Oak doesn't start until you add `"oak"` to it.
 
-Zed's R extension starts its own language server for R files, `r_language_server`, backed by the [languageserver](https://github.com/REditorSupport/languageserver) R package. Oak offers static completions and help for installed packages. Choose one of these:
+Zed's R extension starts its own language server for R files, `r_language_server`, backed by the [languageserver](https://github.com/REditorSupport/languageserver) R package. Oak offers static completions and help for installed packages and workspace packages. Choose one of these:
 
 - **Keep languageserver.** Leave `language_servers` unset, or name `"r_language_server"` in your list. If you also use [Air](https://posit-dev.github.io/air/), list `"air"` before `"r_language_server"`, for example `["oak", "air", "r_language_server", "..."]`. Air's documentation explains that otherwise Air doesn't get formatting requests.
 
@@ -63,9 +63,9 @@ Zed starts the server when you open an R file. To check that it is running, open
 
 If the server fails to start, for example because Zed can't find `oak`, `oak` doesn't appear in that list. Zed reports the failure in the status bar instead, with a "Failed to run oak" message that shows the error when clicked. The language servers menu in the status bar also marks `oak` with an error, and its entry for `oak` has a "View Message" item.
 
-# Installed-package help
+# Package help
 
-Oak renders installed-package help in separate R processes. To use existing cached help without starting new renders, set `"env": { "OAK_HELP_RENDERING_ENABLED": "0" }` under `lsp.oak.binary` and restart the language server. Oak still needs to identify the installed build, normally through R library discovery.
+Oak renders installed-package help and saved workspace Rd topics in separate R processes. Installed help is cached on disk. Workspace pages are cached in memory until the server exits. To use existing cached help without starting new renders, set `"env": { "OAK_HELP_RENDERING_ENABLED": "0" }` under `lsp.oak.binary` and restart the language server. Reading installed help still requires Oak to identify the build, normally through R library discovery.
 
 # Logs and restarts
 

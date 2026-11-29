@@ -1,7 +1,7 @@
 [package]
 name = "oak_help"
 version = "0.1.0"
-description = "Help for installed R packages: topic lookup for documentation targets, alias indexes, rendering Rd topics to HTML in R processes, and the on-disk cache"
+description = "Help for installed and workspace R packages: topic lookup for documentation targets, alias indexes, rendering Rd topics to HTML in R processes, the on-disk installed cache and the in-memory workspace cache"
 publish = false
 authors.workspace = true
 edition.workspace = true

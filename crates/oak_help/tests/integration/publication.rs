@@ -58,7 +58,7 @@ async fn check_publication_race(sync_wins: bool) {
     let async_render = tokio::spawn(async move {
         assert!(async_cache.render_async(&async_r, &job).await.unwrap());
         async_cache
-            .get(job.package())
+            .get(job.installed().unwrap())
             .unwrap()
             .topic("plain")
             .unwrap()

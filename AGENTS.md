@@ -41,7 +41,7 @@ The nightly toolchain is needed for formatting because `.rustfmt.toml` uses nigh
 
 The VS Code extension in `editors/code/` is a development build for trying Oak, not a published extension. It runs only in trusted workspaces. Set `oak.executablePath` to override the bundled server; development builds without a bundle search `PATH`. The extension is written in TypeScript and bundled with esbuild.
 
-Set `oak.helpRendering.enabled` to `false` to read cached help without new renders. A valid `OAK_HELP_RENDERING_ENABLED` environment value overrides the setting. Cache reads still require a known installed build, normally identified through R library discovery.
+Set `oak.helpRendering.enabled` to `false` to read cached help without new renders. A valid `OAK_HELP_RENDERING_ENABLED` environment value overrides the setting. Installed help is cached on disk and requires a known build, normally identified through R library discovery. Workspace pages are cached in memory and require rendering after a restart.
 
 Run these commands from `editors/code/`.
 

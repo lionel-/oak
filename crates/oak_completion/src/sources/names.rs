@@ -22,6 +22,8 @@ use crate::answer::Origin;
 use crate::answer::Reach;
 use crate::answer::Relevance;
 use crate::answer::Source;
+use crate::documentation::DocumentationRoute;
+use crate::documentation::PackageDocumentation;
 use crate::item::CompletionData;
 use crate::item::ItemBuilder;
 use crate::item::markdown;
@@ -51,10 +53,10 @@ pub(crate) fn add_visible(
             continue;
         };
 
-        let (item, origin) = match binding {
+        let (item, origin, exporter) = match binding {
             VisibleBinding::Definition { definition, kind } => {
                 let item = definition_item(db, file, name, *definition, *kind, items);
-                (item, Origin::File)
+                (item, Origin::File, None)
             },
             VisibleBinding::PackageExport { package, kind } => {
                 let package_name = package.name(db);
@@ -67,7 +69,7 @@ pub(crate) fn add_visible(
                     },
                     BindingKind::Unknown => items.namespace_object(name, package_name),
                 };
-                (item, Origin::Package)
+                (item, Origin::Package, Some(*package))
             },
         };
         let Some(item) = item.log_err() else {
@@ -81,7 +83,16 @@ pub(crate) fn add_visible(
             shape: NameShape::of(name),
             origin,
         };
-        let documentation = visible_name_documentation_target(db, file, entry);
+        // A target requires the export to be the name's only binding.
+        let documentation = visible_name_documentation_target(db, file, entry)
+            .zip(exporter)
+            .map(|(target, package)| PackageDocumentation {
+                target,
+                route: DocumentationRoute::Export {
+                    package,
+                    name: name.to_string(),
+                },
+            });
         out.push_with_documentation(Source::Names, relevance, item, documentation);
     }
 }

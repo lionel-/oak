@@ -86,7 +86,7 @@ pub fn documenting_packages(
         Some(documented) => documented
             .documentation
             .as_ref()
-            .map(|target| target.packages().to_vec()),
+            .map(|documentation| documentation.target.packages().to_vec()),
         None => panic!("no item {label:?} in {:?}", labels(answer)),
     }
 }

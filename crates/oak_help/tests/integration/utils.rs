@@ -194,20 +194,25 @@ Encoding: UTF-8
         std::fs::write(man.join(file), contents).unwrap();
     }
 
-    run_r(
-        r,
-        &format!(
-            "install.packages('{source}', lib = '{library}', repos = NULL, type = 'source', quiet = TRUE)",
-            source = forward_slashes(&source),
-            library = forward_slashes(library),
-        ),
-    );
+    install_source(r, library, &source);
 
     installed_package(&library.join(FIXTURE))
 }
 
+/// Install the source package at `source` into `library`.
+pub(crate) fn install_source(r: &Path, library: &Path, source: &Path) {
+    run_r(
+        r,
+        &format!(
+            "install.packages('{source}', lib = '{library}', repos = NULL, type = 'source', quiet = TRUE)",
+            source = forward_slashes(source),
+            library = forward_slashes(library),
+        ),
+    );
+}
+
 /// Use forward slashes so R does not interpret Windows path separators as escapes.
-fn forward_slashes(path: &Path) -> String {
+pub(crate) fn forward_slashes(path: &Path) -> String {
     path.display().to_string().replace('\\', "/")
 }
 

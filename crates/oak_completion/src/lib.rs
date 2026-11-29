@@ -10,6 +10,7 @@
 mod answer;
 mod completions;
 mod context;
+mod documentation;
 mod item;
 mod name_usage;
 mod recognize;
@@ -45,6 +46,8 @@ pub use context::StringToken;
 pub use context::SubsetOperator;
 pub use context::SubsetSite;
 pub use context::TypedText;
+pub use documentation::DocumentationRoute;
+pub use documentation::PackageDocumentation;
 pub use item::CompletionData;
 pub use item::ResolveTarget;
 pub use item::resolve_target;

@@ -17,6 +17,8 @@ use crate::answer::Origin;
 use crate::answer::Reach;
 use crate::answer::Relevance;
 use crate::answer::Source;
+use crate::documentation::DocumentationRoute;
+use crate::documentation::PackageDocumentation;
 use crate::item::ItemBuilder;
 
 /// Adds formals in signature order. If callee resolution consults an
@@ -57,7 +59,10 @@ pub(crate) fn add_formals(
         Some(_) => Origin::Package,
         None => Origin::File,
     };
-    let documentation = documentation.target;
+    let documentation = documentation.target.and_then(|target| {
+        let route = DocumentationRoute::callee(db, file, call.callee_range)?;
+        Some(PackageDocumentation { target, route })
+    });
 
     for formal in &description.formals {
         let item = items.parameter(&formal.name, function);

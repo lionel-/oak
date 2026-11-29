@@ -20,8 +20,10 @@ use super::DemandEvent;
 use super::HelpEvent;
 use super::HelpSchedule;
 use super::HelpWorkers;
+use super::Origin;
 use super::QueuedJob;
 use super::QueuedRender;
+use super::Running;
 
 #[test]
 fn test_full_pool_admits_demand_before_prefetch() {
@@ -32,14 +34,14 @@ fn test_full_pool_admits_demand_before_prefetch() {
         job: help_job(dir.path(), version),
         path: path.clone(),
         environment: env,
-        selected: None,
+        origin: Origin::Prefetch { selected: None },
     };
     let mut schedule = HelpSchedule::default();
     let running_a = job("1.0").job.id();
     let running_b = job("2.0").job.id();
     schedule.running.extend([
-        (running_a.clone(), job("1.0").job),
-        (running_b, job("2.0").job),
+        (running_a.clone(), Running::new(&job("1.0").job)),
+        (running_b, Running::new(&job("2.0").job)),
     ]);
     schedule.prefetch.push_back(job("3.0"));
 
@@ -59,7 +61,7 @@ fn test_full_pool_admits_demand_before_prefetch() {
             origins: vec![(demand, None)]
         }))
     );
-    schedule.running.insert(id, job("4.0").job);
+    schedule.running.insert(id, Running::new(&job("4.0").job));
     assert_eq!(schedule.next_job(true), None);
     assert_eq!(schedule.prefetch.len(), 1);
 }
@@ -77,13 +79,14 @@ async fn test_finished_defers_prefetch_behind_demand_already_in_the_event_queue(
         job: help_job(dir.path(), version),
         path: FilePath::from_path_buf(dir.path().join("script.R")).unwrap(),
         environment: env,
-        selected: None,
+        origin: Origin::Prefetch { selected: None },
     };
     let [a, b, c, d] = [job("1.0"), job("2.0"), job("3.0"), job("4.0")];
     let mut schedule = HelpSchedule::default();
-    schedule
-        .running
-        .extend([(a.job.id(), a.job.clone()), (b.job.id(), b.job)]);
+    schedule.running.extend([
+        (a.job.id(), Running::new(&a.job)),
+        (b.job.id(), Running::new(&b.job)),
+    ]);
     schedule.prefetch.push_back(c.clone());
     events
         .send(Event::Host(HelpEvent::Finished(a.job.id(), true)))
@@ -137,12 +140,14 @@ fn test_retry_is_bounded_and_requires_later_demand() {
     let job = help_job(dir.path(), "1.0");
     let id = job.id();
     let different_install = help_job(&dir.path().join("other"), "1.0");
-    let different_paths = HelpJob::new(job.package().clone(), vec![dir.path().join("deps")]);
+    let different_paths = HelpJob::new(job.installed().unwrap().clone(), vec![
+        dir.path().join("deps"),
+    ]);
     assert_eq!(different_install.id(), id);
     assert_eq!(different_paths.id(), id);
     let mut schedule = HelpSchedule::default();
     assert!(schedule.can_attempt(&id, &job, false));
-    schedule.running.insert(id.clone(), job.clone());
+    schedule.running.insert(id.clone(), Running::new(&job));
     assert!(schedule.finish(&id, false).is_empty());
     assert!(!schedule.can_attempt(&id, &job, true));
 
@@ -151,20 +156,55 @@ fn test_retry_is_bounded_and_requires_later_demand() {
             .failures
             .get_mut(&id)
             .unwrap()
-            .get_mut(&job)
+            .get_mut(&job.attempt())
             .unwrap()
             .retry_at = Instant::now() - Duration::from_secs(1);
     };
     allow_retry(&mut schedule);
     assert!(!schedule.can_attempt(&id, &job, false));
     assert!(schedule.can_attempt(&id, &job, true));
-    schedule.running.insert(id.clone(), job.clone());
+    schedule.running.insert(id.clone(), Running::new(&job));
     assert!(schedule.finish(&id, false).is_empty());
 
     allow_retry(&mut schedule);
     assert!(!schedule.can_attempt(&id, &job, true));
     assert!(schedule.can_attempt(&id, &different_install, true));
     assert!(schedule.can_attempt(&id, &different_paths, true));
+}
+
+/// Failures that cache nothing for a workspace topic, such as timeouts, only
+/// delay the next demand, however often they repeat.
+#[test]
+fn test_uncapped_failures_stay_retryable_and_are_pruned() {
+    let dir = tempfile::tempdir().unwrap();
+    let job = help_job(dir.path(), "1.0");
+    let id = job.id();
+    let other = help_job(dir.path(), "2.0");
+    let other_id = other.id();
+    let uncapped = |job: &HelpJob| Running {
+        attempt: job.attempt(),
+        capped: false,
+    };
+    let mut schedule = HelpSchedule::default();
+
+    for _ in 0..4 {
+        schedule.running.insert(id.clone(), uncapped(&job));
+        assert!(schedule.finish(&id, false).is_empty());
+        assert!(!schedule.can_attempt(&id, &job, true));
+        schedule
+            .failures
+            .get_mut(&id)
+            .unwrap()
+            .get_mut(&job.attempt())
+            .unwrap()
+            .retry_at = Instant::now() - Duration::from_secs(1);
+        assert!(schedule.can_attempt(&id, &job, true));
+    }
+
+    schedule.running.insert(other_id.clone(), uncapped(&other));
+    assert!(schedule.finish(&other_id, false).is_empty());
+    assert!(!schedule.failures.contains_key(&id));
+    assert!(schedule.failures.contains_key(&other_id));
 }
 
 #[tokio::test(start_paused = true)]

@@ -1,16 +1,19 @@
-//! Help for installed R packages.
+//! Help for installed R packages and workspace packages.
 //!
 //! [`AliasIndex`] maps help aliases to Rd topics without starting R.
 //! [`HelpCache::lookup()`] searches a [`HelpTarget`] for an alias. The target
-//! snapshots the installed build identities in an [`oak_ide::DocumentationTarget`].
-//! It returns cached HTML, a [`HelpJob`] when rendering is needed, or
-//! [`HelpLookup::NotReady`] if rendering must wait for the environment's
-//! library paths.
-//! [`HelpCache`] renders topics to HTML in separate R processes and stores them
-//! in an [`oak_cache::Cache`] under `help/v2/` in the shared cache directory.
-//! Cached topics can be read without R.
+//! snapshots the installed build identities and workspace packages in an
+//! [`oak_ide::DocumentationTarget`]. It returns cached HTML, a [`HelpJob`] when
+//! rendering is needed, or [`HelpLookup::NotReady`] if rendering must wait for
+//! the environment's library paths.
+//! [`HelpCache`] renders topics to HTML in separate R processes. Installed
+//! topics are stored in an [`oak_cache::Cache`] under `help/v2/` in the shared
+//! cache directory and can be read without R. Workspace topics are rendered
+//! one topic per render from their saved Rd files by the R executable given to
+//! [`HelpCache::with_workspace_r()`], and kept in a bounded, process-local
+//! cache keyed by the saved inputs (see [`WorkspacePackage`]).
 //!
-//! One entry holds every topic of one package build, keyed by the build alone.
+//! One installed entry holds every topic of one package build, keyed by the build alone.
 //! A render-stage `\Sexpr` runs R code during rendering and can load the
 //! package's namespace, so each render uses the requesting environment's
 //! library paths. Every environment reuses the first published entry.
@@ -25,6 +28,7 @@ mod entry;
 mod lookup;
 mod package;
 mod render;
+mod workspace;
 
 use std::future::Future;
 use std::ops::ControlFlow;
@@ -45,12 +49,16 @@ pub use crate::alias_index::AliasIndex;
 use crate::entry::Entry;
 pub use crate::entry::PackageHelp;
 pub use crate::entry::Topic;
+pub use crate::lookup::HelpAttempt;
 pub use crate::lookup::HelpCandidate;
 pub use crate::lookup::HelpJob;
 pub use crate::lookup::HelpJobId;
 pub use crate::lookup::HelpLookup;
 pub use crate::lookup::HelpTarget;
+use crate::lookup::Job;
 pub use crate::package::InstalledPackage;
+pub use crate::workspace::WorkspacePackage;
+use crate::workspace::WorkspacePages;
 
 /// Bump when the manifest format, the key format or the entry layout changes.
 /// Changes to the render script's output need no bump: [`key()`] hashes the
@@ -60,15 +68,19 @@ const CACHE_VERSION: &str = "v2";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 const PUBLICATION_RETRY: Duration = Duration::from_millis(50);
 
-/// Renders and caches help for installed packages.
+/// Renders and caches help for installed and workspace packages.
 ///
-/// Reading needs no R. [`HelpCache::insert()`] takes the R executable that
-/// renders.
+/// Reading needs no R. [`HelpCache::insert()`] and
+/// [`HelpCache::render_async()`] take the R executable that renders. Workspace
+/// pages depend on the R that renders them, so a cache renders and serves them
+/// only for its [`HelpCache::with_workspace_r()`] executable.
 #[derive(Debug)]
 pub struct HelpCache {
     timeout: Duration,
     cache: Cache,
     root: PathBuf,
+    workspace_r: Option<PathBuf>,
+    workspace: WorkspacePages,
 }
 
 impl HelpCache {
@@ -82,7 +94,20 @@ impl HelpCache {
             timeout: DEFAULT_TIMEOUT,
             cache: Cache::open_in(root.clone())?,
             root,
+            workspace_r: None,
+            workspace: WorkspacePages::default(),
         })
+    }
+
+    /// Render workspace topics with `r`, the only R executable this cache
+    /// renders and serves workspace pages for. Workspace jobs given to
+    /// [`Self::render_async()`] with another R, or before this is set, fail
+    /// and cache nothing. Use another cache for another R. Clears any
+    /// workspace pages already cached.
+    pub fn with_workspace_r(mut self, r: PathBuf) -> Self {
+        self.workspace_r = Some(r);
+        self.workspace = WorkspacePages::default();
+        self
     }
 
     /// Limit each render's R process to `timeout` instead of 60 seconds.
@@ -175,12 +200,24 @@ impl HelpCache {
             .map(|entry| PackageHelp::new(self, entry)))
     }
 
-    /// Render a job and report whether its build has a cache entry. Call
-    /// [`HelpCache::get()`] or [`HelpCache::lookup()`] to read it.
+    /// Render a job and report whether the cache has a result for it. Call
+    /// [`HelpCache::lookup()`] to read it.
     ///
     /// Requires a Tokio runtime with time enabled and, on Unix, I/O enabled.
-    /// R runs in private staging without the entry lock. If another writer
-    /// publishes first, this job keeps that entry and discards its own staging.
+    /// R runs in private staging without the entry lock.
+    ///
+    /// An installed job reports whether its build has an entry, as
+    /// [`HelpCache::get()`] reads it. If another writer publishes first, this
+    /// job keeps that entry and discards its own staging.
+    ///
+    /// A workspace job stages the job's own topic, `DESCRIPTION` and local
+    /// macro bytes in their package-relative layout and renders the topic with
+    /// the workspace package's directory as R's working directory. A render
+    /// failure reported by R, such as an Rd error, is cached under the job's
+    /// key and reported as `Ok(true)`. Timeouts, cancellations and R failures
+    /// that leave no result are errors and cache nothing, so a later attempt
+    /// can retry. `r` must be the cache's [`Self::with_workspace_r()`]
+    /// executable.
     ///
     /// This can wait indefinitely for the entry lock. Use
     /// [`Self::render_async_until_cancelled()`] for jobs that must stop on shutdown.
@@ -199,8 +236,14 @@ impl HelpCache {
         job: &HelpJob,
         cancelled: impl Future<Output = ()>,
     ) -> anyhow::Result<bool> {
+        let (package, library_paths) = match job.job() {
+            Job::Installed {
+                package,
+                library_paths,
+            } => (package.clone(), library_paths.clone()),
+            Job::Workspace(job) => return self.render_workspace(r, job, cancelled).await,
+        };
         let cache = Arc::clone(self);
-        let package = job.package().clone();
         let prepared = spawn_blocking(move || {
             if cache.read_cached(&package)?.is_some() {
                 return Ok(ControlFlow::Break(true));
@@ -221,13 +264,22 @@ impl HelpCache {
 
         let mut cancelled = pin!(cancelled);
         let output = staging
-            .run_async(r, cache.timeout, job, cancelled.as_mut())
+            .run_async(
+                r,
+                cache.timeout,
+                &package,
+                &library_paths,
+                cancelled.as_mut(),
+            )
             .await?;
-        let staged = spawn_blocking(move || staging.validate(output, &package, &index)).await??;
-        let Some(staged) = staged else {
-            return Ok(cache.read_cached(job.package())?.is_some());
+        let validated = {
+            let package = package.clone();
+            spawn_blocking(move || staging.validate(output, &package, &index)).await??
         };
-        cache.publish_async(job.package(), staged, cancelled).await
+        let Some(staged) = validated else {
+            return Ok(cache.read_cached(&package)?.is_some());
+        };
+        cache.publish_async(&package, staged, cancelled).await
     }
 
     async fn publish_async(

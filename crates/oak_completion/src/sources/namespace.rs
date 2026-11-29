@@ -16,6 +16,8 @@ use crate::answer::Origin;
 use crate::answer::Reach;
 use crate::answer::Relevance;
 use crate::answer::Source;
+use crate::documentation::DocumentationRoute;
+use crate::documentation::PackageDocumentation;
 use crate::item::CompletionData;
 use crate::item::ItemBuilder;
 
@@ -59,8 +61,14 @@ pub(crate) fn add_names(
             shape: NameShape::of(name),
             origin: Origin::Package,
         };
-        let documentation =
-            namespace_documentation_target(db, file, completions.package, name, visibility);
+        let documentation = PackageDocumentation {
+            target: namespace_documentation_target(db, file, completions.package, name, visibility),
+            route: DocumentationRoute::Qualified {
+                package: package.to_string(),
+                name: name.to_string(),
+                visibility,
+            },
+        };
         out.push_with_documentation(Source::Namespace, relevance, item, Some(documentation));
     }
 }

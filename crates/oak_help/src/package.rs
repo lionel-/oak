@@ -141,7 +141,7 @@ impl InstalledPackage {
 }
 
 /// R's `.standard_regexps()$valid_package_name`: `[[:alpha:]][[:alnum:].]*[[:alnum:]]`
-fn is_valid_name(name: &str) -> bool {
+pub(crate) fn is_valid_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     let (Some(first), Some(last)) = (bytes.first(), bytes.last()) else {
         return false;

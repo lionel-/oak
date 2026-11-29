@@ -3,11 +3,11 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
-use oak_ide::DocumentationTarget;
 use tower_lsp_server::ls_types::CompletionItem;
 use tower_lsp_server::ls_types::CompletionItemKind;
 
 use crate::context::CursorFacts;
+use crate::documentation::PackageDocumentation;
 
 /// Candidates collected for one request, with the reasons the editor should
 /// request completions again instead of filtering the answer built from them.
@@ -38,7 +38,7 @@ impl Candidates {
         source: Source,
         relevance: Relevance,
         item: CompletionItem,
-        documentation: Option<DocumentationTarget>,
+        documentation: Option<PackageDocumentation>,
     ) {
         self.candidates.push(Candidate {
             source,
@@ -56,9 +56,10 @@ pub struct Candidate {
     pub relevance: Relevance,
     /// The item without `sort_text`, which the answer writes from the rank.
     pub item: CompletionItem,
-    /// The target for package-help lookup during completion resolve. Kept
-    /// separate from `item` so hosts choose how to encode a reference in its `data`.
-    pub documentation: Option<DocumentationTarget>,
+    /// The target for package-help lookup during completion resolve, with
+    /// the route that finds it again. Kept separate from `item` so hosts
+    /// choose how to encode a reference in its `data`.
+    pub documentation: Option<PackageDocumentation>,
 }
 
 /// Where a candidate comes from.
@@ -198,11 +199,12 @@ pub struct CompletionAnswer {
     pub retry: RetryReasons,
 }
 
-/// A ranked item with the target for package-help lookup during resolve.
+/// A ranked item with the target for package-help lookup during resolve and
+/// its route.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DocumentedItem {
     pub item: CompletionItem,
-    pub documentation: Option<DocumentationTarget>,
+    pub documentation: Option<PackageDocumentation>,
 }
 
 impl CompletionAnswer {

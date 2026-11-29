@@ -17,9 +17,13 @@ use aether_path::FilePath;
 use aether_r_process::CancelledError;
 use oak_db::DbInputs;
 use oak_db::Environment;
+use oak_help::HelpAttempt;
 use oak_help::HelpCache;
+use oak_help::HelpCandidate;
 use oak_help::HelpJob;
 use oak_help::HelpJobId;
+use oak_help::HelpLookup;
+use oak_help::HelpTarget;
 use oak_help::InstalledPackage;
 use oak_ide::environment_library_paths;
 use oak_lsp::handlers::ReplyId;
@@ -29,6 +33,7 @@ use oak_lsp::state::WorldState;
 use stdext::panic::Recovery;
 use stdext::panic::catch_unwind;
 use stdext::panic::catch_unwind_async;
+use stdext::result::ResultExt;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::WeakUnboundedSender;
 use tokio::sync::oneshot;
@@ -84,22 +89,50 @@ pub(super) struct QueuedJob {
     job: HelpJob,
     path: FilePath,
     environment: Environment,
-    selected: Option<InstalledPackage>,
+    origin: Origin,
+}
+
+/// What a queued job is checked against before it starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Origin {
+    /// The lookup a requested job came from, repeated before the job starts.
+    Request { target: HelpTarget, alias: String },
+    /// The candidate [`HelpCandidate::for_job()`] gave for a prefetch job.
+    Prefetch { selected: Option<HelpCandidate> },
 }
 
 impl QueuedJob {
-    pub(super) fn new(
+    /// A job returned by looking up `alias` in `target` for the document at `path`.
+    pub(super) fn requested(
+        job: HelpJob,
+        path: FilePath,
+        target: &HelpTarget,
+        alias: &str,
+    ) -> Self {
+        Self {
+            job,
+            path,
+            environment: target.environment(),
+            origin: Origin::Request {
+                target: target.clone(),
+                alias: alias.to_owned(),
+            },
+        }
+    }
+
+    /// A prefetch of `job` for the document at `path` in `environment`.
+    fn prefetch(
         job: HelpJob,
         world: &WorldState,
         path: FilePath,
         environment: Environment,
     ) -> Self {
-        let selected = selected_package(world, environment, job.package().name());
+        let selected = HelpCandidate::for_job(world.db(), environment, &job);
         Self {
             job,
             path,
             environment,
-            selected,
+            origin: Origin::Prefetch { selected },
         }
     }
 
@@ -107,44 +140,53 @@ impl QueuedJob {
         self.job
     }
 
-    fn is_current(&self, world: &WorldState) -> bool {
+    /// A job is current only while its document still uses its environment.
+    ///
+    /// A requested job must also still be what its lookup returns. The lookup
+    /// skips candidates whose snapshotted build or workspace package changed,
+    /// and the job includes the environment's library paths. A save processed
+    /// since the request gives a workspace topic a new key, and the render of
+    /// the old key would serve no request.
+    ///
+    /// A prefetch job's library paths must still be the environment's, and
+    /// its candidate must be unchanged: the same installed build selected for
+    /// its name.
+    fn is_current(&self, world: &WorldState, cache: &HelpCache) -> bool {
         let db = world.db();
-        self.environment.is_live(db) &&
+        let in_use = self.environment.is_live(db) &&
             world
                 .open_file(&self.path)
-                .is_ok_and(|open| open.file().environment(db) == self.environment) &&
-            environment_library_paths(db, self.environment).is_some_and(|paths| {
-                paths.iter().map(|path| path.as_std_path()).eq(self
-                    .job
-                    .library_paths()
-                    .iter()
-                    .map(PathBuf::as_path))
-            }) &&
-            selected_package(world, self.environment, self.job.package().name()) == self.selected
+                .is_ok_and(|open| open.file().environment(db) == self.environment);
+        in_use &&
+            match &self.origin {
+                Origin::Request { target, alias } => {
+                    cache.lookup(db, target, alias).log_err().is_some_and(
+                        |lookup| matches!(lookup, HelpLookup::Render(job) if job == self.job),
+                    )
+                },
+                Origin::Prefetch { selected } => {
+                    environment_library_paths(db, self.environment).is_some_and(|paths| {
+                        paths.iter().map(|path| path.as_std_path()).eq(self
+                            .job
+                            .library_paths()
+                            .iter()
+                            .map(PathBuf::as_path))
+                    }) && HelpCandidate::for_job(db, self.environment, &self.job) == *selected
+                },
+            }
     }
 
-    fn is_current_prefetch(&self, world: &WorldState) -> bool {
+    fn is_current_prefetch(&self, world: &WorldState, cache: &HelpCache) -> bool {
         // A render may finish while the refresh for an editor change is deferred.
-        self.is_current(world) &&
+        self.is_current(world, cache) &&
             world.open_file(&self.path).is_ok_and(|open| {
                 let db = world.db();
                 open.file()
                     .attached_packages_anywhere(db)
                     .iter()
-                    .any(|name| name.text(db).as_str() == self.job.package().name())
+                    .any(|name| name.text(db).as_str() == self.job.package_name())
             })
     }
-}
-
-fn selected_package(
-    world: &WorldState,
-    environment: Environment,
-    name: &str,
-) -> Option<InstalledPackage> {
-    let db = world.db();
-    environment
-        .package_by_name(db, name)
-        .and_then(|package| InstalledPackage::from_package(db, package).ok())
 }
 
 #[derive(Debug)]
@@ -197,14 +239,36 @@ pub(super) struct HelpSchedule {
     demand: VecDeque<Demand>,
     prefetch: VecDeque<QueuedJob>,
     prefetch_admission_pending: bool,
-    running: HashMap<HelpJobId, HelpJob>,
+    // Bookkeeping holds attempts rather than jobs, which own workspace file contents.
+    running: HashMap<HelpJobId, Running>,
     waiting: HashMap<ReplyKey, Waiting>,
-    failures: HashMap<HelpJobId, HashMap<HelpJob, Failure>>,
+    failures: HashMap<HelpJobId, HashMap<HelpAttempt, Failure>>,
 }
 
 #[derive(Debug)]
+struct Running {
+    attempt: HelpAttempt,
+    capped: bool,
+}
+
+impl Running {
+    fn new(job: &HelpJob) -> Self {
+        Self {
+            attempt: job.attempt(),
+            capped: job.installed().is_some(),
+        }
+    }
+}
+
+/// A failed render: no result cached, as after a timeout or cancellation.
+///
+/// An installed build stops being attempted after `MAX_ATTEMPTS` failures.
+/// A workspace topic caches its render failures under its key, so a failure
+/// recorded here is transient and only delays the next attempt.
+#[derive(Debug)]
 struct Failure {
     attempts: u8,
+    capped: bool,
     retry_at: Instant,
 }
 
@@ -218,7 +282,7 @@ impl HelpSchedule {
         deadline: Instant,
     ) -> Option<Waiter> {
         let id = job.job.id();
-        if workers.cache.get(job.job.package()).is_some() ||
+        if workers.cache.is_cached(&job.job) ||
             (!self.can_attempt(&id, &job.job, true) &&
                 !(waiter.is_some() && self.has_demand(&id))) ||
             (waiter.is_some() &&
@@ -313,7 +377,7 @@ impl HelpSchedule {
                         let package = env.package_by_name(db, name.text(db).as_str())?;
                         let package = InstalledPackage::from_package(db, package).ok()?;
                         let job = HelpJob::new(package, paths.clone());
-                        Some(QueuedJob::new(job, world, file.path(db).clone(), env))
+                        Some(QueuedJob::prefetch(job, world, file.path(db).clone(), env))
                     })
                     .collect::<Vec<_>>()
             });
@@ -353,9 +417,11 @@ impl HelpSchedule {
         while let Some(queued) = self.next_job(prefetch) {
             let (id, job) = match queued {
                 QueuedRender::Demand(demand) => {
-                    if demand.origins.first().is_some_and(|(queued, _)| {
-                        workers.cache.get(queued.job.package()).is_some()
-                    }) {
+                    if demand
+                        .origins
+                        .first()
+                        .is_some_and(|(queued, _)| workers.cache.is_cached(&queued.job))
+                    {
                         ready.extend(self.take_waiters(&demand.id));
                         continue;
                     }
@@ -375,16 +441,20 @@ impl HelpSchedule {
                     let id = queued.job.id();
                     if self.running.contains_key(&id) ||
                         !self.can_attempt(&id, &queued.job, false) ||
-                        !queued.is_current_prefetch(world) ||
-                        workers.cache.is_published(queued.job.package())
+                        !queued.is_current_prefetch(world, &workers.cache) ||
+                        queued
+                            .job
+                            .installed()
+                            .is_none_or(|package| workers.cache.is_published(package))
                     {
                         continue;
                     }
                     (id, queued.job)
                 },
             };
-            if workers.start(job.clone(), client) {
-                self.running.insert(id, job);
+            let running = Running::new(&job);
+            if workers.start(job, client) {
+                self.running.insert(id, running);
             } else {
                 ready.extend(self.take_waiters(&id));
             }
@@ -412,10 +482,12 @@ impl HelpSchedule {
                             Waiter::Hover(_, params) => {
                                 hover_job(cache, params, world).is_some_and(|job| job == queued.job)
                             },
-                            Waiter::Resolve(..) => queued.is_current(world),
+                            Waiter::Resolve(_, _, data) => {
+                                data.is_current(world) && queued.is_current(world, cache)
+                            },
                         }
                 }),
-                None => queued.is_current(world),
+                None => queued.is_current(world, cache),
             };
             if !current {
                 if let Some(key) = key {
@@ -453,24 +525,37 @@ impl HelpSchedule {
     }
 
     pub(super) fn finish(&mut self, id: &HelpJobId, success: bool) -> Vec<Waiter> {
-        if let Some(origin) = self.running.remove(id) {
+        if let Some(running) = self.running.remove(id) {
             if success {
                 self.failures.remove(id);
             } else {
+                self.prune_transient_failures();
                 let failure = self
                     .failures
                     .entry(id.clone())
                     .or_default()
-                    .entry(origin)
+                    .entry(running.attempt)
                     .or_insert(Failure {
                         attempts: 0,
+                        capped: running.capped,
                         retry_at: Instant::now(),
                     });
-                failure.attempts += 1;
+                failure.attempts = failure.attempts.saturating_add(1);
                 failure.retry_at = Instant::now() + RETRY_DELAY;
             }
         }
         self.take_waiters(id)
+    }
+
+    /// Forget uncapped failures whose retry delay has passed, since they no
+    /// longer delay anything. Keeps workspace failures, whose keys change with
+    /// every save, from accumulating.
+    fn prune_transient_failures(&mut self) {
+        let now = Instant::now();
+        self.failures.retain(|_, attempts| {
+            attempts.retain(|_, failure| failure.capped || failure.retry_at > now);
+            !attempts.is_empty()
+        });
     }
 
     fn take_waiters(&mut self, id: &HelpJobId) -> Vec<Waiter> {
@@ -489,9 +574,11 @@ impl HelpSchedule {
     fn can_attempt(&self, id: &HelpJobId, job: &HelpJob, demand: bool) -> bool {
         self.failures
             .get(id)
-            .and_then(|origins| origins.get(job))
+            .and_then(|attempts| attempts.get(&job.attempt()))
             .is_none_or(|failure| {
-                demand && failure.attempts < MAX_ATTEMPTS && Instant::now() >= failure.retry_at
+                demand &&
+                    (!failure.capped || failure.attempts < MAX_ATTEMPTS) &&
+                    Instant::now() >= failure.retry_at
             })
     }
 }
@@ -572,7 +659,7 @@ impl HelpWorkers {
         let progress_stopping = stopping.clone();
         self.spawn(async move {
             let (finished, rendered) = oneshot::channel();
-            let name = job.package().name().to_owned();
+            let name = job.package_name().to_owned();
             let render = async {
                 let success = match catch_unwind_async(
                     Recovery::Always,

@@ -1,4 +1,4 @@
-//! Connect the shared request handlers to Oak's installed-package cache.
+//! Connect the shared request handlers to Oak's help cache and render workers.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -7,16 +7,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aether_path::FilePath;
+use oak_completion::DocumentationRoute;
 use oak_completion::DocumentedItem;
 use oak_completion::ResolveTarget;
 use oak_completion::resolve_target;
 use oak_db::Environment;
 use oak_help::HelpCache;
-use oak_help::HelpCandidate;
 use oak_help::HelpJob;
 use oak_help::HelpLookup;
 use oak_help::HelpTarget;
-use oak_help::InstalledPackage;
 use oak_ide::DocumentationTarget;
 use oak_lsp::backend::LspResult;
 use oak_lsp::handlers::Answer;
@@ -67,7 +66,10 @@ pub(super) struct HelpHost {
 
 impl HelpHost {
     pub(super) fn new(cache: HelpCache, r: Option<PathBuf>) -> Self {
-        let cache = Arc::new(cache);
+        let cache = Arc::new(match &r {
+            Some(r) => cache.with_workspace_r(r.clone()),
+            None => cache,
+        });
         let workers = r.map(|r| Arc::new(HelpWorkers::new(Arc::clone(&cache), r)));
         Self {
             cache: Some(cache),
@@ -139,11 +141,12 @@ impl HelpHost {
         cx: &RequestContext<'_, HelpEvent>,
     ) -> CompletionItem {
         let mut item = candidate.item;
-        let (Some(_), Some(target)) = (&self.cache, candidate.documentation) else {
+        let (Some(_), Some(documentation)) = (&self.cache, candidate.documentation) else {
             return item;
         };
+        let target = documentation.target;
         let help = HelpTarget::snapshot(cx.world.db(), &target);
-        if !matches!(help.candidates().first(), Some(HelpCandidate::Installed(_))) {
+        if help.candidates().is_empty() {
             return item;
         }
         let Some(request) = resolve_target(&item).log_err().flatten() else {
@@ -153,6 +156,7 @@ impl HelpHost {
             path: path.clone(),
             environment: target.environment(),
             help,
+            route: documentation.route,
             request,
         });
         // Never deserialize a library path or a Salsa ID supplied by the client.
@@ -397,15 +401,15 @@ fn lookup_html(
     match cache.lookup(world.db(), target, alias).log_err()? {
         HelpLookup::Html(html) => Some(html),
         HelpLookup::Render(job) => {
-            *miss = Some(QueuedJob::new(
-                job,
-                world,
-                path.clone(),
-                target.environment(),
-            ));
+            *miss = Some(QueuedJob::requested(job, path.clone(), target, alias));
             None
         },
-        _ => None,
+        // Workspace topics wait for library paths and watcher updates with the
+        // static fallback, like installed topics without a cached page.
+        HelpLookup::Failed |
+        HelpLookup::NotDocumented |
+        HelpLookup::NotReady |
+        HelpLookup::Unavailable => None,
     }
 }
 
@@ -444,29 +448,29 @@ pub(super) struct ResolveData {
     path: FilePath,
     environment: Environment,
     help: HelpTarget,
+    route: DocumentationRoute,
     request: ResolveTarget,
 }
 
 impl ResolveData {
-    fn is_current(&self, world: &WorldState) -> bool {
+    /// Whether the item's documentation still comes from the snapshotted
+    /// candidates: following the route again in the current document and
+    /// environment gives the same candidates with the same builds. The route
+    /// decides where each candidate is selected, so a re-export's donor is
+    /// checked in the re-exporting package's environment, not the document's.
+    /// Otherwise the item stays undocumented, rather than showing a page of a
+    /// package that no longer supplies the name, such as a re-export's
+    /// previous donor.
+    pub(super) fn is_current(&self, world: &WorldState) -> bool {
         let db = world.db();
         let Ok(open) = world.open_file(&self.path) else {
             return false;
         };
+        let file = open.file();
         self.environment.is_live(db) &&
-            open.file().environment(db) == self.environment &&
-            self.help
-                .candidates()
-                .iter()
-                .all(|candidate| match candidate {
-                    HelpCandidate::Workspace => true,
-                    HelpCandidate::Installed(recorded) => {
-                        self.environment
-                            .package_by_name(db, recorded.name())
-                            .and_then(|pkg| InstalledPackage::from_package(db, pkg).ok())
-                            .as_ref() ==
-                            Some(recorded)
-                    },
-                })
+            file.environment(db) == self.environment &&
+            self.route
+                .target(db, file)
+                .is_some_and(|target| HelpTarget::snapshot(db, &target) == self.help)
     }
 }

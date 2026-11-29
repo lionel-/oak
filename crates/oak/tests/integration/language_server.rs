@@ -408,6 +408,8 @@ mod with_r {
 
     use super::*;
 
+    mod workspace_help;
+
     const SCRIPT: &str = "fixpkg::fixture_fun()\nmean(1)\noakmissingfixture::foo\n";
 
     /// Oak started with a real R resolves the project's library through its

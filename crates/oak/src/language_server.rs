@@ -50,13 +50,14 @@ pub(crate) fn run(configured_r: Option<PathBuf>, without_r: bool) -> anyhow::Res
     let render_help = env_flag_opt("OAK_HELP_RENDERING_ENABLED").unwrap_or(true);
     let help = match r.path() {
         // Without R no environment resolves its libraries, so no installed
-        // package can be identified. Opening the cache can clean entries and
-        // wait on its lock, which would only delay the `initialize` reply.
+        // package can be identified, and workspace pages need an R to render
+        // them. Opening the cache can clean entries and wait on its lock, which
+        // would only delay the `initialize` reply.
         None => HelpHost::default(),
         Some(path) => match HelpCache::open() {
             Ok(cache) => HelpHost::new(cache, render_help.then(|| path.to_path_buf())),
             Err(err) => {
-                log::warn!("Can't open the installed-package help cache: {err:?}");
+                log::warn!("Package help disabled because its cache could not be opened: {err:?}");
                 HelpHost::default()
             },
         },
@@ -131,7 +132,8 @@ impl Handlers for Oak {
             restart: "restart the Oak language server",
             source: "oak",
         },
-        index_workspace_rd: false,
+        // Oak serves workspace help from saved Rd files, without loading the package.
+        index_workspace_rd: true,
     };
 
     fn server_info(&self) -> ServerInfo {

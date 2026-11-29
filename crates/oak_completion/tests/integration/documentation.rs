@@ -1,6 +1,7 @@
 //! Documentation targets carried by candidates and answers.
 
 use oak_completion::CompletionAnswer;
+use oak_completion::PackageDocumentation;
 use oak_completion::Source;
 use oak_db::Package;
 use oak_ide::DocumentationTarget;
@@ -36,6 +37,15 @@ fn documentation(
     source: Source,
     label: &str,
 ) -> Option<DocumentationTarget> {
+    package_documentation(fixture, code, source, label).map(|documentation| documentation.target)
+}
+
+fn package_documentation(
+    fixture: &mut Fixture,
+    code: &str,
+    source: Source,
+    label: &str,
+) -> Option<PackageDocumentation> {
     let candidates = fixture.candidates("test.R", code);
     let found = candidates
         .candidates
@@ -70,7 +80,10 @@ fn answer_documentation<'a>(
         .iter()
         .find(|documented| documented.item.label == label);
     match found {
-        Some(documented) => documented.documentation.as_ref(),
+        Some(documented) => documented
+            .documentation
+            .as_ref()
+            .map(|documentation| &documentation.target),
         None => panic!("no item {label:?}"),
     }
 }
@@ -135,6 +148,36 @@ fn test_reexport_lists_defining_package_first() {
     let code = "library(outer)\nhel<|>";
     let target = documentation(&mut fixture, code, Source::Names, "helper");
     assert_eq!(packages(target), installed(&[inner, outer]));
+}
+
+/// Each source's route finds its target again. A callee's route survives
+/// typing after the callee but not an edit before it.
+#[test]
+fn test_routes_find_targets_again() {
+    let mut fixture = library();
+    for (code, source, label) in [
+        ("outer::<|>", Source::Namespace, "helper"),
+        ("library(outer)\nhel<|>", Source::Names, "helper"),
+        ("library(pkg)\nfun(<|>)", Source::Formals, "x = "),
+    ] {
+        let Some(documentation) = package_documentation(&mut fixture, code, source, label) else {
+            panic!("no documentation for {label:?} in {code:?}");
+        };
+        let file = fixture.open("test.R", &code.replace("<|>", ""));
+        let target = documentation.route.target(&fixture.db, file);
+        assert_eq!(target, Some(documentation.target));
+    }
+
+    let code = "library(pkg)\nfun(<|>)";
+    let Some(documentation) = package_documentation(&mut fixture, code, Source::Formals, "x = ")
+    else {
+        panic!("no documentation for formals in {code:?}");
+    };
+    let file = fixture.open("test.R", "library(pkg)\nfun(x = 1)");
+    let target = documentation.route.target(&fixture.db, file);
+    assert_eq!(target, Some(documentation.target));
+    let file = fixture.open("test.R", "library(pkg)\n\nfun()");
+    assert_eq!(documentation.route.target(&fixture.db, file), None);
 }
 
 #[test]

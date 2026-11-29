@@ -21,7 +21,6 @@ use oak_help::InstalledPackage;
 use oak_ide::documentation_target;
 use oak_ide::namespace_documentation_target;
 use oak_scan::DbScan;
-use oak_scan::ScanScheduler;
 use tempfile::TempDir;
 
 use crate::utils::FIXTURE;
@@ -151,7 +150,7 @@ fn test_lookup_cache_miss_names_render_job() {
     )]);
     let job = job(fixture.cache.lookup(&fixture.db, &target, "f").unwrap());
 
-    assert_eq!(job.package(), &fixture.installed("pkg"));
+    assert_eq!(job.installed().unwrap(), &fixture.installed("pkg"));
     assert_eq!(job.library_paths(), [fixture.library()]);
 }
 
@@ -181,7 +180,7 @@ fn test_lookup_cache_miss_waits_for_unresolved_environment() {
     let library = fixture.library();
     fixture.db.set_library_paths(&[library]);
     let job = job(fixture.cache.lookup(&fixture.db, &target, "f").unwrap());
-    assert_eq!(job.package(), &fixture.installed("pkg"));
+    assert_eq!(job.installed().unwrap(), &fixture.installed("pkg"));
     assert_eq!(job.library_paths(), [fixture.library()]);
 }
 
@@ -218,7 +217,7 @@ fn test_snapshot_of_upgraded_build_is_not_documented() {
     );
     let target = fixture.target("pkg::f\n", "pkg::f");
     let job = job(fixture.cache.lookup(&fixture.db, &target, "f").unwrap());
-    assert_eq!(job.package(), &upgraded);
+    assert_eq!(job.installed().unwrap(), &upgraded);
 }
 
 /// An unreadable index skips its candidate instead of failing the lookup.
@@ -243,7 +242,7 @@ fn test_lookup_unreadable_index_falls_through() {
     std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o000)).unwrap();
 
     let job = job(fixture.lookup("outer::f\n", "outer::f"));
-    assert_eq!(job.package(), &fixture.installed("outer"));
+    assert_eq!(job.installed().unwrap(), &fixture.installed("outer"));
 }
 
 #[test]
@@ -301,7 +300,7 @@ fn test_lookup_reexport_prefers_defining_package_page() {
     ]);
 
     let job = job(fixture.lookup("outer::f\n", "outer::f"));
-    assert_eq!(job.package(), &fixture.installed("inner"));
+    assert_eq!(job.installed().unwrap(), &fixture.installed("inner"));
 }
 
 #[test]
@@ -320,7 +319,7 @@ fn test_lookup_reexport_falls_back_to_reexports_page() {
     ]);
 
     let job = job(fixture.lookup("outer::f\n", "outer::f"));
-    assert_eq!(job.package(), &fixture.installed("outer"));
+    assert_eq!(job.installed().unwrap(), &fixture.installed("outer"));
 }
 
 /// Before `base`'s sources arrive, an unresolved bare name gets a `base`
@@ -335,34 +334,7 @@ fn test_lookup_base_fallback_checks_index() {
 
     assert_eq!(fixture.lookup("maen\n", "maen"), HelpLookup::NotDocumented);
     let job = job(fixture.lookup("mean\n", "mean"));
-    assert_eq!(job.package(), &fixture.installed("base"));
-}
-
-#[test]
-fn test_lookup_workspace_package_is_not_served() {
-    let mut fixture = Fixture::new(&[]);
-    let project = fixture.dir.path().join("project");
-    write(
-        &project.join("wspkg").join("DESCRIPTION"),
-        "Package: wspkg\nVersion: 1.0.0\n",
-    );
-    write(&project.join("wspkg").join("NAMESPACE"), "export(f)\n");
-    write(
-        &project.join("wspkg").join("R").join("f.R"),
-        "f <- function() NULL\n",
-    );
-
-    let mut scheduler = ScanScheduler::new();
-    let mut requests = scheduler.set_workspace_paths(&mut fixture.db, &[project]);
-    while let Some(request) = requests.pop() {
-        let completed = request.run();
-        requests.extend(scheduler.apply_scan_completed(&mut fixture.db, completed));
-    }
-
-    assert_eq!(
-        fixture.lookup("wspkg::f\n", "wspkg::f"),
-        HelpLookup::Workspace
-    );
+    assert_eq!(job.installed().unwrap(), &fixture.installed("base"));
 }
 
 #[test]
@@ -410,7 +382,7 @@ async fn test_lookup_reads_async_rendered_html_and_failed_topics() {
     let target = HelpTarget::snapshot(&fixture.db, &target);
 
     let job = job(fixture.cache.lookup(&fixture.db, &target, "plain").unwrap());
-    let job = HelpJob::new(job.package().clone(), vec![base_library(&r)]);
+    let job = HelpJob::new(job.installed().unwrap().clone(), vec![base_library(&r)]);
     assert!(fixture.cache.render_async(&r, &job).await.unwrap());
 
     let HelpLookup::Html(html) = fixture.cache.lookup(&fixture.db, &target, "plain").unwrap()
@@ -463,8 +435,11 @@ fn test_lookup_upgrade_moving_alias_serves_no_other_topic() {
 
     let mut fixture = Fixture::over(dir, &[library]);
     let target = fixture.target("helpfixture::plain\n", "helpfixture::plain");
-    let job = HelpJob::new(installed.clone(), vec![base_library(&r)]);
-    fixture.cache.render(&r, &job).unwrap().unwrap();
+    fixture
+        .cache
+        .insert(&r, &installed, &[base_library(&r)])
+        .unwrap()
+        .unwrap();
 
     let index = installed.dir().join("help").join("AnIndex");
     let contents = std::fs::read_to_string(&index).unwrap();
