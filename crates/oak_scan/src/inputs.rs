@@ -54,19 +54,28 @@ pub struct FileEntry {
     pub revision: FileRevision,
 }
 
-/// One package's host-supplied facts, written together by
-/// [`DbScan::set_package_facts()`]. The default value records coverage with
-/// no generated files, no lazy data and unknown export names.
+/// Host-supplied facts for one package, applied by
+/// [`DbScan::merge_package_facts()`]. Each field corresponds to a [`SidecarFact`].
+/// Supplied values replace stored values. For `None`, an install fact keeps
+/// its stored value, because the scanner owns install-fact invalidation. A
+/// context fact becomes unknown even if a value is stored:
+/// [`Package::namespace_override()`] can change export eligibility without
+/// invalidating stored exports.
+///
+/// Merging the default value records coverage, keeps generated files and
+/// lazy data names, and makes export names unknown.
 #[derive(Clone, Debug, Default)]
 pub struct SuppliedFacts<'a> {
-    /// Directory whose `.R` files replace the package's generated files (such
-    /// as `base`'s primitive stubs). `None` clears them.
+    /// Directory whose `.R` files replace the generated files for
+    /// [`SidecarFact::PrimitiveStubs`]. `None` keeps the stored files.
     pub generated: Option<&'a Path>,
 
-    /// Replaces [`Package::lazy_data()`]. `None` means no index was read.
+    /// Names for [`SidecarFact::LazyData`]. `Some([])` records a successful
+    /// read of an empty index. `None` keeps the stored names.
     pub lazy_data: Option<Vec<String>>,
 
-    /// Replaces [`Package::export_names()`]. `None` means unknown, not empty.
+    /// Names for [`SidecarFact::ExportNames`], read by
+    /// [`Package::export_names()`]. `None` makes them unknown, not empty.
     pub export_names: Option<Vec<String>>,
 }
 
@@ -200,13 +209,22 @@ pub trait DbScan: Db + DbInputs {
     /// [`OrphanRoot`](oak_db::OrphanRoot) if no other live container lists them.
     fn set_package_sources(&mut self, package: Package, directory: &Path);
 
-    /// Store `package`'s host-supplied facts for its current `DESCRIPTION`
+    /// Merge `package`'s host-supplied facts for its current `DESCRIPTION`
     /// revision, and record that revision as [`Package::facts_revision()`].
     ///
-    /// The caller must supply facts for the current revision. Every fact in
-    /// `facts` replaces the stored one, so a fact missing from `facts` is
-    /// cleared rather than kept. Generated files are replaced with the `.R`
-    /// files directly under [`SuppliedFacts::generated`]. In
+    /// The caller must supply facts computed at the current `DESCRIPTION`
+    /// revision and the current [`Package::facts_generation()`]. The writer
+    /// checks neither. A caller that computes facts asynchronously must
+    /// compare both with the values captured when it made the request, as
+    /// `SidecarScheduler::finish()` in `oak_lsp` does. The generation catches
+    /// invalidations that leave the revision unchanged, such as a removal
+    /// followed by a reinstall with the same `DESCRIPTION` mtime, or a
+    /// library context change.
+    ///
+    /// Supplied facts replace stored values. Unsupplied install facts are
+    /// kept, and unsupplied context facts become unknown. See
+    /// [`SuppliedFacts`]. Generated files come from the `.R` files directly
+    /// under the supplied directory ([`SuppliedFacts::generated`]). In
     /// [`Package::files()`], they follow all source files and are ordered by
     /// basename. `Collate:` does not apply to generated files. Source files
     /// and [`Package::scripts()`] are preserved, so either ingestion job can
@@ -214,7 +232,7 @@ pub trait DbScan: Db + DbInputs {
     ///
     /// Open buffers among the dropped generated files stay visible through
     /// [`OrphanRoot`](oak_db::OrphanRoot) if no other live container lists them.
-    fn set_package_facts(&mut self, package: Package, facts: SuppliedFacts);
+    fn merge_package_facts(&mut self, package: Package, facts: SuppliedFacts);
 
     /// Record that fetching `package`'s sources failed at `revision`
     /// ([`Package::sources_failed_revision()`]).
@@ -354,7 +372,7 @@ impl<DB: Db + DbInputs> DbScan for DB {
         keep_open_files_visible(self);
     }
 
-    fn set_package_facts(&mut self, package: Package, facts: SuppliedFacts) {
+    fn merge_package_facts(&mut self, package: Package, facts: SuppliedFacts) {
         let SuppliedFacts {
             generated,
             lazy_data,
@@ -362,17 +380,16 @@ impl<DB: Db + DbInputs> DbScan for DB {
         } = facts;
 
         let previous = package.files(self).to_vec();
-        match generated {
-            Some(directory) => set_generated_files_from(self, package, directory),
-            None => replace_package_membership(self, package, |db| {
-                package.set_generated_files(db, Vec::new())
-            }),
+        if let Some(directory) = generated {
+            set_generated_files_from(self, package, directory);
         }
-        package.set_lazy_data(self, lazy_data);
+        if let Some(names) = lazy_data {
+            package.set_lazy_data(self, Some(names));
+        }
         package.set_export_names(self, export_names);
 
-        // The LSP drops facts computed for an older `DESCRIPTION` revision
-        // (`SidecarScheduler::finish()`), so these facts are for the current one.
+        // The caller supplies facts for the current `DESCRIPTION` revision and
+        // facts generation, so they settle the current revision.
         let revision = Some(package.description_revision(self));
         if package.facts_revision(self) != revision {
             package.set_facts_revision(self).to(revision);

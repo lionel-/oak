@@ -169,7 +169,7 @@ fn test_sidecar_handler_gives_each_base_install_its_own_stubs() {
     assert_eq!(entries(&primitives_root), 1);
 
     for (package, directory) in packages.iter().zip(&stubs) {
-        db.set_package_facts(*package, SuppliedFacts {
+        db.merge_package_facts(*package, SuppliedFacts {
             generated: Some(directory),
             ..Default::default()
         });

@@ -515,7 +515,7 @@ fn test_namespace_only_change_invalidates_export_facts() {
     db.set_library_paths(&[lib.path().to_path_buf()]);
     let root = library_root(&db, lib.path());
     let pkg = default_package(&db, "pkg").unwrap();
-    db.set_package_facts(pkg, SuppliedFacts {
+    db.merge_package_facts(pkg, SuppliedFacts {
         export_names: Some(vec![String::from("old")]),
         ..Default::default()
     });
@@ -797,7 +797,7 @@ fn library_with_stubbed_base(
     if let Some(sources) = sources {
         db.set_package_sources(pkg, sources);
     }
-    db.set_package_facts(pkg, SuppliedFacts {
+    db.merge_package_facts(pkg, SuppliedFacts {
         generated: Some(stubs),
         ..Default::default()
     });
@@ -864,24 +864,33 @@ fn test_rescan_removal_clears_generated_files() {
     assert_eq!(stub.package(&db), None);
 }
 
-#[test]
-fn test_set_package_facts_records_revision_and_replaces_facts() {
-    let stubs = primitive_stubs();
-    let sources = tempfile::tempdir().unwrap();
-    fs::write(sources.path().join("f.R"), "f <- function() 1\n").unwrap();
-
-    // Not `library_with_stubbed_base()`, which already ingests facts and so
-    // records `facts_revision`.
+/// A fresh `base` with fetched sources but no fact coverage recorded.
+fn library_with_unstubbed_base(sources: &Path) -> (tempfile::TempDir, OakDatabase, Package) {
     let lib = tempfile::tempdir().unwrap();
     write_installed_package(lib.path(), "base", "4.5.0");
     set_mtime(&lib.path().join("base").join("DESCRIPTION"), 1_000);
     let mut db = OakDatabase::new();
     db.set_library_paths(&[lib.path().to_path_buf()]);
     let pkg = default_package(&db, "base").unwrap();
-    db.set_package_sources(pkg, sources.path());
+    db.set_package_sources(pkg, sources);
     assert_eq!(pkg.facts_revision(&db), None);
+    (lib, db, pkg)
+}
 
-    db.set_package_facts(pkg, SuppliedFacts {
+#[test]
+fn test_merge_package_facts_records_revision_and_merges_facts() {
+    let stubs = primitive_stubs();
+    let other_stubs = tempfile::tempdir().unwrap();
+    fs::write(
+        other_stubs.path().join("other.R"),
+        "mean <- function(x) NULL\n",
+    )
+    .unwrap();
+    let sources = tempfile::tempdir().unwrap();
+    fs::write(sources.path().join("f.R"), "f <- function() 1\n").unwrap();
+    let (_lib, mut db, pkg) = library_with_unstubbed_base(sources.path());
+
+    db.merge_package_facts(pkg, SuppliedFacts {
         generated: Some(stubs.path()),
         lazy_data: Some(vec![String::from("obj")]),
         export_names: Some(vec![String::from("sum"), String::from("mean")]),
@@ -890,25 +899,87 @@ fn test_set_package_facts_records_revision_and_replaces_facts() {
         panic!("expected one source file and one stub");
     };
     assert_eq!(pkg.facts_revision(&db), Some(revision(1_000)));
-    assert_eq!(pkg.lazy_data(&db), ["obj"]);
+    assert_eq!(pkg.generated_files(&db), &[stub]);
+    assert_eq!(pkg.stored_lazy_data(&db), Some(&[String::from("obj")][..]));
     assert_eq!(
         pkg.export_names(&db),
         Some(&[String::from("mean"), String::from("sum")][..])
     );
 
-    db.set_package_facts(pkg, SuppliedFacts::default());
+    db.merge_package_facts(pkg, SuppliedFacts::default());
     assert_eq!(pkg.facts_revision(&db), Some(revision(1_000)));
-    assert_eq!(pkg.files(&db), &vec![file]);
-    assert_eq!(stub.package(&db), None);
-    assert!(pkg.lazy_data(&db).is_empty());
+    assert_eq!(pkg.files(&db), &vec![file, stub]);
+    assert_eq!(stub.package(&db), Some(pkg));
+    assert_eq!(pkg.stored_lazy_data(&db), Some(&[String::from("obj")][..]));
     assert_eq!(pkg.export_names(&db), None);
+
+    db.merge_package_facts(pkg, SuppliedFacts {
+        export_names: Some(vec![String::from("sum")]),
+        ..Default::default()
+    });
+    assert_eq!(pkg.files(&db), &vec![file, stub]);
+    assert_eq!(pkg.stored_lazy_data(&db), Some(&[String::from("obj")][..]));
+    assert_eq!(pkg.export_names(&db), Some(&[String::from("sum")][..]));
+
+    db.merge_package_facts(pkg, SuppliedFacts {
+        generated: Some(other_stubs.path()),
+        lazy_data: Some(Vec::new()),
+        export_names: Some(Vec::new()),
+    });
+    let [source, other] = pkg.files(&db)[..] else {
+        panic!("expected one source file and one stub");
+    };
+    assert_eq!(source, file);
+    assert_ne!(other, stub);
+    assert_eq!(pkg.generated_files(&db), &[other]);
+    assert_eq!(stub.package(&db), None);
+    assert_eq!(pkg.stored_lazy_data(&db), Some(&[][..]));
+    assert_eq!(pkg.export_names(&db), Some(&[][..]));
+    assert_eq!(pkg.facts_revision(&db), Some(revision(1_000)));
+}
+
+#[test]
+fn test_merge_replacing_generated_files_keeps_dropped_open_stub_visible() {
+    let stubs = primitive_stubs();
+    let other_stubs = tempfile::tempdir().unwrap();
+    fs::write(
+        other_stubs.path().join("other.R"),
+        "mean <- function(x) NULL\n",
+    )
+    .unwrap();
+    let sources = tempfile::tempdir().unwrap();
+    fs::write(sources.path().join("f.R"), "f <- function() 1\n").unwrap();
+    let (_lib, mut db, pkg) = library_with_unstubbed_base(sources.path());
+
+    db.merge_package_facts(pkg, SuppliedFacts {
+        generated: Some(stubs.path()),
+        ..Default::default()
+    });
+    let [stub] = pkg.generated_files(&db)[..] else {
+        panic!("expected one stub");
+    };
+    let stub_path = stub.path(&db).clone();
+    db.upsert_editor(stub_path.clone(), String::from("sum <- function(x) NULL\n"));
+
+    db.merge_package_facts(pkg, SuppliedFacts {
+        generated: Some(other_stubs.path()),
+        ..Default::default()
+    });
+
+    let [other] = pkg.generated_files(&db)[..] else {
+        panic!("expected one stub");
+    };
+    assert_ne!(other, stub);
+    assert_eq!(stub.package(&db), None);
+    assert_eq!(db.file_by_path(&stub_path), Some(stub));
+    assert!(db.orphan_root().files(&db).contains(&stub));
 }
 
 #[test]
 fn test_rescan_upgrade_clears_install_facts() {
     let stubs = primitive_stubs();
     let (lib, mut db, root, pkg) = library_with_stubbed_base(stubs.path(), None);
-    db.set_package_facts(pkg, SuppliedFacts {
+    db.merge_package_facts(pkg, SuppliedFacts {
         generated: Some(stubs.path()),
         lazy_data: Some(vec![String::from("obj")]),
         export_names: Some(vec![String::from("mean")]),
@@ -946,7 +1017,7 @@ fn test_rescan_upgrade_clears_sources_and_stubs() {
     let root = library_root(&db, lib.path());
     let pkg = default_package(&db, "base").unwrap();
     db.set_package_sources(pkg, sources.path());
-    db.set_package_facts(pkg, SuppliedFacts {
+    db.merge_package_facts(pkg, SuppliedFacts {
         generated: Some(stubs.path()),
         ..Default::default()
     });
@@ -972,7 +1043,7 @@ fn test_lazy_index_flips_forget_names_and_keep_stubs() {
     let stub = pkg.files(&db)[0];
     let index = lib.path().join("base/data/Rdata.rds");
     let seed = |db: &mut OakDatabase, names: Vec<String>| {
-        db.set_package_facts(pkg, SuppliedFacts {
+        db.merge_package_facts(pkg, SuppliedFacts {
             generated: Some(stubs.path()),
             lazy_data: Some(names),
             export_names: Some(vec![String::from("mean")]),
@@ -1090,7 +1161,7 @@ fn test_export_pattern_flag_change_at_equal_mtime_invalidates_exports() {
     let root = library_root(&db, lib.path());
     let pkg = default_package(&db, "pkg").unwrap();
     let seed = |db: &mut OakDatabase, exports: Option<Vec<String>>| {
-        db.set_package_facts(pkg, SuppliedFacts {
+        db.merge_package_facts(pkg, SuppliedFacts {
             generated: Some(stubs.path()),
             lazy_data: Some(vec![String::from("obj")]),
             export_names: exports,
@@ -1157,7 +1228,7 @@ fn test_unreadable_namespace_keeps_export_pattern_flag() {
 fn test_rescan_removal_resets_facts_revision() {
     let stubs = primitive_stubs();
     let (lib, mut db, root, pkg) = library_with_stubbed_base(stubs.path(), None);
-    db.set_package_facts(pkg, SuppliedFacts {
+    db.merge_package_facts(pkg, SuppliedFacts {
         generated: Some(stubs.path()),
         lazy_data: Some(vec![String::from("obj")]),
         export_names: Some(vec![String::from("mean")]),

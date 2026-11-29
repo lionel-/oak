@@ -151,7 +151,7 @@ pub struct Package {
     /// revives the same [`Package`], the scheduler can request facts again
     /// without a removal notification.
     ///
-    /// Written only by `oak_scan`, through `set_package_facts()` on ingestion
+    /// Written only by `oak_scan`, through `merge_package_facts()` on ingestion
     /// and by fact invalidation for each [`FactChange`].
     #[default]
     #[returns(copy)]
@@ -205,7 +205,7 @@ impl Package {
     /// Lazy data object names available through `pkg::name`, sorted and
     /// without duplicates. Names default to empty until the host reads the
     /// installed package's `data/Rdata.rds` with R and supplies them through
-    /// `oak_scan`'s `set_package_facts()`, which also records
+    /// `oak_scan`'s `merge_package_facts()`, which also records
     /// [`Package::facts_revision`]. Hosts do not currently supply names for
     /// workspace packages.
     pub fn lazy_data<Db: ?Sized + salsa::Database>(self, db: &Db) -> &[String] {
@@ -223,6 +223,13 @@ impl Package {
         } else {
             Some(self.lazy_data(db))
         }
+    }
+
+    /// Lazy data object names read directly from the stored input. Unlike
+    /// [`Self::lazy_data()`], returns `None` when names were never read or were
+    /// cleared, and `Some([])` after a successful read of an empty index.
+    pub fn stored_lazy_data<Db: ?Sized + salsa::Database>(self, db: &Db) -> Option<&[String]> {
+        self.lazy_data_names(db).as_deref()
     }
 
     /// Replaces the lazy data object names, sorting and deduplicating the
@@ -257,7 +264,7 @@ impl Package {
     /// without duplicates, as host-supplied facts report them. The host
     /// computes them with R for `base`, which has no `NAMESPACE` export list,
     /// and for packages whose `NAMESPACE` has `exportPattern()`, and supplies
-    /// them through `oak_scan`'s `set_package_facts()`.
+    /// them through `oak_scan`'s `merge_package_facts()`.
     ///
     /// - `Some(names)`: the names are known, and `names` is the whole list,
     ///   possibly empty.
@@ -429,6 +436,12 @@ impl Package {
     /// even if generated files such as `base`'s primitive stubs are present.
     pub fn source_files<Db: ?Sized + salsa::Database>(self, db: &Db) -> &[File] {
         self.membership(db).sources()
+    }
+
+    /// Generated files, such as `base`'s primitive stubs, read directly from
+    /// the membership input. Excludes the source files in [`Self::files()`].
+    pub fn generated_files<Db: ?Sized + salsa::Database>(self, db: &Db) -> &[File] {
+        self.membership(db).generated()
     }
 
     /// Replace the source files, keeping the generated files after them.
@@ -742,6 +755,23 @@ pub enum SidecarFact {
     ExportNames,
 }
 
+/// How long a stored [`SidecarFact`] stays valid: until the install changes,
+/// or also until the library context the package is resolved in changes.
+/// Selection applies it through [`SidecarFact::needs_request()`], and
+/// `oak_scan`'s merge writer follows it field by field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Validity {
+    /// Depends only on the install. The scanner clears it when it observes an
+    /// install change. A stored value stays valid across context changes, so
+    /// it is requested only when absent, and a merge that doesn't supply it
+    /// keeps it.
+    Install,
+    /// Also depends on the home environment's ordered library paths. Context
+    /// invalidation clears it, it is requested whenever it is eligible, and a
+    /// merge that doesn't supply it makes it unknown.
+    Context,
+}
+
 /// A change the scanner observes that invalidates some sidecar facts. See
 /// [`SidecarFact::cleared_by()`].
 ///
@@ -778,6 +808,24 @@ impl SidecarFact {
         SidecarFact::ExportNames,
     ];
 
+    pub(crate) fn validity(self) -> Validity {
+        match self {
+            SidecarFact::PrimitiveStubs | SidecarFact::LazyData => Validity::Install,
+            SidecarFact::ExportNames => Validity::Context,
+        }
+    }
+
+    /// Whether selection should request this fact for `package`, if eligible.
+    /// An install fact is requested only when not stored. A context fact is
+    /// requested whenever eligible, because a stored value may describe an
+    /// older library context.
+    pub fn needs_request<Db: ?Sized + salsa::Database>(self, db: &Db, package: Package) -> bool {
+        match self.validity() {
+            Validity::Install => !self.is_stored(db, package),
+            Validity::Context => true,
+        }
+    }
+
     /// Whether `change` makes a stored value of this fact obsolete.
     pub fn cleared_by(self, change: FactChange) -> bool {
         match self {
@@ -803,8 +851,8 @@ impl SidecarFact {
     /// lazy data. A stored context fact does not suppress requests.
     pub fn is_stored<Db: ?Sized + salsa::Database>(self, db: &Db, package: Package) -> bool {
         match self {
-            SidecarFact::PrimitiveStubs => !package.membership(db).generated().is_empty(),
-            SidecarFact::LazyData => package.lazy_data_names(db).is_some(),
+            SidecarFact::PrimitiveStubs => !package.generated_files(db).is_empty(),
+            SidecarFact::LazyData => package.stored_lazy_data(db).is_some(),
             SidecarFact::ExportNames => package.export_names(db).is_some(),
         }
     }

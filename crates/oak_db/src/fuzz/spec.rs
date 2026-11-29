@@ -164,9 +164,8 @@ pub(super) fn depends_owners<'a>(
         .filter(|name| *name != "base")
 }
 
-/// Host-supplied package facts, written with the inputs `oak_scan`'s
-/// `set_package_facts()`, `record_package_facts_failure()` and
-/// `set_facts_may_be_computed()` write.
+/// Models the inputs written by `oak_scan`'s `merge_package_facts()`,
+/// `record_package_facts_failure()` and `set_facts_may_be_computed()`.
 ///
 /// Facts are always recorded at the package's current
 /// `Package::description_revision()`, including after a `Depends` edit moves
@@ -201,8 +200,8 @@ pub(crate) struct PackageFacts {
 /// One host write to [`FactsSpec`].
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum FactsEdit {
-    /// `set_package_facts()`: replaces the export names and records facts as
-    /// ingested at the current revision.
+    /// Replaces export names and records ingestion at the current revision,
+    /// as `oak_scan`'s `merge_package_facts()` does.
     Ingest {
         package: String,
         export_names: Option<Vec<String>>,

@@ -1635,7 +1635,7 @@ mod tests {
         let revision = datasets.description_revision(&state.db);
         state.db.record_package_facts_failure(datasets, revision);
         assert!(messages(code, &state).is_empty());
-        state.db.set_package_facts(datasets, SuppliedFacts {
+        state.db.merge_package_facts(datasets, SuppliedFacts {
             lazy_data: Some(vec!["iris".into()]),
             ..Default::default()
         });
@@ -1968,7 +1968,7 @@ mod tests {
         let code = "typo\nf <- function() base::library(pkg)\n1 == NA\n";
         let independent = "Consider using `is.na()` to check `NA` values.";
         let base = default_package(&state.db, "base").unwrap();
-        state.db.set_package_facts(base, SuppliedFacts {
+        state.db.merge_package_facts(base, SuppliedFacts {
             export_names: Some(vec!["library".into()]),
             ..Default::default()
         });
@@ -1980,7 +1980,7 @@ mod tests {
         state.db.record_package_facts_failure(pkg, revision);
         assert!(!pkg.is_pending(&state.db));
         assert_eq!(messages(code, &state), [independent]);
-        state.db.set_package_facts(pkg, SuppliedFacts {
+        state.db.merge_package_facts(pkg, SuppliedFacts {
             export_names: Some(vec![]),
             ..Default::default()
         });

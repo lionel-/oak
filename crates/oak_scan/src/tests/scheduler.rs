@@ -1626,7 +1626,7 @@ fn write_lazy_data_and_export_pattern(pkg_dir: &Path) {
 fn seed_install_facts(db: &mut OakDatabase, pkg: Package, stubs: &Path) -> File {
     assert!(pkg.has_lazy_data_index(db));
     assert!(pkg.scanned_has_export_patterns(db));
-    db.set_package_facts(pkg, SuppliedFacts {
+    db.merge_package_facts(pkg, SuppliedFacts {
         generated: Some(stubs),
         lazy_data: Some(vec![String::from("obj")]),
         export_names: Some(vec![String::from("f")]),
@@ -1946,7 +1946,7 @@ fn test_reinstall_after_removal_of_package_still_listed_by_workspace_resets_fact
     assert_eq!(workspace.packages(&db), &vec![pkg]);
     assert!(pkg.index_revision(&db).is_some());
     assert!(pkg.has_lazy_data_index(&db));
-    db.set_package_facts(pkg, SuppliedFacts {
+    db.merge_package_facts(pkg, SuppliedFacts {
         generated: None,
         lazy_data: Some(vec![String::from("obj")]),
         export_names: Some(Vec::new()),

@@ -15,6 +15,7 @@ use oak_db::Package;
 use oak_db::SourceDb;
 use oak_package_metadata::namespace::Namespace;
 use oak_scan::DbScan;
+use oak_scan::SuppliedFacts;
 use salsa::Setter;
 use serde_json::json;
 use tower_lsp_server::ls_types::FileChangeType;
@@ -41,7 +42,11 @@ use crate::main_loop::CoreSender;
 use crate::main_loop::Event;
 use crate::main_loop::GlobalState;
 use crate::main_loop::LspState;
+use crate::sidecar::PackageFacts;
+use crate::sidecar::SidecarHandler;
+use crate::sidecar::SidecarPackage;
 use crate::sidecar::SidecarRequest;
+use crate::sidecar::SidecarResponse;
 use crate::sidecar::SidecarScheduler;
 use crate::sources::SourceScheduler;
 use crate::tests::utils::default_package;
@@ -843,4 +848,201 @@ async fn test_stale_failure_cannot_settle_restored_library_context() {
             .is_empty());
         assert!(!scheduler.has_pending());
     }
+}
+
+/// Library membership must not make an adopted workspace package eligible
+/// for sidecar writes, even for `base` or an overridden export pattern.
+#[test]
+fn test_package_without_installed_index_requests_nothing() {
+    let (_lib, mut db) = library_with_patterns(
+        &[("base", false), ("patpkg", true), ("synthetic", false)],
+        &["patpkg"],
+    );
+    let synthetic = default_package(&db, "synthetic").unwrap();
+    synthetic
+        .set_namespace_override(&mut db)
+        .to(Some(Namespace::parse("exportPattern(foo)\n").unwrap()));
+    assert_eq!(SidecarRequest::from_db(&db).packages().len(), 3);
+
+    for name in ["base", "patpkg", "synthetic"] {
+        let package = default_package(&db, name).unwrap();
+        package.set_index_revision(&mut db).to(None);
+        assert!(package.is_installed(&db));
+    }
+    assert!(SidecarRequest::from_db(&db).packages().is_empty());
+}
+
+/// Stored install facts are not requested again, including a successful
+/// empty lazy data read. Eligible export names are requested even when
+/// stored.
+#[test]
+fn test_selection_skips_stored_install_facts() {
+    let (_lib, mut db) =
+        library_with_patterns(&[("base", false), ("patpkg", true), ("withdata", true)], &[
+            "patpkg",
+        ]);
+    let base = default_package(&db, "base").unwrap();
+    let patpkg = default_package(&db, "patpkg").unwrap();
+    let withdata = default_package(&db, "withdata").unwrap();
+
+    let request = SidecarRequest::from_db(&db);
+    let [base_request, patpkg_request, withdata_request] = request.packages() else {
+        panic!("expected three candidates");
+    };
+    assert_eq!(base_request.package(), base);
+    assert!(base_request.has_primitives());
+    assert!(base_request.export_names_dir().is_some());
+    assert_eq!(patpkg_request.package(), patpkg);
+    assert!(patpkg_request.has_lazy_data());
+    assert!(patpkg_request.export_names_dir().is_some());
+    assert_eq!(withdata_request.package(), withdata);
+    assert!(withdata_request.has_lazy_data());
+
+    let stubs = tempfile::tempdir().unwrap();
+    std::fs::write(
+        stubs.path().join("primitives.R"),
+        "sum <- function(...) NULL\n",
+    )
+    .unwrap();
+    db.merge_package_facts(base, SuppliedFacts {
+        generated: Some(stubs.path()),
+        export_names: Some(vec![String::from("sum")]),
+        ..Default::default()
+    });
+    db.merge_package_facts(patpkg, SuppliedFacts {
+        lazy_data: Some(vec![String::from("obj")]),
+        export_names: Some(vec![String::from("foo")]),
+        ..Default::default()
+    });
+    db.merge_package_facts(withdata, SuppliedFacts {
+        lazy_data: Some(Vec::new()),
+        ..Default::default()
+    });
+
+    let request = SidecarRequest::from_db(&db);
+    let [base_request, patpkg_request] = request.packages() else {
+        panic!("expected two candidates");
+    };
+    assert_eq!(base_request.package(), base);
+    assert!(!base_request.has_primitives());
+    assert!(base_request.export_names_dir().is_some());
+    assert_eq!(patpkg_request.package(), patpkg);
+    assert!(!patpkg_request.has_lazy_data());
+    assert!(patpkg_request.export_names_dir().is_some());
+}
+
+/// Allows `answer()` to return unrequested facts to test the classifier.
+struct ScriptedSidecarHandler {
+    directory: tempfile::TempDir,
+    answer: fn(&SidecarPackage, &Path) -> PackageFacts,
+}
+
+impl SidecarHandler for ScriptedSidecarHandler {
+    fn handle(&self, request: &SidecarRequest) -> SidecarResponse {
+        let packages = request
+            .packages()
+            .iter()
+            .map(|package| (self.answer)(package, self.directory.path()))
+            .collect();
+        SidecarResponse { packages }
+    }
+}
+
+/// Run one batch whose handler answers with the facts returned by `answer()`,
+/// and return the answers `finish()` classifies.
+async fn classify(
+    db: &mut OakDatabase,
+    answer: fn(&SidecarPackage, &Path) -> PackageFacts,
+) -> Vec<PackageFacts> {
+    let handler = Arc::new(ScriptedSidecarHandler {
+        directory: tempfile::tempdir().unwrap(),
+        answer,
+    });
+    let mut scheduler = SidecarScheduler::new(Some(handler));
+    let lsp = LspState::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event<TestHandlers>>();
+    let core_tx = CoreSender::new(tx);
+    assert!(scheduler
+        .schedule(db, &lsp.sidecar_pool, &core_tx)
+        .is_empty());
+    let Some(Event::Core(CoreEvent::SidecarCompleted(completed))) =
+        tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected sidecar completion");
+    };
+    let answers = scheduler.finish(db, completed);
+    assert!(!scheduler.has_pending());
+    answers
+}
+
+/// An unrequested stub directory cannot turn a failed export read into a
+/// success. An empty requested export list still counts as success.
+#[tokio::test]
+async fn test_unrequested_stub_directory_is_ignored() {
+    let _aux = init_aux_for_test();
+    for with_exports in [false, true] {
+        let (_lib, mut db) = library_with_patterns(&[("patpkg", false)], &["patpkg"]);
+        db.set_facts_may_be_computed(true);
+        let patpkg = default_package(&db, "patpkg").unwrap();
+        let revision = patpkg.description_revision(&db);
+
+        let answer: fn(&SidecarPackage, &Path) -> PackageFacts = if with_exports {
+            |package: &SidecarPackage, directory: &Path| PackageFacts {
+                package: package.package(),
+                primitive_stubs: Some(directory.to_path_buf()),
+                lazy_data: None,
+                export_names: Some(Vec::new()),
+            }
+        } else {
+            |package: &SidecarPackage, directory: &Path| PackageFacts {
+                package: package.package(),
+                primitive_stubs: Some(directory.to_path_buf()),
+                lazy_data: None,
+                export_names: None,
+            }
+        };
+        let answers = classify(&mut db, answer).await;
+
+        if with_exports {
+            let [answer] = &answers[..] else {
+                panic!("expected one answer");
+            };
+            assert_eq!(answer.package, patpkg);
+            assert_eq!(answer.primitive_stubs, None);
+            assert_eq!(answer.lazy_data, None);
+            assert_eq!(answer.export_names, Some(Vec::new()));
+            assert_eq!(patpkg.facts_failed_revision(&db), None);
+        } else {
+            assert!(answers.is_empty());
+            assert_eq!(patpkg.facts_failed_revision(&db), Some(revision));
+        }
+    }
+}
+
+/// A successful read of an empty lazy data index is an answer even when the
+/// requested exports failed.
+#[tokio::test]
+async fn test_empty_lazy_data_is_an_answer() {
+    let _aux = init_aux_for_test();
+    let (_lib, mut db) = library_with_patterns(&[("patpkg", true)], &["patpkg"]);
+    db.set_facts_may_be_computed(true);
+    let patpkg = default_package(&db, "patpkg").unwrap();
+
+    let answers = classify(&mut db, |package, _| PackageFacts {
+        package: package.package(),
+        primitive_stubs: None,
+        lazy_data: Some(Vec::new()),
+        export_names: None,
+    })
+    .await;
+
+    let [answer] = &answers[..] else {
+        panic!("expected one answer");
+    };
+    assert_eq!(answer.package, patpkg);
+    assert_eq!(answer.lazy_data, Some(Vec::new()));
+    assert_eq!(answer.export_names, None);
+    assert_eq!(patpkg.facts_failed_revision(&db), None);
 }

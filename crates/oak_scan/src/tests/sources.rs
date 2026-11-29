@@ -162,14 +162,14 @@ fn test_generated_files_follow_sources_in_either_order() {
 
     let (_lib, mut db, pkg) = library_with_base(None);
     db.set_package_sources(pkg, sources.path());
-    db.set_package_facts(pkg, SuppliedFacts {
+    db.merge_package_facts(pkg, SuppliedFacts {
         generated: Some(stubs.path()),
         ..Default::default()
     });
     let sources_first = paths(&db, pkg);
 
     let (_lib, mut db, pkg) = library_with_base(None);
-    db.set_package_facts(pkg, SuppliedFacts {
+    db.merge_package_facts(pkg, SuppliedFacts {
         generated: Some(stubs.path()),
         ..Default::default()
     });
@@ -196,14 +196,14 @@ fn test_redelivered_files_write_nothing() {
 
     let (_lib, mut db, pkg) = library_with_base(None);
     db.set_package_sources(pkg, sources.path());
-    db.set_package_facts(pkg, SuppliedFacts {
+    db.merge_package_facts(pkg, SuppliedFacts {
         generated: Some(stubs.path()),
         ..Default::default()
     });
 
     let before = salsa::plumbing::current_revision(&db);
     db.set_package_sources(pkg, sources.path());
-    db.set_package_facts(pkg, SuppliedFacts {
+    db.merge_package_facts(pkg, SuppliedFacts {
         generated: Some(stubs.path()),
         ..Default::default()
     });
@@ -215,7 +215,7 @@ fn test_source_refetch_keeps_generated_files() {
     let stubs = primitive_stubs();
 
     let (_lib, mut db, pkg) = library_with_base(None);
-    db.set_package_facts(pkg, SuppliedFacts {
+    db.merge_package_facts(pkg, SuppliedFacts {
         generated: Some(stubs.path()),
         ..Default::default()
     });
@@ -243,7 +243,7 @@ fn test_generated_files_leave_scripts_alone() {
     let (_lib, mut db, pkg) = library_with_base(Some(&["a.R"]));
     db.set_package_sources(pkg, sources.path());
     let scripts = pkg.scripts(&db).clone();
-    db.set_package_facts(pkg, SuppliedFacts {
+    db.merge_package_facts(pkg, SuppliedFacts {
         generated: Some(stubs.path()),
         ..Default::default()
     });
@@ -253,7 +253,7 @@ fn test_generated_files_leave_scripts_alone() {
 
     let (_lib, mut db, pkg) = library_with_base(None);
     db.set_package_sources(pkg, sources.path());
-    db.set_package_facts(pkg, SuppliedFacts {
+    db.merge_package_facts(pkg, SuppliedFacts {
         generated: Some(stubs.path()),
         ..Default::default()
     });
@@ -272,7 +272,7 @@ fn test_eviction_clears_generated_files() {
 
     let (lib, mut db, pkg) = library_with_base(None);
     db.set_package_sources(pkg, sources.path());
-    db.set_package_facts(pkg, SuppliedFacts {
+    db.merge_package_facts(pkg, SuppliedFacts {
         generated: Some(stubs.path()),
         lazy_data: Some(vec![String::from("obj")]),
         export_names: Some(vec![String::from("mean")]),
@@ -298,7 +298,7 @@ fn test_eviction_clears_generated_files() {
     assert_eq!(pkg.facts_revision(&db), None);
     assert!(pkg.lazy_data(&db).is_empty());
 
-    db.set_package_facts(pkg, SuppliedFacts {
+    db.merge_package_facts(pkg, SuppliedFacts {
         generated: Some(stubs.path()),
         ..Default::default()
     });

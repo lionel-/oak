@@ -558,7 +558,7 @@ fn test_library_change_preserves_exports_in_disjoint_home() {
     let affected = envs[0].package_by_name(&db, "base").unwrap();
     let unrelated = envs[1].package_by_name(&db, "base").unwrap();
     for package in [affected, unrelated] {
-        db.set_package_facts(package, SuppliedFacts {
+        db.merge_package_facts(package, SuppliedFacts {
             export_names: Some(vec![String::from("mean")]),
             ..Default::default()
         });
@@ -588,12 +588,12 @@ fn test_home_and_library_order_changes_invalidate_facts_without_description_chan
     let package = envs[0].package_by_name(&db, "target").unwrap();
     let unrelated = envs[1].package_by_name(&db, "other").unwrap();
     let revision = package.description_revision(&db);
-    db.set_package_facts(package, SuppliedFacts {
+    db.merge_package_facts(package, SuppliedFacts {
         lazy_data: Some(vec![String::from("dataset")]),
         export_names: Some(vec![String::from("old_export")]),
         ..Default::default()
     });
-    db.set_package_facts(unrelated, SuppliedFacts::default());
+    db.merge_package_facts(unrelated, SuppliedFacts::default());
     let generation = package.facts_generation(&db);
 
     db.resolve_environment(envs[0], libraries());

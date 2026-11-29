@@ -83,7 +83,7 @@ fn test_lazy_data_object_resolves_to_topic() {
     }]);
     let package = fixture.package("pkg");
     // A host supplies lazy data with the package's facts, which settles it.
-    fixture.db.set_package_facts(package, SuppliedFacts {
+    fixture.db.merge_package_facts(package, SuppliedFacts {
         lazy_data: Some(vec![String::from("mtcars")]),
         ..Default::default()
     });

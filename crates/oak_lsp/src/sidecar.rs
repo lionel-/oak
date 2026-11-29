@@ -2,8 +2,11 @@
 //!
 //! Batches request facts for library packages whose [`Package::facts_revision()`]
 //! differs from their current `DESCRIPTION` revision, unless a request failed
-//! at that revision. A change in a library's home environment or its ordered
-//! library paths invalidates both outcomes. Jobs run independently of source
+//! at that revision. Every [`FactChange`](oak_db::FactChange) the scanner
+//! observes resets both outcomes, including a change in a library's home
+//! environment or its ordered library paths. A batch then requests install
+//! facts only when they are not stored, and context facts whenever eligible
+//! ([`SidecarFact::needs_request()`]). Jobs run independently of source
 //! fetches in [`crate::sources`], regardless of
 //! `oak.sourceFetching.enabled` or the outcome of a source fetch.
 //! For installed `base`, they supply primitive stubs as generated files in
@@ -22,6 +25,7 @@ use oak_db::Environment;
 use oak_db::FileRevision;
 use oak_db::OakDatabase;
 use oak_db::Package;
+use oak_db::SidecarFact;
 use oak_scan::DbScan;
 use oak_sidecar::export_names;
 use oak_sidecar::lazy_data;
@@ -114,7 +118,9 @@ impl SidecarHandler for OakSidecarHandler {
 impl OakSidecarHandler {
     /// Find cached primitive stubs for `base`'s version and `Built:`,
     /// generating them with the local R if needed. Return the per-install
-    /// directory, or `None` for packages other than `base`.
+    /// directory, or `None` if this batch doesn't request stubs for `package`
+    /// or none could be obtained. Only `base` can request them, and an
+    /// exports-only refresh of `base` doesn't.
     fn primitive_stubs(&self, package: &SidecarPackage) -> Option<PathBuf> {
         let base = package.base.as_ref()?;
         let installs = self.installs.as_ref()?;
@@ -186,7 +192,9 @@ struct ExportBatch {
     package_dirs: Vec<PathBuf>,
 }
 
-/// An installed package with at least one fact to compute.
+/// An installed package with at least one fact this batch requests. Each
+/// field below is `Some` only when the fact is requested, which needs both
+/// eligibility and [`SidecarFact::needs_request()`].
 #[derive(Debug, Clone)]
 pub struct SidecarPackage {
     package: Package,
@@ -197,17 +205,21 @@ pub struct SidecarPackage {
     /// Invalidates requests even when the `DESCRIPTION` revision is unchanged.
     facts_generation: u64,
 
-    /// The build fields that key the primitive-stub cache. `Some` only for
-    /// `base`.
+    /// The build fields that key the primitive-stub cache, when this batch
+    /// requests `base`'s stubs. `None` for other packages, and for `base`
+    /// when its stubs are stored or its build fields can't be read.
     base: Option<BaseBuild>,
 
-    /// The package's `data/Rdata.rds`, which lists its lazy data objects.
-    /// `Some` only when the file exists.
+    /// The package's `data/Rdata.rds`, which lists its lazy data objects,
+    /// when this batch requests its names. The library scan reports an
+    /// index when the file exists or when its existence check fails, so the
+    /// file may still be unreadable.
     lazy_data: Option<PathBuf>,
 
     /// The installed package directory whose namespace R loads to list its
-    /// exports. `Some` only for `base` and packages whose `NAMESPACE` has
-    /// `exportPattern()`. Other packages list their exports with `export()`.
+    /// exports, when this batch requests them. Only `base` and packages whose
+    /// `NAMESPACE` has `exportPattern()` are eligible. Other packages list
+    /// their exports with `export()`.
     export_names: Option<PathBuf>,
 }
 
@@ -229,16 +241,20 @@ pub struct SidecarResponse {
 pub struct PackageFacts {
     pub package: Package,
 
-    /// Cached directory of primitive stubs. `None` for packages other than
-    /// `base`, or when no stubs could be obtained.
+    /// Cached directory of primitive stubs. `None` if this batch didn't
+    /// request stubs for the package, which includes an exports-only refresh
+    /// of `base`, or if they were requested and no stubs could be obtained.
     pub(crate) primitive_stubs: Option<PathBuf>,
 
-    /// Lazy data object names, in any order. `None` if no index was requested
-    /// or the read failed. Only a successful read can give `Some([])`.
+    /// Lazy data object names, in any order. `None` if this batch didn't
+    /// request them, or if they were requested and the read failed, for
+    /// instance because the index the scan reported is unreadable. Only a
+    /// successful read can give `Some([])`.
     pub lazy_data: Option<Vec<String>>,
 
-    /// Export names, in any order. `None` if none were requested or they
-    /// couldn't be read, which leaves [`Package::export_names()`] unknown.
+    /// Export names, in any order. `None` if this batch didn't request them,
+    /// or if they were requested and couldn't be read. Either way
+    /// [`Package::export_names()`] is left unknown.
     pub export_names: Option<Vec<String>>,
 }
 
@@ -299,8 +315,9 @@ impl SidecarScheduler {
     /// appear or change during a batch wait for the next batch.
     ///
     /// Returns packages with no facts to request, even while a batch is in
-    /// flight. The caller must record them as covered with empty facts so
-    /// answers that depend on them can settle without waiting for R.
+    /// flight. The caller must merge `SuppliedFacts::default()` to record
+    /// coverage without waiting for R. This keeps stored install facts and
+    /// makes export names unknown, so dependent answers can settle.
     /// With no handler, submits nothing and returns no packages.
     ///
     /// The job owns no database handle, so waiting for R cannot block a
@@ -363,8 +380,9 @@ impl SidecarScheduler {
                 .collect(),
         });
 
-        // Without a response, `finish()` records every requested package as
-        // failed at its requested revision.
+        // Without a response, `finish()` records each requested package that
+        // is still current (installed, same revision and generation) as failed
+        // at its requested revision.
         let on_abort = CoreEvent::SidecarCompleted(SidecarCompleted {
             batch_id,
             request: request.clone(),
@@ -383,19 +401,19 @@ impl SidecarScheduler {
         covered
     }
 
-    /// Return complete facts for packages still installed at the requested
-    /// `DESCRIPTION` revision. The caller must ingest them and record
-    /// [`Package::facts_revision()`] before scheduling again.
+    /// Return successful requested facts for packages still installed at the
+    /// requested `DESCRIPTION` revision. Before scheduling again, the caller
+    /// must apply them with `merge_package_facts()` to record
+    /// [`Package::facts_revision()`].
     ///
     /// Completions without a matching batch ID are ignored. Within that batch,
     /// drop requests for packages whose revision or facts generation changed,
     /// including removals and same-mtime reinstalls. The next batch can request
     /// them again if installed and still needing facts.
     ///
-    /// Preserve each successful read. If nothing requested was answered,
-    /// record [`Package::facts_failed_revision()`] instead. This also handles
-    /// jobs that stop without a response.
-    /// See [`SidecarPackage::is_answered_by()`].
+    /// If no requested fact succeeded, record
+    /// [`Package::facts_failed_revision()`] instead. This includes jobs that
+    /// stop without a response. See [`SidecarPackage::answer()`].
     #[must_use]
     pub(crate) fn finish(
         &mut self,
@@ -431,11 +449,11 @@ impl SidecarScheduler {
                 continue;
             }
 
-            match facts
+            let answer = facts
                 .remove(&package)
-                .filter(|facts| requested.is_answered_by(facts))
-            {
-                Some(facts) => ingested.push(facts),
+                .and_then(|facts| requested.answer(&*db, facts));
+            match answer {
+                Some(answer) => ingested.push(answer),
                 None => db.record_package_facts_failure(package, description_revision),
             }
         }
@@ -518,28 +536,57 @@ impl SidecarPackage {
     /// names for `base` and packages with `exportPattern()`. Returns `None`
     /// if none can be requested. Export eligibility comes from the library
     /// scan or in-memory metadata, without evaluating [`Package::namespace()`].
+    ///
+    /// Request an eligible fact only if [`SidecarFact::needs_request()`]. That
+    /// skips stored install facts, which are reusable because the scanner
+    /// clears them on observed install changes through `oak_scan`'s
+    /// `upsert_package_metadata()` and its callers.
+    ///
+    /// Request nothing for a package the scanner last observed as a workspace
+    /// package ([`Package::is_observed_install()`] is false). A workspace can
+    /// adopt a package before a library root drops it. This guard prevents
+    /// sidecar answers from attaching installed stubs and facts to the source
+    /// checkout, even when `base`'s name or patterns in `namespace_override`
+    /// would otherwise make it eligible.
     fn from_package(db: &dyn Db, package: Package) -> Option<Self> {
+        if !package.is_observed_install(db) {
+            return None;
+        }
+
         let is_base = package.name(db) == "base";
-
-        let base = if is_base {
-            BaseBuild::from_package(db, package).log_err()
-        } else {
-            None
-        };
-
         let package_dir = package
             .description_path(db)
             .as_path()
             .and_then(|path| path.parent())
             .map(|directory| directory.as_std_path().to_path_buf());
 
-        let lazy_data = package_dir
-            .as_deref()
-            .filter(|_| package.has_lazy_data_index(db))
-            .map(lazy_data::rdata_file);
+        let mut base = None;
+        let mut lazy_data = None;
+        let mut export_names = None;
 
-        let export_names =
-            package_dir.filter(|_| is_base || package.has_installed_export_patterns(db));
+        for fact in SidecarFact::ALL {
+            if !fact.needs_request(db, package) {
+                continue;
+            }
+            match fact {
+                SidecarFact::PrimitiveStubs => {
+                    if is_base {
+                        base = BaseBuild::from_package(db, package).log_err();
+                    }
+                },
+                SidecarFact::LazyData => {
+                    lazy_data = package_dir
+                        .as_deref()
+                        .filter(|_| package.has_lazy_data_index(db))
+                        .map(lazy_data::rdata_file);
+                },
+                SidecarFact::ExportNames => {
+                    export_names = package_dir
+                        .clone()
+                        .filter(|_| is_base || package.has_installed_export_patterns(db));
+                },
+            }
+        }
 
         if base.is_none() && lazy_data.is_none() && export_names.is_none() {
             return None;
@@ -555,11 +602,61 @@ impl SidecarPackage {
         })
     }
 
-    /// A missing answer for one request doesn't erase another successful read.
-    fn is_answered_by(&self, facts: &PackageFacts) -> bool {
-        (self.base.is_some() && facts.primitive_stubs.is_some()) ||
-            (self.lazy_data.is_some() && facts.lazy_data.is_some()) ||
-            (self.export_names.is_some() && facts.export_names.is_some())
+    /// Keep only successful requested facts. One success counts, including an
+    /// empty lazy data or export list. If none succeeded, return `None` so
+    /// [`SidecarScheduler::finish()`] records a failure.
+    ///
+    /// Warn and discard unrequested facts. Accepting them could overwrite a
+    /// retained install fact or count a request as answered when none of its
+    /// requested reads succeeded.
+    fn answer(self, db: &dyn Db, facts: PackageFacts) -> Option<PackageFacts> {
+        let SidecarPackage {
+            package,
+            description_revision: _,
+            facts_generation: _,
+            base,
+            lazy_data,
+            export_names,
+        } = self;
+        let PackageFacts {
+            package: _,
+            primitive_stubs: answered_stubs,
+            lazy_data: answered_lazy_data,
+            export_names: answered_export_names,
+        } = facts;
+
+        let primitive_stubs = requested_answer(
+            db,
+            package,
+            SidecarFact::PrimitiveStubs,
+            base.is_some(),
+            answered_stubs,
+        );
+        let lazy_data = requested_answer(
+            db,
+            package,
+            SidecarFact::LazyData,
+            lazy_data.is_some(),
+            answered_lazy_data,
+        );
+        let export_names = requested_answer(
+            db,
+            package,
+            SidecarFact::ExportNames,
+            export_names.is_some(),
+            answered_export_names,
+        );
+
+        if primitive_stubs.is_none() && lazy_data.is_none() && export_names.is_none() {
+            return None;
+        }
+
+        Some(PackageFacts {
+            package,
+            primitive_stubs,
+            lazy_data,
+            export_names,
+        })
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -591,6 +688,23 @@ impl SidecarPackage {
     pub fn export_names_dir(&self) -> Option<&std::path::Path> {
         self.export_names.as_deref()
     }
+}
+
+fn requested_answer<T>(
+    db: &dyn Db,
+    package: Package,
+    fact: SidecarFact,
+    is_requested: bool,
+    answered: Option<T>,
+) -> Option<T> {
+    if is_requested {
+        return answered;
+    }
+    if answered.is_some() {
+        let name = package.name(db);
+        log::warn!("Ignoring unrequested sidecar fact {fact:?} for package {name}");
+    }
+    None
 }
 
 impl BaseBuild {

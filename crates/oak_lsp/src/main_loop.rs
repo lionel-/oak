@@ -1051,7 +1051,7 @@ impl<H: Handlers> GlobalState<H> {
 
                     self.world
                         .db_mut()
-                        .set_package_facts(facts.package, SuppliedFacts {
+                        .merge_package_facts(facts.package, SuppliedFacts {
                             generated: facts.primitive_stubs.as_deref(),
                             lazy_data: facts.lazy_data,
                             export_names: facts.export_names,
@@ -1251,7 +1251,7 @@ impl<H: Handlers> GlobalState<H> {
         for package in covered {
             self.world
                 .db_mut()
-                .set_package_facts(package, SuppliedFacts::default());
+                .merge_package_facts(package, SuppliedFacts::default());
         }
     }
 

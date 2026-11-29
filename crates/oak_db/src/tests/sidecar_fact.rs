@@ -1,4 +1,5 @@
 use crate::file_reader::EmptyFileReader;
+use crate::package::Validity;
 use crate::test_path::file_path;
 use crate::FactChange;
 use crate::File;
@@ -53,6 +54,14 @@ fn test_changes_are_ordered_strongest_first() {
 }
 
 #[test]
+fn test_only_install_facts_survive_a_context_change() {
+    for fact in SidecarFact::ALL {
+        let survives = !fact.cleared_by(FactChange::LibraryContext);
+        assert_eq!(survives, fact.validity() == Validity::Install);
+    }
+}
+
+#[test]
 fn test_is_stored_reads_each_fact() {
     let mut db = OakDatabase::with_file_reader(EmptyFileReader);
     let pkg = Package::new(
@@ -83,4 +92,29 @@ fn test_is_stored_reads_each_fact() {
     pkg.set_lazy_data(&mut db, Some(Vec::new()));
     pkg.set_export_names(&mut db, Some(Vec::new()));
     assert_eq!(stored(&db), [true, true, true]);
+}
+
+#[test]
+fn test_needs_request_skips_only_stored_install_facts() {
+    let mut db = OakDatabase::with_file_reader(EmptyFileReader);
+    let pkg = Package::new(
+        &db,
+        file_path("libs/base/DESCRIPTION"),
+        String::from("base"),
+        FileRevision::zero(),
+        FileRevision::zero(),
+        Some(FileRevision::zero()),
+        None,
+        PackageFiles::default(),
+        Vec::new(),
+    );
+    let stub = File::new(&db, file_path("stubs.R"), FileRevision::zero(), None, None);
+    let needed = |db: &OakDatabase| SidecarFact::ALL.map(|fact| fact.needs_request(db, pkg));
+
+    assert_eq!(needed(&db), [true, true, true]);
+
+    pkg.set_generated_files(&mut db, vec![stub]);
+    pkg.set_lazy_data(&mut db, Some(Vec::new()));
+    pkg.set_export_names(&mut db, Some(Vec::new()));
+    assert_eq!(needed(&db), [false, false, true]);
 }

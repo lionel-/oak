@@ -173,7 +173,7 @@ impl Fixture {
     /// Records empty facts for the installed package `name`, which settles it.
     pub fn settle(&mut self, name: &str) {
         let package = self.package(name);
-        self.db.set_package_facts(package, Default::default());
+        self.db.merge_package_facts(package, Default::default());
     }
 
     /// Marks the default environment pending without scheduling or running
