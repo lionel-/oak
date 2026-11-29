@@ -587,6 +587,42 @@ fn test_unreadable_description_of_the_loading_package_closes_the_gate() {
     assert!(file.unknown_names_complete(&db, report));
 }
 
+#[test]
+fn test_stored_lazy_names_open_the_gate_but_pattern_packages_still_need_exports() {
+    // No facts are recorded at the current revision throughout, as after a
+    // context reset: stored lazy names count anyway, and a pattern package
+    // still needs stored export names.
+    let mut db = TestDb::new();
+    let file = script(&db, "proj/a.R", "library(plain)\nlibrary(pat)\n");
+    workspace(&mut db, vec![file], &[]);
+    let base = package(&db, "lib", "base", "");
+    base.set_export_names(&mut db, Some(vec![String::from("library")]));
+    let plain = described_package(&mut db, "lib", "plain", "export(f)", "");
+    let pat = described_package(&mut db, "lib", "pat", "exportPattern('^x')", "");
+    for pkg in [plain, pat] {
+        pkg.set_has_lazy_data_index(&mut db).to(true);
+    }
+    let lib = library_root(&db, "lib");
+    lib.set_packages(&mut db).to(vec![base, plain, pat]);
+    let environment = resolved(&db, "proj", vec![lib]);
+    set_environments(&mut db, vec![environment], Vec::new());
+    let complete = |db: &TestDb| {
+        file.unknown_names_complete(db, |_, _, _: &str| panic!("Unexpected NAMESPACE failure"))
+    };
+
+    pat.set_export_names(&mut db, Some(vec![String::from("x1")]));
+    pat.set_lazy_data(&mut db, Some(Vec::new()));
+    assert!(!complete(&db));
+
+    plain.set_lazy_data(&mut db, Some(vec![String::from("d")]));
+    assert_eq!(plain.facts_revision(&db), None);
+    assert_eq!(pat.facts_revision(&db), None);
+    assert!(complete(&db));
+
+    pat.set_export_names(&mut db, None);
+    assert!(!complete(&db));
+}
+
 /// A package under `dir` whose `DESCRIPTION` lists `depends`, so its
 /// `Depends` are known.
 fn described_package(

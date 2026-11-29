@@ -532,15 +532,15 @@ impl SidecarRequest {
 
 impl SidecarPackage {
     /// Request primitive stubs for `base` when its cache-key fields are
-    /// available, lazy data names when `data/Rdata.rds` exists, and export
+    /// available, lazy data names when the library scan recorded a lazy-data
+    /// index (it also records one when it can't check), and export
     /// names for `base` and packages with `exportPattern()`. Returns `None`
     /// if none can be requested. Export eligibility comes from the library
     /// scan or in-memory metadata, without evaluating [`Package::namespace()`].
     ///
-    /// Request an eligible fact only if [`SidecarFact::needs_request()`]. That
-    /// skips stored install facts, which are reusable because the scanner
-    /// clears them on observed install changes through `oak_scan`'s
-    /// `upsert_package_metadata()` and its callers.
+    /// Request an eligible fact only if [`SidecarFact::needs_request()`].
+    /// Stored install facts need no request under the install-fact invariant
+    /// on [`Package`].
     ///
     /// Request nothing for a package the scanner last observed as a workspace
     /// package ([`Package::is_observed_install()`] is false). A workspace can

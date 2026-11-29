@@ -457,6 +457,13 @@ impl<DB: Db + DbInputs> DbScan for DB {
 /// revision. Advance [`Package::facts_generation()`] to reject results from
 /// before the change. Callers keep open buffers visible with
 /// [`keep_open_files_visible()`].
+///
+/// [`upsert_package_metadata()`] passes observed metadata changes to preserve
+/// the install-fact invariant on [`Package`]. Context invalidation (home or
+/// library-order changes, dependency installs) passes
+/// [`FactChange::LibraryContext`], which clears only exports because the
+/// package's own install is unchanged. Teardown passes [`FactChange::Install`]
+/// because the package leaves its root.
 pub(crate) fn invalidate_package_facts<DB: Db + DbInputs>(
     db: &mut DB,
     package: Package,
@@ -700,8 +707,8 @@ pub(crate) struct InstallObservation {
 /// sources. Generated files go only when the change clears
 /// [`SidecarFact::PrimitiveStubs`].
 ///
-/// This is the scanner's single writer for metadata that determines which
-/// install the stored facts describe. Compare with the previous observation
+/// This is the scanner's single writer for metadata covered by the
+/// install-fact invariant on [`Package`]. Compare with the previous observation
 /// before any write and invalidate facts for the strongest [`FactChange`].
 /// A different installed `DESCRIPTION` revision is an install change; a
 /// workspace-to-workspace `DESCRIPTION` edit is not. A different installed

@@ -25,6 +25,33 @@ use crate::FileRevision;
 use crate::RootKind;
 use crate::SourceDb;
 
+/// An R package directory, installed in a library root or checked out in a
+/// workspace root.
+///
+/// **Install-fact invariant.** Stored generated files and lazy names describe
+/// the install the scanner last observed, which
+/// [`Package::is_observed_install()`] reports. `oak_scan`'s observation
+/// writer, `upsert_package_metadata()`, decides which facts each observation
+/// makes obsolete and clears lazy names itself. Its callers in `oak_scan`
+/// remove obsolete generated files in their membership write. A different
+/// installed `DESCRIPTION` revision or a move into or out of an install makes
+/// both obsolete. A different installed `INDEX` revision or a change in
+/// lazy-data index presence makes lazy names obsolete and keeps stubs, whose
+/// cache key comes from `DESCRIPTION`. See [`FactChange`]. Sidecar answers
+/// for an older observation are dropped before they are merged. Selection
+/// ([`SidecarFact::needs_request()`]) and lazy-data completeness
+/// (`complete_lazy_data()`) trust a stored value without comparing revisions.
+///
+/// `oak_scan`'s `DbScan` writers are the supported path. The public setters
+/// [`Self::set_generated_files()`], [`Self::set_lazy_data()`],
+/// [`Self::set_export_names()`], and Salsa's `set_facts_revision()`,
+/// `set_description_revision()`, `set_index_revision()` and
+/// `set_has_lazy_data_index()` allow direct writes because `oak_scan` is a
+/// separate crate, and because `oak_ide` tests and the fuzz harness call them
+/// directly. Direct writers must follow the same invalidation rules and
+/// supply facts for the observed install. Otherwise selection can skip
+/// requests for stale stubs, and unknown-name diagnostics can treat stale
+/// lazy names as complete.
 #[salsa::input(debug)]
 pub struct Package {
     /// URL of the package's `DESCRIPTION` file. Stable identity across
@@ -50,6 +77,9 @@ pub struct Package {
     /// query (and the `version` / `collation` derivations on top of it), the
     /// same way `namespace_revision` drives [`Package::namespace`]. We stat
     /// `DESCRIPTION` at scan time but parse it only on demand.
+    ///
+    /// Write through `oak_scan`'s observation writer to preserve the
+    /// install-fact invariant on [`Package`].
     #[returns(copy)]
     pub description_revision: FileRevision,
     /// See [Package::description_revision].
@@ -62,11 +92,16 @@ pub struct Package {
     pub scanned_has_export_patterns: bool,
     /// An installed lazy-data index needs a successful sidecar read before
     /// an attached package's object names can be considered complete.
+    /// Write through `oak_scan`'s observation writer to preserve the
+    /// install-fact invariant on [`Package`].
     #[default]
     #[returns(copy)]
     pub has_lazy_data_index: bool,
     /// See [Package::description_revision]. [None] for workspace packages, which never
     /// have an `INDEX`.
+    ///
+    /// Write through `oak_scan`'s observation writer to preserve the
+    /// install-fact invariant on [`Package`].
     #[returns(copy)]
     pub index_revision: Option<FileRevision>,
     /// In-memory `NAMESPACE`, checked by [`Package::namespace`] before it
@@ -84,6 +119,8 @@ pub struct Package {
     /// Per-package granularity: adding or removing a file in one
     /// package doesn't invalidate tracked queries reading another
     /// package's files.
+    ///
+    /// The generated portion follows the install-fact invariant on [`Package`].
     #[returns(ref)]
     membership: PackageFiles,
     /// Other R files inside the package directory that aren't part of the
@@ -98,6 +135,9 @@ pub struct Package {
     pub scripts: Vec<File>,
     /// Private so writes go through [`Package::set_lazy_data()`], which skips
     /// unchanged values. See [`Package::lazy_data()`].
+    ///
+    /// Follows the install-fact invariant on [`Package`]. `None` means no
+    /// successful read since the scanner last cleared the names.
     #[default]
     #[returns(ref)]
     lazy_data_names: Option<Vec<String>>,
@@ -151,8 +191,13 @@ pub struct Package {
     /// revives the same [`Package`], the scheduler can request facts again
     /// without a removal notification.
     ///
-    /// Written only by `oak_scan`, through `merge_package_facts()` on ingestion
-    /// and by fact invalidation for each [`FactChange`].
+    /// This records ingestion, not the validity of each fact. Generated files
+    /// and lazy names remain usable while it is `None`, under the install-fact
+    /// invariant on [`Package`].
+    ///
+    /// Normally written by `oak_scan`, through `merge_package_facts()` on
+    /// ingestion and by fact invalidation for each [`FactChange`]. For direct
+    /// writes, see [`Package`].
     #[default]
     #[returns(copy)]
     pub facts_revision: Option<FileRevision>,
@@ -212,17 +257,19 @@ impl Package {
         self.lazy_data_names(db).as_deref().unwrap_or_default()
     }
 
-    /// Unlike best-effort enumeration, an absence check needs a successful
-    /// read at this revision if the library scan found a lazy-data index.
+    /// Lazy data names for an absence check. When the library scan found a
+    /// lazy-data index, returns `None` until a read succeeds after the scanner
+    /// last cleared the names. `Some([])` is a successful empty read. Without
+    /// an index, the best-effort names from [`Self::lazy_data()`] are complete.
+    ///
+    /// The install-fact invariant on [`Package`] lets this trust stored names
+    /// without checking [`Self::facts_revision()`]. Export refreshes and
+    /// failures do not change whether lazy names are known.
     pub(crate) fn complete_lazy_data(self, db: &dyn SourceDb) -> Option<&[String]> {
-        if self.has_lazy_data_index(db) {
-            if self.facts_revision(db) != Some(self.description_revision(db)) {
-                return None;
-            }
-            self.lazy_data_names(db).as_deref()
-        } else {
-            Some(self.lazy_data(db))
+        if !self.has_lazy_data_index(db) {
+            return Some(self.lazy_data(db));
         }
+        self.stored_lazy_data(db)
     }
 
     /// Lazy data object names read directly from the stored input. Unlike
@@ -235,6 +282,8 @@ impl Package {
     /// Replaces the lazy data object names, sorting and deduplicating the
     /// input. Skips the write when the normalized names are unchanged,
     /// because even an equal input write advances Salsa's revision.
+    ///
+    /// Direct writes must preserve the install-fact invariant on [`Package`].
     pub fn set_lazy_data<Db: ?Sized + salsa::Database>(
         self,
         db: &mut Db,
@@ -283,6 +332,9 @@ impl Package {
     /// Replaces the export names, sorting and deduplicating known names.
     /// Skips the write when the normalized value is unchanged, because even
     /// an equal input write advances Salsa's revision.
+    ///
+    /// Prefer `oak_scan`'s `DbScan` writers, which pair export names with
+    /// coverage and invalidation. For direct writes, see [`Package`].
     pub fn set_export_names<Db: ?Sized + salsa::Database>(
         self,
         db: &mut Db,
@@ -452,6 +504,8 @@ impl Package {
     }
 
     /// Replace the generated files, keeping the source files before them.
+    ///
+    /// Direct writes must preserve the install-fact invariant on [`Package`].
     pub fn set_generated_files<Db: ?Sized + salsa::Database>(
         self,
         db: &mut Db,

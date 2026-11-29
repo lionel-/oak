@@ -1,3 +1,5 @@
+use salsa::Setter;
+
 use crate::file_reader::EmptyFileReader;
 use crate::package::Validity;
 use crate::test_path::file_path;
@@ -117,4 +119,47 @@ fn test_needs_request_skips_only_stored_install_facts() {
     pkg.set_lazy_data(&mut db, Some(Vec::new()));
     pkg.set_export_names(&mut db, Some(Vec::new()));
     assert_eq!(needed(&db), [false, false, true]);
+}
+
+#[test]
+fn test_complete_lazy_data_follows_stored_names() {
+    let unknown = None;
+    let known_empty = Some(Vec::new());
+    let known = Some(vec![String::from("iris")]);
+
+    for names in [unknown, known_empty, known] {
+        let mut db = OakDatabase::with_file_reader(EmptyFileReader);
+        let pkg = Package::new(
+            &db,
+            file_path("libs/pkg/DESCRIPTION"),
+            String::from("pkg"),
+            FileRevision::zero(),
+            FileRevision::zero(),
+            Some(FileRevision::zero()),
+            None,
+            PackageFiles::default(),
+            Vec::new(),
+        );
+        let complete = |db: &OakDatabase| pkg.complete_lazy_data(db).map(<[String]>::to_vec);
+        pkg.set_lazy_data(&mut db, names.clone());
+
+        // Without an index, best-effort names are complete.
+        assert_eq!(complete(&db), Some(names.clone().unwrap_or_default()));
+
+        // With an index, unknown names stay unknown and known names, even an
+        // empty list, stay known, whatever coverage and exports record.
+        pkg.set_has_lazy_data_index(&mut db).to(true);
+        let revision = pkg.description_revision(&db);
+        for facts_revision in [None, Some(revision)] {
+            for facts_failed_revision in [None, Some(revision)] {
+                for export_names in [None, Some(Vec::new()), Some(vec![String::from("x")])] {
+                    pkg.set_facts_revision(&mut db).to(facts_revision);
+                    pkg.set_facts_failed_revision(&mut db)
+                        .to(facts_failed_revision);
+                    pkg.set_export_names(&mut db, export_names);
+                    assert_eq!(complete(&db), names);
+                }
+            }
+        }
+    }
 }

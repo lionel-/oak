@@ -408,6 +408,10 @@ impl World {
     /// recomputed them with the same result. A fresh database built from the
     /// same spec also records facts there. Leaving them at the previous revision
     /// could make only the incremental database pending.
+    ///
+    /// Bypassing `oak_scan`'s observation writer preserves [`Package`]'s
+    /// install-fact invariant only while the harness models no generated files
+    /// or lazy names. If it adds either, revision changes here must clear them.
     fn write_description(&mut self, name: &str) {
         let text = self.spec.description_text(name);
         let revision = description_revision(text.as_deref());
