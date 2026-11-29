@@ -1,26 +1,39 @@
 //! Sidecar scheduling across package installs, upgrades, removals, and failed
 //! requests.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::Duration;
 
+use oak_db::package_fetch_demand;
+use oak_db::DbInputs;
 use oak_db::FileRevision;
 use oak_db::OakDatabase;
 use oak_db::Package;
+use oak_db::SourceDb;
 use oak_package_metadata::namespace::Namespace;
 use oak_scan::DbScan;
 use salsa::Setter;
+use serde_json::json;
 use tower_lsp_server::ls_types::FileChangeType;
 
 use super::sidecar_handler::install_package;
 use super::sidecar_handler::sidecar_state;
 use super::sidecar_handler::TestSidecarHandler;
 use super::source_handler::gate;
+use super::source_handler::TestBehavior;
+use super::source_handler::TestSourceHandler;
 use super::utils::did_change_watched_file;
 use super::utils::did_open;
+use super::utils::fixed_environments;
+use super::utils::initialize;
+use super::utils::initialized;
+use super::utils::world_with_source_fetching;
 use super::utils::DescriptionWriter;
+use super::utils::TestClient;
+use crate::config::OAK_SOURCE_FETCHING_ENABLED_SETTING;
 use crate::harness::TestHandlers;
 use crate::main_loop::init_aux_for_test;
 use crate::main_loop::CoreEvent;
@@ -30,6 +43,7 @@ use crate::main_loop::GlobalState;
 use crate::main_loop::LspState;
 use crate::sidecar::SidecarRequest;
 use crate::sidecar::SidecarScheduler;
+use crate::sources::SourceScheduler;
 use crate::tests::utils::default_package;
 
 /// Install each package with `DESCRIPTION` mtime 1000 seconds after the Unix
@@ -411,6 +425,86 @@ async fn test_panicking_handler_is_reported_as_failed() {
         (String::from("base"), revision(&state, "base")),
         (String::from("withdata"), revision(&state, "withdata")),
     ]]);
+}
+
+#[tokio::test]
+async fn test_library_rescan_keeps_base_stubs_with_source_fetching_off() {
+    const STUB_TEXT: &str = "`+` <- function(e1, e2) NULL\n";
+
+    let _aux = init_aux_for_test();
+    let (lib, db) = library(&[("base", false), ("withdata", true)]);
+    let sidecar = Arc::new(
+        TestSidecarHandler::new(vec![("primitives.R", STUB_TEXT)])
+            .with_export_names("base", &["+"])
+            .with_lazy_data("withdata", &["old"]),
+    );
+    let source_handler = Arc::new(TestSourceHandler::new(HashMap::from([(
+        String::from("withdata"),
+        TestBehavior::Success(vec![("foo.R", "foo <- function() 1\n")]),
+    )])));
+    let client = TestClient::new(&[(OAK_SOURCE_FETCHING_ENABLED_SETTING, json!(false))]).await;
+    let source = Arc::clone(&source_handler);
+    let facts = Arc::clone(&sidecar);
+    let mut state = GlobalState::from_parts(
+        TestHandlers,
+        client.client(),
+        world_with_source_fetching(db),
+        LspState::new()
+            .with_source_scheduler(SourceScheduler::new(Some(source)))
+            .with_sidecar_scheduler(SidecarScheduler::new(Some(facts)))
+            .with_environment_scheduler(fixed_environments(&[lib.path()])),
+    );
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(
+        workspace.path().join("a.R"),
+        "base::requireNamespace('withdata')\n",
+    )
+    .unwrap();
+    let (event, _response_rx) = initialize(workspace.path());
+    state.handle_event_to_quiescence(event).await;
+    state.handle_event_to_quiescence(initialized()).await;
+
+    let db = state.world().db();
+    let base = package(&state, "base");
+    let withdata = package(&state, "withdata");
+    assert!(withdata.can_request_sources(db));
+    assert!(package_fetch_demand(db).contains(&withdata));
+    let [stub] = base.files(db)[..] else {
+        panic!("expected one generated base file");
+    };
+    let stub_path = stub.path(db).clone();
+    assert_eq!(stub.source_text(db), STUB_TEXT);
+    assert!(!db.package_jobs().sources_may_be_fetched(db));
+    assert_eq!(base.sources_revision(db), None);
+    assert_eq!(withdata.lazy_data(db), ["old"]);
+
+    // Reinstall a different package. The library rescan refreshes its lazy
+    // data and reruns the sidecar for the unchanged base install.
+    install_package(lib.path(), "withdata", 2_000, true);
+    sidecar.set_lazy_data("withdata", &["new"]);
+    sidecar.set_export_names("base", &["+", "sum"]);
+    state
+        .handle_event_to_quiescence(did_change_watched_file(
+            &lib.path().join("withdata"),
+            FileChangeType::CHANGED,
+        ))
+        .await;
+
+    let db = state.world().db();
+    assert!(package_fetch_demand(db).contains(&withdata));
+    assert_eq!(withdata.lazy_data(db), ["new"]);
+    assert_eq!(
+        export_names(&state, "base"),
+        Some(vec!["+".into(), "sum".into()])
+    );
+    assert!(!may_change(&state, "base"));
+    assert!(!may_change(&state, "withdata"));
+    assert!(!db.package_jobs().sources_may_be_fetched(db));
+    assert_eq!(base.sources_revision(db), None);
+    assert_eq!(base.files(db), &[stub]);
+    assert_eq!(db.file_by_path(&stub_path), Some(stub));
+    assert_eq!(stub.source_text(db), STUB_TEXT);
+    assert!(source_handler.calls().lock().unwrap().is_empty());
 }
 
 /// `base`'s stub generation can fail while another package's lazy data read
