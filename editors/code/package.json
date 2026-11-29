@@ -63,9 +63,21 @@
 					"scope": "window",
 					"type": "boolean"
 				},
+				"oak.diagnostics.enabled": {
+					"default": true,
+					"markdownDescription": "Report diagnostics for R files. Set to `false` to turn off all diagnostics, including experimental ones.",
+					"scope": "window",
+					"type": "boolean"
+				},
 				"oak.diagnostics.experimental.enabled": {
 					"default": false,
 					"markdownDescription": "Also report experimental diagnostics, such as ambiguous attach order or calls to uninstalled packages.",
+					"scope": "window",
+					"type": "boolean"
+				},
+				"oak.symbols.includeAssignmentsInBlocks": {
+					"default": false,
+					"markdownDescription": "Include non-function assignments inside calls and function bodies in document symbols. Function definitions are included regardless of this setting.",
 					"scope": "window",
 					"type": "boolean"
 				}

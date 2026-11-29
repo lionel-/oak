@@ -2,6 +2,7 @@ use zed_extension_api as zed;
 use zed_extension_api::LanguageServerId;
 use zed_extension_api::Worktree;
 use zed_extension_api::serde_json::Value;
+use zed_extension_api::serde_json::json;
 use zed_extension_api::settings::LspSettings;
 
 struct OakExtension;
@@ -48,12 +49,49 @@ impl zed::Extension for OakExtension {
         language_server_id: &LanguageServerId,
         worktree: &Worktree,
     ) -> zed::Result<Option<Value>> {
-        Ok(
-            LspSettings::for_worktree(language_server_id.as_ref(), worktree)
-                .ok()
-                .and_then(|settings| settings.settings),
-        )
+        let settings = LspSettings::for_worktree(language_server_id.as_ref(), worktree)
+            .ok()
+            .and_then(|settings| settings.settings);
+        Ok(workspace_configuration(settings))
     }
 }
 
 zed::register_extension!(OakExtension);
+
+/// Zed answers each `workspace/configuration` item by looking up its section
+/// as a literal key in this object. Oak requests section `oak`, so the user's
+/// `lsp.oak.settings` must be nested under `oak`. Users supply the section's
+/// contents, for example `{ "diagnostics": { "enabled": false } }`.
+fn workspace_configuration(settings: Option<Value>) -> Option<Value> {
+    settings.map(|settings| json!({ "oak": settings }))
+}
+
+#[cfg(test)]
+mod tests {
+    use zed_extension_api::serde_json::json;
+
+    use super::workspace_configuration;
+
+    #[test]
+    fn test_workspace_configuration_nests_settings_under_oak() {
+        // Keep this fixture consistent with the example in `docs/editor-zed.qmd`.
+        let settings = json!({
+            "sourceFetching": { "enabled": false },
+            "diagnostics": { "enabled": false },
+        });
+        assert_eq!(
+            workspace_configuration(Some(settings)),
+            Some(json!({
+                "oak": {
+                    "sourceFetching": { "enabled": false },
+                    "diagnostics": { "enabled": false },
+                },
+            }))
+        );
+    }
+
+    #[test]
+    fn test_workspace_configuration_without_settings() {
+        assert_eq!(workspace_configuration(None), None);
+    }
+}

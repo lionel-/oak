@@ -63,6 +63,27 @@ Zed starts the server when you open an R file. To check that it is running, open
 
 If the server fails to start, for example because Zed can't find `oak`, `oak` doesn't appear in that list. Zed reports the failure in the status bar instead, with a "Failed to run oak" message that shows the error when clicked. The language servers menu in the status bar also marks `oak` with an error, and its entry for `oak` has a "View Message" item.
 
+# Settings
+
+Put server settings under `lsp.oak.settings` as nested objects, without the `oak` prefix. Each dot in a setting's name separates levels of nesting. For example, to turn off source fetching and diagnostics:
+
+``` json
+{
+  "lsp": {
+    "oak": {
+      "settings": {
+        "sourceFetching": { "enabled": false },
+        "diagnostics": { "enabled": false }
+      }
+    }
+  }
+}
+```
+
+The available settings are `sourceFetching.enabled`, `diagnostics.enabled`, `diagnostics.experimental.enabled` and `symbols.includeAssignmentsInBlocks`. The [VS Code page](editor-vscode.qmd#settings) describes their behavior and defaults using their full names, such as `oak.sourceFetching.enabled`. Oak ignores literal dotted keys such as `"sourceFetching.enabled"` or `"oak.sourceFetching.enabled"` directly under `settings`.
+
+Zed builds the outline from Tree-sitter by default, so `symbols.includeAssignmentsInBlocks` does not affect it. To use language-server document symbols, add `"languages": { "R": { "document_symbols": "on" } }` to Zed's `settings.json`.
+
 # Package help
 
 Oak renders installed-package help and saved workspace Rd topics in separate R processes. Installed help is cached on disk. Workspace pages are cached in memory until the server exits. To use existing cached help without starting new renders, set `"env": { "OAK_HELP_RENDERING_ENABLED": "0" }` under `lsp.oak.binary` and restart the language server. Reading installed help still requires Oak to identify the build, normally through R library discovery.
@@ -71,4 +92,4 @@ Oak renders installed-package help and saved workspace Rd topics in separate R p
 
 Zed shows the server's stderr in the language server logs from the point the server has finished starting. Lines the server writes while starting, such as the R executable path, don't appear there. To change how much the server logs, set `OAK_LOG` through `lsp.oak.binary.env`, for example `"env": { "OAK_LOG": "trace" }`.
 
-After rebuilding `oak` or changing `lsp.oak` settings, focus an R file and run the command `editor: restart language server`, so Zed starts the new binary with the new settings. The command acts on the servers of the focused file, so running it from the language server logs does nothing. On Windows, Cargo can't replace `oak.exe` while the server is running, so focus an R file and run `editor: stop language server` before rebuilding.
+Changes to `lsp.oak.settings` take effect without a restart. After rebuilding `oak` or changing `lsp.oak.binary`, focus an R file and run the command `editor: restart language server`, so Zed starts the new binary with the new launch settings. The command acts on the servers of the focused file, so running it from the language server logs does nothing. On Windows, Cargo can't replace `oak.exe` while the server is running, so focus an R file and run `editor: stop language server` before rebuilding.

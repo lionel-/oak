@@ -28,6 +28,9 @@ struct Server {
     inbox: Vec<Value>,
     next_id: i32,
     ack_progress: bool,
+    /// Like Zed, the client looks up each `workspace/configuration` section
+    /// as a literal key in this object and returns `null` if the key is absent.
+    configuration: Value,
 }
 
 impl Server {
@@ -93,6 +96,7 @@ impl Server {
             inbox: Vec::new(),
             next_id: 0,
             ack_progress: true,
+            configuration: json!({}),
         }
     }
 
@@ -172,6 +176,21 @@ impl Server {
             },
             Some("window/workDoneProgress/create") if self.ack_progress => {
                 self.send(json!({ "jsonrpc":"2.0", "id":message["id"], "result":null }));
+            },
+            Some("workspace/configuration") => {
+                let result: Vec<Value> = message["params"]["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|item| {
+                        item["section"]
+                            .as_str()
+                            .and_then(|section| self.configuration.get(section))
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    })
+                    .collect();
+                self.send(json!({ "jsonrpc":"2.0", "id":message["id"], "result":result }));
             },
             Some("textDocument/publishDiagnostics") => {
                 self.diagnostics.push(message["params"].clone())
@@ -392,6 +411,48 @@ fn write_stub_r(r_home: &Path, started: &Path) {
         format!("@echo off\r\ntype nul > \"{}\"\r\n", started.display()),
     )
     .unwrap();
+}
+
+/// Setting `diagnostics.enabled` to `false` in the `oak` response to
+/// `workspace/configuration` clears published diagnostics.
+#[test]
+fn test_stdio_pulled_diagnostics_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    let r_home = tempfile::tempdir().unwrap();
+    let mut server = Server::start_without_r(dir.path(), r_home.path());
+    server.request(
+        "initialize",
+        json!({ "processId": null, "capabilities": {"workspace": {"configuration": true}} }),
+    );
+    server.send(json!({"jsonrpc":"2.0", "method":"initialized", "params":{}}));
+    let pull = |message: &Value| message["method"] == "workspace/configuration";
+    server.wait_message(Duration::from_secs(15), pull);
+
+    let uri = url::Url::from_file_path(dir.path().join("script.R"))
+        .unwrap()
+        .to_string();
+    server.send(
+        json!({"jsonrpc":"2.0", "method":"textDocument/didOpen", "params":{"textDocument":{
+            "uri":uri,"version":1,"languageId":"r","text":"1 }\n"
+        }}}),
+    );
+    assert_eq!(server.wait_for_diagnostics(&uri, 1).len(), 1);
+
+    // The server sends an empty diagnostic set only to clear published diagnostics.
+    // The initial nonempty set lets the test observe that notification.
+    // Zed's extension wraps the user's settings
+    // `{ "diagnostics": { "enabled": false } }` under `oak`.
+    server.configuration = json!({"oak": {"diagnostics": {"enabled": false}}});
+    server.send(json!({"jsonrpc":"2.0", "method":"workspace/didChangeConfiguration", "params":{"settings":null}}));
+    server.wait_message(Duration::from_secs(15), pull);
+    // A refresh can still publish diagnostics before the new setting takes
+    // effect. Wait for the empty set that clears them.
+    let cleared = server.wait_message(Duration::from_secs(15), |message| {
+        message["method"] == "textDocument/publishDiagnostics" &&
+            message["params"]["uri"] == uri &&
+            message["params"]["diagnostics"] == json!([])
+    });
+    assert_eq!(cleared["params"]["version"], 1);
 }
 
 /// Real-R stdio tests. Unix-only because the cache is isolated through

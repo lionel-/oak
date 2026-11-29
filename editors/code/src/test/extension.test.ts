@@ -9,6 +9,11 @@ interface ExtensionApi {
 	__private: { lsp: Lsp };
 }
 
+interface OakSection {
+	diagnostics: { enabled: boolean };
+	symbols: { includeAssignmentsInBlocks: boolean };
+}
+
 // The tests share one extension host and its settings. Each leaves
 // `oak.executablePath` unset so the next test uses the `PATH`.
 suite("Oak extension", () => {
@@ -73,6 +78,60 @@ suite("Oak extension", () => {
 				true,
 			);
 			await setExecutablePath(undefined);
+		}
+	});
+
+	test("answers the `oak` section with renamed settings at their defaults until set", async () => {
+		const config = vscode.workspace.getConfiguration("oak");
+		const sections = [
+			"diagnostics.enabled",
+			"symbols.includeAssignmentsInBlocks",
+		];
+		// The runner reuses its user data directory, so an interrupted run can
+		// leave values that override the defaults.
+		const previous = sections.map(
+			(section) => config.inspect<boolean>(section)?.globalValue,
+		);
+		try {
+			for (const section of sections) {
+				await config.update(
+					section,
+					undefined,
+					vscode.ConfigurationTarget.Global,
+				);
+			}
+			await setExecutablePath(fixture("fixture-server"));
+			assert.deepStrictEqual(await renamedSettings(), [true, false]);
+
+			await config.update(
+				"diagnostics.enabled",
+				false,
+				vscode.ConfigurationTarget.Global,
+			);
+			assert.deepStrictEqual(await renamedSettings(), [false, false]);
+		} finally {
+			for (const [i, section] of sections.entries()) {
+				await config.update(
+					section,
+					previous[i],
+					vscode.ConfigurationTarget.Global,
+				);
+			}
+			await setExecutablePath(undefined);
+		}
+
+		async function renamedSettings() {
+			const values = await lsp
+				.getClient()
+				?.sendRequest<[OakSection]>("test/configuration", {
+					items: [{ section: "oak" }],
+				});
+			assert.ok(values);
+			const [oak] = values;
+			return [
+				oak.diagnostics.enabled,
+				oak.symbols.includeAssignmentsInBlocks,
+			];
 		}
 	});
 

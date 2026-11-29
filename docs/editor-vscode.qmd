@@ -34,9 +34,15 @@ The extension doesn't run in untrusted workspaces because R can run project star
 
 - `oak.helpRendering.enabled` (unset by default): render help for hover, signature help and completion documentation. Oak caches installed-package help on disk and keeps rendered pages from saved workspace Rd files in memory until the server exits. Set it to `false` to read existing cached help without starting new renders. Reading installed help still requires Oak to identify the build, normally through R library discovery. The `OAK_HELP_RENDERING_ENABLED` environment variable overrides the setting.
 - `oak.sourceFetching.enabled` (default `true`): recover the R sources of installed packages. Oak reads source references kept by the installation when it can, and otherwise downloads package sources from CRAN and base R sources from GitHub. Set it to `false` to stay offline. The `OAK_SOURCE_FETCHING_ENABLED` environment variable overrides it.
+- `oak.diagnostics.enabled` (default `true`): report diagnostics for R files. Set it to `false` to turn off all diagnostics, including experimental ones.
 - `oak.diagnostics.experimental.enabled` (default `false`): also report experimental diagnostics.
+- `oak.symbols.includeAssignmentsInBlocks` (default `false`): include non-function assignments inside calls and function bodies in document symbols. Function definitions are included regardless of this setting.
 
-The server picks up changes to both settings without a restart.
+Changes to these settings take effect without a server restart, except for `oak.helpRendering.enabled`, which makes the extension restart the server. The Outline of an open file picks up a change to `oak.symbols.includeAssignmentsInBlocks` when you next edit or reopen the file.
+
+The server also accepts `positron.r.diagnostics.enabled` and `positron.r.diagnostics.enable` as aliases for `oak.diagnostics.enabled`, and `positron.r.symbols.includeAssignmentsInBlocks` as an alias for `oak.symbols.includeAssignmentsInBlocks`.
+
+VS Code returns values from `settings.json` even for keys the extension does not declare. If a `positron.r.*` alias has a boolean value there, it overrides the corresponding `oak.*` setting. If either diagnostics alias is `false`, diagnostics are disabled. Remove the alias keys to use the `oak.*` settings.
 
 # Checking that it runs
 

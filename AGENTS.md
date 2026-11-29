@@ -64,6 +64,8 @@ cargo build --release --target wasm32-wasip2 --package zed_oak
 
 To try Oak in Zed, install `editors/zed/` with "Install Dev Extension" in Zed's extensions view. Install Zed's R extension too, because it defines the `R` language. The Oak extension starts `oak language-server` from the `PATH`. To use another binary, set `lsp.oak.binary` to `{ "path": "<path to oak>", "arguments": ["language-server"] }` in Zed's settings: when a path is configured, Zed bypasses the extension's command, so the arguments are needed.
 
+Server settings go under `lsp.oak.settings` as nested objects, for example `{ "diagnostics": { "enabled": false } }` for `oak.diagnostics.enabled`. The extension returns them nested under `oak`, the section the server requests through `workspace/configuration`.
+
 Set `OAK_HELP_RENDERING_ENABLED=0` through `lsp.oak.binary.env` to disable help renders without disabling cache reads or package discovery.
 
 ### Writing Tests
