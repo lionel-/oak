@@ -52,6 +52,15 @@ use crate::main_loop::CoreSender;
 /// otherwise block the single `oak-env` thread and all queued resolutions.
 pub(crate) const RESOLUTION_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Paths relative to an environment directory. Changes can affect R startup
+/// there, but these files do not discover new environment directories.
+pub(crate) const ENVIRONMENT_REFRESH_PATHS: &[&str] = &[
+    "renv/activate.R",
+    "renv/settings.json",
+    "rproject.toml",
+    "rv/scripts/activate.R",
+];
+
 /// Writes the subprocess's `.libPaths()` to the file named by the first trailing
 /// argument, one UTF-8 path per line.
 ///
@@ -404,25 +413,23 @@ impl EnvironmentScheduler {
         self.request(db, added, pool, core_tx);
     }
 
-    /// Request one run per live workspace environment whose directory contains
-    /// a `.Rprofile` or `.Renviron` path in the watcher batch.
+    /// Request one run per live workspace environment with a startup file
+    /// or project activation/configuration file in the watcher batch.
     ///
     /// Directories without a live environment must first be discovered by a
     /// workspace scan, then added through [`Self::reconcile()`].
-    pub(crate) fn rerun_for_sentinels(
+    pub(crate) fn rerun_for_watched_paths(
         &mut self,
         db: &mut OakDatabase,
         paths: &[FilePath],
         pool: &IoPool,
         core_tx: &CoreSender,
     ) {
-        let sentinel_dirs: Vec<&Utf8Path> = paths
+        let refresh_dirs: Vec<&Utf8Path> = paths
             .iter()
-            .filter_map(|path| path.as_path())
-            .filter(|path| path.file_name().is_some_and(is_environment_sentinel))
-            .filter_map(|path| path.parent())
+            .filter_map(|path| environment_refresh_dir(path.as_path()?))
             .collect();
-        if sentinel_dirs.is_empty() {
+        if refresh_dirs.is_empty() {
             return;
         }
 
@@ -436,7 +443,7 @@ impl EnvironmentScheduler {
                     .dir(db)
                     .as_ref()
                     .and_then(|dir| dir.as_path())
-                    .is_some_and(|dir| sentinel_dirs.contains(&dir))
+                    .is_some_and(|dir| refresh_dirs.contains(&dir))
             })
             .collect();
         self.request(db, environments, pool, core_tx);
@@ -585,6 +592,21 @@ impl EnvironmentScheduler {
     pub(crate) fn has_pending(&self) -> bool {
         !self.jobs.is_empty()
     }
+}
+
+fn environment_refresh_dir(path: &Utf8Path) -> Option<&Utf8Path> {
+    if path.file_name().is_some_and(is_environment_sentinel) {
+        return path.parent();
+    }
+    ENVIRONMENT_REFRESH_PATHS.iter().find_map(|relative| {
+        relative.rsplit('/').try_fold(path, |path, component| {
+            if path.file_name()?.eq_ignore_ascii_case(component) {
+                path.parent()
+            } else {
+                None
+            }
+        })
+    })
 }
 
 /// Inspect the error chain so resolver context does not hide `TimeoutError`.

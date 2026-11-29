@@ -47,6 +47,7 @@ use super::utils::did_change_workspace_folders;
 use super::utils::did_open;
 use super::utils::find_r;
 use super::utils::initialize;
+use super::utils::initialize_without_configuration;
 use super::utils::initialized;
 use super::utils::test_client;
 use super::utils::DescriptionWriter;
@@ -320,6 +321,80 @@ async fn test_sentinel_edit_reruns_its_environment_and_keeps_libraries_until_res
     assert_eq!(resolver.call_count(&directory(&sub)), 2);
     assert_eq!(library_paths(&state), vec![path(&root_lib), path(&new_lib)]);
     assert!(!is_pending(&state, sub_environment));
+}
+
+#[tokio::test]
+async fn test_project_activation_and_settings_watchers_refresh_owning_environment() {
+    let _aux = init_aux_for_test();
+    let workspace = tempfile::tempdir().unwrap();
+    let sub = workspace.path().join("sub");
+    fs::create_dir_all(sub.join("renv")).unwrap();
+    fs::create_dir_all(sub.join("rv/scripts")).unwrap();
+    fs::write(sub.join(".Rprofile"), "").unwrap();
+    let files = [
+        "renv/activate.R",
+        "renv/settings.json",
+        "rproject.toml",
+        "rv/scripts/activate.R",
+    ];
+    for file in files {
+        fs::write(sub.join(file), "").unwrap();
+    }
+    let resolver = Arc::new(TestEnvironmentResolver::new([
+        (EnvironmentRequest::Default, TestBehavior::Success(vec![])),
+        (directory(workspace.path()), TestBehavior::Success(vec![])),
+        (directory(&sub), TestBehavior::Success(vec![])),
+    ]));
+    let client = TestClient::new(&[]).await;
+    let mut state = GlobalState::from_parts(
+        TestHandlers,
+        client.client(),
+        WorldState::new(unresolved_database()),
+        lsp_state(Some(resolver.clone())),
+    );
+    let (event, _response_rx) = initialize_without_configuration(workspace.path(), None);
+    state.handle_event_to_quiescence(event).await;
+    state.handle_event_to_quiescence(initialized()).await;
+
+    let requests = client.request_params();
+    let (_, params) = requests
+        .into_iter()
+        .find(|(method, _)| method == "client/registerCapability")
+        .unwrap();
+    let params: RegistrationParams = serde_json::from_value(params).unwrap();
+    let registration = params
+        .registrations
+        .into_iter()
+        .find(|registration| registration.method == "workspace/didChangeWatchedFiles")
+        .unwrap();
+    let options: DidChangeWatchedFilesRegistrationOptions =
+        serde_json::from_value(registration.register_options.unwrap()).unwrap();
+    for (index, file) in files.into_iter().enumerate() {
+        assert!(options
+            .watchers
+            .iter()
+            .any(|watcher| { watcher.glob_pattern == GlobPattern::String(format!("**/{file}")) }));
+        state
+            .handle_event_to_quiescence(sentinel_changed(&[&sub.join(file)]))
+            .await;
+        assert_eq!(resolver.call_count(&directory(&sub)), index + 2);
+    }
+
+    // A matching file outside a discovered environment and an unrelated
+    // script inside one must not re-run any environment.
+    fs::create_dir_all(sub.join("other/renv")).unwrap();
+    fs::write(sub.join("other/renv/settings.json"), "{}").unwrap();
+    state
+        .handle_event_to_quiescence(sentinel_changed(&[
+            &sub.join("other/renv/settings.json"),
+            &sub.join("activate.R"),
+        ]))
+        .await;
+    assert_eq!(resolver.call_count(&directory(&sub)), 5);
+    assert_eq!(resolver.call_count(&directory(workspace.path())), 1);
+    assert_eq!(resolver.call_count(&EnvironmentRequest::Default), 1);
+    let db = state.world().db();
+    assert_eq!(db.workspace_environments().environments(db).len(), 2);
 }
 
 /// Two edits while a job runs lead to exactly one more run, and the result of

@@ -70,6 +70,7 @@ use crate::config::GLOBAL_SETTINGS;
 use crate::config::LEGACY_R_DIAGNOSTICS_ENABLE_SETTING;
 use crate::config::OAK_SOURCE_FETCHING_ENABLED_ENV_VAR;
 use crate::content_changes::apply_content_changes;
+use crate::environments::ENVIRONMENT_REFRESH_PATHS;
 use crate::handlers::Handlers;
 use crate::main_loop::dispatch_scan_requests;
 use crate::main_loop::CoreSender;
@@ -240,6 +241,14 @@ pub(crate) async fn handle_initialized(
             kind: None,
         },
     ];
+    watchers.extend(
+        ENVIRONMENT_REFRESH_PATHS
+            .iter()
+            .map(|path| FileSystemWatcher {
+                glob_pattern: GlobPattern::String(format!("**/{path}")),
+                kind: None,
+            }),
+    );
     if lsp_state.oak_scheduler.indexes_workspace_rd() {
         watchers.extend(RD_WATCHER_GLOBS.iter().map(|glob| FileSystemWatcher {
             glob_pattern: GlobPattern::String(glob.to_string()),
@@ -714,10 +723,9 @@ pub(crate) fn did_change_watched_files(
         .filter_map(|change| change.uri.to_document_path().log_err())
         .collect();
 
-    // Request resolution from watcher paths, not scan completions.
-    // `apply_watcher_events()` can skip scans when a sentinel edit leaves
-    // environment discovery unchanged.
-    lsp_state.environment_scheduler.rerun_for_sentinels(
+    // Request resolution from watcher paths, not scan completions. A startup
+    // or activation file edit can affect libraries without changing discovery.
+    lsp_state.environment_scheduler.rerun_for_watched_paths(
         state.db_mut(),
         &paths,
         &lsp_state.environment_pool,
