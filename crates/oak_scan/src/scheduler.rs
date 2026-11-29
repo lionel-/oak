@@ -424,10 +424,10 @@ impl ScanScheduler {
     /// is reconciled against the disk when it applies, which also absorbs
     /// events that are coalesced, duplicated, or out of date by then.
     ///
-    /// `DESCRIPTION`, `.Rprofile`, and `.Renviron` paths rescan every
-    /// containing root, including when they are open in the editor. Sentinel
-    /// events that leave an idle root's `environment_dirs()` accurate are
-    /// skipped (see `is_environment_dir_current()`). Idle roots return a
+    /// `DESCRIPTION`, `NAMESPACE`, `.Rprofile`, and `.Renviron` paths rescan
+    /// every containing root, including when they are open in the editor.
+    /// Sentinel events that leave an idle root's `environment_dirs()` accurate
+    /// are skipped (see `is_environment_dir_current()`). Idle roots return a
     /// [`ScanRequest`]. Roots with an in-flight scan queue a rescan for
     /// `apply_scan_completed()` to start.
     ///
@@ -770,11 +770,13 @@ fn library_of_entry(libraries: &[(Utf8PathBuf, Root)], path: &FilePath) -> Optio
         .map(|(_, library)| *library)
 }
 
-/// These files affect package or environment discovery, which the single-file
-/// watcher path cannot recompute.
+/// These files affect package or environment discovery, or a package's
+/// `namespace_revision`, which the single-file watcher path cannot recompute.
+/// Only a package scan reads `NAMESPACE`'s revision.
 fn triggers_rescan(path: &Utf8Path) -> bool {
-    path.file_name()
-        .is_some_and(|name| name == "DESCRIPTION" || is_environment_sentinel(name))
+    path.file_name().is_some_and(|name| {
+        name == "DESCRIPTION" || name == "NAMESPACE" || is_environment_sentinel(name)
+    })
 }
 
 /// Apply one watched R-file path against the disk, unless a containing root is

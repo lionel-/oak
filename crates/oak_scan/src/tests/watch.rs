@@ -491,6 +491,27 @@ fn test_apply_watcher_events_routes_description_to_rescan() {
 }
 
 #[test]
+fn test_apply_watcher_events_namespace_edit_refreshes_namespace_revision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let namespace = tmp.path().join("pkg/NAMESPACE");
+    write_package(&tmp.path().join("pkg"), "pkg", &[("a.R", "f <- 1\n")]);
+    fs::write(&namespace, "").unwrap();
+    set_file_mtime(&namespace, FileTime::from_unix_time(1_000_000, 0)).unwrap();
+    let mut db = OakDatabase::new();
+    set_workspace_paths(&mut db, &[tmp.path().to_path_buf()]);
+
+    let root = db.workspace_roots().roots(&db)[0];
+    let before = root.packages(&db)[0].namespace_revision(&db);
+
+    fs::write(&namespace, "export(f)\n").unwrap();
+    set_file_mtime(&namespace, FileTime::from_unix_time(2_000_000, 0)).unwrap();
+    apply_watcher_events(&mut db, vec![watched_path(&namespace)]);
+
+    let after = root.packages(&db)[0].namespace_revision(&db);
+    assert_ne!(after, before);
+}
+
+#[test]
 fn test_apply_watcher_events_dedupes_descriptions_per_root() {
     // Two DESCRIPTION events under the same root: rescan_workspace_root
     // should fire once. We can't observe the call count directly, but

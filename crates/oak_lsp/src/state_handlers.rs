@@ -225,15 +225,15 @@ pub(crate) async fn handle_initialized(
 
     // The contents of editor-owned R files come from `textDocument/did*`. Their
     // disk events still register files that exist on disk, but never remove
-    // them while open. `DESCRIPTION` and environment sentinels trigger rescans
-    // even when open in the editor.
+    // them while open. `DESCRIPTION`, `NAMESPACE` and environment sentinels
+    // trigger rescans even when open in the editor.
     let mut watchers = vec![
         FileSystemWatcher {
             glob_pattern: GlobPattern::String("**/*.{R,r}".to_string()),
             kind: None,
         },
         FileSystemWatcher {
-            glob_pattern: GlobPattern::String("**/DESCRIPTION".to_string()),
+            glob_pattern: GlobPattern::String("**/{DESCRIPTION,NAMESPACE}".to_string()),
             kind: None,
         },
         FileSystemWatcher {
