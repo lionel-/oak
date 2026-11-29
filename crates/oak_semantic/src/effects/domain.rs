@@ -11,6 +11,7 @@ use oak_core::syntax_ext::RIdentifierExt;
 use crate::effects::argument_name;
 use crate::effects::BoundArguments;
 use crate::effects::Formals;
+use crate::effects::MatchKind;
 
 /// Value categories accepted by selected function arguments, used for
 /// completion candidates and package fetch hints. Domains describe accepted
@@ -77,17 +78,12 @@ impl ArgumentDomains {
             .iter()
             .filter_map(|argument| {
                 let Domain::Package { .. } = argument.domain;
-                match bound.get(argument.name)? {
+                let (value, kind) = bound.get_with_kind(argument.name)?;
+                match value {
                     AnyRExpression::AnyRValue(AnyRValue::RStringValue(string)) => {
                         // Partial matching and forwarding cannot replace an
                         // exact named binding in a successful call.
-                        if exact_strings_only &&
-                            !args.iter().flatten().any(|item| {
-                                argument_name(&item).as_deref() == Some(argument.name) &&
-                                    item.value()
-                                        .is_some_and(|value| value.syntax() == string.syntax())
-                            })
-                        {
+                        if exact_strings_only && kind != MatchKind::ExactName {
                             return None;
                         }
                         decode_string(&string.syntax().text_trimmed().to_string())

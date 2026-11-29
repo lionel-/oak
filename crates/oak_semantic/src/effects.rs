@@ -441,12 +441,24 @@ impl<'a> CallContext<'a> {
 /// later formals match only by exact name, as in R.
 pub type Formals = &'static [&'static str];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatchKind {
+    ExactName,
+    Positional,
+}
+
+#[derive(Clone, Copy)]
+struct FormalMatch {
+    index: usize,
+    kind: MatchKind,
+}
+
 /// A call's arguments indexed by the formals they match.
 pub struct BoundArguments {
     formals: Formals,
     /// One entry per call argument, in call order: the formal it matched and its
     /// value expression.
-    bound: Vec<(Option<usize>, Option<AnyRExpression>)>,
+    bound: Vec<(Option<FormalMatch>, Option<AnyRExpression>)>,
 }
 
 impl BoundArguments {
@@ -470,19 +482,27 @@ impl BoundArguments {
     /// The expression bound to `formal`. Returns `None` when the call uses the
     /// default or the handler did not declare the formal.
     pub fn get(&self, formal: &str) -> Option<&AnyRExpression> {
+        self.get_with_kind(formal).map(|(value, _)| value)
+    }
+
+    /// The expression and how it matched, if an expression was supplied.
+    fn get_with_kind(&self, formal: &str) -> Option<(&AnyRExpression, MatchKind)> {
         let formal_idx = self.formals.iter().position(|name| *name == formal)?;
-        self.bound
+        let (matched, value) = self
+            .bound
             .iter()
-            .find(|(matched_idx, _)| *matched_idx == Some(formal_idx))?
-            .1
-            .as_ref()
+            .find(|(matched, _)| matched.is_some_and(|matched| matched.index == formal_idx))?;
+        Some((value.as_ref()?, matched.as_ref()?.kind))
     }
 
     /// Returns each call argument's matched formal and expression in call order.
     pub fn arguments(&self) -> impl Iterator<Item = (Option<&str>, Option<&AnyRExpression>)> + '_ {
-        self.bound
-            .iter()
-            .map(|(matched_idx, value)| (matched_idx.map(|idx| self.formals[idx]), value.as_ref()))
+        self.bound.iter().map(|(matched, value)| {
+            (
+                matched.map(|matched| self.formals[matched.index]),
+                value.as_ref(),
+            )
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -496,15 +516,15 @@ impl BoundArguments {
 /// Exact named matches take priority over positional matches. Unnamed arguments
 /// fill remaining slots in signature order, stopping at `"..."`.
 ///
-/// Each result entry is a formal index or `None` for an unmatched argument,
+/// Each result entry is a formal match or `None` for an unmatched argument,
 /// including arguments belonging to `...`. Unmatched names may repeat.
 /// The entire result is `None` if multiple named arguments match the same
 /// declared formal or the call has no argument list.
-fn match_arguments(call: &RCall, formals: Formals) -> Option<Vec<Option<usize>>> {
+fn match_arguments(call: &RCall, formals: Formals) -> Option<Vec<Option<FormalMatch>>> {
     let items = call.arguments().ok()?.items();
 
     let arg_count = items.iter().count();
-    let mut matched: Vec<Option<usize>> = vec![None; arg_count];
+    let mut matched: Vec<Option<FormalMatch>> = vec![None; arg_count];
     let mut consumed = vec![false; formals.len()];
 
     for (i, item) in items.iter().enumerate() {
@@ -519,7 +539,10 @@ fn match_arguments(call: &RCall, formals: Formals) -> Option<Vec<Option<usize>>>
             return None;
         }
         consumed[formal_idx] = true;
-        matched[i] = Some(formal_idx);
+        matched[i] = Some(FormalMatch {
+            index: formal_idx,
+            kind: MatchKind::ExactName,
+        });
     }
 
     // Unnamed arguments cannot have a named match, so `matched[i]` needs no check.
@@ -540,7 +563,10 @@ fn match_arguments(call: &RCall, formals: Formals) -> Option<Vec<Option<usize>>>
             continue;
         };
         consumed[formal_idx] = true;
-        matched[i] = Some(formal_idx);
+        matched[i] = Some(FormalMatch {
+            index: formal_idx,
+            kind: MatchKind::Positional,
+        });
         next_slot += 1;
     }
 
@@ -808,5 +834,62 @@ pub fn resolve_quoted_symbol_or_string(value: &AnyRExpression) -> Option<String>
             Some(s.inner_string_text().ok()?.to_string())
         },
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aether_parser::parse;
+    use aether_parser::RParserOptions;
+    use aether_syntax::RCall;
+    use biome_rowan::AstNode;
+
+    use super::BoundArguments;
+    use super::MatchKind;
+
+    fn call(source: &str) -> RCall {
+        let parsed = parse(source, RParserOptions::default());
+        assert!(!parsed.has_errors());
+        parsed
+            .tree()
+            .syntax()
+            .descendants()
+            .find_map(RCall::cast)
+            .unwrap()
+    }
+
+    #[test]
+    fn bound_arguments_preserve_match_kind_and_existing_views() {
+        let call = call("f(second = 2, 1, unused = 3, tail = 4, ... = 5)");
+        let bound = BoundArguments::new(&call, &["first", "second", "...", "tail"]).unwrap();
+        assert_eq!(
+            bound.get_with_kind("first").unwrap().1,
+            MatchKind::Positional
+        );
+        assert_eq!(
+            bound.get_with_kind("second").unwrap().1,
+            MatchKind::ExactName
+        );
+        assert_eq!(bound.get_with_kind("tail").unwrap().1, MatchKind::ExactName);
+        assert!(bound.get("...").is_none());
+        assert!(bound.get("missing").is_none());
+        assert_eq!(bound.len(), 5);
+        assert_eq!(
+            bound.arguments().map(|(name, _)| name).collect::<Vec<_>>(),
+            vec![Some("second"), Some("first"), None, Some("tail"), None]
+        );
+    }
+
+    #[test]
+    fn bound_arguments_keep_missing_and_duplicate_behavior() {
+        let missing = call("f(first = , 2)");
+        let bound = BoundArguments::new(&missing, &["first", "second"]).unwrap();
+        assert!(bound.get_with_kind("first").is_none());
+        assert_eq!(
+            bound.get_with_kind("second").unwrap().1,
+            MatchKind::Positional
+        );
+        let duplicate = call("f(first = 1, first = 2)");
+        assert!(BoundArguments::new(&duplicate, &["first"]).is_none());
     }
 }
