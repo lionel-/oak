@@ -26,6 +26,7 @@ use oak_db::DbInputs;
 use oak_db::Environment;
 use oak_db::EnvironmentFailure;
 use oak_db::EnvironmentStatus;
+use oak_db::FactChange;
 use oak_db::Root;
 use oak_db::RootKind;
 use salsa::Setter;
@@ -282,7 +283,7 @@ impl LibraryHomes {
             }
         }
         for package in changed {
-            invalidate_package_facts(db, package);
+            invalidate_package_facts(db, package, FactChange::LibraryContext);
         }
     }
 }

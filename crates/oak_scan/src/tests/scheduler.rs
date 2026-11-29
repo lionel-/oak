@@ -15,12 +15,18 @@ use std::path::PathBuf;
 use std::slice;
 
 use aether_path::FilePath;
+use filetime::set_file_mtime;
+use filetime::FileTime;
 use oak_db::DbInputs;
+use oak_db::File;
 use oak_db::OakDatabase;
+use oak_db::Package;
 use oak_db::Root;
+use oak_db::SidecarFact;
 use oak_db::SourceDb;
 use oak_package_metadata::tests::mark_installed;
 
+use crate::inputs::SuppliedFacts;
 use crate::library::list_library;
 use crate::library::set_installed_packages;
 use crate::scheduler::drain_scheduler;
@@ -1607,6 +1613,58 @@ fn test_library_entry_events_inside_workspace_also_update_workspace() {
     assert_eq!(workspace.scripts(&db), &vec![helper_file]);
 }
 
+/// Give an installed package a lazy-data index and an `exportPattern()`
+/// directive, so the library listing observes both.
+fn write_lazy_data_and_export_pattern(pkg_dir: &Path) {
+    fs::create_dir_all(pkg_dir.join("data")).unwrap();
+    fs::write(pkg_dir.join("data/Rdata.rds"), "").unwrap();
+    fs::write(pkg_dir.join("NAMESPACE"), "exportPattern(\"^[a-z]\")\n").unwrap();
+}
+
+/// Supply facts for an install written by
+/// [`write_lazy_data_and_export_pattern()`], and return its stub.
+fn seed_install_facts(db: &mut OakDatabase, pkg: Package, stubs: &Path) -> File {
+    assert!(pkg.has_lazy_data_index(db));
+    assert!(pkg.scanned_has_export_patterns(db));
+    db.set_package_facts(pkg, SuppliedFacts {
+        generated: Some(stubs),
+        lazy_data: Some(vec![String::from("obj")]),
+        export_names: Some(vec![String::from("f")]),
+    });
+    let [stub] = pkg.files(db)[..] else {
+        panic!("expected one stub");
+    };
+    stub
+}
+
+/// Apply workspace adoption before the nested library's next rescan, so both
+/// roots still hold the same [`Package`].
+fn adopt_installed_package(
+    db: &mut OakDatabase,
+    scheduler: &mut ScanScheduler,
+    workspace_dir: &Path,
+    pkg_dir: &Path,
+) {
+    fs::remove_dir_all(pkg_dir.join("Meta")).unwrap();
+    write_package(pkg_dir, "pkg", &[("a.R", "a <- 1\n")]);
+    let rprofile = workspace_dir.join(".Rprofile");
+    fs::write(&rprofile, "").unwrap();
+    let requests = scheduler.apply_watcher_events(db, vec![watched_path(&rprofile)]);
+    drain_scheduler(db, scheduler, requests);
+}
+
+fn assert_install_facts_cleared(db: &OakDatabase, pkg: Package, stub: File, generation: u64) {
+    assert_eq!(pkg.index_revision(db), None);
+    assert!(!pkg.has_lazy_data_index(db));
+    assert!(!pkg.scanned_has_export_patterns(db));
+    assert_eq!(pkg.facts_generation(db), generation + 1);
+    assert_eq!(pkg.facts_revision(db), None);
+    assert_eq!(stub.package(db), None);
+    for fact in SidecarFact::ALL {
+        assert!(!fact.is_stored(db, pkg));
+    }
+}
+
 #[test]
 fn test_installed_package_replaced_by_source_keeps_workspace_files() {
     // The workspace rescan applies first and adopts the library's `Package`,
@@ -1615,6 +1673,9 @@ fn test_installed_package_replaced_by_source_keeps_workspace_files() {
     let lib = workspace_dir.path().join("lib");
     let pkg_dir = lib.join("pkg");
     write_installed_package(&lib, "pkg");
+    write_lazy_data_and_export_pattern(&pkg_dir);
+    let stubs = tempfile::tempdir().unwrap();
+    fs::write(stubs.path().join("stubs.R"), "stub <- 1\n").unwrap();
     let mut db = OakDatabase::new();
     db.set_library_paths(slice::from_ref(&lib));
     let library = db.library_roots().roots(&db)[0];
@@ -1624,23 +1685,32 @@ fn test_installed_package_replaced_by_source_keeps_workspace_files() {
         .to_path_buf()]);
     let workspace = roots[0];
     assert!(workspace.packages(&db).is_empty());
+    let installed = library.packages(&db)[0];
+    let stub = seed_install_facts(&mut db, installed, stubs.path());
+    let generation = installed.facts_generation(&db);
 
-    fs::remove_dir_all(pkg_dir.join("Meta")).unwrap();
-    write_package(&pkg_dir, "pkg", &[("a.R", "a <- 1\n")]);
-    let rprofile = workspace_dir.path().join(".Rprofile");
-    fs::write(&rprofile, "").unwrap();
-    let requests = scheduler.apply_watcher_events(&mut db, vec![watched_path(&rprofile)]);
-    drain_scheduler(&mut db, &mut scheduler, requests);
+    adopt_installed_package(&mut db, &mut scheduler, workspace_dir.path(), &pkg_dir);
     let pkg = workspace.packages(&db)[0];
+    assert_eq!(pkg, installed);
     assert_eq!(library.packages(&db), &vec![pkg]);
     let files = pkg.files(&db).to_vec();
     assert_eq!(files.len(), 1);
+    assert_ne!(files[0], stub);
+    assert_install_facts_cleared(&db, pkg, stub, generation);
+
+    let before = salsa::plumbing::current_revision(&db);
+    let description = watched_path(&pkg_dir.join("DESCRIPTION"));
+    let requests = scheduler.apply_watcher_events(&mut db, vec![description]);
+    assert_eq!(requests.len(), 1);
+    drain_scheduler(&mut db, &mut scheduler, requests);
+    assert_eq!(salsa::plumbing::current_revision(&db), before);
 
     set_installed_packages(&mut db, library, list_library(&lib));
 
     assert!(library.packages(&db).is_empty());
     assert_eq!(pkg.files(&db), files.as_slice());
     assert_eq!(files[0].package(&db), Some(pkg));
+    assert_eq!(pkg.facts_generation(&db), generation + 1);
 }
 
 #[test]
@@ -1651,6 +1721,9 @@ fn test_evicted_library_keeps_workspace_adopted_package_files() {
     let lib = workspace_dir.path().join("lib");
     let pkg_dir = lib.join("pkg");
     write_installed_package(&lib, "pkg");
+    write_lazy_data_and_export_pattern(&pkg_dir);
+    let stubs = tempfile::tempdir().unwrap();
+    fs::write(stubs.path().join("stubs.R"), "stub <- 1\n").unwrap();
     let mut db = OakDatabase::new();
     db.set_library_paths(slice::from_ref(&lib));
     let library = db.library_roots().roots(&db)[0];
@@ -1659,17 +1732,17 @@ fn test_evicted_library_keeps_workspace_adopted_package_files() {
         .path()
         .to_path_buf()]);
     let workspace = roots[0];
+    let installed = library.packages(&db)[0];
+    let stub = seed_install_facts(&mut db, installed, stubs.path());
+    let generation = installed.facts_generation(&db);
 
-    fs::remove_dir_all(pkg_dir.join("Meta")).unwrap();
-    write_package(&pkg_dir, "pkg", &[("a.R", "a <- 1\n")]);
-    let rprofile = workspace_dir.path().join(".Rprofile");
-    fs::write(&rprofile, "").unwrap();
-    let requests = scheduler.apply_watcher_events(&mut db, vec![watched_path(&rprofile)]);
-    drain_scheduler(&mut db, &mut scheduler, requests);
+    adopt_installed_package(&mut db, &mut scheduler, workspace_dir.path(), &pkg_dir);
     let pkg = workspace.packages(&db)[0];
+    assert_eq!(pkg, installed);
     assert_eq!(library.packages(&db), &vec![pkg]);
     let files = pkg.files(&db).to_vec();
     assert_eq!(files.len(), 1);
+    assert_install_facts_cleared(&db, pkg, stub, generation);
 
     db.set_library_paths(&[]);
 
@@ -1677,6 +1750,59 @@ fn test_evicted_library_keeps_workspace_adopted_package_files() {
     assert!(library.packages(&db).is_empty());
     assert_eq!(pkg.files(&db), files.as_slice());
     assert_eq!(files[0].package(&db), Some(pkg));
+}
+
+#[test]
+fn test_workspace_adopted_package_data_keeps_unknown_names_incomplete() {
+    // During the overlap the library still holds the adopted package, but
+    // the observation cleared its installed lazy-data index. The source
+    // `data/` directory must keep the gate closed until and after the
+    // library drops it.
+    let workspace_dir = tempfile::tempdir().unwrap();
+    let lib = workspace_dir.path().join("lib");
+    let pkg_dir = lib.join("pkg");
+    write_installed_package(&lib, "base");
+    write_installed_package(&lib, "pkg");
+    fs::create_dir_all(pkg_dir.join("data")).unwrap();
+    fs::write(pkg_dir.join("data/Rdata.rds"), "").unwrap();
+    fs::write(pkg_dir.join("NAMESPACE"), "export(f)\n").unwrap();
+    let script = workspace_dir.path().join("script.R");
+    fs::write(&script, "library(pkg)\n").unwrap();
+    let mut db = OakDatabase::new();
+    db.set_library_paths(slice::from_ref(&lib));
+    let library = db.library_roots().roots(&db)[0];
+    let mut scheduler = ScanScheduler::new();
+    let roots = scan_workspace(&mut db, &mut scheduler, &[workspace_dir
+        .path()
+        .to_path_buf()]);
+    let workspace = roots[0];
+    let base = default_package(&db, "base").unwrap();
+    base.set_export_names(&mut db, Some(vec![String::from("library")]));
+    let installed = default_package(&db, "pkg").unwrap();
+    assert!(installed.has_lazy_data_index(&db));
+    let file = db.file_by_path(&watched_path(&script)).unwrap();
+    let complete = |db: &OakDatabase| {
+        file.unknown_names_complete(db, |_, _, _: &str| panic!("Unexpected NAMESPACE failure"))
+    };
+    assert!(!complete(&db));
+
+    adopt_installed_package(&mut db, &mut scheduler, workspace_dir.path(), &pkg_dir);
+    assert_eq!(workspace.packages(&db), &vec![installed]);
+    assert!(library.packages(&db).contains(&installed));
+    assert!(installed.is_installed(&db));
+    assert_eq!(installed.index_revision(&db), None);
+    assert!(!installed.has_lazy_data_index(&db));
+    assert!(!complete(&db));
+
+    // The drop also invalidates `base`'s exports, which would close the gate
+    // on its own. Restore them so only `data/` keeps it closed.
+    set_installed_packages(&mut db, library, list_library(&lib));
+    assert!(!library.packages(&db).contains(&installed));
+    base.set_export_names(&mut db, Some(vec![String::from("library")]));
+    assert!(!complete(&db));
+
+    fs::remove_dir_all(pkg_dir.join("data")).unwrap();
+    assert!(complete(&db));
 }
 
 #[test]
@@ -1715,6 +1841,36 @@ fn test_workspace_adoption_resets_sources_revision() {
 }
 
 #[test]
+fn test_workspace_metadata_edit_keeps_facts_generation() {
+    // A workspace package has no installed metadata, so its `DESCRIPTION` and
+    // `NAMESPACE` edits are not a `FactChange`.
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg_dir = tmp.path().join("pkg");
+    write_package(&pkg_dir, "pkg", &[("a.R", "a <- 1\n")]);
+    fs::write(pkg_dir.join("NAMESPACE"), "export(a)\n").unwrap();
+    let mut db = OakDatabase::new();
+    let mut scheduler = ScanScheduler::new();
+    scan_workspace(&mut db, &mut scheduler, &[tmp.path().to_path_buf()]);
+    let pkg = default_package(&db, "pkg").unwrap();
+    let generation = pkg.facts_generation(&db);
+    let description_revision = pkg.description_revision(&db);
+    let namespace_revision = pkg.namespace_revision(&db);
+
+    for file in ["DESCRIPTION", "NAMESPACE"] {
+        set_file_mtime(pkg_dir.join(file), FileTime::from_unix_time(1_000, 0)).unwrap();
+    }
+    let description = watched_path(&pkg_dir.join("DESCRIPTION"));
+    let requests = scheduler.apply_watcher_events(&mut db, vec![description]);
+    assert_eq!(requests.len(), 1);
+    drain_scheduler(&mut db, &mut scheduler, requests);
+
+    assert_eq!(default_package(&db, "pkg"), Some(pkg));
+    assert_ne!(pkg.description_revision(&db), description_revision);
+    assert_ne!(pkg.namespace_revision(&db), namespace_revision);
+    assert_eq!(pkg.facts_generation(&db), generation);
+}
+
+#[test]
 fn test_source_package_that_becomes_installed_drops_workspace_files() {
     // Installing doesn't touch `DESCRIPTION`, so its revision is unchanged
     // when the library rescan adopts the workspace's `Package`.
@@ -1734,6 +1890,7 @@ fn test_source_package_that_becomes_installed_drops_workspace_files() {
     let files = pkg.files(&db).to_vec();
     assert_eq!(files.len(), 1);
     assert!(library.packages(&db).is_empty());
+    let generation = pkg.facts_generation(&db);
 
     mark_installed(&pkg_dir);
     set_installed_packages(&mut db, library, list_library(&lib));
@@ -1741,6 +1898,71 @@ fn test_source_package_that_becomes_installed_drops_workspace_files() {
     assert_eq!(library.packages(&db), &vec![pkg]);
     assert!(pkg.files(&db).is_empty());
     assert_eq!(files[0].package(&db), None);
+    assert_eq!(pkg.facts_generation(&db), generation + 1);
+}
+
+#[test]
+fn test_reinstall_after_removal_of_package_still_listed_by_workspace_resets_facts() {
+    // Library entry events don't rescan the workspace, so after an in-place
+    // install the workspace still lists the installed `Package` without
+    // having adopted it. Removing the install must still tear it down, or a
+    // reinstall at the same `DESCRIPTION` mtime would revive its old facts.
+    let workspace_dir = tempfile::tempdir().unwrap();
+    let lib = workspace_dir.path().join("lib");
+    let pkg_dir = lib.join("pkg");
+    let install = || {
+        write_package(&pkg_dir, "pkg", &[]);
+        mark_installed(&pkg_dir);
+        fs::create_dir_all(pkg_dir.join("data")).unwrap();
+        fs::write(pkg_dir.join("data/Rdata.rds"), "").unwrap();
+        set_file_mtime(
+            pkg_dir.join("DESCRIPTION"),
+            FileTime::from_unix_time(1_000, 0),
+        )
+        .unwrap();
+    };
+    write_package(&pkg_dir, "pkg", &[("a.R", "a <- 1\n")]);
+    let mut db = OakDatabase::new();
+    db.set_library_paths(slice::from_ref(&lib));
+    let library = db.library_roots().roots(&db)[0];
+    let mut scheduler = ScanScheduler::new();
+    let roots = scan_workspace(&mut db, &mut scheduler, &[workspace_dir
+        .path()
+        .to_path_buf()]);
+    let workspace = roots[0];
+    let pkg = workspace.packages(&db)[0];
+
+    let mut apply_library_entry_event = |db: &mut OakDatabase| {
+        let requests = scheduler.apply_watcher_events(db, vec![watched_path(&pkg_dir)]);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].root, library);
+        drain_scheduler(db, &mut scheduler, requests);
+    };
+
+    fs::remove_dir_all(pkg_dir.join("R")).unwrap();
+    install();
+    apply_library_entry_event(&mut db);
+    assert_eq!(library.packages(&db), &vec![pkg]);
+    assert_eq!(workspace.packages(&db), &vec![pkg]);
+    assert!(pkg.index_revision(&db).is_some());
+    assert!(pkg.has_lazy_data_index(&db));
+    db.set_package_facts(pkg, SuppliedFacts {
+        generated: None,
+        lazy_data: Some(vec![String::from("obj")]),
+        export_names: Some(Vec::new()),
+    });
+    let generation = pkg.facts_generation(&db);
+
+    fs::remove_dir_all(&pkg_dir).unwrap();
+    apply_library_entry_event(&mut db);
+    assert!(library.packages(&db).is_empty());
+
+    install();
+    apply_library_entry_event(&mut db);
+    assert_eq!(library.packages(&db), &vec![pkg]);
+    assert!(!SidecarFact::LazyData.is_stored(&db, pkg));
+    assert_eq!(pkg.facts_revision(&db), None);
+    assert!(pkg.facts_generation(&db) > generation);
 }
 
 #[test]

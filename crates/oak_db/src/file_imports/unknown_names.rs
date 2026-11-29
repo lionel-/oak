@@ -310,8 +310,15 @@ impl Gate<'_, '_> {
 /// The sidecar enumerates installed data only. A source checkout with a
 /// data directory might supply attached names, and internal package code
 /// can also see objects from R/sysdata.rda. Bulk imports see neither.
+///
+/// Skip the check only for a package that is installed and that the scanner
+/// last observed as installed (`is_observed_install()`). After a workspace
+/// adopts a package, a nested library can hold it until its next rescan, so
+/// `is_installed()` still follows the library. The observation has already
+/// cleared `has_lazy_data_index()`, so `complete_lazy_data()` would vouch for
+/// an empty installed index while `data/` is a source directory.
 fn workspace_data(db: &dyn Db, package: Package, internal: bool) -> bool {
-    if package.is_installed(db) {
+    if package.is_installed(db) && package.is_observed_install(db) {
         return false;
     }
     package

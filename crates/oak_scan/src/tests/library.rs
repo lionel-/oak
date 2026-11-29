@@ -17,6 +17,7 @@ use oak_db::OakDatabase;
 use oak_db::Package;
 use oak_db::Root;
 use oak_db::RootKind;
+use oak_db::SidecarFact;
 use oak_db::SourceDb;
 use oak_package_metadata::tests::mark_installed;
 use salsa::Setter;
@@ -386,7 +387,7 @@ fn test_list_library_lists_only_package_directories() {
         description_path: FilePath::from_path_buf(pkg_dir.join("DESCRIPTION")).unwrap(),
         description_revision: revision(1_000),
         namespace_revision: revision(2_000),
-        has_export_patterns: false,
+        has_export_patterns: Some(false),
         has_lazy_data_index: false,
         index_revision: revision(3_000),
     }]);
@@ -412,7 +413,7 @@ fn test_list_library_checks_parsed_export_patterns() {
 
     let eligible: Vec<_> = list_library(lib.path())
         .into_iter()
-        .filter(|entry| entry.has_export_patterns)
+        .filter(|entry| entry.has_export_patterns == Some(true))
         .map(|entry| entry.name)
         .collect();
     assert_eq!(eligible, ["backticks", "nested", "pattern", "undecoded"]);
@@ -819,7 +820,7 @@ fn test_unchanged_rescan_keeps_generated_files_of_unfetched_package() {
 }
 
 #[test]
-fn test_rescan_upgrade_clears_sources_and_keeps_generated_files() {
+fn test_rescan_upgrade_clears_sources_and_generated_files() {
     let stubs = primitive_stubs();
     let sources = tempfile::tempdir().unwrap();
     fs::write(sources.path().join("f.R"), "f <- function() 1\n").unwrap();
@@ -828,14 +829,23 @@ fn test_rescan_upgrade_clears_sources_and_keeps_generated_files() {
         panic!("expected one source file and one stub");
     };
     assert_eq!(pkg.sources_revision(&db), Some(revision(1_000)));
+    let stub_path = stub.path(&db).clone();
+    db.upsert_editor(stub_path.clone(), String::from("sum <- function(x) NULL\n"));
 
+    // The listing cannot distinguish a touch from a new build, even when
+    // `Version:` is unchanged.
     set_mtime(&lib.path().join("base").join("DESCRIPTION"), 2_000);
     rescan(&mut db, root);
 
     assert_eq!(pkg.sources_revision(&db), None);
-    assert_eq!(pkg.files(&db), &vec![stub]);
+    assert!(pkg.files(&db).is_empty());
     assert_eq!(file.package(&db), None);
-    assert_eq!(stub.package(&db), Some(pkg));
+    assert_eq!(stub.package(&db), None);
+    assert!(!SidecarFact::PrimitiveStubs.is_stored(&db, pkg));
+
+    // The open stub stays visible as a detached script.
+    assert_eq!(db.file_by_path(&stub_path), Some(stub));
+    assert!(db.orphan_root().files(&db).contains(&stub));
 }
 
 #[test]
@@ -895,30 +905,252 @@ fn test_set_package_facts_records_revision_and_replaces_facts() {
 }
 
 #[test]
-fn test_rescan_upgrade_invalidates_exports_and_preserves_generated_files() {
+fn test_rescan_upgrade_clears_install_facts() {
     let stubs = primitive_stubs();
     let (lib, mut db, root, pkg) = library_with_stubbed_base(stubs.path(), None);
     db.set_package_facts(pkg, SuppliedFacts {
         generated: Some(stubs.path()),
+        lazy_data: Some(vec![String::from("obj")]),
         export_names: Some(vec![String::from("mean")]),
-        ..Default::default()
     });
     assert_eq!(pkg.facts_revision(&db), Some(revision(1_000)));
+    let generation = pkg.facts_generation(&db);
 
-    // A source revision mismatch must neither mark facts as current nor
-    // discard generated files from the ingested revision.
     set_mtime(&lib.path().join("base").join("DESCRIPTION"), 2_000);
     rescan(&mut db, root);
 
     assert_eq!(pkg.description_revision(&db), revision(2_000));
+    assert!(pkg.facts_generation(&db) > generation);
     assert_eq!(pkg.facts_revision(&db), None);
-    assert_eq!(pkg.files(&db).len(), 1);
+    assert!(pkg.files(&db).is_empty());
+    assert!(!SidecarFact::LazyData.is_stored(&db, pkg));
     assert_eq!(pkg.export_names(&db), None);
 
+    // A failed request settles the new revision without old install facts.
     db.record_package_facts_failure(pkg, revision(2_000));
-    assert_eq!(pkg.export_names(&db), None);
     assert_eq!(pkg.facts_failed_revision(&db), Some(revision(2_000)));
+    assert!(pkg.files(&db).is_empty());
+    assert!(!SidecarFact::LazyData.is_stored(&db, pkg));
+}
+
+#[test]
+fn test_rescan_upgrade_clears_sources_and_stubs() {
+    let sources = tempfile::tempdir().unwrap();
+    fs::write(sources.path().join("f.R"), "f <- function() 1\n").unwrap();
+    let stubs = primitive_stubs();
+    let lib = tempfile::tempdir().unwrap();
+    write_installed_package(lib.path(), "base", "4.5.0");
+    set_mtime(&lib.path().join("base").join("DESCRIPTION"), 1_000);
+    let mut db = OakDatabase::new();
+    db.set_library_paths(&[lib.path().to_path_buf()]);
+    let root = library_root(&db, lib.path());
+    let pkg = default_package(&db, "base").unwrap();
+    db.set_package_sources(pkg, sources.path());
+    db.set_package_facts(pkg, SuppliedFacts {
+        generated: Some(stubs.path()),
+        ..Default::default()
+    });
+    let files = pkg.files(&db).to_vec();
+    assert_eq!(files.len(), 2);
+
+    set_mtime(&lib.path().join("base").join("DESCRIPTION"), 2_000);
+    rescan(&mut db, root);
+
+    assert!(pkg.files(&db).is_empty());
+    assert_eq!(pkg.sources_revision(&db), None);
+    for file in files {
+        assert_eq!(file.package(&db), None);
+    }
+}
+
+#[test]
+fn test_lazy_index_flips_forget_names_and_keep_stubs() {
+    // `base` has no fetched sources, so every listing attempts a source clear.
+    // A lazy-index presence change must still preserve its stubs.
+    let stubs = primitive_stubs();
+    let (lib, mut db, root, pkg) = library_with_stubbed_base(stubs.path(), None);
+    let stub = pkg.files(&db)[0];
+    let index = lib.path().join("base/data/Rdata.rds");
+    let seed = |db: &mut OakDatabase, names: Vec<String>| {
+        db.set_package_facts(pkg, SuppliedFacts {
+            generated: Some(stubs.path()),
+            lazy_data: Some(names),
+            export_names: Some(vec![String::from("mean")]),
+        });
+    };
+    seed(&mut db, vec![String::from("stale")]);
+    let generation = pkg.facts_generation(&db);
+
+    fs::create_dir_all(index.parent().unwrap()).unwrap();
+    fs::write(&index, "").unwrap();
+    rescan(&mut db, root);
+
+    assert!(pkg.has_lazy_data_index(&db));
+    assert_eq!(pkg.description_revision(&db), revision(1_000));
+    assert_eq!(pkg.facts_generation(&db), generation + 1);
+    assert_eq!(pkg.facts_revision(&db), None);
+    assert!(!SidecarFact::LazyData.is_stored(&db, pkg));
+    assert_eq!(pkg.export_names(&db), None);
+    assert_eq!(pkg.files(&db), &vec![stub]);
+    assert_eq!(stub.package(&db), Some(pkg));
+
+    // Disappearance forgets even a successful empty read.
+    seed(&mut db, Vec::new());
+    fs::remove_file(&index).unwrap();
+    rescan(&mut db, root);
+
+    assert!(!pkg.has_lazy_data_index(&db));
+    assert_eq!(pkg.facts_generation(&db), generation + 2);
+    assert_eq!(pkg.facts_revision(&db), None);
+    assert!(!SidecarFact::LazyData.is_stored(&db, pkg));
+    assert_eq!(pkg.export_names(&db), None);
+    assert_eq!(pkg.files(&db), &vec![stub]);
+}
+
+#[test]
+fn test_reinstall_with_new_index_clears_lazy_data_and_keeps_stubs() {
+    let stubs = primitive_stubs();
+    let sources = tempfile::tempdir().unwrap();
+    fs::write(sources.path().join("f.R"), "f <- function() 1\n").unwrap();
+    let (lib, mut db, root, base) = library_with_stubbed_base(stubs.path(), Some(sources.path()));
+    let data_dir = lib.path().join("data");
+    write_installed_package(lib.path(), "data", "1.0.0");
+    fs::create_dir_all(data_dir.join("data")).unwrap();
+    fs::write(data_dir.join("data/Rdata.rds"), "").unwrap();
+    fs::write(data_dir.join("INDEX"), "obj     Old object\n").unwrap();
+    set_mtime(&data_dir.join("DESCRIPTION"), 1_000);
+    set_mtime(&data_dir.join("INDEX"), 1_000);
+    rescan(&mut db, root);
+    let data = default_package(&db, "data").unwrap();
+    data.set_lazy_data(&mut db, Some(vec![String::from("obj")]));
+    base.set_export_names(&mut db, Some(vec![String::from("sum")]));
+    let [file, stub] = base.files(&db)[..] else {
+        panic!("expected one source file and one stub");
+    };
+    assert_eq!(base.sources_revision(&db), Some(revision(1_000)));
+    let base_generation = base.facts_generation(&db);
+    let data_generation = data.facts_generation(&db);
+
+    // Both reinstalls keep their `DESCRIPTION` mtime. `base` had no `INDEX`
+    // before, `data` had an older one. Stubs and sources fetched for the
+    // unchanged `DESCRIPTION` revision stay valid.
+    fs::write(lib.path().join("base/INDEX"), "sum     Sum\n").unwrap();
+    set_mtime(&lib.path().join("base/INDEX"), 2_000);
+    fs::write(data_dir.join("INDEX"), "new     New object\n").unwrap();
+    set_mtime(&data_dir.join("INDEX"), 2_000);
+    rescan(&mut db, root);
+
+    assert_eq!(base.description_revision(&db), revision(1_000));
+    assert!(base.facts_generation(&db) > base_generation);
+    assert_eq!(base.export_names(&db), None);
+    assert_eq!(base.files(&db), &vec![file, stub]);
+    assert_eq!(stub.package(&db), Some(base));
+    assert_eq!(base.sources_revision(&db), Some(revision(1_000)));
+    assert_eq!(data.description_revision(&db), revision(1_000));
+    assert_eq!(data.index_revision(&db), Some(revision(2_000)));
+    assert_eq!(data.facts_generation(&db), data_generation + 1);
+    assert!(!SidecarFact::LazyData.is_stored(&db, data));
+}
+
+#[test]
+fn test_first_listing_of_data_package_takes_no_presence_edge() {
+    let lib = tempfile::tempdir().unwrap();
+    write_installed_package(lib.path(), "pkg", "1.0.0");
+    let pkg_dir = lib.path().join("pkg");
+    fs::create_dir_all(pkg_dir.join("data")).unwrap();
+    fs::write(pkg_dir.join("data/Rdata.rds"), "").unwrap();
+    fs::write(pkg_dir.join("NAMESPACE"), "exportPattern(\"^[a-z]\")\n").unwrap();
+    let mut db = OakDatabase::new();
+    db.set_library_paths(&[lib.path().to_path_buf()]);
+    let root = library_root(&db, lib.path());
+    let pkg = default_package(&db, "pkg").unwrap();
+
+    assert!(pkg.has_lazy_data_index(&db));
+    assert!(pkg.has_installed_export_patterns(&db));
+    assert_eq!(pkg.facts_generation(&db), 0);
+
+    let before = salsa::plumbing::current_revision(&db);
+    rescan(&mut db, root);
+    assert_eq!(salsa::plumbing::current_revision(&db), before);
+}
+
+#[test]
+fn test_export_pattern_flag_change_at_equal_mtime_invalidates_exports() {
+    let lib = tempfile::tempdir().unwrap();
+    write_installed_package(lib.path(), "pkg", "1.0.0");
+    let namespace = lib.path().join("pkg/NAMESPACE");
+    let write_namespace = |contents: &str| {
+        fs::write(&namespace, contents).unwrap();
+        set_mtime(&namespace, 1_000);
+    };
+    write_namespace("export(f)\n");
+    let stubs = primitive_stubs();
+    let mut db = OakDatabase::new();
+    db.set_library_paths(&[lib.path().to_path_buf()]);
+    let root = library_root(&db, lib.path());
+    let pkg = default_package(&db, "pkg").unwrap();
+    let seed = |db: &mut OakDatabase, exports: Option<Vec<String>>| {
+        db.set_package_facts(pkg, SuppliedFacts {
+            generated: Some(stubs.path()),
+            lazy_data: Some(vec![String::from("obj")]),
+            export_names: exports,
+        });
+    };
+
+    // Gaining a pattern must reset coverage even at the same `NAMESPACE` mtime.
+    seed(&mut db, None);
+    let generation = pkg.facts_generation(&db);
+    write_namespace("exportPattern(\"^[a-z]\")\n");
+    rescan(&mut db, root);
+
+    assert_eq!(pkg.namespace_revision(&db), revision(1_000));
+    assert!(pkg.has_installed_export_patterns(&db));
+    assert_eq!(pkg.facts_generation(&db), generation + 1);
+    assert_eq!(pkg.facts_revision(&db), None);
     assert_eq!(pkg.files(&db).len(), 1);
+    assert_eq!(pkg.lazy_data(&db), ["obj"]);
+
+    // Losing the last pattern must discard previously stored exports.
+    seed(&mut db, Some(vec![String::from("f")]));
+    write_namespace("export(f)\n");
+    rescan(&mut db, root);
+
+    assert!(!pkg.has_installed_export_patterns(&db));
+    assert_eq!(pkg.facts_generation(&db), generation + 2);
+    assert_eq!(pkg.facts_revision(&db), None);
+    assert_eq!(pkg.export_names(&db), None);
+    assert_eq!(pkg.files(&db).len(), 1);
+    assert_eq!(pkg.lazy_data(&db), ["obj"]);
+}
+
+#[test]
+fn test_unreadable_namespace_keeps_export_pattern_flag() {
+    let lib = tempfile::tempdir().unwrap();
+    write_installed_package(lib.path(), "pkg", "1.0.0");
+    let namespace = lib.path().join("pkg/NAMESPACE");
+    fs::write(&namespace, "exportPattern(\"^[a-z]\")\n").unwrap();
+    set_mtime(&namespace, 1_000);
+    let mut db = OakDatabase::new();
+    db.set_library_paths(&[lib.path().to_path_buf()]);
+    let root = library_root(&db, lib.path());
+    let pkg = default_package(&db, "pkg").unwrap();
+    let revision = pkg.description_revision(&db);
+    pkg.set_export_names(&mut db, Some(vec![String::from("f")]));
+    pkg.set_facts_revision(&mut db).to(Some(revision));
+    assert!(pkg.has_installed_export_patterns(&db));
+    let generation = pkg.facts_generation(&db);
+
+    // A failed read at an unchanged mtime is not evidence that the pattern
+    // was removed. Invalid UTF-8 fails the read on every platform and for
+    // privileged users, unlike file permissions.
+    fs::write(&namespace, b"exportPattern(\"^[a-z]\")\n\xff\n").unwrap();
+    set_mtime(&namespace, 1_000);
+    rescan(&mut db, root);
+
+    assert!(pkg.has_installed_export_patterns(&db));
+    assert_eq!(pkg.export_names(&db), Some(&[String::from("f")][..]));
+    assert_eq!(pkg.facts_revision(&db), Some(revision));
+    assert_eq!(pkg.facts_generation(&db), generation);
 }
 
 #[test]

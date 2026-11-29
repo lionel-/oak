@@ -30,6 +30,7 @@ mod package_resolve;
 mod package_roxygen;
 mod recovery;
 mod resolver;
+mod sidecar_fact;
 mod source_firewall;
 pub(crate) mod test_db;
 mod tidy;

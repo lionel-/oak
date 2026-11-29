@@ -26,11 +26,13 @@ use oak_db::Db;
 use oak_db::DbInputs;
 use oak_db::Environment;
 use oak_db::EnvironmentFailure;
+use oak_db::FactChange;
 use oak_db::File;
 use oak_db::FileRevision;
 use oak_db::Notebook;
 use oak_db::Package;
 use oak_db::Root;
+use oak_db::SidecarFact;
 use salsa::Setter;
 
 use crate::environments::LibraryListing;
@@ -401,8 +403,14 @@ impl<DB: Db + DbInputs> DbScan for DB {
     }
 
     fn record_package_facts_failure(&mut self, package: Package, revision: FileRevision) {
-        // After an upgrade the old export list can serve while the sidecar
-        // runs. A failed refresh settles this revision with unknown exports.
+        // The guard only matters for direct callers. The sidecar requests a
+        // package only while `facts_revision` isn't `Some(revision)`, and
+        // `finish()` drops the result if the revision or generation moved, so
+        // on its path `facts_revision` is `None` here and exports are already
+        // unknown, from the default or from the last invalidation. Tests and the
+        // fuzz model (`FactsEdit::Fail`) can record a failure after an
+        // ingestion at the same revision, whose exports must survive, or
+        // after a raw `set_export_names()` write, whose exports must not.
         if package.facts_revision(self) != Some(revision) {
             package.set_export_names(self, None);
         }
@@ -426,10 +434,17 @@ impl<DB: Db + DbInputs> DbScan for DB {
     }
 }
 
-/// Reset both success and failure coverage so the sidecar can recompute facts
-/// at the same `DESCRIPTION` revision. Only exports depend on the library
-/// context; the caller clears other facts too when the install is removed.
-pub(crate) fn invalidate_package_facts<DB: Db + DbInputs>(db: &mut DB, package: Package) {
+/// Invalidate the sidecar facts made obsolete by `change`, including the
+/// generated files for [`SidecarFact::PrimitiveStubs`]. Reset success and
+/// failure coverage so the sidecar can retry at the same `DESCRIPTION`
+/// revision. Advance [`Package::facts_generation()`] to reject results from
+/// before the change. Callers keep open buffers visible with
+/// [`keep_open_files_visible()`].
+pub(crate) fn invalidate_package_facts<DB: Db + DbInputs>(
+    db: &mut DB,
+    package: Package,
+    change: FactChange,
+) {
     let generation = package.facts_generation(db) + 1;
     package.set_facts_generation(db).to(generation);
     if package.facts_revision(db).is_some() {
@@ -438,7 +453,19 @@ pub(crate) fn invalidate_package_facts<DB: Db + DbInputs>(db: &mut DB, package: 
     if package.facts_failed_revision(db).is_some() {
         package.set_facts_failed_revision(db).to(None);
     }
-    package.set_export_names(db, None);
+
+    for fact in SidecarFact::ALL {
+        if !fact.cleared_by(change) {
+            continue;
+        }
+        match fact {
+            SidecarFact::PrimitiveStubs => replace_package_membership(db, package, |db| {
+                package.set_generated_files(db, Vec::new())
+            }),
+            SidecarFact::LazyData => package.set_lazy_data(db, None),
+            SidecarFact::ExportNames => package.set_export_names(db, None),
+        }
+    }
 }
 
 fn set_generated_files_from<DB: Db + DbInputs>(db: &mut DB, package: Package, directory: &Path) {
@@ -580,14 +607,21 @@ impl RootExt for Root {
         scripts: Vec<FileEntry>,
     ) -> Package {
         let mut upserts = FileUpserts::new();
+        let install = index_revision.map(|index_revision| InstallObservation {
+            index_revision,
+            has_lazy_data_index: false,
+            has_export_patterns: Some(false),
+        });
         let pkg = upsert_package(
             db,
             &mut upserts,
-            description_path,
-            name,
-            description_revision,
-            namespace_revision,
-            index_revision,
+            PackageObservation {
+                description_path,
+                name,
+                description_revision,
+                namespace_revision,
+                install,
+            },
             files,
             scripts,
         );
@@ -602,27 +636,15 @@ impl RootExt for Root {
 
 /// Create or update a package and replace its file set, with files resolved
 /// through `upserts`, which the caller finishes once every container is
-/// written. Metadata is refreshed as in [`upsert_package_metadata()`].
+/// written. Metadata is observed as in [`upsert_package_metadata()`].
 pub(crate) fn upsert_package<DB: Db + DbInputs>(
     db: &mut DB,
     upserts: &mut FileUpserts,
-    description_path: FilePath,
-    name: String,
-    description_revision: FileRevision,
-    namespace_revision: FileRevision,
-    index_revision: Option<FileRevision>,
+    observation: PackageObservation,
     files: Vec<FileEntry>,
     scripts: Vec<FileEntry>,
 ) -> Package {
-    let pkg = upsert_package_metadata(
-        db,
-        description_path,
-        name,
-        description_revision,
-        namespace_revision,
-        index_revision,
-    );
-
+    let pkg = upsert_package_metadata(db, observation);
     set_package_source_entries(db, upserts, pkg, files, scripts);
 
     // Workspace files are not fetched sources. A `Package` that was installed
@@ -635,48 +657,177 @@ pub(crate) fn upsert_package<DB: Db + DbInputs>(
     pkg
 }
 
-/// Intern the [`Package`] at `description_path` and refresh its metadata,
-/// leaving its `files` and `scripts` untouched so library rescans keep fetched
-/// sources. Writes only changed fields to avoid bumping the Salsa revision on
-/// unchanged rescans.
+/// What a scan observed about a package's metadata, reported to
+/// [`upsert_package_metadata()`].
+pub(crate) struct PackageObservation {
+    pub(crate) description_path: FilePath,
+    pub(crate) name: String,
+    pub(crate) description_revision: FileRevision,
+    pub(crate) namespace_revision: FileRevision,
+    /// `None` for a workspace package, which has no installed `INDEX`, no
+    /// installed lazy-data index and no scanned export patterns.
+    pub(crate) install: Option<InstallObservation>,
+}
+
+/// Metadata the library listing observes only for installed packages.
+pub(crate) struct InstallObservation {
+    pub(crate) index_revision: FileRevision,
+    pub(crate) has_lazy_data_index: bool,
+    /// `None` when `NAMESPACE` couldn't be read.
+    pub(crate) has_export_patterns: Option<bool>,
+}
+
+/// Apply a scan's metadata observation to the [`Package`] at
+/// [`PackageObservation::description_path`], interning it if needed.
+/// Leave sources and scripts untouched so library rescans keep fetched
+/// sources. Generated files go only when the change clears
+/// [`SidecarFact::PrimitiveStubs`].
+///
+/// This is the scanner's single writer for metadata that determines which
+/// install the stored facts describe. Compare with the previous observation
+/// before any write and invalidate facts for the strongest [`FactChange`].
+/// A different installed `DESCRIPTION` revision is an install change; a
+/// workspace-to-workspace `DESCRIPTION` edit is not. A different installed
+/// `INDEX` revision alone clears lazy names and exports but keeps stubs.
+///
+/// A newly interned package has no previous observation, so it needs no
+/// invalidation. Write only changed metadata, so an identical observation
+/// does not advance Salsa's revision.
 ///
 /// The caller must place the result in a root's `packages` via
 /// [`Root::set_packages()`] for analysis to see it.
 pub(crate) fn upsert_package_metadata<DB: Db + DbInputs>(
     db: &mut DB,
-    description_path: FilePath,
-    name: String,
-    description_revision: FileRevision,
-    namespace_revision: FileRevision,
-    index_revision: Option<FileRevision>,
+    observation: PackageObservation,
 ) -> Package {
+    let PackageObservation {
+        description_path,
+        name,
+        description_revision,
+        namespace_revision,
+        install,
+    } = observation;
+
+    // A new entity's defaults are not a previous observation. Comparing with
+    // them would falsely invalidate lazy data on a data package's first listing.
+    let previous = db
+        .interned_package(&description_path)
+        .map(|pkg| ObservedMetadata::stored(db, pkg));
+
+    // An unreadable `NAMESPACE` is no evidence that a pattern was added or
+    // removed, so keep the previously observed flag (none for a new package).
+    // A `NAMESPACE` revision change still invalidates exports.
+    let previous_has_export_patterns = previous
+        .as_ref()
+        .is_some_and(|previous| previous.has_export_patterns);
+    let observed = ObservedMetadata {
+        description_revision,
+        namespace_revision,
+        index_revision: install.as_ref().map(|install| install.index_revision),
+        has_lazy_data_index: install
+            .as_ref()
+            .is_some_and(|install| install.has_lazy_data_index),
+        has_export_patterns: install.as_ref().is_some_and(|install| {
+            install
+                .has_export_patterns
+                .unwrap_or(previous_has_export_patterns)
+        }),
+    };
+    let change = previous.and_then(|previous| observed.change_from(&previous));
+
     let pkg = db.intern_package(
         description_path,
         name.clone(),
         description_revision,
         namespace_revision,
-        index_revision,
+        observed.index_revision,
     );
     if pkg.name(db) != &name {
         pkg.set_name(db).to(name);
     }
-    let description_changed = pkg.description_revision(db) != description_revision;
-    if description_changed {
-        pkg.set_description_revision(db).to(description_revision);
-    }
-    if pkg.namespace_revision(db) != namespace_revision {
-        // An installed NAMESPACE can change independently of DESCRIPTION.
-        // A pending export read and a settled export list both describe
-        // the previous namespace in that case.
-        if !description_changed && index_revision.is_some() {
-            invalidate_package_facts(db, pkg);
-        }
-        pkg.set_namespace_revision(db).to(namespace_revision);
-    }
-    if pkg.index_revision(db) != index_revision {
-        pkg.set_index_revision(db).to(index_revision);
+    observed.write(db, pkg);
+
+    if let Some(change) = change {
+        invalidate_package_facts(db, pkg, change);
     }
     pkg
+}
+
+/// The metadata fields [`upsert_package_metadata()`] compares and writes.
+struct ObservedMetadata {
+    description_revision: FileRevision,
+    namespace_revision: FileRevision,
+    index_revision: Option<FileRevision>,
+    has_lazy_data_index: bool,
+    has_export_patterns: bool,
+}
+
+impl ObservedMetadata {
+    fn stored(db: &dyn Db, pkg: Package) -> Self {
+        Self {
+            description_revision: pkg.description_revision(db),
+            namespace_revision: pkg.namespace_revision(db),
+            index_revision: pkg.index_revision(db),
+            has_lazy_data_index: pkg.has_lazy_data_index(db),
+            has_export_patterns: pkg.scanned_has_export_patterns(db),
+        }
+    }
+
+    /// The strongest change from `previous` to `self`, if any.
+    fn change_from(&self, previous: &Self) -> Option<FactChange> {
+        let installed = self.index_revision.is_some();
+
+        // A reinstall can have an older mtime, so either revision direction
+        // invalidates facts.
+        let install_changed = installed != previous.index_revision.is_some() ||
+            (installed && self.description_revision != previous.description_revision);
+        if install_changed {
+            return Some(FactChange::Install);
+        }
+
+        // A reinstall can also keep the `DESCRIPTION` mtime while writing a
+        // new `INDEX` and new lazy data. Stubs are kept: their cache key,
+        // `base`'s version and `Built:`, comes from the `DESCRIPTION` parse
+        // cached by its unchanged revision, so a new request would use the
+        // same key. Workspace packages have neither an `INDEX` revision nor an
+        // installed lazy-data index, so both stay equal. An installed package
+        // without an `INDEX` file has a stable zero revision.
+        let contents_changed = self.index_revision != previous.index_revision ||
+            self.has_lazy_data_index != previous.has_lazy_data_index;
+        if contents_changed {
+            return Some(FactChange::InstallContents);
+        }
+
+        // The listing reads `NAMESPACE` text separately from its mtime, so the
+        // export-pattern flag can change even when the revision is unchanged.
+        let exports_changed = (installed && self.namespace_revision != previous.namespace_revision) ||
+            self.has_export_patterns != previous.has_export_patterns;
+        if exports_changed {
+            return Some(FactChange::ExportMetadata);
+        }
+
+        None
+    }
+
+    fn write<DB: Db + DbInputs>(&self, db: &mut DB, pkg: Package) {
+        if pkg.description_revision(db) != self.description_revision {
+            pkg.set_description_revision(db)
+                .to(self.description_revision);
+        }
+        if pkg.namespace_revision(db) != self.namespace_revision {
+            pkg.set_namespace_revision(db).to(self.namespace_revision);
+        }
+        if pkg.index_revision(db) != self.index_revision {
+            pkg.set_index_revision(db).to(self.index_revision);
+        }
+        if pkg.has_lazy_data_index(db) != self.has_lazy_data_index {
+            pkg.set_has_lazy_data_index(db).to(self.has_lazy_data_index);
+        }
+        if pkg.scanned_has_export_patterns(db) != self.has_export_patterns {
+            pkg.set_scanned_has_export_patterns(db)
+                .to(self.has_export_patterns);
+        }
+    }
 }
 
 /// Replace `pkg`'s source files and `pkg.scripts()`, keeping its generated

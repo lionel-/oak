@@ -17,6 +17,7 @@ use std::path::Path;
 use aether_path::FilePath;
 use oak_db::Db;
 use oak_db::DbInputs;
+use oak_db::FactChange;
 use oak_db::FileRevision;
 use oak_db::Package;
 use oak_db::Root;
@@ -28,6 +29,8 @@ use crate::eviction::clear_package_contents;
 use crate::inputs::invalidate_package_facts;
 use crate::inputs::replace_package_membership;
 use crate::inputs::upsert_package_metadata;
+use crate::inputs::InstallObservation;
+use crate::inputs::PackageObservation;
 use crate::packages::file_revision;
 use crate::packages::is_installed_package;
 
@@ -39,7 +42,8 @@ pub struct InstalledPackageEntry {
     pub description_path: FilePath,
     pub description_revision: FileRevision,
     pub namespace_revision: FileRevision,
-    pub has_export_patterns: bool,
+    /// `None` when `NAMESPACE` exists but couldn't be read.
+    pub has_export_patterns: Option<bool>,
     pub has_lazy_data_index: bool,
     pub index_revision: FileRevision,
 }
@@ -116,17 +120,17 @@ fn read_installed_package(package_dir: &Path) -> Option<InstalledPackageEntry> {
     })
 }
 
-fn namespace_has_export_patterns(path: &Path) -> bool {
+fn namespace_has_export_patterns(path: &Path) -> Option<bool> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Some(false),
         Err(err) => {
             log::error!("Failed to read `{}`: {err:?}", path.display());
-            return false;
+            return None;
         },
     };
 
-    Namespace::contains_export_pattern(&text)
+    Some(Namespace::contains_export_pattern(&text))
 }
 
 /// Reconcile `root.packages` with [`list_library()`]'s entries, reusing
@@ -138,15 +142,19 @@ fn namespace_has_export_patterns(path: &Path) -> bool {
 /// them, and [`upsert_package()`](crate::inputs::upsert_package) would replace
 /// them with empty lists.
 ///
-/// When [`Package::sources_revision()`] is `None` or differs from the
-/// current `DESCRIPTION` revision, [`clear_outdated_sources()`] clears source
-/// files and scripts but preserves generated files. This discards sources
-/// from an older installation or workspace files from a [`Package`] that
-/// became installed. The LSP source scheduler requests sources for the
-/// current revision.
+/// [`upsert_package_metadata()`] invalidates sidecar facts made obsolete by
+/// each observation. Only an install change clears stubs, and it also makes
+/// sources stale by the source revision rule above. An installed `INDEX`
+/// change at an unchanged `DESCRIPTION` revision clears lazy names and exports
+/// but keeps stubs and fetched sources. [`clear_stale_sources()`] clears only
+/// sources and scripts, so unfetched sources do not cause stub loss on each
+/// rescan. The LSP source scheduler requests sources for the current revision.
+///
+/// Changes in package identity or revisions also invalidate exports for `base`
+/// and pattern packages in libraries whose home environment lists this root.
 ///
 /// Removed packages leave `root.packages`. Their sources are cleared with
-/// [`clear_package_contents()`] unless another live root still holds the
+/// [`clear_package_contents()`] unless a workspace root has adopted the
 /// package. The cleared files become invisible to analysis, and the caller
 /// keeps open buffers visible with
 /// [`crate::inputs::keep_open_files_visible()`].
@@ -155,9 +163,11 @@ pub(crate) fn set_installed_packages<DB: Db + DbInputs>(
     root: Root,
     entries: Vec<InstalledPackageEntry>,
 ) {
-    let mut outdated: Vec<Package> = Vec::new();
+    let mut stale: Vec<Package> = Vec::new();
     let mut packages: Vec<Package> = Vec::with_capacity(entries.len());
 
+    // Compare before metadata writes, or an upgrade would go undetected and
+    // other packages could retain exports computed against the old dependency.
     let installs_changed = root.packages(db).len() != entries.len() ||
         root.packages(db)
             .iter()
@@ -170,33 +180,34 @@ pub(crate) fn set_installed_packages<DB: Db + DbInputs>(
                     package.index_revision(db) != Some(entry.index_revision)
             });
     for entry in entries {
-        let package = upsert_package_metadata(
-            db,
-            entry.description_path,
-            entry.name,
-            entry.description_revision,
-            entry.namespace_revision,
-            Some(entry.index_revision),
-        );
-        if package.scanned_has_export_patterns(db) != entry.has_export_patterns {
-            package
-                .set_scanned_has_export_patterns(db)
-                .to(entry.has_export_patterns);
-        }
-        if package.has_lazy_data_index(db) != entry.has_lazy_data_index {
-            package
-                .set_has_lazy_data_index(db)
-                .to(entry.has_lazy_data_index);
-            invalidate_package_facts(db, package);
-        }
+        let InstalledPackageEntry {
+            name,
+            description_path,
+            description_revision,
+            namespace_revision,
+            has_export_patterns,
+            has_lazy_data_index,
+            index_revision,
+        } = entry;
+        let package = upsert_package_metadata(db, PackageObservation {
+            description_path,
+            name,
+            description_revision,
+            namespace_revision,
+            install: Some(InstallObservation {
+                index_revision,
+                has_lazy_data_index,
+                has_export_patterns,
+            }),
+        });
 
-        if package.sources_revision(db) != Some(entry.description_revision) {
-            outdated.push(package);
+        if package.sources_revision(db) != Some(description_revision) {
+            stale.push(package);
         }
         packages.push(package);
     }
 
-    clear_outdated_sources(db, &outdated);
+    clear_stale_sources(db, &stale);
 
     if installs_changed {
         let mut affected = Vec::new();
@@ -213,7 +224,7 @@ pub(crate) fn set_installed_packages<DB: Db + DbInputs>(
             }
         }
         for package in affected {
-            invalidate_package_facts(db, package);
+            invalidate_package_facts(db, package, FactChange::LibraryContext);
         }
     }
 
@@ -230,27 +241,31 @@ pub(crate) fn set_installed_packages<DB: Db + DbInputs>(
     root.set_packages(db).to(packages);
 
     // Library and workspace roots list disjoint directories (see
-    // `is_installed_package()`), but a directory that turns from an installed
-    // package into a source checkout is held by both for a while: the
-    // workspace rescan adopts the library's `Package` through
+    // `is_installed_package()`), so a surviving holder is a workspace root
+    // whose listing overlaps this one's. A directory that turns from an
+    // installed package into a source checkout is held by both for a while:
+    // the workspace rescan adopts the library's `Package` through
     // `oak_db::IdentityMap` and fills its files, and only this rescan drops it
-    // from the library. Those files belong to the workspace scan.
+    // from the library. Those files belong to the workspace scan, which
+    // recorded the adoption by writing `index_revision = None`.
+    //
+    // A workspace can also still list a package that this library observed
+    // last, because a library entry event rescans only the library. That
+    // workspace never adopted the install, so its facts are torn down here.
+    // Otherwise a reinstall with the same `DESCRIPTION` mtime would look like
+    // an unchanged install and revive them.
     let dropped: Vec<Package> = removed
         .into_iter()
-        .filter(|package| db.root_by_package(*package).is_none())
+        .filter(|package| package.is_observed_install(db) || db.root_by_package(*package).is_none())
         .collect();
     clear_package_contents(db, &dropped);
 }
 
-/// Clear source files and scripts and reset [`Package::sources_revision()`],
-/// preserving generated files and [`Package::facts_revision()`].
-///
-/// Generated files have a separate writer, so a source revision mismatch does
-/// not invalidate them. Until sources are fetched,
-/// [`Package::sources_revision()`] is `None` on every listing. Clearing
-/// generated files in that case would discard `base`'s primitive stubs on
-/// every library rescan.
-fn clear_outdated_sources<DB: Db + DbInputs>(db: &mut DB, packages: &[Package]) {
+/// Clear sources and scripts not fetched for the current `DESCRIPTION`
+/// revision and reset [`Package::sources_revision()`]. Preserve generated
+/// files, because unfetched sources leave [`Package::sources_revision()`] at
+/// `None` on every listing.
+fn clear_stale_sources<DB: Db + DbInputs>(db: &mut DB, packages: &[Package]) {
     for &pkg in packages {
         if pkg.sources_revision(db).is_some() {
             pkg.set_sources_revision(db).to(None);

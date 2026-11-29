@@ -18,6 +18,7 @@
 
 use oak_db::Db;
 use oak_db::DbInputs;
+use oak_db::FactChange;
 use oak_db::File;
 use oak_db::Package;
 use oak_db::Root;
@@ -70,8 +71,7 @@ pub(crate) fn clear_package_contents<DB: Db + DbInputs>(db: &mut DB, packages: &
         if pkg.sources_revision(db).is_some() {
             pkg.set_sources_revision(db).to(None);
         }
-        invalidate_package_facts(db, pkg);
-        pkg.set_lazy_data(db, None);
+        invalidate_package_facts(db, pkg, FactChange::Install);
         pkg.set_rd_files(db, Vec::new(), Vec::new());
 
         let files: Vec<File> = pkg

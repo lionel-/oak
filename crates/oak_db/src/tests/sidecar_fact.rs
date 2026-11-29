@@ -1,0 +1,86 @@
+use crate::file_reader::EmptyFileReader;
+use crate::test_path::file_path;
+use crate::FactChange;
+use crate::File;
+use crate::FileRevision;
+use crate::OakDatabase;
+use crate::Package;
+use crate::PackageFiles;
+use crate::SidecarFact;
+
+const CHANGES: [FactChange; 4] = [
+    FactChange::Install,
+    FactChange::InstallContents,
+    FactChange::ExportMetadata,
+    FactChange::LibraryContext,
+];
+
+fn cleared(change: FactChange) -> Vec<SidecarFact> {
+    SidecarFact::ALL
+        .into_iter()
+        .filter(|fact| fact.cleared_by(change))
+        .collect()
+}
+
+#[test]
+fn test_cleared_by_each_change() {
+    assert_eq!(cleared(FactChange::Install), [
+        SidecarFact::PrimitiveStubs,
+        SidecarFact::LazyData,
+        SidecarFact::ExportNames,
+    ]);
+    assert_eq!(cleared(FactChange::InstallContents), [
+        SidecarFact::LazyData,
+        SidecarFact::ExportNames,
+    ]);
+    assert_eq!(cleared(FactChange::ExportMetadata), [
+        SidecarFact::ExportNames
+    ]);
+    assert_eq!(cleared(FactChange::LibraryContext), [
+        SidecarFact::ExportNames
+    ]);
+}
+
+#[test]
+fn test_changes_are_ordered_strongest_first() {
+    // The scanner applies only the strongest observed change, which is sound
+    // only if each change clears every fact a weaker one clears.
+    for pair in CHANGES.windows(2) {
+        for fact in SidecarFact::ALL {
+            assert!(!fact.cleared_by(pair[1]) || fact.cleared_by(pair[0]));
+        }
+    }
+}
+
+#[test]
+fn test_is_stored_reads_each_fact() {
+    let mut db = OakDatabase::with_file_reader(EmptyFileReader);
+    let pkg = Package::new(
+        &db,
+        file_path("libs/base/DESCRIPTION"),
+        String::from("base"),
+        FileRevision::zero(),
+        FileRevision::zero(),
+        Some(FileRevision::zero()),
+        None,
+        PackageFiles::default(),
+        Vec::new(),
+    );
+    let source = File::new(&db, file_path("a.R"), FileRevision::zero(), None, None);
+    let stub = File::new(&db, file_path("stubs.R"), FileRevision::zero(), None, None);
+    let stored = |db: &OakDatabase| SidecarFact::ALL.map(|fact| fact.is_stored(db, pkg));
+
+    assert_eq!(stored(&db), [false, false, false]);
+
+    // Fetched sources are not stubs.
+    pkg.set_source_files(&mut db, vec![source]);
+    assert_eq!(stored(&db), [false, false, false]);
+
+    pkg.set_generated_files(&mut db, vec![stub]);
+    assert_eq!(stored(&db), [true, false, false]);
+
+    // A successful empty read is stored, unlike an unknown list.
+    pkg.set_lazy_data(&mut db, Some(Vec::new()));
+    pkg.set_export_names(&mut db, Some(Vec::new()));
+    assert_eq!(stored(&db), [true, true, true]);
+}

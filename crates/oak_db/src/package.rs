@@ -141,8 +141,8 @@ pub struct Package {
     /// names in [`Self::export_names()`]. Coverage can be recorded even when
     /// all are empty or unknown.
     ///
-    /// On an upgrade, this retains the ingested revision until replacement
-    /// facts arrive. The LSP sidecar scheduler uses a mismatch with
+    /// Fact invalidation resets this to `None`, including on upgrade. The LSP
+    /// sidecar scheduler uses a mismatch with
     /// [`Self::description_revision()`] to identify packages needing facts,
     /// except those with a pending or failed request at that revision.
     ///
@@ -152,14 +152,14 @@ pub struct Package {
     /// without a removal notification.
     ///
     /// Written only by `oak_scan`, through `set_package_facts()` on ingestion
-    /// and by fact invalidation on removal, eviction or a new library context.
+    /// and by fact invalidation for each [`FactChange`].
     #[default]
     #[returns(copy)]
     pub facts_revision: Option<FileRevision>,
-    /// Changes when the scanner invalidates facts independently of `DESCRIPTION`:
-    /// on removal, eviction or a change in the home environment or its ordered
-    /// libraries. The sidecar checks this generation before applying either
-    /// facts or failure, since `Package` identity survives a same-mtime reinstall.
+    /// Advances whenever the scanner applies a [`FactChange`], even if the
+    /// `DESCRIPTION` revision is unchanged. The sidecar checks this generation
+    /// before applying either facts or failure, because [`Package`] identity
+    /// survives a reinstall with the same mtime.
     #[default]
     #[returns(copy)]
     pub facts_generation: u64,
@@ -194,7 +194,8 @@ pub struct Package {
     /// that revision do not keep the package unsettled, but outstanding sources
     /// can ([`Self::is_pending()`]).
     ///
-    /// Written only by `oak_scan`, through `DbScan::record_package_facts_failure()`.
+    /// Written only by `oak_scan`: set by `DbScan::record_package_facts_failure()`
+    /// and reset by fact invalidation for each [`FactChange`].
     #[default]
     #[returns(copy)]
     pub facts_failed_revision: Option<FileRevision>,
@@ -312,6 +313,19 @@ impl Package {
     pub fn is_installed(self, db: &dyn SourceDb) -> bool {
         db.root_by_package(self)
             .is_some_and(|root| root.kind(db) == RootKind::Library)
+    }
+
+    /// Whether the scanner last observed this package as installed, that is
+    /// [`Self::index_revision()`] is `Some`. An installed package without an
+    /// `INDEX` file has `Some(FileRevision::zero())`, so this is not a
+    /// file-existence check.
+    ///
+    /// This differs from [`Self::is_installed()`], which follows root
+    /// ownership, while a workspace has adopted a package that a nested
+    /// library still lists until its next rescan. It reads inputs only, so
+    /// any query can call it.
+    pub fn is_observed_install<Db: ?Sized + salsa::Database>(self, db: &Db) -> bool {
+        self.index_revision(db).is_some()
     }
 
     /// Whether outstanding source or fact work makes answers that read this
@@ -712,6 +726,86 @@ impl Package {
                 log::error!("Failed to read `{path}`: {err:?}");
                 Some(Index::default())
             },
+        }
+    }
+}
+
+/// A kind of fact the host's sidecar supplies for an installed package.
+/// Values stay in separate [`Package`] fields because their types differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SidecarFact {
+    /// `base`'s primitive stubs, the generated files in [`Package::files()`].
+    PrimitiveStubs,
+    /// Names read from the installed lazy-data index ([`Package::lazy_data()`]).
+    LazyData,
+    /// Names exported by the installed package ([`Package::export_names()`]).
+    ExportNames,
+}
+
+/// A change the scanner observes that invalidates some sidecar facts. See
+/// [`SidecarFact::cleared_by()`].
+///
+/// Variants are listed from strongest to weakest. Each clears every fact
+/// cleared by the variants that follow. When several metadata changes apply
+/// to one package, the scanner applies only the strongest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FactChange {
+    /// An installed `DESCRIPTION` revision changed in either direction, the
+    /// package became installed or became a workspace package, or the package
+    /// was removed. Install transitions change [`Package::index_revision()`]
+    /// presence.
+    Install,
+    /// At a fixed installed `DESCRIPTION` revision, the installed `INDEX`
+    /// revision changed or the installed lazy-data index appeared or
+    /// disappeared, as when a reinstall keeps the `DESCRIPTION` mtime. Stubs
+    /// are kept: their cache key comes from `DESCRIPTION`, so the observation
+    /// shows no different build key and a new request would use the same
+    /// one. An installed package without an `INDEX` file has
+    /// `Some(FileRevision::zero())`, which stays stable.
+    InstallContents,
+    /// A different installed `NAMESPACE` revision, or a change in the scanned
+    /// `exportPattern()` flag, which can happen at an equal `NAMESPACE` mtime.
+    ExportMetadata,
+    /// The package's home environment or its ordered libraries changed, or a
+    /// package was installed, upgraded or removed in one of those libraries.
+    LibraryContext,
+}
+
+impl SidecarFact {
+    pub const ALL: [SidecarFact; 3] = [
+        SidecarFact::PrimitiveStubs,
+        SidecarFact::LazyData,
+        SidecarFact::ExportNames,
+    ];
+
+    /// Whether `change` makes a stored value of this fact obsolete.
+    pub fn cleared_by(self, change: FactChange) -> bool {
+        match self {
+            // A context fact. Every `FactChange` clears at least what
+            // `LibraryContext` clears.
+            SidecarFact::ExportNames => true,
+            SidecarFact::LazyData => match change {
+                FactChange::Install | FactChange::InstallContents => true,
+                FactChange::ExportMetadata | FactChange::LibraryContext => false,
+            },
+            SidecarFact::PrimitiveStubs => match change {
+                FactChange::Install => true,
+                FactChange::InstallContents |
+                FactChange::ExportMetadata |
+                FactChange::LibraryContext => false,
+            },
+        }
+    }
+
+    /// Whether `package` stores a value for this fact. Stored install facts
+    /// are reusable because the scanner clears them on observed install changes.
+    /// Fetched sources do not count as stubs, and `Some([])` counts as stored
+    /// lazy data. A stored context fact does not suppress requests.
+    pub fn is_stored<Db: ?Sized + salsa::Database>(self, db: &Db, package: Package) -> bool {
+        match self {
+            SidecarFact::PrimitiveStubs => !package.membership(db).generated().is_empty(),
+            SidecarFact::LazyData => package.lazy_data_names(db).is_some(),
+            SidecarFact::ExportNames => package.export_names(db).is_some(),
         }
     }
 }

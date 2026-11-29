@@ -86,6 +86,7 @@ use crate::inputs::upsert_package;
 use crate::inputs::upsert_workspace_scripts;
 use crate::inputs::FileEntry;
 use crate::inputs::FileUpserts;
+use crate::inputs::PackageObservation;
 use crate::inputs::RootExt;
 use crate::library::list_library;
 use crate::library::set_installed_packages;
@@ -215,20 +216,16 @@ fn apply_workspace_scan<DB: Db + DbInputs>(
     let package_entities: Vec<Package> = packages
         .into_iter()
         .map(|pkg| {
-            // Only installed packages use `INDEX` metadata.
-            let index_revision = None;
-
-            let package = upsert_package(
-                db,
-                &mut upserts,
-                pkg.description_path,
-                pkg.name,
-                pkg.description_revision,
-                pkg.namespace_revision,
-                index_revision,
-                pkg.files,
-                pkg.scripts,
-            );
+            let observation = PackageObservation {
+                description_path: pkg.description_path,
+                name: pkg.name,
+                description_revision: pkg.description_revision,
+                namespace_revision: pkg.namespace_revision,
+                // Workspace adoption must invalidate install facts here,
+                // even if a library still lists the same package.
+                install: None,
+            };
+            let package = upsert_package(db, &mut upserts, observation, pkg.files, pkg.scripts);
             package.set_rd_files(db, pkg.rd.topics, pkg.rd.macros);
             package
         })

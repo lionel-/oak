@@ -279,7 +279,7 @@ fn test_resolving_from_listing_walks_no_directory() {
             description_path: file_path(&missing.join("ghost/DESCRIPTION")),
             description_revision: FileRevision::zero(),
             namespace_revision: FileRevision::zero(),
-            has_export_patterns: false,
+            has_export_patterns: Some(false),
             has_lazy_data_index: false,
             index_revision: FileRevision::zero(),
         }],
@@ -360,6 +360,11 @@ fn test_library_leaving_merged_list_keeps_open_buffer_visible() {
 fn test_unchanged_results_write_nothing() {
     let lib1 = library("one");
     let lib2 = library("two");
+    // Reobserving non-default install flags must not advance Salsa's revision.
+    let one = lib1.path().join("one");
+    fs::create_dir_all(one.join("data")).unwrap();
+    fs::write(one.join("data/Rdata.rds"), "").unwrap();
+    fs::write(one.join("NAMESPACE"), "exportPattern(\"^[a-z]\")\n").unwrap();
     let mut db = OakDatabase::new();
     let envs = environments(&mut db, &["a"]);
     db.resolve_environment(envs[0], vec![listing(&lib1), listing(&lib2)]);
