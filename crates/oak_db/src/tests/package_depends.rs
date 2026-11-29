@@ -7,7 +7,6 @@ use oak_semantic::semantic_index::EvalEnv;
 use oak_semantic::semantic_index::EvalTiming;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::ScopeKind;
-use oak_semantic::semantic_index::SemanticDiagnostic;
 use salsa::Setter;
 
 use crate::file_imports::CollationView;
@@ -21,6 +20,7 @@ use crate::tests::test_db::set_library_roots;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
 use crate::DbInputs;
+use crate::DiagnosticKind;
 use crate::File;
 use crate::FileRevision;
 use crate::ImportLayer;
@@ -1153,12 +1153,18 @@ fn test_testthat_depends_on_a_default_package_stays_below_testthat() {
 const BASE_WITH_LIBRARY: LibrarySpec = ("base", "", "library <- function(...) NULL\n", "");
 const CLI: LibrarySpec = ("cli", "", "", "");
 const RLANG: LibrarySpec = ("rlang", "", "", "");
+const VCTRS: LibrarySpec = ("vctrs", "", "", "");
+
+fn attach_order_messages(db: &TestDb, file: File) -> Vec<&str> {
+    file.diagnostics(db)
+        .iter()
+        .filter(|diagnostic| diagnostic.kind() == DiagnosticKind::AmbiguousAttachOrder)
+        .map(|diagnostic| diagnostic.message())
+        .collect()
+}
 
 fn has_attach_order_ambiguity(db: &TestDb, file: File) -> bool {
-    file.semantic_index(db)
-        .diagnostics()
-        .iter()
-        .any(|diagnostic| matches!(diagnostic, SemanticDiagnostic::AmbiguousAttachOrder { .. }))
+    !attach_order_messages(db, file).is_empty()
 }
 
 #[test]
@@ -1222,5 +1228,59 @@ if (cond) {
 ",
     )]);
 
-    assert!(has_attach_order_ambiguity(&db, files[0]));
+    assert_eq!(attach_order_messages(&db, files[0]), vec![
+        "Ambiguous attach order.\nThe branches attach `rlang`, `cli` in different orders, so \
+         which package masks the other depends on the branch taken."
+    ]);
+}
+
+#[test]
+fn test_attach_order_ambiguity_names_only_packages_attached_in_the_arms() {
+    // The loader attaches `cli` from `Depends`, so `library(cli)` cannot
+    // change its position. Only `rlang` and `vctrs` have branch-dependent order.
+    let mut db = TestDb::new();
+    install_library(&mut db, &[CLI, RLANG, VCTRS, BASE_WITH_LIBRARY]);
+    let files = workspace_package(&mut db, "cli", &[(
+        "R/a.R",
+        "\
+if (cond) {
+    library(cli)
+    library(rlang)
+    library(vctrs)
+} else {
+    library(vctrs)
+    library(rlang)
+    library(cli)
+}
+",
+    )]);
+
+    assert_eq!(attach_order_messages(&db, files[0]), vec![
+        "Ambiguous attach order.\nThe branches attach `vctrs`, `rlang` in different orders, so \
+         which package masks the other depends on the branch taken."
+    ]);
+}
+
+#[test]
+fn test_attach_order_ambiguity_ignores_a_disagreement_only_about_a_depends() {
+    // The arms differ only in where they call `library(cli)`, which has no
+    // effect because the loader attaches `cli` from `Depends`.
+    let mut db = TestDb::new();
+    install_library(&mut db, &[CLI, RLANG, VCTRS, BASE_WITH_LIBRARY]);
+    let files = workspace_package(&mut db, "cli", &[(
+        "R/a.R",
+        "\
+if (cond) {
+    library(rlang)
+    library(cli)
+    library(vctrs)
+} else {
+    library(cli)
+    library(rlang)
+    library(vctrs)
+}
+",
+    )]);
+
+    assert!(!has_attach_order_ambiguity(&db, files[0]));
 }

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use aether_path::FilePath;
 use aether_syntax::RSyntaxNode;
 use camino::Utf8Path;
@@ -318,13 +320,10 @@ impl File {
         let attached_before_file = layers.attached_before_own(db);
         let mut diagnostics: Vec<Diagnostic> = semantic_diagnostics
             .iter()
-            .filter(|diagnostic| match diagnostic {
-                SemanticDiagnostic::UninstalledPackage { package, .. } => {
-                    !attached_before_file.contains(&package.as_str())
-                },
-                _ => true,
+            .filter_map(|diagnostic| {
+                without_attached_before_file(diagnostic, &attached_before_file)
             })
-            .map(|diagnostic| lower_semantic_diagnostic(db, self, diagnostic))
+            .map(|diagnostic| lower_semantic_diagnostic(db, self, &diagnostic))
             .collect();
 
         // `cross_file_layers()` records cycle recovery on its result because it cannot
@@ -441,6 +440,45 @@ impl File {
         let cells = notebook.cells(db);
         let index = cells.iter().position(|cell| *cell == self).unwrap_or(0);
         &cells[..index]
+    }
+}
+
+/// Repeated `library()` calls leave already-attached packages in place.
+/// Exclude them from diagnostics here rather than in [`File::semantic_index()`]
+/// to avoid a Salsa cycle (see [`File::diagnostics()`]). Return `None` if
+/// nothing remains to report.
+fn without_attached_before_file<'a>(
+    diagnostic: &'a SemanticDiagnostic,
+    attached_before_file: &[&str],
+) -> Option<Cow<'a, SemanticDiagnostic>> {
+    let attached_before = |package: &String| attached_before_file.contains(&package.as_str());
+
+    match diagnostic {
+        SemanticDiagnostic::UninstalledPackage { package, .. } if attached_before(package) => None,
+        SemanticDiagnostic::AmbiguousAttachOrder {
+            packages,
+            consequence_packages,
+            range,
+        } if packages.iter().any(attached_before) => {
+            let retain = |order: &[String]| -> Vec<String> {
+                order
+                    .iter()
+                    .filter(|package| !attached_before(package))
+                    .cloned()
+                    .collect()
+            };
+            let packages = retain(packages);
+            let consequence_packages = retain(consequence_packages);
+            if packages.len() < 2 || packages == consequence_packages {
+                return None;
+            }
+            Some(Cow::Owned(SemanticDiagnostic::AmbiguousAttachOrder {
+                packages,
+                consequence_packages,
+                range: *range,
+            }))
+        },
+        _ => Some(Cow::Borrowed(diagnostic)),
     }
 }
 

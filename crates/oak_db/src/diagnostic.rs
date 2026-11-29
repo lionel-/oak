@@ -128,9 +128,9 @@ pub(crate) fn lower_semantic_diagnostic(
             call_range,
             reason,
         } => lower_ambiguous_callee_resolution(name, *call_range, reason),
-        SemanticDiagnostic::AmbiguousAttachOrder { packages, range } => {
-            lower_ambiguous_attach_order(packages, *range)
-        },
+        SemanticDiagnostic::AmbiguousAttachOrder {
+            packages, range, ..
+        } => lower_ambiguous_attach_order(packages, *range),
         SemanticDiagnostic::AmbiguousSuperAssignment {
             name,
             range,

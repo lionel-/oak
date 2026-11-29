@@ -1298,11 +1298,22 @@ pub enum SemanticDiagnostic {
     /// Both `if` arms attach the same packages in different orders. The scanner
     /// retains the `else` arm's order in `packages`, but R searches the most recent
     /// attach first, so masked names after the `if` depend on the selected arm.
+    /// `consequence_packages` lists the same packages for the `if` arm. Both
+    /// lists use first-attach order, which is the reverse of R lookup order.
+    ///
+    /// Packages attached before the `if` within the file are excluded. Packages
+    /// attached before the file runs may remain, even though repeated `library()`
+    /// calls leave them in place. Reading `cross_file_layers()` while indexing
+    /// a file with only qualified attaches can re-enter `File::semantic_index()`
+    /// for a file that sources it. To avoid that cycle, `File::diagnostics()`
+    /// excludes these packages from both lists after indexing and discards the
+    /// diagnostic if fewer than two remain or the orders agree.
     ///
     /// Emit this even without a current name collision. A later package upgrade
     /// could introduce one without a source change. The `range` covers the `if`.
     AmbiguousAttachOrder {
         packages: Vec<String>,
+        consequence_packages: Vec<String>,
         range: TextRange,
     },
     /// A `library()`/`require()` attach whose package doesn't resolve. `range`

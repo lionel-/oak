@@ -3305,8 +3305,16 @@ if (cond) {
     let diagnostics = index.diagnostics();
     assert_eq!(diagnostics.len(), 1);
     match &diagnostics[0] {
-        SemanticDiagnostic::AmbiguousAttachOrder { packages, range } => {
+        SemanticDiagnostic::AmbiguousAttachOrder {
+            packages,
+            consequence_packages,
+            range,
+        } => {
             assert_eq!(packages, &vec!["rlang".to_string(), "cli".to_string()]);
+            assert_eq!(consequence_packages, &vec![
+                "cli".to_string(),
+                "rlang".to_string()
+            ]);
             let start = u32::from(range.start()) as usize;
             let end = u32::from(range.end()) as usize;
             assert!(source[start..end].starts_with("if (cond) {"));

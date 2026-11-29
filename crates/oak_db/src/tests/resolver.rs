@@ -697,6 +697,45 @@ fn test_qualified_attach_of_missing_package_in_sourced_sibling_keeps_source() {
 }
 
 #[test]
+fn test_qualified_attach_order_ambiguity_in_sourced_sibling_keeps_source() {
+    // Reading pre-file attaches while indexing `b.R` can re-enter
+    // `File::semantic_index()` for `a.R`, which sources `b.R`. Cycle recovery
+    // then loses `from_b`, even though the `source()` calls form no cycle.
+    let mut db = TestDb::new();
+    install_packages(&mut db, &["stats", "utils"]);
+    let a_source = "base::source(\"R/b.R\")\nfrom_b\n";
+    let files = setup_package(&mut db, &[
+        ("pkg/R/a.R", a_source),
+        (
+            "pkg/R/b.R",
+            "\
+if (flag) {
+  base::library(stats)
+  base::library(utils)
+} else {
+  base::library(utils)
+  base::library(stats)
+}
+from_b <- 1
+",
+        ),
+    ]);
+    let (a, b) = (files[0], files[1]);
+
+    let offset = TextSize::from(a_source.rfind("from_b").unwrap() as u32);
+    let definitions = a.resolve_at(&db, offset);
+    assert_eq!(definitions.len(), 1);
+    assert_eq!(definitions[0].file(&db), b);
+
+    let a_kinds: Vec<DiagnosticKind> = a
+        .diagnostics(&db)
+        .iter()
+        .map(|diagnostic| diagnostic.kind())
+        .collect();
+    assert_eq!(a_kinds, vec![]);
+}
+
+#[test]
 fn test_closure_capture_with_source_before_function() {
     // source() comes first, so by the time `f`'s body is walked the
     // file-scope symbol table already has `helper` flagged

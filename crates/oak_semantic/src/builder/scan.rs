@@ -363,7 +363,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // check, so `attached_before_here()` holds only attaches before the
         // `if`.
         let before_if: FxHashSet<&str> = self.attached_before_here().map(String::as_str).collect();
-        let mut packages: FxHashSet<&str> = rejoined
+
+        // `File::diagnostics()` excludes packages attached before the file runs
+        // to avoid an indexing cycle (see `SemanticDiagnostic::AmbiguousAttachOrder`).
+        // Equal orders remain equal after that filtering, so returning early
+        // here cannot suppress a diagnostic that would survive it.
+        let packages: FxHashSet<&str> = rejoined
             .iter()
             .map(|site| site.package.as_str())
             .filter(|package| !before_if.contains(package))
@@ -371,23 +376,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if packages.len() < 2 {
             return;
         }
-        // Packages attached before the file runs also keep their positions.
-        // With fewer than two candidates, skipping this read avoids a cross-file
-        // dependency for files whose attaches are all qualified. A bare
-        // `library()` call already reads those layers through `resolve_effects()`.
-        let before_file = self.resolver.attached_before_file();
-        packages.retain(|package| !before_file.iter().any(|name| name == package));
-        if packages.len() < 2 {
-            return;
-        }
         let kept = search_order(rejoined, &packages);
-        if search_order(consequence, &packages) == kept {
+        let consequence = search_order(consequence, &packages);
+        if consequence == kept {
             return;
         }
 
         self.diagnostics
             .push(SemanticDiagnostic::AmbiguousAttachOrder {
                 packages: kept.into_iter().map(String::from).collect(),
+                consequence_packages: consequence.into_iter().map(String::from).collect(),
                 range,
             });
     }
