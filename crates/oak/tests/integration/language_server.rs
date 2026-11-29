@@ -9,6 +9,7 @@ use std::process::Stdio;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
 use serde_json::Value;
 use serde_json::json;
@@ -24,14 +25,16 @@ struct Server {
 }
 
 impl Server {
-    /// `--without-r` keeps Oak from finding R in a standard install location.
-    /// The empty `PATH` also keeps the server from depending on any other
-    /// executable there.
-    fn start_without_r(empty_dir: &Path) -> Self {
+    /// `--without-r` keeps Oak from looking for R at all. `R_HOME` points at
+    /// `r_home` so that a server ignoring the flag would find and start the
+    /// R there instead of one in a standard install location. The empty
+    /// `PATH` also keeps the server from depending on any other executable
+    /// there.
+    fn start_without_r(empty_dir: &Path, r_home: &Path) -> Self {
         let mut command = oak_command();
         command
             .arg("--without-r")
-            .env_remove("R_HOME")
+            .env("R_HOME", r_home)
             .env("PATH", empty_dir)
             .current_dir(empty_dir);
         Self::spawn(command)
@@ -99,6 +102,18 @@ impl Server {
         }
     }
 
+    /// The diagnostics of the first publish for `uri` at `version`.
+    #[track_caller]
+    fn wait_for_diagnostics(&mut self, uri: &str, version: i32) -> Vec<Value> {
+        let published = |params: &Value| params["uri"] == uri && params["version"] == version;
+        loop {
+            if let Some(params) = self.diagnostics.iter().find(|params| published(params)) {
+                return params["diagnostics"].as_array().unwrap().clone();
+            }
+            self.receive();
+        }
+    }
+
     fn receive(&mut self) -> Value {
         let message = self.messages.recv_timeout(Duration::from_secs(15)).unwrap();
         match message["method"].as_str() {
@@ -158,7 +173,10 @@ fn read_message(reader: &mut impl BufRead) -> Option<Value> {
 #[test]
 fn test_stdio_without_r() {
     let dir = tempfile::tempdir().unwrap();
-    let mut server = Server::start_without_r(dir.path());
+    let r_home = tempfile::tempdir().unwrap();
+    let r_started = r_home.path().join("started");
+    write_stub_r(r_home.path(), &r_started);
+    let mut server = Server::start_without_r(dir.path(), r_home.path());
     let init = server.request(
         "initialize",
         json!({ "processId": null, "capabilities": {} }),
@@ -233,40 +251,80 @@ fn test_stdio_without_r() {
             "textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":"unknown_name\n1 }\n"}]
         }}),
     );
-    loop {
-        if let Some(diagnostics) = server
-            .diagnostics
-            .iter()
-            .filter(|params| params["uri"] == uri && params["version"] == 2)
-            .filter_map(|params| params["diagnostics"].as_array())
-            .find(|items| {
-                items.iter().any(|item| {
-                    item["message"]
-                        .as_str()
-                        .unwrap()
-                        .contains("no R executable was found")
-                })
-            })
-        {
-            assert_eq!(diagnostics.len(), 2);
-            assert!(
-                diagnostics
-                    .iter()
-                    .any(|item| item["range"]["start"] == json!({"line":1,"character":2}))
-            );
-            assert!(diagnostics.iter().any(|item| {
-                item["message"]
-                    .as_str()
-                    .unwrap()
-                    .ends_with("take effect after you restart the Oak language server.")
-            }));
-            break;
-        }
-        server.receive();
+    let diagnostics = server.wait_for_diagnostics(&uri, 2);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(
+        diagnostics[0]["range"]["start"],
+        json!({"line":1,"character":2})
+    );
+
+    // Diagnostics are syntax-only while library resolution is pending, so the
+    // checks below would pass even if Oak had started R. Wait for resolution
+    // to settle: completions are incomplete while it's pending, and a
+    // namespace completion for an unknown package has no other reason to be.
+    let settle_uri = url::Url::from_file_path(dir.path().join("settle.R"))
+        .unwrap()
+        .to_string();
+    server.send(
+        json!({"jsonrpc":"2.0", "method":"textDocument/didOpen", "params":{"textDocument":{
+            "uri":settle_uri,"version":1,"languageId":"r","text":"nopkg::\n"
+        }}}),
+    );
+    let namespace = json!({"textDocument":{"uri":settle_uri}, "position":{"line":0,"character":7}});
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while server.request("textDocument/completion", namespace.clone())["isIncomplete"] != false {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(25));
     }
+    assert!(!r_started.exists());
+
+    // With R disabled, unknown names aren't checked and no diagnostic asks
+    // the user to install R.
+    server.send(
+        json!({"jsonrpc":"2.0", "method":"textDocument/didChange", "params":{
+            "textDocument":{"uri":uri,"version":3},"contentChanges":[{"text":"unknown_name\n"}]
+        }}),
+    );
+    assert_eq!(server.wait_for_diagnostics(&uri, 3), Vec::<Value>::new());
+
     assert_eq!(server.request("shutdown", Value::Null), Value::Null);
     server.send(json!({ "jsonrpc": "2.0", "method": "exit" }));
     assert!(server.child.wait().unwrap().success());
+    // Drain what the server sent before exiting, in case a later publish for
+    // the clean version brought a diagnostic.
+    while let Ok(message) = server.messages.recv_timeout(Duration::from_secs(1)) {
+        if message["method"] == "textDocument/publishDiagnostics" {
+            server.diagnostics.push(message["params"].clone());
+        }
+    }
+    assert!(
+        server
+            .diagnostics
+            .iter()
+            .filter(|params| params["uri"] == uri && params["version"] == 3)
+            .all(|params| params["diagnostics"] == json!([]))
+    );
+}
+
+/// Write an R executable under `r_home` where discovery through `R_HOME`
+/// finds it, which creates `started` when run and prints nothing.
+fn write_stub_r(r_home: &Path, started: &Path) {
+    let bin = r_home.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let r = bin.join("R");
+        std::fs::write(&r, format!("#!/bin/sh\n: > '{}'\n", started.display())).unwrap();
+        std::fs::set_permissions(&r, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // `r_executable()` accepts `bin/R.bat` on Windows, as rig installs it.
+    #[cfg(windows)]
+    std::fs::write(
+        bin.join("R.bat"),
+        format!("@echo off\r\ntype nul > \"{}\"\r\n", started.display()),
+    )
+    .unwrap();
 }
 
 /// Real-R stdio tests. Unix-only because the cache is isolated through

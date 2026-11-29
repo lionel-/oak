@@ -23,10 +23,11 @@ enum Command {
         #[arg(long, value_name = "PATH", conflicts_with = "without_r")]
         r_executable: Option<PathBuf>,
 
-        /// Serve as if no R installation were found. Hidden because the
-        /// missing-R diagnostic it produces asks the user to install R; a
-        /// user-facing switch needs a diagnostic that says R was turned off.
-        #[arg(long, hide = true)]
+        /// Serve without starting R. Navigation, completions and other
+        /// features that read your project's files keep working. Installed
+        /// packages and help aren't available, and diagnostics check only
+        /// syntax. Unlike a missing R executable, this adds no notice.
+        #[arg(long)]
         without_r: bool,
     },
 }

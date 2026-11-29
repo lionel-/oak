@@ -2,7 +2,7 @@
 
 Oak shares [Ark](https://github.com/posit-dev/ark)'s R language server core. It runs in editors other than Positron without embedding R.
 
-Oak provides navigation, static completions and diagnostics. Without an R executable, document and workspace features still work, but Oak can't resolve installed libraries and only checks syntax. It doesn't render help pages yet.
+Oak provides navigation, static completions and diagnostics. It doesn't render help pages yet. Without an R executable, navigation, completions and other features that read your project's files still work. Installed packages aren't available, and diagnostics check only syntax. Oak also adds a notice that R wasn't found. `--without-r` serves the same way without that notice.
 
 ## Building
 
@@ -12,6 +12,8 @@ cargo build
 ```
 
 The server reads LSP messages on stdin, writes them on stdout, and logs to stderr. Set `OAK_LOG` to an `env_logger` filter, for example `OAK_LOG=trace`, to change the log level.
+
+Pass `--r-executable PATH` to choose the R executable, or `--without-r` to serve without starting R. `oak language-server --help` lists the options.
 
 ## Documentation
 
