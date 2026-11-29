@@ -237,6 +237,49 @@ fn test_reexport_via_import_from_resolves_to_source() {
 }
 
 #[test]
+fn test_internal_lookup_does_not_follow_imports() {
+    // R's `pkg:::name` does not search imports, so `dplyr:::tibble` fails
+    // even though `dplyr` re-exports `tibble`.
+    let mut db = TestDb::new();
+    let root = workspace_root(&db, "workspace");
+
+    let (tibble, tibble_files) = new_package(&mut db, "tibble", &["tibble", "tbl_only"], &[], &[(
+        "workspace/tibble/R/tibble.R",
+        "tibble <- function() 1\ntbl_only <- function() 2\n",
+    )]);
+    let (dplyr, _dplyr_files) = new_package(
+        &mut db,
+        "dplyr",
+        &["tibble"],
+        &[("tibble", "tibble"), ("tbl_only", "tibble")],
+        &[("workspace/dplyr/R/filter.R", "filter <- function() 1\n")],
+    );
+
+    root.set_packages(&mut db).to(vec![tibble, dplyr]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+
+    assert!(dplyr
+        .resolve(&db, name(&db, "tibble"), NamespaceVisibility::Internal)
+        .is_empty());
+    assert!(dplyr
+        .resolve(&db, name(&db, "tbl_only"), NamespaceVisibility::Internal)
+        .is_empty());
+
+    let defs = dplyr.resolve(&db, name(&db, "tibble"), NamespaceVisibility::Exported);
+    assert_eq!(defs.len(), 1);
+    assert_eq!(defs[0].file(&db), tibble_files[0]);
+
+    assert_eq!(
+        dplyr.reexport_chain(&db, "tibble", NamespaceVisibility::Internal),
+        vec![dplyr]
+    );
+    assert_eq!(
+        dplyr.reexport_chain(&db, "tibble", NamespaceVisibility::Exported),
+        vec![dplyr, tibble]
+    );
+}
+
+#[test]
 fn test_self_reexport_does_not_cycle() {
     let mut db = TestDb::new();
     let root = workspace_root(&db, "workspace");

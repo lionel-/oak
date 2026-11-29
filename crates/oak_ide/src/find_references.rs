@@ -41,9 +41,12 @@ pub fn find_references(
         Identifier::Member { name, kind, .. } => {
             find_member_references(db, file, name.text(db).as_str(), kind)
         },
-        Identifier::NamespaceAccess { package, name, .. } => {
-            find_namespace_references(db, file, package, name, include_declaration)
-        },
+        Identifier::NamespaceAccess {
+            package,
+            name,
+            visibility,
+            ..
+        } => find_namespace_references(db, file, package, name, visibility, include_declaration),
     };
 
     // Installed-package sources are read-only, so references there are noise we
@@ -220,11 +223,11 @@ fn find_member_references(db: &dyn Db, file: File, name: &str, kind: MemberKind)
 
 /// References for a `pkg::name` cursor.
 ///
-/// When we know `pkg` (a workspace or installed package in the db), resolve
-/// `name` against it and run the path shared with bare variables. We resolve
-/// with `Internal` visibility because `::` and `:::` name the same binding for
-/// a references search, so we want the definition whether or not it is
-/// exported.
+/// For a known `pkg` (a workspace or installed package in the db), reference
+/// searches include unexported bindings for both `::` and `:::`. `Internal`
+/// visibility finds those bindings but does not follow `importFrom()`. If
+/// internal lookup finds no definition, only `::` falls back to `Exported`
+/// to reach re-exports. R's `:::` cannot reach names that `pkg` only imports.
 ///
 /// `pkg` resolves in `primary`'s environment, as `::` does at runtime.
 ///
@@ -236,13 +239,17 @@ fn find_namespace_references<'db>(
     primary: File,
     package: Name<'db>,
     name: Name<'db>,
+    visibility: NamespaceVisibility,
     include_declaration: bool,
 ) -> Vec<FileRange> {
     let package = package.text(db).as_str();
     let target = primary.package_by_name(db, package);
 
     if let Some(target) = target {
-        let defs = target.resolve(db, name, NamespaceVisibility::Internal);
+        let mut defs = target.resolve(db, name, NamespaceVisibility::Internal);
+        if defs.is_empty() && visibility == NamespaceVisibility::Exported {
+            defs = target.resolve(db, name, NamespaceVisibility::Exported);
+        }
         if !defs.is_empty() {
             return collect_definition_references(db, primary, name, defs, include_declaration);
         }

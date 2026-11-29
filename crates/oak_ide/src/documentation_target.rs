@@ -261,18 +261,14 @@ pub(crate) fn qualified_packages<'db>(
 }
 
 /// The `importFrom()` chain in resolution lookup order, starting with
-/// `package`. Returns `None` unless visibility is `Exported` and the chain
-/// reaches another package. Internal access uses only the named package's
-/// documentation, even when resolution follows an import.
+/// `package`, or `None` if no other package is reached. `Internal` visibility
+/// does not follow imports.
 fn reexport_hops(
     db: &dyn Db,
     package: Package,
     name: &str,
     visibility: NamespaceVisibility,
 ) -> Option<Vec<Package>> {
-    if visibility != NamespaceVisibility::Exported {
-        return None;
-    }
     let chain = package.reexport_chain(db, name, visibility);
     (chain.len() > 1).then_some(chain)
 }

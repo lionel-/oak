@@ -512,12 +512,9 @@ fn test_reexport_chain_lists_every_hop() {
 
 #[test]
 fn test_namespace_access_to_import_only_lists_written_package() {
-    // `class` imports `dist()` from `stats` without exporting it. The
-    // documentation candidates for both `class::dist` and `class:::dist` are
-    // `class` alone. This tests the documentation contract, not resolution:
-    // `Package::resolve()` under `:::` can still follow the import to
-    // `stats`, but R's `:::` doesn't search imports, so `stats` doesn't
-    // document what the expression names.
+    // `class` imports `dist()` from `stats` without exporting it. Neither
+    // `class::dist` nor `class:::dist` accesses that import in R, so `stats`
+    // is not a documentation candidate.
     let mut db = OakDatabase::new();
     install_library_package_files(&mut db, "stats", &["dist"], &[]);
     install_library_package_files(&mut db, "class", &["knn"], &[]);

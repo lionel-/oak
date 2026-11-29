@@ -16,7 +16,10 @@
 use biome_rowan::TextSize;
 use oak_db::OakDatabase;
 use oak_ide::find_references;
+use oak_package_metadata::namespace::Namespace;
+use salsa::Setter;
 
+use crate::support::default_package;
 use crate::support::install_library_package;
 use crate::support::install_library_package_files;
 use crate::support::install_workspace_package;
@@ -503,6 +506,52 @@ fn test_namespace_access_excludes_installed_package_def() {
         (script, range(22, 25)),
         (script, range(28, 31)),
     ]);
+}
+
+#[test]
+fn test_namespace_access_to_reexport_finds_source_definition() {
+    // `reexport` only imports `foo`, so the `Exported` fallback reaches its
+    // definition in `source`. `collect_package_qualified_uses()` only matches
+    // qualifiers naming the defining package, so the result includes
+    // `source::foo` but omits `reexport::foo`, the cursor site.
+    let mut db = OakDatabase::new();
+    install_library_package(
+        &mut db,
+        "source",
+        &["foo"],
+        "foo.R",
+        "foo <- function() 1\n",
+    );
+    install_library_package_files(&mut db, "reexport", &[], &[]);
+    let namespace = Namespace::parse("importFrom(source, foo)\nexport(foo)\n").unwrap();
+    let reexport = default_package(&db, "reexport").unwrap();
+    reexport.set_namespace_override(&mut db).to(Some(namespace));
+    let script = upsert(&mut db, "script.R", "reexport::foo()\nsource::foo()\n");
+
+    let refs = find_references(&db, script, offset(10), true);
+    assert_eq!(pairs(&refs), vec![(script, range(24, 27))]);
+}
+
+#[test]
+fn test_internal_access_to_reexport_does_not_reach_source_definition() {
+    // R's `reexport:::foo` fails because `:::` doesn't search imports, so the
+    // search matches `reexport:::foo` by text and never reaches `source::foo`.
+    let mut db = OakDatabase::new();
+    install_library_package(
+        &mut db,
+        "source",
+        &["foo"],
+        "foo.R",
+        "foo <- function() 1\n",
+    );
+    install_library_package_files(&mut db, "reexport", &[], &[]);
+    let namespace = Namespace::parse("importFrom(source, foo)\nexport(foo)\n").unwrap();
+    let reexport = default_package(&db, "reexport").unwrap();
+    reexport.set_namespace_override(&mut db).to(Some(namespace));
+    let script = upsert(&mut db, "script.R", "reexport:::foo()\nsource::foo()\n");
+
+    let refs = find_references(&db, script, offset(12), true);
+    assert_eq!(pairs(&refs), vec![(script, range(11, 14))]);
 }
 
 #[test]

@@ -37,6 +37,9 @@ impl Package {
     /// - `Internal` lists internal bindings and explicit exports, but not lazy
     ///   data or the imports environment. Explicit exports remain available
     ///   without fetched sources, except for `importFrom()` re-exports.
+    ///   Exports provided only by a bulk `import()` are still listed, although
+    ///   R's `pkg:::name` cannot reach them. The index cannot distinguish them
+    ///   from bindings assigned at load time.
     /// - `base` has no `NAMESPACE`, so every indexed binding is exported.
     /// - Known export names ([`Package::export_names()`]) replace pattern
     ///   matching and `base`'s indexed bindings for `Exported`, and both
@@ -171,11 +174,11 @@ impl Package {
     /// environment, which can change from one hop to the next.
     ///
     /// With `Exported` visibility, each importing package must explicitly
-    /// export `name` in its `NAMESPACE`. With `Internal` visibility, only the
-    /// first package is exempt from this check. Later hops resolve exports,
-    /// as in `pkg::name`. `exportPattern()` does not apply to imports, so it
-    /// cannot extend the chain. The chain depends only on `NAMESPACE`
-    /// metadata, so pending sources cannot extend it either.
+    /// export `name` in its `NAMESPACE`. With `Internal` visibility, the chain
+    /// contains only this package because `pkg:::name` does not search imports.
+    /// `exportPattern()` does not apply to imports, so it cannot extend the
+    /// chain. The chain depends only on `NAMESPACE` metadata, so pending
+    /// sources cannot extend it either.
     ///
     /// This is a dependency list, not a record of the packages resolution
     /// actually reads. It includes hops beyond a package that binds `name`
@@ -195,10 +198,12 @@ impl Package {
         visibility: NamespaceVisibility,
     ) -> Vec<Package> {
         let mut chain = vec![self];
+        if visibility == NamespaceVisibility::Internal {
+            return chain;
+        }
         let mut current = self;
-        let mut follows_imports = visibility == NamespaceVisibility::Internal;
         loop {
-            if !follows_imports && !current.export_status(db, name).follows_imports() {
+            if !current.export_status(db, name).follows_imports() {
                 break;
             }
             let Some(next) = current.import_source(db, name) else {
@@ -209,7 +214,6 @@ impl Package {
             }
             chain.push(next);
             current = next;
-            follows_imports = false;
         }
         chain
     }

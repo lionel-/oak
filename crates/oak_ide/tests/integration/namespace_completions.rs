@@ -186,9 +186,9 @@ fn test_reexported_function_keeps_function_kind() {
     install_library_package(
         &mut db,
         "tibble",
-        &["tibble", "tbl_value"],
+        &["tibble", "tbl_value", "tbl_only"],
         "tibble.R",
-        "tibble <- function() 1\ntbl_value <- 1\n",
+        "tibble <- function() 1\ntbl_value <- 1\ntbl_only <- function() 2\n",
     );
     let dplyr = install_library_package(
         &mut db,
@@ -200,7 +200,7 @@ fn test_reexported_function_keeps_function_kind() {
     set_namespace(
         &mut db,
         dplyr,
-        "export(filter, tibble, tbl_value, ghost)\nimportFrom(tibble, tibble, tbl_value)\n",
+        "export(filter, tibble, tbl_value, ghost)\nimportFrom(tibble, tibble, tbl_value, tbl_only)\n",
     );
 
     assert_eq!(items(&db, "dplyr", NamespaceVisibility::Exported), vec![
@@ -209,6 +209,7 @@ fn test_reexported_function_keeps_function_kind() {
         item("tbl_value", BindingKind::Unknown),
         item("tibble", BindingKind::Function),
     ]);
+    // R's `pkg:::name` doesn't search imports, even when they are re-exported.
     assert_eq!(items(&db, "dplyr", NamespaceVisibility::Internal), vec![
         item("filter", BindingKind::Function),
         item("ghost", BindingKind::Unknown),

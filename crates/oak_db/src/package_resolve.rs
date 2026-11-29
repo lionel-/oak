@@ -16,7 +16,9 @@ impl<'db> Package {
     ///   or its known export names. An internal binding is invisible even if
     ///   it exists.
     /// - `Internal` (R's `pkg:::name`) returns any top-level binding regardless
-    ///   of NAMESPACE.
+    ///   of `NAMESPACE`. R looks up `pkg:::name` in the namespace environment
+    ///   without searching its imports, so this lookup does not follow
+    ///   `importFrom()`, even for re-exported names.
     ///
     /// Iterates [`Package::files`] and aggregates each file's
     /// [`File::resolve_export`] for `name`.
@@ -39,9 +41,9 @@ impl<'db> Package {
     /// candidates. Conditional fan-out within a single file (e.g.
     /// `if cond x <- 1 else x <- 2`) surfaces here the same way.
     ///
-    /// Returns an empty Vec when the name isn't bound anywhere in the package,
-    /// or when `Exported` is requested and [`Package::export_status()`]
-    /// excludes the name.
+    /// Returns an empty `Vec` when neither the package nor an eligible
+    /// re-export provides a definition. Also returns an empty `Vec` when
+    /// `Exported` is requested and [`Package::export_status()`] excludes the name.
     #[salsa::tracked(returns(clone), cycle_result = resolve_cycle_result)]
     pub fn resolve(
         self,
@@ -52,7 +54,7 @@ impl<'db> Package {
         let name_str = name.text(db).as_str();
 
         let follows_imports = match visibility {
-            NamespaceVisibility::Internal => true,
+            NamespaceVisibility::Internal => false,
             NamespaceVisibility::Exported => match self.export_status(db, name_str) {
                 ExportStatus::NotExported => return Vec::new(),
                 status => status.follows_imports(),
