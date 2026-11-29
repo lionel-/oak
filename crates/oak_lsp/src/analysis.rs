@@ -18,7 +18,6 @@ mod metrics;
 mod pool;
 mod refresh;
 mod snapshot;
-mod warmup;
 
 pub(crate) use fetch_demand::evaluate_fetch_demand;
 pub use metrics::DiagnosticsMetrics;
@@ -31,9 +30,7 @@ pub use pool::MAX_ANALYSIS_THREADS_ENV_VAR;
 pub(crate) use refresh::is_testthat_path;
 pub use refresh::DiagnosticsReady;
 pub(crate) use refresh::DiagnosticsState;
-#[cfg(any(test, feature = "testing"))]
-pub(crate) use snapshot::WorldStateSnapshot;
-pub(crate) use warmup::warm_workspace_index;
+pub use snapshot::WorldStateSnapshot;
 
 /// Run `f`, swallowing a salsa cancellation as `None`. Any other panic propagates.
 pub(crate) fn catch_cancellation<T>(f: impl FnOnce() -> T) -> Option<T> {

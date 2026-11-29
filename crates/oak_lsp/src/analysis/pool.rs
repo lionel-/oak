@@ -80,7 +80,7 @@ impl AnalysisPool {
     }
 
     /// Queue `run` behind everything already queued.
-    pub(super) fn spawn(
+    pub(crate) fn spawn(
         &self,
         snapshot: WorldStateSnapshot,
         run: impl FnOnce(WorldStateSnapshot) + Send + 'static,

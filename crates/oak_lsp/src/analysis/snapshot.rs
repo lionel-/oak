@@ -16,7 +16,7 @@ use crate::state::WorldState;
 /// reader thread can't reach salsa input setters. Carries only the fields
 /// readers actually use. Mirrors rust-analyzer's `GlobalStateSnapshot`.
 #[derive(Debug)]
-pub(crate) struct WorldStateSnapshot {
+pub struct WorldStateSnapshot {
     /// Private so readers can only reach it through [`Self::db`].
     db: OakDatabase,
     pub(crate) session_scopes: Vec<Vec<String>>,
@@ -44,7 +44,7 @@ impl WorldStateSnapshot {
     /// Read-only access to the database. Returns `&dyn LegacyDb` rather than
     /// `&OakDatabase` because `dyn LegacyDb` is unsized, so a reader can't
     /// `.snapshot()` its way to an owned database and call setters on it.
-    pub(crate) fn db(&self) -> &dyn LegacyDb {
+    pub fn db(&self) -> &dyn LegacyDb {
         stdext::assert_in_catch_boundary!();
         &self.db
     }

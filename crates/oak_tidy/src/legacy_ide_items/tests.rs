@@ -10,12 +10,12 @@ fn allows_listed_items() {
 use legacy_ide::diagnostics::generate_diagnostics;
 use legacy_ide::indent::{IndentStyle, IndentationConfig};
 use legacy_ide::indent::IndentStyle::{self as Style, Space};
-use legacy_ide::symbols::symbols as workspace_symbols;
+use legacy_ide::folding_range::folding_range as folds;
 
 fn f(config: legacy_ide::diagnostics::DiagnosticsConfig) {
     let style = IndentStyle::Space;
     let style = Style::Tab;
-    workspace_symbols();
+    folds();
     legacy_ide::symbols::document_symbols();
     generate_diagnostics();
 }

@@ -213,7 +213,7 @@ impl WorldState {
     /// Fails only for a `Virtual` file that was never opened: `Url` tolerates
     /// characters in a path (`[`, `]`, `|`, `^`) that `Uri` rejects, so
     /// [`aether_path::VirtualUri`]'s stored `Url` can be one `Uri` can't parse.
-    pub(crate) fn wire_uri(&self, file: File) -> anyhow::Result<Uri> {
+    pub fn wire_uri(&self, file: File) -> anyhow::Result<Uri> {
         let path = file.path(self.db());
 
         if let Some(open_file) = self.open_files.get(path) {
@@ -232,7 +232,7 @@ impl WorldState {
     ///
     /// Requests can carry invalid positions when they race edits. Handlers
     /// treat these as no result rather than failing the request.
-    pub(crate) fn request_offset(&self, file: File, position: Position) -> Option<TextSize> {
+    pub fn request_offset(&self, file: File, position: Position) -> Option<TextSize> {
         let db = self.db();
         let offset = from_proto::offset_from_position(
             position,

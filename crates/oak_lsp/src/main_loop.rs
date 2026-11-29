@@ -49,12 +49,13 @@ use tower_lsp_server::ls_types::Uri;
 use tower_lsp_server::Client;
 
 use super::backend::RequestResponse;
-use crate::analysis;
 use crate::analysis::catch_cancellation;
 use crate::analysis::AnalysisPool;
 use crate::analysis::DiagnosticsMetrics;
 use crate::analysis::DiagnosticsReady;
 use crate::analysis::DiagnosticsState;
+#[cfg(any(test, feature = "testing"))]
+use crate::analysis::PoolMetrics;
 use crate::backend::LspMessage;
 use crate::backend::LspNotification;
 use crate::backend::LspRequest;
@@ -71,6 +72,7 @@ use crate::handlers::EventContext;
 use crate::handlers::Handlers;
 use crate::handlers::HostEventSender;
 use crate::handlers::RequestContext;
+use crate::handlers::SettledContext;
 use crate::io_pool::EventSender;
 use crate::io_pool::IoPool;
 use crate::panic;
@@ -473,6 +475,13 @@ impl LspState {
     ) -> Self {
         self.environment_scheduler = environment_scheduler;
         self
+    }
+
+    /// Task counts of the analysis pool, for tests that check which background
+    /// work a host or the core queued.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn analysis_metrics(&self) -> PoolMetrics {
+        self.analysis_pool.metrics()
     }
 }
 
@@ -1212,12 +1221,13 @@ impl<H: Handlers> GlobalState<H> {
 
         dispatch_scan_requests(&self.lsp_state.scan_pool, &self.core_tx, followups);
 
-        // Warm the workspace symbol index once scans settle. The oak semantic
-        // index is warmed separately, as a side effect of the diagnostics
-        // refresh in `refresh_if_due()` and of the fetch-demand evaluation it
-        // requests.
+        // Let the host precompute workspace-wide data once scans settle. The
+        // oak semantic index is warmed separately, as a side effect of the
+        // diagnostics refresh in `refresh_if_due()` and of the fetch-demand
+        // evaluation it requests.
         if !self.lsp_state.oak_scheduler.has_pending_scans() {
-            analysis::warm_workspace_index(&self.world, &self.lsp_state.analysis_pool);
+            let cx = SettledContext::new(&self.world, &self.lsp_state.analysis_pool);
+            self.handlers.workspace_settled(&cx);
         }
     }
 

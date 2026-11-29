@@ -44,7 +44,7 @@ const LEGACY_CRATE: &str = "legacy_ide";
 /// Allowed APIs must hide tree-sitter types from callers. Associated items
 /// and enum variants under an allowed path are accepted without separate
 /// entries.
-const ALLOWED_ITEMS: [&str; 13] = [
+const ALLOWED_ITEMS: [&str; 10] = [
     "legacy_ide::code_action::code_actions",
     "legacy_ide::db::LegacyDb",
     "legacy_ide::diagnostics::DiagnosticsConfig",
@@ -53,11 +53,8 @@ const ALLOWED_ITEMS: [&str; 13] = [
     "legacy_ide::folding_range::folding_range",
     "legacy_ide::indent::IndentStyle",
     "legacy_ide::indent::IndentationConfig",
-    "legacy_ide::indent::on_type_indent",
-    "legacy_ide::indexer::warm",
     "legacy_ide::selection_range::selection_ranges",
     "legacy_ide::symbols::document_symbols",
-    "legacy_ide::symbols::symbols",
 ];
 
 #[test]

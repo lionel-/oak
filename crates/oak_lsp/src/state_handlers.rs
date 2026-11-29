@@ -29,7 +29,6 @@ use tower_lsp_server::ls_types::DidCloseNotebookDocumentParams;
 use tower_lsp_server::ls_types::DidCloseTextDocumentParams;
 use tower_lsp_server::ls_types::DidOpenNotebookDocumentParams;
 use tower_lsp_server::ls_types::DidOpenTextDocumentParams;
-use tower_lsp_server::ls_types::DocumentOnTypeFormattingOptions;
 use tower_lsp_server::ls_types::ExecuteCommandOptions;
 use tower_lsp_server::ls_types::FileSystemWatcher;
 use tower_lsp_server::ls_types::FoldingRangeProviderCapability;
@@ -163,7 +162,6 @@ pub(crate) fn initialize<H: Handlers>(
             })),
             document_symbol_provider: Some(OneOf::Left(true)),
             folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
-            workspace_symbol_provider: Some(OneOf::Left(true)),
             execute_command_provider: Some(ExecuteCommandOptions {
                 commands: vec![],
                 work_done_progress_options: Default::default(),
@@ -179,10 +177,6 @@ pub(crate) fn initialize<H: Handlers>(
                 // terminal), so it's the single channel that keeps the index
                 // current. A rename arrives there as delete + create.
                 file_operations: None,
-            }),
-            document_on_type_formatting_provider: Some(DocumentOnTypeFormattingOptions {
-                first_trigger_character: String::from("\n"),
-                more_trigger_character: None,
             }),
             ..ServerCapabilities::default()
         }),
@@ -333,8 +327,8 @@ pub(crate) async fn handle_initialized(
             "Source fetching is disabled on CI. Set {OAK_SOURCE_FETCHING_ENABLED_ENV_VAR}=1 to enable it."
         );
     } else if !lsp_state.source_scheduler.has_handler() {
-        // The specific reason (no R executable, or a handler that failed to
-        // build) was logged through the `log` crate to the host's log.
+        // The host logs why it has no R executable, and `source_handler()`
+        // logs a handler that failed to build.
         crate::log_info!("Source fetching is unavailable, no source handler was built");
     }
 

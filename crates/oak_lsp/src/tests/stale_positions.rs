@@ -5,7 +5,6 @@
 use assert_matches::assert_matches;
 use tower_lsp_server::ls_types as lsp_types;
 use tower_lsp_server::ls_types::CodeActionParams;
-use tower_lsp_server::ls_types::DocumentOnTypeFormattingParams;
 use tower_lsp_server::ls_types::SelectionRangeParams;
 use tower_lsp_server::ls_types::Uri;
 
@@ -14,7 +13,6 @@ use super::utils::range;
 use super::utils::test_path;
 use crate::capabilities::Capabilities;
 use crate::handlers::handle_code_action;
-use crate::handlers::handle_indent;
 use crate::handlers::handle_selection_range;
 
 fn selection_range_params(uri: &Uri, positions: &[(u32, u32)]) -> SelectionRangeParams {
@@ -26,17 +24,6 @@ fn selection_range_params(uri: &Uri, positions: &[(u32, u32)]) -> SelectionRange
             .collect(),
         work_done_progress_params: Default::default(),
         partial_result_params: Default::default(),
-    }
-}
-
-fn indent_params(uri: &Uri, line: u32, character: u32) -> DocumentOnTypeFormattingParams {
-    DocumentOnTypeFormattingParams {
-        text_document_position: lsp_types::TextDocumentPositionParams {
-            text_document: lsp_types::TextDocumentIdentifier { uri: uri.clone() },
-            position: lsp_types::Position::new(line, character),
-        },
-        ch: "\n".to_string(),
-        options: Default::default(),
     }
 }
 
@@ -85,33 +72,6 @@ fn test_selection_range_past_end_of_line_returns_none() {
 
     let params = selection_range_params(&uri, &[(0, 20)]);
     assert_eq!(handle_selection_range(params, &state).unwrap(), None);
-}
-
-#[test]
-fn test_indent_deleted_line_returns_none() {
-    let (state, uri) = make_state(test_path("file.R").as_str(), "foo +\n  bar\n");
-
-    let params = indent_params(&uri, 5, 0);
-    assert_eq!(handle_indent(params, &state).unwrap(), None);
-}
-
-#[test]
-fn test_indent_past_end_of_line_returns_none() {
-    // Line 2 is reindented to align with the chain.
-    let (state, uri) = make_state(
-        test_path("file.R").as_str(),
-        "foo +\n  bar +\n    baz + qux |>\nfoofy()",
-    );
-
-    let params = indent_params(&uri, 2, 16);
-    assert_matches!(handle_indent(params, &state).unwrap(), Some(edits) => {
-        assert_eq!(edits.len(), 1);
-    });
-
-    // The indenter only reads the line, so without the column check a stale
-    // column on a surviving line would still produce this edit.
-    let params = indent_params(&uri, 2, 17);
-    assert_eq!(handle_indent(params, &state).unwrap(), None);
 }
 
 #[test]

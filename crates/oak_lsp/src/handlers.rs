@@ -15,10 +15,8 @@ use std::sync::Arc;
 use aether_path::FilePath;
 use legacy_ide::code_action::code_actions;
 use legacy_ide::folding_range::folding_range;
-use legacy_ide::indent::on_type_indent;
 use legacy_ide::selection_range::selection_ranges;
 use legacy_ide::symbols::document_symbols as legacy_document_symbols;
-use legacy_ide::symbols::symbols as legacy_workspace_symbols;
 use serde_json::Value;
 use stdext::result::ResultExt;
 use tower_lsp_server::ls_types::CodeActionParams;
@@ -55,6 +53,8 @@ use tower_lsp_server::ls_types::WorkspaceEdit;
 use tower_lsp_server::ls_types::WorkspaceSymbolParams;
 use tower_lsp_server::Client;
 
+use crate::analysis::AnalysisPool;
+use crate::analysis::WorldStateSnapshot;
 use crate::backend::LspResult;
 use crate::capabilities::Capabilities;
 use crate::find_references::find_references;
@@ -125,9 +125,12 @@ pub struct DiagnosticsHost {
 /// Request handlers run inside `respond()`'s panic and cancellation recovery.
 /// A host can override individual handlers while keeping the shared defaults.
 ///
-/// By default, [`Self::completion()`] returns no result, and
-/// [`Self::completion_resolve()`] returns the item unchanged. The other request
-/// methods with defaults call shared handlers.
+/// By default, [`Self::completion()`], [`Self::workspace_symbol()`] and
+/// [`Self::on_type_formatting()`] return no result, and
+/// [`Self::completion_resolve()`] returns the item unchanged. The core doesn't
+/// advertise workspace symbols or on-type formatting, so a host that overrides
+/// those handlers also advertises them in [`Self::capabilities()`]. The other
+/// request methods with defaults call shared handlers.
 ///
 /// [`Self::hover()`] and [`Self::signature_help()`] use [`help_handlers`] with
 /// a documentation source that always declines. When static analysis can
@@ -157,10 +160,10 @@ pub trait Handlers: Debug + Send + 'static {
 
     fn workspace_symbol(
         &self,
-        params: WorkspaceSymbolParams,
-        cx: &RequestContext<'_, Self::Event>,
+        _params: WorkspaceSymbolParams,
+        _cx: &RequestContext<'_, Self::Event>,
     ) -> LspResult<Option<Vec<SymbolInformation>>> {
-        handle_symbol(params, cx.world)
+        Ok(None)
     }
 
     fn document_symbol(
@@ -254,13 +257,14 @@ pub trait Handlers: Debug + Send + 'static {
 
     /// The main loop applies the request's indentation options before calling
     /// this method, unless the document's indent size and tab width differ.
-    /// `cx` exposes the resulting document configuration.
+    /// [`OpenFile::config()`](crate::open_file::OpenFile::config) exposes the
+    /// resulting document configuration.
     fn on_type_formatting(
         &self,
-        params: DocumentOnTypeFormattingParams,
-        cx: &RequestContext<'_, Self::Event>,
+        _params: DocumentOnTypeFormattingParams,
+        _cx: &RequestContext<'_, Self::Event>,
     ) -> LspResult<Option<Vec<TextEdit>>> {
-        handle_indent(params, cx.world)
+        Ok(None)
     }
 
     fn code_action(
@@ -290,6 +294,11 @@ pub trait Handlers: Debug + Send + 'static {
     {
         Ok(())
     }
+
+    /// Called each time workspace scans settle with none pending, for a host
+    /// that precomputes workspace-wide data off the main loop through
+    /// [`SettledContext::spawn_analysis()`].
+    fn workspace_settled(&self, _cx: &SettledContext<'_>) {}
 
     /// Extra LSP watcher globs registered at initialization. The editor
     /// interprets the patterns; the server does not match them again.
@@ -359,6 +368,37 @@ impl<E: Send> HostEventSender<E> {
     }
 }
 
+/// Access to background analysis for [`Handlers::workspace_settled()`].
+pub struct SettledContext<'a> {
+    world: &'a WorldState,
+    analysis_pool: &'a AnalysisPool,
+}
+
+impl<'a> SettledContext<'a> {
+    pub(crate) fn new(world: &'a WorldState, analysis_pool: &'a AnalysisPool) -> Self {
+        Self {
+            world,
+            analysis_pool,
+        }
+    }
+
+    /// Run `task` on the analysis pool against a snapshot of the current world,
+    /// behind the tasks already queued.
+    ///
+    /// A later write to the world cancels the task: Salsa unwinds its next
+    /// query and the pool swallows the cancellation unwind without restarting
+    /// the task. Tasks must tolerate stopping partway.
+    ///
+    /// `task` only borrows the snapshot so the pool can drop it when `task`
+    /// returns. A snapshot moved elsewhere would keep blocking main-loop writes
+    /// after the pool reports the task complete, because a Salsa write waits
+    /// for every outstanding database handle to drop.
+    pub fn spawn_analysis(&self, task: impl FnOnce(&WorldStateSnapshot) + Send + 'static) {
+        self.analysis_pool
+            .spawn(self.world.snapshot(), move |snapshot| task(&snapshot))
+    }
+}
+
 /// State that a host event may write.
 pub struct EventContext<'a, H: Handlers> {
     pub(crate) lsp_state: &'a mut LspState,
@@ -391,26 +431,6 @@ impl<H: Handlers> EventContext<'_, H> {
             self.core_tx,
         );
     }
-}
-
-#[tracing::instrument(level = "info", skip_all)]
-pub(crate) fn handle_symbol(
-    params: WorkspaceSymbolParams,
-    state: &WorldState,
-) -> LspResult<Option<Vec<SymbolInformation>>> {
-    legacy_workspace_symbols(
-        state.db(),
-        &params,
-        state.config.position_encoding,
-        state.config.workspace_symbols.include_comment_sections,
-        |file| state.wire_uri(file),
-    )
-    .map(Some)
-    .or_else(|err| {
-        // Missing doc: Why are we not propagating errors to the frontend?
-        crate::log_error!("{err:?}");
-        Ok(None)
-    })
 }
 
 #[tracing::instrument(level = "info", skip_all)]
@@ -537,29 +557,6 @@ pub(crate) fn handle_rename(
     // Propagate error to the frontend to give actionable feedback to the user.
     // All errors thrown by `rename()` must be informative for users.
     Ok(rename::rename(params, state)?)
-}
-
-#[tracing::instrument(level = "info", skip_all)]
-pub(crate) fn handle_indent(
-    params: DocumentOnTypeFormattingParams,
-    state: &WorldState,
-) -> LspResult<Option<Vec<TextEdit>>> {
-    let ctxt = params.text_document_position;
-    let path = ctxt.text_document.uri.to_document_path()?;
-    let open_file = state.open_file(&path)?;
-    if state
-        .request_offset(open_file.file(), ctxt.position)
-        .is_none()
-    {
-        return Ok(None);
-    }
-    Ok(on_type_indent(
-        state.db(),
-        open_file.file(),
-        &open_file.config().indent,
-        ctxt.position,
-        state.config.position_encoding,
-    )?)
 }
 
 #[tracing::instrument(level = "info", skip_all)]

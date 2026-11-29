@@ -181,7 +181,7 @@ pub struct LspConfig {
     pub(crate) diagnostics: DiagnosticsConfig,
     pub(crate) oak: OakConfig,
     pub(crate) symbols: SymbolsConfig,
-    pub(crate) workspace_symbols: WorkspaceSymbolsConfig,
+    pub workspace_symbols: WorkspaceSymbolsConfig,
 
     /// Session-wide position encoding for offset <-> LSP-position conversion.
     /// One value for the whole session, not per document. Hard-coded to UTF-16,

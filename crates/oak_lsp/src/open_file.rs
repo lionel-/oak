@@ -37,7 +37,10 @@ impl OpenFile {
     pub(crate) fn version(&self) -> Option<i32> {
         self.version
     }
-    pub(crate) fn config(&self) -> &DocumentConfig {
+
+    /// The document's editor settings, pulled from the client per document and
+    /// updated from the formatting options of on-type formatting requests.
+    pub fn config(&self) -> &DocumentConfig {
         &self.config
     }
 
