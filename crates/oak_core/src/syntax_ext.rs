@@ -1,6 +1,7 @@
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRSelector;
 use aether_syntax::AnyRStatement;
+use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
 use aether_syntax::RIdentifier;
 use aether_syntax::RSyntaxKind;
@@ -75,6 +76,10 @@ pub trait RCallExt {
     /// The value expression of the argument at `position`, counting in call
     /// order. `None` when there's no argument there or it has no value.
     fn argument_value(&self, position: usize) -> Option<AnyRExpression>;
+
+    /// Whether this call is directly on the right of `|>` or `%>%`,
+    /// regardless of any placeholder arguments.
+    fn is_piped(&self) -> bool;
 }
 
 impl RCallExt for RCall {
@@ -86,6 +91,19 @@ impl RCallExt for RCall {
             .nth(position)?
             .ok()?
             .value()
+    }
+
+    fn is_piped(&self) -> bool {
+        let Some(binary) = self.syntax().parent().and_then(RBinaryExpression::cast) else {
+            return false;
+        };
+        let is_right = binary
+            .right()
+            .is_ok_and(|right| right.syntax() == self.syntax());
+        let is_pipe = binary
+            .operator()
+            .is_ok_and(|operator| matches!(operator.text_trimmed(), "|>" | "%>%"));
+        is_right && is_pipe
     }
 }
 

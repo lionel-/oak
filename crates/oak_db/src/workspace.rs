@@ -41,7 +41,8 @@ pub fn all_package_dependencies(db: &dyn Db) -> Vec<Package> {
 }
 
 /// Installed packages whose sources the host should fetch, including
-/// [`all_package_dependencies()`] and their transitive re-export sources.
+/// [`all_package_dependencies()`], packages named by literal arguments to
+/// registered package domains, and the transitive re-export sources of both.
 ///
 /// A package counts as a re-export source when the importing package's
 /// `NAMESPACE` lists the same name in `export()` and `importFrom()`.
@@ -67,6 +68,18 @@ pub fn all_package_dependencies(db: &dyn Db) -> Vec<Package> {
 pub fn package_fetch_demand(db: &dyn Db) -> Vec<Package> {
     let mut packages: Vec<Package> = all_package_dependencies(db).clone();
     let mut seen: FxHashSet<Package> = packages.iter().copied().collect();
+
+    let hints = workspace_files(db).iter().flat_map(|&file| {
+        let environment = file.environment(db);
+        file.package_argument_hints(db)
+            .iter()
+            .filter_map(move |name| environment.package_by_name(db, name))
+    });
+    for package in installed_packages(db, hints) {
+        if seen.insert(package) {
+            packages.push(package);
+        }
+    }
 
     let mut next = 0;
     while let Some(&package) = packages.get(next) {

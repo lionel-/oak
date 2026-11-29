@@ -281,6 +281,15 @@ pub fn lookup_domains(package: &str, function: &str) -> Option<&'static Argument
     lookup_entry(package, function)?.domains
 }
 
+/// Whether any package declares argument domains for `function`.
+pub fn has_domains(function: &str) -> bool {
+    INDEX.get(function).is_some_and(|entries| {
+        entries
+            .iter()
+            .any(|(_, handlers)| handlers.domains.is_some())
+    })
+}
+
 fn lookup_entry(package: &str, function: &str) -> Option<&'static FunctionHandlers> {
     INDEX
         .get(function)?

@@ -3,20 +3,15 @@
 
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRValue;
-use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
 use aether_syntax::RStringValue;
 use biome_rowan::AstNode;
 use biome_rowan::AstSeparatedList;
 use biome_rowan::TextSize;
 use oak_core::syntax_ext::last_token_before;
-use oak_core::syntax_ext::AnyRSelectorExt;
-use oak_core::syntax_ext::RIdentifierExt;
+use oak_core::syntax_ext::RCallExt;
 use oak_db::Db;
 use oak_db::File;
-use oak_db::NamespaceVisibility;
-use oak_semantic::effects;
-use oak_semantic::effects::ArgumentDomains;
 use oak_semantic::effects::BoundArguments;
 use oak_semantic::effects::Domain;
 use oak_semantic::effects::Formals;
@@ -60,7 +55,8 @@ pub enum ValueSyntax {
 /// - A qualified callee such as `base::library()` uses the named package's
 ///   registry entry, as effect resolution does. Without one, a package in the
 ///   environment that re-exports the function uses the entry of a package on
-///   its re-export chain ([`oak_db::Package::reexport_chain()`]).
+///   its re-export chain ([`oak_db::Package::reexport_chain()`]), unless a
+///   definition earlier on that chain stops lookup.
 /// - [`CallSite::active_formal()`](crate::CallSite::active_formal()) matches
 ///   the argument against the registry's full formal parameter list. A call
 ///   with an argument named other than exactly one of those formals gets no
@@ -88,11 +84,11 @@ pub fn argument_values(db: &dyn Db, file: File, offset: TextSize) -> Option<Argu
     let call = enclosing_call(&last, offset)?;
     let site = call_site(&call, offset)?;
     let syntax = value_syntax(&call, site.active, offset)?;
-    if is_piped(&call) {
+    if call.is_piped() {
         return None;
     }
 
-    let domains = callee_domains(db, file, &call)?;
+    let domains = file.callee_domains(db, &call)?;
     let names_are_exact = site
         .arguments
         .iter()
@@ -158,55 +154,6 @@ fn value_syntax(call: &RCall, active: usize, offset: TextSize) -> Option<ValueSy
 fn in_string(string: &RStringValue, offset: TextSize) -> bool {
     let range = string.syntax().text_trimmed_range();
     range.start() < offset && offset < range.end()
-}
-
-/// Whether `call` is the right side of a native or magrittr pipe. Declines
-/// magrittr's `.` placeholder too, although it suppresses the inserted first
-/// argument.
-fn is_piped(call: &RCall) -> bool {
-    let Some(binary) = call.syntax().parent().and_then(RBinaryExpression::cast) else {
-        return false;
-    };
-    let is_right = binary
-        .right()
-        .is_ok_and(|right| right.syntax() == call.syntax());
-    let is_pipe = binary
-        .operator()
-        .is_ok_and(|operator| matches!(operator.text_trimmed(), "|>" | "%>%"));
-    is_right && is_pipe
-}
-
-fn callee_domains(db: &dyn Db, file: File, call: &RCall) -> Option<&'static ArgumentDomains> {
-    match call.function().ok()? {
-        AnyRExpression::RIdentifier(identifier) => {
-            let name = identifier.name_text();
-            let start = identifier.syntax().text_trimmed_range().start();
-            let report = file.suppliers_at(db, start)?;
-            effects::lookup_domains(report.supplying_package(db)?, &name)
-        },
-        AnyRExpression::RNamespaceExpression(namespace) => {
-            let name = namespace.right().ok()?.identifier_text()?;
-            let qualifier = namespace.left().ok()?.identifier_text()?;
-            // Effect resolution looks up a qualified callee by its qualifier
-            // alone, which also covers a qualifier absent from the environment.
-            if let Some(domains) = effects::lookup_domains(&qualifier, &name) {
-                return Some(domains);
-            }
-            // Registry entries are keyed by the supplying package, so a
-            // re-export uses the entry of a package it imports the name from.
-            let visibility = match namespace.operator().ok()?.text_trimmed() {
-                ":::" => NamespaceVisibility::Internal,
-                _ => NamespaceVisibility::Exported,
-            };
-            let package = file.package_by_name(db, &qualifier)?;
-            package
-                .reexport_chain(db, &name, visibility)
-                .into_iter()
-                .skip(1)
-                .find_map(|package| effects::lookup_domains(package.name(db), &name))
-        },
-        _ => None,
-    }
 }
 
 /// Whether `flag` is missing or the literal `FALSE`, read with the attach

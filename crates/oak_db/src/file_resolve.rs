@@ -884,7 +884,7 @@ fn unknown_import_source(db: &dyn Db, route: &[Package], name: &str) -> Option<S
 /// Keep the route only through the package holding a resolved definition.
 /// [`Package::reexport_chain()`] uses metadata alone, so it can include hops
 /// beyond a package that defines the name itself.
-fn defining_route(
+pub(crate) fn defining_route(
     db: &dyn Db,
     mut route: Vec<Package>,
     definitions: &[Definition<'_>],

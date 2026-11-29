@@ -170,6 +170,21 @@ fn test_other_positions_take_nothing() {
 }
 
 #[test]
+fn test_completion_keeps_its_call_site_matching_for_incomplete_calls() {
+    let mut db = db_with_libraries();
+    for code in [
+        "library(\"dp<|>\", ...)",
+        "library(package = \"dp<|>\", package = )",
+        "library(\"dp<|>\", ,",
+    ] {
+        assert_eq!(
+            values_at(&mut db, code),
+            packages(ValueSyntax::String, true)
+        );
+    }
+}
+
+#[test]
 fn test_user_defined_loader_takes_nothing() {
     let mut db = db_with_libraries();
     for code in [

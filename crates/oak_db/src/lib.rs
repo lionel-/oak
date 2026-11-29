@@ -4,6 +4,7 @@ mod diagnostic;
 mod directory;
 mod environment;
 mod file;
+mod file_argument_domains;
 mod file_bindings;
 mod file_cursor_scope;
 mod file_diagnostics;

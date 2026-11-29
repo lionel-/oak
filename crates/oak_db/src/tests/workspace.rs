@@ -477,6 +477,198 @@ fn test_single_r_file_does_not_panic() {
 }
 
 #[test]
+fn test_fetch_demand_includes_package_argument_hints_without_attaching() {
+    let mut db = TestDb::new();
+    register_library(&mut db, &["a", "b", "base", "dep", "donor", "wrapper"]);
+    set_namespace(&mut db, "a", "export(x)\nimportFrom(donor, x)\n");
+    set_namespace(
+        &mut db,
+        "wrapper",
+        "export(loadNamespace)\nimportFrom(base, loadNamespace)\n",
+    );
+    let files = workspace_with_scripts(&mut db, &[(
+        "script.R",
+        r#"
+requireNamespace(quietly = TRUE, "a")
+f <- function() wrapper::loadNamespace(lib.loc = NULL, package = r"(b)")
+base::loadNamespace("notinstalled")
+"#,
+    )]);
+
+    // The hinted package's re-export sources are fetched too, but none of
+    // the hints count as a workspace dependency or a search-path attachment.
+    assert_eq!(all_package_dependencies_names(&db), vec!["base", "wrapper"]);
+    assert_eq!(package_fetch_demand_names(&db), vec![
+        "a", "b", "base", "donor", "wrapper"
+    ]);
+    assert!(files[0].attached_packages_anywhere(&db).is_empty());
+
+    // With no sources the wrapper's NAMESPACE supplies its route to base.
+    // Once its own definition is known, the wrapper no longer gets the
+    // donor's argument domain.
+    let wrapper = default_package(&db, "wrapper").unwrap();
+    let source = File::new(
+        &db,
+        file_path("libs/wrapper/R/wrapper.R"),
+        FileRevision::zero(),
+        Some("loadNamespace <- function(package, ...) NULL\n".to_string()),
+        Some(wrapper),
+    );
+    wrapper.set_source_files(&mut db, vec![source]);
+    assert_eq!(package_fetch_demand_names(&db), vec![
+        "a", "base", "donor", "wrapper"
+    ]);
+
+    files[0]
+        .set_source_text_override(&mut db)
+        .to(Some("loadNamespace('dep')\n".to_string()));
+    assert_eq!(package_fetch_demand_names(&db), vec!["base", "dep"]);
+}
+
+#[test]
+fn test_fetch_demand_skips_package_argument_hints_in_inert_code() {
+    let mut db = TestDb::new();
+    register_library(&mut db, &[
+        "bare",
+        "base",
+        "livebare",
+        "livequalified",
+        "quoted",
+    ]);
+    workspace_with_script(
+        &mut db,
+        r#"
+quote(requireNamespace("bare"))
+quote(base::requireNamespace("quoted"))
+base::quote(loadNamespace("bare"))
+base::quote(base::loadNamespace("quoted"))
+f <- function() {
+    requireNamespace("livebare")
+    base::loadNamespace("livequalified")
+}
+"#,
+    );
+    assert_eq!(package_fetch_demand_names(&db), vec![
+        "base",
+        "livebare",
+        "livequalified"
+    ]);
+}
+
+#[test]
+fn test_fetch_demand_matches_named_package_when_other_options_go_to_dots() {
+    let mut db = TestDb::new();
+    register_library(&mut db, &["base", "MASS", "ignored"]);
+    workspace_with_script(
+        &mut db,
+        r#"
+requireNamespace(package = "MASS", versionCheck = NULL)
+requireNamespace(pac = "ignored", "ignored", versionCheck = NULL)
+f <- function(...) requireNamespace("ignored", ...)
+"#,
+    );
+    assert_eq!(package_fetch_demand_names(&db), vec!["MASS", "base"]);
+}
+
+#[test]
+fn test_fetch_demand_keeps_exact_named_strings_despite_partial_or_forwarded_args() {
+    let mut db = TestDb::new();
+    register_library(&mut db, &["base", "forwarded", "ignored", "partial"]);
+    workspace_with_script(
+        &mut db,
+        r#"
+base::loadNamespace(package = "partial", lib = NULL)
+f <- function(...) {
+    requireNamespace(..., package = "forwarded")
+    requireNamespace(..., "ignored")
+}
+base::loadNamespace(lib = NULL, "ignored")
+"#,
+    );
+    assert_eq!(package_fetch_demand_names(&db), vec![
+        "base",
+        "forwarded",
+        "partial"
+    ]);
+}
+
+#[test]
+fn test_fetch_demand_treats_tagged_dots_as_forwarded() {
+    let mut db = TestDb::new();
+    register_library(&mut db, &["base", "exact", "later", "other"]);
+    workspace_with_script(
+        &mut db,
+        r#"
+f <- function(...) base::requireNamespace(quietly = ..., 'later')
+g <- function(...) base::requireNamespace(package = ..., 'other')
+h <- function(...) base::requireNamespace(quietly = ..., package = 'exact')
+"#,
+    );
+    assert_eq!(package_fetch_demand_names(&db), vec!["base", "exact"]);
+}
+
+#[test]
+fn test_fetch_demand_decodes_escaped_package_strings() {
+    let mut db = TestDb::new();
+    register_library(&mut db, &["MASS", "base", "stats"]);
+    workspace_with_script(
+        &mut db,
+        r#"
+requireNamespace("\x4dASS")
+base::loadNamespace(package = "stat\u0073")
+"#,
+    );
+    assert_eq!(package_fetch_demand_names(&db), vec![
+        "MASS", "base", "stats"
+    ]);
+}
+
+#[test]
+fn test_package_argument_hints_skip_uncertain_character_only() {
+    let mut db = TestDb::new();
+    let files = workspace_with_scripts(&mut db, &[(
+        "script.R",
+        r#"
+base::library(quoted, character.only = FALSE)
+base::library("literal", character.only = TRUE)
+base::library(package = partial, char = TRUE)
+base::library(dynamic, character.only = flag)
+f <- function(...) base::library(package = forwarded, ...)
+"#,
+    )]);
+    // Test the domain hints separately from the existing attach handler.
+    assert_eq!(files[0].package_argument_hints(&db), &["literal", "quoted"]);
+}
+
+#[test]
+fn test_fetch_demand_skips_dynamic_and_shadowed_package_arguments() {
+    let mut db = TestDb::new();
+    register_library(&mut db, &["base", "ignored", "selected", "shadow"]);
+    set_namespace(&mut db, "shadow", "export(loadNamespace)\n");
+    workspace_with_script(
+        &mut db,
+        r#"
+requireNamespace(ignored)
+loadNamespace(paste0("ignored"))
+loadNamespace(lib.loc = "ignored")
+"selected" |> loadNamespace("ignored")
+requireNamespace(pac = "ignored", "ignored")
+f <- function(...) requireNamespace(..., "ignored")
+f <- function(requireNamespace) requireNamespace("ignored")
+requireNamespace <- function(...) NULL
+requireNamespace("ignored")
+library(shadow)
+loadNamespace("ignored")
+base::requireNamespace("selected")
+"#,
+    );
+
+    assert_eq!(package_fetch_demand_names(&db), vec![
+        "base", "selected", "shadow"
+    ]);
+}
+
+#[test]
 fn test_fetch_demand_follows_reexport_chain() {
     let mut db = TestDb::new();
     register_library(&mut db, &["a", "b", "c", "unused"]);
