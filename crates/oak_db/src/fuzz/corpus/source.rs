@@ -140,6 +140,7 @@ pub(super) fn library_in_function_body() -> Scenario {
             ]),
         )]),
         facts: Default::default(),
+        depends: Default::default(),
     };
     Scenario::cold(initial, Query::AttachedPackages(FileId(0)), vec![])
 }

@@ -8,6 +8,8 @@
 
 mod packages;
 
+use std::collections::BTreeMap;
+
 use oak_semantic::effects::fuzz::EffectRecipe;
 use oak_semantic::fuzz::Expr;
 use oak_semantic::fuzz::Program;
@@ -35,6 +37,7 @@ use crate::fuzz::choose::binding_name;
 use crate::fuzz::choose::cold_entries;
 use crate::fuzz::choose::facts_outcome;
 use crate::fuzz::choose::observing_query;
+use crate::fuzz::choose::random_depends_edit;
 use crate::fuzz::choose::random_query;
 use crate::fuzz::choose::Shape;
 use crate::fuzz::choose::EXPORT_PATTERNS;
@@ -54,6 +57,14 @@ use crate::fuzz::spec::WorkspaceSpec;
 const ATTACHABLE: [&str; 3] = ["pkga", "pkgb", "pkgc"];
 
 const OBSERVE_EDIT_ODDS: f64 = 0.7;
+
+/// Probability that a [`Draft::history()`] round attempts a `Depends:` edit
+/// instead of toggling a `source()` edge.
+const DEPENDS_EDIT_ODDS: f64 = 0.3;
+
+/// Upper bound on the [`random_depends_edit()`] draws that seed a draft's
+/// initial `Depends:` fields.
+const INITIAL_DEPENDS_EDITS: usize = 3;
 
 /// A `history()` round's worst case: `query`, `touch`, `query`, `edit`, `query`.
 const MAX_ROUND_OPS: usize = 5;
@@ -297,6 +308,11 @@ struct Draft {
     files: Vec<FileDraft>,
     /// Enters the re-export chain this draft built, `None` without one.
     package_entry: Option<Query>,
+    /// See [`WorkspaceSpec::depends`].
+    depends: BTreeMap<String, Vec<String>>,
+    /// Packages explicitly attached by the drafted files. History edits
+    /// preserve these attach calls, so the list remains valid throughout.
+    attached: Vec<String>,
 }
 
 struct FileDraft {
@@ -451,7 +467,7 @@ impl Draft {
             }
         }
 
-        Self {
+        let mut draft = Self {
             package_entry: package_entry(layer, owner),
             installed,
             packages,
@@ -459,7 +475,16 @@ impl Draft {
             layout,
             shape,
             files,
+            depends: BTreeMap::new(),
+            attached: parts
+                .iter()
+                .flat_map(|part| part.attaches.clone())
+                .collect(),
+        };
+        for _ in 0..rng.random_range(0..=INITIAL_DEPENDS_EDITS) {
+            draft.edit_depends(rng);
         }
+        draft
     }
 
     fn spec(&self) -> WorkspaceSpec {
@@ -476,6 +501,7 @@ impl Draft {
                 })
                 .collect(),
             facts: Default::default(),
+            depends: self.depends.clone(),
         }
     }
 
@@ -506,10 +532,22 @@ impl Draft {
                 ops.push(touch);
                 ops.push(Op::Query(random_query(rng, &shape)));
             }
-            let edit = self.toggle_edge(rng);
-            let edited = edit.file();
-            ops.push(edit);
-            ops.push(self.query_after_edit(rng, &shape, edited));
+            let depends = rng
+                .random_bool(DEPENDS_EDIT_ODDS)
+                .then(|| self.edit_depends(rng))
+                .flatten();
+            match depends {
+                Some(edit) => {
+                    ops.push(edit);
+                    ops.push(query_after_depends_edit(rng, &shape));
+                },
+                None => {
+                    let edit = self.toggle_edge(rng);
+                    let edited = edit.file();
+                    ops.push(edit);
+                    ops.push(self.query_after_edit(rng, &shape, edited));
+                },
+            }
         }
 
         // Toggle the only loader classification that is not path-derived,
@@ -557,6 +595,18 @@ impl Draft {
             },
         }
         self.edit(sourcing)
+    }
+
+    fn edit_depends(&mut self, rng: &mut StdRng) -> Option<Op> {
+        let edit = random_depends_edit(
+            rng,
+            &self.installed,
+            &self.packages,
+            &self.depends,
+            &self.attached,
+        )?;
+        edit.apply(&mut self.depends);
+        Some(Op::Depends(edit))
     }
 
     /// Toggles Shiny loading for `app.R` and its `R/` siblings.
@@ -607,6 +657,17 @@ impl Draft {
             program: self.files[file.0].program.clone(),
         })
     }
+}
+
+/// An edit can affect files through attach calls, sourced files, or package
+/// dependencies. Sampling files avoids duplicating dependency resolution,
+/// but does not guarantee that the query observes the edit.
+fn query_after_depends_edit(rng: &mut StdRng, shape: &Shape) -> Op {
+    if !rng.random_bool(OBSERVE_EDIT_ODDS) {
+        return Op::Query(random_query(rng, shape));
+    }
+    let file = FileId(rng.random_range(0..shape.files));
+    Op::Query(Query::VisibleNamesAt(file, Site::Eof))
 }
 
 fn leading_calls_end(statements: &[Stmt]) -> usize {

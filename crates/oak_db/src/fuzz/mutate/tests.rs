@@ -233,6 +233,7 @@ fn complexity(scenario: &Scenario) -> (usize, usize) {
         scenario.initial.packages.len() +
         scenario.ops.len() +
         scenario.initial.facts.packages.len() +
+        scenario.initial.depends.len() +
         slots.len() +
         scenario
             .initial
@@ -312,6 +313,7 @@ fn script_layout() -> WorkspaceSpec {
             file_spec(Owner::Script, "sub/c.R"),
         ],
         facts: Default::default(),
+        depends: Default::default(),
     }
 }
 
@@ -333,6 +335,7 @@ fn package_layout() -> WorkspaceSpec {
             file_spec(Owner::Package(PackageId(0)), "inst/sub/c.R"),
         ],
         facts: Default::default(),
+        depends: Default::default(),
     }
 }
 

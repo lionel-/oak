@@ -46,7 +46,7 @@
 //! nested `R/app.R`. A third rotation covers testthat support ordering and
 //! exclusions: `setup*.R`, `teardown*.R`, and nested files.
 //!
-//! Workspace `DESCRIPTION` metadata is served through a map-backed `FileReader`.
+//! `DESCRIPTION` files are served through a map-backed `FileReader`.
 //! A named fixture covers a direct `R/` child that `Collate:` excludes from the
 //! package namespace, leaving it a standalone script; the generator does not
 //! yet draw this layout.
@@ -55,8 +55,13 @@
 //! facts. Histories can record ingestion or failure and toggle whether facts may
 //! be computed. The fresh-database oracle compares `visible_names_at()` as well
 //! as definition lists, including lookup order, blocking, and `incomplete`.
-//! Library-owned sources, `import()` bulk imports, file renaming, and metadata
-//! or revision edits are excluded.
+//!
+//! Scenarios give installed, library, and workspace packages `Depends:` fields
+//! to exercise dependency attachment through chains, cycles, and uninstalled
+//! names. Histories edit these lists and can create or remove an installed or
+//! library package's `DESCRIPTION`, changing its content-derived description
+//! revision. Library-owned sources, `import()` bulk imports, file renaming,
+//! edits to `Collate:` and `NAMESPACE`, and other revision changes are excluded.
 //!
 //! Only `Query` variants are cold entries. Layout queries such as
 //! `collation_siblings()`, `source_dir_scripts()`, and `shiny_autoload()` accept

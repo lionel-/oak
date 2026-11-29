@@ -64,9 +64,13 @@ use self::workspace::remove_reexport_edge;
 use crate::fuzz::budgets::MAX_FILES;
 use crate::fuzz::budgets::MAX_OPS;
 use crate::fuzz::budgets::MAX_PACKAGES;
+use crate::fuzz::choose::random_depends_edit;
 use crate::fuzz::choose::Choose;
 use crate::fuzz::choose::Shape;
 use crate::fuzz::scenario::Scenario;
+use crate::fuzz::spec::depends_owners;
+use crate::fuzz::spec::DependsEdit;
+use crate::fuzz::spec::WorkspaceSpec;
 use crate::fuzz::traversal::slots_where;
 
 pub(crate) struct ScenarioMutator;
@@ -122,13 +126,15 @@ enum Step {
     AddExportPattern,
     RemoveExportPattern,
     RemoveInitialFacts,
+    EditInitialDepends,
+    RemoveInitialDepends,
 }
 
 // `mutatis` assigns candidate indices in registration order, so reordering this
 // list changes seeded mutation sequences. The order keeps related mutations
 // adjacent rather than encoding priority. Each applicable step is registered
 // once, so all applicable steps have equal weight.
-const STEPS: [Step; 28] = [
+const STEPS: [Step; 30] = [
     Step::AddSourceEdge,
     Step::RedirectSourceEdge,
     Step::RemoveSourceEdge,
@@ -157,6 +163,8 @@ const STEPS: [Step; 28] = [
     Step::AddExportPattern,
     Step::RemoveExportPattern,
     Step::RemoveInitialFacts,
+    Step::EditInitialDepends,
+    Step::RemoveInitialDepends,
 ];
 
 impl Step {
@@ -174,7 +182,8 @@ impl Step {
                 Step::RemoveExport |
                 Step::RemovePackage |
                 Step::RemoveExportPattern |
-                Step::RemoveInitialFacts
+                Step::RemoveInitialFacts |
+                Step::RemoveInitialDepends
         )
     }
 
@@ -217,6 +226,13 @@ impl Step {
             Step::AddExportPattern => !new_export_patterns(scenario).is_empty(),
             Step::RemoveExportPattern => !export_pattern_slots(scenario).is_empty(),
             Step::RemoveInitialFacts => !scenario.initial.facts.packages.is_empty(),
+            Step::EditInitialDepends => {
+                let initial = &scenario.initial;
+                depends_owners(&initial.installed, &initial.packages)
+                    .next()
+                    .is_some()
+            },
+            Step::RemoveInitialDepends => !scenario.initial.depends.is_empty(),
         }
     }
 
@@ -273,8 +289,31 @@ impl Step {
                     entries.remove(&name);
                 }
             },
+            Step::EditInitialDepends => {
+                if let Some(edit) = initial_depends_edit(rng, &scenario.initial) {
+                    edit.apply(&mut scenario.initial.depends);
+                }
+            },
+            Step::RemoveInitialDepends => {
+                let entries = &mut scenario.initial.depends;
+                if let Some(name) = entries.keys().nth(rng.index(entries.len())).cloned() {
+                    entries.remove(&name);
+                }
+            },
         }
     }
+}
+
+/// Mutators use the initial dependency lists without favoring packages
+/// attached at the edit's position in the history.
+fn initial_depends_edit(rng: &mut impl Choose, initial: &WorkspaceSpec) -> Option<DependsEdit> {
+    random_depends_edit(
+        rng,
+        &initial.installed,
+        &initial.packages,
+        &initial.depends,
+        &[],
+    )
 }
 
 fn pick<T>(rng: &mut impl Choose, items: Vec<T>) -> Option<T> {

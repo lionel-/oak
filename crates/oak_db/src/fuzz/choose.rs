@@ -1,16 +1,24 @@
 //! Random choices shared by the seed generator and the mutators.
 
+use std::collections::BTreeMap;
+
 use rand::rngs::StdRng;
 use rand::RngExt;
 use regex::RegexSet;
 
 use crate::file_imports::CollationView;
+use crate::fuzz::budgets::MAX_DEPENDS;
 use crate::fuzz::budgets::MAX_FILES;
+use crate::fuzz::generate::UNINSTALLED;
 use crate::fuzz::scenario::Query;
 use crate::fuzz::scenario::Site;
+use crate::fuzz::spec::depends_owners;
+use crate::fuzz::spec::DependsEdit;
 use crate::fuzz::spec::FactsEdit;
 use crate::fuzz::spec::FileId;
 use crate::fuzz::spec::PackageId;
+use crate::fuzz::spec::PackageKind;
+use crate::fuzz::spec::PackageSpec;
 use crate::fuzz::spec::WorkspaceSpec;
 use crate::NamespaceVisibility;
 
@@ -109,6 +117,87 @@ pub(super) fn facts_outcome(rng: &mut impl Choose, spec: &WorkspaceSpec, name: &
         package,
         export_names,
     }
+}
+
+/// Favors edits to attached and workspace packages so dependency changes are
+/// more likely to affect visible names. Modeled packages are favored as
+/// dependencies because they declare exports. Other eligible packages and
+/// [`UNINSTALLED`] allow dependency chains, cycles, and unresolved names.
+///
+/// Returns `None` if [`depends_owners()`] yields no packages.
+pub(super) fn random_depends_edit(
+    rng: &mut impl Choose,
+    installed: &[String],
+    packages: &[PackageSpec],
+    depends: &BTreeMap<String, Vec<String>>,
+    attached: &[String],
+) -> Option<DependsEdit> {
+    let owners: Vec<&str> = depends_owners(installed, packages).collect();
+    if owners.is_empty() {
+        return None;
+    }
+    let is_workspace = |name: &str| {
+        packages
+            .iter()
+            .any(|package| package.name == name && package.kind == PackageKind::Workspace)
+    };
+    let observed: Vec<&str> = owners
+        .iter()
+        .copied()
+        .filter(|owner| attached.iter().any(|name| name == owner) || is_workspace(owner))
+        .collect();
+    let package = if !observed.is_empty() && rng.odds(60) {
+        observed[rng.index(observed.len())]
+    } else {
+        owners[rng.index(owners.len())]
+    };
+    let current = depends.get(package);
+    let edit = |names| DependsEdit {
+        package: package.to_string(),
+        depends: names,
+    };
+
+    // Workspace packages always have a `DESCRIPTION`, so absent and empty
+    // entries both omit `Depends:`. Toggle the field's presence instead so
+    // the rendered file changes.
+    if rng.odds(20) {
+        let workspace = is_workspace(package);
+        let names = match current {
+            Some(names) if !(workspace && names.is_empty()) => None,
+            _ if workspace => Some(vec![UNINSTALLED.to_string()]),
+            _ => Some(Vec::new()),
+        };
+        return Some(edit(names));
+    }
+
+    let modeled: Vec<&str> = packages
+        .iter()
+        .map(|candidate| candidate.name.as_str())
+        .filter(|name| *name != package)
+        .collect();
+    let candidates: Vec<&str> = owners
+        .iter()
+        .copied()
+        .filter(|name| *name != package)
+        .chain([UNINSTALLED])
+        .collect();
+    let name = if !modeled.is_empty() && rng.odds(50) {
+        modeled[rng.index(modeled.len())]
+    } else {
+        candidates[rng.index(candidates.len())]
+    };
+    let mut names = current.cloned().unwrap_or_default();
+    match names.iter().position(|existing| existing == name) {
+        Some(position) => {
+            names.remove(position);
+        },
+        None if names.len() >= MAX_DEPENDS => {
+            let slot = rng.index(names.len());
+            names[slot] = name.to_string();
+        },
+        None => names.push(name.to_string()),
+    }
+    Some(edit(Some(names)))
 }
 
 /// Includes declared export names so queries can pass the export gate and

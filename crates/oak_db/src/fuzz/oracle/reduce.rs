@@ -262,6 +262,7 @@ mod tests {
                 })
                 .collect(),
             facts: Default::default(),
+            depends: Default::default(),
         }
     }
 

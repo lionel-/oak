@@ -14,6 +14,7 @@ use anyhow::Context;
 use oak_semantic::fuzz::Program;
 
 use crate::file_imports::CollationView;
+use crate::fuzz::spec::DependsEdit;
 use crate::fuzz::spec::FactsEdit;
 use crate::fuzz::spec::FileId;
 use crate::fuzz::spec::PackageId;
@@ -40,6 +41,9 @@ pub(crate) enum Op {
     /// Applied to the spec too, so a fresh database materializes the facts
     /// the incremental one received.
     Facts(FactsEdit),
+    /// Applied to [`WorkspaceSpec::depends`] too, so fresh and incremental
+    /// databases use the same dependency lists.
+    Depends(DependsEdit),
 }
 
 /// Use the same source override as `upsert_editor()` so edits do not bump the
@@ -135,7 +139,7 @@ impl Op {
         match self {
             Op::Query(query) => query.file_mut(),
             Op::Edit(edit) => Some(&mut edit.file),
-            Op::Facts(_) => None,
+            Op::Facts(_) | Op::Depends(_) => None,
         }
     }
 
@@ -143,7 +147,7 @@ impl Op {
         match self {
             Op::Query(query) => query.file(),
             Op::Edit(edit) => Some(edit.file),
-            Op::Facts(_) => None,
+            Op::Facts(_) | Op::Depends(_) => None,
         }
     }
 
@@ -152,6 +156,7 @@ impl Op {
             Op::Query(query) => query.render(),
             Op::Edit(edit) => format!("edit [{}] -> {:?}", edit.file.0, edit.program.render().text),
             Op::Facts(edit) => edit.render(),
+            Op::Depends(edit) => edit.render(),
         }
     }
 }

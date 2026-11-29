@@ -23,6 +23,7 @@ const MAX_EXPORT_PATTERNS: usize = 3;
 const MAX_PATTERN_BYTES: usize = 64;
 const MAX_FACT_NAMES: usize = 8;
 const MAX_REEXPORTS: usize = 3;
+const MAX_DEPENDS: usize = 3;
 /// Package, export, re-export, and query names, measured in bytes.
 const MAX_NAME: usize = 32;
 /// Leave room for a compound insertion to exceed the statement growth budget.
@@ -51,6 +52,9 @@ pub(super) fn within_bounds(scenario: &Scenario) -> anyhow::Result<()> {
     for (package, facts) in &scenario.initial.facts.packages {
         within_facts_bounds(package, facts.export_names.as_deref(), "initial facts")?;
     }
+    for (package, depends) in &scenario.initial.depends {
+        within_depends_bounds(package, depends, "initial")?;
+    }
     for (index, op) in scenario.ops.iter().enumerate() {
         match op {
             Op::Facts(FactsEdit::Ingest {
@@ -61,6 +65,10 @@ pub(super) fn within_bounds(scenario: &Scenario) -> anyhow::Result<()> {
             },
             Op::Facts(FactsEdit::Fail { package }) => {
                 within_facts_bounds(package, None, &format!("op {index}"))?;
+            },
+            Op::Depends(edit) => {
+                let depends = edit.depends.as_deref().unwrap_or_default();
+                within_depends_bounds(&edit.package, depends, &format!("op {index}"))?;
             },
             _ => {},
         }
@@ -157,6 +165,19 @@ fn within_package_bounds(scenario: &Scenario) -> anyhow::Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn within_depends_bounds(package: &str, depends: &[String], context: &str) -> anyhow::Result<()> {
+    within_name_bounds(package, &format!("{context} depends package"))?;
+    if depends.len() > MAX_DEPENDS {
+        return Err(anyhow::anyhow!(
+            "{context} gives {package:?} more than {MAX_DEPENDS} depends"
+        ));
+    }
+    for name in depends {
+        within_name_bounds(name, &format!("{context} depends name"))?;
+    }
     Ok(())
 }
 

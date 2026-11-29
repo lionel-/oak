@@ -2,6 +2,12 @@
 
 use std::fs;
 use std::io;
+#[cfg(any(test, feature = "fuzz"))]
+use std::sync::Arc;
+#[cfg(any(test, feature = "fuzz"))]
+use std::sync::PoisonError;
+#[cfg(any(test, feature = "fuzz"))]
+use std::sync::RwLock;
 
 use camino::Utf8Path;
 #[cfg(any(test, feature = "fuzz"))]
@@ -49,15 +55,32 @@ impl FileReader for EmptyFileReader {
 
 /// Serves mapped files and reports all others absent. This supplies
 /// `DESCRIPTION` text without adding a dedicated package override.
+///
+/// Clones share the map. After changing it through a retained clone, callers
+/// must update the corresponding file or package revision, as required by
+/// [`FileReader`].
 #[cfg(any(test, feature = "fuzz"))]
+#[derive(Clone)]
 pub(crate) struct MapFileReader {
-    files: FxHashMap<Utf8PathBuf, String>,
+    files: Arc<RwLock<FxHashMap<Utf8PathBuf, String>>>,
 }
 
 #[cfg(any(test, feature = "fuzz"))]
 impl MapFileReader {
     pub(crate) fn new(files: FxHashMap<Utf8PathBuf, String>) -> Self {
-        Self { files }
+        Self {
+            files: Arc::new(RwLock::new(files)),
+        }
+    }
+
+    /// Replaces the text at `path`, or makes it absent when `text` is `None`.
+    #[cfg(feature = "fuzz")]
+    pub(crate) fn set(&self, path: Utf8PathBuf, text: Option<String>) {
+        let mut files = self.files.write().unwrap_or_else(PoisonError::into_inner);
+        match text {
+            Some(text) => files.insert(path, text),
+            None => files.remove(&path),
+        };
     }
 }
 
@@ -65,6 +88,8 @@ impl MapFileReader {
 impl FileReader for MapFileReader {
     fn read_to_string(&self, path: &Utf8Path) -> io::Result<String> {
         self.files
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
             .get(path)
             .cloned()
             .ok_or_else(|| io::ErrorKind::NotFound.into())

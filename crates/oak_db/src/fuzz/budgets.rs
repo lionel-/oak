@@ -17,3 +17,5 @@ pub(super) const MAX_TEXT: usize = 2_000;
 pub(super) const MAX_PACKAGES: usize = 3;
 pub(super) const MAX_EXPORTS: usize = 3;
 pub(super) const MAX_REEXPORTS: usize = 3;
+/// Names in one package's `Depends:`.
+pub(super) const MAX_DEPENDS: usize = 3;

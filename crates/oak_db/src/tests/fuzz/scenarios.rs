@@ -6,9 +6,12 @@
 //! blocks in the parent module cover mutated scenarios instead.
 
 use crate::fuzz::corpus;
+use crate::fuzz::oracle::compare::Compare;
+use crate::fuzz::oracle::compare::Fresh;
 use crate::fuzz::start;
 use crate::fuzz::FileId;
 use crate::fuzz::PackageId;
+use crate::fuzz::Runner;
 use crate::fuzz::Unobserved;
 use crate::recovery;
 use crate::NamespaceVisibility;
@@ -521,6 +524,32 @@ fn test_scenario_attached_package_consumer_resolves_a_reexport() {
 
     assert_eq!(world.file_resolve(FileId(1), "exp_a"), ["p/pkgw/R/a.R"]);
     assert!(fired.is_empty());
+}
+
+/// Adding a dependency or removing `DESCRIPTION` must change its revision
+/// and invalidate file resolution. After each edit, incremental resolution
+/// must agree with a fresh database.
+#[test]
+fn test_scenario_depends_edit_attaches_and_detaches() {
+    let scenario = corpus::scenario("depends_edit_attaches_and_detaches");
+    let mut world = start(&scenario);
+
+    assert_eq!(world.file_resolve(FileId(1), "exp_a"), NO_DEFINITIONS);
+
+    world.apply(&scenario.ops[0], &mut Unobserved);
+    assert_eq!(world.file_resolve(FileId(1), "exp_a"), ["p/pkgw/R/a.R"]);
+
+    world.apply(&scenario.ops[2], &mut Unobserved);
+    assert_eq!(world.file_resolve(FileId(1), "exp_a"), NO_DEFINITIONS);
+
+    let runner = Runner::open();
+    let mut observer = Compare::new(&scenario, Fresh);
+    assert_eq!(runner.check_observed(&scenario, &mut observer), Ok(()));
+    assert_eq!(observer.finding(), None);
+    let counts = observer.counts();
+    assert_eq!(counts.resolve.reached, 3);
+    assert_eq!(counts.resolve.compared, 3);
+    assert_eq!(counts.compared_after_edit, 2);
 }
 
 /// Consumer lookup must reach recovery as well as the direct package entry.

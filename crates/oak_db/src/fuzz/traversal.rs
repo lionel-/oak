@@ -61,7 +61,7 @@ pub(super) fn sited_programs(scenario: &Scenario) -> Vec<(ProgramSite, &Program)
             .enumerate()
             .filter_map(|(index, op)| match op {
                 Op::Edit(edit) => Some((ProgramSite::Op(index), &edit.program)),
-                Op::Query(_) | Op::Facts(_) => None,
+                Op::Query(_) | Op::Facts(_) | Op::Depends(_) => None,
             }),
     );
     out
@@ -74,7 +74,9 @@ pub(super) fn slot_owner(scenario: &Scenario, slot: &Slot) -> Owner {
         ProgramSite::File(index) => FileId(index),
         ProgramSite::Op(index) => match &scenario.ops[index] {
             Op::Edit(edit) => edit.file,
-            Op::Query(_) | Op::Facts(_) => panic!("slot {slot:?} does not address an edit"),
+            Op::Query(_) | Op::Facts(_) | Op::Depends(_) => {
+                panic!("slot {slot:?} does not address an edit")
+            },
         },
     };
     scenario.initial.file(file).owner
@@ -89,7 +91,7 @@ fn programs_mut(scenario: &mut Scenario) -> Vec<&mut Program> {
         .collect();
     out.extend(scenario.ops.iter_mut().filter_map(|op| match op {
         Op::Edit(edit) => Some(&mut edit.program),
-        Op::Query(_) | Op::Facts(_) => None,
+        Op::Query(_) | Op::Facts(_) | Op::Depends(_) => None,
     }));
     out
 }

@@ -24,6 +24,7 @@ use self::layouts::testthat_test_sees_helpers_and_package;
 use self::packages::acyclic_reexport_chain_resolves_to_the_definition;
 use self::packages::attached_package_consumer_degrades_on_a_reexport_cycle;
 use self::packages::attached_package_consumer_resolves_a_reexport;
+use self::packages::depends_edit_attaches_and_detaches;
 use self::packages::export_name_facts_change_visible_names;
 use self::packages::mutual_reexport_has_no_terminal_definition;
 use self::packages::namespace_import_layer_consumer_resolves_a_reexport;
@@ -216,6 +217,10 @@ pub(crate) fn cases() -> Vec<Case> {
             name: "package_export_shadows_the_source_effect",
             scenario: package_export_shadows_the_source_effect(),
         },
+        Case {
+            name: "depends_edit_attaches_and_detaches",
+            scenario: depends_edit_attaches_and_detaches(),
+        },
     ]
 }
 
@@ -237,6 +242,7 @@ fn scripts(files: Vec<(&str, Program)>) -> WorkspaceSpec {
         packages: vec![],
         files: file_specs(Owner::Script, files),
         facts: Default::default(),
+        depends: Default::default(),
     }
 }
 
@@ -247,6 +253,7 @@ fn scripts_with(installed: &[&str], files: Vec<(&str, Program)>) -> WorkspaceSpe
         packages: vec![],
         files: file_specs(Owner::Script, files),
         facts: Default::default(),
+        depends: Default::default(),
     }
 }
 
@@ -256,6 +263,7 @@ fn package(name: &str, installed: &[&str], files: Vec<(&str, Program)>) -> Works
         packages: vec![empty_package(name)],
         files: file_specs(Owner::Package(PackageId(0)), files),
         facts: Default::default(),
+        depends: Default::default(),
     }
 }
 

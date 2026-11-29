@@ -100,19 +100,6 @@ impl PackageSpec {
         }
         out
     }
-
-    /// `Version:` is required for `Description::parse()`, even without
-    /// `Collate:`.
-    pub(super) fn description_text(&self) -> String {
-        let mut out = String::new();
-        let _ = writeln!(out, "Package: {}", self.name);
-        let _ = writeln!(out, "Version: 1.0.0");
-        if let Some(collate) = &self.collate {
-            let quoted: Vec<String> = collate.iter().map(|name| format!("'{name}'")).collect();
-            let _ = writeln!(out, "Collate: {}", quoted.join(" "));
-        }
-        out
-    }
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -124,14 +111,66 @@ pub(crate) struct WorkspaceSpec {
     pub(crate) files: Vec<FileSpec>,
     #[serde(default)]
     pub(crate) facts: FactsSpec,
+    /// Dependency lists keyed by installed or modeled package name.
+    ///
+    /// For installed and [`PackageKind::Library`] packages, a missing entry
+    /// means no `DESCRIPTION` and unknown [`crate::Package::depends()`]. An
+    /// empty list means a `DESCRIPTION` with no `Depends:` field.
+    /// [`PackageKind::Workspace`] packages always have a `DESCRIPTION`, so a
+    /// missing entry also means an omitted `Depends:` field.
+    #[serde(default)]
+    pub(crate) depends: BTreeMap<String, Vec<String>>,
+}
+
+/// An edit to one package's dependency list. Depending on the package kind,
+/// it can also create or remove its `DESCRIPTION` (see [`WorkspaceSpec::depends`]).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DependsEdit {
+    pub(crate) package: String,
+    /// The replacement [`WorkspaceSpec::depends`] entry. `None` removes it.
+    pub(crate) depends: Option<Vec<String>>,
+}
+
+impl DependsEdit {
+    pub(super) fn apply(&self, depends: &mut BTreeMap<String, Vec<String>>) {
+        match &self.depends {
+            Some(names) => {
+                depends.insert(self.package.clone(), names.clone());
+            },
+            None => {
+                depends.remove(&self.package);
+            },
+        }
+    }
+
+    pub(super) fn render(&self) -> String {
+        match &self.depends {
+            Some(depends) => format!("depends {} {depends:?}", self.package),
+            None => format!("depends {} removed", self.package),
+        }
+    }
+}
+
+/// Packages eligible for a [`WorkspaceSpec::depends`] entry. Excludes `base`,
+/// whose `DESCRIPTION` has no `Depends:` field.
+pub(super) fn depends_owners<'a>(
+    installed: &'a [String],
+    packages: &'a [PackageSpec],
+) -> impl Iterator<Item = &'a str> {
+    installed
+        .iter()
+        .map(String::as_str)
+        .chain(packages.iter().map(|package| package.name.as_str()))
+        .filter(|name| *name != "base")
 }
 
 /// Host-supplied package facts, written with the inputs `oak_scan`'s
 /// `set_package_facts()`, `record_package_facts_failure()` and
 /// `set_facts_may_be_computed()` write.
 ///
-/// `Package::description_revision()` is always zero in the fuzz model, so a
-/// revision field either matches the current revision or is unset. That
+/// Facts are always recorded at the package's current
+/// `Package::description_revision()`, including after a `Depends` edit moves
+/// it, so a revision field either matches the current revision or is unset. That
 /// leaves an installed package pending while `may_be_computed` is true and
 /// neither ingestion nor failure has been recorded.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -287,6 +326,45 @@ impl WorkspaceSpec {
         self.installed.iter().map(String::as_str).chain(library)
     }
 
+    pub(super) fn description_path(&self, name: &str) -> String {
+        match self.packages.iter().find(|package| package.name == name) {
+            Some(package) => format!("{}/DESCRIPTION", package.directory()),
+            None => format!("{LIBRARY_ROOT}/{name}/DESCRIPTION"),
+        }
+    }
+
+    /// `None` when the package has no `DESCRIPTION` (see [`Self::depends`]).
+    pub(super) fn description_text(&self, name: &str) -> Option<String> {
+        self.render_description(name, self.depends.get(name).map(Vec::as_slice))
+    }
+
+    /// Renders `name`'s `DESCRIPTION` as if `depends` were its
+    /// [`Self::depends`] entry. `Version:` is required for
+    /// `Description::parse()`, even without `Collate:`.
+    pub(super) fn render_description(
+        &self,
+        name: &str,
+        depends: Option<&[String]>,
+    ) -> Option<String> {
+        let package = self.packages.iter().find(|package| package.name == name);
+        let is_workspace = package.is_some_and(|package| package.kind == PackageKind::Workspace);
+        if !is_workspace && depends.is_none() {
+            return None;
+        }
+
+        let mut out = String::new();
+        let _ = writeln!(out, "Package: {name}");
+        let _ = writeln!(out, "Version: 1.0.0");
+        if let Some(depends) = depends.filter(|depends| !depends.is_empty()) {
+            let _ = writeln!(out, "Depends: {}", depends.join(", "));
+        }
+        if let Some(collate) = package.and_then(|package| package.collate.as_ref()) {
+            let quoted: Vec<String> = collate.iter().map(|name| format!("'{name}'")).collect();
+            let _ = writeln!(out, "Collate: {}", quoted.join(" "));
+        }
+        Some(out)
+    }
+
     pub(super) fn root_path(&self, owner: Owner) -> String {
         match owner {
             Owner::Script => SCRIPT_ROOT.to_string(),
@@ -310,6 +388,9 @@ impl WorkspaceSpec {
             }
         }
         self.facts.render(&mut out);
+        for (name, depends) in &self.depends {
+            let _ = writeln!(out, "  depends {name}: {}", depends.join(", "));
+        }
         for id in self.ids() {
             let _ = writeln!(out, "  [{}] {}", id.0, self.absolute_path(id));
             for line in self.file(id).program.render().text.lines() {

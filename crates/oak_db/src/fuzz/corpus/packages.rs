@@ -1,5 +1,7 @@
 //! Named package and re-export scenarios.
 
+use std::collections::BTreeMap;
+
 use super::file_specs;
 use super::package_spec;
 use super::program;
@@ -14,6 +16,7 @@ use crate::fuzz::scenario::Op;
 use crate::fuzz::scenario::Query;
 use crate::fuzz::scenario::Scenario;
 use crate::fuzz::scenario::Site;
+use crate::fuzz::spec::DependsEdit;
 use crate::fuzz::spec::FactsEdit;
 use crate::fuzz::spec::FileId;
 use crate::fuzz::spec::Owner;
@@ -37,6 +40,7 @@ pub(super) fn acyclic_reexport_chain_resolves_to_the_definition() -> Scenario {
             program(vec![function_def("exp_a", vec![])]),
         )]),
         facts: Default::default(),
+        depends: Default::default(),
     };
     Scenario::cold(
         initial,
@@ -69,6 +73,7 @@ pub(super) fn mutual_reexport_has_no_terminal_definition() -> Scenario {
             program(vec![binding("val_a")]),
         )]),
         facts: Default::default(),
+        depends: Default::default(),
     };
     Scenario::cold(
         initial,
@@ -101,6 +106,7 @@ pub(super) fn reexport_chain_terminates_at_a_local_export() -> Scenario {
             program(vec![function_def("exp_a", vec![])]),
         )]),
         facts: Default::default(),
+        depends: Default::default(),
     };
     Scenario::cold(
         initial,
@@ -133,6 +139,7 @@ pub(super) fn rename_moves_the_end_of_a_reexport_chain() -> Scenario {
             program(vec![function_def("exp_a", vec![])]),
         )]),
         facts: Default::default(),
+        depends: Default::default(),
     };
     let ops = vec![
         // Warm `exp_b` before the edit so its first resolution cannot observe the renamed definition.
@@ -179,12 +186,52 @@ pub(super) fn attached_package_consumer_resolves_a_reexport() -> Scenario {
             files
         },
         facts: Default::default(),
+        depends: Default::default(),
     };
     Scenario::cold(
         initial,
         Query::Resolve(FileId(1), "exp_a".to_string()),
         vec![],
     )
+}
+
+/// Adding `pkgw` to `lib0`'s `Depends:` makes `library(lib0)` expose `pkgw`'s
+/// exports. Starting with a `DESCRIPTION` tests invalidation from a nonzero
+/// revision. Removing the file tests the transition back to zero.
+pub(super) fn depends_edit_attaches_and_detaches() -> Scenario {
+    let initial = WorkspaceSpec {
+        installed: vec!["base".to_string()],
+        packages: vec![
+            package_spec("lib0", PackageKind::Library, &[], &[]),
+            package_spec("pkgw", PackageKind::Workspace, &["exp_a"], &[]),
+        ],
+        files: {
+            let mut files = file_specs(Owner::Package(PackageId(1)), vec![(
+                "R/a.R",
+                program(vec![function_def("exp_a", vec![])]),
+            )]);
+            files.extend(file_specs(Owner::Script, vec![(
+                "a.R",
+                program(vec![library("lib0")]),
+            )]));
+            files
+        },
+        facts: Default::default(),
+        depends: BTreeMap::from([("lib0".to_string(), Vec::new())]),
+    };
+    let resolve = Query::Resolve(FileId(1), "exp_a".to_string());
+    Scenario::cold(initial, resolve.clone(), vec![
+        Op::Depends(DependsEdit {
+            package: "lib0".to_string(),
+            depends: Some(vec!["pkgw".to_string()]),
+        }),
+        query(resolve.clone()),
+        Op::Depends(DependsEdit {
+            package: "lib0".to_string(),
+            depends: None,
+        }),
+        query(resolve),
+    ])
 }
 
 /// The attaching script enters the mutual re-export cycle through file
@@ -202,6 +249,7 @@ pub(super) fn attached_package_consumer_degrades_on_a_reexport_cycle() -> Scenar
         ],
         files: file_specs(Owner::Script, vec![("a.R", program(vec![library("lib0")]))]),
         facts: Default::default(),
+        depends: Default::default(),
     };
     Scenario::cold(
         initial,
@@ -233,6 +281,7 @@ pub(super) fn namespace_import_layer_consumer_resolves_a_reexport() -> Scenario 
             files
         },
         facts: Default::default(),
+        depends: Default::default(),
     };
     Scenario::cold(
         initial,
@@ -260,6 +309,7 @@ pub(super) fn package_export_shadows_the_source_effect() -> Scenario {
             files
         },
         facts: Default::default(),
+        depends: Default::default(),
     };
     Scenario::cold(initial, Query::Diagnostics(FileId(0)), vec![])
 }

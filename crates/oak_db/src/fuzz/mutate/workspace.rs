@@ -319,7 +319,9 @@ pub(super) fn available_package_names(scenario: &Scenario) -> Vec<&'static str> 
 }
 
 /// Delete owned files with the package. Moving them to another package would
-/// change the root used to resolve their `source()` paths.
+/// change the root used to resolve their `source()` paths. `Depends:`
+/// references in other packages remain, so dependency walks can reach the
+/// removed package's unresolved name.
 pub(super) fn remove_package(rng: &mut impl Choose, scenario: &mut Scenario) {
     let Some(removed) = pick(rng, removable_packages(scenario)) else {
         return;
@@ -327,9 +329,12 @@ pub(super) fn remove_package(rng: &mut impl Choose, scenario: &mut Scenario) {
     remove_owned_files(scenario, removed);
     let package = scenario.initial.packages.remove(removed);
     scenario.initial.facts.packages.remove(&package.name);
-    scenario.ops.retain(
-        |op| !matches!(op, Op::Facts(edit) if edit.package() == Some(package.name.as_str())),
-    );
+    scenario.initial.depends.remove(&package.name);
+    scenario.ops.retain(|op| match op {
+        Op::Facts(edit) => edit.package() != Some(package.name.as_str()),
+        Op::Depends(edit) => edit.package != package.name,
+        Op::Query(_) | Op::Edit(_) => true,
+    });
     repair_package_ids(rng, scenario, removed);
 }
 

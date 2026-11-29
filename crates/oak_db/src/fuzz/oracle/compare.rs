@@ -238,7 +238,7 @@ impl<R: Reference> Observe for Compare<'_, R> {
         if let Checkpoint::Op(index) = checkpoint {
             if matches!(
                 self.scenario.ops.get(index),
-                Some(Op::Edit(_) | Op::Facts(_))
+                Some(Op::Edit(_) | Op::Facts(_) | Op::Depends(_))
             ) {
                 self.edited = true;
             }

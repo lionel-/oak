@@ -1,11 +1,14 @@
 //! Materializes a scenario database and executes its queries and edits.
 
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::path::Path;
 
 use biome_rowan::TextSize;
 use camino::Utf8PathBuf;
 use oak_package_metadata::namespace::Namespace;
 use rustc_hash::FxHashMap;
+use rustc_hash::FxHasher;
 use salsa::Setter;
 
 use super::Answer;
@@ -46,6 +49,9 @@ use crate::SourceDb;
 
 pub(crate) struct World {
     db: OakDatabase,
+    /// Shares the database's reader, so [`Op::Depends`] can rewrite a
+    /// `DESCRIPTION` before bumping its revision.
+    descriptions: MapFileReader,
     /// Matches the database source text so offsets use post-edit text.
     spec: WorkspaceSpec,
     /// Indexed by [`FileId`] to match [`WorkspaceSpec::files`].
@@ -62,16 +68,22 @@ impl World {
         // `DESCRIPTION` lacks NAMESPACE's override path, so serve it through
         // the reader to run `Package` metadata queries through the production parser.
         let description_texts: FxHashMap<Utf8PathBuf, String> = spec
-            .packages
+            .installed
             .iter()
-            .filter(|package_spec| package_spec.kind == PackageKind::Workspace)
-            .filter_map(|package_spec| {
-                let path = file_path(&format!("{}/DESCRIPTION", package_spec.directory()));
-                let path = path.as_path()?.to_path_buf();
-                Some((path, package_spec.description_text()))
+            .map(String::as_str)
+            .chain(
+                spec.packages
+                    .iter()
+                    .map(|package_spec| package_spec.name.as_str()),
+            )
+            .filter_map(|name| {
+                let text = spec.description_text(name)?;
+                let path = file_path(&spec.description_path(name));
+                Some((path.as_path()?.to_path_buf(), text))
             })
             .collect();
-        let mut db = OakDatabase::with_file_reader(MapFileReader::new(description_texts));
+        let descriptions = MapFileReader::new(description_texts);
+        let mut db = OakDatabase::with_file_reader(descriptions.clone());
 
         let installed: Vec<Package> = spec
             .installed
@@ -79,9 +91,9 @@ impl World {
             .map(|name| {
                 Package::new(
                     &db,
-                    file_path(&format!("{LIBRARY_ROOT}/{name}/DESCRIPTION")),
+                    file_path(&spec.description_path(name)),
                     name.clone(),
-                    FileRevision::zero(),
+                    description_revision(spec.description_text(name).as_deref()),
                     FileRevision::zero(),
                     None,
                     None,
@@ -107,9 +119,9 @@ impl World {
                 };
                 Package::new(
                     &db,
-                    file_path(&format!("{}/DESCRIPTION", package_spec.directory())),
+                    file_path(&spec.description_path(&package_spec.name)),
                     package_spec.name.clone(),
-                    FileRevision::zero(),
+                    description_revision(spec.description_text(&package_spec.name).as_deref()),
                     FileRevision::zero(),
                     None,
                     Some(namespace),
@@ -223,6 +235,7 @@ impl World {
 
         let mut world = Self {
             db,
+            descriptions,
             spec: spec.clone(),
             files,
             packages,
@@ -253,6 +266,10 @@ impl World {
                     Some(name) => self.write_package_facts(name),
                     None => self.write_facts_jobs(),
                 }
+            },
+            Op::Depends(edit) => {
+                edit.apply(&mut self.spec.depends);
+                self.write_description(&edit.package);
             },
         }
         Observed::proceed(None)
@@ -364,7 +381,7 @@ impl World {
             .get(name)
             .cloned()
             .unwrap_or_default();
-        let package = self.facts_target(name);
+        let package = self.package_named(name);
         let current = Some(package.description_revision(&self.db));
         let PackageFacts {
             export_names,
@@ -385,8 +402,31 @@ impl World {
         }
     }
 
-    /// `validate()` rejects facts for other packages, so a miss is a harness bug.
-    fn facts_target(&self, name: &str) -> Package {
+    /// Updates `name`'s served `DESCRIPTION` and its revision.
+    ///
+    /// Recorded facts are written at the current revision, as if the host
+    /// recomputed them with the same result. A fresh database built from the
+    /// same spec also records facts there. Leaving them at the previous revision
+    /// could make only the incremental database pending.
+    fn write_description(&mut self, name: &str) {
+        let text = self.spec.description_text(name);
+        let revision = description_revision(text.as_deref());
+        let package = self.package_named(name);
+        let Some(path) = package.description_path(&self.db).as_path() else {
+            panic!("harness bug: {name:?} has a virtual `DESCRIPTION` path");
+        };
+        self.descriptions.set(path.to_path_buf(), text);
+        if package.description_revision(&self.db) != revision {
+            package.set_description_revision(&mut self.db).to(revision);
+        }
+        if self.spec.is_facts_target(name) {
+            self.write_package_facts(name);
+        }
+    }
+
+    /// Scenario validation rejects dependency edits and facts for packages
+    /// absent from the spec, so a missing package here is a harness bug.
+    fn package_named(&self, name: &str) -> Package {
         if let Some(index) = self
             .spec
             .installed
@@ -395,14 +435,14 @@ impl World {
         {
             return self.installed[index];
         }
-        let library = self
+        match self
             .spec
             .packages
             .iter()
-            .position(|package| package.kind == PackageKind::Library && package.name == name);
-        match library {
+            .position(|package| package.name == name)
+        {
             Some(index) => self.packages[index],
-            None => panic!("harness bug: facts name {name:?}, which is no library package"),
+            None => panic!("harness bug: no package named {name:?}"),
         }
     }
 
@@ -545,6 +585,20 @@ impl World {
             .map(|definition| path_name(definition.file(&self.db).path(&self.db)))
             .collect()
     }
+}
+
+/// Uses a content hash instead of a `DESCRIPTION` mtime so fresh and
+/// incremental databases assign the same revision to the same text. Missing
+/// files use [`FileRevision::zero()`], matching `oak_scan`'s stat-failure
+/// sentinel.
+fn description_revision(text: Option<&str>) -> FileRevision {
+    let Some(text) = text else {
+        return FileRevision::zero();
+    };
+    let mut hasher = FxHasher::default();
+    text.hash(&mut hasher);
+    // Keep a present file off the zero sentinel.
+    FileRevision::from(u128::from(hasher.finish()) | 1)
 }
 
 /// Orders direct `R/` children by parsed `Collate:` entries and returns

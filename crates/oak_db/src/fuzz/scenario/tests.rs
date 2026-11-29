@@ -170,6 +170,7 @@ fn test_empty_workspace_is_rejected() {
             packages: vec![],
             files: vec![],
             facts: Default::default(),
+            depends: Default::default(),
         },
         cold_entry: Query::AllPackageDependencies,
         ops: vec![],

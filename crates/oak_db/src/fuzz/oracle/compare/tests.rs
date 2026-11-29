@@ -32,6 +32,7 @@ fn workspace(files: Vec<FileSpec>) -> WorkspaceSpec {
         packages: Vec::new(),
         files,
         facts: Default::default(),
+        depends: Default::default(),
     }
 }
 

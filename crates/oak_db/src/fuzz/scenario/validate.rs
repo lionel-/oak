@@ -3,16 +3,20 @@
 use std::path::Path;
 
 use anyhow::anyhow;
+use oak_package_metadata::description::Description;
 use oak_package_metadata::namespace::Namespace;
 
 use super::Op;
 use super::Scenario;
 use crate::classify_in_package;
+use crate::fuzz::spec::depends_owners;
+use crate::fuzz::spec::is_identifier;
 use crate::fuzz::spec::FileId;
 use crate::fuzz::spec::Owner;
 use crate::fuzz::spec::PackageId;
 use crate::fuzz::spec::PackageKind;
 use crate::fuzz::spec::PackageSpec;
+use crate::fuzz::spec::WorkspaceSpec;
 use crate::PackagePlacement;
 
 impl Scenario {
@@ -115,8 +119,67 @@ impl Scenario {
             }
         }
 
+        self.validate_depends()
+    }
+
+    /// Rendering one package's `DESCRIPTION` does not read other packages'
+    /// dependency lists, so validating each initial list and [`Op::Depends`]
+    /// value independently covers every state in the history.
+    fn validate_depends(&self) -> anyhow::Result<()> {
+        for (name, depends) in &self.initial.depends {
+            validate_description(&self.initial, name, Some(depends), "initial depends")?;
+        }
+        for (index, op) in self.ops.iter().enumerate() {
+            let Op::Depends(edit) = op else {
+                continue;
+            };
+            validate_description(
+                &self.initial,
+                &edit.package,
+                edit.depends.as_deref(),
+                &format!("op {index}"),
+            )?;
+        }
         Ok(())
     }
+}
+
+/// The `DESCRIPTION` parser drops `R` from `Depends:`. Reject lists that
+/// change during parsing so the spec and database describe the same dependencies.
+fn validate_description(
+    spec: &WorkspaceSpec,
+    name: &str,
+    depends: Option<&[String]>,
+    context: &str,
+) -> anyhow::Result<()> {
+    if !depends_owners(&spec.installed, &spec.packages).any(|owner| owner == name) {
+        return Err(anyhow!(
+            "{context} gives depends to {name:?}, not an installed or modeled package"
+        ));
+    }
+    let expected = depends.unwrap_or_default();
+    if let Some(invalid) = expected.iter().find(|depend| !is_identifier(depend)) {
+        return Err(anyhow!(
+            "{context} gives {name:?} the depends name {invalid:?}, which is no identifier"
+        ));
+    }
+    let Some(text) = spec.render_description(name, depends) else {
+        return Ok(());
+    };
+    let description = match Description::parse(&text) {
+        Ok(description) => description,
+        Err(err) => {
+            return Err(anyhow!(
+                "{context} renders a DESCRIPTION for {name:?} that does not parse: {err}"
+            ))
+        },
+    };
+    if description.depends != expected {
+        return Err(anyhow!(
+            "{context} gives {name:?} depends that its DESCRIPTION reads back differently"
+        ));
+    }
+    Ok(())
 }
 
 /// Reject directives that fail to parse or lose names during parsing.
