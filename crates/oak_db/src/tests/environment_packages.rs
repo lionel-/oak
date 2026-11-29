@@ -1,6 +1,7 @@
 //! Tests for per-environment package lookup, how files and packages select
 //! an environment, and which installed copies enter fetch demand.
 
+use biome_rowan::TextRange;
 use oak_package_metadata::namespace::Namespace;
 use salsa::Setter;
 
@@ -13,6 +14,7 @@ use crate::tests::test_db::library_root;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
 use crate::DbInputs;
+use crate::DiagnosticKind;
 use crate::Environment;
 use crate::EnvironmentStatus;
 use crate::File;
@@ -420,6 +422,60 @@ fn test_testthat_repeat_of_a_depends_skips_the_nested_librarys_copy() {
         ImportLayer::Package(packages_a[0]),
         ImportLayer::Package(packages_a[1]),
     ]);
+}
+
+#[test]
+fn test_testthat_repeat_of_a_depends_missing_from_the_nested_library_is_not_uninstalled() {
+    // Although the tests environment lacks `dep`, `Depends` attaches it
+    // from the package environment before the file runs. `library(dep)`
+    // is a no-op and must not produce `UninstalledPackage`.
+    let (db, test) = testthat_file_without_dep_in_nested_library("Depends: dep\n");
+    assert_eq!(test.diagnostics(&db), &[]);
+}
+
+#[test]
+fn test_testthat_attach_missing_from_the_nested_library_is_uninstalled() {
+    let (db, test) = testthat_file_without_dep_in_nested_library("");
+    let diagnostics: Vec<(DiagnosticKind, TextRange)> = test
+        .diagnostics(&db)
+        .iter()
+        .map(|diagnostic| (diagnostic.kind(), diagnostic.range()))
+        .collect();
+    assert_eq!(diagnostics, vec![(
+        DiagnosticKind::UninstalledPackage,
+        TextRange::new(0.into(), 12.into())
+    )]);
+}
+
+/// Creates `tests/testthat/test-a.R` with `library(dep)` and appends
+/// `description_fields` to the package's `DESCRIPTION`. Only the package
+/// environment's library contains `dep`, not the `tests/` environment's.
+fn testthat_file_without_dep_in_nested_library(description_fields: &str) -> (TestDb, File) {
+    let mut db = TestDb::new();
+    let root = workspace(&mut db, Vec::new(), &["proj/pkg/tests"]);
+    let description = file_path("proj/pkg/DESCRIPTION");
+    db.insert_file(
+        description.as_path().unwrap().to_path_buf(),
+        format!("Package: pkg\nVersion: 1.0.0\n{description_fields}"),
+    );
+    let local = package(&db, "proj", "pkg", "");
+    let test = script(&db, "proj/pkg/tests/testthat/test-a.R", "library(dep)\n");
+    test.set_package(&mut db).to(Some(local));
+    local.set_scripts(&mut db).to(vec![test]);
+    root.set_packages(&mut db).to(vec![local]);
+    let (lib_a, _) = library(&mut db, "lib_a", &["dep", "testthat"]);
+    let (lib_b, _) = library(&mut db, "lib_b", &["testthat"]);
+    let package_environment = resolved(&db, "proj", vec![lib_a]);
+    let tests_environment = resolved(&db, "proj/pkg/tests", vec![lib_b]);
+    set_environments(
+        &mut db,
+        vec![tests_environment, package_environment],
+        Vec::new(),
+    );
+
+    assert_eq!(test.environment(&db), tests_environment);
+    assert_eq!(tests_environment.package_by_name(&db, "dep"), None);
+    (db, test)
 }
 
 #[test]

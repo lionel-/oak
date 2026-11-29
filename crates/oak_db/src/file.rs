@@ -303,8 +303,27 @@ impl File {
     #[salsa::tracked(returns(ref))]
     pub fn diagnostics(self, db: &dyn Db) -> Vec<Diagnostic> {
         let semantic_diagnostics = self.semantic_index(db).diagnostics();
+        let layers = self.cross_file_layers(db, CollationView::Eager);
+
+        // Repeating `library()` for a package attached before this file runs
+        // is a no-op, even if the file's environment can't find the package.
+        // Package tests can inherit `Depends` attachments while using a
+        // different library.
+        //
+        // This filter belongs outside `semantic_index()`. If `b.R` attaches
+        // only through qualified calls such as `base::require(q)`, reading
+        // `cross_file_layers()` while indexing it can re-enter the index of
+        // `a.R`, which sources `b.R`. Cycle recovery then drops the definitions
+        // from that `source()` call.
+        let attached_before_file = layers.attached_before_own(db);
         let mut diagnostics: Vec<Diagnostic> = semantic_diagnostics
             .iter()
+            .filter(|diagnostic| match diagnostic {
+                SemanticDiagnostic::UninstalledPackage { package, .. } => {
+                    !attached_before_file.contains(&package.as_str())
+                },
+                _ => true,
+            })
             .map(|diagnostic| lower_semantic_diagnostic(db, self, diagnostic))
             .collect();
 
@@ -313,8 +332,7 @@ impl File {
         // `semantic_index()` already reported the same load cycle through its own
         // recovery handler.
         if !semantic_diagnostics.contains(&SemanticDiagnostic::SourceCycle) &&
-            self.cross_file_layers(db, CollationView::Eager)
-                .recovered_source_cycle()
+            layers.recovered_source_cycle()
         {
             diagnostics.push(lower_semantic_diagnostic(
                 db,

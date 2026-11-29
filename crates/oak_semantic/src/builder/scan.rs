@@ -345,9 +345,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// attached conditionally within an arm may still reorder another on some path,
     /// but this join cannot distinguish that from exclusive sibling arms.
     ///
-    /// Packages attached by the session's default search path, the loader or
-    /// earlier files are not known here, so arms that agree only because one
-    /// of those packages is already attached are still flagged.
     /// TODO(diagnostics): Resolution should detect and lint a use outside the
     /// package's effect region.
     fn record_attach_order_ambiguity(
@@ -374,9 +371,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if packages.len() < 2 {
             return;
         }
-        // So are packages attached before the file runs. Asked only here, once
-        // two packages remain, so files without a candidate disagreement
-        // don't depend on the cross-file layers.
+        // Packages attached before the file runs also keep their positions.
+        // With fewer than two candidates, skipping this read avoids a cross-file
+        // dependency for files whose attaches are all qualified. A bare
+        // `library()` call already reads those layers through `resolve_effects()`.
         let before_file = self.resolver.attached_before_file();
         packages.retain(|package| !before_file.iter().any(|name| name == package));
         if packages.len() < 2 {

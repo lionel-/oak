@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use biome_rowan::TextSize;
 use oak_package_metadata::namespace::Import;
 use oak_package_metadata::namespace::Namespace;
 use oak_semantic::semantic_index::DefinitionKind;
@@ -20,6 +21,7 @@ use crate::tests::test_db::set_library_roots;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
 use crate::DbInputs;
+use crate::DiagnosticKind;
 use crate::File;
 use crate::FileRevision;
 use crate::Package;
@@ -656,6 +658,42 @@ fn test_library_propagates_transitively_through_source_chains() {
         })
         .collect();
     assert_eq!(attaches, vec!["dplyr"]);
+}
+
+#[test]
+fn test_qualified_attach_of_missing_package_in_sourced_sibling_keeps_source() {
+    // Looking up cross-file attaches to suppress `b.R`'s missing-package
+    // warning during indexing would re-enter `a.R`'s index through its
+    // `source()` of `b.R`. The qualified attach call avoids that lookup during
+    // effect resolution, so this test isolates the diagnostic's dependency.
+    let mut db = TestDb::new();
+    let a_source = "base::source(\"R/b.R\")\nfrom_b\n";
+    let files = setup_package(&mut db, &[
+        ("pkg/R/a.R", a_source),
+        (
+            "pkg/R/b.R",
+            "base::require(pkgNotInstalled, quietly = TRUE)\nfrom_b <- 1\n",
+        ),
+    ]);
+    let (a, b) = (files[0], files[1]);
+
+    let offset = TextSize::from(a_source.rfind("from_b").unwrap() as u32);
+    let definitions = a.resolve_at(&db, offset);
+    assert_eq!(definitions.len(), 1);
+    assert_eq!(definitions[0].file(&db), b);
+
+    let a_kinds: Vec<DiagnosticKind> = a
+        .diagnostics(&db)
+        .iter()
+        .map(|diagnostic| diagnostic.kind())
+        .collect();
+    let b_kinds: Vec<DiagnosticKind> = b
+        .diagnostics(&db)
+        .iter()
+        .map(|diagnostic| diagnostic.kind())
+        .collect();
+    assert_eq!(a_kinds, vec![]);
+    assert_eq!(b_kinds, vec![DiagnosticKind::UninstalledPackage]);
 }
 
 #[test]
