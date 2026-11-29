@@ -21,6 +21,7 @@ use serde_json::json;
 use tower_lsp_server::ls_types::FileChangeType;
 
 use super::sidecar_handler::install_package;
+use super::sidecar_handler::set_description_mtime;
 use super::sidecar_handler::sidecar_state;
 use super::sidecar_handler::TestSidecarHandler;
 use super::source_handler::gate;
@@ -31,6 +32,7 @@ use super::utils::did_open;
 use super::utils::fixed_environments;
 use super::utils::initialize;
 use super::utils::initialized;
+use super::utils::test_client;
 use super::utils::world_with_source_fetching;
 use super::utils::DescriptionWriter;
 use super::utils::TestClient;
@@ -1045,4 +1047,728 @@ async fn test_empty_lazy_data_is_an_answer() {
     assert_eq!(answer.lazy_data, Some(Vec::new()));
     assert_eq!(answer.export_names, None);
     assert_eq!(patpkg.facts_failed_revision(&db), None);
+}
+
+const STUB_TEXT: &str = "`+` <- function(e1, e2) NULL\n";
+const NEW_STUB_TEXT: &str = "`-` <- function(e1, e2) NULL\n";
+
+/// List packages and requested fact kinds for each batch, in call order.
+fn requested_facts(
+    state: &GlobalState<TestHandlers>,
+    sidecar: &TestSidecarHandler,
+) -> Vec<Vec<(String, Vec<&'static str>)>> {
+    let db = state.world().db();
+    sidecar
+        .calls()
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| {
+            request
+                .packages()
+                .iter()
+                .map(|package| {
+                    let name = package.package().name(db).clone();
+                    let facts = [
+                        (package.has_primitives(), "stubs"),
+                        (package.has_lazy_data(), "lazy_data"),
+                        (package.export_names_dir().is_some(), "exports"),
+                    ]
+                    .into_iter()
+                    .filter_map(|(requested, fact)| requested.then_some(fact))
+                    .collect();
+                    (name, facts)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn stub_directory() -> tempfile::TempDir {
+    let stubs = tempfile::tempdir().unwrap();
+    std::fs::write(stubs.path().join("primitives.R"), STUB_TEXT).unwrap();
+    stubs
+}
+
+/// Seed facts with coverage at the package's current `DESCRIPTION` revision,
+/// as a sidecar answer would.
+fn seed_facts(db: &mut OakDatabase, name: &str, facts: SuppliedFacts) {
+    let package = default_package(db, name).unwrap();
+    db.merge_package_facts(package, facts);
+}
+
+fn names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| name.to_string()).collect()
+}
+
+fn install_base(library: &Path, version: &str, built: Option<&str>, mtime_seconds: u64) {
+    let dir = library.join("base");
+    let mut description = DescriptionWriter::new()
+        .package("base")
+        .version(version)
+        .field("Priority", "base");
+    if let Some(built) = built {
+        description = description.built(built);
+    }
+    description.write_installed(&dir);
+    set_description_mtime(&dir, mtime_seconds);
+}
+
+/// Adding a dependency invalidates context facts without changing existing
+/// package installs.
+async fn install_dependency(state: &mut GlobalState<TestHandlers>, library: &Path) {
+    install_package(library, "dep", 1_000, false);
+    state
+        .handle_event_to_quiescence(did_change_watched_file(
+            &library.join("dep"),
+            FileChangeType::CREATED,
+        ))
+        .await;
+}
+
+/// After a context change, stored stubs and lazy data names are not requested
+/// again, so failing reads can't remove them. Only export names are refreshed.
+#[tokio::test]
+async fn test_context_change_keeps_install_facts_when_their_reads_would_fail() {
+    let _aux = init_aux_for_test();
+    let (lib, mut db) =
+        library_with_patterns(&[("base", false), ("patempty", true), ("patobj", true)], &[
+            "patempty", "patobj",
+        ]);
+    let stubs = stub_directory();
+    seed_facts(&mut db, "base", SuppliedFacts {
+        generated: Some(stubs.path()),
+        export_names: Some(names(&["+"])),
+        ..Default::default()
+    });
+    seed_facts(&mut db, "patempty", SuppliedFacts {
+        lazy_data: Some(Vec::new()),
+        export_names: Some(names(&["old"])),
+        ..Default::default()
+    });
+    seed_facts(&mut db, "patobj", SuppliedFacts {
+        lazy_data: Some(names(&["obj"])),
+        export_names: Some(names(&["old"])),
+        ..Default::default()
+    });
+    let base = default_package(&db, "base").unwrap();
+    let [stub] = base.files(&db)[..] else {
+        panic!("expected one generated base file");
+    };
+    let stub_path = stub.path(&db).clone();
+
+    // Any unexpected request for retained stubs or lazy data will fail.
+    let sidecar = Arc::new(
+        TestSidecarHandler::new(vec![("primitives.R", NEW_STUB_TEXT)])
+            .with_stub_failure()
+            .with_failure("patempty")
+            .with_failure("patobj")
+            .with_export_names("base", &["+", "sum"])
+            .with_export_names("patempty", &["new"])
+            .with_export_names("patobj", &["new"]),
+    );
+    let mut state = sidecar_state(db, Arc::clone(&sidecar));
+    let scratch = tempfile::tempdir().unwrap();
+    state
+        .handle_event_to_quiescence(open_scratch(scratch.path(), "a.R"))
+        .await;
+    assert!(sidecar.calls().lock().unwrap().is_empty());
+
+    install_dependency(&mut state, lib.path()).await;
+
+    assert_eq!(requested_facts(&state, &sidecar), vec![vec![
+        (String::from("base"), vec!["exports"]),
+        (String::from("patempty"), vec!["exports"]),
+        (String::from("patobj"), vec!["exports"]),
+    ]]);
+
+    let db = state.world().db();
+    assert_eq!(base.files(db), &[stub]);
+    assert_eq!(db.file_by_path(&stub_path), Some(stub));
+    assert_eq!(stub.package(db), Some(base));
+    assert_eq!(stub.source_text(db), STUB_TEXT);
+    assert_eq!(export_names(&state, "base"), Some(names(&["+", "sum"])));
+
+    let patempty = package(&state, "patempty");
+    assert_eq!(patempty.stored_lazy_data(db), Some(&[][..]));
+    assert_eq!(export_names(&state, "patempty"), Some(names(&["new"])));
+
+    let patobj = package(&state, "patobj");
+    assert_eq!(patobj.stored_lazy_data(db), Some(&names(&["obj"])[..]));
+    assert_eq!(export_names(&state, "patobj"), Some(names(&["new"])));
+
+    for name in ["base", "patempty", "patobj"] {
+        let package = package(&state, name);
+        assert_eq!(
+            package.facts_revision(db),
+            Some(package.description_revision(db))
+        );
+        assert_eq!(package.facts_failed_revision(db), None);
+        assert!(!may_change(&state, name));
+    }
+}
+
+/// A partial answer settles the attempt without retrying the failed reads
+/// until the next context change, which requests the missing facts.
+#[tokio::test]
+async fn test_missing_install_facts_are_requested_at_next_context_change() {
+    let _aux = init_aux_for_test();
+    let (lib, db) = library_with_patterns(&[("base", false), ("patdata", true)], &["patdata"]);
+    let sidecar = Arc::new(
+        TestSidecarHandler::new(vec![("primitives.R", STUB_TEXT)])
+            .with_stub_failure()
+            .with_failure("patdata")
+            .with_lazy_data("patdata", &["obj"])
+            .with_export_names("base", &["+"])
+            .with_export_names("patdata", &["f"]),
+    );
+    let mut state = sidecar_state(db, Arc::clone(&sidecar));
+    let scratch = tempfile::tempdir().unwrap();
+    state
+        .handle_event_to_quiescence(open_scratch(scratch.path(), "a.R"))
+        .await;
+
+    let db = state.world().db();
+    let base = package(&state, "base");
+    let patdata = package(&state, "patdata");
+    assert!(base.files(db).is_empty());
+    assert_eq!(export_names(&state, "base"), Some(names(&["+"])));
+    assert_eq!(patdata.stored_lazy_data(db), None);
+    assert_eq!(export_names(&state, "patdata"), Some(names(&["f"])));
+    for name in ["base", "patdata"] {
+        let package = package(&state, name);
+        assert_eq!(
+            package.facts_revision(db),
+            Some(package.description_revision(db))
+        );
+        assert!(!may_change(&state, name));
+    }
+
+    // Recovery alone doesn't trigger a retry.
+    sidecar.set_stub_failure(false);
+    sidecar.set_lazy_data_failure("patdata", false);
+    state
+        .handle_event_to_quiescence(open_scratch(scratch.path(), "b.R"))
+        .await;
+    assert_eq!(requested_facts(&state, &sidecar).len(), 1);
+
+    install_dependency(&mut state, lib.path()).await;
+
+    let all = vec![
+        (String::from("base"), vec!["stubs", "exports"]),
+        (String::from("patdata"), vec!["lazy_data", "exports"]),
+    ];
+    assert_eq!(requested_facts(&state, &sidecar), vec![all.clone(), all]);
+
+    let db = state.world().db();
+    let [stub] = base.files(db)[..] else {
+        panic!("expected one generated base file");
+    };
+    assert_eq!(stub.package(db), Some(base));
+    assert_eq!(stub.source_text(db), STUB_TEXT);
+    assert_eq!(patdata.stored_lazy_data(db), Some(&names(&["obj"])[..]));
+    assert!(!may_change(&state, "base"));
+    assert!(!may_change(&state, "patdata"));
+}
+
+/// An upgrade clears the old build's stubs and lazy data names when the
+/// library listing observes it, before the sidecar answers. An open stub
+/// stays visible, detached from `base`. An answer with only export names
+/// settles both packages without install facts.
+#[tokio::test]
+async fn test_upgrade_clears_install_facts_before_batch_answers() {
+    let _aux = init_aux_for_test();
+    let (lib, mut db) = library_with_patterns(&[("base", false), ("patdata", true)], &["patdata"]);
+    let stubs = stub_directory();
+    seed_facts(&mut db, "base", SuppliedFacts {
+        generated: Some(stubs.path()),
+        export_names: Some(names(&["+"])),
+        ..Default::default()
+    });
+    seed_facts(&mut db, "patdata", SuppliedFacts {
+        lazy_data: Some(names(&["old"])),
+        export_names: Some(names(&["old"])),
+        ..Default::default()
+    });
+    let base = default_package(&db, "base").unwrap();
+    let patdata = default_package(&db, "patdata").unwrap();
+    let [stub] = base.files(&db)[..] else {
+        panic!("expected one generated base file");
+    };
+    let stub_path = stub.path(&db).clone();
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (gate, release) = gate(entered_tx);
+    let sidecar = Arc::new(
+        TestSidecarHandler::gated(gate, vec![("primitives.R", NEW_STUB_TEXT)])
+            .with_stub_failure()
+            .with_failure("patdata")
+            .with_export_names("base", &["+", "sum"])
+            .with_export_names("patdata", &["new"]),
+    );
+    let mut state = sidecar_state(db, Arc::clone(&sidecar));
+    let stub_std_path = stub_path.as_path().unwrap().as_std_path().to_path_buf();
+    state
+        .handle_event_to_quiescence(did_open(&stub_std_path, STUB_TEXT))
+        .await;
+    assert!(sidecar.calls().lock().unwrap().is_empty());
+
+    install_base(lib.path(), "0.0.1", Some("new"), 2_000);
+    install_package(lib.path(), "patdata", 2_000, true);
+    std::fs::write(
+        lib.path().join("patdata").join("NAMESPACE"),
+        "exportPattern(\"^[[:alpha:]]+\")\n",
+    )
+    .unwrap();
+    rescan(
+        &mut state,
+        &lib.path().join("base"),
+        FileChangeType::CHANGED,
+    )
+    .await;
+    wait_entered(&entered_rx);
+
+    let db = state.world().db();
+    assert!(base.files(db).is_empty());
+    assert_eq!(stub.package(db), None);
+    assert_eq!(db.file_by_path(&stub_path), Some(stub));
+    assert!(db.orphan_root().files(db).contains(&stub));
+    assert_eq!(stub.source_text(db), STUB_TEXT);
+    assert_eq!(patdata.stored_lazy_data(db), None);
+    assert!(may_change(&state, "base"));
+    assert!(may_change(&state, "patdata"));
+
+    drop(release);
+    state.pump_sidecar_to_quiescence().await;
+
+    assert_eq!(requested_facts(&state, &sidecar), vec![vec![
+        (String::from("base"), vec!["stubs", "exports"]),
+        (String::from("patdata"), vec!["lazy_data", "exports"]),
+    ]]);
+    let db = state.world().db();
+    assert!(base.files(db).is_empty());
+    assert!(db.orphan_root().files(db).contains(&stub));
+    assert_eq!(export_names(&state, "base"), Some(names(&["+", "sum"])));
+    assert_eq!(patdata.stored_lazy_data(db), None);
+    assert_eq!(export_names(&state, "patdata"), Some(names(&["new"])));
+    for package in [base, patdata] {
+        assert_eq!(
+            package.facts_revision(db),
+            Some(package.description_revision(db))
+        );
+    }
+    assert!(!may_change(&state, "base"));
+    assert!(!may_change(&state, "patdata"));
+}
+
+#[derive(Clone, Copy, Debug)]
+enum InstallChange {
+    /// New `Version:` and `Built:`, and every requested read fails.
+    TotalFailure,
+    /// New `Version:` without `Built:`, so no stub cache key exists.
+    MissingBuilt,
+    /// New `Version:` and `Built:`, with no sidecar handler.
+    NoHandler,
+    /// Only the `DESCRIPTION` mtime changes. The listing can't tell this from
+    /// a new build, so the stubs are cleared and requested again.
+    Touch,
+}
+
+/// Install changes discard stored stubs and lazy data names even when
+/// replacement facts cannot be obtained.
+#[tokio::test]
+async fn test_install_change_leaves_no_old_install_facts() {
+    let _aux = init_aux_for_test();
+    for change in [
+        InstallChange::TotalFailure,
+        InstallChange::MissingBuilt,
+        InstallChange::NoHandler,
+        InstallChange::Touch,
+    ] {
+        let (lib, mut db) = library(&[("base", false), ("withdata", true)]);
+        let stubs = stub_directory();
+        seed_facts(&mut db, "base", SuppliedFacts {
+            generated: Some(stubs.path()),
+            export_names: Some(names(&["+"])),
+            ..Default::default()
+        });
+        seed_facts(&mut db, "withdata", SuppliedFacts {
+            lazy_data: Some(names(&["old"])),
+            ..Default::default()
+        });
+        let base = default_package(&db, "base").unwrap();
+        let withdata = default_package(&db, "withdata").unwrap();
+        let [stub] = base.files(&db)[..] else {
+            panic!("expected one generated base file");
+        };
+        let old_revision = base.description_revision(&db);
+
+        let mut sidecar = TestSidecarHandler::new(vec![("primitives.R", NEW_STUB_TEXT)])
+            .with_stub_failure()
+            .with_failure("withdata");
+        if !matches!(change, InstallChange::TotalFailure) {
+            sidecar = sidecar.with_export_names("base", &["+"]);
+        }
+        let sidecar = Arc::new(sidecar);
+        let mut state = match change {
+            InstallChange::NoHandler => GlobalState::from_parts(
+                TestHandlers,
+                test_client(),
+                world_with_source_fetching(db),
+                LspState::new()
+                    .with_source_scheduler(SourceScheduler::new_with_config_resolved(None))
+                    .with_sidecar_scheduler(SidecarScheduler::new(None)),
+            ),
+            _ => sidecar_state(db, Arc::clone(&sidecar)),
+        };
+        let scratch = tempfile::tempdir().unwrap();
+        state
+            .handle_event_to_quiescence(open_scratch(scratch.path(), "a.R"))
+            .await;
+
+        match change {
+            InstallChange::TotalFailure | InstallChange::NoHandler => {
+                install_base(lib.path(), "0.0.1", Some("new"), 2_000)
+            },
+            InstallChange::MissingBuilt => install_base(lib.path(), "0.0.1", None, 2_000),
+            InstallChange::Touch => set_description_mtime(&lib.path().join("base"), 2_000),
+        }
+        install_package(lib.path(), "withdata", 2_000, true);
+        state
+            .handle_event_to_quiescence(did_change_watched_file(
+                &lib.path().join("base"),
+                FileChangeType::CHANGED,
+            ))
+            .await;
+
+        let db = state.world().db();
+        let new_revision = base.description_revision(db);
+        assert_ne!(new_revision, old_revision);
+        assert!(base.files(db).is_empty());
+        assert_eq!(stub.package(db), None);
+        assert_eq!(withdata.stored_lazy_data(db), None);
+        assert!(!may_change(&state, "base"));
+        assert!(!may_change(&state, "withdata"));
+
+        let withdata_revision = withdata.description_revision(db);
+        let requested = requested_facts(&state, &sidecar);
+        match change {
+            InstallChange::TotalFailure => {
+                assert_eq!(requested, vec![vec![
+                    (String::from("base"), vec!["stubs", "exports"]),
+                    (String::from("withdata"), vec!["lazy_data"]),
+                ]]);
+                assert_eq!(base.facts_revision(db), None);
+                assert_eq!(base.facts_failed_revision(db), Some(new_revision));
+                assert_eq!(base.export_names(db), None);
+            },
+            InstallChange::MissingBuilt => {
+                assert_eq!(base.built(db), None);
+                assert_eq!(requested, vec![vec![
+                    (String::from("base"), vec!["exports"]),
+                    (String::from("withdata"), vec!["lazy_data"]),
+                ]]);
+                assert_eq!(base.facts_revision(db), Some(new_revision));
+                assert_eq!(export_names(&state, "base"), Some(names(&["+"])));
+            },
+            InstallChange::NoHandler => {
+                assert_eq!(base.facts_revision(db), None);
+                assert_eq!(base.facts_failed_revision(db), None);
+                assert_eq!(withdata.facts_revision(db), None);
+                assert_eq!(withdata.facts_failed_revision(db), None);
+                continue;
+            },
+            InstallChange::Touch => {
+                assert_eq!(base.version(db).as_deref(), Some("0.0.0"));
+                assert_eq!(base.built(db), Some(String::from("dummy")));
+                assert_eq!(requested, vec![vec![
+                    (String::from("base"), vec!["stubs", "exports"]),
+                    (String::from("withdata"), vec!["lazy_data"]),
+                ]]);
+                assert_eq!(base.facts_revision(db), Some(new_revision));
+                assert_eq!(export_names(&state, "base"), Some(names(&["+"])));
+            },
+        }
+        assert_eq!(withdata.facts_failed_revision(db), Some(withdata_revision));
+    }
+}
+
+/// `withdata` needs no sidecar request because its lazy data is known and it
+/// has no export pattern. It settles and clears stale export names even
+/// while another package's batch is in flight.
+#[tokio::test]
+async fn test_known_lazy_data_settles_without_request_during_batch() {
+    let _aux = init_aux_for_test();
+    let (lib, mut db) = library(&[("other", true), ("withdata", true)]);
+    let withdata = default_package(&db, "withdata").unwrap();
+    withdata.set_lazy_data(&mut db, names(&["obj"]));
+    withdata.set_export_names(&mut db, Some(names(&["stale"])));
+    assert_eq!(withdata.facts_revision(&db), None);
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (gate, release) = gate(entered_tx);
+    let sidecar =
+        Arc::new(TestSidecarHandler::gated(gate, vec![]).with_lazy_data("other", &["thing"]));
+    let mut state = sidecar_state(db, Arc::clone(&sidecar));
+    let scratch = tempfile::tempdir().unwrap();
+    state
+        .handle_event_once(open_scratch(scratch.path(), "a.R"))
+        .await;
+    wait_entered(&entered_rx);
+
+    let assert_settled_without_request = |state: &GlobalState<TestHandlers>| {
+        let db = state.world().db();
+        assert_eq!(withdata.stored_lazy_data(db), Some(&names(&["obj"])[..]));
+        assert_eq!(withdata.export_names(db), None);
+        assert_eq!(
+            withdata.facts_revision(db),
+            Some(withdata.description_revision(db))
+        );
+        assert!(!may_change(state, "withdata"));
+        assert!(may_change(state, "other"));
+        assert!(state.lsp_state().sidecar_scheduler.has_pending());
+        assert_eq!(requested_facts(state, &sidecar), vec![vec![(
+            String::from("other"),
+            vec!["lazy_data"]
+        )]]);
+    };
+    assert_settled_without_request(&state);
+
+    // A `NAMESPACE` change invalidates coverage but retains lazy data names,
+    // so `withdata` can settle again without waiting for the gated batch.
+    let generation = withdata.facts_generation(state.world().db());
+    let dir = lib.path().join("withdata");
+    std::fs::write(dir.join("NAMESPACE"), "export(obj)\n").unwrap();
+    rescan(&mut state, &dir, FileChangeType::CHANGED).await;
+    assert_eq!(
+        withdata.facts_generation(state.world().db()),
+        generation + 1
+    );
+    assert_settled_without_request(&state);
+
+    drop(release);
+    state.pump_sidecar_to_quiescence().await;
+    assert_eq!(requested_facts(&state, &sidecar), vec![vec![(
+        String::from("other"),
+        vec!["lazy_data"]
+    )]]);
+    let db = state.world().db();
+    assert_eq!(package(&state, "other").lazy_data(db), ["thing"]);
+    assert_eq!(withdata.stored_lazy_data(db), Some(&names(&["obj"])[..]));
+    assert!(!may_change(&state, "other"));
+    assert!(!may_change(&state, "withdata"));
+}
+
+/// If the context changes while an upgraded install's batch is in flight,
+/// discard both successful and failed answers from that batch. Only the
+/// replacement batch may attach stubs or settle the package.
+#[tokio::test]
+async fn test_context_change_after_upgrade_drops_old_batch() {
+    let _aux = init_aux_for_test();
+    for fails in [false, true] {
+        let (lib, mut db) = library(&[("base", false)]);
+        let stubs = stub_directory();
+        seed_facts(&mut db, "base", SuppliedFacts {
+            generated: Some(stubs.path()),
+            export_names: Some(names(&["+"])),
+            ..Default::default()
+        });
+        let base = default_package(&db, "base").unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (gate, release) = gate(entered_tx);
+        let mut sidecar = TestSidecarHandler::gated(gate, vec![("primitives.R", NEW_STUB_TEXT)]);
+        if fails {
+            sidecar = sidecar.with_stub_failure();
+        } else {
+            sidecar = sidecar.with_export_names("base", &["+"]);
+        }
+        let sidecar = Arc::new(sidecar);
+        let mut state = sidecar_state(db, Arc::clone(&sidecar));
+
+        install_base(lib.path(), "0.0.1", Some("new"), 2_000);
+        rescan(
+            &mut state,
+            &lib.path().join("base"),
+            FileChangeType::CHANGED,
+        )
+        .await;
+        wait_entered(&entered_rx);
+        let new_revision = revision(&state, "base");
+
+        let generation = base.facts_generation(state.world().db());
+        install_package(lib.path(), "dep", 1_000, false);
+        rescan(&mut state, &lib.path().join("dep"), FileChangeType::CREATED).await;
+        assert_eq!(base.facts_generation(state.world().db()), generation + 1);
+
+        release.send(()).unwrap();
+        finish_batch(&mut state).await;
+
+        let db = state.world().db();
+        assert!(base.files(db).is_empty());
+        assert_eq!(base.facts_revision(db), None);
+        assert_eq!(base.facts_failed_revision(db), None);
+        assert!(may_change(&state, "base"));
+
+        wait_entered(&entered_rx);
+        assert_eq!(batches(&state, &sidecar), vec![
+            vec![(String::from("base"), new_revision)],
+            vec![(String::from("base"), new_revision)],
+        ]);
+
+        sidecar.set_stub_failure(false);
+        sidecar.set_export_names("base", &["+", "sum"]);
+        drop(release);
+        state.pump_sidecar_to_quiescence().await;
+
+        let db = state.world().db();
+        let [stub] = base.files(db)[..] else {
+            panic!("expected one generated base file");
+        };
+        assert_eq!(stub.source_text(db), NEW_STUB_TEXT);
+        assert_eq!(export_names(&state, "base"), Some(names(&["+", "sum"])));
+        assert_eq!(base.facts_revision(db), Some(new_revision));
+        assert!(!may_change(&state, "base"));
+    }
+}
+
+/// Reinstalling after removal at the same `DESCRIPTION` mtime reuses the same
+/// `Package`, but its stored facts are gone and must be requested again.
+#[tokio::test]
+async fn test_revived_package_requests_install_facts_again() {
+    let _aux = init_aux_for_test();
+    let (lib, mut db) = library(&[("base", false)]);
+    let stubs = stub_directory();
+    seed_facts(&mut db, "base", SuppliedFacts {
+        generated: Some(stubs.path()),
+        export_names: Some(names(&["+"])),
+        ..Default::default()
+    });
+    let base = default_package(&db, "base").unwrap();
+    let old_revision = base.description_revision(&db);
+    let [old_stub] = base.files(&db)[..] else {
+        panic!("expected one generated base file");
+    };
+
+    let sidecar = Arc::new(
+        TestSidecarHandler::new(vec![("primitives.R", NEW_STUB_TEXT)])
+            .with_export_names("base", &["+", "sum"]),
+    );
+    let mut state = sidecar_state(db, Arc::clone(&sidecar));
+    let scratch = tempfile::tempdir().unwrap();
+    state
+        .handle_event_to_quiescence(open_scratch(scratch.path(), "a.R"))
+        .await;
+    assert!(sidecar.calls().lock().unwrap().is_empty());
+
+    let dir = lib.path().join("base");
+    std::fs::remove_dir_all(&dir).unwrap();
+    state
+        .handle_event_to_quiescence(did_change_watched_file(&dir, FileChangeType::DELETED))
+        .await;
+    assert!(default_package(state.world().db(), "base").is_none());
+
+    install_package(lib.path(), "base", 1_000, false);
+    state
+        .handle_event_to_quiescence(did_change_watched_file(&dir, FileChangeType::CREATED))
+        .await;
+    assert_eq!(package(&state, "base"), base);
+    assert_eq!(revision(&state, "base"), old_revision);
+
+    assert_eq!(requested_facts(&state, &sidecar), vec![vec![(
+        String::from("base"),
+        vec!["stubs", "exports"]
+    )]]);
+    let db = state.world().db();
+    let [stub] = base.files(db)[..] else {
+        panic!("expected one generated base file");
+    };
+    assert_eq!(stub.source_text(db), NEW_STUB_TEXT);
+    assert_eq!(old_stub.package(db), None);
+    assert_eq!(export_names(&state, "base"), Some(names(&["+", "sum"])));
+    assert_eq!(base.facts_revision(db), Some(old_revision));
+}
+
+/// Workspace-adopted packages have no installed `INDEX` revision, even while
+/// a library still lists them. Neither the name `base` nor an export pattern
+/// in `namespace_override` should trigger another sidecar request. Both
+/// packages settle without one.
+#[tokio::test]
+async fn test_adopted_packages_settle_without_request_while_library_holds_them() {
+    let _aux = init_aux_for_test();
+    let workspace = tempfile::tempdir().unwrap();
+    let lib = workspace.path().join("lib");
+    install_package(&lib, "base", 1_000, false);
+    install_package(&lib, "synthetic", 1_000, false);
+    let mut db = OakDatabase::new();
+    db.set_library_paths(std::slice::from_ref(&lib));
+    let synthetic = default_package(&db, "synthetic").unwrap();
+    synthetic
+        .set_namespace_override(&mut db)
+        .to(Some(Namespace::parse("exportPattern(foo)\n").unwrap()));
+
+    let sidecar = Arc::new(
+        TestSidecarHandler::new(vec![("primitives.R", STUB_TEXT)])
+            .with_export_names("base", &["+"])
+            .with_export_names("synthetic", &["foo"]),
+    );
+    let client = TestClient::new(&[(OAK_SOURCE_FETCHING_ENABLED_SETTING, json!(false))]).await;
+    let mut state = GlobalState::from_parts(
+        TestHandlers,
+        client.client(),
+        world_with_source_fetching(db),
+        LspState::new()
+            .with_source_scheduler(SourceScheduler::new_with_config_resolved(None))
+            .with_sidecar_scheduler(SidecarScheduler::new(Some(
+                Arc::clone(&sidecar) as Arc<dyn SidecarHandler>
+            )))
+            .with_environment_scheduler(fixed_environments(&[&lib])),
+    );
+    let (event, _response_rx) = initialize(workspace.path());
+    state.handle_event_to_quiescence(event).await;
+    state.handle_event_to_quiescence(initialized()).await;
+
+    let base = package(&state, "base");
+    let db = state.world().db();
+    assert_eq!(base.files(db).len(), 1);
+    assert_eq!(export_names(&state, "synthetic"), Some(names(&["foo"])));
+    let requested = vec![vec![
+        (String::from("base"), vec!["stubs", "exports"]),
+        (String::from("synthetic"), vec!["exports"]),
+    ]];
+    assert_eq!(requested_facts(&state, &sidecar), requested);
+
+    for name in ["base", "synthetic"] {
+        let dir = lib.join(name);
+        std::fs::remove_dir_all(dir.join("Meta")).unwrap();
+        DescriptionWriter::new()
+            .package(name)
+            .version("0.0.0")
+            .write(&dir);
+        std::fs::create_dir_all(dir.join("R")).unwrap();
+        std::fs::write(dir.join("R").join("a.R"), "a <- 1\n").unwrap();
+    }
+    // A `DESCRIPTION` event below a library entry rescans only the workspace,
+    // so the library still lists both packages afterwards.
+    state
+        .handle_event_to_quiescence(did_change_watched_file(
+            &lib.join("base").join("DESCRIPTION"),
+            FileChangeType::CHANGED,
+        ))
+        .await;
+
+    assert_eq!(requested_facts(&state, &sidecar), requested);
+    assert!(!state.lsp_state().sidecar_scheduler.has_pending());
+    let db = state.world().db();
+    for package in [base, synthetic] {
+        assert_eq!(package.index_revision(db), None);
+        assert!(package.is_installed(db));
+        assert!(package.generated_files(db).is_empty());
+        assert_eq!(package.export_names(db), None);
+        assert_eq!(
+            package.facts_revision(db),
+            Some(package.description_revision(db))
+        );
+        assert!(!package.is_pending(db));
+    }
 }

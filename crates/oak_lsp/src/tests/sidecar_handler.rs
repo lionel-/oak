@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -41,14 +43,15 @@ pub struct TestSidecarHandler {
     /// Behind a `Mutex` so a test can answer differently after an upgrade.
     lazy_data: Mutex<HashMap<String, Vec<String>>>,
     /// Package names for which the handler returns `None`, simulating a
-    /// failed lazy data read.
-    failing: HashSet<String>,
+    /// failed lazy data read. Tests can clear failures without replacing
+    /// the shared handler.
+    failing: Mutex<HashSet<String>>,
     /// Export names by package name. Requested packages missing here get
     /// `None`.
     export_names: Mutex<HashMap<String, Vec<String>>>,
-    /// Omit `primitive_stubs` from the response for `base`, simulating a
-    /// failed stub generation.
-    fails_stubs: bool,
+    /// Omit `primitive_stubs` for `base` to simulate failed generation.
+    /// Tests can clear the failure without replacing the shared handler.
+    fails_stubs: AtomicBool,
     panics: bool,
     gate: Option<Gate>,
     calls: Mutex<Vec<SidecarRequest>>,
@@ -60,9 +63,9 @@ impl TestSidecarHandler {
             directory: tempfile::tempdir().unwrap(),
             stubs,
             lazy_data: Mutex::new(HashMap::new()),
-            failing: HashSet::new(),
+            failing: Mutex::default(),
             export_names: Mutex::default(),
-            fails_stubs: false,
+            fails_stubs: AtomicBool::new(false),
             panics: false,
             gate: None,
             calls: Mutex::new(Vec::new()),
@@ -103,9 +106,21 @@ impl TestSidecarHandler {
 
     /// Return `None` for package `name`'s lazy data request to simulate a
     /// failed read, rather than a successful read with no names.
-    pub fn with_failure(mut self, name: &str) -> Self {
-        self.failing.insert(name.to_string());
+    pub fn with_failure(self, name: &str) -> Self {
+        self.set_lazy_data_failure(name, true);
         self
+    }
+
+    /// Control whether package `name`'s lazy data read returns `None`.
+    /// Gated requests read this setting after release, so changes can affect
+    /// an in-flight batch.
+    pub fn set_lazy_data_failure(&self, name: &str, fails: bool) {
+        let mut failing = self.failing.lock().unwrap();
+        if fails {
+            failing.insert(name.to_string());
+        } else {
+            failing.remove(name);
+        }
     }
 
     /// Answer `names` for package `name` when the request asks for its export
@@ -126,9 +141,16 @@ impl TestSidecarHandler {
 
     /// Omit `primitive_stubs` for `base`'s request to simulate failed stub
     /// generation.
-    pub fn with_stub_failure(mut self) -> Self {
-        self.fails_stubs = true;
+    pub fn with_stub_failure(self) -> Self {
+        self.set_stub_failure(true);
         self
+    }
+
+    /// Control whether `base`'s response omits `primitive_stubs`.
+    /// Gated requests read this setting after release, so changes can affect
+    /// an in-flight batch.
+    pub fn set_stub_failure(&self, fails: bool) {
+        self.fails_stubs.store(fails, Ordering::SeqCst);
     }
 
     /// Requests passed to `handle()`, in call order.
@@ -153,7 +175,8 @@ impl SidecarHandler for TestSidecarHandler {
             .packages()
             .iter()
             .map(|package| {
-                let primitive_stubs = (package.has_primitives() && !self.fails_stubs).then(|| {
+                let fails_stubs = self.fails_stubs.load(Ordering::SeqCst);
+                let primitive_stubs = (package.has_primitives() && !fails_stubs).then(|| {
                     let directory = self.directory.path().join("primitives");
                     write_sources(&directory, &self.stubs);
                     directory
@@ -181,7 +204,7 @@ impl TestSidecarHandler {
             .file_name()?
             .to_str()?;
 
-        if self.failing.contains(name) {
+        if self.failing.lock().unwrap().contains(name) {
             return None;
         }
 
@@ -246,6 +269,12 @@ pub fn install_package(library: &Path, name: &str, mtime_seconds: u64, rdata: bo
         std::fs::write(dir.join("data").join("Rdata.rds"), "").unwrap();
     }
 
+    set_description_mtime(&dir, mtime_seconds);
+}
+
+/// Set the `DESCRIPTION` mtime of the package in `dir` to `mtime_seconds`
+/// after the Unix epoch, leaving its contents alone.
+pub fn set_description_mtime(dir: &Path, mtime_seconds: u64) {
     std::fs::File::options()
         .write(true)
         .open(dir.join("DESCRIPTION"))
