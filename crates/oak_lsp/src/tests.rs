@@ -34,3 +34,5 @@ pub(crate) mod state_handlers;
 #[cfg(test)]
 mod transport;
 pub mod utils;
+#[cfg(test)]
+mod workspace_rd;

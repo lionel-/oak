@@ -4,6 +4,7 @@ mod identity;
 mod library;
 mod notebook;
 mod packages;
+mod rd;
 mod scheduler;
 mod sources;
 mod tidy;

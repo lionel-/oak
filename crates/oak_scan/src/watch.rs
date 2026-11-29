@@ -5,10 +5,11 @@
 //! add/remove, plus mid-scan buffering) lives on [`crate::ScanScheduler`]. This module just exposes
 //! [`add_watched_file`] / [`remove_watched_file`] for the scheduler to call
 //! after it has decided a single event can apply surgically against the live
-//! root.
+//! root, and [`sync_watched_rd`] for hosts that index Rd files.
 
 use aether_path::FilePath;
 use camino::Utf8Path;
+use camino::Utf8PathBuf;
 use oak_db::classify_in_package;
 use oak_db::Db;
 use oak_db::DbInputs;
@@ -20,6 +21,7 @@ use rustc_hash::FxHashSet;
 use salsa::Setter;
 use same_file::is_same_file;
 
+use crate::cache_exclusion::CacheExclusion;
 use crate::inputs::remove_from_orphan;
 use crate::inputs::remove_from_pkg_files;
 use crate::inputs::upsert_root_file;
@@ -28,6 +30,8 @@ use crate::inputs::with_cow_push;
 use crate::inputs::FileEntry;
 use crate::packages::file_revision;
 use crate::packages::is_r_file;
+use crate::packages::rd_package_dir;
+use crate::packages::read_rd_files;
 
 /// Sync a watched R file with disk and all containing workspace roots.
 ///
@@ -156,6 +160,78 @@ pub(crate) fn remove_watched_file<DB: Db + DbInputs>(db: &mut DB, path: FilePath
         }
     }
     remove_from_orphan(db, file);
+}
+
+/// Relist the indexed Rd files of each package in `roots` whose Rd listing a
+/// path in `paths` can change (see [`rd_package_dir()`]).
+///
+/// Each such package is relisted once per batch from disk with
+/// [`read_rd_files()`], as in discovery, whatever the paths report. Watcher
+/// updates therefore agree with discovery on ignored and hidden files and on
+/// stored spellings, and a removed or restored directory updates its files
+/// even when the client reports only the directory.
+///
+/// Packages are matched by their registered directory rather than by a
+/// `DESCRIPTION` on disk, so updates still apply while a package directory is
+/// being removed. As in [`package_at()`], file identity is the fallback when
+/// spellings differ, which also finds the package of a deleted file. Nested
+/// roots share `Package` entities, and an unchanged listing writes nothing.
+pub(crate) fn sync_watched_rd<DB: Db + DbInputs>(
+    db: &mut DB,
+    cache: Option<&CacheExclusion>,
+    roots: &[(Utf8PathBuf, Root)],
+    paths: &[FilePath],
+) {
+    let mut dirs: Vec<&Utf8Path> = Vec::new();
+    for fs_path in paths.iter().filter_map(FilePath::as_path) {
+        let Some(dir) = rd_package_dir(fs_path.as_std_path()).and_then(Utf8Path::from_path) else {
+            continue;
+        };
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+
+    let mut packages: Vec<(Package, Utf8PathBuf)> = Vec::new();
+    for dir in dirs {
+        let Some((pkg, pkg_dir)) = package_in_dir(db, roots, dir) else {
+            continue;
+        };
+        if !packages.iter().any(|(seen, _)| *seen == pkg) {
+            packages.push((pkg, pkg_dir));
+        }
+    }
+
+    for (pkg, pkg_dir) in packages {
+        let files = read_rd_files(pkg_dir.as_std_path(), cache);
+        pkg.set_rd_files(db, files.topics, files.macros);
+    }
+}
+
+/// The package registered in a root of `roots` at `dir`, with its registered
+/// directory. Exact spellings are matched first, then file identity.
+fn package_in_dir<DB: Db + DbInputs>(
+    db: &DB,
+    roots: &[(Utf8PathBuf, Root)],
+    dir: &Utf8Path,
+) -> Option<(Package, Utf8PathBuf)> {
+    let packages: Vec<(Package, &Utf8Path)> = roots
+        .iter()
+        .filter(|(root_path, _)| dir.starts_with(root_path))
+        .flat_map(|(_, root)| root.packages(db))
+        .filter_map(|&pkg| {
+            let pkg_dir = pkg.description_path(db).as_path()?.parent()?;
+            Some((pkg, pkg_dir))
+        })
+        .collect();
+    let exact = packages.iter().find(|(_, pkg_dir)| *pkg_dir == dir);
+    let (pkg, pkg_dir) = match exact {
+        Some(exact) => exact,
+        None => packages
+            .iter()
+            .find(|(_, pkg_dir)| is_same_file(pkg_dir, dir).unwrap_or(false))?,
+    };
+    Some((*pkg, pkg_dir.to_path_buf()))
 }
 
 #[derive(Copy, Clone)]

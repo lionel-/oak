@@ -74,6 +74,7 @@ fn rescan_workspace_root(db: &mut OakDatabase, root: Root) {
         path,
         kind,
         cache: None,
+        index_rd: false,
     }
     .run();
     let mut scheduler = ScanScheduler::new();

@@ -15,6 +15,7 @@ use ignore::WalkBuilder;
 use oak_db::classify_in_package;
 use oak_db::FileRevision;
 use oak_db::PackagePlacement;
+use oak_db::RdFile;
 use oak_package_metadata::description::Description;
 use stdext::result::ResultExt;
 
@@ -48,6 +49,17 @@ pub(crate) struct PackageEntry {
     /// scanner doesn't recurse into pkg_dir for these).
     pub scripts: Vec<FileEntry>,
     pub collation: Option<Vec<String>>,
+    /// Saved Rd files, empty unless the scan indexes them. See
+    /// [`read_rd_files()`].
+    pub rd: RdFiles,
+}
+
+/// A package's saved Rd topics and local macro files, as classified by
+/// [`classify_rd_file()`].
+#[derive(Debug, Default)]
+pub(crate) struct RdFiles {
+    pub topics: Vec<RdFile>,
+    pub macros: Vec<RdFile>,
 }
 
 /// Read a package's `DESCRIPTION` for its name and `Collate:` order, and stat
@@ -88,6 +100,7 @@ pub(crate) fn read_package_metadata(package_dir: &Path) -> Option<PackageEntry> 
         files: Vec::new(),
         scripts: Vec::new(),
         collation,
+        rd: RdFiles::default(),
     })
 }
 
@@ -103,19 +116,24 @@ pub(crate) fn is_r_file(path: &Path) -> bool {
 /// - `pkg.scripts` is every other `.R` file under `pkg_dir/` (tests/,
 ///   inst/, vignettes/, data-raw/, etc.).
 ///
+/// - `pkg.rd` lists the saved Rd files when `index_rd` is set.
+///
 /// If two `DESCRIPTION` files in the workspace declare the same `Package:`
 /// name, the one whose directory sorts first wins and the rest are dropped with
 /// a warn log. See [`dedup_packages_by_name`] for the rationale.
 pub(crate) fn scan_workspace_packages(
     root: &Path,
     cache: Option<&CacheExclusion>,
+    index_rd: bool,
 ) -> Vec<PackageEntry> {
     let mut description_dirs = collect_description_dirs(root, cache);
     description_dirs.sort();
 
     let pairs: Vec<(PathBuf, PackageEntry)> = description_dirs
         .iter()
-        .filter_map(|dir| read_workspace_package(dir, cache).map(|pkg| (dir.clone(), pkg)))
+        .filter_map(|dir| {
+            read_workspace_package(dir, cache, index_rd).map(|pkg| (dir.clone(), pkg))
+        })
         .collect();
 
     dedup_packages_by_name(pairs)
@@ -132,6 +150,7 @@ pub(crate) fn scan_workspace_packages(
 fn read_workspace_package(
     package_dir: &Path,
     cache: Option<&CacheExclusion>,
+    index_rd: bool,
 ) -> Option<PackageEntry> {
     let mut package = read_package_metadata(package_dir)?;
 
@@ -177,8 +196,124 @@ fn read_workspace_package(
 
     package.files = loadable;
     package.scripts = scripts;
+    if index_rd {
+        package.rd = read_rd_files(package_dir, cache);
+    }
 
     Some(package)
+}
+
+/// Watcher globs for the paths [`rd_package_dir()`] accepts. Clients that
+/// report a removed directory without its files still deliver the directory
+/// event.
+pub const RD_WATCHER_GLOBS: [&str; 5] = [
+    "**/man/*.[Rr][Dd]",
+    "**/{man,help}/macros/*.[Rr][Dd]",
+    "**/man",
+    "**/help",
+    "**/{man,help}/macros",
+];
+
+/// The role of an Rd file in its package.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RdKind {
+    /// A help topic directly under `man/`.
+    Topic,
+    /// A local macro file under `man/macros/` or `help/macros/`.
+    Macro,
+}
+
+/// The package-relative directories that hold indexed Rd files or their
+/// directories.
+const RD_DIRS: [&str; 4] = ["man", "help", "man/macros", "help/macros"];
+
+/// Classify a path in the package at `package_dir` as an Rd topic directly
+/// under `man/`, a local macro file directly under `man/macros/` or
+/// `help/macros/`, or neither. The extension is matched ignoring ASCII case.
+///
+/// Discovery ([`read_rd_files()`]) and watcher updates share this rule. Neither
+/// reads the file here, and callers check that it is a regular file.
+pub(crate) fn classify_rd_file(package_dir: &Path, path: &Path) -> Option<RdKind> {
+    if !has_rd_extension(path) {
+        return None;
+    }
+    let parent = path.strip_prefix(package_dir).ok()?.parent()?;
+    if parent == Path::new("man") {
+        Some(RdKind::Topic)
+    } else if parent == Path::new("man/macros") || parent == Path::new("help/macros") {
+        Some(RdKind::Macro)
+    } else {
+        None
+    }
+}
+
+/// The directory whose Rd listing a watcher event on `path` can change, judged
+/// from the path alone. That is the directory above a file that
+/// [`classify_rd_file()`] would accept, or above `man/`, `help/` or one of
+/// their `macros/` directories. The directory isn't necessarily a package.
+pub(crate) fn rd_package_dir(path: &Path) -> Option<&Path> {
+    let is_file = has_rd_extension(path);
+    let dir = if is_file { path.parent()? } else { path };
+    let name = dir.file_name()?;
+    let parent = dir.parent()?;
+    if name == "man" || (name == "help" && !is_file) {
+        return Some(parent);
+    }
+    let in_rd_dir = parent
+        .file_name()
+        .is_some_and(|parent_name| parent_name == "man" || parent_name == "help");
+    if name == "macros" && in_rd_dir {
+        return parent.parent();
+    }
+    None
+}
+
+fn has_rd_extension(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("rd"))
+}
+
+/// List the saved Rd files of the package at `package_dir` from disk.
+///
+/// Walks the package directory with the workspace walker, pruned to `man/`,
+/// `help/` and their `macros/` directories. Starting at the package directory
+/// subjects those directories to ignore rules, as in the rest of the package
+/// scan, and ignored and hidden entries are skipped. Discovery and watcher
+/// updates both list Rd files with this function, so they agree on which files
+/// are indexed.
+pub(crate) fn read_rd_files(package_dir: &Path, cache: Option<&CacheExclusion>) -> RdFiles {
+    let mut rd = RdFiles::default();
+    let root = package_dir.to_path_buf();
+    let keep_dir = move |dir: &Path| {
+        dir.strip_prefix(&root)
+            .is_ok_and(|relative| RD_DIRS.iter().any(|rd_dir| relative == Path::new(rd_dir)))
+    };
+    for entry in pruned_workspace_walker(package_dir, cache, keep_dir).flatten() {
+        let path = entry.path();
+        let Some(kind) = classify_rd_file(package_dir, path) else {
+            continue;
+        };
+        // Follows symlinks, like `is_r_file()` and the watcher's disk check.
+        let Ok(metadata) = fs::metadata(path) else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let Some(file_path) = FilePath::from_path_buf(path.to_path_buf()) else {
+            log::warn!("Skipping Rd file, can't build a URL: {}", path.display());
+            continue;
+        };
+        let file = RdFile {
+            path: file_path,
+            revision: metadata_revision(&metadata),
+        };
+        match kind {
+            RdKind::Topic => rd.topics.push(file),
+            RdKind::Macro => rd.macros.push(file),
+        }
+    }
+    rd
 }
 
 /// Walk `directory`, collecting `.R` files
@@ -450,8 +585,13 @@ fn collect_scripts(
 /// `zero()` sentinel the way a `SystemTime` before `UNIX_EPOCH` would.
 pub(crate) fn file_revision(path: &Path) -> FileRevision {
     fs::metadata(path)
-        .map(|metadata| FileRevision::from(FileTime::from_last_modification_time(&metadata)))
+        .map(|metadata| metadata_revision(&metadata))
         .unwrap_or_else(|_| FileRevision::zero())
+}
+
+/// See [`file_revision()`].
+fn metadata_revision(metadata: &fs::Metadata) -> FileRevision {
+    FileRevision::from(FileTime::from_last_modification_time(metadata))
 }
 
 /// Build a directory walker for workspace discovery.
@@ -480,6 +620,16 @@ pub(crate) fn file_revision(path: &Path) -> FileRevision {
 /// is an opt-out config (similar to ty's `respect-ignore-files`) and / or a
 /// hardcoded exclusion list.
 fn workspace_walker(root: &Path, cache: Option<&CacheExclusion>) -> ignore::Walk {
+    pruned_workspace_walker(root, cache, |_| true)
+}
+
+/// [`workspace_walker()`], also pruning the directories below `root` for which
+/// `keep_dir` returns `false`.
+fn pruned_workspace_walker(
+    root: &Path,
+    cache: Option<&CacheExclusion>,
+    keep_dir: impl Fn(&Path) -> bool + Send + Sync + 'static,
+) -> ignore::Walk {
     let is_cached = {
         let cache = cache.cloned();
         move |path: &Path| cache.as_ref().is_some_and(|cache| cache.contains(path))
@@ -494,7 +644,8 @@ fn workspace_walker(root: &Path, cache: Option<&CacheExclusion>) -> ignore::Walk
         let is_dir = entry
             .file_type()
             .is_some_and(|file_type| file_type.is_dir());
-        !(is_dir && (is_cached(entry.path()) || is_installed_package(entry.path())))
+        let path = entry.path();
+        !(is_dir && (!keep_dir(path) || is_cached(path) || is_installed_package(path)))
     });
     if skip_root {
         builder.max_depth(Some(0));

@@ -39,6 +39,7 @@ impl Handlers for TestHandlers {
             restart: "restart the test server",
             source: "ark",
         },
+        index_workspace_rd: false,
     };
 
     fn server_info(&self) -> ServerInfo {

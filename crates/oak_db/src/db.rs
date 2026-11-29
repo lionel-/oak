@@ -65,6 +65,10 @@ pub trait DbInputs: salsa::Database {
     /// for the file before reading.
     fn read_to_string(&self, path: &Utf8Path) -> io::Result<String>;
 
+    /// Read raw bytes through the database's file reader. Untracked, like
+    /// [`Self::read_to_string()`].
+    fn read(&self, path: &Utf8Path) -> io::Result<Vec<u8>>;
+
     /// Notebooks open in the editor, with their cells in document order.
     fn open_notebooks(&self) -> OpenNotebooks;
 

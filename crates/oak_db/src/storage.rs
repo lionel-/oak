@@ -119,6 +119,10 @@ impl DbInputs for OakDatabase {
         self.file_reader.read_to_string(path)
     }
 
+    fn read(&self, path: &Utf8Path) -> io::Result<Vec<u8>> {
+        self.file_reader.read(path)
+    }
+
     fn workspace_roots(&self) -> WorkspaceRoots {
         *self
             .workspace_roots

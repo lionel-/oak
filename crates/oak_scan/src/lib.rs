@@ -39,6 +39,7 @@ pub use inputs::FileEntry;
 pub use inputs::SuppliedFacts;
 pub use library::InstalledPackageEntry;
 pub use packages::is_environment_sentinel;
+pub use packages::RD_WATCHER_GLOBS;
 pub use scheduler::ScanCompleted;
 pub use scheduler::ScanRequest;
 pub use scheduler::ScanScheduler;

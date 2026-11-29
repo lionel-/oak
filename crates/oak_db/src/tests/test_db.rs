@@ -141,6 +141,10 @@ impl DbInputs for TestDb {
             .ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
+    fn read(&self, path: &Utf8Path) -> io::Result<Vec<u8>> {
+        self.read_to_string(path).map(String::into_bytes)
+    }
+
     fn workspace_roots(&self) -> WorkspaceRoots {
         *self
             .workspace_roots

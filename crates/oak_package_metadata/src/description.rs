@@ -110,6 +110,54 @@ impl Description {
                 .collect(),
         )
     }
+
+    /// Package names in the `RdMacros` field, without version constraints, in
+    /// the listed order. `None` when the field is absent.
+    pub fn rd_macros(&self) -> Option<Vec<String>> {
+        self.fields.get("RdMacros").map(parse_comma_separated)
+    }
+}
+
+/// The `DESCRIPTION` fields of an installed package that help for another
+/// package depends on when it names the installed package in `RdMacros:`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacroDependencyFields {
+    pub version: String,
+    /// `None` when the field is absent.
+    pub built: Option<String>,
+    /// Same as [`Description::rd_macros()`], but empty when the field is
+    /// absent.
+    pub rd_macros: Vec<String>,
+}
+
+impl MacroDependencyFields {
+    /// Parse the fields from the raw bytes of `DESCRIPTION`, with the field
+    /// structure and value trimming of [`Description::parse()`].
+    ///
+    /// Installed packages can keep other fields, such as `Title:` or
+    /// `Author:`, in their declared `Encoding:`, so the bytes don't have to be
+    /// UTF-8. Invalid UTF-8 is replaced before parsing. The DCF structure is
+    /// ASCII and survives the replacement, and the returned values must be
+    /// ASCII, so they can't contain a replacement. Fails when `Package:` or
+    /// `Version:` is missing, or when a returned value isn't ASCII.
+    pub fn parse(bytes: &[u8]) -> anyhow::Result<Self> {
+        let description = Description::parse(&String::from_utf8_lossy(bytes))?;
+        let fields = MacroDependencyFields {
+            rd_macros: description.rd_macros().unwrap_or_default(),
+            version: description.version,
+            built: description.built,
+        };
+
+        let ascii = fields.version.is_ascii() &&
+            fields.built.as_deref().is_none_or(str::is_ascii) &&
+            fields.rd_macros.iter().all(|name| name.is_ascii());
+        if !ascii {
+            return Err(anyhow::anyhow!(
+                "Non-ASCII `Version`, `Built` or `RdMacros` field in DESCRIPTION"
+            ));
+        }
+        Ok(fields)
+    }
 }
 
 /// Parse a comma-separated list of package dependencies
@@ -132,6 +180,67 @@ fn parse_comma_separated(input: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_rd_macros() {
+        let desc = "Package: pkg\nVersion: 1.0.0\nRdMacros: mathjaxr,\n  Rdpack (>= 0.7)\n";
+        let parsed = Description::parse(desc).unwrap();
+        assert_eq!(
+            parsed.rd_macros(),
+            Some(vec![String::from("mathjaxr"), String::from("Rdpack")])
+        );
+
+        let parsed = Description::parse("Package: pkg\nVersion: 1.0.0\n").unwrap();
+        assert_eq!(parsed.rd_macros(), None);
+    }
+
+    #[test]
+    fn parses_macro_dependency_fields_around_latin1_bytes() {
+        let mut bytes = b"Package: pkg\nTitle: Caf\xe9\nVersion: 1.0.0\n".to_vec();
+        bytes.extend_from_slice(b"Author: Jos\xe9,\n  Fran\xe7ois\n");
+        bytes.extend_from_slice(b"RdMacros: mathjaxr,\r\n  Rdpack (>= 0.7) ,\n\tpkg2\n");
+        bytes.extend_from_slice(b"Built: R 4.5.0; ; 2025-01-15 12:34:56 UTC; unix  \n");
+        assert!(std::str::from_utf8(&bytes).is_err());
+
+        let fields = MacroDependencyFields::parse(&bytes).unwrap();
+        assert_eq!(fields, MacroDependencyFields {
+            version: String::from("1.0.0"),
+            built: Some(String::from("R 4.5.0; ; 2025-01-15 12:34:56 UTC; unix")),
+            rd_macros: vec![
+                String::from("mathjaxr"),
+                String::from("Rdpack"),
+                String::from("pkg2")
+            ],
+        });
+    }
+
+    #[test]
+    fn parses_macro_dependency_fields_with_absent_optional_fields() {
+        let fields = MacroDependencyFields::parse(b"Package: pkg\nVersion: 1.0\n").unwrap();
+        assert_eq!(fields, MacroDependencyFields {
+            version: String::from("1.0"),
+            built: None,
+            rd_macros: Vec::new(),
+        });
+    }
+
+    #[test]
+    fn rejects_invalid_macro_dependency_fields() {
+        assert!(MacroDependencyFields::parse(b"Package: pkg\nBuilt: R 4.5.0\n").is_err());
+        assert!(MacroDependencyFields::parse(b"Package: pkg\nVersion: 1.\xe9\n").is_err());
+        assert!(MacroDependencyFields::parse(
+            b"Package: pkg\nVersion: 1.0\nBuilt: R 4.5.0;\n  \xe9\n"
+        )
+        .is_err());
+        assert!(
+            MacroDependencyFields::parse(b"Package: pkg\nVersion: 1.0\nRdMacros: caf\xe9\n")
+                .is_err()
+        );
+        assert!(MacroDependencyFields::parse(
+            "Package: pkg\nVersion: 1.0\nRdMacros: caf\u{e9}\n".as_bytes()
+        )
+        .is_err());
+    }
 
     #[test]
     fn parses_description_basic() {

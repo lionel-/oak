@@ -538,6 +538,9 @@ impl<H: Handlers> GlobalState<H> {
             .source_scheduler
             .set_fetching_enabled(db, fetching_enabled);
         db.set_facts_may_be_computed(lsp_state.sidecar_scheduler.has_handler());
+        lsp_state
+            .oak_scheduler
+            .set_index_workspace_rd(H::HOST_PROFILE.index_workspace_rd);
 
         // Transmission channel for the main loop events. Shared with the
         // tower-lsp backend and the host.

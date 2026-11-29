@@ -98,6 +98,7 @@ use crate::packages::scan_workspace_scripts;
 use crate::packages::PackageEntry;
 use crate::watch::add_watched_file;
 use crate::watch::remove_watched_file;
+use crate::watch::sync_watched_rd;
 
 /// One scan unit the caller should dispatch.
 ///
@@ -113,6 +114,8 @@ pub struct ScanRequest {
     pub(crate) kind: RootKind,
     /// Snapshot of the cache paths for this root's workspace scan.
     pub(crate) cache: Option<CacheExclusion>,
+    /// Captured from [`ScanScheduler::indexes_workspace_rd()`].
+    pub(crate) index_rd: bool,
 }
 
 impl ScanRequest {
@@ -121,6 +124,7 @@ impl ScanRequest {
         db: &DB,
         root: Root,
         cache: Option<&CacheExclusion>,
+        index_rd: bool,
     ) -> Option<Self> {
         let path = root.path(db).as_path()?.to_path_buf();
         Some(Self {
@@ -128,6 +132,7 @@ impl ScanRequest {
             path,
             kind: root.kind(db),
             cache: cache.map(|cache| cache.for_root(root)),
+            index_rd,
         })
     }
 
@@ -139,7 +144,7 @@ impl ScanRequest {
         let cache = self.cache.as_ref();
         let output = match self.kind {
             RootKind::Workspace => ScanOutput::Workspace {
-                packages: scan_workspace_packages(path, cache),
+                packages: scan_workspace_packages(path, cache, self.index_rd),
                 scripts: scan_workspace_scripts(path, cache),
                 environment_dirs: scan_workspace_environment_dirs(path, cache),
             },
@@ -213,7 +218,7 @@ fn apply_workspace_scan<DB: Db + DbInputs>(
             // Only installed packages use `INDEX` metadata.
             let index_revision = None;
 
-            upsert_package(
+            let package = upsert_package(
                 db,
                 &mut upserts,
                 pkg.description_path,
@@ -223,7 +228,9 @@ fn apply_workspace_scan<DB: Db + DbInputs>(
                 index_revision,
                 pkg.files,
                 pkg.scripts,
-            )
+            );
+            package.set_rd_files(db, pkg.rd.topics, pkg.rd.macros);
+            package
         })
         .collect();
 
@@ -259,6 +266,8 @@ pub struct ScanScheduler {
     /// Watcher filtering uses all workspace roots' cache spellings. Each
     /// scan request gets only the spelling for its own root.
     cache: Option<CacheExclusion>,
+    /// See [`Self::set_index_workspace_rd()`].
+    index_workspace_rd: bool,
 }
 
 impl ScanScheduler {
@@ -271,6 +280,20 @@ impl ScanScheduler {
     pub fn with_cache_exclusion(mut self, cache: CacheExclusion) -> Self {
         self.cache = Some(cache);
         self
+    }
+
+    /// Index the saved Rd topics and local macro files of workspace packages
+    /// ([`Package::rd_topics()`] and [`Package::rd_macros()`]) in scans and
+    /// watcher updates. Off by default. Set it before the first scan, because
+    /// changing it doesn't rescan.
+    pub fn set_index_workspace_rd(&mut self, enabled: bool) {
+        self.index_workspace_rd = enabled;
+    }
+
+    /// Whether scans and watcher updates index workspace Rd files. Hosts
+    /// register [`crate::RD_WATCHER_GLOBS`] when this is set.
+    pub fn indexes_workspace_rd(&self) -> bool {
+        self.index_workspace_rd
     }
 
     fn is_excluded(&self, path: &FilePath) -> bool {
@@ -414,6 +437,11 @@ impl ScanScheduler {
     /// with an open editor buffer are never removed, so an open buffer
     /// survives the deletion of its file on disk.
     ///
+    /// With [`Self::indexes_workspace_rd()`], Rd paths and the directories
+    /// holding them are buffered the same way. Once they apply, the Rd files of
+    /// each affected package are relisted from disk once per batch, even when
+    /// they are open in the editor (see [`sync_watched_rd()`]).
+    ///
     /// Direct entries of live library roots also request library rescans, once
     /// per library per batch. These paths still go through workspace handling
     /// because a workspace may track R files or environment sentinels inside a
@@ -488,11 +516,15 @@ impl ScanScheduler {
                     .is_some_and(|fs_path| !triggers_rescan(fs_path))
             })
             .collect();
+        let mut applied = Vec::new();
         for path in r_paths {
             if reconcile_watched_path(db, &self.state, &roots, &mut listings, &path) {
                 self.buffered.insert(path);
+            } else if self.index_workspace_rd {
+                applied.push(path);
             }
         }
+        sync_watched_rd(db, self.cache.as_ref(), &roots, &applied);
         keep_open_files_visible(db);
 
         requests
@@ -655,8 +687,16 @@ impl ScanScheduler {
         let roots = root_paths(db, db.workspace_roots().roots(db));
         let mut listings = DirListings::default();
         let state = &self.state;
-        self.buffered
-            .retain(|path| reconcile_watched_path(db, state, &roots, &mut listings, path));
+        let index_rd = self.index_workspace_rd;
+        let mut applied = Vec::new();
+        self.buffered.retain(|path| {
+            let blocked = reconcile_watched_path(db, state, &roots, &mut listings, path);
+            if !blocked && index_rd {
+                applied.push(path.clone());
+            }
+            blocked
+        });
+        sync_watched_rd(db, self.cache.as_ref(), &roots, &applied);
     }
 
     fn request_rescan<DB: Db + DbInputs>(
@@ -690,7 +730,7 @@ impl ScanScheduler {
         {
             cache.update_root(root, root_path);
         }
-        ScanRequest::for_root(db, root, self.cache.as_ref())
+        ScanRequest::for_root(db, root, self.cache.as_ref(), self.index_workspace_rd)
     }
 }
 
@@ -786,6 +826,7 @@ fn reconcile_watched_path<DB: Db + DbInputs>(
             return false;
         },
     };
+
     if on_disk {
         add_watched_file(db, path.clone());
         return false;
@@ -1081,7 +1122,7 @@ mod tests {
     ) -> Root {
         assert_eq!(requests.len(), 1);
         let request = requests.remove(0);
-        let packages = scan_workspace_packages(request.path.as_std_path(), None);
+        let packages = scan_workspace_packages(request.path.as_std_path(), None, false);
         assert_eq!(packages.len(), 1);
         let scripts = packages[0].files.clone();
         let root = request.root;

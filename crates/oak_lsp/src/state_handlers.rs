@@ -14,6 +14,7 @@ use anyhow::anyhow;
 use oak_db::Db;
 use oak_db::File;
 use oak_scan::DbScan;
+use oak_scan::RD_WATCHER_GLOBS;
 use stdext::result::ResultExt;
 use tower_lsp_server::ls_types as lsp_types;
 use tower_lsp_server::ls_types::CompletionOptions;
@@ -245,6 +246,12 @@ pub(crate) async fn handle_initialized(
             kind: None,
         },
     ];
+    if lsp_state.oak_scheduler.indexes_workspace_rd() {
+        watchers.extend(RD_WATCHER_GLOBS.iter().map(|glob| FileSystemWatcher {
+            glob_pattern: GlobPattern::String(glob.to_string()),
+            kind: None,
+        }));
+    }
     watchers.extend(host_watcher_globs.iter().map(|glob| FileSystemWatcher {
         glob_pattern: GlobPattern::String(glob.clone()),
         kind: None,

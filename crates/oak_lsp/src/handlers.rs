@@ -98,6 +98,11 @@ pub struct HostProfile {
     /// Shown when a background task panics.
     pub background: &'static str,
     pub diagnostics: DiagnosticsHost,
+    /// Whether workspace scans and watcher updates index the saved Rd topics
+    /// and local macro files of workspace packages, for a host that serves
+    /// their help without loading the package in an R session. The core
+    /// registers watchers for these files only when this is set.
+    pub index_workspace_rd: bool,
 }
 
 /// Diagnostic wording that depends on the host running the language server.

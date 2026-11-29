@@ -16,6 +16,7 @@ use rustc_hash::FxHashMap;
 /// filesystem changes. The reader itself is fixed for the database's lifetime.
 pub(crate) trait FileReader: Send + Sync {
     fn read_to_string(&self, path: &Utf8Path) -> io::Result<String>;
+    fn read(&self, path: &Utf8Path) -> io::Result<Vec<u8>>;
 }
 
 pub(crate) struct DiskFileReader;
@@ -23,6 +24,10 @@ pub(crate) struct DiskFileReader;
 impl FileReader for DiskFileReader {
     fn read_to_string(&self, path: &Utf8Path) -> io::Result<String> {
         fs::read_to_string(path)
+    }
+
+    fn read(&self, path: &Utf8Path) -> io::Result<Vec<u8>> {
+        fs::read(path)
     }
 }
 
@@ -34,6 +39,10 @@ pub(crate) struct EmptyFileReader;
 #[cfg(test)]
 impl FileReader for EmptyFileReader {
     fn read_to_string(&self, _path: &Utf8Path) -> io::Result<String> {
+        Err(io::ErrorKind::NotFound.into())
+    }
+
+    fn read(&self, _path: &Utf8Path) -> io::Result<Vec<u8>> {
         Err(io::ErrorKind::NotFound.into())
     }
 }
@@ -59,5 +68,9 @@ impl FileReader for MapFileReader {
             .get(path)
             .cloned()
             .ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
+    fn read(&self, path: &Utf8Path) -> io::Result<Vec<u8>> {
+        self.read_to_string(path).map(String::into_bytes)
     }
 }

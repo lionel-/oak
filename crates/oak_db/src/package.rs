@@ -1,10 +1,12 @@
 use std::io;
+use std::sync::Arc;
 use std::sync::LazyLock;
 
 use aether_path::FilePath;
 use camino::Utf8Path;
 use camino::Utf8PathBuf;
 use oak_package_metadata::description::Description;
+use oak_package_metadata::description::MacroDependencyFields;
 use oak_package_metadata::description::Priority;
 use oak_package_metadata::index::Index;
 use oak_package_metadata::namespace::Namespace;
@@ -15,6 +17,7 @@ use salsa::Setter;
 use stdext::result::ResultExt;
 
 use crate::file_revision::report_untracked_if_zero;
+use crate::package_rd::IndexedRdFile;
 use crate::workspace::package_fetch_demand;
 use crate::Db;
 use crate::File;
@@ -103,6 +106,16 @@ pub struct Package {
     #[default]
     #[returns(ref)]
     export_name_facts: Option<Vec<String>>,
+    /// Crate-private so writes go through [`Package::set_rd_files()`], which
+    /// keeps the order of [`Package::rd_topics()`] and assigns observations.
+    #[default]
+    #[returns(ref)]
+    pub(crate) rd_topic_files: Vec<IndexedRdFile>,
+    /// Crate-private so writes go through [`Package::set_rd_files()`], which
+    /// keeps the order of [`Package::rd_macros()`] and assigns observations.
+    #[default]
+    #[returns(ref)]
+    pub(crate) rd_macro_files: Vec<IndexedRdFile>,
     /// The [`Self::description_revision`] that the source files in
     /// [`Self::files`] and [`Self::scripts`] were fetched for, or [None] when
     /// they don't hold fetched sources: workspace packages, and library
@@ -591,6 +604,59 @@ impl Package {
             .and_then(|description| description.collate())
     }
 
+    /// The `Version:`, `Built:` and `RdMacros:` fields of an installed
+    /// package, read from the raw bytes of `DESCRIPTION` at
+    /// [`Self::description_revision()`]. Help for a package that names this
+    /// one in `RdMacros:` depends on these fields.
+    ///
+    /// Unlike [`Self::description()`], this reads `DESCRIPTION` files whose
+    /// other fields aren't UTF-8. See [`MacroDependencyFields::parse()`].
+    ///
+    /// `None` when the metadata is unavailable: the file is missing or
+    /// unreadable, lacks `Package:` or `Version:`, or has a non-ASCII value in
+    /// one of these fields. An absent `Built:` or `RdMacros:` field doesn't
+    /// make the metadata unavailable.
+    #[salsa::tracked(returns(ref))]
+    pub fn macro_dependency_metadata(self, db: &dyn SourceDb) -> Option<MacroDependencyFields> {
+        report_untracked_if_zero(db, self.description_revision(db));
+
+        let path = self.description_path(db).as_path()?;
+        let bytes = match db.read(path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+            Err(err) => {
+                log::error!("Failed to read `{path}`: {err:?}");
+                return None;
+            },
+        };
+        match MacroDependencyFields::parse(&bytes) {
+            Ok(fields) => Some(fields),
+            Err(err) => {
+                log::error!("Failed to parse `{path}`: {err:?}");
+                None
+            },
+        }
+    }
+
+    /// The text of `DESCRIPTION` read at [`Self::description_revision()`],
+    /// with the metadata parsed from that same text. `None` when the file is
+    /// missing, unreadable as UTF-8, or unparseable.
+    ///
+    /// Callers that need both the metadata and the bytes behind it, such as a
+    /// cache key and a staged copy of the file, use this snapshot rather than
+    /// [`Self::description()`]. Both queries read the file separately, so they
+    /// can disagree after an edit that preserves the file's mtime.
+    #[salsa::tracked(returns(ref))]
+    pub fn description_snapshot(self, db: &dyn SourceDb) -> Option<DescriptionSnapshot> {
+        report_untracked_if_zero(db, self.description_revision(db));
+
+        let (text, description) = read_description(db, self.description_path(db).as_path()?)?;
+        Some(DescriptionSnapshot {
+            text: Arc::from(text),
+            description,
+        })
+    }
+
     /// The package's parsed `DESCRIPTION`, or `None` when it's missing or
     /// unparseable.
     ///
@@ -608,18 +674,8 @@ impl Package {
         // Depend on `description_revision()` so a bump forces a re-read
         report_untracked_if_zero(db, self.description_revision(db));
 
-        let path = self.description_path(db).as_path()?;
-        match db.read_to_string(path) {
-            Ok(text) => Description::parse(&text).log_err(),
-            // A missing `DESCRIPTION` is the normal "gone after a rescan" case
-            // and stays quiet. A file that exists but can't be read is logged
-            // rather than silently treated as absent.
-            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-            Err(err) => {
-                log::error!("Failed to read `{path}`: {err:?}");
-                None
-            },
-        }
+        let (_, description) = read_description(db, self.description_path(db).as_path()?)?;
+        Some(description)
     }
 
     /// The package's parsed `INDEX`
@@ -657,6 +713,32 @@ impl Package {
                 Some(Index::default())
             },
         }
+    }
+}
+
+/// See [`Package::description_snapshot()`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DescriptionSnapshot {
+    pub text: Arc<str>,
+    pub description: Description,
+}
+
+/// Read and parse `DESCRIPTION`. The caller depends on the package's
+/// `description_revision()` before calling.
+fn read_description(db: &dyn SourceDb, path: &Utf8Path) -> Option<(String, Description)> {
+    match db.read_to_string(path) {
+        Ok(text) => {
+            let description = Description::parse(&text).log_err()?;
+            Some((text, description))
+        },
+        // A missing `DESCRIPTION` is the normal "gone after a rescan" case
+        // and stays quiet. A file that exists but can't be read is logged
+        // rather than silently treated as absent.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => {
+            log::error!("Failed to read `{path}`: {err:?}");
+            None
+        },
     }
 }
 
