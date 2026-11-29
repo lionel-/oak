@@ -14,10 +14,9 @@ pub struct Setting<T> {
     pub set: fn(&mut T, Value),
 }
 
-/// Declare global settings with their [`LspSettings`] and [`LspConfig`] fields.
-/// Keeping the mapping here synchronizes the layering and resolution code, and
-/// [`decode_settings()`] builds `LspSettings` with a struct literal, so a new
-/// field doesn't compile until it's decoded. All global settings are booleans.
+/// Declare boolean settings and map each [`LspSettings`] field to [`LspConfig`].
+/// Layering and resolution use this mapping. The struct literal in
+/// [`decode_settings()`] makes omitted fields a compile error.
 macro_rules! global_settings {
     ($($field:ident : $($config:ident).+),+ $(,)?) => {
         /// A partial settings layer. `None` lets a lower-priority layer or a
@@ -49,8 +48,6 @@ macro_rules! global_settings {
     };
 }
 
-// Each row is `field: config.path`. It maps an [`LspSettings`] field to the
-// corresponding field of [`LspConfig`].
 global_settings! {
     diagnostics_experimental: diagnostics.experimental,
     source_fetching_enabled: oak.source_fetching_enabled,
@@ -59,52 +56,64 @@ global_settings! {
     include_comment_sections: workspace_symbols.include_comment_sections,
 }
 
-/// The section holding the core's own settings. It's pulled as one item and
-/// the client answers with the nested object, so `oak.sourceFetching.enabled`
-/// is read from `{ "sourceFetching": { "enabled": ... } }`.
+/// Requested as one `workspace/configuration` item whose response is a nested
+/// object. For example, `oak.sourceFetching.enabled` is read from
+/// `{ "sourceFetching": { "enabled": ... } }`.
 pub(crate) const OAK_SECTION: &str = "oak";
 
 pub(crate) const OAK_DIAGNOSTICS_EXPERIMENTAL_ENABLED_SETTING: &str =
     "oak.diagnostics.experimental.enabled";
 pub const OAK_SOURCE_FETCHING_ENABLED_SETTING: &str = "oak.sourceFetching.enabled";
-pub(crate) const R_DIAGNOSTICS_ENABLED_SETTING: &str = "positron.r.diagnostics.enabled";
-pub(crate) const LEGACY_R_DIAGNOSTICS_ENABLE_SETTING: &str = "positron.r.diagnostics.enable";
-pub(crate) const R_SYMBOLS_INCLUDE_ASSIGNMENTS_IN_BLOCKS_SETTING: &str =
+pub(crate) const OAK_DIAGNOSTICS_ENABLED_SETTING: &str = "oak.diagnostics.enabled";
+pub(crate) const OAK_SYMBOLS_INCLUDE_ASSIGNMENTS_IN_BLOCKS_SETTING: &str =
+    "oak.symbols.includeAssignmentsInBlocks";
+pub(crate) const OAK_WORKSPACE_SYMBOLS_INCLUDE_COMMENT_SECTIONS_SETTING: &str =
+    "oak.workspaceSymbols.includeCommentSections";
+
+/// Alias of [`OAK_DIAGNOSTICS_ENABLED_SETTING`], combined with
+/// [`DIAGNOSTICS_ENABLE_ALIAS`] by `all_enabled()`.
+pub(crate) const DIAGNOSTICS_ENABLED_ALIAS: &str = "positron.r.diagnostics.enabled";
+/// Alias of [`OAK_DIAGNOSTICS_ENABLED_SETTING`], combined with
+/// [`DIAGNOSTICS_ENABLED_ALIAS`] by `all_enabled()`.
+pub(crate) const DIAGNOSTICS_ENABLE_ALIAS: &str = "positron.r.diagnostics.enable";
+/// Alias of [`OAK_SYMBOLS_INCLUDE_ASSIGNMENTS_IN_BLOCKS_SETTING`].
+pub(crate) const SYMBOLS_INCLUDE_ASSIGNMENTS_IN_BLOCKS_ALIAS: &str =
     "positron.r.symbols.includeAssignmentsInBlocks";
-pub(crate) const R_WORKSPACE_SYMBOLS_INCLUDE_COMMENT_SECTIONS_SETTING: &str =
+/// Alias of [`OAK_WORKSPACE_SYMBOLS_INCLUDE_COMMENT_SECTIONS_SETTING`].
+pub(crate) const WORKSPACE_SYMBOLS_INCLUDE_COMMENT_SECTIONS_ALIAS: &str =
     "positron.r.workspaceSymbols.includeCommentSections";
 
-/// Keys outside [`OAK_SECTION`] that [`decode_settings()`] reads. They're
-/// requested and registered one by one rather than as the `positron.r`
-/// section, because that section also holds keys the core doesn't read, such
-/// as `positron.r.kernel.env`, a map of environment variables that can hold
-/// credentials. Whatever the core requests or registers for appears in LSP
-/// traces.
-pub(crate) const POSITRON_SETTINGS: &[&str] = &[
-    R_DIAGNOSTICS_ENABLED_SETTING,
-    LEGACY_R_DIAGNOSTICS_ENABLE_SETTING,
-    R_SYMBOLS_INCLUDE_ASSIGNMENTS_IN_BLOCKS_SETTING,
-    R_WORKSPACE_SYMBOLS_INCLUDE_COMMENT_SECTIONS_SETTING,
+/// Settings declared by Positron's R extension and accepted as aliases of
+/// `oak.*` keys by [`decode_settings()`].
+///
+/// Request and register these keys individually. Requesting or registering
+/// the whole `positron.r` section exposes unrelated settings in LSP traces,
+/// including `positron.r.kernel.env`, which can contain credentials.
+pub(crate) const ALIAS_KEYS: &[&str] = &[
+    DIAGNOSTICS_ENABLED_ALIAS,
+    DIAGNOSTICS_ENABLE_ALIAS,
+    SYMBOLS_INCLUDE_ASSIGNMENTS_IN_BLOCKS_ALIAS,
+    WORKSPACE_SYMBOLS_INCLUDE_COMMENT_SECTIONS_ALIAS,
 ];
 
 /// The global sections, requested without a scope through
 /// `workspace/configuration` and registered for `didChangeConfiguration`.
 pub(crate) fn global_sections() -> impl Iterator<Item = &'static str> {
-    once(OAK_SECTION).chain(POSITRON_SETTINGS.iter().copied())
+    once(OAK_SECTION).chain(ALIAS_KEYS.iter().copied())
 }
 
 /// Read global settings from the client's `initializationOptions`.
 ///
-/// Dotted keys follow nested objects. For example, `oak.sourceFetching.enabled`
-/// reads `{oak: {sourceFetching: {enabled: ...}}}`.
+/// Dotted setting names are paths through nested objects, not literal JSON
+/// keys. For example, `oak.sourceFetching.enabled` reads
+/// `{ "oak": { "sourceFetching": { "enabled": ... } } }`.
 pub(crate) fn initialization_options(options: &Value) -> LspSettings {
     decode_settings(|key| nested_setting(options, key))
 }
 
-/// Read global settings from a `workspace/configuration` response, given as
-/// the value answered for each of [`global_sections()`]. Keys under
-/// [`OAK_SECTION`] are read from the nested `oak` object, other keys from
-/// their own answer.
+/// Decode `workspace/configuration` responses keyed by [`global_sections()`].
+/// `oak.*` keys use paths within the `oak` response object. Each alias uses
+/// its own response value.
 pub(crate) fn pulled_settings(answers: &HashMap<&str, Value>) -> LspSettings {
     decode_settings(|key| {
         let oak_path = key
@@ -119,14 +128,24 @@ pub(crate) fn pulled_settings(answers: &HashMap<&str, Value>) -> LspSettings {
     })
 }
 
-/// Decode global settings through `lookup`, which maps a dotted key such as
-/// `oak.sourceFetching.enabled` to its value.
+/// Decode global settings through `lookup`, which accepts full dotted keys.
 ///
-/// Each key is read on its own with `Value::as_bool()`. A missing key, `null`
-/// and a value of the wrong type all leave their setting unset without
-/// affecting the others, so a lower-priority layer or the default supplies it.
-/// A strict decode of the whole object would let one malformed value discard
-/// its valid siblings.
+/// Each leaf is read independently with [`Value::as_bool()`], so a missing,
+/// `null`, or non-boolean value does not discard valid siblings. If neither
+/// the `oak.*` key nor its aliases supplies a boolean, a lower-priority layer
+/// or the default supplies the setting.
+///
+/// An alias boolean overrides its `oak.*` key in the same layer. The `oak.*`
+/// key decides only when none of its aliases holds a boolean.
+///
+/// VS Code-family clients include declared defaults in `workspace/configuration`
+/// responses. Positron declares the `positron.r.*` aliases with boolean defaults,
+/// so they take precedence over `oak.*`. Other clients do not declare the aliases
+/// and return `null` unless the user has set them.
+///
+/// VS Code also returns user values for undeclared keys. To let `oak.*` take
+/// effect, Positron must stop declaring the aliases and remove or migrate users'
+/// alias values in the same release.
 pub(crate) fn decode_settings<'value>(
     lookup: impl Fn(&str) -> Option<&'value Value>,
 ) -> LspSettings {
@@ -136,16 +155,19 @@ pub(crate) fn decode_settings<'value>(
         diagnostics_experimental: flag(OAK_DIAGNOSTICS_EXPERIMENTAL_ENABLED_SETTING),
         source_fetching_enabled: flag(OAK_SOURCE_FETCHING_ENABLED_SETTING),
         diagnostics_enable: all_enabled(
-            flag(R_DIAGNOSTICS_ENABLED_SETTING),
-            flag(LEGACY_R_DIAGNOSTICS_ENABLE_SETTING),
-        ),
-        include_assignments_in_blocks: flag(R_SYMBOLS_INCLUDE_ASSIGNMENTS_IN_BLOCKS_SETTING),
-        include_comment_sections: flag(R_WORKSPACE_SYMBOLS_INCLUDE_COMMENT_SECTIONS_SETTING),
+            flag(DIAGNOSTICS_ENABLED_ALIAS),
+            flag(DIAGNOSTICS_ENABLE_ALIAS),
+        )
+        .or(flag(OAK_DIAGNOSTICS_ENABLED_SETTING)),
+        include_assignments_in_blocks: flag(SYMBOLS_INCLUDE_ASSIGNMENTS_IN_BLOCKS_ALIAS)
+            .or(flag(OAK_SYMBOLS_INCLUDE_ASSIGNMENTS_IN_BLOCKS_SETTING)),
+        include_comment_sections: flag(WORKSPACE_SYMBOLS_INCLUDE_COMMENT_SECTIONS_ALIAS)
+            .or(flag(OAK_WORKSPACE_SYMBOLS_INCLUDE_COMMENT_SECTIONS_SETTING)),
     }
 }
 
-/// When both keys are set, both must allow the setting, so either can disable
-/// it. When only one is set, it decides.
+/// Either diagnostics alias can disable diagnostics. If only one alias has
+/// a boolean value, it decides.
 fn all_enabled(enabled: Option<bool>, legacy_enabled: Option<bool>) -> Option<bool> {
     match (enabled, legacy_enabled) {
         (Some(enabled), Some(legacy_enabled)) => Some(enabled && legacy_enabled),

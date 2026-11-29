@@ -573,7 +573,7 @@ mod tests {
 
     use super::LspSession;
     use crate::analysis::DiagnosticsReady;
-    use crate::config::R_DIAGNOSTICS_ENABLED_SETTING;
+    use crate::config::OAK_DIAGNOSTICS_ENABLED_SETTING;
     use crate::harness::LspHarness;
     use crate::harness::TestHandlers;
     use crate::main_loop::CoreEvent;
@@ -660,7 +660,7 @@ mod tests {
     #[tokio::test]
     async fn test_start_pulls_the_supplied_settings() {
         let session = LspHarness::new(OakDatabase::new())
-            .start(&[(R_DIAGNOSTICS_ENABLED_SETTING, Value::Bool(false))])
+            .start(&[(OAK_DIAGNOSTICS_ENABLED_SETTING, Value::Bool(false))])
             .await;
 
         assert!(session

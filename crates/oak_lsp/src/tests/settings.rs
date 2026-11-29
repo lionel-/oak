@@ -1,5 +1,8 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::iter::once;
 use std::path::Path;
+use std::slice;
 
 use aether_path::FilePath;
 use oak_db::OakDatabase;
@@ -27,18 +30,21 @@ use crate::backend::LspRequest;
 use crate::backend::RequestResponse;
 use crate::config::decode_settings;
 use crate::config::initialization_options;
-use crate::config::LEGACY_R_DIAGNOSTICS_ENABLE_SETTING;
+use crate::config::pulled_settings;
+use crate::config::LspSettings;
+use crate::config::ALIAS_KEYS;
+use crate::config::DIAGNOSTICS_ENABLED_ALIAS;
+use crate::config::DIAGNOSTICS_ENABLE_ALIAS;
 use crate::config::OAK_SECTION;
-use crate::config::POSITRON_SETTINGS;
-use crate::config::R_DIAGNOSTICS_ENABLED_SETTING;
-use crate::config::R_SYMBOLS_INCLUDE_ASSIGNMENTS_IN_BLOCKS_SETTING;
+use crate::config::OAK_SYMBOLS_INCLUDE_ASSIGNMENTS_IN_BLOCKS_SETTING;
+use crate::config::SYMBOLS_INCLUDE_ASSIGNMENTS_IN_BLOCKS_ALIAS;
+use crate::config::WORKSPACE_SYMBOLS_INCLUDE_COMMENT_SECTIONS_ALIAS;
 use crate::harness::TestHandlers;
 use crate::main_loop::init_aux_for_test;
 use crate::main_loop::Event;
 use crate::main_loop::GlobalState;
 use crate::main_loop::LspState;
 
-/// The global items of every pull, which the registration also lists.
 const GLOBAL_SECTIONS: [&str; 5] = [
     "oak",
     "positron.r.diagnostics.enabled",
@@ -71,8 +77,8 @@ async fn test_legacy_diagnostics_setting_can_disable_new_default() {
     let _aux = init_aux_for_test();
     let session = Session::start(
         &[
-            (R_DIAGNOSTICS_ENABLED_SETTING, json!(true)),
-            (LEGACY_R_DIAGNOSTICS_ENABLE_SETTING, json!(false)),
+            (DIAGNOSTICS_ENABLED_ALIAS, json!(true)),
+            (DIAGNOSTICS_ENABLE_ALIAS, json!(false)),
         ],
         None,
     )
@@ -82,105 +88,61 @@ async fn test_legacy_diagnostics_setting_can_disable_new_default() {
 }
 
 #[test]
-fn test_initialization_options_wrong_type_loses_only_its_leaf() {
-    let options = json!({
-        "oak": {
-            "diagnostics": { "experimental": { "enabled": "yes" } },
-            "sourceFetching": { "enabled": false }
-        }
-    });
-
-    let settings = initialization_options(&options);
+fn test_wrong_type_loses_only_its_leaf() {
+    let settings = decode_both(&[
+        ("oak.diagnostics.experimental.enabled", json!("yes")),
+        ("oak.sourceFetching.enabled", json!(false)),
+    ]);
     assert_eq!(settings.diagnostics_experimental, None);
     assert_eq!(settings.source_fetching_enabled, Some(false));
 }
 
+/// A `null` diagnostics alias leaves the other alias in control.
 #[test]
-fn test_initialization_options_null_is_missing() {
-    let options = json!({
-        "oak": { "sourceFetching": { "enabled": null } },
-        "positron": { "r": { "diagnostics": { "enabled": null, "enable": false } } }
-    });
-
-    let settings = initialization_options(&options);
+fn test_null_is_missing() {
+    let settings = decode_both(&[
+        ("oak.sourceFetching.enabled", Value::Null),
+        (DIAGNOSTICS_ENABLED_ALIAS, Value::Null),
+        (DIAGNOSTICS_ENABLE_ALIAS, json!(false)),
+    ]);
     assert_eq!(settings.source_fetching_enabled, None);
     assert_eq!(settings.diagnostics_enable, Some(false));
 }
 
 #[test]
-fn test_initialization_options_null_oak_keeps_positron_values() {
-    let options = json!({
-        "oak": null,
-        "positron": { "r": { "symbols": { "includeAssignmentsInBlocks": true } } }
-    });
-
-    let settings = initialization_options(&options);
+fn test_null_oak_keeps_alias_values() {
+    let settings = decode_both(&[
+        (OAK_SECTION, Value::Null),
+        (SYMBOLS_INCLUDE_ASSIGNMENTS_IN_BLOCKS_ALIAS, json!(true)),
+    ]);
     assert_eq!(settings.source_fetching_enabled, None);
     assert_eq!(settings.include_assignments_in_blocks, Some(true));
 }
 
-/// The wrong-typed leaf falls back to the `initializationOptions` layer,
-/// while its valid sibling still disables fetching.
+/// Pulled leaves without a boolean fall back to `initializationOptions`, leaf
+/// by leaf, and a valid sibling still applies.
 #[tokio::test]
-async fn test_pulled_wrong_type_loses_only_its_leaf() {
+async fn test_pulled_leaf_without_boolean_falls_back_to_initialization_options() {
     let _aux = init_aux_for_test();
     let oak = json!({
         "diagnostics": { "experimental": { "enabled": "yes" } },
-        "sourceFetching": { "enabled": false }
+        "sourceFetching": { "enabled": null },
+        "symbols": { "includeAssignmentsInBlocks": true }
     });
-    let options = json!({ "oak": { "diagnostics": { "experimental": { "enabled": true } } } });
+    let options = json!({ "oak": {
+        "diagnostics": { "experimental": { "enabled": true } },
+        "sourceFetching": { "enabled": false }
+    }});
     let session = Session::start(&[(OAK_SECTION, oak)], Some(options)).await;
 
     let config = &session.state.world().config;
     assert!(config.diagnostics.experimental);
     assert!(!config.oak.source_fetching_enabled);
-}
-
-/// `null` leaves fall back to the `initializationOptions` layer and to the
-/// other diagnostics key.
-#[tokio::test]
-async fn test_pulled_null_is_missing() {
-    let _aux = init_aux_for_test();
-    let oak = json!({ "sourceFetching": { "enabled": null } });
-    let options = json!({ "oak": { "sourceFetching": { "enabled": false } } });
-    let session = Session::start(
-        &[
-            (OAK_SECTION, oak),
-            (R_DIAGNOSTICS_ENABLED_SETTING, Value::Null),
-            (LEGACY_R_DIAGNOSTICS_ENABLE_SETTING, json!(false)),
-        ],
-        Some(options),
-    )
-    .await;
-
-    let config = &session.state.world().config;
-    assert!(!config.oak.source_fetching_enabled);
-    assert!(!config.diagnostics.enable);
-}
-
-#[tokio::test]
-async fn test_pulled_null_oak_keeps_positron_values() {
-    let _aux = init_aux_for_test();
-    let session = Session::start(
-        &[
-            (OAK_SECTION, Value::Null),
-            (R_DIAGNOSTICS_ENABLED_SETTING, json!(false)),
-            (R_SYMBOLS_INCLUDE_ASSIGNMENTS_IN_BLOCKS_SETTING, json!(true)),
-        ],
-        None,
-    )
-    .await;
-
-    let config = &session.state.world().config;
-    assert!(config.oak.source_fetching_enabled);
-    assert!(!config.diagnostics.enable);
     assert!(config.symbols.include_assignments_in_blocks);
 }
 
-/// A response that doesn't answer every item is an error that supplies no
-/// values, so the `initializationOptions` layer still applies. The startup
-/// pull logs the error, where a pull after `didChangeConfiguration` would fail
-/// the event.
+/// A wrong-length response supplies no settings, leaving `initializationOptions`
+/// in effect. Startup logs the error, while `didChangeConfiguration` propagates it.
 #[tokio::test]
 async fn test_pull_of_wrong_length_supplies_no_values() {
     let _aux = init_aux_for_test();
@@ -206,8 +168,8 @@ async fn test_pull_of_wrong_length_supplies_no_values() {
     assert!(!config.symbols.include_assignments_in_blocks);
 }
 
-/// Each document gets the values answered for its own URI. If the response
-/// were split at the wrong place, a document would read another item's value.
+/// Distinct tab widths detect response offsets that assign one document's
+/// values to another.
 #[tokio::test]
 async fn test_pull_gives_each_document_its_own_values() {
     let _aux = init_aux_for_test();
@@ -238,10 +200,10 @@ async fn test_pull_gives_each_document_its_own_values() {
     assert_eq!(open_tab_width(&session.state, &second), 8);
 }
 
-/// The global items are the `oak` section and the individual Positron keys,
-/// unscoped, so nothing else from the `positron.r` section is requested.
+/// The pull must not request unrelated `positron.r` settings, such as
+/// `positron.r.kernel.env`.
 #[tokio::test]
-async fn test_pull_requests_oak_section_and_positron_keys() {
+async fn test_pull_requests_oak_section_and_alias_keys() {
     let _aux = init_aux_for_test();
     let session = Session::start(&[], None).await;
 
@@ -290,9 +252,97 @@ async fn test_one_registration_lists_every_section() {
     );
 }
 
-/// A key the decoder reads must be pulled: either under the `oak` section or
-/// as one of the individually requested keys. And every individually
-/// requested key must be read.
+/// Both `true` and `false` aliases override a conflicting `oak.*` boolean,
+/// whether supplied alone or together.
+#[test]
+fn test_aliases_beat_their_oak_key() {
+    for (oak_key, aliases, field) in renamed_settings() {
+        for (oak, alias) in [(true, false), (false, true)] {
+            let mut alias_sets: Vec<&[&str]> = vec![aliases];
+            alias_sets.extend(aliases.iter().map(slice::from_ref));
+            for alias_set in alias_sets {
+                let mut settings = vec![(oak_key, json!(oak))];
+                settings.extend(alias_set.iter().map(|key| (*key, json!(alias))));
+                assert_eq!(field(&decode_both(&settings)), Some(alias));
+            }
+        }
+    }
+}
+
+#[test]
+fn test_unset_aliases_fall_back_to_their_oak_key() {
+    for (oak_key, aliases, field) in renamed_settings() {
+        for oak in [true, false] {
+            let missing = [(oak_key, json!(oak))];
+            let null: Vec<_> = once((oak_key, json!(oak)))
+                .chain(aliases.iter().map(|key| (*key, Value::Null)))
+                .collect();
+            assert_eq!(field(&decode_both(&missing)), Some(oak));
+            assert_eq!(field(&decode_both(&null)), Some(oak));
+        }
+        let all_null: Vec<_> = aliases.iter().map(|key| (*key, Value::Null)).collect();
+        assert_eq!(field(&decode_both(&all_null)), None);
+    }
+}
+
+/// Either diagnostics alias can disable diagnostics. If one alias is missing,
+/// the other decides.
+#[test]
+fn test_diagnostics_aliases_combine_by_and() {
+    let cases = [
+        (Some(true), Some(true), Some(true)),
+        (Some(true), Some(false), Some(false)),
+        (Some(false), Some(true), Some(false)),
+        (Some(true), None, Some(true)),
+        (None, Some(false), Some(false)),
+        (None, None, None),
+    ];
+    for (enabled, enable, expected) in cases {
+        let mut settings = vec![];
+        settings.extend(enabled.map(|value| (DIAGNOSTICS_ENABLED_ALIAS, json!(value))));
+        settings.extend(enable.map(|value| (DIAGNOSTICS_ENABLE_ALIAS, json!(value))));
+        assert_eq!(decode_both(&settings).diagnostics_enable, expected);
+    }
+}
+
+/// A pulled boolean overrides `initializationOptions`. A pulled `null` uses
+/// the initialization value.
+#[tokio::test]
+async fn test_renamed_key_layers_over_initialization_options() {
+    let _aux = init_aux_for_test();
+    let options = json!({ "oak": { "symbols": { "includeAssignmentsInBlocks": true } } });
+    let mut session = Session::start(&[], Some(options)).await;
+    assert!(
+        session
+            .state
+            .world()
+            .config
+            .symbols
+            .include_assignments_in_blocks
+    );
+
+    for (value, expected) in [(json!(false), false), (Value::Null, true)] {
+        session
+            .client
+            .set_setting(OAK_SYMBOLS_INCLUDE_ASSIGNMENTS_IN_BLOCKS_SETTING, value);
+        session
+            .state
+            .handle_event_to_quiescence(did_change_configuration())
+            .await;
+        assert_eq!(
+            session
+                .state
+                .world()
+                .config
+                .symbols
+                .include_assignments_in_blocks,
+            expected
+        );
+    }
+}
+
+/// Every decoded key must be available from the requested sections, and
+/// every requested alias must be decoded.
 #[test]
 fn test_decoder_reads_only_pulled_keys() {
     let read = RefCell::new(Vec::<String>::new());
@@ -303,15 +353,60 @@ fn test_decoder_reads_only_pulled_keys() {
     let read = read.into_inner();
 
     for key in &read {
-        assert!(key.starts_with("oak.") || POSITRON_SETTINGS.contains(&key.as_str()));
+        assert!(key.starts_with("oak.") || ALIAS_KEYS.contains(&key.as_str()));
     }
-    for key in POSITRON_SETTINGS {
+    for key in ALIAS_KEYS {
         assert!(read.iter().any(|read_key| read_key == key));
     }
 }
 
-/// A server initialized against a [`TestClient`] answering `settings`, with
-/// `options` as `initializationOptions`.
+type Field = fn(&LspSettings) -> Option<bool>;
+
+fn renamed_settings() -> [(&'static str, &'static [&'static str], Field); 3] {
+    [
+        (
+            "oak.diagnostics.enabled",
+            &[DIAGNOSTICS_ENABLED_ALIAS, DIAGNOSTICS_ENABLE_ALIAS],
+            |settings| settings.diagnostics_enable,
+        ),
+        (
+            "oak.symbols.includeAssignmentsInBlocks",
+            &[SYMBOLS_INCLUDE_ASSIGNMENTS_IN_BLOCKS_ALIAS],
+            |settings| settings.include_assignments_in_blocks,
+        ),
+        (
+            "oak.workspaceSymbols.includeCommentSections",
+            &[WORKSPACE_SYMBOLS_INCLUDE_COMMENT_SECTIONS_ALIAS],
+            |settings| settings.include_comment_sections,
+        ),
+    ]
+}
+
+/// Decode `settings`, given as dotted keys, both as `initializationOptions`
+/// and as the answers to a pull, and check that the two sources agree.
+fn decode_both(settings: &[(&str, Value)]) -> LspSettings {
+    // Indexing `null` by a string turns it into an object.
+    let mut options = Value::Null;
+    for (key, value) in settings {
+        let mut slot = &mut options;
+        for segment in key.split('.') {
+            slot = &mut slot[segment];
+        }
+        *slot = value.clone();
+    }
+
+    let mut answers = HashMap::from([(OAK_SECTION, options[OAK_SECTION].clone())]);
+    for (key, value) in settings {
+        if ALIAS_KEYS.contains(key) {
+            answers.insert(*key, value.clone());
+        }
+    }
+
+    let pulled = pulled_settings(&answers);
+    assert_eq!(initialization_options(&options), pulled);
+    pulled
+}
+
 struct Session {
     state: GlobalState<TestHandlers>,
     client: TestClient,
@@ -356,8 +451,6 @@ fn open_tab_width(state: &GlobalState<TestHandlers>, path: &Path) -> usize {
     open_file.config().indent.tab_width
 }
 
-/// An `initialize` request from a client that answers `workspace/configuration`
-/// and accepts dynamic `didChangeConfiguration` registrations.
 fn initialize_with_dynamic_configuration(
     path: &Path,
 ) -> (
