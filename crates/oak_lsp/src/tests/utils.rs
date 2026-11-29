@@ -72,7 +72,7 @@ pub fn write_sources(dir: &Path, files: &[(&str, &str)]) {
 /// database's existing library paths to preserve them through `initialize`.
 pub fn fixed_environments(libraries: &[&Path]) -> EnvironmentScheduler {
     let paths = libraries.iter().map(|path| path.to_path_buf()).collect();
-    EnvironmentScheduler::new(Some(Arc::new(FixedEnvironmentResolver::new(paths))))
+    EnvironmentScheduler::with_resolver(Arc::new(FixedEnvironmentResolver::new(paths)))
 }
 
 /// Create a [`SourceScheduler`] with its startup configuration gate open.

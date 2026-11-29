@@ -59,6 +59,7 @@ use crate::environments::unresolved_database;
 use crate::environments::EnvironmentRequest;
 use crate::environments::EnvironmentResolver;
 use crate::environments::EnvironmentScheduler;
+use crate::environments::RExecutable;
 use crate::environments::RProcessResolver;
 use crate::handlers::Handlers;
 use crate::harness::TestHandlers;
@@ -77,7 +78,7 @@ use crate::state::WorldState;
 async fn test_global_state_starts_with_default_unresolved() {
     let _aux = init_aux_for_test();
 
-    let state = GlobalState::new(TestHandlers, test_client(), None);
+    let state = GlobalState::new(TestHandlers, test_client(), RExecutable::NotFound);
 
     let db = state.world().db();
     assert_eq!(
@@ -488,15 +489,21 @@ async fn test_failed_default_stays_unresolved() {
 }
 
 /// Jobs without a resolver report the same failure for every environment
-/// without starting R.
+/// without starting R, and open files get the missing-R diagnostic.
 #[tokio::test]
 async fn test_missing_r_fails_every_environment() {
     let _aux = init_aux_for_test();
     let workspace = tempfile::tempdir().unwrap();
+    let script = workspace.path().join("a.R");
+    let code = "foo\n";
+    fs::write(&script, code).unwrap();
     let mut state = global_state(None);
 
     let (event, _response_rx) = initialize(workspace.path());
     state.handle_event_to_quiescence(event).await;
+    state
+        .handle_event_to_quiescence(did_open(&script, code))
+        .await;
 
     let default = state.world().db().default_environment();
     let root = workspace_environment(&state, workspace.path());
@@ -513,6 +520,44 @@ async fn test_missing_r_fails_every_environment() {
         assert!(!is_pending(&state, environment));
     }
     assert_eq!(library_paths(&state), Vec::<PathBuf>::new());
+
+    // `legacy_ide` builds the full wording and its tests pin it.
+    let messages = open_file_diagnostic_messages(&state, &script);
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].contains("no R executable was found"));
+}
+
+/// With R disabled by the host, every environment fails with `RDisabled` and
+/// open files get no environment failure diagnostic.
+#[tokio::test]
+async fn test_disabled_r_fails_every_environment_without_diagnostic() {
+    let _aux = init_aux_for_test();
+    let workspace = tempfile::tempdir().unwrap();
+    let script = workspace.path().join("a.R");
+    let code = "foo\n";
+    fs::write(&script, code).unwrap();
+    let mut state = GlobalState::new(TestHandlers, test_client(), RExecutable::Disabled);
+
+    let (event, _response_rx) = initialize(workspace.path());
+    state.handle_event_to_quiescence(event).await;
+    state
+        .handle_event_to_quiescence(did_open(&script, code))
+        .await;
+
+    let default = state.world().db().default_environment();
+    let root = workspace_environment(&state, workspace.path());
+    for environment in [default, root] {
+        assert_eq!(resolved_paths(&state, environment), None);
+        assert_eq!(
+            failure_kind(&state, environment),
+            Some(EnvironmentFailureKind::RDisabled)
+        );
+        assert!(!is_pending(&state, environment));
+    }
+    assert_eq!(
+        open_file_diagnostic_messages(&state, &script),
+        Vec::<String>::new()
+    );
 }
 
 /// The pool's abort event reports a generic failure after a resolver panic, allowing
@@ -1044,12 +1089,12 @@ fn isolate_r_startup(home: &Path) {
 }
 
 fn r_process_global_state() -> GlobalState<TestHandlers> {
-    let resolver: Arc<dyn EnvironmentResolver> = Arc::new(RProcessResolver::new(find_r()));
     GlobalState::from_parts(
         TestHandlers,
         test_client(),
         WorldState::new(unresolved_database()),
-        LspState::new().with_environment_scheduler(EnvironmentScheduler::new(Some(resolver))),
+        LspState::new()
+            .with_environment_scheduler(EnvironmentScheduler::new(RExecutable::Found(find_r()))),
     )
 }
 
@@ -1147,8 +1192,11 @@ fn global_state(resolver: Option<Arc<TestEnvironmentResolver>>) -> GlobalState<T
 }
 
 fn lsp_state(resolver: Option<Arc<TestEnvironmentResolver>>) -> LspState {
-    let resolver = resolver.map(|resolver| resolver as Arc<dyn EnvironmentResolver>);
-    LspState::new().with_environment_scheduler(EnvironmentScheduler::new(resolver))
+    let scheduler = match resolver {
+        Some(resolver) => EnvironmentScheduler::with_resolver(resolver),
+        None => EnvironmentScheduler::new(RExecutable::NotFound),
+    };
+    LspState::new().with_environment_scheduler(scheduler)
 }
 
 /// Empty directories suffice because these tests check library paths, not

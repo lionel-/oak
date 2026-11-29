@@ -12,7 +12,6 @@ use std::mem::discriminant;
 use std::mem::Discriminant;
 use std::ops::ControlFlow;
 use std::path::Path;
-use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -63,9 +62,8 @@ use crate::capabilities::Capabilities;
 use crate::config::OAK_SOURCE_FETCHING_ENABLED_ENV_VAR;
 use crate::environments::unresolved_database;
 use crate::environments::EnvironmentCompleted;
-use crate::environments::EnvironmentResolver;
 use crate::environments::EnvironmentScheduler;
-use crate::environments::RProcessResolver;
+use crate::environments::RExecutable;
 use crate::handlers;
 use crate::handlers::EventContext;
 use crate::handlers::Handlers;
@@ -380,10 +378,13 @@ pub struct LspState {
 }
 
 impl LspState {
-    /// No scheduler has a handler or resolver, so no source fetch, sidecar
-    /// job or environment resolution runs until
+    /// No scheduler has a handler or resolver, so no source fetch or sidecar
+    /// job runs and no R subprocess starts until
     /// [`Self::with_source_scheduler()`], [`Self::with_sidecar_scheduler()`]
-    /// or [`Self::with_environment_scheduler()`] installs one.
+    /// or [`Self::with_environment_scheduler()`] installs one. The default
+    /// environment scheduler still accepts jobs: it marks environments pending
+    /// and records [`NoRExecutable`](oak_db::EnvironmentFailureKind::NoRExecutable)
+    /// failures.
     #[expect(
         clippy::new_without_default,
         reason = "`new()` spawns the analysis and I/O pool threads"
@@ -396,7 +397,7 @@ impl LspState {
             oak_scheduler: scan_scheduler(),
             source_scheduler: SourceScheduler::new(None),
             sidecar_scheduler: SidecarScheduler::new(None),
-            environment_scheduler: EnvironmentScheduler::new(None),
+            environment_scheduler: EnvironmentScheduler::new(RExecutable::NotFound),
             library_watchers: LibraryWatcherRegistration::default(),
             analysis_pool: AnalysisPool::new(Arc::clone(&service_context)),
             diagnostics: DiagnosticsState::default(),
@@ -484,12 +485,10 @@ impl<H: Handlers> GlobalState<H> {
     /// * `client`: The tower-lsp client shared with the tower-lsp backend
     ///   and auxiliary loop.
     /// * `r_executable` selects the R executable for source fetching, sidecar
-    ///   jobs and library resolution. Without it, all three are disabled.
-    pub(crate) fn new(handlers: H, client: Client, r_executable: Option<PathBuf>) -> Self {
-        let source_handler = r_executable.as_deref().and_then(source_handler);
-        let sidecar_handler = r_executable.as_deref().and_then(sidecar_handler);
-        let resolver = r_executable
-            .map(|r| Arc::new(RProcessResolver::new(r)) as Arc<dyn EnvironmentResolver>);
+    ///   jobs and library resolution, as described in [`RExecutable`].
+    pub(crate) fn new(handlers: H, client: Client, r_executable: RExecutable) -> Self {
+        let source_handler = r_executable.path().and_then(source_handler);
+        let sidecar_handler = r_executable.path().and_then(sidecar_handler);
 
         Self::from_parts(
             handlers,
@@ -498,7 +497,7 @@ impl<H: Handlers> GlobalState<H> {
             LspState::new()
                 .with_source_scheduler(SourceScheduler::new(source_handler))
                 .with_sidecar_scheduler(SidecarScheduler::new(sidecar_handler))
-                .with_environment_scheduler(EnvironmentScheduler::new(resolver)),
+                .with_environment_scheduler(EnvironmentScheduler::new(r_executable)),
         )
     }
 

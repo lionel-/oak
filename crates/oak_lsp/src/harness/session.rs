@@ -139,7 +139,7 @@ impl LspHarness {
                 self.state,
                 LspState::new()
                     .with_source_scheduler(SourceScheduler::new(source_handler))
-                    .with_environment_scheduler(EnvironmentScheduler::new(Some(resolver))),
+                    .with_environment_scheduler(EnvironmentScheduler::with_resolver(resolver)),
             )
         };
 

@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -253,6 +254,30 @@ enum JobState {
     RunningWithRerunQueued,
 }
 
+/// Controls R subprocesses for source fetching, sidecar jobs and library
+/// resolution. Without an executable, these are disabled.
+#[derive(Clone, Debug)]
+pub enum RExecutable {
+    Found(PathBuf),
+    /// No R executable was found. Resolution jobs that need R fail with
+    /// [`EnvironmentFailureKind::NoRExecutable`], whose diagnostic advises
+    /// installing R.
+    NotFound,
+    /// The host intentionally disables R subprocesses. Resolution jobs that
+    /// need R fail with [`EnvironmentFailureKind::RDisabled`], without an
+    /// environment failure diagnostic.
+    Disabled,
+}
+
+impl RExecutable {
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            RExecutable::Found(path) => Some(path),
+            RExecutable::NotFound | RExecutable::Disabled => None,
+        }
+    }
+}
+
 /// Decides which environments to resolve and when, and applies results
 /// through `oak_scan`'s environment writers.
 ///
@@ -266,9 +291,9 @@ enum JobState {
 /// the result clears it. Every path that starts or drops a job must preserve
 /// this invariant.
 pub struct EnvironmentScheduler {
-    /// `None` when no R executable was found. Every environment then fails
-    /// with [`no_r_executable()`].
-    resolver: Option<Arc<dyn EnvironmentResolver>>,
+    /// When R is unavailable, stores the failure that every environment's
+    /// job returns.
+    resolver: Result<Arc<dyn EnvironmentResolver>, EnvironmentFailure>,
 
     /// Includes queued and running jobs, even for removed environments. Entries
     /// remain until completion so settlement waits for those jobs too.
@@ -276,7 +301,34 @@ pub struct EnvironmentScheduler {
 }
 
 impl EnvironmentScheduler {
-    pub fn new(resolver: Option<Arc<dyn EnvironmentResolver>>) -> Self {
+    /// Create a scheduler that resolves environments in fresh R subprocesses.
+    /// Jobs fail with [`EnvironmentFailureKind::NoRExecutable`] for
+    /// [`RExecutable::NotFound`], or [`EnvironmentFailureKind::RDisabled`] for
+    /// [`RExecutable::Disabled`].
+    pub fn new(r_executable: RExecutable) -> Self {
+        let resolver = match r_executable {
+            RExecutable::Found(r) => {
+                Ok(Arc::new(RProcessResolver::new(r)) as Arc<dyn EnvironmentResolver>)
+            },
+            RExecutable::NotFound => Err(EnvironmentFailure::new(
+                EnvironmentFailureKind::NoRExecutable,
+                "no R executable was found",
+            )),
+            RExecutable::Disabled => Err(EnvironmentFailure::new(
+                EnvironmentFailureKind::RDisabled,
+                "R is disabled",
+            )),
+        };
+        Self::from_resolver(resolver)
+    }
+
+    /// Create a scheduler with a caller-supplied environment resolver.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_resolver(resolver: Arc<dyn EnvironmentResolver>) -> Self {
+        Self::from_resolver(Ok(resolver))
+    }
+
+    fn from_resolver(resolver: Result<Arc<dyn EnvironmentResolver>, EnvironmentFailure>) -> Self {
         Self {
             resolver,
             jobs: HashMap::new(),
@@ -382,7 +434,7 @@ impl EnvironmentScheduler {
         self.jobs.insert(environment, JobState::Running);
         db.mark_environment_pending(environment);
 
-        let resolver = self.resolver.as_ref().map(Arc::clone);
+        let resolver = self.resolver.clone();
         let on_abort = CoreEvent::EnvironmentResolved(EnvironmentCompleted {
             environment,
             result: Err(EnvironmentFailure::new(
@@ -391,12 +443,12 @@ impl EnvironmentScheduler {
             )),
         });
         pool.submit_reporting(core_tx, on_abort, move || {
-            let result = match (&resolver, request) {
+            let result = match (resolver, request) {
                 (_, Err(failure)) => Err(failure),
-                (Some(resolver), Ok(request)) => {
+                (Ok(resolver), Ok(request)) => {
                     resolver.resolve(&request).map_err(failure_from_error)
                 },
-                (None, Ok(_)) => Err(no_r_executable()),
+                (Err(failure), Ok(_)) => Err(failure),
             };
             CoreEvent::EnvironmentResolved(EnvironmentCompleted {
                 environment,
@@ -469,13 +521,6 @@ impl EnvironmentScheduler {
     pub(crate) fn has_pending(&self) -> bool {
         !self.jobs.is_empty()
     }
-}
-
-fn no_r_executable() -> EnvironmentFailure {
-    EnvironmentFailure::new(
-        EnvironmentFailureKind::NoRExecutable,
-        "no R executable was found",
-    )
 }
 
 /// Inspect the error chain so resolver context does not hide `TimeoutError`.

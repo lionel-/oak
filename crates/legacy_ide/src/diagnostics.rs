@@ -322,7 +322,8 @@ pub fn generate_diagnostics(
 /// Report the environment's last startup failure at the start of the file.
 /// When `readiness.libraries` is `None`, report an information diagnostic.
 /// When it is `Some`, report a warning because semantic checks continue with
-/// the retained libraries. Return `None` if no failure is recorded.
+/// the retained libraries. Return `None` if no failure is recorded or the
+/// failure is [`EnvironmentFailureKind::RDisabled`].
 ///
 /// Blank lines separate the summary, error, and retry instructions so a
 /// multiline error, such as an exit status followed by R's `stderr`, stays
@@ -338,6 +339,13 @@ fn environment_failure_diagnostic(
     source: &str,
 ) -> Option<Diagnostic> {
     let failure = readiness.failure?;
+
+    // The host turned R off by choice and explains that itself. Semantic
+    // checks stay held back while `readiness.libraries` is `None`, so the file
+    // gets syntax diagnostics only, without a notice.
+    if failure.kind == EnvironmentFailureKind::RDisabled {
+        return None;
+    }
 
     let (severity, consequence) = match readiness.libraries {
         None => (DiagnosticSeverity::INFORMATION, "only syntax is checked"),
@@ -380,7 +388,8 @@ fn environment_failure_diagnostic(
         },
         // `failure.message` already states the limit, so the hint doesn't repeat it.
         EnvironmentFailureKind::TimedOut => Some(TIMED_OUT_HINT),
-        EnvironmentFailureKind::Startup => None,
+        // `RDisabled` returned early above.
+        EnvironmentFailureKind::Startup | EnvironmentFailureKind::RDisabled => None,
     };
 
     let mut message = format!("R startup failed {location}, so {consequence}.");
@@ -1952,6 +1961,23 @@ mod tests {
         state.db.resolve_environment(default, Vec::new());
         let diagnostics = generate_diagnostics(SYNTAX_AND_SEMANTIC, &state);
         assert_eq!(diagnostics, full_diagnostics());
+    }
+
+    /// With R disabled and no resolved libraries, only syntax diagnostics are
+    /// emitted.
+    #[test]
+    fn test_r_disabled_failure_gives_syntax_without_notice() {
+        let mut db = OakDatabase::new();
+        db.mark_default_environment_unresolved();
+        let default = db.default_environment();
+        db.record_environment_failure(
+            default,
+            EnvironmentFailure::new(EnvironmentFailureKind::RDisabled, "R is disabled"),
+        );
+        let state = TestState::with_db(db);
+
+        let diagnostics = generate_diagnostics(SYNTAX_AND_SEMANTIC, &state);
+        assert_eq!(diagnostics, vec![full_diagnostics()[0].clone()]);
     }
 
     #[test]

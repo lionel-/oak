@@ -225,6 +225,9 @@ pub struct EnvironmentFailure {
 pub enum EnvironmentFailureKind {
     /// No R executable was found, so no startup file ran.
     NoRExecutable,
+    /// The host serves without R by choice, so no startup file ran. The host
+    /// explains that choice itself, so this failure gets no diagnostic.
+    RDisabled,
     /// The R subprocess exceeded the host's resolution timeout.
     TimedOut,
     /// Any other failure, such as a startup file that errors or quits R.

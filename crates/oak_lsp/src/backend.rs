@@ -9,7 +9,6 @@
 
 use std::any::type_name;
 use std::future::Future;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -35,6 +34,7 @@ use tower_lsp_server::LspServiceBuilder;
 use tower_lsp_server::Server;
 
 use super::main_loop::LspServiceContext;
+use crate::environments::RExecutable;
 use crate::handlers::Handlers;
 #[cfg(feature = "testing")]
 use crate::main_loop::panic_auxiliary_loop;
@@ -586,16 +586,16 @@ pub(crate) static ARK_TEST_PANIC_SERVICE: &str = "ark/testPanicService";
 /// Serve the LSP over `read` and `write` until the connection closes or the
 /// main loop shuts the server down after a crash.
 ///
-/// `handlers` handles requests and host events. Supplying `r_executable`
-/// enables source fetching, the sidecar job and R library resolution.
-/// `on_start()` receives the event channel after the main loop is started,
-/// so the host can post events. `custom_methods()` registers host methods
-/// that can use [`Backend::host_request()`] and [`Backend::notify_host()`].
+/// `handlers` handles requests and host events. `r_executable` selects the R
+/// executable, if any, as described in [`RExecutable`]. `on_start()` receives
+/// the event channel after the main loop is started, so the host can post
+/// events. `custom_methods()` registers host methods that can use
+/// [`Backend::host_request()`] and [`Backend::notify_host()`].
 pub async fn serve<H: Handlers>(
     read: impl AsyncRead + Unpin,
     write: impl AsyncWrite,
     handlers: H,
-    r_executable: Option<PathBuf>,
+    r_executable: RExecutable,
     on_start: impl FnOnce(&TokioUnboundedSender<Event<H>>),
     custom_methods: impl FnOnce(LspServiceBuilder<Backend<H>>) -> LspServiceBuilder<Backend<H>>,
 ) {

@@ -1649,7 +1649,7 @@ async fn test_each_environment_copy_of_a_package_is_fetched() {
         world_with_source_fetching(OakDatabase::new()),
         LspState::new()
             .with_source_scheduler(source_scheduler_for_test(handler.clone()))
-            .with_environment_scheduler(EnvironmentScheduler::new(Some(resolver))),
+            .with_environment_scheduler(EnvironmentScheduler::with_resolver(resolver)),
     );
 
     state
