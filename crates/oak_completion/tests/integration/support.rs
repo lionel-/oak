@@ -170,7 +170,9 @@ impl Fixture {
             .unwrap()
     }
 
-    /// Records empty facts for the installed package `name`, which settles it.
+    /// Records fact coverage for the installed package `name` without
+    /// supplying facts, which settles it. Stored stubs and lazy data names are
+    /// kept, and export names become unknown.
     pub fn settle(&mut self, name: &str) {
         let package = self.package(name);
         self.db.merge_package_facts(package, Default::default());
