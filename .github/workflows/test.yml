@@ -9,7 +9,10 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancelling a push run would also cancel the coverage-guided fuzz driver
+  # that `test-fuzz.yml` runs on pushes to main, discarding its exploration
+  # before it saves the corpus.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -48,10 +51,16 @@ jobs:
         run: cargo build --locked
 
       - name: Test
+        env:
+          NEXTEST_PROFILE: ci
         run: cargo nextest run --locked --no-fail-fast
 
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+  fuzz:
+    name: Fuzz
+    uses: ./.github/workflows/test-fuzz.yml
 
   checks:
     name: Format and crate graph
