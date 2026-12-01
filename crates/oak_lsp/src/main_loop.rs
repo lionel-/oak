@@ -114,7 +114,9 @@ pub(crate) type TokioUnboundedReceiver<T> = tokio::sync::mpsc::UnboundedReceiver
 /// Note that in case of duplicate LSP sessions (see
 /// https://github.com/posit-dev/ark/issues/622 and
 /// https://github.com/posit-dev/positron/issues/5321), it's possible for older
-/// LSPs to send log messages and tasks to the newer LSPs.
+/// LSPs to send log messages and tasks to the newer LSPs. Diagnostics belong to
+/// one session, so they go through that session's [`DiagnosticsPublisher`]
+/// instead.
 static AUXILIARY_EVENT_TX: RwLock<Option<TokioUnboundedSender<AuxiliaryEvent>>> = RwLock::new(None);
 
 /// State shared across one LSP service.
@@ -299,6 +301,16 @@ pub struct GlobalState<H: Handlers> {
     events_tx: TokioUnboundedSender<Event<H>>,
     events_rx: TokioUnboundedReceiver<Event<H>>,
     core_tx: CoreSender,
+
+    /// Sends this session's diagnostics to its own auxiliary loop, and so to
+    /// its own client. A session still tearing down after a reconnect keeps
+    /// publishing here rather than through the process-global sender, which
+    /// by then belongs to the next session.
+    diagnostics_publisher: DiagnosticsPublisher,
+
+    /// The receiving end of `diagnostics_publisher`'s channel, taken by
+    /// [`Self::install_auxiliary()`].
+    auxiliary_rx: Option<TokioUnboundedReceiver<AuxiliaryEvent>>,
 
     /// Diagnostics need a refresh whenever the current oak revision differs.
     last_refreshed_revision: salsa::plumbing::Revision,
@@ -558,6 +570,7 @@ impl<H: Handlers> GlobalState<H> {
         let host_events = HostEventSender::new(events_tx.clone());
         let host_watcher_globs = handlers.watcher_globs();
         let last_refreshed_revision = world.revision();
+        let (auxiliary_tx, auxiliary_rx) = tokio_unbounded_channel::<AuxiliaryEvent>();
 
         Self {
             stopping: None,
@@ -572,9 +585,24 @@ impl<H: Handlers> GlobalState<H> {
             events_tx,
             events_rx,
             core_tx,
+            diagnostics_publisher: DiagnosticsPublisher::new(auxiliary_tx),
+            auxiliary_rx: Some(auxiliary_rx),
             last_refreshed_revision,
             refresh_deferred_since: None,
         }
+    }
+
+    /// Make this session's auxiliary channel the process-global one, so logs
+    /// and panic reports from free functions reach this session's client, and
+    /// return its receiver. Returns `None` if the receiver was already taken.
+    ///
+    /// Diagnostics don't depend on the global: they go through
+    /// `diagnostics_publisher`, which keeps this session's channel even after
+    /// a later session replaces the global.
+    pub(crate) fn install_auxiliary(&mut self) -> Option<TokioUnboundedReceiver<AuxiliaryEvent>> {
+        let auxiliary_rx = self.auxiliary_rx.take()?;
+        register_auxiliary_tx(self.diagnostics_publisher.tx.clone());
+        Some(auxiliary_rx)
     }
 
     /// Get `Event` transmission channel
@@ -590,16 +618,19 @@ impl<H: Handlers> GlobalState<H> {
     ///
     /// The returned [`LoopHandles`] owns everything the loops need. Drop it to
     /// shut the loops down and release the owned state.
-    pub(crate) fn start(self, server_shutdown_tx: Sender<()>) -> LoopHandles {
+    pub(crate) fn start(mut self, server_shutdown_tx: Sender<()>) -> LoopHandles {
         let mut aux = tokio::task::JoinSet::<()>::new();
 
-        // The main loop can publish on its first tick, so register the
-        // process-global auxiliary sender before starting it.
-        let (auxiliary_event_tx, auxiliary_event_rx) = tokio_unbounded_channel::<AuxiliaryEvent>();
-        register_auxiliary_tx(auxiliary_event_tx);
-
-        let aux_state = AuxiliaryState::new(self.client.clone(), H::HOST_PROFILE.background);
-        aux.spawn(async move { aux_state.start(auxiliary_event_rx).await });
+        // The main loop can log on its first tick, so install the auxiliary
+        // channel before starting it.
+        match self.install_auxiliary() {
+            Some(auxiliary_event_rx) => {
+                let aux_state =
+                    AuxiliaryState::new(self.client.clone(), H::HOST_PROFILE.background);
+                aux.spawn(async move { aux_state.start(auxiliary_event_rx).await });
+            },
+            None => log::error!("The auxiliary receiver was taken before `start()`"),
+        }
 
         // Since the main loop owns the Salsa DB and writes to it, we run on its
         // own thread instead of a Tokio worker. Salsa writes are potentially
@@ -819,16 +850,16 @@ impl<H: Handlers> GlobalState<H> {
                             // Currently ignored
                         },
                         LspNotification::DidCloseTextDocument(params) => {
-                            state_handlers::did_close(params, &mut self.world)?;
+                            state_handlers::did_close(params, &mut self.world, &self.diagnostics_publisher)?;
                         },
                         LspNotification::DidOpenNotebookDocument(params) => {
                             state_handlers::did_open_notebook(params, &mut self.world)?;
                         },
                         LspNotification::DidChangeNotebookDocument(params) => {
-                            state_handlers::did_change_notebook(params, &mut self.handlers, &mut self.world)?;
+                            state_handlers::did_change_notebook(params, &mut self.handlers, &mut self.world, &self.diagnostics_publisher)?;
                         },
                         LspNotification::DidCloseNotebookDocument(params) => {
-                            state_handlers::did_close_notebook(params, &mut self.world)?;
+                            state_handlers::did_close_notebook(params, &mut self.world, &self.diagnostics_publisher)?;
                         },
 
                         #[cfg(feature = "testing")]
@@ -1092,7 +1123,7 @@ impl<H: Handlers> GlobalState<H> {
                     .accept(&publication.path, generation)
                 {
                     self.lsp_state.diagnostics_metrics.record_accepted();
-                    crate::publish_diagnostics(publication);
+                    self.diagnostics_publisher.publish(publication);
                 } else {
                     self.lsp_state.diagnostics_metrics.record_stale();
                     let path = &publication.path;
@@ -1877,8 +1908,9 @@ impl AuxiliaryState {
     }
 }
 
-/// Treat a closed receiver as shutdown. Replacing the process-global sender
-/// drops the previous sender and closes an older session's receiver.
+/// Treat a closed receiver as shutdown. A session's receiver closes once its
+/// [`GlobalState`], which holds the [`DiagnosticsPublisher`], is dropped and a
+/// later session has replaced the process-global sender.
 async fn next_auxiliary_event(rx: &mut TokioUnboundedReceiver<AuxiliaryEvent>) -> AuxiliaryEvent {
     match rx.recv().await {
         Some(event) => event,
@@ -1886,8 +1918,7 @@ async fn next_auxiliary_event(rx: &mut TokioUnboundedReceiver<AuxiliaryEvent>) -
     }
 }
 
-/// Install the process-global sender used for logs and diagnostics. Replacing
-/// it closes the previous receiver, which shuts down the older auxiliary loop.
+/// Install the process-global sender used for logs and panic reports.
 pub(crate) fn register_auxiliary_tx(tx: TokioUnboundedSender<AuxiliaryEvent>) {
     let mut global = AUXILIARY_EVENT_TX.write().unwrap();
     *global = Some(tx);
@@ -1976,8 +2007,38 @@ pub(crate) fn panic_auxiliary_loop() {
     send_auxiliary(AuxiliaryEvent::TestPanic);
 }
 
-pub(crate) fn publish_diagnostics(publication: DiagnosticsPublication) {
-    send_auxiliary(AuxiliaryEvent::PublishDiagnostics(publication));
+/// A session's handle on its own auxiliary channel, for publishing
+/// diagnostics. Each [`GlobalState`] creates one, and the handlers that
+/// publish receive it as an argument, so they can only reach their own
+/// session's client.
+#[derive(Debug, Clone)]
+pub(crate) struct DiagnosticsPublisher {
+    tx: TokioUnboundedSender<AuxiliaryEvent>,
+}
+
+impl DiagnosticsPublisher {
+    pub(crate) fn new(tx: TokioUnboundedSender<AuxiliaryEvent>) -> Self {
+        Self { tx }
+    }
+
+    /// A publisher whose receiver the caller reads, for tests that call
+    /// publishing handlers directly.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (Self, TokioUnboundedReceiver<AuxiliaryEvent>) {
+        let (tx, rx) = tokio_unbounded_channel::<AuxiliaryEvent>();
+        (Self::new(tx), rx)
+    }
+
+    /// Warns and drops the publication if this session's auxiliary loop has
+    /// stopped.
+    pub(crate) fn publish(&self, publication: DiagnosticsPublication) {
+        if let Err(err) = self
+            .tx
+            .send(AuxiliaryEvent::PublishDiagnostics(publication))
+        {
+            log::warn!("LSP is shut down, can't publish diagnostics:\n{err:?}");
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -2020,6 +2081,7 @@ mod tests {
     use super::GlobalState;
     use super::LspServiceContext;
     use super::LspState;
+    use super::MessageType;
     use super::MAX_REFRESH_DELAY;
     use crate::backend::LspError;
     use crate::backend::LspRequest;
@@ -2134,11 +2196,11 @@ mod tests {
     /// installed file, and clears with the document's next refresh.
     #[tokio::test]
     async fn test_siteless_namespace_failure_shows_atop_each_document() {
-        let mut rx = init_aux_for_test();
         let client = TestClient::new(&[]).await;
         let mut auxiliary =
             AuxiliaryState::new(client.client(), TestHandlers::HOST_PROFILE.background);
         let mut state = global_state();
+        let mut rx = state.install_auxiliary().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let library = dir.path().join("library");
         let package = library.join("utils");
@@ -2329,6 +2391,30 @@ mod tests {
         state.handle_event(cancelled).await.0.unwrap();
         assert_eq!(state.lsp_state.diagnostics_metrics.batches, 1);
         assert_eq!(state.handlers.refreshes, 1);
+    }
+
+    /// After a reconnect, the older session can still publish while it tears
+    /// down. Its diagnostics must stay on its own channel, even though the
+    /// newer session now owns the process-global sender.
+    #[tokio::test]
+    async fn test_older_session_publishes_diagnostics_to_its_own_channel() {
+        let mut older = global_state();
+        let mut older_rx = older.install_auxiliary().unwrap();
+        let mut newer = global_state();
+        let mut newer_rx = newer.install_auxiliary().unwrap();
+
+        older.diagnostics_publisher.publish(publication(Vec::new()));
+        send_auxiliary(AuxiliaryEvent::Log(MessageType::INFO, "log".to_string()));
+
+        let Ok(AuxiliaryEvent::PublishDiagnostics(_)) = older_rx.try_recv() else {
+            panic!("expected the older session's diagnostics on its own channel");
+        };
+        assert!(older_rx.try_recv().is_err());
+
+        let Ok(AuxiliaryEvent::Log(..)) = newer_rx.try_recv() else {
+            panic!("expected logs on the newer session's channel");
+        };
+        assert!(newer_rx.try_recv().is_err());
     }
 
     fn global_state() -> GlobalState<CancellingHandlers> {

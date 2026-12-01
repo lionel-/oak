@@ -44,6 +44,7 @@ use crate::main_loop::init_aux_for_test;
 use crate::main_loop::AuxiliaryEvent;
 use crate::main_loop::CoreEvent;
 use crate::main_loop::CoreSender;
+use crate::main_loop::DiagnosticsPublisher;
 use crate::main_loop::Event;
 use crate::main_loop::LspState;
 use crate::state::WorldState;
@@ -649,18 +650,14 @@ fn test_did_close_releases_orphan_file() {
     let file = state.db().file_by_path(&file_path).unwrap();
     assert!(state.db().orphan_root().files(state.db()).contains(&file));
 
-    // Init the aux channel here, after the workspace-folders churn: the
-    // handler wrapper replaces the process-global sender on each call, so
-    // grab the receiver only once that's done, to observe `did_close()`'s
-    // publications.
-    let mut aux_rx = init_aux_for_test();
+    let (publisher, mut aux_rx) = DiagnosticsPublisher::for_test();
 
     let params = DidCloseTextDocumentParams {
         text_document: TextDocumentIdentifier {
             uri: url.to_uri().unwrap(),
         },
     };
-    did_close(params, &mut state).unwrap();
+    did_close(params, &mut state, &publisher).unwrap();
 
     assert!(!state.db().orphan_root().files(state.db()).contains(&file));
     assert_eq!(state.db().file_by_path(&file_path), None);

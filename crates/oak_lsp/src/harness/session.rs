@@ -5,9 +5,9 @@
 //! bypass incoming JSON-RPC parsing, while server-to-editor traffic uses the
 //! production client path.
 //!
-//! Only one session may exist per process because the auxiliary sender is
-//! process-global. Starting a new session retires the previous one's auxiliary
-//! receiver, so sessions must run one after another.
+//! Only one session may exist per process because logs and background panic
+//! reports go through the process-global auxiliary sender, which the latest
+//! session owns. Sessions must run one after another.
 
 mod package_sources;
 mod requests;
@@ -45,7 +45,6 @@ use crate::environments::EnvironmentScheduler;
 use crate::environments::FixedEnvironmentResolver;
 use crate::handlers::Handlers;
 use crate::harness::TestHandlers;
-use crate::main_loop::register_auxiliary_tx;
 use crate::main_loop::AuxiliaryEvent;
 use crate::main_loop::DiagnosticsPublication;
 use crate::main_loop::Event;
@@ -101,11 +100,6 @@ impl LspHarness {
     ) -> LspSession<H> {
         let client = TestClient::new(settings).await;
 
-        // Register before constructing the session because the main loop may
-        // publish on its first tick.
-        let (auxiliary_tx, auxiliary_rx) = tokio::sync::mpsc::unbounded_channel();
-        register_auxiliary_tx(auxiliary_tx);
-
         // Read the folders before `self.state` moves into the loop, so the
         // `initialize` request re-declares the workspace the caller prepared
         // rather than clearing it.
@@ -117,7 +111,7 @@ impl LspHarness {
             .map(|folder| folder.to_url().to_uri().unwrap())
             .collect();
 
-        let state = {
+        let mut state = {
             let _boundary = panic::test_boundary();
 
             // Preserve the harness's libraries through `initialize` without
@@ -142,6 +136,10 @@ impl LspHarness {
                     .with_environment_scheduler(EnvironmentScheduler::with_resolver(resolver)),
             )
         };
+
+        // The session publishes diagnostics on its own channel, which also
+        // becomes the process-global one for logs and panic reports.
+        let auxiliary_rx = state.install_auxiliary().unwrap();
 
         let mut session = LspSession {
             state,

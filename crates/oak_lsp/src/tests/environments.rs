@@ -1008,7 +1008,6 @@ async fn test_open_file_diagnostics_follow_environment_failures() {
 /// startup failure once it fails, and full diagnostics once a rerun succeeds.
 #[tokio::test]
 async fn test_published_diagnostics_follow_environment_resolution() {
-    let mut aux_rx = init_aux_for_test();
     let workspace = tempfile::tempdir().unwrap();
     let rprofile = workspace.path().join(".Rprofile");
     fs::write(&rprofile, "").unwrap();
@@ -1026,6 +1025,7 @@ async fn test_published_diagnostics_follow_environment_resolution() {
         ),
     ]));
     let mut state = global_state_with_scopes(Some(resolver.clone()), vec![Vec::new()]);
+    let mut aux_rx = state.install_auxiliary().unwrap();
 
     // Scanning places `a.R` in the workspace root, so it uses the workspace
     // environment, whose run is then held at the gate.

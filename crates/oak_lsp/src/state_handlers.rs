@@ -75,6 +75,7 @@ use crate::handlers::Handlers;
 use crate::main_loop::dispatch_scan_requests;
 use crate::main_loop::CoreSender;
 use crate::main_loop::DiagnosticsPublication;
+use crate::main_loop::DiagnosticsPublisher;
 use crate::main_loop::LspState;
 use crate::sources::source_fetching_disabled_by_ci;
 use crate::state::open_file_wire_uris;
@@ -526,12 +527,13 @@ pub(crate) fn did_change<H: Handlers>(
 pub(crate) fn did_close(
     params: DidCloseTextDocumentParams,
     state: &mut WorldState,
+    publisher: &DiagnosticsPublisher,
 ) -> anyhow::Result<()> {
     let wire_uri = params.text_document.uri;
     let path = wire_uri.to_document_path()?;
 
     // Publish empty set of diagnostics to clear them
-    crate::publish_diagnostics(DiagnosticsPublication {
+    publisher.publish(DiagnosticsPublication {
         path: path.clone(),
         uri: wire_uri.clone(),
         diagnostics: Vec::new(),
@@ -595,6 +597,7 @@ pub(crate) fn did_change_notebook<H: Handlers>(
     params: DidChangeNotebookDocumentParams,
     handlers: &mut H,
     state: &mut WorldState,
+    publisher: &DiagnosticsPublisher,
 ) -> anyhow::Result<()> {
     let path = params.notebook_document.uri.to_document_path()?;
 
@@ -615,7 +618,11 @@ pub(crate) fn did_change_notebook<H: Handlers>(
         }
         apply_cell_splice(state, &path, &structure.array)?;
         for text_document in structure.did_close.into_iter().flatten() {
-            did_close(DidCloseTextDocumentParams { text_document }, state)?;
+            did_close(
+                DidCloseTextDocumentParams { text_document },
+                state,
+                publisher,
+            )?;
         }
 
         // Cell membership and the set of synced buffers only change here, so
@@ -667,6 +674,7 @@ fn apply_cell_splice(
 pub(crate) fn did_close_notebook(
     params: DidCloseNotebookDocumentParams,
     state: &mut WorldState,
+    publisher: &DiagnosticsPublisher,
 ) -> anyhow::Result<()> {
     let path = params.notebook_document.uri.to_document_path()?;
 
@@ -692,7 +700,11 @@ pub(crate) fn did_close_notebook(
         let text_document = TextDocumentIdentifier {
             uri: open_file.wire_uri().clone(),
         };
-        did_close(DidCloseTextDocumentParams { text_document }, state)?;
+        did_close(
+            DidCloseTextDocumentParams { text_document },
+            state,
+            publisher,
+        )?;
     }
 
     Ok(())

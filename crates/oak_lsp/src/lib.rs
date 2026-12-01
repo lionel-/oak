@@ -121,5 +121,3 @@ macro_rules! trace_enabled {
         $crate::_tracing::enabled!($crate::_tracing::Level::TRACE)
     };
 }
-
-pub(crate) use main_loop::publish_diagnostics;

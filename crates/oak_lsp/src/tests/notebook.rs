@@ -31,6 +31,7 @@ use crate::goto_definition::goto_definition;
 use crate::handlers::Handlers;
 use crate::harness::TestHandlers;
 use crate::main_loop::init_aux_for_test;
+use crate::main_loop::DiagnosticsPublisher;
 use crate::state::WorldState;
 use crate::state_handlers::did_change_notebook;
 use crate::state_handlers::did_close_notebook;
@@ -326,7 +327,8 @@ fn change(state: &mut WorldState, cells: NotebookDocumentCellChange) -> anyhow::
             cells: Some(cells),
         },
     };
-    did_change_notebook(params, &mut TestHandlers, state)
+    let (publisher, _rx) = DiagnosticsPublisher::for_test();
+    did_change_notebook(params, &mut TestHandlers, state, &publisher)
 }
 
 fn splice(start: u32, delete_count: u32, inserted: &[(usize, &str)]) -> NotebookDocumentCellChange {
@@ -416,7 +418,8 @@ fn test_notebook_did_close_forgets_cell_order() {
             TextDocumentIdentifier { uri: cell_uri(1) },
         ],
     };
-    did_close_notebook(params, &mut state).unwrap();
+    let (publisher, _rx) = DiagnosticsPublisher::for_test();
+    did_close_notebook(params, &mut state, &publisher).unwrap();
 
     assert!(state.notebooks.is_empty());
     assert!(state.open_files.is_empty());
@@ -464,7 +467,8 @@ fn test_notebook_did_close_closes_cells_the_client_omits() {
         },
         cell_text_documents: vec![],
     };
-    did_close_notebook(params, &mut state).unwrap();
+    let (publisher, _rx) = DiagnosticsPublisher::for_test();
+    did_close_notebook(params, &mut state, &publisher).unwrap();
 
     assert!(state.open_files.is_empty());
 }
