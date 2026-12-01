@@ -1,9 +1,6 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "editors/zed"]
-# `crates/ark` has no manifest. It holds sources from Ark's LSP that are not
-# built here.
-exclude = ["crates/ark"]
 
 [workspace.package]
 edition = "2024"
