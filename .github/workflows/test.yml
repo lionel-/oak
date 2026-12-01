@@ -59,9 +59,17 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
       # `testing` exposes test-only code that can hide problems in the plain
-      # build, such as an import that only the feature-gated code uses.
+      # build, such as an import that only the feature-gated code uses. The
+      # workspace build alone isn't enough: a member's dev-dependency can turn
+      # `testing` on for another member through feature unification, so the crates
+      # with a `testing` feature are also checked one at a time, as Ark builds
+      # them.
       - name: Clippy without features
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          for crate in legacy_ide oak_lsp oak_package_metadata oak_semantic stdext; do
+            cargo clippy --locked -p "$crate" --all-targets -- -D warnings
+          done
 
   # The `test` job uses `rust-toolchain.toml`'s toolchain, which can drift
   # ahead of `workspace.package.rust-version` (the MSRV) and would not flag
