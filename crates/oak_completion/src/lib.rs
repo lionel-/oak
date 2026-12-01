@@ -49,6 +49,7 @@ pub use context::TypedText;
 pub use documentation::DocumentationRoute;
 pub use documentation::PackageDocumentation;
 pub use item::CompletionData;
+pub use item::ItemBuilder;
 pub use item::ResolveTarget;
 pub use item::resolve_target;
 pub use name_usage::ArgumentsStatus;

@@ -122,14 +122,18 @@ pub fn resolve_target(item: &CompletionItem) -> anyhow::Result<Option<ResolveTar
 
 /// Builds the items of one request. Edits are converted to LSP ranges in the
 /// request file with the client's position encoding.
-pub(crate) struct ItemBuilder<'a> {
+///
+/// Public so hosts that add their own candidates, such as session items, build
+/// them the same way as the static ones: completion answers deduplicate items
+/// by label and kind, so a host item must match the static item it replaces.
+pub struct ItemBuilder<'a> {
     pub(crate) cursor: &'a CursorFacts,
     line_index: &'a LineIndex,
     encoding: PositionEncoding,
 }
 
 impl<'a> ItemBuilder<'a> {
-    pub(crate) fn new(
+    pub fn new(
         cursor: &'a CursorFacts,
         line_index: &'a LineIndex,
         encoding: PositionEncoding,
@@ -141,11 +145,7 @@ impl<'a> ItemBuilder<'a> {
         }
     }
 
-    pub(crate) fn package(
-        &self,
-        name: &str,
-        syntax: ValueSyntax,
-    ) -> anyhow::Result<CompletionItem> {
+    pub fn package(&self, name: &str, syntax: ValueSyntax) -> anyhow::Result<CompletionItem> {
         let mut item =
             completion_item_kind(name, CompletionData::Package, CompletionItemKind::MODULE)?;
         item.insert_text = Some(match syntax {
@@ -189,7 +189,7 @@ impl<'a> ItemBuilder<'a> {
     /// insert `name($0)` with parameter hints, while value references insert
     /// plain `name`. Existing names or calls use a text edit. `package` is
     /// shown after the label, and `data` determines the resolve target.
-    pub(crate) fn function(
+    pub fn function(
         &self,
         name: &str,
         package: Option<&str>,
@@ -303,7 +303,7 @@ impl<'a> ItemBuilder<'a> {
     }
 
     /// A non-function name from a workspace file outside the file's reach.
-    pub(crate) fn variable(&self, name: &str) -> anyhow::Result<CompletionItem> {
+    pub fn variable(&self, name: &str) -> anyhow::Result<CompletionItem> {
         let mut item = completion_item_kind(
             name,
             CompletionData::Object {
@@ -320,11 +320,7 @@ impl<'a> ItemBuilder<'a> {
     /// The formal `parameter` of `function`, inserted as `parameter = `. The
     /// `...` item has an empty edit at the cursor instead, which shows its
     /// documentation without inserting text.
-    pub(crate) fn parameter(
-        &self,
-        parameter: &str,
-        function: &str,
-    ) -> anyhow::Result<CompletionItem> {
+    pub fn parameter(&self, parameter: &str, function: &str) -> anyhow::Result<CompletionItem> {
         let data = CompletionData::Parameter {
             name: parameter.to_string(),
             function: function.to_string(),
