@@ -78,7 +78,14 @@ local(envir = new.env(parent = baseenv()), {
 
     # Attached in this order, they end up on the search path in the order R
     # attaches them at startup when `R_DEFAULT_PACKAGES` is unset
-    for (default in c("methods", "datasets", "utils", "grDevices", "graphics", "stats")) {
+    for (default in c(
+        "methods",
+        "datasets",
+        "utils",
+        "grDevices",
+        "graphics",
+        "stats"
+    )) {
         suppressPackageStartupMessages(library(default, character.only = TRUE))
     }
 
@@ -89,7 +96,8 @@ local(envir = new.env(parent = baseenv()), {
     found <- find.package(package, lib.loc = package_library, quiet = TRUE)
     if (
         length(found) != 1L ||
-            normalizePath(found, "/") != normalizePath(dir, "/", mustWork = FALSE)
+            normalizePath(found, "/") !=
+                normalizePath(dir, "/", mustWork = FALSE)
     ) {
         unavailable(paste0(
             "R reads '",
@@ -146,7 +154,11 @@ local(envir = new.env(parent = baseenv()), {
     # `render` flag on topics with a render-stage `\Sexpr`. If the internal
     # flag reader fails, assume every topic has render-stage code.
     has_render_stage <- tryCatch(
-        vapply(db, function(rd) tools:::getDynamicFlags(rd)[["render"]], logical(1L)),
+        vapply(
+            db,
+            function(rd) tools:::getDynamicFlags(rd)[["render"]],
+            logical(1L)
+        ),
         error = function(err) rep(TRUE, length(db))
     )
 
@@ -165,7 +177,11 @@ local(envir = new.env(parent = baseenv()), {
             {
                 setTimeLimit(elapsed = topic_time_limit, transient = TRUE)
                 suppressPackageStartupMessages(
-                    library(package, lib.loc = package_library, character.only = TRUE)
+                    library(
+                        package,
+                        lib.loc = package_library,
+                        character.only = TRUE
+                    )
                 )
                 NULL
             },

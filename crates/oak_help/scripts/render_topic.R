@@ -39,7 +39,9 @@ local(envir = new.env(parent = baseenv()), {
     args <- commandArgs(trailingOnly = TRUE)
 
     if (length(args) < 6L) {
-        message("'package', 'version', 'encoding', 'dir', 'topic' and 'output' are required arguments.")
+        message(
+            "'package', 'version', 'encoding', 'dir', 'topic' and 'output' are required arguments."
+        )
         quit(status = 1L)
     }
 
@@ -71,7 +73,14 @@ local(envir = new.env(parent = baseenv()), {
 
     # Attached in this order, they end up on the search path in the order R
     # attaches them at startup when `R_DEFAULT_PACKAGES` is unset
-    for (default in c("methods", "datasets", "utils", "grDevices", "graphics", "stats")) {
+    for (default in c(
+        "methods",
+        "datasets",
+        "utils",
+        "grDevices",
+        "graphics",
+        "stats"
+    )) {
         suppressPackageStartupMessages(library(default, character.only = TRUE))
     }
 
@@ -97,6 +106,10 @@ local(envir = new.env(parent = baseenv()), {
 
     if (!is.null(error)) {
         unlink(file.path(output, "topic.html"))
-        writeLines(enc2utf8(error), file.path(output, "failure.txt"), useBytes = TRUE)
+        writeLines(
+            enc2utf8(error),
+            file.path(output, "failure.txt"),
+            useBytes = TRUE
+        )
     }
 })

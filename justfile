@@ -74,7 +74,16 @@ clippy:
 
 # Reformat source files. `.rustfmt.toml` uses nightly-only options.
 format:
+  #!/usr/bin/env bash
+  set -euo pipefail
   cargo +nightly fmt --all
+  # Fall back to the Air binary bundled with the Positron or VS Code extension
+  air=$(command -v air || ls -t ~/.positron/extensions/posit.air-vscode-*/bundled/bin/air ~/.vscode/extensions/posit.air-vscode-*/bundled/bin/air 2>/dev/null | head -1 || true)
+  if [ -z "$air" ]; then
+    echo "Air not found. Install it from https://posit-dev.github.io/air/cli.html" >&2
+    exit 1
+  fi
+  "$air" format .
 
 # Reject direct or transitive dependencies on `ark`, `harp` or `libr`.
 check-crate-graph:

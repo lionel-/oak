@@ -63,13 +63,13 @@ cargo build
 just test          # cargo nextest run
 just test <name>
 just clippy
-just format        # cargo +nightly fmt --all
+just format        # cargo +nightly fmt --all, then air format .
 just check-crate-graph
 python3 scripts/check-only-workspace-dependencies.py   # needs Python 3.11+
 python3 scripts/check-rust-toolchain-version.py
 ```
 
-The nightly toolchain is needed for formatting because `.rustfmt.toml` uses nightly-only options.
+The nightly toolchain is needed for formatting because `.rustfmt.toml` uses nightly-only options. `just format` also formats R files with [Air](https://posit-dev.github.io/air/cli.html), which must be on the `PATH` or bundled with the Air extension for Positron or VS Code.
 
 ### Running Benchmarks
 
