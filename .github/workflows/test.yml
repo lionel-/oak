@@ -63,12 +63,39 @@ jobs:
       - name: Clippy without features
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+  # The `test` job uses `rust-toolchain.toml`'s toolchain, which can drift
+  # ahead of `workspace.package.rust-version` (the MSRV) and would not flag
+  # newer language or library features. Type checking every target is enough
+  # to catch those, so this job does not run the tests.
+  msrv:
+    name: MSRV
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      # `RUSTUP_TOOLCHAIN` overrides `rust-toolchain.toml` for later steps.
+      - name: Install MSRV Rust toolchain
+        run: |
+          msrv=$(python3 ./scripts/print-rust-version.py)
+          echo "Using MSRV toolchain: $msrv"
+          rustup toolchain install "$msrv" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$msrv" >> "$GITHUB_ENV"
+
+      - name: Report Rust toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check
+        run: cargo check --locked --workspace --all-targets --all-features
+
   fuzz:
     name: Fuzz
     uses: ./.github/workflows/test-fuzz.yml
 
   checks:
-    name: Format and crate graph
+    name: Format, crate graph and manifests
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -84,6 +111,12 @@ jobs:
 
       - name: Crate graph
         run: scripts/check-crate-graph
+
+      - name: Only workspace dependencies
+        run: python3 ./scripts/check-only-workspace-dependencies.py
+
+      - name: MSRV not newer than the pinned toolchain
+        run: python3 ./scripts/check-rust-toolchain-version.py
 
       # Check Zed's `wasm32-wasip2` target in addition to the host builds
       # and lints in the `test` job.

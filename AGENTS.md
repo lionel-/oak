@@ -65,6 +65,8 @@ just test <name>
 just clippy
 just format        # cargo +nightly fmt --all
 just check-crate-graph
+python3 scripts/check-only-workspace-dependencies.py   # needs Python 3.11+
+python3 scripts/check-rust-toolchain-version.py
 ```
 
 The nightly toolchain is needed for formatting because `.rustfmt.toml` uses nightly-only options.
