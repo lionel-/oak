@@ -24,6 +24,34 @@ Oak's repository holds the server code shared with Ark: the LSP core (`oak_lsp`)
 
 `File::syntax_tree()` exposes the whole parse tree. The `accessor_callers` snapshot in `crates/oak_db/src/tests/tidy.rs` records its non-test callers in every workspace crate. For each new caller, check whether a narrow `oak_db` query answers its question instead. If none does, ask the human before accepting the snapshot. Keep syntax nodes request-local, as the accessor's documentation requires. In `oak_completion`, only recognition may read the tree. Code that builds items reads the `CompletionContext` and the database.
 
+## Repository Structure
+
+The workspace's crates:
+
+- **oak**: The `oak` binary. Serves `oak_lsp` over stdio with Oak's host specifics: R discovery, static completions from `oak_completion` and help from `oak_help`.
+- **oak_lsp**: The R language server core shared by Ark and Oak, including transport, the main loop, state, background jobs and shared request handlers. Hosts implement `Handlers`. The `check_crate_graph` test in `oak_tidy` enforces the "No R" rule, along with the absence of a direct `tree-sitter` dependency and of `testing` features in release builds of the workspace.
+- **oak_ide**: IDE features answered from Air's syntax tree and the semantic index: goto-definition, references, rename, signature help and help targets.
+- **legacy_ide**: A stopgap until these features are ported to `oak_ide`. Tree-sitter-based IDE features for R, including document and workspace symbols, folding and selection ranges, on-type indentation, code actions and diagnostics. Also provides the workspace symbol index and tree-sitter helpers used by Ark. Does not depend on `oak_lsp`.
+- **oak_completion**: Completions: recognizes the context at the cursor and answers with items.
+- **oak_help**: Help for installed and workspace packages, rendered from Rd in R subprocesses and cached.
+- **oak_semantic**: Per-file semantic index for R (scopes, symbols, definitions, uses).
+- **oak_db**: The Salsa database of cross-file queries. Read-only: queries walk the input graph.
+- **oak_scan**: The write side of `oak_db`: scans the filesystem and package metadata and updates the Salsa inputs.
+- **oak_package_metadata**: Readers for `DESCRIPTION`, `NAMESPACE` and `INDEX`.
+- **oak_source**, **oak_srcref**, **oak_sidecar**: Recover package sources (CRAN and base R archives, srcrefs of installed packages) and package facts from R subprocesses.
+- **oak_cache**: The on-disk directory cache these crates share.
+- **oak_tidy**: Test-support checks: Salsa query inventory and accessor-caller snapshots, and the crate-graph check.
+- **aether_lsp_utils**, **aether_path**, **aether_r_process**, **oak_core**, **oak_index_vec**, **stdext**: Support crates for LSP conversions, file identities, R subprocesses and extensions to the standard library.
+
+### External dependencies (R parser)
+
+The analysis crates (`oak_semantic`, `oak_db`, `oak_ide`, `oak_completion` and others) depend on the R parser from [posit-dev/air](https://github.com/posit-dev/air), pinned by git revision in the workspace `Cargo.toml`. The relevant crates are re-exported under `aether_` prefixes:
+
+- **`aether_syntax`** (`air_r_syntax`): Typed CST nodes (`RIdentifier`, `RBinaryExpression`, `RFunctionDefinition`, etc.), `RSyntaxKind`, `RSyntaxNode`, `RSyntaxToken`.
+- **`aether_parser`** (`air_r_parser`): `parse()` function that produces an `RRoot` CST.
+
+Source code for these crates lives in `posit-dev/air` under `crates/air_r_syntax/` and `crates/air_r_parser/`. When looking up type definitions, AST node variants, or syntax kinds, consult that repository.
+
 ## Salsa queries
 
 Changes to Salsa queries may require cycle handling and an updated `salsa_inventory` snapshot. Follow `doc/salsa.md` when changing a tracked query or code reachable from one.
@@ -100,6 +128,8 @@ Set `OAK_HELP_RENDERING_ENABLED=0` through `lsp.oak.binary.env` to disable help 
 
 - Avoid `.unwrap()` and `.expect()`. For truly unrecoverable errors, use an explicit match with a `panic!` branch. For recoverable errors, use `.log_err()` from `stdext::ResultExt` or propagate with `?`.
 
+- Add `.context()` to a logged error when it helps, but not to errors that are quite unexpected, such as from `.send()` to a channel.
+
 - For error messages and logging, use inline formatting: `anyhow!("Message: {err}")`. When logging errors, use Debug formatting `{err:?}`.
 
 - Use `log::trace!` instead of `log::debug!`.
@@ -108,19 +138,19 @@ Set `OAK_HELP_RENDERING_ENABLED=0` through `lsp.oak.binary.env` to disable help 
 
 - Keep the main logic unnested. Prefer `let ... else` to return early or continue a loop.
 
-- Import with `use` rather than qualifying with `::`, at file level or `mod tests` level rather than in functions.
+- Import with `use` rather than qualifying with `::`, at file level or `mod tests` level rather than in functions. Follow a file's existing `::` qualifications when editing it.
 
 - An extracted function goes below its caller, so a file reads top to bottom like a call stack.
 
 - When two code paths do analogous things, make them structurally parallel.
 
-- Avoid unnecessary `.clone()`. For `Arc`, write `Arc::clone(&x)`.
+- Avoid unnecessary `.clone()`. Prefer returning `&str` over `String` from accessors so callers only allocate when they need to. Reorder operations to avoid cloning, for example by building a response before consuming its source data. For `Arc`, write `Arc::clone(&x)`.
 
 - Use async closure syntax: `async move || { ... }`.
 
 - Name closure and pattern bindings after what they hold, not by a single letter.
 
-- Keep comments in sync with the code they describe.
+- Keep comments in sync with the code they describe. When you rename a file, update its header comment.
 
 ## Markdown
 
