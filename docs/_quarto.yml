@@ -22,6 +22,9 @@ website:
           - editor-vscode.qmd
           - editor-zed.qmd
 
+      - text: "Configuration"
+        href: configuration.qmd
+
 format:
   html:
     theme: cosmo

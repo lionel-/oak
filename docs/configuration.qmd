@@ -1,0 +1,111 @@
+---
+title: "Configuration"
+---
+
+This page describes the settings the Oak language server reads from the client, the environment variables that override them, and the cache of package sources Oak builds as it analyses your code.
+
+Settings that only an editor extension reads, such as `oak.executablePath`, `oak.logLevel` and `oak.helpRendering.enabled` in VS Code, are described on the [editor pages](editors.qmd). In Zed, server settings go under `lsp.oak.settings` as nested objects (see [Zed](editor-zed.qmd)).
+
+# Precedence
+
+Configuration follows these rules of precedence:
+
+1. Environment variables.
+2. LSP settings from the client.
+3. `initializationOptions` from the client.
+4. Defaults.
+
+Environment variables read `1` and `true` as on, `0` and `false` as off, case-insensitively. Anything else, including the empty string, counts as unset and falls through to the setting.
+
+Within each settings source (the client's settings or `initializationOptions`), a `positron.r.*` alias with a boolean value overrides the corresponding `oak.*` key. See [Aliases](#aliases).
+
+# LSP settings
+
+## `oak.sourceFetching.enabled`
+
+A boolean, default `true`.
+
+Whether to recover the R sources of the packages your workspace uses, so analysis can see inside them. See [Package sources](#package-sources) for what that involves.
+
+Takes effect immediately. Turning it off drops the fetches that haven't started yet. Note that a fetch already under way runs to completion and its sources are kept. Turning it back on fetches sources for the packages Oak has seen meanwhile, without needing a restart.
+
+Overridden by the `OAK_SOURCE_FETCHING_ENABLED` environment variable.
+
+To avoid unnecessary traffic on CI, source fetching is disabled when the `CI` environment variable is set. Set `OAK_SOURCE_FETCHING_ENABLED=1` to opt back into fetching sources in a CI job.
+
+## `oak.diagnostics.enabled`
+
+A boolean, default `true`.
+
+Set to `false` to turn off all diagnostics, including experimental diagnostics.
+
+The server also accepts `positron.r.diagnostics.enabled` and `positron.r.diagnostics.enable` as aliases.
+
+## `oak.diagnostics.experimental.enabled`
+
+A boolean, default `false`.
+
+Whether to publish diagnostics that are still experimental: ambiguous effects (like Attach or Source), and uninstalled package.
+
+## `oak.symbols.includeAssignmentsInBlocks`
+
+A boolean, default `false`.
+
+Whether document symbols include non-function assignments inside calls and function bodies. Function definitions are included regardless of this setting.
+
+The server also accepts `positron.r.symbols.includeAssignmentsInBlocks` as an alias.
+
+## `oak.workspaceSymbols.includeCommentSections`
+
+A boolean, default `false`.
+
+Whether workspace symbols include comment sections.
+
+The server also accepts `positron.r.workspaceSymbols.includeCommentSections` as an alias.
+
+## Aliases
+
+Positron's R extension declares the `positron.r.*` aliases with boolean defaults, so use the `positron.r.*` settings in Positron. If either diagnostics alias is `false`, diagnostics are disabled, even if the other alias is `true`.
+
+VS Code returns values from `settings.json` even for keys the extension does not declare. If a `positron.r.*` alias has a boolean value there, it overrides the corresponding `oak.*` setting. Remove the alias keys to use the `oak.*` settings.
+
+# Package sources
+
+When Oak detects that your code uses an external package, it tries to recover that package's R sources to index them and infer types and effects. It stops at the first thing that works:
+
+1. **Base packages** (`base`, `stats`, `utils`, and friends) come from a prebuilt archive hosted as a GitHub Release at [`posit-dev/oak-r-sources`](https://github.com/posit-dev/oak-r-sources), one release per R version. R's own source tarball is over 100MB per version, so we publish a trimmed, zstd-compressed `r-source.tar.zst` that's about 1.7MB instead.
+
+2. **Local srcrefs.** If a package was installed with srcrefs, the sources are already on your machine. Oak recovers them by running a short script in a sidecar R process. If you maintain a package, consider adding `KeepSource: true` to your DESCRIPTION file. This compels R to always install your package with sources, which is useful for both debugging and language analysis.
+
+3. **A CRAN tarball**, downloaded and unpacked.
+
+If none of those work, or if source fetching is disabled, Oak analysis degrades gracefully.
+
+## Cache
+
+Sources recovered from srcrefs or from a download are cached on disk and shared across sessions.
+
+The cache lives in `~/.cache/oak/` on macOS and Linux, and in `%LOCALAPPDATA%\oak\` on Windows. Laid out as:
+
+``` text
+oak/
+  source/v1/cran/{name}_{version}/    unpacked CRAN tarballs
+  source/v1/r/{release}_archive/      the downloaded r-source.tar.zst
+  source/v1/r/{release}_{version}/    base R sources unpacked from it
+  srcref/v1/{name}_{version}_{hash}/  sources recovered from local srcrefs
+  primitives/v1/{version}_{hash}/     stubs for base's primitive functions
+  install/v1/{name}_{sha256}/         per installed package and content entry
+```
+
+The `v1` is a cache format version.
+
+The `source/`, `srcref/` and `primitives/` entries are keyed by content, so one entry can serve the same package version installed in several libraries. Each installed package gets its own `install/` entry for each content entry it uses (an installed `base` has one for its sources and one for its primitive stubs), holding hard links (or copies, where linking fails) to that entry's files. Analysis and go-to-definition use the files under `install/`, so two installs of one version never share files.
+
+The srcref key includes a hash of the package's `Built:` field, so reinstalling or rebuilding a package produces a fresh entry instead of serving stale sources.
+
+Cache entries are deleted automatically when:
+
+- They've been untouched for four months.
+- Once a cache exceeds 1000 entries. The least recently used entries are deleted first.
+
+The cache is safe to delete at any time.
