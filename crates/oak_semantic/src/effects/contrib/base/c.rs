@@ -36,7 +36,7 @@ impl ValueHandler for CHandler {
                     ctx.resolve_static_bool(value)?;
                 },
                 _ => {
-                    if argument.name.is_some() {
+                    if argument.is_named {
                         return None;
                     }
                     let element = ctx.resolve_static_value(value)?;

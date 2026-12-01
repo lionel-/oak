@@ -103,14 +103,18 @@ macro_rules! source {
 }
 pub(crate) use source;
 
-/// Declares an assign function and the formals needed to record its local binding.
+/// Declares an assign function and the formals needed to record its local
+/// binding: its full signature, the name and value formals, the formals that
+/// select the target environment, and those that select where the value is
+/// evaluated.
 macro_rules! assign {
     (
         $func:literal,
         [$($formal:literal),+ $(,)?],
         $name:literal,
         $value:literal,
-        [$($target_env:literal),* $(,)?]
+        [$($target_env:literal),* $(,)?],
+        [$($value_env:literal),* $(,)?]
     ) => {
         $crate::effects::contrib::Entry {
             function: $func,
@@ -120,6 +124,7 @@ macro_rules! assign {
                     name: $name,
                     value: $value,
                     target_env: &[$($target_env),*],
+                    value_env: &[$($value_env),*],
                 }),
                 ..$crate::effects::EffectsHandlers::EMPTY
             }),

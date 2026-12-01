@@ -11,7 +11,7 @@ pub(super) static ENTRIES: &[Entry] = &[
     // `list.files(recursive = TRUE)`.
     source!(
         "tar_source",
-        ["files"],
+        ["files", "envir", "change_directory"],
         "files",
         SourceTarget::FileOrDir(DirWalk::Recursive),
         Some("R")

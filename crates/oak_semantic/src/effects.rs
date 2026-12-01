@@ -31,6 +31,9 @@ pub use domain::ArgumentDomain;
 pub use domain::ArgumentDomains;
 pub use domain::Domain;
 pub use value_eval::CalleeImport;
+use value_eval::LookupSet;
+pub use value_eval::Lookups;
+pub use value_eval::StaticValue;
 pub use value_eval::ValueHandler;
 
 #[cfg(feature = "testing")]
@@ -195,11 +198,19 @@ pub struct CalleeResolution {
     pub origin: CalleeOrigin,
     pub handlers: Option<FunctionHandlers>,
     uncertainty: Option<CalleeUncertainty>,
+    /// Conditional bindings, unknown writes, file-wide `<<-` targets, a
+    /// dropped attach binding the name, or a region where the call can run
+    /// more than once or in another environment may make R call a different
+    /// function than lookup found. Unlike `uncertainty`, this flag produces
+    /// no diagnostic.
+    may_be_rebound: bool,
 }
 
 /// Import uncertainty is classified by whether handlers were found.
 /// Only successful lookups are checked for lazy shadowing, and only lookups
-/// without handlers are checked for dropped attaches.
+/// without handlers are checked for dropped attaches that supply handlers. A
+/// dropped attach binding the name of a successful lookup sets
+/// `may_be_rebound` instead, without a diagnostic.
 #[derive(Debug, Clone)]
 pub(crate) enum CalleeUncertainty {
     /// A binding in an enclosing scope, whose timing relative to this lazy
@@ -229,7 +240,28 @@ impl CalleeResolution {
             origin,
             handlers,
             uncertainty,
+            may_be_rebound: false,
         }
+    }
+
+    pub(crate) fn with_may_be_rebound(mut self, may_be_rebound: bool) -> Self {
+        self.may_be_rebound = may_be_rebound;
+        self
+    }
+
+    /// Whether a bare call may reach a different function than lookup found,
+    /// with no diagnostic to report. Qualified callees are unaffected.
+    pub fn may_be_rebound(&self) -> bool {
+        self.may_be_rebound
+    }
+
+    /// Whether R may call a function other than the one whose handlers
+    /// `uses` accepts: the name may be rebound, or lookup recorded an
+    /// ambiguity relevant to those handlers. An uncertain callee gives no
+    /// static value, and its argument handlers that suppress or defer
+    /// evaluation imply an unknown write. The ambiguity is still reported.
+    pub fn is_uncertain(&self, uses: fn(&FunctionHandlers) -> bool) -> bool {
+        self.may_be_rebound || self.ambiguity(uses).is_some()
     }
 
     /// Construct a resolution with no recorded flow uncertainty. This lets
@@ -318,7 +350,7 @@ pub fn annotates(name: &str) -> bool {
 pub fn source_dir_idiom(name: &str) -> Option<&'static FunctionHandlers> {
     static SOURCE_DIR: FunctionHandlers = FunctionHandlers::with_effects(EffectsHandlers {
         source: Some(&SourceAnnotation {
-            formals: &["path"],
+            formals: &["path", "trace"],
             path: "path",
             target: SourceTarget::Dir(DirWalk::Shallow),
             default_path: None,
@@ -344,6 +376,27 @@ pub trait EffectHandler: std::fmt::Debug + Sync {
     /// `ctx` provides semantic resolution, e.g. resolve an argument to a
     /// statically known string or boolean.
     fn resolve(&self, call: &RCall, ctx: &mut CallContext<'_>) -> Option<Self::Output>;
+
+    /// The formals the handler matches arguments against, if its effect
+    /// decides what runs in or writes to the caller's frame: an eagerly
+    /// evaluated body, a sourced file, an assigned name. `None` otherwise.
+    ///
+    /// The scan places arguments by exact names and as written, while R also
+    /// matches names partially and splices the left-hand side of a native
+    /// pipe in as the first argument. For a call where these can differ, the
+    /// builder withholds values and drops the placed effects (see
+    /// `resolve_effects()`), so a partial name like `with(d, ex = body)` can't
+    /// put `body` in the caller's frame.
+    fn placement_formals(&self) -> Option<Formals> {
+        None
+    }
+
+    /// The ranges of argument values that `call` evaluates in an environment
+    /// it supplies rather than the caller's frame, such as `expr` in
+    /// `bquote(.(x), where = e)`. Reads inside them can't see tracked values.
+    fn supplied_env_arguments(&self, _call: &RCall) -> Vec<TextRange> {
+        Vec::new()
+    }
 }
 
 /// Where an effect is invoked. Most effects are only ever calls but an Assign
@@ -363,6 +416,16 @@ pub enum EffectSite<'a> {
 /// registry `static`s.
 pub trait AssignHandler: std::fmt::Debug + Sync {
     fn resolve(&self, site: EffectSite, ctx: &mut CallContext<'_>) -> Option<Vec<AssignBinding>>;
+
+    /// See [`EffectHandler::placement_formals()`]. Applies to call sites only.
+    fn placement_formals(&self) -> Option<Formals> {
+        None
+    }
+
+    /// See [`EffectHandler::supplied_env_arguments()`].
+    fn supplied_env_arguments(&self, _call: &RCall) -> Vec<TextRange> {
+        Vec::new()
+    }
 }
 
 /// Scope state a handler needs that the call syntax alone can't answer, backed
@@ -386,6 +449,14 @@ pub trait ScopeContext {
     /// Use live local bindings, then imports, for nested calls, so a local
     /// definition can shadow a registered value handler.
     fn resolve_callee(&mut self, call: &RCall) -> CalleeResolution;
+
+    /// Return `Ok` with `name`'s statically known value, or `Err` with the
+    /// evaluation lookups to record when no single value is known. Bindings
+    /// that were not evaluated have empty lookups.
+    ///
+    /// Return `None` if the name is not bound on every path or the current
+    /// region forbids reading values.
+    fn static_value(&self, name: &str) -> Option<Result<&StaticValue, &Lookups>>;
 }
 
 /// Whether an assign effect reads its target before writing it.
@@ -404,20 +475,24 @@ pub struct CallContext<'a> {
     scope: &'a mut dyn ScopeContext,
     /// Collected by static evaluation and left to the consumer to report, so
     /// requesting a value has no diagnostic side effect.
-    callee_imports: Vec<CalleeImport>,
+    callee_imports: LookupSet,
 }
 
 impl<'a> CallContext<'a> {
     pub fn new(scope: &'a mut dyn ScopeContext) -> Self {
         Self {
             scope,
-            callee_imports: Vec::new(),
+            callee_imports: LookupSet::default(),
         }
     }
 
     /// The imported callees static evaluation consulted, one per call site, in
     /// the order they were first consulted.
     pub fn into_callee_imports(self) -> Vec<CalleeImport> {
+        self.callee_imports.into_imports()
+    }
+
+    fn into_lookup_set(self) -> LookupSet {
         self.callee_imports
     }
 
@@ -461,22 +536,20 @@ pub struct BoundArguments {
 
 struct BoundEntry {
     matched: Option<FormalMatch>,
-    name: Option<String>,
+    is_named: bool,
     value: Option<AnyRExpression>,
 }
 
-/// One call argument as [`BoundArguments::arguments()`] reports it.
+/// A matched call argument, including whether it was supplied with a name.
 #[derive(Debug, Clone, Copy)]
 pub struct BoundArgument<'a> {
     /// The declared formal the argument matched, or `None` for an argument
     /// that belongs to `...` or matched nothing.
     pub formal: Option<&'a str>,
-    /// The name the call gives the argument (`a` in `c(a = 1)`), or `None`
-    /// for an unnamed argument. Unlike `formal`, this tells a named `...`
-    /// element from an unnamed one. String names keep their escapes
-    /// undecoded, and names other than identifiers and strings (`...`, `..1`,
-    /// `NULL`) keep their source text.
-    pub name: Option<&'a str>,
+    /// Whether the argument has a name clause (`a = ` in `c(a = 1)`), whatever
+    /// the name's spelling (`` `a` ``, `"a"`, `...`, `NULL`). Unlike `formal`,
+    /// this distinguishes named from unnamed `...` elements.
+    pub is_named: bool,
     /// The argument's value, or `None` for an empty argument (`f(x = )`).
     pub value: Option<&'a AnyRExpression>,
 }
@@ -494,7 +567,7 @@ impl BoundArguments {
                 let arg = item.ok();
                 BoundEntry {
                     matched,
-                    name: arg.as_ref().and_then(argument_name_text),
+                    is_named: arg.as_ref().is_some_and(|arg| arg.name_clause().is_some()),
                     value: arg.and_then(|arg| arg.value()),
                 }
             })
@@ -523,7 +596,7 @@ impl BoundArguments {
     pub fn arguments(&self) -> impl Iterator<Item = BoundArgument<'_>> + '_ {
         self.bound.iter().map(|entry| BoundArgument {
             formal: entry.matched.map(|matched| self.formals[matched.index]),
-            name: entry.name.as_deref(),
+            is_named: entry.is_named,
             value: entry.value.as_ref(),
         })
     }
@@ -614,18 +687,18 @@ fn argument_name(arg: &RArgument) -> Option<String> {
     }
 }
 
-/// `Some` whenever the argument has a name clause, so a named argument never
-/// passes as unnamed, including names [`argument_name()`] doesn't spell.
-fn argument_name_text(arg: &RArgument) -> Option<String> {
-    let clause = arg.name_clause()?;
-    if let Some(name) = argument_name(arg) {
-        return Some(name);
-    }
-    let text = match clause.name() {
-        Ok(name) => name.syntax().text_trimmed().to_string(),
-        Err(_) => clause.syntax().text_trimmed().to_string(),
+/// Whether some named argument of `call` matches none of `formals` exactly.
+/// R may still match it partially (`with(d, ex = body)` supplies `expr`), so
+/// the placement [`BoundArguments`] computes is incomplete. A name
+/// [`argument_name()`] can't read counts as unmatched.
+pub(crate) fn has_inexact_name(call: &RCall, formals: Formals) -> bool {
+    let Ok(args) = call.arguments() else {
+        return false;
     };
-    Some(text)
+    args.items()
+        .iter()
+        .flatten()
+        .any(|arg| arg.name_clause().is_some() && match_named(&arg, formals).is_none())
 }
 
 /// A call's resolved argument effects: for each argument in call order, the
@@ -702,6 +775,19 @@ impl EffectHandler for ArgumentsAnnotation {
                 })
                 .collect(),
         )
+    }
+
+    /// Only eager bodies run before the call returns, in a frame the scan
+    /// tracks. A lazy body (`on.exit()`, `reactive()`) inherits no values
+    /// either way.
+    fn placement_formals(&self) -> Option<Formals> {
+        let has_eager_body = self.arguments.iter().any(|argument| {
+            matches!(argument.effect, ArgumentEffect::EvalQ {
+                timing: EvalTiming::Eager,
+                ..
+            })
+        });
+        has_eager_body.then_some(self.formals)
     }
 }
 
@@ -791,6 +877,10 @@ impl EffectHandler for SourceAnnotation {
                 .collect(),
         )
     }
+
+    fn placement_formals(&self) -> Option<Formals> {
+        Some(self.formals)
+    }
 }
 
 /// Declares how an assign function (`assign()`, `delayedAssign()`) names the
@@ -806,6 +896,10 @@ pub struct AssignAnnotation {
     /// Formals that select where the binding lands. `delayedAssign()` takes two
     /// environments and only `assign.env` is one of these.
     pub target_env: Formals,
+    /// Formals that select where the value is evaluated, `eval.env` for
+    /// `delayedAssign()`. When one is supplied, the value can't read tracked
+    /// values.
+    pub value_env: Formals,
 }
 
 impl AssignHandler for AssignAnnotation {
@@ -834,6 +928,28 @@ impl AssignHandler for AssignAnnotation {
             value_expr: bound.get(self.value).map(AstPtr::new),
             target: TargetAccess::Write,
         }])
+    }
+
+    fn placement_formals(&self) -> Option<Formals> {
+        Some(self.formals)
+    }
+
+    fn supplied_env_arguments(&self, call: &RCall) -> Vec<TextRange> {
+        let Some(bound) = BoundArguments::new(call, self.formals) else {
+            return Vec::new();
+        };
+        if !self
+            .value_env
+            .iter()
+            .any(|formal| bound.get(formal).is_some())
+        {
+            return Vec::new();
+        }
+        bound
+            .get(self.value)
+            .map(|value| value.syntax().text_trimmed_range())
+            .into_iter()
+            .collect()
     }
 }
 

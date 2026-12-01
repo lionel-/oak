@@ -271,6 +271,23 @@ fn test_for_variable_is_definite() {
 }
 
 #[test]
+fn test_for_sequence_sees_binding_before_loop() {
+    let index = index(
+        "\
+p <- xs                # def 0
+for (p in f(p)) {}     # def 1 (p), bound after the sequence runs
+",
+    );
+    let file = ScopeId::from(0);
+    let map = index.use_def_map(file);
+
+    // Uses: `xs` is use 0, `f` is use 1, `p` in the sequence is use 2.
+    let bindings = map.bindings_at_use(UseId::from(2));
+    assert_eq!(bindings.definitions(), &[DefinitionId::from(0)]);
+    assert_not!(bindings.may_be_unbound());
+}
+
+#[test]
 fn test_for_body_assignment_is_conditional() {
     let index = index(
         "\

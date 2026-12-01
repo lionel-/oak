@@ -50,9 +50,10 @@ pub struct SourceResolution {
 ///   `library()`/`require()` target resolves to an installed package.
 pub trait ImportsResolver {
     /// Resolve a `source("path")` call to the target file's exported names
-    /// and transitive `library()` attachments. The path is the literal
-    /// string in the `source()` call and the resolver is responsible for
-    /// anchoring it (workspace root, calling file's directory, ...).
+    /// and transitive `library()` attachments. The path is the decoded
+    /// string found by static evaluation, whether written as a literal or
+    /// read from a binding. The resolver is responsible for anchoring it
+    /// (workspace root, calling file's directory, ...).
     /// Returns `None` when the target can't be located.
     fn resolve_source(&mut self, path: &str) -> Option<SourceResolution>;
 

@@ -623,6 +623,31 @@ fn test_stored_lazy_names_open_the_gate_but_pattern_packages_still_need_exports(
     assert!(!complete(&db));
 }
 
+#[test]
+fn test_source_path_read_from_a_binding_keeps_the_gate_open() {
+    // Unknown source paths suppress the file's unknown-name lints. Reading
+    // a known path from a binding must not trigger that suppression.
+    let mut db = TestDb::new();
+    let literal = script(&db, "proj/literal.R", "source(\"helpers.R\")\n");
+    let read = script(&db, "proj/read.R", "a <- \"helpers.R\"\nsource(a)\n");
+    let dynamic = script(&db, "proj/dynamic.R", "source(get_path())\n");
+    let helpers = script(&db, "proj/helpers.R", "x <- 1\n");
+    workspace(&mut db, vec![literal, read, dynamic, helpers], &[]);
+    let base = package(&db, "lib", "base", "");
+    base.set_export_names(&mut db, Some(vec![String::from("source")]));
+    let lib = library_root(&db, "lib");
+    lib.set_packages(&mut db).to(vec![base]);
+    let environment = resolved(&db, "proj", vec![lib]);
+    set_environments(&mut db, vec![environment], Vec::new());
+    let complete = |file: File| {
+        file.unknown_names_complete(&db, |_, _, _: &str| panic!("Unexpected NAMESPACE failure"))
+    };
+
+    assert!(complete(literal));
+    assert!(complete(read));
+    assert!(!complete(dynamic));
+}
+
 /// A package under `dir` whose `DESCRIPTION` lists `depends`, so its
 /// `Depends` are known.
 fn described_package(

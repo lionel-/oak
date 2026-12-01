@@ -2,6 +2,7 @@ use aether_syntax::AnyRExpression;
 use aether_syntax::RCall;
 use biome_rowan::AstNode;
 use biome_rowan::AstSeparatedList;
+use biome_rowan::TextRange;
 use biome_rowan::WalkEvent;
 use oak_core::syntax_ext::RIdentifierExt;
 
@@ -17,23 +18,30 @@ use crate::effects::ResolvedArgumentEffects;
 /// `.(X)` inside escapes back to evaluation, so `X` is a live sub-expression.
 /// Recognizing `.()` is specific to bquote, so it lives in this handler rather
 /// than in the shared [`ArgumentEffect`] vocabulary.
+///
+/// The holes run eagerly in `where`, the caller's frame by default, so the
+/// handler declares its formals for placement checks and reports an `expr`
+/// evaluated in a supplied `where` (see [`EffectHandler`]).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BquoteHandler;
+
+const FORMALS: Formals = &["expr", "where", "splice"];
 
 impl EffectHandler for BquoteHandler {
     type Output = ResolvedArgumentEffects;
 
     fn resolve(&self, call: &RCall, ctx: &mut CallContext<'_>) -> Option<ResolvedArgumentEffects> {
-        let formals: Formals = &["expr", "where", "splice"];
-        let Some(bound) = BoundArguments::new(call, formals) else {
+        let Some(bound) = BoundArguments::new(call, FORMALS) else {
             return Some(inert_argument_effects(call));
         };
 
-        // `..()` only splices under `splice = TRUE`.
-        let splice = bound
-            .get("splice")
-            .and_then(|value| ctx.resolve_static_bool(value))
-            .unwrap_or(false);
+        // `..()` only splices under `splice = TRUE`. A flag that isn't a
+        // static logical may be `TRUE`, so its `..()` holes count as
+        // evaluated, and writes inside them as possible writes.
+        let splice = match bound.get("splice") {
+            None => false,
+            Some(value) => ctx.resolve_static_bool(value).unwrap_or(true),
+        };
 
         Some(
             bound
@@ -50,6 +58,24 @@ impl EffectHandler for BquoteHandler {
                 })
                 .collect(),
         )
+    }
+
+    fn placement_formals(&self) -> Option<Formals> {
+        Some(FORMALS)
+    }
+
+    fn supplied_env_arguments(&self, call: &RCall) -> Vec<TextRange> {
+        let Some(bound) = BoundArguments::new(call, FORMALS) else {
+            return Vec::new();
+        };
+        if bound.get("where").is_none() {
+            return Vec::new();
+        }
+        bound
+            .get("expr")
+            .map(|expr| expr.syntax().text_trimmed_range())
+            .into_iter()
+            .collect()
     }
 }
 

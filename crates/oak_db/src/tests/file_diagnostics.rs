@@ -15,6 +15,7 @@ use crate::tests::test_db::set_library_roots;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
 use crate::DbInputs;
+use crate::DiagnosticKind;
 use crate::File;
 use crate::FileRevision;
 use crate::Package;
@@ -930,6 +931,57 @@ fn test_diagnostic_inherited_shadow_for_a_value_callee_that_failed_to_evaluate()
         helpers_source,
         helpers.diagnostics(&db)
     ));
+}
+
+#[test]
+fn test_diagnostic_inherited_shadow_for_a_value_callee_read_through_a_binding() {
+    // Preserve the failed evaluation's lookup through the alias so
+    // `source(q)` reports the same ambiguity as `source(c(path))`.
+    let mut db = TestDb::new();
+    let root = workspace_root(&db, "w");
+    let main = new_file(
+        &db,
+        "w/main.R",
+        "c <- function(...) \"other.R\"\nsource(\"helpers.R\")\n",
+    );
+    let helpers_source = "p <- c(path)\nq <- p\nsource(q)\n";
+    let helpers = new_file(&db, "w/helpers.R", helpers_source);
+    root.set_scripts(&mut db).to(vec![main, helpers]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+
+    insta::assert_snapshot!(render(
+        "w/helpers.R",
+        helpers_source,
+        helpers.diagnostics(&db)
+    ));
+}
+
+#[test]
+fn test_diagnostic_no_inherited_shadow_for_an_unread_binding() {
+    // No effect reads `p`, so its callee lookup must not produce a diagnostic.
+    let mut db = TestDb::new();
+    let root = workspace_root(&db, "w");
+    let main = new_file(
+        &db,
+        "w/main.R",
+        "c <- function(...) \"other.R\"\nsource(\"helpers.R\")\n",
+    );
+    let helpers = new_file(&db, "w/helpers.R", "p <- c(\"more.R\")\n");
+    root.set_scripts(&mut db).to(vec![main, helpers]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+
+    assert_eq!(helpers.diagnostics(&db), &Vec::new());
+}
+
+#[test]
+fn test_diagnostic_source_cycle_through_a_path_read_from_a_binding() {
+    let mut db = TestDb::new();
+    let (a, b) = cyclic_pair(&mut db, "p <- \"b.R\"\nsource(p)\n", "source(\"a.R\")\n");
+    for file in [a, b] {
+        let diagnostics = file.diagnostics(&db);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].kind(), DiagnosticKind::SourceCycle);
+    }
 }
 
 #[test]

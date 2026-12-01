@@ -180,6 +180,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             },
 
             AnyRExpression::RForStatement(stmt) => {
+                // The sequence is evaluated before the for variable is bound,
+                // so a use there reaches an earlier binding of that name, as
+                // in `for (p in source(p))`.
+                if let Ok(sequence) = stmt.sequence() {
+                    self.walk_expression(&sequence);
+                }
+
                 // The for variable is always bound (R sets it to NULL for
                 // empty sequences), so its binding is recorded before the
                 // snapshot. Assignments inside the body are conditional
@@ -193,10 +200,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                             variable.syntax().text_trimmed_range(),
                         );
                     }
-                }
-
-                if let Ok(sequence) = stmt.sequence() {
-                    self.walk_expression(&sequence);
                 }
 
                 self.walk_loop_body(stmt.body().ok(), true);
@@ -347,6 +350,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // calls such as `library()` inside a default's `on.exit()` body have
         // no recorded semantic decision for the walk to consume.
         self.scan_deferred_bodies(watermark);
+        self.end_scan();
 
         if let Some(params) = &params {
             self.walk_parameters(params);
@@ -777,6 +781,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 let watermark = self.scan.deferred_bodies.len();
                 self.scan_expression(value);
                 self.scan_deferred_bodies(watermark);
+                self.end_scan();
                 self.walk_expression(value);
 
                 // Discard attaches made in the lazy context.

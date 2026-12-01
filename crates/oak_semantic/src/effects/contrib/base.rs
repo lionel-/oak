@@ -70,22 +70,48 @@ pub(crate) static ENTRIES: &[Entry] = &[
         function: "loadNamespace",
         handlers: FunctionHandlers::with_domains(&LOAD_NAMESPACE_DOMAINS),
     },
-    // base source
-    source!("source", ["file", "local"], "file"),
+    // base source. The full signature lets a call that names an option
+    // (`source(p, echo = TRUE)`) pass the exact-name placement check (see
+    // `EffectHandler::placement_formals()`).
+    source!(
+        "source",
+        [
+            "file",
+            "local",
+            "echo",
+            "print.eval",
+            "exprs",
+            "spaced",
+            "verbose",
+            "prompt.echo",
+            "max.deparse.length",
+            "width.cutoff",
+            "deparseCtrl",
+            "chdir",
+            "catch.aborts",
+            "encoding",
+            "continue.echo",
+            "skip.echo",
+            "keep.source",
+        ],
+        "file"
+    ),
     // base assign
     assign!(
         "assign",
         ["x", "value", "pos", "envir", "inherits", "immediate"],
         "x",
         "value",
-        ["pos", "envir"]
+        ["pos", "envir"],
+        []
     ),
     assign!(
         "delayedAssign",
         ["x", "value", "eval.env", "assign.env"],
         "x",
         "value",
-        ["assign.env"]
+        ["assign.env"],
+        ["eval.env"]
     ),
     Entry {
         function: "c",

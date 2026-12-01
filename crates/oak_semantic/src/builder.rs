@@ -20,35 +20,47 @@
 //!   reached yet. That ancestor lookup is what the walk records as an enclosing
 //!   snapshot.
 //!
-//! So there are two flow states, on purpose. The scan's flow state tracks only
+//! So there are two flow states, on purpose. The scan's flow state tracks
 //! eager bindings and is allowed to stay coarse: at an `if` join it only keeps
-//! the names consistently bound on every path. The walk builds the precise
-//! structures, such as the use-def map, where conditionality is recorded as
-//! `may_be_unbound`.
+//! the names consistently bound on every path. It also tracks the exact value
+//! a binding holds when static evaluation finds one, so effects such as
+//! `source(p)` can read it. Values are kept only where the scan knows the
+//! frame and order of evaluation, and any write the scan can't place ends the
+//! values it may overwrite. The walk builds the precise structures, such as
+//! the use-def map, where conditionality is recorded as `may_be_unbound`.
 
 use std::iter;
 use std::sync::Arc;
 
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRForVariable;
+use aether_syntax::AnyRSelector;
 use aether_syntax::AnyRValue;
 use aether_syntax::RBinaryExpression;
+use aether_syntax::RCall;
+use aether_syntax::RIdentifier;
 use aether_syntax::RRoot;
 use aether_syntax::RSyntaxKind;
+use aether_syntax::RSyntaxNode;
 use biome_rowan::AstNode;
+use biome_rowan::AstSeparatedList;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+use oak_core::string::decode_string;
 use oak_core::syntax_ext::RIdentifierExt;
 use oak_index_vec::Idx;
 use oak_index_vec::IndexVec;
 use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
 use scan::BindingSites;
 use scan::BodyScan;
 use scan::CallResolution;
 use scan::DeferredBody;
 use scan::FlowAttaches;
 use scan::FlowState;
+use scan::NameSet;
 use scan::OpenScope;
+use scan::ValueTrust;
 use smallvec::SmallVec;
 
 use crate::resolver::ImportsResolver;
@@ -90,9 +102,11 @@ pub fn build_index(root: &RRoot, resolver: impl ImportsResolver) -> SemanticInde
     let range = root.syntax().text_trimmed_range();
 
     let mut builder = SemanticIndexBuilder::new(range, resolver);
+    builder.scan.super_targets = super_assignment_targets(root.syntax());
     builder.begin_scan();
     builder.scan_statement_list(&root.statements());
     builder.scan_deferred_bodies(0);
+    builder.end_scan();
     builder.walk_statement_list(&root.statements());
     builder.finish()
 }
@@ -111,6 +125,10 @@ struct SemanticIndexBuilder<R: ImportsResolver> {
     // consulted as soon as their handlers finish, and the walk records the
     // callees of the attach and source calls it emits. Sorted on `finish()`.
     callee_dependencies: Vec<CalleeDependency>,
+    // Several effects can read one binding's lookups. Deduplicate their
+    // `CalleeUsage::Value` dependencies by call range, but keep effect
+    // dependencies at the same range separate.
+    value_lookup_ranges: FxHashSet<TextRange>,
     scan: ScanState,
     walk: WalkState,
 }
@@ -123,7 +141,9 @@ struct SemanticIndexBuilder<R: ImportsResolver> {
 /// - An eager callee is shadowed only by bindings that already ran.
 ///   `bound_so_far` reflects this view. It rewinds at branch joins and is
 ///   reseeded for each scan unit. Forward bindings (defined later) and
-///   deferred bindings (`on.exit()`, `<<-`) don't enter `bound_so_far`.
+///   deferred bindings (`on.exit()`) don't enter `bound_so_far`. A `<<-`
+///   target enters it as possibly bound, which is enough to make a callee
+///   of that name uncertain but never shadows it.
 /// - A lazy body runs after its scope has finished and resolves symbols
 ///   in the whole scope. `bound_anywhere` reflects this view.
 ///
@@ -138,6 +158,23 @@ struct ScanState {
     has_dynamic_source: bool,
     bound_anywhere: IndexVec<ScopeId, BindingSites>,
     bound_so_far: FlowState,
+    // Nested regions can restrict value reads and writes, never enable
+    // ones their enclosing region forbids. The file, function bodies and
+    // `Nested + Lazy` bodies start with `ValueTrust::FULL`. A `Current +
+    // Lazy` body (`on_load()`) starts with the trust of its call site.
+    trust: ValueTrust,
+    // Possible writes in each active region, innermost last. After restoring
+    // the outer state, `leave_region()` invalidates the names the region may
+    // have overwritten.
+    write_summaries: Vec<NameSet>,
+    // A closure can execute `<<-` before a read even if defined later in the
+    // file. Collect its targets before scanning and withhold their values
+    // file-wide.
+    super_targets: NameSet,
+    // An unknown write after a lazy body's definition may run before the
+    // body does. `begin_scan()` inherits this flag from every ancestor's
+    // completed scan, not just from the definition-site snapshot.
+    unknown_write_frames: FxHashSet<ScopeId>,
     // Scopes the scan has entered that are not yet allocated in the arena,
     // innermost last.
     open_scopes: Vec<OpenScope>,
@@ -251,6 +288,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             current_scope: file_scope,
             diagnostics: Vec::new(),
             callee_dependencies: Vec::new(),
+            value_lookup_ranges: FxHashSet::default(),
             resolver,
             scan: ScanState {
                 has_dynamic_attach: false,
@@ -259,6 +297,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 call_resolutions: FxHashMap::default(),
                 super_binding_packages: FxHashMap::default(),
                 bound_so_far: FlowState::default(),
+                trust: ValueTrust::FULL,
+                write_summaries: Vec::new(),
+                super_targets: NameSet::default(),
+                unknown_write_frames: FxHashSet::default(),
                 body_scans: FxHashMap::default(),
                 attached_so_far: FlowAttaches::default(),
                 attach_effect_ends: FxHashMap::default(),
@@ -475,6 +517,138 @@ fn assignment_name(target: &AnyRExpression) -> Option<(String, TextRange)> {
         },
         _ => None,
     }
+}
+
+/// Find the binding an assignment target modifies: the name itself for a
+/// plain target, and the root for a complex one, such as `x` in `x$a` or
+/// `names(x)[1]`. R evaluates `names(x) <- v` as
+/// `` x <- `names<-`(x, value = v) ``, so a replacement call modifies the
+/// root of its first argument.
+///
+/// Decode string targets as R does. Return `None` if no root can be found
+/// or if it cannot be decoded. Backtick names with escapes are undecodable
+/// here because `name_text()` strips their delimiters but does not decode
+/// their escapes.
+fn assignment_root(target: &AnyRExpression) -> Option<String> {
+    match target {
+        AnyRExpression::RSubset(subset) => assignment_root(&subset.function().ok()?),
+        AnyRExpression::RSubset2(subset) => assignment_root(&subset.function().ok()?),
+        AnyRExpression::RExtractExpression(extract) => assignment_root(&extract.left().ok()?),
+        AnyRExpression::RCall(call) => assignment_root(&first_argument(call)?),
+        AnyRExpression::RIdentifier(ident) => {
+            let name = ident.name_text();
+            (!name.contains('\\')).then_some(name)
+        },
+        AnyRExpression::AnyRValue(AnyRValue::RStringValue(s)) => {
+            decode_string(s.value().ok()?.text_trimmed())
+        },
+        _ => None,
+    }
+}
+
+/// Collect file-wide value vetoes for `<<-` and `->>`, in operator form or
+/// as a direct call to `` `<<-` ``, reducing complex targets to their roots
+/// (`x` in `x$a <<- v`). If a target has no root or cannot be decoded, veto
+/// every name (see [`assignment_root()`]).
+fn super_assignment_targets(root: &RSyntaxNode) -> NameSet {
+    let mut targets = NameSet::default();
+    for node in root.descendants() {
+        let target = if let Some(bin) = RBinaryExpression::cast_ref(&node) {
+            if !is_super_assignment(&bin) {
+                continue;
+            }
+            let target = if is_right_assignment(&bin) {
+                bin.right()
+            } else {
+                bin.left()
+            };
+            target.ok()
+        } else if let Some(call) = RCall::cast_ref(&node) {
+            if assignment_call_operator(&call) != Some(AssignmentOperator::Super) {
+                continue;
+            }
+            first_argument(&call)
+        } else {
+            continue;
+        };
+        match target.as_ref().and_then(assignment_root) {
+            Some(name) => targets.insert(&name),
+            None => targets.insert_all(),
+        }
+    }
+    targets
+}
+
+/// The assignment operator `call` calls directly, by name, string or
+/// namespace, as in `` `<<-`(x, v) ``, which R evaluates as `x <<- v`.
+/// Return `None` for any other callee.
+fn assignment_call_operator(call: &RCall) -> Option<AssignmentOperator> {
+    match call.function().ok()? {
+        AnyRExpression::RIdentifier(ident) => AssignmentOperator::from_identifier(&ident),
+        AnyRExpression::AnyRValue(AnyRValue::RStringValue(s)) => {
+            AssignmentOperator::from_name(&decode_string(s.value().ok()?.text_trimmed())?)
+        },
+        AnyRExpression::RNamespaceExpression(ns_expr) => match ns_expr.right().ok()? {
+            AnyRSelector::RIdentifier(ident) => AssignmentOperator::from_identifier(&ident),
+            AnyRSelector::RStringValue(s) => {
+                AssignmentOperator::from_name(&s.inner_string_text().ok()?)
+            },
+            AnyRSelector::RDots(_) |
+            AnyRSelector::RDotDotI(_) |
+            AnyRSelector::RBogusSelector(_) => None,
+        },
+        _ => None,
+    }
+}
+
+/// An assignment operator called directly as a function.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AssignmentOperator {
+    /// `<-` or `=`.
+    Local,
+    /// `<<-`.
+    Super,
+}
+
+impl AssignmentOperator {
+    fn from_name(name: &str) -> Option<AssignmentOperator> {
+        match name {
+            "<-" | "=" => Some(AssignmentOperator::Local),
+            "<<-" => Some(AssignmentOperator::Super),
+            _ => None,
+        }
+    }
+
+    /// Match the identifier's text without the backticks that quote it, as
+    /// [`RIdentifierExt::name_text()`] does, without allocating.
+    fn from_identifier(ident: &RIdentifier) -> Option<AssignmentOperator> {
+        let token = ident.name_token().ok()?;
+        let text = token.text_trimmed();
+        let name = text
+            .strip_prefix('`')
+            .and_then(|text| text.strip_suffix('`'))
+            .unwrap_or(text);
+        AssignmentOperator::from_name(name)
+    }
+}
+
+/// The value of a call's first argument, which a replacement function or a
+/// direct call to an assignment operator treats as its target.
+fn first_argument(call: &RCall) -> Option<AnyRExpression> {
+    call.arguments().ok()?.items().iter().next()?.ok()?.value()
+}
+
+/// The expression inside any number of parentheses, which R evaluates as
+/// the expression itself. A parenthesized expression without a body is
+/// returned as is.
+fn strip_parentheses(mut expr: AnyRExpression) -> AnyRExpression {
+    while let AnyRExpression::RParenthesizedExpression(paren) = &expr {
+        let Ok(body) = paren.body() else {
+            break;
+        };
+        expr = body;
+    }
+    expr
 }
 
 fn for_variable_name(variable: &AnyRForVariable) -> Option<String> {

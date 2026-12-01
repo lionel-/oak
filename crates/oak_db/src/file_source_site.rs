@@ -33,7 +33,8 @@ impl SourceSite {
         self.target
     }
 
-    /// The sourced path as written in the `source()` call.
+    /// The sourced path: the decoded string found by static evaluation,
+    /// whether written as a literal or read from a binding.
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -52,8 +53,9 @@ impl File {
     /// The `source()` calls written in this file, each naming an immediate
     /// target. A file sourced by a file this one sources gets no entry.
     ///
-    /// A call that didn't resolve is kept anyway, so a consumer can report the
-    /// path the user wrote.
+    /// A call whose path is known but has no matching file is kept so a
+    /// consumer can report the path. This is the decoded string found by
+    /// static evaluation, whether written as a literal or read from a binding.
     ///
     /// No `cycle_result`: `semantic_index` construction does not call this query.
     #[salsa::tracked(returns(ref))]
