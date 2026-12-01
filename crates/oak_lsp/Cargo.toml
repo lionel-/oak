@@ -55,5 +55,16 @@ uuid.workspace = true
 
 [dev-dependencies]
 assert_matches.workspace = true
+criterion.workspace = true
+oak_core.workspace = true
 oak_package_metadata = { workspace = true, features = ["testing"] }
 stdext = { workspace = true, features = ["testing"] }
+walkdir.workspace = true
+
+# The harness the benchmark drives is behind `testing`. Requiring the feature
+# here rather than enabling it through a dev-dependency on `oak_lsp` keeps the
+# featureless `--all-targets` build free of `testing`.
+[[bench]]
+name = "diagnostics"
+harness = false
+required-features = ["testing"]

@@ -41,6 +41,14 @@ just check-crate-graph
 
 The nightly toolchain is needed for formatting because `.rustfmt.toml` uses nightly-only options.
 
+### Running Benchmarks
+
+```sh
+just bench
+```
+
+See the `bench*` recipes in the `justfile` for comparing against baselines and for how fixtures are populated. Populating the fixtures needs the network, and the benchmark needs R on the `PATH` to read the default search path.
+
 ### VS Code extension
 
 The VS Code extension in `editors/code/` is a development build for trying Oak, not a published extension. It runs only in trusted workspaces. Set `oak.executablePath` to override the bundled server; development builds without a bundle search `PATH`. The extension is written in TypeScript and bundled with esbuild.

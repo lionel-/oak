@@ -28,6 +28,7 @@ biome_text_size = { git = "https://github.com/biomejs/biome", rev = "8c43bc0b620
 camino = "1.1"
 clap = { version = "4.6", features = ["derive"] }
 compact_str = "0.10"
+criterion = { version = "0.8.0", default-features = false, features = ["cargo_bench_support"] }
 crossbeam = { version = "0.8.4", features = ["crossbeam-channel"] }
 dissimilar = "1.0.9"
 ego-tree = "0.11.0"
