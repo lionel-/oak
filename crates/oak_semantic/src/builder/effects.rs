@@ -61,7 +61,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.scan.has_dynamic_source |= dynamic_source;
 
         let attach = attach.and_then(|target| match target {
-            AttachTarget::Known(name) => Some(name),
+            AttachTarget::Static(name) => Some(name),
             AttachTarget::Dynamic(fallback) => {
                 self.scan.has_dynamic_attach = true;
                 fallback

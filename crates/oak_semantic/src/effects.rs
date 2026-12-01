@@ -79,7 +79,7 @@ pub struct Effects {
 /// its quoted fallback for an unknown `character.only` flag; an absence
 /// check cannot rely on that fallback.
 pub enum AttachTarget {
-    Known(String),
+    Static(String),
     Dynamic(Option<String>),
 }
 

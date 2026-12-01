@@ -67,6 +67,6 @@ impl EffectHandler for LibraryHandler {
                 )))
             },
         };
-        Some(name.map_or(AttachTarget::Dynamic(None), AttachTarget::Known))
+        Some(name.map_or(AttachTarget::Dynamic(None), AttachTarget::Static))
     }
 }
