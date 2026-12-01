@@ -20,7 +20,7 @@ Oak's repository holds the server code shared with Ark: the LSP core (`oak_lsp`)
 
 ### Broad `oak_db` accessors
 
-`File::syntax_tree()` exposes the whole parse tree. The `accessor_callers` snapshot in `crates/oak/tests/integration/tidy.rs` records its non-test callers in Oak's crates. For each new caller, check whether a narrow `oak_db` query answers its question instead. If none does, ask the human before accepting the snapshot. Keep syntax nodes request-local, as the accessor's documentation requires. In `oak_completion`, only recognition may read the tree. Code that builds items reads the `CompletionContext` and the database.
+`File::syntax_tree()` exposes the whole parse tree. The `accessor_callers` snapshot in `crates/oak_db/src/tests/tidy.rs` records its non-test callers in every workspace crate. For each new caller, check whether a narrow `oak_db` query answers its question instead. If none does, ask the human before accepting the snapshot. Keep syntax nodes request-local, as the accessor's documentation requires. In `oak_completion`, only recognition may read the tree. Code that builds items reads the `CompletionContext` and the database.
 
 ## Common Development Commands
 
