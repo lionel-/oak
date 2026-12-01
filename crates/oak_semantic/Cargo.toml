@@ -7,7 +7,7 @@ Also includes the Library cache.
 """
 
 authors.workspace = true
-edition.workspace = true
+edition = "2021"
 license.workspace = true
 rust-version.workspace = true
 

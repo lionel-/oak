@@ -6,7 +6,7 @@ IDE features for R: goto-definition, completions, hover, etc.
 """
 
 authors.workspace = true
-edition.workspace = true
+edition = "2021"
 license.workspace = true
 rust-version.workspace = true
 

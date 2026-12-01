@@ -6,7 +6,7 @@ Useful extensions to the Rust standard library.
 """
 
 authors.workspace = true
-edition.workspace = true
+edition = "2021"
 license.workspace = true
 rust-version.workspace = true
 

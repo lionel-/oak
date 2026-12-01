@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "editors/zed"]
+# `crates/ark` has no manifest. It holds sources from Ark's LSP that are not
+# built here.
+exclude = ["crates/ark"]
 
 [workspace.package]
 edition = "2024"
@@ -14,12 +17,67 @@ result_large_err = "allow"
 too_many_arguments = "allow"
 
 [workspace.dependencies]
+aether_lsp_utils = { path = "crates/aether_lsp_utils" }
+aether_parser = { git = "https://github.com/posit-dev/air", package = "air_r_parser", rev = "9b7627a0e05511a9052ea569e88cf8192474b85f" }
+aether_path = { path = "crates/aether_path" }
+aether_syntax = { git = "https://github.com/posit-dev/air", package = "air_r_syntax", rev = "9b7627a0e05511a9052ea569e88cf8192474b85f" }
+annotate-snippets = "0.12.16"
 anyhow = "1.0.102"
+assert_matches = "1.5.0"
+biome_line_index = { git = "https://github.com/biomejs/biome", rev = "8c43bc0b620e0db4ec841ae20756acedcead9599" }
+biome_rowan = { git = "https://github.com/biomejs/biome", rev = "8c43bc0b620e0db4ec841ae20756acedcead9599" }
+biome_text_size = { git = "https://github.com/biomejs/biome", rev = "8c43bc0b620e0db4ec841ae20756acedcead9599" }
+camino = "1.1"
 clap = { version = "4.6", features = ["derive"] }
+compact_str = "0.10"
+dissimilar = "1.0.9"
 env_logger = "0.11.10"
+etcetera = "0.11.0"
+filetime = "0.2.23"
+flate2 = "1.1.9"
+hex = "0.4.3"
+ignore = "0.4.23"
+indexmap = "2.14.0"
+insta = "1.47.2"
+itertools = "0.15.0"
+libc = "0.2.186"
 log = "0.4.29"
+memchr = "2.7.4"
+mutatis = { version = "0.5.4", features = ["check"] }
+oak_cache = { path = "crates/oak_cache" }
+oak_core = { path = "crates/oak_core" }
+oak_db = { path = "crates/oak_db" }
+oak_ide = { path = "crates/oak_ide" }
+oak_index_vec = { path = "crates/oak_index_vec" }
+oak_package_metadata = { path = "crates/oak_package_metadata" }
+oak_r_process = { path = "crates/oak_r_process" }
+oak_scan = { path = "crates/oak_scan" }
+oak_semantic = { path = "crates/oak_semantic" }
+oak_source = { path = "crates/oak_source" }
+oak_srcref = { path = "crates/oak_srcref" }
+oak_tidy = { path = "crates/oak_tidy" }
+percent-encoding = "2.3.2"
+proc-macro2 = "1.0.106"
+quote = "1.0.45"
+rand = "0.10"
+regex = "1.12.3"
+rustc-hash = "2.1.2"
+salsa = { version = "0.28.0", features = ["compact_str"] }
+salsa-macros = "0.28.0"
+serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
-stdext = { git = "https://github.com/posit-dev/ark", rev = "70885c73e80360b55b96cbcc4657cfa2263e6654" }
+sha2 = "0.11.0"
+smallvec = "1.15.1"
+stacker = "0.1.21"
+stdext = { path = "crates/stdext" }
+syn = { version = "3.0.4", features = ["full"] }
+tar = "0.4.45"
+tempfile = "3.27.0"
 tokio = { version = "1.52.1", features = ["full"] }
 tower-lsp-server = "0.23.0"
+ureq = "3.3.0"
+url = "2.5.8"
+walkdir = "2"
+windows-sys = "0.61.2"
 zed_extension_api = "0.7.0"
+zstd = "0.14"

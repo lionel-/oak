@@ -6,7 +6,7 @@ Database trait for cross-file queries. Foundation for Salsa integration.
 """
 
 authors.workspace = true
-edition.workspace = true
+edition = "2021"
 license.workspace = true
 rust-version.workspace = true
 

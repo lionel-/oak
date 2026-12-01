@@ -3,7 +3,7 @@ name = "aether_path"
 version = "0.1.0"
 description = "Tagged identity types for files (filesystem paths and non-`file:` URIs)."
 authors.workspace = true
-edition.workspace = true
+edition = "2021"
 rust-version.workspace = true
 license.workspace = true
 
