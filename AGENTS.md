@@ -10,26 +10,13 @@ The `oak` binary serves LSP over stdio (`oak language-server`) and logs to stder
 
 ## Relationship with Ark
 
-Most of Oak's server code is intended to live in Ark's repository. Oak depends on Ark crates by pinned git revision.
+Oak's repository holds the server code shared with Ark: the LSP core (`oak_lsp`), the engines (`oak_ide`, `legacy_ide`), the analysis crates and their support crates. Ark depends on these crates by git revision. Oak depends on nothing in Ark.
 
-- **Placement.** A crate Ark depends on lives in Ark's repository. A new crate that only Oak uses lives here. When Oak needs something from shared code, the change goes into Ark and Oak picks it up by bumping the pinned revision.
+- **Placement.** Shared code lives here, and Ark picks up a change by moving its Oak revision. Code that needs the R session stays in Ark.
 
 - **No R.** Oak never depends on a crate that talks to R: `ark`, `harp` or `libr`, directly or through another crate, with any feature.
 
-- **No second server core.** The stub's service is to be replaced by the shared core from Ark's `oak_lsp` crate. Don't add request handling or server infrastructure to it.
-
-### Building against a local Ark checkout
-
-To build against Ark changes that aren't pushed yet:
-
-```sh
-just patch-ark ../ark      # writes an untracked `.cargo/config.toml`
-just unpatch-ark           # removes it and restores the pinned sources
-```
-
-The patch lists every Ark crate Oak uses, directly or through another crate. Patched Ark crates depend on other Ark crates by path. If one of those dependencies is missing from the patch, Cargo also fetches it from git, creating a second copy whose types don't match the local copy. Rerun `just patch-ark` after adding an Ark dependency.
-
-While the patch is in place, `Cargo.lock` records the patched crates as local path dependencies. Don't commit `Cargo.lock` while the patch is in place. CI builds with `--locked` and fails on such a lockfile.
+- **No second server core.** The stub's service is to be replaced by the shared core in `oak_lsp`. Don't add request handling or server infrastructure to it.
 
 ### Broad `oak_db` accessors
 

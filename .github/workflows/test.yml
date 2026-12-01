@@ -35,8 +35,6 @@ jobs:
         with:
           tool: cargo-nextest
 
-      # A `Cargo.lock` resolved under `just patch-ark` uses path sources for Ark's
-      # crates. CI has no local patch, so `--locked` fails instead of updating it.
       - name: Build
         run: cargo build --locked
 
