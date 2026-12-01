@@ -1939,8 +1939,9 @@ where
 }
 
 /// Warn and drop `event` if no sender is registered or its receiver is closed.
-/// Callers can run without an auxiliary loop, as unit tests that call handlers
-/// directly do.
+/// Only test events go through here: logs and panic reports have their own
+/// senders, and diagnostics go through a session's [`DiagnosticsPublisher`].
+#[cfg(any(test, feature = "testing"))]
 fn send_auxiliary(event: AuxiliaryEvent) {
     let sent = with_auxiliary_tx(|auxiliary_event_tx| auxiliary_event_tx.send(event));
 
