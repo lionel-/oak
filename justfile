@@ -69,6 +69,8 @@ bench-fixtures:
 
 clippy:
   cargo clippy --workspace --all-targets --all-features -- -D warnings
+  # `testing` can hide problems in the plain build.
+  cargo clippy --workspace --all-targets -- -D warnings
 
 # Reformat source files. `.rustfmt.toml` uses nightly-only options.
 format:

@@ -58,6 +58,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
+      # `testing` exposes test-only code that can hide problems in the plain
+      # build, such as an import that only the feature-gated code uses.
+      - name: Clippy without features
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
   fuzz:
     name: Fuzz
     uses: ./.github/workflows/test-fuzz.yml
