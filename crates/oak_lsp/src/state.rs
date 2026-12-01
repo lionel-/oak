@@ -186,7 +186,14 @@ impl WorldState {
     /// The scopes are not oak inputs, so [`Self::bump_revision()`] schedules a
     /// diagnostics refresh in the main loop and cancels background readers
     /// holding snapshots of the previous scopes.
+    ///
+    /// Unchanged scopes leave the revision alone. Hosts send the scopes after
+    /// every top-level evaluation, and most leave them unchanged; a bump would
+    /// cancel running analysis and index warmup for nothing.
     pub fn set_session_scopes(&mut self, scopes: Vec<Vec<String>>) {
+        if self.session_scopes == scopes {
+            return;
+        }
         self.session_scopes = scopes;
         self.bump_revision();
     }

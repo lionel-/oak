@@ -89,3 +89,16 @@ fn test_set_session_scopes_advances_revision() {
     assert_ne!(before, after);
     assert_eq!(state.session_scopes(), [vec!["foo".to_string()]]);
 }
+
+/// Hosts resend the scopes after every top-level evaluation. Unchanged scopes
+/// must not advance the revision, which would cancel running analysis.
+#[test]
+fn test_set_session_scopes_skips_unchanged_scopes() {
+    let mut state = WorldState::default();
+    state.set_session_scopes(vec![vec!["foo".to_string()]]);
+    let before = state.revision();
+
+    state.set_session_scopes(vec![vec!["foo".to_string()]]);
+
+    assert_eq!(state.revision(), before);
+}
