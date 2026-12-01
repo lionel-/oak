@@ -34,7 +34,10 @@ impl OpenFile {
         self.file.source_text(db)
     }
 
-    pub(crate) fn version(&self) -> Option<i32> {
+    /// The version of the last `didOpen` or `didChange` the client sent for
+    /// this buffer, which hosts compare with a request's document version to
+    /// decline requests made against older text.
+    pub fn version(&self) -> Option<i32> {
         self.version
     }
 
