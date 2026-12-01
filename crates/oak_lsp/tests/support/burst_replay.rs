@@ -15,7 +15,8 @@
 //! Assertions accept any background completion order but require the final
 //! diagnostics, navigation answers, and publications.
 //!
-//! Used by the `burst` case of the diagnostics benchmark.
+//! Shared by the `burst` integration test and the `burst` case of the
+//! diagnostics benchmark.
 
 use std::collections::HashMap;
 use std::collections::VecDeque;

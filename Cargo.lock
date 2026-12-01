@@ -1834,6 +1834,7 @@ dependencies = [
  "futures",
  "ignore",
  "legacy_ide",
+ "libc",
  "log",
  "oak_cache",
  "oak_core",

@@ -94,7 +94,7 @@ use tower_lsp_server::ls_types::Diagnostic;
 use tower_lsp_server::ls_types::DiagnosticSeverity;
 use walkdir::WalkDir;
 
-#[path = "support/burst_replay.rs"]
+#[path = "../tests/support/burst_replay.rs"]
 mod burst_replay;
 
 /// dplyr v1.1.4. Cloned by tag and checked against this SHA, so the corpus
