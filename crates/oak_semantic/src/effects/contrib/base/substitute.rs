@@ -33,7 +33,7 @@ impl EffectHandler for SubstituteHandler {
         };
         let expr_pos = bound
             .arguments()
-            .position(|(formal, _)| formal == Some("expr"))?;
+            .position(|argument| argument.formal == Some("expr"))?;
 
         // Only the default `env`, the current frame, is one we can query. Any
         // explicit `env` names a frame we can't see into, so we bail to a plain

@@ -16,7 +16,6 @@ use oak_semantic::effects::DirWalk;
 use oak_semantic::effects::ScopeContext;
 use oak_semantic::effects::SourceAnnotation;
 use oak_semantic::effects::SourceTarget;
-use oak_semantic::effects::StaticValue;
 use oak_semantic::semantic_index::AmbiguityReason;
 use oak_semantic::semantic_index::AttachRegion;
 use oak_semantic::semantic_index::CalleeUsage;
@@ -31,6 +30,7 @@ use oak_semantic::semantic_index::SemanticDiagnostic;
 use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::semantic_index::SymbolFlags;
 use oak_semantic::semantic_index::UseId;
+use oak_semantic::value::Value;
 use oak_semantic::EffectsHandlers;
 use oak_semantic::FunctionHandlers;
 use oak_semantic::ImportsResolver;
@@ -855,13 +855,11 @@ fn test_source_call_repeated_named_argument_ignored() {
 }
 
 #[test]
-fn test_source_call_c_repeated_element_names_are_elements() {
-    // Names that match no formal go to `...`, where they may repeat.
+fn test_source_call_c_repeated_element_names_ignored() {
+    // Names that match no formal go to `...`, where they may repeat. The
+    // result carries names, which static values don't represent.
     let index = index_with_base("source(c(a = \"helpers.R\", a = NULL))");
-    assert_eq!(semantic_call_kinds(&index), [&SemanticCallKind::Source {
-        path: "helpers.R".into(),
-        resolved: None,
-    }]);
+    assert_eq!(semantic_call_kinds(&index), Vec::<&SemanticCallKind>::new());
 }
 
 #[test]
@@ -911,12 +909,11 @@ fn test_source_call_c_options_named_by_strings_are_options() {
 }
 
 #[test]
-fn test_source_call_c_named_element_is_an_element() {
+fn test_source_call_c_named_element_ignored() {
+    // R returns `"helpers.R"` with a `names` attribute, which static values
+    // don't represent.
     let index = index_with_base("source(c(file = \"helpers.R\"))");
-    assert_eq!(semantic_call_kinds(&index), [&SemanticCallKind::Source {
-        path: "helpers.R".into(),
-        resolved: None,
-    }]);
+    assert_eq!(semantic_call_kinds(&index), Vec::<&SemanticCallKind>::new());
 }
 
 #[test]
@@ -1087,10 +1084,7 @@ fn test_static_value_with_explicit_scope_context() {
     let mut ctx = CallContext::new(&mut scope);
     assert_eq!(
         ctx.resolve_static_value(&expr),
-        Some(StaticValue::Character(vec![
-            "a".to_string(),
-            "b".to_string()
-        ]))
+        Some(Value::Character(vec!["a".to_string(), "b".to_string()]))
     );
 }
 
@@ -1132,6 +1126,154 @@ fn test_static_value_records_each_call_site_once() {
         ("c", "c(\"a\", c(\"b\"))"),
         ("c", "c(\"b\")")
     ]);
+}
+
+#[test]
+fn test_static_value_logical_literals() {
+    assert_eq!(static_value("TRUE"), Some(Value::Logical(vec![true])));
+    assert_eq!(static_value("FALSE"), Some(Value::Logical(vec![false])));
+    assert_eq!(static_value("NA"), None);
+}
+
+#[test]
+fn test_static_value_c_of_logicals() {
+    assert_eq!(
+        static_value("c(TRUE, NULL, c(FALSE, TRUE))"),
+        Some(Value::Logical(vec![true, false, true]))
+    );
+    assert_eq!(static_value("c(TRUE, NA)"), None);
+}
+
+#[test]
+fn test_static_value_c_of_mixed_kinds_is_unknown() {
+    assert_eq!(static_value("c(\"a\", TRUE)"), None);
+    assert_eq!(static_value("c(FALSE, \"a\")"), None);
+    assert_eq!(static_value("c(NULL, \"a\", c(TRUE))"), None);
+}
+
+#[test]
+fn test_static_value_c_with_named_element_is_unknown() {
+    assert_eq!(static_value("c(a = \"x.R\")"), None);
+    assert_eq!(static_value("c(\"a\" = \"x.R\")"), None);
+    assert_eq!(static_value("c(\"y.R\", a = TRUE)"), None);
+    // A name on a `NULL` element leaves no names in R, but is rejected all the
+    // same rather than special-cased.
+    assert_eq!(static_value("c(\"y.R\", a = NULL)"), None);
+    // Options are not elements, so their names don't count.
+    assert_eq!(
+        static_value("c(\"y.R\", use.names = TRUE)"),
+        Some(Value::Character(vec!["y.R".to_string()]))
+    );
+}
+
+#[test]
+fn test_static_value_string_escapes_are_decoded() {
+    let character = |text: &str| Some(Value::Character(vec![text.to_string()]));
+    assert_eq!(static_value(r#""\u0061.R""#), character("a.R"));
+    assert_eq!(static_value(r#""dir\\file.R""#), character(r"dir\file.R"));
+    assert_eq!(static_value(r#"'it\'s.R'"#), character("it's.R"));
+    assert_eq!(
+        static_value(r#"c("a.R", "\x62.R")"#),
+        Some(Value::Character(vec!["a.R".to_string(), "b.R".to_string()]))
+    );
+}
+
+#[test]
+fn test_static_value_undecodable_string_is_unknown() {
+    // The parser accepts these literals, but R rejects the escape in the
+    // first, and the second's value isn't valid UTF-8.
+    assert_eq!(static_value(r#""\q.R""#), None);
+    assert_eq!(static_value(r#""\xff.R""#), None);
+}
+
+#[test]
+fn test_static_value_raw_string_keeps_contents() {
+    assert_eq!(
+        static_value(r#"r"(dir\file.R)""#),
+        Some(Value::Character(vec![r"dir\file.R".to_string()]))
+    );
+    assert_eq!(
+        static_value(r#"R"-[a"b]-""#),
+        Some(Value::Character(vec![r#"a"b"#.to_string()]))
+    );
+}
+
+#[test]
+fn test_static_value_folding_budget_on_elements() {
+    let elements = |n: usize| vec!["\"a\""; n].join(", ");
+    assert_eq!(
+        static_value(&format!("c({})", elements(1024))),
+        Some(Value::Character(vec!["a".to_string(); 1024]))
+    );
+    assert_eq!(static_value(&format!("c({})", elements(1025))), None);
+    assert_eq!(
+        static_value(&format!("c(c({}), \"a\")", elements(1024))),
+        None
+    );
+
+    let logicals = vec!["TRUE"; 1025].join(", ");
+    assert_eq!(static_value(&format!("c({logicals})")), None);
+}
+
+#[test]
+fn test_static_value_folding_budget_on_bytes() {
+    let half = "a".repeat(32 * 1024);
+    assert_eq!(
+        static_value(&format!("c(\"{half}\", \"{half}\")")),
+        Some(Value::Character(vec![half.clone(), half.clone()]))
+    );
+    assert_eq!(
+        static_value(&format!("c(\"{half}\", \"{half}\", \"a\")")),
+        None
+    );
+
+    let large = "a".repeat(64 * 1024 + 1);
+    assert_eq!(static_value(&format!("\"{large}\"")), None);
+}
+
+#[test]
+fn test_source_call_local_resolves_through_c() {
+    let index = index_with_base("source(\"helpers.R\", local = c(TRUE))");
+    assert_eq!(semantic_call_kinds(&index), [&SemanticCallKind::Source {
+        path: "helpers.R".into(),
+        resolved: None,
+    }]);
+
+    // `local` must be a single logical
+    let index = index_with_base("source(\"helpers.R\", local = c(TRUE, FALSE))");
+    assert_eq!(semantic_call_kinds(&index), Vec::<&SemanticCallKind>::new());
+    let index = index_with_base("source(\"helpers.R\", local = c())");
+    assert_eq!(semantic_call_kinds(&index), Vec::<&SemanticCallKind>::new());
+}
+
+#[test]
+fn test_source_call_escaped_path_records_decoded_path() {
+    let index = index_with_base(r#"source("\u0061.R")"#);
+    assert_eq!(semantic_call_kinds(&index), [&SemanticCallKind::Source {
+        path: "a.R".into(),
+        resolved: None,
+    }]);
+}
+
+#[test]
+fn test_source_call_raw_string_path_records_path() {
+    let index = index_with_base(r#"source(r"(dir\helpers.R)")"#);
+    assert_eq!(semantic_call_kinds(&index), [&SemanticCallKind::Source {
+        path: r"dir\helpers.R".into(),
+        resolved: None,
+    }]);
+}
+
+/// Evaluate the first statement of `source` with every bare callee resolved
+/// through base.
+fn static_value(source: &str) -> Option<Value> {
+    let parsed = parse(source, RParserOptions::default());
+    assert!(!parsed.has_errors());
+    let statement = parsed.tree().statements().iter().next().unwrap();
+    let expr = statement.expression().unwrap();
+    let mut scope = BaseOnlyScope;
+    let mut ctx = CallContext::new(&mut scope);
+    ctx.resolve_static_value(&expr)
 }
 
 /// Each imported callee's name and call text.

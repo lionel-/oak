@@ -1,23 +1,25 @@
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRValue;
 use aether_syntax::RCall;
+use aether_syntax::RStringValue;
 use biome_rowan::AstNode;
 use biome_rowan::TextRange;
+use oak_core::string::decode_string;
 use oak_core::syntax_ext::RIdentifierExt;
 
 use crate::effects::CallContext;
 use crate::effects::CalleeOrigin;
 use crate::effects::CalleeResolution;
 use crate::effects::FunctionHandlers;
-use crate::effects::StaticValue;
 use crate::semantic_index::AmbiguityReason;
+use crate::value::Value;
 
 /// Consulted only when an effect argument needs a pure call's static value.
 /// Implementations must be `Sync` because the registry shares them through
 /// statics.
 pub trait ValueHandler: std::fmt::Debug + Sync {
     /// Evaluate `call`, or `None` when its value is not statically known.
-    fn evaluate(&self, call: &RCall, ctx: &mut CallContext<'_>) -> Option<StaticValue>;
+    fn evaluate(&self, call: &RCall, ctx: &mut CallContext<'_>) -> Option<Value>;
 }
 
 /// A callee that static evaluation resolved through the imports resolver
@@ -40,24 +42,25 @@ pub struct CalleeImport {
 }
 
 impl CallContext<'_> {
-    /// Recognize string literals, `NULL`, and calls with a registered value
-    /// handler. Other expressions are not evaluated or coerced.
-    pub fn resolve_static_value(&mut self, value: &AnyRExpression) -> Option<StaticValue> {
-        match value {
+    /// Recognize string literals, `TRUE`, `FALSE`, `NULL`, and calls with a
+    /// registered value handler. Other expressions are not evaluated or
+    /// coerced. A value past the folding budget is unknown.
+    pub fn resolve_static_value(&mut self, value: &AnyRExpression) -> Option<Value> {
+        let value = match value {
             AnyRExpression::AnyRValue(AnyRValue::RStringValue(s)) => {
-                Some(StaticValue::Character(vec![s
-                    .inner_string_text()
-                    .ok()?
-                    .to_string()]))
+                Value::Character(vec![string_literal_text(s)?])
             },
-            AnyRExpression::RNullExpression(_) => Some(StaticValue::Null),
+            AnyRExpression::RTrueExpression(_) => Value::Logical(vec![true]),
+            AnyRExpression::RFalseExpression(_) => Value::Logical(vec![false]),
+            AnyRExpression::RNullExpression(_) => Value::Null,
             AnyRExpression::RCall(call) => {
                 let resolution = self.scope.resolve_callee(call);
                 self.record_callee_import(call, &resolution);
-                resolution.handlers?.value?.evaluate(call, self)
+                resolution.handlers?.value?.evaluate(call, self)?
             },
-            _ => None,
-        }
+            _ => return None,
+        };
+        within_budget(&value).then_some(value)
     }
 
     /// Require a character vector rather than treating `NULL` as an empty one.
@@ -74,13 +77,10 @@ impl CallContext<'_> {
         elements.pop()
     }
 
-    /// Recognize the literals `TRUE` and `FALSE`.
-    pub fn resolve_static_bool(&self, value: &AnyRExpression) -> Option<bool> {
-        match value {
-            AnyRExpression::RTrueExpression(_) => Some(true),
-            AnyRExpression::RFalseExpression(_) => Some(false),
-            _ => None,
-        }
+    /// Require a logical vector of length one, such as the literals `TRUE`
+    /// and `FALSE`.
+    pub fn resolve_static_bool(&mut self, value: &AnyRExpression) -> Option<bool> {
+        self.resolve_static_value(value)?.as_scalar_logical()
     }
 
     /// Record `call` if its callee was resolved through imports.
@@ -111,4 +111,34 @@ impl CallContext<'_> {
             ambiguity: resolution.ambiguity(FunctionHandlers::has_value),
         });
     }
+}
+
+/// Folding budget: a value with more elements than this is unknown.
+const MAX_VALUE_ELEMENTS: usize = 1024;
+
+/// Folding budget: a value whose strings add up to more bytes than this is
+/// unknown.
+const MAX_VALUE_BYTES: usize = 64 * 1024;
+
+/// Whether `value` fits the folding budget. Without a cap, repeated
+/// `p <- c(p, p)` would double the value's size at each line. Paths and
+/// package names are far below either limit. Value handlers that accumulate
+/// elements check this after each one, so what they hold never exceeds the
+/// budget by more than one element's value, itself within the budget.
+pub(crate) fn within_budget(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Logical(elements) => elements.len() <= MAX_VALUE_ELEMENTS,
+        Value::Character(elements) => {
+            elements.len() <= MAX_VALUE_ELEMENTS &&
+                elements.iter().map(String::len).sum::<usize>() <= MAX_VALUE_BYTES
+        },
+    }
+}
+
+/// The string a literal denotes, with escape sequences decoded as R decodes
+/// them. `None` when decoding fails, for an escape R rejects (`"\q"`) or a
+/// value that isn't valid UTF-8 (`"\xff"`).
+fn string_literal_text(literal: &RStringValue) -> Option<String> {
+    decode_string(literal.value().ok()?.text_trimmed())
 }

@@ -6,6 +6,7 @@ use aether_syntax::AnyRValue;
 use aether_syntax::RArgument;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
+use biome_rowan::AstNode;
 use biome_rowan::AstPtr;
 use biome_rowan::AstSeparatedList;
 use biome_rowan::TextRange;
@@ -24,13 +25,11 @@ use crate::semantic_index::EvalTiming;
 /// `lookup_domains()` and `annotates()` query API below.
 mod contrib;
 mod domain;
-mod value;
 mod value_eval;
 
 pub use domain::ArgumentDomain;
 pub use domain::ArgumentDomains;
 pub use domain::Domain;
-pub use value::StaticValue;
 pub use value_eval::CalleeImport;
 pub use value_eval::ValueHandler;
 
@@ -456,9 +455,30 @@ struct FormalMatch {
 /// A call's arguments indexed by the formals they match.
 pub struct BoundArguments {
     formals: Formals,
-    /// One entry per call argument, in call order: the formal it matched and its
-    /// value expression.
-    bound: Vec<(Option<FormalMatch>, Option<AnyRExpression>)>,
+    /// One entry per call argument, in call order.
+    bound: Vec<BoundEntry>,
+}
+
+struct BoundEntry {
+    matched: Option<FormalMatch>,
+    name: Option<String>,
+    value: Option<AnyRExpression>,
+}
+
+/// One call argument as [`BoundArguments::arguments()`] reports it.
+#[derive(Debug, Clone, Copy)]
+pub struct BoundArgument<'a> {
+    /// The declared formal the argument matched, or `None` for an argument
+    /// that belongs to `...` or matched nothing.
+    pub formal: Option<&'a str>,
+    /// The name the call gives the argument (`a` in `c(a = 1)`), or `None`
+    /// for an unnamed argument. Unlike `formal`, this tells a named `...`
+    /// element from an unnamed one. String names keep their escapes
+    /// undecoded, and names other than identifiers and strings (`...`, `..1`,
+    /// `NULL`) keep their source text.
+    pub name: Option<&'a str>,
+    /// The argument's value, or `None` for an empty argument (`f(x = )`).
+    pub value: Option<&'a AnyRExpression>,
 }
 
 impl BoundArguments {
@@ -466,17 +486,20 @@ impl BoundArguments {
     /// or the call has no argument list. R rejects duplicate matches.
     pub fn new(call: &RCall, formals: Formals) -> Option<Self> {
         let matched = match_arguments(call, formals)?;
-        let values: Vec<Option<AnyRExpression>> = call
-            .arguments()
-            .ok()?
-            .items()
-            .iter()
-            .map(|item| item.ok().and_then(|arg| arg.value()))
+        let items = call.arguments().ok()?.items();
+        let bound = matched
+            .into_iter()
+            .zip(items.iter())
+            .map(|(matched, item)| {
+                let arg = item.ok();
+                BoundEntry {
+                    matched,
+                    name: arg.as_ref().and_then(argument_name_text),
+                    value: arg.and_then(|arg| arg.value()),
+                }
+            })
             .collect();
-        Some(Self {
-            formals,
-            bound: matched.into_iter().zip(values).collect(),
-        })
+        Some(Self { formals, bound })
     }
 
     /// The expression bound to `formal`. Returns `None` when the call uses the
@@ -488,20 +511,20 @@ impl BoundArguments {
     /// The expression and how it matched, if an expression was supplied.
     fn get_with_kind(&self, formal: &str) -> Option<(&AnyRExpression, MatchKind)> {
         let formal_idx = self.formals.iter().position(|name| *name == formal)?;
-        let (matched, value) = self
-            .bound
-            .iter()
-            .find(|(matched, _)| matched.is_some_and(|matched| matched.index == formal_idx))?;
-        Some((value.as_ref()?, matched.as_ref()?.kind))
+        let entry = self.bound.iter().find(|entry| {
+            entry
+                .matched
+                .is_some_and(|matched| matched.index == formal_idx)
+        })?;
+        Some((entry.value.as_ref()?, entry.matched.as_ref()?.kind))
     }
 
-    /// Returns each call argument's matched formal and expression in call order.
-    pub fn arguments(&self) -> impl Iterator<Item = (Option<&str>, Option<&AnyRExpression>)> + '_ {
-        self.bound.iter().map(|(matched, value)| {
-            (
-                matched.map(|matched| self.formals[matched.index]),
-                value.as_ref(),
-            )
+    /// Returns each call argument in call order.
+    pub fn arguments(&self) -> impl Iterator<Item = BoundArgument<'_>> + '_ {
+        self.bound.iter().map(|entry| BoundArgument {
+            formal: entry.matched.map(|matched| self.formals[matched.index]),
+            name: entry.name.as_deref(),
+            value: entry.value.as_ref(),
         })
     }
 
@@ -591,6 +614,20 @@ fn argument_name(arg: &RArgument) -> Option<String> {
     }
 }
 
+/// `Some` whenever the argument has a name clause, so a named argument never
+/// passes as unnamed, including names [`argument_name()`] doesn't spell.
+fn argument_name_text(arg: &RArgument) -> Option<String> {
+    let clause = arg.name_clause()?;
+    if let Some(name) = argument_name(arg) {
+        return Some(name);
+    }
+    let text = match clause.name() {
+        Ok(name) => name.syntax().text_trimmed().to_string(),
+        Err(_) => clause.syntax().text_trimmed().to_string(),
+    };
+    Some(text)
+}
+
 /// A call's resolved argument effects: for each argument in call order, the
 /// effect it resolved to, or `None` for a plain (standard-eval) argument.
 pub type ResolvedArgumentEffects = Vec<Option<ResolvedArgumentEffect>>;
@@ -656,8 +693,8 @@ impl EffectHandler for ArgumentsAnnotation {
         Some(
             bound
                 .arguments()
-                .map(|(formal, _)| {
-                    let formal = formal?;
+                .map(|argument| {
+                    let formal = argument.formal?;
                     self.arguments
                         .iter()
                         .find(|argument| argument.name == formal)
@@ -875,7 +912,10 @@ mod tests {
         assert!(bound.get("missing").is_none());
         assert_eq!(bound.len(), 5);
         assert_eq!(
-            bound.arguments().map(|(name, _)| name).collect::<Vec<_>>(),
+            bound
+                .arguments()
+                .map(|argument| argument.formal)
+                .collect::<Vec<_>>(),
             vec![Some("second"), Some("first"), None, Some("tail"), None]
         );
     }

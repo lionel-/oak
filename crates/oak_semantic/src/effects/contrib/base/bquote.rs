@@ -38,11 +38,12 @@ impl EffectHandler for BquoteHandler {
         Some(
             bound
                 .arguments()
-                .map(|(formal, value)| {
-                    if formal != Some("expr") {
+                .map(|argument| {
+                    if argument.formal != Some("expr") {
                         return None;
                     }
-                    let holes = value
+                    let holes = argument
+                        .value
                         .map(|expr| unquote_holes(expr, splice))
                         .unwrap_or_default();
                     Some(ResolvedArgumentEffect::Quote { holes })

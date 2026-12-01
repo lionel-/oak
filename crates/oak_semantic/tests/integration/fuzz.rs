@@ -755,12 +755,11 @@ fn test_source_path_with_quote_and_backslash_renders_valid_r() {
     .text;
     assert_eq!(text, "source(\"a\\\"b\\\\c.R\")\n");
 
-    // `RStringValue::inner_string_text()` strips the delimiters and returns the
-    // token's raw text, so the path Oak sees keeps the escapes rather than the
-    // characters R would resolve them to.
+    // Static evaluation decodes the escapes, so the recorded path is the
+    // recipe's own path.
     let index = index_with_base(&text);
     assert_eq!(semantic_call_kinds(&index), [&SemanticCallKind::Source {
-        path: "a\\\"b\\\\c.R".into(),
+        path: "a\"b\\c.R".into(),
         resolved: None,
     }]);
 }
