@@ -1,6 +1,7 @@
 use oak_package_metadata::namespace::Namespace;
 use oak_semantic::ScopeId;
 use salsa::Setter;
+use stdext::SortedVec;
 
 use crate::test_path::file_path;
 use crate::tests::file_imports::install_packages;
@@ -469,6 +470,18 @@ fn sourced_paths(db: &TestDb, file: File) -> Vec<String> {
             site.path().to_string()
         })
         .collect()
+}
+
+#[test]
+fn test_only_resolved_eval_executes_returned_syntax() {
+    let mut db = TestDb::new();
+    let pkg = install_packages(&mut db, &["maskeval"])[0];
+    pkg.set_namespace_override(&mut db).to(Some(Namespace {
+        exports: SortedVec::from_vec(vec!["eval".to_string()]),
+        ..Namespace::default()
+    }));
+    let files = setup_with_candidates(&mut db, &[("w/main.R", "library(maskeval)\np <- 'a.R'\neval(base::quote(p <- 'b.R'))\nbase::source(p)\nbase::eval(base::quote(p <- 'b.R'))\nbase::source(p)\n")]);
+    assert_eq!(sourced_paths(&db, files[0]), ["a.R", "b.R"]);
 }
 
 #[test]

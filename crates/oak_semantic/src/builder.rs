@@ -101,6 +101,7 @@ use crate::use_def_map::Bindings;
 use crate::use_def_map::UseDefMapBuilder;
 use crate::value::Value;
 
+mod callee;
 mod effects;
 mod scan;
 mod walk;
@@ -743,7 +744,7 @@ fn insert_call_writes(writes: &mut NameSet, call: &RCall) {
         return;
     }
     let mut handler_write = |handlers: &FunctionHandlers| {
-        if handlers.effects.source.is_some() {
+        if handlers.effects.source.is_some() || handlers.effects.eval.is_some() {
             writes.mark_incomplete();
         } else if let Some(assign) = handlers.effects.assign {
             match (!is_misplaced(call, &handlers.effects))
@@ -765,17 +766,14 @@ fn insert_call_writes(writes: &mut NameSet, call: &RCall) {
         CallHead::Undecodable => writes.mark_incomplete(),
         CallHead::Dynamic => {},
     }
-    if head.is_base_qualified("eval") ||
-        matches!(&head, CallHead::Bare(name) if &**name == "eval") ||
-        writer_argument(call, |head| match head {
-            CallHead::Bare(name) => lookup_any(&name).any(writes_names),
-            CallHead::Qualified { package, function } => {
-                lookup(&package, &function).is_some_and(writes_names)
-            },
-            CallHead::Undecodable => true,
-            CallHead::Dynamic => false,
-        })
-    {
+    if writer_argument(call, |head| match head {
+        CallHead::Bare(name) => lookup_any(&name).any(writes_names),
+        CallHead::Qualified { package, function } => {
+            lookup(&package, &function).is_some_and(writes_names)
+        },
+        CallHead::Undecodable => true,
+        CallHead::Dynamic => false,
+    }) {
         writes.mark_incomplete();
     }
 }

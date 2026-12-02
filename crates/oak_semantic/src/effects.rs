@@ -105,6 +105,8 @@ pub struct AssignBinding {
 /// `requireNamespace()` has argument domains only.
 #[derive(Debug, Clone, Copy)]
 pub struct FunctionHandlers {
+    /// The sole formal whose syntax is returned unchanged (not merely quoted).
+    pub returns_quoted_arg: Option<&'static str>,
     pub effects: EffectsHandlers,
     pub value: Option<&'static dyn ValueHandler>,
     pub domains: Option<&'static ArgumentDomains>,
@@ -113,6 +115,7 @@ pub struct FunctionHandlers {
 impl FunctionHandlers {
     pub const fn with_effects(effects: EffectsHandlers) -> Self {
         Self {
+            returns_quoted_arg: None,
             effects,
             value: None,
             domains: None,
@@ -121,6 +124,7 @@ impl FunctionHandlers {
 
     pub const fn with_value(value: &'static dyn ValueHandler) -> Self {
         Self {
+            returns_quoted_arg: None,
             effects: EffectsHandlers::EMPTY,
             value: Some(value),
             domains: None,
@@ -129,6 +133,7 @@ impl FunctionHandlers {
 
     pub const fn with_domains(domains: &'static ArgumentDomains) -> Self {
         Self {
+            returns_quoted_arg: None,
             effects: EffectsHandlers::EMPTY,
             value: None,
             domains: Some(domains),
@@ -153,6 +158,7 @@ impl FunctionHandlers {
 /// The handlers that compute a function's effects.
 #[derive(Debug, Clone, Copy)]
 pub struct EffectsHandlers {
+    pub eval: Option<EvalAnnotation>,
     pub arguments: Option<&'static dyn EffectHandler<Output = ResolvedArgumentEffects>>,
     pub attach: Option<&'static dyn EffectHandler<Output = AttachTarget>>,
     pub source: Option<&'static dyn EffectHandler<Output = SourceEffect>>,
@@ -161,6 +167,7 @@ pub struct EffectsHandlers {
 
 impl EffectsHandlers {
     pub const EMPTY: EffectsHandlers = EffectsHandlers {
+        eval: None,
         arguments: None,
         attach: None,
         source: None,
@@ -168,7 +175,8 @@ impl EffectsHandlers {
     };
 
     pub fn is_empty(&self) -> bool {
-        self.arguments.is_none() &&
+        self.eval.is_none() &&
+            self.arguments.is_none() &&
             self.attach.is_none() &&
             self.source.is_none() &&
             self.assign.is_none()
@@ -854,9 +862,18 @@ pub enum EnvSelector {
     },
 }
 
+/// Evaluate the value supplied for `expr` in the selected environment.
+/// Unlike `EvalQ`, this does not capture the argument's syntax.
+#[derive(Debug, Clone, Copy)]
+pub struct EvalAnnotation {
+    pub formals: Formals,
+    pub expr: &'static str,
+    pub env: EnvSelector,
+}
+
 impl EnvSelector {
     /// A default applies only to an omitted argument, not an unknown value.
-    fn resolve(
+    pub(crate) fn resolve(
         self,
         bound: &BoundArguments,
         ctx: &mut CallContext<'_>,

@@ -26,10 +26,10 @@ use super::assignment_call_operator;
 use super::assignment_name;
 use super::assignment_root;
 use super::call_head;
-use super::effects::attach_search_path;
+use super::callee::attach_search_path;
 use super::effects::AssignOutcome;
 use super::effects::CallEffects;
-use super::effects::QuotedEval;
+use super::effects::EvaluatedExpr;
 use super::first_argument;
 use super::for_variable_name;
 use super::frame_writes;
@@ -616,27 +616,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// record its decisions for the walk to reuse. The callee is resolved once
     /// through [`resolve_effects`].
     fn scan_call(&mut self, call: &RCall) {
-        // `eval(quote(expr))` evaluates `expr` as `evalq(expr)` does. Scan the
-        // `quote()` call as if annotated like `evalq()`, and record it that
-        // way so the walk also evaluates `expr` in place. `eval()` itself has
-        // no effects in this shape.
-        //
-        // When `eval` may be another function, `expr` may or may not run in
-        // this frame. The call is then scanned as a plain one, with `expr`
-        // quoted, and the names `expr` may write lose their values.
-        let quoted_writes = match self.quoted_eval(call) {
-            Some(QuotedEval::Certain(quoted)) => {
-                let evalq = vec![Some(ResolvedArgumentEffect::EvalQ {
-                    env: EvalEnv::Current,
-                    timing: EvalTiming::Eager,
-                })];
-                self.scan_call_arguments(&quoted, Some(evalq), false, &[]);
-                return;
-            },
-            Some(QuotedEval::Possible(expr)) => Some(frame_writes(&expr)),
-            None => None,
-        };
-
         let CallEffects {
             effects:
                 Effects {
@@ -645,12 +624,26 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     source,
                     assign,
                 },
+            evaluated_expr,
             unknown_write,
             uncertain_callee,
             misplaced,
             target_lookups,
             supplied_env_arguments,
         } = self.resolve_effects(call);
+        let quoted_writes = match evaluated_expr {
+            Some(EvaluatedExpr::InCaller(quoted)) => {
+                let evalq = vec![Some(ResolvedArgumentEffect::EvalQ {
+                    env: EvalEnv::Current,
+                    timing: EvalTiming::Eager,
+                })];
+                self.scan_call_arguments(&quoted, Some(evalq), false, &[]);
+                return;
+            },
+            Some(EvaluatedExpr::Possible(expr)) => Some(frame_writes(&expr)),
+            None => None,
+        };
+
         self.scan.import_dependent_write |= target_lookups;
 
         // Eager argument bodies must not see the enclosing call's attach,
@@ -1596,6 +1589,10 @@ fn names_unknown_binding(name: &str) -> bool {
 /// partially matched names and forwarded `...` may select another
 /// environment, so a failed argument match must not imply the default frame.
 pub(super) fn is_sole_expr_argument(call: &RCall) -> bool {
+    is_sole_argument(call, "expr")
+}
+
+pub(super) fn is_sole_argument(call: &RCall, formal: &str) -> bool {
     let Ok(args) = call.arguments() else {
         return false;
     };
@@ -1612,7 +1609,7 @@ pub(super) fn is_sole_expr_argument(call: &RCall) -> bool {
     let Some(clause) = arg.name_clause() else {
         return true;
     };
-    matches!(clause.name(), Ok(AnyRArgumentName::RIdentifier(ident)) if ident.name_text() == "expr")
+    matches!(clause.name(), Ok(AnyRArgumentName::RIdentifier(ident)) if ident.name_text() == formal)
 }
 
 /// What the scan resolved a single call to, for the walk to reuse. A call can

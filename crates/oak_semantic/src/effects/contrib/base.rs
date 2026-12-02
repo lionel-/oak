@@ -10,7 +10,7 @@ use substitute::SubstituteHandler;
 
 use crate::effects::contrib::assign;
 use crate::effects::contrib::nse;
-use crate::effects::contrib::quoted;
+use crate::effects::contrib::returns_quoted_arg;
 use crate::effects::contrib::source;
 use crate::effects::contrib::Entry;
 use crate::effects::ArgumentDomain;
@@ -18,6 +18,7 @@ use crate::effects::ArgumentDomains;
 use crate::effects::Domain;
 use crate::effects::EffectsHandlers;
 use crate::effects::EnvSelector;
+use crate::effects::EvalAnnotation;
 use crate::effects::FunctionHandlers;
 use crate::effects::SelectedEnv;
 use crate::semantic_index::EvalEnv::Current;
@@ -41,7 +42,21 @@ pub(crate) static ENTRIES: &[Entry] = &[
         ("expr", Nested, Eager)
     ),
     // base quote
-    quoted!("quote", "expr"),
+    returns_quoted_arg!("quote", "expr"),
+    Entry {
+        function: "eval",
+        handlers: FunctionHandlers::with_effects(EffectsHandlers {
+            eval: Some(EvalAnnotation {
+                formals: &["expr", "envir", "enclos"],
+                expr: "expr",
+                env: EnvSelector::FromArg {
+                    formal: "envir",
+                    default: SelectedEnv::Caller,
+                },
+            }),
+            ..EffectsHandlers::EMPTY
+        }),
+    },
     // `bquote` quotes `expr` too, but its `.()` holes escape to evaluation, so
     // it needs a handler rather than a static per-argument effect.
     Entry {

@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-
 use aether_syntax::AnyRExpression;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
@@ -12,7 +10,7 @@ use super::call_head;
 use super::first_argument;
 use super::function_head;
 use super::is_string_literal;
-use super::scan::is_sole_expr_argument;
+use super::scan::is_sole_argument;
 use super::scan::ScanBindings;
 use super::strip_parentheses;
 use super::CallHead;
@@ -25,19 +23,47 @@ use crate::effects::CallContext;
 use crate::effects::CalleeImport;
 use crate::effects::CalleeOrigin;
 use crate::effects::CalleeResolution;
-use crate::effects::CalleeUncertainty;
-use crate::effects::DroppedAttach;
 use crate::effects::EffectSite;
 use crate::effects::Effects;
 use crate::effects::EffectsHandlers;
+use crate::effects::EvalAnnotation;
 use crate::effects::Formals;
 use crate::effects::FunctionHandlers;
+use crate::effects::SelectedEnv;
 use crate::resolver::ImportsResolver;
 use crate::semantic_index::AmbiguityReason;
 use crate::semantic_index::CalleeDependency;
 use crate::semantic_index::CalleeUsage;
-use crate::semantic_index::ScopeId;
 use crate::semantic_index::SemanticDiagnostic;
+
+/// What the scan needs from a call's effect handlers.
+#[derive(Default)]
+pub(super) struct CallEffects {
+    pub(super) effects: Effects,
+    pub(super) evaluated_expr: Option<EvaluatedExpr>,
+    /// Some write targets could not be named. See `unknown_write()`.
+    pub(super) unknown_write: bool,
+    /// R may call another function than the handlers describe (see
+    /// [`CalleeResolution::is_uncertain()`]), so it may not apply the
+    /// argument effects they declare.
+    pub(super) uncertain_callee: bool,
+    /// R may place the arguments differently than the scan (see
+    /// `is_misplaced()`), so no argument reads or establishes values.
+    pub(super) misplaced: bool,
+    /// The source paths or assigned names were computed through import
+    /// lookups, as in `assign(c("p"), v)`. They hold under this file's
+    /// imports, but a sourcing file may resolve those callees differently.
+    pub(super) target_lookups: bool,
+    /// Ranges of argument values evaluated in an environment the call
+    /// supplies, which read no values.
+    pub(super) supplied_env_arguments: Vec<TextRange>,
+}
+
+/// How the scan should treat the syntax returned by a directly nested call.
+pub(super) enum EvaluatedExpr {
+    InCaller(RCall), // scan the quoted argument in place, including its scope for the walk
+    Possible(AnyRExpression), // invalidate just the names the expression could write
+}
 
 impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Resolve `call`'s effects, including whether it may write unknown names
@@ -124,10 +150,22 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // assign effect, such as `assign(..., envir = e)`, may also overwrite
         // any tracked binding. A `source()` with known paths is left to the
         // scan, which knows whether each path resolved (see `scan_call()`).
-        let unknown_write =
-            misplaced || dynamic_source || (handlers.assign.is_some() && assign.is_none());
+        let unknown_write = misplaced ||
+            handlers
+                .eval
+                .is_some_and(|eval| !is_sole_argument(call, eval.expr)) ||
+            dynamic_source ||
+            (handlers.assign.is_some() && assign.is_none());
 
+        let evaluated_expr = if misplaced {
+            None
+        } else {
+            handlers
+                .eval
+                .and_then(|eval| self.resolve_evaluated_expr(call, eval, uncertain_callee))
+        };
         CallEffects {
+            evaluated_expr,
             effects: Effects {
                 arguments,
                 attach,
@@ -142,6 +180,51 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
+    fn resolve_evaluated_expr(
+        &mut self,
+        call: &RCall,
+        eval: EvalAnnotation,
+        uncertain_callee: bool,
+    ) -> Option<EvaluatedExpr> {
+        let bound = BoundArguments::new(call, eval.formals)?;
+        let (quoted, expr) = self.directly_returned_expr(bound.get(eval.expr)?.clone())?;
+        let mut bindings = ScanBindings { builder: self };
+        let mut ctx = CallContext::new(&mut bindings);
+        let env = eval.env.resolve(&bound, &mut ctx).ok();
+        let imports = ctx.into_callee_imports();
+        self.record_callee_imports(imports);
+        // Only the single-argument form can replace ordinary argument scanning:
+        // other arguments may themselves read or write bindings.
+        Some(
+            if !uncertain_callee &&
+                env == Some(SelectedEnv::Caller) &&
+                is_sole_argument(call, eval.expr)
+            {
+                EvaluatedExpr::InCaller(quoted)
+            } else {
+                EvaluatedExpr::Possible(expr)
+            },
+        )
+    }
+
+    /// Follow a direct call that returns its sole argument as unevaluated syntax.
+    /// We do not yet track expression values through variable bindings.
+    fn directly_returned_expr(&mut self, value: AnyRExpression) -> Option<(RCall, AnyRExpression)> {
+        let AnyRExpression::RCall(call) = strip_parentheses(value) else {
+            return None;
+        };
+        let resolution = self.resolve_callee(&call);
+        let formal = resolution.handlers?.returns_quoted_arg?;
+        if resolution.is_uncertain(|h| h.returns_quoted_arg.is_some()) ||
+            is_native_pipe_rhs(&call) ||
+            !is_sole_argument(&call, formal)
+        {
+            return None;
+        }
+        let expr = first_argument(&call)?;
+        Some((call, expr))
+    }
+
     /// Whether a call without effect handlers may still reach a function that
     /// binds names the scan can't identify:
     ///
@@ -150,29 +233,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///   won't run: R skips a non-function binding in call position, and a
     ///   binding made in a call argument may not have happened. So
     ///   `assign <- FALSE; assign("p", v)` may still write `p`.
-    /// - `eval()` with any argument besides `expr` may evaluate in an
-    ///   environment the scan can't identify, which may be the current frame.
-    ///   A bare `eval` counts whichever package supplies it: if another
-    ///   package masks base, counting it only loses values.
     /// - A callee whose spelling the scan can't decode, such as
     ///   `` `\x61ssign`("p", v) ``, may be any writer.
     /// - An argument may pass a writer as a function value, which the callee
     ///   may call, as in `lapply(files, source)` (see `passes_writer()`).
     ///
     /// Any other call is assumed to write only its own frame, including calls
-    /// to functions defined in the file and `eval(expr)`.
+    /// to functions defined in the file.
     fn may_write_unknown_names(&mut self, call: &RCall, resolution: &CalleeResolution) -> bool {
         let head = call_head(call);
         if self.may_reach_writer(&head, resolution) {
-            return true;
-        }
-
-        let evaluates_anywhere = match (&head, resolution.origin) {
-            (CallHead::Bare(name), CalleeOrigin::Import) => &**name == "eval",
-            (CallHead::Qualified { .. }, CalleeOrigin::Qualified) => head.is_base_qualified("eval"),
-            _ => false,
-        };
-        if evaluates_anywhere && !is_sole_expr_argument(call) {
             return true;
         }
 
@@ -219,175 +289,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         })
     }
 
-    /// Recognize `eval(quote(expr))`, possibly with parentheses around the
-    /// `quote()` call, when `quote` takes only `expr` and
-    /// certainly reaches base's function (see `calls_base()`). Base's
-    /// `eval` evaluates `expr` in the current frame without an environment argument.
-    /// With an explicit environment the writes are only possible in this frame.
-    ///
-    /// Return `None` when `eval` is known to be another function, or when
-    /// `quote` may be: the call's arguments then behave as the handlers of
-    /// `quote`, if any, say.
-    pub(super) fn quoted_eval(&mut self, call: &RCall) -> Option<QuotedEval> {
-        let eval = self.calls_base(call, "eval");
-        if eval == BaseCall::No {
-            return None;
-        }
-        let sole = is_sole_expr_argument(call);
-        let expr = if sole {
-            first_argument(call)?
-        } else {
-            BoundArguments::new(call, &["expr", "envir", "enclos"])?
-                .get("expr")?
-                .clone()
-        };
-        let AnyRExpression::RCall(quoted) = strip_parentheses(expr) else {
-            return None;
-        };
-        if !is_sole_expr_argument(&quoted) || self.calls_base(&quoted, "quote") != BaseCall::Certain
-        {
-            return None;
-        }
-        match eval {
-            BaseCall::Certain if sole => Some(QuotedEval::Certain(quoted)),
-            BaseCall::Certain | BaseCall::Possible => {
-                Some(QuotedEval::Possible(first_argument(&quoted)?))
-            },
-            BaseCall::No => None,
-        }
-    }
-
-    /// Whether `call` reaches base's function `name`. It certainly does as
-    /// `base::name()`, or as a bare `name()` that no local binding, write or
-    /// lazy shadow may make reach another function. A bare name that a
-    /// conditional binding, an unknown write or a lazy shadow may rebind
-    /// possibly does. A local binding or another package's qualified
-    /// function doesn't.
-    ///
-    /// A bare name is not checked against the package that supplies it, as
-    /// in `may_write_unknown_names()`: an attached package that masks base's
-    /// `eval` or `quote` is accepted as base's. The scan then reads `expr` as
-    /// running in the current frame, which can give a value R never assigns.
-    fn calls_base(&mut self, call: &RCall, name: &str) -> BaseCall {
-        match call_head(call) {
-            CallHead::Bare(head) if &*head == name => {
-                // `resolve_symbol()` returns before its rebinding checks for
-                // a name no package annotates, such as `eval`, so repeat
-                // them here.
-                let resolution = self.resolve_symbol(name);
-                if resolution.origin != CalleeOrigin::Import {
-                    return BaseCall::No;
-                }
-                let rebindable = resolution.is_uncertain(|_| true) ||
-                    self.callee_may_be_rebound(name) ||
-                    self.is_lazily_shadowed(name).is_some();
-                if rebindable {
-                    BaseCall::Possible
-                } else {
-                    BaseCall::Certain
-                }
-            },
-            head @ CallHead::Qualified { .. } if head.is_base_qualified(name) => BaseCall::Certain,
-            _ => BaseCall::No,
-        }
-    }
-
-    /// Resolve during the scan, not the walk, because bare names depend on
-    /// flow-precise bindings and attachments at the call site. Qualified names
-    /// bypass those bindings, and the `sourceDir()` idiom overrides the handlers
-    /// that name lookup finds.
-    ///
-    /// Lookup returns uncertainty without emitting diagnostics. Effect handling
-    /// and static evaluation each use [`CalleeResolution::ambiguity()`] to
-    /// report only uncertainty relevant to the handlers they need.
-    pub(super) fn resolve_callee(&mut self, call: &RCall) -> CalleeResolution {
-        self.resolve_head(&call_head(call))
-    }
-
-    /// Resolve a function named `head` as [`resolve_callee()`] resolves a
-    /// callee, whether `head` comes from a call or names a function passed
-    /// as a value.
-    ///
-    /// [`resolve_callee()`]: Self::resolve_callee
-    fn resolve_head(&mut self, head: &CallHead) -> CalleeResolution {
-        match head {
-            CallHead::Bare(name) => {
-                let resolution = self.resolve_symbol(name);
-
-                // Local bindings must not disable the `sourceDir()` idiom,
-                // which is usually defined in the file itself. Keep the lookup
-                // origin, but discard its uncertainty because the idiom's
-                // handlers apply regardless of which binding the name resolves to.
-                match effects::source_dir_idiom(name) {
-                    Some(handlers) => CalleeResolution::settled(resolution.origin, Some(*handlers)),
-                    None => resolution,
-                }
-            },
-
-            CallHead::Qualified { package, function } => CalleeResolution::settled(
-                CalleeOrigin::Qualified,
-                self.resolve_qualified_effects(package, function),
-            ),
-
-            CallHead::Undecodable | CallHead::Dynamic => {
-                CalleeResolution::settled(CalleeOrigin::Dynamic, None)
-            },
-        }
-    }
-
-    fn resolve_qualified_effects(
-        &mut self,
-        package: &str,
-        function: &str,
-    ) -> Option<FunctionHandlers> {
-        if !effects::annotates(function) {
-            return None;
-        }
-
-        self.resolver.resolve_qualified_effects(package, function)
-    }
-
-    /// Local bindings take precedence over both dropped attaches and lazy
-    /// ancestor bindings. Calls and binding operators share this lookup.
-    fn resolve_symbol(&mut self, sym: &str) -> CalleeResolution {
-        // First check for a local definition (which in the future may
-        // carry declared effects that we resolve here).
-        if self.scan.bound_so_far.is_bound(sym) {
-            return CalleeResolution::settled(CalleeOrigin::Local, self.resolve_local_effects(sym));
-        }
-
-        // Bail early if it is known that no package annotates this name
-        // with effects. This speeds up the common case of no known annotations.
-        if !effects::annotates(sym) {
-            return CalleeResolution::settled(CalleeOrigin::Import, None);
-        }
-
-        // Now check imports since the symbol is locally unbound
-        let handlers = self.resolve_attached_effects(sym);
-
-        let (uncertainty, masked) = match handlers {
-            Some(_) => (
-                self.is_lazily_shadowed(sym)
-                    .map(|overwrite_range| CalleeUncertainty::LazyShadow { overwrite_range }),
-                self.dropped_attach_binds(sym),
-            ),
-            None => (self.conditional_attach_uncertainty(sym), false),
-        };
-
-        CalleeResolution::new(CalleeOrigin::Import, handlers, uncertainty)
-            .with_may_be_rebound(masked || self.callee_may_be_rebound(sym))
-    }
-
-    /// The handlers of the function `sym` reaches on the scan unit's search
-    /// path, ignoring local bindings.
-    fn resolve_attached_effects(&mut self, sym: &str) -> Option<FunctionHandlers> {
-        let attached = attach_search_path(
-            &self.scan.attached_inherited,
-            self.scan.attached_so_far.packages(),
-        );
-        self.resolver.resolve_effects(sym, &attached)
-    }
-
     fn record_call_ambiguity(&mut self, call: &RCall, reason: AmbiguityReason) {
         let CallHead::Bare(name) = call_head(call) else {
             return;
@@ -431,19 +332,21 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 reason,
             });
     }
+}
 
-    /// Local resolver for declared effects, mirroring the imports resolver's
-    /// `resolve_effects()` method on the cross-file side.
-    ///
-    /// TODO(nse, annotations): Resolve effects declare()'d on local functions.
-    ///
-    /// TODO(nse, inference): Infer effects from local function bodies. Calling
-    /// `g()` should apply the attach in `g <- function() library(shiny)`. Mutual
-    /// recursion needs a fixed point.
-    fn resolve_local_effects(&self, _name: &str) -> Option<FunctionHandlers> {
-        None
-    }
+/// Whether an assign handler could identify a binding operator's writes.
+pub(super) enum AssignOutcome {
+    /// The bindings the operator creates in the current scope.
+    Placed(Vec<AssignBinding>),
+    /// The handler could not place the write, so any tracked value may be
+    /// overwritten, as with `x$y %<>% f()`.
+    Unplaced,
+    /// The operator may or may not bind its left operand, because a
+    /// function it may reach does and the one lookup found doesn't.
+    MaybeTarget,
+}
 
+impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Resolve a binding operator's definitions. `None` when the operator
     /// has no assign handler and no function it may reach has one.
     pub(super) fn resolve_operator_assign(
@@ -493,136 +396,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             None => AssignOutcome::Unplaced,
         })
     }
-
-    /// Detect ambiguities caused by laziness.
-    ///
-    /// We've recognized an effect for `name` (NSE scope or attach) because it
-    /// was locally unbound at the current flow cursor and eager-flow resolution
-    /// found an effect. If we're in a lazy context, that decision could be
-    /// wrong: an enclosing scope may bind `name` with a timing we can't pin
-    /// down, either a later assignment, or one from another deferred body that
-    /// could run before or after us. We detect this ambiguity here so it can be
-    /// linted.
-    ///
-    /// Returns the site of the shadowing binding.
-    fn is_lazily_shadowed(&self, name: &str) -> Option<TextRange> {
-        let mut open_scopes = self.scan.open_scopes.iter().rev();
-        match open_scopes.next() {
-            // Search the body's ancestors from the inside out for a binding of
-            // `name` we can't order against the body (see the doc above). Here
-            // the body is the innermost open scope, e.g. a `local()` /
-            // `on_load()` body the scan entered before the walk gave it an
-            // arena scope. Its ancestors are the frames beneath it, then the
-            // arena scopes from `current_scope` out (included). The `None` arm
-            // is the mirror case, where `current_scope` is the body itself and
-            // the walk starts at its parent.
-            Some(body) => {
-                let mut crossed_lazy = body.kind.is_lazy();
-                for scope in open_scopes {
-                    if crossed_lazy {
-                        if let Some(range) = scope.bindings.binding_range(name) {
-                            return Some(range);
-                        }
-                    }
-                    if scope.kind.is_lazy() {
-                        crossed_lazy = true;
-                    }
-                }
-
-                self.lazy_shadow_in_arena(name, Some(self.current_scope), crossed_lazy)
-            },
-
-            // No frames: the body is `current_scope` itself (a function or
-            // other lazy context like `reactive()`, scanned at walk time), so
-            // its ancestors start at its parent.
-            None => self.lazy_shadow_in_arena(
-                name,
-                self.scopes[self.current_scope].parent,
-                self.scopes[self.current_scope].kind.is_lazy(),
-            ),
-        }
-    }
-
-    /// Walk arena scopes outward from `start`, returning the first that binds
-    /// `name` after a lazy boundary has been crossed.
-    fn lazy_shadow_in_arena(
-        &self,
-        name: &str,
-        start: Option<ScopeId>,
-        mut crossed_lazy: bool,
-    ) -> Option<TextRange> {
-        let mut scope = start;
-
-        while let Some(s) = scope {
-            if crossed_lazy {
-                if let Some(range) = self.scope_binding_range(s, name) {
-                    return Some(range);
-                }
-            }
-            if self.scopes[s].kind.is_lazy() {
-                crossed_lazy = true;
-            }
-            scope = self.scopes[s].parent;
-        }
-
-        None
-    }
-
-    /// Probe dropped attaches independently, in reverse attach order, so each
-    /// consumer can report the most recent candidate with the handler it needs.
-    /// This does not reconstruct the runtime search path.
-    ///
-    /// The probe sees only attaches reachable from the callee's scan. Attaches
-    /// in sibling lazy bodies are not in that set, even if those bodies could
-    /// run before the callee.
-    fn conditional_attach_uncertainty(&mut self, sym: &str) -> Option<CalleeUncertainty> {
-        let candidates: Vec<DroppedAttach> = self
-            .dropped_attaches()
-            .into_iter()
-            .rev()
-            .filter_map(|(package, attach_range)| {
-                let handlers = self
-                    .resolver
-                    .resolve_effects(sym, std::slice::from_ref(&package))?;
-                Some(DroppedAttach {
-                    package,
-                    attach_range,
-                    handlers,
-                })
-            })
-            .collect();
-
-        (!candidates.is_empty()).then_some(CalleeUncertainty::ConditionalAttach(candidates))
-    }
-
-    /// Whether a dropped attach may bind `sym` in front of the handlers that
-    /// lookup found, as in `if (k) library(pkg); c("a.R")` where `pkg`
-    /// exports a `c()` that the registry doesn't annotate. Unlike
-    /// `conditional_attach_uncertainty()`, this asks whether the package binds
-    /// the name at all, through [`ImportsResolver::binding_package()`]. A
-    /// resolver without export data reports no binding, so this check relies
-    /// on the resolver knowing package exports.
-    fn dropped_attach_binds(&mut self, sym: &str) -> bool {
-        self.dropped_attaches().into_iter().any(|(package, _)| {
-            let attached = std::slice::from_ref(&package);
-            self.resolver.binding_package(sym, attached).as_ref() == Some(&package)
-        })
-    }
-
-    /// Attaches dropped at a branch or loop join: in `attached_anywhere` but
-    /// off the search path. In attach order.
-    fn dropped_attaches(&self) -> Vec<(String, TextRange)> {
-        let search_path = attach_search_path(
-            &self.scan.attached_inherited,
-            self.scan.attached_so_far.packages(),
-        );
-        self.scan
-            .attached_anywhere
-            .iter()
-            .filter(|(package, _)| !search_path.contains(package))
-            .cloned()
-            .collect()
-    }
 }
 
 /// Test function-valued arguments using the caller's name resolution rule.
@@ -668,6 +441,7 @@ pub(super) fn writes_names(handlers: &FunctionHandlers) -> bool {
 /// [`EffectHandler::placement_formals()`]: crate::effects::EffectHandler::placement_formals
 pub(super) fn is_misplaced(call: &RCall, handlers: &EffectsHandlers) -> bool {
     let placement_formals: Vec<Formals> = [
+        handlers.eval.map(|eval| eval.formals),
         handlers
             .arguments
             .and_then(|handler| handler.placement_formals()),
@@ -714,76 +488,4 @@ fn is_native_pipe_rhs(call: &RCall) -> bool {
         parent
             .right()
             .is_ok_and(|right| right.syntax() == call.syntax())
-}
-
-/// An `eval(quote(expr))` call (see `quoted_eval()`).
-pub(super) enum QuotedEval {
-    /// `eval` is base's, so `expr` runs in the current frame. Holds the
-    /// `quote()` call.
-    Certain(RCall),
-    /// The callee or evaluation environment is uncertain, so `expr` may or
-    /// may not run in the current frame. Holds `expr`.
-    Possible(AnyRExpression),
-}
-
-/// Whether a call reaches a given base function (see `calls_base()`).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BaseCall {
-    Certain,
-    Possible,
-    No,
-}
-
-/// What the scan needs from a call's effect handlers.
-#[derive(Default)]
-pub(super) struct CallEffects {
-    pub(super) effects: Effects,
-    /// The call may overwrite any tracked binding. See `unknown_write()`.
-    pub(super) unknown_write: bool,
-    /// R may call another function than the handlers describe (see
-    /// [`CalleeResolution::is_uncertain()`]), so it may not apply the
-    /// argument effects they declare.
-    pub(super) uncertain_callee: bool,
-    /// R may place the arguments differently than the scan (see
-    /// `is_misplaced()`), so no argument reads or establishes values.
-    pub(super) misplaced: bool,
-    /// The source paths or assigned names were computed through import
-    /// lookups, as in `assign(c("p"), v)`. They hold under this file's
-    /// imports, but a sourcing file may resolve those callees differently.
-    pub(super) target_lookups: bool,
-    /// Ranges of argument values evaluated in an environment the call
-    /// supplies, which read no values.
-    pub(super) supplied_env_arguments: Vec<TextRange>,
-}
-
-/// Whether an assign handler could identify a binding operator's writes.
-pub(super) enum AssignOutcome {
-    /// The bindings the operator creates in the current scope.
-    Placed(Vec<AssignBinding>),
-    /// The handler could not place the write, so any tracked value may be
-    /// overwritten, as with `x$y %<>% f()`.
-    Unplaced,
-    /// The operator may or may not bind its left operand, because a
-    /// function it may reach does and the one lookup found doesn't.
-    MaybeTarget,
-}
-
-/// The packages seen in a scan unit: what it inherited at its definition point,
-/// then the eager linear set. Used for resolution of effect annotations within
-/// that scan unit.
-///
-/// The two halves only differ for a lazy body defined inside a branch that
-/// attached: the join dropped that package from `attached_so_far`, and the
-/// inherited half is what keeps it reachable.
-pub(super) fn attach_search_path<'a>(
-    inherited: &'a [String],
-    so_far: &'a [String],
-) -> Cow<'a, [String]> {
-    if inherited.is_empty() {
-        return Cow::Borrowed(so_far);
-    }
-
-    let mut path = inherited.to_vec();
-    path.extend_from_slice(so_far);
-    Cow::Owned(path)
 }

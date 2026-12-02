@@ -48,28 +48,30 @@ macro_rules! nse {
 }
 pub(crate) use nse;
 
-/// Declares arguments that remain unevaluated.
-macro_rules! quoted {
-    ($func:literal, $($name:literal),+ $(,)?) => {
-        $crate::effects::contrib::quoted!($func, [$($name),+], $($name),+)
-    };
-    ($func:literal, [$($formal:literal),+ $(,)?], $($name:literal),+ $(,)?) => {
+/// A function that captures its sole argument and returns that syntax unchanged.
+macro_rules! returns_quoted_arg {
+    ($func:literal, $formal:literal) => {
         $crate::effects::contrib::Entry {
             function: $func,
-            handlers: $crate::effects::FunctionHandlers::with_effects($crate::effects::EffectsHandlers {
-                arguments: Some(&$crate::effects::ArgumentsAnnotation {
-                    formals: &[$($formal),+],
-                    arguments: &[$($crate::effects::Argument {
-                        name: $name,
-                        effect: $crate::effects::ArgumentEffect::Quote,
-                    }),+],
-                }),
-                ..$crate::effects::EffectsHandlers::EMPTY
-            }),
+            handlers: $crate::effects::FunctionHandlers {
+                returns_quoted_arg: Some($formal),
+                ..$crate::effects::FunctionHandlers::with_effects(
+                    $crate::effects::EffectsHandlers {
+                        arguments: Some(&$crate::effects::ArgumentsAnnotation {
+                            formals: &[$formal],
+                            arguments: &[$crate::effects::Argument {
+                                name: $formal,
+                                effect: $crate::effects::ArgumentEffect::Quote,
+                            }],
+                        }),
+                        ..$crate::effects::EffectsHandlers::EMPTY
+                    },
+                )
+            },
         }
     };
 }
-pub(crate) use quoted;
+pub(crate) use returns_quoted_arg;
 
 /// Declares a source function's signature prefix, path formal, [`SourceTarget`],
 /// no-argument default and [`EnvSelector`]. The target defaults to
