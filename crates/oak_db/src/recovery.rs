@@ -29,7 +29,7 @@ use crate::Package;
 pub(crate) enum Recovery<'db> {
     SemanticIndex(File),
     Exports(File),
-    SourcedWrites(File),
+    ExportWrites(File),
     ExportValues(File),
     AttachedPackages(File),
     AttachedPackagesAnywhere(File),
@@ -69,8 +69,8 @@ fn render(db: &dyn Db, recovery: Recovery<'_>) -> String {
     match recovery {
         Recovery::SemanticIndex(file) => format!("semantic_index({})", path_name(file.path(db))),
         Recovery::Exports(file) => format!("exports({})", path_name(file.path(db))),
-        Recovery::SourcedWrites(file) => {
-            format!("sourced_writes({})", path_name(file.path(db)))
+        Recovery::ExportWrites(file) => {
+            format!("export_writes({})", path_name(file.path(db)))
         },
         Recovery::ExportValues(file) => {
             format!("export_values({})", path_name(file.path(db)))

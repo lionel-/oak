@@ -336,8 +336,8 @@ impl World {
             Query::Exports(id) => {
                 let _ = self.file(*id).exports(db);
             },
-            Query::SourcedWrites(id) => {
-                let _ = self.file(*id).sourced_writes(db);
+            Query::ExportWrites(id) => {
+                let _ = self.file(*id).export_writes(db);
             },
             Query::ExportValues(id) => {
                 let _ = self.file(*id).export_values(db);

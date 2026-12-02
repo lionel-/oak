@@ -103,11 +103,11 @@ fn test_scenario_package_cold_entry_reaches_cross_file_layers_recovery() {
         "attached_packages(p/mypkg/R/b.R)",
         "cross_file_layers(p/mypkg/R/b.R, Eager)",
         "export_values(p/mypkg/R/b.R)",
+        "export_writes(p/mypkg/R/b.R)",
         "exports(p/mypkg/R/a.R)",
         "exports(p/mypkg/R/b.R)",
         "semantic_index(p/mypkg/R/a.R)",
         "semantic_index(p/mypkg/R/b.R)",
-        "sourced_writes(p/mypkg/R/b.R)",
     ]);
 }
 
@@ -132,11 +132,11 @@ fn test_scenario_package_edit_revalidates_cross_file_layers_recovery() {
         "attached_packages(p/mypkg/R/b.R)",
         "cross_file_layers(p/mypkg/R/b.R, Eager)",
         "export_values(p/mypkg/R/b.R)",
+        "export_writes(p/mypkg/R/b.R)",
         "exports(p/mypkg/R/a.R)",
         "exports(p/mypkg/R/b.R)",
         "semantic_index(p/mypkg/R/a.R)",
         "semantic_index(p/mypkg/R/b.R)",
-        "sourced_writes(p/mypkg/R/b.R)",
     ]);
 }
 

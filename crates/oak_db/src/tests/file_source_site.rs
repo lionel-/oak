@@ -499,7 +499,7 @@ fn test_source_of_a_file_with_incomplete_exports_forwards_known_values() {
         ("w/set.R", "p <- 'a.R'\nassign(nm, v)\n"),
         ("w/main.R", "source('set.R')\nsource(p)\n"),
     ]);
-    assert!(files[0].sourced_writes(&db).has_dynamic_exports());
+    assert!(files[0].export_writes(&db).has_dynamic_exports());
     assert_eq!(sourced_paths(&db, files[1]), ["set.R", "a.R"]);
 }
 
@@ -691,7 +691,7 @@ fn test_source_of_a_collation_ring_member_reports_unknown_writes() {
     db.workspace_roots().set_roots(&mut db).to(vec![root]);
 
     assert_eq!(sourced_paths(&db, scripts[2]), ["R/a.R", "x.R"]);
-    assert!(members[0].sourced_writes(&db).has_dynamic_exports());
+    assert!(members[0].export_writes(&db).has_dynamic_exports());
 }
 
 #[test]
@@ -705,7 +705,7 @@ fn test_source_of_a_cycle_participant_reads_no_constant() {
         ("w/main.R", "source(\"one.R\")\nsource(data_file)\n"),
     ]);
     assert_eq!(sourced_paths(&db, files[2]), ["one.R"]);
-    assert!(files[0].sourced_writes(&db).has_dynamic_exports());
+    assert!(files[0].export_writes(&db).has_dynamic_exports());
 }
 
 #[test]

@@ -37,11 +37,11 @@ use oak_semantic::semantic_index::SymbolFlags;
 use oak_semantic::semantic_index::UseId;
 use oak_semantic::value::Value;
 use oak_semantic::EffectsHandlers;
+use oak_semantic::ExportWrites;
 use oak_semantic::FunctionHandlers;
 use oak_semantic::ImportsResolver;
 use oak_semantic::NoopImportsResolver;
 use oak_semantic::SourceResolution;
-use oak_semantic::SourcedWrites;
 use url::Url;
 
 use crate::common::index;
@@ -79,7 +79,7 @@ fn helper_resolution() -> SourceResolution {
         url: Url::parse("file:///test/helpers.R").unwrap(),
         names: vec!["helper".into()],
         packages: vec![],
-        writes: SourcedWrites::default(),
+        writes: ExportWrites::default(),
         constants: Default::default(),
     }
 }
@@ -1691,7 +1691,7 @@ fn test_value_local_writes_end_outer_value() {
 fn sourced_paths_with_set(
     source: &str,
     names: &[&str],
-    writes: SourcedWrites,
+    writes: ExportWrites,
     constants: &[(&str, Value)],
 ) -> Vec<String> {
     let resolver = with_candidate_files(TestImportsResolver::with_base())
@@ -1699,24 +1699,24 @@ fn sourced_paths_with_set(
     recorded_source_paths(&build_with(source, resolver))
 }
 
-fn modifying(names: &[&str]) -> SourcedWrites {
-    SourcedWrites {
+fn modifying(names: &[&str]) -> ExportWrites {
+    ExportWrites {
         non_exported_targets: names.iter().copied().collect(),
-        ..SourcedWrites::default()
+        ..ExportWrites::default()
     }
 }
 
-fn super_assigning(names: &[&str]) -> SourcedWrites {
-    SourcedWrites {
+fn super_assigning(names: &[&str]) -> ExportWrites {
+    ExportWrites {
         super_targets: names.iter().copied().collect(),
-        ..SourcedWrites::default()
+        ..ExportWrites::default()
     }
 }
 
-fn vetoing(names: &[&str]) -> SourcedWrites {
-    SourcedWrites {
+fn vetoing(names: &[&str]) -> ExportWrites {
+    ExportWrites {
         lazy_targets: names.iter().copied().collect(),
-        ..SourcedWrites::default()
+        ..ExportWrites::default()
     }
 }
 
@@ -1725,11 +1725,7 @@ fn path_value(path: &str) -> Value {
 }
 
 fn modified_names(index: &SemanticIndex) -> Vec<&str> {
-    let mut names: Vec<&str> = index
-        .sourced_writes()
-        .non_exported_targets
-        .names()
-        .collect();
+    let mut names: Vec<&str> = index.export_writes().non_exported_targets.names().collect();
     names.sort();
     names
 }
@@ -1746,7 +1742,7 @@ fn test_sourced_report_constants() {
         Some(&Value::Logical(vec![true]))
     );
     assert_eq!(index.export_values().get("nothing"), Some(&Value::Null));
-    assert!(!index.sourced_writes().has_dynamic_exports());
+    assert!(!index.export_writes().has_dynamic_exports());
 
     let index = index_with_base("if (k) data_file <- \"x.R\"\n");
     assert_eq!(index.export_values().get("data_file"), None);
@@ -1773,15 +1769,15 @@ fn test_sourced_report_super_assignment_targets() {
     let index = index_with_base("data_file <- \"x.R\"\nset <- function() data_file <<- \"y.R\"\n");
     assert_eq!(index.export_values().get("data_file"), None);
     assert!(index
-        .sourced_writes()
+        .export_writes()
         .super_targets
         .has_named_target("data_file"));
-    assert!(!index.sourced_writes().super_targets.has_named_target("set"));
-    assert!(!index.sourced_writes().has_dynamic_exports());
+    assert!(!index.export_writes().super_targets.has_named_target("set"));
+    assert!(!index.export_writes().has_dynamic_exports());
 
     // A target the scan can't decode may be any name.
     let index = index_with_base("data_file <- \"x.R\"\nset <- function() `\\x70` <<- 1\n");
-    assert!(index.sourced_writes().has_dynamic_exports());
+    assert!(index.export_writes().has_dynamic_exports());
     assert_eq!(
         index.export_values().get("data_file"),
         Some(&path_value("x.R"))
@@ -1793,7 +1789,7 @@ fn test_sourced_report_modified_names() {
     // `p` and `tmp` are written without being exported, `x` is exported.
     let index = index_with_base("p[1] <- \"b.R\"\nlocal({\n  tmp <- 1\n})\nx <- 1\n");
     assert_eq!(modified_names(&index), ["p", "tmp"]);
-    assert!(!index.sourced_writes().has_dynamic_exports());
+    assert!(!index.export_writes().has_dynamic_exports());
 }
 
 #[test]
@@ -1801,7 +1797,7 @@ fn test_sourced_report_dynamic_exports() {
     // `assign()` with a dynamic name may bind any name, but does not
     // invalidate any known export.
     let index = index_with_base("data_file <- \"x.R\"\nassign(nm, f)\n");
-    assert!(index.sourced_writes().has_dynamic_exports());
+    assert!(index.export_writes().has_dynamic_exports());
     assert_eq!(
         index.export_values().get("data_file"),
         Some(&path_value("x.R"))
@@ -1809,15 +1805,15 @@ fn test_sourced_report_dynamic_exports() {
 
     // An unresolved `source()` may also bind any name.
     let index = index_with_base("data_file <- \"x.R\"\nsource(which_file)\n");
-    assert!(index.sourced_writes().has_dynamic_exports());
+    assert!(index.export_writes().has_dynamic_exports());
 
     // An unidentified environment may be the current frame.
     let index = index_with_base("data_file <- \"x.R\"\nevalq(x <- 1, e)\n");
-    assert!(index.sourced_writes().has_dynamic_exports());
+    assert!(index.export_writes().has_dynamic_exports());
 
     // A function body's unknown write runs in its own frame.
     let index = index_with_base("data_file <- \"x.R\"\nf <- function() assign(nm, 1)\n");
-    assert!(!index.sourced_writes().has_dynamic_exports());
+    assert!(!index.export_writes().has_dynamic_exports());
     assert_eq!(
         index.export_values().get("data_file"),
         Some(&path_value("x.R"))
@@ -1830,7 +1826,7 @@ fn test_sourced_report_includes_sourced_files() {
     let resolver = TestImportsResolver::with_base().with_source_report(
         "set.R",
         &["data_file"],
-        SourcedWrites {
+        ExportWrites {
             non_exported_targets: ["p"].into_iter().collect(),
             super_targets: ["q"].into_iter().collect(),
             lazy_targets: NameSet::default(),
@@ -1839,8 +1835,8 @@ fn test_sourced_report_includes_sourced_files() {
     );
     let index = build_with("source(\"set.R\")\n", resolver);
     assert_eq!(modified_names(&index), ["p", "q"]);
-    assert!(index.sourced_writes().super_targets.has_named_target("q"));
-    assert!(!index.sourced_writes().super_targets.has_named_target("p"));
+    assert!(index.export_writes().super_targets.has_named_target("q"));
+    assert!(!index.export_writes().super_targets.has_named_target("p"));
     // The sourced constant is this file's constant.
     assert_eq!(
         index.export_values().get("data_file"),
@@ -1855,18 +1851,18 @@ fn test_sourced_report_includes_sourced_files() {
         &[],
     );
     let index = build_with("f <- function() source(\"set.R\")\n", resolver);
-    assert!(index.sourced_writes().super_targets.has_named_target("q"));
+    assert!(index.export_writes().super_targets.has_named_target("q"));
     assert_eq!(modified_names(&index), Vec::<&str>::new());
 
     // A sourced file with dynamic exports makes this file's exports dynamic.
     let resolver = TestImportsResolver::with_base().with_source_report(
         "set.R",
         &[],
-        SourcedWrites::unknown(),
+        ExportWrites::unknown(),
         &[],
     );
     let index = build_with("data_file <- \"x.R\"\nsource(\"set.R\")\n", resolver);
-    assert!(index.sourced_writes().has_dynamic_exports());
+    assert!(index.export_writes().has_dynamic_exports());
     assert_eq!(
         index.export_values().get("data_file"),
         Some(&path_value("x.R"))
@@ -1888,7 +1884,7 @@ fn test_value_source_ends_values_of_the_names_it_writes() {
     );
     // An export without a constant.
     assert_eq!(
-        sourced_paths_with_set(source, &["p"], SourcedWrites::default(), &[]),
+        sourced_paths_with_set(source, &["p"], ExportWrites::default(), &[]),
         ["set.R"]
     );
     // A sourced file can overwrite the outer `p` from inside `local()`.
@@ -1915,11 +1911,11 @@ fn test_value_source_with_dynamic_exports_is_an_unknown_write() {
     // `set.R` runs `assign(nm, f)`, which may rebind `c`.
     let source = "source(\"set.R\")\np <- c(\"a.R\")\nsource(p)\n";
     assert_eq!(
-        sourced_paths_with_set(source, &[], SourcedWrites::unknown(), &[]),
+        sourced_paths_with_set(source, &[], ExportWrites::unknown(), &[]),
         ["set.R", "a.R"]
     );
     assert_eq!(
-        sourced_paths_with_set(source, &[], SourcedWrites::default(), &[]),
+        sourced_paths_with_set(source, &[], ExportWrites::default(), &[]),
         ["set.R", "a.R"]
     );
 
@@ -1928,7 +1924,7 @@ fn test_value_source_with_dynamic_exports_is_an_unknown_write() {
         sourced_paths_with_set(
             "p <- \"a.R\"\nsource(\"set.R\")\nsource(p)\n",
             &[],
-            SourcedWrites::unknown(),
+            ExportWrites::unknown(),
             &[]
         ),
         ["set.R", "a.R"]
@@ -1937,7 +1933,7 @@ fn test_value_source_with_dynamic_exports_is_an_unknown_write() {
         sourced_paths_with_set(
             "source(\"set.R\")\nsource(p)\n",
             &["p"],
-            SourcedWrites::unknown(),
+            ExportWrites::unknown(),
             &[("p", path_value("a.R"))]
         ),
         ["set.R", "a.R"]
@@ -1948,9 +1944,9 @@ fn test_value_source_with_dynamic_exports_is_an_unknown_write() {
         sourced_paths_with_set(
             "p <- \"a.R\"\nsource(\"set.R\")\nsource(p)\n",
             &[],
-            SourcedWrites {
+            ExportWrites {
                 super_targets: NameSet::incomplete(),
-                ..SourcedWrites::default()
+                ..ExportWrites::default()
             },
             &[]
         ),
@@ -1997,14 +1993,14 @@ fn test_value_source_vetoes_delayed_write_targets() {
 #[test]
 fn test_sourced_report_vetoed_names() {
     let index = index_with_base("delayedAssign(\"x\", p <- \"b.R\")\np <- \"a.R\"\n");
-    assert!(index.sourced_writes().lazy_targets.has_named_target("p"));
-    assert!(!index.sourced_writes().lazy_targets.has_named_target("x"));
+    assert!(index.export_writes().lazy_targets.has_named_target("p"));
+    assert!(!index.export_writes().lazy_targets.has_named_target("x"));
     assert_eq!(index.export_values().get("p"), None);
-    assert!(!index.sourced_writes().has_dynamic_exports());
+    assert!(!index.export_writes().has_dynamic_exports());
 
     // A delayed write in a function body runs in the function's frame.
     let index = index_with_base("f <- function() delayedAssign(\"x\", p <- \"b.R\")\n");
-    assert!(!index.sourced_writes().lazy_targets.has_named_target("p"));
+    assert!(!index.export_writes().lazy_targets.has_named_target("p"));
 }
 
 #[test]
@@ -2013,19 +2009,19 @@ fn test_sourced_report_write_targets_computed_through_imports() {
     // `assign()` write `p`, so the report counts an unknown write.
     let source = "p <- \"a.R\"\nnm <- c(\"q\")\nassign(nm, \"b.R\")\n";
     let index = index_with_base(source);
-    assert!(index.sourced_writes().has_dynamic_exports());
+    assert!(index.export_writes().has_dynamic_exports());
     assert_eq!(index.export_values().get("p"), None);
     // Standalone, `c()` is base's and `p` keeps its value.
     assert_eq!(sourced_paths(&format!("{source}source(p)\n")), ["a.R"]);
 
     let index = index_with_base("p <- \"a.R\"\nsource(c(\"set.R\"))\n");
-    assert!(index.sourced_writes().has_dynamic_exports());
+    assert!(index.export_writes().has_dynamic_exports());
 
     // A literal target, or a lookup in a function body, keeps the report.
     let index = index_with_base("p <- \"a.R\"\nassign(\"q\", \"b.R\")\n");
-    assert!(!index.sourced_writes().has_dynamic_exports());
+    assert!(!index.export_writes().has_dynamic_exports());
     let index = index_with_base("p <- \"a.R\"\nf <- function() assign(c(\"q\"), 1)\n");
-    assert!(!index.sourced_writes().has_dynamic_exports());
+    assert!(!index.export_writes().has_dynamic_exports());
 }
 
 #[test]
@@ -2033,12 +2029,12 @@ fn test_value_source_establishes_exported_constants() {
     let source = "source(\"set.R\")\nsource(data_file)\n";
     let constants = [("data_file", path_value("x.R"))];
     assert_eq!(
-        sourced_paths_with_set(source, &["data_file"], SourcedWrites::default(), &constants),
+        sourced_paths_with_set(source, &["data_file"], ExportWrites::default(), &constants),
         ["set.R", "x.R"]
     );
     // An export the file doesn't report a constant for.
     assert_eq!(
-        sourced_paths_with_set(source, &["data_file"], SourcedWrites::default(), &[]),
+        sourced_paths_with_set(source, &["data_file"], ExportWrites::default(), &[]),
         ["set.R"]
     );
     // A later assignment replaces the constant.
@@ -2046,7 +2042,7 @@ fn test_value_source_establishes_exported_constants() {
         sourced_paths_with_set(
             "source(\"set.R\")\ndata_file <- \"a.R\"\nsource(data_file)\n",
             &["data_file"],
-            SourcedWrites::default(),
+            ExportWrites::default(),
             &constants
         ),
         ["set.R", "a.R"]
@@ -2056,7 +2052,7 @@ fn test_value_source_establishes_exported_constants() {
         sourced_paths_with_set(
             "suppressMessages(source(\"set.R\"))\nsource(data_file)\n",
             &["data_file"],
-            SourcedWrites::default(),
+            ExportWrites::default(),
             &constants
         ),
         ["set.R"]
@@ -2066,7 +2062,7 @@ fn test_value_source_establishes_exported_constants() {
         sourced_paths_with_set(
             "ignore(data_file <- \"b.R\")\nsource(\"set.R\")\nsource(data_file)\n",
             &["data_file"],
-            SourcedWrites::default(),
+            ExportWrites::default(),
             &constants
         ),
         ["set.R"]
@@ -2078,7 +2074,7 @@ fn test_value_global_source_from_a_child_frame_establishes_no_constant() {
     // `set.R` assigns `p <- "b.R"`. A global `source()` writes that `p` in
     // the global environment, so the child frame's `p` stays `"a.R"` in R.
     let set_p = |source: &str| {
-        sourced_paths_with_set(source, &["p"], SourcedWrites::default(), &[(
+        sourced_paths_with_set(source, &["p"], ExportWrites::default(), &[(
             "p",
             path_value("b.R"),
         )])
@@ -2114,7 +2110,7 @@ fn test_value_global_source_from_a_child_frame_establishes_no_constant() {
 #[test]
 fn test_value_source_through_an_uncertain_callee_establishes_no_constant() {
     let constants = [("p", path_value("b.R"))];
-    let paths = |code| sourced_paths_with_set(code, &["p"], SourcedWrites::default(), &constants);
+    let paths = |code| sourced_paths_with_set(code, &["p"], ExportWrites::default(), &constants);
     // The destination is the caller in both cases. Only the known callee
     // establishes the constant; the possible source is still recorded.
     assert_eq!(
@@ -2156,7 +2152,7 @@ fn test_value_tar_source_defaults_to_global_unless_an_environment_is_supplied() 
         with_candidate_files(TestImportsResolver::with_attached(&["targets"])).with_source_report(
             "set.R",
             &["p"],
-            SourcedWrites::default(),
+            ExportWrites::default(),
             &[("p", path_value("b.R"))],
         )
     };
@@ -2235,17 +2231,17 @@ fn test_value_source_vetoes_super_assignment_targets() {
 fn test_value_source_dir_combines_each_file_report() {
     // Files run in load order. The second file establishes a constant after
     // the first file's unknown write. A write to `p` in the third invalidates it.
-    let resolver = |third: SourcedWrites| {
-        let unknown_write = SourcedWrites {
+    let resolver = |third: ExportWrites| {
+        let unknown_write = ExportWrites {
             non_exported_targets: NameSet::incomplete(),
-            ..SourcedWrites::default()
+            ..ExportWrites::default()
         };
         with_candidate_files(TestImportsResolver::with_base()).with_source_dir_reports(
             "R",
             DirWalk::Shallow,
             vec![
                 source_report("R/a.R", &[], unknown_write, &[]),
-                source_report("R/b.R", &["p"], SourcedWrites::default(), &[(
+                source_report("R/b.R", &["p"], ExportWrites::default(), &[(
                     "p",
                     path_value("x.R"),
                 )]),
@@ -2255,7 +2251,7 @@ fn test_value_source_dir_combines_each_file_report() {
     };
     let source = "sourceDir(\"R\")\nsource(p)\n";
     assert_eq!(
-        recorded_source_paths(&build_with(source, resolver(SourcedWrites::default()))),
+        recorded_source_paths(&build_with(source, resolver(ExportWrites::default()))),
         ["R", "R", "R", "x.R"]
     );
     assert_eq!(
@@ -2443,7 +2439,7 @@ fn test_unknown_targets_preserve_bindings_but_report_incomplete_writes() {
             with_candidate_files(TestImportsResolver::with_base()),
         );
         assert_eq!(recorded_source_paths(&index), ["a.R"]);
-        assert!(index.sourced_writes().has_dynamic_exports());
+        assert!(index.export_writes().has_dynamic_exports());
     }
 }
 
@@ -3969,7 +3965,7 @@ fn test_source_resolver_packages_become_attach_calls() {
             url: Url::parse("file:///test/helpers.R").unwrap(),
             names: vec![],
             packages: vec!["dplyr".into()],
-            writes: SourcedWrites::default(),
+            writes: ExportWrites::default(),
             constants: Default::default(),
         }),
     );
@@ -4000,14 +3996,14 @@ fn test_source_resolver_later_shadows_earlier() {
         url: a_url.clone(),
         names: vec!["foo".into()],
         packages: Vec::new(),
-        writes: SourcedWrites::default(),
+        writes: ExportWrites::default(),
         constants: Default::default(),
     });
     resolutions.insert("b.R".to_string(), SourceResolution {
         url: b_url.clone(),
         names: vec!["foo".into()],
         packages: Vec::new(),
-        writes: SourcedWrites::default(),
+        writes: ExportWrites::default(),
         constants: Default::default(),
     });
 
@@ -4062,7 +4058,7 @@ fn test_source_resolver_local_true_shadows_local_def() {
             url: Url::parse("file:///test/helpers.R").unwrap(),
             names: vec!["foo".into()],
             packages: vec![],
-            writes: SourcedWrites::default(),
+            writes: ExportWrites::default(),
             constants: Default::default(),
         }),
     );
@@ -4087,7 +4083,7 @@ fn test_source_resolver_local_false_does_not_shadow_local_def() {
             url: Url::parse("file:///test/helpers.R").unwrap(),
             names: vec!["foo".into()],
             packages: vec![],
-            writes: SourcedWrites::default(),
+            writes: ExportWrites::default(),
             constants: Default::default(),
         }),
     );
@@ -4128,14 +4124,14 @@ fn test_source_resolver_multiple_files_each_emitted_and_injected() {
             url: Url::parse("file:///a.R").unwrap(),
             names: vec!["a_name".into()],
             packages: vec!["pkgA".into()],
-            writes: SourcedWrites::default(),
+            writes: ExportWrites::default(),
             constants: Default::default(),
         }),
         ("b.R".to_string(), SourceResolution {
             url: Url::parse("file:///b.R").unwrap(),
             names: vec!["b_name".into()],
             packages: vec![],
-            writes: SourcedWrites::default(),
+            writes: ExportWrites::default(),
             constants: Default::default(),
         }),
     ]);
@@ -4180,14 +4176,14 @@ fn test_source_dir_expands_to_one_call_per_file() {
             url: Url::parse("file:///R/a.R").unwrap(),
             names: vec!["a_name".into()],
             packages: vec!["pkgA".into()],
-            writes: SourcedWrites::default(),
+            writes: ExportWrites::default(),
             constants: Default::default(),
         },
         SourceResolution {
             url: Url::parse("file:///R/b.R").unwrap(),
             names: vec!["b_name".into()],
             packages: vec![],
-            writes: SourcedWrites::default(),
+            writes: ExportWrites::default(),
             constants: Default::default(),
         },
     ];
@@ -4231,7 +4227,7 @@ fn test_source_dir_recognized_despite_a_local_definition() {
         url: Url::parse("file:///R/a.R").unwrap(),
         names: vec!["a_name".into()],
         packages: vec![],
-        writes: SourcedWrites::default(),
+        writes: ExportWrites::default(),
         constants: Default::default(),
     }];
     let code = "sourceDir <- function(path) NULL\nsourceDir(\"R\")\na_name\n";

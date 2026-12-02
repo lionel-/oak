@@ -91,19 +91,19 @@ fn test_semantic_index_and_exports_fire_on_mutual_source_cycle() {
     let _ = files[0].semantic_index(&db);
 
     // `source_resolution()` reads `exports()`, `attached_packages()` and
-    // `sourced_writes()` for the target. Each query can enter the cycle,
+    // `export_writes()` for the target. Each query can enter the cycle,
     // even though the fixture has no `library()` calls.
     assert_fired(&[
         "attached_packages(w/a.R)",
         "attached_packages(w/b.R)",
         "export_values(w/a.R)",
         "export_values(w/b.R)",
+        "export_writes(w/a.R)",
+        "export_writes(w/b.R)",
         "exports(w/a.R)",
         "exports(w/b.R)",
         "semantic_index(w/a.R)",
         "semantic_index(w/b.R)",
-        "sourced_writes(w/a.R)",
-        "sourced_writes(w/b.R)",
     ]);
 }
 
@@ -133,11 +133,11 @@ fn test_attached_packages_fires_and_anywhere_does_not() {
         "attached_packages(ws/proj/R/b.R)",
         "cross_file_layers(ws/proj/R/b.R, Eager)",
         "export_values(ws/proj/R/b.R)",
+        "export_writes(ws/proj/R/b.R)",
         "exports(ws/proj/R/a.R)",
         "exports(ws/proj/R/b.R)",
         "semantic_index(ws/proj/R/a.R)",
         "semantic_index(ws/proj/R/b.R)",
-        "sourced_writes(ws/proj/R/b.R)",
     ]);
 }
 
@@ -164,11 +164,11 @@ fn test_cross_file_layers_fires_on_cold_entry() {
         "attached_packages(ws/mypkg/R/b.R)",
         "cross_file_layers(ws/mypkg/R/b.R, Eager)",
         "export_values(ws/mypkg/R/b.R)",
+        "export_writes(ws/mypkg/R/b.R)",
         "exports(ws/mypkg/R/a.R)",
         "exports(ws/mypkg/R/b.R)",
         "semantic_index(ws/mypkg/R/a.R)",
         "semantic_index(ws/mypkg/R/b.R)",
-        "sourced_writes(ws/mypkg/R/b.R)",
     ]);
 }
 
@@ -311,11 +311,11 @@ fn test_base_binds_fires_when_base_source_reaches_a_non_base_super_assignment() 
         "attached_packages(script.R)",
         "base_binds(base, zzz)",
         "export_values(script.R)",
+        "export_writes(script.R)",
         "exports(script.R)",
         "exports(ws/base/R/a.R)",
         "semantic_index(script.R)",
         "semantic_index(ws/base/R/a.R)",
-        "sourced_writes(script.R)",
     ]);
 
     // The `semantic_index()` recoveries in the same cycle already report it to

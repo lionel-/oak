@@ -1,7 +1,7 @@
 use aether_path::FilePath;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::value::Value;
-use oak_semantic::SourcedWrites;
+use oak_semantic::ExportWrites;
 use rustc_hash::FxHashMap;
 
 use crate::recovery::record;
@@ -113,20 +113,19 @@ impl File {
         self.semantic_index(db).export_is_bound(name.text(db))
     }
 
-    /// What sourcing this file may write besides binding its exports (see
-    /// [`SemanticIndex::sourced_writes()`]). This query isolates the write
+    /// Possible writes this file reports to its caller in addition to its exported definitions.
+    /// See [`SemanticIndex::export_writes()`]. This query isolates the write
     /// summary, so edits that leave it unchanged do not invalidate sourcing
     /// files through this dependency.
     ///
     /// Read while the sourcing file's index is built, so a cyclic `source()`
     /// chain can re-enter this query, as it can [`Self::exports()`]. The
-    /// fallback reports unknown writes, which invalidate all tracked values
-    /// in the sourcing file.
+    /// fallback reports incomplete write targets without clearing known bindings.
     ///
-    /// [`SemanticIndex::sourced_writes()`]: oak_semantic::semantic_index::SemanticIndex::sourced_writes
-    #[salsa::tracked(returns(ref), cycle_result = sourced_writes_cycle_result)]
-    pub(crate) fn sourced_writes(self, db: &dyn Db) -> SourcedWrites {
-        self.semantic_index(db).sourced_writes().clone()
+    /// [`SemanticIndex::export_writes()`]: oak_semantic::semantic_index::SemanticIndex::export_writes
+    #[salsa::tracked(returns(ref), cycle_result = export_writes_cycle_result)]
+    pub(crate) fn export_writes(self, db: &dyn Db) -> ExportWrites {
+        self.semantic_index(db).export_writes().clone()
     }
 
     /// The constants the exports hold when this file ends (see
@@ -151,9 +150,9 @@ fn exports_cycle_result(db: &dyn Db, _id: salsa::Id, file: File) -> FileExports 
     FileExports::default()
 }
 
-fn sourced_writes_cycle_result(db: &dyn Db, _id: salsa::Id, file: File) -> SourcedWrites {
-    record(db, Recovery::SourcedWrites(file));
-    SourcedWrites::unknown()
+fn export_writes_cycle_result(db: &dyn Db, _id: salsa::Id, file: File) -> ExportWrites {
+    record(db, Recovery::ExportWrites(file));
+    ExportWrites::unknown()
 }
 
 fn export_values_cycle_result(db: &dyn Db, _id: salsa::Id, file: File) -> FxHashMap<String, Value> {

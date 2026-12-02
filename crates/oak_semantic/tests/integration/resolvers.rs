@@ -5,10 +5,10 @@ use std::rc::Rc;
 use oak_semantic::effects;
 use oak_semantic::effects::DirWalk;
 use oak_semantic::value::Value;
+use oak_semantic::ExportWrites;
 use oak_semantic::FunctionHandlers;
 use oak_semantic::ImportsResolver;
 use oak_semantic::SourceResolution;
-use oak_semantic::SourcedWrites;
 use url::Url;
 
 /// Test resolver: an explicit search path resolved against the registry.
@@ -80,7 +80,7 @@ impl TestImportsResolver {
         mut self,
         path: &str,
         names: &[&str],
-        writes: SourcedWrites,
+        writes: ExportWrites,
         constants: &[(&str, Value)],
     ) -> Self {
         self.sources.insert(
@@ -158,7 +158,7 @@ impl ImportsResolver for TestImportsResolver {
 }
 
 fn source_resolution(path: &str, names: &[&str]) -> SourceResolution {
-    source_report(path, names, SourcedWrites::default(), &[])
+    source_report(path, names, ExportWrites::default(), &[])
 }
 
 /// Build a sourced file's report with exported `names`, other possible
@@ -166,7 +166,7 @@ fn source_resolution(path: &str, names: &[&str]) -> SourceResolution {
 pub fn source_report(
     path: &str,
     names: &[&str],
-    writes: SourcedWrites,
+    writes: ExportWrites,
     constants: &[(&str, Value)],
 ) -> SourceResolution {
     SourceResolution {

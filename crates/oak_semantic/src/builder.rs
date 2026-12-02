@@ -77,8 +77,8 @@ use crate::effects::lookup_any;
 use crate::effects::EnclosingWrite;
 use crate::effects::FunctionHandlers;
 use crate::name_set::NameSet;
+use crate::resolver::ExportWrites;
 use crate::resolver::ImportsResolver;
-use crate::resolver::SourcedWrites;
 use crate::semantic_index::BindingTimelineBuilder;
 use crate::semantic_index::CalleeDependency;
 use crate::semantic_index::Definition;
@@ -460,7 +460,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let file_final_bindings = self.walk.use_def_maps[ScopeId::from(0)]
             .final_bindings()
             .clone();
-        let (sourced_writes, export_values) = self.sourced_report(&file_final_bindings);
+        let (export_writes, export_values) = self.sourced_report(&file_final_bindings);
 
         let symbol_tables = self
             .walk
@@ -497,7 +497,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.walk.namespace_accesses,
             self.diagnostics,
             file_final_bindings,
-            sourced_writes,
+            export_writes,
             export_values,
             self.walk.bindings_at_sources,
         )
@@ -514,7 +514,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     fn sourced_report(
         &mut self,
         final_bindings: &IndexVec<SymbolId, Bindings>,
-    ) -> (SourcedWrites, FxHashMap<String, Value>) {
+    ) -> (ExportWrites, FxHashMap<String, Value>) {
         let FileExit {
             writes: mut non_exported_targets,
             values,
@@ -526,7 +526,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         non_exported_targets.retain(|name| {
             final_binding(name).is_none_or(|bindings| bindings.definitions().is_empty())
         });
-        let writes = SourcedWrites {
+        let writes = ExportWrites {
             non_exported_targets,
             super_targets: std::mem::take(&mut self.scan.super_targets),
             lazy_targets,

@@ -17,7 +17,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use url::Url;
 
-use crate::resolver::SourcedWrites;
+use crate::resolver::ExportWrites;
 use crate::use_def_map::Bindings;
 use crate::use_def_map::UseDefMap;
 use crate::value::Value;
@@ -108,8 +108,8 @@ pub struct SemanticIndex {
     final_bindings: IndexVec<SymbolId, Bindings>,
 
     // What a file sourcing this one learns besides the exported names. See
-    // `sourced_writes()` and `export_values()`.
-    sourced_writes: SourcedWrites,
+    // `export_writes()` and `export_values()`.
+    export_writes: ExportWrites,
     export_values: FxHashMap<String, Value>,
 
     bindings_at_sources: Arc<BindingTimeline>,
@@ -259,7 +259,7 @@ impl SemanticIndex {
         namespace_accesses: Vec<NamespaceAccess>,
         diagnostics: Vec<SemanticDiagnostic>,
         final_bindings: IndexVec<SymbolId, Bindings>,
-        sourced_writes: SourcedWrites,
+        export_writes: ExportWrites,
         export_values: FxHashMap<String, Value>,
         bindings_at_sources: BindingTimelineBuilder,
     ) -> Self {
@@ -279,7 +279,7 @@ impl SemanticIndex {
             namespace_accesses,
             diagnostics,
             final_bindings,
-            sourced_writes,
+            export_writes,
             export_values,
             bindings_at_sources: Arc::new(timeline),
             source_ranks,
@@ -300,7 +300,7 @@ impl SemanticIndex {
     /// unknown writes and no constants to files that source this one.
     pub fn recovered_from_source_cycle(self) -> Self {
         let mut index = self.with_diagnostic(SemanticDiagnostic::SourceCycle);
-        index.sourced_writes = SourcedWrites::unknown();
+        index.export_writes = ExportWrites::unknown();
         index.export_values = FxHashMap::default();
         index
     }
@@ -404,9 +404,9 @@ impl SemanticIndex {
             .is_some_and(|bindings| !bindings.may_be_unbound())
     }
 
-    /// What sourcing this file may write besides binding its exports.
-    pub fn sourced_writes(&self) -> &SourcedWrites {
-        &self.sourced_writes
+    /// Possible writes this file reports to its caller in addition to its exported definitions.
+    pub fn export_writes(&self) -> &ExportWrites {
+        &self.export_writes
     }
 
     /// The constants exports hold at the end of the file, for use by a file
@@ -415,7 +415,7 @@ impl SemanticIndex {
     /// path leaves it bound ([`Self::export_is_bound()`]).
     ///
     /// Files with dynamic exports report no constants
-    /// ([`SourcedWrites::has_dynamic_exports()`]). A `<<-` target or vetoed
+    /// ([`ExportWrites::has_dynamic_exports()`]). A `<<-` target or vetoed
     /// name also has no constant, since a closure or a forced promise may
     /// reassign it after the file ends.
     pub fn export_values(&self) -> &FxHashMap<String, Value> {

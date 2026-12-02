@@ -40,7 +40,7 @@ use crate::SourceDb;
 ///   attaches in the target's eager scopes. Lazy or conditional attaches may
 ///   not run when the target is sourced, so they are excluded.
 ///
-/// - `target.sourced_writes(db)` for writes other than exported bindings.
+/// - `target.export_writes(db)` for writes other than exported bindings.
 ///
 /// - `target.export_values(db)` for the constants the target retained.
 ///
@@ -85,7 +85,7 @@ impl<'db> SalsaImportsResolver<'db> {
             .collect();
         names.sort();
 
-        let writes = self.db.sourced_writes(file).clone();
+        let writes = self.db.export_writes(file).clone();
         let constants = self.db.export_values(file).clone();
 
         SourceResolution {

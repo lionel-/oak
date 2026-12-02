@@ -74,7 +74,8 @@ pub(crate) enum Query {
     DefaultSearchPathPackages,
     SemanticIndex(FileId),
     Exports(FileId),
-    SourcedWrites(FileId),
+    #[serde(alias = "SourcedWrites")]
+    ExportWrites(FileId),
     ExportValues(FileId),
     AttachedPackages(FileId),
     AttachedPackagesAnywhere(FileId),
@@ -176,7 +177,7 @@ impl Query {
             Query::VisibleNamesAt(file, _) |
             Query::SemanticIndex(file) |
             Query::Exports(file) |
-            Query::SourcedWrites(file) |
+            Query::ExportWrites(file) |
             Query::ExportValues(file) |
             Query::AttachedPackages(file) |
             Query::AttachedPackagesAnywhere(file) |
@@ -205,7 +206,7 @@ impl Query {
             Query::VisibleNamesAt(file, _) |
             Query::SemanticIndex(file) |
             Query::Exports(file) |
-            Query::SourcedWrites(file) |
+            Query::ExportWrites(file) |
             Query::ExportValues(file) |
             Query::AttachedPackages(file) |
             Query::AttachedPackagesAnywhere(file) |
@@ -263,7 +264,7 @@ impl Query {
             Query::DefaultSearchPathPackages => "default_search_path_packages".to_string(),
             Query::SemanticIndex(file) => format!("semantic_index[{}]", file.0),
             Query::Exports(file) => format!("exports[{}]", file.0),
-            Query::SourcedWrites(file) => format!("sourced_writes[{}]", file.0),
+            Query::ExportWrites(file) => format!("export_writes[{}]", file.0),
             Query::ExportValues(file) => format!("export_values[{}]", file.0),
             Query::AttachedPackages(file) => format!("attached_packages[{}]", file.0),
             Query::AttachedPackagesAnywhere(file) => {

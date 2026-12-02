@@ -269,7 +269,7 @@ pub(super) fn observed_file(query: &Query) -> Option<FileId> {
         Query::VisibleNamesAt(file, _) |
         Query::SemanticIndex(file) |
         Query::Exports(file) |
-        Query::SourcedWrites(file) |
+        Query::ExportWrites(file) |
         Query::ExportValues(file) |
         Query::AttachedPackages(file) |
         Query::AttachedPackagesAnywhere(file) => Some(*file),
@@ -323,7 +323,7 @@ fn cycle_entry(rng: &mut impl Choose, shape: &Shape) -> Query {
         3 => Query::AttachedPackagesAnywhere(file),
         4 => Query::InheritedLayers(file, view),
         5 => Query::CrossFileLayers(file, view),
-        6 => Query::SourcedWrites(file),
+        6 => Query::ExportWrites(file),
         7 => Query::ExportValues(file),
         _ => random_package_resolve(rng, shape),
     }

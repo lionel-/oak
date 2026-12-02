@@ -219,7 +219,7 @@ impl Gate<'_, '_> {
                     .iter()
                     .all(|site| site.target().is_some()) &&
                 targets.iter().all(|&target| {
-                    target == self.file || !target.sourced_writes(db).has_dynamic_exports()
+                    target == self.file || !target.export_writes(db).has_dynamic_exports()
                 });
             pending.extend(targets);
         }

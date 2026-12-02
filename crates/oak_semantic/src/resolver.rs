@@ -22,7 +22,7 @@ pub struct SourceResolution {
     pub packages: Vec<String>,
 
     /// What sourcing the file may write besides binding `names`.
-    pub writes: SourcedWrites,
+    pub writes: ExportWrites,
 
     /// Constants held by exported names when the file ends (see
     /// [`SemanticIndex::export_values()`](crate::semantic_index::SemanticIndex::export_values)).
@@ -32,11 +32,11 @@ pub struct SourceResolution {
 }
 
 /// Writes other than exported bindings, reported by the sourced file's
-/// index ([`SemanticIndex::sourced_writes()`]).
+/// index ([`SemanticIndex::export_writes()`]).
 ///
-/// [`SemanticIndex::sourced_writes()`]: crate::semantic_index::SemanticIndex::sourced_writes
+/// [`SemanticIndex::export_writes()`]: crate::semantic_index::SemanticIndex::export_writes
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SourcedWrites {
+pub struct ExportWrites {
     /// Names the file's top-level code may write without exporting them,
     /// such as `p` in `p[1] <- v`, a name bound inside a `local()` body, or
     /// writes reported by files it sources. The set is incomplete if the scan
@@ -62,10 +62,10 @@ pub struct SourcedWrites {
     pub lazy_targets: NameSet,
 }
 
-impl SourcedWrites {
+impl ExportWrites {
     /// Writes of a file whose index can't tell what it writes.
-    pub fn unknown() -> SourcedWrites {
-        SourcedWrites {
+    pub fn unknown() -> ExportWrites {
+        ExportWrites {
             non_exported_targets: NameSet::incomplete(),
             super_targets: NameSet::default(),
             lazy_targets: NameSet::incomplete(),
