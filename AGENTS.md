@@ -130,8 +130,6 @@ Set `OAK_HELP_RENDERING_ENABLED=0` through `lsp.oak.binary.env` to disable help 
 
 ### Writing Tests
 
-- When changing an analysis rule, write a small R example and assert what the editor reports or resolves. Include a nearby case where the answer should differ. If the point is that Oak stays silent, assert that it emits no diagnostic.
-
 - Each test runs in its own process under `nextest`, so don't worry about cross-test hygiene.
 
 - Prefer `assert_eq!(actual, expected);` and `assert!(condition);` without custom messages.
