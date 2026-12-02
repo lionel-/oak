@@ -241,7 +241,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     // so a later callee in this scope sees that name shadowed.
                     // Mirrors the value-then-target order of the `is_assignment`
                     // branch.
-                    self.scan_with_trust(ValueTrust::OPERAND, |this| {
+                    self.scan_with_trust(ValueTrust::READ_ONLY, |this| {
                         if let Ok(lhs) = bin.left() {
                             this.scan_expression(&lhs);
                         }
@@ -255,7 +255,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
             AnyRExpression::RCall(call) => {
                 if let Ok(func) = call.function() {
-                    self.scan_with_trust(ValueTrust::OPERAND, |this| this.scan_expression(&func));
+                    self.scan_with_trust(ValueTrust::READ_ONLY, |this| this.scan_expression(&func));
                 }
                 self.scan_call(call);
 
@@ -271,7 +271,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // Unlike the body, the sequence runs only once and can read
                 // tracked values. It cannot see the loop variable's new binding.
                 if let Ok(sequence) = stmt.sequence() {
-                    self.scan_with_trust(ValueTrust::OPERAND, |this| {
+                    self.scan_with_trust(ValueTrust::READ_ONLY, |this| {
                         this.scan_expression(&sequence)
                     });
                 }
@@ -327,7 +327,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             },
 
             _ => {
-                self.scan_with_trust(ValueTrust::OPERAND, |this| {
+                self.scan_with_trust(ValueTrust::READ_ONLY, |this| {
                     this.scan_descendants(expr.syntax())
                 });
             },
@@ -380,7 +380,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             // `x$foo <- v` changes the root's value without creating a plain
             // binding. The target may also contain NSE calls.
             None => {
-                self.scan_with_trust(ValueTrust::OPERAND, |this| this.scan_expression(&target));
+                self.scan_with_trust(ValueTrust::READ_ONLY, |this| this.scan_expression(&target));
                 self.invalidate_target(Some(&target));
                 FlowValue::unknown()
             },
@@ -792,7 +792,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 for item in args.items().iter() {
                     let Ok(arg) = item else { continue };
                     if let Some(value) = arg.value() {
-                        let trust = ValueTrust::OPERAND.narrow(argument_trust(&value));
+                        let trust = ValueTrust::READ_ONLY.narrow(argument_trust(&value));
                         self.scan_with_trust(trust, |this| this.scan_expression(&value));
                     }
                 }
@@ -818,7 +818,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             ValueTrust::NONE
         };
         if uncertain_callee {
-            body_trust = body_trust.narrow(ValueTrust::OPERAND);
+            body_trust = body_trust.narrow(ValueTrust::READ_ONLY);
         }
 
         for (i, item) in items.iter().enumerate() {
@@ -856,11 +856,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         uncertain_callee: bool,
     ) {
         match effect {
-            None => self.scan_with_trust(ValueTrust::OPERAND, |this| this.scan_expression(value)),
+            None => self.scan_with_trust(ValueTrust::READ_ONLY, |this| this.scan_expression(value)),
             // Quoted argument: only the unquoted holes are live. Scan these,
             // suppress the rest.
             Some(ResolvedArgumentEffect::Quote { holes }) => {
-                self.scan_with_trust(ValueTrust::OPERAND, |this| {
+                self.scan_with_trust(ValueTrust::READ_ONLY, |this| {
                     for hole in holes {
                         this.scan_expression(hole);
                     }
@@ -899,7 +899,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     )
                     .into_owned();
                     let trust = if uncertain_callee {
-                        self.scan.trust.narrow(ValueTrust::OPERAND)
+                        self.scan.trust.narrow(ValueTrust::READ_ONLY)
                     } else {
                         self.scan.trust
                     };
@@ -1519,7 +1519,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// The argument may run after later assignments, so its possible writes
     /// veto those names rather than only invalidating their current values.
     fn veto_argument_writes(&mut self, value: &AnyRExpression) {
-        self.scan_with_trust(ValueTrust::OPERAND, |this| {
+        self.scan_with_trust(ValueTrust::READ_ONLY, |this| {
             this.invalidate_writes(&frame_writes(value))
         });
     }
@@ -2092,11 +2092,10 @@ impl ValueTrust {
         fixed_callees: true,
     };
 
-    /// Call arguments and operator operands. R evaluates a promise only if
-    /// the callee forces it, and `&&` can skip its right-hand side, so a
-    /// write there may not happen, or may happen later, after a plain
-    /// assignment to the same name. Reads are allowed.
-    const OPERAND: ValueTrust = ValueTrust {
+    /// Read tracked values without establishing new ones. Record named writes
+    /// as lazy targets: in `f(p <- v)`, the callee may force the argument
+    /// after a later assignment to `p`, or never force it at all.
+    const READ_ONLY: ValueTrust = ValueTrust {
         reads: true,
         writes: false,
         lazy_writes: true,
@@ -2113,7 +2112,7 @@ impl ValueTrust {
     ///   `is_misplaced()`), and arguments evaluated in an environment the
     ///   call supplies. A plain argument is a promise that may be forced
     ///   later, which this trust doesn't veto, so `scan_call_arguments()`
-    ///   also narrows each one with [`ValueTrust::OPERAND`].
+    ///   also narrows each one with [`ValueTrust::READ_ONLY`].
     const NONE: ValueTrust = ValueTrust {
         reads: false,
         writes: false,
