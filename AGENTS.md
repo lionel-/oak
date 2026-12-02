@@ -38,6 +38,8 @@ Oak models R from source without running the program. When a call has two possib
 
 - **Carry the assumptions behind a result to the site that uses it.** In `p <- c("a.R"); source(p)`, the path depends on which `c` the assignment called. Keep that lookup with the value of `p` and record the dependency when `source(p)` uses it. If no effect reads `p`, the assignment alone shouldn't cause an ambiguity lint about an unused path.
 
+When Oak chooses between competing interpretations, report the ambiguity as a lint. When it cannot choose, an unknown answer is normal. If an effect needs a value that Oak cannot determine, trace the failed lookup at the effect site, not every branch join that loses a value. For `source(p)`, distinguish “no static character value for `p`” from “the path is known but no indexed file matched.” Give the source location and the reason Oak knows; don't guess which earlier write caused the failure. Use `log::trace!`, not `log::info!`, so routine reindexing stays quiet. To inspect these decisions, run Oak with `OAK_LOG=oak_semantic=trace`.
+
 ## Repository Structure
 
 The workspace's crates:
