@@ -50,6 +50,7 @@ use tower_lsp_server::Client;
 
 use super::backend::RequestResponse;
 use crate::analysis::catch_cancellation;
+use crate::analysis::warm_package_names;
 use crate::analysis::AnalysisPool;
 use crate::analysis::DiagnosticsMetrics;
 use crate::analysis::DiagnosticsReady;
@@ -1216,6 +1217,10 @@ impl<H: Handlers> GlobalState<H> {
 
         self.request_source_schedule();
 
+        // Queued behind the diagnostics tasks, so a busy pool starts it only
+        // once a worker frees up.
+        warm_package_names(&self.world, &self.lsp_state.analysis_pool);
+
         // A cancelled host query must not cancel the refresh that dispatched it.
         let Some((result, report_panic)) =
             catch_cancellation(|| self.call_host(|host, cx| host.world_changed(cx)))
@@ -1254,8 +1259,8 @@ impl<H: Handlers> GlobalState<H> {
 
         // Let the host precompute workspace-wide data once scans settle. The
         // oak semantic index is warmed separately, as a side effect of the
-        // diagnostics refresh in `refresh_if_due()` and of the fetch-demand
-        // evaluation it requests.
+        // diagnostics refresh in `refresh_if_due()`, of the fetch-demand
+        // evaluation it requests and of its package-names warming.
         if !self.lsp_state.oak_scheduler.has_pending_scans() {
             let cx = SettledContext::new(&self.world, &self.lsp_state.analysis_pool);
             self.handlers.workspace_settled(&cx);

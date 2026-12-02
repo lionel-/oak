@@ -15,12 +15,14 @@ use std::panic::AssertUnwindSafe;
 
 mod fetch_demand;
 mod metrics;
+mod package_names;
 mod pool;
 mod refresh;
 mod snapshot;
 
 pub(crate) use fetch_demand::evaluate_fetch_demand;
 pub use metrics::DiagnosticsMetrics;
+pub(crate) use package_names::warm_package_names;
 pub(crate) use pool::AnalysisPool;
 #[cfg(any(test, feature = "testing"))]
 pub use pool::PoolMetrics;

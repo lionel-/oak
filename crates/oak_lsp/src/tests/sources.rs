@@ -12,7 +12,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
+use oak_db::BindingKind;
 use oak_db::DbInputs;
+use oak_db::NamespaceVisibility;
 use oak_db::OakDatabase;
 use oak_scan::DbScan;
 use serde_json::json;
@@ -138,6 +140,129 @@ async fn test_source_pipeline_ingests_package_sources() {
     let files = donor.files(db);
     assert_eq!(files.len(), 1);
     assert!(files[0].source_text(db).contains("foo <- function()"));
+}
+
+/// Ingested sources invalidate the names of the package they belong to.
+/// Completion lists them on the main loop, so the refresh after the ingestion
+/// must recompute them on the analysis pool for packages an open file
+/// attaches: once the loop settles, reading them executes no query.
+#[tokio::test]
+async fn test_ingested_sources_warm_attached_package_names() {
+    let _aux = init_aux_for_test();
+
+    let handler = Arc::new(TestSourceHandler::new(HashMap::from([(
+        String::from("donor"),
+        TestBehavior::Success(vec![("foo.R", "foo <- function() 1\n")]),
+    )])));
+
+    let lib = tempfile::tempdir().unwrap();
+    DescriptionWriter::new()
+        .package("donor")
+        .version("0.0.0")
+        .built("dummy")
+        .write_installed(&lib.path().join("donor"));
+    fs::write(lib.path().join("donor").join("NAMESPACE"), "export(foo)\n").unwrap();
+    let mut db = OakDatabase::new();
+    db.set_library_paths(&[lib.path().to_path_buf()]);
+
+    let mut state = GlobalState::from_parts(
+        TestHandlers,
+        test_client(),
+        world_with_source_fetching(db),
+        LspState::new()
+            .with_source_scheduler(source_scheduler_for_test(handler.clone()))
+            .with_environment_scheduler(fixed_environments(&[lib.path()])),
+    );
+
+    // Uses no name, so diagnostics never read `donor`'s bindings.
+    let scratch = tempfile::tempdir().unwrap();
+    state
+        .handle_event_to_quiescence(did_open(&scratch.path().join("use.R"), "library(donor)\n"))
+        .await;
+    settle(&mut state).await;
+    assert_eq!(dispatched_names(handler.calls()), vec!["donor"]);
+
+    let db = state.world().db();
+    let donor = default_package(db, "donor").unwrap();
+    assert_eq!(donor.files(db).len(), 1);
+
+    let executions = QueryExecutions::default();
+    let names = tracing::subscriber::with_default(executions.clone(), || {
+        donor.names(db, NamespaceVisibility::Exported).clone()
+    });
+    // The kind comes from the ingested source.
+    assert_eq!(names.bindings.get("foo"), Some(BindingKind::Function));
+    assert_eq!(executions.take(), Vec::<String>::new());
+}
+
+/// Handle events until no scheduler, analysis task or queued event remains.
+/// The pool can go idle without sending an event, so poll between events.
+async fn settle(state: &mut GlobalState<TestHandlers>) {
+    while !state.is_settled() {
+        let event = tokio::select! {
+            event = state.next_event() => Some(event),
+            _ = tokio::time::sleep(Duration::from_millis(1)) => None,
+        };
+        if let Some(event) = event {
+            state.handle_event_once(event).await;
+        }
+    }
+}
+
+/// Records the Salsa queries executed on the threads it is the default
+/// subscriber of. Salsa logs each execution as an `INFO` event whose message
+/// names the query and its key, e.g. `Package::names_(Id(c00))`.
+#[derive(Clone, Default)]
+struct QueryExecutions {
+    executed: Arc<Mutex<Vec<String>>>,
+}
+
+impl QueryExecutions {
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.executed.lock().unwrap())
+    }
+}
+
+impl tracing::Subscriber for QueryExecutions {
+    /// Salsa checks `tracing::enabled!()` before logging, which asks about a
+    /// callsite of kind hint rather than event, so the filter can't require
+    /// `Metadata::is_event()`.
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target().starts_with("salsa::")
+    }
+
+    fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut message = MessageField(None);
+        event.record(&mut message);
+        let Some(message) = message.0 else {
+            return;
+        };
+        if let Some(query) = message.strip_suffix(": executing query") {
+            self.executed.lock().unwrap().push(query.to_string());
+        }
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+struct MessageField(Option<String>);
+
+impl tracing::field::Visit for MessageField {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = Some(format!("{value:?}"));
+        }
+    }
 }
 
 /// A `false` startup `workspace/configuration` response leaves dependency
