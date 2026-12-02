@@ -1,6 +1,6 @@
 use aether_syntax::RCall;
 
-use crate::effects::value_eval::within_budget;
+use crate::value_eval::within_budget;
 use crate::effects::BoundArguments;
 use crate::effects::CallContext;
 use crate::effects::Formals;

@@ -26,16 +26,15 @@ use crate::semantic_index::EvalTiming;
 /// `lookup_domains()` and `annotates()` query API below.
 mod contrib;
 mod domain;
-mod value_eval;
 
 pub use domain::ArgumentDomain;
 pub use domain::ArgumentDomains;
 pub use domain::Domain;
-pub use value_eval::CalleeImport;
-use value_eval::LookupSet;
-pub use value_eval::Lookups;
-pub use value_eval::StaticValue;
-pub use value_eval::ValueHandler;
+pub use crate::value_eval::CallContext;
+pub use crate::value_eval::CalleeImport;
+pub use crate::value_eval::Lookups;
+pub use crate::value_eval::StaticValue;
+pub use crate::value_eval::ValueHandler;
 
 #[cfg(feature = "testing")]
 pub mod fuzz;
@@ -508,45 +507,6 @@ pub enum TargetAccess {
     /// Reads the target before rebinding it. `x %<>% f()` expands to
     /// `x <- x %>% f()`, so `x` is a use and a definition.
     ReadWrite,
-}
-
-/// Gives effect handlers access to scope bindings and static argument values.
-pub struct CallContext<'a> {
-    scope: &'a mut dyn ScopeContext,
-    /// Collected by static evaluation and left to the consumer to report, so
-    /// requesting a value has no diagnostic side effect.
-    callee_imports: LookupSet,
-}
-
-impl<'a> CallContext<'a> {
-    pub fn new(scope: &'a mut dyn ScopeContext) -> Self {
-        Self {
-            scope,
-            callee_imports: LookupSet::default(),
-        }
-    }
-
-    /// The imported callees static evaluation consulted, one per call site, in
-    /// the order they were first consulted.
-    pub fn into_callee_imports(self) -> Vec<CalleeImport> {
-        self.callee_imports.into_imports()
-    }
-
-    fn into_lookup_set(self) -> LookupSet {
-        self.callee_imports
-    }
-
-    /// Whether `name` is bound in the current scope (see
-    /// [`ScopeContext::is_bound`]).
-    pub fn is_bound(&self, name: &str, inherits: bool) -> bool {
-        self.scope.is_bound(name, inherits)
-    }
-
-    /// Whether the current scope is the global (file) scope (see
-    /// [`ScopeContext::is_global`]).
-    pub fn current_scope_is_global(&self) -> bool {
-        self.scope.is_global()
-    }
 }
 
 /// Include formals in signature order through every argument the handler reads,

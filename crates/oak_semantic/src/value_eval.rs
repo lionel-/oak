@@ -10,7 +10,6 @@ use oak_core::string::decode_string;
 use oak_core::syntax_ext::RIdentifierExt;
 use rustc_hash::FxHashSet;
 
-use crate::effects::CallContext;
 use crate::effects::CalleeOrigin;
 use crate::effects::CalleeResolution;
 use crate::effects::FunctionHandlers;
@@ -74,7 +73,7 @@ pub struct Lookups(Option<Arc<LookupSet>>);
 /// each binding carry every earlier call site, so a linear membership scan
 /// would make each assignment quadratic in the number of earlier ones.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct LookupSet {
+struct LookupSet {
     imports: Vec<CalleeImport>,
     call_ranges: FxHashSet<TextRange>,
 }
@@ -210,6 +209,45 @@ impl LookupSet {
 
     pub(crate) fn into_imports(self) -> Vec<CalleeImport> {
         self.imports
+    }
+}
+
+/// Gives effect handlers access to scope bindings and static argument values.
+pub struct CallContext<'a> {
+    scope: &'a mut dyn ScopeContext,
+    /// Collected by static evaluation and left to the consumer to report, so
+    /// requesting a value has no diagnostic side effect.
+    callee_imports: LookupSet,
+}
+
+impl<'a> CallContext<'a> {
+    pub fn new(scope: &'a mut dyn ScopeContext) -> Self {
+        Self {
+            scope,
+            callee_imports: LookupSet::default(),
+        }
+    }
+
+    /// The imported callees static evaluation consulted, one per call site, in
+    /// the order they were first consulted.
+    pub fn into_callee_imports(self) -> Vec<CalleeImport> {
+        self.callee_imports.into_imports()
+    }
+
+    fn into_lookup_set(self) -> LookupSet {
+        self.callee_imports
+    }
+
+    /// Whether `name` is bound in the current scope (see
+    /// [`ScopeContext::is_bound`]).
+    pub fn is_bound(&self, name: &str, inherits: bool) -> bool {
+        self.scope.is_bound(name, inherits)
+    }
+
+    /// Whether the current scope is the global (file) scope (see
+    /// [`ScopeContext::is_global`]).
+    pub fn current_scope_is_global(&self) -> bool {
+        self.scope.is_global()
     }
 }
 

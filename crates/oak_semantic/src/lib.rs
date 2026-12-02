@@ -7,6 +7,7 @@ pub mod resolver;
 pub mod semantic_index;
 pub mod use_def_map;
 pub mod value;
+pub mod value_eval;
 
 pub use builder::build_index;
 pub use effects::Effects;
