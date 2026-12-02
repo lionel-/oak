@@ -24,6 +24,20 @@ Oak's repository holds the server code shared with Ark: the LSP core (`oak_lsp`)
 
 `File::syntax_tree()` exposes the whole parse tree. The `accessor_callers` snapshot in `crates/oak_db/src/tests/tidy.rs` records its non-test callers in every workspace crate. For each new caller, check whether a narrow `oak_db` query answers its question instead. If none does, ask the human before accepting the snapshot. Keep syntax nodes request-local, as the accessor's documentation requires. In `oak_completion`, only recognition may read the tree. Code that builds items reads the `CompletionContext` and the database.
 
+## Static analysis principles
+
+Oak models R from source without running the program. When extending `oak_semantic`, distinguish the interpretation used to build the index from the facts a consumer can safely infer from it.
+
+- **Build one index in source order; report competing interpretations as ambiguity lints.** For example, after `if (flag) local <- identity`, a later `local({ ... })` can have two scope shapes. Build the eager, linear reading and record the call and the conditional binding that could change it. Don't fork the whole index or silently present the choice as certain. “Linear” describes the reading, not the number of traversals: the scan resolves effects and gathers bindings before the walk records scopes and uses. See `builder.rs` and `AmbiguityReason` in `semantic_index.rs`.
+
+- **Treat unannotated functions as strict by default.** Analyze ordinary arguments as expressions; don't invent non-standard evaluation (NSE) or effects on the caller just because the implementation is unknown. `f(x)` doesn't erase everything known about the frame. But `f(p <- v)` contains a visible write, and `f(source)` passes a known writer whose target Oak can't place. Account for both. Strict is an analysis assumption, not a claim that R forces every promise immediately or left to right. Describe exceptions with handlers for the resolved function, not a spelling check in an IDE consumer. See `effects.rs` and `builder/effects.rs`.
+
+- **Keep possible bindings distinct from exact values.** After `if (flag) p <- "a.R"`, the index can point to that definition without claiming `p` is definitely bound. A branch join keeps a known value only if the paths agree. Likewise, an ambiguous call can have a chosen scope shape without supplying a constant for `source(p)`. Don't use a navigation result as proof of a runtime value. See `use_def_map.rs` and `builder/scan.rs`.
+
+- **Limit uncertainty to what the code can change, in the frame and at the time it can change it.** An unknown return value is not an unknown write. `assign("p", v)` has a named target even if `v` is unknown; `assign(nm, v)` with no known `nm` can overwrite any name. A write that may run later can invalidate even a subsequent assignment to its target. A function body can inherit evidence about enclosing names without inheriting their current values: they can change before the call. See `builder/scan.rs`.
+
+- **Carry the assumptions behind a result to the site that uses it.** In `p <- c("a.R"); source(p)`, the path depends on which `c` the assignment called. Keep that lookup with the value and record the dependency when `source(p)` uses it. If no effect reads `p`, the assignment alone should not cause an ambiguity lint about a path nobody used. See `effects/value_eval.rs`; its paths, like the others in this section, are relative to `crates/oak_semantic/src/`.
+
 ## Repository Structure
 
 The workspace's crates:
