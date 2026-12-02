@@ -398,23 +398,12 @@ fn layer_binding<'db>(
         } => (exports_so_far.contains(name) && db.exports(*file).get(name).is_some())
             .then_some(LayerBinding::File),
         ImportLayer::Import(package) | ImportLayer::Package(package) => {
-            let status = package.export_status(source_db, name);
-            if package.export_names(source_db).is_some() &&
-                matches!(status, ExportStatus::NotExported)
-            {
-                return None;
-            }
-            let handlers = package_handlers(source_db, *package, name);
-            // A pattern alone cannot establish a binding here. Consulting
-            // the package's file bindings would re-enter semantic indexing.
-            if handlers.is_none() &&
-                !matches!(status, ExportStatus::Explicit | ExportStatus::Listed)
-            {
+            if !package_layer_binds(source_db, *package, Name::new(source_db, name)) {
                 return None;
             }
             Some(LayerBinding::Package {
                 package: package.name(source_db),
-                handlers,
+                handlers: package_handlers(source_db, *package, name),
             })
         },
         // `importFrom` shadows deeper search-path bindings even when the source
@@ -430,6 +419,31 @@ fn layer_binding<'db>(
             })
         },
     }
+}
+
+/// Whether an `Import` or `Package` layer for `package` binds `name` during
+/// resolver lookup.
+///
+/// Tracked so the semantic index depends on this answer rather than on
+/// [`Package::export_names()`] as a whole. Export names arrive from the sidecar
+/// and replace the whole list, so a direct read would rebuild the index of
+/// every file that looks up an NSE callee or a `<<-` target through
+/// `package`, even when the change concerns other names. The `bool` compares
+/// equal across such changes, so Salsa backdates it and keeps the index.
+///
+/// Reads only package inputs and `SourceDb` queries over them, never the
+/// semantic queries, so it cannot take part in a cycle.
+#[salsa::tracked]
+fn package_layer_binds<'db>(db: &'db dyn SourceDb, package: Package, name: Name<'db>) -> bool {
+    let name = name.text(db).as_str();
+    let status = package.export_status(db, name);
+    if package.export_names(db).is_some() && matches!(status, ExportStatus::NotExported) {
+        return false;
+    }
+    // A pattern alone cannot establish a binding here. Consulting the
+    // package's file bindings would re-enter semantic indexing.
+    package_handlers(db, package, name).is_some() ||
+        matches!(status, ExportStatus::Explicit | ExportStatus::Listed)
 }
 
 /// Follow re-exports one `importFrom` hop because a re-exported function's

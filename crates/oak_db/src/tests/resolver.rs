@@ -28,6 +28,8 @@ use crate::Package;
 use crate::PackageFiles;
 use crate::Root;
 
+const SEMANTIC_INDEX: &str = "File::semantic_index";
+
 fn make_script(db: &mut TestDb, name: &str, contents: &str) -> File {
     File::new(
         db,
@@ -840,6 +842,62 @@ fn test_base_nse_resolves_with_no_attaches() {
         .unwrap();
     base.set_export_names(&mut db, Some(Vec::new()));
     assert_eq!(s.semantic_index(&db).scope_ids().count(), 1);
+}
+
+/// A package file whose index consults base's export names for `local` (an
+/// NSE call) and `mean` (a `<<-` target), with base installed and exporting
+/// `names`.
+fn base_exports_package(names: &[&str]) -> (TestDb, Package, File) {
+    let mut db = TestDb::new();
+    install_packages(&mut db, &["base"]);
+    let base = db
+        .default_environment()
+        .package_by_name(&db, "base")
+        .unwrap();
+    base.set_export_names(&mut db, Some(base_names(names)));
+    let files = setup_package(&mut db, &[(
+        "pkg/R/a.R",
+        "f <- function() {\n    local({\n        x <- 1\n    })\n    mean <<- 1\n}\n",
+    )]);
+    (db, base, files[0])
+}
+
+fn base_names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| name.to_string()).collect()
+}
+
+#[test]
+fn test_unrelated_base_export_change_does_not_rebuild_package_index() {
+    let (mut db, base, file) = base_exports_package(&["local", "mean"]);
+    let index = file.semantic_index(&db);
+    assert_eq!(index.scope_ids().count(), 3);
+    assert_locked_super_assignment(index, "mean", "base");
+    assert_eq!(db.executions_for(SEMANTIC_INDEX, file), 1);
+
+    base.set_export_names(&mut db, Some(base_names(&["local", "mean", "sum"])));
+    let _ = file.semantic_index(&db);
+    assert_eq!(db.executions_for(SEMANTIC_INDEX, file), 1);
+}
+
+#[test]
+fn test_base_export_change_of_a_consulted_name_rebuilds_package_index() {
+    let (mut db, base, file) = base_exports_package(&["local", "mean"]);
+    let _ = file.semantic_index(&db);
+
+    // Without `local` among base's exports, the call no longer opens an NSE
+    // scope.
+    base.set_export_names(&mut db, Some(base_names(&["mean"])));
+    let index = file.semantic_index(&db);
+    assert_eq!(db.executions_for(SEMANTIC_INDEX, file), 2);
+    assert_eq!(index.scope_ids().count(), 2);
+    assert_locked_super_assignment(index, "mean", "base");
+
+    // Without `mean`, nothing binds the `<<-` target.
+    base.set_export_names(&mut db, Some(base_names(&["local"])));
+    let index = file.semantic_index(&db);
+    assert_eq!(db.executions_for(SEMANTIC_INDEX, file), 3);
+    assert_eq!(index.scope_ids().count(), 3);
+    assert!(index.diagnostics().is_empty());
 }
 
 #[test]
