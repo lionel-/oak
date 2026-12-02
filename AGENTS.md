@@ -26,7 +26,7 @@ Oak's repository holds the server code shared with Ark: the LSP core (`oak_lsp`)
 
 ## Static analysis principles
 
-Oak models R from source without running the program. When extending `oak_semantic`, distinguish the interpretation Oak uses to build the index from the facts a consumer can safely infer from it. File paths in this section are relative to `crates/oak_semantic/src/`.
+Oak models R from source without running the program. When a call has two possible meanings, Oak indexes one and records the ambiguity. Don’t treat that choice as proof of what happens at runtime. File paths in this section are relative to `crates/oak_semantic/src/`.
 
 - **Build one index in source order; report competing interpretations as ambiguity lints.** For example, after `if (flag) local <- identity`, a later `local({ ... })` can have two scope shapes depending on which binding `local` resolves to. Build the eager, linear reading and record an ambiguity lint with the call and the conditional binding that could change it. Don't fork the whole index or silently present the choice as certain. Here, "linear" describes the source-order reading, not the number of traversals: the builder first runs a scan pass to resolve effects and gather bindings, then a walk pass to record scopes and uses. See `builder.rs` and `AmbiguityReason` in `semantic_index.rs`.
 
