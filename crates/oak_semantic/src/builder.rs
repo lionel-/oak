@@ -195,10 +195,10 @@ struct ScanState {
     // reports an unknown write. Only writes in the file's own scan unit
     // count: function bodies are scanned after `file_exit` is saved.
     import_dependent_write: bool,
-    // An unknown write after a lazy body's definition may run before the
-    // body does. `begin_scan()` inherits this flag from every ancestor's
+    // Unordered hooks in an ancestor may rebind a callee before
+    // a lazy body runs. `begin_scan()` inherits this flag from every ancestor's
     // completed scan, not just from the definition-site snapshot.
-    unknown_write_frames: FxHashSet<ScopeId>,
+    frames_with_unordered_hooks: FxHashSet<ScopeId>,
     // Scopes the scan has entered that are not yet allocated in the arena,
     // innermost last.
     open_scopes: Vec<OpenScope>,
@@ -326,7 +326,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 super_targets: NameSet::default(),
                 file_exit: FileExit::default(),
                 import_dependent_write: false,
-                unknown_write_frames: FxHashSet::default(),
+                frames_with_unordered_hooks: FxHashSet::default(),
                 body_scans: FxHashMap::default(),
                 attached_so_far: FlowAttaches::default(),
                 attach_effect_ends: FxHashMap::default(),
@@ -535,8 +535,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let export_values = values
             .into_iter()
             .filter(|(name, _)| {
-                !writes.super_targets.explicitly_contains(name) &&
-                    !writes.vetoed.explicitly_contains(name) &&
+                !writes.super_targets.has_named_target(name) &&
+                    !writes.vetoed.has_named_target(name) &&
                     final_binding(name).is_some_and(|bindings| !bindings.may_be_unbound())
             })
             .filter_map(|(name, value)| Some((name, value.into_lookup_free_value()?)))
@@ -651,7 +651,7 @@ fn super_assignment_targets(root: &RSyntaxNode) -> NameSet {
 fn insert_call_super_targets(targets: &mut NameSet, call: &RCall) {
     let head = call_head(call);
     match &head {
-        CallHead::Undecodable => targets.insert_all(),
+        CallHead::Undecodable => targets.mark_incomplete(),
         CallHead::Dynamic => {},
         _ if head.assignment_operator() == Some(AssignmentOperator::Super) => {
             insert_target_root(targets, first_argument(call).as_ref());
@@ -672,7 +672,7 @@ fn insert_call_super_targets(targets: &mut NameSet, call: &RCall) {
 fn insert_target_root(targets: &mut NameSet, target: Option<&AnyRExpression>) {
     match target.and_then(assignment_root) {
         Some(name) => targets.insert(&name),
-        None => targets.insert_all(),
+        None => targets.mark_incomplete(),
     }
 }
 
@@ -683,7 +683,7 @@ fn insert_enclosing_write(targets: &mut NameSet, handlers: &FunctionHandlers, ca
     match assign.enclosing_write(call) {
         EnclosingWrite::None => {},
         EnclosingWrite::Name(name) => targets.insert(&name),
-        EnclosingWrite::Unknown => targets.insert_all(),
+        EnclosingWrite::Unknown => targets.mark_incomplete(),
     }
 }
 
@@ -705,7 +705,7 @@ fn frame_writes(expr: &AnyRExpression) -> NameSet {
         } else if let Some(stmt) = aether_syntax::RForStatement::cast_ref(&node) {
             match stmt.variable().ok().as_ref().and_then(for_variable_name) {
                 Some(name) => writes.insert(&name),
-                None => writes.insert_all(),
+                None => writes.mark_incomplete(),
             }
         } else if let Some(bin) = RBinaryExpression::cast_ref(&node) {
             insert_operator_writes(&mut writes, &bin);
@@ -744,14 +744,14 @@ fn insert_call_writes(writes: &mut NameSet, call: &RCall) {
     }
     let mut handler_write = |handlers: &FunctionHandlers| {
         if handlers.effects.source.is_some() {
-            writes.insert_all();
+            writes.mark_incomplete();
         } else if let Some(assign) = handlers.effects.assign {
             match (!is_misplaced(call, &handlers.effects))
                 .then(|| assign.literal_target(call))
                 .flatten()
             {
                 Some(name) => writes.insert(&name),
-                None => writes.insert_all(),
+                None => writes.mark_incomplete(),
             }
         }
     };
@@ -762,7 +762,7 @@ fn insert_call_writes(writes: &mut NameSet, call: &RCall) {
         CallHead::Qualified { package, function } => lookup(package, function)
             .into_iter()
             .for_each(&mut handler_write),
-        CallHead::Undecodable => writes.insert_all(),
+        CallHead::Undecodable => writes.mark_incomplete(),
         CallHead::Dynamic => {},
     }
     if head.is_base_qualified("eval") ||
@@ -776,7 +776,7 @@ fn insert_call_writes(writes: &mut NameSet, call: &RCall) {
             CallHead::Dynamic => false,
         })
     {
-        writes.insert_all();
+        writes.mark_incomplete();
     }
 }
 

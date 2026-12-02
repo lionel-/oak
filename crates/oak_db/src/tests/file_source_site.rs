@@ -493,6 +493,17 @@ fn test_source_reads_no_constant_from_a_conditional_export() {
 }
 
 #[test]
+fn test_source_of_a_file_with_incomplete_exports_forwards_known_values() {
+    let mut db = TestDb::new();
+    let files = setup_with_candidates(&mut db, &[
+        ("w/set.R", "p <- 'a.R'\nassign(nm, v)\n"),
+        ("w/main.R", "source('set.R')\nsource(p)\n"),
+    ]);
+    assert!(files[0].sourced_writes(&db).has_dynamic_exports());
+    assert_eq!(sourced_paths(&db, files[1]), ["set.R", "a.R"]);
+}
+
+#[test]
 fn test_source_of_a_file_with_dynamic_exports_keeps_known_callees() {
     // Unknown writes do not introduce a lexical binding for `c`.
     let main = "source(\"set.R\")\np <- c(\"a.R\")\nsource(p)\n";

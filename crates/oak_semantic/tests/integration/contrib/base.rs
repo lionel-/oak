@@ -1767,8 +1767,11 @@ fn test_sourced_report_super_assignment_targets() {
     // A closure may reassign `data_file` after the file ends.
     let index = index_with_base("data_file <- \"x.R\"\nset <- function() data_file <<- \"y.R\"\n");
     assert_eq!(index.export_values().get("data_file"), None);
-    assert!(index.sourced_writes().super_targets.contains("data_file"));
-    assert!(!index.sourced_writes().super_targets.contains("set"));
+    assert!(index
+        .sourced_writes()
+        .super_targets
+        .has_named_target("data_file"));
+    assert!(!index.sourced_writes().super_targets.has_named_target("set"));
     assert!(!index.sourced_writes().has_dynamic_exports());
 
     // A target the scan can't decode may be any name.
@@ -1831,8 +1834,8 @@ fn test_sourced_report_includes_sourced_files() {
     );
     let index = build_with("source(\"set.R\")\n", resolver);
     assert_eq!(modified_names(&index), ["p", "q"]);
-    assert!(index.sourced_writes().super_targets.contains("q"));
-    assert!(!index.sourced_writes().super_targets.contains("p"));
+    assert!(index.sourced_writes().super_targets.has_named_target("q"));
+    assert!(!index.sourced_writes().super_targets.has_named_target("p"));
     // The sourced constant is this file's constant.
     assert_eq!(
         index.export_values().get("data_file"),
@@ -1847,7 +1850,7 @@ fn test_sourced_report_includes_sourced_files() {
         &[],
     );
     let index = build_with("f <- function() source(\"set.R\")\n", resolver);
-    assert!(index.sourced_writes().super_targets.contains("q"));
+    assert!(index.sourced_writes().super_targets.has_named_target("q"));
     assert_eq!(modified_names(&index), Vec::<&str>::new());
 
     // A sourced file with dynamic exports makes this file's exports dynamic.
@@ -1941,7 +1944,7 @@ fn test_value_source_with_dynamic_exports_is_an_unknown_write() {
             "p <- \"a.R\"\nsource(\"set.R\")\nsource(p)\n",
             &[],
             SourcedWrites {
-                super_targets: NameSet::all(),
+                super_targets: NameSet::incomplete(),
                 ..SourcedWrites::default()
             },
             &[]
@@ -1989,14 +1992,14 @@ fn test_value_source_vetoes_delayed_write_targets() {
 #[test]
 fn test_sourced_report_vetoed_names() {
     let index = index_with_base("delayedAssign(\"x\", p <- \"b.R\")\np <- \"a.R\"\n");
-    assert!(index.sourced_writes().vetoed.contains("p"));
-    assert!(!index.sourced_writes().vetoed.contains("x"));
+    assert!(index.sourced_writes().vetoed.has_named_target("p"));
+    assert!(!index.sourced_writes().vetoed.has_named_target("x"));
     assert_eq!(index.export_values().get("p"), None);
     assert!(!index.sourced_writes().has_dynamic_exports());
 
     // A delayed write in a function body runs in the function's frame.
     let index = index_with_base("f <- function() delayedAssign(\"x\", p <- \"b.R\")\n");
-    assert!(!index.sourced_writes().vetoed.contains("p"));
+    assert!(!index.sourced_writes().vetoed.has_named_target("p"));
 }
 
 #[test]
@@ -2216,7 +2219,7 @@ fn test_value_source_dir_combines_each_file_report() {
     // the first file's unknown write. A write to `p` in the third invalidates it.
     let resolver = |third: SourcedWrites| {
         let unknown_write = SourcedWrites {
-            modified: NameSet::all(),
+            modified: NameSet::incomplete(),
             ..SourcedWrites::default()
         };
         with_candidate_files(TestImportsResolver::with_base()).with_source_dir_reports(

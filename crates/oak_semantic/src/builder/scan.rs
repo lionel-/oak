@@ -78,9 +78,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///
     /// Inherited bindings keep no values because they may be rebound before
     /// the body runs, and the body inherits no vetoes because it runs in its
-    /// own frame (see [`BodySeed`]). An unknown write anywhere in an
-    /// ancestor's code may run before the body, even if it follows the
-    /// definition, so the body inherits the flag recorded by `end_scan()`.
+    /// own frame (see [`BodySeed`]). An ancestor’s unordered hooks can rebind callees
+    /// before the body runs, so it inherits their uncertainty.
     ///
     /// A function scope's parameters are not in its symbol table yet, because
     /// the walk records them after the scan. `scan_parameter_defaults()` seeds
@@ -128,20 +127,21 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
         let mut ancestor = self.scopes[self.current_scope].parent;
         while let Some(scope) = ancestor {
-            if self.scan.unknown_write_frames.contains(&scope) {
-                self.scan.bound_so_far.set_unknown_write();
+            if self.scan.frames_with_unordered_hooks.contains(&scope) {
+                self.scan.bound_so_far.mark_unordered_hooks();
                 break;
             }
             ancestor = self.scopes[scope].parent;
         }
     }
 
-    /// Preserve the unknown-write flag for lazy descendants to inherit in
-    /// `begin_scan()`. Deferred bodies are drained first, so their unknown
-    /// writes count too.
+    /// Preserve the hook-order uncertainty for lazy descendants to inherit in
+    /// `begin_scan()`. Drain deferred bodies first so their ordering is known.
     pub(super) fn end_scan(&mut self) {
-        if self.scan.bound_so_far.had_unknown_write() {
-            self.scan.unknown_write_frames.insert(self.current_scope);
+        if self.scan.bound_so_far.has_unordered_hooks() {
+            self.scan
+                .frames_with_unordered_hooks
+                .insert(self.current_scope);
         }
     }
 
@@ -155,7 +155,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.scan_deferred_bodies(0);
         let mut writes = self.scan.write_summaries.pop().unwrap_or_default();
         if self.scan.import_dependent_write {
-            writes.insert_all();
+            writes.mark_incomplete();
         }
         self.scan.file_exit = FileExit {
             writes,
@@ -1090,7 +1090,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Hooks need not run in drain order. `on.exit(add = TRUE, after = FALSE)`
     /// puts a hook first, and an `on_load()` body may register further hooks.
     /// When a batch contains several bodies, or earlier bodies have already
-    /// been drained, each body starts with the unknown-write flag set to
+    /// been drained, each body starts with uncertain callee bindings to
     /// account for callees a sibling may rebind.
     pub(super) fn scan_deferred_bodies(&mut self, watermark: usize) {
         // Take the queued bodies above `watermark` and scan them by value.
@@ -1127,7 +1127,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     std::mem::replace(&mut self.scan.attached_on_entry, attached_on_entry);
                 self.scan.bound_so_far.inherit_restrictions(&owner);
                 if several {
-                    self.scan.bound_so_far.set_unknown_write();
+                    self.scan.bound_so_far.mark_unordered_hooks();
                 }
                 self.scan.write_summaries.push(NameSet::default());
 
@@ -1499,7 +1499,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Invalidate the values of `names`, each as `invalidate_value()` does,
     /// or make an unknown write when they cover every name.
     fn invalidate_writes(&mut self, names: &NameSet) {
-        if names.is_all() {
+        if names.is_incomplete() {
             self.unknown_write();
         }
         for name in names.names() {
@@ -1511,7 +1511,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// exports. Only named writes change lexical bindings and values.
     fn unknown_write(&mut self) {
         if let Some(summary) = self.scan.write_summaries.last_mut() {
-            summary.insert_all();
+            summary.mark_incomplete();
         }
         if self.scan.trust.veto {
             self.scan.bound_so_far.veto_all();
@@ -1542,16 +1542,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Restoring alone could revive a stale value after an escaping write
     /// such as `local(assign("p", v, inherits = TRUE))`.
     ///
-    /// Keep vetoes, possibly bound names and the unknown-write flag.
+    /// Keep vetoes, possibly bound names and the hook-order uncertainty.
     /// Propagate invalidations to the enclosing region's write summary.
     fn leave_region(&mut self, outer: FlowState) {
         let summary = self.scan.write_summaries.pop().unwrap_or_default();
         let inner = std::mem::replace(&mut self.scan.bound_so_far, outer);
         self.scan.bound_so_far.absorb(inner);
 
-        // The unknown-write flag, if the region set it, came back through
+        // The hook-order uncertainty, if the region set it, came back through
         // `absorb()`.
-        if summary.is_all() {
+        if summary.is_incomplete() {
             self.unknown_write();
         }
         for name in summary.names() {
@@ -1560,7 +1560,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     fn is_vetoed(&self, name: &str) -> bool {
-        self.scan.bound_so_far.is_vetoed(name) || self.scan.super_targets.explicitly_contains(name)
+        self.scan.bound_so_far.is_vetoed(name) || self.scan.super_targets.has_named_target(name)
     }
 
     /// For a name not definitely bound here, determine whether writes may
@@ -1573,8 +1573,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let state = &self.scan.bound_so_far;
         !self.scan.trust.fixed_callees ||
             state.may_be_bound(sym) ||
-            state.had_unknown_write() ||
-            self.scan.super_targets.explicitly_contains(sym)
+            state.has_unordered_hooks() ||
+            self.scan.super_targets.has_named_target(sym)
     }
 }
 
@@ -1790,13 +1790,13 @@ impl FlowAttaches {
 /// effect and the walk records the ambiguity. `static_value()` supplies
 /// values and evaluation lookups for identifier reads.
 ///
-/// Possibly bound names, vetoes and the unknown-write flag accumulate along
+/// Possibly bound names, vetoes and the hook-order uncertainty accumulate along
 /// each path. Joins take their union, and `absorb()` preserves them when
 /// leaving a region.
 #[derive(Clone, Default)]
 pub(super) struct FlowState {
     /// Names bound or written on some path reaching the current point.
-    /// An absent name may still be bound if `unknown_write` is set.
+    /// An absent name may still be bound if `unordered_hooks` is set.
     names: FxHashMap<String, Boundness>,
     /// What definitely bound names hold, for those whose value is more than
     /// [`FlowValue::unknown()`]. A definitely bound name without an entry
@@ -1808,7 +1808,7 @@ pub(super) struct FlowState {
     /// recorded for export completeness, not as lexical vetoes.
     vetoed: NameSet,
     /// Hook order is unknown, so a sibling hook may have rebound a callee.
-    unknown_write: bool,
+    unordered_hooks: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1820,7 +1820,7 @@ enum Boundness {
 }
 
 /// What a lazy body inherits from its definition point: the boundness of
-/// each name and the unknown-write flag, which make callees uncertain in the
+/// each name and the hook-order uncertainty, which make callees uncertain in the
 /// body too.
 ///
 /// Names may be rebound before the body runs, so it inherits no values.
@@ -1831,7 +1831,7 @@ enum Boundness {
 /// owner's vetoes back from `inherit_restrictions()`.
 pub(super) struct BodySeed {
     names: FxHashMap<String, Boundness>,
-    unknown_write: bool,
+    unordered_hooks: bool,
 }
 
 impl FlowState {
@@ -1840,7 +1840,7 @@ impl FlowState {
             names: seed.names,
             values: FxHashMap::default(),
             vetoed: NameSet::default(),
-            unknown_write: seed.unknown_write,
+            unordered_hooks: seed.unordered_hooks,
         }
     }
 
@@ -1853,12 +1853,12 @@ impl FlowState {
         self.names.contains_key(name)
     }
 
-    fn had_unknown_write(&self) -> bool {
-        self.unknown_write
+    fn has_unordered_hooks(&self) -> bool {
+        self.unordered_hooks
     }
 
     fn is_vetoed(&self, name: &str) -> bool {
-        self.vetoed.explicitly_contains(name)
+        self.vetoed.has_named_target(name)
     }
 
     fn vetoed(&self) -> &NameSet {
@@ -1895,18 +1895,18 @@ impl FlowState {
     fn body_seed(&self) -> BodySeed {
         BodySeed {
             names: self.names.clone(),
-            unknown_write: self.unknown_write,
+            unordered_hooks: self.unordered_hooks,
         }
     }
 
-    /// Inherit the owner's vetoes and unknown-write flag, and mark its names
+    /// Inherit the owner's vetoes and hook-order uncertainty, and mark its names
     /// as possibly bound. Do not copy its values or definite boundness.
     fn inherit_restrictions(&mut self, owner: &FlowState) {
         for name in owner.names.keys() {
             self.mark_maybe_bound(name);
         }
         self.vetoed.extend(owner.vetoed.clone());
-        self.unknown_write |= owner.unknown_write;
+        self.unordered_hooks |= owner.unordered_hooks;
     }
 
     /// Join another path's state at a branch or loop join: a name stays
@@ -1918,7 +1918,7 @@ impl FlowState {
             names: mut other_names,
             values: other_values,
             vetoed,
-            unknown_write,
+            unordered_hooks,
         } = other;
 
         for (name, boundness) in &mut self.names {
@@ -1934,7 +1934,7 @@ impl FlowState {
 
         self.merge_values(other_values);
         self.vetoed.extend(vetoed);
-        self.unknown_write |= unknown_write;
+        self.unordered_hooks |= unordered_hooks;
     }
 
     /// Join the values of the names that stayed definitely bound in
@@ -1974,7 +1974,7 @@ impl FlowState {
             self.names.entry(name).or_insert(Boundness::Possible);
         }
         self.vetoed.extend(inner.vetoed);
-        self.unknown_write |= inner.unknown_write;
+        self.unordered_hooks |= inner.unordered_hooks;
     }
 
     fn write(&mut self, name: String, value: FlowValue) {
@@ -2001,15 +2001,15 @@ impl FlowState {
     }
 
     fn veto_all(&mut self) {
-        self.vetoed.insert_all();
+        self.vetoed.mark_incomplete();
     }
 
     fn veto_names(&mut self, names: NameSet) {
         self.vetoed.extend(names);
     }
 
-    fn set_unknown_write(&mut self) {
-        self.unknown_write = true;
+    fn mark_unordered_hooks(&mut self) {
+        self.unordered_hooks = true;
     }
 
     /// Start a fresh scan unit without inherited bindings or restrictions.

@@ -135,11 +135,9 @@ impl File {
     /// constants, so edits that leave them unchanged do not invalidate
     /// sourcing files through this dependency.
     ///
-    /// The resolver reads [`Self::exports()`] and [`Self::sourced_writes()`]
-    /// for this file before the constants. These compute the index first,
-    /// so a cyclic `source()` chain re-enters one of them or
-    /// `semantic_index()` before this query. The cycle fallback reports no
-    /// constants if a caller reads in another order.
+    /// Resolving a source reads this map even when the target's write report is
+    /// incomplete. If that read re-enters the query through a source cycle,
+    /// the fallback supplies no constants.
     ///
     /// [`SemanticIndex::export_values()`]: oak_semantic::semantic_index::SemanticIndex::export_values
     #[salsa::tracked(returns(ref), cycle_result = export_values_cycle_result)]

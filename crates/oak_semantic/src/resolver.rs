@@ -66,16 +66,18 @@ impl SourcedWrites {
     /// Writes of a file whose index can't tell what it writes.
     pub fn unknown() -> SourcedWrites {
         SourcedWrites {
-            modified: NameSet::all(),
+            modified: NameSet::incomplete(),
             super_targets: NameSet::default(),
-            vetoed: NameSet::all(),
+            vetoed: NameSet::incomplete(),
         }
     }
 
     /// Sourcing the file may bind a name that neither its exports nor these
     /// writes list, so every value may change and any name may be bound.
     pub fn has_dynamic_exports(&self) -> bool {
-        self.modified.is_all() || self.super_targets.is_all() || self.vetoed.is_all()
+        self.modified.is_incomplete() ||
+            self.super_targets.is_incomplete() ||
+            self.vetoed.is_incomplete()
     }
 }
 

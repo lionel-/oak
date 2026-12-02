@@ -42,8 +42,7 @@ use crate::SourceDb;
 ///
 /// - `target.sourced_writes(db)` for writes other than exported bindings.
 ///
-/// - `target.export_values(db)` for the exports' constants, unless the write
-///   summary reports dynamic exports.
+/// - `target.export_values(db)` for the constants the target retained.
 ///
 /// The query results are compared by `PartialEq`. Edits that leave all of
 /// them unchanged do not invalidate the caller, even if the target's index
@@ -87,12 +86,7 @@ impl<'db> SalsaImportsResolver<'db> {
         names.sort();
 
         let writes = self.db.sourced_writes(file).clone();
-        // A file with dynamic exports reports no constants, so skip the read.
-        let constants = if writes.has_dynamic_exports() {
-            FxHashMap::default()
-        } else {
-            self.db.export_values(file).clone()
-        };
+        let constants = self.db.export_values(file).clone();
 
         SourceResolution {
             url: file.path(source_db).to_url(),
