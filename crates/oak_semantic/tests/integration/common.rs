@@ -9,8 +9,8 @@ use oak_semantic::effects::CallContext;
 use oak_semantic::effects::EffectHandler;
 use oak_semantic::effects::EffectSite;
 use oak_semantic::effects::RangedAstPtr;
+use oak_semantic::effects::SelectedEnv;
 use oak_semantic::effects::SourceEffect;
-use oak_semantic::effects::SourceFrame;
 use oak_semantic::effects::SourcePath;
 use oak_semantic::effects::SourceTarget;
 use oak_semantic::effects::TargetAccess;
@@ -105,7 +105,7 @@ impl EffectHandler for CollationHandler {
                     target: SourceTarget::File,
                 },
             ],
-            frame: SourceFrame::Caller,
+            env: SelectedEnv::Caller,
         })
     }
 }

@@ -17,8 +17,9 @@ use crate::effects::ArgumentDomain;
 use crate::effects::ArgumentDomains;
 use crate::effects::Domain;
 use crate::effects::EffectsHandlers;
+use crate::effects::EnvSelector;
 use crate::effects::FunctionHandlers;
-use crate::effects::SourceFrameFormal;
+use crate::effects::SelectedEnv;
 use crate::semantic_index::EvalEnv::Current;
 use crate::semantic_index::EvalEnv::Nested;
 use crate::semantic_index::EvalTiming::Eager;
@@ -96,7 +97,12 @@ pub(crate) static ENTRIES: &[Entry] = &[
             "keep.source",
         ],
         "file",
-        SourceFrameFormal::Local("local")
+        EnvSelector::If {
+            condition: "local",
+            default: false,
+            then_env: SelectedEnv::Caller,
+            else_env: SelectedEnv::Global
+        }
     ),
     // base assign
     assign!(

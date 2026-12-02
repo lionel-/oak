@@ -30,6 +30,7 @@ mod domain;
 pub use domain::ArgumentDomain;
 pub use domain::ArgumentDomains;
 pub use domain::Domain;
+
 pub use crate::value_eval::CallContext;
 pub use crate::value_eval::CalleeImport;
 pub use crate::value_eval::Lookups;
@@ -366,7 +367,7 @@ pub fn source_dir_idiom(name: &str) -> Option<&'static FunctionHandlers> {
             path: "path",
             target: SourceTarget::Dir(DirWalk::Shallow),
             default_path: None,
-            frame: SourceFrameFormal::Global,
+            env: EnvSelector::Fixed(SelectedEnv::Global),
         }),
         ..EffectsHandlers::EMPTY
     });
@@ -824,12 +825,12 @@ pub struct SourceEffect {
     /// A vector so a collation-style callee can name several. Base `source()`
     /// resolves to one.
     pub paths: Vec<SourcePath>,
-    pub frame: SourceFrame,
+    pub env: SelectedEnv,
 }
 
-/// The frame a source call evaluates the sourced code in.
+/// The environment selected by a call, relative to its caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SourceFrame {
+pub enum SelectedEnv {
     /// The calling frame, as for `source(local = TRUE)`.
     Caller,
     /// The global environment, as for `source()` by default. This is the
@@ -837,18 +838,51 @@ pub enum SourceFrame {
     Global,
 }
 
-/// How a source function's arguments select its [`SourceFrame`].
+/// How an annotation selects the environment in which code runs.
 #[derive(Debug, Clone, Copy)]
-pub enum SourceFrameFormal {
-    /// A logical formal like `source()`'s `local`: `TRUE` for the caller's
-    /// frame, `FALSE` (the default) for the global environment.
-    Local(&'static str),
-    /// An environment formal whose default is global. For `tar_source()`
-    /// this assumes the project hasn't changed the `envir` option.
-    Envir(&'static str),
-    /// No formal selects the frame, and the code runs in the global
-    /// environment.
-    Global,
+pub enum EnvSelector {
+    Fixed(SelectedEnv),
+    If {
+        condition: &'static str,
+        default: bool,
+        then_env: SelectedEnv,
+        else_env: SelectedEnv,
+    },
+    FromArg {
+        formal: &'static str,
+        default: SelectedEnv,
+    },
+}
+
+impl EnvSelector {
+    /// A default applies only to an omitted argument, not an unknown value.
+    fn resolve(
+        self,
+        bound: &BoundArguments,
+        ctx: &mut CallContext<'_>,
+    ) -> Result<SelectedEnv, String> {
+        match self {
+            Self::Fixed(env) => Ok(env),
+            Self::If {
+                condition,
+                default,
+                then_env,
+                else_env,
+            } => {
+                let selected = match bound.get(condition) {
+                    None => default,
+                    Some(value) => ctx
+                        .resolve_static_bool(value)
+                        .ok_or_else(|| format!("{condition} is not a known logical value"))?,
+                };
+                Ok(if selected { then_env } else { else_env })
+            },
+            Self::FromArg { formal, default } => match bound.get(formal) {
+                None => Ok(default),
+                Some(_) => Err(format!("explicit environment `{formal}` is not tracked")),
+            },
+        }
+    }
 }
 
 /// A path a source call names, and what that path points at.
@@ -890,7 +924,7 @@ pub struct SourceAnnotation {
     /// Default path if no argument is suppolied (`tar_source()` defaults to
     /// `files = "R"`).
     pub default_path: Option<&'static str>,
-    pub frame: SourceFrameFormal,
+    pub env: EnvSelector,
 }
 
 impl EffectHandler for SourceAnnotation {
@@ -908,19 +942,9 @@ impl EffectHandler for SourceAnnotation {
             return unresolved("arguments do not match the source signature");
         };
 
-        let frame = match self.frame {
-            SourceFrameFormal::Local(formal) => match bound
-                .get(formal)
-                .map(|local| ctx.resolve_static_bool(local))
-            {
-                Some(Some(true)) => SourceFrame::Caller,
-                Some(None) => return unresolved("local is not a known logical value"),
-                Some(Some(false)) | None => SourceFrame::Global,
-            },
-            SourceFrameFormal::Envir(formal) if bound.get(formal).is_some() => {
-                return unresolved("explicit environment is not tracked")
-            },
-            SourceFrameFormal::Envir(_) | SourceFrameFormal::Global => SourceFrame::Global,
+        let env = match self.env.resolve(&bound, ctx) {
+            Ok(env) => env,
+            Err(reason) => return unresolved(&reason),
         };
 
         let paths = match bound.get(self.path) {
@@ -953,7 +977,7 @@ impl EffectHandler for SourceAnnotation {
                 target: self.target,
             })
             .collect();
-        Some(SourceEffect { paths, frame })
+        Some(SourceEffect { paths, env })
     }
 
     fn placement_formals(&self) -> Option<Formals> {

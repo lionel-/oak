@@ -39,7 +39,7 @@ pub struct SourceResolution {
 pub struct SourcedWrites {
     /// Names the file's top-level code may write without exporting them,
     /// such as `p` in `p[1] <- v`, a name bound inside a `local()` body, or
-    /// writes reported by files it sources. Covers all names if the scan
+    /// writes reported by files it sources. The set is incomplete if the scan
     /// cannot identify a write's target, as in `assign(nm, v)` with a dynamic
     /// `nm`.
     pub non_exported_targets: NameSet,
@@ -47,17 +47,17 @@ pub struct SourcedWrites {
     /// Names that closures defined in the file, or in the files it sources,
     /// may assign in an enclosing frame, with `<<-` or
     /// `assign(inherits = TRUE)`, whenever they run, long after the
-    /// `source()` call returns. Covers all names if a target cannot be
+    /// `source()` call returns. The set is incomplete if a target cannot be
     /// decoded.
     ///
-    /// Also holds the `lazy_targets` names of files sourced into the global
+    /// Also holds the lazy write targets of files sourced into the global
     /// environment from a child frame, since their delayed writes land in
     /// a frame the child's scan doesn't track.
     pub super_targets: NameSet,
 
     /// Names a write in the file's top-level code may assign after the file
     /// ends, in the frame the file runs in. In `delayedAssign("x", p <- v)`,
-    /// forcing `x` later in that frame writes `p`. Covers all names after an
+    /// forcing `x` later in that frame writes `p`. The set is incomplete after an
     /// unknown write in a call argument.
     pub lazy_targets: NameSet,
 }
@@ -73,7 +73,7 @@ impl SourcedWrites {
     }
 
     /// Sourcing the file may bind a name that neither its exports nor these
-    /// writes list, so every value may change and any name may be bound.
+    /// writes list. This does not invalidate values of unrelated named bindings.
     pub fn has_dynamic_exports(&self) -> bool {
         self.non_exported_targets.is_incomplete() ||
             self.super_targets.is_incomplete() ||

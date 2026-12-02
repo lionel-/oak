@@ -72,21 +72,21 @@ macro_rules! quoted {
 pub(crate) use quoted;
 
 /// Declares a source function's signature prefix, path formal, [`SourceTarget`],
-/// no-argument default and [`SourceFrameFormal`]. The target defaults to
+/// no-argument default and [`EnvSelector`]. The target defaults to
 /// [`SourceTarget::File`].
 ///
 /// [`SourceTarget`]: crate::effects::SourceTarget
 /// [`SourceTarget::File`]: crate::effects::SourceTarget::File
-/// [`SourceFrameFormal`]: crate::effects::SourceFrameFormal
+/// [`EnvSelector`]: crate::effects::EnvSelector
 macro_rules! source {
-    ($func:literal, [$($formal:literal),+ $(,)?], $path:literal, $frame:expr) => {
+    ($func:literal, [$($formal:literal),+ $(,)?], $path:literal, $env:expr) => {
         $crate::effects::contrib::source!(
             $func,
             [$($formal),+],
             $path,
             $crate::effects::SourceTarget::File,
             None,
-            $frame
+            $env
         )
     };
     (
@@ -95,7 +95,7 @@ macro_rules! source {
         $path:literal,
         $target:expr,
         $default:expr,
-        $frame:expr
+        $env:expr
     ) => {
         $crate::effects::contrib::Entry {
             function: $func,
@@ -105,7 +105,7 @@ macro_rules! source {
                     path: $path,
                     target: $target,
                     default_path: $default,
-                    frame: $frame,
+                    env: $env,
                 }),
                 ..$crate::effects::EffectsHandlers::EMPTY
             }),

@@ -47,8 +47,8 @@ use crate::effects::Lookups;
 use crate::effects::ResolvedArgumentEffect;
 use crate::effects::ResolvedArgumentEffects;
 use crate::effects::ScopeContext;
+use crate::effects::SelectedEnv;
 use crate::effects::SourceEffect;
-use crate::effects::SourceFrame;
 use crate::effects::SourcePath;
 use crate::effects::SourceTarget;
 use crate::effects::StaticValue;
@@ -696,11 +696,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // applies what each file writes as it goes, so a later callee in this
         // scope sees the sourced names.
         let mut unresolved_source = false;
-        if let Some(SourceEffect { paths, frame }) = source {
+        if let Some(SourceEffect { paths, env }) = source {
             let range = call.syntax().text_trimmed_range();
-            let destination = self.source_destination(frame, uncertain_callee);
+            let destination = self.source_destination(env);
             for sourced in paths {
-                let resolutions = self.scan_source_call(&sourced, range, destination);
+                let resolutions =
+                    self.scan_source_call(&sourced, range, destination, uncertain_callee);
                 let entries = &mut self.scan.call_resolutions.entry(range).or_default().source;
 
                 // Nothing resolved, so keep the path as written for a consumer
@@ -1256,6 +1257,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         sourced: &SourcePath,
         source_range: TextRange,
         destination: SourceDestination,
+        uncertain_callee: bool,
     ) -> Vec<SourceResolution> {
         let resolutions = match sourced.target {
             SourceTarget::File => self
@@ -1272,23 +1274,18 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         };
 
         for resolution in &resolutions {
-            self.record_source_resolution(resolution, source_range, destination);
+            self.record_source_resolution(resolution, source_range, destination, uncertain_callee);
         }
         resolutions
     }
 
-    /// Where the code of a source call evaluating in `frame` runs, relative
-    /// to the frame being scanned. With an `uncertain_callee`, the call may
-    /// reach a function that sources nothing.
-    fn source_destination(&self, frame: SourceFrame, uncertain_callee: bool) -> SourceDestination {
-        let current_frame = match frame {
-            SourceFrame::Caller => true,
-            SourceFrame::Global => self.scan_scope_is_global(),
-        };
-        match (current_frame, uncertain_callee) {
-            (true, false) => SourceDestination::CurrentFrame,
-            (true, true) => SourceDestination::MaybeCurrentFrame,
-            (false, _) => SourceDestination::GlobalFromChild,
+    /// Where the selected environment is relative to the frame being scanned.
+    fn source_destination(&self, env: SelectedEnv) -> SourceDestination {
+        match env {
+            SelectedEnv::Global if !self.scan_scope_is_global() => {
+                SourceDestination::GlobalFromChild
+            },
+            _ => SourceDestination::CurrentFrame,
         }
     }
 
@@ -1308,6 +1305,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         resolution: &SourceResolution,
         source_range: TextRange,
         destination: SourceDestination,
+        uncertain_callee: bool,
     ) {
         let writes = &resolution.writes;
         self.scan.super_targets.extend(writes.super_targets.clone());
@@ -1315,14 +1313,19 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // delayed write landing there vetoes its target file-wide, as a `<<-`
         // target does.
         match destination {
-            SourceDestination::CurrentFrame | SourceDestination::MaybeCurrentFrame => {
-                self.scan.bound_so_far.veto_names(writes.lazy_targets.clone());
+            SourceDestination::CurrentFrame => {
+                self.scan
+                    .bound_so_far
+                    .veto_names(writes.lazy_targets.clone());
             },
             SourceDestination::GlobalFromChild => {
                 self.scan.super_targets.extend(writes.lazy_targets.clone());
             },
         }
-        let written = writes.non_exported_targets.names().chain(writes.super_targets.names());
+        let written = writes
+            .non_exported_targets
+            .names()
+            .chain(writes.super_targets.names());
         for name in written.chain(writes.lazy_targets.names()) {
             self.invalidate_value(name);
         }
@@ -1330,10 +1333,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // Sourced names originate in another file, so they have no binding site
         // here. Anchor the overwrite range at the `source()` call instead.
         for name in &resolution.names {
-            let constant = match destination {
-                SourceDestination::CurrentFrame => resolution.constants.get(name),
-                SourceDestination::MaybeCurrentFrame | SourceDestination::GlobalFromChild => None,
-            };
+            let constant =
+                if matches!(destination, SourceDestination::CurrentFrame) && !uncertain_callee {
+                    resolution.constants.get(name)
+                } else {
+                    None
+                };
             let value = match constant {
                 Some(value) => FlowValue::Static(StaticValue::sourced(value.clone())),
                 None => FlowValue::unknown(),
@@ -1497,7 +1502,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     /// Invalidate the values of `names`, each as `invalidate_value()` does,
-    /// or make an unknown write when they cover every name.
+    /// and record an unknown write if the target list is incomplete.
     fn invalidate_writes(&mut self, names: &NameSet) {
         if names.is_incomplete() {
             self.unknown_write();
@@ -1634,14 +1639,8 @@ pub(super) struct CallResolution {
 #[derive(Clone, Copy)]
 enum SourceDestination {
     /// The scanned frame: `source(local = TRUE)`, or a global `source()`
-    /// evaluated at the top level of the file. The exports hold the constants
-    /// the sourced file reports.
+    /// evaluated at the top level of the file.
     CurrentFrame,
-    /// The scanned frame, through an uncertain callee (see
-    /// `callee_may_be_rebound()`), as in `if (k) source <- identity;
-    /// source("set.R")`. The call may source nothing, so the exports are
-    /// bound without values.
-    MaybeCurrentFrame,
     /// The global environment, from a function body or a `local()` body. The
     /// exports are bound without values, as the walk binds them in the
     /// current scope.
@@ -1651,7 +1650,7 @@ enum SourceDestination {
 /// The file scan unit's state where the file ends (see `scan_file()`).
 #[derive(Default)]
 pub(super) struct FileExit {
-    /// The names the file's top-level code may write, or every name.
+    /// The named targets of top-level writes and whether others may exist.
     pub(super) writes: NameSet,
     /// The names bound on every path that hold a value static evaluation
     /// found exactly, with that value.
@@ -1992,7 +1991,8 @@ impl FlowState {
 
     fn mark_maybe_bound(&mut self, name: &str) {
         if !self.names.contains_key(name) {
-            self.names.insert(name.to_string(), BindingStatus::MaybeBound);
+            self.names
+                .insert(name.to_string(), BindingStatus::MaybeBound);
         }
     }
 

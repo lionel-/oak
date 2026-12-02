@@ -13,10 +13,11 @@ use oak_semantic::effects::CalleeImport;
 use oak_semantic::effects::CalleeOrigin;
 use oak_semantic::effects::CalleeResolution;
 use oak_semantic::effects::DirWalk;
+use oak_semantic::effects::EnvSelector;
 use oak_semantic::effects::Lookups;
 use oak_semantic::effects::ScopeContext;
+use oak_semantic::effects::SelectedEnv;
 use oak_semantic::effects::SourceAnnotation;
-use oak_semantic::effects::SourceFrameFormal;
 use oak_semantic::effects::SourceTarget;
 use oak_semantic::effects::StaticValue;
 use oak_semantic::name_set::NameSet;
@@ -159,7 +160,7 @@ static SOURCE_PATH_SECOND: SourceAnnotation = SourceAnnotation {
     path: "file",
     target: SourceTarget::File,
     default_path: None,
-    frame: SourceFrameFormal::Global,
+    env: EnvSelector::Fixed(SelectedEnv::Global),
 };
 
 impl ImportsResolver for PositionResolver {
@@ -1724,7 +1725,11 @@ fn path_value(path: &str) -> Value {
 }
 
 fn modified_names(index: &SemanticIndex) -> Vec<&str> {
-    let mut names: Vec<&str> = index.sourced_writes().non_exported_targets.names().collect();
+    let mut names: Vec<&str> = index
+        .sourced_writes()
+        .non_exported_targets
+        .names()
+        .collect();
     names.sort();
     names
 }
@@ -2108,15 +2113,17 @@ fn test_value_global_source_from_a_child_frame_establishes_no_constant() {
 
 #[test]
 fn test_value_source_through_an_uncertain_callee_establishes_no_constant() {
-    // When `flag` is true, `source()` is a no-op and `p` stays `"a.R"`.
-    // The possible source of `set.R` is still recorded.
     let constants = [("p", path_value("b.R"))];
+    let paths = |code| sourced_paths_with_set(code, &["p"], SourcedWrites::default(), &constants);
+    // The destination is the caller in both cases. Only the known callee
+    // establishes the constant; the possible source is still recorded.
     assert_eq!(
-        sourced_paths_with_set(
-            "p <- \"a.R\"\nif (flag) source <- function(...) NULL\nsource(\"set.R\")\nbase::source(p)\n",
-            &["p"],
-            SourcedWrites::default(),
-            &constants
+        paths(r#"source("set.R", local = TRUE); base::source(p)"#),
+        ["set.R", "b.R"]
+    );
+    assert_eq!(
+        paths(
+            r#"if (flag) source <- function(...) NULL; source("set.R", local = TRUE); base::source(p)"#
         ),
         ["set.R"]
     );
@@ -2130,6 +2137,17 @@ fn test_value_source_through_an_uncertain_callee_establishes_no_constant() {
         ),
         ["set.R"]
     );
+}
+
+#[test]
+fn test_source_environment_default_requires_an_omitted_argument() {
+    let build = |code| build_with(code, with_candidate_files(TestImportsResolver::with_base()));
+    let omitted = build(r#"source("set.R")"#);
+    assert_eq!(recorded_source_paths(&omitted), ["set.R"]);
+    assert!(!omitted.has_dynamic_source());
+    let unknown = build(r#"source("set.R", local = flag)"#);
+    assert!(recorded_source_paths(&unknown).is_empty());
+    assert!(unknown.has_dynamic_source());
 }
 
 #[test]
