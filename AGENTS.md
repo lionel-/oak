@@ -22,13 +22,13 @@ Oak's repository holds the server code shared with Ark: the LSP core (`oak_lsp`)
 
 ### Broad `oak_db` accessors
 
-`File::syntax_tree()` exposes the whole parse tree. The `accessor_callers` snapshot in `crates/oak_db/src/tests/tidy.rs` records its non-test callers in every workspace crate. For each new caller, check whether a narrow `oak_db` query answers its question instead. If none does, ask the human before accepting the snapshot. Keep syntax nodes request-local, as the accessor's documentation requires. In `oak_completion`, only recognition may read the tree. Code that builds items reads the `CompletionContext` and the database.
+`File::syntax_tree()` exposes the whole parse tree. The `accessor_callers` snapshot in `crates/oak_db/src/tests/tidy.rs` records its non-test callers in every workspace crate. For each new caller, check whether a narrow `oak_db` query answers its question instead. If none does, ask the human before accepting the snapshot. For example, a caller that needs only another file’s exported names should depend on those names, not its syntax tree. An edit that leaves the names unchanged shouldn’t make the caller redo that work. Keep syntax nodes request-local, as the accessor's documentation requires. In `oak_completion`, only recognition may read the tree. Code that builds items reads the `CompletionContext` and the database.
 
 ## Static analysis principles
 
 These rules describe what `oak_semantic` records and what consumers may infer from it; they are not guarantees about what R does at runtime.
 
-- **Build one index in source order; report competing interpretations as ambiguity lints.** After `if (flag) local <- identity`, Oak indexes a later `local({ ... })` as a call to base `local()`. It also records an ambiguity lint pointing to the conditional assignment: if that assignment ran, the block would execute in the caller's scope instead. Oak doesn't build a second index for that possibility.
+- **Build one index in source order; report competing interpretations as ambiguity lints.** After `if (flag) local <- identity`, Oak indexes a later `local({ ... })` as a call to base `local()`. At the call, explain the consequence: the block may run in the caller's scope. Point to the conditional assignment as the reason. For other ambiguity lints, likewise point to the binding or package attach that could change the call’s meaning. Oak doesn't build a second index for that possibility.
 
 - **Treat unannotated functions as strict by default.** When Oak has no annotation for `f`, it treats the arguments to `f(x)` as ordinary expressions. It doesn't assume that `f` uses non-standard evaluation (NSE) or writes to the caller's frame, so the call alone doesn't invalidate known values there. What matters is what the arguments show: `f(p <- v)` contains a possible write to `p`, while `f(source)` passes a known writer that `f` could call. Oak can't tell which names that writer would change. This default tells Oak what effects to consider, not when R forces an argument. If a function needs different treatment, describe it in a handler for the resolved function rather than checking its spelling in an IDE consumer.
 
@@ -129,6 +129,8 @@ Server settings go under `lsp.oak.settings` as nested objects, for example `{ "d
 Set `OAK_HELP_RENDERING_ENABLED=0` through `lsp.oak.binary.env` to disable help renders without disabling cache reads or package discovery.
 
 ### Writing Tests
+
+- When changing an analysis rule, write a small R example and assert what the editor reports or resolves. Include a nearby case where the answer should differ. If the point is that Oak stays silent, assert that it emits no diagnostic.
 
 - Each test runs in its own process under `nextest`, so don't worry about cross-test hygiene.
 
