@@ -33,6 +33,7 @@ use super::effects::QuotedEval;
 use super::first_argument;
 use super::for_variable_name;
 use super::frame_writes;
+use super::insert_call_writes;
 use super::is_assignment;
 use super::is_right_assignment;
 use super::is_super_assignment;
@@ -745,7 +746,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // a literal assign target in an explicit environment). Treat these as
         // possible writes, without guessing which other names changed.
         if unknown_write {
-            self.invalidate_writes(&frame_writes(&AnyRExpression::RCall(call.clone())));
+            // Arguments were already scanned with their evaluation rules.
+            // In particular, a write inside base::quote() did not run.
+            let mut writes = NameSet::default();
+            insert_call_writes(&mut writes, call);
+            self.invalidate_writes(&writes);
         }
         if unknown_write || unresolved_source {
             log::trace!(

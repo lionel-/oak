@@ -2402,6 +2402,18 @@ fn test_value_unknown_write_in_argument_preserves_values() {
 }
 
 #[test]
+fn test_unknown_assign_target_respects_argument_evaluation() {
+    assert_eq!(
+        sourced_paths("p <- 'a.R'\nassign(nm, base::quote(p <- 'b.R'))\nbase::source(p)"),
+        ["a.R"]
+    );
+    assert_eq!(
+        sourced_paths("p <- 'a.R'\nassign(nm, p <- 'b.R')\nbase::source(p)"),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
 fn test_unknown_targets_preserve_bindings_but_report_incomplete_writes() {
     for effect in ["source(which_file)", "assign(nm, replacement)"] {
         let source = format!("p <- 'a.R'\n{effect}\nsource(c(p))");

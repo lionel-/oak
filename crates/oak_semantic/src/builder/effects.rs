@@ -20,6 +20,7 @@ use super::SemanticIndexBuilder;
 use crate::effects;
 use crate::effects::AssignBinding;
 use crate::effects::AttachTarget;
+use crate::effects::BoundArguments;
 use crate::effects::CallContext;
 use crate::effects::CalleeImport;
 use crate::effects::CalleeOrigin;
@@ -113,6 +114,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let attach = attach.and_then(|target| match target {
             AttachTarget::Static(name) => Some(name),
             AttachTarget::Dynamic(fallback) => {
+                log::trace!("Dynamic package attach at {:?}: package name not statically determined (fallback: {:?})", call.syntax().text_trimmed_range(), fallback);
                 self.scan.has_dynamic_attach = true;
                 fallback
             },
@@ -218,22 +220,28 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     /// Recognize `eval(quote(expr))`, possibly with parentheses around the
-    /// `quote()` call, when each call has the sole-`expr` shape and `quote`
+    /// `quote()` call, when `quote` takes only `expr` and
     /// certainly reaches base's function (see `calls_base()`). Base's
-    /// `eval` evaluates `expr` in the current frame, as `evalq(expr)` does.
+    /// `eval` evaluates `expr` in the current frame without an environment argument.
+    /// With an explicit environment the writes are only possible in this frame.
     ///
     /// Return `None` when `eval` is known to be another function, or when
     /// `quote` may be: the call's arguments then behave as the handlers of
     /// `quote`, if any, say.
     pub(super) fn quoted_eval(&mut self, call: &RCall) -> Option<QuotedEval> {
-        if !is_sole_expr_argument(call) {
-            return None;
-        }
         let eval = self.calls_base(call, "eval");
         if eval == BaseCall::No {
             return None;
         }
-        let AnyRExpression::RCall(quoted) = strip_parentheses(first_argument(call)?) else {
+        let sole = is_sole_expr_argument(call);
+        let expr = if sole {
+            first_argument(call)?
+        } else {
+            BoundArguments::new(call, &["expr", "envir", "enclos"])?
+                .get("expr")?
+                .clone()
+        };
+        let AnyRExpression::RCall(quoted) = strip_parentheses(expr) else {
             return None;
         };
         if !is_sole_expr_argument(&quoted) || self.calls_base(&quoted, "quote") != BaseCall::Certain
@@ -241,8 +249,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             return None;
         }
         match eval {
-            BaseCall::Certain => Some(QuotedEval::Certain(quoted)),
-            BaseCall::Possible => Some(QuotedEval::Possible(first_argument(&quoted)?)),
+            BaseCall::Certain if sole => Some(QuotedEval::Certain(quoted)),
+            BaseCall::Certain | BaseCall::Possible => {
+                Some(QuotedEval::Possible(first_argument(&quoted)?))
+            },
             BaseCall::No => None,
         }
     }
@@ -711,8 +721,8 @@ pub(super) enum QuotedEval {
     /// `eval` is base's, so `expr` runs in the current frame. Holds the
     /// `quote()` call.
     Certain(RCall),
-    /// `eval` may be base's or another function, so `expr` may or may not
-    /// run in the current frame. Holds `expr`.
+    /// The callee or evaluation environment is uncertain, so `expr` may or
+    /// may not run in the current frame. Holds `expr`.
     Possible(AnyRExpression),
 }
 
