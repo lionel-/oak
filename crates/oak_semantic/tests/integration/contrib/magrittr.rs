@@ -4,6 +4,7 @@ use biome_rowan::AstNode;
 use oak_semantic::build_index;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::ScopeId;
+use oak_semantic::semantic_index::SymbolFlags;
 use oak_semantic::semantic_index::UseId;
 
 use crate::common::index_with_attached;
@@ -35,6 +36,33 @@ fn test_magrittr_compound_assignment_binds_lhs() {
             .symbol(index.uses(file)[UseId::from(1)].symbol())
             .name(),
         "f"
+    );
+}
+
+#[test]
+fn test_magrittr_compound_assignment_shadowed_in_nested_body() {
+    // Only the inner function uses `%<>%`, which the file binds, so the
+    // operator binds nothing there. The file binds enough other names that
+    // `f`'s seed keeps only the names it uses rather than copying the file's.
+    let bindings: String = (0..20).map(|i| format!("d{i} <- {i}\n")).collect();
+    let index = index_with_attached(
+        &format!(
+            "{bindings}`%<>%` <- function(lhs, rhs) NULL\nf <- function() function() x %<>% g()\n"
+        ),
+        &["magrittr"],
+    );
+    let inner = ScopeId::from(3);
+    assert_eq!(
+        index.symbols(inner).get("x").unwrap().flags(),
+        SymbolFlags::IS_USED
+    );
+    assert_eq!(index.diagnostics(), []);
+
+    let index = index_with_attached("f <- function() function() x %<>% g()\n", &["magrittr"]);
+    let inner = ScopeId::from(2);
+    assert_eq!(
+        index.symbols(inner).get("x").unwrap().flags(),
+        SymbolFlags::IS_BOUND.union(SymbolFlags::IS_USED)
     );
 }
 

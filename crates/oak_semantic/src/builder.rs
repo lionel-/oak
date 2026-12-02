@@ -105,6 +105,7 @@ use crate::use_def_map::UseDefMapBuilder;
 use crate::value::Value;
 
 mod attaches;
+mod body_names;
 mod callee;
 mod control;
 mod effects;

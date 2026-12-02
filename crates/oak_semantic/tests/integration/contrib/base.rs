@@ -5431,6 +5431,81 @@ f <- function() local({
     );
 }
 
+// --- Inherited boundness in nested lazy bodies ---
+//
+// A lazy body inherits the boundness of the names it and the bodies nested
+// in it mention. In each case only the innermost body mentions the name,
+// and the file binds enough other names that the outer function's seed
+// keeps only the names it uses rather than copying the file's.
+
+fn with_many_file_bindings(source: &str) -> String {
+    let bindings: String = (0..50).map(|i| format!("d{i} <- {i}\n")).collect();
+    format!("{bindings}{source}")
+}
+
+#[test]
+fn test_nested_body_inherits_binding_named_by_string() {
+    for binding in ["assign(\"local\", identity)", "\"local\" <- identity"] {
+        let source = with_many_file_bindings(&format!(
+            "{binding}\nf <- function() {{\n  g <- function() local({{ x <- 1 }})\n}}\n"
+        ));
+        let index = index_with_base(&source);
+
+        // File, `f` and `g`. `local` is bound, so `local()` has no scope.
+        assert_eq!(index.scope_ids().count(), 3);
+    }
+}
+
+#[test]
+fn test_nested_body_inherits_callee_boundness() {
+    let body = "f <- function() function() {\n  p <- c(\"a.R\")\n  source(p)\n}\n";
+
+    assert_eq!(sourced_paths(&with_many_file_bindings(body)), ["a.R"]);
+    assert_eq!(
+        sourced_paths(&with_many_file_bindings(&format!(
+            "if (k) c <- function(...) \"b.R\"\n{body}"
+        ))),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        sourced_paths(&with_many_file_bindings(&format!(
+            "c <- function(...) \"b.R\"\n{body}"
+        ))),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn test_nested_hook_inherits_callee_boundness() {
+    let index = index_with_base(&with_many_file_bindings(
+        "local <- identity\nf <- function() function() on.exit(local({ x <- 1 }))\n",
+    ));
+    // File, `f`, the inner function and the hook. `local` is bound, so
+    // `local()` has no scope.
+    assert_eq!(index.scope_ids().count(), 4);
+
+    let hook = "on.exit({\n    p <- c(\"a.R\")\n    source(p)\n  })";
+    assert_eq!(
+        sourced_paths(&with_many_file_bindings(&format!(
+            "f <- function() function() {hook}\n"
+        ))),
+        ["a.R"]
+    );
+    assert_eq!(
+        sourced_paths(&with_many_file_bindings(&format!(
+            "if (k) c <- function(...) \"b.R\"\nf <- function() function() {hook}\n"
+        ))),
+        Vec::<String>::new()
+    );
+    // The hook runs after the owner's code, which may bind `c`.
+    assert_eq!(
+        sourced_paths(&with_many_file_bindings(&format!(
+            "f <- function() function() {{\n  {hook}\n  if (k) c <- function(...) \"b.R\"\n}}\n"
+        ))),
+        Vec::<String>::new()
+    );
+}
+
 // --- NSE calls in parameter defaults ---
 
 #[test]

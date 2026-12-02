@@ -2,6 +2,8 @@
 //! hold, in flow order, ahead of the walk. See the module docs on [`super`]
 //! for the scan/walk split.
 
+use std::rc::Rc;
+
 use aether_syntax::AnyRArgumentName;
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRParameterName;
@@ -27,6 +29,7 @@ use super::assignment_call_operator;
 use super::assignment_name;
 use super::assignment_root;
 use super::attaches::FlowAttaches;
+use super::body_names::BodyNames;
 use super::call_head;
 use super::callee::attach_search_path;
 use super::control::ActualPlacement;
@@ -83,8 +86,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///
     /// - The names inherited from enclosing scopes, captured when this scope was
     ///   entered (its `BodyScan::Deferred` snapshot). The parent's own scan was
-    ///   seeded the same way, so this is transitively complete: it holds every
-    ///   eager binding visible from an ancestor at this scope's definition point.
+    ///   seeded the same way, so this is transitively complete: it holds the
+    ///   boundness, at this scope's definition point, of every name the scope
+    ///   can ask about (see [`InheritedBindings`]).
     /// - The scope's own already-bound names from its symbol table.
     ///
     /// Inherited bindings keep no values because they may be rebound before
@@ -244,7 +248,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // Record the names it inherits now so that when we later resolve
                 // an NSE callee inside the body, we can check whether one of them
                 // shadows it (see `record_enclosing_flow()`).
-                self.record_enclosing_flow(func.syntax().text_trimmed_range());
+                self.record_enclosing_flow(func.syntax());
             },
 
             AnyRExpression::RBracedStatements(braced) => {
@@ -919,7 +923,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     self.scan.deferred_bodies.push(DeferredBody {
                         dead: self.scan.cursor.dead,
                         body: value.clone(),
-                        seed: self.scan.bound_so_far.body_seed(),
+                        seed: self.scan.bound_so_far.body_seed(value.syntax()),
                         order: self.scan.order,
                         write_timing: self.scan.write_timing,
                         enclosing_selection: self.scan.enclosing_selection,
@@ -981,7 +985,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // enters it. Record the names it inherits for its callee
                 // resolution, same as a function body.
                 (EvalEnv::Nested, EvalTiming::Lazy) => {
-                    self.record_enclosing_flow(value.syntax().text_trimmed_range());
+                    self.record_enclosing_flow(value.syntax());
                 },
             },
         }
@@ -1452,28 +1456,30 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
 impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Record what a child scope (function body, NSE argument) about to be
-    /// created at `range` inherits from its ancestors, to seed the child's scan
-    /// in `begin_scan`. Called during the scan, where `bound_so_far` is the
-    /// parent's flow-precise state at the child's definition point (already
-    /// carrying the parent's own inherited ancestors, so the child inherits
-    /// transitively).
+    /// created for `body` inherits from its ancestors, to seed the child's
+    /// scan in `begin_scan`. Called during the scan, where `bound_so_far` is
+    /// the parent's flow-precise state at the child's definition point
+    /// (already carrying the parent's own inherited ancestors, so the child
+    /// inherits transitively).
     ///
     /// The attaches are captured as the parent's whole search path, so a nested
     /// body inherits a branch-local attach through however many levels of
     /// definition sit between them. The branch-order diagnostic's entry state
     /// is captured separately, without the part of `attached_so_far` the
     /// parent's own scan doesn't own (see `ScanState::attached_on_entry`).
-    fn record_enclosing_flow(&mut self, range: TextRange) {
+    fn record_enclosing_flow(&mut self, body: &RSyntaxNode) {
         let attached_inherited = attach_search_path(
             &self.scan.attached_inherited,
             self.scan.attached_so_far.packages(),
         )
         .into_owned();
-        self.scan.body_scans.insert(range, BodyScan::Deferred {
-            seed: self.scan.bound_so_far.body_seed(),
-            attached_inherited,
-            attached_on_entry: self.attached_before_here().cloned().collect(),
-        });
+        self.scan
+            .body_scans
+            .insert(body.text_trimmed_range(), BodyScan::Deferred {
+                seed: self.scan.bound_so_far.body_seed(body),
+                attached_inherited,
+                attached_on_entry: self.attached_before_here().cloned().collect(),
+            });
     }
 
     /// Record a definite binding on the paths reaching this statement.
@@ -1799,9 +1805,7 @@ fn search_order<'a>(sites: &'a [AttachSite], packages: &FxHashSet<&str>) -> Vec<
 /// leaving a region.
 #[derive(Clone, Default)]
 pub(super) struct FlowState {
-    /// Names bound or written on some path reaching the current point.
-    /// An absent name may still be bound if `unordered_hooks` is set.
-    names: FxHashMap<String, BindingStatus>,
+    names: NameBoundness,
     /// What definitely bound names hold, for those whose value is more than
     /// [`FlowValue::unknown()`]. A definitely bound name without an entry
     /// holds an unknown value, so clearing the table forgets every value
@@ -1823,9 +1827,136 @@ enum BindingStatus {
     DefinitelyBound,
 }
 
+/// Whether each name is bound on some or every path reaching the current
+/// point.
+///
+/// The state of the file tracks every name, and a name without an entry is
+/// unbound. The state of a lazy body may instead track only a domain of
+/// [`BodyNames`], the names that the body, or a lazy body enclosing it, can
+/// ask about, so capturing its seed copies the boundness of these alone
+/// rather than of every earlier name in the file (see
+/// [`NameBoundness::seed()`]). Any other name without an entry may be bound:
+/// the body inherits its boundness, which the seed does not know. This is
+/// also the conservative answer. A callee through a possibly bound name is
+/// uncertain, so the scan never trusts an imported function that an
+/// inherited binding may shadow, nor treats an inherited binding as a
+/// certain local function.
+#[derive(Clone, Default)]
+struct NameBoundness {
+    /// Names bound or written on some path reaching the current point.
+    entries: FxHashMap<String, BindingStatus>,
+    /// The names tracked exactly, or every name for `None`.
+    domain: Option<Rc<BodyNames>>,
+}
+
+/// A seed copies every entry of the enclosing state when its body has at
+/// least this many bytes per entry, and otherwise collects the body's names
+/// (see [`NameBoundness::seed()`]). Copying an entry allocates its name and
+/// hashes it into a new table, while collecting reads every token of the
+/// body and allocates each distinct name. The ratio is approximate: package
+/// code indexes equally fast with ratios from 4 to 16.
+const BODY_BYTES_PER_COPIED_ENTRY: usize = 8;
+
+impl NameBoundness {
+    fn get(&self, name: &str) -> Option<BindingStatus> {
+        if let Some(boundness) = self.entries.get(name) {
+            return Some(*boundness);
+        }
+        match &self.domain {
+            Some(domain) if !domain.contains(name) => Some(BindingStatus::MaybeBound),
+            _ => None,
+        }
+    }
+
+    fn bind(&mut self, name: String) {
+        self.entries.insert(name, BindingStatus::DefinitelyBound);
+    }
+
+    fn mark_possible(&mut self, name: &str) {
+        if !self.entries.contains_key(name) {
+            self.entries
+                .insert(name.to_string(), BindingStatus::MaybeBound);
+        }
+    }
+
+    /// The boundness the lazy `body` defined at the current point inherits.
+    ///
+    /// Copy every entry when there are few for the body's length, otherwise
+    /// only those of the body's names. Either way a seed costs time at most
+    /// proportional to its body's length, so capturing every seed of a file
+    /// costs at most the summed length of its lazy bodies, where copying
+    /// every entry would be quadratic in its number of definitions.
+    fn seed(&self, body: &RSyntaxNode) -> NameBoundness {
+        let body_len = usize::from(body.text_trimmed_range().len());
+        if self.entries.len() * BODY_BYTES_PER_COPIED_ENTRY <= body_len {
+            return self.clone();
+        }
+        self.restrict(Rc::new(BodyNames::collect(body)))
+    }
+
+    /// This boundness for only the names in `domain`.
+    fn restrict(&self, domain: Rc<BodyNames>) -> NameBoundness {
+        let entries = domain
+            .iter()
+            .filter_map(|name| Some((name.to_string(), self.get(name)?)))
+            .collect();
+        NameBoundness {
+            entries,
+            domain: Some(domain),
+        }
+    }
+
+    /// Join another path's boundness in the same scan unit: a name stays
+    /// definitely bound only if it is on both paths.
+    fn join(&mut self, other: NameBoundness) {
+        let mut other = other.entries;
+        for (name, boundness) in &mut self.entries {
+            if other.remove(name) != Some(BindingStatus::DefinitelyBound) {
+                *boundness = BindingStatus::MaybeBound;
+            }
+        }
+        self.entries.extend(
+            other
+                .into_keys()
+                .map(|name| (name, BindingStatus::MaybeBound)),
+        );
+    }
+
+    /// Keep the names `inner`, a region of the same scan unit, binds on some
+    /// path, as possibly bound where this state lacks them.
+    fn absorb(&mut self, inner: NameBoundness) {
+        for name in inner.entries.into_keys() {
+            self.entries
+                .entry(name)
+                .or_insert(BindingStatus::MaybeBound);
+        }
+    }
+
+    /// Mark as possibly bound every name `owner` may bind.
+    fn inherit_possible(&mut self, owner: &NameBoundness) {
+        for name in owner.entries.keys() {
+            self.mark_possible(name);
+        }
+
+        // `owner` may also bind any name outside its domain.
+        let Some(theirs) = &owner.domain else {
+            return;
+        };
+        match self.domain.clone() {
+            None => self.domain = Some(Rc::clone(theirs)),
+            Some(mine) if Rc::ptr_eq(&mine, theirs) => {},
+            Some(mine) => {
+                for name in mine.iter().filter(|name| !theirs.contains(name)) {
+                    self.mark_possible(name);
+                }
+            },
+        }
+    }
+}
+
 /// What a lazy body inherits from its definition point: the boundness of
-/// each name and the hook-order uncertainty, which make callees uncertain in the
-/// body too.
+/// each name it can ask about (see [`NameBoundness`]) and uncertainty about hook
+/// order, which make callees uncertain in the body too.
 ///
 /// Names may be rebound before the body runs, so it inherits no values.
 /// It inherits no vetoes either. They come from writes that may run later in
@@ -1834,7 +1965,7 @@ enum BindingStatus {
 /// writes can't reach. A hook that runs in the defining frame gets the
 /// owner's vetoes back from `inherit_restrictions()`.
 pub(super) struct InheritedBindings {
-    names: FxHashMap<String, BindingStatus>,
+    names: NameBoundness,
     unordered_hooks: bool,
 }
 
@@ -1850,11 +1981,11 @@ impl FlowState {
 
     /// Whether `name` is bound on every path reaching the current point.
     pub(super) fn is_bound(&self, name: &str) -> bool {
-        self.names.get(name) == Some(&BindingStatus::DefinitelyBound)
+        self.names.get(name) == Some(BindingStatus::DefinitelyBound)
     }
 
     fn may_be_bound(&self, name: &str) -> bool {
-        self.names.contains_key(name)
+        self.names.get(name).is_some()
     }
 
     fn has_unordered_hooks(&self) -> bool {
@@ -1892,21 +2023,24 @@ impl FlowState {
     }
 
     pub(super) fn names_covered_by(&self, names: &NameSet) -> bool {
-        self.names.keys().all(|name| names.has_named_target(name))
+        self.names
+            .entries
+            .keys()
+            .all(|name| names.has_named_target(name))
     }
 
     pub(super) fn possible_binding_names(&self) -> NameSet {
-        self.names.keys().map(String::as_str).collect()
+        self.names.entries.keys().map(String::as_str).collect()
     }
 
     fn snapshot(&self) -> FlowState {
         self.clone()
     }
 
-    /// Capture what a lazy body defined at the current point inherits.
-    fn body_seed(&self) -> InheritedBindings {
+    /// Capture what the lazy `body` defined at the current point inherits.
+    fn body_seed(&self, body: &RSyntaxNode) -> InheritedBindings {
         InheritedBindings {
-            names: self.names.clone(),
+            names: self.names.seed(body),
             unordered_hooks: self.unordered_hooks,
         }
     }
@@ -1914,9 +2048,7 @@ impl FlowState {
     /// Inherit the owner's vetoes and hook-order uncertainty, and mark its names
     /// as possibly bound. Do not copy its values or definite boundness.
     fn inherit_restrictions(&mut self, owner: &FlowState) {
-        for name in owner.names.keys() {
-            self.mark_maybe_bound(name);
-        }
+        self.names.inherit_possible(&owner.names);
         self.lazy_targets.extend(owner.lazy_targets.clone());
         self.unordered_hooks |= owner.unordered_hooks;
     }
@@ -1927,23 +2059,13 @@ impl FlowState {
     /// definite are joined.
     fn merge(&mut self, other: FlowState) {
         let FlowState {
-            names: mut other_names,
+            names: other_names,
             values: other_values,
             lazy_targets,
             unordered_hooks,
         } = other;
 
-        for (name, boundness) in &mut self.names {
-            if other_names.remove(name) != Some(BindingStatus::DefinitelyBound) {
-                *boundness = BindingStatus::MaybeBound;
-            }
-        }
-        self.names.extend(
-            other_names
-                .into_keys()
-                .map(|name| (name, BindingStatus::MaybeBound)),
-        );
-
+        self.names.join(other_names);
         self.merge_values(other_values);
         self.lazy_targets.extend(lazy_targets);
         self.unordered_hooks |= unordered_hooks;
@@ -1958,7 +2080,7 @@ impl FlowState {
     /// first record for each call site.
     fn merge_values(&mut self, mut other: FxHashMap<String, FlowValue>) {
         let names = &self.names;
-        let is_bound = |name: &str| names.get(name) == Some(&BindingStatus::DefinitelyBound);
+        let is_bound = |name: &str| names.get(name) == Some(BindingStatus::DefinitelyBound);
 
         self.values.retain(|name, value| {
             let other_value = other.remove(name);
@@ -1982,9 +2104,7 @@ impl FlowState {
     /// without replacing this state's definite bindings or values. Names of
     /// `inner` that this state lacks become possibly bound.
     fn absorb(&mut self, inner: FlowState) {
-        for name in inner.names.into_keys() {
-            self.names.entry(name).or_insert(BindingStatus::MaybeBound);
-        }
+        self.names.absorb(inner.names);
         self.lazy_targets.extend(inner.lazy_targets);
         self.unordered_hooks |= inner.unordered_hooks;
     }
@@ -1995,7 +2115,7 @@ impl FlowState {
         } else {
             self.values.insert(name.clone(), value);
         }
-        self.names.insert(name, BindingStatus::DefinitelyBound);
+        self.names.bind(name);
     }
 
     fn invalidate(&mut self, name: &str) {
@@ -2003,10 +2123,7 @@ impl FlowState {
     }
 
     fn mark_maybe_bound(&mut self, name: &str) {
-        if !self.names.contains_key(name) {
-            self.names
-                .insert(name.to_string(), BindingStatus::MaybeBound);
-        }
+        self.names.mark_possible(name);
     }
 
     fn veto(&mut self, name: &str) {
@@ -2329,6 +2446,7 @@ mod tests {
     use super::FlowState;
     use super::FlowValue;
     use super::PathCoverage;
+    use crate::builder::body_names::tests::first_function;
 
     #[test]
     fn source_coverage_composition() {
@@ -2341,6 +2459,37 @@ mod tests {
             assert_eq!(compose_source_coverage(coverage, None), None);
         }
         assert_eq!(compose_source_coverage(partial, partial), None);
+    }
+
+    fn state_binding(names: &[&str]) -> FlowState {
+        let mut state = FlowState::default();
+        for name in names {
+            state.write(name.to_string(), FlowValue::unknown());
+        }
+        state
+    }
+
+    #[test]
+    fn test_body_seed_answers_possibly_bound_outside_its_names() {
+        // Three entries are too many to copy for this short body.
+        let outer = state_binding(&["x", "y", "w"]);
+        let body = FlowState::from_seed(outer.body_seed(&first_function("function() x + u")));
+
+        assert!(body.is_bound("x"));
+        assert!(!body.may_be_bound("u"));
+        // The seed doesn't know the boundness of names the body doesn't use.
+        assert!(!body.is_bound("y"));
+        assert!(body.may_be_bound("y"));
+        assert!(body.may_be_bound("z"));
+    }
+
+    #[test]
+    fn test_body_seed_copies_few_entries() {
+        let outer = state_binding(&["y"]);
+        let body = FlowState::from_seed(outer.body_seed(&first_function("function() x + u")));
+
+        assert!(body.is_bound("y"));
+        assert!(!body.may_be_bound("z"));
     }
 
     #[test]
