@@ -654,6 +654,23 @@ fn test_write_target_computed_through_imports_hides_sourced_constants() {
 }
 
 #[test]
+fn test_assignment_after_for_sequence_resolves_source_path() {
+    let mut db = TestDb::new();
+    let main = "for (i in (p <- 1:3)) {}\np <- 'a.R'\nsource(p)\n";
+    let files = setup_with_candidates(&mut db, &[("w/main.R", main)]);
+    assert_eq!(sourced_paths(&db, files[0]), ["a.R"]);
+}
+
+#[test]
+fn test_for_sequence_in_a_promise_keeps_source_path_unknown() {
+    let mut db = TestDb::new();
+    let main = "delayedAssign('x', for (i in (p <- 'b.R')) {})\np <- 'a.R'\nsource(p)\n";
+    let files = setup_with_candidates(&mut db, &[("w/main.R", main)]);
+    assert!(files[0].source_sites(&db).is_empty());
+    assert!(files[0].semantic_index(&db).has_dynamic_source());
+}
+
+#[test]
 fn test_delayed_write_in_a_sourced_file_vetoes_its_target() {
     // Forcing `x` after the plain assignment writes `p`, so R sources `b.R`.
     let mut db = TestDb::new();

@@ -268,12 +268,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             },
 
             AnyRExpression::RForStatement(stmt) => {
-                // Unlike the body, the sequence runs only once and can read
-                // tracked values. It cannot see the loop variable's new binding.
+                // The sequence runs once in the enclosing context, before the
+                // loop variable is bound.
                 if let Ok(sequence) = stmt.sequence() {
-                    self.scan_with_trust(ValueTrust::READ_ONLY, |this| {
-                        this.scan_expression(&sequence)
-                    });
+                    self.scan_expression(&sequence);
                 }
 
                 // The for-variable is always bound (R sets it to NULL for empty
