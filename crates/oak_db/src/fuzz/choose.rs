@@ -269,6 +269,8 @@ pub(super) fn observed_file(query: &Query) -> Option<FileId> {
         Query::VisibleNamesAt(file, _) |
         Query::SemanticIndex(file) |
         Query::Exports(file) |
+        Query::SourcedWrites(file) |
+        Query::ExportValues(file) |
         Query::AttachedPackages(file) |
         Query::AttachedPackagesAnywhere(file) => Some(*file),
         Query::SourcedBy(_) |
@@ -313,7 +315,7 @@ pub(super) fn random_query(rng: &mut impl Choose, shape: &Shape) -> Query {
 fn cycle_entry(rng: &mut impl Choose, shape: &Shape) -> Query {
     let file = random_file(rng, shape.files);
     let view = random_view(rng);
-    let options = if shape.packages > 0 { 7 } else { 6 };
+    let options = if shape.packages > 0 { 9 } else { 8 };
     match rng.index(options) {
         0 => Query::SemanticIndex(file),
         1 => Query::Exports(file),
@@ -321,6 +323,8 @@ fn cycle_entry(rng: &mut impl Choose, shape: &Shape) -> Query {
         3 => Query::AttachedPackagesAnywhere(file),
         4 => Query::InheritedLayers(file, view),
         5 => Query::CrossFileLayers(file, view),
+        6 => Query::SourcedWrites(file),
+        7 => Query::ExportValues(file),
         _ => random_package_resolve(rng, shape),
     }
 }

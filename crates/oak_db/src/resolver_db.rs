@@ -1,8 +1,8 @@
 //! Restricts the recursive queries available during resolution.
 //!
 //! Source operations use [`SourceDb`] directly. This wrapper exposes only the
-//! four recursive queries needed by [`SalsaImportsResolver`], each backed by
-//! a `cycle_result` handler. Their bodies still require the full [`Db`].
+//! recursive queries needed by [`SalsaImportsResolver`], each backed by a
+//! `cycle_result` handler. Their bodies still require the full [`Db`].
 //!
 //! The raw database is private, so callers cannot bypass these forwarding
 //! methods. Recovery helpers receive only `&dyn SourceDb`.
@@ -11,6 +11,10 @@
 //! dependencies when changing them.
 //!
 //! [`SalsaImportsResolver`]: crate::imports::SalsaImportsResolver
+
+use oak_semantic::value::Value;
+use oak_semantic::SourcedWrites;
+use rustc_hash::FxHashMap;
 
 use crate::file_imports::CollationView;
 use crate::file_imports::FileLoadLayers;
@@ -38,6 +42,16 @@ impl<'db> ResolverDb<'db> {
 
     pub(crate) fn exports(self, file: File) -> &'db FileExports {
         file.exports(self.db)
+    }
+
+    pub(crate) fn sourced_writes(self, file: File) -> &'db SourcedWrites {
+        file.sourced_writes(self.db)
+    }
+
+    /// The constants the exports hold when `file` ends (see
+    /// [`File::export_values()`]).
+    pub(crate) fn export_values(self, file: File) -> &'db FxHashMap<String, Value> {
+        file.export_values(self.db)
     }
 
     /// Includes only unconditional attaches in eager scopes (see

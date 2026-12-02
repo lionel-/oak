@@ -19,9 +19,9 @@ use crate::effects::ResolvedArgumentEffects;
 /// Recognizing `.()` is specific to bquote, so it lives in this handler rather
 /// than in the shared [`ArgumentEffect`] vocabulary.
 ///
-/// The holes run eagerly in `where`, the caller's frame by default, so the
-/// handler declares its formals for placement checks and reports an `expr`
-/// evaluated in a supplied `where` (see [`EffectHandler`]).
+/// Holes run eagerly in `where`, which defaults to the caller's frame.
+/// If `where` is supplied, the handler marks `expr` so its holes cannot read
+/// the caller's tracked values (see [`EffectHandler::supplied_env_arguments()`]).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BquoteHandler;
 

@@ -4,9 +4,11 @@ use std::rc::Rc;
 
 use oak_semantic::effects;
 use oak_semantic::effects::DirWalk;
+use oak_semantic::value::Value;
 use oak_semantic::FunctionHandlers;
 use oak_semantic::ImportsResolver;
 use oak_semantic::SourceResolution;
+use oak_semantic::SourcedWrites;
 use url::Url;
 
 /// Test resolver: an explicit search path resolved against the registry.
@@ -72,6 +74,34 @@ impl TestImportsResolver {
         self
     }
 
+    /// Register a sourced file like [`Self::with_source()`] that also reports
+    /// what it writes besides `names` and the constants they hold.
+    pub fn with_source_report(
+        mut self,
+        path: &str,
+        names: &[&str],
+        writes: SourcedWrites,
+        constants: &[(&str, Value)],
+    ) -> Self {
+        self.sources.insert(
+            path.to_string(),
+            source_report(path, names, writes, constants),
+        );
+        self
+    }
+
+    /// Register a directory like [`Self::with_source_dir()`], listing files
+    /// built by [`source_report()`].
+    pub fn with_source_dir_reports(
+        mut self,
+        path: &str,
+        walk: DirWalk,
+        files: Vec<SourceResolution>,
+    ) -> Self {
+        self.source_dirs.insert((path.to_string(), walk), files);
+        self
+    }
+
     /// Register a directory at `path` listed with `walk`, so
     /// `resolve_source_dir` returns one resolution per `(file_path,
     /// exported_names)` entry, in order. URLs are synthesized from the paths.
@@ -128,10 +158,26 @@ impl ImportsResolver for TestImportsResolver {
 }
 
 fn source_resolution(path: &str, names: &[&str]) -> SourceResolution {
+    source_report(path, names, SourcedWrites::default(), &[])
+}
+
+/// Build a sourced file's report with exported `names`, other possible
+/// `writes`, and the `constants` held by its exports.
+pub fn source_report(
+    path: &str,
+    names: &[&str],
+    writes: SourcedWrites,
+    constants: &[(&str, Value)],
+) -> SourceResolution {
     SourceResolution {
         url: Url::parse(&format!("file:///{path}")).unwrap(),
         names: names.iter().map(|name| name.to_string()).collect(),
         packages: vec![],
+        writes,
+        constants: constants
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.clone()))
+            .collect(),
     }
 }
 

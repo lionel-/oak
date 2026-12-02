@@ -1,7 +1,10 @@
+use oak_package_metadata::namespace::Namespace;
 use oak_semantic::ScopeId;
 use salsa::Setter;
 
 use crate::test_path::file_path;
+use crate::tests::file_imports::install_packages;
+use crate::tests::test_db::make_package;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
 use crate::DbInputs;
@@ -442,4 +445,283 @@ fn test_registering_the_target_resolves_a_dangling_source_call() {
 
     assert_eq!(b.source_sites(&db)[0].target(), Some(a));
     assert_eq!(a.sourced_by(&db), &vec![b]);
+}
+
+// --- What sourced files report ---
+//
+// Candidate files ensure a stale path resolves to the wrong file rather
+// than going unnoticed because the file is missing.
+
+/// Register `scripts` beside the candidate files and return the handles of
+/// `scripts` in order.
+fn setup_with_candidates(db: &mut TestDb, scripts: &[(&str, &str)]) -> Vec<File> {
+    let candidates = [("w/a.R", ""), ("w/b.R", ""), ("w/x.R", ""), ("w/y.R", "")];
+    let all: Vec<(&str, &str)> = candidates.iter().chain(scripts).copied().collect();
+    setup_workspace(db, &all).split_off(candidates.len())
+}
+
+/// The paths `file` sources, requiring each to resolve.
+fn sourced_paths(db: &TestDb, file: File) -> Vec<String> {
+    file.source_sites(db)
+        .iter()
+        .map(|site| {
+            assert!(site.target().is_some());
+            site.path().to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn test_source_reads_a_constant_the_sourced_file_exports() {
+    let mut db = TestDb::new();
+    let files = setup_with_candidates(&mut db, &[
+        ("w/config.R", "data_file <- \"x.R\"\n"),
+        ("w/main.R", "source(\"config.R\")\nsource(data_file)\n"),
+    ]);
+    assert_eq!(sourced_paths(&db, files[1]), ["config.R", "x.R"]);
+}
+
+#[test]
+fn test_source_reads_no_constant_from_a_conditional_export() {
+    let mut db = TestDb::new();
+    let files = setup_with_candidates(&mut db, &[
+        ("w/config.R", "if (k) data_file <- \"x.R\"\n"),
+        ("w/main.R", "source(\"config.R\")\nsource(data_file)\n"),
+    ]);
+    assert_eq!(sourced_paths(&db, files[1]), ["config.R"]);
+    assert!(files[1].semantic_index(&db).has_dynamic_source());
+}
+
+#[test]
+fn test_source_of_a_file_with_dynamic_exports_makes_callees_uncertain() {
+    // `assign(nm, f)` may rebind `c`, so static evaluation cannot determine
+    // the value of `c("a.R")`.
+    let main = "source(\"set.R\")\np <- c(\"a.R\")\nsource(p)\n";
+    let mut db = TestDb::new();
+    let files = setup_with_candidates(&mut db, &[
+        ("w/set.R", "assign(nm, f)\n"),
+        ("w/main.R", main),
+    ]);
+    assert_eq!(sourced_paths(&db, files[1]), ["set.R"]);
+
+    let mut db = TestDb::new();
+    let files = setup_with_candidates(&mut db, &[("w/set.R", "x <- 1\n"), ("w/main.R", main)]);
+    assert_eq!(sourced_paths(&db, files[1]), ["set.R", "a.R"]);
+}
+
+#[test]
+fn test_source_of_a_plain_file_keeps_callees_trusted() {
+    let main = "source(\"set.R\")\nsource(c(\"a.R\"))\n";
+    let mut db = TestDb::new();
+    let files = setup_with_candidates(&mut db, &[("w/set.R", "x <- 1\n"), ("w/main.R", main)]);
+    assert_eq!(sourced_paths(&db, files[1]), ["set.R", "a.R"]);
+
+    let mut db = TestDb::new();
+    let files = setup_with_candidates(&mut db, &[
+        ("w/set.R", "assign(nm, f)\n"),
+        ("w/main.R", main),
+    ]);
+    assert_eq!(sourced_paths(&db, files[1]), ["set.R"]);
+}
+
+#[test]
+fn test_source_ends_the_value_of_a_name_the_sourced_file_modifies() {
+    let main = "p <- \"a.R\"\nsource(\"set.R\")\nsource(p)\n";
+    let mut db = TestDb::new();
+    let files = setup_with_candidates(&mut db, &[
+        ("w/set.R", "p[1] <- \"b.R\"\n"),
+        ("w/main.R", main),
+    ]);
+    assert_eq!(sourced_paths(&db, files[1]), ["set.R"]);
+
+    let mut db = TestDb::new();
+    let files = setup_with_candidates(&mut db, &[
+        ("w/set.R", "q[1] <- \"b.R\"\n"),
+        ("w/main.R", main),
+    ]);
+    assert_eq!(sourced_paths(&db, files[1]), ["set.R", "a.R"]);
+}
+
+#[test]
+fn test_source_ends_the_value_of_a_super_assignment_target() {
+    // A closure from `set.R` may assign `p` whenever it's called.
+    let main = "source(\"set.R\")\np <- \"a.R\"\nset()\nsource(p)\n";
+    let mut db = TestDb::new();
+    let files = setup_with_candidates(&mut db, &[
+        ("w/set.R", "set <- function() p <<- \"b.R\"\n"),
+        ("w/main.R", main),
+    ]);
+    assert_eq!(sourced_paths(&db, files[1]), ["set.R"]);
+
+    let mut db = TestDb::new();
+    let files = setup_with_candidates(&mut db, &[
+        ("w/set.R", "set <- function() q <<- \"b.R\"\n"),
+        ("w/main.R", main),
+    ]);
+    assert_eq!(sourced_paths(&db, files[1]), ["set.R", "a.R"]);
+}
+
+#[test]
+fn test_source_reports_through_a_chain_of_sourced_files() {
+    // `mid.R` forwards `config.R`'s constant and reports the `<<-` target
+    // from `set.R`.
+    let mut db = TestDb::new();
+    let files = setup_with_candidates(&mut db, &[
+        ("w/config.R", "data_file <- \"x.R\"\n"),
+        ("w/set.R", "set <- function() p <<- \"b.R\"\n"),
+        ("w/mid.R", "source(\"config.R\")\nsource(\"set.R\")\n"),
+        (
+            "w/main.R",
+            "source(\"mid.R\")\nsource(data_file)\np <- \"a.R\"\nset()\nsource(p)\n",
+        ),
+    ]);
+    assert_eq!(sourced_paths(&db, files[3]), ["mid.R", "x.R"]);
+}
+
+#[test]
+fn test_global_source_from_a_function_keeps_the_local_value_unknown() {
+    // R sources `a.R`: `set.R` runs in the global environment and leaves the
+    // function's `p` alone. With `local = TRUE`, it overwrites that `p`.
+    let mut db = TestDb::new();
+    let files = setup_with_candidates(&mut db, &[
+        ("w/set.R", "p <- \"b.R\"\n"),
+        (
+            "w/main.R",
+            "f <- function() {\n  p <- \"a.R\"\n  source(\"set.R\")\n  source(p)\n}\n",
+        ),
+        (
+            "w/local.R",
+            "f <- function() {\n  p <- \"a.R\"\n  source(\"set.R\", local = TRUE)\n  source(p)\n}\n",
+        ),
+    ]);
+    assert_eq!(sourced_paths(&db, files[1]), ["set.R"]);
+    assert_eq!(sourced_paths(&db, files[2]), ["set.R", "b.R"]);
+}
+
+#[test]
+fn test_possibly_shadowed_source_establishes_no_constant() {
+    // When `flag` is true, `source()` is a no-op and R sources `a.R`.
+    let mut db = TestDb::new();
+    let files = setup_with_candidates(&mut db, &[
+        ("w/set.R", "p <- \"b.R\"\n"),
+        (
+            "w/main.R",
+            "p <- \"a.R\"\nif (flag) source <- function(...) NULL\nsource(\"set.R\")\nbase::source(p)\n",
+        ),
+    ]);
+    assert_eq!(sourced_paths(&db, files[1]), ["set.R"]);
+}
+
+#[test]
+fn test_write_target_computed_through_imports_hides_sourced_constants() {
+    // The sourcing file's `c()` makes `set.R`'s `assign()` write `p`, so R
+    // sources `b.R`.
+    let mut db = TestDb::new();
+    let files = setup_with_candidates(&mut db, &[
+        (
+            "w/set.R",
+            "p <- \"a.R\"\nnm <- c(\"q\")\nassign(nm, \"b.R\")\n",
+        ),
+        (
+            "w/main.R",
+            "c <- function(...) \"p\"\nsource(\"set.R\")\nsource(p)\n",
+        ),
+    ]);
+    assert_eq!(sourced_paths(&db, files[1]), ["set.R"]);
+}
+
+#[test]
+fn test_delayed_write_in_a_sourced_file_vetoes_its_target() {
+    // Forcing `x` after the plain assignment writes `p`, so R sources `b.R`.
+    let mut db = TestDb::new();
+    let files = setup_with_candidates(&mut db, &[
+        ("w/set.R", "delayedAssign(\"x\", p <- \"b.R\")\n"),
+        (
+            "w/main.R",
+            "source(\"set.R\")\np <- \"a.R\"\nx\nsource(p)\n",
+        ),
+    ]);
+    assert_eq!(sourced_paths(&db, files[1]), ["set.R"]);
+}
+
+#[test]
+fn test_source_of_a_collation_ring_member_reports_unknown_writes() {
+    // `R/a.R` sources its collation successor `R/b.R`, whose collation
+    // layers read `R/a.R`'s attaches. The ring is rebuilt without cross-file
+    // resolution, so `R/a.R` can't report that `b.R` sets `p`. R sources
+    // `y.R`.
+    let mut db = TestDb::new();
+    install_packages(&mut db, &["pkga"]);
+    let (pkg, members) = make_package(&mut db, "proj", Namespace::default(), &[
+        ("ws/proj/R/a.R", "library(pkga)\nsource(\"R/b.R\")\n"),
+        ("ws/proj/R/b.R", "library(pkga)\np <- \"y.R\"\n"),
+    ]);
+    let scripts: Vec<File> = [
+        ("ws/proj/x.R", ""),
+        ("ws/proj/y.R", ""),
+        (
+            "ws/proj/main.R",
+            "p <- \"x.R\"\nsource(\"R/a.R\")\nbase::source(p)\n",
+        ),
+    ]
+    .iter()
+    .map(|(path, contents)| {
+        File::new(
+            &db,
+            file_path(path),
+            FileRevision::zero(),
+            Some(contents.to_string()),
+            None,
+        )
+    })
+    .collect();
+    let root = workspace_root(&db, "ws/proj");
+    root.set_packages(&mut db).to(vec![pkg]);
+    root.set_scripts(&mut db).to(scripts.clone());
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+
+    assert_eq!(sourced_paths(&db, scripts[2]), ["R/a.R"]);
+    assert!(members[0].sourced_writes(&db).has_dynamic_exports());
+}
+
+#[test]
+fn test_source_of_a_cycle_participant_reads_no_constant() {
+    // `one.R` and `two.R` source each other, so both are rebuilt without
+    // cross-file resolution and `one.R` reports dynamic exports.
+    let mut db = TestDb::new();
+    let files = setup_with_candidates(&mut db, &[
+        ("w/one.R", "data_file <- \"x.R\"\nsource(\"two.R\")\n"),
+        ("w/two.R", "source(\"one.R\")\n"),
+        ("w/main.R", "source(\"one.R\")\nsource(data_file)\n"),
+    ]);
+    assert_eq!(sourced_paths(&db, files[2]), ["one.R"]);
+    assert!(files[0].sourced_writes(&db).has_dynamic_exports());
+}
+
+#[test]
+fn test_editing_a_sourced_constant_updates_the_sourcing_file() {
+    let mut db = TestDb::new();
+    let files = setup_with_candidates(&mut db, &[
+        ("w/config.R", "data_file <- \"x.R\"\nf <- function() 1\n"),
+        ("w/main.R", "source(\"config.R\")\nsource(data_file)\n"),
+    ]);
+    let config = files[0];
+    let main = files[1];
+    assert_eq!(sourced_paths(&db, main), ["config.R", "x.R"]);
+    assert_eq!(db.executions_for("File::semantic_index", main), 1);
+
+    config.set_source_text_override(&mut db).to(Some(
+        "data_file <- \"y.R\"\nf <- function() 1\n".to_string(),
+    ));
+    assert_eq!(sourced_paths(&db, main), ["config.R", "y.R"]);
+    assert_eq!(db.executions_for("File::semantic_index", main), 2);
+
+    // An edit that keeps the exports, writes and constants leaves the
+    // sourcing file's index alone.
+    config.set_source_text_override(&mut db).to(Some(
+        "data_file <- \"y.R\"\nf <- function() 2 + 2\n".to_string(),
+    ));
+    assert_eq!(sourced_paths(&db, main), ["config.R", "y.R"]);
+    assert_eq!(db.executions_for("File::semantic_index", config), 3);
+    assert_eq!(db.executions_for("File::semantic_index", main), 2);
 }

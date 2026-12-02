@@ -1,8 +1,11 @@
+use rustc_hash::FxHashMap;
 use url::Url;
 
 use crate::effects;
 use crate::effects::DirWalk;
 use crate::effects::FunctionHandlers;
+use crate::name_set::NameSet;
+use crate::value::Value;
 
 /// The result of resolving a `source()` call. Returned by
 /// [`ImportsResolver::resolve_source`].
@@ -17,6 +20,63 @@ pub struct SourceResolution {
     /// Package names from `library()` directives in the sourced file
     /// (and transitively from files it sources).
     pub packages: Vec<String>,
+
+    /// What sourcing the file may write besides binding `names`.
+    pub writes: SourcedWrites,
+
+    /// Constants held by exported names when the file ends (see
+    /// [`SemanticIndex::export_values()`](crate::semantic_index::SemanticIndex::export_values)).
+    /// Values computed through import lookups are excluded because callees
+    /// may resolve differently in the sourcing file.
+    pub constants: FxHashMap<String, Value>,
+}
+
+/// Writes other than exported bindings, reported by the sourced file's
+/// index ([`SemanticIndex::sourced_writes()`]).
+///
+/// [`SemanticIndex::sourced_writes()`]: crate::semantic_index::SemanticIndex::sourced_writes
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourcedWrites {
+    /// Names the file's top-level code may write without exporting them,
+    /// such as `p` in `p[1] <- v`, a name bound inside a `local()` body, or
+    /// writes reported by files it sources. Covers all names if the scan
+    /// cannot identify a write's target, as in `assign(nm, v)` with a dynamic
+    /// `nm`.
+    pub modified: NameSet,
+
+    /// Names that closures defined in the file, or in the files it sources,
+    /// may assign in an enclosing frame, with `<<-` or
+    /// `assign(inherits = TRUE)`, whenever they run, long after the
+    /// `source()` call returns. Covers all names if a target cannot be
+    /// decoded.
+    ///
+    /// Also holds the `vetoed` names of files sourced into the global
+    /// environment from a child frame, since their delayed writes land in
+    /// a frame the child's scan doesn't track.
+    pub super_targets: NameSet,
+
+    /// Names a write in the file's top-level code may assign after the file
+    /// ends, in the frame the file runs in. In `delayedAssign("x", p <- v)`,
+    /// forcing `x` later in that frame writes `p`. Covers all names after an
+    /// unknown write in a call argument.
+    pub vetoed: NameSet,
+}
+
+impl SourcedWrites {
+    /// Writes of a file whose index can't tell what it writes.
+    pub fn unknown() -> SourcedWrites {
+        SourcedWrites {
+            modified: NameSet::all(),
+            super_targets: NameSet::default(),
+            vetoed: NameSet::all(),
+        }
+    }
+
+    /// Sourcing the file may bind a name that neither its exports nor these
+    /// writes list, so every value may change and any name may be bound.
+    pub fn has_dynamic_exports(&self) -> bool {
+        self.modified.is_all() || self.super_targets.is_all() || self.vetoed.is_all()
+    }
 }
 
 /// Resolves the imports of the file currently being indexed.

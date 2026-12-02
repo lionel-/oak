@@ -47,8 +47,9 @@ pub struct CalleeImport {
 }
 
 /// An exactly evaluated value paired with its import lookups. Construction
-/// is restricted to evaluation and joins so a binding cannot lose the
-/// lookups that produced its value.
+/// is restricted to evaluation, joins and sourced constants
+/// ([`StaticValue::sourced()`]) so a binding cannot lose the lookups that
+/// produced its value.
 ///
 /// Cloning shares the value and lookups, so the scan can snapshot its flow
 /// state at every branch, loop and region in time proportional to the
@@ -109,6 +110,25 @@ impl StaticValue {
             }),
             None => Err(lookups),
         }
+    }
+
+    /// Wrap a constant reported by a sourced file. Exported constants have
+    /// no import lookups (see `into_lookup_free_value()`), so this adds none.
+    pub(crate) fn sourced(value: Value) -> StaticValue {
+        StaticValue {
+            value: Arc::new(value),
+            lookups: Lookups::default(),
+        }
+    }
+
+    /// Return the value only if it has no import lookups. A sourcing file
+    /// may resolve a callee such as `c()` differently. It also cannot record
+    /// these lookups as its own dependencies, since their call ranges belong
+    /// to this file.
+    pub(crate) fn into_lookup_free_value(self) -> Option<Value> {
+        self.lookups
+            .is_empty()
+            .then(|| Arc::unwrap_or_clone(self.value))
     }
 
     pub fn value(&self) -> &Value {

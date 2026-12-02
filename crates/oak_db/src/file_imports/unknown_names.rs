@@ -193,6 +193,11 @@ impl Gate<'_, '_> {
     ///   missing from lookup.
     /// - Source-cycle recovery, which rebuilds the index without attaches and
     ///   source sites.
+    /// - A sourced file with dynamic exports, such as one running
+    ///   `assign(nm, f)`. Sourcing it may bind names its exports don't list.
+    ///   The file being linted is exempt from this check, even when reached
+    ///   again through a sourcing context. Its own dynamic exports do not
+    ///   suppress its unknown-name lints in standalone analysis either.
     ///
     /// Check each file at most once across both collation views, including
     /// cycles.
@@ -204,6 +209,7 @@ impl Gate<'_, '_> {
                 continue;
             }
             let index = file.semantic_index(db);
+            let targets = file.source_targets(db);
             self.complete &= !index.has_dynamic_attach() &&
                 !index.has_dynamic_source() &&
                 !index
@@ -211,8 +217,11 @@ impl Gate<'_, '_> {
                     .contains(&SemanticDiagnostic::SourceCycle) &&
                 file.source_sites(db)
                     .iter()
-                    .all(|site| site.target().is_some());
-            pending.extend(file.source_targets(db));
+                    .all(|site| site.target().is_some()) &&
+                targets.iter().all(|&target| {
+                    target == self.file || !target.sourced_writes(db).has_dynamic_exports()
+                });
+            pending.extend(targets);
         }
     }
 

@@ -3,16 +3,19 @@ use std::borrow::Cow;
 use aether_syntax::AnyRExpression;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
-use aether_syntax::RNamespaceExpression;
 use aether_syntax::RSyntaxKind;
 use biome_rowan::AstNode;
+use biome_rowan::AstSeparatedList;
 use biome_rowan::TextRange;
-use oak_core::syntax_ext::AnyRSelectorExt;
-use oak_core::syntax_ext::RIdentifierExt;
 
+use super::call_head;
 use super::first_argument;
+use super::function_head;
+use super::is_string_literal;
 use super::scan::is_sole_expr_argument;
 use super::scan::ScanBindings;
+use super::strip_parentheses;
+use super::CallHead;
 use super::SemanticIndexBuilder;
 use crate::effects;
 use crate::effects::AssignBinding;
@@ -65,9 +68,18 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let arguments = handlers
             .arguments
             .and_then(|handler| handler.resolve(call, &mut ctx));
-        let attach = handlers
-            .attach
-            .and_then(|handler| handler.resolve(call, &mut ctx));
+        let attach = handlers.attach.and_then(|handler| {
+            if is_attach_misplaced(call) {
+                Some(AttachTarget::Dynamic(None))
+            } else {
+                handler.resolve(call, &mut ctx)
+            }
+        });
+        let mut callee_imports = ctx.into_callee_imports();
+
+        // Resolve the write targets in their own context to tell whether
+        // they depend on import lookups.
+        let mut ctx = CallContext::new(&mut bindings);
         let source = handlers
             .source
             .filter(|_| !misplaced)
@@ -77,6 +89,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .assign
             .filter(|_| !misplaced)
             .and_then(|handler| handler.resolve(EffectSite::Call(call), &mut ctx));
+        let target_imports = ctx.into_callee_imports();
+        let target_lookups = !target_imports.is_empty();
+        callee_imports.extend(target_imports);
 
         let mut supplied_env_arguments = Vec::new();
         if let Some(handler) = handlers.arguments {
@@ -86,7 +101,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             supplied_env_arguments.extend(handler.supplied_env_arguments(call));
         }
 
-        let callee_imports = ctx.into_callee_imports();
         self.record_callee_imports(callee_imports);
         self.scan.has_dynamic_source |= dynamic_source;
 
@@ -115,6 +129,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             unknown_write,
             uncertain_callee,
             misplaced,
+            target_lookups,
             supplied_env_arguments,
         }
     }
@@ -131,74 +146,133 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///   environment the scan can't identify, which may be the current frame.
     ///   A bare `eval` counts whichever package supplies it: if another
     ///   package masks base, counting it only loses values.
+    /// - A callee whose spelling the scan can't decode, such as
+    ///   `` `\x61ssign`("p", v) ``, may be any writer.
+    /// - An argument may pass a writer as a function value, which the callee
+    ///   may call, as in `lapply(files, source)` (see `passes_writer()`).
     ///
     /// Any other call is assumed to write only its own frame, including calls
     /// to functions defined in the file and `eval(expr)`.
     fn may_write_unknown_names(&mut self, call: &RCall, resolution: &CalleeResolution) -> bool {
-        if resolution.ambiguity(writes_names).is_some() {
+        let head = call_head(call);
+        if self.may_reach_writer(&head, resolution) {
             return true;
         }
 
-        let Ok(func) = call.function() else {
-            return false;
+        let evaluates_anywhere = match (&head, resolution.origin) {
+            (CallHead::Bare(name), CalleeOrigin::Import) => &**name == "eval",
+            (CallHead::Qualified { .. }, CalleeOrigin::Qualified) => head.is_base_qualified("eval"),
+            _ => false,
         };
-        match (&func, resolution.origin) {
-            (AnyRExpression::RIdentifier(ident), CalleeOrigin::Local) => {
-                let name = ident.name_text();
-                effects::annotates(&name) &&
-                    self.resolve_attached_effects(&name)
+        if evaluates_anywhere && !is_sole_expr_argument(call) {
+            return true;
+        }
+
+        self.passes_writer(call)
+    }
+
+    /// Whether a function named `head`, whose `resolution` found no handlers
+    /// that write names, may still be one that does: through a dropped
+    /// attach, a local binding that shadows an annotated writer, or a
+    /// spelling the scan can't decode (see `may_write_unknown_names()`).
+    fn may_reach_writer(&mut self, head: &CallHead, resolution: &CalleeResolution) -> bool {
+        if resolution.ambiguity(writes_names).is_some() {
+            return true;
+        }
+        match (head, resolution.origin) {
+            (CallHead::Bare(name), CalleeOrigin::Local) => {
+                effects::annotates(name) &&
+                    self.resolve_attached_effects(name)
                         .is_some_and(|handlers| writes_names(&handlers))
             },
-            (AnyRExpression::RIdentifier(ident), CalleeOrigin::Import) => {
-                ident.name_text() == "eval" && !is_sole_expr_argument(call)
-            },
-            (AnyRExpression::RNamespaceExpression(ns_expr), CalleeOrigin::Qualified) => {
-                is_base_qualified(ns_expr, "eval") && !is_sole_expr_argument(call)
-            },
+            (CallHead::Undecodable, _) => true,
             _ => false,
         }
     }
 
-    /// The `quote()` call in `eval(quote(expr))`, when each call has the
-    /// sole-`expr` shape and certainly reaches base's function. R then
-    /// evaluates `expr` in the current frame, as `evalq(expr)` does.
-    pub(super) fn eval_quote_argument(&mut self, call: &RCall) -> Option<RCall> {
-        if !is_sole_expr_argument(call) || !self.certainly_calls_base(call, "eval") {
-            return None;
-        }
-        let AnyRExpression::RCall(quoted) = first_argument(call)? else {
-            return None;
-        };
-        if !is_sole_expr_argument(&quoted) || !self.certainly_calls_base(&quoted, "quote") {
-            return None;
-        }
-        Some(quoted)
+    /// Whether an argument of `call` names a function whose handlers write
+    /// names, as `source` does in `lapply(files, source)` and `"assign"`
+    /// in `do.call("assign", args)`. The argument is a name, possibly
+    /// qualified or parenthesized, and resolves as a callee at this point
+    /// would. The scan doesn't know whether or how `call` calls it, so the
+    /// call may write any name.
+    ///
+    /// A string names a function only for `do.call()` and `match.fun()`,
+    /// which look it up. Elsewhere a string is data, as in
+    /// `message("source")`.
+    ///
+    /// Only asked for a call without handlers: a call whose handlers model
+    /// its arguments, such as `assign("source", f)`, doesn't call them.
+    fn passes_writer(&mut self, call: &RCall) -> bool {
+        writer_argument(call, |head| {
+            let resolution = self.resolve_head(&head);
+            resolution.handlers.as_ref().is_some_and(writes_names) ||
+                self.may_reach_writer(&head, &resolution)
+        })
     }
 
-    /// Whether `call` is `base::name()`, or a bare `name()` that no local
-    /// binding, write or lazy shadow may make reach another function. As
-    /// for `may_write_unknown_names()`, a bare name counts whichever package
-    /// supplies it.
-    fn certainly_calls_base(&mut self, call: &RCall, name: &str) -> bool {
-        let Ok(func) = call.function() else {
-            return false;
+    /// Recognize `eval(quote(expr))`, possibly with parentheses around the
+    /// `quote()` call, when each call has the sole-`expr` shape and `quote`
+    /// certainly reaches base's function (see `calls_base()`). Base's
+    /// `eval` evaluates `expr` in the current frame, as `evalq(expr)` does.
+    ///
+    /// Return `None` when `eval` is known to be another function, or when
+    /// `quote` may be: the call's arguments then behave as the handlers of
+    /// `quote`, if any, say.
+    pub(super) fn quoted_eval(&mut self, call: &RCall) -> Option<QuotedEval> {
+        if !is_sole_expr_argument(call) {
+            return None;
+        }
+        let eval = self.calls_base(call, "eval");
+        if eval == BaseCall::No {
+            return None;
+        }
+        let AnyRExpression::RCall(quoted) = strip_parentheses(first_argument(call)?) else {
+            return None;
         };
-        match &func {
-            AnyRExpression::RIdentifier(ident) => {
-                if ident.name_text() != name {
-                    return false;
-                }
+        if !is_sole_expr_argument(&quoted) || self.calls_base(&quoted, "quote") != BaseCall::Certain
+        {
+            return None;
+        }
+        match eval {
+            BaseCall::Certain => Some(QuotedEval::Certain(quoted)),
+            BaseCall::Possible => Some(QuotedEval::Possible(first_argument(&quoted)?)),
+            BaseCall::No => None,
+        }
+    }
+
+    /// Whether `call` reaches base's function `name`. It certainly does as
+    /// `base::name()`, or as a bare `name()` that no local binding, write or
+    /// lazy shadow may make reach another function. A bare name that a
+    /// conditional binding, an unknown write or a lazy shadow may rebind
+    /// possibly does. A local binding or another package's qualified
+    /// function doesn't.
+    ///
+    /// A bare name is not checked against the package that supplies it, as
+    /// in `may_write_unknown_names()`: an attached package that masks base's
+    /// `eval` or `quote` is accepted as base's. The scan then reads `expr` as
+    /// running in the current frame, which can give a value R never assigns.
+    fn calls_base(&mut self, call: &RCall, name: &str) -> BaseCall {
+        match call_head(call) {
+            CallHead::Bare(head) if &*head == name => {
                 // `resolve_symbol()` returns before its rebinding checks for
                 // a name no package annotates, such as `eval`, so repeat
                 // them here.
                 let resolution = self.resolve_symbol(name);
-                resolution.origin == CalleeOrigin::Import &&
-                    !resolution.is_uncertain(|_| true) &&
-                    !self.callee_may_be_rebound(name) &&
-                    self.is_lazily_shadowed(name).is_none()
+                if resolution.origin != CalleeOrigin::Import {
+                    return BaseCall::No;
+                }
+                let rebindable = resolution.is_uncertain(|_| true) ||
+                    self.callee_may_be_rebound(name) ||
+                    self.is_lazily_shadowed(name).is_some();
+                if rebindable {
+                    BaseCall::Possible
+                } else {
+                    BaseCall::Certain
+                }
             },
-            AnyRExpression::RNamespaceExpression(ns_expr) => is_base_qualified(ns_expr, name),
-            _ => false,
+            head @ CallHead::Qualified { .. } if head.is_base_qualified(name) => BaseCall::Certain,
+            _ => BaseCall::No,
         }
     }
 
@@ -211,46 +285,50 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// and static evaluation each use [`CalleeResolution::ambiguity()`] to
     /// report only uncertainty relevant to the handlers they need.
     pub(super) fn resolve_callee(&mut self, call: &RCall) -> CalleeResolution {
-        let Ok(func) = call.function() else {
-            return CalleeResolution::settled(CalleeOrigin::Dynamic, None);
-        };
+        self.resolve_head(&call_head(call))
+    }
 
-        match &func {
-            AnyRExpression::RIdentifier(ident) => {
-                let name = ident.name_text();
-                let resolution = self.resolve_symbol(&name);
+    /// Resolve a function named `head` as [`resolve_callee()`] resolves a
+    /// callee, whether `head` comes from a call or names a function passed
+    /// as a value.
+    ///
+    /// [`resolve_callee()`]: Self::resolve_callee
+    fn resolve_head(&mut self, head: &CallHead) -> CalleeResolution {
+        match head {
+            CallHead::Bare(name) => {
+                let resolution = self.resolve_symbol(name);
 
                 // Local bindings must not disable the `sourceDir()` idiom,
                 // which is usually defined in the file itself. Keep the lookup
                 // origin, but discard its uncertainty because the idiom's
                 // handlers apply regardless of which binding the name resolves to.
-                match effects::source_dir_idiom(&name) {
+                match effects::source_dir_idiom(name) {
                     Some(handlers) => CalleeResolution::settled(resolution.origin, Some(*handlers)),
                     None => resolution,
                 }
             },
 
-            AnyRExpression::RNamespaceExpression(ns_expr) => CalleeResolution::settled(
+            CallHead::Qualified { package, function } => CalleeResolution::settled(
                 CalleeOrigin::Qualified,
-                self.resolve_qualified_effects(ns_expr),
+                self.resolve_qualified_effects(package, function),
             ),
 
-            _ => CalleeResolution::settled(CalleeOrigin::Dynamic, None),
+            CallHead::Undecodable | CallHead::Dynamic => {
+                CalleeResolution::settled(CalleeOrigin::Dynamic, None)
+            },
         }
     }
 
     fn resolve_qualified_effects(
         &mut self,
-        ns_expr: &RNamespaceExpression,
+        package: &str,
+        function: &str,
     ) -> Option<FunctionHandlers> {
-        let pkg = ns_expr.left().ok()?.identifier_text()?;
-        let func_name = ns_expr.right().ok()?.identifier_text()?;
-
-        if !effects::annotates(&func_name) {
+        if !effects::annotates(function) {
             return None;
         }
 
-        self.resolver.resolve_qualified_effects(&pkg, &func_name)
+        self.resolver.resolve_qualified_effects(package, function)
     }
 
     /// Local bindings take precedence over both dropped attaches and lazy
@@ -295,14 +373,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     fn record_call_ambiguity(&mut self, call: &RCall, reason: AmbiguityReason) {
-        let Ok(AnyRExpression::RIdentifier(ident)) = call.function() else {
+        let CallHead::Bare(name) = call_head(call) else {
             return;
         };
-        self.record_ambiguity(
-            &ident.name_text(),
-            call.syntax().text_trimmed_range(),
-            reason,
-        );
+        self.record_ambiguity(&name, call.syntax().text_trimmed_range(), reason);
     }
 
     /// Report the immediate ambiguity of the callees a handler's static
@@ -317,7 +391,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///
     /// Several effects can read one binding's lookups. Deduplicate them by
     /// call site so each produces only one dependency and ambiguity report.
-    fn record_callee_imports(&mut self, callee_imports: Vec<CalleeImport>) {
+    pub(super) fn record_callee_imports(&mut self, callee_imports: Vec<CalleeImport>) {
         for import in callee_imports {
             if !self.value_lookup_ranges.insert(import.call_range) {
                 continue;
@@ -535,31 +609,48 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 }
 
-/// Whether `handlers` describe a function that may bind names: through a
-/// source effect, or an assign effect.
-fn writes_names(handlers: &FunctionHandlers) -> bool {
-    handlers.effects.source.is_some() || handlers.effects.assign.is_some()
+/// Test function-valued arguments using the caller's name resolution rule.
+pub(super) fn writer_argument(call: &RCall, mut is_writer: impl FnMut(CallHead) -> bool) -> bool {
+    let Ok(args) = call.arguments() else {
+        return false;
+    };
+    let looks_up_strings = match call_head(call) {
+        CallHead::Bare(name) => matches!(&*name, "do.call" | "match.fun"),
+        head @ CallHead::Qualified { .. } => {
+            head.is_base_qualified("do.call") || head.is_base_qualified("match.fun")
+        },
+        CallHead::Undecodable | CallHead::Dynamic => false,
+    };
+    args.items()
+        .iter()
+        .flatten()
+        .filter_map(|arg| arg.value())
+        .filter(|value| looks_up_strings || !is_string_literal(value))
+        .any(|value| {
+            let head = function_head(value);
+            if matches!(head, CallHead::Dynamic) {
+                return false;
+            }
+            is_writer(head)
+        })
 }
 
-/// Whether `ns_expr` is `base::name`.
-fn is_base_qualified(ns_expr: &RNamespaceExpression, name: &str) -> bool {
-    let package = ns_expr.left().ok().and_then(|left| left.identifier_text());
-    let function = ns_expr
-        .right()
-        .ok()
-        .and_then(|right| right.identifier_text());
-    package.as_deref() == Some("base") && function.as_deref() == Some(name)
+/// Whether `handlers` describe a function that may bind names: through a
+/// source effect, or an assign effect.
+pub(super) fn writes_names(handlers: &FunctionHandlers) -> bool {
+    handlers.effects.source.is_some() || handlers.effects.assign.is_some()
 }
 
 /// Whether R may place `call`'s arguments differently than the scan does, for
 /// a handler whose effect depends on placement (see
 /// [`EffectHandler::placement_formals()`]). The scan doesn't implement partial
-/// matching or pipe splicing, so either one makes the placement uncertain:
-/// `with(d, ex = body)` supplies `expr`, and `d |> with(body)` is
-/// `with(d, body)`.
+/// matching, pipe splicing or the arguments a forwarded `...` holds, so each
+/// one makes the placement uncertain: `with(d, ex = body)` supplies `expr`,
+/// `d |> with(body)` is `with(d, body)`, and `assign("b.R", ...)` writes `p`
+/// when `...` holds `x = "p"`.
 ///
 /// [`EffectHandler::placement_formals()`]: crate::effects::EffectHandler::placement_formals
-fn is_misplaced(call: &RCall, handlers: &EffectsHandlers) -> bool {
+pub(super) fn is_misplaced(call: &RCall, handlers: &EffectsHandlers) -> bool {
     let placement_formals: Vec<Formals> = [
         handlers
             .arguments
@@ -579,9 +670,19 @@ fn is_misplaced(call: &RCall, handlers: &EffectsHandlers) -> bool {
         return false;
     }
     is_native_pipe_rhs(call) ||
+        effects::forwards_dots(call) ||
         placement_formals
             .iter()
             .any(|formals| effects::has_inexact_name(call, formals))
+}
+
+/// Whether R may place an attach call's arguments differently than its
+/// handler does. Unlike `is_misplaced()`, partial names don't count, since
+/// the handler reads them itself, as in `library(pkg, character = TRUE)`.
+/// A pipe's left-hand side or a forwarded `...` may still supply the
+/// package or `character.only`: `"grid" |> library(pkg)` attaches grid.
+fn is_attach_misplaced(call: &RCall) -> bool {
+    is_native_pipe_rhs(call) || effects::forwards_dots(call)
 }
 
 /// Whether `call` is the right-hand side of a native pipe, `lhs |> call`,
@@ -599,6 +700,24 @@ fn is_native_pipe_rhs(call: &RCall) -> bool {
             .is_ok_and(|right| right.syntax() == call.syntax())
 }
 
+/// An `eval(quote(expr))` call (see `quoted_eval()`).
+pub(super) enum QuotedEval {
+    /// `eval` is base's, so `expr` runs in the current frame. Holds the
+    /// `quote()` call.
+    Certain(RCall),
+    /// `eval` may be base's or another function, so `expr` may or may not
+    /// run in the current frame. Holds `expr`.
+    Possible(AnyRExpression),
+}
+
+/// Whether a call reaches a given base function (see `calls_base()`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BaseCall {
+    Certain,
+    Possible,
+    No,
+}
+
 /// What the scan needs from a call's effect handlers.
 #[derive(Default)]
 pub(super) struct CallEffects {
@@ -612,6 +731,10 @@ pub(super) struct CallEffects {
     /// R may place the arguments differently than the scan (see
     /// `is_misplaced()`), so no argument reads or establishes values.
     pub(super) misplaced: bool,
+    /// The source paths or assigned names were computed through import
+    /// lookups, as in `assign(c("p"), v)`. They hold under this file's
+    /// imports, but a sourcing file may resolve those callees differently.
+    pub(super) target_lookups: bool,
     /// Ranges of argument values evaluated in an environment the call
     /// supplies, which read no values.
     pub(super) supplied_env_arguments: Vec<TextRange>,

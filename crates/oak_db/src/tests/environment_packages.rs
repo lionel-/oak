@@ -648,6 +648,36 @@ fn test_source_path_read_from_a_binding_keeps_the_gate_open() {
     assert!(!complete(dynamic));
 }
 
+#[test]
+fn test_source_of_a_file_with_dynamic_exports_closes_the_gate() {
+    // `set.R` may bind any name through `assign(nm, f)`, so a name the
+    // sourcing file uses may come from it. A function body's dynamic
+    // `assign()` runs in its own frame and keeps the gate open.
+    let mut db = TestDb::new();
+    let dynamic = script(&db, "proj/dynamic.R", "source(\"set.R\")\n");
+    let lazy = script(&db, "proj/lazy.R", "source(\"lazy_set.R\")\n");
+    let set = script(&db, "proj/set.R", "assign(nm, f)\n");
+    let lazy_set = script(&db, "proj/lazy_set.R", "g <- function() assign(nm, f)\n");
+    workspace(&mut db, vec![dynamic, lazy, set, lazy_set], &[]);
+    let base = package(&db, "lib", "base", "");
+    base.set_export_names(
+        &mut db,
+        Some(vec![String::from("source"), String::from("assign")]),
+    );
+    let lib = library_root(&db, "lib");
+    lib.set_packages(&mut db).to(vec![base]);
+    let environment = resolved(&db, "proj", vec![lib]);
+    set_environments(&mut db, vec![environment], Vec::new());
+    let complete = |file: File| {
+        file.unknown_names_complete(&db, |_, _, _: &str| panic!("Unexpected NAMESPACE failure"))
+    };
+
+    assert!(!complete(dynamic));
+    assert!(complete(lazy));
+    // The file's own dynamic `assign()` doesn't hold back its lints.
+    assert!(complete(set));
+}
+
 /// A package under `dir` whose `DESCRIPTION` lists `depends`, so its
 /// `Depends` are known.
 fn described_package(

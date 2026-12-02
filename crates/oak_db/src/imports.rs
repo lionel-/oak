@@ -30,8 +30,8 @@ use crate::SourceDb;
 /// Salsa-backed [`ImportsResolver`] consumed by the per-file semantic
 /// index builder. One instance per call to [`File::semantic_index`].
 ///
-/// Each `source("path")` call triggers two reads on the target file, both
-/// through narrow tracked queries:
+/// Each `source("path")` call reads the target file through narrow tracked
+/// queries:
 ///
 /// - `target.exports(db)` for the names `source()` injects into the
 ///   calling scope.
@@ -40,16 +40,21 @@ use crate::SourceDb;
 ///   attaches in the target's eager scopes. Lazy or conditional attaches may
 ///   not run when the target is sourced, so they are excluded.
 ///
-/// Both return PartialEq-stable values (a `FileExports` map and a
-/// `Vec<String>` respectively), so body-only edits to the target backdate
-/// at the narrow query layer and don't invalidate the caller.
+/// - `target.sourced_writes(db)` for writes other than exported bindings.
+///
+/// - `target.export_values(db)` for the exports' constants, unless the write
+///   summary reports dynamic exports.
+///
+/// The query results are compared by `PartialEq`. Edits that leave all of
+/// them unchanged do not invalidate the caller, even if the target's index
+/// is rebuilt.
 ///
 /// Cycles in `source()` chains run through this resolver:
 /// `semantic_index(A)` reads `exports(B)`, which reads `semantic_index(B)`,
 /// which reads `exports(A)`, which reads `semantic_index(A)`. `semantic_index()`
-/// and `exports()` carry the `cycle_result` handlers that break it. See
-/// [`File::semantic_index`]'s doc for the recovery behaviour (custom rebuild on
-/// `semantic_index()`, empty fallback on `exports()`).
+/// and each query read here carry the `cycle_result` handlers that break it.
+/// See [`File::semantic_index`]'s doc for the recovery behaviour (custom
+/// rebuild on `semantic_index()`, empty or unknown fallbacks on the others).
 pub(crate) struct SalsaImportsResolver<'db> {
     db: ResolverDb<'db>,
     /// The file currently being indexed.
@@ -66,7 +71,7 @@ impl<'db> SalsaImportsResolver<'db> {
         }
     }
 
-    /// What sourcing `file` brings in. The two reads this makes are the ones
+    /// What sourcing `file` brings in. The reads this makes are the ones
     /// described on [`SalsaImportsResolver`].
     fn source_resolution(&self, file: File) -> SourceResolution {
         let source_db = self.db.as_source_db();
@@ -81,10 +86,20 @@ impl<'db> SalsaImportsResolver<'db> {
             .collect();
         names.sort();
 
+        let writes = self.db.sourced_writes(file).clone();
+        // A file with dynamic exports reports no constants, so skip the read.
+        let constants = if writes.has_dynamic_exports() {
+            FxHashMap::default()
+        } else {
+            self.db.export_values(file).clone()
+        };
+
         SourceResolution {
             url: file.path(source_db).to_url(),
             names,
             packages: self.db.attached_package_names(file),
+            writes,
+            constants,
         }
     }
 }

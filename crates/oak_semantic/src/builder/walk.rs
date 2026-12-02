@@ -28,12 +28,14 @@ use oak_core::syntax_ext::RIdentifierExt;
 use smallvec::SmallVec;
 
 use super::assignment_name;
+use super::call_head;
 use super::for_variable_name;
 use super::is_assignment;
 use super::is_right_assignment;
 use super::is_super_assignment;
 use super::scan::BodyScan;
 use super::scan::SourcedFile;
+use super::CallHead;
 use super::SemanticIndexBuilder;
 use crate::effects::AssignBinding;
 use crate::effects::ResolvedArgumentEffect;
@@ -1140,8 +1142,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 /// Only bare callees can be shadowed by bindings. Qualified callees such as
 /// `pkg::fn` name the package explicitly and are excluded.
 fn bare_callee_name(call: &RCall) -> Option<String> {
-    match call.function().ok()? {
-        AnyRExpression::RIdentifier(ident) => Some(ident.name_text().to_string()),
-        _ => None,
+    match call_head(call) {
+        CallHead::Bare(name) => Some(name.to_string()),
+        CallHead::Qualified { .. } | CallHead::Undecodable | CallHead::Dynamic => None,
     }
 }

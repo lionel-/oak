@@ -104,7 +104,9 @@ file_argument_domains.rs: fn File::package_argument_hints(self, db: &dyn Db) -> 
 file_bindings.rs: fn File::bindings(self, db: &dyn Db) -> Bindings [returns(ref)]
 file_bindings.rs: fn Package::bindings(self, db: &dyn Db) -> Bindings [returns(ref)]
 file_exports.rs: fn File::export_is_bound(self, db: &dyn Db, name: Name<'_>) -> bool [returns(copy)]
+file_exports.rs: fn File::export_values(self, db: &dyn Db) -> FxHashMap<String, Value> [returns(ref), cycle_result = export_values_cycle_result]
 file_exports.rs: fn File::exports(self, db: &dyn Db) -> FileExports [returns(ref), cycle_result = exports_cycle_result]
+file_exports.rs: fn File::sourced_writes(self, db: &dyn Db) -> SourcedWrites [returns(ref), cycle_result = sourced_writes_cycle_result]
 file_imports.rs: fn File::collation_siblings(self, db: &dyn SourceDb) -> Vec<File> [returns(ref)]
 file_imports.rs: fn File::cross_file_layers(self, db: &dyn Db, view: CollationView) -> FileLoadLayers [returns(ref), cycle_result = cross_file_layers_cycle_result]
 file_imports.rs: fn File::imports(self, db: &dyn Db) -> Vec<ImportLayer> [returns(ref)]
@@ -150,7 +152,9 @@ workspace.rs: fn package_fetch_demand(db: &dyn Db) -> Vec<Package> [returns(ref)
 file.rs: File::attached_packages -> attached_packages_cycle_result
 file.rs: File::attached_packages_anywhere -> attached_packages_anywhere_cycle_result
 file.rs: File::semantic_index -> semantic_index_cycle_result
+file_exports.rs: File::export_values -> export_values_cycle_result
 file_exports.rs: File::exports -> exports_cycle_result
+file_exports.rs: File::sourced_writes -> sourced_writes_cycle_result
 file_imports.rs: File::cross_file_layers -> cross_file_layers_cycle_result
 file_imports.rs: File::inherited_layers -> inherited_layers_cycle_result
 imports.rs: base_binds -> base_binds_cycle_result

@@ -13,6 +13,7 @@ use biome_rowan::TextRange;
 // Re-exported so consumers building an `AssignBinding` (custom `AssignHandler`s)
 // can name the `name_expr` field's type without depending on oak_core directly.
 pub use oak_core::range::RangedAstPtr;
+use oak_core::string::decode_string;
 use oak_core::syntax_ext::RIdentifierExt;
 use rustc_hash::FxHashMap;
 
@@ -68,9 +69,8 @@ pub struct Effects {
     pub arguments: Option<ResolvedArgumentEffects>,
     /// Attach a package
     pub attach: Option<String>,
-    /// Source one or more paths. A vector so a collation-style callee can name
-    /// several; base `source` resolves to one.
-    pub source: Option<Vec<SourcePath>>,
+    /// Source one or more paths into a frame.
+    pub source: Option<SourceEffect>,
     /// Bind one or more names in the current scope (`assign("x", value)`). A
     /// vector so a multi-binding callee stays expressible; base `assign` and
     /// `delayedAssign` resolve to one.
@@ -155,7 +155,7 @@ impl FunctionHandlers {
 pub struct EffectsHandlers {
     pub arguments: Option<&'static dyn EffectHandler<Output = ResolvedArgumentEffects>>,
     pub attach: Option<&'static dyn EffectHandler<Output = AttachTarget>>,
-    pub source: Option<&'static dyn EffectHandler<Output = Vec<SourcePath>>>,
+    pub source: Option<&'static dyn EffectHandler<Output = SourceEffect>>,
     pub assign: Option<&'static dyn AssignHandler>,
 }
 
@@ -321,6 +321,17 @@ pub fn has_domains(function: &str) -> bool {
     })
 }
 
+/// The semantic handlers every package registers for `function`, for a
+/// consumer that can't tell which package a bare name reaches.
+pub(crate) fn lookup_any(function: &str) -> impl Iterator<Item = &'static FunctionHandlers> {
+    INDEX
+        .get(function)
+        .into_iter()
+        .flatten()
+        .map(|(_, handlers)| *handlers)
+        .filter(|handlers| handlers.is_semantic())
+}
+
 fn lookup_entry(package: &str, function: &str) -> Option<&'static FunctionHandlers> {
     INDEX
         .get(function)?
@@ -346,7 +357,9 @@ pub fn annotates(name: &str) -> bool {
 /// `list.files()` loop.
 ///
 /// The copied `sourceDir()` idiom leaves `list.files()` at its
-/// `recursive = FALSE` default, so nested scripts are excluded.
+/// `recursive = FALSE` default, so nested scripts are excluded. It also
+/// leaves `source()`'s `local` at its default, so the scripts run in the
+/// global environment.
 pub fn source_dir_idiom(name: &str) -> Option<&'static FunctionHandlers> {
     static SOURCE_DIR: FunctionHandlers = FunctionHandlers::with_effects(EffectsHandlers {
         source: Some(&SourceAnnotation {
@@ -354,6 +367,7 @@ pub fn source_dir_idiom(name: &str) -> Option<&'static FunctionHandlers> {
             path: "path",
             target: SourceTarget::Dir(DirWalk::Shallow),
             default_path: None,
+            frame: SourceFrameFormal::Global,
         }),
         ..EffectsHandlers::EMPTY
     });
@@ -377,16 +391,15 @@ pub trait EffectHandler: std::fmt::Debug + Sync {
     /// statically known string or boolean.
     fn resolve(&self, call: &RCall, ctx: &mut CallContext<'_>) -> Option<Self::Output>;
 
-    /// The formals the handler matches arguments against, if its effect
-    /// decides what runs in or writes to the caller's frame: an eagerly
-    /// evaluated body, a sourced file, an assigned name. `None` otherwise.
+    /// The formals used to place evaluated bodies, source paths or assigned
+    /// names. Return `None` if the effect does not depend on argument placement.
     ///
-    /// The scan places arguments by exact names and as written, while R also
-    /// matches names partially and splices the left-hand side of a native
-    /// pipe in as the first argument. For a call where these can differ, the
-    /// builder withholds values and drops the placed effects (see
-    /// `resolve_effects()`), so a partial name like `with(d, ex = body)` can't
-    /// put `body` in the caller's frame.
+    /// The scan matches exact names and written positions. R also matches
+    /// partial names and inserts a native pipe's left-hand side as the first
+    /// argument. When placement may differ, the builder disables value reads
+    /// and writes in arguments and drops source and assign effects. This
+    /// prevents a partial name such as `with(d, ex = body)` from making
+    /// `body` read the caller's tracked values instead of the data mask.
     fn placement_formals(&self) -> Option<Formals> {
         None
     }
@@ -426,6 +439,33 @@ pub trait AssignHandler: std::fmt::Debug + Sync {
     fn supplied_env_arguments(&self, _call: &RCall) -> Vec<TextRange> {
         Vec::new()
     }
+
+    /// Literal target of a call whose argument placement is known, without
+    /// evaluating names in the caller. `None` means the target is unknown.
+    fn literal_target(&self, _call: &RCall) -> Option<String> {
+        None
+    }
+
+    /// The name `call` may bind in an enclosing frame rather than the
+    /// current one, as `assign("p", v, inherits = TRUE)` does when an
+    /// enclosing frame binds `p`. Read from the call's syntax alone, without
+    /// static evaluation, so it can be asked before any scan.
+    fn enclosing_write(&self, _call: &RCall) -> EnclosingWrite {
+        EnclosingWrite::None
+    }
+}
+
+/// Whether an assign call may write a binding of an enclosing frame (see
+/// [`AssignHandler::enclosing_write()`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnclosingWrite {
+    /// The call binds only in the frame it targets.
+    None,
+    /// The call may bind this name in an enclosing frame.
+    Name(String),
+    /// The call may bind a name the handler can't identify in an enclosing
+    /// frame.
+    Unknown,
 }
 
 /// Scope state a handler needs that the call syntax alone can't answer, backed
@@ -701,6 +741,19 @@ pub(crate) fn has_inexact_name(call: &RCall, formals: Formals) -> bool {
         .any(|arg| arg.name_clause().is_some() && match_named(&arg, formals).is_none())
 }
 
+/// Whether `call` forwards `...`. R places the arguments it holds by names
+/// and positions the scan can't see, so the placement [`BoundArguments`]
+/// computes is incomplete.
+pub(crate) fn forwards_dots(call: &RCall) -> bool {
+    let Ok(args) = call.arguments() else {
+        return false;
+    };
+    args.items()
+        .iter()
+        .flatten()
+        .any(|arg| matches!(arg.value(), Some(AnyRExpression::RDots(_))))
+}
+
 /// A call's resolved argument effects: for each argument in call order, the
 /// effect it resolved to, or `None` for a plain (standard-eval) argument.
 pub type ResolvedArgumentEffects = Vec<Option<ResolvedArgumentEffect>>;
@@ -804,6 +857,40 @@ pub(crate) fn inert_argument_effects(call: &RCall) -> ResolvedArgumentEffects {
     vec![Some(ResolvedArgumentEffect::Quote { holes: Vec::new() }); count]
 }
 
+/// What a source call runs: the paths it names, and the frame the sourced
+/// code runs in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceEffect {
+    /// A vector so a collation-style callee can name several. Base `source()`
+    /// resolves to one.
+    pub paths: Vec<SourcePath>,
+    pub frame: SourceFrame,
+}
+
+/// The frame a source call evaluates the sourced code in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceFrame {
+    /// The calling frame, as for `source(local = TRUE)`.
+    Caller,
+    /// The global environment, as for `source()` by default. This is the
+    /// calling frame only for a call evaluated at the top level of a file.
+    Global,
+}
+
+/// How a source function's arguments select its [`SourceFrame`].
+#[derive(Debug, Clone, Copy)]
+pub enum SourceFrameFormal {
+    /// A logical formal like `source()`'s `local`: `TRUE` for the caller's
+    /// frame, `FALSE` (the default) for the global environment.
+    Local(&'static str),
+    /// An environment formal whose default is global. For `tar_source()`
+    /// this assumes the project hasn't changed the `envir` option.
+    Envir(&'static str),
+    /// No formal selects the frame, and the code runs in the global
+    /// environment.
+    Global,
+}
+
 /// A path a source call names, and what that path points at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourcePath {
@@ -843,18 +930,29 @@ pub struct SourceAnnotation {
     /// Default path if no argument is suppolied (`tar_source()` defaults to
     /// `files = "R"`).
     pub default_path: Option<&'static str>,
+    pub frame: SourceFrameFormal,
 }
 
 impl EffectHandler for SourceAnnotation {
-    type Output = Vec<SourcePath>;
+    type Output = SourceEffect;
 
-    fn resolve(&self, call: &RCall, ctx: &mut CallContext<'_>) -> Option<Vec<SourcePath>> {
+    fn resolve(&self, call: &RCall, ctx: &mut CallContext<'_>) -> Option<SourceEffect> {
         let bound = BoundArguments::new(call, self.formals)?;
 
-        // Only a statically known `local` makes the source scope known.
-        if let Some(local) = bound.get("local") {
-            ctx.resolve_static_bool(local)?;
-        }
+        // A `local` that isn't a static logical may be an environment, and a
+        // supplied `envir` is one. The scan can't identify that environment,
+        // so the call is a dynamic source.
+        let frame = match self.frame {
+            SourceFrameFormal::Local(formal) => match bound.get(formal) {
+                Some(local) if ctx.resolve_static_bool(local)? => SourceFrame::Caller,
+                _ => SourceFrame::Global,
+            },
+            SourceFrameFormal::Envir(formal) => match bound.get(formal) {
+                Some(_) => return None,
+                None => SourceFrame::Global,
+            },
+            SourceFrameFormal::Global => SourceFrame::Global,
+        };
 
         let paths = match bound.get(self.path) {
             // An explicit dynamic path suppresses the default.
@@ -867,15 +965,14 @@ impl EffectHandler for SourceAnnotation {
             return None;
         }
 
-        Some(
-            paths
-                .into_iter()
-                .map(|path| SourcePath {
-                    path,
-                    target: self.target,
-                })
-                .collect(),
-        )
+        let paths = paths
+            .into_iter()
+            .map(|path| SourcePath {
+                path,
+                target: self.target,
+            })
+            .collect();
+        Some(SourceEffect { paths, frame })
     }
 
     fn placement_formals(&self) -> Option<Formals> {
@@ -900,6 +997,9 @@ pub struct AssignAnnotation {
     /// `delayedAssign()`. When one is supplied, the value can't read tracked
     /// values.
     pub value_env: Formals,
+    /// Formal that makes the call bind in the nearest enclosing frame that
+    /// already binds the name, `inherits` for `assign()`.
+    pub inherits: Option<&'static str>,
 }
 
 impl AssignHandler for AssignAnnotation {
@@ -951,6 +1051,44 @@ impl AssignHandler for AssignAnnotation {
             .into_iter()
             .collect()
     }
+
+    fn literal_target(&self, call: &RCall) -> Option<String> {
+        literal_string(BoundArguments::new(call, self.formals)?.get(self.name)?)
+    }
+
+    /// Anything but an absent or literal `FALSE` `inherits` may search
+    /// enclosing frames. The name must be a literal string, decoded, since
+    /// no binding is tracked yet to read a value from.
+    fn enclosing_write(&self, call: &RCall) -> EnclosingWrite {
+        let Some(inherits) = self.inherits else {
+            return EnclosingWrite::None;
+        };
+        // R rejects the call before assigning anything.
+        let Some(bound) = BoundArguments::new(call, self.formals) else {
+            return EnclosingWrite::None;
+        };
+        if has_inexact_name(call, self.formals) || forwards_dots(call) {
+            return EnclosingWrite::Unknown;
+        }
+        let searches = bound
+            .get(inherits)
+            .is_some_and(|value| !matches!(value, AnyRExpression::RFalseExpression(_)));
+        if !searches {
+            return EnclosingWrite::None;
+        }
+        match bound.get(self.name).and_then(literal_string) {
+            Some(name) => EnclosingWrite::Name(name),
+            None => EnclosingWrite::Unknown,
+        }
+    }
+}
+
+/// The decoded value of a string literal.
+fn literal_string(value: &AnyRExpression) -> Option<String> {
+    let AnyRExpression::AnyRValue(AnyRValue::RStringValue(s)) = value else {
+        return None;
+    };
+    decode_string(s.value().ok()?.text_trimmed())
 }
 
 /// Handler for a binding operator (`x %<>% f()`, `x %<~% expr`, `x := expr`).

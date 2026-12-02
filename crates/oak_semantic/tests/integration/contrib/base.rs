@@ -16,8 +16,10 @@ use oak_semantic::effects::DirWalk;
 use oak_semantic::effects::Lookups;
 use oak_semantic::effects::ScopeContext;
 use oak_semantic::effects::SourceAnnotation;
+use oak_semantic::effects::SourceFrameFormal;
 use oak_semantic::effects::SourceTarget;
 use oak_semantic::effects::StaticValue;
+use oak_semantic::name_set::NameSet;
 use oak_semantic::semantic_index::AmbiguityReason;
 use oak_semantic::semantic_index::AttachRegion;
 use oak_semantic::semantic_index::CalleeUsage;
@@ -38,6 +40,7 @@ use oak_semantic::FunctionHandlers;
 use oak_semantic::ImportsResolver;
 use oak_semantic::NoopImportsResolver;
 use oak_semantic::SourceResolution;
+use oak_semantic::SourcedWrites;
 use url::Url;
 
 use crate::common::index;
@@ -47,6 +50,7 @@ use crate::common::only_assign_def;
 use crate::common::semantic_call_kinds;
 use crate::common::COLLATION_HANDLER;
 use crate::common::MULTI_ASSIGN_HANDLER;
+use crate::resolvers::source_report;
 use crate::resolvers::TestImportsResolver;
 
 /// Build with an arbitrary resolver, for cases that need a resolver shape the
@@ -74,6 +78,8 @@ fn helper_resolution() -> SourceResolution {
         url: Url::parse("file:///test/helpers.R").unwrap(),
         names: vec!["helper".into()],
         packages: vec![],
+        writes: SourcedWrites::default(),
+        constants: Default::default(),
     }
 }
 
@@ -153,6 +159,7 @@ static SOURCE_PATH_SECOND: SourceAnnotation = SourceAnnotation {
     path: "file",
     target: SourceTarget::File,
     default_path: None,
+    frame: SourceFrameFormal::Global,
 };
 
 impl ImportsResolver for PositionResolver {
@@ -999,8 +1006,8 @@ fn test_c_lazily_shadowed_outside_effect_is_not_linted() {
 
 // --- Values of names ---
 //
-// `sourced_paths()` makes candidate files exist so a stale value resolves
-// to the wrong file instead of being hidden by a missing-path result.
+// Candidate files ensure a stale path resolves to the wrong file rather
+// than going unnoticed because the file is missing.
 
 /// Record sourced paths with all candidate files present and require each
 /// recorded path to resolve.
@@ -1247,6 +1254,51 @@ fn test_value_direct_assignment_call_ends_target_value() {
 }
 
 #[test]
+fn test_value_alternate_writer_spellings_write() {
+    // R calls the function a string or a parenthesized name refers to.
+    for call in [
+        "\"assign\"(\"p\", \"b.R\")",
+        "(assign)(\"p\", \"b.R\")",
+        "((base::assign))(\"p\", \"b.R\")",
+        "base::\"assign\"(\"p\", \"b.R\")",
+        "\"<-\"(p, \"b.R\")",
+        "(`<-`)(p, \"b.R\")",
+    ] {
+        let source = format!("p <- \"a.R\"\n{call}\nsource(p)\n");
+        assert_eq!(sourced_paths(&source), Vec::<String>::new());
+    }
+    // The same spellings source.
+    assert_eq!(sourced_paths("p <- \"a.R\"\n\"source\"(p)\n"), ["a.R"]);
+    assert_eq!(sourced_paths("p <- \"a.R\"\n(base::source)(p)\n"), ["a.R"]);
+
+    // Another name keeps its value.
+    assert_eq!(
+        sourced_paths("p <- \"a.R\"\n\"assign\"(\"q\", \"b.R\")\nsource(p)\n"),
+        ["a.R"]
+    );
+}
+
+#[test]
+fn test_value_undecodable_callee_is_unknown_write() {
+    // `` `\x3c-` `` is `<-` and `` `\x61ssign` `` is `assign`, which the
+    // scan can't tell from the escaped spellings.
+    for call in [
+        "`\\x3c-`(p, \"b.R\")",
+        "`\\x61ssign`(\"p\", \"b.R\")",
+        "base::`\\x61ssign`(\"p\", \"b.R\")",
+    ] {
+        let source = format!("p <- \"a.R\"\n{call}\nsource(p)\n");
+        assert!(source.contains(r"\x"));
+        assert_eq!(sourced_paths(&source), Vec::<String>::new());
+    }
+    // A plain call to an unannotated function writes only its own frame.
+    assert_eq!(
+        sourced_paths("p <- \"a.R\"\ng(\"p\", \"b.R\")\nsource(p)\n"),
+        ["a.R"]
+    );
+}
+
+#[test]
 fn test_value_named_c_is_unknown() {
     assert_eq!(
         sourced_paths("p <- c(a = \"x.R\")\nsource(p)\n"),
@@ -1347,8 +1399,26 @@ fn test_value_lazily_shadowed_callee_establishes_no_value() {
 
 #[test]
 fn test_value_lookups_not_recorded_without_a_read() {
-    let index = index_with_base("p <- c(\"a.R\")\nq <- p\n");
+    // No effect reads these local bindings, and they are not exported.
+    let index = index_with_base("f <- function() {\n  p <- c(\"a.R\")\n  q <- p\n}\n");
     assert_eq!(index.callee_dependencies(), []);
+
+    // A binding that ends without a constant exports none.
+    let index = index_with_base("p <- c(\"a.R\")\np <- NA\n");
+    assert_eq!(index.callee_dependencies(), []);
+}
+
+#[test]
+fn test_value_constants_computed_through_imports_are_not_exported() {
+    // A sourcing file may resolve `c()` differently, so only `r` has an
+    // exported constant. No effect reads `p` or `q`, so their lookups create
+    // no dependencies.
+    let source = "p <- c(\"a.R\")\nq <- p\nr <- \"a.R\"\n";
+    let index = index_with_base(source);
+    assert_eq!(index.export_values().get("p"), None);
+    assert_eq!(index.export_values().get("q"), None);
+    assert_eq!(index.export_values().get("r"), Some(&path_value("a.R")));
+    assert_eq!(callee_dependencies(&index, source), []);
 }
 
 #[test]
@@ -1440,6 +1510,7 @@ fn test_value_eval_of_quote_continues_frame() {
     for call in [
         "eval(quote(p <- \"b.R\"))",
         "base::eval(expr = base::quote(p <- \"b.R\"))",
+        "eval((quote(p <- \"b.R\")))",
     ] {
         let source = format!("p <- \"a.R\"\n{call}\nsource(p)\n");
         assert_eq!(sourced_paths(&source), ["b.R"]);
@@ -1456,13 +1527,34 @@ fn test_value_eval_of_quote_continues_frame() {
         ),
         Vec::<String>::new()
     );
-    // `eval` may be rebound to `identity` before `f()` runs, so R may not
-    // write `p`.
+    // `eval` may be rebound to `identity` before `f()` runs, so R may or
+    // may not write `p`.
     assert_eq!(
         sourced_paths(
             "f <- function() {\n  p <- \"a.R\"\n  eval(quote(p <- \"b.R\"))\n  source(p)\n}\neval <- identity\n"
         ),
+        Vec::<String>::new()
+    );
+    // So may a conditional binding.
+    assert_eq!(
+        sourced_paths(
+            "p <- \"a.R\"\nif (k) eval <- identity\neval(quote(p <- \"b.R\"))\nbase::source(p)\n"
+        ),
+        Vec::<String>::new()
+    );
+    // A name the quoted code doesn't write keeps its value.
+    assert_eq!(
+        sourced_paths(
+            "p <- \"a.R\"\nif (k) eval <- identity\neval(quote(q <- \"b.R\"))\nbase::source(p)\n"
+        ),
         ["a.R"]
+    );
+    // A writer in the quoted code may write any name.
+    assert_eq!(
+        sourced_paths(
+            "p <- \"a.R\"\nif (k) eval <- identity\neval(quote(assign(nm, \"b.R\")))\nbase::source(p)\n"
+        ),
+        Vec::<String>::new()
     );
     // A local `eval` is a plain call, and `quote()` keeps its argument
     // from running.
@@ -1516,6 +1608,28 @@ fn test_value_native_pipe_withholds_values() {
 }
 
 #[test]
+fn test_value_native_pipe_attach_is_dynamic() {
+    // R evaluates `library("grid", pkg, character.only = TRUE)`, which
+    // attaches grid, not the package `pkg` holds.
+    for code in [
+        "pkg <- \"splines\"\n\"grid\" |> library(pkg, character.only = TRUE)\n",
+        "\"grid\" |> library(splines)\n",
+    ] {
+        let index = index_with_base(code);
+        assert_eq!(semantic_call_kinds(&index), Vec::<&SemanticCallKind>::new());
+        assert!(index.has_dynamic_attach());
+    }
+
+    // Without the pipe, the package is read from the call.
+    let index = index_with_base("pkg <- \"splines\"\nlibrary(pkg, character.only = TRUE)\n");
+    assert_eq!(semantic_call_kinds(&index), [&SemanticCallKind::Attach {
+        package: "splines".into(),
+        region: AttachRegion::Unconditional,
+    }]);
+    assert!(!index.has_dynamic_attach());
+}
+
+#[test]
 fn test_value_supplied_environment_reads_no_value() {
     assert_eq!(
         sourced_paths("p <- \"a.R\"\nbquote(.(base::source(p)), where = e)\n"),
@@ -1565,15 +1679,203 @@ fn test_value_local_writes_end_outer_value() {
     );
 }
 
+/// Record sourced paths with `set.R` configured to report exported `names`,
+/// other possible `writes`, and exported `constants`.
+fn sourced_paths_with_set(
+    source: &str,
+    names: &[&str],
+    writes: SourcedWrites,
+    constants: &[(&str, Value)],
+) -> Vec<String> {
+    let resolver = with_candidate_files(TestImportsResolver::with_base())
+        .with_source_report("set.R", names, writes, constants);
+    recorded_source_paths(&build_with(source, resolver))
+}
+
+fn modifying(names: &[&str]) -> SourcedWrites {
+    SourcedWrites {
+        modified: names.iter().copied().collect(),
+        ..SourcedWrites::default()
+    }
+}
+
+fn super_assigning(names: &[&str]) -> SourcedWrites {
+    SourcedWrites {
+        super_targets: names.iter().copied().collect(),
+        ..SourcedWrites::default()
+    }
+}
+
+fn vetoing(names: &[&str]) -> SourcedWrites {
+    SourcedWrites {
+        vetoed: names.iter().copied().collect(),
+        ..SourcedWrites::default()
+    }
+}
+
+fn path_value(path: &str) -> Value {
+    Value::Character(vec![path.to_string()])
+}
+
+fn modified_names(index: &SemanticIndex) -> Vec<&str> {
+    let mut names: Vec<&str> = index.sourced_writes().modified.names().collect();
+    names.sort();
+    names
+}
+
 #[test]
-fn test_value_source_ends_every_value() {
-    // A sourced file can overwrite the outer `p`, even from inside `local()`.
+fn test_sourced_report_constants() {
+    let index = index_with_base("data_file <- \"x.R\"\nlocal <- TRUE\nnothing <- NULL\n");
     assert_eq!(
-        sourced_paths("p <- \"a.R\"\nsource(\"set.R\")\nsource(p)\n"),
-        ["set.R"]
+        index.export_values().get("data_file"),
+        Some(&path_value("x.R"))
     );
     assert_eq!(
-        sourced_paths("p <- \"a.R\"\nlocal(source(\"set.R\"))\nsource(p)\n"),
+        index.export_values().get("local"),
+        Some(&Value::Logical(vec![true]))
+    );
+    assert_eq!(index.export_values().get("nothing"), Some(&Value::Null));
+    assert!(!index.sourced_writes().has_dynamic_exports());
+
+    let index = index_with_base("if (k) data_file <- \"x.R\"\n");
+    assert_eq!(index.export_values().get("data_file"), None);
+    // Bound on every path with different values.
+    let index = index_with_base("if (k) data_file <- \"x.R\" else data_file <- \"y.R\"\n");
+    assert_eq!(index.export_values().get("data_file"), None);
+    // Bound on every path with the same value.
+    let index = index_with_base("if (k) data_file <- \"x.R\" else data_file <- \"x.R\"\n");
+    assert_eq!(
+        index.export_values().get("data_file"),
+        Some(&path_value("x.R"))
+    );
+    // Rebound without a constant.
+    let index = index_with_base("data_file <- \"x.R\"\ndata_file <- read()\n");
+    assert_eq!(index.export_values().get("data_file"), None);
+    // A function-local binding isn't exported.
+    let index = index_with_base("f <- function() data_file <- \"x.R\"\n");
+    assert_eq!(index.export_values().get("data_file"), None);
+}
+
+#[test]
+fn test_sourced_report_super_assignment_targets() {
+    // A closure may reassign `data_file` after the file ends.
+    let index = index_with_base("data_file <- \"x.R\"\nset <- function() data_file <<- \"y.R\"\n");
+    assert_eq!(index.export_values().get("data_file"), None);
+    assert!(index.sourced_writes().super_targets.contains("data_file"));
+    assert!(!index.sourced_writes().super_targets.contains("set"));
+    assert!(!index.sourced_writes().has_dynamic_exports());
+
+    // A target the scan can't decode may be any name.
+    let index = index_with_base("data_file <- \"x.R\"\nset <- function() `\\x70` <<- 1\n");
+    assert!(index.sourced_writes().has_dynamic_exports());
+    assert_eq!(index.export_values().get("data_file"), None);
+}
+
+#[test]
+fn test_sourced_report_modified_names() {
+    // `p` and `tmp` are written without being exported, `x` is exported.
+    let index = index_with_base("p[1] <- \"b.R\"\nlocal({\n  tmp <- 1\n})\nx <- 1\n");
+    assert_eq!(modified_names(&index), ["p", "tmp"]);
+    assert!(!index.sourced_writes().has_dynamic_exports());
+}
+
+#[test]
+fn test_sourced_report_dynamic_exports() {
+    // `assign()` with a dynamic name may bind any name, so no export is
+    // reported as a constant.
+    let index = index_with_base("data_file <- \"x.R\"\nassign(nm, f)\n");
+    assert!(index.sourced_writes().has_dynamic_exports());
+    assert_eq!(index.export_values().get("data_file"), None);
+
+    // An unresolved `source()` may also bind any name.
+    let index = index_with_base("data_file <- \"x.R\"\nsource(which_file)\n");
+    assert!(index.sourced_writes().has_dynamic_exports());
+
+    // An unidentified environment may be the current frame.
+    let index = index_with_base("data_file <- \"x.R\"\nevalq(x <- 1, e)\n");
+    assert!(index.sourced_writes().has_dynamic_exports());
+
+    // A function body's unknown write runs in its own frame.
+    let index = index_with_base("data_file <- \"x.R\"\nf <- function() assign(nm, 1)\n");
+    assert!(!index.sourced_writes().has_dynamic_exports());
+    assert_eq!(
+        index.export_values().get("data_file"),
+        Some(&path_value("x.R"))
+    );
+}
+
+#[test]
+fn test_sourced_report_includes_sourced_files() {
+    // `set.R`'s `<<-` targets and modified names become this file's.
+    let resolver = TestImportsResolver::with_base().with_source_report(
+        "set.R",
+        &["data_file"],
+        SourcedWrites {
+            modified: ["p"].into_iter().collect(),
+            super_targets: ["q"].into_iter().collect(),
+            vetoed: NameSet::default(),
+        },
+        &[("data_file", path_value("x.R"))],
+    );
+    let index = build_with("source(\"set.R\")\n", resolver);
+    assert_eq!(modified_names(&index), ["p", "q"]);
+    assert!(index.sourced_writes().super_targets.contains("q"));
+    assert!(!index.sourced_writes().super_targets.contains("p"));
+    // The sourced constant is this file's constant.
+    assert_eq!(
+        index.export_values().get("data_file"),
+        Some(&path_value("x.R"))
+    );
+
+    // A file sourced from a function body adds its `<<-` targets too.
+    let resolver = TestImportsResolver::with_base().with_source_report(
+        "set.R",
+        &[],
+        super_assigning(&["q"]),
+        &[],
+    );
+    let index = build_with("f <- function() source(\"set.R\")\n", resolver);
+    assert!(index.sourced_writes().super_targets.contains("q"));
+    assert_eq!(modified_names(&index), Vec::<&str>::new());
+
+    // A sourced file with dynamic exports makes this file's exports dynamic.
+    let resolver = TestImportsResolver::with_base().with_source_report(
+        "set.R",
+        &[],
+        SourcedWrites::unknown(),
+        &[],
+    );
+    let index = build_with("data_file <- \"x.R\"\nsource(\"set.R\")\n", resolver);
+    assert!(index.sourced_writes().has_dynamic_exports());
+    assert_eq!(index.export_values().get("data_file"), None);
+}
+
+#[test]
+fn test_value_source_ends_values_of_the_names_it_writes() {
+    let source = "p <- \"a.R\"\nsource(\"set.R\")\nsource(p)\n";
+    // A file that writes neither `p` nor unknown names leaves its value.
+    assert_eq!(
+        sourced_paths_with_set(source, &["q"], modifying(&["r"]), &[]),
+        ["set.R", "a.R"]
+    );
+    // `p[1] <- "b.R"` in `set.R` modifies `p` without exporting it.
+    assert_eq!(
+        sourced_paths_with_set(source, &[], modifying(&["p"]), &[]),
+        ["set.R"]
+    );
+    // An export without a constant.
+    assert_eq!(
+        sourced_paths_with_set(source, &["p"], SourcedWrites::default(), &[]),
+        ["set.R"]
+    );
+    // A sourced file can overwrite the outer `p` from inside `local()`.
+    assert_eq!(
+        sourced_paths_with_set(
+            "p <- \"a.R\"\nlocal(source(\"set.R\"))\nsource(p)\n",
+            &[],
+            modifying(&["p"]),
+            &[]
+        ),
         ["set.R"]
     );
     // An unknown source path can also overwrite `p`.
@@ -1582,6 +1884,347 @@ fn test_value_source_ends_every_value() {
             "p <- \"a.R\"\nlocal({\n  source(which_file, local = TRUE)\n  source(p)\n})\n"
         ),
         Vec::<String>::new()
+    );
+}
+
+#[test]
+fn test_value_source_with_dynamic_exports_is_an_unknown_write() {
+    // `set.R` runs `assign(nm, f)`, which may rebind `c`.
+    let source = "source(\"set.R\")\np <- c(\"a.R\")\nsource(p)\n";
+    assert_eq!(
+        sourced_paths_with_set(source, &[], SourcedWrites::unknown(), &[]),
+        ["set.R"]
+    );
+    assert_eq!(
+        sourced_paths_with_set(source, &[], SourcedWrites::default(), &[]),
+        ["set.R", "a.R"]
+    );
+
+    // Every value ends, and a reported constant isn't trusted.
+    assert_eq!(
+        sourced_paths_with_set(
+            "p <- \"a.R\"\nsource(\"set.R\")\nsource(p)\n",
+            &[],
+            SourcedWrites::unknown(),
+            &[]
+        ),
+        ["set.R"]
+    );
+    assert_eq!(
+        sourced_paths_with_set(
+            "source(\"set.R\")\nsource(p)\n",
+            &["p"],
+            SourcedWrites::unknown(),
+            &[("p", path_value("a.R"))]
+        ),
+        ["set.R"]
+    );
+
+    // A `<<-` target the sourced file can't decode may be any name.
+    assert_eq!(
+        sourced_paths_with_set(
+            "p <- \"a.R\"\nsource(\"set.R\")\nsource(p)\n",
+            &[],
+            SourcedWrites {
+                super_targets: NameSet::all(),
+                ..SourcedWrites::default()
+            },
+            &[]
+        ),
+        ["set.R"]
+    );
+}
+
+#[test]
+fn test_value_source_vetoes_delayed_write_targets() {
+    // `set.R` runs `delayedAssign("x", p <- "b.R")`. Forcing `x` in this
+    // frame writes `p` after the plain assignment, so R sources `b.R`.
+    let source = "source(\"set.R\")\np <- \"a.R\"\nx\nsource(p)\n";
+    assert_eq!(
+        sourced_paths_with_set(source, &["x"], vetoing(&["p"]), &[]),
+        ["set.R"]
+    );
+    assert_eq!(
+        sourced_paths_with_set(source, &["x"], vetoing(&["q"]), &[]),
+        ["set.R", "a.R"]
+    );
+    // `x` may be forced right after `source()`.
+    assert_eq!(
+        sourced_paths_with_set(
+            "p <- \"a.R\"\nsource(\"set.R\")\nx\nsource(p)\n",
+            &["x"],
+            vetoing(&["p"]),
+            &[]
+        ),
+        ["set.R"]
+    );
+    // From `local()`, `x` and its write land in the global environment,
+    // where a later top-level read forces it.
+    assert_eq!(
+        sourced_paths_with_set(
+            "local(source(\"set.R\"))\np <- \"a.R\"\nx\nsource(p)\n",
+            &["x"],
+            vetoing(&["p"]),
+            &[]
+        ),
+        ["set.R"]
+    );
+}
+
+#[test]
+fn test_sourced_report_vetoed_names() {
+    let index = index_with_base("delayedAssign(\"x\", p <- \"b.R\")\np <- \"a.R\"\n");
+    assert!(index.sourced_writes().vetoed.contains("p"));
+    assert!(!index.sourced_writes().vetoed.contains("x"));
+    assert_eq!(index.export_values().get("p"), None);
+    assert!(!index.sourced_writes().has_dynamic_exports());
+
+    // A delayed write in a function body runs in the function's frame.
+    let index = index_with_base("f <- function() delayedAssign(\"x\", p <- \"b.R\")\n");
+    assert!(!index.sourced_writes().vetoed.contains("p"));
+}
+
+#[test]
+fn test_sourced_report_write_targets_computed_through_imports() {
+    // A sourcing file that defines `c <- function(...) "p"` makes the
+    // `assign()` write `p`, so the report counts an unknown write.
+    let source = "p <- \"a.R\"\nnm <- c(\"q\")\nassign(nm, \"b.R\")\n";
+    let index = index_with_base(source);
+    assert!(index.sourced_writes().has_dynamic_exports());
+    assert_eq!(index.export_values().get("p"), None);
+    // Standalone, `c()` is base's and `p` keeps its value.
+    assert_eq!(sourced_paths(&format!("{source}source(p)\n")), ["a.R"]);
+
+    let index = index_with_base("p <- \"a.R\"\nsource(c(\"set.R\"))\n");
+    assert!(index.sourced_writes().has_dynamic_exports());
+
+    // A literal target, or a lookup in a function body, keeps the report.
+    let index = index_with_base("p <- \"a.R\"\nassign(\"q\", \"b.R\")\n");
+    assert!(!index.sourced_writes().has_dynamic_exports());
+    let index = index_with_base("p <- \"a.R\"\nf <- function() assign(c(\"q\"), 1)\n");
+    assert!(!index.sourced_writes().has_dynamic_exports());
+}
+
+#[test]
+fn test_value_source_establishes_exported_constants() {
+    let source = "source(\"set.R\")\nsource(data_file)\n";
+    let constants = [("data_file", path_value("x.R"))];
+    assert_eq!(
+        sourced_paths_with_set(source, &["data_file"], SourcedWrites::default(), &constants),
+        ["set.R", "x.R"]
+    );
+    // An export the file doesn't report a constant for.
+    assert_eq!(
+        sourced_paths_with_set(source, &["data_file"], SourcedWrites::default(), &[]),
+        ["set.R"]
+    );
+    // A later assignment replaces the constant.
+    assert_eq!(
+        sourced_paths_with_set(
+            "source(\"set.R\")\ndata_file <- \"a.R\"\nsource(data_file)\n",
+            &["data_file"],
+            SourcedWrites::default(),
+            &constants
+        ),
+        ["set.R", "a.R"]
+    );
+    // A `source()` in an argument can't establish values.
+    assert_eq!(
+        sourced_paths_with_set(
+            "suppressMessages(source(\"set.R\"))\nsource(data_file)\n",
+            &["data_file"],
+            SourcedWrites::default(),
+            &constants
+        ),
+        ["set.R"]
+    );
+    // A vetoed name gets no value.
+    assert_eq!(
+        sourced_paths_with_set(
+            "ignore(data_file <- \"b.R\")\nsource(\"set.R\")\nsource(data_file)\n",
+            &["data_file"],
+            SourcedWrites::default(),
+            &constants
+        ),
+        ["set.R"]
+    );
+}
+
+#[test]
+fn test_value_global_source_from_a_child_frame_establishes_no_constant() {
+    // `set.R` assigns `p <- "b.R"`. A global `source()` writes that `p` in
+    // the global environment, so the child frame's `p` stays `"a.R"` in R.
+    let set_p = |source: &str| {
+        sourced_paths_with_set(source, &["p"], SourcedWrites::default(), &[(
+            "p",
+            path_value("b.R"),
+        )])
+    };
+    assert_eq!(
+        set_p("f <- function() {\n  p <- \"a.R\"\n  source(\"set.R\")\n  source(p)\n}\n"),
+        ["set.R"]
+    );
+    assert_eq!(
+        set_p(
+            "f <- function() {\n  p <- \"a.R\"\n  source(\"set.R\", local = FALSE)\n  source(p)\n}\n"
+        ),
+        ["set.R"]
+    );
+    assert_eq!(
+        set_p("local({\n  p <- \"a.R\"\n  source(\"set.R\")\n  source(p)\n})\n"),
+        ["set.R"]
+    );
+
+    // `local = TRUE` runs `set.R` in the child frame.
+    assert_eq!(
+        set_p(
+            "f <- function() {\n  p <- \"a.R\"\n  source(\"set.R\", local = TRUE)\n  source(p)\n}\n"
+        ),
+        ["set.R", "b.R"]
+    );
+    // At the top level, the global environment is the current frame.
+    assert_eq!(set_p("p <- \"a.R\"\nsource(\"set.R\")\nsource(p)\n"), [
+        "set.R", "b.R"
+    ]);
+}
+
+#[test]
+fn test_value_source_through_an_uncertain_callee_establishes_no_constant() {
+    // When `flag` is true, `source()` is a no-op and `p` stays `"a.R"`.
+    // The possible source of `set.R` is still recorded.
+    let constants = [("p", path_value("b.R"))];
+    assert_eq!(
+        sourced_paths_with_set(
+            "p <- \"a.R\"\nif (flag) source <- function(...) NULL\nsource(\"set.R\")\nbase::source(p)\n",
+            &["p"],
+            SourcedWrites::default(),
+            &constants
+        ),
+        ["set.R"]
+    );
+    // What the target modifies still loses its value.
+    assert_eq!(
+        sourced_paths_with_set(
+            "q <- \"a.R\"\nif (flag) source <- function(...) NULL\nsource(\"set.R\")\nbase::source(q)\n",
+            &[],
+            modifying(&["q"]),
+            &[]
+        ),
+        ["set.R"]
+    );
+}
+
+#[test]
+fn test_value_tar_source_defaults_to_global_unless_an_environment_is_supplied() {
+    let resolver = || {
+        with_candidate_files(TestImportsResolver::with_attached(&["targets"])).with_source_report(
+            "set.R",
+            &["p"],
+            SourcedWrites::default(),
+            &[("p", path_value("b.R"))],
+        )
+    };
+    let index = build_with(
+        "p <- \"a.R\"\ntar_source(\"set.R\", envir = e)\nsource(p)\n",
+        resolver(),
+    );
+    assert_eq!(recorded_source_paths(&index), Vec::<String>::new());
+    assert!(index.has_dynamic_source());
+
+    let index = build_with(
+        "f <- function() {\n  p <- \"a.R\"\n  tar_source(\"set.R\")\n  source(p)\n}\n",
+        resolver(),
+    );
+    // A global source can't establish `b.R` in the function's frame.
+    assert_eq!(recorded_source_paths(&index), ["set.R"]);
+
+    let index = build_with("tar_source(\"set.R\")\nsource(p)\n", resolver());
+    assert_eq!(recorded_source_paths(&index), ["set.R", "b.R"]);
+}
+
+#[test]
+fn test_value_source_vetoes_super_assignment_targets() {
+    // A closure of `set.R` may assign `p` with `<<-` whenever it's called,
+    // so `p` holds no value for the rest of the file.
+    assert_eq!(
+        sourced_paths_with_set(
+            "source(\"set.R\")\np <- \"a.R\"\nsource(p)\n",
+            &["f"],
+            super_assigning(&["p"]),
+            &[]
+        ),
+        ["set.R"]
+    );
+    assert_eq!(
+        sourced_paths_with_set(
+            "p <- \"a.R\"\nsource(\"set.R\")\nsource(p)\n",
+            &["f"],
+            super_assigning(&["p"]),
+            &[]
+        ),
+        ["set.R"]
+    );
+    assert_eq!(
+        sourced_paths_with_set(
+            "source(\"set.R\")\np <- \"a.R\"\nsource(p)\n",
+            &["f"],
+            super_assigning(&["q"]),
+            &[]
+        ),
+        ["set.R", "a.R"]
+    );
+    // A closure may rebind `c`, so the call has no value.
+    assert_eq!(
+        sourced_paths_with_set(
+            "source(\"set.R\")\nsource(c(\"a.R\"))\n",
+            &["f"],
+            super_assigning(&["c"]),
+            &[]
+        ),
+        ["set.R"]
+    );
+    // Function bodies scanned later see the target too.
+    assert_eq!(
+        sourced_paths_with_set(
+            "source(\"set.R\")\ng <- function() {\n  p <- \"a.R\"\n  source(p)\n}\n",
+            &["f"],
+            super_assigning(&["p"]),
+            &[]
+        ),
+        ["set.R"]
+    );
+}
+
+#[test]
+fn test_value_source_dir_combines_each_file_report() {
+    // Files run in load order. The second file establishes a constant after
+    // the first file's unknown write. A write to `p` in the third invalidates it.
+    let resolver = |third: SourcedWrites| {
+        let unknown_write = SourcedWrites {
+            modified: NameSet::all(),
+            ..SourcedWrites::default()
+        };
+        with_candidate_files(TestImportsResolver::with_base()).with_source_dir_reports(
+            "R",
+            DirWalk::Shallow,
+            vec![
+                source_report("R/a.R", &[], unknown_write, &[]),
+                source_report("R/b.R", &["p"], SourcedWrites::default(), &[(
+                    "p",
+                    path_value("x.R"),
+                )]),
+                source_report("R/c.R", &[], third, &[]),
+            ],
+        )
+    };
+    let source = "sourceDir(\"R\")\nsource(p)\n";
+    assert_eq!(
+        recorded_source_paths(&build_with(source, resolver(SourcedWrites::default()))),
+        ["R", "R", "R", "x.R"]
+    );
+    assert_eq!(
+        recorded_source_paths(&build_with(source, resolver(modifying(&["p"])))),
+        ["R", "R", "R"]
     );
 }
 
@@ -1668,6 +2311,38 @@ fn test_value_forwarded_dots_body_is_untrusted() {
     assert_eq!(
         sourced_paths("f <- function(...) {\n  p <- \"a.R\"\n  local(...)\n  source(p)\n}\n"),
         Vec::<String>::new()
+    );
+}
+
+#[test]
+fn test_value_forwarded_dots_misplace_arguments() {
+    // `f(x = "p")` makes `assign()` write `p`.
+    let source = "f <- function(...) {\n  p <- \"a.R\"\n  assign(\"b.R\", ...)\n  base::source(p)\n}\nf(x = \"p\")\n";
+    assert_eq!(sourced_paths(source), Vec::<String>::new());
+    // The scan would otherwise bind a variable called `b.R`.
+    assert!(only_assign_def(&index_with_base(source)).is_none());
+
+    // `f(file = "b.R")` makes `p` the `local` argument.
+    assert_eq!(
+        sourced_paths("f <- function(...) {\n  p <- \"a.R\"\n  source(p, ...)\n}\n"),
+        Vec::<String>::new()
+    );
+    // `f(data = list(p = "b.R"))` makes `source(p)` the body of `with()`,
+    // evaluated in the data mask.
+    assert_eq!(
+        sourced_paths("f <- function(...) {\n  p <- \"a.R\"\n  with(source(p), ...)\n}\n"),
+        Vec::<String>::new()
+    );
+
+    // `f(character.only = TRUE)` makes `splines` a variable.
+    let index = index_with_base("f <- function(...) library(splines, ...)\n");
+    assert_eq!(semantic_call_kinds(&index), Vec::<&SemanticCallKind>::new());
+    assert!(index.has_dynamic_attach());
+
+    // A plain call forwarding `...` writes only its own frame.
+    assert_eq!(
+        sourced_paths("f <- function(...) {\n  p <- \"a.R\"\n  g(...)\n  source(p)\n}\n"),
+        ["a.R"]
     );
 }
 
@@ -1842,6 +2517,37 @@ fn test_value_undecodable_super_assignment_target_vetoes_every_name() {
 }
 
 #[test]
+fn test_value_assign_inherits_target_vetoed_file_wide() {
+    // R binds `p` in the nearest frame that has one, the file's.
+    for call in [
+        "assign(\"p\", \"b.R\", inherits = TRUE)",
+        "base::assign(\"p\", \"b.R\", inherits = TRUE)",
+        "\"assign\"(\"p\", \"b.R\", inherits = TRUE)",
+        "assign(\"\\x70\", \"b.R\", inherits = TRUE)",
+        // A value other than a literal `FALSE` may be `TRUE`.
+        "assign(\"p\", \"b.R\", inherits = k)",
+        "assign(\"p\", \"b.R\", inherits = T)",
+        // A name that isn't a literal string may be `"p"`.
+        "assign(nm, \"b.R\", inherits = TRUE)",
+        // A partial name may be `inherits`.
+        "assign(\"q\", \"b.R\", inh = TRUE)",
+    ] {
+        let source = format!("p <- \"a.R\"\nf <- function() {call}\nf()\nsource(p)\n");
+        assert_eq!(sourced_paths(&source), Vec::<String>::new());
+    }
+
+    // Without `inherits`, `assign()` binds in its own frame.
+    for call in [
+        "assign(\"p\", \"b.R\")",
+        "assign(\"p\", \"b.R\", inherits = FALSE)",
+        "assign(\"q\", \"b.R\", inherits = TRUE)",
+    ] {
+        let source = format!("p <- \"a.R\"\nf <- function() {call}\nf()\nsource(p)\n");
+        assert_eq!(sourced_paths(&source), ["a.R"]);
+    }
+}
+
+#[test]
 fn test_value_super_assignment_call_target_vetoed_file_wide() {
     // `h()` is never called, and the read precedes its definition, so only
     // the collector can withhold the value.
@@ -1849,10 +2555,17 @@ fn test_value_super_assignment_call_target_vetoed_file_wide() {
         "`<<-`(p, \"b.R\")",
         "\"<<-\"(p, \"b.R\")",
         "base::`<<-`(p, \"b.R\")",
+        "(`<<-`)(p, \"b.R\")",
+        "(base::\"<<-\")(p, \"b.R\")",
     ] {
         let source = format!("p <- \"a.R\"\nsource(p)\nh <- function() {call}\n");
         assert_eq!(sourced_paths(&source), Vec::<String>::new());
     }
+    // An escaped spelling may be `<<-` with any target.
+    assert_eq!(
+        sourced_paths("p <- \"a.R\"\nsource(p)\nh <- function() `\\x3c\\x3c-`(q, \"b.R\")\n"),
+        Vec::<String>::new()
+    );
     // A complex target vetoes its root.
     assert_eq!(
         sourced_paths("p <- \"a.R\"\nsource(p)\nh <- function() `<<-`(p[1], \"b.R\")\n"),
@@ -1946,6 +2659,25 @@ fn test_value_suppressing_handler_through_uncertain_callee_is_unknown_write() {
 }
 
 #[test]
+fn test_value_uncertain_default_vetoes_only_possible_writes() {
+    for (expr, keeps_path) in [
+        ("deparse(substitute(x))", true),
+        ("quote(p <- 1)", false),
+        ("quote(assign('q', 1))", true),
+        ("quote(assign('p', 1))", false),
+        ("quote(assign(nm, 1))", false),
+        ("quote(eval(x))", false),
+        ("quote(for (p in xs) NULL)", false),
+        ("quote(lapply(xs, source))", false),
+    ] {
+        let code =
+            format!("f <- function(x, label = {expr}) {{ p <- 'a.R'; label; base::source(p) }}");
+        let expected = if keeps_path { vec!["a.R"] } else { vec![] };
+        assert_eq!(sourced_paths(&code), expected, "{expr}");
+    }
+}
+
+#[test]
 fn test_value_eager_body_through_uncertain_callee_is_argument() {
     assert_eq!(
         sourced_paths("if (k) evalq <- function(x) NULL\nevalq(p <- \"b.R\")\nbase::source(p)\n"),
@@ -1955,9 +2687,9 @@ fn test_value_eager_body_through_uncertain_callee_is_argument() {
 
 #[test]
 fn test_value_lazily_shadowed_suppressing_handler_is_unknown_write() {
-    // `quote` may be rebound to `identity` before `f()` runs, so R may
-    // write `p`. With and without the call to `f()`, which is itself an
-    // unknown write at top level.
+    // `quote` may be rebound to `identity` before `f()` runs, so forcing its
+    // argument may write `p`. The scan must account for this whether or not
+    // the file contains a call to `f()`.
     for call in ["f()\n", ""] {
         let source = format!(
             "f <- function() {{\n  p <- \"a.R\"\n  quote(p <- \"b.R\")\n  base::source(p)\n}}\nquote <- identity\n{call}"
@@ -2011,6 +2743,50 @@ fn test_value_lazily_shadowed_value_callee_in_effect_argument_gives_no_value() {
 
     assert_eq!(
         sourced_paths("f <- function() {\n  p <- \"a.R\"\n  base::source(c(p))\n}\n"),
+        ["a.R"]
+    );
+}
+
+#[test]
+fn test_value_writer_passed_as_function_value_is_unknown_write() {
+    // The callee may call the writer, which may write `p`.
+    for call in [
+        "lapply(files, source)",
+        "sapply(x, source)",
+        "purrr::walk(files, source)",
+        "lapply(files, base::source)",
+        "lapply(files, (source))",
+        "do.call(\"assign\", list(\"p\", \"b.R\"))",
+        "do.call(source, list(\"x.R\"))",
+        "Map(assign, nms, values)",
+    ] {
+        let source = format!("p <- \"a.R\"\n{call}\nbase::source(p)\n");
+        assert_eq!(sourced_paths(&source), Vec::<String>::new());
+    }
+
+    // A function that writes no names leaves values.
+    for call in [
+        "lapply(x, print)",
+        "do.call(\"paste\", list(\"a\", \"b\"))",
+        "lapply(x, function(path) source(path))",
+    ] {
+        let source = format!("p <- \"a.R\"\n{call}\nbase::source(p)\n");
+        assert_eq!(sourced_paths(&source), ["a.R"]);
+    }
+
+    // Outside `do.call()` and `match.fun()`, a string is data.
+    for call in ["message(\"source\")", "print((\"assign\"))"] {
+        let source = format!("p <- \"a.R\"\n{call}\nbase::source(p)\n");
+        assert_eq!(sourced_paths(&source), ["a.R"]);
+    }
+    assert_eq!(
+        sourced_paths("p <- \"a.R\"\nf <- match.fun(\"source\")\nbase::source(p)\n"),
+        Vec::<String>::new()
+    );
+
+    // A call whose handlers model the argument doesn't call it.
+    assert_eq!(
+        sourced_paths("p <- \"a.R\"\nassign(\"q\", source)\nbase::source(p)\n"),
         ["a.R"]
     );
 }
@@ -2130,9 +2906,9 @@ fn test_value_suppressing_handler_in_repeated_region_is_unknown_write() {
 
 #[test]
 fn test_value_local_function_call_writes_only_its_frame() {
-    // The assumption: a function without an annotation, including one
-    // defined in the file, writes only its own frame. Only the body's own
-    // `source()` is recorded.
+    // The scan assumes unannotated functions write only their own frames.
+    // It records `source("set.R")` in the body but does not apply its effects
+    // at the call to `init()`.
     assert_eq!(
         sourced_paths("p <- \"a.R\"\ninit <- function() source(\"set.R\")\ninit()\nsource(p)\n"),
         ["set.R", "a.R"]
@@ -2157,9 +2933,8 @@ fn test_value_local_function_call_writes_only_its_frame() {
 
 #[test]
 fn test_value_unannotated_frame_writer_writes_only_its_frame() {
-    // NSE code does no funny business, and an environment doesn't alias the
-    // current frame unless declared, so these calls write only their own
-    // frame or the environment they're given.
+    // The scan does not inspect parsed code or infer writes through
+    // environment arguments. These calls leave `p`'s tracked value intact.
     for call in [
         "eval(parse(text = code))",
         "sys.source(\"set.R\", envir = environment())",
@@ -2222,16 +2997,19 @@ fn test_value_hook_in_local_writes_before_local_returns() {
     // `on.exit()` fires when `local()` returns, and the sourced file can
     // write the outer `p`.
     assert_eq!(
-        sourced_paths("p <- \"a.R\"\nlocal(on.exit(source(\"set.R\")))\nsource(p)\n"),
+        sourced_paths_with_set(
+            "p <- \"a.R\"\nlocal(on.exit(source(\"set.R\")))\nsource(p)\n",
+            &[],
+            modifying(&["p"]),
+            &[]
+        ),
         ["set.R"]
     );
 }
 
 #[test]
 fn test_value_hook_starts_with_owner_final_vetoes() {
-    // Forcing `x` inside the hook writes `p`, after the hook's own write.
-    // Calling `f()` here would be an unknown write in the file, which makes
-    // `on.exit()` an uncertain callee and hides the veto.
+    // Forcing `x` inside the hook writes `p` after the hook's own assignment.
     assert_eq!(
         sourced_paths(
             "f <- function() {\n  on.exit({\n    p <- \"a.R\"\n    x\n    source(p)\n  })\n  delayedAssign(\"x\", p <- \"b.R\")\n}\n"
@@ -2276,8 +3054,8 @@ fn test_value_sibling_hooks_make_callees_uncertain() {
 
 #[test]
 fn test_value_accepted_wrong_delayed_read() {
-    // Accepted approximation. The scan reads `p` at `later()`, but R reads it
-    // when `run()` forces the promise and sources `b.R`.
+    // The scan reads `p` at `later()`. If `later()` captures its argument
+    // for `run()` to force, R instead reads `p` then and sources `b.R`.
     assert_eq!(
         sourced_paths("p <- \"a.R\"\nrun <- later(source(p))\np <- \"b.R\"\nrun()\n"),
         ["a.R"]
@@ -2286,9 +3064,8 @@ fn test_value_accepted_wrong_delayed_read() {
 
 #[test]
 fn test_value_accepted_wrong_helper_writes_caller() {
-    // Accepted approximation until environment capture. The scan assumes
-    // `h()` writes only its own frame, but R assigns `a` in the caller and
-    // sources `y.R`.
+    // The scan assumes `h()` writes only its own frame, but R assigns `a`
+    // in the caller and sources `y.R`.
     assert_eq!(
         sourced_paths(
             "h <- function() assign(\"a\", \"y.R\", envir = parent.frame())\na <- \"x.R\"\nh()\nsource(a)\n"
@@ -2299,8 +3076,8 @@ fn test_value_accepted_wrong_helper_writes_caller() {
 
 #[test]
 fn test_value_accepted_wrong_evalq_control_flow() {
-    // Accepted approximation: NSE code does no funny business. In R,
-    // `return()` returns from `evalq()` only and sources `b.R`.
+    // The scan continues past `return()` and records the last assignment.
+    // R instead returns from `evalq()` before that assignment and sources `b.R`.
     assert_eq!(
         sourced_paths(
             "p <- \"a.R\"\nevalq({\n  p <- \"b.R\"\n  return(NULL)\n  p <- \"x.R\"\n})\nsource(p)\n"
@@ -3132,6 +3909,8 @@ fn test_source_resolver_packages_become_attach_calls() {
             url: Url::parse("file:///test/helpers.R").unwrap(),
             names: vec![],
             packages: vec!["dplyr".into()],
+            writes: SourcedWrites::default(),
+            constants: Default::default(),
         }),
     );
 
@@ -3161,11 +3940,15 @@ fn test_source_resolver_later_shadows_earlier() {
         url: a_url.clone(),
         names: vec!["foo".into()],
         packages: Vec::new(),
+        writes: SourcedWrites::default(),
+        constants: Default::default(),
     });
     resolutions.insert("b.R".to_string(), SourceResolution {
         url: b_url.clone(),
         names: vec!["foo".into()],
         packages: Vec::new(),
+        writes: SourcedWrites::default(),
+        constants: Default::default(),
     });
 
     let index = build_test_index(code, MapResolver(resolutions));
@@ -3219,6 +4002,8 @@ fn test_source_resolver_local_true_shadows_local_def() {
             url: Url::parse("file:///test/helpers.R").unwrap(),
             names: vec!["foo".into()],
             packages: vec![],
+            writes: SourcedWrites::default(),
+            constants: Default::default(),
         }),
     );
     let fun = ScopeId::from(1);
@@ -3242,6 +4027,8 @@ fn test_source_resolver_local_false_does_not_shadow_local_def() {
             url: Url::parse("file:///test/helpers.R").unwrap(),
             names: vec!["foo".into()],
             packages: vec![],
+            writes: SourcedWrites::default(),
+            constants: Default::default(),
         }),
     );
     let fun = ScopeId::from(1);
@@ -3281,11 +4068,15 @@ fn test_source_resolver_multiple_files_each_emitted_and_injected() {
             url: Url::parse("file:///a.R").unwrap(),
             names: vec!["a_name".into()],
             packages: vec!["pkgA".into()],
+            writes: SourcedWrites::default(),
+            constants: Default::default(),
         }),
         ("b.R".to_string(), SourceResolution {
             url: Url::parse("file:///b.R").unwrap(),
             names: vec!["b_name".into()],
             packages: vec![],
+            writes: SourcedWrites::default(),
+            constants: Default::default(),
         }),
     ]);
     let code = "source(\"collate\")\na_name\nb_name\n";
@@ -3329,11 +4120,15 @@ fn test_source_dir_expands_to_one_call_per_file() {
             url: Url::parse("file:///R/a.R").unwrap(),
             names: vec!["a_name".into()],
             packages: vec!["pkgA".into()],
+            writes: SourcedWrites::default(),
+            constants: Default::default(),
         },
         SourceResolution {
             url: Url::parse("file:///R/b.R").unwrap(),
             names: vec!["b_name".into()],
             packages: vec![],
+            writes: SourcedWrites::default(),
+            constants: Default::default(),
         },
     ];
     let code = "sourceDir(\"R\")\na_name\nb_name\n";
@@ -3376,6 +4171,8 @@ fn test_source_dir_recognized_despite_a_local_definition() {
         url: Url::parse("file:///R/a.R").unwrap(),
         names: vec!["a_name".into()],
         packages: vec![],
+        writes: SourcedWrites::default(),
+        constants: Default::default(),
     }];
     let code = "sourceDir <- function(path) NULL\nsourceDir(\"R\")\na_name\n";
     let index = build_test_index(code, DirResolver { files });

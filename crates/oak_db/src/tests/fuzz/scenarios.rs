@@ -106,6 +106,7 @@ fn test_scenario_package_cold_entry_reaches_cross_file_layers_recovery() {
         "exports(p/mypkg/R/b.R)",
         "semantic_index(p/mypkg/R/a.R)",
         "semantic_index(p/mypkg/R/b.R)",
+        "sourced_writes(p/mypkg/R/b.R)",
     ]);
 }
 
@@ -133,6 +134,7 @@ fn test_scenario_package_edit_revalidates_cross_file_layers_recovery() {
         "exports(p/mypkg/R/b.R)",
         "semantic_index(p/mypkg/R/a.R)",
         "semantic_index(p/mypkg/R/b.R)",
+        "sourced_writes(p/mypkg/R/b.R)",
     ]);
 }
 

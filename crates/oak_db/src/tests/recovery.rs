@@ -90,9 +90,9 @@ fn test_semantic_index_and_exports_fire_on_mutual_source_cycle() {
     recovery::reset();
     let _ = files[0].semantic_index(&db);
 
-    // `source_resolution()` reads both `exports()` and `attached_packages()`
-    // for the target, so `attached_packages` rides along even though the
-    // fixture has no `library()` calls.
+    // `source_resolution()` reads `exports()`, `attached_packages()` and
+    // `sourced_writes()` for the target. Each query can enter the cycle,
+    // even though the fixture has no `library()` calls.
     assert_fired(&[
         "attached_packages(w/a.R)",
         "attached_packages(w/b.R)",
@@ -100,6 +100,8 @@ fn test_semantic_index_and_exports_fire_on_mutual_source_cycle() {
         "exports(w/b.R)",
         "semantic_index(w/a.R)",
         "semantic_index(w/b.R)",
+        "sourced_writes(w/a.R)",
+        "sourced_writes(w/b.R)",
     ]);
 }
 
@@ -132,6 +134,7 @@ fn test_attached_packages_fires_and_anywhere_does_not() {
         "exports(ws/proj/R/b.R)",
         "semantic_index(ws/proj/R/a.R)",
         "semantic_index(ws/proj/R/b.R)",
+        "sourced_writes(ws/proj/R/b.R)",
     ]);
 }
 
@@ -161,6 +164,7 @@ fn test_cross_file_layers_fires_on_cold_entry() {
         "exports(ws/mypkg/R/b.R)",
         "semantic_index(ws/mypkg/R/a.R)",
         "semantic_index(ws/mypkg/R/b.R)",
+        "sourced_writes(ws/mypkg/R/b.R)",
     ]);
 }
 
@@ -306,6 +310,7 @@ fn test_base_binds_fires_when_base_source_reaches_a_non_base_super_assignment() 
         "exports(ws/base/R/a.R)",
         "semantic_index(script.R)",
         "semantic_index(ws/base/R/a.R)",
+        "sourced_writes(script.R)",
     ]);
 
     // The `semantic_index()` recoveries in the same cycle already report it to

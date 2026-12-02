@@ -189,7 +189,10 @@ impl File {
     /// - `semantic_index` (this query, custom rebuild): rebuilds the file with
     ///   `NoopImportsResolver`. Scopes, use-def maps, and function bodies remain
     ///   available. Resolver-dependent data, including `library()` attachments
-    ///   and `source()` sites, is omitted.
+    ///   and `source()` sites, is omitted. The rebuild reports unknown writes
+    ///   and no constants to sourcing files (see
+    ///   [`SemanticIndex::recovered_from_source_cycle()`]), whichever query
+    ///   was Salsa's repeated key.
     ///
     /// - `exports` (FallbackImmediate, empty): the file contributes no names
     ///   for the revision.
@@ -557,7 +560,7 @@ fn semantic_index_fallback(db: &dyn SourceDb, file: File) -> SemanticIndex {
     );
     let parsed = file.parse(db);
     oak_semantic::build_index(&parsed.tree(), oak_semantic::NoopImportsResolver)
-        .with_diagnostic(SemanticDiagnostic::SourceCycle)
+        .recovered_from_source_cycle()
 }
 
 /// Test-only recorder for the deepest `build_semantic_index` nesting.

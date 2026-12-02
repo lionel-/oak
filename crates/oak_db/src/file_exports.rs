@@ -1,5 +1,7 @@
 use aether_path::FilePath;
 use oak_semantic::semantic_index::DefinitionKind;
+use oak_semantic::value::Value;
+use oak_semantic::SourcedWrites;
 use rustc_hash::FxHashMap;
 
 use crate::recovery::record;
@@ -110,9 +112,53 @@ impl File {
     pub(crate) fn export_is_bound(self, db: &dyn Db, name: Name<'_>) -> bool {
         self.semantic_index(db).export_is_bound(name.text(db))
     }
+
+    /// What sourcing this file may write besides binding its exports (see
+    /// [`SemanticIndex::sourced_writes()`]). This query isolates the write
+    /// summary, so edits that leave it unchanged do not invalidate sourcing
+    /// files through this dependency.
+    ///
+    /// Read while the sourcing file's index is built, so a cyclic `source()`
+    /// chain can re-enter this query, as it can [`Self::exports()`]. The
+    /// fallback reports unknown writes, which invalidate all tracked values
+    /// in the sourcing file.
+    ///
+    /// [`SemanticIndex::sourced_writes()`]: oak_semantic::semantic_index::SemanticIndex::sourced_writes
+    #[salsa::tracked(returns(ref), cycle_result = sourced_writes_cycle_result)]
+    pub(crate) fn sourced_writes(self, db: &dyn Db) -> SourcedWrites {
+        self.semantic_index(db).sourced_writes().clone()
+    }
+
+    /// The constants the exports hold when this file ends (see
+    /// [`SemanticIndex::export_values()`]). A sourcing file reads every
+    /// export's constant, so one query serves it. This query isolates the
+    /// constants, so edits that leave them unchanged do not invalidate
+    /// sourcing files through this dependency.
+    ///
+    /// The resolver reads [`Self::exports()`] and [`Self::sourced_writes()`]
+    /// for this file before the constants. These compute the index first,
+    /// so a cyclic `source()` chain re-enters one of them or
+    /// `semantic_index()` before this query. The cycle fallback reports no
+    /// constants if a caller reads in another order.
+    ///
+    /// [`SemanticIndex::export_values()`]: oak_semantic::semantic_index::SemanticIndex::export_values
+    #[salsa::tracked(returns(ref), cycle_result = export_values_cycle_result)]
+    pub(crate) fn export_values(self, db: &dyn Db) -> FxHashMap<String, Value> {
+        self.semantic_index(db).export_values().clone()
+    }
 }
 
 fn exports_cycle_result(db: &dyn Db, _id: salsa::Id, file: File) -> FileExports {
     record(db, Recovery::Exports(file));
     FileExports::default()
+}
+
+fn sourced_writes_cycle_result(db: &dyn Db, _id: salsa::Id, file: File) -> SourcedWrites {
+    record(db, Recovery::SourcedWrites(file));
+    SourcedWrites::unknown()
+}
+
+fn export_values_cycle_result(db: &dyn Db, _id: salsa::Id, file: File) -> FxHashMap<String, Value> {
+    record(db, Recovery::ExportValues(file));
+    FxHashMap::default()
 }

@@ -17,8 +17,10 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use url::Url;
 
+use crate::resolver::SourcedWrites;
 use crate::use_def_map::Bindings;
 use crate::use_def_map::UseDefMap;
+use crate::value::Value;
 
 // File-local scope identifier
 define_index!(ScopeId);
@@ -104,6 +106,11 @@ pub struct SemanticIndex {
     // the file's exports (see `exports()`). Only the file scope's exit state is
     // ever needed, so we keep this one copy rather than per-scope state.
     final_bindings: IndexVec<SymbolId, Bindings>,
+
+    // What a file sourcing this one learns besides the exported names. See
+    // `sourced_writes()` and `export_values()`.
+    sourced_writes: SourcedWrites,
+    export_values: FxHashMap<String, Value>,
 
     bindings_at_sources: Arc<BindingTimeline>,
 
@@ -252,6 +259,8 @@ impl SemanticIndex {
         namespace_accesses: Vec<NamespaceAccess>,
         diagnostics: Vec<SemanticDiagnostic>,
         final_bindings: IndexVec<SymbolId, Bindings>,
+        sourced_writes: SourcedWrites,
+        export_values: FxHashMap<String, Value>,
         bindings_at_sources: BindingTimelineBuilder,
     ) -> Self {
         let (timeline, source_ranks) = bindings_at_sources.finish();
@@ -270,6 +279,8 @@ impl SemanticIndex {
             namespace_accesses,
             diagnostics,
             final_bindings,
+            sourced_writes,
+            export_values,
             bindings_at_sources: Arc::new(timeline),
             source_ranks,
         }
@@ -281,6 +292,17 @@ impl SemanticIndex {
     pub fn with_diagnostic(mut self, diagnostic: SemanticDiagnostic) -> Self {
         self.diagnostics.push(diagnostic);
         self
+    }
+
+    /// Mark an index rebuilt with [`crate::NoopImportsResolver`] to break a
+    /// `source()` cycle, and report [`SemanticDiagnostic::SourceCycle`]. The
+    /// rebuild doesn't see what the files it sources write, so it reports
+    /// unknown writes and no constants to files that source this one.
+    pub fn recovered_from_source_cycle(self) -> Self {
+        let mut index = self.with_diagnostic(SemanticDiagnostic::SourceCycle);
+        index.sourced_writes = SourcedWrites::unknown();
+        index.export_values = FxHashMap::default();
+        index
     }
 
     /// A recognized attach in this file has no definite static target.
@@ -380,6 +402,24 @@ impl SemanticIndex {
             .id(name)
             .and_then(|symbol_id| self.final_bindings.get(symbol_id))
             .is_some_and(|bindings| !bindings.may_be_unbound())
+    }
+
+    /// What sourcing this file may write besides binding its exports.
+    pub fn sourced_writes(&self) -> &SourcedWrites {
+        &self.sourced_writes
+    }
+
+    /// The constants exports hold at the end of the file, for use by a file
+    /// sourcing this one. A name has a constant only if static evaluation
+    /// established its value in flow order without import lookups and every
+    /// path leaves it bound ([`Self::export_is_bound()`]).
+    ///
+    /// Files with dynamic exports report no constants
+    /// ([`SourcedWrites::has_dynamic_exports()`]). A `<<-` target or vetoed
+    /// name also has no constant, since a closure or a forced promise may
+    /// reassign it after the file ends.
+    pub fn export_values(&self) -> &FxHashMap<String, Value> {
+        &self.export_values
     }
 
     /// Returns file-scope definitions bound to `name` without building

@@ -9,6 +9,8 @@ use oak_semantic::effects::CallContext;
 use oak_semantic::effects::EffectHandler;
 use oak_semantic::effects::EffectSite;
 use oak_semantic::effects::RangedAstPtr;
+use oak_semantic::effects::SourceEffect;
+use oak_semantic::effects::SourceFrame;
 use oak_semantic::effects::SourcePath;
 use oak_semantic::effects::SourceTarget;
 use oak_semantic::effects::TargetAccess;
@@ -89,19 +91,22 @@ pub(crate) struct CollationHandler;
 pub(crate) static COLLATION_HANDLER: CollationHandler = CollationHandler;
 
 impl EffectHandler for CollationHandler {
-    type Output = Vec<SourcePath>;
+    type Output = SourceEffect;
 
-    fn resolve(&self, _call: &RCall, _ctx: &mut CallContext<'_>) -> Option<Vec<SourcePath>> {
-        Some(vec![
-            SourcePath {
-                path: "a.R".into(),
-                target: SourceTarget::File,
-            },
-            SourcePath {
-                path: "b.R".into(),
-                target: SourceTarget::File,
-            },
-        ])
+    fn resolve(&self, _call: &RCall, _ctx: &mut CallContext<'_>) -> Option<SourceEffect> {
+        Some(SourceEffect {
+            paths: vec![
+                SourcePath {
+                    path: "a.R".into(),
+                    target: SourceTarget::File,
+                },
+                SourcePath {
+                    path: "b.R".into(),
+                    target: SourceTarget::File,
+                },
+            ],
+            frame: SourceFrame::Caller,
+        })
     }
 }
 

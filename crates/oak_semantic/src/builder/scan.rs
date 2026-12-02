@@ -25,15 +25,19 @@ use rustc_hash::FxHashSet;
 use super::assignment_call_operator;
 use super::assignment_name;
 use super::assignment_root;
+use super::call_head;
 use super::effects::attach_search_path;
 use super::effects::AssignOutcome;
 use super::effects::CallEffects;
+use super::effects::QuotedEval;
 use super::first_argument;
 use super::for_variable_name;
+use super::frame_writes;
 use super::is_assignment;
 use super::is_right_assignment;
 use super::is_super_assignment;
 use super::strip_parentheses;
+use super::CallHead;
 use super::SemanticIndexBuilder;
 use crate::effects::AssignBinding;
 use crate::effects::CalleeResolution;
@@ -42,9 +46,12 @@ use crate::effects::Lookups;
 use crate::effects::ResolvedArgumentEffect;
 use crate::effects::ResolvedArgumentEffects;
 use crate::effects::ScopeContext;
+use crate::effects::SourceEffect;
+use crate::effects::SourceFrame;
 use crate::effects::SourcePath;
 use crate::effects::SourceTarget;
 use crate::effects::StaticValue;
+use crate::name_set::NameSet;
 use crate::resolver::ImportsResolver;
 use crate::resolver::SourceResolution;
 use crate::semantic_index::AmbiguityReason;
@@ -135,6 +142,26 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if self.scan.bound_so_far.had_unknown_write() {
             self.scan.unknown_write_frames.insert(self.current_scope);
         }
+    }
+
+    /// Save the top-level write summary, final values and vetoes in
+    /// `ScanState::file_exit` for `sourced_report()`. Writes are collected
+    /// as for a nested region.
+    pub(super) fn scan_file(&mut self, list: &RStatementList) {
+        self.begin_scan();
+        self.scan.write_summaries.push(NameSet::default());
+        self.scan_statement_list(list);
+        self.scan_deferred_bodies(0);
+        let mut writes = self.scan.write_summaries.pop().unwrap_or_default();
+        if self.scan.import_dependent_write {
+            writes.insert_all();
+        }
+        self.scan.file_exit = FileExit {
+            writes,
+            values: self.scan.bound_so_far.static_values().collect(),
+            vetoed: self.scan.bound_so_far.vetoed().clone(),
+        };
+        self.end_scan();
     }
 
     pub(super) fn scan_statement_list(&mut self, list: &RStatementList) {
@@ -228,7 +255,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.scan_call(call);
 
                 // `` `<-`(p, v) `` writes `p` like `p <- v`, but the scan
-                // records no binding for it, so only end the target's value.
+                // records no definition for it. Invalidate the target's value
+                // without treating it as definitely bound.
                 if assignment_call_operator(call).is_some() {
                     self.invalidate_target(first_argument(call).as_ref());
                 }
@@ -587,14 +615,22 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // `quote()` call as if annotated like `evalq()`, and record it that
         // way so the walk also evaluates `expr` in place. `eval()` itself has
         // no effects in this shape.
-        if let Some(quoted) = self.eval_quote_argument(call) {
-            let evalq = vec![Some(ResolvedArgumentEffect::EvalQ {
-                env: EvalEnv::Current,
-                timing: EvalTiming::Eager,
-            })];
-            self.scan_call_arguments(&quoted, Some(evalq), false, &[]);
-            return;
-        }
+        //
+        // When `eval` may be another function, `expr` may or may not run in
+        // this frame. The call is then scanned as a plain one, with `expr`
+        // quoted, and the names `expr` may write lose their values.
+        let quoted_writes = match self.quoted_eval(call) {
+            Some(QuotedEval::Certain(quoted)) => {
+                let evalq = vec![Some(ResolvedArgumentEffect::EvalQ {
+                    env: EvalEnv::Current,
+                    timing: EvalTiming::Eager,
+                })];
+                self.scan_call_arguments(&quoted, Some(evalq), false, &[]);
+                return;
+            },
+            Some(QuotedEval::Possible(expr)) => Some(frame_writes(&expr)),
+            None => None,
+        };
 
         let CallEffects {
             effects:
@@ -607,8 +643,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             unknown_write,
             uncertain_callee,
             misplaced,
+            target_lookups,
             supplied_env_arguments,
         } = self.resolve_effects(call);
+        self.scan.import_dependent_write |= target_lookups;
 
         // Eager argument bodies must not see the enclosing call's attach,
         // source, or assign effects. For example, `local()` in
@@ -650,14 +688,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
         // Cache each recognized path with its resolution. The walk reads them
         // back to emit one `Source` semantic call per file. `scan_source_call()`
-        // binds the sourced names as it goes so a later callee in this scope
-        // can see them.
-        let sources_files = source.is_some();
+        // applies what each file writes as it goes, so a later callee in this
+        // scope sees the sourced names.
         let mut unresolved_source = false;
-        if let Some(paths) = source {
+        if let Some(SourceEffect { paths, frame }) = source {
             let range = call.syntax().text_trimmed_range();
+            let destination = self.source_destination(frame, uncertain_callee);
             for sourced in paths {
-                let resolutions = self.scan_source_call(&sourced, range);
+                let resolutions = self.scan_source_call(&sourced, range, destination);
                 let entries = &mut self.scan.call_resolutions.entry(range).or_default().source;
 
                 // Nothing resolved, so keep the path as written for a consumer
@@ -696,17 +734,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
 
         // Invalidate after resolving the effects and scanning arguments so
-        // `source(p)` can read the path before the sourced file may overwrite it.
-        //
-        // A resolved file binds the names it exports, which
-        // `record_source_resolution()` has recorded, so callee lookup already
-        // sees them. Its code may still change a value without exporting the
-        // name, as `p[1] <- "b.R"` does, so every value is stale. A file that
-        // didn't resolve may bind any name.
+        // `source(p)` can read the path before the sourced file may overwrite
+        // it. A file that didn't resolve may bind any name.
         if unknown_write || unresolved_source {
             self.unknown_write();
-        } else if sources_files {
-            self.stale_values();
+        }
+        if let Some(writes) = quoted_writes {
+            self.invalidate_writes(&writes);
         }
     }
 
@@ -723,8 +757,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///
     /// If the callee is uncertain, its argument annotations may not apply.
     /// Treat eager bodies as ordinary arguments. Quoted or deferred bodies
-    /// may instead execute at an unknown time, so veto every name as for an
-    /// unknown write inside an argument.
+    /// may instead execute at an unknown time, so veto the names they may write.
     fn scan_call_arguments(
         &mut self,
         call: &RCall,
@@ -778,132 +811,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             let Ok(arg) = item else { continue };
             let Some(value) = arg.value() else { continue };
 
-            let outer_trust = self.scan.trust;
-            self.scan.trust = outer_trust.narrow(argument_trust(&value));
-
-            match &arg_effects[i] {
-                None => {
-                    self.scan_with_trust(ValueTrust::OPERAND, |this| this.scan_expression(&value))
-                },
-                // Quoted argument: only the unquoted holes are live. Scan these,
-                // suppress the rest.
-                Some(ResolvedArgumentEffect::Quote { holes }) => {
-                    self.scan_with_trust(ValueTrust::OPERAND, |this| {
-                        for hole in holes {
-                            this.scan_expression(hole);
-                        }
-                    });
-                    if uncertain_callee {
-                        self.unknown_write_in_argument();
-                    }
-                },
-                Some(ResolvedArgumentEffect::EvalQ { env, timing }) => match (env, timing) {
-                    // Calls like `evalq()`. `evalq(expr)` runs its body at
-                    // the call site in the current frame, so the body
-                    // continues the frame's statements: its writes are the
-                    // frame's own and outlive the call, unlike those of
-                    // `local()`. NSE code is assumed not to reach past the
-                    // call with `return()` or `on.exit()`.
-                    //
-                    // Other shapes may select another environment, so
-                    // withhold reads inside and invalidate all values
-                    // afterwards.
-                    (EvalEnv::Current, EvalTiming::Eager) => {
-                        self.scan_with_trust(body_trust, |this| this.scan_expression(&value));
-                        if !sole {
-                            self.unknown_write();
-                        }
-                    },
-
-                    // Calls like `on_load()`. Its body runs later and binds
-                    // into the owner scope, so we queue it and scan it at the
-                    // end of this scan unit, once the owner's lexical
-                    // environment is fully known. See `scan_deferred_bodies()`.
-                    // Withhold inherited values because names may be rebound
-                    // before execution. Preserve the call site's trust limits.
-                    (EvalEnv::Current, EvalTiming::Lazy) => {
-                        let attached_inherited = attach_search_path(
-                            &self.scan.attached_inherited,
-                            self.scan.attached_so_far.packages(),
-                        )
-                        .into_owned();
-                        let trust = if uncertain_callee {
-                            self.scan.trust.narrow(ValueTrust::OPERAND)
-                        } else {
-                            self.scan.trust
-                        };
-                        self.scan.deferred_bodies.push(DeferredBody {
-                            body: value.clone(),
-                            seed: self.scan.bound_so_far.body_seed(),
-                            trust,
-                            attached_inherited,
-                            attached_on_entry: self.attached_before_here().cloned().collect(),
-                        });
-                        if uncertain_callee {
-                            self.unknown_write_in_argument();
-                        }
-                    },
-
-                    // Calls like `local()`. Its body runs eagerly at the call
-                    // site, so its environment IS the current `bound_so_far`.
-                    // Descend now, staging the names it binds as `Scanned` so the
-                    // walk has access to them. No `bound_so_far` reset: the child
-                    // sees exactly what `begin_scan()` would have seeded.
-                    // No `record_enclosing_flow()`: eager `Nested` bodies are
-                    // never scanned at walk time, so nothing would read it.
-                    //
-                    // Only `local(expr)` identifies a fresh child frame that
-                    // can inherit values. Other shapes may use a data mask or
-                    // an explicit environment, so withhold reads inside and
-                    // invalidate all values afterwards.
-                    //
-                    // Even a fresh child can write the outer frame through
-                    // `assign(..., inherits = TRUE)` or a global `source()`.
-                    // Invalidate every name it may write when leaving it.
-                    (EvalEnv::Nested, EvalTiming::Eager) => {
-                        let outer = self.scan.bound_so_far.snapshot();
-                        self.scan.write_summaries.push(NameSet::default());
-
-                        let range = value.syntax().text_trimmed_range();
-                        let watermark = self.scan.deferred_bodies.len();
-                        self.scan.open_scopes.push(OpenScope {
-                            kind: ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Eager),
-                            bindings: BindingSites::new(),
-                        });
-                        self.scan_with_trust(body_trust, |this| {
-                            this.scan_expression(&value);
-
-                            // Drain deferred bodies before popping this frame
-                            // so their bindings belong to it, not its parent.
-                            this.scan_deferred_bodies(watermark);
-                        });
-
-                        if let Some(scope) = self.scan.open_scopes.pop() {
-                            self.scan
-                                .body_scans
-                                .insert(range, BodyScan::Scanned(scope.bindings));
-                        }
-
-                        self.leave_region(outer);
-                        if !sole {
-                            self.unknown_write();
-                        }
-                    },
-
-                    // Calls like `reactive()`. Its body runs at an unknown
-                    // later time, so it's a child scope scanned when the walk
-                    // enters it. Record the names it inherits for its callee
-                    // resolution, same as a function body.
-                    (EvalEnv::Nested, EvalTiming::Lazy) => {
-                        self.record_enclosing_flow(value.syntax().text_trimmed_range());
-                        if uncertain_callee {
-                            self.unknown_write_in_argument();
-                        }
-                    },
-                },
-            }
-
-            self.scan.trust = outer_trust;
+            self.scan_with_trust(argument_trust(&value), |this| {
+                this.scan_argument(
+                    &value,
+                    arg_effects[i].as_ref(),
+                    body_trust,
+                    sole,
+                    uncertain_callee,
+                )
+            });
         }
 
         // Hand the resolved argument effects to the walk (at the end to avoid a clone)
@@ -912,6 +828,138 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .entry(call.syntax().text_trimmed_range())
             .or_default()
             .arguments = Some(arg_effects);
+    }
+
+    /// Scan one argument of a call with argument effects, as
+    /// `scan_call_arguments()` describes. `body_trust` applies to an eager
+    /// body, and `sole` says whether the call identifies that body's frame.
+    fn scan_argument(
+        &mut self,
+        value: &AnyRExpression,
+        effect: Option<&ResolvedArgumentEffect>,
+        body_trust: ValueTrust,
+        sole: bool,
+        uncertain_callee: bool,
+    ) {
+        match effect {
+            None => self.scan_with_trust(ValueTrust::OPERAND, |this| this.scan_expression(value)),
+            // Quoted argument: only the unquoted holes are live. Scan these,
+            // suppress the rest.
+            Some(ResolvedArgumentEffect::Quote { holes }) => {
+                self.scan_with_trust(ValueTrust::OPERAND, |this| {
+                    for hole in holes {
+                        this.scan_expression(hole);
+                    }
+                });
+                if uncertain_callee {
+                    self.veto_argument_writes(value);
+                }
+            },
+            Some(ResolvedArgumentEffect::EvalQ { env, timing }) => match (env, timing) {
+                // Calls like `evalq()`. `evalq(expr)` runs its body at
+                // the call site in the current frame, so the body
+                // continues the frame's statements. Its writes are the
+                // frame's own and outlive the call, unlike those of
+                // `local()`. NSE code is assumed not to reach past the
+                // call with `return()` or `on.exit()`.
+                //
+                // Other shapes may select another environment, so
+                // withhold reads inside and invalidate all values
+                // afterwards.
+                (EvalEnv::Current, EvalTiming::Eager) => {
+                    self.scan_with_trust(body_trust, |this| this.scan_expression(value));
+                    if !sole {
+                        self.unknown_write();
+                    }
+                },
+
+                // Calls like `on_load()`. Its body runs later and binds
+                // into the owner scope, so we queue it and scan it at the
+                // end of this scan unit, once the owner's lexical
+                // environment is fully known. See `scan_deferred_bodies()`.
+                // Withhold inherited values because names may be rebound
+                // before execution. Preserve the call site's trust limits.
+                (EvalEnv::Current, EvalTiming::Lazy) => {
+                    let attached_inherited = attach_search_path(
+                        &self.scan.attached_inherited,
+                        self.scan.attached_so_far.packages(),
+                    )
+                    .into_owned();
+                    let trust = if uncertain_callee {
+                        self.scan.trust.narrow(ValueTrust::OPERAND)
+                    } else {
+                        self.scan.trust
+                    };
+                    self.scan.deferred_bodies.push(DeferredBody {
+                        body: value.clone(),
+                        seed: self.scan.bound_so_far.body_seed(),
+                        trust,
+                        attached_inherited,
+                        attached_on_entry: self.attached_before_here().cloned().collect(),
+                    });
+                    if uncertain_callee {
+                        self.veto_argument_writes(value);
+                    }
+                },
+
+                // Calls like `local()`. Its body runs eagerly at the call
+                // site, so its environment IS the current `bound_so_far`.
+                // Descend now, staging the names it binds as `Scanned` so the
+                // walk has access to them. No `bound_so_far` reset: the child
+                // sees exactly what `begin_scan()` would have seeded.
+                // No `record_enclosing_flow()`: eager `Nested` bodies are
+                // never scanned at walk time, so nothing would read it.
+                //
+                // Only `local(expr)` identifies a fresh child frame that
+                // can inherit values. Other shapes may use a data mask or
+                // an explicit environment, so withhold reads inside and
+                // invalidate all values afterwards.
+                //
+                // Even a fresh child can write the outer frame through
+                // `assign(..., inherits = TRUE)` or a global `source()`.
+                // Invalidate every name it may write when leaving it.
+                (EvalEnv::Nested, EvalTiming::Eager) => {
+                    let outer = self.scan.bound_so_far.snapshot();
+                    self.scan.write_summaries.push(NameSet::default());
+
+                    let range = value.syntax().text_trimmed_range();
+                    let watermark = self.scan.deferred_bodies.len();
+                    self.scan.open_scopes.push(OpenScope {
+                        kind: ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Eager),
+                        bindings: BindingSites::new(),
+                    });
+                    self.scan_with_trust(body_trust, |this| {
+                        this.scan_expression(value);
+
+                        // Drain deferred bodies before popping this frame
+                        // so their bindings belong to it, not its parent.
+                        this.scan_deferred_bodies(watermark);
+                    });
+
+                    if let Some(scope) = self.scan.open_scopes.pop() {
+                        self.scan
+                            .body_scans
+                            .insert(range, BodyScan::Scanned(scope.bindings));
+                    }
+
+                    self.leave_region(outer);
+                    if !sole {
+                        self.unknown_write();
+                    }
+                },
+
+                // Calls like `reactive()`. Its body runs at an unknown
+                // later time, so it's a child scope scanned when the walk
+                // enters it. Record the names it inherits for its callee
+                // resolution, same as a function body.
+                (EvalEnv::Nested, EvalTiming::Lazy) => {
+                    self.record_enclosing_flow(value.syntax().text_trimmed_range());
+                    if uncertain_callee {
+                        self.veto_argument_writes(value);
+                    }
+                },
+            },
+        }
     }
 
     /// Flag a `library()`/`require()` attach whose package doesn't resolve.
@@ -979,10 +1027,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             return;
         }
 
-        let Ok(AnyRExpression::RIdentifier(ident)) = call.function() else {
+        let CallHead::Bare(name) = call_head(call) else {
             return;
         };
-        let name = ident.name_text();
 
         // A conditional shadow is a binding on some path but not all: present in
         // this scope's union (`scan_scope_binding_range()`) yet absent from
@@ -997,7 +1044,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let call_range = call.syntax().text_trimmed_range();
         self.diagnostics
             .push(SemanticDiagnostic::AmbiguousCalleeResolution {
-                name,
+                name: name.to_string(),
                 call_range,
                 reason: AmbiguityReason::ConditionalShadow { binding_range },
             });
@@ -1008,12 +1055,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// frame context still live (the arena `current_scope`, plus any open eager
     /// frame like a `local()` the `on_load` sits in).
     ///
-    /// A body runs when its hook fires, after the owner's code, so its
-    /// bindings don't reach the owner's statements or sibling hooks: the
-    /// owner's state is restored after each body. What the body may write
-    /// still loses its value in the restored state and is passed up to the
-    /// enclosing region, since a hook in a `local()` body fires before
-    /// `local()` returns (`on.exit()`).
+    /// A body runs when its hook fires, after the owner's code. It establishes
+    /// no definite bindings or values for the owner's statements or sibling
+    /// hooks. The owner's state is restored after each body, but any names the
+    /// body may write lose their tracked values. Those writes also reach the
+    /// enclosing region, since an `on.exit()` hook in a `local()` body fires
+    /// before `local()` returns.
     ///
     /// A body starts with the boundness of its registration site and the
     /// restrictions of the owner as they stand after all of the owner's code
@@ -1021,11 +1068,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// source(p) }); delayedAssign("x", p <- "b.R")`, forcing `x` inside the
     /// hook writes `p`, so the owner's later veto on `p` applies.
     ///
-    /// Hooks need not run in drain order: `on.exit(add = TRUE, after =
-    /// FALSE)` puts a hook first, and an `on_load()` body may register
-    /// further hooks. When several bodies are drained, each starts with the
-    /// unknown-write flag set, so no hook trusts a callee that a sibling may
-    /// rebind before it runs.
+    /// Hooks need not run in drain order. `on.exit(add = TRUE, after = FALSE)`
+    /// puts a hook first, and an `on_load()` body may register further hooks.
+    /// When a batch contains several bodies, or earlier bodies have already
+    /// been drained, each body starts with the unknown-write flag set to
+    /// account for callees a sibling may rebind.
     pub(super) fn scan_deferred_bodies(&mut self, watermark: usize) {
         // Take the queued bodies above `watermark` and scan them by value.
         // Scanning a deferred body can enqueue nested `on_load()` bodies, which
@@ -1189,6 +1236,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         &mut self,
         sourced: &SourcePath,
         source_range: TextRange,
+        destination: SourceDestination,
     ) -> Vec<SourceResolution> {
         let resolutions = match sourced.target {
             SourceTarget::File => self
@@ -1205,17 +1253,77 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         };
 
         for resolution in &resolutions {
-            self.record_source_resolution(resolution, source_range);
+            self.record_source_resolution(resolution, source_range, destination);
         }
         resolutions
     }
 
-    /// Bind contributions of a sourced file.
-    fn record_source_resolution(&mut self, resolution: &SourceResolution, source_range: TextRange) {
+    /// Where the code of a source call evaluating in `frame` runs, relative
+    /// to the frame being scanned. With an `uncertain_callee`, the call may
+    /// reach a function that sources nothing.
+    fn source_destination(&self, frame: SourceFrame, uncertain_callee: bool) -> SourceDestination {
+        let current_frame = match frame {
+            SourceFrame::Caller => true,
+            SourceFrame::Global => self.scan_scope_is_global(),
+        };
+        match (current_frame, uncertain_callee) {
+            (true, false) => SourceDestination::CurrentFrame,
+            (true, true) => SourceDestination::MaybeCurrentFrame,
+            (false, _) => SourceDestination::GlobalFromChild,
+        }
+    }
+
+    /// Apply what running a sourced file writes. Its top-level code may
+    /// modify some names and binds its exports, establishing the constants
+    /// they hold when it ends. Its closures may assign their `<<-` targets at
+    /// any later time, so these join the file's own `<<-` targets. Its
+    /// delayed writes may assign their targets at any later time in the frame
+    /// it runs in, so they veto those names there. A file with dynamic
+    /// exports may bind any name, which ends every value.
+    ///
+    /// Constants describe the frame the sourced code runs in, so they are
+    /// established only when the code certainly runs in the current frame
+    /// (see [`SourceDestination`]).
+    fn record_source_resolution(
+        &mut self,
+        resolution: &SourceResolution,
+        source_range: TextRange,
+        destination: SourceDestination,
+    ) {
+        let writes = &resolution.writes;
+        self.scan.super_targets.extend(writes.super_targets.clone());
+        // A child frame's scan doesn't track the global environment, so a
+        // delayed write landing there vetoes its target file-wide, as a `<<-`
+        // target does.
+        match destination {
+            SourceDestination::CurrentFrame | SourceDestination::MaybeCurrentFrame => {
+                self.scan.bound_so_far.veto_names(writes.vetoed.clone());
+            },
+            SourceDestination::GlobalFromChild => {
+                self.scan.super_targets.extend(writes.vetoed.clone());
+            },
+        }
+        let written = writes.modified.names().chain(writes.super_targets.names());
+        for name in written.chain(writes.vetoed.names()) {
+            self.invalidate_value(name);
+        }
+
         // Sourced names originate in another file, so they have no binding site
         // here. Anchor the overwrite range at the `source()` call instead.
         for name in &resolution.names {
-            self.record_binding(name.clone(), source_range, FlowValue::unknown());
+            let constant = match destination {
+                SourceDestination::CurrentFrame => resolution.constants.get(name),
+                SourceDestination::MaybeCurrentFrame | SourceDestination::GlobalFromChild => None,
+            };
+            let value = match constant {
+                Some(value) => FlowValue::Static(StaticValue::sourced(value.clone())),
+                None => FlowValue::unknown(),
+            };
+            self.record_binding(name.clone(), source_range, value);
+        }
+
+        if writes.has_dynamic_exports() {
+            self.unknown_write();
         }
 
         // A `source()`-forwarded `library()` attaches at this call's flow
@@ -1318,8 +1426,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// the arena `current_scope`, which always owns its bindings at scan time
     /// (the same invariant `scan_scope()` relies on).
     ///
-    /// Only plain assignments evaluate values. Other bindings pass
-    /// `FlowValue::unknown()`.
+    /// Plain assignments evaluate values, and sourced exports can supply
+    /// constants. Other bindings pass `FlowValue::unknown()`.
     fn record_binding(&mut self, name: String, range: TextRange, value: FlowValue) {
         self.write_value(name.clone(), value);
 
@@ -1332,22 +1440,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.scan.bound_anywhere[self.current_scope].add(name, range);
     }
 
-    // Every write the scan records goes through `write_value()`,
-    // `invalidate_value()`, `stale_values()` or `unknown_write()`. Each acts
-    // through up to three operations:
+    // Writes replace or invalidate the current value and join the innermost
+    // region's write summary. `leave_region()` uses that summary to invalidate
+    // values after restoring the outer state. Unknown writes affect all names.
     //
-    // - Invalidate now: the names lose their old value at this point. A plain
-    //   assignment in a trusted region gives its name the new value; every
-    //   other write leaves no value, for every name if the write is unknown.
-    // - Pass up: the names join the innermost region's write summary
-    //   (`ScanState::write_summaries`), which `leave_region()` invalidates in
-    //   the state restored after the region.
-    // - Veto: inside a call argument or a default argument
-    //   (`ValueTrust::veto`), the write may run later than the scan sees it,
-    //   so the names never hold a value again in this frame.
-    //
-    // Every write also marks its names as possibly bound, which makes a bare
-    // call through them an uncertain callee (see `callee_may_be_rebound()`).
+    // In call arguments and defaults (`ValueTrust::veto`), a write may run
+    // after later assignments, so its targets cannot regain a tracked value
+    // in this frame. Writes also mark names as possibly bound, which affects
+    // callee lookup (see `callee_may_be_rebound()`).
 
     /// Bind `name`, withholding its value if the region cannot establish
     /// values, the name is vetoed, or the name is an undecoded spelling.
@@ -1365,7 +1465,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.scan.bound_so_far.write(name, value);
     }
 
-    /// Withhold `name`'s value without changing its boundness. Used for
+    /// Invalidate `name`'s value without making it definitely bound. Used for
     /// element writes (`x[1] <- v`) and writes whose frame is not tracked
     /// separately (`x <<- v`).
     fn invalidate_value(&mut self, name: &str) {
@@ -1377,6 +1477,18 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.scan.bound_so_far.invalidate(name);
     }
 
+    /// Invalidate the values of `names`, each as `invalidate_value()` does,
+    /// or make an unknown write when they cover every name.
+    fn invalidate_writes(&mut self, names: &NameSet) {
+        if names.is_all() {
+            self.unknown_write();
+            return;
+        }
+        for name in names.names() {
+            self.invalidate_value(name);
+        }
+    }
+
     /// Invalidate every value and mark any callee as possibly rebound when
     /// the written names are unknown. Propagate the write to the enclosing
     /// region and veto all names if the current trust requires it.
@@ -1386,10 +1498,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     /// Invalidate every value for a write that may change values but binds
-    /// only names the scan has recorded, such as a resolved `source()`.
-    /// Unlike `unknown_write()`, callee lookup stays trusted. Propagate the
-    /// write to the enclosing region and veto all names if the current trust
-    /// requires it.
+    /// only names the scan has recorded, such as leaving a region whose
+    /// unknown write already set the flag. Unlike `unknown_write()`, this
+    /// adds no callee uncertainty. Propagate the write to the enclosing region
+    /// and veto all names if the current trust requires it.
     fn stale_values(&mut self) {
         if let Some(summary) = self.scan.write_summaries.last_mut() {
             summary.insert_all();
@@ -1400,10 +1512,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.scan.bound_so_far.invalidate_all();
     }
 
-    /// Veto all names for the rest of the frame because an argument may
-    /// perform this unknown write after later assignments.
-    fn unknown_write_in_argument(&mut self) {
-        self.scan_with_trust(ValueTrust::OPERAND, |this| this.unknown_write());
+    /// The argument may run after later assignments, so its possible writes
+    /// veto those names rather than only invalidating their current values.
+    fn veto_argument_writes(&mut self, value: &AnyRExpression) {
+        self.scan_with_trust(ValueTrust::OPERAND, |this| {
+            this.invalidate_writes(&frame_writes(value))
+        });
     }
 
     /// Pass the write of `name` up and veto it if required. The caller
@@ -1507,6 +1621,37 @@ pub(super) struct CallResolution {
     pub(super) attach: Option<String>,
     pub(super) source: Vec<SourcedFile>,
     pub(super) assign: Vec<AssignBinding>,
+}
+
+/// Where the code of a resolved source call runs, relative to the frame being
+/// scanned.
+#[derive(Clone, Copy)]
+enum SourceDestination {
+    /// The scanned frame: `source(local = TRUE)`, or a global `source()`
+    /// evaluated at the top level of the file. The exports hold the constants
+    /// the sourced file reports.
+    CurrentFrame,
+    /// The scanned frame, through an uncertain callee (see
+    /// `callee_may_be_rebound()`), as in `if (k) source <- identity;
+    /// source("set.R")`. The call may source nothing, so the exports are
+    /// bound without values.
+    MaybeCurrentFrame,
+    /// The global environment, from a function body or a `local()` body. The
+    /// exports are bound without values, as the walk binds them in the
+    /// current scope.
+    GlobalFromChild,
+}
+
+/// The file scan unit's state where the file ends (see `scan_file()`).
+#[derive(Default)]
+pub(super) struct FileExit {
+    /// The names the file's top-level code may write, or every name.
+    pub(super) writes: NameSet,
+    /// The names bound on every path that hold a value static evaluation
+    /// found exactly, with that value.
+    pub(super) values: Vec<(String, StaticValue)>,
+    /// The names a delayed write may assign after the file ends.
+    pub(super) vetoed: NameSet,
 }
 
 /// A single file a `source()` call brings in: its statically-extracted path and
@@ -1644,8 +1789,8 @@ impl FlowAttaches {
 /// leaving a region.
 #[derive(Clone, Default)]
 pub(super) struct FlowState {
-    /// Names bound or written on some path reaching the current point. A
-    /// name without an entry is unbound.
+    /// Names bound or written on some path reaching the current point.
+    /// An absent name may still be bound if `unknown_write` is set.
     names: FxHashMap<String, Boundness>,
     /// What definitely bound names hold, for those whose value is more than
     /// [`FlowValue::unknown()`]. A definitely bound name without an entry
@@ -1710,6 +1855,10 @@ impl FlowState {
         self.vetoed.contains(name)
     }
 
+    fn vetoed(&self) -> &NameSet {
+        &self.vetoed
+    }
+
     /// What `name` holds, for a name bound on every path (see
     /// [`ScopeContext::static_value()`]).
     fn static_value(&self, name: &str) -> Option<Result<&StaticValue, &Lookups>> {
@@ -1721,6 +1870,15 @@ impl FlowState {
             Some(FlowValue::Dynamic(lookups)) => Some(Err(lookups)),
             None => Some(Err(Lookups::empty())),
         }
+    }
+
+    /// The names bound on every path that hold a value static evaluation
+    /// found exactly, with that value.
+    fn static_values(&self) -> impl Iterator<Item = (String, StaticValue)> + '_ {
+        self.values.iter().filter_map(|(name, value)| match value {
+            FlowValue::Static(value) => Some((name.clone(), value.clone())),
+            FlowValue::Dynamic(_) => None,
+        })
     }
 
     fn snapshot(&self) -> FlowState {
@@ -1735,9 +1893,8 @@ impl FlowState {
         }
     }
 
-    /// Add the restrictions of `owner`, the state of the frame a hook runs
-    /// in, without its bindings or values: its possibly bound names, vetoes
-    /// and unknown-write flag.
+    /// Inherit the owner's vetoes and unknown-write flag, and mark its names
+    /// as possibly bound. Do not copy its values or definite boundness.
     fn inherit_restrictions(&mut self, owner: &FlowState) {
         for name in owner.names.keys() {
             self.mark_maybe_bound(name);
@@ -1845,6 +2002,10 @@ impl FlowState {
         self.vetoed.insert_all();
     }
 
+    fn veto_names(&mut self, names: NameSet) {
+        self.vetoed.extend(names);
+    }
+
     fn set_unknown_write(&mut self) {
         self.unknown_write = true;
     }
@@ -1914,9 +2075,10 @@ pub(super) struct ValueTrust {
     /// A bare callee resolves once, in the frame and at the point the scan
     /// sees. Where code may run again after a later rebinding (a loop body,
     /// a default forced after the body rebinds the name) or in an environment
-    /// the scan can't identify, every bare callee is uncertain (see
-    /// `callee_may_be_rebound()`): in `for (i in 1:2) { quote(p <- "b.R");
-    /// quote <- identity }`, the second iteration writes `p`.
+    /// the scan can't identify, bare callees resolved through imports are
+    /// uncertain (see `callee_may_be_rebound()`). In
+    /// `for (i in 1:2) { quote(p <- "b.R"); quote <- identity }`, the second
+    /// iteration writes `p`.
     fixed_callees: bool,
 }
 
@@ -1977,48 +2139,6 @@ impl ValueTrust {
             veto: self.veto || inner.veto,
             fixed_callees: self.fixed_callees && inner.fixed_callees,
         }
-    }
-}
-
-/// Some names, or every name. Holds what a write may bind when the scan can
-/// name only some of its targets, or none: the possible writes of a region
-/// (`ScanState::write_summaries`), vetoed names (`FlowState::vetoed`) and
-/// file-wide `<<-` targets (`ScanState::super_targets`).
-///
-/// The names stay recorded after `insert_all()`, because callers act on
-/// each named write even when every name is covered.
-#[derive(Clone, Default)]
-pub(super) struct NameSet {
-    names: FxHashSet<String>,
-    all: bool,
-}
-
-impl NameSet {
-    pub(super) fn insert(&mut self, name: &str) {
-        if !self.names.contains(name) {
-            self.names.insert(name.to_string());
-        }
-    }
-
-    pub(super) fn insert_all(&mut self) {
-        self.all = true;
-    }
-
-    fn contains(&self, name: &str) -> bool {
-        self.all || self.names.contains(name)
-    }
-
-    fn extend(&mut self, other: NameSet) {
-        self.names.extend(other.names);
-        self.all |= other.all;
-    }
-
-    fn is_all(&self) -> bool {
-        self.all
-    }
-
-    fn names(&self) -> impl Iterator<Item = &str> {
-        self.names.iter().map(String::as_str)
     }
 }
 

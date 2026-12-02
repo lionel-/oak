@@ -20,7 +20,7 @@
 //!   reached yet. That ancestor lookup is what the walk records as an enclosing
 //!   snapshot.
 //!
-//! So there are two flow states, on purpose. The scan's flow state tracks
+//! The two passes therefore need different flow states. The scan tracks
 //! eager bindings and is allowed to stay coarse: at an `if` join it only keeps
 //! the names consistently bound on every path. It also tracks the exact value
 //! a binding holds when static evaluation finds one, so effects such as
@@ -30,6 +30,7 @@
 //! the use-def map, where conditionality is recorded as `may_be_unbound`.
 
 use std::iter;
+use std::ops::Deref;
 use std::sync::Arc;
 
 use aether_syntax::AnyRExpression;
@@ -38,14 +39,22 @@ use aether_syntax::AnyRSelector;
 use aether_syntax::AnyRValue;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
+use aether_syntax::RFunctionDefinition;
 use aether_syntax::RIdentifier;
+use aether_syntax::RNamespaceExpression;
 use aether_syntax::RRoot;
+use aether_syntax::RStringValue;
 use aether_syntax::RSyntaxKind;
 use aether_syntax::RSyntaxNode;
 use biome_rowan::AstNode;
 use biome_rowan::AstSeparatedList;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+use biome_rowan::TokenText;
+use biome_rowan::WalkEvent;
+use effects::is_misplaced;
+use effects::writer_argument;
+use effects::writes_names;
 use oak_core::string::decode_string;
 use oak_core::syntax_ext::RIdentifierExt;
 use oak_index_vec::Idx;
@@ -56,14 +65,20 @@ use scan::BindingSites;
 use scan::BodyScan;
 use scan::CallResolution;
 use scan::DeferredBody;
+use scan::FileExit;
 use scan::FlowAttaches;
 use scan::FlowState;
-use scan::NameSet;
 use scan::OpenScope;
 use scan::ValueTrust;
 use smallvec::SmallVec;
 
+use crate::effects::lookup;
+use crate::effects::lookup_any;
+use crate::effects::EnclosingWrite;
+use crate::effects::FunctionHandlers;
+use crate::name_set::NameSet;
 use crate::resolver::ImportsResolver;
+use crate::resolver::SourcedWrites;
 use crate::semantic_index::BindingTimelineBuilder;
 use crate::semantic_index::CalleeDependency;
 use crate::semantic_index::Definition;
@@ -82,7 +97,9 @@ use crate::semantic_index::SymbolId;
 use crate::semantic_index::SymbolTableBuilder;
 use crate::semantic_index::Use;
 use crate::semantic_index::UseId;
+use crate::use_def_map::Bindings;
 use crate::use_def_map::UseDefMapBuilder;
+use crate::value::Value;
 
 mod effects;
 mod scan;
@@ -103,10 +120,7 @@ pub fn build_index(root: &RRoot, resolver: impl ImportsResolver) -> SemanticInde
 
     let mut builder = SemanticIndexBuilder::new(range, resolver);
     builder.scan.super_targets = super_assignment_targets(root.syntax());
-    builder.begin_scan();
-    builder.scan_statement_list(&root.statements());
-    builder.scan_deferred_bodies(0);
-    builder.end_scan();
+    builder.scan_file(&root.statements());
     builder.walk_statement_list(&root.statements());
     builder.finish()
 }
@@ -167,10 +181,20 @@ struct ScanState {
     // the outer state, `leave_region()` invalidates the names the region may
     // have overwritten.
     write_summaries: Vec<NameSet>,
-    // A closure can execute `<<-` before a read even if defined later in the
-    // file. Collect its targets before scanning and withhold their values
-    // file-wide.
+    // Lazy bodies can run after closures defined later in the file. Collect
+    // the names code may bind in an enclosing frame (`<<-` targets,
+    // `assign(inherits = TRUE)` names) before scanning and withhold their
+    // values file-wide. Targets from sourced files apply from the `source()`
+    // call onward.
     super_targets: NameSet,
+    // What the file's top-level scan leaves, for a file sourcing this one.
+    file_exit: FileExit,
+    // A source path or assigned name was computed through import lookups,
+    // as in `nm <- c("q"); assign(nm, v)`. A sourcing file may resolve `c()`
+    // differently and make the write hit another name, so `scan_file()`
+    // reports an unknown write. Only writes in the file's own scan unit
+    // count: function bodies are scanned after `file_exit` is saved.
+    import_dependent_write: bool,
     // An unknown write after a lazy body's definition may run before the
     // body does. `begin_scan()` inherits this flag from every ancestor's
     // completed scan, not just from the definition-site snapshot.
@@ -300,6 +324,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 trust: ValueTrust::FULL,
                 write_summaries: Vec::new(),
                 super_targets: NameSet::default(),
+                file_exit: FileExit::default(),
+                import_dependent_write: false,
                 unknown_write_frames: FxHashSet::default(),
                 body_scans: FxHashMap::default(),
                 attached_so_far: FlowAttaches::default(),
@@ -427,13 +453,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     fn finish(mut self) -> SemanticIndex {
         self.scopes[ScopeId::from(0)].descendants.end = self.scopes.next_id();
 
-        let symbol_tables = self
-            .walk
-            .symbol_tables
-            .into_iter()
-            .map(|b| Arc::new(b.build()))
-            .collect();
-
         // Add `on.exit()`/`on_load()` assignments to exports only after eager
         // uses and snapshots are complete, since these contexts are not live
         // during initial execution.
@@ -441,6 +460,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let file_final_bindings = self.walk.use_def_maps[ScopeId::from(0)]
             .final_bindings()
             .clone();
+        let (sourced_writes, export_values) = self.sourced_report(&file_final_bindings);
+
+        let symbol_tables = self
+            .walk
+            .symbol_tables
+            .into_iter()
+            .map(|b| Arc::new(b.build()))
+            .collect();
 
         let use_def_maps: IndexVec<ScopeId, _> = self
             .walk
@@ -470,8 +497,54 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.walk.namespace_accesses,
             self.diagnostics,
             file_final_bindings,
+            sourced_writes,
+            export_values,
             self.walk.bindings_at_sources,
         )
+    }
+
+    /// Report non-exported writes, closure `<<-` targets, delayed writes and
+    /// exported constants to files that source this one.
+    ///
+    /// A constant is a value static evaluation established in flow order,
+    /// without import lookups, for a name every path leaves bound. A file
+    /// with dynamic exports reports none, since its unknown writes may rebind
+    /// any name. A `<<-` target or vetoed name has none, since a closure or a
+    /// forced promise may reassign it after the file ends.
+    fn sourced_report(
+        &mut self,
+        final_bindings: &IndexVec<SymbolId, Bindings>,
+    ) -> (SourcedWrites, FxHashMap<String, Value>) {
+        let FileExit {
+            writes: mut modified,
+            values,
+            vetoed,
+        } = std::mem::take(&mut self.scan.file_exit);
+        let symbols = &self.walk.symbol_tables[ScopeId::from(0)];
+        let final_binding = |name: &str| symbols.id(name).and_then(|id| final_bindings.get(id));
+
+        modified.retain(|name| {
+            final_binding(name).is_none_or(|bindings| bindings.definitions().is_empty())
+        });
+        let writes = SourcedWrites {
+            modified,
+            super_targets: std::mem::take(&mut self.scan.super_targets),
+            vetoed,
+        };
+        if writes.has_dynamic_exports() {
+            return (writes, FxHashMap::default());
+        }
+
+        let export_values = values
+            .into_iter()
+            .filter(|(name, _)| {
+                !writes.super_targets.contains(name) &&
+                    !writes.vetoed.contains(name) &&
+                    final_binding(name).is_some_and(|bindings| !bindings.may_be_unbound())
+            })
+            .filter_map(|(name, value)| Some((name, value.into_lookup_free_value()?)))
+            .collect();
+        (writes, export_values)
     }
 }
 
@@ -546,14 +619,19 @@ fn assignment_root(target: &AnyRExpression) -> Option<String> {
     }
 }
 
-/// Collect file-wide value vetoes for `<<-` and `->>`, in operator form or
-/// as a direct call to `` `<<-` ``, reducing complex targets to their roots
-/// (`x` in `x$a <<- v`). If a target has no root or cannot be decoded, veto
-/// every name (see [`assignment_root()`]).
+/// Collect file-wide value vetoes for the names code may bind in an
+/// enclosing frame: `<<-` and `->>`, in operator form or as a direct call
+/// to `` `<<-` `` in any spelling [`call_head()`] merges, and assign calls
+/// that search enclosing frames, such as `assign("p", v, inherits = TRUE)`.
+///
+/// Complex targets reduce to their roots (`x` in `x$a <<- v`). If a target
+/// has no root or cannot be decoded, veto every name (see
+/// [`assignment_root()`]). So does a call whose callee's spelling can't be
+/// decoded, since it may be any of these writers.
 fn super_assignment_targets(root: &RSyntaxNode) -> NameSet {
     let mut targets = NameSet::default();
     for node in root.descendants() {
-        let target = if let Some(bin) = RBinaryExpression::cast_ref(&node) {
+        if let Some(bin) = RBinaryExpression::cast_ref(&node) {
             if !is_super_assignment(&bin) {
                 continue;
             }
@@ -562,43 +640,155 @@ fn super_assignment_targets(root: &RSyntaxNode) -> NameSet {
             } else {
                 bin.left()
             };
-            target.ok()
+            insert_target_root(&mut targets, target.ok().as_ref());
         } else if let Some(call) = RCall::cast_ref(&node) {
-            if assignment_call_operator(&call) != Some(AssignmentOperator::Super) {
-                continue;
-            }
-            first_argument(&call)
-        } else {
-            continue;
-        };
-        match target.as_ref().and_then(assignment_root) {
-            Some(name) => targets.insert(&name),
-            None => targets.insert_all(),
+            insert_call_super_targets(&mut targets, &call);
         }
     }
     targets
 }
 
-/// The assignment operator `call` calls directly, by name, string or
-/// namespace, as in `` `<<-`(x, v) ``, which R evaluates as `x <<- v`.
-/// Return `None` for any other callee.
-fn assignment_call_operator(call: &RCall) -> Option<AssignmentOperator> {
-    match call.function().ok()? {
-        AnyRExpression::RIdentifier(ident) => AssignmentOperator::from_identifier(&ident),
-        AnyRExpression::AnyRValue(AnyRValue::RStringValue(s)) => {
-            AssignmentOperator::from_name(&decode_string(s.value().ok()?.text_trimmed())?)
+/// Add the names `call` may bind in an enclosing frame to `targets`. A
+/// bare callee counts the assign handlers of every package that registers
+/// its name, since this prepass runs before any callee is resolved.
+fn insert_call_super_targets(targets: &mut NameSet, call: &RCall) {
+    let head = call_head(call);
+    match &head {
+        CallHead::Undecodable => targets.insert_all(),
+        CallHead::Dynamic => {},
+        _ if head.assignment_operator() == Some(AssignmentOperator::Super) => {
+            insert_target_root(targets, first_argument(call).as_ref());
         },
-        AnyRExpression::RNamespaceExpression(ns_expr) => match ns_expr.right().ok()? {
-            AnyRSelector::RIdentifier(ident) => AssignmentOperator::from_identifier(&ident),
-            AnyRSelector::RStringValue(s) => {
-                AssignmentOperator::from_name(&s.inner_string_text().ok()?)
-            },
-            AnyRSelector::RDots(_) |
-            AnyRSelector::RDotDotI(_) |
-            AnyRSelector::RBogusSelector(_) => None,
+        CallHead::Bare(function) => {
+            for handlers in lookup_any(function) {
+                insert_enclosing_write(targets, handlers, call);
+            }
         },
-        _ => None,
+        CallHead::Qualified { package, function } => {
+            if let Some(handlers) = lookup(package, function) {
+                insert_enclosing_write(targets, handlers, call);
+            }
+        },
     }
+}
+
+fn insert_target_root(targets: &mut NameSet, target: Option<&AnyRExpression>) {
+    match target.and_then(assignment_root) {
+        Some(name) => targets.insert(&name),
+        None => targets.insert_all(),
+    }
+}
+
+fn insert_enclosing_write(targets: &mut NameSet, handlers: &FunctionHandlers, call: &RCall) {
+    let Some(assign) = handlers.effects.assign else {
+        return;
+    };
+    match assign.enclosing_write(call) {
+        EnclosingWrite::None => {},
+        EnclosingWrite::Name(name) => targets.insert(&name),
+        EnclosingWrite::Unknown => targets.insert_all(),
+    }
+}
+
+/// The names evaluating `expr` in a frame may bind there, read from its
+/// syntax alone: the roots of its assignment targets, including those of
+/// direct calls to assignment operators and of binding operators such as
+/// `%<>%`), loop variables and literal targets of annotated writers. A
+/// write without a known target covers every name.
+/// Function bodies run in frames of their own and are skipped.
+fn frame_writes(expr: &AnyRExpression) -> NameSet {
+    let mut writes = NameSet::default();
+    let mut preorder = expr.syntax().preorder();
+    while let Some(event) = preorder.next() {
+        let WalkEvent::Enter(node) = event else {
+            continue;
+        };
+        if RFunctionDefinition::can_cast(node.kind()) {
+            preorder.skip_subtree();
+        } else if let Some(stmt) = aether_syntax::RForStatement::cast_ref(&node) {
+            match stmt.variable().ok().as_ref().and_then(for_variable_name) {
+                Some(name) => writes.insert(&name),
+                None => writes.insert_all(),
+            }
+        } else if let Some(bin) = RBinaryExpression::cast_ref(&node) {
+            insert_operator_writes(&mut writes, &bin);
+        } else if let Some(call) = RCall::cast_ref(&node) {
+            insert_call_writes(&mut writes, &call);
+        }
+    }
+    writes
+}
+
+fn insert_operator_writes(writes: &mut NameSet, bin: &RBinaryExpression) {
+    if is_assignment(bin) {
+        let target = if is_right_assignment(bin) {
+            bin.right()
+        } else {
+            bin.left()
+        };
+        insert_target_root(writes, target.ok().as_ref());
+        return;
+    }
+    let Ok(op) = bin.operator() else {
+        return;
+    };
+    let binds = matches!(op.kind(), RSyntaxKind::SPECIAL | RSyntaxKind::WALRUS) &&
+        lookup_any(op.text_trimmed()).any(|handlers| handlers.effects.assign.is_some());
+    if binds {
+        insert_target_root(writes, bin.left().ok().as_ref());
+    }
+}
+
+fn insert_call_writes(writes: &mut NameSet, call: &RCall) {
+    let head = call_head(call);
+    if head.assignment_operator().is_some() {
+        insert_target_root(writes, first_argument(call).as_ref());
+        return;
+    }
+    let mut handler_write = |handlers: &FunctionHandlers| {
+        if handlers.effects.source.is_some() {
+            writes.insert_all();
+        } else if let Some(assign) = handlers.effects.assign {
+            match (!is_misplaced(call, &handlers.effects))
+                .then(|| assign.literal_target(call))
+                .flatten()
+            {
+                Some(name) => writes.insert(&name),
+                None => writes.insert_all(),
+            }
+        }
+    };
+    match &head {
+        CallHead::Bare(name) => lookup_any(name)
+            .chain(crate::effects::source_dir_idiom(name))
+            .for_each(&mut handler_write),
+        CallHead::Qualified { package, function } => lookup(package, function)
+            .into_iter()
+            .for_each(&mut handler_write),
+        CallHead::Undecodable => writes.insert_all(),
+        CallHead::Dynamic => {},
+    }
+    if head.is_base_qualified("eval") ||
+        matches!(&head, CallHead::Bare(name) if &**name == "eval") ||
+        writer_argument(call, |head| match head {
+            CallHead::Bare(name) => lookup_any(&name).any(writes_names),
+            CallHead::Qualified { package, function } => {
+                lookup(&package, &function).is_some_and(writes_names)
+            },
+            CallHead::Undecodable => true,
+            CallHead::Dynamic => false,
+        })
+    {
+        writes.insert_all();
+    }
+}
+
+/// Recognize an assignment operator used as a callee, in any spelling
+/// [`call_head()`] merges. For example, R evaluates `` `<<-`(x, v) `` as
+/// `x <<- v`. Return `None` for any other callee, including one whose
+/// spelling can't be decoded.
+fn assignment_call_operator(call: &RCall) -> Option<AssignmentOperator> {
+    call_head(call).assignment_operator()
 }
 
 /// An assignment operator called directly as a function.
@@ -617,18 +807,6 @@ impl AssignmentOperator {
             "<<-" => Some(AssignmentOperator::Super),
             _ => None,
         }
-    }
-
-    /// Match the identifier's text without the backticks that quote it, as
-    /// [`RIdentifierExt::name_text()`] does, without allocating.
-    fn from_identifier(ident: &RIdentifier) -> Option<AssignmentOperator> {
-        let token = ident.name_token().ok()?;
-        let text = token.text_trimmed();
-        let name = text
-            .strip_prefix('`')
-            .and_then(|text| text.strip_suffix('`'))
-            .unwrap_or(text);
-        AssignmentOperator::from_name(name)
     }
 }
 
@@ -649,6 +827,157 @@ fn strip_parentheses(mut expr: AnyRExpression) -> AnyRExpression {
         expr = body;
     }
     expr
+}
+
+/// Whether `expr` is a string literal, possibly in parentheses.
+pub(super) fn is_string_literal(expr: &AnyRExpression) -> bool {
+    matches!(
+        strip_parentheses(expr.clone()),
+        AnyRExpression::AnyRValue(AnyRValue::RStringValue(_))
+    )
+}
+
+/// How a call names its callee, or an expression names a function (see
+/// [`function_head()`]), with the spellings R treats alike merged. R calls
+/// the function a string in call position names, and the function a
+/// parenthesized name evaluates to, so `"assign"("p", v)`,
+/// `(assign)("p", v)` and `assign("p", v)` all call `assign()`.
+pub(super) enum CallHead {
+    /// A bare name, written as an identifier or a string, possibly in
+    /// parentheses.
+    Bare(HeadName),
+    /// `pkg::name` or `pkg:::name`, possibly in parentheses.
+    Qualified {
+        package: HeadName,
+        function: HeadName,
+    },
+    /// A name whose spelling the scan can't decode, such as the escaped
+    /// backtick name `` `\x61ssign` ``. It may name any function.
+    Undecodable,
+    /// Any other callee expression, such as `f()()` or `x$f`.
+    Dynamic,
+}
+
+impl CallHead {
+    fn assignment_operator(&self) -> Option<AssignmentOperator> {
+        match self {
+            CallHead::Bare(function) | CallHead::Qualified { function, .. } => {
+                AssignmentOperator::from_name(function)
+            },
+            CallHead::Undecodable | CallHead::Dynamic => None,
+        }
+    }
+
+    /// Whether the head is `base::name` or `base:::name`.
+    pub(super) fn is_base_qualified(&self, name: &str) -> bool {
+        matches!(
+            self,
+            CallHead::Qualified { package, function } if &**package == "base" && &**function == name
+        )
+    }
+}
+
+/// A decoded callee name. It borrows the token's text when the spelling
+/// needs no decoding, so recognizing a call's head doesn't allocate.
+pub(super) enum HeadName {
+    Token(TokenText),
+    Decoded(String),
+}
+
+impl Deref for HeadName {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            HeadName::Token(text) => text,
+            HeadName::Decoded(name) => name,
+        }
+    }
+}
+
+/// What a name's spelling decodes to.
+enum Spelling {
+    Name(HeadName),
+    Undecodable,
+}
+
+pub(super) fn call_head(call: &RCall) -> CallHead {
+    match call.function() {
+        Ok(func) => function_head(func),
+        Err(_) => CallHead::Dynamic,
+    }
+}
+
+/// How `expr` names a function, read as a callee would be. For a function
+/// passed as a value, as in `lapply(files, source)`, a string is still read
+/// as the name `match.fun()` and `do.call()` look up.
+pub(super) fn function_head(expr: AnyRExpression) -> CallHead {
+    let spelling = match strip_parentheses(expr) {
+        AnyRExpression::RIdentifier(ident) => identifier_spelling(&ident),
+        AnyRExpression::AnyRValue(AnyRValue::RStringValue(s)) => string_spelling(&s),
+        AnyRExpression::RNamespaceExpression(ns_expr) => return qualified_head(&ns_expr),
+        _ => None,
+    };
+    match spelling {
+        Some(Spelling::Name(name)) => CallHead::Bare(name),
+        Some(Spelling::Undecodable) => CallHead::Undecodable,
+        None => CallHead::Dynamic,
+    }
+}
+
+fn qualified_head(ns_expr: &RNamespaceExpression) -> CallHead {
+    let package = ns_expr
+        .left()
+        .ok()
+        .and_then(|left| selector_spelling(&left));
+    let function = ns_expr
+        .right()
+        .ok()
+        .and_then(|right| selector_spelling(&right));
+    match (package, function) {
+        (Some(Spelling::Name(package)), Some(Spelling::Name(function))) => {
+            CallHead::Qualified { package, function }
+        },
+        (Some(Spelling::Undecodable), _) | (_, Some(Spelling::Undecodable)) => {
+            CallHead::Undecodable
+        },
+        _ => CallHead::Dynamic,
+    }
+}
+
+fn selector_spelling(selector: &AnyRSelector) -> Option<Spelling> {
+    match selector {
+        AnyRSelector::RIdentifier(ident) => identifier_spelling(ident),
+        AnyRSelector::RStringValue(s) => string_spelling(s),
+        AnyRSelector::RDots(_) | AnyRSelector::RDotDotI(_) | AnyRSelector::RBogusSelector(_) => {
+            None
+        },
+    }
+}
+
+/// The identifier's text without the backticks that quote it. A name with
+/// an escape is undecodable, as in [`assignment_root()`].
+fn identifier_spelling(ident: &RIdentifier) -> Option<Spelling> {
+    let text = ident.name_token().ok()?.token_text_trimmed();
+    let quoted = text.len() >= TextSize::from(2) && text.starts_with('`') && text.ends_with('`');
+    let text = if quoted {
+        let inner = TextRange::new(TextSize::from(1), text.len() - TextSize::from(1));
+        text.slice(inner)
+    } else {
+        text
+    };
+    if text.contains('\\') {
+        return Some(Spelling::Undecodable);
+    }
+    Some(Spelling::Name(HeadName::Token(text)))
+}
+
+fn string_spelling(s: &RStringValue) -> Option<Spelling> {
+    let token = s.value().ok()?;
+    Some(match decode_string(token.text_trimmed()) {
+        Some(name) => Spelling::Name(HeadName::Decoded(name)),
+        None => Spelling::Undecodable,
+    })
 }
 
 fn for_variable_name(variable: &AnyRForVariable) -> Option<String> {

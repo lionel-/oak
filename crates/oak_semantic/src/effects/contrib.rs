@@ -72,21 +72,31 @@ macro_rules! quoted {
 pub(crate) use quoted;
 
 /// Declares a source function's signature prefix, path formal, [`SourceTarget`],
-/// and no-argument default. The target defaults to [`SourceTarget::File`].
+/// no-argument default and [`SourceFrameFormal`]. The target defaults to
+/// [`SourceTarget::File`].
 ///
 /// [`SourceTarget`]: crate::effects::SourceTarget
 /// [`SourceTarget::File`]: crate::effects::SourceTarget::File
+/// [`SourceFrameFormal`]: crate::effects::SourceFrameFormal
 macro_rules! source {
-    ($func:literal, [$($formal:literal),+ $(,)?], $path:literal) => {
+    ($func:literal, [$($formal:literal),+ $(,)?], $path:literal, $frame:expr) => {
         $crate::effects::contrib::source!(
             $func,
             [$($formal),+],
             $path,
             $crate::effects::SourceTarget::File,
-            None
+            None,
+            $frame
         )
     };
-    ($func:literal, [$($formal:literal),+ $(,)?], $path:literal, $target:expr, $default:expr) => {
+    (
+        $func:literal,
+        [$($formal:literal),+ $(,)?],
+        $path:literal,
+        $target:expr,
+        $default:expr,
+        $frame:expr
+    ) => {
         $crate::effects::contrib::Entry {
             function: $func,
             handlers: $crate::effects::FunctionHandlers::with_effects($crate::effects::EffectsHandlers {
@@ -95,6 +105,7 @@ macro_rules! source {
                     path: $path,
                     target: $target,
                     default_path: $default,
+                    frame: $frame,
                 }),
                 ..$crate::effects::EffectsHandlers::EMPTY
             }),
@@ -105,8 +116,9 @@ pub(crate) use source;
 
 /// Declares an assign function and the formals needed to record its local
 /// binding: its full signature, the name and value formals, the formals that
-/// select the target environment, and those that select where the value is
-/// evaluated.
+/// select the target environment, those that select where the value is
+/// evaluated, and the formal, if any, that makes it bind in an enclosing
+/// frame.
 macro_rules! assign {
     (
         $func:literal,
@@ -114,7 +126,8 @@ macro_rules! assign {
         $name:literal,
         $value:literal,
         [$($target_env:literal),* $(,)?],
-        [$($value_env:literal),* $(,)?]
+        [$($value_env:literal),* $(,)?],
+        $inherits:expr
     ) => {
         $crate::effects::contrib::Entry {
             function: $func,
@@ -125,6 +138,7 @@ macro_rules! assign {
                     value: $value,
                     target_env: &[$($target_env),*],
                     value_env: &[$($value_env),*],
+                    inherits: $inherits,
                 }),
                 ..$crate::effects::EffectsHandlers::EMPTY
             }),

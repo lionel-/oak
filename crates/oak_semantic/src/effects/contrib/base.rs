@@ -18,6 +18,7 @@ use crate::effects::ArgumentDomains;
 use crate::effects::Domain;
 use crate::effects::EffectsHandlers;
 use crate::effects::FunctionHandlers;
+use crate::effects::SourceFrameFormal;
 use crate::semantic_index::EvalEnv::Current;
 use crate::semantic_index::EvalEnv::Nested;
 use crate::semantic_index::EvalTiming::Eager;
@@ -94,7 +95,8 @@ pub(crate) static ENTRIES: &[Entry] = &[
             "skip.echo",
             "keep.source",
         ],
-        "file"
+        "file",
+        SourceFrameFormal::Local("local")
     ),
     // base assign
     assign!(
@@ -103,7 +105,8 @@ pub(crate) static ENTRIES: &[Entry] = &[
         "x",
         "value",
         ["pos", "envir"],
-        []
+        [],
+        Some("inherits")
     ),
     assign!(
         "delayedAssign",
@@ -111,7 +114,8 @@ pub(crate) static ENTRIES: &[Entry] = &[
         "x",
         "value",
         ["assign.env"],
-        ["eval.env"]
+        ["eval.env"],
+        None
     ),
     Entry {
         function: "c",
