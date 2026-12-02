@@ -314,9 +314,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 }
 
-/// The packages seen in a scan unit: what it inherited at its definition point,
-/// then the eager linear set. Used for resolution of effect annotations within
-/// that scan unit.
+/// The search path for effect annotations: packages inherited at the unit’s
+/// definition point, followed by those still attached at the call site.
 ///
 /// The two halves only differ for a lazy body defined inside a branch that
 /// attached: the join dropped that package from `attached_so_far`, and the

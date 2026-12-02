@@ -841,7 +841,7 @@ pub enum EvalEnv {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EvalTiming {
     /// Expression that runs at the call site. Free variables resolve against
-    /// the linear state right there. E.g. `local()`, `evalq()`, `test_that()`.
+    /// the bindings visible at that point. E.g. `local()`, `evalq()`, `test_that()`.
     Eager,
     /// Expression that runs at an unknown later time, so free variables resolve
     /// against the accumulated union of enclosing definitions. E.g.
@@ -1348,8 +1348,8 @@ pub enum NamespaceAccessKind {
 /// consumers to turn into user-facing diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SemanticDiagnostic {
-    /// A callee resolution settled on the eager-linear reading even though
-    /// another reading was possible. The callee is consulted either for its
+    /// The index chose one interpretation of the call, but another binding
+    /// could change that interpretation. The callee is consulted either for its
     /// effects (NSE scope or attach) or for its static value (a nested `c()`
     /// in `source(c("a.R"))`). `call_range` points at the call we decided
     /// about, which may or may not have come out effectful or statically
@@ -1423,9 +1423,9 @@ pub enum AmbiguityReason {
     /// points at that ancestor binding.
     LazyShadow { overwrite_range: TextRange },
     /// The callee is shadowed by a *conditional* local binding in the same
-    /// scope (`if (cond) local <- identity; local({...})`). The eager linear
-    /// scan dropped the conditional binding and resolved the effect, so the
-    /// scope shape is condition-dependent. `binding_range` points at the
+    /// scope (`if (cond) local <- identity; local({...})`). The scan uses the
+    /// annotated function to build the scope. If the assignment ran, the
+    /// call uses the local binding instead. `binding_range` points at the
     /// conditional binding.
     ConditionalShadow { binding_range: TextRange },
     /// A reachable attach could change the callee and the analysis of this

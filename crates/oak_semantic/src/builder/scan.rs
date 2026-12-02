@@ -1202,7 +1202,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     /// Record which package binds a `<<-` target, for the walk's locked
-    /// check. Use the site's linear attach context: inherited attaches plus
+    /// check. Use the site's attach context: inherited attaches plus
     /// those earlier in this scan unit. Attaches in other lazy units are
     /// excluded because their execution order relative to `<<-` is unknown.
     ///
@@ -1787,7 +1787,7 @@ fn search_order<'a>(sites: &'a [AttachSite], packages: &FxHashSet<&str>) -> Vec<
     order
 }
 
-/// The scan's eager linear binding state: whether each name is bound on every
+/// The scan's binding state: whether each name is bound on every
 /// path reaching the current point of the current scan unit, and what the
 /// names bound on every path hold. Branch and loop joins intersect definite
 /// boundness, so a binding made on only some paths is definite inside its

@@ -200,9 +200,8 @@ use crate::semantic_index::UseId;
 // The consumer combines both: the local bindings and the enclosing
 // snapshot give the full picture of what `x` could be.
 //
-// For eager NSE scopes (e.g. `local()`), the snapshot is more precise: since
-// the body executes at the call site, it's a point-in-time capture reflecting
-// exactly the linear state, with no union over definitions that come later in
+// For eager NSE scopes (e.g. `local()`), the snapshot is more precise: the body
+// executes at the call site, so the snapshot excludes later definitions in
 // the enclosing scope. Each use in the body captures its own snapshot, so a use
 // after a `<<-` in the body sees the mutated binding while an earlier use does
 // not. Eager snapshots take no watcher: they never fold in a later definition
@@ -565,8 +564,7 @@ impl UseDefMapBuilder {
 
     /// Register a point-in-time enclosing snapshot for `symbol_id`. Used for
     /// eager NSE scopes like `local()`: the body runs at the call site, so the
-    /// snapshot reflects exactly the linear state, with no union over the
-    /// definitions that come later in the enclosing scope.
+    /// snapshot excludes later definitions in the enclosing scope.
     ///
     /// Unlike [`register_lazy_snapshot`](Self::register_lazy_snapshot), this
     /// takes no watcher. The clone is the whole answer. Each use in the eager
