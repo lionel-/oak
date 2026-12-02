@@ -702,6 +702,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // to report. A directory that holds no scanned R files lands
                 // here too.
                 if resolutions.is_empty() {
+                    log::trace!(
+                        "Source call at {range:?}: no indexed R file resolved for {:?}",
+                        sourced.path
+                    );
                     unresolved_source = true;
                     entries.push(SourcedFile {
                         path: sourced.path,

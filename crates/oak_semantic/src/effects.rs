@@ -937,32 +937,53 @@ impl EffectHandler for SourceAnnotation {
     type Output = SourceEffect;
 
     fn resolve(&self, call: &RCall, ctx: &mut CallContext<'_>) -> Option<SourceEffect> {
-        let bound = BoundArguments::new(call, self.formals)?;
+        let unresolved = |reason: &str| {
+            log::trace!(
+                "Source call at {:?} unresolved: {reason}",
+                call.syntax().text_trimmed_range()
+            );
+            None
+        };
+        let Some(bound) = BoundArguments::new(call, self.formals) else {
+            return unresolved("arguments do not match the source signature");
+        };
 
-        // A `local` that isn't a static logical may be an environment, and a
-        // supplied `envir` is one. The scan can't identify that environment,
-        // so the call is a dynamic source.
         let frame = match self.frame {
-            SourceFrameFormal::Local(formal) => match bound.get(formal) {
-                Some(local) if ctx.resolve_static_bool(local)? => SourceFrame::Caller,
-                _ => SourceFrame::Global,
+            SourceFrameFormal::Local(formal) => match bound
+                .get(formal)
+                .map(|local| ctx.resolve_static_bool(local))
+            {
+                Some(Some(true)) => SourceFrame::Caller,
+                Some(None) => return unresolved("local is not a known logical value"),
+                Some(Some(false)) | None => SourceFrame::Global,
             },
-            SourceFrameFormal::Envir(formal) => match bound.get(formal) {
-                Some(_) => return None,
-                None => SourceFrame::Global,
+            SourceFrameFormal::Envir(formal) if bound.get(formal).is_some() => {
+                return unresolved("explicit environment is not tracked")
             },
-            SourceFrameFormal::Global => SourceFrame::Global,
+            SourceFrameFormal::Envir(_) | SourceFrameFormal::Global => SourceFrame::Global,
         };
 
         let paths = match bound.get(self.path) {
-            // An explicit dynamic path suppresses the default.
-            Some(value) => ctx.resolve_static_character(value)?,
-            None => vec![self.default_path?.to_string()],
+            Some(value) => {
+                let Some(paths) = ctx.resolve_static_character(value) else {
+                    let range = value.syntax().text_trimmed_range();
+                    if let AnyRExpression::RIdentifier(ident) = value {
+                        log::trace!("Source path at {range:?} unresolved: no static character value for `{}`", ident.name_text());
+                    } else {
+                        log::trace!("Source path at {range:?} unresolved: expression has no static character value");
+                    }
+                    return None;
+                };
+                paths
+            },
+            None => match self.default_path {
+                Some(path) => vec![path.to_string()],
+                None => return unresolved("no path argument or default path"),
+            },
         };
 
-        // `source()` errors on a path vector unless it has exactly one element.
         if self.target == SourceTarget::File && paths.len() != 1 {
-            return None;
+            return unresolved("expected exactly one file path");
         }
 
         let paths = paths

@@ -85,6 +85,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .filter(|_| !misplaced)
             .and_then(|handler| handler.resolve(call, &mut ctx));
         let dynamic_source = handlers.source.is_some() && source.is_none();
+        if misplaced && handlers.source.is_some() {
+            log::trace!(
+                "Source call at {:?} unresolved: argument placement is uncertain",
+                call.syntax().text_trimmed_range()
+            );
+        }
         let assign = handlers
             .assign
             .filter(|_| !misplaced)
