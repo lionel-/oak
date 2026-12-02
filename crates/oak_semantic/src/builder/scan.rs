@@ -158,7 +158,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
         self.scan.file_exit = FileExit {
             writes,
-            values: self.scan.bound_so_far.static_values().collect(),
+            values: if self.scan.import_dependent_write {
+                Vec::new()
+            } else {
+                self.scan.bound_so_far.static_values().collect()
+            },
             vetoed: self.scan.bound_so_far.vetoed().clone(),
         };
         self.end_scan();
@@ -737,10 +741,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             }
         }
 
-        // Invalidate after resolving the effects and scanning arguments so
-        // `source(p)` can read the path before the sourced file may overwrite
-        // it. A file that didn't resolve may bind any name.
+        // A failed handler may still have identifiable targets (for example,
+        // a literal assign target in an explicit environment). Treat these as
+        // possible writes, without guessing which other names changed.
+        if unknown_write {
+            self.invalidate_writes(&frame_writes(&AnyRExpression::RCall(call.clone())));
+        }
         if unknown_write || unresolved_source {
+            log::trace!(
+                "Unresolved effect at {:?}: keeping bindings except for named writes",
+                call.syntax().text_trimmed_range()
+            );
             self.unknown_write();
         }
         if let Some(writes) = quoted_writes {
@@ -868,8 +879,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // call with `return()` or `on.exit()`.
                 //
                 // Other shapes may select another environment, so
-                // withhold reads inside and invalidate all values
-                // afterwards.
+                // withhold reads inside and record that the write set may be incomplete.
                 (EvalEnv::Current, EvalTiming::Eager) => {
                     self.scan_with_trust(body_trust, |this| this.scan_expression(value));
                     if !sole {
@@ -1283,7 +1293,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// any later time, so these join the file's own `<<-` targets. Its
     /// delayed writes may assign their targets at any later time in the frame
     /// it runs in, so they veto those names there. A file with dynamic
-    /// exports may bind any name, which ends every value.
+    /// exports may bind any name, without invalidating known bindings.
     ///
     /// Constants describe the frame the sourced code runs in, so they are
     /// established only when the code certainly runs in the current frame
@@ -1486,34 +1496,21 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     fn invalidate_writes(&mut self, names: &NameSet) {
         if names.is_all() {
             self.unknown_write();
-            return;
         }
         for name in names.names() {
             self.invalidate_value(name);
         }
     }
 
-    /// Invalidate every value and mark any callee as possibly rebound when
-    /// the written names are unknown. Propagate the write to the enclosing
-    /// region and veto all names if the current trust requires it.
+    /// Record incomplete write information for consumers of the file's
+    /// exports. Only named writes change lexical bindings and values.
     fn unknown_write(&mut self) {
-        self.stale_values();
-        self.scan.bound_so_far.set_unknown_write();
-    }
-
-    /// Invalidate every value for a write that may change values but binds
-    /// only names the scan has recorded, such as leaving a region whose
-    /// unknown write already set the flag. Unlike `unknown_write()`, this
-    /// adds no callee uncertainty. Propagate the write to the enclosing region
-    /// and veto all names if the current trust requires it.
-    fn stale_values(&mut self) {
         if let Some(summary) = self.scan.write_summaries.last_mut() {
             summary.insert_all();
         }
         if self.scan.trust.veto {
             self.scan.bound_so_far.veto_all();
         }
-        self.scan.bound_so_far.invalidate_all();
     }
 
     /// The argument may run after later assignments, so its possible writes
@@ -1550,7 +1547,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // The unknown-write flag, if the region set it, came back through
         // `absorb()`.
         if summary.is_all() {
-            self.stale_values();
+            self.unknown_write();
         }
         for name in summary.names() {
             self.invalidate_value(name);
@@ -1558,12 +1555,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     fn is_vetoed(&self, name: &str) -> bool {
-        self.scan.bound_so_far.is_vetoed(name) || self.scan.super_targets.contains(name)
+        self.scan.bound_so_far.is_vetoed(name) || self.scan.super_targets.explicitly_contains(name)
     }
 
     /// For a name not definitely bound here, determine whether writes may
     /// make a bare call reach a different function than imports lookup finds.
-    /// Conditional bindings, unknown writes and file-wide `<<-` targets all
+    /// Conditional bindings, unordered hooks and file-wide `<<-` targets all
     /// prevent trusting the imported function, and so does a region whose
     /// code may run again after a rebinding or in an environment the scan
     /// can't identify (see `ValueTrust::fixed_callees`).
@@ -1572,7 +1569,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         !self.scan.trust.fixed_callees ||
             state.may_be_bound(sym) ||
             state.had_unknown_write() ||
-            self.scan.super_targets.contains(sym)
+            self.scan.super_targets.explicitly_contains(sym)
     }
 }
 
@@ -1802,10 +1799,10 @@ pub(super) struct FlowState {
     /// without touching boundness.
     values: FxHashMap<String, FlowValue>,
     /// Names that hold no value for the rest of the frame, because a write
-    /// to them may run later than the scan sees it. Every name after such an
-    /// unknown write.
+    /// to them may run later than the scan sees it. Unknown targets are
+    /// recorded for export completeness, not as lexical vetoes.
     vetoed: NameSet,
-    /// An unknown write happened on some path, so any name may be bound.
+    /// Hook order is unknown, so a sibling hook may have rebound a callee.
     unknown_write: bool,
 }
 
@@ -1856,7 +1853,7 @@ impl FlowState {
     }
 
     fn is_vetoed(&self, name: &str) -> bool {
-        self.vetoed.contains(name)
+        self.vetoed.explicitly_contains(name)
     }
 
     fn vetoed(&self) -> &NameSet {
@@ -1986,10 +1983,6 @@ impl FlowState {
 
     fn invalidate(&mut self, name: &str) {
         self.values.remove(name);
-    }
-
-    fn invalidate_all(&mut self) {
-        self.values.clear();
     }
 
     fn mark_maybe_bound(&mut self, name: &str) {

@@ -35,6 +35,12 @@ impl NameSet {
         self.all || self.names.contains(name)
     }
 
+    /// Whether a write explicitly identifies this name. An unknown target
+    /// matters for export completeness, but not for lexical value tracking.
+    pub(crate) fn explicitly_contains(&self, name: &str) -> bool {
+        self.names.contains(name)
+    }
+
     pub fn extend(&mut self, other: NameSet) {
         self.names.extend(other.names);
         self.all |= other.all;

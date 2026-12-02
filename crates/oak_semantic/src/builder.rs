@@ -508,8 +508,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///
     /// A constant is a value static evaluation established in flow order,
     /// without import lookups, for a name every path leaves bound. A file
-    /// with dynamic exports reports none, since its unknown writes may rebind
-    /// any name. A `<<-` target or vetoed name has none, since a closure or a
+    /// with import-dependent write targets reports none, since a sourcing context
+    /// can select a different target. A `<<-` target or vetoed name has none, since a closure or a
     /// forced promise may reassign it after the file ends.
     fn sourced_report(
         &mut self,
@@ -531,15 +531,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             super_targets: std::mem::take(&mut self.scan.super_targets),
             vetoed,
         };
-        if writes.has_dynamic_exports() {
-            return (writes, FxHashMap::default());
-        }
 
         let export_values = values
             .into_iter()
             .filter(|(name, _)| {
-                !writes.super_targets.contains(name) &&
-                    !writes.vetoed.contains(name) &&
+                !writes.super_targets.explicitly_contains(name) &&
+                    !writes.vetoed.explicitly_contains(name) &&
                     final_binding(name).is_some_and(|bindings| !bindings.may_be_unbound())
             })
             .filter_map(|(name, value)| Some((name, value.into_lookup_free_value()?)))
@@ -625,7 +622,7 @@ fn assignment_root(target: &AnyRExpression) -> Option<String> {
 /// that search enclosing frames, such as `assign("p", v, inherits = TRUE)`.
 ///
 /// Complex targets reduce to their roots (`x` in `x$a <<- v`). If a target
-/// has no root or cannot be decoded, veto every name (see
+/// has no root or cannot be decoded, mark the write set incomplete (see
 /// [`assignment_root()`]). So does a call whose callee's spelling can't be
 /// decoded, since it may be any of these writers.
 fn super_assignment_targets(root: &RSyntaxNode) -> NameSet {

@@ -493,16 +493,15 @@ fn test_source_reads_no_constant_from_a_conditional_export() {
 }
 
 #[test]
-fn test_source_of_a_file_with_dynamic_exports_makes_callees_uncertain() {
-    // `assign(nm, f)` may rebind `c`, so static evaluation cannot determine
-    // the value of `c("a.R")`.
+fn test_source_of_a_file_with_dynamic_exports_keeps_known_callees() {
+    // Unknown writes do not introduce a lexical binding for `c`.
     let main = "source(\"set.R\")\np <- c(\"a.R\")\nsource(p)\n";
     let mut db = TestDb::new();
     let files = setup_with_candidates(&mut db, &[
         ("w/set.R", "assign(nm, f)\n"),
         ("w/main.R", main),
     ]);
-    assert_eq!(sourced_paths(&db, files[1]), ["set.R"]);
+    assert_eq!(sourced_paths(&db, files[1]), ["set.R", "a.R"]);
 
     let mut db = TestDb::new();
     let files = setup_with_candidates(&mut db, &[("w/set.R", "x <- 1\n"), ("w/main.R", main)]);
@@ -521,7 +520,7 @@ fn test_source_of_a_plain_file_keeps_callees_trusted() {
         ("w/set.R", "assign(nm, f)\n"),
         ("w/main.R", main),
     ]);
-    assert_eq!(sourced_paths(&db, files[1]), ["set.R"]);
+    assert_eq!(sourced_paths(&db, files[1]), ["set.R", "a.R"]);
 }
 
 #[test]
@@ -680,7 +679,7 @@ fn test_source_of_a_collation_ring_member_reports_unknown_writes() {
     root.set_scripts(&mut db).to(scripts.clone());
     db.workspace_roots().set_roots(&mut db).to(vec![root]);
 
-    assert_eq!(sourced_paths(&db, scripts[2]), ["R/a.R"]);
+    assert_eq!(sourced_paths(&db, scripts[2]), ["R/a.R", "x.R"]);
     assert!(members[0].sourced_writes(&db).has_dynamic_exports());
 }
 

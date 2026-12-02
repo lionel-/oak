@@ -1094,7 +1094,12 @@ impl AssignHandler for AssignAnnotation {
         let searches = bound
             .get(inherits)
             .is_some_and(|value| !matches!(value, AnyRExpression::RFalseExpression(_)));
-        if !searches {
+        if !searches &&
+            !self
+                .target_env
+                .iter()
+                .any(|formal| bound.get(formal).is_some())
+        {
             return EnclosingWrite::None;
         }
         match bound.get(self.name).and_then(literal_string) {
