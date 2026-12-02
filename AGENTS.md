@@ -26,7 +26,7 @@ Oak's repository holds the server code shared with Ark: the LSP core (`oak_lsp`)
 
 ## Static analysis principles
 
-Oak models R from source without running the program. When a call has two possible meanings, Oak indexes one and records the ambiguity. Don’t treat that choice as proof of what happens at runtime.
+These rules describe what `oak_semantic` records and what consumers may infer from it; they are not guarantees about what R does at runtime.
 
 - **Build one index in source order; report competing interpretations as ambiguity lints.** After `if (flag) local <- identity`, Oak indexes a later `local({ ... })` as a call to base `local()`. It also records an ambiguity lint pointing to the conditional assignment: if that assignment ran, the block would execute in the caller's scope instead. Oak doesn't build a second index for that possibility.
 
