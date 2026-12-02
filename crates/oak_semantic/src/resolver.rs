@@ -42,7 +42,7 @@ pub struct SourcedWrites {
     /// writes reported by files it sources. Covers all names if the scan
     /// cannot identify a write's target, as in `assign(nm, v)` with a dynamic
     /// `nm`.
-    pub modified: NameSet,
+    pub non_exported_targets: NameSet,
 
     /// Names that closures defined in the file, or in the files it sources,
     /// may assign in an enclosing frame, with `<<-` or
@@ -50,7 +50,7 @@ pub struct SourcedWrites {
     /// `source()` call returns. Covers all names if a target cannot be
     /// decoded.
     ///
-    /// Also holds the `vetoed` names of files sourced into the global
+    /// Also holds the `lazy_targets` names of files sourced into the global
     /// environment from a child frame, since their delayed writes land in
     /// a frame the child's scan doesn't track.
     pub super_targets: NameSet,
@@ -59,25 +59,25 @@ pub struct SourcedWrites {
     /// ends, in the frame the file runs in. In `delayedAssign("x", p <- v)`,
     /// forcing `x` later in that frame writes `p`. Covers all names after an
     /// unknown write in a call argument.
-    pub vetoed: NameSet,
+    pub lazy_targets: NameSet,
 }
 
 impl SourcedWrites {
     /// Writes of a file whose index can't tell what it writes.
     pub fn unknown() -> SourcedWrites {
         SourcedWrites {
-            modified: NameSet::incomplete(),
+            non_exported_targets: NameSet::incomplete(),
             super_targets: NameSet::default(),
-            vetoed: NameSet::incomplete(),
+            lazy_targets: NameSet::incomplete(),
         }
     }
 
     /// Sourcing the file may bind a name that neither its exports nor these
     /// writes list, so every value may change and any name may be bound.
     pub fn has_dynamic_exports(&self) -> bool {
-        self.modified.is_incomplete() ||
+        self.non_exported_targets.is_incomplete() ||
             self.super_targets.is_incomplete() ||
-            self.vetoed.is_incomplete()
+            self.lazy_targets.is_incomplete()
     }
 }
 

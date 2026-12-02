@@ -78,7 +78,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///
     /// Inherited bindings keep no values because they may be rebound before
     /// the body runs, and the body inherits no vetoes because it runs in its
-    /// own frame (see [`BodySeed`]). An ancestor’s unordered hooks can rebind callees
+    /// own frame (see [`InheritedBindings`]). An ancestor’s unordered hooks can rebind callees
     /// before the body runs, so it inherits their uncertainty.
     ///
     /// A function scope's parameters are not in its symbol table yet, because
@@ -164,7 +164,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             } else {
                 self.scan.bound_so_far.static_values().collect()
             },
-            vetoed: self.scan.bound_so_far.vetoed().clone(),
+            lazy_targets: self.scan.bound_so_far.lazy_targets().clone(),
         };
         self.end_scan();
     }
@@ -398,7 +398,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     /// Evaluate only assignments allowed to establish a value. Untrusted
-    /// writes and vetoed names need no value-evaluation callee lookup.
+    /// writes and lazy write targets need no value-evaluation callee lookup.
     fn evaluate_assigned_value(&mut self, name: &str, value: Option<&AnyRExpression>) -> FlowValue {
         let Some(value) = value else {
             return FlowValue::unknown();
@@ -1316,14 +1316,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // target does.
         match destination {
             SourceDestination::CurrentFrame | SourceDestination::MaybeCurrentFrame => {
-                self.scan.bound_so_far.veto_names(writes.vetoed.clone());
+                self.scan.bound_so_far.veto_names(writes.lazy_targets.clone());
             },
             SourceDestination::GlobalFromChild => {
-                self.scan.super_targets.extend(writes.vetoed.clone());
+                self.scan.super_targets.extend(writes.lazy_targets.clone());
             },
         }
-        let written = writes.modified.names().chain(writes.super_targets.names());
-        for name in written.chain(writes.vetoed.names()) {
+        let written = writes.non_exported_targets.names().chain(writes.super_targets.names());
+        for name in written.chain(writes.lazy_targets.names()) {
             self.invalidate_value(name);
         }
 
@@ -1463,13 +1463,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     // region's write summary. `leave_region()` uses that summary to invalidate
     // values after restoring the outer state. Unknown writes affect all names.
     //
-    // In call arguments and defaults (`ValueTrust::veto`), a write may run
+    // In call arguments and defaults (`ValueTrust::lazy_writes`), a write may run
     // after later assignments, so its targets cannot regain a tracked value
     // in this frame. Writes also mark names as possibly bound, which affects
     // callee lookup (see `callee_may_be_rebound()`).
 
     /// Bind `name`, withholding its value if the region cannot establish
-    /// values, the name is vetoed, or the name is an undecoded spelling.
+    /// values, the name is a lazy write target, or the name is an undecoded spelling.
     fn write_value(&mut self, name: String, value: FlowValue) {
         let undecoded = names_unknown_binding(&name);
         if undecoded {
@@ -1513,7 +1513,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if let Some(summary) = self.scan.write_summaries.last_mut() {
             summary.mark_incomplete();
         }
-        if self.scan.trust.veto {
+        if self.scan.trust.lazy_writes {
             self.scan.bound_so_far.veto_all();
         }
     }
@@ -1532,7 +1532,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if let Some(summary) = self.scan.write_summaries.last_mut() {
             summary.insert(name);
         }
-        if self.scan.trust.veto {
+        if self.scan.trust.lazy_writes {
             self.scan.bound_so_far.veto(name);
         }
     }
@@ -1657,7 +1657,7 @@ pub(super) struct FileExit {
     /// found exactly, with that value.
     pub(super) values: Vec<(String, StaticValue)>,
     /// The names a delayed write may assign after the file ends.
-    pub(super) vetoed: NameSet,
+    pub(super) lazy_targets: NameSet,
 }
 
 /// A single file a `source()` call brings in: its statically-extracted path and
@@ -1797,7 +1797,7 @@ impl FlowAttaches {
 pub(super) struct FlowState {
     /// Names bound or written on some path reaching the current point.
     /// An absent name may still be bound if `unordered_hooks` is set.
-    names: FxHashMap<String, Boundness>,
+    names: FxHashMap<String, BindingStatus>,
     /// What definitely bound names hold, for those whose value is more than
     /// [`FlowValue::unknown()`]. A definitely bound name without an entry
     /// holds an unknown value, so clearing the table forgets every value
@@ -1806,17 +1806,17 @@ pub(super) struct FlowState {
     /// Names that hold no value for the rest of the frame, because a write
     /// to them may run later than the scan sees it. Unknown targets are
     /// recorded for export completeness, not as lexical vetoes.
-    vetoed: NameSet,
+    lazy_targets: NameSet,
     /// Hook order is unknown, so a sibling hook may have rebound a callee.
     unordered_hooks: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Boundness {
+enum BindingStatus {
     /// Bound or written on some path reaching the current point.
-    Possible,
+    MaybeBound,
     /// Bound on every path reaching the current point.
-    Definite,
+    DefinitelyBound,
 }
 
 /// What a lazy body inherits from its definition point: the boundness of
@@ -1829,24 +1829,24 @@ enum Boundness {
 /// `reactive()` body runs in a frame of its own, whose local bindings those
 /// writes can't reach. A hook that runs in the defining frame gets the
 /// owner's vetoes back from `inherit_restrictions()`.
-pub(super) struct BodySeed {
-    names: FxHashMap<String, Boundness>,
+pub(super) struct InheritedBindings {
+    names: FxHashMap<String, BindingStatus>,
     unordered_hooks: bool,
 }
 
 impl FlowState {
-    fn from_seed(seed: BodySeed) -> FlowState {
+    fn from_seed(seed: InheritedBindings) -> FlowState {
         FlowState {
             names: seed.names,
             values: FxHashMap::default(),
-            vetoed: NameSet::default(),
+            lazy_targets: NameSet::default(),
             unordered_hooks: seed.unordered_hooks,
         }
     }
 
     /// Whether `name` is bound on every path reaching the current point.
     pub(super) fn is_bound(&self, name: &str) -> bool {
-        self.names.get(name) == Some(&Boundness::Definite)
+        self.names.get(name) == Some(&BindingStatus::DefinitelyBound)
     }
 
     fn may_be_bound(&self, name: &str) -> bool {
@@ -1858,11 +1858,11 @@ impl FlowState {
     }
 
     fn is_vetoed(&self, name: &str) -> bool {
-        self.vetoed.has_named_target(name)
+        self.lazy_targets.has_named_target(name)
     }
 
-    fn vetoed(&self) -> &NameSet {
-        &self.vetoed
+    fn lazy_targets(&self) -> &NameSet {
+        &self.lazy_targets
     }
 
     /// What `name` holds, for a name bound on every path (see
@@ -1892,8 +1892,8 @@ impl FlowState {
     }
 
     /// Capture what a lazy body defined at the current point inherits.
-    fn body_seed(&self) -> BodySeed {
-        BodySeed {
+    fn body_seed(&self) -> InheritedBindings {
+        InheritedBindings {
             names: self.names.clone(),
             unordered_hooks: self.unordered_hooks,
         }
@@ -1905,7 +1905,7 @@ impl FlowState {
         for name in owner.names.keys() {
             self.mark_maybe_bound(name);
         }
-        self.vetoed.extend(owner.vetoed.clone());
+        self.lazy_targets.extend(owner.lazy_targets.clone());
         self.unordered_hooks |= owner.unordered_hooks;
     }
 
@@ -1917,23 +1917,23 @@ impl FlowState {
         let FlowState {
             names: mut other_names,
             values: other_values,
-            vetoed,
+            lazy_targets,
             unordered_hooks,
         } = other;
 
         for (name, boundness) in &mut self.names {
-            if other_names.remove(name) != Some(Boundness::Definite) {
-                *boundness = Boundness::Possible;
+            if other_names.remove(name) != Some(BindingStatus::DefinitelyBound) {
+                *boundness = BindingStatus::MaybeBound;
             }
         }
         self.names.extend(
             other_names
                 .into_keys()
-                .map(|name| (name, Boundness::Possible)),
+                .map(|name| (name, BindingStatus::MaybeBound)),
         );
 
         self.merge_values(other_values);
-        self.vetoed.extend(vetoed);
+        self.lazy_targets.extend(lazy_targets);
         self.unordered_hooks |= unordered_hooks;
     }
 
@@ -1946,7 +1946,7 @@ impl FlowState {
     /// first record for each call site.
     fn merge_values(&mut self, mut other: FxHashMap<String, FlowValue>) {
         let names = &self.names;
-        let is_bound = |name: &str| names.get(name) == Some(&Boundness::Definite);
+        let is_bound = |name: &str| names.get(name) == Some(&BindingStatus::DefinitelyBound);
 
         self.values.retain(|name, value| {
             let other_value = other.remove(name);
@@ -1971,9 +1971,9 @@ impl FlowState {
     /// `inner` that this state lacks become possibly bound.
     fn absorb(&mut self, inner: FlowState) {
         for name in inner.names.into_keys() {
-            self.names.entry(name).or_insert(Boundness::Possible);
+            self.names.entry(name).or_insert(BindingStatus::MaybeBound);
         }
-        self.vetoed.extend(inner.vetoed);
+        self.lazy_targets.extend(inner.lazy_targets);
         self.unordered_hooks |= inner.unordered_hooks;
     }
 
@@ -1983,7 +1983,7 @@ impl FlowState {
         } else {
             self.values.insert(name.clone(), value);
         }
-        self.names.insert(name, Boundness::Definite);
+        self.names.insert(name, BindingStatus::DefinitelyBound);
     }
 
     fn invalidate(&mut self, name: &str) {
@@ -1992,20 +1992,20 @@ impl FlowState {
 
     fn mark_maybe_bound(&mut self, name: &str) {
         if !self.names.contains_key(name) {
-            self.names.insert(name.to_string(), Boundness::Possible);
+            self.names.insert(name.to_string(), BindingStatus::MaybeBound);
         }
     }
 
     fn veto(&mut self, name: &str) {
-        self.vetoed.insert(name);
+        self.lazy_targets.insert(name);
     }
 
     fn veto_all(&mut self) {
-        self.vetoed.mark_incomplete();
+        self.lazy_targets.mark_incomplete();
     }
 
     fn veto_names(&mut self, names: NameSet) {
-        self.vetoed.extend(names);
+        self.lazy_targets.extend(names);
     }
 
     fn mark_unordered_hooks(&mut self) {
@@ -2072,8 +2072,8 @@ pub(super) struct ValueTrust {
     reads: bool,
     writes: bool,
     /// Writes may run later than the scan sees them, so the names they write
-    /// are vetoed for the rest of the frame (see `note_write()`).
-    veto: bool,
+    /// are recorded as lazy write targets for the rest of the frame (see `note_write()`).
+    lazy_writes: bool,
     /// A bare callee resolves once, in the frame and at the point the scan
     /// sees. Where code may run again after a later rebinding (a loop body,
     /// a default forced after the body rebinds the name) or in an environment
@@ -2091,7 +2091,7 @@ impl ValueTrust {
     pub(super) const FULL: ValueTrust = ValueTrust {
         reads: true,
         writes: true,
-        veto: false,
+        lazy_writes: false,
         fixed_callees: true,
     };
 
@@ -2102,7 +2102,7 @@ impl ValueTrust {
     const OPERAND: ValueTrust = ValueTrust {
         reads: true,
         writes: false,
-        veto: true,
+        lazy_writes: true,
         fixed_callees: true,
     };
 
@@ -2120,7 +2120,7 @@ impl ValueTrust {
     const NONE: ValueTrust = ValueTrust {
         reads: false,
         writes: false,
-        veto: false,
+        lazy_writes: false,
         fixed_callees: false,
     };
 
@@ -2129,7 +2129,7 @@ impl ValueTrust {
     const DEFAULT: ValueTrust = ValueTrust {
         reads: false,
         writes: false,
-        veto: true,
+        lazy_writes: true,
         fixed_callees: false,
     };
 
@@ -2138,7 +2138,7 @@ impl ValueTrust {
         ValueTrust {
             reads: self.reads && inner.reads,
             writes: self.writes && inner.writes,
-            veto: self.veto || inner.veto,
+            lazy_writes: self.lazy_writes || inner.lazy_writes,
             fixed_callees: self.fixed_callees && inner.fixed_callees,
         }
     }
@@ -2169,7 +2169,7 @@ pub(super) enum BodyScan {
     /// A walk-time scan unit (function body, `Nested + Lazy` like `reactive()`).
     /// The walk seeds `begin_scan()` from this snapshot.
     Deferred {
-        seed: BodySeed,
+        seed: InheritedBindings,
         attached_inherited: Vec<String>,
         attached_on_entry: Vec<String>,
     },
@@ -2183,7 +2183,7 @@ pub(super) struct DeferredBody {
     pub(super) body: AnyRExpression,
     /// Call-site boundness. The drain adds the owner's final restrictions
     /// (see `scan_deferred_bodies()`).
-    pub(super) seed: BodySeed,
+    pub(super) seed: InheritedBindings,
     /// Call-site restrictions still apply to the body's own statements.
     pub(super) trust: ValueTrust,
     /// The attach search path at the call site, the body's inherited attaches.

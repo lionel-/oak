@@ -1700,7 +1700,7 @@ fn sourced_paths_with_set(
 
 fn modifying(names: &[&str]) -> SourcedWrites {
     SourcedWrites {
-        modified: names.iter().copied().collect(),
+        non_exported_targets: names.iter().copied().collect(),
         ..SourcedWrites::default()
     }
 }
@@ -1714,7 +1714,7 @@ fn super_assigning(names: &[&str]) -> SourcedWrites {
 
 fn vetoing(names: &[&str]) -> SourcedWrites {
     SourcedWrites {
-        vetoed: names.iter().copied().collect(),
+        lazy_targets: names.iter().copied().collect(),
         ..SourcedWrites::default()
     }
 }
@@ -1724,7 +1724,7 @@ fn path_value(path: &str) -> Value {
 }
 
 fn modified_names(index: &SemanticIndex) -> Vec<&str> {
-    let mut names: Vec<&str> = index.sourced_writes().modified.names().collect();
+    let mut names: Vec<&str> = index.sourced_writes().non_exported_targets.names().collect();
     names.sort();
     names
 }
@@ -1821,14 +1821,14 @@ fn test_sourced_report_dynamic_exports() {
 
 #[test]
 fn test_sourced_report_includes_sourced_files() {
-    // `set.R`'s `<<-` targets and modified names become this file's.
+    // `set.R`'s `<<-` targets and non-exported targets become this file's.
     let resolver = TestImportsResolver::with_base().with_source_report(
         "set.R",
         &["data_file"],
         SourcedWrites {
-            modified: ["p"].into_iter().collect(),
+            non_exported_targets: ["p"].into_iter().collect(),
             super_targets: ["q"].into_iter().collect(),
-            vetoed: NameSet::default(),
+            lazy_targets: NameSet::default(),
         },
         &[("data_file", path_value("x.R"))],
     );
@@ -1992,14 +1992,14 @@ fn test_value_source_vetoes_delayed_write_targets() {
 #[test]
 fn test_sourced_report_vetoed_names() {
     let index = index_with_base("delayedAssign(\"x\", p <- \"b.R\")\np <- \"a.R\"\n");
-    assert!(index.sourced_writes().vetoed.has_named_target("p"));
-    assert!(!index.sourced_writes().vetoed.has_named_target("x"));
+    assert!(index.sourced_writes().lazy_targets.has_named_target("p"));
+    assert!(!index.sourced_writes().lazy_targets.has_named_target("x"));
     assert_eq!(index.export_values().get("p"), None);
     assert!(!index.sourced_writes().has_dynamic_exports());
 
     // A delayed write in a function body runs in the function's frame.
     let index = index_with_base("f <- function() delayedAssign(\"x\", p <- \"b.R\")\n");
-    assert!(!index.sourced_writes().vetoed.has_named_target("p"));
+    assert!(!index.sourced_writes().lazy_targets.has_named_target("p"));
 }
 
 #[test]
@@ -2056,7 +2056,7 @@ fn test_value_source_establishes_exported_constants() {
         ),
         ["set.R"]
     );
-    // A vetoed name gets no value.
+    // A lazy_targets name gets no value.
     assert_eq!(
         sourced_paths_with_set(
             "ignore(data_file <- \"b.R\")\nsource(\"set.R\")\nsource(data_file)\n",
@@ -2219,7 +2219,7 @@ fn test_value_source_dir_combines_each_file_report() {
     // the first file's unknown write. A write to `p` in the third invalidates it.
     let resolver = |third: SourcedWrites| {
         let unknown_write = SourcedWrites {
-            modified: NameSet::incomplete(),
+            non_exported_targets: NameSet::incomplete(),
             ..SourcedWrites::default()
         };
         with_candidate_files(TestImportsResolver::with_base()).with_source_dir_reports(

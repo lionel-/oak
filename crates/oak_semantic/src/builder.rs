@@ -509,34 +509,34 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// A constant is a value static evaluation established in flow order,
     /// without import lookups, for a name every path leaves bound. A file
     /// with import-dependent write targets reports none, since a sourcing context
-    /// can select a different target. A `<<-` target or vetoed name has none, since a closure or a
+    /// can select a different target. A `<<-` target or lazy write target has none, since a closure or a
     /// forced promise may reassign it after the file ends.
     fn sourced_report(
         &mut self,
         final_bindings: &IndexVec<SymbolId, Bindings>,
     ) -> (SourcedWrites, FxHashMap<String, Value>) {
         let FileExit {
-            writes: mut modified,
+            writes: mut non_exported_targets,
             values,
-            vetoed,
+            lazy_targets,
         } = std::mem::take(&mut self.scan.file_exit);
         let symbols = &self.walk.symbol_tables[ScopeId::from(0)];
         let final_binding = |name: &str| symbols.id(name).and_then(|id| final_bindings.get(id));
 
-        modified.retain(|name| {
+        non_exported_targets.retain(|name| {
             final_binding(name).is_none_or(|bindings| bindings.definitions().is_empty())
         });
         let writes = SourcedWrites {
-            modified,
+            non_exported_targets,
             super_targets: std::mem::take(&mut self.scan.super_targets),
-            vetoed,
+            lazy_targets,
         };
 
         let export_values = values
             .into_iter()
             .filter(|(name, _)| {
                 !writes.super_targets.has_named_target(name) &&
-                    !writes.vetoed.has_named_target(name) &&
+                    !writes.lazy_targets.has_named_target(name) &&
                     final_binding(name).is_some_and(|bindings| !bindings.may_be_unbound())
             })
             .filter_map(|(name, value)| Some((name, value.into_lookup_free_value()?)))
