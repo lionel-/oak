@@ -1125,3 +1125,43 @@ fn test_dead_publication_retains_possible_super_targets() {
         ["p"].into_iter().collect()
     );
 }
+
+#[test]
+fn test_infix_short_circuit_evaluated_or_quoted() {
+    for op in ["&&", "||"] {
+        assert_jump_flow(&format!("{{ p <- 'b.R'; flag }} {op} flag"), &["b.R"], &[1]);
+        assert_jump_flow(&format!("flag {op} {{ p <- 'b.R'; TRUE }}"), &[], &[0, 1]);
+        assert_jump_flow(
+            &format!("flag {op} {{ p <- 'b.R'; TRUE }}; p <- 'x.R'"),
+            &["x.R"],
+            &[2],
+        );
+        assert_jump_flow(
+            &format!("flag {op} wrapper(p <- 'b.R'); p <- 'x.R'"),
+            &[],
+            &[2],
+        );
+        assert_jump_flow(
+            &format!("`{op}` <- function(x, y) y; flag {op} {{ p <- 'b.R'; TRUE }}; p <- 'x.R'"),
+            &["x.R"],
+            &[2],
+        );
+        let mut db = TestDb::new();
+        let script = format!("p <- 'a.R'; q <- 'x.R'; quote({{ p <- 'b.R'; flag }} {op} {{ q <- 'y.R'; TRUE }}); source(p); source(q)");
+        let file = setup_with_candidates(&mut db, &[("w/main.R", &script)])[0];
+        assert_eq!(sourced_paths(&db, file), ["a.R", "x.R"]);
+    }
+}
+
+#[test]
+fn test_helper_calls_caller_configure() {
+    let mut db = TestDb::new();
+    let files = setup_with_candidates(&mut db, &[
+        ("w/helper.R", "p <- 'a.R'; configure()"),
+        (
+            "w/main.R",
+            "configure <- function() p <<- 'b.R'; source('helper.R'); source(p)",
+        ),
+    ]);
+    assert_eq!(sourced_paths(&db, files[1]), ["helper.R"]);
+}

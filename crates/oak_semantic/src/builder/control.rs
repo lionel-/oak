@@ -3,6 +3,7 @@
 
 use aether_syntax::AnyRExpression;
 use aether_syntax::RForStatement;
+use aether_syntax::RSyntaxKind;
 use biome_rowan::AstNode;
 use biome_rowan::TextSize;
 
@@ -158,6 +159,21 @@ pub(super) trait LoopVisitor<Pass> {
                 return self.visit_loop(expr, stmt.condition().ok(), stmt.body().ok(), true)
             },
             RRepeatStatement(stmt) => return self.visit_loop(expr, None, stmt.body().ok(), false),
+            RBinaryExpression(bin)
+                if bin
+                    .operator()
+                    .is_ok_and(|op| matches!(op.kind(), RSyntaxKind::AND2 | RSyntaxKind::OR2)) =>
+            {
+                if let Ok(lhs) = bin.left() {
+                    self.visit(&lhs);
+                }
+                let skipped = (!self.cursor().dead).then(|| self.snapshot());
+                if let Ok(rhs) = bin.right() {
+                    self.visit(&rhs);
+                }
+                self.join_arm(skipped, bin.syntax().text_trimmed_range().end());
+                return;
+            },
             RBinaryExpression(bin) if is_assignment(bin) => Evaluation::Immediate,
             RFunctionDefinition(_) => Evaluation::Isolated,
             // Operator operands and ordinary call arguments can be promises.
