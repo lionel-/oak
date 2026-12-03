@@ -1149,7 +1149,7 @@ pub struct SemanticCall {
 /// Coverage established by flow. Lack of evidence for full coverage does not
 /// establish partial coverage; consumers represent unknown coverage separately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PathCoverage {
+pub enum PathCoverage {
     Partial,
     Full,
 }

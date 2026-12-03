@@ -485,7 +485,6 @@ fn test_only_resolved_eval_executes_returned_syntax() {
 }
 
 #[test]
-#[ignore = "source_resolution flattens per-export coverage to names"]
 fn directly_sourcing_a_conditional_export_keeps_candidate_site() {
     let mut db = TestDb::new();
     let files = setup_workspace(&mut db, &[

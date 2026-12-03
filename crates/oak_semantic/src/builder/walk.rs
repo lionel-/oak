@@ -617,7 +617,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
             let file = resolution.url;
 
-            for name in resolution.names {
+            for (name, export_coverage) in resolution.exports {
                 // Empty range: R's `source()` imports names implicitly (unlike
                 // Python's `from x import y` where `y` appears in the text).
                 // There's no text span to assign to these definitions.
@@ -632,7 +632,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         name: name.clone(),
                     },
                     name_range,
-                    coverage,
+                    export_coverage,
                 );
             }
 

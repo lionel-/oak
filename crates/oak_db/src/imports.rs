@@ -6,6 +6,7 @@ use camino::Utf8Path;
 use camino::Utf8PathBuf;
 use oak_semantic::effects;
 use oak_semantic::effects::DirWalk;
+use oak_semantic::semantic_index::PathCoverage;
 use oak_semantic::FunctionHandlers;
 use oak_semantic::ImportsResolver;
 use oak_semantic::SourceResolution;
@@ -34,8 +35,7 @@ use crate::SourceDb;
 /// Each `source("path")` call reads the target file through narrow tracked
 /// queries:
 ///
-/// - `target.exports(db)` for the names `source()` injects into the
-///   calling scope.
+/// - `target.exports(db)` for the names `source()` injects and their binding coverage.
 ///
 /// - `target.attached_packages(db)` for unconditional `library()` / `require()`
 ///   attaches in the target's eager scopes. Lazy or conditional attaches may
@@ -78,20 +78,20 @@ impl<'db> SalsaImportsResolver<'db> {
         // Sort to prevent an unrelated export from renumbering `Import`
         // definitions. `record_binding()` anchors every name at the same
         // `source()` call, so the original order has no semantic meaning.
-        let mut names: Vec<String> = self
+        let mut exports: Vec<_> = self
             .db
             .exports(file)
-            .iter()
-            .map(|(name, _)| name.to_string())
+            .names_with_boundness()
+            .map(|(name, bound)| (name.to_string(), bound.then_some(PathCoverage::Full)))
             .collect();
-        names.sort();
+        exports.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
         let writes = self.db.export_writes(file).clone();
         let constants = self.db.export_values(file).clone();
 
         SourceResolution {
             url: file.path(source_db).to_url(),
-            names,
+            exports,
             packages: self.db.attached_package_names(file),
             writes,
             constants,

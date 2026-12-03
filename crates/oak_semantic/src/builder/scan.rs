@@ -1256,7 +1256,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         destination: SourceDestination,
         coverage: Option<PathCoverage>,
     ) -> Vec<SourceResolution> {
-        let resolutions = match sourced.target {
+        let mut resolutions = match sourced.target {
             SourceTarget::File => self
                 .resolver
                 .resolve_source(&sourced.path)
@@ -1270,7 +1270,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             },
         };
 
-        for resolution in &resolutions {
+        for resolution in &mut resolutions {
             self.record_source_resolution(resolution, source_range, destination, coverage);
         }
         resolutions
@@ -1299,7 +1299,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// (see [`SourceDestination`]).
     fn record_source_resolution(
         &mut self,
-        resolution: &SourceResolution,
+        resolution: &mut SourceResolution,
         source_range: TextRange,
         destination: SourceDestination,
         coverage: Option<PathCoverage>,
@@ -1329,9 +1329,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
         // Sourced names originate in another file, so they have no binding site
         // here. Anchor the overwrite range at the `source()` call instead.
-        let site = EffectSite::from_coverage(coverage, source_range);
-        for name in &resolution.names {
-            if coverage != Some(PathCoverage::Full) {
+        // Cache caller-relative coverage so the walk uses the same decision.
+        for (name, export_coverage) in &mut resolution.exports {
+            *export_coverage = compose_source_coverage(coverage, *export_coverage);
+            if *export_coverage != Some(PathCoverage::Full) {
+                let site = EffectSite::from_coverage(*export_coverage, source_range);
                 self.invalidate_value(name);
                 self.record_binding_site(name.clone(), site);
                 continue;
@@ -1355,6 +1357,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // Keep possible eager attaches for masking checks. Only full coverage
         // puts the package on the scan's search path at this position.
         if !self.scopes[self.current_scope].kind.is_lazy() {
+            let site = EffectSite::from_coverage(coverage, source_range);
             for pkg in &resolution.packages {
                 self.scan.attached_anywhere.push((pkg.clone(), site));
                 if coverage == Some(PathCoverage::Full) {
@@ -2267,10 +2270,37 @@ enum ScanScope<'a> {
     Arena(ScopeId),
 }
 
+/// Both the call and the export must execute. Two partial coverages alone
+/// establish nothing about whether their paths overlap.
+fn compose_source_coverage(
+    call: Option<PathCoverage>,
+    export: Option<PathCoverage>,
+) -> Option<PathCoverage> {
+    match (call, export) {
+        (Some(PathCoverage::Full), other) | (other, Some(PathCoverage::Full)) => other,
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::compose_source_coverage;
     use super::FlowState;
     use super::FlowValue;
+    use super::PathCoverage;
+
+    #[test]
+    fn source_coverage_composition() {
+        let full = Some(PathCoverage::Full);
+        let partial = Some(PathCoverage::Partial);
+        for coverage in [full, partial, None] {
+            assert_eq!(compose_source_coverage(full, coverage), coverage);
+            assert_eq!(compose_source_coverage(coverage, full), coverage);
+            assert_eq!(compose_source_coverage(None, coverage), None);
+            assert_eq!(compose_source_coverage(coverage, None), None);
+        }
+        assert_eq!(compose_source_coverage(partial, partial), None);
+    }
 
     #[test]
     fn test_bind_is_bound() {

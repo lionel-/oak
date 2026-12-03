@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use oak_semantic::effects;
 use oak_semantic::effects::DirWalk;
+use oak_semantic::semantic_index::PathCoverage;
 use oak_semantic::value::Value;
 use oak_semantic::ExportWrites;
 use oak_semantic::FunctionHandlers;
@@ -178,7 +179,10 @@ pub fn source_report(
 ) -> SourceResolution {
     SourceResolution {
         url: Url::parse(&format!("file:///{path}")).unwrap(),
-        names: names.iter().map(|name| name.to_string()).collect(),
+        exports: names
+            .iter()
+            .map(|name| (name.to_string(), Some(PathCoverage::Full)))
+            .collect(),
         packages: vec![],
         writes,
         constants: constants

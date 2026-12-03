@@ -28,6 +28,7 @@ use oak_semantic::semantic_index::DefinitionId;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::EvalEnv;
 use oak_semantic::semantic_index::EvalTiming;
+use oak_semantic::semantic_index::PathCoverage;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::ScopeKind;
 use oak_semantic::semantic_index::SemanticCallKind;
@@ -77,7 +78,7 @@ fn build_test_index(source: &str, resolver: impl ImportsResolver) -> SemanticInd
 fn helper_resolution() -> SourceResolution {
     SourceResolution {
         url: Url::parse("file:///test/helpers.R").unwrap(),
-        names: vec!["helper".into()],
+        exports: vec![("helper".into(), Some(PathCoverage::Full))],
         packages: vec![],
         writes: ExportWrites::default(),
         constants: Default::default(),
@@ -3963,7 +3964,7 @@ fn test_source_resolver_packages_become_attach_calls() {
         code,
         ConstResolver(SourceResolution {
             url: Url::parse("file:///test/helpers.R").unwrap(),
-            names: vec![],
+            exports: vec![],
             packages: vec!["dplyr".into()],
             writes: ExportWrites::default(),
             constants: Default::default(),
@@ -3994,14 +3995,14 @@ fn test_source_resolver_later_shadows_earlier() {
     let mut resolutions = std::collections::HashMap::new();
     resolutions.insert("a.R".to_string(), SourceResolution {
         url: a_url.clone(),
-        names: vec!["foo".into()],
+        exports: vec![("foo".into(), Some(PathCoverage::Full))],
         packages: Vec::new(),
         writes: ExportWrites::default(),
         constants: Default::default(),
     });
     resolutions.insert("b.R".to_string(), SourceResolution {
         url: b_url.clone(),
-        names: vec!["foo".into()],
+        exports: vec![("foo".into(), Some(PathCoverage::Full))],
         packages: Vec::new(),
         writes: ExportWrites::default(),
         constants: Default::default(),
@@ -4056,7 +4057,7 @@ fn test_source_resolver_local_true_shadows_local_def() {
         code,
         ConstResolver(SourceResolution {
             url: Url::parse("file:///test/helpers.R").unwrap(),
-            names: vec!["foo".into()],
+            exports: vec![("foo".into(), Some(PathCoverage::Full))],
             packages: vec![],
             writes: ExportWrites::default(),
             constants: Default::default(),
@@ -4081,7 +4082,7 @@ fn test_source_resolver_local_false_does_not_shadow_local_def() {
         code,
         ConstResolver(SourceResolution {
             url: Url::parse("file:///test/helpers.R").unwrap(),
-            names: vec!["foo".into()],
+            exports: vec![("foo".into(), Some(PathCoverage::Full))],
             packages: vec![],
             writes: ExportWrites::default(),
             constants: Default::default(),
@@ -4122,14 +4123,14 @@ fn test_source_resolver_multiple_files_each_emitted_and_injected() {
     let sources = std::collections::HashMap::from([
         ("a.R".to_string(), SourceResolution {
             url: Url::parse("file:///a.R").unwrap(),
-            names: vec!["a_name".into()],
+            exports: vec![("a_name".into(), Some(PathCoverage::Full))],
             packages: vec!["pkgA".into()],
             writes: ExportWrites::default(),
             constants: Default::default(),
         }),
         ("b.R".to_string(), SourceResolution {
             url: Url::parse("file:///b.R").unwrap(),
-            names: vec!["b_name".into()],
+            exports: vec![("b_name".into(), Some(PathCoverage::Full))],
             packages: vec![],
             writes: ExportWrites::default(),
             constants: Default::default(),
@@ -4174,14 +4175,14 @@ fn test_source_dir_expands_to_one_call_per_file() {
     let files = vec![
         SourceResolution {
             url: Url::parse("file:///R/a.R").unwrap(),
-            names: vec!["a_name".into()],
+            exports: vec![("a_name".into(), Some(PathCoverage::Full))],
             packages: vec!["pkgA".into()],
             writes: ExportWrites::default(),
             constants: Default::default(),
         },
         SourceResolution {
             url: Url::parse("file:///R/b.R").unwrap(),
-            names: vec!["b_name".into()],
+            exports: vec![("b_name".into(), Some(PathCoverage::Full))],
             packages: vec![],
             writes: ExportWrites::default(),
             constants: Default::default(),
@@ -4225,7 +4226,7 @@ fn test_source_dir_recognized_despite_a_local_definition() {
     // matched syntactically.
     let files = vec![SourceResolution {
         url: Url::parse("file:///R/a.R").unwrap(),
-        names: vec!["a_name".into()],
+        exports: vec![("a_name".into(), Some(PathCoverage::Full))],
         packages: vec![],
         writes: ExportWrites::default(),
         constants: Default::default(),

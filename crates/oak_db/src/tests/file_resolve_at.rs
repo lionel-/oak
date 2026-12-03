@@ -169,6 +169,43 @@ fn test_resolves_source_forwarded_name_to_origin_file() {
 }
 
 #[test]
+fn mixed_export_coverage_updates_after_helper_edit() {
+    let mut db = TestDb::new();
+    let caller = "steady <- identity\nsometimes <- identity\nsource('helpers.R')\nsteady()\nsometimes()\nsource('candidate.R')";
+    let (_, files) =
+        setup_workspace_scripts(&mut db, "w", &[("w/helpers.R", ""), ("w/main.R", caller)]);
+    let helper = files[0];
+    let main = files[1];
+    for conditional in [true, false, true] {
+        let guard = if conditional { "if (flag) " } else { "" };
+        helper.set_source_text_override(&mut db).to(Some(format!(
+            "steady <- identity\n{guard}{{ sometimes <- identity; source <- identity }}\nlibrary(dplyr)"
+        )));
+        let origins = |use_text| {
+            let offset = TextSize::from(caller.find(use_text).unwrap() as u32);
+            main.resolve_at(&db, offset)
+                .iter()
+                .map(|def| def.file(&db))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(origins("steady()"), [helper]);
+        let paths: Vec<_> = main
+            .source_sites(&db)
+            .iter()
+            .map(|site| site.path())
+            .collect();
+        if conditional {
+            assert_eq!(origins("sometimes()"), [main, helper]);
+            assert_eq!(paths, ["helpers.R", "candidate.R"]);
+        } else {
+            assert_eq!(origins("sometimes()"), [helper]);
+            assert_eq!(paths, ["helpers.R"]);
+        }
+        assert_eq!(main.semantic_index(&db).attached_packages(), ["dplyr"]);
+    }
+}
+
+#[test]
 fn test_conditional_source_coverage() {
     check_source_coverage("if (flag) source('helpers.R')", false);
 }

@@ -5,6 +5,7 @@ use crate::effects;
 use crate::effects::DirWalk;
 use crate::effects::FunctionHandlers;
 use crate::name_set::NameSet;
+use crate::semantic_index::PathCoverage;
 use crate::value::Value;
 
 /// The result of resolving a `source()` call. Returned by
@@ -14,14 +15,14 @@ pub struct SourceResolution {
     /// The resolved URL of the sourced file.
     pub url: Url,
 
-    /// Names of top-level definitions in the sourced file.
-    pub names: Vec<String>,
+    /// Top-level names and the coverage established for each binding.
+    pub exports: Vec<(String, Option<PathCoverage>)>,
 
     /// Package names from `library()` directives in the sourced file
     /// (and transitively from files it sources).
     pub packages: Vec<String>,
 
-    /// What sourcing the file may write besides binding `names`.
+    /// What sourcing the file may write besides binding `exports`.
     pub writes: ExportWrites,
 
     /// Constants held by exported names when the file ends (see
