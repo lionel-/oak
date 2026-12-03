@@ -45,7 +45,6 @@ use aether_syntax::RNamespaceExpression;
 use aether_syntax::RRoot;
 use aether_syntax::RStringValue;
 use aether_syntax::RSyntaxKind;
-use aether_syntax::RSyntaxNode;
 use biome_rowan::AstNode;
 use biome_rowan::AstSeparatedList;
 use biome_rowan::TextRange;
@@ -106,6 +105,7 @@ mod callee;
 mod control;
 mod effects;
 mod scan;
+mod super_targets;
 mod walk;
 
 /// Build a [`SemanticIndex`] from a parsed R file with cross-file
@@ -122,7 +122,7 @@ pub fn build_index(root: &RRoot, resolver: impl ImportsResolver) -> SemanticInde
     let range = root.syntax().text_trimmed_range();
 
     let mut builder = SemanticIndexBuilder::new(range, resolver);
-    builder.scan.super_targets = super_assignment_targets(root.syntax());
+    builder.scan.super_targets = super_targets::collect(root);
     builder.scan_file(&root.statements());
     builder.walk_statement_list(&root.statements());
     builder.finish()
@@ -435,24 +435,21 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             return Some(site);
         }
 
-        // `IS_BOUND` always has a matching `Definition` row (see the invariant
-        // in `resolve_symbol()`), so the find never misses when the flag is set.
-        let sym_id = self.walked_binding(scope, name)?;
-        self.walk.definitions[scope]
-            .iter()
-            .find(|(_id, def)| def.symbol == sym_id)
-            .map(|(_id, def)| EffectSite::Witness(def.range))
+        let def = self.walked_binding(scope, name)?;
+        Some(EffectSite::Witness(self.walk.definitions[scope][def].range))
     }
 
-    /// The symbol `name` interns to in `scope`, if the walk has already recorded
-    /// an `IS_BOUND` definition for it.
-    fn walked_binding(&self, scope: ScopeId, name: &str) -> Option<SymbolId> {
-        let sym_id = self.walk.symbol_tables[scope].id(name)?;
-        self.walk.symbol_tables[scope]
-            .symbol(sym_id)
+    /// A binding the walk has published, not merely a definition-site marker.
+    fn walked_binding(&self, scope: ScopeId, name: &str) -> Option<DefinitionId> {
+        let symbol = self.walk.symbol_tables[scope].id(name)?;
+        if !self.walk.symbol_tables[scope]
+            .symbol(symbol)
             .flags()
             .contains(SymbolFlags::IS_BOUND)
-            .then_some(sym_id)
+        {
+            return None;
+        }
+        self.walk.use_def_maps[scope].first_published(symbol)
     }
 
     fn finish(mut self) -> SemanticIndex {
@@ -619,35 +616,6 @@ fn assignment_root(target: &AnyRExpression) -> Option<String> {
         },
         _ => None,
     }
-}
-
-/// Collect file-wide value vetoes for the names code may bind in an
-/// enclosing frame: `<<-` and `->>`, in operator form or as a direct call
-/// to `` `<<-` `` in any spelling [`call_head()`] merges, and assign calls
-/// that search enclosing frames, such as `assign("p", v, inherits = TRUE)`.
-///
-/// Complex targets reduce to their roots (`x` in `x$a <<- v`). If a target
-/// has no root or cannot be decoded, mark the write set incomplete (see
-/// [`assignment_root()`]). So does a call whose callee's spelling can't be
-/// decoded, since it may be any of these writers.
-fn super_assignment_targets(root: &RSyntaxNode) -> NameSet {
-    let mut targets = NameSet::default();
-    for node in root.descendants() {
-        if let Some(bin) = RBinaryExpression::cast_ref(&node) {
-            if !is_super_assignment(&bin) {
-                continue;
-            }
-            let target = if is_right_assignment(&bin) {
-                bin.right()
-            } else {
-                bin.left()
-            };
-            insert_target_root(&mut targets, target.ok().as_ref());
-        } else if let Some(call) = RCall::cast_ref(&node) {
-            insert_call_super_targets(&mut targets, &call);
-        }
-    }
-    targets
 }
 
 /// Add the names `call` may bind in an enclosing frame to `targets`. A

@@ -312,6 +312,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Several effects can read one binding's lookups. Deduplicate them by
     /// call site so each produces only one dependency and ambiguity report.
     pub(super) fn record_callee_imports(&mut self, callee_imports: Vec<CalleeImport>) {
+        if self.scan.cursor.dead {
+            return;
+        }
         for import in callee_imports {
             if !self.value_lookup_ranges.insert(import.call_range) {
                 continue;
@@ -328,6 +331,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     fn record_ambiguity(&mut self, name: &str, call_range: TextRange, reason: AmbiguityReason) {
+        if self.scan.cursor.dead {
+            return;
+        }
         self.diagnostics
             .push(SemanticDiagnostic::AmbiguousCalleeResolution {
                 name: name.to_string(),

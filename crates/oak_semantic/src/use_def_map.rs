@@ -315,6 +315,11 @@ fn sorted_union(a: &[DefinitionId], b: &[DefinitionId]) -> SmallVec<[DefinitionI
 #[derive(Debug)]
 pub(crate) struct UseDefMapBuilder {
     symbol_states: IndexVec<SymbolId, Bindings>,
+    // Dead syntax records uses against these sequential definitions. They do
+    // not contribute to a reachable predecessor, notify watchers, or supply exports.
+    index_only: FxHashMap<SymbolId, Bindings>,
+    // A definition-site marker alone is not evidence that a name can bind.
+    first_published: IndexVec<SymbolId, Option<DefinitionId>>,
     bindings_by_use: IndexVec<UseId, Bindings>,
     /// `Current + Lazy` assignments. They reach lazy snapshots and final
     /// bindings, but not the eager `symbol_states` or `bindings_by_use`.
@@ -330,6 +335,8 @@ impl UseDefMapBuilder {
     pub(crate) fn new() -> Self {
         Self {
             symbol_states: IndexVec::new(),
+            index_only: FxHashMap::default(),
+            first_published: IndexVec::new(),
             bindings_by_use: IndexVec::new(),
             lazy_defs: FxHashMap::default(),
             enclosing_snapshots: IndexVec::new(),
@@ -345,6 +352,7 @@ impl UseDefMapBuilder {
         // `while` is defensive.
         while self.symbol_states.len() <= symbol_id.index() {
             self.symbol_states.push(Bindings::unbound());
+            self.first_published.push(None);
         }
     }
 
@@ -356,6 +364,7 @@ impl UseDefMapBuilder {
         def_id: DefinitionId,
         coverage: Option<PathCoverage>,
     ) {
+        self.first_published[symbol_id].get_or_insert(def_id);
         if coverage == Some(PathCoverage::Full) {
             self.symbol_states[symbol_id].record_definition(def_id);
         } else {
@@ -369,6 +378,27 @@ impl UseDefMapBuilder {
             symbol_id,
             def_id,
         );
+    }
+
+    pub(crate) fn first_published(&self, symbol: SymbolId) -> Option<DefinitionId> {
+        self.first_published.get(symbol).copied().flatten()
+    }
+
+    pub(crate) fn record_index_only_definition(&mut self, symbol: SymbolId, def: DefinitionId) {
+        self.index_only
+            .entry(symbol)
+            .or_insert_with(Bindings::unbound)
+            .record_definition(def);
+    }
+
+    pub(crate) fn has_index_only_definition(&self, symbol: SymbolId) -> bool {
+        self.index_only.contains_key(&symbol)
+    }
+
+    fn local_bindings(&self, symbol: SymbolId) -> &Bindings {
+        self.index_only
+            .get(&symbol)
+            .unwrap_or(&self.symbol_states[symbol])
     }
 
     /// After visiting a loop body, retroactively patch uses so that
@@ -452,6 +482,7 @@ impl UseDefMapBuilder {
     /// f <- function() x <<- 1
     /// ```
     pub(crate) fn record_super_definition(&mut self, symbol_id: SymbolId, def_id: DefinitionId) {
+        self.first_published[symbol_id].get_or_insert(def_id);
         self.symbol_states[symbol_id].add_definition(def_id);
         // The watcher adds `<<-` assignments to lazy snapshots. Eager snapshots
         // see only assignments that precede their point-in-time capture.
@@ -466,6 +497,7 @@ impl UseDefMapBuilder {
     /// Keep a `Current + Lazy` assignment out of eager flow state because its
     /// handler runs after the owner. Add it to lazy snapshots and final bindings.
     pub(crate) fn record_lazy_definition(&mut self, symbol_id: SymbolId, def_id: DefinitionId) {
+        self.first_published[symbol_id].get_or_insert(def_id);
         Self::notify_watchers(
             &mut self.enclosing_snapshots,
             &self.lazy_watchers,
@@ -478,7 +510,7 @@ impl UseDefMapBuilder {
     /// Record a use of `symbol_id`. Clones the current live bindings for that
     /// symbol and associates them with `use_id`.
     pub(crate) fn record_use(&mut self, symbol_id: SymbolId, use_id: UseId) {
-        let bindings = self.symbol_states[symbol_id].clone();
+        let bindings = self.local_bindings(symbol_id).clone();
         let pushed_id = self.bindings_by_use.push(bindings);
         stdext::soft_assert!(use_id == pushed_id);
     }
@@ -487,6 +519,7 @@ impl UseDefMapBuilder {
     pub(crate) fn snapshot(&self) -> FlowSnapshot {
         FlowSnapshot {
             symbol_states: self.symbol_states.clone(),
+            index_only: self.index_only.clone(),
         }
     }
 
@@ -494,6 +527,7 @@ impl UseDefMapBuilder {
     pub(crate) fn restore(&mut self, snapshot: FlowSnapshot) {
         let num_symbols = self.symbol_states.len();
         self.symbol_states = snapshot.symbol_states;
+        self.index_only = snapshot.index_only;
 
         // New symbols may have been interned between snapshot and restore.
         // Fill them in as "unbound" so IDs stay aligned.
@@ -508,7 +542,7 @@ impl UseDefMapBuilder {
     /// conditionally-defined variables (local definitions exist but don't
     /// cover all paths).
     pub(crate) fn is_may_be_unbound(&self, symbol_id: SymbolId) -> bool {
-        self.symbol_states[symbol_id].may_be_unbound()
+        self.local_bindings(symbol_id).may_be_unbound()
     }
 
     /// Register an enclosing snapshot for `symbol_id`. The snapshot starts from
@@ -561,7 +595,7 @@ impl UseDefMapBuilder {
     /// x <- 4                       # plain `<-` after the call, out of the snapshot
     /// ```
     pub(crate) fn register_eager_snapshot(&mut self, symbol_id: SymbolId) -> EnclosingSnapshotId {
-        let bindings = self.symbol_states[symbol_id].clone();
+        let bindings = self.local_bindings(symbol_id).clone();
         self.enclosing_snapshots.push(bindings)
     }
 
@@ -620,6 +654,7 @@ impl UseDefMapBuilder {
 /// A snapshot of all symbol states at a particular point in control flow.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FlowSnapshot {
+    index_only: FxHashMap<SymbolId, Bindings>,
     symbol_states: IndexVec<SymbolId, Bindings>,
 }
 

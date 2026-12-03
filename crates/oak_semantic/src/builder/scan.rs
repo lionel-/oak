@@ -618,6 +618,21 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             this.scan_call_arguments(call, arg_effects, uncertain_callee, &supplied_env_arguments)
         });
 
+        // Keep the assignment-site marker even when the call cannot publish
+        // a binding. The walk uses it for navigation within the dead code.
+        if let Some(bindings) = assign {
+            let range = call.syntax().text_trimmed_range();
+            for binding in bindings {
+                self.record_binding(binding.name.clone(), range, FlowValue::unknown());
+                self.scan
+                    .call_resolutions
+                    .entry(range)
+                    .or_default()
+                    .assign
+                    .push(binding);
+            }
+        }
+
         if self.scan.cursor.dead {
             return;
         }
@@ -690,22 +705,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     coverage,
                     resolution: Some(resolution),
                 }));
-            }
-        }
-
-        // Record each assigned name as a binding so a later callee in this scope
-        // sees it shadowed (e.g. `assign("local", identity)` masks base
-        // `local`).
-        if let Some(bindings) = assign {
-            let range = call.syntax().text_trimmed_range();
-            for binding in bindings {
-                self.record_binding(binding.name.clone(), range, FlowValue::unknown());
-                self.scan
-                    .call_resolutions
-                    .entry(range)
-                    .or_default()
-                    .assign
-                    .push(binding);
             }
         }
 
@@ -1021,6 +1020,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         call: &RCall,
         arg_effects: &ResolvedArgumentEffects,
     ) {
+        if self.scan.cursor.dead {
+            return;
+        }
         let creates_scope = arg_effects.iter().flatten().any(|effect| {
             matches!(
                 effect,
@@ -1494,6 +1496,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// element writes (`x[1] <- v`) and writes whose frame is not tracked
     /// separately (`x <<- v`).
     fn invalidate_value(&mut self, name: &str) {
+        if self.scan.cursor.dead {
+            return;
+        }
         if names_unknown_binding(name) {
             self.unknown_write();
         }
@@ -1516,6 +1521,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Record incomplete write information for consumers of the file's
     /// exports. Only named writes change lexical bindings and values.
     fn unknown_write(&mut self) {
+        if self.scan.cursor.dead {
+            return;
+        }
         if let Some(summary) = self.scan.write_summaries.last_mut() {
             summary.mark_incomplete();
         }

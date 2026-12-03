@@ -1000,3 +1000,128 @@ fn test_editing_a_sourced_constant_updates_the_sourcing_file() {
     assert_eq!(db.executions_for("File::semantic_index", config), 3);
     assert_eq!(db.executions_for("File::semantic_index", main), 2);
 }
+
+#[test]
+fn test_dead_publication_super_target() {
+    let mut db = TestDb::new();
+    let file = setup_with_candidates(&mut db, &[(
+        "w/main.R",
+        "p <- 'a.R'; repeat { break; p <<- 'b.R' }; source(p)",
+    )])[0];
+    assert_eq!(sourced_paths(&db, file), ["a.R"]);
+    assert_eq!(file.export_writes(&db).super_targets, Default::default());
+}
+
+#[test]
+fn test_dead_publication_complex_write() {
+    let mut db = TestDb::new();
+    let file = setup_workspace(&mut db, &[("w/main.R", "repeat { break; z[1] <- 1 }")])[0];
+    assert_eq!(
+        file.export_writes(&db).non_exported_targets,
+        Default::default()
+    );
+}
+
+#[test]
+fn test_dead_publication_lazy_shadow() {
+    let mut db = TestDb::new();
+    let file = setup_workspace(&mut db, &[(
+        "w/main.R",
+        "repeat { break; local <- identity }; f <- function() local(1)",
+    )])[0];
+    assert_eq!(file.semantic_index(&db).diagnostics(), []);
+}
+
+#[test]
+fn test_dead_publication_navigation() {
+    let mut db = TestDb::new();
+    let file = setup_workspace(&mut db, &[(
+        "w/main.R",
+        "repeat { break; f <- function(p) { p; x <- 1; x; base::assign('y', 2); y } }",
+    )])[0];
+    let index = file.semantic_index(&db);
+    let scope = ScopeId::from(1);
+    for name in ["p", "x", "y"] {
+        let symbol = index.symbols(scope).id(name).unwrap();
+        let defs: Vec<_> = index
+            .definitions(scope)
+            .iter()
+            .filter_map(|(id, d)| (d.symbol() == symbol).then_some(id))
+            .collect();
+        assert_eq!(defs.len(), 1);
+        let uses: Vec<_> = index
+            .uses(scope)
+            .iter()
+            .filter_map(|(id, u)| (u.symbol() == symbol).then_some(id))
+            .collect();
+        assert_eq!(uses.len(), 1);
+        let bindings = index.use_def_map(scope).bindings_at_use(uses[0]);
+        assert_eq!(bindings.definitions(), defs);
+        assert!(!bindings.may_be_unbound());
+    }
+    assert!(index.exports().is_empty());
+}
+
+#[test]
+fn test_dead_publication_does_not_subscribe_or_notify_closures() {
+    let mut db = TestDb::new();
+    let file = setup_workspace(&mut db, &[(
+        "w/main.R",
+        "x <- 0; before <- function() x; repeat { break; x <- 1; x; dead <- function() x }; x <- 2",
+    )])[0];
+    let index = file.semantic_index(&db);
+    let file = ScopeId::from(0);
+    let x = index.symbols(file).id("x").unwrap();
+    let defs: Vec<_> = index
+        .definitions(file)
+        .iter()
+        .filter_map(|(id, d)| (d.symbol() == x).then_some((file, id)))
+        .collect();
+    assert_eq!(defs.len(), 3);
+    // The live closure sees only the live writes. The two dead uses can see
+    // their local predecessor, but not the subsequent live overwrite.
+    let uses = index.uses_of("x");
+    assert_eq!(uses.len(), 3);
+    for (scope, id, _) in uses {
+        let expected = if scope == ScopeId::from(1) {
+            vec![defs[0], defs[2]]
+        } else {
+            vec![defs[1]]
+        };
+        assert_eq!(
+            index.reaching_definitions(scope, id).collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn test_dead_publication_excludes_effect_dependencies() {
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[
+        (
+            "w/main.R",
+            "repeat { break; library(utils); source(c('dead.R')); pkg::f(); assign(c('z'), 1) }",
+        ),
+        ("w/dead.R", "x <- 1"),
+    ]);
+    let index = files[0].semantic_index(&db);
+    assert!(index.callee_dependencies().is_empty());
+    assert!(index.namespace_accesses().is_empty());
+    assert!(index.attached_packages_anywhere().is_empty());
+    assert!(files[0].source_sites(&db).is_empty());
+    assert!(files[1].sourced_by(&db).is_empty());
+    assert!(index.exports().is_empty());
+    assert_eq!(index.export_writes(), &Default::default());
+}
+
+#[test]
+fn test_dead_publication_retains_possible_super_targets() {
+    let mut db = TestDb::new();
+    let file = setup_with_candidates(&mut db, &[("w/main.R", "p <- 'a.R'; source(p); f <- function() repeat { if (flag) next; ignore(break); 'b.R' ->> p; break; assign('z', 1, inherits = TRUE) }")])[0];
+    assert!(sourced_paths(&db, file).is_empty());
+    assert_eq!(
+        file.export_writes(&db).super_targets,
+        ["p"].into_iter().collect()
+    );
+}

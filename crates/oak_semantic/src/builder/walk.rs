@@ -441,6 +441,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .ok()
             .and_then(|selector| selector.identifier_text());
         let offset = expr.syntax().text_trimmed_range().start();
+        if self.walk.cursor.dead {
+            return;
+        }
         self.walk
             .namespace_accesses
             .push(NamespaceAccess::new(package, symbol, kind, offset));
@@ -799,7 +802,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // A scope that doesn't own its bindings routes its definitions to the
         // enclosing owner scope. Only `Nse(Current, Lazy)` (`on_load`) reaches
         // here as such: `Current + Eager` pushes no scope, so it never does.
-        if !self.scopes[self.current_scope].kind.owns_bindings() {
+        // Index-only bindings stay with their syntax, even in a handler whose
+        // live writes would normally be routed to an enclosing owner.
+        if !self.walk.cursor.dead && !self.scopes[self.current_scope].kind.owns_bindings() {
             self.add_definition_to_owner(name, flags, kind, range);
             return;
         }
@@ -811,7 +816,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             range,
         });
         self.walk.use_def_maps[self.current_scope].ensure_symbol(symbol_id);
-        if !self.walk.cursor.dead {
+        if self.walk.cursor.dead {
+            self.walk.use_def_maps[self.current_scope]
+                .record_index_only_definition(symbol_id, def_id);
+        } else {
             self.walk.use_def_maps[self.current_scope]
                 .record_definition(symbol_id, def_id, coverage);
         }
@@ -846,9 +854,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // `Current + Lazy` handlers run after the owner's eager execution, so
         // their assignments only reach lazy snapshots and `exports()`, not
         // eager uses.
-        if !self.walk.cursor.dead {
-            self.walk.use_def_maps[owner_scope].record_lazy_definition(symbol_id, def_id);
-        }
+        self.walk.use_def_maps[owner_scope].record_lazy_definition(symbol_id, def_id);
     }
 
     // Super-assignment is lexically in the current scope but binds in an
@@ -875,6 +881,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             owner
         };
 
+        if self.walk.cursor.dead {
+            let symbol = self.walk.symbol_tables[self.current_scope]
+                .intern(name, SymbolFlags::IS_SUPER_BOUND);
+            self.walk.definitions[self.current_scope].push(Definition {
+                symbol,
+                kind,
+                range,
+            });
+            return;
+        }
+
         let Some(start) = self.scopes[frame].parent else {
             // At file scope, the assignment site and global fallback share
             // one definition, carrying both flags. A locked package binding
@@ -892,9 +909,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 range,
             });
             self.walk.use_def_maps[frame].ensure_symbol(symbol_id);
-            if !self.walk.cursor.dead {
-                self.walk.use_def_maps[frame].record_super_definition(symbol_id, def_id);
-            }
+            self.walk.use_def_maps[frame].record_super_definition(symbol_id, def_id);
             return;
         };
 
@@ -910,7 +925,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
         // Keep the assignment-site marker even when a locked package binding
         // prevents the assignment from creating or updating a target.
-        let Some(target_scope) = target_scope.filter(|_| !self.walk.cursor.dead) else {
+        let Some(target_scope) = target_scope else {
             return;
         };
 
@@ -1076,7 +1091,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let mut chain: SmallVec<[(ScopeId, EnclosingSnapshotId); 1]> = SmallVec::new();
 
         loop {
-            if self.scope_binds_anywhere(current_scope, name) {
+            let index_only = self.walk.cursor.dead &&
+                self.walk.symbol_tables[current_scope]
+                    .id(name)
+                    .is_some_and(|id| {
+                        self.walk.use_def_maps[current_scope].has_index_only_definition(id)
+                    });
+            if index_only || self.scope_binds_anywhere(current_scope, name) {
                 // Intern with empty flags: we just need a stable `SymbolId` for
                 // the lookup key. If the symbol was found via its `IS_BOUND`
                 // flag, it already exists. If found via pre-scan only, the later
@@ -1085,7 +1106,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     self.walk.symbol_tables[current_scope].intern(name, SymbolFlags::empty());
                 self.walk.use_def_maps[current_scope].ensure_symbol(enclosing_symbol_id);
 
-                let entry = if all_eager {
+                let entry = if all_eager || self.walk.cursor.dead {
                     // Eager: a fresh point-in-time snapshot per use, no dedup and
                     // no watcher. Two uses at different points in the body can
                     // capture different enclosing states (e.g. either side of a
