@@ -337,9 +337,8 @@ fn test_editing_function_body_keeps_exports_stable() {
 
 #[test]
 fn test_iteration_order_is_stable_across_databases() {
-    // `FileExports` must not use std's `HashMap`: its per-instance random seed
-    // gives each rebuild a different `iter()` order, and a sourcing file mints
-    // its `Import` definitions in that order.
+    // Check `FileExports::iter()` itself; source resolution sorts names before
+    // creating import definitions, independently of this iteration order.
     let script = (
         "w/a.R",
         "one <- 1\ntwo <- 2\nthree <- 3\nfour <- 4\nfive <- 5\nsix <- 6\nseven <- 7\neight <- 8\n",

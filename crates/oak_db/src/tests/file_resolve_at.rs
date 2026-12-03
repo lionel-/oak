@@ -206,6 +206,32 @@ fn mixed_export_coverage_updates_after_helper_edit() {
 }
 
 #[test]
+fn forwarded_export_coverage_updates_after_leaf_edit() {
+    let mut db = TestDb::new();
+    let (_, files) = setup_workspace_scripts(&mut db, "w", &[
+        ("w/leaf.R", ""),
+        ("w/helper.R", "source('leaf.R')"),
+        ("w/main.R", "source('helper.R')\nsource('candidate.R')"),
+    ]);
+    for conditional in [true, false, true] {
+        let guard = if conditional { "if (flag) " } else { "" };
+        files[0]
+            .set_source_text_override(&mut db)
+            .to(Some(format!("{guard}source <- identity")));
+        let paths: Vec<_> = files[2]
+            .source_sites(&db)
+            .iter()
+            .map(|site| site.path())
+            .collect();
+        if conditional {
+            assert_eq!(paths, ["helper.R", "candidate.R"]);
+        } else {
+            assert_eq!(paths, ["helper.R"]);
+        }
+    }
+}
+
+#[test]
 fn test_conditional_source_coverage() {
     check_source_coverage("if (flag) source('helpers.R')", false);
 }

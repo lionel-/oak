@@ -15,7 +15,9 @@ pub struct SourceResolution {
     /// The resolved URL of the sourced file.
     pub url: Url,
 
-    /// Top-level names and the coverage established for each binding.
+    /// The resolver reports each binding's coverage within the target file.
+    /// The scan combines it with call coverage and caches the result relative
+    /// to the caller for the definition walk.
     pub exports: Vec<(String, Option<PathCoverage>)>,
 
     /// Package names from `library()` directives in the sourced file
