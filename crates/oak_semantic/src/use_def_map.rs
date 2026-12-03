@@ -98,9 +98,8 @@ use crate::semantic_index::UseId;
 // `x <- 1`, so it only sees `{A}`. But in a second iteration, `x <- 1`
 // from the first iteration should reach `print(x)`. After the body,
 // `finish_loop_defs()` diffs the entry and back-edge symbol states.
-// Any new definition (here, B) is retroactively added to uses of that
-// symbol recorded during the body (identified via the scope's `uses`
-// list). Result: `print(x)` sees `{A, B}`.
+// A new definition (here, B) is added only where entry bindings could
+// still reach the use. Result: `print(x)` sees `{A, B}`.
 //
 // ## Non-shadowing definitions
 //
@@ -412,6 +411,11 @@ impl UseDefMapBuilder {
                 continue;
             }
 
+            let depends_on_entry = |bindings: &Bindings| {
+                bindings.may_be_unbound() ||
+                    pre_defs.iter().any(|id| bindings.contains_definition(*id))
+            };
+
             // A back-edge definition reaches the exit only where the first
             // iteration's exit still depends on the header for this symbol.
             if let Some(exit) = exit.as_deref_mut() {
@@ -419,9 +423,7 @@ impl UseDefMapBuilder {
                     exit.symbol_states.push(Bindings::unbound());
                 }
                 let at_exit = &mut exit.symbol_states[symbol_id];
-                if at_exit.may_be_unbound() ||
-                    pre_defs.iter().any(|id| at_exit.contains_definition(*id))
-                {
+                if depends_on_entry(at_exit) {
                     for &def in &new_defs {
                         at_exit.add_definition(def);
                     }
@@ -432,9 +434,10 @@ impl UseDefMapBuilder {
             // the loop
             for j in first_use.index()..self.bindings_by_use.len() {
                 let use_id = UseId::new(j);
-                if uses[use_id].symbol() == symbol_id {
+                let at_use = &mut self.bindings_by_use[use_id];
+                if uses[use_id].symbol() == symbol_id && depends_on_entry(at_use) {
                     for &def_id in &new_defs {
-                        self.bindings_by_use[use_id].add_definition(def_id);
+                        at_use.add_definition(def_id);
                     }
                 }
             }
@@ -497,13 +500,6 @@ impl UseDefMapBuilder {
         while self.symbol_states.len() < num_symbols {
             self.symbol_states.push(Bindings::unbound());
         }
-    }
-
-    /// Merge a snapshot into the current state. For each symbol, union the
-    /// definition sets and OR the `may_be_unbound` flags. This reflects that
-    /// control flow could have taken either path to reach this point.
-    pub(crate) fn merge(&mut self, snapshot: FlowSnapshot) {
-        merge_symbol_states(&mut self.symbol_states, snapshot);
     }
 
     /// Returns `true` if `symbol_id` may be unbound at this point,

@@ -507,6 +507,15 @@ fn test_direct_jump_dead_writes_do_not_notify_live_watchers() {
 }
 
 #[test]
+fn test_direct_jump_overwrite_before_use_blocks_header_definition() {
+    let index = index("x <- 0; while (flag) { x <- 1; x; x <- 2 }");
+    let use_ = index
+        .use_def_map(ScopeId::from(0))
+        .bindings_at_use(UseId::from(1));
+    assert_eq!(use_.definitions(), &[DefinitionId::from(1)]);
+}
+
+#[test]
 fn test_direct_jump_while_condition_sees_only_back_edges() {
     let index = index("x <- 0; while (x) { if (flag) { x <- 1; break }; x <- 2; next }");
     let file = ScopeId::from(0);

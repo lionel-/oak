@@ -394,30 +394,39 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         range: TextRange,
     ) {
         let was_dead = self.scan.cursor.dead;
-        let pre = self.scan.bound_so_far.snapshot();
-        // A `library()` in one branch must not be visible in the sibling
-        // branch, so peel each side's attaches off at this mark and re-add only
-        // what survives the join.
-        let attach_watermark = self.scan.attached_so_far.len();
-
+        let entry = LoopVisitor::<Scan>::snapshot(self);
+        let watermark = entry.attaches.len();
         let consequence_end = self.scan_conditional(consequence.as_ref());
 
         let first_dead = std::mem::replace(&mut self.scan.cursor.dead, was_dead);
-        let post = std::mem::replace(&mut self.scan.bound_so_far, pre);
-        let consequence_attaches = self.scan.attached_so_far.split_off(attach_watermark);
-
+        let mut first = ScanPredecessor {
+            bindings: std::mem::replace(&mut self.scan.bound_so_far, entry.bindings),
+            attaches: std::mem::replace(&mut self.scan.attached_so_far, entry.attaches),
+        };
         let alternative_end = self.scan_conditional(alternative.as_ref());
-
-        LoopVisitor::<Scan>::join_arm(self, (!first_dead).then_some(post));
-        let alternative_attaches = self.scan.attached_so_far.split_off(attach_watermark);
-
-        self.join_attaches(
-            consequence_attaches,
-            consequence_end,
-            alternative_attaches,
-            alternative_end,
-            range,
-        );
+        if first_dead {
+            self.end_attach_effects(first.attaches.split_off(watermark), consequence_end);
+            return;
+        }
+        if self.scan.cursor.dead {
+            // Live control returns to the first arm's state. Its lexical attach
+            // intervals cannot span the sibling that was indexed in between.
+            let sites = first.attaches.sites_since(watermark).collect();
+            self.end_attach_effects(sites, consequence_end);
+        } else {
+            // Both arms fall through. Preserve the existing package-wise join
+            // (including its order diagnostic) rather than requiring identical sites.
+            let second_sites = self.scan.attached_so_far.split_off(watermark);
+            self.join_attaches(
+                first.attaches.split_off(watermark),
+                consequence_end,
+                second_sites,
+                alternative_end,
+                range,
+            );
+            first.attaches = self.scan.attached_so_far.clone();
+        }
+        LoopVisitor::<Scan>::join_arm(self, Some(first), range.end());
     }
 
     /// Scan a region that may not run (a branch arm, a loop body) and return
@@ -805,18 +814,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .call_resolutions
             .entry(call.syntax().text_trimmed_range())
             .or_default()
-            .arguments = Some(arg_effects);
+            .arguments = Some((arg_effects, uncertain_callee));
     }
 
     fn scan_ordinary_argument(&mut self, value: &AnyRExpression, trust: ValueTrust) {
-        let entry = self.scan.attached_so_far.len();
-        let (_, transferred) = LoopVisitor::<Scan>::possible_argument(self, |this| {
+        LoopVisitor::<Scan>::in_region(self, Evaluation::PossibleArgument, value, |this| {
             this.scan_with_trust(trust, |this| this.scan_expression(value))
         });
-        if transferred {
-            let dropped = self.scan.attached_so_far.split_off(entry);
-            self.end_attach_effects(dropped, Some(value.syntax().text_trimmed_range().end()));
-        }
     }
 
     /// Scan one argument of a call with argument effects, as
@@ -855,7 +859,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // Other shapes may select another environment, so
                 // withhold reads inside and record that the write set may be incomplete.
                 (EvalEnv::Current, EvalTiming::Eager) => {
-                    self.scan_with_trust(body_trust, |this| this.scan_expression(value));
+                    LoopVisitor::<Scan>::in_region(
+                        self,
+                        Evaluation::evalq(*env, *timing, uncertain_callee),
+                        value,
+                        |this| this.scan_with_trust(body_trust, |this| this.scan_expression(value)),
+                    );
                     if !sole {
                         self.unknown_write();
                     }
@@ -917,15 +926,20 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         kind: ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Eager),
                         bindings: BindingSites::new(),
                     });
-                    LoopVisitor::<Scan>::in_region(self, Evaluation::Isolated, |this| {
-                        this.scan_with_trust(body_trust, |this| {
-                            this.scan_expression(value);
+                    LoopVisitor::<Scan>::in_region(
+                        self,
+                        Evaluation::evalq(*env, *timing, uncertain_callee),
+                        value,
+                        |this| {
+                            this.scan_with_trust(body_trust, |this| {
+                                this.scan_expression(value);
 
-                            // Drain deferred bodies before popping this frame
-                            // so their bindings belong to it, not its parent.
-                            this.scan_deferred_bodies(watermark);
-                        })
-                    });
+                                // Drain deferred bodies before popping this frame
+                                // so their bindings belong to it, not its parent.
+                                this.scan_deferred_bodies(watermark);
+                            })
+                        },
+                    );
 
                     if let Some(scope) = self.scan.open_scopes.pop() {
                         self.scan
@@ -1109,7 +1123,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     bindings: BindingSites::new(),
                 });
 
-                LoopVisitor::<Scan>::in_region(self, Evaluation::Isolated, |this| {
+                LoopVisitor::<Scan>::in_region(self, Evaluation::Isolated, &body, |this| {
                     this.scan.cursor.dead = dead;
                     this.scan_expression(&body)
                 });
@@ -1619,7 +1633,7 @@ pub(super) fn is_sole_argument(call: &RCall, formal: &str) -> bool {
 /// - `assign`: the bindings `assign()`-like calls create in the current scope.
 #[derive(Default)]
 pub(super) struct CallResolution {
-    pub(super) arguments: Option<ResolvedArgumentEffects>,
+    pub(super) arguments: Option<(ResolvedArgumentEffects, bool)>,
     pub(super) attach: Option<String>,
     pub(super) source: Vec<SourcedFile>,
     pub(super) assign: Vec<AssignBinding>,
@@ -1730,7 +1744,7 @@ fn search_order<'a>(sites: &'a [AttachSite], packages: &FxHashSet<&str>) -> Vec<
 /// resolver a `&[String]` without rebuilding the search path at every effect
 /// resolution. The offsets ride alongside so a branch or loop join can name the
 /// attaches it drops.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct FlowAttaches {
     packages: Vec<String>,
     offsets: Vec<TextSize>,
@@ -1754,6 +1768,14 @@ impl FlowAttaches {
     pub(super) fn truncate(&mut self, watermark: usize) {
         self.packages.truncate(watermark);
         self.offsets.truncate(watermark);
+    }
+
+    fn sites_since(&self, mark: usize) -> impl Iterator<Item = AttachSite> + '_ {
+        self.packages[mark..]
+            .iter()
+            .cloned()
+            .zip(self.offsets[mark..].iter().copied())
+            .map(|(package, offset)| AttachSite { package, offset })
     }
 
     /// Remove and return everything attached since `mark`, in attach order.
@@ -2264,36 +2286,41 @@ fn compose_source_coverage(
     }
 }
 
-impl Snapshot for FlowState {
+#[derive(Default)]
+pub(super) struct ScanPredecessor {
+    bindings: FlowState,
+    attaches: FlowAttaches,
+}
+
+impl Snapshot for ScanPredecessor {
     fn join(&mut self, other: Self) {
-        self.merge(other);
+        self.bindings.merge(other.bindings);
+        let prefix = common_prefix_len(&self.attaches.offsets, &other.attaches.offsets);
+        self.attaches.truncate(prefix);
     }
 }
 
 impl<R: ImportsResolver> LoopVisitor<Scan> for SemanticIndexBuilder<R> {
-    type State = FlowState;
+    type State = ScanPredecessor;
     type Mark = ();
     fn visit_other(&mut self, expr: &AnyRExpression) {
         self.scan_expression_inner(expr);
-    }
-    fn record_jump_attaches(&mut self) {
-        let offsets = &self.scan.attached_so_far.offsets;
-        match &mut self.scan.jump_attaches {
-            Some(prefix) => prefix.truncate(common_prefix_len(prefix, offsets)),
-            None => self.scan.jump_attaches = Some(offsets.clone()),
-        }
     }
     fn cursor(&mut self) -> &mut Cursor<Self::State> {
         &mut self.scan.cursor
     }
     fn snapshot(&self) -> Self::State {
-        self.scan.bound_so_far.snapshot()
+        ScanPredecessor {
+            bindings: self.scan.bound_so_far.snapshot(),
+            attaches: self.scan.attached_so_far.clone(),
+        }
     }
-    fn restore(&mut self, state: Self::State) {
-        self.scan.bound_so_far = state;
-    }
-    fn merge(&mut self, state: Self::State) {
-        self.scan.bound_so_far.merge(state);
+    fn resume(&mut self, state: Self::State, end: TextSize) {
+        let prefix = common_prefix_len(&self.scan.attached_so_far.offsets, &state.attaches.offsets);
+        let dropped = self.scan.attached_so_far.split_off(prefix);
+        self.end_attach_effects(dropped, Some(end));
+        self.scan.attached_so_far = state.attaches;
+        self.scan.bound_so_far = state.bindings;
     }
     fn for_sequence_and_binding(&mut self, stmt: &RForStatement) {
         // The sequence runs once in the enclosing context, before the
@@ -2315,28 +2342,14 @@ impl<R: ImportsResolver> LoopVisitor<Scan> for SemanticIndexBuilder<R> {
         }
     }
     fn enter_loop(&mut self) {}
-    fn leave_loop(&mut self, (): (), header: Option<FlowState>, exit: Option<&mut FlowState>) {
+    fn leave_loop(&mut self, (): (), header: Option<Self::State>, exit: Option<&mut Self::State>) {
         // No fixed point: a write on a previous iteration can veto an exit value.
         if let (Some(exit), Some(header)) = (exit, header) {
-            exit.merge(header);
+            exit.bindings.merge(header.bindings);
         }
     }
-    fn repeated(&mut self, expr: &AnyRExpression, conditional: bool) {
-        let entry = self.scan.attached_so_far.len();
-        let outer = self.scan.jump_attaches.take();
+    fn repeated(&mut self, expr: &AnyRExpression) {
         self.scan_with_trust(ValueTrust::NONE, |this| this.scan_expression(expr));
-        let jumps = std::mem::replace(&mut self.scan.jump_attaches, outer);
-        // A zero-trip loop skips all body attaches. In an obligatory region,
-        // keep only the prefix also present at every jump that could bypass it.
-        let keep = if conditional {
-            entry
-        } else if let Some(prefix) = jumps {
-            common_prefix_len(&prefix, &self.scan.attached_so_far.offsets)
-        } else {
-            return;
-        };
-        let dropped = self.scan.attached_so_far.split_off(keep);
-        self.end_attach_effects(dropped, Some(expr.syntax().text_trimmed_range().end()));
     }
 }
 

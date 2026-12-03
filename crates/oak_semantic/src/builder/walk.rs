@@ -158,8 +158,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     self.walk_expression(&func);
                 }
 
-                if let Some(effects) = self.argument_effects(call) {
-                    self.walk_nse_call(call, effects)
+                if let Some((effects, uncertain)) = self.argument_effects(call) {
+                    self.walk_nse_call(call, effects, uncertain)
                 } else if let Ok(args) = call.arguments() {
                     self.walk_arguments(&args.items());
                 }
@@ -203,7 +203,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 let alternative = stmt
                     .else_clause()
                     .and_then(|else_clause| else_clause.alternative().ok());
-                self.walk_branch(stmt.consequence().ok(), alternative);
+                self.walk_branch(
+                    stmt.consequence().ok(),
+                    alternative,
+                    stmt.syntax().text_trimmed_range().end(),
+                );
             },
 
             AnyRExpression::RBogusExpression(_) => {},
@@ -234,6 +238,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         &mut self,
         consequence: Option<AnyRExpression>,
         alternative: Option<AnyRExpression>,
+        end: TextSize,
     ) {
         let was_dead = self.walk.cursor.dead;
         let pre = self.walk.use_def_maps[self.current_scope].snapshot();
@@ -250,7 +255,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.walk_expression(&alternative);
         }
 
-        LoopVisitor::<Walk>::join_arm(self, (!first_dead).then_some(post));
+        LoopVisitor::<Walk>::join_arm(self, (!first_dead).then_some(post), end);
     }
 
     // Walk descendant nodes of `expr`, collecting the outermost
@@ -409,7 +414,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     fn walk_ordinary_argument(&mut self, value: &AnyRExpression) {
-        LoopVisitor::<Walk>::in_region(self, Evaluation::PossibleArgument, |this| {
+        LoopVisitor::<Walk>::in_region(self, Evaluation::PossibleArgument, value, |this| {
             this.walk_expression(value)
         });
     }
@@ -655,7 +660,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Process a call the scan pass decided is NSE, using the resolved argument
     /// scoping the scan cached. Handle each scoped argument, pushing NSE scopes
     /// inline.
-    fn walk_nse_call(&mut self, call: &RCall, effects: ResolvedArgumentEffects) {
+    fn walk_nse_call(&mut self, call: &RCall, effects: ResolvedArgumentEffects, uncertain: bool) {
         let Ok(args) = call.arguments() else {
             return;
         };
@@ -671,13 +676,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             };
             match effect {
                 ResolvedArgumentEffect::EvalQ { env, timing } => {
-                    if (*env, *timing) == (EvalEnv::Current, EvalTiming::Eager) {
-                        self.walk_nse_argument(*env, *timing, &value);
-                    } else {
-                        LoopVisitor::<Walk>::in_region(self, Evaluation::Isolated, |this| {
-                            this.walk_nse_argument(*env, *timing, &value)
-                        });
-                    }
+                    LoopVisitor::<Walk>::in_region(
+                        self,
+                        Evaluation::evalq(*env, *timing, uncertain),
+                        &value,
+                        |this| this.walk_nse_argument(*env, *timing, &value),
+                    );
                 },
                 // Quoted argument: only the unquote holes are live.
                 ResolvedArgumentEffect::Quote { holes } => {
@@ -763,7 +767,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
-    fn argument_effects(&self, call: &RCall) -> Option<ResolvedArgumentEffects> {
+    fn argument_effects(&self, call: &RCall) -> Option<(ResolvedArgumentEffects, bool)> {
         self.scan
             .call_resolutions
             .get(&call.syntax().text_trimmed_range())
@@ -1157,11 +1161,8 @@ impl<R: ImportsResolver> LoopVisitor<Walk> for SemanticIndexBuilder<R> {
     fn snapshot(&self) -> Self::State {
         self.walk.use_def_maps[self.current_scope].snapshot()
     }
-    fn restore(&mut self, state: Self::State) {
+    fn resume(&mut self, state: Self::State, _: TextSize) {
         self.walk.use_def_maps[self.current_scope].restore(state);
-    }
-    fn merge(&mut self, state: Self::State) {
-        self.walk.use_def_maps[self.current_scope].merge(state);
     }
     fn for_sequence_and_binding(&mut self, stmt: &RForStatement) {
         // The sequence is evaluated before the for variable is bound,
@@ -1207,7 +1208,7 @@ impl<R: ImportsResolver> LoopVisitor<Walk> for SemanticIndexBuilder<R> {
             &self.walk.uses[self.current_scope],
         );
     }
-    fn repeated(&mut self, expr: &AnyRExpression, _: bool) {
+    fn repeated(&mut self, expr: &AnyRExpression) {
         self.walk_expression(expr);
     }
 }

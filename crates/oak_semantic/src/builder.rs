@@ -171,9 +171,7 @@ struct SemanticIndexBuilder<R: ImportsResolver> {
 /// afterwards, so the name is visible to lazy readers without shadowing an
 /// eager callee after the call.
 struct ScanState {
-    cursor: control::Cursor<FlowState>,
-    // During one repeated expression, the common attach prefix at its jumps.
-    jump_attaches: Option<Vec<TextSize>>,
+    cursor: control::Cursor<scan::ScanPredecessor>,
     has_dynamic_attach: bool,
     has_dynamic_source: bool,
     bound_anywhere: IndexVec<ScopeId, BindingSites>,
@@ -321,7 +319,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             resolver,
             scan: ScanState {
                 cursor: Default::default(),
-                jump_attaches: None,
                 has_dynamic_attach: false,
                 has_dynamic_source: false,
                 bound_anywhere,

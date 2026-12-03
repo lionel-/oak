@@ -750,7 +750,7 @@ fn test_direct_jump_nested_loop_targets() {
 #[test]
 fn test_direct_jump_argument_and_isolated_function() {
     assert_jump_flow(
-        "repeat { evalq({ break }); p <- 'b.R'; break }",
+        "repeat { base::evalq({ break }); p <- 'b.R'; break }",
         &["a.R"],
         &[0],
     );
@@ -761,6 +761,48 @@ fn test_direct_jump_argument_and_isolated_function() {
         &[1],
     );
     assert_jump_flow("repeat { local({ break }); p <- 'b.R'; break }", &[], &[1]);
+}
+
+#[test]
+fn test_direct_jump_uncertain_eager_argument() {
+    assert_jump_flow(
+        "if (mask) evalq <- function(x) NULL; repeat { evalq(break); p <- 'b.R'; break }",
+        &[],
+        &[0, 1],
+    );
+    assert_jump_flow(
+        "repeat { if (flag) { evalq <- function(x) NULL; next }; evalq(break); p <- 'b.R'; break }",
+        &[],
+        &[0, 1],
+    );
+    assert_jump_flow("repeat { if (flag) { evalq <- function(x) NULL; next }; base::evalq(break); p <- 'b.R'; break }", &["a.R"], &[0]);
+}
+
+#[test]
+fn test_direct_jump_attach_predecessors() {
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[
+        (
+            "w/operand.R",
+            "repeat { flag && { library(splines); break }; break }",
+        ),
+        (
+            "w/branch.R",
+            "repeat { if (flag) next else library(splines); break }",
+        ),
+        (
+            "w/exit.R",
+            "repeat { if (flag) break else library(splines); break }",
+        ),
+    ]);
+    for (file, certain) in files.into_iter().zip([false, true, false]) {
+        let index = file.semantic_index(&db);
+        assert_eq!(index.attached_packages_anywhere(), ["splines"]);
+        assert_eq!(
+            index.attached_packages(),
+            if certain { vec!["splines"] } else { vec![] }
+        );
+    }
 }
 
 #[test]

@@ -499,6 +499,19 @@ fn test_conditional_attach_does_not_reach_the_sibling_branch() {
 }
 
 #[test]
+fn test_direct_jump_only_fallthrough_arm_supplies_attach() {
+    let mut db = TestDb::new();
+    install_packages(&mut db, &["cli"]);
+    let source =
+        "repeat { if (flag) { sibling; next } else library(cli); continuation; break }; outside";
+    let file = make_file(&mut db, "a.R", source);
+    assert_eq!(
+        attaches_at(&db, file, source, &["sibling", "continuation", "outside"]),
+        vec![vec![], vec!["cli".to_string()], vec!["cli".to_string()]]
+    );
+}
+
+#[test]
 fn test_attach_on_both_branches_holds_after_the_if() {
     // Both arms attach `cli`, so the join carries one attach past the `if`.
     // This distinguishes effect regions from treating every attach inside an `if`
