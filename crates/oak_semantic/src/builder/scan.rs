@@ -58,6 +58,7 @@ use crate::resolver::SourceResolution;
 use crate::semantic_index::AmbiguityReason;
 use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
+use crate::semantic_index::PathCoverage;
 use crate::semantic_index::ScopeId;
 use crate::semantic_index::ScopeKind;
 use crate::semantic_index::SemanticDiagnostic;
@@ -675,7 +676,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             if !self.scopes[self.current_scope].kind.is_lazy() {
                 self.scan
                     .attached_anywhere
-                    .push((package.clone(), call_range));
+                    .push((package.clone(), EffectSite::Witness(call_range)));
             }
 
             // Make this attach available to later calls in the current scan unit.
@@ -690,9 +691,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if let Some(SourceEffect { paths, env }) = source {
             let range = call.syntax().text_trimmed_range();
             let destination = self.source_destination(env);
+            // Relative to paths reaching the call: the enclosing branch joins
+            // its skipped path separately. An uncertain callee is not proof
+            // that the selected source effect actually runs on a path.
+            let coverage = (!uncertain_callee).then_some(PathCoverage::Full);
             for sourced in paths {
-                let resolutions =
-                    self.scan_source_call(&sourced, range, destination, uncertain_callee);
+                let resolutions = self.scan_source_call(&sourced, range, destination, coverage);
                 let entries = &mut self.scan.call_resolutions.entry(range).or_default().source;
 
                 // Nothing resolved, so keep the path as written for a consumer
@@ -706,6 +710,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     unresolved_source = true;
                     entries.push(SourcedFile {
                         path: sourced.path,
+                        coverage,
                         resolution: None,
                     });
                     continue;
@@ -713,6 +718,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
                 entries.extend(resolutions.into_iter().map(|resolution| SourcedFile {
                     path: sourced.path.clone(),
+                    coverage,
                     resolution: Some(resolution),
                 }));
             }
@@ -1248,7 +1254,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         sourced: &SourcePath,
         source_range: TextRange,
         destination: SourceDestination,
-        uncertain_callee: bool,
+        coverage: Option<PathCoverage>,
     ) -> Vec<SourceResolution> {
         let resolutions = match sourced.target {
             SourceTarget::File => self
@@ -1265,7 +1271,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         };
 
         for resolution in &resolutions {
-            self.record_source_resolution(resolution, source_range, destination, uncertain_callee);
+            self.record_source_resolution(resolution, source_range, destination, coverage);
         }
         resolutions
     }
@@ -1296,7 +1302,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         resolution: &SourceResolution,
         source_range: TextRange,
         destination: SourceDestination,
-        uncertain_callee: bool,
+        coverage: Option<PathCoverage>,
     ) {
         let writes = &resolution.writes;
         self.scan.super_targets.extend(writes.super_targets.clone());
@@ -1323,13 +1329,18 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
         // Sourced names originate in another file, so they have no binding site
         // here. Anchor the overwrite range at the `source()` call instead.
+        let site = EffectSite::from_coverage(coverage, source_range);
         for name in &resolution.names {
-            let constant =
-                if matches!(destination, SourceDestination::CurrentFrame) && !uncertain_callee {
-                    resolution.constants.get(name)
-                } else {
-                    None
-                };
+            if coverage != Some(PathCoverage::Full) {
+                self.invalidate_value(name);
+                self.record_binding_site(name.clone(), site);
+                continue;
+            }
+            let constant = if matches!(destination, SourceDestination::CurrentFrame) {
+                resolution.constants.get(name)
+            } else {
+                None
+            };
             let value = match constant {
                 Some(value) => FlowValue::Static(StaticValue::sourced(value.clone())),
                 None => FlowValue::unknown(),
@@ -1341,17 +1352,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.unknown_write();
         }
 
-        // A `source()`-forwarded `library()` attaches at this call's flow
-        // position, the same as an attach written here directly. Only in eager
-        // context, matching `scan_attach_call`'s `!is_lazy()` gate.
+        // Keep possible eager attaches for masking checks. Only full coverage
+        // puts the package on the scan's search path at this position.
         if !self.scopes[self.current_scope].kind.is_lazy() {
             for pkg in &resolution.packages {
-                self.scan
-                    .attached_anywhere
-                    .push((pkg.clone(), source_range));
-                self.scan
-                    .attached_so_far
-                    .push(pkg.clone(), source_range.start());
+                self.scan.attached_anywhere.push((pkg.clone(), site));
+                if coverage == Some(PathCoverage::Full) {
+                    self.scan
+                        .attached_so_far
+                        .push(pkg.clone(), source_range.start());
+                }
             }
         }
     }
@@ -1369,14 +1379,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
-    /// The site where the current evaluation frame binds `name`, matching
-    /// what [`scan_scope_binds`](Self::scan_scope_binds) counts as a binding
-    /// (so it returns `Some` on exactly the same names).
+    /// A witnessed binding in the current evaluation frame, if there is one.
     fn scan_scope_binding_range(&self, name: &str) -> Option<TextRange> {
         match self.scan_scope() {
-            ScanScope::Open(scope) => scope.binding_range(name),
-            ScanScope::Arena(scope) => self.scope_binding_range(scope, name),
+            ScanScope::Open(scope) => scope.site(name),
+            ScanScope::Arena(scope) => self.scope_binding_site(scope, name),
         }
+        .and_then(EffectSite::witness)
     }
 
     fn scan_scope_is_global(&self) -> bool {
@@ -1430,7 +1439,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         });
     }
 
-    /// Record a binding in both scan binding views.
+    /// Record a definite binding on the paths reaching this statement.
     ///
     /// `bound_so_far` always learns the name, so a later eager callee in this
     /// scope sees it shadowed. The name also routes into an owning scope's
@@ -1445,14 +1454,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// constants. Other bindings pass `FlowValue::unknown()`.
     fn record_binding(&mut self, name: String, range: TextRange, value: FlowValue) {
         self.write_value(name.clone(), value);
+        self.record_binding_site(name, EffectSite::Witness(range));
+    }
 
+    fn record_binding_site(&mut self, name: String, site: EffectSite) {
         for frame in self.scan.open_scopes.iter_mut().rev() {
             if frame.kind.owns_bindings() {
-                frame.bindings.add(name, range);
+                frame.bindings.add(name, site);
                 return;
             }
         }
-        self.scan.bound_anywhere[self.current_scope].add(name, range);
+        self.scan.bound_anywhere[self.current_scope].add(name, site);
     }
 
     // Writes replace or invalidate the current value and join the innermost
@@ -1658,6 +1670,7 @@ pub(super) struct FileExit {
 /// the resolution the scan computed for it (`None` when it didn't resolve).
 #[derive(Clone)]
 pub(super) struct SourcedFile {
+    pub(super) coverage: Option<PathCoverage>,
     pub(super) path: String,
     pub(super) resolution: Option<SourceResolution>,
 }
@@ -2190,10 +2203,10 @@ pub(super) struct DeferredBody {
 /// All definitions in a scope, collected by the scan pass before the
 /// walk. Skips child-scope bodies (nested functions and `Nested` NSE bodies).
 ///
-/// Keeps each name's earliest binding site in scan order. This earliest site is
-/// mentioned in the lazy-shadow diagnostics.
+/// Keeps the earliest witnessed binding site. An unconfirmed import still
+/// registers lazy watchers and prevents trusting a later invocation.
 pub(super) struct BindingSites {
-    by_name: FxHashMap<String, TextRange>,
+    by_name: FxHashMap<String, EffectSite>,
 }
 
 impl BindingSites {
@@ -2207,12 +2220,39 @@ impl BindingSites {
         self.by_name.contains_key(name)
     }
 
-    pub(super) fn binding_range(&self, name: &str) -> Option<TextRange> {
+    pub(super) fn site(&self, name: &str) -> Option<EffectSite> {
         self.by_name.get(name).copied()
     }
 
-    fn add(&mut self, name: String, range: TextRange) {
-        self.by_name.entry(name).or_insert(range);
+    fn add(&mut self, name: String, site: EffectSite) {
+        let entry = self.by_name.entry(name).or_insert(site);
+        if matches!(entry, EffectSite::Unconfirmed) {
+            *entry = site;
+        }
+    }
+}
+
+/// A possible binding or attach can affect lookup even when it cannot supply
+/// a source location as evidence for a diagnostic.
+#[derive(Clone, Copy)]
+pub(super) enum EffectSite {
+    Unconfirmed,
+    Witness(TextRange),
+}
+
+impl EffectSite {
+    fn from_coverage(coverage: Option<PathCoverage>, range: TextRange) -> Self {
+        match coverage {
+            Some(PathCoverage::Full | PathCoverage::Partial) => Self::Witness(range),
+            None => Self::Unconfirmed,
+        }
+    }
+
+    pub(super) fn witness(self) -> Option<TextRange> {
+        match self {
+            Self::Unconfirmed => None,
+            Self::Witness(range) => Some(range),
+        }
     }
 }
 

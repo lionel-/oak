@@ -1,9 +1,9 @@
 use std::borrow::Cow;
 
 use aether_syntax::RCall;
-use biome_rowan::TextRange;
 
 use super::call_head;
+use super::scan::EffectSite;
 use super::CallHead;
 use super::SemanticIndexBuilder;
 use crate::effects;
@@ -90,11 +90,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let handlers = self.resolve_attached_effects(sym);
 
         let (uncertainty, masked) = match handlers {
-            Some(_) => (
-                self.is_lazily_shadowed(sym)
-                    .map(|overwrite_range| CalleeUncertainty::LazyShadow { overwrite_range }),
-                self.dropped_attach_binds(sym),
-            ),
+            Some(_) => {
+                let shadow = self.is_lazily_shadowed(sym);
+                let uncertainty = shadow
+                    .and_then(EffectSite::witness)
+                    .map(|overwrite_range| CalleeUncertainty::LazyShadow { overwrite_range });
+                (
+                    uncertainty,
+                    matches!(shadow, Some(EffectSite::Unconfirmed)) ||
+                        self.dropped_attach_binds(sym),
+                )
+            },
             None => (self.conditional_attach_uncertainty(sym), false),
         };
 
@@ -135,7 +141,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// linted.
     ///
     /// Returns the site of the shadowing binding.
-    fn is_lazily_shadowed(&self, name: &str) -> Option<TextRange> {
+    fn is_lazily_shadowed(&self, name: &str) -> Option<EffectSite> {
         let mut open_scopes = self.scan.open_scopes.iter().rev();
         match open_scopes.next() {
             // Search the body's ancestors from the inside out for a binding of
@@ -150,8 +156,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 let mut crossed_lazy = body.kind.is_lazy();
                 for scope in open_scopes {
                     if crossed_lazy {
-                        if let Some(range) = scope.bindings.binding_range(name) {
-                            return Some(range);
+                        if let Some(site) = scope.bindings.site(name) {
+                            return Some(site);
                         }
                     }
                     if scope.kind.is_lazy() {
@@ -180,13 +186,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         name: &str,
         start: Option<ScopeId>,
         mut crossed_lazy: bool,
-    ) -> Option<TextRange> {
+    ) -> Option<EffectSite> {
         let mut scope = start;
 
         while let Some(s) = scope {
             if crossed_lazy {
-                if let Some(range) = self.scope_binding_range(s, name) {
-                    return Some(range);
+                if let Some(site) = self.scope_binding_site(s, name) {
+                    return Some(site);
                 }
             }
             if self.scopes[s].kind.is_lazy() {
@@ -211,6 +217,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .into_iter()
             .rev()
             .filter_map(|(package, attach_range)| {
+                let attach_range = attach_range.witness()?;
                 let handlers = self
                     .resolver
                     .resolve_effects(sym, std::slice::from_ref(&package))?;
@@ -225,23 +232,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         (!candidates.is_empty()).then_some(CalleeUncertainty::ConditionalAttach(candidates))
     }
 
-    /// Whether a dropped attach may bind `sym` in front of the handlers that
-    /// lookup found, as in `if (k) library(pkg); c("a.R")` where `pkg`
-    /// exports a `c()` that the registry doesn't annotate. Unlike
-    /// `conditional_attach_uncertainty()`, this asks whether the package binds
-    /// the name at all, through [`ImportsResolver::binding_package()`]. A
-    /// resolver without export data reports no binding, so this check relies
-    /// on the resolver knowing package exports.
+    /// The chosen handlers are not exact if a possible attach (including
+    /// its dependencies) could mask the name. No witness is needed to veto.
     fn dropped_attach_binds(&mut self, sym: &str) -> bool {
-        self.dropped_attaches().into_iter().any(|(package, _)| {
-            let attached = std::slice::from_ref(&package);
-            self.resolver.binding_package(sym, attached).as_ref() == Some(&package)
-        })
+        self.dropped_attaches()
+            .into_iter()
+            .any(|(package, _)| self.resolver.attach_may_bind(&package, sym))
     }
 
-    /// Attaches dropped at a branch or loop join: in `attached_anywhere` but
-    /// off the search path. In attach order.
-    fn dropped_attaches(&self) -> Vec<(String, TextRange)> {
+    /// Eager attach candidates absent from the current search path, in attach
+    /// order: both dropped branch effects and unconfirmed source effects.
+    fn dropped_attaches(&self) -> Vec<(String, EffectSite)> {
         let search_path = attach_search_path(
             &self.scan.attached_inherited,
             self.scan.attached_so_far.packages(),

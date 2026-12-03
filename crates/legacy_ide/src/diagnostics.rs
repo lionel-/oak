@@ -1442,10 +1442,10 @@ fn resolver_may_bind(node: Node, name: &str, context: &DiagnosticContext) -> Res
         return true.ok();
     }
     let offset = node.start_byte().try_into()?;
-    let Some(report) = context.file.suppliers_at(context.db, offset) else {
-        return true.ok();
-    };
-    report.has_evidence().ok()
+    context
+        .file
+        .name_may_be_in_scope(context.db, offset, name)
+        .ok()
 }
 
 #[cfg(test)]
@@ -2049,6 +2049,27 @@ mod tests {
             .upsert_editor(path, "source('scratch.R')\nhelper()\n".into());
         assert_eq!(resolver_at(&state, &analysis, "helper"), (true, 1));
         assert!(diagnostic_messages(&state, &analysis).is_empty());
+    }
+
+    #[test]
+    fn standalone_disputed_forwarded_attach_mask() {
+        let library = TempDir::new().unwrap();
+        install_package(library.path(), "pkg", &["foo"]);
+        let mut state = standalone_with_base(library.path(), &["source", "identity", "library"]);
+        let workspace = TempDir::new().unwrap();
+        let root = workspace.path();
+        let main = root.join("main.R");
+        std::fs::write(root.join("helpers.R"), "library(pkg)").unwrap();
+        std::fs::write(
+            &main,
+            "foo()\nflag <- TRUE\nif (flag) source <- identity\nsource('helpers.R')\nfoo()\ntypo",
+        )
+        .unwrap();
+        set_workspace_paths(&mut state.db, &[root.to_owned()]);
+        assert_eq!(diagnostic_messages(&state, &main), [
+            "No symbol named 'foo' in scope.", // only the use before source()
+            "No symbol named 'typo' in scope."
+        ]);
     }
 
     #[test]

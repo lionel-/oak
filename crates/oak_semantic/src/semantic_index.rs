@@ -471,7 +471,7 @@ impl SemanticIndex {
     /// `region` as certain. It must be in an eager scope with an unconditional
     /// region.
     pub fn attach_is_certain(&self, scope: ScopeId, region: &AttachRegion) -> bool {
-        self.scope_is_eager(scope) && matches!(region, AttachRegion::Unconditional)
+        self.scope_is_eager(scope) && region.coverage() == Some(PathCoverage::Full)
     }
 
     /// Package names from every recorded `library()` / `require()` attach,
@@ -1146,9 +1146,19 @@ pub struct SemanticCall {
     pub(crate) scope: ScopeId,
 }
 
+/// Coverage established by flow. Lack of evidence for full coverage does not
+/// establish partial coverage; consumers represent unknown coverage separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathCoverage {
+    Partial,
+    Full,
+}
+
 /// Where an attach is known to hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttachRegion {
+    /// A possible forwarded attach with no offset where it is known to hold.
+    Unknown,
     /// From the call to its scope's end when every path to a later offset has the
     /// package attached. This includes calls that run on every path and the `else`
     /// call when both `if` arms attach the package.
@@ -1163,6 +1173,14 @@ pub enum AttachRegion {
 }
 
 impl AttachRegion {
+    fn coverage(&self) -> Option<PathCoverage> {
+        match self {
+            Self::Unknown => None,
+            Self::Conditional { .. } => Some(PathCoverage::Partial),
+            Self::Unconditional => Some(PathCoverage::Full),
+        }
+    }
+
     /// Whether the attach from `call` holds at `offset`.
     ///
     /// The package attaches after the call returns, so the region starts at
@@ -1170,6 +1188,7 @@ impl AttachRegion {
     pub fn contains(&self, call: &SemanticCall, offset: TextSize) -> bool {
         call.range().end() <= offset &&
             match self {
+                AttachRegion::Unknown => false,
                 AttachRegion::Unconditional => true,
                 AttachRegion::Conditional { end } => offset <= *end,
             }

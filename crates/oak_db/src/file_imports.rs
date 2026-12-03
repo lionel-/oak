@@ -521,6 +521,7 @@ impl AttachView<'_> {
                 // The lazy view treats unconditional top-level attaches as
                 // preceding every body. Conditional attaches stay in their arm.
                 None => match region {
+                    AttachRegion::Unknown => false,
                     AttachRegion::Unconditional => true,
                     AttachRegion::Conditional { .. } => region.contains(call, offset),
                 },

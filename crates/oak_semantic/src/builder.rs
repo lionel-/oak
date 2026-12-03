@@ -65,6 +65,7 @@ use scan::BindingSites;
 use scan::BodyScan;
 use scan::CallResolution;
 use scan::DeferredBody;
+use scan::EffectSite;
 use scan::FileExit;
 use scan::FlowAttaches;
 use scan::FlowState;
@@ -241,12 +242,10 @@ struct ScanState {
     // here: an attach an ancestor makes after calling the body would hide a
     // disagreement, through any number of nested definitions.
     attached_on_entry: Vec<String>,
-    // Every package attached on any eager path, paired with the attaching
-    // call's range, in attach order. Unlike `attached_so_far`, this is never
-    // dropped or truncated at a branch or loop join. Used to probe whether an
-    // effect decision based on the linear view is ambiguous across paths
-    // (`conditional_attach_uncertainty()`).
-    attached_anywhere: Vec<(String, TextRange)>,
+    // Possible eager attaches, including unconfirmed source effects. Unlike
+    // `attached_so_far`, these survive joins. Any can prevent an exact lookup;
+    // only a witnessed site can explain a competing effect to the user.
+    attached_anywhere: Vec<(String, EffectSite)>,
     // Per-call facts resolved by the scanner in flow order, keyed by the call's
     // range. See `CallResolution`.
     call_resolutions: FxHashMap<TextRange, CallResolution>,
@@ -426,9 +425,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// by [`scope_binds_anywhere()`](Self::scope_binds_anywhere), prefer the
     /// scan-collected site in `bound_anywhere`, falling back to a `<<-` target
     /// whose scope the walk has resolved.
-    fn scope_binding_range(&self, scope: ScopeId, name: &str) -> Option<TextRange> {
-        if let Some(range) = self.scan.bound_anywhere[scope].binding_range(name) {
-            return Some(range);
+    fn scope_binding_site(&self, scope: ScopeId, name: &str) -> Option<EffectSite> {
+        if let Some(site) = self.scan.bound_anywhere[scope].site(name) {
+            return Some(site);
         }
 
         // `IS_BOUND` always has a matching `Definition` row (see the invariant
@@ -437,7 +436,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.walk.definitions[scope]
             .iter()
             .find(|(_id, def)| def.symbol == sym_id)
-            .map(|(_id, def)| def.range)
+            .map(|(_id, def)| EffectSite::Witness(def.range))
     }
 
     /// The symbol `name` interns to in `scope`, if the walk has already recorded

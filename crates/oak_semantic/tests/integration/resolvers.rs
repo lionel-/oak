@@ -143,6 +143,13 @@ impl ImportsResolver for TestImportsResolver {
             .find_map(|pkg| effects::lookup(pkg, name).copied())
     }
 
+    fn attach_may_bind(&mut self, package: &str, name: &str) -> bool {
+        self.exports
+            .get(package)
+            .is_some_and(|names| names.iter().any(|export| export == name)) ||
+            effects::lookup(package, name).is_some()
+    }
+
     fn binding_package(&mut self, name: &str, attached: &[String]) -> Option<String> {
         attached
             .iter()

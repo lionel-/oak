@@ -156,6 +156,13 @@ pub trait ImportsResolver {
         None
     }
 
+    /// Can an optional attach introduce a binding of `name`, including through
+    /// dependencies? A missing answer cannot establish that lookup is unchanged.
+    /// This is a veto on exactness, not evidence for a diagnostic.
+    fn attach_may_bind(&mut self, _package: &str, _name: &str) -> bool {
+        true
+    }
+
     /// Whether `package` resolves to an installed package. Defaults to
     /// `true`: a resolver that can't answer this must not produce false
     /// "not installed" diagnostics.

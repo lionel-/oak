@@ -20,6 +20,7 @@ use crate::file_imports::OwnAttaches;
 use crate::recovery::record;
 use crate::recovery::Recovery;
 use crate::resolver_db::ResolverDb;
+use crate::search::attach_closure;
 use crate::Db;
 use crate::ExportStatus;
 use crate::File;
@@ -227,6 +228,26 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
         }
     }
 
+    fn attach_may_bind(&mut self, package: &str, name: &str) -> bool {
+        let db = self.db.as_source_db();
+        let layers = self.db.cross_file_layers(self.file, CollationView::Eager);
+        // Namespace imports outrank the search path regardless of this attach.
+        if layers
+            .enclosing()
+            .iter()
+            .any(|layer| layer_binding(self.db, layer, name).is_some())
+        {
+            return false;
+        }
+        attach_may_bind(
+            db,
+            self.file,
+            &layers.attached_before_own(db),
+            package,
+            name,
+        )
+    }
+
     fn package_exists(&mut self, package: &str) -> bool {
         let source_db = self.db.as_source_db();
         self.file.package_by_name(source_db, package).is_some()
@@ -300,6 +321,39 @@ impl<'db> SalsaImportsResolver<'db> {
             .package(source_db)
             .is_some_and(|package| package.name(source_db) == "base")
     }
+}
+
+/// Check the packages this attach would add, not the first provider on a
+/// search path that also includes unrelated packages. A gap prevents proving
+/// absence. Read metadata only: this also runs during semantic indexing.
+pub(crate) fn attach_may_bind(
+    db: &dyn SourceDb,
+    file: File,
+    seed: &[&str],
+    package: &str,
+    name: &str,
+) -> bool {
+    let walk = attach_closure(db, file.environment(db), seed, [package]);
+    !walk.is_complete() ||
+        walk.packages.into_iter().any(|pkg| {
+            if pkg.complete_lazy_data(db).is_none_or(|names| {
+                names
+                    .binary_search_by(|entry| entry.as_str().cmp(name))
+                    .is_ok()
+            }) || *package_layer_binds(db, pkg, Name::new(db, name))
+            {
+                return true;
+            }
+            if pkg.export_names(db).is_some() {
+                return false;
+            }
+            let Ok(Some(ns)) = pkg.read_namespace(db) else {
+                return true;
+            };
+            // Parsed patterns need not include conditional or undecodable
+            // patterns. Only the complete export list settles those misses.
+            ns.possible_exports.contains_str(name) || ns.has_export_patterns()
+        })
 }
 
 /// Base has no `NAMESPACE`, so top-level file bindings stand in for exports.

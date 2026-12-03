@@ -34,6 +34,7 @@ use super::is_assignment;
 use super::is_right_assignment;
 use super::is_super_assignment;
 use super::scan::BodyScan;
+use super::scan::EffectSite;
 use super::scan::SourcedFile;
 use super::CallHead;
 use super::SemanticIndexBuilder;
@@ -53,6 +54,7 @@ use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
 use crate::semantic_index::NamespaceAccess;
 use crate::semantic_index::NamespaceAccessKind;
+use crate::semantic_index::PathCoverage;
 use crate::semantic_index::ScopeId;
 use crate::semantic_index::ScopeKind;
 use crate::semantic_index::SemanticCall;
@@ -592,7 +594,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 .record_source_call(call_offset, bound);
         }
 
-        for SourcedFile { path, resolution } in sourced {
+        for SourcedFile {
+            path,
+            resolution,
+            coverage,
+        } in sourced
+        {
             // Record every sourced file, independent of whether it resolved.
             // `resolved` pins the canonical URL when resolution succeeded so
             // reflective queries (diagnostics for unresolved `source()`,
@@ -616,7 +623,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // There's no text span to assign to these definitions.
                 let name_range = TextRange::empty(call_offset);
 
-                self.add_definition(
+                self.add_definition_with_coverage(
                     &name,
                     SymbolFlags::IS_BOUND,
                     DefinitionKind::Import {
@@ -625,6 +632,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         name: name.clone(),
                     },
                     name_range,
+                    coverage,
                 );
             }
 
@@ -632,7 +640,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             // as an `Attach` in this `source()` call's scope so import resolution
             // handles it like a local `library()` call.
             for pkg in resolution.packages {
-                let region = self.attach_region(call_offset, &pkg);
+                let region = if coverage == Some(PathCoverage::Full) {
+                    self.attach_region(call_offset, &pkg)
+                } else {
+                    AttachRegion::Unknown
+                };
                 self.walk.semantic_calls.push(SemanticCall {
                     kind: SemanticCallKind::Attach {
                         package: pkg,
@@ -811,6 +823,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         kind: DefinitionKind,
         range: TextRange,
     ) {
+        self.add_definition_with_coverage(name, flags, kind, range, Some(PathCoverage::Full));
+    }
+
+    fn add_definition_with_coverage(
+        &mut self,
+        name: &str,
+        flags: SymbolFlags,
+        kind: DefinitionKind,
+        range: TextRange,
+        coverage: Option<PathCoverage>,
+    ) {
         // A scope that doesn't own its bindings routes its definitions to the
         // enclosing owner scope. Only `Nse(Current, Lazy)` (`on_load`) reaches
         // here as such: `Current + Eager` pushes no scope, so it never does.
@@ -826,7 +849,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             range,
         });
         self.walk.use_def_maps[self.current_scope].ensure_symbol(symbol_id);
-        self.walk.use_def_maps[self.current_scope].record_definition(symbol_id, def_id);
+        self.walk.use_def_maps[self.current_scope].record_definition(symbol_id, def_id, coverage);
     }
 
     /// Route a definition from a `Current + Lazy` scope to the scope that
@@ -997,7 +1020,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         };
 
         if timing_dependent {
-            if let Some(binding_range) = self.scope_binding_range(target, name) {
+            if let Some(binding_range) = self
+                .scope_binding_site(target, name)
+                .and_then(EffectSite::witness)
+            {
                 self.diagnostics
                     .push(SemanticDiagnostic::AmbiguousSuperAssignment {
                         name: name.to_string(),

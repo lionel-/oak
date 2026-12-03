@@ -169,6 +169,66 @@ fn test_resolves_source_forwarded_name_to_origin_file() {
 }
 
 #[test]
+fn test_conditional_source_coverage() {
+    check_source_coverage("if (flag) source('helpers.R')", false);
+}
+
+#[test]
+fn test_disputed_source_coverage() {
+    check_source_coverage("if (flag) source <- identity\nsource('helpers.R')", false);
+}
+
+#[test]
+fn test_direct_source_coverage() {
+    check_source_coverage("source('helpers.R')", true);
+}
+
+fn check_source_coverage(call: &str, definite: bool) {
+    for prior in [false, true] {
+        let prefix = if prior {
+            "greet <- identity\np <- 'old.R'\n"
+        } else {
+            ""
+        };
+        // A definite import also masks the final bare `source`; a possible
+        // import must keep the literal site as a candidate.
+        let caller = format!("{prefix}{call}\ngreet()\nbase::source(p)\nsource('candidate.R')\n");
+        let mut db = TestDb::new();
+        let (_, files) = setup_workspace_scripts(&mut db, "w", &[
+            (
+                "w/helpers.R",
+                "greet <- function() 1\np <- 'next.R'\nlibrary(dplyr)\nsource <- identity\n",
+            ),
+            ("w/main.R", &caller),
+        ]);
+        let helpers = files[0];
+        let main = files[1];
+        let offset = TextSize::from(caller.find("greet()").unwrap() as u32);
+        let defs = main.resolve_at(&db, offset);
+        let origins: Vec<_> = defs.iter().map(|def| def.file(&db)).collect();
+        if prior && !definite {
+            assert_eq!(origins, [main, helpers]);
+        } else {
+            assert_eq!(origins, [helpers]);
+        }
+        let index = main.semantic_index(&db);
+        let (scope, usage, _) = index.use_at(offset).unwrap();
+        assert_eq!(index.use_is_bound(scope, usage), prior || definite);
+        let sites = main.source_sites(&db);
+        assert_eq!(sites[0].target(), Some(helpers));
+        let paths: Vec<_> = sites.iter().map(|site| site.path()).collect();
+        assert_eq!(index.attached_packages_anywhere(), ["dplyr"]);
+        if definite {
+            assert_eq!(paths, ["helpers.R", "next.R"]);
+            assert_eq!(index.attached_packages(), ["dplyr"]);
+        } else {
+            assert_eq!(paths, ["helpers.R", "candidate.R"]);
+            assert!(index.attached_packages().is_empty());
+        }
+    }
+}
+
+#[test]
 fn test_resolves_package_sibling_predecessor() {
     let mut db = TestDb::new();
     let (_root, pkg) = install_workspace_package(&mut db, "pkg");

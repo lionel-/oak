@@ -485,6 +485,34 @@ fn test_only_resolved_eval_executes_returned_syntax() {
 }
 
 #[test]
+#[ignore = "source_resolution flattens per-export coverage to names"]
+fn directly_sourcing_a_conditional_export_keeps_candidate_site() {
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[
+        ("w/helpers.R", "if (flag) source <- identity"),
+        ("w/main.R", "source('helpers.R')\nsource('candidate.R')"),
+    ]);
+    let paths: Vec<_> = files[1]
+        .source_sites(&db)
+        .iter()
+        .map(|site| site.path())
+        .collect();
+    assert_eq!(paths, ["helpers.R", "candidate.R"]);
+}
+
+#[test]
+fn test_disputed_source_coverage_in_later_invocation() {
+    // The body is indexed before the possible import, but can run after it.
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[
+        ("w/helpers.R", "c <- function(...) 'other.R'\n"),
+        ("w/main.R", "f <- function() base::source(c('next.R'))\nif (flag) source <- identity\nsource('helpers.R')\nf()\n"),
+    ]);
+    assert_eq!(sourced_paths(&db, files[1]), ["helpers.R"]);
+    assert!(files[1].semantic_index(&db).diagnostics().is_empty());
+}
+
+#[test]
 fn test_source_reads_a_constant_the_sourced_file_exports() {
     let mut db = TestDb::new();
     let files = setup_with_candidates(&mut db, &[

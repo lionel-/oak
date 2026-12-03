@@ -7,6 +7,7 @@ use smallvec::SmallVec;
 
 use crate::semantic_index::DefinitionId;
 use crate::semantic_index::EnclosingSnapshotId;
+use crate::semantic_index::PathCoverage;
 use crate::semantic_index::SymbolId;
 use crate::semantic_index::Use;
 use crate::semantic_index::UseId;
@@ -348,10 +349,19 @@ impl UseDefMapBuilder {
         }
     }
 
-    /// Record a new binding for `symbol_id`. Replaces (shadows) all previous
-    /// live definitions for that symbol.
-    pub(crate) fn record_definition(&mut self, symbol_id: SymbolId, def_id: DefinitionId) {
-        self.symbol_states[symbol_id].record_definition(def_id);
+    /// Only a write on every path replaces previous definitions. Adding a
+    /// candidate leaves the prior boundness of the symbol intact.
+    pub(crate) fn record_definition(
+        &mut self,
+        symbol_id: SymbolId,
+        def_id: DefinitionId,
+        coverage: Option<PathCoverage>,
+    ) {
+        if coverage == Some(PathCoverage::Full) {
+            self.symbol_states[symbol_id].record_definition(def_id);
+        } else {
+            self.symbol_states[symbol_id].add_definition(def_id);
+        }
         // A plain def reaches lazy snapshots only. Eager snapshots are
         // point-in-time and ignore defs that land after the call.
         Self::notify_watchers(

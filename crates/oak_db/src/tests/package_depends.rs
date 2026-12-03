@@ -169,6 +169,79 @@ fn workspace_scripts(db: &mut TestDb, sources: &[(&str, &str)]) -> Vec<File> {
     files
 }
 
+#[test]
+fn forwarded_attach_mask() {
+    for disputed in [false, true] {
+        for attach in ["mask", "wrapper"] {
+            let mut db = TestDb::new();
+            install_library(&mut db, &[
+                ("wrapper", "", "", "mask"),
+                ("mask", "export(c)", "c <- identity", ""),
+            ]);
+            let prefix = if disputed {
+                "if (flag) source <- identity\n"
+            } else {
+                ""
+            };
+            let main = format!("p <- 'ok.R'\n{prefix}source('helpers.R')\nbase::source(c('next.R'))\nbase::source(p)");
+            let files = workspace_scripts(&mut db, &[
+                ("helpers.R", &format!("library({attach})")),
+                ("main.R", &main),
+            ]);
+            let paths: Vec<_> = files[1]
+                .source_sites(&db)
+                .iter()
+                .map(|site| site.path())
+                .collect();
+            assert_eq!(
+                paths,
+                ["helpers.R", "ok.R"],
+                "{attach}, disputed={disputed}"
+            );
+        }
+    }
+}
+
+#[test]
+fn forwarded_attach_mask_incomplete_metadata() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[("wrapper", "", "", "unindexed")]);
+    let files = workspace_scripts(&mut db, &[
+        ("helpers.R", "library(wrapper)"),
+        ("main.R", "if (flag) source <- identity\nsource('helpers.R')\nbase::source(c('next.R'))\nbase::source(base::c('ok.R'))"),
+    ]);
+    let paths: Vec<_> = files[1]
+        .source_sites(&db)
+        .iter()
+        .map(|site| site.path())
+        .collect();
+    assert_eq!(paths, ["helpers.R", "ok.R"]);
+    assert!(files[1].semantic_index(&db).diagnostics().is_empty());
+}
+
+#[test]
+fn forwarded_attach_mask_respects_known_exports() {
+    let mut db = TestDb::new();
+    let pkg = install_library(&mut db, &[("wrapper", "exportPattern('^c$')", "", "")])[0];
+    let files = workspace_scripts(&mut db, &[
+        ("helpers.R", "library(wrapper)"),
+        (
+            "main.R",
+            "if (flag) source <- identity\nsource('helpers.R')\nbase::source(c('next.R'))",
+        ),
+    ]);
+    let paths = |db: &TestDb| {
+        files[1]
+            .source_sites(db)
+            .iter()
+            .map(|site| site.path().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(paths(&db), ["helpers.R"]);
+    pkg.set_export_names(&mut db, Some(vec!["unrelated".to_string()]));
+    assert_eq!(paths(&db), ["helpers.R", "next.R"]);
+}
+
 /// The names of the packages whose files define the name at `offset`.
 fn resolved_packages(db: &TestDb, file: File, offset: TextSize) -> Vec<String> {
     file.resolve_at(db, offset)
