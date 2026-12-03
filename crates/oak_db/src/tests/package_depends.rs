@@ -3,6 +3,7 @@
 
 use biome_rowan::TextSize;
 use oak_package_metadata::namespace::Namespace;
+use oak_semantic::semantic_index::AmbiguityReason;
 use oak_semantic::semantic_index::EvalEnv;
 use oak_semantic::semantic_index::EvalTiming;
 use oak_semantic::semantic_index::ScopeId;
@@ -1585,4 +1586,182 @@ if (cond) {
     )]);
 
     assert!(!has_attach_order_ambiguity(&db, files[0]));
+}
+
+const REACTIVE_PACKAGES: [LibrarySpec; 3] = [
+    ("shiny", "export(reactive)", "reactive <- function(x) x", ""),
+    ("mask", "export(reactive)", "reactive <- function(x) x", ""),
+    (
+        "same",
+        "importFrom(shiny, reactive)\nexport(reactive)",
+        "",
+        "",
+    ),
+];
+
+fn assert_one_reactive_scope(db: &TestDb, file: File) {
+    let index = file.semantic_index(db);
+    assert_eq!(index.scope_ids().count(), 2);
+    assert_eq!(
+        index.scope(ScopeId::from(1)).kind(),
+        ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Lazy)
+    );
+}
+
+fn assert_no_reactive_lint(db: &TestDb, file: File) {
+    assert!(!file.semantic_index(db).diagnostics().iter().any(|d| matches!(d, SemanticDiagnostic::AmbiguousCalleeResolution {name, ..} if name == "reactive")));
+}
+
+#[test]
+fn reactive_loop_straight_line_controls() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &REACTIVE_PACKAGES);
+    let (source, offset) = cursor("library(shiny); |reactive({ x <- 1 })");
+    let file = workspace_script(&mut db, &source);
+    assert_eq!(resolved_packages(&db, file, offset), ["shiny"]);
+    assert_one_reactive_scope(&db, file);
+
+    let (source, offset) = cursor("library(shiny); library(mask); |reactive({ x <- 1 })");
+    let file = workspace_script(&mut db, &source);
+    assert_eq!(resolved_packages(&db, file, offset), ["mask"]);
+    assert_eq!(file.semantic_index(&db).scope_ids().count(), 1);
+}
+
+#[test]
+fn reactive_loop_next() {
+    check_reactive_loop("next");
+}
+
+#[test]
+fn reactive_loop_break() {
+    check_reactive_loop("break");
+}
+
+fn check_reactive_loop(jump: &str) {
+    let mut db = TestDb::new();
+    install_library(&mut db, &REACTIVE_PACKAGES);
+    let source = format!(
+        "\
+library(shiny)
+p <- 'a.R'
+stable <- 'helper.R'
+repeat {{
+    if (ready()) {{ reactive({{ p <- 'b.R' }}); break }}
+    library(mask)
+    {jump}
+}}
+q <- p
+base::source(q)
+base::source(stable)"
+    );
+    let files = workspace_scripts(&mut db, &[
+        ("main.R", &source),
+        ("a.R", ""),
+        ("b.R", ""),
+        ("helper.R", ""),
+    ]);
+    let file = files[0];
+    assert_one_reactive_scope(&db, file);
+    let paths: Vec<_> = file
+        .source_sites(&db)
+        .iter()
+        .map(|site| site.path())
+        .collect();
+    if jump == "next" {
+        assert_eq!(paths, ["helper.R"]);
+    } else {
+        assert_no_reactive_lint(&db, file);
+        // Unknown is also sound: proving the mask cannot return is optional.
+        assert!(paths == ["helper.R"] || paths == ["a.R", "helper.R"]);
+    }
+}
+
+#[test]
+fn reactive_loop_same_treatment() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &REACTIVE_PACKAGES);
+    let file = workspace_script(
+        &mut db,
+        "library(shiny); repeat { if (flag) library(same); reactive({ x <- 1 }); break }",
+    );
+    assert_one_reactive_scope(&db, file);
+    assert_no_reactive_lint(&db, file);
+}
+
+#[test]
+fn reactive_loop_direct_conflict_has_witness() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &REACTIVE_PACKAGES);
+    let source = "library(shiny); repeat { if (flag) library(mask); reactive({ x <- 1 }); break }";
+    let file = workspace_script(&mut db, source);
+    assert_one_reactive_scope(&db, file);
+    let index = file.semantic_index(&db);
+    let witnesses: Vec<_> = index
+        .diagnostics()
+        .iter()
+        .filter_map(|diagnostic| {
+            let SemanticDiagnostic::AmbiguousCalleeResolution {
+                call_range,
+                reason: AmbiguityReason::ConditionalAttach { attach_range, .. },
+                ..
+            } = diagnostic
+            else {
+                return None;
+            };
+            Some((
+                &source[usize::from(call_range.start())..usize::from(call_range.end())],
+                &source[usize::from(attach_range.start())..usize::from(attach_range.end())],
+            ))
+        })
+        .collect();
+    assert_eq!(witnesses, [("reactive({ x <- 1 })", "library(mask)")]);
+}
+
+#[test]
+fn reactive_loop_nested_import_lookup() {
+    // The inner break does not settle the outer back edge. If mask attached
+    // before ready() was true, source is identity and imported is unbound.
+    let (main, offset) = cursor(
+        "p <- 'a.R'
+repeat {
+    if (ready()) {
+        repeat { source('config.R'); break }
+        q <- p
+        base::source(q)
+        |imported()
+        break
+    }
+    library(mask)
+    next
+}",
+    );
+    let mut db = TestDb::new();
+    install_library(&mut db, &[(
+        "mask",
+        "export(source)",
+        "source <- identity",
+        "",
+    )]);
+    let files = workspace_scripts(&mut db, &[
+        ("main.R", &main),
+        ("config.R", "p <- 'b.R'; imported <- function() 1"),
+        ("a.R", ""),
+        ("b.R", ""),
+    ]);
+    let file = files[0];
+    let sites: Vec<_> = file
+        .source_sites(&db)
+        .iter()
+        .map(|site| site.path())
+        .collect();
+    assert_eq!(sites, ["config.R"]);
+    let defs: Vec<_> = file
+        .resolve_at(&db, offset)
+        .iter()
+        .map(|def| def.file(&db))
+        .collect();
+    assert_eq!(defs, [files[1]]);
+    let index = file.semantic_index(&db);
+    let (scope, usage, _) = index.use_at(offset).unwrap();
+    assert!(!index.use_is_bound(scope, usage));
 }
