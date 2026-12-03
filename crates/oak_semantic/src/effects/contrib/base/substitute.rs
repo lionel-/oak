@@ -12,6 +12,7 @@ use crate::effects::BoundArguments;
 use crate::effects::CallContext;
 use crate::effects::EffectHandler;
 use crate::effects::Formals;
+use crate::effects::QuoteHole;
 use crate::effects::ResolvedArgumentEffect;
 use crate::effects::ResolvedArgumentEffects;
 
@@ -68,7 +69,7 @@ impl EffectHandler for SubstituteHandler {
 /// collect every frame-bound `RIdentifier` outside those two tag positions. Each
 /// becomes a hole the builder records as a use of that binding; the rest stay
 /// inert.
-fn substituted_symbols(expr: &AnyRExpression, ctx: &CallContext<'_>) -> Vec<AnyRExpression> {
+fn substituted_symbols(expr: &AnyRExpression, ctx: &CallContext<'_>) -> Vec<QuoteHole> {
     let mut holes = Vec::new();
     for event in expr.syntax().preorder() {
         let WalkEvent::Enter(node) = event else {
@@ -81,7 +82,7 @@ fn substituted_symbols(expr: &AnyRExpression, ctx: &CallContext<'_>) -> Vec<AnyR
             continue;
         }
         if ctx.is_bound(&ident.name_text(), false) {
-            holes.push(AnyRExpression::RIdentifier(ident));
+            holes.push(QuoteHole::Eager(AnyRExpression::RIdentifier(ident)));
         }
     }
     holes

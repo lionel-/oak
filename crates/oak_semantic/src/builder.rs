@@ -70,7 +70,7 @@ use scan::EffectSite;
 use scan::FileExit;
 use scan::FlowState;
 use scan::OpenScope;
-use scan::ValueTrust;
+use scan::ScanOrder;
 use smallvec::SmallVec;
 
 use crate::effects::lookup;
@@ -87,6 +87,7 @@ use crate::semantic_index::Definition;
 use crate::semantic_index::DefinitionId;
 use crate::semantic_index::EnclosingSnapshotId;
 use crate::semantic_index::EnclosingSnapshotKey;
+use crate::semantic_index::EvalTiming;
 use crate::semantic_index::NamespaceAccess;
 use crate::semantic_index::Scope;
 use crate::semantic_index::ScopeId;
@@ -179,11 +180,9 @@ struct ScanState {
     has_dynamic_source: bool,
     bound_anywhere: IndexVec<ScopeId, BindingSites>,
     bound_so_far: FlowState,
-    // Nested regions can restrict value reads and writes, never enable
-    // ones their enclosing region forbids. The file, function bodies and
-    // `Nested + Lazy` bodies start with `ValueTrust::FULL`. A `Current +
-    // Lazy` body (`on_load()`) starts with the trust of its call site.
-    trust: ValueTrust,
+    order: ScanOrder,
+    // While visiting a promise, a named write can outlive a later assignment.
+    write_timing: EvalTiming,
     // Calls within an eager actual inherit its selection restrictions.
     enclosing_selection: EffectSelection,
     // Possible writes in each active region, innermost last. After restoring
@@ -332,7 +331,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 call_resolutions: FxHashMap::default(),
                 super_binding_packages: FxHashMap::default(),
                 bound_so_far: FlowState::default(),
-                trust: ValueTrust::FULL,
+                order: ScanOrder::AtSite,
+                write_timing: EvalTiming::Eager,
                 enclosing_selection: EffectSelection::Settled,
                 write_summaries: Vec::new(),
                 super_targets: NameSet::default(),

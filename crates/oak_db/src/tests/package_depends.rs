@@ -1765,3 +1765,26 @@ repeat {
     let (scope, usage, _) = index.use_at(offset).unwrap();
     assert!(!index.use_is_bound(scope, usage));
 }
+
+#[test]
+fn disputed_actual_binding_preserves_fallback_callee() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[(
+        "shiny",
+        "export(reactive)",
+        "reactive <- function(x) x",
+        "",
+    )]);
+    let file = workspace_script(
+        &mut db,
+        "if (flag) library(shiny)\nreactive(source <- identity)\nsource('h.R')",
+    );
+    assert!(!file.semantic_index(&db).export_is_bound("source"));
+    assert_eq!(
+        file.source_sites(&db)
+            .iter()
+            .map(|site| site.path())
+            .collect::<Vec<_>>(),
+        ["h.R"]
+    );
+}

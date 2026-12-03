@@ -29,6 +29,7 @@ use super::assignment_root;
 use super::attaches::FlowAttaches;
 use super::call_head;
 use super::callee::attach_search_path;
+use super::control::ActualPlacement;
 use super::control::Cursor;
 use super::control::Evaluation;
 use super::control::LoopVisitor;
@@ -99,7 +100,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.scan.cursor.dead = self.walk.cursor.dead;
         let range = self.scopes[self.current_scope].range;
         self.scan.attach_entry = self.scan.attached_so_far.len();
-        self.scan.trust = ValueTrust::FULL;
+        self.scan.order = ScanOrder::AtSite;
+        self.scan.write_timing = EvalTiming::Eager;
         self.scan.write_summaries.clear();
 
         // Each lazy body is scanned once, so its entry can be consumed.
@@ -198,7 +200,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// non-skipped definition names to `bound_anywhere`. Along the way it
     /// records the values static evaluation finds for plain assignments in
     /// `bound_so_far`, so effects such as `source(p)` read them, within the
-    /// limits of the current [`ValueTrust`]. The bound names must be
+    /// current evaluation order. The bound names must be
     /// complete before the walk descends into any child scope, because a lazy
     /// child body can reference an ancestor def the ancestor's walk hasn't
     /// reached yet.
@@ -266,7 +268,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     // so a later callee in this scope sees that name shadowed.
                     // Mirrors the value-then-target order of the `is_assignment`
                     // branch.
-                    self.scan_with_trust(ValueTrust::READ_ONLY, |this| {
+                    self.with_promise_writes(|this| {
                         if let Ok(lhs) = bin.left() {
                             this.scan_expression(&lhs);
                         }
@@ -280,7 +282,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
             AnyRExpression::RCall(call) => {
                 if let Ok(func) = call.function() {
-                    self.scan_with_trust(ValueTrust::READ_ONLY, |this| this.scan_expression(&func));
+                    self.scan_expression(&func);
                 }
                 self.scan_call(call);
 
@@ -308,16 +310,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             },
 
             _ => {
-                self.scan_with_trust(ValueTrust::READ_ONLY, |this| {
-                    this.scan_descendants(expr.syntax())
-                });
+                self.with_promise_writes(|this| this.scan_descendants(expr.syntax()));
             },
         }
     }
 
     /// Scan the value side before recording the target's binding, as
     /// `walk_assignment()` does, so its effects precede the binding.
-    /// Preserve the assignment's trust and return the assigned value so
+    /// Return the assigned value so
     /// `a <- b <- "x.R"` and `a <- (b <- "x.R")` establish both values in
     /// statement position.
     /// Only plain assignments to names can establish values.
@@ -350,18 +350,19 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.invalidate_value(&name);
                 FlowValue::unknown()
             },
-            Some((name, range)) => {
-                let flow_value = match chained {
-                    Some(flow_value) => flow_value,
-                    None => self.evaluate_assigned_value(&name, value.as_ref()),
+            Some((name, range)) => self.record_binding(name, range, |this| {
+                if let Some(chained) = chained {
+                    return chained;
+                }
+                let Some(value) = &value else {
+                    return FlowValue::unknown();
                 };
-                self.record_binding(name, range, flow_value.clone());
-                flow_value
-            },
+                StaticValue::evaluate(&mut ScanBindings { builder: this }, value).into()
+            }),
             // `x$foo <- v` changes the root's value without creating a plain
             // binding. The target may also contain NSE calls.
             None => {
-                self.scan_with_trust(ValueTrust::READ_ONLY, |this| this.scan_expression(&target));
+                self.with_promise_writes(|this| this.scan_expression(&target));
                 self.invalidate_target(Some(&target));
                 FlowValue::unknown()
             },
@@ -378,24 +379,19 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
-    /// Evaluate only assignments allowed to establish a value. Untrusted
-    /// writes and lazy write targets need no value-evaluation callee lookup.
-    fn evaluate_assigned_value(&mut self, name: &str, value: Option<&AnyRExpression>) -> FlowValue {
-        let Some(value) = value else {
-            return FlowValue::unknown();
-        };
-        if !self.scan.trust.writes || self.is_vetoed(name) {
-            return FlowValue::unknown();
-        }
-        let mut bindings = ScanBindings { builder: self };
-        StaticValue::evaluate(&mut bindings, value).into()
+    /// Index a promise in place for editor lookup, but register its actual
+    /// writes on the paths where they occur. Captured syntax never gets here.
+    fn with_promise_writes<T>(&mut self, scan: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::replace(&mut self.scan.write_timing, EvalTiming::Lazy);
+        let result = scan(self);
+        self.scan.write_timing = outer;
+        result
     }
 
-    fn scan_with_trust<T>(&mut self, trust: ValueTrust, scan: impl FnOnce(&mut Self) -> T) -> T {
-        let outer = self.scan.trust;
-        self.scan.trust = outer.narrow(trust);
+    fn without_lookup_point<T>(&mut self, scan: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::replace(&mut self.scan.order, ScanOrder::Unordered);
         let result = scan(self);
-        self.scan.trust = outer;
+        self.scan.order = outer;
         result
     }
 
@@ -621,14 +617,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             target_lookups,
             supplied_env_arguments,
         } = self.resolve_effects(call);
-        let uncertain_callee = selection != EffectSelection::Settled;
         let quoted_writes = match evaluated_expr {
             Some(EvaluatedExpr::InCaller(quoted)) => {
                 let evalq = vec![Some(ResolvedArgumentEffect::EvalQ {
                     env: EvalEnv::Current,
                     timing: EvalTiming::Eager,
                 })];
-                self.scan_call_arguments(&quoted, Some(evalq), false, &[]);
+                self.scan_call_arguments(&quoted, Some(evalq), EffectSelection::Settled, false, &[
+                ]);
                 return;
             },
             Some(EvaluatedExpr::Possible(expr)) => Some(frame_writes(&expr)),
@@ -638,20 +634,18 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // Eager argument bodies must not see the enclosing call's attach,
         // source, or assign effects. For example, `local()` in
         // `assign("local", local({ ... }))` resolves before the new binding.
-        let argument_trust = if misplaced {
-            ValueTrust::NONE
-        } else {
-            ValueTrust::FULL
-        };
         let enclosing = self.scan.enclosing_selection;
-        let selection = selection.max(enclosing);
+        let effect_selection = selection.max(enclosing);
         if self.in_eager_attach_flow() {
-            self.scan.enclosing_selection = selection;
+            self.scan.enclosing_selection = effect_selection;
         }
-        self.scan_with_trust(argument_trust, |this| {
-            this.scan_call_arguments(call, arg_effects, uncertain_callee, &supplied_env_arguments)
-        });
-
+        self.scan_call_arguments(
+            call,
+            arg_effects,
+            selection,
+            misplaced,
+            &supplied_env_arguments,
+        );
         self.scan.enclosing_selection = enclosing;
 
         // Keep the assignment-site marker even when the call cannot publish
@@ -659,7 +653,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if let Some(bindings) = assign {
             let range = call.syntax().text_trimmed_range();
             for binding in bindings {
-                self.record_binding(binding.name.clone(), range, FlowValue::unknown());
+                self.record_binding(binding.name.clone(), range, |_| FlowValue::unknown());
                 self.scan
                     .call_resolutions
                     .entry(range)
@@ -685,7 +679,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             if !self.resolver.package_exists(&package) {
                 self.record_uninstalled_package(package.clone(), call_range);
             }
-            let coverage = (!dynamic_attach && selection != EffectSelection::Disputed)
+            let coverage = (!dynamic_attach && effect_selection != EffectSelection::Disputed)
                 .then_some(PathCoverage::Full);
             self.record_attach(&package, call_range, coverage);
             self.scan
@@ -705,7 +699,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             let destination = self.source_destination(env);
             // Source imports additionally establish bindings and values. Keep
             // their existing veto in repeated or unidentified frames.
-            let coverage = (selection == EffectSelection::Settled).then_some(PathCoverage::Full);
+            let coverage =
+                (effect_selection == EffectSelection::Settled).then_some(PathCoverage::Full);
             for sourced in paths {
                 let resolutions = self.scan_source_call(&sourced, range, destination, coverage);
                 let entries = &mut self.scan.call_resolutions.entry(range).or_default().source;
@@ -765,7 +760,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Ordinary arguments can read values but cannot establish them. An
     /// eager body (`local()`, `evalq()`) may establish values only when
     /// `is_sole_expr_argument()` identifies its frame, subject to the
-    /// enclosing region's trust. Arguments evaluated in an environment the
+    /// enclosing evaluation order. Arguments evaluated in an environment the
     /// call supplies (`supplied_env_arguments`) read no values.
     ///
     /// If the callee is uncertain, its argument annotations may not apply.
@@ -775,103 +770,116 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         &mut self,
         call: &RCall,
         arg_effects: Option<ResolvedArgumentEffects>,
-        uncertain_callee: bool,
+        selection: EffectSelection,
+        misplaced: bool,
         supplied_env_arguments: &[TextRange],
     ) {
-        let argument_trust = |value: &AnyRExpression| {
-            if supplied_env_arguments.contains(&value.syntax().text_trimmed_range()) {
-                ValueTrust::NONE
-            } else {
-                ValueTrust::FULL
-            }
-        };
-
-        let Some(arg_effects) = arg_effects else {
-            if let Ok(args) = call.arguments() {
-                for item in args.items().iter() {
-                    let Ok(arg) = item else { continue };
-                    if let Some(value) = arg.value() {
-                        let trust = ValueTrust::READ_ONLY.narrow(argument_trust(&value));
-                        self.scan_ordinary_argument(&value, trust);
-                    }
+        if let Some(effects) = &arg_effects {
+            self.record_conditional_shadow_ambiguity(call, effects);
+        }
+        let Ok(args) = call.arguments() else { return };
+        let items = args.items();
+        let uncertain_callee = selection != EffectSelection::Settled;
+        let disputed = selection == EffectSelection::Disputed;
+        if arg_effects.is_none() && !misplaced && !disputed && supplied_env_arguments.is_empty() {
+            for arg in items.iter().flatten() {
+                if let Some(value) = arg.value() {
+                    self.scan_ordinary_argument(&value);
                 }
             }
             return;
-        };
-
-        // We resolved an effect for a callee that isn't bound on every path. If
-        // it's bound on *some* earlier path here (a conditional shadow that
-        // dropped out of the eager linear view), the scope-shape decision is
-        // ambiguous, so flag it before descending into the body.
-        self.record_conditional_shadow_ambiguity(call, &arg_effects);
-
-        let Ok(args) = call.arguments() else {
-            return;
-        };
-        let items = args.items();
-
+        }
         let sole = is_sole_expr_argument(call);
-        let mut body_trust = if sole {
-            ValueTrust::FULL
-        } else {
-            ValueTrust::NONE
-        };
-        if uncertain_callee {
-            body_trust = body_trust.narrow(ValueTrust::READ_ONLY);
+        let mut effects = arg_effects.unwrap_or_default().into_iter();
+        let mut actuals = Vec::new();
+        for item in items.iter() {
+            let effect = effects.next().flatten();
+            let value = item.ok().and_then(|arg| arg.value());
+            let unplaced_body = !sole &&
+                matches!(
+                    effect,
+                    Some(ResolvedArgumentEffect::EvalQ {
+                        timing: EvalTiming::Eager,
+                        ..
+                    })
+                );
+            let other_frame = unplaced_body ||
+                misplaced ||
+                value.as_ref().is_some_and(|value| {
+                    supplied_env_arguments.contains(&value.syntax().text_trimmed_range())
+                });
+            let placement = if other_frame {
+                ActualPlacement::Unidentified
+            } else if disputed {
+                ActualPlacement::Disputed
+            } else {
+                ActualPlacement::Selected
+            };
+            let actual = Actual { effect, placement };
+            if let Some(value) = value {
+                LoopVisitor::<Scan>::in_actual(self, placement, &value, |this| {
+                    if other_frame {
+                        this.without_lookup_point(|this| {
+                            this.scan_argument(&value, &actual, uncertain_callee)
+                        });
+                        if unplaced_body {
+                            this.unknown_write();
+                        }
+                    } else {
+                        this.scan_argument(&value, &actual, uncertain_callee);
+                    }
+                });
+            }
+            actuals.push(actual);
         }
-
-        for (i, item) in items.iter().enumerate() {
-            let Ok(arg) = item else { continue };
-            let Some(value) = arg.value() else { continue };
-
-            self.scan_with_trust(argument_trust(&value), |this| {
-                this.scan_argument(
-                    &value,
-                    arg_effects[i].as_ref(),
-                    body_trust,
-                    sole,
-                    uncertain_callee,
-                )
-            });
-        }
-
-        // Hand the resolved argument effects to the walk (at the end to avoid a clone)
         self.scan
             .call_resolutions
             .entry(call.syntax().text_trimmed_range())
             .or_default()
-            .arguments = Some((arg_effects, uncertain_callee));
+            .arguments = Some((actuals, uncertain_callee));
     }
 
-    fn scan_ordinary_argument(&mut self, value: &AnyRExpression, trust: ValueTrust) {
+    fn scan_ordinary_argument(&mut self, value: &AnyRExpression) {
         LoopVisitor::<Scan>::in_region(self, Evaluation::PossibleArgument, value, |this| {
-            this.scan_with_trust(trust, |this| this.scan_expression(value))
+            this.with_promise_writes(|this| this.scan_expression(value))
         });
     }
 
-    /// Scan one argument of a call with argument effects, as
-    /// `scan_call_arguments()` describes. `body_trust` applies to an eager
-    /// body, and `sole` says whether the call identifies that body's frame.
-    fn scan_argument(
+    fn scan_argument(&mut self, value: &AnyRExpression, actual: &Actual, uncertain_callee: bool) {
+        if !uncertain_callee {
+            return self.scan_chosen_argument(value, actual, false);
+        }
+        // If another callee might receive a promise, its writes can outlive
+        // this call. For a selected capture or deferred body whose syntax is
+        // not visited now, also account for the alternate's named targets.
+        if matches!(
+            actual.effect,
+            Some(
+                ResolvedArgumentEffect::Quote { .. } |
+                    ResolvedArgumentEffect::EvalQ {
+                        timing: EvalTiming::Lazy,
+                        ..
+                    }
+            )
+        ) {
+            self.veto_argument_writes(value);
+        }
+        self.with_promise_writes(|this| this.scan_chosen_argument(value, actual, true));
+    }
+
+    fn scan_chosen_argument(
         &mut self,
         value: &AnyRExpression,
-        effect: Option<&ResolvedArgumentEffect>,
-        body_trust: ValueTrust,
-        sole: bool,
+        actual: &Actual,
         uncertain_callee: bool,
     ) {
-        match effect {
-            None => self.scan_ordinary_argument(value, ValueTrust::READ_ONLY),
+        match &actual.effect {
+            None => self.scan_ordinary_argument(value),
             // Quoted argument: only the unquoted holes are live. Scan these,
             // suppress the rest.
             Some(ResolvedArgumentEffect::Quote { holes }) => {
-                self.scan_with_trust(ValueTrust::READ_ONLY, |this| {
-                    for hole in holes {
-                        this.scan_expression(hole);
-                    }
-                });
-                if uncertain_callee {
-                    self.veto_argument_writes(value);
+                for hole in holes {
+                    LoopVisitor::<Scan>::visit_hole(self, hole);
                 }
             },
             Some(ResolvedArgumentEffect::EvalQ { env, timing }) => match (env, timing) {
@@ -887,13 +895,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 (EvalEnv::Current, EvalTiming::Eager) => {
                     LoopVisitor::<Scan>::in_region(
                         self,
-                        Evaluation::evalq(*env, *timing, uncertain_callee),
+                        Evaluation::evalq(*env, *timing, uncertain_callee, actual.placement),
                         value,
-                        |this| this.scan_with_trust(body_trust, |this| this.scan_expression(value)),
+                        |this| this.scan_expression(value),
                     );
-                    if !sole {
-                        self.unknown_write();
-                    }
                 },
 
                 // Calls like `on_load()`. Its body runs later and binds
@@ -901,30 +906,23 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // end of this scan unit, once the owner's lexical
                 // environment is fully known. See `scan_deferred_bodies()`.
                 // Withhold inherited values because names may be rebound
-                // before execution. Preserve the call site's trust limits.
+                // before execution. Preserve the call site's evaluation order.
                 (EvalEnv::Current, EvalTiming::Lazy) => {
                     let attached_inherited = attach_search_path(
                         &self.scan.attached_inherited,
                         self.scan.attached_so_far.packages(),
                     )
                     .into_owned();
-                    let trust = if uncertain_callee {
-                        self.scan.trust.narrow(ValueTrust::READ_ONLY)
-                    } else {
-                        self.scan.trust
-                    };
                     self.scan.deferred_bodies.push(DeferredBody {
                         dead: self.scan.cursor.dead,
                         body: value.clone(),
                         seed: self.scan.bound_so_far.body_seed(),
-                        trust,
+                        order: self.scan.order,
+                        write_timing: self.scan.write_timing,
                         enclosing_selection: self.scan.enclosing_selection,
                         attached_inherited,
                         attached_on_entry: self.attached_before_here().cloned().collect(),
                     });
-                    if uncertain_callee {
-                        self.veto_argument_writes(value);
-                    }
                 },
 
                 // Calls like `local()`. Its body runs eagerly at the call
@@ -938,7 +936,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // Only `local(expr)` identifies a fresh child frame that
                 // can inherit values. Other shapes may use a data mask or
                 // an explicit environment, so withhold reads inside and
-                // invalidate all values afterwards.
+                // invalidate only identified writes afterwards.
                 //
                 // Even a fresh child can write the outer frame through
                 // `assign(..., inherits = TRUE)` or a global `source()`.
@@ -955,16 +953,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     });
                     LoopVisitor::<Scan>::in_region(
                         self,
-                        Evaluation::evalq(*env, *timing, uncertain_callee),
+                        Evaluation::evalq(*env, *timing, uncertain_callee, actual.placement),
                         value,
                         |this| {
-                            this.scan_with_trust(body_trust, |this| {
-                                this.scan_expression(value);
+                            this.scan_expression(value);
 
-                                // Drain deferred bodies before popping this frame
-                                // so their bindings belong to it, not its parent.
-                                this.scan_deferred_bodies(watermark);
-                            })
+                            // Drain deferred bodies before popping this frame
+                            // so their bindings belong to it, not its parent.
+                            this.scan_deferred_bodies(watermark);
                         },
                     );
 
@@ -975,9 +971,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     }
 
                     self.leave_region(outer);
-                    if !sole {
-                        self.unknown_write();
-                    }
                 },
 
                 // Calls like `reactive()`. Its body runs at an unknown
@@ -986,9 +979,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // resolution, same as a function body.
                 (EvalEnv::Nested, EvalTiming::Lazy) => {
                     self.record_enclosing_flow(value.syntax().text_trimmed_range());
-                    if uncertain_callee {
-                        self.veto_argument_writes(value);
-                    }
                 },
             },
         }
@@ -1125,7 +1115,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 dead,
                 body,
                 seed,
-                trust,
+                order,
+                write_timing,
                 enclosing_selection,
                 attached_inherited,
                 attached_on_entry,
@@ -1135,7 +1126,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     std::mem::replace(&mut self.scan.bound_so_far, FlowState::from_seed(seed));
                 let old_selection =
                     std::mem::replace(&mut self.scan.enclosing_selection, enclosing_selection);
-                let old_trust = std::mem::replace(&mut self.scan.trust, trust);
+                let old_order = std::mem::replace(&mut self.scan.order, order);
+                let old_timing = std::mem::replace(&mut self.scan.write_timing, write_timing);
                 let old_attached =
                     std::mem::replace(&mut self.scan.attached_inherited, attached_inherited);
                 let owner_attaches = self.scan.attached_so_far.clone();
@@ -1160,7 +1152,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 });
 
                 self.scan.open_scopes.pop();
-                self.scan.trust = old_trust;
+                self.scan.order = old_order;
+                self.scan.write_timing = old_timing;
                 self.scan.enclosing_selection = old_selection;
                 self.leave_region(owner);
                 // The body's attaches run only when the hook fires, after the
@@ -1191,7 +1184,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         };
         let range = bin.syntax().text_trimmed_range();
         for binding in bindings {
-            self.record_binding(binding.name.clone(), range, FlowValue::unknown());
+            self.record_binding(binding.name.clone(), range, |_| FlowValue::unknown());
             self.scan
                 .call_resolutions
                 .entry(range)
@@ -1244,26 +1237,26 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 AnyRParameterName::RBogusParameterName(_) => None,
             };
             if let Some(text) = text {
-                self.record_binding(
-                    text,
-                    name.syntax().text_trimmed_range(),
-                    FlowValue::unknown(),
-                );
+                self.record_binding(text, name.syntax().text_trimmed_range(), |_| {
+                    FlowValue::unknown()
+                });
             }
         }
 
         // A default may be forced after body assignments. Withhold its reads
         // and veto every name it may write throughout the body.
-        self.scan_with_trust(ValueTrust::DEFAULT, |this| {
-            for param in params.items().iter() {
-                let Ok(param) = param else { continue };
-                let Some(default) = param.default() else {
-                    continue;
-                };
-                if let Ok(value) = default.value() {
-                    this.scan_expression(&value);
+        self.without_lookup_point(|this| {
+            this.with_promise_writes(|this| {
+                for param in params.items().iter() {
+                    let Ok(param) = param else { continue };
+                    let Some(default) = param.default() else {
+                        continue;
+                    };
+                    if let Ok(value) = default.value() {
+                        this.scan_expression(&value);
+                    }
                 }
-            }
+            })
         });
     }
 
@@ -1371,7 +1364,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 Some(value) => FlowValue::Static(StaticValue::sourced(value.clone())),
                 None => FlowValue::unknown(),
             };
-            self.record_binding(name.clone(), source_range, value);
+            self.record_binding(name.clone(), source_range, |_| value);
         }
 
         if writes.has_dynamic_exports() {
@@ -1493,12 +1486,38 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///
     /// Plain assignments evaluate values, and sourced exports can supply
     /// constants. Other bindings pass `FlowValue::unknown()`.
-    fn record_binding(&mut self, name: String, range: TextRange, value: FlowValue) {
+    fn record_binding(
+        &mut self,
+        name: String,
+        range: TextRange,
+        evaluate: impl FnOnce(&mut Self) -> FlowValue,
+    ) -> FlowValue {
         if self.scan.cursor.dead {
-            return;
+            return FlowValue::unknown();
         }
-        self.write_value(name.clone(), value);
-        self.record_binding_site(name, EffectSite::Witness(range));
+        let undecoded = names_unknown_binding(&name);
+        if undecoded {
+            self.unknown_write();
+        }
+        // Register any outstanding write first. Assignment and source imports
+        // then use the same rule; neither needs a separate write permission.
+        self.note_write(&name);
+        let value = if self.scan.order == ScanOrder::AtSite && !self.is_vetoed(&name) && !undecoded
+        {
+            evaluate(self)
+        } else {
+            FlowValue::unknown()
+        };
+        self.scan.bound_so_far.write(name.clone(), value.clone());
+        self.record_binding_site(
+            name,
+            if self.scan.enclosing_selection == EffectSelection::Disputed {
+                EffectSite::Unconfirmed
+            } else {
+                EffectSite::Witness(range)
+            },
+        );
+        value
     }
 
     fn record_binding_site(&mut self, name: String, site: EffectSite) {
@@ -1509,31 +1528,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             }
         }
         self.scan.bound_anywhere[self.current_scope].add(name, site);
-    }
-
-    // Writes replace or invalidate the current value and join the innermost
-    // region's write summary. `leave_region()` uses that summary to invalidate
-    // values after restoring the outer state. Unknown writes affect all names.
-    //
-    // In call arguments and defaults (`ValueTrust::lazy_writes`), a write may run
-    // after later assignments, so its targets cannot regain a tracked value
-    // in this frame. Writes also mark names as possibly bound, which affects
-    // callee lookup (see `callee_may_be_rebound()`).
-
-    /// Bind `name`, withholding its value if the region cannot establish
-    /// values, the name is a lazy write target, or the name is an undecoded spelling.
-    fn write_value(&mut self, name: String, value: FlowValue) {
-        let undecoded = names_unknown_binding(&name);
-        if undecoded {
-            self.unknown_write();
-        }
-        self.note_write(&name);
-        let value = if self.scan.trust.writes && !undecoded && !self.is_vetoed(&name) {
-            value
-        } else {
-            FlowValue::unknown()
-        };
-        self.scan.bound_so_far.write(name, value);
     }
 
     /// Invalidate `name`'s value without making it definitely bound. Used for
@@ -1571,7 +1565,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if let Some(summary) = self.scan.write_summaries.last_mut() {
             summary.mark_incomplete();
         }
-        if self.scan.trust.lazy_writes {
+        if self.scan.write_timing == EvalTiming::Lazy {
             self.scan.bound_so_far.veto_all();
         }
     }
@@ -1579,9 +1573,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// The argument may run after later assignments, so its possible writes
     /// veto those names rather than only invalidating their current values.
     fn veto_argument_writes(&mut self, value: &AnyRExpression) {
-        self.scan_with_trust(ValueTrust::READ_ONLY, |this| {
-            this.invalidate_writes(&frame_writes(value))
-        });
+        if self.scan.cursor.dead {
+            return;
+        }
+        let mut writes = frame_writes(value);
+        if writes.names().any(names_unknown_binding) {
+            writes.mark_incomplete();
+        }
+        self.invalidate_writes(&writes);
+        self.scan.bound_so_far.veto_names(writes);
     }
 
     /// Pass the write of `name` up and veto it if required. The caller
@@ -1590,7 +1590,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if let Some(summary) = self.scan.write_summaries.last_mut() {
             summary.insert(name);
         }
-        if self.scan.trust.lazy_writes {
+        if self.scan.write_timing == EvalTiming::Lazy {
             self.scan.bound_so_far.veto(name);
         }
     }
@@ -1626,10 +1626,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Conditional bindings, unordered hooks and file-wide `<<-` targets all
     /// prevent trusting the imported function, and so does a region whose
     /// code may run again after a rebinding or in an environment the scan
-    /// can't identify (see `ValueTrust::fixed_callees`).
+    /// can't identify.
     pub(super) fn callee_may_be_rebound(&self, sym: &str) -> bool {
         let state = &self.scan.bound_so_far;
-        !self.scan.trust.fixed_callees ||
+        self.scan.order != ScanOrder::AtSite ||
             state.may_be_bound(sym) ||
             state.has_unordered_hooks() ||
             self.scan.super_targets.has_named_target(sym)
@@ -1685,7 +1685,7 @@ pub(super) fn is_sole_argument(call: &RCall, formal: &str) -> bool {
 /// - `assign`: the bindings `assign()`-like calls create in the current scope.
 #[derive(Default)]
 pub(super) struct CallResolution {
-    pub(super) arguments: Option<(ResolvedArgumentEffects, bool)>,
+    pub(super) arguments: Option<(Vec<Actual>, bool)>,
     pub(super) attach: Option<(String, Option<PathCoverage>)>,
     pub(super) source: Vec<SourcedFile>,
     pub(super) assign: Vec<AssignBinding>,
@@ -1754,7 +1754,7 @@ impl<R: ImportsResolver> ScopeContext for ScanBindings<'_, R> {
     }
 
     fn static_value(&self, name: &str) -> Option<Result<&StaticValue, &Lookups>> {
-        if !self.builder.scan.trust.reads || names_unknown_binding(name) {
+        if self.builder.scan.order != ScanOrder::AtSite || names_unknown_binding(name) {
             return None;
         }
         self.builder.scan.bound_so_far.static_value(name)
@@ -2074,83 +2074,21 @@ impl From<Result<StaticValue, Lookups>> for FlowValue {
     }
 }
 
-/// Control value reads, value writes, vetoes and callee trust independently
-/// for a region. Nested regions can only restrict these permissions. For
-/// example, ordinary call arguments may read values but cannot establish them.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct ValueTrust {
-    reads: bool,
-    writes: bool,
-    /// Writes may run later than the scan sees them, so the names they write
-    /// are recorded as lazy write targets for the rest of the frame (see `note_write()`).
-    lazy_writes: bool,
-    /// A bare callee resolves once, in the frame and at the point the scan
-    /// sees. Where code may run again after a later rebinding (a loop body,
-    /// a default forced after the body rebinds the name) or in an environment
-    /// the scan can't identify, bare callees resolved through imports are
-    /// uncertain (see `callee_may_be_rebound()`). In
-    /// `for (i in 1:2) { quote(p <- "b.R"); quote <- identity }`, the second
-    /// iteration writes `p`.
-    fixed_callees: bool,
+/// Can a lexical lookup use this point in source order? A repeated loop
+/// header, a default forced later, and an unidentified environment cannot.
+/// None of those by itself installs an outstanding write.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScanOrder {
+    AtSite,
+    Unordered,
 }
 
-impl ValueTrust {
-    /// The statements of a file or a lazy body, in order, including braced
-    /// lists, `if` conditions and arms, the right-hand side of an assignment
-    /// in such a position, and the bodies of `local(expr)` and `evalq(expr)`.
-    pub(super) const FULL: ValueTrust = ValueTrust {
-        reads: true,
-        writes: true,
-        lazy_writes: false,
-        fixed_callees: true,
-    };
-
-    /// Read tracked values without establishing new ones. Record named writes
-    /// as lazy targets: in `f(p <- v)`, the callee may force the argument
-    /// after a later assignment to `p`, or never force it at all.
-    const READ_ONLY: ValueTrust = ValueTrust {
-        reads: true,
-        writes: false,
-        lazy_writes: true,
-        fixed_callees: true,
-    };
-
-    /// Regions whose writes all happen before the scan leaves them, but
-    /// whose reads or writes the scan can't order or place:
-    ///
-    /// - Loops, which run zero or more times and can skip parts of their
-    ///   body with `break` and `next`.
-    /// - NSE bodies evaluated in an environment the scan can't identify.
-    /// - The arguments of a call whose argument placement is uncertain (see
-    ///   `is_misplaced()`), and arguments evaluated in an environment the
-    ///   call supplies. A plain argument is a promise that may be forced
-    ///   later, which this trust doesn't veto, so `scan_call_arguments()`
-    ///   also narrows each one with [`ValueTrust::READ_ONLY`].
-    const NONE: ValueTrust = ValueTrust {
-        reads: false,
-        writes: false,
-        lazy_writes: false,
-        fixed_callees: false,
-    };
-
-    /// Default arguments, forced on first use, possibly after the body has
-    /// rebound the names they read or write.
-    const DEFAULT: ValueTrust = ValueTrust {
-        reads: false,
-        writes: false,
-        lazy_writes: true,
-        fixed_callees: false,
-    };
-
-    /// Nested code is never trusted more than the code around it.
-    fn narrow(self, inner: ValueTrust) -> ValueTrust {
-        ValueTrust {
-            reads: self.reads && inner.reads,
-            writes: self.writes && inner.writes,
-            lazy_writes: self.lazy_writes || inner.lazy_writes,
-            fixed_callees: self.fixed_callees && inner.fixed_callees,
-        }
-    }
+/// The selected treatment for one actual, including whether the evaluation
+/// could take place outside the frame selected for indexing.
+#[derive(Clone)]
+pub(super) struct Actual {
+    pub(super) effect: Option<ResolvedArgumentEffect>,
+    pub(super) placement: ActualPlacement,
 }
 
 /// A scope the scan has entered but the walk has not yet allocated in the
@@ -2195,7 +2133,8 @@ pub(super) struct DeferredBody {
     /// (see `scan_deferred_bodies()`).
     pub(super) seed: InheritedBindings,
     /// Call-site restrictions still apply to the body's own statements.
-    pub(super) trust: ValueTrust,
+    order: ScanOrder,
+    write_timing: EvalTiming,
     enclosing_selection: EffectSelection,
     /// The attach search path at the call site, the body's inherited attaches.
     pub(super) attached_inherited: Vec<String>,
@@ -2290,6 +2229,10 @@ pub(super) struct ScanPredecessor {
 }
 
 impl Snapshot for ScanPredecessor {
+    fn join_bindings(&mut self, other: Self) {
+        self.bindings.merge(other.bindings);
+    }
+
     fn join(&mut self, other: Self) {
         let prefix = self.attaches.common_prefix(&other.attaches);
         if prefix != self.attaches.len() ||
@@ -2340,11 +2283,9 @@ impl<R: ImportsResolver> LoopVisitor<Scan> for SemanticIndexBuilder<R> {
         // sequences), so it binds before the body regardless of flow.
         if let Ok(variable) = stmt.variable() {
             if let Some(name) = for_variable_name(&variable) {
-                self.record_binding(
-                    name,
-                    variable.syntax().text_trimmed_range(),
-                    FlowValue::unknown(),
-                );
+                self.record_binding(name, variable.syntax().text_trimmed_range(), |_| {
+                    FlowValue::unknown()
+                });
             }
         }
     }
@@ -2375,7 +2316,7 @@ impl<R: ImportsResolver> LoopVisitor<Scan> for SemanticIndexBuilder<R> {
         }
     }
     fn repeated(&mut self, expr: &AnyRExpression) {
-        self.scan_with_trust(ValueTrust::NONE, |this| this.scan_expression(expr));
+        self.without_lookup_point(|this| this.scan_expression(expr));
     }
 }
 

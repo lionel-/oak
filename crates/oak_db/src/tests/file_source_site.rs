@@ -1165,3 +1165,56 @@ fn test_helper_calls_caller_configure() {
     ]);
     assert_eq!(sourced_paths(&db, files[1]), ["helper.R"]);
 }
+
+#[test]
+fn test_eager_write_in_unidentified_frame() {
+    assert_jump_flow("base::evalq(p <- 'b.R', envir = e)", &[], &[0, 1]);
+    assert_jump_flow(
+        "base::evalq(p <- 'b.R', envir = e); p <- 'x.R'",
+        &["x.R"],
+        &[2],
+    );
+}
+
+#[test]
+fn test_argument_reads_and_outstanding_writes() {
+    for (script, paths) in [
+        ("p <- 'a.R'; wrapper(base::source(p))", vec!["a.R"]),
+        ("p <- 'a.R'; base::evalq(base::source(p), envir=e)", vec![]),
+        ("base::bquote(.(p <- 'b.R'), where=e); p <- 'a.R'; base::source(p)", vec!["a.R"]),
+        ("if (flag) base::delayedAssign('x', p <- 'b.R', eval.env=e); p <- 'a.R'; x; base::source(p)", vec![]),
+        ("p <- 'a.R'; base::quote(base::delayedAssign('x', p <- 'b.R')); base::source(p)", vec!["a.R"]),
+    ] {
+        let mut db = TestDb::new();
+        let file = setup_with_candidates(&mut db, &[("w/main.R", script)])[0];
+        assert_eq!(sourced_paths(&db, file), paths, "{script}");
+    }
+}
+
+#[test]
+fn test_unquoted_hole_is_eager_and_splice_may_skip() {
+    assert_jump_flow("base::bquote(.(p <- 'b.R'))", &["b.R"], &[1]);
+    assert_jump_flow("base::bquote(list(..(p <- 'b.R')), splice = flag)", &[], &[
+        0, 1,
+    ]);
+    assert_jump_flow(
+        "base::bquote(list(..(p <- 'b.R')), splice = flag); p <- 'x.R'",
+        &["x.R"],
+        &[2],
+    );
+}
+
+#[test]
+fn test_unknown_frame_may_shadow_the_later_callee() {
+    let mut db = TestDb::new();
+    let files = setup_with_candidates(&mut db, &[
+        (
+            "w/main.R",
+            "base::evalq(source <- identity, envir=e); source('h.R'); base::source(p)",
+        ),
+        ("w/h.R", "p <- 'a.R'"),
+    ]);
+    assert_eq!(sourced_paths(&db, files[0]), ["h.R"]);
+    assert!(!files[0].semantic_index(&db).export_is_bound("source"));
+    assert!(!files[0].semantic_index(&db).export_is_bound("p"));
+}

@@ -39,6 +39,7 @@ use super::for_variable_name;
 use super::is_assignment;
 use super::is_right_assignment;
 use super::is_super_assignment;
+use super::scan::Actual;
 use super::scan::BodyScan;
 use super::scan::EffectSite;
 use super::scan::SourcedFile;
@@ -46,7 +47,6 @@ use super::CallHead;
 use super::SemanticIndexBuilder;
 use crate::effects::AssignBinding;
 use crate::effects::ResolvedArgumentEffect;
-use crate::effects::ResolvedArgumentEffects;
 use crate::effects::TargetAccess;
 use crate::resolver::ImportsResolver;
 use crate::semantic_index::AttachRegion;
@@ -668,7 +668,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Process a call the scan pass decided is NSE, using the resolved argument
     /// scoping the scan cached. Handle each scoped argument, pushing NSE scopes
     /// inline.
-    fn walk_nse_call(&mut self, call: &RCall, effects: ResolvedArgumentEffects, uncertain: bool) {
+    fn walk_nse_call(&mut self, call: &RCall, effects: Vec<Actual>, uncertain: bool) {
         let Ok(args) = call.arguments() else {
             return;
         };
@@ -678,26 +678,29 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             let Ok(arg) = item else { continue };
             let Some(value) = arg.value() else { continue };
 
-            let Some(effect) = &effects[i] else {
-                self.walk_ordinary_argument(&value);
-                continue;
-            };
-            match effect {
-                ResolvedArgumentEffect::EvalQ { env, timing } => {
-                    LoopVisitor::<Walk>::in_region(
-                        self,
-                        Evaluation::evalq(*env, *timing, uncertain),
-                        &value,
-                        |this| this.walk_nse_argument(*env, *timing, &value),
-                    );
-                },
-                // Quoted argument: only the unquote holes are live.
-                ResolvedArgumentEffect::Quote { holes } => {
-                    for hole in holes {
-                        self.walk_expression(hole);
-                    }
-                },
-            }
+            let actual = &effects[i];
+            LoopVisitor::<Walk>::in_actual(self, actual.placement, &value, |this| {
+                let Some(effect) = &actual.effect else {
+                    this.walk_ordinary_argument(&value);
+                    return;
+                };
+                match effect {
+                    ResolvedArgumentEffect::EvalQ { env, timing } => {
+                        LoopVisitor::<Walk>::in_region(
+                            this,
+                            Evaluation::evalq(*env, *timing, uncertain, actual.placement),
+                            &value,
+                            |this| this.walk_nse_argument(*env, *timing, &value),
+                        );
+                    },
+                    // Quoted argument: only the unquote holes are live.
+                    ResolvedArgumentEffect::Quote { holes } => {
+                        for hole in holes {
+                            LoopVisitor::<Walk>::visit_hole(this, hole);
+                        }
+                    },
+                }
+            });
         }
     }
 
@@ -775,7 +778,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
-    fn argument_effects(&self, call: &RCall) -> Option<(ResolvedArgumentEffects, bool)> {
+    fn argument_effects(&self, call: &RCall) -> Option<(Vec<Actual>, bool)> {
         self.scan
             .call_resolutions
             .get(&call.syntax().text_trimmed_range())

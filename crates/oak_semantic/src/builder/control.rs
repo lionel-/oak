@@ -8,8 +8,18 @@ use biome_rowan::AstNode;
 use biome_rowan::TextSize;
 
 use super::is_assignment;
+use crate::effects::QuoteHole;
 use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ActualPlacement {
+    Selected,
+    // Keep editor reads at the indexed site, but caller bindings are optional.
+    Disputed,
+    // Even reads at the indexed site need not refer to caller bindings.
+    Unidentified,
+}
 
 pub(super) enum Evaluation {
     Immediate,
@@ -18,17 +28,29 @@ pub(super) enum Evaluation {
 }
 
 impl Evaluation {
-    pub(super) fn evalq(env: EvalEnv, timing: EvalTiming, uncertain: bool) -> Self {
+    pub(super) fn evalq(
+        env: EvalEnv,
+        timing: EvalTiming,
+        uncertain: bool,
+        placement: ActualPlacement,
+    ) -> Self {
         match (env, timing) {
-            (EvalEnv::Current, EvalTiming::Eager) if uncertain => Self::PossibleArgument,
+            (EvalEnv::Current, EvalTiming::Eager)
+                if uncertain || placement == ActualPlacement::Unidentified =>
+            {
+                Self::PossibleArgument
+            },
             (EvalEnv::Current, EvalTiming::Eager) => Self::Immediate,
             _ => Self::Isolated,
         }
     }
 }
 
-pub(super) trait Snapshot {
+pub(super) trait Snapshot: Sized {
     fn join(&mut self, other: Self);
+    fn join_bindings(&mut self, other: Self) {
+        self.join(other);
+    }
 }
 
 fn include<S: Snapshot>(into: &mut Option<S>, state: S) {
@@ -65,7 +87,7 @@ impl<S: Snapshot> Cursor<S> {
 pub(super) enum Scan {}
 pub(super) enum Walk {}
 
-pub(super) trait LoopVisitor<Pass> {
+pub(super) trait LoopVisitor<Pass>: Sized {
     type State: Snapshot + Default;
     type Mark;
     fn cursor(&mut self) -> &mut Cursor<Self::State>;
@@ -98,6 +120,54 @@ pub(super) trait LoopVisitor<Pass> {
     );
 
     fn visit_other(&mut self, expr: &AnyRExpression);
+
+    /// A disputed treatment or an unidentified environment can write the
+    /// caller, but need not. Keep both predecessors without walking the expression twice.
+    fn in_actual<T>(
+        &mut self,
+        placement: ActualPlacement,
+        value: &AnyRExpression,
+        visit: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        if placement == ActualPlacement::Selected || self.cursor().dead {
+            return visit(self);
+        }
+        let entry = self.snapshot();
+        let result = visit(self);
+        if self.cursor().dead {
+            // A different treatment might skip the actual altogether. An
+            // unidentified environment alone cannot skip an eager divergence.
+            if placement == ActualPlacement::Disputed {
+                self.resume(entry, value.syntax().text_trimmed_range().end());
+                self.cursor().dead = false;
+            }
+        } else {
+            // Frame uncertainty is not a skipped execution. In particular a
+            // qualified library() still modifies the global search path.
+            let mut exit = self.snapshot();
+            exit.join_bindings(entry);
+            self.resume(exit, value.syntax().text_trimmed_range().end());
+        }
+        result
+    }
+
+    fn visit_hole(&mut self, hole: &QuoteHole) {
+        match hole {
+            QuoteHole::Eager(expr) => self.visit(expr),
+            QuoteHole::Possible(expr) => self.on_possible_path(expr, |this| this.visit(expr)),
+        }
+    }
+
+    fn on_possible_path<T>(
+        &mut self,
+        value: &AnyRExpression,
+        visit: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let skipped = (!self.cursor().dead).then(|| self.snapshot());
+        let result = visit(self);
+        self.join_arm(skipped, value.syntax().text_trimmed_range().end());
+        result
+    }
 
     fn in_region<T>(
         &mut self,
@@ -167,11 +237,9 @@ pub(super) trait LoopVisitor<Pass> {
                 if let Ok(lhs) = bin.left() {
                     self.visit(&lhs);
                 }
-                let skipped = (!self.cursor().dead).then(|| self.snapshot());
                 if let Ok(rhs) = bin.right() {
-                    self.visit(&rhs);
+                    self.on_possible_path(&rhs, |this| this.visit(&rhs));
                 }
-                self.join_arm(skipped, bin.syntax().text_trimmed_range().end());
                 return;
             },
             RBinaryExpression(bin) if is_assignment(bin) => Evaluation::Immediate,

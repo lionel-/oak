@@ -753,7 +753,15 @@ pub enum ResolvedArgumentEffect {
     /// Captured unevaluated. `holes` are the sub-expressions that escape back to
     /// evaluation (e.g. bquote's `.()` contents), walked normally; everything
     /// else in the argument is inert. Empty for a plain `quote()`.
-    Quote { holes: Vec<AnyRExpression> },
+    Quote { holes: Vec<QuoteHole> },
+}
+
+/// A live expression inside otherwise captured syntax. A dynamic splice flag
+/// can skip a hole; it does not turn the hole into an outstanding promise.
+#[derive(Debug, Clone)]
+pub enum QuoteHole {
+    Eager(AnyRExpression),
+    Possible(AnyRExpression),
 }
 
 /// Declares how a function evaluates its annotated arguments, and serves as the

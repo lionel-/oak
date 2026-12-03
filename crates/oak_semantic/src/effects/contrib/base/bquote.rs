@@ -11,6 +11,7 @@ use crate::effects::BoundArguments;
 use crate::effects::CallContext;
 use crate::effects::EffectHandler;
 use crate::effects::Formals;
+use crate::effects::QuoteHole;
 use crate::effects::ResolvedArgumentEffect;
 use crate::effects::ResolvedArgumentEffects;
 
@@ -39,8 +40,8 @@ impl EffectHandler for BquoteHandler {
         // static logical may be `TRUE`, so its `..()` holes count as
         // evaluated, and writes inside them as possible writes.
         let splice = match bound.get("splice") {
-            None => false,
-            Some(value) => ctx.resolve_static_bool(value).unwrap_or(true),
+            None => Some(false),
+            Some(value) => ctx.resolve_static_bool(value),
         };
 
         Some(
@@ -81,7 +82,7 @@ impl EffectHandler for BquoteHandler {
 
 /// The unquote holes inside a bquote-quoted expression: the escaped argument of
 /// each `.(foo)` call, plus each `..(foo)` when `splice` is on.
-fn unquote_holes(expr: &AnyRExpression, splice: bool) -> Vec<AnyRExpression> {
+fn unquote_holes(expr: &AnyRExpression, splice: Option<bool>) -> Vec<QuoteHole> {
     let mut holes = Vec::new();
     let mut preorder = expr.syntax().preorder();
     while let Some(event) = preorder.next() {
@@ -102,17 +103,21 @@ fn unquote_holes(expr: &AnyRExpression, splice: bool) -> Vec<AnyRExpression> {
 /// The escaped expression of a `.(foo)` unquote call, or a `..(foo)` splice
 /// unquote when `splice` is on, or `None` when `call` isn't one. bquote's
 /// unquote operator is the function `.`, and its splice unquote is `..`.
-fn unquote_hole(call: &RCall, splice: bool) -> Option<AnyRExpression> {
+fn unquote_hole(call: &RCall, splice: Option<bool>) -> Option<QuoteHole> {
     let AnyRExpression::RIdentifier(func) = call.function().ok()? else {
         return None;
     };
-    let is_unquote = match func.name_text().as_str() {
-        "." => true,
-        ".." => splice,
-        _ => false,
+    let wrap = match (func.name_text().as_str(), splice) {
+        (".", _) | ("..", Some(true)) => QuoteHole::Eager,
+        ("..", None) => QuoteHole::Possible,
+        _ => return None,
     };
-    if !is_unquote {
-        return None;
-    }
-    call.arguments().ok()?.items().iter().next()?.ok()?.value()
+    call.arguments()
+        .ok()?
+        .items()
+        .iter()
+        .next()?
+        .ok()?
+        .value()
+        .map(wrap)
 }
