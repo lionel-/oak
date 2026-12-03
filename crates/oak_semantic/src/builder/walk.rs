@@ -7,6 +7,7 @@ use aether_syntax::AnyRParameterName;
 use aether_syntax::RArgumentList;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
+use aether_syntax::RForStatement;
 use aether_syntax::RFunctionDefinition;
 use aether_syntax::RNamespaceExpression;
 use aether_syntax::RParameter;
@@ -29,6 +30,11 @@ use smallvec::SmallVec;
 
 use super::assignment_name;
 use super::call_head;
+use super::control::Cursor;
+use super::control::Evaluation;
+use super::control::LoopVisitor;
+use super::control::Snapshot;
+use super::control::Walk;
 use super::for_variable_name;
 use super::is_assignment;
 use super::is_right_assignment;
@@ -64,6 +70,7 @@ use crate::semantic_index::SymbolFlags;
 use crate::semantic_index::SymbolId;
 use crate::semantic_index::Use;
 use crate::semantic_index::UseId;
+use crate::use_def_map::FlowSnapshot;
 
 // Traversal
 
@@ -77,6 +84,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     fn walk_expression(&mut self, expr: &AnyRExpression) {
+        LoopVisitor::<Walk>::visit(self, expr);
+    }
+
+    fn walk_expression_inner(&mut self, expr: &AnyRExpression) {
         match expr {
             AnyRExpression::RIdentifier(ident) => {
                 let name = ident.name_text();
@@ -183,32 +194,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.walk_namespace_access(expr);
             },
 
-            AnyRExpression::RForStatement(stmt) => {
-                // The sequence is evaluated before the for variable is bound,
-                // so a use there reaches an earlier binding of that name, as
-                // in `for (p in source(p))`.
-                if let Ok(sequence) = stmt.sequence() {
-                    self.walk_expression(&sequence);
-                }
-
-                // The for variable is always bound (R sets it to NULL for
-                // empty sequences), so its binding is recorded before the
-                // snapshot. Assignments inside the body are conditional
-                // (body may not execute for empty sequences).
-                if let Ok(variable) = stmt.variable() {
-                    if let Some(name) = for_variable_name(&variable) {
-                        self.add_definition(
-                            &name,
-                            SymbolFlags::IS_BOUND,
-                            DefinitionKind::ForVariable(AstPtr::new(stmt)),
-                            variable.syntax().text_trimmed_range(),
-                        );
-                    }
-                }
-
-                self.walk_loop_body(stmt.body().ok(), true);
-            },
-
             AnyRExpression::RIfStatement(stmt) => {
                 // Condition is always evaluated
                 if let Ok(condition) = stmt.condition() {
@@ -219,20 +204,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     .else_clause()
                     .and_then(|else_clause| else_clause.alternative().ok());
                 self.walk_branch(stmt.consequence().ok(), alternative);
-            },
-
-            AnyRExpression::RWhileStatement(stmt) => {
-                if let Ok(condition) = stmt.condition() {
-                    self.walk_expression(&condition);
-                }
-
-                // Body may not execute
-                self.walk_loop_body(stmt.body().ok(), true);
-            },
-
-            AnyRExpression::RRepeatStatement(stmt) => {
-                // Body always executes at least once, so no merge with pre-loop state.
-                self.walk_loop_body(stmt.body().ok(), false);
             },
 
             AnyRExpression::RBogusExpression(_) => {},
@@ -264,12 +235,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         consequence: Option<AnyRExpression>,
         alternative: Option<AnyRExpression>,
     ) {
+        let was_dead = self.walk.cursor.dead;
         let pre = self.walk.use_def_maps[self.current_scope].snapshot();
 
         if let Some(consequence) = consequence {
             self.walk_expression(&consequence);
         }
 
+        let first_dead = std::mem::replace(&mut self.walk.cursor.dead, was_dead);
         let post = self.walk.use_def_maps[self.current_scope].snapshot();
         self.walk.use_def_maps[self.current_scope].restore(pre);
 
@@ -277,34 +250,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.walk_expression(&alternative);
         }
 
-        self.walk.use_def_maps[self.current_scope].merge(post);
-    }
-
-    // A loop body can run again, so a definition low in the body reaches a
-    // use above it on the next iteration. The forward walk records the use
-    // before reaching that definition, which `finish_loop_defs()` patches into
-    // the use afterward.
-    //
-    // `may_skip_body` is true when the body might run zero times, e.g. with
-    // `for`/`while`. In that case the pre-loop state must stay live alongside
-    // what the body bound. `repeat` runs at least once, so the body's state
-    // replaces it.
-    fn walk_loop_body(&mut self, body: Option<AnyRExpression>, may_skip_body: bool) {
-        let pre_loop = self.walk.use_def_maps[self.current_scope].snapshot();
-
-        if let Some(body) = body {
-            let first_use = self.walk.uses[self.current_scope].next_id();
-            self.walk_expression(&body);
-            self.walk.use_def_maps[self.current_scope].finish_loop_defs(
-                &pre_loop,
-                first_use,
-                &self.walk.uses[self.current_scope],
-            );
-        }
-
-        if may_skip_body {
-            self.walk.use_def_maps[self.current_scope].merge(pre_loop);
-        }
+        LoopVisitor::<Walk>::join_arm(self, (!first_dead).then_some(post));
     }
 
     // Walk descendant nodes of `expr`, collecting the outermost
@@ -457,9 +403,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         for item in args.iter() {
             let Ok(arg) = item else { continue };
             if let Some(value) = arg.value() {
-                self.walk_expression(&value);
+                self.walk_ordinary_argument(&value);
             }
         }
+    }
+
+    fn walk_ordinary_argument(&mut self, value: &AnyRExpression) {
+        LoopVisitor::<Walk>::in_region(self, Evaluation::PossibleArgument, |this| {
+            this.walk_expression(value)
+        });
     }
 
     fn walk_namespace_access(&mut self, expr: &RNamespaceExpression) {
@@ -714,12 +666,18 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             let Some(value) = arg.value() else { continue };
 
             let Some(effect) = &effects[i] else {
-                self.walk_expression(&value);
+                self.walk_ordinary_argument(&value);
                 continue;
             };
             match effect {
                 ResolvedArgumentEffect::EvalQ { env, timing } => {
-                    self.walk_nse_argument(*env, *timing, &value)
+                    if (*env, *timing) == (EvalEnv::Current, EvalTiming::Eager) {
+                        self.walk_nse_argument(*env, *timing, &value);
+                    } else {
+                        LoopVisitor::<Walk>::in_region(self, Evaluation::Isolated, |this| {
+                            this.walk_nse_argument(*env, *timing, &value)
+                        });
+                    }
                 },
                 // Quoted argument: only the unquote holes are live.
                 ResolvedArgumentEffect::Quote { holes } => {
@@ -849,7 +807,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             range,
         });
         self.walk.use_def_maps[self.current_scope].ensure_symbol(symbol_id);
-        self.walk.use_def_maps[self.current_scope].record_definition(symbol_id, def_id, coverage);
+        if !self.walk.cursor.dead {
+            self.walk.use_def_maps[self.current_scope]
+                .record_definition(symbol_id, def_id, coverage);
+        }
     }
 
     /// Route a definition from a `Current + Lazy` scope to the scope that
@@ -881,7 +842,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // `Current + Lazy` handlers run after the owner's eager execution, so
         // their assignments only reach lazy snapshots and `exports()`, not
         // eager uses.
-        self.walk.use_def_maps[owner_scope].record_lazy_definition(symbol_id, def_id);
+        if !self.walk.cursor.dead {
+            self.walk.use_def_maps[owner_scope].record_lazy_definition(symbol_id, def_id);
+        }
     }
 
     // Super-assignment is lexically in the current scope but binds in an
@@ -925,7 +888,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 range,
             });
             self.walk.use_def_maps[frame].ensure_symbol(symbol_id);
-            self.walk.use_def_maps[frame].record_super_definition(symbol_id, def_id);
+            if !self.walk.cursor.dead {
+                self.walk.use_def_maps[frame].record_super_definition(symbol_id, def_id);
+            }
             return;
         };
 
@@ -941,7 +906,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
         // Keep the assignment-site marker even when a locked package binding
         // prevents the assignment from creating or updating a target.
-        let Some(target_scope) = target_scope else {
+        let Some(target_scope) = target_scope.filter(|_| !self.walk.cursor.dead) else {
             return;
         };
 
@@ -1171,5 +1136,78 @@ fn bare_callee_name(call: &RCall) -> Option<String> {
     match call_head(call) {
         CallHead::Bare(name) => Some(name.to_string()),
         CallHead::Qualified { .. } | CallHead::Undecodable | CallHead::Dynamic => None,
+    }
+}
+
+impl Snapshot for FlowSnapshot {
+    fn join(&mut self, other: Self) {
+        self.merge(other);
+    }
+}
+
+impl<R: ImportsResolver> LoopVisitor<Walk> for SemanticIndexBuilder<R> {
+    type State = FlowSnapshot;
+    type Mark = (FlowSnapshot, UseId);
+    fn visit_other(&mut self, expr: &AnyRExpression) {
+        self.walk_expression_inner(expr);
+    }
+    fn cursor(&mut self) -> &mut Cursor<Self::State> {
+        &mut self.walk.cursor
+    }
+    fn snapshot(&self) -> Self::State {
+        self.walk.use_def_maps[self.current_scope].snapshot()
+    }
+    fn restore(&mut self, state: Self::State) {
+        self.walk.use_def_maps[self.current_scope].restore(state);
+    }
+    fn merge(&mut self, state: Self::State) {
+        self.walk.use_def_maps[self.current_scope].merge(state);
+    }
+    fn for_sequence_and_binding(&mut self, stmt: &RForStatement) {
+        // The sequence is evaluated before the for variable is bound,
+        // so a use there reaches an earlier binding of that name, as
+        // in `for (p in source(p))`.
+        if let Ok(sequence) = stmt.sequence() {
+            self.walk_expression(&sequence);
+        }
+
+        // The for variable is always bound (R sets it to NULL for
+        // empty sequences), so its binding is recorded before the
+        // snapshot. Assignments inside the body are conditional
+        // (body may not execute for empty sequences).
+        if let Ok(variable) = stmt.variable() {
+            if let Some(name) = for_variable_name(&variable) {
+                self.add_definition(
+                    &name,
+                    SymbolFlags::IS_BOUND,
+                    DefinitionKind::ForVariable(AstPtr::new(stmt)),
+                    variable.syntax().text_trimmed_range(),
+                );
+            }
+        }
+    }
+    fn enter_loop(&mut self) -> Self::Mark {
+        (
+            self.walk.use_def_maps[self.current_scope].snapshot(),
+            self.walk.uses[self.current_scope].next_id(),
+        )
+    }
+    fn leave_loop(
+        &mut self,
+        (entry, first_use): Self::Mark,
+        header: Option<FlowSnapshot>,
+        exit: Option<&mut FlowSnapshot>,
+    ) {
+        let Some(header) = header else { return };
+        self.walk.use_def_maps[self.current_scope].finish_loop_defs(
+            &entry,
+            &header,
+            exit,
+            first_use,
+            &self.walk.uses[self.current_scope],
+        );
+    }
+    fn repeated(&mut self, expr: &AnyRExpression, _: bool) {
+        self.walk_expression(expr);
     }
 }

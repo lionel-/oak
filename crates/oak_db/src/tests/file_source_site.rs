@@ -680,6 +680,172 @@ fn test_write_target_computed_through_imports_hides_sourced_constants() {
     assert_eq!(sourced_paths(&db, files[1]), ["set.R"]);
 }
 
+// The scan and walk answer different questions about the same final `p`.
+// Number its syntactic assignment targets from zero, including dead ones.
+fn assert_jump_flow(body: &str, paths: &[&str], reaching: &[usize]) {
+    let mut db = TestDb::new();
+    let main = format!("p <- 'a.R'; {body}; source(p)");
+    let file = setup_with_candidates(&mut db, &[("w/main.R", &main)])[0];
+    assert_eq!(sourced_paths(&db, file), paths);
+
+    let index = file.semantic_index(&db);
+    let scope = ScopeId::from(0);
+    let (use_id, use_) = index.uses(scope).iter().last().unwrap();
+    let assignments: Vec<_> = index
+        .definitions(scope)
+        .iter()
+        .filter_map(|(id, def)| (def.symbol() == use_.symbol()).then_some(id))
+        .collect();
+    assert_eq!(assignments.len(), main.matches("p <-").count());
+    let expected: Vec<_> = reaching.iter().map(|&i| assignments[i]).collect();
+    let bindings = index.use_def_map(scope).bindings_at_use(use_id);
+    assert_eq!(bindings.definitions(), expected);
+    assert!(!bindings.may_be_unbound());
+}
+
+#[test]
+fn test_direct_jump_dead_tail_and_exiting_rhs() {
+    assert_jump_flow("repeat { break; p <- 'b.R' }", &["a.R"], &[0]);
+    assert_jump_flow("repeat { p <- { break; 'b.R' } }", &["a.R"], &[0]);
+    assert_jump_flow(
+        "repeat { if (flag) break else next; p <- 'b.R' }",
+        &["a.R"],
+        &[0],
+    );
+}
+
+#[test]
+fn test_direct_jump_branch_and_zero_trip() {
+    assert_jump_flow("for (i in xs) { p <- 'b.R'; break }", &[], &[0, 1]);
+    assert_jump_flow("repeat { p <- 'b.R'; break }", &[], &[1]);
+    assert_jump_flow(
+        "repeat { if (flag) { p <- 'b.R'; next }; p <- 'c.R'; break }",
+        &[],
+        &[2],
+    );
+    assert_jump_flow("repeat { if (flag) { p <- 'b.R'; next }; break }", &[], &[
+        0, 1,
+    ]);
+}
+
+#[test]
+fn test_literal_break_routes_structurally_after_rebinding() {
+    assert_jump_flow("repeat { if (flag) { flag <- FALSE; `break` <- function() NULL; next }; break; p <- 'b.R'; rm(`break`); break }", &["a.R"], &[0]);
+}
+
+#[test]
+fn test_direct_jump_nested_loop_targets() {
+    assert_jump_flow(
+        "repeat { for (i in (break)) p <- 'c.R'; p <- 'b.R'; break }",
+        &["a.R"],
+        &[0],
+    );
+    assert_jump_flow(
+        "repeat { while ({ break; TRUE }) p <- 'c.R'; p <- 'b.R'; break }",
+        &[],
+        &[2],
+    );
+}
+
+#[test]
+fn test_direct_jump_argument_and_isolated_function() {
+    assert_jump_flow(
+        "repeat { evalq({ break }); p <- 'b.R'; break }",
+        &["a.R"],
+        &[0],
+    );
+    assert_jump_flow("repeat { f(break); p <- 'b.R'; break }", &[], &[0, 1]);
+    assert_jump_flow(
+        "repeat { f <- function() break; p <- 'b.R'; break }",
+        &[],
+        &[1],
+    );
+    assert_jump_flow("repeat { local({ break }); p <- 'b.R'; break }", &[], &[1]);
+}
+
+#[test]
+fn test_direct_jump_keeps_only_reached_effects_certain() {
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[
+        ("w/main.R", "repeat { library(stats); f({ library(graphics); break }); library(utils); break; library(methods); source('dead.R') }"),
+        ("w/dead.R", "p <- 1"),
+    ]);
+    let index = files[0].semantic_index(&db);
+    assert_eq!(index.attached_packages(), ["stats"]);
+    assert_eq!(index.attached_packages_anywhere(), [
+        "stats", "graphics", "utils"
+    ]);
+    assert!(files[0].source_sites(&db).is_empty());
+    assert!(files[1].sourced_by(&db).is_empty());
+}
+
+#[test]
+fn test_direct_jump_skipped_argument_preserves_entry_definition() {
+    assert_jump_flow("repeat { f({ p <- 'b.R'; break }); break }", &[], &[0, 1]);
+    assert_jump_flow(
+        "repeat { f({ p <- 'b.R'; break; p <- 'c.R' }); break }",
+        &[],
+        &[0, 1],
+    );
+    assert_jump_flow("repeat { f(p <- 'b.R'); break }", &[], &[1]);
+}
+
+#[test]
+fn test_direct_jump_dead_isolated_source_stays_out_of_reverse_edges() {
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[
+        ("w/main.R", "repeat { break; local({ source('dead.R') }); f <- function() { library(utils); library(pkg, character.only = TRUE); source(path); source('dead.R') }; on.exit({ x <- 1; source('dead.R') }) }"),
+        ("w/dead.R", "p <- 1"),
+    ]);
+    assert!(files[0].source_sites(&db).is_empty());
+    assert!(files[1].sourced_by(&db).is_empty());
+    let index = files[0].semantic_index(&db);
+    assert!(index.attached_packages_anywhere().is_empty());
+    assert!(index.exports().is_empty());
+    assert!(!index.has_dynamic_source());
+    assert!(!index.has_dynamic_attach());
+}
+
+#[test]
+fn test_literal_break_routes_structurally_after_sourced_rebinding() {
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[
+        ("w/main.R", "while (again()) { if (ready()) { break; base::source('after.R') } else { base::source('mask.R'); next } }; result"),
+        ("w/mask.R", "`break` <- function() NULL"),
+        ("w/after.R", "result <- 1"),
+    ]);
+    // Recognized control syntax is structural even if a helper exports its name.
+    assert_eq!(sourced_paths(&db, files[0]), ["mask.R"]);
+    assert!(files[2].sourced_by(&db).is_empty());
+    assert!(!files[0]
+        .semantic_index(&db)
+        .exports()
+        .contains_key("result"));
+}
+
+#[test]
+fn test_direct_jump_disputed_import_inside_body() {
+    let mut db = TestDb::new();
+    let files = setup_with_candidates(&mut db, &[
+        ("w/helper.R", "p <- 'b.R'"),
+        ("w/main.R", "p <- 'a.R'; repeat { source('helper.R'); base::source(p); q <- p; base::source(q); if (flag) break; source <- identity; next }"),
+    ]);
+    assert_eq!(sourced_paths(&db, files[1]), ["helper.R"]);
+    let index = files[1].semantic_index(&db);
+    let scope = ScopeId::from(0);
+    let p = index.definitions(scope)[0.into()].symbol();
+    let uses: Vec<_> = index
+        .uses(scope)
+        .iter()
+        .filter_map(|(id, u)| (u.symbol() == p).then_some(id))
+        .collect();
+    assert_eq!(uses.len(), 2);
+    for use_id in uses {
+        let bindings = index.use_def_map(scope).bindings_at_use(use_id);
+        assert_eq!(bindings.definitions(), &[0.into(), 1.into()]);
+    }
+}
+
 #[test]
 fn test_assignment_after_for_sequence_resolves_source_path() {
     let mut db = TestDb::new();

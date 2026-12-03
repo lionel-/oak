@@ -40,6 +40,8 @@ use crate::semantic_index::SemanticDiagnostic;
 #[derive(Default)]
 pub(super) struct CallEffects {
     pub(super) effects: Effects,
+    pub(super) dynamic_source: bool,
+    pub(super) dynamic_attach: bool,
     pub(super) evaluated_expr: Option<EvaluatedExpr>,
     /// Some write targets could not be named. See `unknown_write()`.
     pub(super) unknown_write: bool,
@@ -135,13 +137,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
 
         self.record_callee_imports(callee_imports);
-        self.scan.has_dynamic_source |= dynamic_source;
 
+        let dynamic_attach = matches!(attach, Some(AttachTarget::Dynamic(_)));
         let attach = attach.and_then(|target| match target {
             AttachTarget::Static(name) => Some(name),
             AttachTarget::Dynamic(fallback) => {
                 log::trace!("Dynamic package attach at {:?}: package name not statically determined (fallback: {:?})", call.syntax().text_trimmed_range(), fallback);
-                self.scan.has_dynamic_attach = true;
                 fallback
             },
         });
@@ -165,6 +166,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 .and_then(|eval| self.resolve_evaluated_expr(call, eval, uncertain_callee))
         };
         CallEffects {
+            dynamic_source,
+            dynamic_attach,
             evaluated_expr,
             effects: Effects {
                 arguments,

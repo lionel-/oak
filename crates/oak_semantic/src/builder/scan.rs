@@ -7,6 +7,7 @@ use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRParameterName;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
+use aether_syntax::RForStatement;
 use aether_syntax::RParameters;
 use aether_syntax::RStatementList;
 use aether_syntax::RSyntaxNode;
@@ -27,6 +28,11 @@ use super::assignment_name;
 use super::assignment_root;
 use super::call_head;
 use super::callee::attach_search_path;
+use super::control::Cursor;
+use super::control::Evaluation;
+use super::control::LoopVisitor;
+use super::control::Scan;
+use super::control::Snapshot;
 use super::effects::AssignOutcome;
 use super::effects::CallEffects;
 use super::effects::EvaluatedExpr;
@@ -86,6 +92,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// the walk records them after the scan. `scan_parameter_defaults()` seeds
     /// the formals instead.
     pub(super) fn begin_scan(&mut self) {
+        self.scan.cursor = Cursor::default();
+        self.scan.cursor.dead = self.walk.cursor.dead;
         let range = self.scopes[self.current_scope].range;
         self.scan.attach_entry = self.scan.attached_so_far.len();
         self.scan.trust = ValueTrust::FULL;
@@ -212,6 +220,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// })` the else branch sees an NSE call because `local` is unbound on the
     /// else path, which prevents `y` from leaking into the scope.
     pub(super) fn scan_expression(&mut self, expr: &AnyRExpression) {
+        LoopVisitor::<Scan>::visit(self, expr);
+    }
+
+    fn scan_expression_inner(&mut self, expr: &AnyRExpression) {
         match expr {
             AnyRExpression::RFunctionDefinition(func) => {
                 // A function body is a child scope, scanned when it's entered.
@@ -268,28 +280,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 }
             },
 
-            AnyRExpression::RForStatement(stmt) => {
-                // The sequence runs once in the enclosing context, before the
-                // loop variable is bound.
-                if let Ok(sequence) = stmt.sequence() {
-                    self.scan_expression(&sequence);
-                }
-
-                // The for-variable is always bound (R sets it to NULL for empty
-                // sequences), so it binds before the body regardless of flow.
-                if let Ok(variable) = stmt.variable() {
-                    if let Some(name) = for_variable_name(&variable) {
-                        self.record_binding(
-                            name,
-                            variable.syntax().text_trimmed_range(),
-                            FlowValue::unknown(),
-                        );
-                    }
-                }
-
-                self.scan_loop_body(stmt.body().ok());
-            },
-
             AnyRExpression::RIfStatement(stmt) => {
                 if let Ok(condition) = stmt.condition() {
                     self.scan_expression(&condition);
@@ -303,26 +293,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     alternative,
                     stmt.syntax().text_trimmed_range(),
                 );
-            },
-
-            AnyRExpression::RWhileStatement(stmt) => {
-                // Repeated evaluation can see writes from earlier iterations,
-                // so the condition cannot read tracked values.
-                if let Ok(condition) = stmt.condition() {
-                    self.scan_with_trust(ValueTrust::NONE, |this| this.scan_expression(&condition));
-                }
-
-                self.scan_loop_body(stmt.body().ok());
-            },
-
-            // The body of a `repeat` expression runs at least once, so the
-            // scan counts all its bindings as definite, although a `break`
-            // can skip the ones after it. Because the body can run again and
-            // `break` can skip its tail, it reads and establishes no values.
-            AnyRExpression::RRepeatStatement(stmt) => {
-                if let Ok(body) = stmt.body() {
-                    self.scan_with_trust(ValueTrust::NONE, |this| this.scan_expression(&body));
-                }
             },
 
             _ => {
@@ -423,6 +393,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         alternative: Option<AnyRExpression>,
         range: TextRange,
     ) {
+        let was_dead = self.scan.cursor.dead;
         let pre = self.scan.bound_so_far.snapshot();
         // A `library()` in one branch must not be visible in the sibling
         // branch, so peel each side's attaches off at this mark and re-add only
@@ -431,12 +402,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
         let consequence_end = self.scan_conditional(consequence.as_ref());
 
+        let first_dead = std::mem::replace(&mut self.scan.cursor.dead, was_dead);
         let post = std::mem::replace(&mut self.scan.bound_so_far, pre);
         let consequence_attaches = self.scan.attached_so_far.split_off(attach_watermark);
 
         let alternative_end = self.scan_conditional(alternative.as_ref());
 
-        self.scan.bound_so_far.merge(post);
+        LoopVisitor::<Scan>::join_arm(self, (!first_dead).then_some(post));
         let alternative_attaches = self.scan.attached_so_far.split_off(attach_watermark);
 
         self.join_attaches(
@@ -446,26 +418,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             alternative_end,
             range,
         );
-    }
-
-    /// Scan a loop body, which may not run at all (an empty `for` sequence, a
-    /// `while` condition false on entry). Effects in the body like a binding or
-    /// `library()` call don't persist past the loop.
-    ///
-    /// The body can run several times and `break` and `next` skip parts of
-    /// it, so it reads and establishes no values. A name it writes holds no
-    /// value after the loop, through the join with the state before it.
-    fn scan_loop_body(&mut self, body: Option<AnyRExpression>) {
-        let attach_watermark = self.scan.attached_so_far.len();
-        let pre_body = self.scan.bound_so_far.snapshot();
-
-        let body_end = self.scan_with_trust(ValueTrust::NONE, |this| {
-            this.scan_conditional(body.as_ref())
-        });
-
-        self.scan.bound_so_far.merge(pre_body);
-        let dropped = self.scan.attached_so_far.split_off(attach_watermark);
-        self.end_attach_effects(dropped, body_end);
     }
 
     /// Scan a region that may not run (a branch arm, a loop body) and return
@@ -624,6 +576,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     assign,
                 },
             evaluated_expr,
+            dynamic_source,
+            dynamic_attach,
             unknown_write,
             uncertain_callee,
             misplaced,
@@ -643,8 +597,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             None => None,
         };
 
-        self.scan.import_dependent_write |= target_lookups;
-
         // Eager argument bodies must not see the enclosing call's attach,
         // source, or assign effects. For example, `local()` in
         // `assign("local", local({ ... }))` resolves before the new binding.
@@ -656,6 +608,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.scan_with_trust(argument_trust, |this| {
             this.scan_call_arguments(call, arg_effects, uncertain_callee, &supplied_env_arguments)
         });
+
+        if self.scan.cursor.dead {
+            return;
+        }
+
+        self.scan.import_dependent_write |= target_lookups;
+        self.scan.has_dynamic_source |= dynamic_source;
+        self.scan.has_dynamic_attach |= dynamic_attach;
 
         if let Some(package) = attach {
             let call_range = call.syntax().text_trimmed_range();
@@ -797,7 +757,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     let Ok(arg) = item else { continue };
                     if let Some(value) = arg.value() {
                         let trust = ValueTrust::READ_ONLY.narrow(argument_trust(&value));
-                        self.scan_with_trust(trust, |this| this.scan_expression(&value));
+                        self.scan_ordinary_argument(&value, trust);
                     }
                 }
             }
@@ -848,6 +808,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .arguments = Some(arg_effects);
     }
 
+    fn scan_ordinary_argument(&mut self, value: &AnyRExpression, trust: ValueTrust) {
+        let entry = self.scan.attached_so_far.len();
+        let (_, transferred) = LoopVisitor::<Scan>::possible_argument(self, |this| {
+            this.scan_with_trust(trust, |this| this.scan_expression(value))
+        });
+        if transferred {
+            let dropped = self.scan.attached_so_far.split_off(entry);
+            self.end_attach_effects(dropped, Some(value.syntax().text_trimmed_range().end()));
+        }
+    }
+
     /// Scan one argument of a call with argument effects, as
     /// `scan_call_arguments()` describes. `body_trust` applies to an eager
     /// body, and `sole` says whether the call identifies that body's frame.
@@ -860,7 +831,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         uncertain_callee: bool,
     ) {
         match effect {
-            None => self.scan_with_trust(ValueTrust::READ_ONLY, |this| this.scan_expression(value)),
+            None => self.scan_ordinary_argument(value, ValueTrust::READ_ONLY),
             // Quoted argument: only the unquoted holes are live. Scan these,
             // suppress the rest.
             Some(ResolvedArgumentEffect::Quote { holes }) => {
@@ -908,6 +879,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         self.scan.trust
                     };
                     self.scan.deferred_bodies.push(DeferredBody {
+                        dead: self.scan.cursor.dead,
                         body: value.clone(),
                         seed: self.scan.bound_so_far.body_seed(),
                         trust,
@@ -945,12 +917,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         kind: ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Eager),
                         bindings: BindingSites::new(),
                     });
-                    self.scan_with_trust(body_trust, |this| {
-                        this.scan_expression(value);
+                    LoopVisitor::<Scan>::in_region(self, Evaluation::Isolated, |this| {
+                        this.scan_with_trust(body_trust, |this| {
+                            this.scan_expression(value);
 
-                        // Drain deferred bodies before popping this frame
-                        // so their bindings belong to it, not its parent.
-                        this.scan_deferred_bodies(watermark);
+                            // Drain deferred bodies before popping this frame
+                            // so their bindings belong to it, not its parent.
+                            this.scan_deferred_bodies(watermark);
+                        })
                     });
 
                     if let Some(scope) = self.scan.open_scopes.pop() {
@@ -1107,6 +1081,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             drained += batch.len();
 
             for DeferredBody {
+                dead,
                 body,
                 seed,
                 trust,
@@ -1134,7 +1109,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     bindings: BindingSites::new(),
                 });
 
-                self.scan_expression(&body);
+                LoopVisitor::<Scan>::in_region(self, Evaluation::Isolated, |this| {
+                    this.scan.cursor.dead = dead;
+                    this.scan_expression(&body)
+                });
 
                 self.scan.open_scopes.pop();
                 self.scan.trust = old_trust;
@@ -1456,6 +1434,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Plain assignments evaluate values, and sourced exports can supply
     /// constants. Other bindings pass `FlowValue::unknown()`.
     fn record_binding(&mut self, name: String, range: TextRange, value: FlowValue) {
+        if self.scan.cursor.dead {
+            return;
+        }
         self.write_value(name.clone(), value);
         self.record_binding_site(name, EffectSite::Witness(range));
     }
@@ -2190,6 +2171,7 @@ pub(super) enum BodyScan {
 /// A `Current + Lazy` body queued at its call site, scanned once its
 /// enclosing scan unit finishes when the lexical environment is fully known.
 pub(super) struct DeferredBody {
+    dead: bool,
     pub(super) body: AnyRExpression,
     /// Call-site boundness. The drain adds the owner's final restrictions
     /// (see `scan_deferred_bodies()`).
@@ -2280,6 +2262,86 @@ fn compose_source_coverage(
         (Some(PathCoverage::Full), other) | (other, Some(PathCoverage::Full)) => other,
         _ => None,
     }
+}
+
+impl Snapshot for FlowState {
+    fn join(&mut self, other: Self) {
+        self.merge(other);
+    }
+}
+
+impl<R: ImportsResolver> LoopVisitor<Scan> for SemanticIndexBuilder<R> {
+    type State = FlowState;
+    type Mark = ();
+    fn visit_other(&mut self, expr: &AnyRExpression) {
+        self.scan_expression_inner(expr);
+    }
+    fn record_jump_attaches(&mut self) {
+        let offsets = &self.scan.attached_so_far.offsets;
+        match &mut self.scan.jump_attaches {
+            Some(prefix) => prefix.truncate(common_prefix_len(prefix, offsets)),
+            None => self.scan.jump_attaches = Some(offsets.clone()),
+        }
+    }
+    fn cursor(&mut self) -> &mut Cursor<Self::State> {
+        &mut self.scan.cursor
+    }
+    fn snapshot(&self) -> Self::State {
+        self.scan.bound_so_far.snapshot()
+    }
+    fn restore(&mut self, state: Self::State) {
+        self.scan.bound_so_far = state;
+    }
+    fn merge(&mut self, state: Self::State) {
+        self.scan.bound_so_far.merge(state);
+    }
+    fn for_sequence_and_binding(&mut self, stmt: &RForStatement) {
+        // The sequence runs once in the enclosing context, before the
+        // loop variable is bound.
+        if let Ok(sequence) = stmt.sequence() {
+            self.scan_expression(&sequence);
+        }
+
+        // The for-variable is always bound (R sets it to NULL for empty
+        // sequences), so it binds before the body regardless of flow.
+        if let Ok(variable) = stmt.variable() {
+            if let Some(name) = for_variable_name(&variable) {
+                self.record_binding(
+                    name,
+                    variable.syntax().text_trimmed_range(),
+                    FlowValue::unknown(),
+                );
+            }
+        }
+    }
+    fn enter_loop(&mut self) {}
+    fn leave_loop(&mut self, (): (), header: Option<FlowState>, exit: Option<&mut FlowState>) {
+        // No fixed point: a write on a previous iteration can veto an exit value.
+        if let (Some(exit), Some(header)) = (exit, header) {
+            exit.merge(header);
+        }
+    }
+    fn repeated(&mut self, expr: &AnyRExpression, conditional: bool) {
+        let entry = self.scan.attached_so_far.len();
+        let outer = self.scan.jump_attaches.take();
+        self.scan_with_trust(ValueTrust::NONE, |this| this.scan_expression(expr));
+        let jumps = std::mem::replace(&mut self.scan.jump_attaches, outer);
+        // A zero-trip loop skips all body attaches. In an obligatory region,
+        // keep only the prefix also present at every jump that could bypass it.
+        let keep = if conditional {
+            entry
+        } else if let Some(prefix) = jumps {
+            common_prefix_len(&prefix, &self.scan.attached_so_far.offsets)
+        } else {
+            return;
+        };
+        let dropped = self.scan.attached_so_far.split_off(keep);
+        self.end_attach_effects(dropped, Some(expr.syntax().text_trimmed_range().end()));
+    }
+}
+
+fn common_prefix_len(left: &[TextSize], right: &[TextSize]) -> usize {
+    left.iter().zip(right).take_while(|(l, r)| l == r).count()
 }
 
 #[cfg(test)]

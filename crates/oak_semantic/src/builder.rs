@@ -103,6 +103,7 @@ use crate::use_def_map::UseDefMapBuilder;
 use crate::value::Value;
 
 mod callee;
+mod control;
 mod effects;
 mod scan;
 mod walk;
@@ -170,6 +171,9 @@ struct SemanticIndexBuilder<R: ImportsResolver> {
 /// afterwards, so the name is visible to lazy readers without shadowing an
 /// eager callee after the call.
 struct ScanState {
+    cursor: control::Cursor<FlowState>,
+    // During one repeated expression, the common attach prefix at its jumps.
+    jump_attaches: Option<Vec<TextSize>>,
     has_dynamic_attach: bool,
     has_dynamic_source: bool,
     bound_anywhere: IndexVec<ScopeId, BindingSites>,
@@ -264,6 +268,7 @@ struct ScanState {
 /// carried into the final [`SemanticIndex`]. Note that the scan reads some of
 /// this data mid-flight, which is why we keep both states in a single builder.
 struct WalkState {
+    cursor: control::Cursor<crate::use_def_map::FlowSnapshot>,
     symbol_tables: IndexVec<ScopeId, SymbolTableBuilder>,
     definitions: IndexVec<ScopeId, IndexVec<DefinitionId, Definition>>,
     uses: IndexVec<ScopeId, IndexVec<UseId, Use>>,
@@ -315,6 +320,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             value_lookup_ranges: FxHashSet::default(),
             resolver,
             scan: ScanState {
+                cursor: Default::default(),
+                jump_attaches: None,
                 has_dynamic_attach: false,
                 has_dynamic_source: false,
                 bound_anywhere,
@@ -338,6 +345,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 deferred_bodies: Vec::new(),
             },
             walk: WalkState {
+                cursor: Default::default(),
                 symbol_tables,
                 definitions,
                 uses,

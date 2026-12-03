@@ -446,11 +446,8 @@ x            # use 0 -> {def 1} (repeat always executes)
 
 // --- Loop-carried definitions ---
 //
-// Uses at the top of a loop body can see definitions from the bottom
-// (from a previous iteration). The builder pre-allocates placeholder
-// definitions from the pre-scan before walking the body. The
-// placeholder shares its `DefinitionId` with the real definition, so
-// uses at the top see the same ID that the actual assignment produces.
+// The walk visits the body once, then adds definitions from back edges to
+// the uses it recorded in the repeated region.
 
 #[test]
 fn test_while_loop_carried_def() {
@@ -499,12 +496,34 @@ for (i in xs) {     # def 1 (i)
 }
 
 #[test]
-fn test_repeat_loop_carried_def() {
+fn test_direct_jump_dead_writes_do_not_notify_live_watchers() {
+    let index =
+        index("p <- 1; f <- function() p; repeat { break; p <- 2; p <<- 3; on.exit(p <- 4) }");
+    let (_, bindings) = index
+        .enclosing_bindings(ScopeId::from(1), UseId::from(0))
+        .unwrap();
+    assert_eq!(bindings.definitions(), &[DefinitionId::from(0)]);
+    assert_eq!(index.exports()["p"].len(), 1);
+}
+
+#[test]
+fn test_direct_jump_while_condition_sees_only_back_edges() {
+    let index = index("x <- 0; while (x) { if (flag) { x <- 1; break }; x <- 2; next }");
+    let file = ScopeId::from(0);
+    let condition = index.use_def_map(file).bindings_at_use(UseId::from(0));
+    assert_eq!(condition.definitions(), &[
+        DefinitionId::from(0),
+        DefinitionId::from(2)
+    ]);
+}
+
+#[test]
+fn test_direct_jump_break_only_definition_is_not_loop_carried() {
     let index = index(
         "\
 x <- 0       # def 0
 repeat {
-    x        # use 0: sees {def 0, def 1}
+    x        # use 0: sees {def 0}
     x <- 1   # def 1
     break
 }
@@ -514,10 +533,7 @@ repeat {
     let map = index.use_def_map(file);
 
     let bindings = map.bindings_at_use(UseId::from(0));
-    assert_eq!(bindings.definitions(), &[
-        DefinitionId::from(0),
-        DefinitionId::from(1)
-    ]);
+    assert_eq!(bindings.definitions(), &[DefinitionId::from(0)]);
     assert_not!(bindings.may_be_unbound());
 }
 

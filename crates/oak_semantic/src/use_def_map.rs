@@ -97,7 +97,7 @@ use crate::semantic_index::UseId;
 // When visiting the body top-to-bottom, `print(x)` is recorded before
 // `x <- 1`, so it only sees `{A}`. But in a second iteration, `x <- 1`
 // from the first iteration should reach `print(x)`. After the body,
-// `finish_loop_defs()` diffs the pre-loop and post-body symbol states.
+// `finish_loop_defs()` diffs the entry and back-edge symbol states.
 // Any new definition (here, B) is retroactively added to uses of that
 // symbol recorded during the body (identified via the scope's `uses`
 // list). Result: `print(x)` sees `{A, B}`.
@@ -376,18 +376,19 @@ impl UseDefMapBuilder {
     /// definitions from the bottom of the body reach uses at the top
     /// (simulating a previous iteration).
     ///
-    /// Diffs each symbol's definitions before (`pre_loop`) and after the
-    /// body. Any definition present after but not before is new (it was
-    /// created inside the body). Those new definitions are added to all
-    /// uses of that symbol from `first_use` onwards, which covers exactly
-    /// the uses recorded during the body.
+    /// Compare entry with the joined back edges, not with the last syntax
+    /// visited: `break` and dead writes never supply another iteration.
+    /// `first_use` includes a repeated `while` condition but not a `for`
+    /// sequence. Also carry new definitions to exits that still see entry.
     pub(crate) fn finish_loop_defs(
         &mut self,
         pre_loop: &FlowSnapshot,
+        header: &FlowSnapshot,
+        mut exit: Option<&mut FlowSnapshot>,
         first_use: UseId,
         uses: &IndexVec<UseId, Use>,
     ) {
-        for i in 0..self.symbol_states.len() {
+        for i in 0..header.symbol_states.len() {
             let symbol_id = SymbolId::new(i);
 
             let pre_defs = if i < pre_loop.symbol_states.len() {
@@ -397,7 +398,7 @@ impl UseDefMapBuilder {
                 // no definitions before the loop.
                 &[]
             };
-            let post_defs = self.symbol_states[symbol_id].definitions();
+            let post_defs = header.symbol_states[symbol_id].definitions();
 
             // Collect new definitions introduced in the body
             let new_defs: SmallVec<[DefinitionId; 2]> = post_defs
@@ -409,6 +410,22 @@ impl UseDefMapBuilder {
             // Most symbols are unchanged, exit early in that case
             if new_defs.is_empty() {
                 continue;
+            }
+
+            // A back-edge definition reaches the exit only where the first
+            // iteration's exit still depends on the header for this symbol.
+            if let Some(exit) = exit.as_deref_mut() {
+                while exit.symbol_states.len() <= i {
+                    exit.symbol_states.push(Bindings::unbound());
+                }
+                let at_exit = &mut exit.symbol_states[symbol_id];
+                if at_exit.may_be_unbound() ||
+                    pre_defs.iter().any(|id| at_exit.contains_definition(*id))
+                {
+                    for &def in &new_defs {
+                        at_exit.add_definition(def);
+                    }
+                }
             }
 
             // Now retroactively patch loop-carried definitions into uses inside
@@ -486,18 +503,7 @@ impl UseDefMapBuilder {
     /// definition sets and OR the `may_be_unbound` flags. This reflects that
     /// control flow could have taken either path to reach this point.
     pub(crate) fn merge(&mut self, snapshot: FlowSnapshot) {
-        let mut snap_iter = snapshot.symbol_states.into_iter();
-
-        for i in 0..self.symbol_states.len() {
-            let id = SymbolId::new(i);
-            if let Some(snap_bindings) = snap_iter.next() {
-                self.symbol_states[id].merge(snap_bindings);
-            } else {
-                // Symbol didn't exist in the snapshot, so it was unbound on
-                // that path
-                self.symbol_states[id].merge(Bindings::unbound());
-            }
-        }
+        merge_symbol_states(&mut self.symbol_states, snapshot);
     }
 
     /// Returns `true` if `symbol_id` may be unbound at this point,
@@ -616,7 +622,31 @@ impl UseDefMapBuilder {
 }
 
 /// A snapshot of all symbol states at a particular point in control flow.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct FlowSnapshot {
     symbol_states: IndexVec<SymbolId, Bindings>,
+}
+
+impl FlowSnapshot {
+    pub(crate) fn merge(&mut self, other: Self) {
+        merge_symbol_states(&mut self.symbol_states, other);
+    }
+}
+
+fn merge_symbol_states(states: &mut IndexVec<SymbolId, Bindings>, snapshot: FlowSnapshot) {
+    while states.len() < snapshot.symbol_states.len() {
+        states.push(Bindings::unbound());
+    }
+    let mut snap_iter = snapshot.symbol_states.into_iter();
+
+    for i in 0..states.len() {
+        let id = SymbolId::new(i);
+        if let Some(snap_bindings) = snap_iter.next() {
+            states[id].merge(snap_bindings);
+        } else {
+            // Symbol didn't exist in the snapshot, so it was unbound on
+            // that path
+            states[id].merge(Bindings::unbound());
+        }
+    }
 }
