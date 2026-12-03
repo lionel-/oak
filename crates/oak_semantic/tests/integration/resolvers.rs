@@ -1,9 +1,11 @@
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
 
 use oak_semantic::effects;
 use oak_semantic::effects::DirWalk;
+use oak_semantic::resolver::AttachLookup;
 use oak_semantic::semantic_index::PathCoverage;
 use oak_semantic::value::Value;
 use oak_semantic::ExportWrites;
@@ -142,6 +144,26 @@ impl ImportsResolver for TestImportsResolver {
             .rev()
             .chain(self.always_attached.iter())
             .find_map(|pkg| effects::lookup(pkg, name).copied())
+    }
+
+    fn attach_lookup(
+        &mut self,
+        name: &str,
+        attached: &[String],
+        changed: Range<usize>,
+    ) -> AttachLookup {
+        let first = attached.iter().enumerate().rev().find(|(site, package)| {
+            !self.always_attached.contains(package) &&
+                !attached[..*site].contains(package) &&
+                self.attach_may_bind(package, name)
+        });
+        match first {
+            Some((site, package)) if changed.contains(&site) => AttachLookup::Supplier {
+                site,
+                handlers: effects::lookup(package, name).copied(),
+            },
+            _ => AttachLookup::NotSupplier,
+        }
     }
 
     fn attach_may_bind(&mut self, package: &str, name: &str) -> bool {

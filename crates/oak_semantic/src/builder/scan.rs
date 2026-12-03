@@ -26,6 +26,7 @@ use rustc_hash::FxHashSet;
 use super::assignment_call_operator;
 use super::assignment_name;
 use super::assignment_root;
+use super::attaches::FlowAttaches;
 use super::call_head;
 use super::callee::attach_search_path;
 use super::control::Cursor;
@@ -35,6 +36,7 @@ use super::control::Scan;
 use super::control::Snapshot;
 use super::effects::AssignOutcome;
 use super::effects::CallEffects;
+use super::effects::EffectSelection;
 use super::effects::EvaluatedExpr;
 use super::first_argument;
 use super::for_variable_name;
@@ -62,6 +64,7 @@ use crate::name_set::NameSet;
 use crate::resolver::ImportsResolver;
 use crate::resolver::SourceResolution;
 use crate::semantic_index::AmbiguityReason;
+use crate::semantic_index::AttachSite;
 use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
 use crate::semantic_index::PathCoverage;
@@ -225,6 +228,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
     fn scan_expression_inner(&mut self, expr: &AnyRExpression) {
         match expr {
+            AnyRExpression::RIdentifier(ident) => {
+                if !self.scan.cursor.dead && self.in_eager_attach_flow() {
+                    self.scan.attached_so_far.record_candidates(
+                        ident.syntax().text_trimmed_range().start(),
+                        &mut self.scan.attach_candidates,
+                    );
+                }
+            },
+
             AnyRExpression::RFunctionDefinition(func) => {
                 // A function body is a child scope, scanned when it's entered.
                 // Record the names it inherits now so that when we later resolve
@@ -387,6 +399,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         result
     }
 
+    pub(super) fn in_eager_attach_flow(&self) -> bool {
+        self.current_scope == ScopeId::from(0) &&
+            !self
+                .scan
+                .open_scopes
+                .iter()
+                .any(|scope| scope.kind.is_lazy())
+    }
+
     fn scan_branch(
         &mut self,
         consequence: Option<AnyRExpression>,
@@ -416,14 +437,21 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         } else {
             // Both arms fall through. Preserve the existing package-wise join
             // (including its order diagnostic) rather than requiring identical sites.
-            let second_sites = self.scan.attached_so_far.split_off(watermark);
+            let right = std::mem::take(&mut self.scan.attached_so_far);
+            self.scan.attached_so_far = right.prefix(watermark);
             self.join_attaches(
-                first.attaches.split_off(watermark),
+                first.attaches.sites_since(watermark).collect(),
                 consequence_end,
-                second_sites,
+                right.sites_since(watermark).collect(),
                 alternative_end,
                 range,
             );
+            if self.in_eager_attach_flow() {
+                self.scan.attached_so_far.join_candidates(watermark, [
+                    (&first.attaches, &first.bindings),
+                    (&right, &self.scan.bound_so_far),
+                ]);
+            }
             first.attaches = self.scan.attached_so_far.clone();
         }
         LoopVisitor::<Scan>::join_arm(self, Some(first), range.end());
@@ -466,7 +494,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.end_attach_effects(dropped, alternative_end);
 
         for site in rejoined {
-            self.scan.attached_so_far.push(site.package, site.offset);
+            self.scan.attached_so_far.push(site.package, site.range);
         }
     }
 
@@ -548,7 +576,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         for site in sites {
             self.scan
                 .attach_effect_ends
-                .entry(site.offset)
+                .entry(site.range.start())
                 .or_default()
                 .push((site.package, end));
         }
@@ -588,11 +616,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             dynamic_source,
             dynamic_attach,
             unknown_write,
-            uncertain_callee,
+            selection,
             misplaced,
             target_lookups,
             supplied_env_arguments,
         } = self.resolve_effects(call);
+        let uncertain_callee = selection != EffectSelection::Settled;
         let quoted_writes = match evaluated_expr {
             Some(EvaluatedExpr::InCaller(quoted)) => {
                 let evalq = vec![Some(ResolvedArgumentEffect::EvalQ {
@@ -614,9 +643,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         } else {
             ValueTrust::FULL
         };
+        let enclosing = self.scan.enclosing_selection;
+        let selection = selection.max(enclosing);
+        if self.in_eager_attach_flow() {
+            self.scan.enclosing_selection = selection;
+        }
         self.scan_with_trust(argument_trust, |this| {
             this.scan_call_arguments(call, arg_effects, uncertain_callee, &supplied_env_arguments)
         });
+
+        self.scan.enclosing_selection = enclosing;
 
         // Keep the assignment-site marker even when the call cannot publish
         // a binding. The walk uses it for navigation within the dead code.
@@ -641,30 +677,22 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.scan.has_dynamic_source |= dynamic_source;
         self.scan.has_dynamic_attach |= dynamic_attach;
 
+        // Relative to paths reaching this call; structural joins account for
+        // skipped arms separately. Selecting a handler (even a qualified one)
+        // does not prove that the enclosing actual executed as indexed.
         if let Some(package) = attach {
             let call_range = call.syntax().text_trimmed_range();
             if !self.resolver.package_exists(&package) {
                 self.record_uninstalled_package(package.clone(), call_range);
             }
+            let coverage = (!dynamic_attach && selection != EffectSelection::Disputed)
+                .then_some(PathCoverage::Full);
+            self.record_attach(&package, call_range, coverage);
             self.scan
                 .call_resolutions
                 .entry(call_range)
                 .or_default()
-                .attach = Some(package.clone());
-
-            // Keep every eager attach here even after a branch or loop removes
-            // it from `attached_so_far`. If a later effect lookup fails, we
-            // emit a lint when one of these dropped attaches would have
-            // resolved it. Lazy-body attaches stay out because this scan cannot
-            // establish their order relative to other lazy bodies.
-            if !self.scopes[self.current_scope].kind.is_lazy() {
-                self.scan
-                    .attached_anywhere
-                    .push((package.clone(), EffectSite::Witness(call_range)));
-            }
-
-            // Make this attach available to later calls in the current scan unit.
-            self.scan.attached_so_far.push(package, call_range.start());
+                .attach = Some((package, coverage));
         }
 
         // Cache each recognized path with its resolution. The walk reads them
@@ -675,10 +703,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if let Some(SourceEffect { paths, env }) = source {
             let range = call.syntax().text_trimmed_range();
             let destination = self.source_destination(env);
-            // Relative to paths reaching the call: the enclosing branch joins
-            // its skipped path separately. An uncertain callee is not proof
-            // that the selected source effect actually runs on a path.
-            let coverage = (!uncertain_callee).then_some(PathCoverage::Full);
+            // Source imports additionally establish bindings and values. Keep
+            // their existing veto in repeated or unidentified frames.
+            let coverage = (selection == EffectSelection::Settled).then_some(PathCoverage::Full);
             for sourced in paths {
                 let resolutions = self.scan_source_call(&sourced, range, destination, coverage);
                 let entries = &mut self.scan.call_resolutions.entry(range).or_default().source;
@@ -891,6 +918,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         body: value.clone(),
                         seed: self.scan.bound_so_far.body_seed(),
                         trust,
+                        enclosing_selection: self.scan.enclosing_selection,
                         attached_inherited,
                         attached_on_entry: self.attached_before_here().cloned().collect(),
                     });
@@ -1049,12 +1077,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
 
         let call_range = call.syntax().text_trimmed_range();
-        self.diagnostics
-            .push(SemanticDiagnostic::AmbiguousCalleeResolution {
-                name: name.to_string(),
-                call_range,
-                reason: AmbiguityReason::ConditionalShadow { binding_range },
-            });
+        self.record_scope_ambiguity(&name, call_range, AmbiguityReason::ConditionalShadow {
+            binding_range,
+        });
     }
 
     /// Scan the `Current + Lazy` bodies queued since `watermark`, now that the
@@ -1101,16 +1126,20 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 body,
                 seed,
                 trust,
+                enclosing_selection,
                 attached_inherited,
                 attached_on_entry,
             } in batch
             {
                 let owner =
                     std::mem::replace(&mut self.scan.bound_so_far, FlowState::from_seed(seed));
+                let old_selection =
+                    std::mem::replace(&mut self.scan.enclosing_selection, enclosing_selection);
                 let old_trust = std::mem::replace(&mut self.scan.trust, trust);
                 let old_attached =
                     std::mem::replace(&mut self.scan.attached_inherited, attached_inherited);
-                let attached_len = self.scan.attached_so_far.len();
+                let owner_attaches = self.scan.attached_so_far.clone();
+                let attached_len = owner_attaches.len();
                 let old_entry = std::mem::replace(&mut self.scan.attach_entry, attached_len);
                 let old_on_entry =
                     std::mem::replace(&mut self.scan.attached_on_entry, attached_on_entry);
@@ -1132,12 +1161,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
                 self.scan.open_scopes.pop();
                 self.scan.trust = old_trust;
+                self.scan.enclosing_selection = old_selection;
                 self.leave_region(owner);
                 // The body's attaches run only when the hook fires, after the
                 // enclosing unit's code, so a later join or branch-order check
                 // in that unit must not count them. Its attach calls stay in
                 // `call_resolutions` for the walk.
-                self.scan.attached_so_far.truncate(attached_len);
+                self.scan.attached_so_far = owner_attaches;
                 self.scan.attached_inherited = old_attached;
                 self.scan.attach_entry = old_entry;
                 self.scan.attached_on_entry = old_on_entry;
@@ -1348,19 +1378,33 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.unknown_write();
         }
 
-        // Keep possible eager attaches for masking checks. Only full coverage
-        // puts the package on the scan's search path at this position.
         if !self.scopes[self.current_scope].kind.is_lazy() {
-            let site = EffectSite::from_coverage(coverage, source_range);
-            for pkg in &resolution.packages {
-                self.scan.attached_anywhere.push((pkg.clone(), site));
-                if coverage == Some(PathCoverage::Full) {
-                    self.scan
-                        .attached_so_far
-                        .push(pkg.clone(), source_range.start());
-                }
+            for package in &resolution.packages {
+                self.record_attach(package, source_range, coverage);
             }
         }
+    }
+
+    /// Keep a possible attach for lookup without making it part of the known
+    /// order or a witness for an ambiguity diagnostic.
+    fn record_attach(&mut self, package: &str, range: TextRange, coverage: Option<PathCoverage>) {
+        if !self.scopes[self.current_scope].kind.is_lazy() {
+            self.scan.attached_anywhere.push((
+                package.to_owned(),
+                EffectSite::from_coverage(coverage, range),
+            ));
+        }
+        if coverage == Some(PathCoverage::Full) {
+            self.scan.attached_so_far.push(package.to_owned(), range);
+        } else if self.in_eager_attach_flow() {
+            self.scan.attached_so_far.unconfirmed(package, range);
+        }
+    }
+
+    /// A possible incoming binding in this frame, as distinct from the value
+    /// veto left by a write in the child of `local({ library <- quote })`.
+    pub(super) fn has_possible_local_binding(&self, name: &str) -> bool {
+        self.scan.bound_so_far.may_be_bound(name) && self.scan_scope_binds(name)
     }
 
     /// Whether the current evaluation frame binds `name` (see [`scan_scope`]).
@@ -1642,7 +1686,7 @@ pub(super) fn is_sole_argument(call: &RCall, formal: &str) -> bool {
 #[derive(Default)]
 pub(super) struct CallResolution {
     pub(super) arguments: Option<(ResolvedArgumentEffects, bool)>,
-    pub(super) attach: Option<String>,
+    pub(super) attach: Option<(String, Option<PathCoverage>)>,
     pub(super) source: Vec<SourcedFile>,
     pub(super) assign: Vec<AssignBinding>,
 }
@@ -1717,17 +1761,6 @@ impl<R: ImportsResolver> ScopeContext for ScanBindings<'_, R> {
     }
 }
 
-/// One package attached by a `library()` / `require()` call, or forwarded by a
-/// `source()` one. `offset` is the attaching call's start, which pairs with
-/// `package` to identify the [`SemanticCall`] the walk emits for it.
-///
-/// [`SemanticCall`]: crate::semantic_index::SemanticCall
-#[derive(Clone)]
-pub(super) struct AttachSite {
-    pub(super) package: String,
-    pub(super) offset: TextSize,
-}
-
 /// Return the selected packages in reverse R lookup order after applying
 /// `sites`. The first attach sets each package's position, with lower lookup
 /// priority first. Repeated calls leave it there because `library()` returns
@@ -1743,59 +1776,6 @@ fn search_order<'a>(sites: &'a [AttachSite], packages: &FxHashSet<&str>) -> Vec<
     }
 
     order
-}
-
-/// The packages attached on every path reaching the current point, each with
-/// its call site. The attach analog of [`FlowState`].
-///
-/// The packages sit in their own `Vec` so [`attach_search_path`] can hand the
-/// resolver a `&[String]` without rebuilding the search path at every effect
-/// resolution. The offsets ride alongside so a branch or loop join can name the
-/// attaches it drops.
-#[derive(Clone, Default)]
-pub(super) struct FlowAttaches {
-    packages: Vec<String>,
-    offsets: Vec<TextSize>,
-}
-
-impl FlowAttaches {
-    /// The attached packages in attach order, the search path at this point.
-    pub(super) fn packages(&self) -> &[String] {
-        &self.packages
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.packages.len()
-    }
-
-    pub(super) fn push(&mut self, package: String, offset: TextSize) {
-        self.packages.push(package);
-        self.offsets.push(offset);
-    }
-
-    pub(super) fn truncate(&mut self, watermark: usize) {
-        self.packages.truncate(watermark);
-        self.offsets.truncate(watermark);
-    }
-
-    fn sites_since(&self, mark: usize) -> impl Iterator<Item = AttachSite> + '_ {
-        self.packages[mark..]
-            .iter()
-            .cloned()
-            .zip(self.offsets[mark..].iter().copied())
-            .map(|(package, offset)| AttachSite { package, offset })
-    }
-
-    /// Remove and return everything attached since `mark`, in attach order.
-    pub(super) fn split_off(&mut self, watermark: usize) -> Vec<AttachSite> {
-        let offsets = self.offsets.split_off(watermark);
-        self.packages
-            .split_off(watermark)
-            .into_iter()
-            .zip(offsets)
-            .map(|(package, offset)| AttachSite { package, offset })
-            .collect()
-    }
 }
 
 /// The scan's eager linear binding state: whether each name is bound on every
@@ -1906,6 +1886,14 @@ impl FlowState {
             FlowValue::Static(value) => Some((name.clone(), value.clone())),
             FlowValue::Dynamic(_) => None,
         })
+    }
+
+    pub(super) fn names_covered_by(&self, names: &NameSet) -> bool {
+        self.names.keys().all(|name| names.has_named_target(name))
+    }
+
+    pub(super) fn possible_binding_names(&self) -> NameSet {
+        self.names.keys().map(String::as_str).collect()
     }
 
     fn snapshot(&self) -> FlowState {
@@ -2208,6 +2196,7 @@ pub(super) struct DeferredBody {
     pub(super) seed: InheritedBindings,
     /// Call-site restrictions still apply to the body's own statements.
     pub(super) trust: ValueTrust,
+    enclosing_selection: EffectSelection,
     /// The attach search path at the call site, the body's inherited attaches.
     pub(super) attached_inherited: Vec<String>,
     /// The branch-order diagnostic's entry state at the call site (see
@@ -2302,15 +2291,25 @@ pub(super) struct ScanPredecessor {
 
 impl Snapshot for ScanPredecessor {
     fn join(&mut self, other: Self) {
+        let prefix = self.attaches.common_prefix(&other.attaches);
+        if prefix != self.attaches.len() ||
+            prefix != other.attaches.len() ||
+            !self.attaches.same_evidence(&other.attaches)
+        {
+            let first = self.attaches.clone();
+            self.attaches.truncate(prefix);
+            self.attaches.join_candidates(prefix, [
+                (&first, &self.bindings),
+                (&other.attaches, &other.bindings),
+            ]);
+        }
         self.bindings.merge(other.bindings);
-        let prefix = common_prefix_len(&self.attaches.offsets, &other.attaches.offsets);
-        self.attaches.truncate(prefix);
     }
 }
 
 impl<R: ImportsResolver> LoopVisitor<Scan> for SemanticIndexBuilder<R> {
     type State = ScanPredecessor;
-    type Mark = ();
+    type Mark = bool;
     fn visit_other(&mut self, expr: &AnyRExpression) {
         self.scan_expression_inner(expr);
     }
@@ -2324,7 +2323,7 @@ impl<R: ImportsResolver> LoopVisitor<Scan> for SemanticIndexBuilder<R> {
         }
     }
     fn resume(&mut self, state: Self::State, end: TextSize) {
-        let prefix = common_prefix_len(&self.scan.attached_so_far.offsets, &state.attaches.offsets);
+        let prefix = self.scan.attached_so_far.common_prefix(&state.attaches);
         let dropped = self.scan.attached_so_far.split_off(prefix);
         self.end_attach_effects(dropped, Some(end));
         self.scan.attached_so_far = state.attaches;
@@ -2349,20 +2348,35 @@ impl<R: ImportsResolver> LoopVisitor<Scan> for SemanticIndexBuilder<R> {
             }
         }
     }
-    fn enter_loop(&mut self) {}
-    fn leave_loop(&mut self, (): (), header: Option<Self::State>, exit: Option<&mut Self::State>) {
+    fn enter_loop(&mut self, expr: &AnyRExpression) -> bool {
+        matches!(expr, AnyRExpression::RForStatement(_))
+    }
+    fn leave_loop(
+        &mut self,
+        ends_on_exhaustion: bool,
+        header: Option<Self::State>,
+        exit: Option<&mut Self::State>,
+    ) {
         // No fixed point: a write on a previous iteration can veto an exit value.
         if let (Some(exit), Some(header)) = (exit, header) {
+            let prefix = exit.attaches.common_prefix(&header.attaches);
+            let zero = exit.attaches.clone();
+            if ends_on_exhaustion {
+                // A for-loop may exhaust the sequence immediately after its
+                // body. Neither a repeat nor a while back edge is an exit.
+                exit.attaches.join_candidates(prefix, [
+                    (&zero, &exit.bindings),
+                    (&header.attaches, &header.bindings),
+                ]);
+            } else {
+                exit.attaches.include_unordered(&header.attaches, prefix);
+            }
             exit.bindings.merge(header.bindings);
         }
     }
     fn repeated(&mut self, expr: &AnyRExpression) {
         self.scan_with_trust(ValueTrust::NONE, |this| this.scan_expression(expr));
     }
-}
-
-fn common_prefix_len(left: &[TextSize], right: &[TextSize]) -> usize {
-    left.iter().zip(right).take_while(|(l, r)| l == r).count()
 }
 
 #[cfg(test)]

@@ -8,6 +8,8 @@ use oak_semantic::DefinitionId;
 use oak_semantic::ScopeId;
 
 use crate::file_imports::CollationView;
+use crate::file_imports::LookupLayer;
+use crate::imports::attached_package_may_bind;
 use crate::Db;
 use crate::Definition;
 use crate::ExportEntry;
@@ -31,6 +33,9 @@ pub struct SupplierReport<'db> {
     /// the file itself definitely binds the name. The contexts match those
     /// walked by [`File::resolve_at()`].
     pub alternatives: Vec<SupplierAlternative<'db>>,
+    /// A local eager attach could change this lookup. This includes missing
+    /// package metadata; it is not proof of a competing supplier.
+    pub uncertain_eager_attach: bool,
     /// The installed packages ([`Package::is_installed()`]) the alternatives'
     /// walks consulted, with their re-export chains, in first-encounter
     /// order. Pending sources in any of them can change
@@ -59,6 +64,7 @@ impl SupplierReport<'_> {
     /// help candidates, this skips evidence that may not bind the name instead
     /// of declining.
     ///
+    /// - An unresolved local eager attach that could change the answer gives `None`.
     /// - A definition in the prefix or in a file layer, or a binding the
     ///   prefix establishes, gives `None`: user code supplies the name.
     /// - In each alternative, evidence that is not definite, pattern
@@ -76,7 +82,7 @@ impl SupplierReport<'_> {
     /// later layer that exports the name, and gives `base` where effect
     /// resolution would reach that layer.
     pub fn supplying_package<'a>(&'a self, db: &'a dyn Db) -> Option<&'a str> {
-        if !self.prefix.is_empty() || self.alternatives.is_empty() {
+        if self.uncertain_eager_attach || !self.prefix.is_empty() || self.alternatives.is_empty() {
             return None;
         }
 
@@ -337,6 +343,7 @@ impl<'db> File {
         let mut report = SupplierReport {
             prefix: lookup.definitions,
             alternatives: Vec::new(),
+            uncertain_eager_attach: false,
             packages: Vec::new(),
         };
         let Prefix::Open {
@@ -348,32 +355,14 @@ impl<'db> File {
             return Some(report);
         };
 
-        if !environment_bound {
-            let layers = self.loader_fallback_at(db, offset);
-            let suppliers = report_layers(
-                db,
-                layers.iter().map(|layer| (layer, true)),
-                name,
-                &mut report.packages,
-            );
+        for (sourcing_file, layers) in
+            self.lookup_alternatives_at(db, offset, !environment_bound, !own_bound)
+        {
+            let suppliers = report_layers(db, layers, name, &mut report);
             report.alternatives.push(SupplierAlternative {
-                sourcing_file: None,
+                sourcing_file,
                 suppliers,
             });
-        }
-        if !own_bound {
-            for (sourcing_file, layers) in self.sourcing_alternatives_at(db, offset) {
-                let suppliers = report_layers(
-                    db,
-                    layers.iter().map(|(layer, every)| (layer, *every)),
-                    name,
-                    &mut report.packages,
-                );
-                report.alternatives.push(SupplierAlternative {
-                    sourcing_file: Some(sourcing_file),
-                    suppliers,
-                });
-            }
         }
         Some(report)
     }
@@ -387,17 +376,12 @@ impl<'db> File {
         else {
             return;
         };
-        if !environment_bound {
-            resolve_import_layers(db, &self.loader_fallback_at(db, offset), name, lookup);
-        }
-        if !own_bound {
-            for (_, layers) in self.sourcing_alternatives_at(db, offset) {
-                resolve_visible_layers(
-                    db,
-                    layers.iter().map(|(layer, certain)| (layer, *certain)),
-                    name,
-                    lookup,
-                );
+        for (_, layers) in self.lookup_alternatives_at(db, offset, !environment_bound, !own_bound) {
+            let visible = layers.into_iter().filter_map(LookupLayer::into_visible);
+            for (layer, certain) in visible {
+                if resolve_visible_layer(db, &layer, certain, name, lookup) {
+                    break;
+                }
             }
         }
     }
@@ -680,30 +664,28 @@ fn resolve_import_layers<'db>(
     name: Name<'db>,
     lookup: &mut Lookup<'db>,
 ) -> bool {
-    resolve_visible_layers(db, layers.iter().map(|layer| (layer, true)), name, lookup)
+    layers
+        .iter()
+        .any(|layer| resolve_visible_layer(db, layer, true, name, lookup))
 }
 
-fn resolve_visible_layers<'a, 'db>(
+fn resolve_visible_layer<'db>(
     db: &'db dyn Db,
-    layers: impl IntoIterator<Item = (&'a ImportLayer, bool)>,
+    layer: &ImportLayer,
+    certain: bool,
     name: Name<'db>,
     lookup: &mut Lookup<'db>,
 ) -> bool {
-    for (layer, certain) in layers {
-        let defs = resolve_import_layer(db, layer, name);
-        if defs.is_empty() {
-            continue;
-        }
-        lookup.extend(defs);
-        let bound = match layer {
+    let defs = resolve_import_layer(db, layer, name);
+    if defs.is_empty() {
+        return false;
+    }
+    lookup.extend(defs);
+    certain &&
+        match layer {
             ImportLayer::File(file) => file.export_is_bound(db, name),
             _ => true,
-        };
-        if bound && certain {
-            return true;
         }
-    }
-    false
 }
 
 /// Which alternatives remain after [`File::lookup_prefix_at()`].
@@ -725,21 +707,38 @@ enum Prefix<'db> {
 /// contributed by a function-body sourcing call cannot stop the walk.
 /// `packages` records installed packages and their re-export chains
 /// for tracking pending sources.
-fn report_layers<'a, 'db>(
+fn report_layers<'db>(
     db: &'db dyn Db,
-    layers: impl IntoIterator<Item = (&'a ImportLayer, bool)>,
+    layers: Vec<LookupLayer>,
     name: Name<'db>,
-    packages: &mut Vec<Package>,
+    report: &mut SupplierReport<'db>,
 ) -> Vec<Supplier<'db>> {
     let mut suppliers = Vec::new();
-    for (layer, certain) in layers {
-        consult_packages(db, layer, name, packages);
-        let Some(mut supplier) = layer_supplier(db, layer, name) else {
+    for position in layers {
+        let (layer, certain, candidate) = match position {
+            LookupLayer::Ordinary(layer, certain) => (layer, certain, None),
+            LookupLayer::Candidate(package) => {
+                (ImportLayer::Package(package), false, Some(package))
+            },
+            LookupLayer::Gap => {
+                report.uncertain_eager_attach = true;
+                continue;
+            },
+        };
+        consult_packages(db, &layer, name, &mut report.packages);
+        let supplier = layer_supplier(db, &layer, name);
+        if let Some(package) = candidate {
+            report.uncertain_eager_attach |=
+                supplier.is_some() || attached_package_may_bind(db, package, name.text(db));
+        }
+        let Some(mut supplier) = supplier else {
             continue;
         };
         supplier.definite &= certain;
         let stops = supplier.stops();
-        suppliers.push(supplier);
+        if candidate.is_none() || !suppliers.contains(&supplier) {
+            suppliers.push(supplier);
+        }
         if stops {
             break;
         }

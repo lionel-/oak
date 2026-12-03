@@ -89,7 +89,7 @@ pub(super) trait LoopVisitor<Pass> {
 
     fn for_sequence_and_binding(&mut self, stmt: &RForStatement);
     fn repeated(&mut self, expr: &AnyRExpression);
-    fn enter_loop(&mut self) -> Self::Mark;
+    fn enter_loop(&mut self, expr: &AnyRExpression) -> Self::Mark;
     fn leave_loop(
         &mut self,
         mark: Self::Mark,
@@ -196,7 +196,7 @@ pub(super) trait LoopVisitor<Pass> {
         let outer = std::mem::take(self.cursor());
         self.cursor().dead = outer.dead;
         self.cursor().in_loop = true;
-        let mark = self.enter_loop();
+        let mark = self.enter_loop(expr);
         if let Some(condition) = condition {
             self.repeated(&condition);
         }

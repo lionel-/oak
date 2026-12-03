@@ -16,6 +16,7 @@ use super::strip_parentheses;
 use super::CallHead;
 use super::SemanticIndexBuilder;
 use crate::effects;
+use crate::effects::ArgumentEffect;
 use crate::effects::AssignBinding;
 use crate::effects::AttachTarget;
 use crate::effects::BoundArguments;
@@ -45,10 +46,7 @@ pub(super) struct CallEffects {
     pub(super) evaluated_expr: Option<EvaluatedExpr>,
     /// Some write targets could not be named. See `unknown_write()`.
     pub(super) unknown_write: bool,
-    /// R may call another function than the handlers describe (see
-    /// [`CalleeResolution::is_uncertain()`]), so it may not apply the
-    /// argument effects they declare.
-    pub(super) uncertain_callee: bool,
+    pub(super) selection: EffectSelection,
     /// R may place the arguments differently than the scan (see
     /// `is_misplaced()`), so no argument reads or establishes values.
     pub(super) misplaced: bool,
@@ -59,6 +57,21 @@ pub(super) struct CallEffects {
     /// Ranges of argument values evaluated in an environment the call
     /// supplies, which read no values.
     pub(super) supplied_env_arguments: Vec<TextRange>,
+}
+
+/// How far to trust the selected handler. The strongest restriction from
+/// an enclosing eager actual also applies to the calls indexed inside it.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+// Ordered from least to most restrictive for nesting (`max`).
+pub(super) enum EffectSelection {
+    #[default]
+    Settled,
+    /// Value lookup cannot fix the callee (e.g. on a later loop iteration).
+    /// This alone does not change ordinary attach indexing.
+    Unfixed,
+    /// A reaching attach or a possible local binding disputes eager lookup.
+    /// Do not publish even a direct attach as certain.
+    Disputed,
 }
 
 /// How the scan should treat the syntax returned by a directly nested call.
@@ -72,14 +85,26 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// or call a function other than the one the handlers describe.
     /// A call without effect handlers has empty effects.
     pub(super) fn resolve_effects(&mut self, call: &RCall) -> CallEffects {
-        let resolution = self.resolve_callee(call);
-        if let Some(reason) = resolution.ambiguity(FunctionHandlers::has_effects) {
+        let head = call_head(call);
+        let resolution = self.resolve_head(&head);
+        if let Some(reason) = call_effect_ambiguity(call, &resolution) {
             self.record_call_ambiguity(call, reason);
         }
         let uncertain_callee = resolution.is_uncertain(FunctionHandlers::has_effects);
+        let selection = if !uncertain_callee {
+            EffectSelection::Settled
+        } else if self.in_eager_attach_flow() &&
+            (resolution.eager_alternatives().is_some() ||
+                matches!(&head, CallHead::Bare(name) if self.has_possible_local_binding(name)))
+        {
+            EffectSelection::Disputed
+        } else {
+            EffectSelection::Unfixed
+        };
         let Some(handlers) = resolution.handlers.map(|handlers| handlers.effects) else {
             return CallEffects {
                 unknown_write: self.may_write_unknown_names(call, &resolution),
+                selection,
                 ..CallEffects::default()
             };
         };
@@ -176,7 +201,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 assign,
             },
             unknown_write,
-            uncertain_callee,
+            selection,
             misplaced,
             target_lookups,
             supplied_env_arguments,
@@ -261,6 +286,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             return true;
         }
         match (head, resolution.origin) {
+            (CallHead::Bare(name), CalleeOrigin::Import) => {
+                eager_attach_may_write(name, resolution)
+            },
             (CallHead::Bare(name), CalleeOrigin::Local) => {
                 effects::annotates(name) &&
                     self.resolve_attached_effects(name)
@@ -296,7 +324,20 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let CallHead::Bare(name) = call_head(call) else {
             return;
         };
-        self.record_ambiguity(&name, call.syntax().text_trimmed_range(), reason);
+        self.record_scope_ambiguity(&name, call.syntax().text_trimmed_range(), reason);
+    }
+
+    /// A conditional attach and a conditional local binding can both
+    /// challenge the same scope. Report that indexing choice only once.
+    pub(super) fn record_scope_ambiguity(
+        &mut self,
+        name: &str,
+        call_range: TextRange,
+        reason: AmbiguityReason,
+    ) {
+        if !self.scan.cursor.dead && self.scan.ambiguous_calls.insert(call_range) {
+            self.record_ambiguity(name, call_range, reason);
+        }
     }
 
     /// Report the immediate ambiguity of the callees a handler's static
@@ -343,6 +384,72 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 }
 
+/// A concrete winning supplier can challenge the scope we indexed, but
+/// only when it treats an argument actually present in this call differently.
+/// Missing non-argument effects retain their existing ambiguity policy.
+fn call_effect_ambiguity(call: &RCall, resolution: &CalleeResolution) -> Option<AmbiguityReason> {
+    let Some(alternatives) = resolution.eager_alternatives() else {
+        return resolution.ambiguity(FunctionHandlers::has_effects);
+    };
+    let chosen = argument_treatment(call, resolution.handlers);
+    for alternative in alternatives {
+        let changes_arguments = chosen
+            .as_ref()
+            .zip(argument_treatment(call, alternative.handlers).as_ref())
+            .is_some_and(|(chosen, alternative)| chosen != alternative);
+        let missing_effect = resolution.handlers.is_none() &&
+            alternative.handlers.is_some_and(|handlers| {
+                let effects = handlers.effects;
+                effects.attach.is_some() ||
+                    effects.source.is_some() ||
+                    effects.assign.is_some() ||
+                    effects.eval.is_some()
+            });
+        if changes_arguments || missing_effect {
+            return Some(AmbiguityReason::ConditionalAttach {
+                package: alternative.package.clone(),
+                attach_range: alternative.attach_range,
+            });
+        }
+    }
+    None
+}
+
+/// Compare declarations after matching the actual arguments. Ignore omitted
+/// arguments and do not replay a dynamic handler against bindings from the
+/// chosen arm: the other arm need not have supplied the same environment.
+fn argument_treatment(
+    call: &RCall,
+    handlers: Option<FunctionHandlers>,
+) -> Option<Vec<(usize, ArgumentEffect)>> {
+    let Some(handler) = handlers.and_then(|handlers| handlers.effects.arguments) else {
+        return Some(Vec::new());
+    };
+    let declaration = handler.argument_declaration()?;
+    if is_native_pipe_rhs(call) ||
+        effects::forwards_dots(call) ||
+        effects::has_inexact_name(call, declaration.formals)
+    {
+        return None;
+    }
+    let bound = BoundArguments::new(call, declaration.formals)?;
+    Some(
+        bound
+            .arguments()
+            .enumerate()
+            .filter_map(|(index, argument)| {
+                argument.value?;
+                Some((index, declaration.effect(argument.formal?)?))
+            })
+            .collect(),
+    )
+}
+
+/// Without a complete witness, a possible writer still invalidates values.
+fn eager_attach_may_write(name: &str, resolution: &CalleeResolution) -> bool {
+    resolution.eager_alternatives().is_some() && effects::lookup_any(name).any(writes_names)
+}
+
 /// Whether an assign handler could identify a binding operator's writes.
 pub(super) enum AssignOutcome {
     /// The bindings the operator creates in the current scope.
@@ -385,10 +492,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // A dropped attach may supply a binding operator, as with
         // `if (k) library(magrittr)` before `p %<>% f()`.
         let Some(handlers) = resolution.handlers.map(|handlers| handlers.effects) else {
-            return resolution
-                .ambiguity(writes_names)
-                .is_some()
-                .then_some(AssignOutcome::MaybeTarget);
+            return (resolution.ambiguity(writes_names).is_some() ||
+                eager_attach_may_write(op_text, &resolution))
+            .then_some(AssignOutcome::MaybeTarget);
         };
 
         let assign = handlers.assign?;

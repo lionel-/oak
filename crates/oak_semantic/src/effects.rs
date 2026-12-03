@@ -214,11 +214,8 @@ pub struct CalleeResolution {
     may_be_rebound: bool,
 }
 
-/// Import uncertainty is classified by whether handlers were found.
-/// Only successful lookups are checked for lazy shadowing, and only lookups
-/// without handlers are checked for dropped attaches that supply handlers. A
-/// dropped attach binding the name of a successful lookup sets
-/// `may_be_rebound` instead, without a diagnostic.
+/// Keep deferred lookup's historical candidates separate from witnessed
+/// suppliers on realizable eager attach paths.
 #[derive(Debug, Clone)]
 pub(crate) enum CalleeUncertainty {
     /// A binding in an enclosing scope, whose timing relative to this lazy
@@ -229,13 +226,16 @@ pub(crate) enum CalleeUncertainty {
     /// search path. Each consumer reports the first candidate with the handler
     /// it needs, even if a newer candidate binds the name without that handler.
     ConditionalAttach(Vec<DroppedAttach>),
+    /// An eager candidate may affect lookup. The vector contains only proven
+    /// winners; it is empty when there is a veto but no diagnostic witness.
+    EagerAttach(Vec<DroppedAttach>),
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct DroppedAttach {
     pub(crate) package: String,
     pub(crate) attach_range: TextRange,
-    pub(crate) handlers: FunctionHandlers,
+    pub(crate) handlers: Option<FunctionHandlers>,
 }
 
 impl CalleeResolution {
@@ -279,6 +279,13 @@ impl CalleeResolution {
         Self::new(origin, handlers, None)
     }
 
+    pub(crate) fn eager_alternatives(&self) -> Option<&[DroppedAttach]> {
+        match &self.uncertainty {
+            Some(CalleeUncertainty::EagerAttach(alternatives)) => Some(alternatives),
+            _ => None,
+        }
+    }
+
     /// Report only uncertainty involving handlers accepted by `uses`, such as
     /// [`FunctionHandlers::has_value()`]. A value-only handler should not cause
     /// an effect diagnostic, and an effect-only handler should not cause a
@@ -292,9 +299,11 @@ impl CalleeResolution {
                 .then_some(AmbiguityReason::LazyShadow {
                     overwrite_range: *overwrite_range,
                 }),
-            CalleeUncertainty::ConditionalAttach(dropped) => dropped
+            CalleeUncertainty::EagerAttach(_) if self.handlers.is_some() => None,
+            CalleeUncertainty::ConditionalAttach(dropped) |
+            CalleeUncertainty::EagerAttach(dropped) => dropped
                 .iter()
-                .find(|attach| uses(&attach.handlers))
+                .find(|attach| attach.handlers.as_ref().is_some_and(uses))
                 .map(|attach| AmbiguityReason::ConditionalAttach {
                     package: attach.package.clone(),
                     attach_range: attach.attach_range,
@@ -409,6 +418,13 @@ pub trait EffectHandler: std::fmt::Debug + Sync {
     /// prevents a partial name such as `with(d, ex = body)` from making
     /// `body` read the caller's tracked values instead of the data mask.
     fn placement_formals(&self) -> Option<Formals> {
+        None
+    }
+
+    /// A declaration whose argument treatment is independent of the scan's
+    /// bindings. Custom handlers may use values known only on the chosen
+    /// path, so their best-effort result is not evidence about another arm.
+    fn argument_declaration(&self) -> Option<&ArgumentsAnnotation> {
         None
     }
 
@@ -756,7 +772,7 @@ pub struct Argument {
 
 /// What static operation an argument's evaluation calls for, mirroring R's
 /// evaluation model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArgumentEffect {
     /// Quote the argument, then evaluate it in `env`. `timing` says whether
     /// that happens eagerly at the call site (`evalq()`, `local()`) or later
@@ -778,6 +794,15 @@ impl ArgumentEffect {
     }
 }
 
+impl ArgumentsAnnotation {
+    pub(crate) fn effect(&self, formal: &str) -> Option<ArgumentEffect> {
+        self.arguments
+            .iter()
+            .find(|argument| argument.name == formal)
+            .map(|argument| argument.effect)
+    }
+}
+
 impl EffectHandler for ArgumentsAnnotation {
     type Output = ResolvedArgumentEffects;
 
@@ -788,15 +813,13 @@ impl EffectHandler for ArgumentsAnnotation {
         Some(
             bound
                 .arguments()
-                .map(|argument| {
-                    let formal = argument.formal?;
-                    self.arguments
-                        .iter()
-                        .find(|argument| argument.name == formal)
-                        .map(|argument| argument.effect.resolve())
-                })
+                .map(|argument| self.effect(argument.formal?).map(ArgumentEffect::resolve))
                 .collect(),
         )
+    }
+
+    fn argument_declaration(&self) -> Option<&ArgumentsAnnotation> {
+        Some(self)
     }
 
     /// Only eager bodies run before the call returns, in a frame the scan

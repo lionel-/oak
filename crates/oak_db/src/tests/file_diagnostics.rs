@@ -71,6 +71,27 @@ test_that(1)
     insta::assert_snapshot!(render("a.R", source, file.diagnostics(&db)));
 }
 
+/// A diagnostic witness needs a concrete export and a complete Depends walk,
+/// not just shiny's static registry entry.
+fn install_shiny_for_attach_witness(db: &mut TestDb) {
+    install_packages(db, &["shiny"]);
+    let package = db
+        .default_environment()
+        .package_by_name(db, "shiny")
+        .unwrap();
+    db.insert_file(
+        package
+            .description_path(db)
+            .as_path()
+            .unwrap()
+            .to_path_buf(),
+        "Package: shiny\nVersion: 1.0\n".to_owned(),
+    );
+    package
+        .set_namespace_override(db)
+        .to(Some(Namespace::parse("export(reactive)").unwrap()));
+}
+
 #[test]
 fn test_diagnostic_conditional_attach_branch_join() {
     // `library(shiny)` attaches on only the `if` path, so the attach drops at
@@ -79,7 +100,7 @@ fn test_diagnostic_conditional_attach_branch_join() {
     // `shiny`, which needs `shiny` to resolve as an installed package.
     // Unlike base functions, non-base packages have no hardcoded fallback.
     let mut db = TestDb::new();
-    install_packages(&mut db, &["shiny"]);
+    install_shiny_for_attach_witness(&mut db);
     let source = "\
 if (cond) library(shiny)
 reactive({
@@ -98,7 +119,7 @@ fn test_diagnostic_conditional_attach_wins_over_shadow() {
     // Only the attach diagnostic fires for this call. The shadow diagnostic
     // doesn't also pile on.
     let mut db = TestDb::new();
-    install_packages(&mut db, &["shiny"]);
+    install_shiny_for_attach_witness(&mut db);
     let source = "\
 if (sample(0:1, 1)) {
     library(shiny)

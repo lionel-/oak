@@ -115,8 +115,17 @@ fn bare_resolution<'db>(db: &'db dyn Db, report: SupplierReport<'db>) -> NameRes
         prefix,
         alternatives,
         packages,
-        ..
+        uncertain_eager_attach,
     } = report;
+    if uncertain_eager_attach {
+        // A navigable package definition is not necessarily the callee on
+        // the path where the optional attach did not run.
+        return NameResolution {
+            documentation: None,
+            definitions: Vec::new(),
+            packages,
+        };
+    }
 
     let prefix = (!prefix.is_empty()).then(|| SupplierEvidence::Definitions {
         definitions: prefix,

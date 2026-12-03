@@ -1,0 +1,209 @@
+//! Eager package lookup at direct joins. Preserve the scanner's one indexing
+//! order, and keep may-sites separately from evidence for a different winner.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use biome_rowan::TextRange;
+use biome_rowan::TextSize;
+use rustc_hash::FxHashSet;
+
+use super::scan::FlowState;
+use crate::name_set::NameSet;
+use crate::semantic_index::AttachCandidates;
+use crate::semantic_index::AttachSite;
+
+#[derive(Clone, Default)]
+pub(super) struct FlowAttaches {
+    // Parallel so the imports resolver can borrow the chosen package order.
+    packages: Vec<String>,
+    ranges: Vec<TextRange>,
+    possible: Arc<FxHashSet<AttachSite>>,
+    arms: Vec<Arc<DirectArm>>,
+    // An intersection need not be either arm's order. It can still index a
+    // call, but cannot be used as the known prefix of a new witness.
+    chosen_unwitnessed: bool,
+}
+
+/// One direct predecessor as a replacement in the chosen order. Later
+/// straight-line attaches apply to both, at the end. Never combine arm choices.
+struct DirectArm {
+    replaced: Range<usize>,
+    sites: Vec<AttachSite>,
+    bindings: NameSet,
+}
+
+impl FlowAttaches {
+    pub(super) fn packages(&self) -> &[String] {
+        &self.packages
+    }
+    pub(super) fn len(&self) -> usize {
+        self.packages.len()
+    }
+
+    pub(super) fn push(&mut self, package: String, range: TextRange) {
+        self.packages.push(package);
+        self.ranges.push(range);
+    }
+
+    pub(super) fn common_prefix(&self, other: &Self) -> usize {
+        self.ranges
+            .iter()
+            .zip(&other.ranges)
+            .zip(self.packages.iter().zip(&other.packages))
+            .take_while(|((a, b), (p, q))| a == b && p == q)
+            .count()
+    }
+
+    pub(super) fn prefix(&self, end: usize) -> Self {
+        Self {
+            packages: self.packages[..end].to_vec(),
+            ranges: self.ranges[..end].to_vec(),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn truncate(&mut self, watermark: usize) {
+        self.packages.truncate(watermark);
+        self.ranges.truncate(watermark);
+        self.arms.retain(|arm| arm.replaced.end <= watermark);
+    }
+
+    pub(super) fn sites_since(&self, mark: usize) -> impl Iterator<Item = AttachSite> + '_ {
+        self.packages[mark..]
+            .iter()
+            .cloned()
+            .zip(self.ranges[mark..].iter().copied())
+            .map(|(package, range)| AttachSite { package, range })
+    }
+
+    pub(super) fn split_off(&mut self, mark: usize) -> Vec<AttachSite> {
+        self.arms.retain(|arm| arm.replaced.end <= mark);
+        self.packages
+            .split_off(mark)
+            .into_iter()
+            .zip(self.ranges.split_off(mark))
+            .map(|(package, range)| AttachSite { package, range })
+            .collect()
+    }
+
+    pub(super) fn candidates(&self) -> impl Iterator<Item = (&str, TextRange)> {
+        self.possible
+            .iter()
+            .map(|site| (site.package.as_str(), site.range))
+    }
+
+    pub(super) fn alternatives<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> impl Iterator<Item = (Vec<String>, usize, &'a [AttachSite])> + 'a {
+        self.arms
+            .iter()
+            .filter(move |arm| !arm.bindings.has_named_target(name))
+            .map(|arm| {
+                let names = self.packages[..arm.replaced.start]
+                    .iter()
+                    .chain(arm.sites.iter().map(|site| &site.package))
+                    .chain(&self.packages[arm.replaced.end..])
+                    .cloned()
+                    .collect();
+                (names, arm.replaced.start, arm.sites.as_slice())
+            })
+    }
+
+    pub(super) fn record_candidates(&self, offset: TextSize, uses: &mut AttachCandidates) {
+        if !self.possible.is_empty() {
+            uses.insert(offset, Arc::clone(&self.possible));
+        }
+    }
+
+    fn include(&mut self, site: AttachSite) {
+        if !self.possible.contains(&site) {
+            Arc::make_mut(&mut self.possible).insert(site);
+        }
+    }
+
+    pub(super) fn unconfirmed(&mut self, package: &str, range: TextRange) {
+        self.include(AttachSite {
+            package: package.to_owned(),
+            range,
+        });
+        self.arms.clear();
+        self.chosen_unwitnessed = true;
+    }
+
+    pub(super) fn include_unordered(&mut self, other: &Self, prefix: usize) {
+        if !Arc::ptr_eq(&self.possible, &other.possible) {
+            for site in other.possible.iter() {
+                self.include(site.clone());
+            }
+        }
+        if other.len() != prefix || self.len() != prefix {
+            for site in other.sites_since(prefix) {
+                self.include(site);
+            }
+            // No proof of the order on a later iteration.
+            self.arms.clear();
+            self.chosen_unwitnessed = true;
+        }
+    }
+
+    pub(super) fn same_evidence(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.possible, &other.possible) &&
+            self.chosen_unwitnessed == other.chosen_unwitnessed &&
+            self.arms.len() == other.arms.len() &&
+            self.arms
+                .iter()
+                .zip(&other.arms)
+                .all(|(left, right)| Arc::ptr_eq(left, right))
+    }
+
+    /// Keep a predecessor as a witness only when its chosen order itself
+    /// occurs on that predecessor. Earlier alternatives survive unchanged
+    /// only through an arm that agrees with this join's chosen order.
+    pub(super) fn join_candidates(&mut self, prefix: usize, arms: [(&Self, &FlowState); 2]) {
+        self.arms.clear();
+        self.chosen_unwitnessed = true;
+        let [(first, _), (second, _)] = arms;
+        self.possible = Arc::clone(if first.possible.len() >= second.possible.len() {
+            &first.possible
+        } else {
+            &second.possible
+        });
+        for (arm, bindings) in arms {
+            if !Arc::ptr_eq(&self.possible, &arm.possible) {
+                for site in arm.possible.iter() {
+                    self.include(site.clone());
+                }
+            }
+            if arm.packages[prefix..] == self.packages[prefix..] {
+                self.chosen_unwitnessed &= arm.chosen_unwitnessed;
+                for witness in &arm.arms {
+                    // A later local write on just this arm can mask the winning
+                    // package. Do not retain a stale witness through another
+                    // join if it predates a binding we have not checked.
+                    if bindings.names_covered_by(&witness.bindings) &&
+                        !self
+                            .arms
+                            .iter()
+                            .any(|existing| Arc::ptr_eq(existing, witness))
+                    {
+                        self.arms.push(Arc::clone(witness));
+                    }
+                }
+                continue;
+            }
+            let sites: Vec<_> = arm.sites_since(prefix).collect();
+            for site in &sites {
+                self.include(site.clone());
+            }
+            if !arm.chosen_unwitnessed && !sites.is_empty() {
+                self.arms.push(Arc::new(DirectArm {
+                    replaced: prefix..self.packages.len(),
+                    sites,
+                    bindings: bindings.possible_binding_names(),
+                }));
+            }
+        }
+    }
+}

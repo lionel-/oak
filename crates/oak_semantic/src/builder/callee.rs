@@ -12,6 +12,7 @@ use crate::effects::CalleeResolution;
 use crate::effects::CalleeUncertainty;
 use crate::effects::DroppedAttach;
 use crate::effects::FunctionHandlers;
+use crate::resolver::AttachLookup;
 use crate::resolver::ImportsResolver;
 use crate::semantic_index::ScopeId;
 
@@ -89,6 +90,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // Now check imports since the symbol is locally unbound
         let handlers = self.resolve_attached_effects(sym);
 
+        if self.in_eager_attach_flow() {
+            let uncertainty = self.eager_attach_uncertainty(sym);
+            let masked = uncertainty.is_some();
+            return CalleeResolution::new(CalleeOrigin::Import, handlers, uncertainty)
+                .with_may_be_rebound(masked || self.callee_may_be_rebound(sym));
+        }
+
         let (uncertainty, masked) = match handlers {
             Some(_) => {
                 let shadow = self.is_lazily_shadowed(sym);
@@ -106,6 +114,37 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
         CalleeResolution::new(CalleeOrigin::Import, handlers, uncertainty)
             .with_may_be_rebound(masked || self.callee_may_be_rebound(sym))
+    }
+
+    /// One possible attach is enough to veto exactness, even if it is in
+    /// the chosen path at another position. A diagnostic needs more: the
+    /// package must actually supply the name in a realizable attach order.
+    fn eager_attach_uncertainty(&mut self, sym: &str) -> Option<CalleeUncertainty> {
+        let attaches = &self.scan.attached_so_far;
+        if !attaches
+            .candidates()
+            .any(|(pkg, _)| self.resolver.attach_may_bind(pkg, sym))
+        {
+            return None;
+        }
+        let alternatives = attaches
+            .alternatives(sym)
+            .filter_map(|(path, start, sites)| {
+                let AttachLookup::Supplier { site, handlers } =
+                    self.resolver
+                        .attach_lookup(sym, &path, start..start + sites.len())
+                else {
+                    return None;
+                };
+                let attach = sites.get(site.checked_sub(start)?)?;
+                Some(DroppedAttach {
+                    package: attach.package.clone(),
+                    attach_range: attach.range,
+                    handlers,
+                })
+            })
+            .collect();
+        Some(CalleeUncertainty::EagerAttach(alternatives))
     }
 
     /// The handlers of the function `sym` reaches on the scan unit's search
@@ -224,7 +263,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 Some(DroppedAttach {
                     package,
                     attach_range,
-                    handlers,
+                    handlers: Some(handlers),
                 })
             })
             .collect();

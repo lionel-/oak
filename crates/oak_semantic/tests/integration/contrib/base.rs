@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use aether_parser::parse;
 use aether_parser::RParserOptions;
 use aether_syntax::AnyRExpression;
@@ -21,6 +23,7 @@ use oak_semantic::effects::SourceAnnotation;
 use oak_semantic::effects::SourceTarget;
 use oak_semantic::effects::StaticValue;
 use oak_semantic::name_set::NameSet;
+use oak_semantic::resolver::AttachLookup;
 use oak_semantic::semantic_index::AmbiguityReason;
 use oak_semantic::semantic_index::AttachRegion;
 use oak_semantic::semantic_index::CalleeUsage;
@@ -3158,6 +3161,22 @@ struct ConditionalValueResolver;
 impl ImportsResolver for ConditionalValueResolver {
     fn resolve_source(&mut self, _path: &str) -> Option<SourceResolution> {
         None
+    }
+
+    fn attach_lookup(
+        &mut self,
+        name: &str,
+        attached: &[String],
+        changed: Range<usize>,
+    ) -> AttachLookup {
+        if name == "c" && changed.end == attached.len() && !changed.is_empty() {
+            AttachLookup::Supplier {
+                site: changed.end - 1,
+                handlers: self.resolve_effects(name, attached),
+            }
+        } else {
+            AttachLookup::NotSupplier
+        }
     }
 
     fn resolve_effects(&mut self, name: &str, attached: &[String]) -> Option<FunctionHandlers> {

@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use rustc_hash::FxHashMap;
 use url::Url;
 
@@ -84,6 +86,19 @@ impl ExportWrites {
     }
 }
 
+/// What one attach site contributes to lookup on a realizable path.
+/// Only a known winning supplier is evidence for a diagnostic. Its handlers
+/// may be absent: an unannotated export uses ordinary argument evaluation.
+#[derive(Debug)]
+pub enum AttachLookup {
+    Supplier {
+        site: usize,
+        handlers: Option<FunctionHandlers>,
+    },
+    NotSupplier,
+    Incomplete,
+}
+
 /// Resolves the imports of the file currently being indexed.
 ///
 /// The builder owns local definitions (it's building them as it walks).
@@ -157,6 +172,18 @@ pub trait ImportsResolver {
     fn binding_package(&mut self, name: &str, attached: &[String]) -> Option<String> {
         let _ = (name, attached);
         None
+    }
+
+    /// Look up `name` on the ordered `attached` path and identify whether
+    /// a site in `changed` introduced the winner (directly or through Depends).
+    /// A supplier identifies its site by absolute index into `attached`.
+    fn attach_lookup(
+        &mut self,
+        _name: &str,
+        _attached: &[String],
+        _changed: Range<usize>,
+    ) -> AttachLookup {
+        AttachLookup::Incomplete
     }
 
     /// Can an optional attach introduce a binding of `name`, including through

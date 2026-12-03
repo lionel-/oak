@@ -468,6 +468,20 @@ fn test_namespace_reexport_lists_defining_then_written_package() {
 }
 
 #[test]
+fn optional_eager_attach_is_not_an_exact_help_target() {
+    let mut db = OakDatabase::new();
+    install_library_package(
+        &mut db,
+        "pkg",
+        &["foo"],
+        "foo.R",
+        "foo <- function(x) NULL\n",
+    );
+    let file = upsert(&mut db, "test.R", "if (flag) library(pkg)\nfoo()\n");
+    assert_eq!(target(&db, file, "foo"), None);
+}
+
+#[test]
 fn test_bare_reexport_lists_defining_then_attached_package() {
     // With sources, the definition is in `source`, and the attached
     // `reexport` doesn't mask it, since it exports the same function.

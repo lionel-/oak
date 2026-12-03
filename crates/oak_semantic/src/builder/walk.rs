@@ -452,13 +452,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     // Handle effects recognised by the scan and emit semantic calls
     fn walk_semantic_call(&mut self, call: &aether_syntax::RCall) {
         let range = call.syntax().text_trimmed_range();
-        if let Some(package) = self
+        if let Some((package, coverage)) = self
             .scan
             .call_resolutions
             .get(&range)
             .and_then(|resolution| resolution.attach.clone())
         {
-            self.walk_attach_call(call, package);
+            self.walk_attach_call(call, package, coverage);
         }
 
         if self
@@ -480,15 +480,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
-    fn walk_attach_call(&mut self, call: &aether_syntax::RCall, package: String) {
-        // At runtime, `library()` always modifies the global search path
-        // regardless of where it's called. Statically, we scope the call to
-        // `self.current_scope`: at file scope it's visible everywhere
-        // (sequential execution is guaranteed), but inside a function it's
-        // only visible within that function and its children, since the
-        // function might never be called. Same reasoning as `source()` calls.
+    fn walk_attach_call(
+        &mut self,
+        call: &aether_syntax::RCall,
+        package: String,
+        coverage: Option<PathCoverage>,
+    ) {
+        // A runtime attach is global. Index it in the call's scope: a lazy
+        // body need not run, and a disputed eager call need not attach.
         let range = call.syntax().text_trimmed_range();
-        let region = self.attach_region(range.start(), &package);
+        let region = self.attach_region(range.start(), &package, coverage);
         self.walk.semantic_calls.push(SemanticCall {
             kind: SemanticCallKind::Attach { package, region },
             range,
@@ -497,9 +498,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.record_effects_callee(call, range);
     }
 
-    /// Where the attach of `package` at `offset` holds, as the scan recorded
-    /// it at a branch or loop join. `Unconditional` for an attach on every path.
-    fn attach_region(&self, offset: TextSize, package: &str) -> AttachRegion {
+    /// An interval can only describe a known effect. The scan records both
+    /// whether the attach runs and where its enclosing control region ends.
+    fn attach_region(
+        &self,
+        offset: TextSize,
+        package: &str,
+        coverage: Option<PathCoverage>,
+    ) -> AttachRegion {
+        if coverage != Some(PathCoverage::Full) {
+            return AttachRegion::Unknown;
+        }
         let end = self.scan.attach_effect_ends.get(&offset).and_then(|ends| {
             ends.iter()
                 .find_map(|(site_package, end)| (site_package == package).then_some(*end))
@@ -600,11 +609,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             // as an `Attach` in this `source()` call's scope so import resolution
             // handles it like a local `library()` call.
             for pkg in resolution.packages {
-                let region = if coverage == Some(PathCoverage::Full) {
-                    self.attach_region(call_offset, &pkg)
-                } else {
-                    AttachRegion::Unknown
-                };
+                let region = self.attach_region(call_offset, &pkg, coverage);
                 self.walk.semantic_calls.push(SemanticCall {
                     kind: SemanticCallKind::Attach {
                         package: pkg,
@@ -1208,7 +1213,7 @@ impl<R: ImportsResolver> LoopVisitor<Walk> for SemanticIndexBuilder<R> {
             }
         }
     }
-    fn enter_loop(&mut self) -> Self::Mark {
+    fn enter_loop(&mut self, _: &AnyRExpression) -> Self::Mark {
         (
             self.walk.use_def_maps[self.current_scope].snapshot(),
             self.walk.uses[self.current_scope].next_id(),

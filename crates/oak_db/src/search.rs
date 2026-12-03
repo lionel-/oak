@@ -152,6 +152,19 @@ pub(crate) fn attach_closure<'a, 'n: 'a>(
     already_attached: &[&'a str],
     names: impl IntoIterator<Item = &'n str>,
 ) -> AttachWalk {
+    attach_closure_with_sites(db, environment, already_attached, names, |_, _| {})
+}
+
+/// The same walk, also reporting which explicit attach first introduced each
+/// package (including its Depends). Batches are in runtime order, before the
+/// final reversal for lookup. A repeated attach contributes an empty batch.
+pub(crate) fn attach_closure_with_sites<'a, 'n: 'a>(
+    db: &'a dyn SourceDb,
+    environment: Environment,
+    already_attached: &[&'a str],
+    names: impl IntoIterator<Item = &'n str>,
+    mut introduced: impl FnMut(usize, &[Package]),
+) -> AttachWalk {
     let mut walk = Walk {
         db,
         environment,
@@ -163,8 +176,10 @@ pub(crate) fn attach_closure<'a, 'n: 'a>(
             depends_unknown: Vec::new(),
         },
     };
-    for name in names {
+    for (site, name) in names.into_iter().enumerate() {
+        let start = walk.result.packages.len();
         walk.attach(name);
+        introduced(site, &walk.result.packages[start..]);
     }
     let mut result = walk.result;
     result.packages.reverse();

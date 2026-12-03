@@ -1658,16 +1658,35 @@ mod tests {
     }
 
     #[test]
-    fn standalone_guarded_attach_stays_in_its_branch() {
+    fn standalone_guarded_attach_reaches_join_but_not_sibling() {
         let library = TempDir::new().unwrap();
-        install_package(library.path(), "pkg", &["inside", "outside"]);
+        install_package(library.path(), "pkg", &["inside", "sibling", "after"]);
         let state = standalone_with_base(library.path(), &["interactive", "library"]);
-        for guard in ["if (interactive())", "for (i in 1)"] {
-            let code = format!("{guard} {{ library(pkg); inside() }}\noutside()");
-            assert_eq!(messages(&code, &state), [
-                "No symbol named 'outside' in scope."
-            ]);
-        }
+        let code = "if (interactive()) { library(pkg); inside() } else { sibling() }\nafter()";
+        assert_eq!(messages(code, &state), [
+            "No symbol named 'sibling' in scope."
+        ]);
+
+        let code = "for (i in 1) { library(pkg); inside() }\nafter()\ntypo";
+        assert_eq!(messages(code, &state), ["No symbol named 'typo' in scope."]);
+    }
+
+    #[test]
+    fn standalone_disputed_direct_attach_preserves_unknown_name_evidence() {
+        let library = TempDir::new().unwrap();
+        let lib = library.path();
+        install_package(lib, "provider", &["visible"]);
+        let mut state = standalone_with_base(lib, &["library", "identity"]);
+        let code = "if (TRUE) library <- identity\nlibrary(provider)\nvisible()\ntypo";
+        assert_eq!(messages(code, &state), ["No symbol named 'typo' in scope."]);
+        std::fs::write(
+            lib.join("provider/DESCRIPTION"),
+            "Package: provider\nVersion: 1\nDepends: missingdep\n",
+        )
+        .unwrap();
+        state.db.set_library_paths(&[lib.to_owned()]);
+        supply_base_names(&mut state, &["library", "identity"]);
+        assert!(messages(code, &state).is_empty());
     }
 
     #[test]

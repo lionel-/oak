@@ -179,6 +179,7 @@ if (cond) {
     );
     let file = ScopeId::from(0);
 
+    assert!(index.diagnostics().is_empty());
     assert!(index.attached_packages().is_empty());
     assert_eq!(index.attached_packages_anywhere(), vec!["shiny"]);
     assert_eq!(index.scope_ids().count(), 1);
@@ -391,6 +392,13 @@ reactive({
 }
 
 // --- Conditional attach ambiguity diagnostics ---
+
+#[test]
+fn test_joined_attach_later_shadowed_on_its_only_predecessor() {
+    let index =
+        index("if (a) { if (b) library(shiny); reactive <- identity }; reactive({ x <- 1 })");
+    assert!(index.diagnostics().is_empty());
+}
 
 #[test]
 fn test_nse_conditional_attach_ambiguity_flagged() {

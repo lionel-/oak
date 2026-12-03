@@ -14,6 +14,7 @@ use oak_core::range::Ranged;
 use oak_index_vec::define_index;
 use oak_index_vec::IndexVec;
 use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use url::Url;
 
@@ -86,6 +87,7 @@ pub struct SemanticIndex {
     // Cross-file call sites recorded during indexing, such as `library()`
     // attachments or `source()` injections.
     semantic_calls: Vec<SemanticCall>,
+    attach_candidates: AttachCandidates,
     has_dynamic_attach: bool,
     has_dynamic_source: bool,
 
@@ -253,6 +255,7 @@ impl SemanticIndex {
             SmallVec<[(ScopeId, EnclosingSnapshotId); 1]>,
         >,
         semantic_calls: Vec<SemanticCall>,
+        attach_candidates: AttachCandidates,
         has_dynamic_attach: bool,
         has_dynamic_source: bool,
         callee_dependencies: Vec<CalleeDependency>,
@@ -273,6 +276,7 @@ impl SemanticIndex {
             use_def_maps,
             enclosing_snapshots,
             semantic_calls,
+            attach_candidates,
             has_dynamic_attach,
             has_dynamic_source,
             callee_dependencies,
@@ -584,6 +588,18 @@ impl SemanticIndex {
         let (scope, _) = self.scope_at(offset);
         let (id, use_site) = self.uses(scope).contains(offset)?;
         Some((scope, id, use_site))
+    }
+
+    /// Reaching eager attach sites whose presence or precedence is not settled
+    /// by the ordinary search path. A site is not proof its package wins lookup.
+    pub fn eager_attach_candidates_at(
+        &self,
+        offset: TextSize,
+    ) -> impl Iterator<Item = (&str, TextRange)> {
+        self.use_at(offset)
+            .and_then(|(_, _, site)| self.attach_candidates.get(&site.range().start()))
+            .into_iter()
+            .flat_map(|sites| sites.iter().map(|site| (site.package.as_str(), site.range)))
     }
 
     /// All use sites for `name`, across every scope in the file. The
@@ -1154,10 +1170,20 @@ pub enum PathCoverage {
     Full,
 }
 
+/// A literal attach, or one forwarded from `source()` at this range.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct AttachSite {
+    pub(crate) package: String,
+    pub(crate) range: TextRange,
+}
+
+/// Consecutive uses share a single reaching set until attach flow changes.
+pub(crate) type AttachCandidates = FxHashMap<TextSize, Arc<FxHashSet<AttachSite>>>;
+
 /// Where an attach is known to hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttachRegion {
-    /// A possible forwarded attach with no offset where it is known to hold.
+    /// A possible attach with no offset where it is known to hold.
     Unknown,
     /// From the call to its scope's end when every path to a later offset has the
     /// package attached. This includes calls that run on every path and the `else`
@@ -1402,10 +1428,9 @@ pub enum AmbiguityReason {
     /// scope shape is condition-dependent. `binding_range` points at the
     /// conditional binding.
     ConditionalShadow { binding_range: TextRange },
-    /// The callee would have been effectful or statically evaluated, but the
-    /// `library()`/`require()` that annotates it was attached on only some
-    /// paths and dropped at a branch or loop join, so we read the call as
-    /// plain. `attach_range` points at that conditional attach.
+    /// A reachable attach could change the callee and the analysis of this
+    /// call. `attach_range` identifies the attach site, including when a
+    /// dependency of that package supplies the function.
     ConditionalAttach {
         package: String,
         attach_range: TextRange,

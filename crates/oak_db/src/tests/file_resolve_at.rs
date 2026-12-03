@@ -830,11 +830,7 @@ fn test_namespace_importfrom_makes_export_resolve_in_package_file() {
 }
 
 #[test]
-fn test_conditional_library_resolves_only_inside_its_branch() {
-    // The reported symptom of the conditional-attach bug was goto-definition,
-    // which reaches the attach layers through `resolve_at` rather than
-    // `imports_at`. Nothing says the branch ran, so the use after it resolves
-    // to nothing while the one inside the arm still lands in the package.
+fn test_conditional_library_reaches_join_but_not_sibling() {
     let mut db = TestDb::new();
     let (_root, pkg) = install_library_package(&mut db, "mypkg", &["foo"], &[(
         "library/mypkg/R/a.R",
@@ -844,7 +840,7 @@ fn test_conditional_library_resolves_only_inside_its_branch() {
 
     let (_ws_root, files) = setup_workspace_scripts(&mut db, "ws", &[(
         "ws/script.R",
-        "if (cond) {\n  library(mypkg)\n  foo\n}\nfoo\n",
+        "if (cond) {\n  library(mypkg)\n  foo\n} else {\n  foo\n}\nfoo\n",
     )]);
     let script = files[0];
     let source = script.source_text(&db).clone();
@@ -852,8 +848,15 @@ fn test_conditional_library_resolves_only_inside_its_branch() {
     let inside = TextSize::from(source.find("  foo").unwrap() as u32 + 2);
     assert_eq!(resolve_one(&db, script, inside).file(&db), pkg_file);
 
+    let sibling = TextSize::from(source.rfind("  foo").unwrap() as u32 + 2);
+    assert!(script.resolve_at(&db, sibling).is_empty());
+
     let after = TextSize::from(source.rfind("foo").unwrap() as u32);
-    assert!(script.resolve_at(&db, after).is_empty());
+    assert_eq!(resolve_one(&db, script, after).file(&db), pkg_file);
+    let report = script.suppliers_at(&db, after).unwrap();
+    assert!(report.has_evidence());
+    assert!(!report.alternatives[0].suppliers[0].definite);
+    assert_eq!(report.supplying_package(&db), None);
 }
 
 #[test]

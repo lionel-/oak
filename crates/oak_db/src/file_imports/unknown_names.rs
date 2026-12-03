@@ -30,23 +30,21 @@ impl File {
     /// is uncheckable, not a lookup miss.
     pub fn name_may_be_in_scope(self, db: &dyn Db, offset: TextSize, name: &str) -> bool {
         self.suppliers_at(db, offset)
-            .is_none_or(|report| report.has_evidence()) ||
-            self.unconfirmed_attach_may_bind(db, offset, name)
+            .is_none_or(|report| report.has_evidence() || report.uncertain_eager_attach) ||
+            self.lazy_unconfirmed_attach_may_bind(db, offset, name)
     }
 
-    /// A supplier miss is not evidence of absence if an unconfirmed source
-    /// could have attached a supplier. Do not put that package on the ordinary
-    /// lookup path: neither navigation nor an exact result follows from this.
-    fn unconfirmed_attach_may_bind(self, db: &dyn Db, offset: TextSize, name: &str) -> bool {
+    /// Deferred uses retain their existing policy for unconfirmed forwarded
+    /// attaches; local eager candidates are handled by supplier lookup.
+    fn lazy_unconfirmed_attach_may_bind(self, db: &dyn Db, offset: TextSize, name: &str) -> bool {
         let index = self.semantic_index(db);
         let (scope, _) = index.scope_at(offset);
-        let view = if index.scope_is_eager(scope) {
-            AttachView::Eager(std::slice::from_ref(&offset))
-        } else {
-            AttachView::Lazy {
-                offset,
-                scope_id: scope,
-            }
+        if index.scope_is_eager(scope) {
+            return false;
+        }
+        let view = AttachView::Lazy {
+            offset,
+            scope_id: scope,
         };
         attach_calls(index).any(|(call, package, region)| {
             matches!(region, AttachRegion::Unknown) &&

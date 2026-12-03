@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use biome_rowan::TextSize;
 use oak_package_metadata::namespace::Import;
 use oak_package_metadata::namespace::Namespace;
+use oak_semantic::semantic_index::AmbiguityReason;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::EvalEnv;
 use oak_semantic::semantic_index::EvalTiming;
@@ -1486,4 +1487,101 @@ fn assert_locked_super_assignment(
         SemanticDiagnostic::LockedSuperAssignment { name, package, .. }
             if name == expected_name && package == expected_package
     ));
+}
+
+#[test]
+fn test_direct_attach_scope_decision() {
+    let mut db = TestDb::new();
+    let mut packages = Vec::new();
+    for (name, namespace) in [
+        ("shiny", "export(reactive)"),
+        ("mask", "export(reactive)"),
+        ("same", "importFrom(shiny, reactive)\nexport(reactive)"),
+        ("gap", "export(reactive)"),
+        ("wrapper", ""),
+        ("quiet", ""),
+        ("unknownData", "export(reactive)"),
+    ] {
+        let (package, _) = make_package(&mut db, name, Namespace::parse(namespace).unwrap(), &[]);
+        if name != "gap" {
+            db.insert_file(
+                package
+                    .description_path(&db)
+                    .as_path()
+                    .unwrap()
+                    .to_path_buf(),
+                format!(
+                    "Package: {name}\nVersion: 1.0\nDepends: {}\n",
+                    if name == "wrapper" { "mask" } else { "" }
+                ),
+            );
+        }
+        if name == "unknownData" {
+            package.set_has_lazy_data_index(&mut db).to(true);
+        }
+        packages.push(package);
+    }
+    install(&mut db, &packages);
+    for (arm, args, expected_site) in [
+        ("library(mask)", "{ y <- 1 }", Some("library(mask)")),
+        (
+            "library(mask) else reactive <- identity",
+            "{ y <- 1 }",
+            Some("library(mask)"),
+        ),
+        (
+            "{library(wrapper); library(quiet)}",
+            "{ y <- 1 }",
+            Some("library(wrapper)"),
+        ),
+        ("library(gap)", "{ y <- 1 }", None),
+        ("library(unknownData)", "{ y <- 1 }", None),
+        ("library(same)", "{ y <- 1 }", None),
+        ("library(mask)", "", None),
+        ("{library(mask); library(same)}", "{ y <- 1 }", None),
+    ] {
+        let source = format!(
+            "library(shiny)\ny <- 'a.R'\nif (flag) {arm}\nreactive({args})\nbase::source(y)"
+        );
+        let file = make_script(&mut db, "a.R", &source);
+        let index = file.semantic_index(&db);
+        let decisions: Vec<_> = index
+            .diagnostics()
+            .iter()
+            .filter_map(|diagnostic| {
+                let SemanticDiagnostic::AmbiguousCalleeResolution {
+                    name,
+                    call_range,
+                    reason,
+                } = diagnostic
+                else {
+                    return None;
+                };
+                if name != "reactive" {
+                    return None;
+                }
+                let AmbiguityReason::ConditionalAttach { attach_range, .. } = reason else {
+                    panic!("unexpected ambiguity: {reason:?}");
+                };
+                assert_eq!(
+                    &source[usize::from(call_range.start())..usize::from(call_range.end())],
+                    format!("reactive({args})")
+                );
+                Some(&source[usize::from(attach_range.start())..usize::from(attach_range.end())])
+            })
+            .collect();
+        assert_eq!(decisions, expected_site.as_slice(), "{source}");
+        if expected_site.is_some() || matches!(arm, "library(gap)" | "library(unknownData)") {
+            assert!(file.source_sites(&db).is_empty());
+        }
+        assert_eq!(
+            index.scope_ids().count(),
+            if args.is_empty() { 1 } else { 2 }
+        );
+    }
+
+    // There is no confirmed attach if the call used to attach shiny was itself disputed.
+    let source = "if (flag) library <- identity\nif (a) library(shiny)\nreactive(x)";
+    let file = make_script(&mut db, "a.R", source);
+    assert!(!file.semantic_index(&db).diagnostics().iter().any(|diagnostic| matches!(diagnostic, SemanticDiagnostic::AmbiguousCalleeResolution {name, ..} if name == "reactive")));
 }

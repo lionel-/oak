@@ -1,4 +1,5 @@
 use std::borrow::Borrow;
+use std::ops::Range;
 
 use aether_path::FilePath;
 use camino::Utf8Component;
@@ -6,6 +7,7 @@ use camino::Utf8Path;
 use camino::Utf8PathBuf;
 use oak_semantic::effects;
 use oak_semantic::effects::DirWalk;
+use oak_semantic::resolver::AttachLookup;
 use oak_semantic::semantic_index::PathCoverage;
 use oak_semantic::FunctionHandlers;
 use oak_semantic::ImportsResolver;
@@ -22,6 +24,7 @@ use crate::recovery::record;
 use crate::recovery::Recovery;
 use crate::resolver_db::ResolverDb;
 use crate::search::attach_closure;
+use crate::search::attach_closure_with_sites;
 use crate::Db;
 use crate::ExportStatus;
 use crate::File;
@@ -228,6 +231,85 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
         }
     }
 
+    fn attach_lookup(
+        &mut self,
+        name: &str,
+        attached: &[String],
+        changed: Range<usize>,
+    ) -> AttachLookup {
+        let db = self.db.as_source_db();
+        let layers = self.db.cross_file_layers(self.file, CollationView::Eager);
+        // This witness describes only the local eager path. Do not interpret
+        // incomplete or competing cross-file/namespace layers as misses.
+        if layers.recovered_source_cycle() ||
+            !layers.attaches().is_complete() ||
+            !layers.enclosing().is_empty() ||
+            layers
+                .environments
+                .lookup_files()
+                .any(|file| file != self.file)
+        {
+            return AttachLookup::Incomplete;
+        }
+        let mut origins = Vec::new();
+        let walk = attach_closure_with_sites(
+            db,
+            self.file.environment(db),
+            &layers.attached_before_own(db),
+            attached.iter().map(String::as_str),
+            |site, packages| {
+                origins.extend(std::iter::repeat_n(site, packages.len()));
+            },
+        );
+        if !walk.is_complete() {
+            return AttachLookup::Incomplete;
+        }
+        for (package, site) in walk.packages.into_iter().zip(origins.into_iter().rev()) {
+            if site < changed.start {
+                break;
+            }
+            if !attached_package_may_bind(db, package, name) {
+                continue;
+            }
+            // Registry fallback, export patterns and lazy data are useful for
+            // indexing or vetoing exactness but do not establish this supplier.
+            let Ok(Some(ns)) = package.read_namespace(db) else {
+                return AttachLookup::Incomplete;
+            };
+            if !matches!(
+                package.export_status(db, name),
+                ExportStatus::Explicit | ExportStatus::Listed
+            ) || ns.has_conditional_imports ||
+                !ns.package_imports.is_empty() ||
+                package
+                    .complete_lazy_data(db)
+                    .is_none_or(|names| names.iter().any(|entry| entry == name))
+            {
+                return AttachLookup::Incomplete;
+            }
+            if !changed.contains(&site) {
+                return AttachLookup::NotSupplier;
+            }
+            if let Some(source) = package.imported_from(db).get(name) {
+                let Some(origin) = package.dependency(db, source) else {
+                    return AttachLookup::Incomplete;
+                };
+                if !matches!(
+                    origin.export_status(db, name),
+                    ExportStatus::Explicit | ExportStatus::Listed
+                ) || effects::lookup(source, name).is_none()
+                {
+                    return AttachLookup::Incomplete;
+                }
+            }
+            return AttachLookup::Supplier {
+                site,
+                handlers: package_handlers(db, package, name).copied(),
+            };
+        }
+        AttachLookup::NotSupplier
+    }
+
     fn attach_may_bind(&mut self, package: &str, name: &str) -> bool {
         let db = self.db.as_source_db();
         let layers = self.db.cross_file_layers(self.file, CollationView::Eager);
@@ -335,25 +417,30 @@ pub(crate) fn attach_may_bind(
 ) -> bool {
     let walk = attach_closure(db, file.environment(db), seed, [package]);
     !walk.is_complete() ||
-        walk.packages.into_iter().any(|pkg| {
-            if pkg.complete_lazy_data(db).is_none_or(|names| {
-                names
-                    .binary_search_by(|entry| entry.as_str().cmp(name))
-                    .is_ok()
-            }) || *package_layer_binds(db, pkg, Name::new(db, name))
-            {
-                return true;
-            }
-            if pkg.export_names(db).is_some() {
-                return false;
-            }
-            let Ok(Some(ns)) = pkg.read_namespace(db) else {
-                return true;
-            };
-            // Parsed patterns need not include conditional or undecodable
-            // patterns. Only the complete export list settles those misses.
-            ns.possible_exports.contains_str(name) || ns.has_export_patterns()
-        })
+        walk.packages
+            .into_iter()
+            .any(|pkg| attached_package_may_bind(db, pkg, name))
+}
+
+/// Whether this package layer, independently of its dependencies, may bind `name`.
+pub(crate) fn attached_package_may_bind(db: &dyn SourceDb, pkg: Package, name: &str) -> bool {
+    if pkg.complete_lazy_data(db).is_none_or(|names| {
+        names
+            .binary_search_by(|entry| entry.as_str().cmp(name))
+            .is_ok()
+    }) || *package_layer_binds(db, pkg, Name::new(db, name))
+    {
+        return true;
+    }
+    if pkg.export_names(db).is_some() {
+        return false;
+    }
+    let Ok(Some(ns)) = pkg.read_namespace(db) else {
+        return true;
+    };
+    // Parsed patterns need not include conditional or undecodable
+    // patterns. Only the complete export list settles those misses.
+    ns.possible_exports.contains_str(name) || ns.has_export_patterns()
 }
 
 /// Base has no `NAMESPACE`, so top-level file bindings stand in for exports.

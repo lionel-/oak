@@ -7,6 +7,7 @@ use oak_semantic::semantic_index::EvalEnv;
 use oak_semantic::semantic_index::EvalTiming;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::ScopeKind;
+use oak_semantic::semantic_index::SemanticDiagnostic;
 use salsa::Setter;
 
 use crate::file_imports::CollationView;
@@ -659,6 +660,234 @@ const P_AND_Q: [LibrarySpec; 2] = [
     ("p", "export(f)\n", "f <- function() 1\n", ""),
     ("q", "export(f)\n", "f <- function() 2\n", ""),
 ];
+
+#[test]
+fn eager_join_respects_first_attach_including_depends() {
+    let mut db = TestDb::new();
+    let mut packages = P_AND_Q.to_vec();
+    packages.push(("wrapper", "", "", "p"));
+    install_library(&mut db, &packages);
+    for (script, targets, exact) in [
+        (
+            "library(q)\nif (flag) library(wrapper)\n|f()",
+            vec!["p", "q"],
+            None,
+        ),
+        (
+            "library(wrapper)\nlibrary(q)\nif (flag) library(p)\n|f()",
+            vec!["q"],
+            Some("q"),
+        ),
+        (
+            "if (flag) library(wrapper)\nlibrary(q)\n|f()",
+            vec!["q"],
+            Some("q"),
+        ),
+        (
+            "if (flag) library(wrapper)\nlibrary(q)\nlibrary(p)\n|f()",
+            vec!["p", "q"],
+            None,
+        ),
+        (
+            "if (flag) { library(p); library(q) } else { library(q); library(p) }\n|f()",
+            vec!["p", "q"],
+            None,
+        ),
+    ] {
+        let (source, offset) = cursor(script);
+        let file = workspace_script(&mut db, &source);
+        assert_eq!(resolved_packages(&db, file, offset), targets);
+        assert_eq!(supplier_packages(&db, file, offset), targets);
+        assert_eq!(
+            file.suppliers_at(&db, offset)
+                .unwrap()
+                .supplying_package(&db),
+            exact
+        );
+    }
+}
+
+#[test]
+fn eager_join_possible_position_is_not_a_witness() {
+    let mut db = TestDb::new();
+    let specs = ["maskA", "maskB", "shiny"]
+        .map(|name| (name, "export(reactive)", "reactive <- function(x) x", ""));
+    install_library(&mut db, &specs);
+    let (source, offset) = cursor("if (flag) library(maskA) else library(maskB)\nlibrary(shiny)\nlibrary(maskA)\nlibrary(maskB)\n|reactive({write <- 1})");
+    let file = workspace_script(&mut db, &source);
+    // One mask *must* first attach after shiny. A navigation query need not
+    // know that correlation, but cannot use shiny as a conflicting witness.
+    let mut targets = resolved_packages(&db, file, offset);
+    targets.retain(|name| name != "shiny");
+    assert_eq!(targets, ["maskB", "maskA"]);
+    assert_eq!(
+        file.suppliers_at(&db, offset)
+            .unwrap()
+            .supplying_package(&db),
+        None
+    );
+    assert!(!file.semantic_index(&db).diagnostics().iter().any(|diagnostic| matches!(diagnostic, SemanticDiagnostic::AmbiguousCalleeResolution { name, .. } if name == "reactive")));
+}
+
+#[test]
+fn eager_join_missing_depends_is_not_a_supplier_or_a_miss() {
+    for (depends, uncertain) in [("unindexed", true), ("", false)] {
+        let mut db = TestDb::new();
+        install_library(&mut db, &[("wrapper", "", "", depends)]);
+        let (source, offset) = cursor("if (flag) library(wrapper)\n|mystery()");
+        let file = workspace_script(&mut db, &source);
+        let report = file.suppliers_at(&db, offset).unwrap();
+        assert!(file.resolve_at(&db, offset).is_empty());
+        assert!(!report.has_evidence());
+        assert_eq!(report.uncertain_eager_attach, uncertain);
+        assert_eq!(file.name_may_be_in_scope(&db, offset, "mystery"), uncertain);
+        if uncertain {
+            assert_eq!(report.supplying_package(&db), None);
+        }
+
+        let mut packages = P_AND_Q.to_vec();
+        packages.push(("wrapper", "", "", depends));
+        install_library(&mut db, &packages);
+        let (source, offset) = cursor("library(q)\nif (flag) library(wrapper)\n|f()");
+        let file = workspace_script(&mut db, &source);
+        assert_eq!(resolved_packages(&db, file, offset), ["q"]);
+        let report = file.suppliers_at(&db, offset).unwrap();
+        assert_eq!(report.supplying_package(&db), (!uncertain).then_some("q"));
+    }
+}
+
+#[test]
+fn disputed_actual_import_does_not_bind_on_every_path() {
+    for (prefix, call, certain, known_path) in [
+        (
+            "if (flag) library(shiny)",
+            "reactive(base::evalq(base::source('h.R')))",
+            false,
+            false,
+        ),
+        // Ordinary arguments retain their existing editor lookup policy, but
+        // their writes cannot establish an exact path.
+        ("", "wrapper(base::source('h.R'))", true, false),
+        ("", "base::evalq(base::source('h.R'))", true, true),
+    ] {
+        let mut db = TestDb::new();
+        install_library(&mut db, &[
+            ("shiny", "export(reactive)", "reactive <- function(x) x", ""),
+            ("provider", "export(f)", "f <- identity", ""),
+        ]);
+        let (source, offset) = cursor(&format!(
+            "{prefix}\n{call}\n|greet()\nf()\nsource('fallback.R')\nbase::source(path)"
+        ));
+        let files = workspace_scripts(&mut db, &[
+            (
+                "h.R",
+                "greet <- identity\nsource <- identity\npath <- 'next.R'\nlibrary(provider)",
+            ),
+            ("main.R", &source),
+        ]);
+        let main = files[1];
+        let targets: Vec<_> = main
+            .resolve_at(&db, offset)
+            .iter()
+            .map(|def| def.file(&db))
+            .collect();
+        assert_eq!(targets, [files[0]]);
+        assert_eq!(main.semantic_index(&db).export_is_bound("greet"), certain);
+        let lookup = TextSize::try_from(source.find("f()").unwrap()).unwrap();
+        assert_eq!(resolved_packages(&db, main, lookup), ["provider"]);
+        assert_eq!(
+            main.suppliers_at(&db, lookup)
+                .unwrap()
+                .supplying_package(&db),
+            certain.then_some("provider")
+        );
+        let paths: Vec<_> = main
+            .source_sites(&db)
+            .iter()
+            .map(|site| site.path())
+            .collect();
+        let mut expected = vec!["h.R"];
+        if !certain {
+            expected.push("fallback.R");
+        }
+        if known_path {
+            expected.push("next.R");
+        }
+        assert_eq!(paths, expected);
+        let attached: Vec<_> = main
+            .attached_packages(&db)
+            .iter()
+            .map(|pkg| pkg.text(&db).as_str())
+            .collect();
+        assert_eq!(attached, if certain { vec!["provider"] } else { vec![] });
+    }
+}
+
+#[test]
+fn disputed_direct_attach_is_not_published_as_certain() {
+    for (setup, certain) in [
+        (
+            "if (flag) library(shiny)\nreactive(base::library(provider))",
+            false,
+        ),
+        ("if (flag) library <- identity\nlibrary(provider)", false),
+        ("wrapper(base::library(provider))", true),
+        ("base::library(provider)", true),
+    ] {
+        let mut db = TestDb::new();
+        install_library(&mut db, &[
+            BASE,
+            ("shiny", "export(reactive)", "reactive <- function(x) x", ""),
+            ("provider", "export(f)", "f <- identity", ""),
+        ]);
+        let (helper, offset) = cursor(&format!("{setup}\n|f()"));
+        let (main, later) = cursor("base::source('helper.R')\n|f()");
+        let files = workspace_scripts(&mut db, &[("helper.R", &helper), ("main.R", &main)]);
+        let helper = files[0];
+        assert_eq!(resolved_packages(&db, helper, offset), ["provider"]);
+        assert_eq!(
+            helper.attached_packages(&db).len(),
+            usize::from(certain),
+            "{setup}"
+        );
+        assert_eq!(
+            helper
+                .suppliers_at(&db, offset)
+                .unwrap()
+                .supplying_package(&db),
+            certain.then_some("provider")
+        );
+        assert!(helper
+            .attached_packages_anywhere(&db)
+            .iter()
+            .any(|name| name.text(&db) == "provider"));
+        assert_eq!(
+            files[1]
+                .suppliers_at(&db, later)
+                .unwrap()
+                .supplying_package(&db),
+            certain.then_some("provider")
+        );
+    }
+}
+
+#[test]
+fn eager_join_unconfirmed_source_forwards_navigable_depends() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[
+        ("wrapper", "", "", "mask"),
+        ("mask", "export(f)", "f <- identity", ""),
+    ]);
+    let (main, offset) = cursor("if (flag) source <- identity\nsource('helpers.R')\n|f()");
+    let files = workspace_scripts(&mut db, &[
+        ("helpers.R", "library(wrapper)"),
+        ("main.R", &main),
+    ]);
+    assert_eq!(resolved_packages(&db, files[1], offset), ["mask"]);
+    let report = files[1].suppliers_at(&db, offset).unwrap();
+    assert!(!report.alternatives[0].suppliers[0].definite);
+    assert_eq!(report.supplying_package(&db), None);
+}
 
 #[test]
 fn test_package_code_repeating_its_depends_leaves_it_in_place() {

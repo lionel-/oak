@@ -45,6 +45,7 @@ use aether_syntax::RNamespaceExpression;
 use aether_syntax::RRoot;
 use aether_syntax::RStringValue;
 use aether_syntax::RSyntaxKind;
+use attaches::FlowAttaches;
 use biome_rowan::AstNode;
 use biome_rowan::AstSeparatedList;
 use biome_rowan::TextRange;
@@ -54,6 +55,7 @@ use biome_rowan::WalkEvent;
 use effects::is_misplaced;
 use effects::writer_argument;
 use effects::writes_names;
+use effects::EffectSelection;
 use oak_core::string::decode_string;
 use oak_core::syntax_ext::RIdentifierExt;
 use oak_index_vec::Idx;
@@ -66,7 +68,6 @@ use scan::CallResolution;
 use scan::DeferredBody;
 use scan::EffectSite;
 use scan::FileExit;
-use scan::FlowAttaches;
 use scan::FlowState;
 use scan::OpenScope;
 use scan::ValueTrust;
@@ -79,6 +80,7 @@ use crate::effects::FunctionHandlers;
 use crate::name_set::NameSet;
 use crate::resolver::ExportWrites;
 use crate::resolver::ImportsResolver;
+use crate::semantic_index::AttachCandidates;
 use crate::semantic_index::BindingTimelineBuilder;
 use crate::semantic_index::CalleeDependency;
 use crate::semantic_index::Definition;
@@ -101,6 +103,7 @@ use crate::use_def_map::Bindings;
 use crate::use_def_map::UseDefMapBuilder;
 use crate::value::Value;
 
+mod attaches;
 mod callee;
 mod control;
 mod effects;
@@ -181,6 +184,8 @@ struct ScanState {
     // `Nested + Lazy` bodies start with `ValueTrust::FULL`. A `Current +
     // Lazy` body (`on_load()`) starts with the trust of its call site.
     trust: ValueTrust,
+    // Calls within an eager actual inherit its selection restrictions.
+    enclosing_selection: EffectSelection,
     // Possible writes in each active region, innermost last. After restoring
     // the outer state, `leave_region()` invalidates the names the region may
     // have overwritten.
@@ -224,6 +229,8 @@ struct ScanState {
     // `attached_so_far`, and read by the walk onto the `SemanticCall` so an
     // offset-based consumer narrows the same way the scan does.
     attach_effect_ends: FxHashMap<TextSize, Vec<(String, TextSize)>>,
+    attach_candidates: AttachCandidates,
+    ambiguous_calls: FxHashSet<TextRange>,
     // Attaches that were live where the current scan unit was defined, cleared
     // and reseeded by `begin_scan()`. A lazy body inherits them, e.g. in
     // `if (cond) { library(shiny); f <- function() reactive({ ... }) }`. Empty
@@ -326,6 +333,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 super_binding_packages: FxHashMap::default(),
                 bound_so_far: FlowState::default(),
                 trust: ValueTrust::FULL,
+                enclosing_selection: EffectSelection::Settled,
                 write_summaries: Vec::new(),
                 super_targets: NameSet::default(),
                 file_exit: FileExit::default(),
@@ -334,6 +342,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 body_scans: FxHashMap::default(),
                 attached_so_far: FlowAttaches::default(),
                 attach_effect_ends: FxHashMap::default(),
+                attach_candidates: Default::default(),
+                ambiguous_calls: FxHashSet::default(),
                 attached_inherited: Vec::new(),
                 attach_entry: 0,
                 attached_on_entry: Vec::new(),
@@ -493,6 +503,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             use_def_maps,
             self.walk.enclosing_snapshots,
             self.walk.semantic_calls,
+            self.scan.attach_candidates,
             self.scan.has_dynamic_attach,
             self.scan.has_dynamic_source,
             self.callee_dependencies,

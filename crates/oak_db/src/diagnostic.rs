@@ -181,12 +181,11 @@ fn lower_ambiguous_callee_resolution(
             attach_range,
         } => (
             format!(
-                "Ambiguous reading of `{name}()`.\nThe package `{package}` is conditionally attached and does not import `{name}` \
-                 across all paths."
+                "Ambiguous reading of `{name}()`.\nAttaching `{package}` can change which function `{name}` refers to."
             ),
             Annotation {
                 range: *attach_range,
-                message: format!("`{package}` attached only here"),
+                message: format!("`{package}` attached here"),
             },
         ),
     };
