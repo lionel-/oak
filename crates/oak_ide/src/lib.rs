@@ -10,6 +10,7 @@ mod name_resolution;
 mod namespace_completions;
 mod rename;
 mod signature_help;
+mod workspace_symbols;
 
 pub use argument_values::argument_values;
 pub use argument_values::ArgumentValues;
@@ -52,6 +53,9 @@ pub use signature_help::static_signature_help;
 pub use signature_help::SignatureLabel;
 pub use signature_help::SignatureParameter;
 pub use signature_help::StaticSignatureHelp;
+pub use workspace_symbols::workspace_symbols;
+pub use workspace_symbols::WorkspaceSymbol;
+pub use workspace_symbols::WorkspaceSymbolKind;
 
 /// A span in the workspace: a file and a byte range within it.
 #[derive(Debug, Clone, PartialEq, Eq)]

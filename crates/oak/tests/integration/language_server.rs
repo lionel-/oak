@@ -16,6 +16,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 use serde_json::json;
+use tower_lsp_server::ls_types::Uri;
 
 /// An `oak language-server` process driven over its stdio, with LSP's
 /// `Content-Length` framing.
@@ -269,7 +270,7 @@ fn test_stdio_without_r() {
     );
     let capabilities = init["capabilities"].as_object().unwrap();
     assert_eq!(capabilities["definitionProvider"], true);
-    assert!(!capabilities.contains_key("workspaceSymbolProvider"));
+    assert_eq!(capabilities["workspaceSymbolProvider"], true);
     assert!(!capabilities.contains_key("documentOnTypeFormattingProvider"));
     server.send(json!({"jsonrpc":"2.0", "method":"initialized", "params":{}}));
     let uri = url::Url::from_file_path(dir.path().join("script.R"))
@@ -376,6 +377,48 @@ fn test_stdio_without_r() {
         }}),
     );
     assert_eq!(server.wait_for_diagnostics(&uri, 3), Vec::<Value>::new());
+
+    // Single-file buffers are outside workspace roots and must not appear.
+    // Poll until the folder scan has added the workspace file to the database.
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(
+        workspace.path().join("ws.R"),
+        "ws_fn <- function() 1\nws_var <- 2\n",
+    )
+    .unwrap();
+    let workspace_uri = url::Url::from_file_path(workspace.path())
+        .unwrap()
+        .to_string();
+    // Use the server's URI format for unopened files. `Url` encodes a Windows
+    // drive colon differently.
+    let ws_uri = Uri::from_file_path(workspace.path().join("ws.R"))
+        .unwrap()
+        .to_string();
+    server.send(
+        json!({"jsonrpc":"2.0", "method":"workspace/didChangeWorkspaceFolders", "params":{
+            "event":{"added":[{"uri":workspace_uri, "name":"ws"}], "removed":[]}
+        }}),
+    );
+    let query = json!({"query":""});
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut symbols = server.request("workspace/symbol", query.clone());
+    while symbols == json!([]) {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(25));
+        symbols = server.request("workspace/symbol", query.clone());
+    }
+    assert_eq!(
+        symbols,
+        json!([
+            {"name":"ws_fn", "kind":12, "location":{"uri":ws_uri, "range":{
+                "start":{"line":0,"character":0}, "end":{"line":0,"character":5}
+            }}},
+            {"name":"ws_var", "kind":13, "location":{"uri":ws_uri, "range":{
+                "start":{"line":1,"character":0}, "end":{"line":1,"character":6}
+            }}},
+        ])
+    );
+    assert!(!r_started.exists());
 
     assert_eq!(server.request("shutdown", Value::Null), Value::Null);
     server.send(json!({ "jsonrpc": "2.0", "method": "exit" }));

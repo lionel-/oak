@@ -3,6 +3,8 @@
 
 use std::fs;
 
+use tower_lsp_server::ls_types::OneOf;
+
 use super::utils::initialize;
 use super::utils::test_client;
 use crate::backend::LspResponse;
@@ -13,10 +15,9 @@ use crate::main_loop::GlobalState;
 use crate::main_loop::LspState;
 use crate::state::WorldState;
 
-/// Workspace symbols and on-type formatting come from hosts that override
-/// their handlers, and the default `workspace_settled()` queues no analysis.
+/// The default `workspace_settled()` queues no analysis after initialization.
 #[tokio::test]
-async fn test_default_host_advertises_no_workspace_symbols_or_on_type_formatting() {
+async fn test_default_host_advertises_workspace_symbols_but_no_on_type_formatting() {
     let _aux = init_aux_for_test();
     let workspace = tempfile::tempdir().unwrap();
     fs::write(workspace.path().join("a.R"), "f <- function() 1\n").unwrap();
@@ -33,7 +34,10 @@ async fn test_default_host_advertises_no_workspace_symbols_or_on_type_formatting
     else {
         panic!("Expected an initialize result");
     };
-    assert_eq!(result.capabilities.workspace_symbol_provider, None);
+    assert_eq!(
+        result.capabilities.workspace_symbol_provider,
+        Some(OneOf::Left(true))
+    );
     assert_eq!(
         result.capabilities.document_on_type_formatting_provider,
         None

@@ -68,6 +68,7 @@ pub mod state_handlers;
 pub mod tests;
 pub mod traits;
 mod watchdog;
+pub mod workspace_symbols;
 
 // The exported macros below expand in the calling crate, which may not depend
 // on these crates directly.

@@ -59,7 +59,7 @@ The server also accepts `positron.r.symbols.includeAssignmentsInBlocks` as an al
 
 A boolean, default `false`.
 
-Whether workspace symbols include comment sections.
+Whether workspace symbols include comment sections. This setting currently has no effect because Oak doesn't include comment sections in workspace symbols.
 
 The server also accepts `positron.r.workspaceSymbols.includeCommentSections` as an alias.
 

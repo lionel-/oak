@@ -14,3 +14,4 @@ mod namespace_completions;
 mod rename;
 mod signature_help;
 mod static_hover;
+mod workspace_symbols;

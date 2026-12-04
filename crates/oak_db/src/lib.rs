@@ -48,6 +48,7 @@ mod tests;
 pub use db::all_known_files;
 pub use db::all_used_files;
 pub use db::workspace_files;
+pub use db::workspace_root_files;
 pub use db::Db;
 pub use db::DbInputs;
 pub use db::EditorBuffers;

@@ -74,6 +74,7 @@ pub use crate::pending::ReplyKey;
 use crate::rename;
 use crate::state::WorldState;
 use crate::traits::url::UriExt;
+use crate::workspace_symbols::workspace_symbols;
 
 /// Facts about the host that the shared core needs before the host's state
 /// exists or after it has unwound, such as the wording of user-facing messages
@@ -125,12 +126,11 @@ pub struct DiagnosticsHost {
 /// Request handlers run inside `respond()`'s panic and cancellation recovery.
 /// A host can override individual handlers while keeping the shared defaults.
 ///
-/// By default, [`Self::completion()`], [`Self::workspace_symbol()`] and
-/// [`Self::on_type_formatting()`] return no result, and
-/// [`Self::completion_resolve()`] returns the item unchanged. The core doesn't
-/// advertise workspace symbols or on-type formatting, so a host that overrides
-/// those handlers also advertises them in [`Self::capabilities()`]. The other
-/// request methods with defaults call shared handlers.
+/// By default, [`Self::completion()`] and [`Self::on_type_formatting()`]
+/// return no result, and [`Self::completion_resolve()`] returns the item
+/// unchanged. The core doesn't advertise on-type formatting, so a host that
+/// overrides that handler also advertises it in [`Self::capabilities()`]. The
+/// other request methods with defaults call shared handlers.
 ///
 /// [`Self::hover()`] and [`Self::signature_help()`] use [`help_handlers`] with
 /// a documentation source that always declines. When static analysis can
@@ -160,10 +160,10 @@ pub trait Handlers: Debug + Send + 'static {
 
     fn workspace_symbol(
         &self,
-        _params: WorkspaceSymbolParams,
-        _cx: &RequestContext<'_, Self::Event>,
+        params: WorkspaceSymbolParams,
+        cx: &RequestContext<'_, Self::Event>,
     ) -> LspResult<Option<Vec<SymbolInformation>>> {
-        Ok(None)
+        handle_workspace_symbol(params, cx.world)
     }
 
     fn document_symbol(
@@ -431,6 +431,14 @@ impl<H: Handlers> EventContext<'_, H> {
             self.core_tx,
         );
     }
+}
+
+#[tracing::instrument(level = "info", skip_all)]
+pub(crate) fn handle_workspace_symbol(
+    params: WorkspaceSymbolParams,
+    state: &WorldState,
+) -> LspResult<Option<Vec<SymbolInformation>>> {
+    Ok(Some(workspace_symbols(params, state)))
 }
 
 #[tracing::instrument(level = "info", skip_all)]

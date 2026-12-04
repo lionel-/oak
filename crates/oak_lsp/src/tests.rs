@@ -38,3 +38,5 @@ mod transport;
 pub mod utils;
 #[cfg(test)]
 mod workspace_rd;
+#[cfg(test)]
+mod workspace_symbols;

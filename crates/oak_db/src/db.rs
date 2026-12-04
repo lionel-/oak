@@ -447,9 +447,9 @@ fn push_root_files(
     }
 }
 
-/// Files eligible for the workspace symbol index: workspace-root scripts and
-/// package files, plus orphan editor buffers. Library roots are excluded, so
-/// installed package symbols don't leak into e.g. workspace symbols.
+/// Workspace-root scripts and package files, plus orphan editor buffers.
+/// Library roots are excluded. Use [`workspace_root_files()`] to also exclude
+/// orphan buffers.
 #[salsa::tracked(returns(ref))]
 pub fn workspace_files(db: &dyn SourceDb) -> Vec<File> {
     let mut files: Vec<File> = Vec::new();
@@ -477,9 +477,10 @@ pub(crate) fn workspace_scripts(db: &dyn SourceDb) -> Vec<File> {
 }
 
 /// Every file owned by a workspace root, including package files. Orphan
-/// buffers are excluded because directory loading is rooted on disk.
+/// buffers (untitled buffers, files opened from outside the workspace, host
+/// virtual documents) are excluded because they belong to no workspace root.
 #[salsa::tracked(returns(ref))]
-pub(crate) fn workspace_root_files(db: &dyn SourceDb) -> Vec<File> {
+pub fn workspace_root_files(db: &dyn SourceDb) -> Vec<File> {
     let mut files: Vec<File> = Vec::new();
     for &root in db.workspace_roots().roots(db) {
         collect_root_files(db, &mut files, root);
