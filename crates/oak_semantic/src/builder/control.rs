@@ -5,6 +5,7 @@ use aether_syntax::AnyRExpression;
 use aether_syntax::RForStatement;
 use aether_syntax::RSyntaxKind;
 use biome_rowan::AstNode;
+use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 
 use super::is_assignment;
@@ -65,6 +66,7 @@ pub(super) struct Cursor<S> {
     pub(super) dead: bool,
     jumped: bool,
     in_loop: bool,
+    repeat_free: Option<TextRange>,
     header: Option<S>,
     exit: Option<S>,
 }
@@ -195,8 +197,29 @@ pub(super) trait LoopVisitor<Pass>: Sized {
         expr: &AnyRExpression,
         visit: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        if !self.cursor().in_loop || self.cursor().dead {
+        if self.cursor().dead {
             return visit(self);
+        }
+        // Outside a loop, only an inner `repeat` can leave the argument
+        // without a continuation. Avoid copying all reaching bindings for
+        // ordinary arguments, including calls nested inside this argument.
+        if !self.cursor().in_loop {
+            let range = expr.syntax().text_trimmed_range();
+            if self
+                .cursor()
+                .repeat_free
+                .is_some_and(|outer| outer.contains_range(range))
+            {
+                return visit(self);
+            }
+            if !expr
+                .syntax()
+                .descendants()
+                .any(|node| node.kind() == RSyntaxKind::R_REPEAT_STATEMENT)
+            {
+                self.cursor().repeat_free = Some(range);
+                return visit(self);
+            }
         }
         let entry = self.snapshot();
         let outer_jump = std::mem::take(&mut self.cursor().jumped);

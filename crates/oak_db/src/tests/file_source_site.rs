@@ -1218,3 +1218,21 @@ fn test_unknown_frame_may_shadow_the_later_callee() {
     assert!(!files[0].semantic_index(&db).export_is_bound("source"));
     assert!(!files[0].semantic_index(&db).export_is_bound("p"));
 }
+
+#[test]
+fn unforced_repeat_keeps_source_reachable() {
+    for (prefix, reachable) in [
+        ("repeat {}", false),
+        ("f({ g(); repeat {} })", true),
+        ("f(repeat {})", true),
+    ] {
+        let mut db = TestDb::new();
+        let main = format!("{prefix}; base::source('after.R')");
+        let files = setup_workspace(&mut db, &[
+            ("w/main.R", &main),
+            ("w/after.R", "helper <- 1"),
+        ]);
+        assert_eq!(files[0].source_sites(&db).len(), usize::from(reachable));
+        assert_eq!(files[1].sourced_by(&db).len(), usize::from(reachable));
+    }
+}
