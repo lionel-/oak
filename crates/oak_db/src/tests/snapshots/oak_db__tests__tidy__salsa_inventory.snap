@@ -116,6 +116,7 @@ file_imports.rs: fn File::inherited_layers(self, db: &dyn Db, view: CollationVie
 file_imports.rs: fn File::loader_fallback(self, db: &dyn Db) -> Vec<ImportLayer> [returns(ref)]
 file_resolve.rs: fn File::resolve(self, db: &'db dyn Db, name: Name<'db>) -> Vec<Definition<'db>> [returns(clone)]
 file_resolve.rs: fn File::resolve_export(self, db: &'db dyn Db, name: Name<'db>) -> Vec<Definition<'db>> [returns(clone)]
+file_sections.rs: fn File::top_level_sections(self, db: &dyn SourceDb) -> Vec<CommentSection> [returns(ref)]
 file_source_site.rs: fn File::source_sites(self, db: &dyn Db) -> Vec<SourceSite> [returns(ref)]
 file_source_site.rs: fn File::source_targets(self, db: &dyn Db) -> Vec<File> [returns(ref)]
 file_source_site.rs: fn File::sourced_by(self, db: &dyn Db) -> Vec<File> [returns(ref)]

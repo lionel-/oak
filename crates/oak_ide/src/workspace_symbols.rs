@@ -4,26 +4,38 @@ use oak_db::Db;
 use oak_db::ExportedSymbolKind;
 use oak_db::File;
 
-/// One definition site of a top-level name in a workspace file.
+/// A top-level definition site or comment section in a workspace file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceSymbol {
     pub file: File,
+    /// The defined name, or a section's title.
     pub name: String,
     pub kind: WorkspaceSymbolKind,
-    pub name_range: TextRange,
+    /// The byte range of the defined name or the whole section comment.
+    pub range: TextRange,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceSymbolKind {
     Function,
     Variable,
+    /// A comment heading such as `# Section ----`.
+    Section,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WorkspaceSymbolOptions {
+    /// Also list top-level comment headings such as `# Section ----`. See
+    /// [`File::top_level_sections()`].
+    pub include_comment_sections: bool,
 }
 
 /// Searches exported definitions in workspace-root files. The characters of
 /// `query` must appear in the name in order, ignoring ASCII case. An empty
 /// query matches every symbol.
 ///
-/// Results follow file order, then definition order within each file.
+/// Results follow file order. Within each file, definitions come first in
+/// definition order, then sections in source order.
 ///
 /// A name with several live definitions (both arms of an `if`/`else`) yields
 /// one symbol per definition. Loop variables and `source()` forwards are not
@@ -31,8 +43,16 @@ pub enum WorkspaceSymbolKind {
 /// workspace) and library files are not searched, because they belong to no
 /// workspace root.
 ///
+/// When [`WorkspaceSymbolOptions::include_comment_sections`] is enabled,
+/// sections are matched by title under the same rules. A section and a
+/// definition with the same name are both listed.
+///
 /// Results are unranked so clients can apply their own ranking.
-pub fn workspace_symbols(db: &dyn Db, query: &str) -> Vec<WorkspaceSymbol> {
+pub fn workspace_symbols(
+    db: &dyn Db,
+    query: &str,
+    options: WorkspaceSymbolOptions,
+) -> Vec<WorkspaceSymbol> {
     let mut symbols = Vec::new();
 
     for &file in workspace_root_files(db) {
@@ -57,7 +77,24 @@ pub fn workspace_symbols(db: &dyn Db, query: &str) -> Vec<WorkspaceSymbol> {
                 file,
                 name: exported.name.clone(),
                 kind,
-                name_range,
+                range: name_range,
+            });
+        }
+
+        if !options.include_comment_sections {
+            continue;
+        }
+
+        for section in file.top_level_sections(db) {
+            if !matches_query(&section.title, query) {
+                continue;
+            }
+
+            symbols.push(WorkspaceSymbol {
+                file,
+                name: section.title.clone(),
+                kind: WorkspaceSymbolKind::Section,
+                range: section.range,
             });
         }
     }

@@ -12,6 +12,7 @@ interface ExtensionApi {
 interface OakSection {
 	diagnostics: { enabled: boolean };
 	symbols: { includeAssignmentsInBlocks: boolean };
+	workspaceSymbols: { includeCommentSections: boolean };
 }
 
 // The tests share one extension host and its settings. Each leaves
@@ -86,6 +87,7 @@ suite("Oak extension", () => {
 		const sections = [
 			"diagnostics.enabled",
 			"symbols.includeAssignmentsInBlocks",
+			"workspaceSymbols.includeCommentSections",
 		];
 		// The runner reuses its user data directory, so an interrupted run can
 		// leave values that override the defaults.
@@ -101,14 +103,22 @@ suite("Oak extension", () => {
 				);
 			}
 			await setExecutablePath(fixture("fixture-server"));
-			assert.deepStrictEqual(await renamedSettings(), [true, false]);
+			assert.deepStrictEqual(await renamedSettings(), [
+				true,
+				false,
+				false,
+			]);
 
 			await config.update(
 				"diagnostics.enabled",
 				false,
 				vscode.ConfigurationTarget.Global,
 			);
-			assert.deepStrictEqual(await renamedSettings(), [false, false]);
+			assert.deepStrictEqual(await renamedSettings(), [
+				false,
+				false,
+				false,
+			]);
 		} finally {
 			for (const [i, section] of sections.entries()) {
 				await config.update(
@@ -131,6 +141,7 @@ suite("Oak extension", () => {
 			return [
 				oak.diagnostics.enabled,
 				oak.symbols.includeAssignmentsInBlocks,
+				oak.workspaceSymbols.includeCommentSections,
 			];
 		}
 	});

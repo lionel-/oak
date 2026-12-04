@@ -80,7 +80,7 @@ Put server settings under `lsp.oak.settings` as nested objects, without the `oak
 }
 ```
 
-The available settings are `sourceFetching.enabled`, `diagnostics.enabled`, `diagnostics.experimental.enabled` and `symbols.includeAssignmentsInBlocks`. The [VS Code page](editor-vscode.qmd#settings) describes their behavior and defaults using their full names, such as `oak.sourceFetching.enabled`. Oak ignores literal dotted keys such as `"sourceFetching.enabled"` or `"oak.sourceFetching.enabled"` directly under `settings`.
+The available settings are `sourceFetching.enabled`, `diagnostics.enabled`, `diagnostics.experimental.enabled`, `symbols.includeAssignmentsInBlocks` and `workspaceSymbols.includeCommentSections`. The [VS Code page](editor-vscode.qmd#settings) describes their behavior and defaults using their full names, such as `oak.sourceFetching.enabled`. Oak ignores literal dotted keys such as `"sourceFetching.enabled"` or `"oak.sourceFetching.enabled"` directly under `settings`.
 
 Zed builds the outline from Tree-sitter by default, so `symbols.includeAssignmentsInBlocks` does not affect it. To use language-server document symbols, add `"languages": { "R": { "document_symbols": "on" } }` to Zed's `settings.json`.
 

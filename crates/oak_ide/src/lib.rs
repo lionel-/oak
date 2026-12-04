@@ -56,6 +56,7 @@ pub use signature_help::StaticSignatureHelp;
 pub use workspace_symbols::workspace_symbols;
 pub use workspace_symbols::WorkspaceSymbol;
 pub use workspace_symbols::WorkspaceSymbolKind;
+pub use workspace_symbols::WorkspaceSymbolOptions;
 
 /// A span in the workspace: a file and a byte range within it.
 #[derive(Debug, Clone, PartialEq, Eq)]

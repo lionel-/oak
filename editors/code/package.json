@@ -77,6 +77,12 @@
 					"markdownDescription": "Include non-function assignments inside calls and function bodies in document symbols. Function definitions are included regardless of this setting.",
 					"scope": "window",
 					"type": "boolean"
+				},
+				"oak.workspaceSymbols.includeCommentSections": {
+					"default": false,
+					"markdownDescription": "Include top-level comment sections, such as `# Section ----`, in workspace symbols (\"Go to Symbol in Workspace\"). A section is a comment on its own line with one or more leading `#` characters, a nonempty title, and a trailing rule of at least four `-`, `=` or `#` characters. Only comments between top-level expressions count, not comments inside an expression such as a function body or a multi-line pipe chain. Roxygen comments (`#'`) and titles starting with `----` (knitr chunk headers) are excluded.",
+					"scope": "window",
+					"type": "boolean"
 				}
 			}
 		},

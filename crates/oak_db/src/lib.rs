@@ -13,6 +13,7 @@ mod file_imports;
 mod file_reader;
 mod file_resolve;
 mod file_revision;
+mod file_sections;
 mod file_source_site;
 mod file_visible_names;
 // Non-test fuzz builds use only `Runner::open()`, `execute_json()`, and
@@ -73,6 +74,7 @@ pub use file_resolve::SupplierAlternative;
 pub use file_resolve::SupplierEvidence;
 pub use file_resolve::SupplierReport;
 pub use file_revision::FileRevision;
+pub use file_sections::CommentSection;
 pub use file_source_site::SourceSite;
 pub use file_visible_names::VisibleBinding;
 pub use file_visible_names::VisibleName;

@@ -59,7 +59,11 @@ The server also accepts `positron.r.symbols.includeAssignmentsInBlocks` as an al
 
 A boolean, default `false`.
 
-Whether workspace symbols include comment sections. This setting currently has no effect because Oak doesn't include comment sections in workspace symbols.
+Whether workspace symbols include top-level comment sections, such as `# Section ----` or `## Helpers ====`. A section is a comment on its own line with one or more leading `#` characters, a nonempty title, and a trailing rule of at least four `-`, `=` or `#` characters. The title is the symbol's name.
+
+Only comments between top-level expressions count, so a comment anywhere inside an expression, such as a function body or a multi-line pipe chain, is excluded. Roxygen comments (`#'`) are excluded, as are titles starting with `----`, so knitr chunk headers such as `## ----chunk-name----` are not sections.
+
+Sections come from the same workspace files as other workspace symbols. Search queries match section titles by the same rules as definition names. A section and a definition with the same name are both listed.
 
 The server also accepts `positron.r.workspaceSymbols.includeCommentSections` as an alias.
 

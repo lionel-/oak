@@ -9,21 +9,39 @@ use oak_db::OakDatabase;
 use oak_ide::workspace_symbols;
 use oak_ide::WorkspaceSymbolKind;
 use oak_ide::WorkspaceSymbolKind::Function;
+use oak_ide::WorkspaceSymbolKind::Section;
 use oak_ide::WorkspaceSymbolKind::Variable;
+use oak_ide::WorkspaceSymbolOptions;
 
 use crate::support::place_in_workspace_scripts;
 use crate::support::range;
 use crate::support::upsert;
 
+const WITH_SECTIONS: WorkspaceSymbolOptions = WorkspaceSymbolOptions {
+    include_comment_sections: true,
+};
+
 fn search(db: &OakDatabase, query: &str) -> Vec<(File, String, WorkspaceSymbolKind, TextRange)> {
-    workspace_symbols(db, query)
+    search_with(db, query, WorkspaceSymbolOptions::default())
+}
+
+fn search_with(
+    db: &OakDatabase,
+    query: &str,
+    options: WorkspaceSymbolOptions,
+) -> Vec<(File, String, WorkspaceSymbolKind, TextRange)> {
+    workspace_symbols(db, query, options)
         .into_iter()
-        .map(|symbol| (symbol.file, symbol.name, symbol.kind, symbol.name_range))
+        .map(|symbol| (symbol.file, symbol.name, symbol.kind, symbol.range))
         .collect()
 }
 
 fn names(db: &OakDatabase, query: &str) -> Vec<String> {
-    workspace_symbols(db, query)
+    names_with(db, query, WorkspaceSymbolOptions::default())
+}
+
+fn names_with(db: &OakDatabase, query: &str, options: WorkspaceSymbolOptions) -> Vec<String> {
+    workspace_symbols(db, query, options)
         .into_iter()
         .map(|symbol| symbol.name)
         .collect()
@@ -145,4 +163,55 @@ fn test_query_without_match_returns_nothing() {
 
     assert_eq!(names(&db, "xyz"), Vec::<String>::new());
     assert_eq!(names(&db, "foooo"), Vec::<String>::new());
+}
+
+#[test]
+fn test_sections_are_excluded_by_default() {
+    let (db, _) = workspace(&[("a.R", "# Setup ----\nfoo <- 1\n")]);
+
+    assert_eq!(names(&db, ""), vec![String::from("foo")]);
+}
+
+#[test]
+fn test_sections_follow_definitions_in_each_file() {
+    let (db, files) = workspace(&[
+        ("a.R", "# Setup ----\nfoo <- 1\n## Helpers ====\n"),
+        ("b.R", "# More ----\nbar <- 1\n"),
+    ]);
+    let (a, b) = (files[0], files[1]);
+
+    assert_eq!(search_with(&db, "", WITH_SECTIONS), vec![
+        (a, String::from("foo"), Variable, range(13, 16)),
+        (a, String::from("Setup"), Section, range(0, 12)),
+        (a, String::from("Helpers"), Section, range(22, 37)),
+        (b, String::from("bar"), Variable, range(12, 15)),
+        (b, String::from("More"), Section, range(0, 11)),
+    ]);
+}
+
+#[test]
+fn test_sections_are_listed_independently_of_definitions() {
+    let (db, files) = workspace(&[("a.R", "# f ----\nf <- function() 1\n")]);
+    let a = files[0];
+
+    assert_eq!(search_with(&db, "f", WITH_SECTIONS), vec![
+        (a, String::from("f"), Function, range(9, 10)),
+        (a, String::from("f"), Section, range(0, 8)),
+    ]);
+}
+
+#[test]
+fn test_query_matches_section_titles() {
+    let (db, _) = workspace(&[(
+        "a.R",
+        "# Data Loading ----\n# Plots ----\ndata_loader <- 1\n",
+    )]);
+
+    assert_eq!(names_with(&db, "DL", WITH_SECTIONS), vec![
+        String::from("data_loader"),
+        String::from("Data Loading"),
+    ]);
+    assert_eq!(names_with(&db, "plo", WITH_SECTIONS), vec![String::from(
+        "Plots"
+    )]);
 }

@@ -5,6 +5,10 @@ use std::sync::Arc;
 use assert_matches::assert_matches;
 use oak_db::OakDatabase;
 use oak_scan::DbScan;
+use serde_json::json;
+use serde_json::Value;
+use tempfile::TempDir;
+use tokio::sync::mpsc::UnboundedReceiver;
 use tower_lsp_server::ls_types as lsp_types;
 use tower_lsp_server::ls_types::DidOpenTextDocumentParams;
 use tower_lsp_server::ls_types::GotoDefinitionParams;
@@ -18,9 +22,12 @@ use tower_lsp_server::ls_types::WorkspaceSymbolParams;
 
 use super::source_handler::TestBehavior;
 use super::source_handler::TestSourceHandler;
+use super::utils::did_change_configuration;
 use super::utils::did_change_workspace_folders;
 use super::utils::did_open;
 use super::utils::fixed_environments;
+use super::utils::initialize;
+use super::utils::initialized;
 use super::utils::range;
 use super::utils::source_scheduler_for_test;
 use super::utils::test_client;
@@ -28,8 +35,12 @@ use super::utils::world_with_source_fetching;
 use super::utils::write_sources;
 use super::utils::DescriptionWriter;
 use super::utils::NamespaceWriter;
+use super::utils::TestClient;
 use crate::backend::LspMessage;
 use crate::backend::LspNotification;
+use crate::backend::RequestResponse;
+use crate::config::OAK_WORKSPACE_SYMBOLS_INCLUDE_COMMENT_SECTIONS_SETTING;
+use crate::config::WORKSPACE_SYMBOLS_INCLUDE_COMMENT_SECTIONS_ALIAS;
 use crate::goto_definition::goto_definition;
 use crate::harness::TestHandlers;
 use crate::main_loop::init_aux_for_test;
@@ -225,4 +236,127 @@ async fn test_workspace_symbols_search_workspace_root_files() {
             assert_eq!(links[0].target_selection_range, range((0, 0), (0, 10)));
         }
     );
+}
+
+/// A server with workspace files from `sources` and a client that answers
+/// `workspace/configuration` requests from `settings`.
+struct SettingsSession {
+    state: GlobalState<TestHandlers>,
+    client: TestClient,
+    workspace: TempDir,
+    _response_rx: UnboundedReceiver<RequestResponse<TestHandlers>>,
+}
+
+impl SettingsSession {
+    async fn start(settings: &[(&str, Value)], sources: &[(&str, &str)]) -> Self {
+        let client = TestClient::new(settings).await;
+        let mut state = GlobalState::from_parts(
+            TestHandlers,
+            client.client(),
+            world_with_source_fetching(OakDatabase::new()),
+            LspState::new().with_environment_scheduler(fixed_environments(&[])),
+        );
+
+        let workspace = tempfile::tempdir().unwrap();
+        write_sources(workspace.path(), sources);
+
+        let (event, response_rx) = initialize(workspace.path());
+        state.handle_event_to_quiescence(event).await;
+        state.handle_event_to_quiescence(initialized()).await;
+
+        Self {
+            state,
+            client,
+            workspace,
+            _response_rx: response_rx,
+        }
+    }
+
+    fn uri(&self, name: &str) -> Uri {
+        file_uri(&self.workspace.path().join(name))
+    }
+}
+
+const SECTIONS_SOURCE: &str = "\
+# Setup ----
+f <- function() {
+  # Inside ----
+  1
+}
+## ----chunk-name----
+####
+# Caf\u{e9} ====
+";
+
+#[tokio::test]
+async fn test_comment_sections_follow_setting() {
+    let _aux = init_aux_for_test();
+    let mut session = SettingsSession::start(&[], &[("a.R", SECTIONS_SOURCE)]).await;
+    let uri = session.uri("a.R");
+    let f = symbol("f", SymbolKind::FUNCTION, &uri, range((1, 0), (1, 1)));
+
+    assert_eq!(search(session.state.world(), ""), vec![f.clone()]);
+
+    session.client.set_setting(
+        OAK_WORKSPACE_SYMBOLS_INCLUDE_COMMENT_SECTIONS_SETTING,
+        json!(true),
+    );
+    session
+        .state
+        .handle_event_to_quiescence(did_change_configuration())
+        .await;
+
+    // Headings inside the function body, knitr chunk headers and untitled
+    // headings are excluded.
+    let setup = symbol("Setup", SymbolKind::STRING, &uri, range((0, 0), (0, 12)));
+    // U+00E9 takes two UTF-8 bytes but one UTF-16 unit, so the heading's
+    // range ends at column 11.
+    let cafe = symbol(
+        "Caf\u{e9}",
+        SymbolKind::STRING,
+        &uri,
+        range((7, 0), (7, 11)),
+    );
+    assert_eq!(search(session.state.world(), ""), vec![
+        f.clone(),
+        setup.clone(),
+        cafe.clone()
+    ]);
+    assert_eq!(search(session.state.world(), "CAF"), vec![cafe]);
+
+    session.client.set_setting(
+        OAK_WORKSPACE_SYMBOLS_INCLUDE_COMMENT_SECTIONS_SETTING,
+        json!(false),
+    );
+    session
+        .state
+        .handle_event_to_quiescence(did_change_configuration())
+        .await;
+    assert_eq!(search(session.state.world(), ""), vec![f]);
+}
+
+#[tokio::test]
+async fn test_comment_sections_alias() {
+    let _aux = init_aux_for_test();
+    let session = SettingsSession::start(
+        &[
+            (
+                OAK_WORKSPACE_SYMBOLS_INCLUDE_COMMENT_SECTIONS_SETTING,
+                json!(false),
+            ),
+            (
+                WORKSPACE_SYMBOLS_INCLUDE_COMMENT_SECTIONS_ALIAS,
+                json!(true),
+            ),
+        ],
+        &[("a.R", "# Setup ----\nx <- 1\n")],
+    )
+    .await;
+    let uri = session.uri("a.R");
+
+    // The alias overrides its `oak.*` key.
+    assert_eq!(search(session.state.world(), ""), vec![
+        symbol("x", SymbolKind::VARIABLE, &uri, range((1, 0), (1, 1))),
+        symbol("Setup", SymbolKind::STRING, &uri, range((0, 0), (0, 12))),
+    ]);
 }
