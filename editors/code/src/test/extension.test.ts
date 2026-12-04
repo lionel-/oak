@@ -41,6 +41,39 @@ suite("Oak extension", () => {
 		assert.strictEqual(serverName(), "oak");
 	});
 
+	// VS Code rejects a symbol whose selection range lies outside its range,
+	// and finds the symbol under the cursor by range. The file has no final
+	// newline, so `fit <- 1` shares the last line with the end of the file.
+	test("serves the document outline with names inside their ranges", async () => {
+		const document = await vscode.workspace.openTextDocument({
+			language: "r",
+			content: [
+				"# Data ----",
+				"load <- function(path) {",
+				"  read(path)",
+				"}",
+				"",
+				'Greeter <- R6Class("Greeter", public = list(',
+				'  greet = function(name) cat("hi", name)',
+				"))",
+				"",
+				"## Model ----",
+				"fit <- 1",
+			].join("\n"),
+		});
+
+		const symbols = await documentSymbols(document);
+
+		assert.deepStrictEqual(render(symbols), [
+			"Data String 0:0-10:8 @0:0-0:11",
+			"  load Function 1:0-3:1 @1:0-1:4",
+			"  Greeter Variable 5:0-7:2 @5:0-5:7",
+			"    greet Method 6:2-6:40 @6:2-6:7",
+			"  Model String 9:0-10:8 @9:0-9:13",
+			"    fit Variable 10:0-10:8 @10:0-10:3",
+		]);
+	});
+
 	test("answers workspace/configuration with the open document's R settings", async () => {
 		const document = vscode.window.activeTextEditor?.document;
 		assert.ok(document);
@@ -183,6 +216,50 @@ suite("Oak extension", () => {
 			.getConfiguration("oak")
 			.update("executablePath", path, vscode.ConfigurationTarget.Global);
 		await lsp.start();
+	}
+
+	/**
+	 * Polls until the server answers with symbols, since the request can
+	 * reach the server before it has processed the document's `didOpen`.
+	 */
+	async function documentSymbols(
+		document: vscode.TextDocument,
+	): Promise<vscode.DocumentSymbol[]> {
+		const deadline = Date.now() + 10000;
+		while (true) {
+			const symbols = await vscode.commands.executeCommand<
+				vscode.DocumentSymbol[] | undefined
+			>("vscode.executeDocumentSymbolProvider", document.uri);
+			if ((symbols && symbols.length > 0) || Date.now() > deadline) {
+				return symbols ?? [];
+			}
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		}
+	}
+
+	/**
+	 * One line per symbol, `name kind range @selectionRange`, indented by
+	 * depth, with zero-based `line:character` positions. Asserts that each
+	 * symbol lies inside its parent.
+	 */
+	function render(
+		symbols: vscode.DocumentSymbol[],
+		parent?: vscode.DocumentSymbol,
+		depth = 0,
+	): string[] {
+		const position = (pos: vscode.Position) =>
+			`${pos.line}:${pos.character}`;
+		const range = (r: vscode.Range) =>
+			`${position(r.start)}-${position(r.end)}`;
+
+		return symbols.flatMap((symbol) => {
+			if (parent) {
+				assert.ok(parent.range.contains(symbol.range), symbol.name);
+			}
+			const kind = vscode.SymbolKind[symbol.kind];
+			const line = `${"  ".repeat(depth)}${symbol.name} ${kind} ${range(symbol.range)} @${range(symbol.selectionRange)}`;
+			return [line, ...render(symbol.children, symbol, depth + 1)];
+		});
 	}
 
 	function serverName(): string | undefined {

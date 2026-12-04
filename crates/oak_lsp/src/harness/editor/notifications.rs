@@ -51,14 +51,24 @@ pub(crate) fn initialize_with<H: Handlers>(
     configuration: bool,
     initialization_options: Option<Value>,
 ) -> (Event<H>, UnboundedReceiver<RequestResponse<H>>) {
-    let params = InitializeParams {
-        capabilities: ClientCapabilities {
-            workspace: Some(WorkspaceClientCapabilities {
-                configuration: Some(configuration),
-                ..Default::default()
-            }),
+    let capabilities = ClientCapabilities {
+        workspace: Some(WorkspaceClientCapabilities {
+            configuration: Some(configuration),
             ..Default::default()
-        },
+        }),
+        ..Default::default()
+    };
+    initialize_with_capabilities(folders, capabilities, initialization_options)
+}
+
+/// Like [`initialize_with()`], from a client advertising `capabilities`.
+pub(crate) fn initialize_with_capabilities<H: Handlers>(
+    folders: Vec<Uri>,
+    capabilities: ClientCapabilities,
+    initialization_options: Option<Value>,
+) -> (Event<H>, UnboundedReceiver<RequestResponse<H>>) {
+    let params = InitializeParams {
+        capabilities,
         workspace_folders: Some(
             folders
                 .into_iter()

@@ -1,6 +1,7 @@
 mod argument_values;
 mod call_site;
 mod callee_description;
+mod document_symbols;
 mod documentation_target;
 mod file_path_completions;
 mod find_references;
@@ -27,6 +28,10 @@ pub use callee_description::callee_help;
 pub use callee_description::CalleeDescription;
 pub use callee_description::CalleeHelp;
 pub use callee_description::CalleeLookup;
+pub use document_symbols::document_symbols;
+pub use document_symbols::DocumentSymbol;
+pub use document_symbols::DocumentSymbolKind;
+pub use document_symbols::DocumentSymbolOptions;
 pub use documentation_target::documentation_target;
 pub use documentation_target::environment_library_paths;
 pub use documentation_target::namespace_documentation_target;

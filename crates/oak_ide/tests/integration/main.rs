@@ -4,6 +4,7 @@ mod argument_values;
 mod base_sources;
 mod call_site;
 mod callee_description;
+mod document_symbols;
 mod documentation_target;
 mod environment_packages;
 mod file_path_completions;

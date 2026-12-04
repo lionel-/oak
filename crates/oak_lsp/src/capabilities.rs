@@ -20,6 +20,7 @@ pub(crate) struct Capabilities {
     workspace_edit_document_changes: bool,
     relative_pattern_support: bool,
     work_done_progress: bool,
+    hierarchical_document_symbol_support: bool,
 }
 
 impl Capabilities {
@@ -62,6 +63,13 @@ impl Capabilities {
             .and_then(|did_change_watched_files| did_change_watched_files.relative_pattern_support)
             .unwrap_or(false);
 
+        let hierarchical_document_symbol_support = client_capabilities
+            .text_document
+            .as_ref()
+            .and_then(|text_document| text_document.document_symbol.as_ref())
+            .and_then(|document_symbol| document_symbol.hierarchical_document_symbol_support)
+            .unwrap_or(false);
+
         let work_done_progress = client_capabilities
             .window
             .and_then(|window| window.work_done_progress)
@@ -69,6 +77,7 @@ impl Capabilities {
 
         Self {
             work_done_progress,
+            hierarchical_document_symbol_support,
             workspace_configuration,
             dynamic_registration_for_did_change_configuration,
             code_action_literal_support,
@@ -102,6 +111,12 @@ impl Capabilities {
 
     pub(crate) fn work_done_progress(&self) -> bool {
         self.work_done_progress
+    }
+
+    /// Whether the client accepts nested `DocumentSymbol`s in answer to
+    /// `textDocument/documentSymbol`, rather than flat `SymbolInformation`.
+    pub(crate) fn hierarchical_document_symbol_support(&self) -> bool {
+        self.hierarchical_document_symbol_support
     }
 
     pub(crate) fn code_action_provider_capability(&self) -> Option<CodeActionProviderCapability> {

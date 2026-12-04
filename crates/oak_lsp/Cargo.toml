@@ -54,10 +54,14 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+aether_parser.workspace = true
+aether_syntax.workspace = true
 assert_matches.workspace = true
+biome_rowan.workspace = true
 criterion.workspace = true
 oak_core.workspace = true
 oak_package_metadata = { workspace = true, features = ["testing"] }
+oak_semantic.workspace = true
 stdext = { workspace = true, features = ["testing"] }
 walkdir.workspace = true
 

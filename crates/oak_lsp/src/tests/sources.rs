@@ -43,6 +43,7 @@ use super::utils::test_client;
 use super::utils::world_with_source_fetching;
 use super::utils::write_sources;
 use super::utils::DescriptionWriter;
+use super::utils::QueryExecutions;
 use super::utils::TestClient;
 use crate::backend::RequestResponse;
 use crate::config::env_settings;
@@ -187,12 +188,24 @@ async fn test_ingested_sources_warm_attached_package_names() {
     assert_eq!(donor.files(db).len(), 1);
 
     let executions = QueryExecutions::default();
-    let names = tracing::subscriber::with_default(executions.clone(), || {
-        donor.names(db, NamespaceVisibility::Exported).clone()
-    });
+    let _subscriber = executions.set_default();
+
+    let names = donor.names(db, NamespaceVisibility::Exported);
     // The kind comes from the ingested source.
     assert_eq!(names.bindings.get("foo"), Some(BindingKind::Function));
     assert_eq!(executions.take(), Vec::<String>::new());
+
+    // Nothing has requested an outline, so this query is cold. Seeing it
+    // execute shows the subscriber records queries on this thread, which the
+    // empty list above depends on. It runs after the measured read because
+    // it can warm queries that read shares, such as the semantic index.
+    donor.files(db)[0].outline(db);
+    let outline_runs = executions
+        .take()
+        .iter()
+        .filter(|query| query.starts_with("File::outline"))
+        .count();
+    assert_eq!(outline_runs, 1);
 }
 
 /// Handle events until no scheduler, analysis task or queued event remains.
@@ -205,62 +218,6 @@ async fn settle(state: &mut GlobalState<TestHandlers>) {
         };
         if let Some(event) = event {
             state.handle_event_once(event).await;
-        }
-    }
-}
-
-/// Records the Salsa queries executed on the threads it is the default
-/// subscriber of. Salsa logs each execution as an `INFO` event whose message
-/// names the query and its key, e.g. `Package::names_(Id(c00))`.
-#[derive(Clone, Default)]
-struct QueryExecutions {
-    executed: Arc<Mutex<Vec<String>>>,
-}
-
-impl QueryExecutions {
-    fn take(&self) -> Vec<String> {
-        std::mem::take(&mut *self.executed.lock().unwrap())
-    }
-}
-
-impl tracing::Subscriber for QueryExecutions {
-    /// Salsa checks `tracing::enabled!()` before logging, which asks about a
-    /// callsite of kind hint rather than event, so the filter can't require
-    /// `Metadata::is_event()`.
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.target().starts_with("salsa::")
-    }
-
-    fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        let mut message = MessageField(None);
-        event.record(&mut message);
-        let Some(message) = message.0 else {
-            return;
-        };
-        if let Some(query) = message.strip_suffix(": executing query") {
-            self.executed.lock().unwrap().push(query.to_string());
-        }
-    }
-
-    fn enter(&self, _span: &tracing::span::Id) {}
-
-    fn exit(&self, _span: &tracing::span::Id) {}
-}
-
-struct MessageField(Option<String>);
-
-impl tracing::field::Visit for MessageField {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            self.0 = Some(format!("{value:?}"));
         }
     }
 }

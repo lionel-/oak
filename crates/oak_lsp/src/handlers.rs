@@ -16,7 +16,6 @@ use aether_path::FilePath;
 use legacy_ide::code_action::code_actions;
 use legacy_ide::folding_range::folding_range;
 use legacy_ide::selection_range::selection_ranges;
-use legacy_ide::symbols::document_symbols as legacy_document_symbols;
 use serde_json::Value;
 use stdext::result::ResultExt;
 use tower_lsp_server::ls_types::CodeActionParams;
@@ -26,7 +25,6 @@ use tower_lsp_server::ls_types::CompletionParams;
 use tower_lsp_server::ls_types::CompletionResponse;
 use tower_lsp_server::ls_types::DidChangeWatchedFilesParams;
 use tower_lsp_server::ls_types::DocumentOnTypeFormattingParams;
-use tower_lsp_server::ls_types::DocumentSymbol;
 use tower_lsp_server::ls_types::DocumentSymbolParams;
 use tower_lsp_server::ls_types::DocumentSymbolResponse;
 use tower_lsp_server::ls_types::FoldingRange;
@@ -57,6 +55,7 @@ use crate::analysis::AnalysisPool;
 use crate::analysis::WorldStateSnapshot;
 use crate::backend::LspResult;
 use crate::capabilities::Capabilities;
+use crate::document_symbols::document_symbols;
 use crate::find_references::find_references;
 use crate::goto_definition::goto_definition;
 use crate::help_handlers;
@@ -171,7 +170,11 @@ pub trait Handlers: Debug + Send + 'static {
         params: DocumentSymbolParams,
         cx: &RequestContext<'_, Self::Event>,
     ) -> LspResult<Option<DocumentSymbolResponse>> {
-        handle_document_symbol(params, cx.world)
+        handle_document_symbol(
+            params,
+            cx.world,
+            cx.capabilities.hierarchical_document_symbol_support(),
+        )
     }
 
     fn folding_range(
@@ -445,31 +448,15 @@ pub(crate) fn handle_workspace_symbol(
 pub(crate) fn handle_document_symbol(
     params: DocumentSymbolParams,
     state: &WorldState,
+    hierarchical: bool,
 ) -> LspResult<Option<DocumentSymbolResponse>> {
-    document_symbols(&params, state)
-        .map(|res| Some(DocumentSymbolResponse::Nested(res)))
+    document_symbols(&params, state, hierarchical)
+        .map(Some)
         .or_else(|err| {
             // Missing doc: Why are we not propagating errors to the frontend?
             crate::log_error!("{err:?}");
             Ok(None)
         })
-}
-
-/// Document lookup errors reach `handle_document_symbol()`, which logs them
-/// and returns `None`. `legacy_document_symbols()` logs collection errors
-/// itself and returns an empty symbol list.
-fn document_symbols(
-    params: &DocumentSymbolParams,
-    state: &WorldState,
-) -> anyhow::Result<Vec<DocumentSymbol>> {
-    let path = params.text_document.uri.to_document_path()?;
-    let file = state.open_file(&path)?.file();
-    legacy_document_symbols(
-        state.db(),
-        file,
-        state.config.position_encoding,
-        state.config.symbols.include_assignments_in_blocks,
-    )
 }
 
 #[tracing::instrument(level = "info", skip_all)]

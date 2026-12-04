@@ -44,6 +44,7 @@ pub mod backend;
 pub mod capabilities;
 pub mod config;
 mod content_changes;
+pub mod document_symbols;
 pub mod environments;
 pub mod find_references;
 pub mod goto_definition;

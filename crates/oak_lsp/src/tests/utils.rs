@@ -1,6 +1,8 @@
 mod description_writer;
 pub mod events;
 mod namespace_writer;
+#[cfg(test)]
+mod query_executions;
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -11,7 +13,9 @@ pub use description_writer::DescriptionWriter;
 pub use events::completion;
 pub use events::did_change_configuration;
 pub use events::did_change_watched_file;
+pub use events::document_symbol;
 pub use events::initialize;
+pub use events::initialize_with_hierarchical_document_symbols;
 pub use events::initialize_with_options;
 pub use events::initialize_without_configuration;
 pub use namespace_writer::NamespaceWriter;
@@ -21,6 +25,8 @@ use oak_db::Package;
 use oak_db::SourceDb;
 #[cfg(any(test, feature = "testing"))]
 use oak_scan::DbScan;
+#[cfg(test)]
+pub(crate) use query_executions::QueryExecutions;
 use tower_lsp_server::ls_types as lsp_types;
 #[cfg(any(test, feature = "testing"))]
 use tower_lsp_server::ls_types::Uri;

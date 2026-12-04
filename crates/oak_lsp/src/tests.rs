@@ -1,3 +1,7 @@
+#[cfg(test)]
+mod document_symbols;
+#[cfg(test)]
+mod document_symbols_parity;
 pub mod environment_resolver;
 #[cfg(test)]
 mod environments;
