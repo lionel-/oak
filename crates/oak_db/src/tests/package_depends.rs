@@ -1808,3 +1808,27 @@ fn disputed_actual_binding_preserves_fallback_callee() {
         ["h.R"]
     );
 }
+
+#[test]
+fn conditional_attach_checks_bulk_imports_for_the_called_name() {
+    for (other, warn) in [
+        (Some("export(f)"), true),
+        (Some("export(reactive)"), false),
+        (None, false),
+    ] {
+        let mut db = TestDb::new();
+        let mut specs = vec![(
+            "shiny",
+            "import(other)\nexport(reactive)",
+            "reactive <- function(x) x",
+            "",
+        )];
+        if let Some(namespace) = other {
+            specs.push(("other", namespace, "f <- reactive <- identity", ""));
+        }
+        install_library(&mut db, &specs);
+        let file = workspace_script(&mut db, "if (flag) library(shiny); reactive({ x <- 1 })");
+        let warned = file.semantic_index(&db).diagnostics().iter().any(|d| matches!(d, SemanticDiagnostic::AmbiguousCalleeResolution { name, .. } if name == "reactive"));
+        assert_eq!(warned, warn);
+    }
+}

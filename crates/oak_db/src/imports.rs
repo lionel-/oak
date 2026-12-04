@@ -280,7 +280,11 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
                 package.export_status(db, name),
                 ExportStatus::Explicit | ExportStatus::Listed
             ) || ns.has_conditional_imports ||
-                !ns.package_imports.is_empty() ||
+                ns.package_imports.iter().any(|import| {
+                    package
+                        .dependency(db, import)
+                        .is_none_or(|source| attached_package_may_bind(db, source, name))
+                }) ||
                 package
                     .complete_lazy_data(db)
                     .is_none_or(|names| names.iter().any(|entry| entry == name))
