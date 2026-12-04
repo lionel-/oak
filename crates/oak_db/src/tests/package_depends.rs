@@ -1718,6 +1718,26 @@ fn reactive_loop_direct_conflict_has_witness() {
 }
 
 #[test]
+fn reactive_first_attach_witness() {
+    for (setup, cause) in [
+        ("if (flag) library(shiny); library(mask); library(shiny)", Some("library(shiny)")),
+        ("library(shiny); if (flag) library(mask); if (other) x <- 1 else x <- 2", Some("library(mask)")),
+        ("library(shiny); if (flag) { library(mask); reactive <- identity }", None),
+        ("library(shiny); if (flag) library(mask); base::library(paste0(pkg), character.only = TRUE)", None),
+    ] {
+        let mut db = TestDb::new();
+        install_library(&mut db, &REACTIVE_PACKAGES);
+        let source = format!("{setup}; reactive({{ x <- 1 }})");
+        let file = workspace_script(&mut db, &source);
+        let actual: Vec<_> = file.semantic_index(&db).diagnostics().iter().filter_map(|d| match d {
+            SemanticDiagnostic::AmbiguousCalleeResolution { name, reason: AmbiguityReason::ConditionalAttach { attach_range, .. }, .. } if name == "reactive" => Some(usize::from(attach_range.start())),
+            _ => None,
+        }).collect();
+        assert_eq!(actual, cause.map(|call| source.find(call).unwrap()).into_iter().collect::<Vec<_>>());
+    }
+}
+
+#[test]
 fn reactive_loop_nested_import_lookup() {
     // The inner break does not settle the outer back edge. If mask attached
     // before ready() was true, source is identity and imported is unbound.

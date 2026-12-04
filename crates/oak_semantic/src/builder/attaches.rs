@@ -27,6 +27,7 @@ pub(super) struct FlowAttaches {
 
 /// One direct predecessor as a replacement in the chosen order. Later
 /// straight-line attaches apply to both, at the end. Never combine arm choices.
+#[derive(Clone)]
 struct DirectArm {
     replaced: Range<usize>,
     sites: Vec<AttachSite>,
@@ -96,7 +97,7 @@ impl FlowAttaches {
     pub(super) fn alternatives<'a>(
         &'a self,
         name: &'a str,
-    ) -> impl Iterator<Item = (Vec<String>, usize, &'a [AttachSite])> + 'a {
+    ) -> impl Iterator<Item = (Vec<String>, usize, &'a [AttachSite], bool)> + 'a {
         self.arms
             .iter()
             .filter(move |arm| !arm.bindings.has_named_target(name))
@@ -107,7 +108,14 @@ impl FlowAttaches {
                     .chain(&self.packages[arm.replaced.end..])
                     .cloned()
                     .collect();
-                (names, arm.replaced.start, arm.sites.as_slice())
+                let single_insertion =
+                    !self.chosen_unwitnessed && arm.replaced.is_empty() && arm.sites.len() == 1;
+                (
+                    names,
+                    arm.replaced.start,
+                    arm.sites.as_slice(),
+                    single_insertion,
+                )
             })
     }
 
@@ -128,6 +136,10 @@ impl FlowAttaches {
             package: package.to_owned(),
             range,
         });
+        self.invalidate_order();
+    }
+
+    pub(super) fn invalidate_order(&mut self) {
         self.arms.clear();
         self.chosen_unwitnessed = true;
     }
@@ -179,17 +191,7 @@ impl FlowAttaches {
             if arm.packages[prefix..] == self.packages[prefix..] {
                 self.chosen_unwitnessed &= arm.chosen_unwitnessed;
                 for witness in &arm.arms {
-                    // A later local write on just this arm can mask the winning
-                    // package. Do not retain a stale witness through another
-                    // join if it predates a binding we have not checked.
-                    if bindings.names_covered_by(&witness.bindings) &&
-                        !self
-                            .arms
-                            .iter()
-                            .any(|existing| Arc::ptr_eq(existing, witness))
-                    {
-                        self.arms.push(Arc::clone(witness));
-                    }
+                    self.retain_witness(witness, bindings);
                 }
                 continue;
             }
@@ -205,5 +207,28 @@ impl FlowAttaches {
                 }));
             }
         }
+    }
+
+    fn retain_witness(&mut self, witness: &Arc<DirectArm>, bindings: &FlowState) {
+        let mut path = Arc::clone(witness);
+        if !bindings.names_covered_by(&path.bindings) {
+            Arc::make_mut(&mut path)
+                .bindings
+                .extend(bindings.possible_binding_names());
+        }
+        // Both predecessors can carry the same attach order. A name masks
+        // that witness only if neither predecessor can supply it unshadowed.
+        for existing in &mut self.arms {
+            if Arc::ptr_eq(existing, &path) {
+                return;
+            }
+            if existing.replaced == path.replaced && existing.sites == path.sites {
+                Arc::make_mut(existing)
+                    .bindings
+                    .retain(|name| path.bindings.has_named_target(name));
+                return;
+            }
+        }
+        self.arms.push(path);
     }
 }

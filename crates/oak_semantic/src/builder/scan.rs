@@ -670,6 +670,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.scan.import_dependent_write |= target_lookups;
         self.scan.has_dynamic_source |= dynamic_source;
         self.scan.has_dynamic_attach |= dynamic_attach;
+        if dynamic_attach && attach.is_none() {
+            self.scan.attached_so_far.invalidate_order();
+        }
 
         // Relative to paths reaching this call; structural joins account for
         // skipped arms separately. Selecting a handler (even a qualified one)

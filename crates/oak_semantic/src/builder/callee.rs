@@ -129,14 +129,33 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
         let alternatives = attaches
             .alternatives(sym)
-            .filter_map(|(path, start, sites)| {
+            .filter_map(|(path, start, sites, single_insertion)| {
+                // A single extra first attach can make a later reattach a
+                // no-op. Then the winner is in the common suffix, but the
+                // optional site is what changed its precedence.
+                let end = if single_insertion {
+                    path.len()
+                } else {
+                    start + sites.len()
+                };
                 let AttachLookup::Supplier { site, handlers } =
-                    self.resolver
-                        .attach_lookup(sym, &path, start..start + sites.len())
+                    self.resolver.attach_lookup(sym, &path, start..end)
                 else {
                     return None;
                 };
-                let attach = sites.get(site.checked_sub(start)?)?;
+                let attach = if let Some(attach) = sites.get(site.checked_sub(start)?) {
+                    attach
+                } else if single_insertion &&
+                    matches!(
+                        self.resolver
+                            .attach_lookup(sym, attaches.packages(), 0..attaches.len()),
+                        AttachLookup::Supplier { .. }
+                    )
+                {
+                    &sites[0]
+                } else {
+                    return None;
+                };
                 Some(DroppedAttach {
                     package: attach.package.clone(),
                     attach_range: attach.range,
