@@ -185,7 +185,7 @@ pub(crate) fn value_node(kind: &DefinitionKind, root: &RSyntaxNode) -> Option<An
     }
 }
 
-fn is_right_assignment(node: &RBinaryExpression) -> bool {
+pub(crate) fn is_right_assignment(node: &RBinaryExpression) -> bool {
     node.operator().is_ok_and(|op| {
         matches!(
             op.kind(),

@@ -299,8 +299,9 @@ fn classify(def: &SemanticDefinition, root: &RSyntaxNode) -> ExportedSymbolKind 
     }
 }
 
-/// Leaves malformed parentheses without a body intact.
-fn strip_parentheses(mut expr: AnyRExpression) -> AnyRExpression {
+/// Strips nested parentheses, so `((x))` gives `x`. A parenthesis without a
+/// body, as in malformed code, is left intact.
+pub(crate) fn strip_parentheses(mut expr: AnyRExpression) -> AnyRExpression {
     while let AnyRExpression::RParenthesizedExpression(paren) = &expr {
         let Ok(body) = paren.body() else {
             break;

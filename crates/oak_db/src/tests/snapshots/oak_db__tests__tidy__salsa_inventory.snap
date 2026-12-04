@@ -114,6 +114,7 @@ file_imports.rs: fn File::imports(self, db: &dyn Db) -> Vec<ImportLayer> [return
 file_imports.rs: fn File::imports_by_sourcing_file(self, db: &dyn Db) -> Vec<Vec<ImportLayer>> [returns(ref)]
 file_imports.rs: fn File::inherited_layers(self, db: &dyn Db, view: CollationView) -> Vec<InheritedLayers> [returns(ref), cycle_result = inherited_layers_cycle_result]
 file_imports.rs: fn File::loader_fallback(self, db: &dyn Db) -> Vec<ImportLayer> [returns(ref)]
+file_outline.rs: fn File::outline(self, db: &dyn Db) -> Vec<OutlineSymbol> [returns(ref)]
 file_resolve.rs: fn File::resolve(self, db: &'db dyn Db, name: Name<'db>) -> Vec<Definition<'db>> [returns(clone)]
 file_resolve.rs: fn File::resolve_export(self, db: &'db dyn Db, name: Name<'db>) -> Vec<Definition<'db>> [returns(clone)]
 file_sections.rs: fn File::top_level_sections(self, db: &dyn SourceDb) -> Vec<CommentSection> [returns(ref)]

@@ -29,12 +29,16 @@ fn section(title: &str, start: u32, end: u32) -> CommentSection {
 
 #[test]
 fn test_section_title_accepts_headings() {
-    assert_eq!(section_title("# Section ----"), Some("Section"));
-    assert_eq!(section_title("## Sub section ===="), Some("Sub section"));
-    assert_eq!(section_title("### Section ####"), Some("Section"));
-    assert_eq!(section_title("#Section----"), Some("Section"));
-    assert_eq!(section_title("#   Spaced   ------  "), Some("Spaced"));
-    assert_eq!(section_title("# a - b ----"), Some("a - b"));
+    assert_eq!(section_title("# Section ----"), Some((1, "Section")));
+    assert_eq!(
+        section_title("## Sub section ===="),
+        Some((2, "Sub section"))
+    );
+    assert_eq!(section_title("### Section ####"), Some((3, "Section")));
+    assert_eq!(section_title("#Section----"), Some((1, "Section")));
+    assert_eq!(section_title("#   Spaced   ------  "), Some((1, "Spaced")));
+    assert_eq!(section_title("# a - b ----"), Some((1, "a - b")));
+    assert_eq!(section_title("  ## Indented ----"), Some((2, "Indented")));
 }
 
 #[test]
