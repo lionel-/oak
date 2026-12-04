@@ -26,6 +26,7 @@ use tower_lsp_server::ls_types::VersionedTextDocumentIdentifier;
 use tower_lsp_server::ls_types::WorkspaceClientCapabilities;
 use tower_lsp_server::ls_types::WorkspaceFolder;
 use tower_lsp_server::ls_types::WorkspaceFoldersChangeEvent;
+use tower_lsp_server::ls_types::WorkspaceSymbolParams;
 
 use crate::backend::LspMessage;
 use crate::backend::LspNotification;
@@ -130,6 +131,19 @@ pub(crate) fn goto_definition<H: Handlers>(
     };
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let event = Event::Lsp(LspMessage::Request(LspRequest::GotoDefinition(params), tx));
+    (event, rx)
+}
+
+pub(crate) fn workspace_symbol<H: Handlers>(
+    query: &str,
+) -> (Event<H>, UnboundedReceiver<RequestResponse<H>>) {
+    let params = WorkspaceSymbolParams {
+        query: query.to_string(),
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    };
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let event = Event::Lsp(LspMessage::Request(LspRequest::WorkspaceSymbol(params), tx));
     (event, rx)
 }
 

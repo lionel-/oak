@@ -49,16 +49,17 @@ fuzz-corpus:
 fuzz-explore: fuzz-corpus
   cd crates/oak_db/fuzz && cargo +nightly fuzz run -s none scenario corpus/scenario -- -runs=100000 -max_len=32768 -timeout=20
 
-# The benchmark drives `oak_lsp::harness`, which requires the `testing` feature.
-# Run the diagnostics benchmark without retaining a Criterion baseline.
+# The benchmarks drive `oak_lsp::harness`, which requires the `testing` feature.
+# Run the diagnostics and workspace-symbols benchmarks without retaining a
+# Criterion baseline.
 bench *ARGS: bench-fixtures
-  @cargo bench --quiet -p oak_lsp --features testing --bench diagnostics -- --quiet --discard-baseline --warm-up-time 1 --measurement-time 3 {{ARGS}}
+  @cargo bench --quiet -p oak_lsp --features testing --bench diagnostics --bench workspace_symbols -- --quiet --discard-baseline --warm-up-time 1 --measurement-time 3 {{ARGS}}
 
 # Run with explicit Criterion comparison arguments, for example:
 # `just bench-compare -- --save-baseline main` or
 # `just bench-compare -- --baseline main`.
 bench-compare *ARGS: bench-fixtures
-  @cargo bench --quiet -p oak_lsp --features testing --bench diagnostics {{ARGS}}
+  @cargo bench --quiet -p oak_lsp --features testing --bench diagnostics --bench workspace_symbols {{ARGS}}
 
 # Populate `target/bench-fixtures/` with the pinned dplyr corpus and its CRAN
 # imports. `bench` and `bench-compare` run this first, as a separate process,

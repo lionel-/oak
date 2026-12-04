@@ -64,11 +64,16 @@ walkdir.workspace = true
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true
 
-# The harness the benchmark and the integration tests drive is behind `testing`.
+# The harness the benchmarks and the integration tests drive is behind `testing`.
 # Requiring the feature here rather than enabling it through a dev-dependency
 # on `oak_lsp` keeps the featureless `--all-targets` build free of `testing`.
 [[bench]]
 name = "diagnostics"
+harness = false
+required-features = ["testing"]
+
+[[bench]]
+name = "workspace_symbols"
 harness = false
 required-features = ["testing"]
 

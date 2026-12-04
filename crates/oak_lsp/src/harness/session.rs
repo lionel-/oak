@@ -31,6 +31,7 @@ use serde_json::Value;
 use tower_lsp_server::ls_types::Diagnostic;
 use tower_lsp_server::ls_types::GotoDefinitionResponse;
 use tower_lsp_server::ls_types::Position;
+use tower_lsp_server::ls_types::SymbolInformation;
 use tower_lsp_server::ls_types::Uri;
 
 use super::editor::client::TestClient;
@@ -147,6 +148,7 @@ impl LspHarness {
             auxiliary_rx,
             raw_publications: Vec::new(),
             definitions: Requests::new(definition_response),
+            workspace_symbols: Requests::new(workspace_symbol_response),
             peak_outstanding_holds: 0,
             background_panics: 0,
         };
@@ -184,6 +186,8 @@ pub struct LspSession<H: Handlers = TestHandlers> {
 
     definitions: Requests<H, DefinitionResult>,
 
+    workspace_symbols: Requests<H, WorkspaceSymbolResult>,
+
     peak_outstanding_holds: usize,
 
     background_panics: usize,
@@ -196,6 +200,14 @@ pub type DefinitionRequest = RequestHandle<DefinitionResult>;
 
 /// A `textDocument/definition` answer as the session observed it.
 pub type DefinitionAnswer = RequestAnswer<DefinitionResult>;
+
+pub type WorkspaceSymbolResult = anyhow::Result<Option<Vec<SymbolInformation>>>;
+
+/// Identifies a request sent with [`LspSession::send_workspace_symbol()`].
+pub type WorkspaceSymbolRequest = RequestHandle<WorkspaceSymbolResult>;
+
+/// A `workspace/symbol` answer as the session observed it.
+pub type WorkspaceSymbolAnswer = RequestAnswer<WorkspaceSymbolResult>;
 
 /// A publication before unchanged diagnostic sets are suppressed, including
 /// accepted diagnostics and the empty sets sent by `didClose`.
@@ -249,11 +261,15 @@ impl<H: Handlers> LspSession<H> {
     /// collecting auxiliary events here records every publication.
     pub(crate) async fn handle_once(&mut self, event: Event<H>) {
         let definition = response_tx(&event).and_then(|tx| self.definitions.find(tx));
+        let workspace_symbol = response_tx(&event).and_then(|tx| self.workspace_symbols.find(tx));
 
         let timing = self.state.handle_event_once(event).await;
 
         if let Some(definition) = definition {
             self.definitions.collect(definition, timing);
+        }
+        if let Some(workspace_symbol) = workspace_symbol {
+            self.workspace_symbols.collect(workspace_symbol, timing);
         }
 
         self.collect_auxiliary();
@@ -308,6 +324,40 @@ impl<H: Handlers> LspSession<H> {
     /// Panics if `request` was sent by another session.
     pub fn definition_answer(&self, request: DefinitionRequest) -> Option<&DefinitionAnswer> {
         self.definitions.answer(request)
+    }
+
+    /// Queue a `workspace/symbol` request for `query`. Read its answer with
+    /// [`Self::wait_for_workspace_symbol_answer()`].
+    pub fn send_workspace_symbol(&mut self, query: &str) -> WorkspaceSymbolRequest {
+        let (event, response_rx) = notifications::workspace_symbol(query);
+        let Some(tx) = response_tx(&event) else {
+            panic!("A workspace-symbol event carries no reply sender");
+        };
+        let request = self.workspace_symbols.track(tx, response_rx);
+        self.enqueue(event);
+        request
+    }
+
+    /// Pump the main loop until it has answered `request`, leaving any work
+    /// queued behind it, and remove the answer from the session. Panics if the
+    /// loop settles without answering, including when the answer was already
+    /// taken.
+    ///
+    /// Taking the answer keeps a session that sends many requests, as the
+    /// warm benchmarks do, from retaining every symbol list it received.
+    pub async fn wait_for_workspace_symbol_answer(
+        &mut self,
+        request: WorkspaceSymbolRequest,
+    ) -> WorkspaceSymbolAnswer {
+        loop {
+            if let Some(answer) = self.workspace_symbols.take(request) {
+                return answer;
+            }
+            let Some(event) = self.next_event().await else {
+                panic!("The main loop settled without answering {request:?}");
+            };
+            self.handle_once(event).await;
+        }
     }
 
     /// Queue an event without handling it, to model a busy main loop.
@@ -558,6 +608,24 @@ fn definition_response<H: Handlers>(response: Option<RequestResponse<H>>) -> Def
     }
 }
 
+fn workspace_symbol_response<H: Handlers>(
+    response: Option<RequestResponse<H>>,
+) -> WorkspaceSymbolResult {
+    match response {
+        Some(RequestResponse::Result(Ok(LspResponse::WorkspaceSymbol(response)))) => Ok(response),
+        Some(RequestResponse::Result(Ok(response))) => Err(anyhow!(
+            "Unexpected response to a workspace-symbol request: {response:?}"
+        )),
+        Some(RequestResponse::Result(Err(err))) => {
+            Err(anyhow!("The workspace-symbol request failed: {err:?}"))
+        },
+        Some(RequestResponse::Disabled) => Err(anyhow!("The workspace-symbol request is disabled")),
+        None => Err(anyhow!(
+            "The main loop dropped a workspace-symbol request without answering"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc::Sender;
@@ -710,6 +778,35 @@ mod tests {
         let mut second = session().await;
         second.send_goto_definition(&script, Position::new(0, 0));
         second.definition_answer(request);
+    }
+
+    /// The wait handles the `didOpen` queued ahead of the request, so the
+    /// answer reads the buffer rather than the scanned file.
+    #[tokio::test]
+    async fn test_wait_for_workspace_symbol_answer_handles_earlier_events() {
+        let workspace = tempfile::tempdir().unwrap();
+        let script = workspace.path().join("script.R");
+        std::fs::write(&script, "f <- function() 1\n").unwrap();
+
+        let mut harness = LspHarness::new(OakDatabase::new());
+        let folder = FilePath::from_path_buf(workspace.path().to_path_buf())
+            .and_then(|path| path.as_file().cloned())
+            .unwrap();
+        harness.set_workspace_folders(vec![folder]);
+        let mut session = harness.start(&[]).await;
+
+        session.send_did_open(&script, "g <- function() 1\n");
+        let request = session.send_workspace_symbol("");
+        let answer =
+            tokio::time::timeout(TIMEOUT, session.wait_for_workspace_symbol_answer(request))
+                .await
+                .unwrap();
+
+        let Ok(Some(symbols)) = &answer.response else {
+            panic!("Unexpected answer: {answer:?}");
+        };
+        let names: Vec<&str> = symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+        assert_eq!(names, vec!["g"]);
     }
 
     /// The queued notifications and the wait cover one complete round trip

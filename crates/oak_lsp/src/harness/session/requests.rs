@@ -144,6 +144,16 @@ impl<H: Handlers, T> Requests<H, T> {
         self.answers.get(handle.index).and_then(Option::as_ref)
     }
 
+    /// Remove and return the observed answer, or `None` until the request is
+    /// handled or once the answer was taken. Panics if `handle` was issued by
+    /// another tracker.
+    pub(super) fn take(&mut self, handle: RequestHandle<T>) -> Option<RequestAnswer<T>> {
+        if handle.tracker != self.id {
+            panic!("{handle:?} was sent by another session");
+        }
+        self.answers.get_mut(handle.index).and_then(Option::take)
+    }
+
     #[cfg(test)]
     pub(super) fn has_pending(&self) -> bool {
         !self.pending.is_empty()

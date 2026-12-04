@@ -97,7 +97,7 @@ The nightly toolchain is needed for formatting because `.rustfmt.toml` uses nigh
 just bench
 ```
 
-See the `bench*` recipes in the `justfile` for comparing against baselines and for how fixtures are populated. Populating the fixtures needs the network, and the benchmark needs R on the `PATH` to read the default search path.
+See the `bench*` recipes in the `justfile` for comparing against baselines and for how fixtures are populated. `just bench` runs the `diagnostics` and `workspace_symbols` benchmarks. Populating the fixtures needs the network, and the `diagnostics` benchmark needs R on the `PATH` to read the default search path.
 
 ### VS Code extension
 

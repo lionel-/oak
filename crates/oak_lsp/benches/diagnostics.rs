@@ -6,9 +6,7 @@
 //! fixtures through `just bench-fixtures`, in a separate process that only
 //! uses the network for fixtures that are missing.
 //!
-//! The dplyr v1.1.4 corpus contains 109 files and 19k lines under `R/`.
-//! It and its eleven CRAN imports live under `target/bench-fixtures/`, so
-//! measured runs neither download packages nor use the machine's R library.
+//! `support/corpus.rs` describes the dplyr corpus and its fixtures.
 //!
 //! Most cases are end to end. They send editor notifications to an
 //! `LspSession` and time until the main loop accepts the resulting
@@ -69,13 +67,22 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use std::time::Instant;
 
-use aether_path::AbsPathBuf;
 use aether_path::FilePath;
 use aether_r_process::find_r_home;
 use aether_r_process::r_executable;
 use aether_r_process::run_text;
 use aether_r_process::RunOptions;
 use anyhow::anyhow;
+use corpus::corpus_harness;
+use corpus::document_versions;
+use corpus::end_session;
+use corpus::measure;
+use corpus::missing_fixture;
+use corpus::read_source;
+use corpus::register_fixture_imports;
+use corpus::scan_workspace;
+use corpus::session_runtime;
+use corpus::Fixtures;
 use criterion::measurement::WallTime;
 use criterion::BatchSize;
 use criterion::BenchmarkGroup;
@@ -87,7 +94,6 @@ use oak_db::OakDatabase;
 use oak_lsp::harness::LspHarness;
 use oak_lsp::harness::LspSession;
 use oak_scan::DbScan;
-use oak_scan::ScanScheduler;
 use oak_source::SourceCache;
 use tokio::runtime::Runtime;
 use tower_lsp_server::ls_types::Diagnostic;
@@ -96,28 +102,8 @@ use walkdir::WalkDir;
 
 #[path = "../tests/support/burst_replay.rs"]
 mod burst_replay;
-
-/// dplyr v1.1.4. Cloned by tag and checked against this SHA, so the corpus
-/// can't drift under a moved tag.
-const DPLYR_URL: &str = "https://github.com/tidyverse/dplyr";
-const DPLYR_TAG: &str = "v1.1.4";
-const DPLYR_SHA: &str = "74de24448833278fc03c8ba5f455aa7c888295b8";
-
-/// dplyr's `Imports`, excluding the base packages `methods` and `utils`.
-/// CRAN archives provide the versions released with dplyr v1.1.4.
-const PACKAGES: [(&str, &str); 11] = [
-    ("R6", "2.5.1"),
-    ("cli", "3.6.1"),
-    ("generics", "0.1.3"),
-    ("glue", "1.6.2"),
-    ("lifecycle", "1.0.4"),
-    ("magrittr", "2.0.3"),
-    ("pillar", "1.9.0"),
-    ("rlang", "1.1.2"),
-    ("tibble", "3.2.1"),
-    ("tidyselect", "1.2.0"),
-    ("vctrs", "0.6.5"),
-];
+#[path = "support/corpus.rs"]
+mod corpus;
 
 /// Representative diagnostics target with nested functions and tidy-eval that
 /// clone `DiagnosticContext`.
@@ -755,29 +741,6 @@ fn bench_all_warm(
     });
 }
 
-/// Time `work`, then settle outside the measurement so leftover refreshes
-/// can't overlap the next iteration.
-fn measure<T>(
-    runtime: &Runtime,
-    session: &mut LspSession,
-    work: impl AsyncFnOnce(&mut LspSession) -> T,
-) -> (T, Duration) {
-    let start = Instant::now();
-    let output = runtime.block_on(work(session));
-    let elapsed = start.elapsed();
-
-    runtime.block_on(session.settle());
-    (output, elapsed)
-}
-
-/// Versions `1..=iters` for successive changes to a document opened at 0.
-fn document_versions(iters: u64) -> impl Iterator<Item = i32> {
-    let Ok(last) = i32::try_from(iters) else {
-        panic!("Too many iterations for LSP document versions: {iters}");
-    };
-    1..=last
-}
-
 fn close_document(runtime: &Runtime, session: &mut LspSession, path: &Path) {
     session.send_did_close(path);
     runtime.block_on(session.settle());
@@ -788,18 +751,6 @@ fn setup(fixtures: &Fixtures, cache: &SourceCache) -> (LspHarness, FilePath) {
     match build_world(fixtures, cache) {
         Ok(world) => world,
         Err(err) => panic!("Failed to build the bench world: {err:?}"),
-    }
-}
-
-/// The session's main loop and simulated editor run on the bench thread, as
-/// in `#[tokio::test]`. Analysis tasks run on the pool's own threads.
-fn session_runtime() -> Runtime {
-    match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(err) => panic!("Failed to build the session runtime: {err:?}"),
     }
 }
 
@@ -830,12 +781,6 @@ fn start_session_with_target(
     session
 }
 
-/// Drop inside the runtime because the simulated editor's peer task belongs
-/// to it.
-fn end_session(runtime: &Runtime, session: LspSession) {
-    runtime.block_on(async move { drop(session) });
-}
-
 fn build_world(fixtures: &Fixtures, cache: &SourceCache) -> anyhow::Result<(LspHarness, FilePath)> {
     let mut world = build_world_base(fixtures, cache)?;
 
@@ -848,45 +793,9 @@ fn build_world(fixtures: &Fixtures, cache: &SourceCache) -> anyhow::Result<(LspH
 /// Initialize shared scan, package, and console-scope state without opening
 /// editor buffers, which each case controls.
 fn build_world_base(fixtures: &Fixtures, cache: &SourceCache) -> anyhow::Result<LspHarness> {
-    if !fixtures.dplyr().is_dir() {
-        return Err(missing_fixture("the dplyr checkout"));
-    }
-
-    let mut db = OakDatabase::new();
-    db.set_library_paths(&[fixtures.library()]);
-    register_fixture_imports(&mut db, cache)?;
-    scan_workspace(&mut db, fixtures.dplyr());
-
-    let mut world = LspHarness::new(db);
-    world.set_workspace_folders(vec![fixtures.workspace_folder()]);
+    let mut world = corpus_harness(fixtures, cache)?;
     world.set_session_scopes(session_scopes().clone());
-
     Ok(world)
-}
-
-/// The fixture library registers each import as installed. Its sources come
-/// from cached CRAN tarballs rather than the machine's R library.
-fn register_fixture_imports(db: &mut OakDatabase, cache: &SourceCache) -> anyhow::Result<()> {
-    for (name, version) in PACKAGES {
-        let root = cache
-            .get_cran(name, version)
-            .ok_or_else(|| missing_fixture(&format!("CRAN sources for {name} {version}")))?;
-        let package = db
-            .default_environment()
-            .package_by_name(db, name)
-            .ok_or_else(|| missing_fixture(&format!("library entry for {name}")))?;
-        db.set_package_sources(package, &root.join("R"));
-    }
-    Ok(())
-}
-
-fn scan_workspace(db: &mut OakDatabase, workspace: PathBuf) {
-    let mut scheduler = ScanScheduler::new();
-    let requests = scheduler.set_workspace_paths(db, &[workspace]);
-    for request in requests {
-        let completed = request.run();
-        scheduler.apply_scan_completed(db, completed);
-    }
 }
 
 /// A database over the script workspace with the script open as `source`,
@@ -1297,33 +1206,8 @@ fn diagnostic_counts_by_path<'a>(
         .collect()
 }
 
-/// All benchmark fixtures under `target/bench-fixtures/`.
-struct Fixtures {
-    root: PathBuf,
-}
-
+/// The diagnostics benchmark's own fixtures, beside the shared corpus.
 impl Fixtures {
-    fn new() -> Self {
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .unwrap_or_else(|| panic!("Can't find the workspace root above the oak_lsp crate"));
-
-        Self {
-            root: workspace.join("target").join("bench-fixtures"),
-        }
-    }
-
-    fn dplyr(&self) -> PathBuf {
-        self.root.join("dplyr")
-    }
-
-    /// Provides `DESCRIPTION`, `NAMESPACE` and `Meta/package.rds` stubs so
-    /// package discovery treats cached imports as installed.
-    fn library(&self) -> PathBuf {
-        self.root.join("library")
-    }
-
     /// Stubs of the packages R attaches at startup, so the script cases have a
     /// default search path. Their export names are set on the database.
     fn default_library(&self) -> PathBuf {
@@ -1343,28 +1227,6 @@ impl Fixtures {
     /// A `testthat` stub. Its export names are set on the database.
     fn testthat_library(&self) -> PathBuf {
         self.root.join("testthat-library")
-    }
-
-    fn source_cache(&self) -> PathBuf {
-        self.root.join("source")
-    }
-
-    fn open_source_cache(&self) -> SourceCache {
-        match SourceCache::open_in(self.source_cache()) {
-            Ok(cache) => cache,
-            Err(err) => panic!("Failed to open the fixture source cache: {err:?}"),
-        }
-    }
-
-    fn workspace_folder(&self) -> AbsPathBuf {
-        self.absolute_dir(self.dplyr())
-    }
-
-    fn absolute_dir(&self, dir: PathBuf) -> AbsPathBuf {
-        match FilePath::from_path_buf(dir).and_then(|path| path.as_file().cloned()) {
-            Some(path) => path,
-            None => panic!("The bench fixtures are not under an absolute path"),
-        }
     }
 
     fn workspace_path(&self, relative: &str) -> FilePath {
@@ -1411,35 +1273,6 @@ impl Fixtures {
                     .into_owned()
             })
             .collect()
-    }
-
-    /// Download fixtures before benchmarking so measured runs need no network.
-    fn populate(&self) -> anyhow::Result<()> {
-        std::fs::create_dir_all(&self.root)?;
-        self.clone_dplyr()?;
-
-        let cache = SourceCache::open_in(self.source_cache())?;
-        for (name, version) in PACKAGES {
-            let root = match cache.get_cran(name, version) {
-                Some(root) => root,
-                None => {
-                    eprintln!("Downloading {name} {version} from CRAN");
-                    cache
-                        .insert_cran(name, version)
-                        .ok_or_else(|| anyhow!("Can't download {name} {version} from CRAN"))?
-                },
-            };
-
-            let package = self.library().join(name);
-            std::fs::create_dir_all(&package)?;
-            for metadata in ["DESCRIPTION", "NAMESPACE"] {
-                std::fs::write(package.join(metadata), std::fs::read(root.join(metadata))?)?;
-            }
-            std::fs::create_dir_all(package.join("Meta"))?;
-            std::fs::write(package.join("Meta").join("package.rds"), "")?;
-        }
-
-        Ok(())
     }
 
     /// Write the script and the default package stubs. They're generated from
@@ -1511,57 +1344,4 @@ impl Fixtures {
         }
         Ok(())
     }
-
-    /// Verify `DPLYR_SHA` because `DPLYR_TAG` can move and existing checkouts
-    /// can drift.
-    fn clone_dplyr(&self) -> anyhow::Result<()> {
-        if !self.dplyr().is_dir() {
-            eprintln!("Cloning dplyr {DPLYR_TAG}");
-            run_git(&[
-                "clone",
-                "--filter=blob:none",
-                "--single-branch",
-                "--branch",
-                DPLYR_TAG,
-                DPLYR_URL,
-                &self.dplyr().to_string_lossy(),
-            ])?;
-        }
-
-        let head = run_git(&["-C", &self.dplyr().to_string_lossy(), "rev-parse", "HEAD"])?;
-        if head.trim() != DPLYR_SHA {
-            return Err(anyhow!(
-                "{DPLYR_TAG} resolved to {head}, expected {DPLYR_SHA}. Delete {dir} and retry.",
-                head = head.trim(),
-                dir = self.dplyr().display()
-            ));
-        }
-
-        Ok(())
-    }
-}
-
-fn run_git(args: &[&str]) -> anyhow::Result<String> {
-    let output = std::process::Command::new("git").args(args).output()?;
-
-    if !output.status.success() {
-        return Err(anyhow!(
-            "`git {args}` failed: {stderr}",
-            args = args.join(" "),
-            stderr = String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-
-    Ok(String::from_utf8(output.stdout)?)
-}
-
-fn read_source(path: &Path) -> String {
-    match std::fs::read_to_string(path) {
-        Ok(contents) => contents,
-        Err(err) => panic!("Can't read {path}: {err}", path = path.display()),
-    }
-}
-
-fn missing_fixture(what: &str) -> anyhow::Error {
-    anyhow!("Missing {what}. Populate the fixtures with `just bench-fixtures`.")
 }

@@ -62,6 +62,9 @@ pub use session::LspSession;
 pub use session::Publication;
 pub use session::RequestAnswer;
 pub use session::RequestHandle;
+pub use session::WorkspaceSymbolAnswer;
+pub use session::WorkspaceSymbolRequest;
+pub use session::WorkspaceSymbolResult;
 
 pub use crate::analysis::DiagnosticsMetrics;
 pub use crate::analysis::PoolMetrics;
