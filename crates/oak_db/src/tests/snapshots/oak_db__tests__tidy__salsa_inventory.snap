@@ -107,6 +107,7 @@ file_exports.rs: fn File::export_is_bound(self, db: &dyn Db, name: Name<'_>) -> 
 file_exports.rs: fn File::export_values(self, db: &dyn Db) -> FxHashMap<String, Value> [returns(ref), cycle_result = export_values_cycle_result]
 file_exports.rs: fn File::export_writes(self, db: &dyn Db) -> ExportWrites [returns(ref), cycle_result = export_writes_cycle_result]
 file_exports.rs: fn File::exports(self, db: &dyn Db) -> FileExports [returns(ref), cycle_result = exports_cycle_result]
+file_exports.rs: fn File::exports_classified(self, db: &dyn Db) -> Vec<ExportedSymbol> [returns(ref)]
 file_imports.rs: fn File::collation_siblings(self, db: &dyn SourceDb) -> Vec<File> [returns(ref)]
 file_imports.rs: fn File::cross_file_layers(self, db: &dyn Db, view: CollationView) -> FileLoadLayers [returns(ref), cycle_result = cross_file_layers_cycle_result]
 file_imports.rs: fn File::imports(self, db: &dyn Db) -> Vec<ImportLayer> [returns(ref)]

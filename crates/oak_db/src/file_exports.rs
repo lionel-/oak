@@ -1,14 +1,46 @@
 use aether_path::FilePath;
+use aether_syntax::AnyRExpression;
+use aether_syntax::RSyntaxNode;
+use biome_rowan::TextRange;
+use oak_semantic::semantic_index::Definition as SemanticDefinition;
 use oak_semantic::semantic_index::DefinitionKind;
+use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::value::Value;
 use oak_semantic::ExportWrites;
 use rustc_hash::FxHashMap;
 
+use crate::definition::value_node;
 use crate::recovery::record;
 use crate::recovery::Recovery;
 use crate::Db;
 use crate::File;
 use crate::Name;
+
+/// One exported definition from [`File::exports_classified()`].
+///
+/// Contains no syntax nodes or `AstPtr`s, so it remains usable after the
+/// file's parse tree is evicted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportedSymbol {
+    pub kind: ExportedSymbolKind,
+    /// The exported name, unquoted (`"foo" <- 1` and `` `foo` <- 1 `` both
+    /// export `foo`).
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportedSymbolKind {
+    /// The assigned expression is a function literal, possibly parenthesized.
+    /// References to other functions are not classified as functions.
+    Function { name_range: TextRange },
+    /// Any other bound value, including a missing one.
+    Variable { name_range: TextRange },
+    /// The variable of a top-level `for` loop.
+    LoopVariable { name_range: TextRange },
+    /// A name forwarded by `source()`. There is no name token at the call
+    /// site. Its definition lives in `file` under `name`.
+    Import { file: File, name: String },
+}
 
 /// Names bound at top-level in a file.
 ///
@@ -73,55 +105,87 @@ impl FileExports {
 impl File {
     /// Names this file exports.
     ///
-    /// Delegates the walk to [`SemanticIndex::exports`], then translates
-    /// each `DefinitionKind::Import { file, name }` into
-    /// `ExportEntry::Import { file, name }` via [`crate::SourceDb::file_by_path`]. If
-    /// the target file isn't interned yet, that Import is dropped
-    /// silently. Expected, since [`SalsaImportsResolver`] only injects
-    /// Imports when `file_by_path()` resolves the target.
+    /// Reads the same definitions as [`Self::exports_classified()`], without
+    /// classes or ranges. When an edit only shifts name ranges, the result
+    /// compares equal, so Salsa backdates it. Sourcing files are not
+    /// invalidated through this query. This requires [`FileExports`] to remain
+    /// position-independent and its equality to ignore map iteration order.
     ///
     /// `cycle_result` (FallbackImmediate) recovers from cyclic `source()`
     /// chains by returning empty exports for every cycle participant.
     #[salsa::tracked(returns(ref), cycle_result = exports_cycle_result)]
     pub fn exports(self, db: &dyn Db) -> FileExports {
-        let mut entries = FxHashMap::default();
+        let mut entries: FxHashMap<String, ExportedName> = FxHashMap::default();
         let index = self.semantic_index(db);
 
-        for (name, defs) in index.exports() {
-            let mut list = Vec::new();
-            for (_def_id, def) in defs {
-                let entry = match def.kind() {
-                    DefinitionKind::Import {
-                        file: target_url,
-                        name: target_name,
-                        ..
-                    } => {
-                        let target_url_id = FilePath::from_url(target_url);
-                        let Some(target_file) = db.file_by_path(&target_url_id) else {
-                            continue;
-                        };
-                        ExportEntry::Import {
-                            file: target_file,
-                            name: target_name.clone(),
-                        }
-                    },
-                    _ => ExportEntry::Local,
-                };
-                // A name can have several live defs (e.g. both arms of an
-                // `if`/`else`), and several can collapse to one marker: `Local`
-                // and `Import` carry no `def_id`, so duplicates are byte-equal.
-                // Dedup them, keeping definition order.
-                if !list.contains(&entry) {
-                    list.push(entry);
-                }
+        for (name, definition) in export_definitions(db, index) {
+            let entry = match definition {
+                ExportDefinition::Local(_) => ExportEntry::Local,
+                ExportDefinition::Import { file, name } => ExportEntry::Import {
+                    file,
+                    name: name.to_string(),
+                },
+            };
+
+            let exported = entries
+                .entry(name.to_string())
+                .or_insert_with(|| ExportedName {
+                    definitions: Vec::new(),
+                    is_bound: index.export_is_bound(name),
+                });
+
+            // Several live definitions can map to the same entry, such as
+            // two local bindings on different branches. Keep one of each
+            // entry in definition order.
+            if !exported.definitions.contains(&entry) {
+                exported.definitions.push(entry);
             }
-            entries.insert(name.to_string(), ExportedName {
-                definitions: list,
-                is_bound: index.export_is_bound(name),
-            });
         }
 
         FileExports { entries }
+    }
+
+    /// Exported definitions with their classes and name ranges, in the order
+    /// the semantic index recorded them. This can differ from source order.
+    /// In `f <- function() g <<- 1`, `g` is recorded first.
+    ///
+    /// Sequential rebindings retain only the last definition. Alternative
+    /// bindings, such as those in the two arms of an `if`/`else`, retain a
+    /// separate entry for each live definition. Definitions inside top-level
+    /// blocks and loops count, as does a `<<-` in a function body when it
+    /// targets the file scope.
+    ///
+    /// Import targets are resolved through [`crate::SourceDb::file_by_path()`].
+    /// An import whose target file is not interned is omitted.
+    /// [`SalsaImportsResolver`] only injects imports for resolvable targets,
+    /// so this omission is defensive.
+    ///
+    /// The result holds name ranges, so it changes on any edit that moves a
+    /// definition. Files that `source()` this one read [`Self::exports()`]
+    /// instead, which drops the ranges.
+    ///
+    /// [`SalsaImportsResolver`]: crate::imports::SalsaImportsResolver
+    #[salsa::tracked(returns(ref))]
+    pub fn exports_classified(self, db: &dyn Db) -> Vec<ExportedSymbol> {
+        let index = self.semantic_index(db);
+        let root = self.parse(db).syntax();
+
+        export_definitions(db, index)
+            .into_iter()
+            .map(|(name, definition)| {
+                let kind = match definition {
+                    ExportDefinition::Local(definition) => classify(definition, &root),
+                    ExportDefinition::Import { file, name } => ExportedSymbolKind::Import {
+                        file,
+                        name: name.to_string(),
+                    },
+                };
+                ExportedSymbol {
+                    kind,
+                    name: name.to_string(),
+                }
+            })
+            .collect()
     }
 
     /// Read certainty for one name without depending on other exports.
@@ -160,6 +224,90 @@ impl File {
     pub(crate) fn export_values(self, db: &dyn Db) -> FxHashMap<String, Value> {
         self.semantic_index(db).export_values().clone()
     }
+}
+
+/// One live top-level definition, as [`SemanticIndex::exports()`] reports it.
+enum ExportDefinition<'index> {
+    Local(&'index SemanticDefinition),
+    /// A name forwarded by `source()`, bound under `name` in `file`.
+    Import {
+        file: File,
+        name: &'index str,
+    },
+}
+
+/// The definitions behind both [`File::exports()`] and
+/// [`File::exports_classified()`], with their exported names, in
+/// `DefinitionId` order. An import whose target file is not interned is
+/// dropped.
+///
+/// [`SemanticIndex::exports()`] returns a hash map. `DefinitionId` order
+/// makes the result deterministic and preserves per-name definition order,
+/// including imports recorded at `source()` calls.
+fn export_definitions<'index>(
+    db: &dyn Db,
+    index: &'index SemanticIndex,
+) -> Vec<(&'index str, ExportDefinition<'index>)> {
+    let mut definitions: Vec<_> = index
+        .exports()
+        .into_iter()
+        .flat_map(|(name, defs)| {
+            defs.into_iter()
+                .map(move |(def_id, def)| (def_id, name, def))
+        })
+        .filter_map(|(def_id, name, def)| {
+            let definition = match def.kind() {
+                DefinitionKind::Import {
+                    file: target_url,
+                    name: target_name,
+                    ..
+                } => ExportDefinition::Import {
+                    file: db.file_by_path(&FilePath::from_url(target_url))?,
+                    name: target_name,
+                },
+                _ => ExportDefinition::Local(def),
+            };
+            Some((def_id, name, definition))
+        })
+        .collect();
+    definitions.sort_unstable_by_key(|(def_id, ..)| *def_id);
+
+    definitions
+        .into_iter()
+        .map(|(_, name, definition)| (name, definition))
+        .collect()
+}
+
+/// Classifies a local definition. Imports carry no value to classify.
+fn classify(def: &SemanticDefinition, root: &RSyntaxNode) -> ExportedSymbolKind {
+    let kind = def.kind();
+
+    // The semantic index records every non-import definition at the trimmed
+    // range of its bound name.
+    let name_range = def.range();
+
+    if let DefinitionKind::ForVariable(_) = kind {
+        return ExportedSymbolKind::LoopVariable { name_range };
+    }
+
+    // In `(function() 1) -> f`, the parentheses are required by R's grammar
+    // and must not hide the function literal from classification.
+    let value = value_node(kind, root).map(strip_parentheses);
+    match value {
+        Some(AnyRExpression::RFunctionDefinition(_)) => ExportedSymbolKind::Function { name_range },
+        _ => ExportedSymbolKind::Variable { name_range },
+    }
+}
+
+/// Leaves malformed parentheses without a body intact.
+fn strip_parentheses(mut expr: AnyRExpression) -> AnyRExpression {
+    while let AnyRExpression::RParenthesizedExpression(paren) = &expr {
+        let Ok(body) = paren.body() else {
+            break;
+        };
+        expr = body;
+    }
+    expr
 }
 
 fn exports_cycle_result(db: &dyn Db, _id: salsa::Id, file: File) -> FileExports {

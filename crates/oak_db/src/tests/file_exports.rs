@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use biome_rowan::TextRange;
+use biome_rowan::TextSize;
 use salsa::Setter;
 
 use crate::test_path::file_path;
@@ -7,6 +9,8 @@ use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
 use crate::DbInputs;
 use crate::ExportEntry;
+use crate::ExportedSymbol;
+use crate::ExportedSymbolKind;
 use crate::File;
 use crate::FileRevision;
 
@@ -322,7 +326,9 @@ fn test_editing_function_body_keeps_exports_stable() {
     let file = files[0];
 
     let initial = entries(&db, file);
-    assert_eq!(db.executions("exports"), 1);
+    // Salsa's debug format puts `(` right after the query name, which keeps
+    // this pattern from also matching `File::exports_classified()`.
+    assert_eq!(db.executions("File::exports_("), 1);
 
     // An edit inside the function body changes `semantic_index` but
     // not the file's exports (still just `f`).
@@ -359,4 +365,173 @@ fn test_iteration_order_is_stable_across_databases() {
 
     assert_eq!(order(&first_db, first[0]).len(), 8);
     assert_eq!(order(&first_db, first[0]), order(&second_db, second[0]));
+}
+
+// == Classified exports ==
+
+fn classified(db: &TestDb, file: File) -> Vec<ExportedSymbol> {
+    file.exports_classified(db).clone()
+}
+
+/// Range of the first occurrence of `needle` in `text`.
+fn first(text: &str, needle: &str) -> TextRange {
+    let start = text.find(needle).unwrap();
+    TextRange::at(TextSize::from(start as u32), TextSize::of(needle))
+}
+
+/// Range of the last occurrence of `needle` in `text`.
+fn last(text: &str, needle: &str) -> TextRange {
+    let start = text.rfind(needle).unwrap();
+    TextRange::at(TextSize::from(start as u32), TextSize::of(needle))
+}
+
+fn function(name: &str, name_range: TextRange) -> ExportedSymbol {
+    ExportedSymbol {
+        kind: ExportedSymbolKind::Function { name_range },
+        name: name.to_string(),
+    }
+}
+
+fn variable(name: &str, name_range: TextRange) -> ExportedSymbol {
+    ExportedSymbol {
+        kind: ExportedSymbolKind::Variable { name_range },
+        name: name.to_string(),
+    }
+}
+
+#[test]
+fn test_exports_classified_classifies_by_bound_value() {
+    let text = "\
+f1 <- function() 1
+f2 = \\(x) x
+(function() 3) -> f3
+assign(\"f4\", function() 4)
+v1 <- 1
+v2 = f1
+5 -> v3
+assign(\"v4\", 6)
+";
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[("w/a.R", text)]);
+
+    assert_eq!(classified(&db, files[0]), vec![
+        function("f1", first(text, "f1")),
+        function("f2", first(text, "f2")),
+        function("f3", first(text, "f3")),
+        function("f4", first(text, "\"f4\"")),
+        variable("v1", first(text, "v1")),
+        variable("v2", first(text, "v2")),
+        variable("v3", first(text, "v3")),
+        variable("v4", first(text, "\"v4\"")),
+    ]);
+}
+
+#[test]
+fn test_exports_classified_classifies_top_level_super_assignment_by_value() {
+    let text = "f <<- function() 1\nx <<- 1\n";
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[("w/a.R", text)]);
+
+    assert_eq!(classified(&db, files[0]), vec![
+        function("f", first(text, "f")),
+        variable("x", first(text, "x")),
+    ]);
+}
+
+#[test]
+fn test_exports_classified_includes_definitions_in_top_level_blocks() {
+    let text = "if (cond) {\n  fun <- function() 1\n}\n{\n  x <- 1\n}\n";
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[("w/a.R", text)]);
+
+    assert_eq!(classified(&db, files[0]), vec![
+        function("fun", first(text, "fun")),
+        variable("x", first(text, "x")),
+    ]);
+}
+
+#[test]
+fn test_exports_classified_keeps_only_the_last_sequential_binding() {
+    let text = "x <- 1\nx <- 2\n";
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[("w/a.R", text)]);
+
+    assert_eq!(classified(&db, files[0]), vec![variable(
+        "x",
+        last(text, "x")
+    )]);
+}
+
+#[test]
+fn test_exports_classified_keeps_both_arms_of_if_else() {
+    let text = "if (c) x <- 1 else x <- function() 2\n";
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[("w/a.R", text)]);
+
+    assert_eq!(classified(&db, files[0]), vec![
+        variable("x", first(text, "x")),
+        function("x", last(text, "x")),
+    ]);
+}
+
+#[test]
+fn test_exports_classified_unquotes_names() {
+    let text = "\"foo\" <- 1\n`bar` <- 2\n";
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[("w/a.R", text)]);
+
+    assert_eq!(classified(&db, files[0]), vec![
+        variable("foo", first(text, "\"foo\"")),
+        variable("bar", first(text, "`bar`")),
+    ]);
+}
+
+#[test]
+fn test_exports_classified_reports_top_level_for_variable() {
+    let text = "for (i in xs) NULL\n";
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[("w/a.R", text)]);
+
+    assert_eq!(classified(&db, files[0]), vec![ExportedSymbol {
+        kind: ExportedSymbolKind::LoopVariable {
+            name_range: first(text, "i"),
+        },
+        name: "i".to_string(),
+    }]);
+}
+
+#[test]
+fn test_exports_classified_reports_source_forward_as_import() {
+    let text = "source(\"helpers.R\")\nx <- 1\n";
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[
+        ("w/helpers.R", "helper <- function() 1\n"),
+        ("w/analysis.R", text),
+    ]);
+    let helpers = files[0];
+
+    assert_eq!(classified(&db, files[1]), vec![
+        ExportedSymbol {
+            kind: ExportedSymbolKind::Import {
+                file: helpers,
+                name: "helper".to_string(),
+            },
+            name: "helper".to_string(),
+        },
+        variable("x", first(text, "x")),
+    ]);
+}
+
+#[test]
+fn test_exports_classified_includes_super_assignment_in_function_body() {
+    // With no enclosing function binding `g`, the index targets the file
+    // scope. It records `g` while walking `f`'s value, before binding `f`.
+    let text = "f <- function() g <<- function() 1\n";
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[("w/a.R", text)]);
+
+    assert_eq!(classified(&db, files[0]), vec![
+        function("g", first(text, "g")),
+        function("f", first(text, "f")),
+    ]);
 }

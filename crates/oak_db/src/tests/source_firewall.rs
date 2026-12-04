@@ -19,6 +19,9 @@ use crate::File;
 use crate::FileRevision;
 
 const INDEX: &str = "File::semantic_index";
+// Salsa's debug format puts `(` right after the query name, which keeps this
+// pattern from also matching `File::exports_classified()`.
+const EXPORTS: &str = "File::exports_(";
 
 fn source_pair(helpers_text: &str) -> (TestDb, File, File) {
     let mut db = TestDb::new();
@@ -79,6 +82,23 @@ fn test_attach_preserving_body_edit_in_a_sourced_file_does_not_rebuild_the_impor
 
     assert_eq!(db.executions_for(INDEX, main), before);
     assert_eq!(db.executions_for(INDEX, helpers), 2);
+}
+
+#[test]
+fn test_moving_a_definition_in_a_sourced_file_does_not_rebuild_the_importer_index() {
+    let (mut db, main, helpers) = source_pair("y <- function() 1\n");
+    let before = warm(&db, main);
+    assert_eq!(db.executions_for(EXPORTS, helpers), 1);
+
+    // Shifts the range of `y`. `File::exports()` reruns but drops ranges, so
+    // its result compares equal and is backdated.
+    helpers
+        .set_source_text_override(&mut db)
+        .to(Some("# Helpers\n\ny <- function() 1\n".to_string()));
+    let _ = main.semantic_index(&db);
+
+    assert_eq!(db.executions_for(INDEX, main), before);
+    assert_eq!(db.executions_for(EXPORTS, helpers), 2);
 }
 
 #[test]
