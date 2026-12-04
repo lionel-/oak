@@ -64,27 +64,38 @@ pub enum ImportLayer {
     Package(Package),
 }
 
-/// A layer of a position-specific lookup. A candidate has a possible
-/// first-attach position, not a proven execution path. A gap stands for
-/// packages that an unread attach or Depends list might have added.
+/// A layer of a position-specific lookup, walked in order until a definite
+/// binding stops it.
+///
+/// An `Import` that isn't `certain` might not be in front of the use, e.g. one
+/// contributed by a `source()` call in a function body. It offers definitions
+/// but can't stop lookup.
+///
+/// R places a package at its first attach, so when an earlier attach is
+/// conditional or its walk was incomplete, a package can sit at more than one
+/// position. Each such position is a `PossibleAttach`. `UnknownAttaches`
+/// stands for packages that an unread attach or Depends list might have added.
 #[derive(Clone)]
 pub(crate) enum LookupLayer {
-    Ordinary(ImportLayer, bool),
-    Candidate(Package),
-    Gap,
+    Import { layer: ImportLayer, certain: bool },
+    PossibleAttach(Package),
+    UnknownAttaches,
 }
 
 impl LookupLayer {
     pub(crate) fn into_visible(self) -> Option<(ImportLayer, bool)> {
         match self {
-            Self::Ordinary(layer, certain) => Some((layer, certain)),
-            Self::Candidate(package) => Some((ImportLayer::Package(package), false)),
-            Self::Gap => None,
+            Self::Import { layer, certain } => Some((layer, certain)),
+            Self::PossibleAttach(package) => Some((ImportLayer::Package(package), false)),
+            Self::UnknownAttaches => None,
         }
     }
 
     fn certain(layer: &ImportLayer) -> Self {
-        Self::Ordinary(layer.clone(), true)
+        Self::Import {
+            layer: layer.clone(),
+            certain: true,
+        }
     }
 }
 
@@ -659,8 +670,10 @@ impl InheritedLayers {
         let mut alternatives = Vec::new();
         for call in &self.calls {
             for tail in self.tails() {
-                let direct =
-                    |layer: &ImportLayer| LookupLayer::Ordinary(layer.clone(), !call.possible);
+                let direct = |layer: &ImportLayer| LookupLayer::Import {
+                    layer: layer.clone(),
+                    certain: !call.possible,
+                };
                 let layers = call
                     .enclosing
                     .iter()
@@ -976,7 +989,10 @@ impl File {
                 context
                     .loader_lookup_order(db, own())
                     .into_iter()
-                    .map(|layer| LookupLayer::Ordinary(layer, true))
+                    .map(|layer| LookupLayer::Import {
+                        layer,
+                        certain: true,
+                    })
                     .collect()
             };
             alternatives.push((None, layers));
@@ -1052,17 +1068,20 @@ impl File {
             let walk = attach_closure(db, self.environment(db), &attached, [name]);
             let gap = !walk.is_complete();
             if gap {
-                layers.push(LookupLayer::Gap);
+                layers.push(LookupLayer::UnknownAttaches);
             }
             if certain {
                 attached.extend(walk.package_names(db));
             }
             for package in walk.packages.into_iter().rev() {
                 let layer = if certain && !gap && !unknown_earlier && !possible.contains(&package) {
-                    LookupLayer::Ordinary(ImportLayer::Package(package), true)
+                    LookupLayer::Import {
+                        layer: ImportLayer::Package(package),
+                        certain: true,
+                    }
                 } else {
                     possible.insert(package);
-                    LookupLayer::Candidate(package)
+                    LookupLayer::PossibleAttach(package)
                 };
                 layers.push(layer);
             }

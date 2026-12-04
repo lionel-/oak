@@ -715,19 +715,19 @@ fn report_layers<'db>(
 ) -> Vec<Supplier<'db>> {
     let mut suppliers = Vec::new();
     for position in layers {
-        let (layer, certain, candidate) = match position {
-            LookupLayer::Ordinary(layer, certain) => (layer, certain, None),
-            LookupLayer::Candidate(package) => {
+        let (layer, certain, possible_attach) = match position {
+            LookupLayer::Import { layer, certain } => (layer, certain, None),
+            LookupLayer::PossibleAttach(package) => {
                 (ImportLayer::Package(package), false, Some(package))
             },
-            LookupLayer::Gap => {
+            LookupLayer::UnknownAttaches => {
                 report.uncertain_eager_attach = true;
                 continue;
             },
         };
         consult_packages(db, &layer, name, &mut report.packages);
         let supplier = layer_supplier(db, &layer, name);
-        if let Some(package) = candidate {
+        if let Some(package) = possible_attach {
             report.uncertain_eager_attach |=
                 supplier.is_some() || attached_package_may_bind(db, package, name.text(db));
         }
@@ -736,7 +736,7 @@ fn report_layers<'db>(
         };
         supplier.definite &= certain;
         let stops = supplier.stops();
-        if candidate.is_none() || !suppliers.contains(&supplier) {
+        if possible_attach.is_none() || !suppliers.contains(&supplier) {
             suppliers.push(supplier);
         }
         if stops {
