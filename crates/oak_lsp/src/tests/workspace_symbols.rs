@@ -360,3 +360,30 @@ async fn test_comment_sections_alias() {
         symbol("Setup", SymbolKind::STRING, &uri, range((0, 0), (0, 12))),
     ]);
 }
+
+#[tokio::test]
+async fn test_non_syntactic_names_display_backticked() {
+    let _aux = init_aux_for_test();
+    let session = SettingsSession::start(&[], &[(
+        "a.R",
+        "\"my fun\" <- function() 1\n`if` <- 2\n\"plain\" <- 3\n",
+    )])
+    .await;
+    let uri = session.uri("a.R");
+    let my_fun = symbol(
+        "`my fun`",
+        SymbolKind::FUNCTION,
+        &uri,
+        range((0, 0), (0, 8)),
+    );
+
+    assert_eq!(search(session.state.world(), ""), vec![
+        my_fun.clone(),
+        symbol("`if`", SymbolKind::VARIABLE, &uri, range((1, 0), (1, 4))),
+        symbol("plain", SymbolKind::VARIABLE, &uri, range((2, 0), (2, 7))),
+    ]);
+
+    // Display backticks are not part of the name matched by the query.
+    assert_eq!(search(session.state.world(), "my fun"), vec![my_fun]);
+    assert_eq!(search(session.state.world(), "`"), vec![]);
+}

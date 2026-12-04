@@ -1,4 +1,5 @@
 use biome_rowan::TextRange;
+use oak_core::identifier::sym_quote_invalid;
 use oak_db::workspace_root_files;
 use oak_db::Db;
 use oak_db::ExportedSymbolKind;
@@ -8,7 +9,11 @@ use oak_db::File;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceSymbol {
     pub file: File,
-    /// The defined name, or a section's title.
+    /// The name to display. A defined name is backticked when
+    /// `sym_quote_invalid()` considers it non-syntactic (`"my fun" <- ...`
+    /// shows `` `my fun` ``).
+    /// A section's title is shown as written. Queries match the unquoted
+    /// name, so `my` matches `` `my fun` ``.
     pub name: String,
     pub kind: WorkspaceSymbolKind,
     /// The byte range of the defined name or the whole section comment.
@@ -75,7 +80,7 @@ pub fn workspace_symbols(
 
             symbols.push(WorkspaceSymbol {
                 file,
-                name: exported.name.clone(),
+                name: sym_quote_invalid(&exported.name),
                 kind,
                 range: name_range,
             });
