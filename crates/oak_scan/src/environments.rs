@@ -27,6 +27,7 @@ use oak_db::Environment;
 use oak_db::EnvironmentFailure;
 use oak_db::EnvironmentStatus;
 use oak_db::FactChange;
+use oak_db::RBuild;
 use oak_db::Root;
 use oak_db::RootKind;
 use salsa::Setter;
@@ -121,6 +122,9 @@ pub(crate) fn reconcile_environments_to<DB: Db + DbInputs>(
             if removed.status(db) != &EnvironmentStatus::Unresolved {
                 removed.set_status(db).to(EnvironmentStatus::Unresolved);
             }
+            if removed.build(db).is_some() {
+                removed.set_build(db).to(None);
+            }
             removed.update_pending(db, false);
         }
         db.workspace_environments()
@@ -139,6 +143,9 @@ pub(crate) fn mark_default_environment_unresolved<DB: Db + DbInputs>(db: &mut DB
     if previous_homes.is_some() {
         default.set_status(db).to(EnvironmentStatus::Unresolved);
     }
+    if default.build(db).is_some() {
+        default.set_build(db).to(None);
+    }
     if default.failure(db).is_some() {
         default.set_failure(db).to(None);
     }
@@ -156,6 +163,7 @@ pub(crate) fn resolve_environment<DB: Db + DbInputs>(
     db: &mut DB,
     environment: Environment,
     libraries: Vec<LibraryListing>,
+    build: Option<RBuild>,
 ) {
     if !environment.is_live(db) {
         return;
@@ -196,9 +204,14 @@ pub(crate) fn resolve_environment<DB: Db + DbInputs>(
     }
 
     let status = EnvironmentStatus::Resolved(roots);
-    let previous_homes = (environment.status(db) != &status).then(|| LibraryHomes::capture(db));
-    if previous_homes.is_some() {
+    let status_changed = environment.status(db) != &status;
+    let build_changed = environment.build(db) != &build;
+    let previous_homes = (status_changed || build_changed).then(|| LibraryHomes::capture(db));
+    if status_changed {
         environment.set_status(db).to(status);
+    }
+    if build_changed {
+        environment.set_build(db).to(build);
     }
     if environment.failure(db).is_some() {
         environment.set_failure(db).to(None);
@@ -236,7 +249,7 @@ pub fn list_libraries(paths: Vec<PathBuf>) -> Vec<LibraryListing> {
 pub(crate) fn set_library_paths<DB: Db + DbInputs>(db: &mut DB, paths: &[PathBuf]) {
     let libraries = list_libraries(paths.to_vec());
     let default = db.default_environment();
-    resolve_environment(db, default, libraries);
+    resolve_environment(db, default, libraries, None);
 }
 
 fn finish_environment_write<DB: Db + DbInputs>(db: &mut DB, previous_homes: Option<LibraryHomes>) {
@@ -247,37 +260,49 @@ fn finish_environment_write<DB: Db + DbInputs>(db: &mut DB, previous_homes: Opti
     keep_open_files_visible(db);
 }
 
-/// Snapshot each live library's home and that home's ordered libraries before
-/// changing the environment inputs. Share the ordered list across libraries
-/// with the same home.
-struct LibraryHomes(HashMap<Root, (Environment, Arc<[Root]>)>);
+/// Snapshot each live library's home, that home's ordered libraries and its
+/// build before changing the environment inputs. Share the snapshot across
+/// libraries with the same home.
+struct LibraryHomes(HashMap<Root, (Environment, Arc<HomeSnapshot>)>);
+
+struct HomeSnapshot {
+    roots: Vec<Root>,
+    build: Option<RBuild>,
+}
 
 impl LibraryHomes {
     fn capture(db: &dyn Db) -> Self {
-        let mut libraries = HashMap::new();
+        let mut snapshots = HashMap::new();
         let homes = db
             .library_roots()
             .roots(db)
             .iter()
             .map(|&root| {
                 let home = root.home_environment(db);
-                let roots = libraries
-                    .entry(home)
-                    .or_insert_with(|| Arc::from(home.status(db).library_roots()));
-                (root, (home, Arc::clone(roots)))
+                let snapshot = snapshots.entry(home).or_insert_with(|| {
+                    Arc::new(HomeSnapshot {
+                        roots: home.status(db).library_roots().to_vec(),
+                        build: home.build(db).clone(),
+                    })
+                });
+                (root, (home, Arc::clone(snapshot)))
             })
             .collect();
         Self(homes)
     }
 
+    /// Jobs for a library's packages run its home's build with its home's
+    /// libraries, so a change of either makes their context facts obsolete.
     fn invalidate_changed_facts<DB: Db + DbInputs>(self, db: &mut DB) {
         let mut changed = Vec::new();
         for &root in db.library_roots().roots(db) {
-            let Some((previous_home, previous_roots)) = self.0.get(&root) else {
+            let Some((previous_home, previous)) = self.0.get(&root) else {
                 continue;
             };
             let home = root.home_environment(db);
-            if home != *previous_home || home.status(db).library_roots() != previous_roots.as_ref()
+            if home != *previous_home ||
+                home.status(db).library_roots() != previous.roots.as_slice() ||
+                home.build(db) != &previous.build
             {
                 changed.extend_from_slice(root.packages(db));
             }

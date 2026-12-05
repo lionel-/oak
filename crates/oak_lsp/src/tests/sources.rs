@@ -16,6 +16,7 @@ use oak_db::BindingKind;
 use oak_db::DbInputs;
 use oak_db::NamespaceVisibility;
 use oak_db::OakDatabase;
+use oak_db::RBuild;
 use oak_scan::DbScan;
 use serde_json::json;
 use serde_json::Value;
@@ -38,13 +39,17 @@ use super::utils::initialize;
 use super::utils::initialize_with_options;
 use super::utils::initialize_without_configuration;
 use super::utils::initialized;
+use super::utils::pinned_environments;
 use super::utils::source_scheduler_for_test;
 use super::utils::test_client;
 use super::utils::world_with_source_fetching;
+use super::utils::write_renv_lock;
 use super::utils::write_sources;
 use super::utils::DescriptionWriter;
 use super::utils::QueryExecutions;
 use super::utils::TestClient;
+use super::utils::R_4_3;
+use super::utils::R_4_5;
 use crate::backend::RequestResponse;
 use crate::config::env_settings;
 use crate::config::initialization_options;
@@ -1766,4 +1771,79 @@ async fn test_each_environment_copy_of_a_package_is_fetched() {
         assert!(!copy.is_pending(db));
     }
     assert_ne!(copy_a.files(db), copy_b.files(db));
+}
+
+/// A pin edit that changes the home's build while a fetch runs makes the
+/// fetch stale, even though the libraries are unchanged. Its sources are
+/// dropped and fetched again for the new build.
+#[tokio::test]
+async fn test_completion_for_another_build_is_dropped_and_refetched() {
+    let _aux = init_aux_for_test();
+    let handler = Arc::new(TestSourceHandler::new(HashMap::from([(
+        String::from("donor"),
+        TestBehavior::Success(vec![("foo.R", "foo <- function() 1\n")]),
+    )])));
+    let lib = tempfile::tempdir().unwrap();
+    write_donor(&lib.path().join("donor"), "0.0.0", 1_000);
+    let workspace = tempfile::tempdir().unwrap();
+    write_renv_lock(workspace.path(), "4.5.2");
+    write_sources(workspace.path(), &[("a.R", "donor::foo()\n")]);
+
+    let resolver = Arc::new(TestEnvironmentResolver::new([(
+        EnvironmentRequest::Directory(workspace.path().to_path_buf()),
+        EnvironmentBehavior::Success(vec![lib.path().to_path_buf()]),
+    )]));
+    let mut state = GlobalState::from_parts(
+        TestHandlers,
+        test_client(),
+        world_with_source_fetching(OakDatabase::new()),
+        LspState::new()
+            .with_source_scheduler(source_scheduler_for_test(handler.clone()))
+            .with_environment_scheduler(pinned_environments(&resolver)),
+    );
+
+    state
+        .handle_event_once(did_change_workspace_folders(workspace.path()))
+        .await;
+    let old_completion = state
+        .take_event(|event| matches!(event, Event::Core(CoreEvent::SourceCompleted(_))))
+        .await;
+    let db = state.world().db();
+    let environment = db.workspace_environments().environments(db)[0];
+    let donor = environment.package_by_name(db, "donor").unwrap();
+    assert_eq!(donor.r_build(db), Some(&RBuild::new(R_4_5)));
+
+    write_renv_lock(workspace.path(), "4.3.3");
+    state
+        .handle_event_once(did_change_watched_file(
+            &workspace.path().join("renv.lock"),
+            FileChangeType::CHANGED,
+        ))
+        .await;
+    let resolved = state
+        .take_event(|event| matches!(event, Event::Core(CoreEvent::EnvironmentResolved(_))))
+        .await;
+    state.handle_event_once(resolved).await;
+    let db = state.world().db();
+    assert_eq!(environment.package_by_name(db, "donor"), Some(donor));
+    assert_eq!(donor.r_build(db), Some(&RBuild::new(R_4_3)));
+
+    state.handle_event_once(old_completion).await;
+    assert!(donor.files(state.world().db()).is_empty());
+
+    state.pump_to_quiescence().await;
+
+    let db = state.world().db();
+    assert_eq!(donor.files(db).len(), 1);
+    let builds: Vec<Option<RBuild>> = handler
+        .calls()
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request.build().cloned())
+        .collect();
+    assert_eq!(builds, vec![
+        Some(RBuild::new(R_4_5)),
+        Some(RBuild::new(R_4_3))
+    ]);
 }

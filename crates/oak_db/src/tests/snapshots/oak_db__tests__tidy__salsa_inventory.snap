@@ -14,6 +14,7 @@ inputs.rs: struct Environment [debug]
   status: EnvironmentStatus [returns(ref)]
   failure: Option<EnvironmentFailure> [returns(ref)]
   pending: bool [returns(copy)]
+  build: Option<RBuild> [default, returns(ref)]
 inputs.rs: struct LibraryRoots
   roots: Vec<Root> [returns(ref)]
 inputs.rs: struct Notebook [debug]

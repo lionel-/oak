@@ -4,9 +4,9 @@
 //! differs from their current `DESCRIPTION` revision, unless a request failed
 //! at that revision. Every [`FactChange`](oak_db::FactChange) the scanner
 //! observes resets both outcomes, including a change in a library's home
-//! environment or its ordered library paths. A batch then requests install
-//! facts only when they are not stored, and context facts whenever eligible
-//! ([`SidecarFact::needs_request()`]). Jobs run independently of source
+//! environment, its ordered library paths or its R build. A batch then
+//! requests install facts only when they are not stored, and context facts
+//! whenever eligible ([`SidecarFact::needs_request()`]). Jobs run independently of source
 //! fetches in [`crate::sources`], regardless of
 //! `oak.sourceFetching.enabled` or the outcome of a source fetch.
 //! For installed `base`, they supply primitive stubs as generated files in
@@ -25,6 +25,7 @@ use oak_db::Environment;
 use oak_db::FileRevision;
 use oak_db::OakDatabase;
 use oak_db::Package;
+use oak_db::RBuild;
 use oak_db::SidecarFact;
 use oak_scan::DbScan;
 use oak_sidecar::export_names;
@@ -204,6 +205,11 @@ pub struct SidecarPackage {
 
     /// Invalidates requests even when the `DESCRIPTION` revision is unchanged.
     facts_generation: u64,
+
+    /// The home build ([`Package::r_build()`]) when the batch was dispatched.
+    /// [`SidecarScheduler::finish()`] drops facts computed for a build the
+    /// package's home no longer has.
+    build: Option<RBuild>,
 
     /// The build fields that key the primitive-stub cache, when this batch
     /// requests `base`'s stubs. `None` for other packages, and for `base`
@@ -407,9 +413,11 @@ impl SidecarScheduler {
     /// [`Package::facts_revision()`].
     ///
     /// Completions without a matching batch ID are ignored. Within that batch,
-    /// drop requests for packages whose revision or facts generation changed,
-    /// including removals and same-mtime reinstalls. The next batch can request
-    /// them again if installed and still needing facts.
+    /// drop requests for packages whose revision, facts generation or home
+    /// build changed, including removals and same-mtime reinstalls. The next
+    /// batch can request them again if installed and still needing facts.
+    /// A home build change also advances the facts generation through
+    /// context invalidation, but the build check doesn't rely on that.
     ///
     /// If no requested fact succeeded, record
     /// [`Package::facts_failed_revision()`] instead. This includes jobs that
@@ -444,7 +452,8 @@ impl SidecarScheduler {
 
             if !package.is_installed(db) ||
                 package.description_revision(db) != description_revision ||
-                package.facts_generation(db) != requested.facts_generation
+                package.facts_generation(db) != requested.facts_generation ||
+                package.r_build(db) != requested.build.as_ref()
             {
                 continue;
             }
@@ -596,6 +605,7 @@ impl SidecarPackage {
             package,
             description_revision: package.description_revision(db),
             facts_generation: package.facts_generation(db),
+            build: package.r_build(db).cloned(),
             base,
             lazy_data,
             export_names,
@@ -614,6 +624,7 @@ impl SidecarPackage {
             package,
             description_revision: _,
             facts_generation: _,
+            build: _,
             base,
             lazy_data,
             export_names,
@@ -667,6 +678,10 @@ impl SidecarPackage {
     #[cfg(test)]
     pub(crate) fn description_revision(&self) -> FileRevision {
         self.description_revision
+    }
+
+    pub fn build(&self) -> Option<&RBuild> {
+        self.build.as_ref()
     }
 
     #[cfg(any(test, feature = "testing"))]

@@ -820,9 +820,9 @@ pub(crate) enum Validity {
     /// it is requested only when absent, and a merge that doesn't supply it
     /// keeps it.
     Install,
-    /// Also depends on the home environment's ordered library paths. Context
-    /// invalidation clears it, it is requested whenever it is eligible, and a
-    /// merge that doesn't supply it makes it unknown.
+    /// Also depends on the home environment's ordered library paths and R
+    /// build. Context invalidation clears it, it is requested whenever it is
+    /// eligible, and a merge that doesn't supply it makes it unknown.
     Context,
 }
 
@@ -850,8 +850,9 @@ pub enum FactChange {
     /// A different installed `NAMESPACE` revision, or a change in the scanned
     /// `exportPattern()` flag, which can happen at an equal `NAMESPACE` mtime.
     ExportMetadata,
-    /// The package's home environment or its ordered libraries changed, or a
-    /// package was installed, upgraded or removed in one of those libraries.
+    /// The package's home environment, its ordered libraries or its R build
+    /// changed, or a package was installed, upgraded or removed in one of
+    /// those libraries.
     LibraryContext,
 }
 

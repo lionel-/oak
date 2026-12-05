@@ -12,6 +12,7 @@ use oak_db::EnvironmentFailureKind;
 use oak_db::EnvironmentStatus;
 use oak_db::FileRevision;
 use oak_db::OakDatabase;
+use oak_db::RBuild;
 use oak_db::Root;
 use oak_db::RootKind;
 use oak_db::SourceDb;
@@ -99,12 +100,13 @@ fn test_merged_library_roots_follow_environment_order_and_share_roots() {
     let envs = environments(&mut db, &["a", "b"]);
 
     // Resolution order differs from environment order.
-    db.resolve_environment(db.default_environment(), vec![
-        listing(&lib3),
-        listing(&lib1),
-    ]);
-    db.resolve_environment(envs[1], vec![listing(&shared), listing(&lib2)]);
-    db.resolve_environment(envs[0], vec![listing(&lib1), listing(&shared)]);
+    db.resolve_environment(
+        db.default_environment(),
+        vec![listing(&lib3), listing(&lib1)],
+        None,
+    );
+    db.resolve_environment(envs[1], vec![listing(&shared), listing(&lib2)], None);
+    db.resolve_environment(envs[0], vec![listing(&lib1), listing(&shared)], None);
 
     assert_eq!(library_paths(&db), vec![
         lib1.path().to_path_buf(),
@@ -144,7 +146,7 @@ fn test_failed_rerun_keeps_last_libraries_until_success_clears_error() {
     let lib = library("pkg");
     let mut db = OakDatabase::new();
     let envs = environments(&mut db, &["a"]);
-    db.resolve_environment(envs[0], vec![listing(&lib)]);
+    db.resolve_environment(envs[0], vec![listing(&lib)], None);
     let roots = resolved_roots(&db, envs[0]);
 
     db.record_environment_failure(envs[0], startup_failure("exit status 1"));
@@ -156,7 +158,7 @@ fn test_failed_rerun_keeps_last_libraries_until_success_clears_error() {
     );
     assert_eq!(db.library_roots().roots(&db).clone(), roots);
 
-    db.resolve_environment(envs[0], vec![listing(&lib)]);
+    db.resolve_environment(envs[0], vec![listing(&lib)], None);
 
     assert_eq!(resolved_roots(&db, envs[0]), roots);
     assert_eq!(envs[0].failure(&db), &None);
@@ -168,8 +170,8 @@ fn test_removing_environment_evicts_libraries_only_it_listed() {
     let shared = library("shared");
     let mut db = OakDatabase::new();
     let envs = environments(&mut db, &["a", "b"]);
-    db.resolve_environment(envs[0], vec![listing(&own), listing(&shared)]);
-    db.resolve_environment(envs[1], vec![listing(&shared)]);
+    db.resolve_environment(envs[0], vec![listing(&own), listing(&shared)], None);
+    db.resolve_environment(envs[1], vec![listing(&shared)], None);
     let a = resolved_roots(&db, envs[0]);
 
     let added = reconcile_environments_to(&mut db, &[env_dir("b")]);
@@ -189,7 +191,7 @@ fn test_reconcile_keeps_live_environments_and_adds_unresolved_ones() {
     let added = reconcile_environments_to(&mut db, &[env_dir("a")]);
     let a = db.workspace_environments().environments(&db)[0];
     assert_eq!(added, vec![a]);
-    db.resolve_environment(a, vec![listing(&lib)]);
+    db.resolve_environment(a, vec![listing(&lib)], None);
 
     let added = reconcile_environments_to(&mut db, &[env_dir("b"), env_dir("a"), env_dir("b")]);
 
@@ -272,18 +274,22 @@ fn test_resolving_from_listing_walks_no_directory() {
     let mut db = OakDatabase::new();
     let envs = environments(&mut db, &["a"]);
 
-    db.resolve_environment(envs[0], vec![LibraryListing {
-        path: missing.clone(),
-        packages: vec![InstalledPackageEntry {
-            name: String::from("ghost"),
-            description_path: file_path(&missing.join("ghost/DESCRIPTION")),
-            description_revision: FileRevision::zero(),
-            namespace_revision: FileRevision::zero(),
-            has_export_patterns: Some(false),
-            has_lazy_data_index: false,
-            index_revision: FileRevision::zero(),
+    db.resolve_environment(
+        envs[0],
+        vec![LibraryListing {
+            path: missing.clone(),
+            packages: vec![InstalledPackageEntry {
+                name: String::from("ghost"),
+                description_path: file_path(&missing.join("ghost/DESCRIPTION")),
+                description_revision: FileRevision::zero(),
+                namespace_revision: FileRevision::zero(),
+                has_export_patterns: Some(false),
+                has_lazy_data_index: false,
+                index_revision: FileRevision::zero(),
+            }],
         }],
-    }]);
+        None,
+    );
 
     let ghost = envs[0].package_by_name(&db, "ghost").unwrap();
     assert_eq!(
@@ -340,7 +346,7 @@ fn test_library_leaving_merged_list_keeps_open_buffer_visible() {
     fs::write(sources.path().join("a.R"), "x <- 1\n").unwrap();
     let mut db = OakDatabase::new();
     let envs = environments(&mut db, &["a"]);
-    db.resolve_environment(envs[0], vec![listing(&lib)]);
+    db.resolve_environment(envs[0], vec![listing(&lib)], None);
     let pkg = envs[0].package_by_name(&db, "pkg").unwrap();
     db.set_package_sources(pkg, sources.path());
     let path = file_path(&sources.path().join("a.R"));
@@ -367,11 +373,11 @@ fn test_unchanged_results_write_nothing() {
     fs::write(one.join("NAMESPACE"), "exportPattern(\"^[a-z]\")\n").unwrap();
     let mut db = OakDatabase::new();
     let envs = environments(&mut db, &["a"]);
-    db.resolve_environment(envs[0], vec![listing(&lib1), listing(&lib2)]);
+    db.resolve_environment(envs[0], vec![listing(&lib1), listing(&lib2)], None);
     db.record_environment_failure(db.default_environment(), startup_failure("no R"));
     let before = salsa::plumbing::current_revision(&db);
 
-    db.resolve_environment(envs[0], vec![listing(&lib1), listing(&lib2)]);
+    db.resolve_environment(envs[0], vec![listing(&lib1), listing(&lib2)], None);
     db.record_environment_failure(db.default_environment(), startup_failure("no R"));
     let added = reconcile_environments_to(&mut db, &[env_dir("a")]);
 
@@ -390,7 +396,7 @@ fn test_result_for_removed_environment_is_ignored() {
     let envs = environments(&mut db, &["a"]);
     reconcile_environments_to(&mut db, &[]);
 
-    db.resolve_environment(envs[0], vec![listing(&lib)]);
+    db.resolve_environment(envs[0], vec![listing(&lib)], None);
     db.record_environment_failure(envs[0], startup_failure("late"));
 
     assert_eq!(library_paths(&db), Vec::<PathBuf>::new());
@@ -451,7 +457,7 @@ fn test_rescan_in_flight_for_evicted_library_is_dropped() {
     let lib = library("pkg");
     let mut db = OakDatabase::new();
     let envs = environments(&mut db, &["a"]);
-    db.resolve_environment(envs[0], vec![listing(&lib)]);
+    db.resolve_environment(envs[0], vec![listing(&lib)], None);
     let old = db.library_roots().roots(&db)[0];
 
     let mut scheduler = ScanScheduler::new();
@@ -470,7 +476,7 @@ fn test_rescan_in_flight_for_evicted_library_is_dropped() {
     assert!(default_package(&db, "pkg").is_none());
 
     let envs = environments(&mut db, &["a"]);
-    db.resolve_environment(envs[0], vec![listing(&lib)]);
+    db.resolve_environment(envs[0], vec![listing(&lib)], None);
     let new = db.library_roots().roots(&db)[0];
     assert_ne!(new, old);
     assert!(envs[0].package_by_name(&db, "pkg").is_some());
@@ -481,7 +487,7 @@ fn test_rescan_in_flight_for_evicted_library_is_dropped_after_path_returns() {
     let lib = library("pkg");
     let mut db = OakDatabase::new();
     let envs = environments(&mut db, &["a"]);
-    db.resolve_environment(envs[0], vec![listing(&lib)]);
+    db.resolve_environment(envs[0], vec![listing(&lib)], None);
     let old = db.library_roots().roots(&db)[0];
 
     let mut scheduler = ScanScheduler::new();
@@ -502,7 +508,7 @@ fn test_rescan_in_flight_for_evicted_library_is_dropped_after_path_returns() {
     .unwrap();
     mark_installed(&other);
     let envs = environments(&mut db, &["a"]);
-    db.resolve_environment(envs[0], vec![listing(&lib)]);
+    db.resolve_environment(envs[0], vec![listing(&lib)], None);
     let new = db.library_roots().roots(&db)[0];
     assert_ne!(new, old);
 
@@ -538,7 +544,7 @@ fn test_file_lookup_reads_written_environments() {
         &EnvironmentStatus::Unresolved
     );
 
-    db.resolve_environment(added[0], Vec::new());
+    db.resolve_environment(added[0], Vec::new(), None);
     assert_eq!(
         file.environment(&db).status(&db),
         &EnvironmentStatus::Resolved(Vec::new())
@@ -553,8 +559,8 @@ fn test_library_change_preserves_exports_in_disjoint_home() {
     let mut db = OakDatabase::new();
     let envs = environments(&mut db, &["project", "other"]);
     let libraries = || vec![listing(&target), listing(&dependency)];
-    db.resolve_environment(envs[0], libraries());
-    db.resolve_environment(envs[1], vec![listing(&other)]);
+    db.resolve_environment(envs[0], libraries(), None);
+    db.resolve_environment(envs[1], vec![listing(&other)], None);
     let affected = envs[0].package_by_name(&db, "base").unwrap();
     let unrelated = envs[1].package_by_name(&db, "base").unwrap();
     for package in [affected, unrelated] {
@@ -564,7 +570,7 @@ fn test_library_change_preserves_exports_in_disjoint_home() {
         });
     }
     fs::remove_dir_all(dependency.path().join("dep")).unwrap();
-    db.resolve_environment(envs[0], libraries());
+    db.resolve_environment(envs[0], libraries(), None);
     assert_eq!(affected.export_names(&db), None);
     assert_eq!(unrelated.export_names(&db).unwrap(), ["mean"]);
     assert_eq!(
@@ -581,8 +587,8 @@ fn test_home_and_library_order_changes_invalidate_facts_without_description_chan
     let mut db = OakDatabase::new();
     let envs = environments(&mut db, &["project", "other"]);
     let libraries = || vec![listing(&target), listing(&dependency)];
-    db.resolve_environment(envs[0], libraries());
-    db.resolve_environment(envs[1], vec![listing(&other)]);
+    db.resolve_environment(envs[0], libraries(), None);
+    db.resolve_environment(envs[1], vec![listing(&other)], None);
     db.set_facts_may_be_computed(true);
 
     let package = envs[0].package_by_name(&db, "target").unwrap();
@@ -596,7 +602,7 @@ fn test_home_and_library_order_changes_invalidate_facts_without_description_chan
     db.merge_package_facts(unrelated, SuppliedFacts::default());
     let generation = package.facts_generation(&db);
 
-    db.resolve_environment(envs[0], libraries());
+    db.resolve_environment(envs[0], libraries(), None);
     assert_eq!(package.facts_generation(&db), generation);
     assert_eq!(package.export_names(&db).unwrap(), ["old_export"]);
     assert!(!package.is_pending(&db));
@@ -604,7 +610,7 @@ fn test_home_and_library_order_changes_invalidate_facts_without_description_chan
     // Default now claims the same paths in the same order, so only the home
     // identity changes. The old facts must still lose coverage.
     let default = db.default_environment();
-    db.resolve_environment(default, libraries());
+    db.resolve_environment(default, libraries(), None);
     assert_eq!(package.environment(&db), default);
     assert_eq!(package.description_revision(&db), revision);
     assert_eq!(package.export_names(&db), None);
@@ -616,9 +622,98 @@ fn test_home_and_library_order_changes_invalidate_facts_without_description_chan
     assert_eq!(package.facts_failed_revision(&db), Some(revision));
     assert!(!package.is_pending(&db));
 
-    db.resolve_environment(default, vec![listing(&dependency), listing(&target)]);
+    db.resolve_environment(default, vec![listing(&dependency), listing(&target)], None);
     assert_eq!(package.environment(&db), default);
     assert_eq!(package.facts_failed_revision(&db), None);
     assert!(package.is_pending(&db));
     assert!(!unrelated.is_pending(&db));
+}
+
+#[test]
+fn test_build_is_recorded_with_libraries_and_kept_by_failures() {
+    let lib = library("pkg");
+    let mut db = OakDatabase::new();
+    let envs = environments(&mut db, &["a"]);
+    let build = Some(RBuild::new("/r/4.5/bin/R"));
+    db.resolve_environment(envs[0], vec![listing(&lib)], build.clone());
+    assert_eq!(envs[0].build(&db), &build);
+
+    db.record_environment_failure(envs[0], startup_failure("exit status 1"));
+    assert_eq!(envs[0].build(&db), &build);
+
+    reconcile_environments_to(&mut db, &[]);
+    assert_eq!(envs[0].status(&db), &EnvironmentStatus::Unresolved);
+    assert_eq!(envs[0].build(&db), &None);
+
+    let default = db.default_environment();
+    db.resolve_environment(default, vec![listing(&lib)], build.clone());
+    assert_eq!(default.build(&db), &build);
+    db.mark_default_environment_unresolved();
+    assert_eq!(default.build(&db), &None);
+}
+
+/// A pin edit can change the home's build while it lists the same libraries.
+/// The library's packages lose their context facts as for a changed home.
+#[test]
+fn test_home_build_change_invalidates_facts() {
+    let lib = library("target");
+    let mut db = OakDatabase::new();
+    let envs = environments(&mut db, &["project"]);
+    let r_4_5 = RBuild::new("/r/4.5/bin/R");
+    let r_4_3 = RBuild::new("/r/4.3/bin/R");
+    db.resolve_environment(envs[0], vec![listing(&lib)], Some(r_4_5.clone()));
+    db.set_facts_may_be_computed(true);
+
+    let package = envs[0].package_by_name(&db, "target").unwrap();
+    assert_eq!(package.r_build(&db), Some(&r_4_5));
+    db.merge_package_facts(package, SuppliedFacts {
+        lazy_data: Some(vec![String::from("dataset")]),
+        export_names: Some(vec![String::from("old_export")]),
+        ..Default::default()
+    });
+    let generation = package.facts_generation(&db);
+
+    db.resolve_environment(envs[0], vec![listing(&lib)], Some(r_4_5.clone()));
+    assert_eq!(package.facts_generation(&db), generation);
+    assert!(!package.is_pending(&db));
+
+    db.resolve_environment(envs[0], vec![listing(&lib)], Some(r_4_3.clone()));
+    assert_eq!(package.r_build(&db), Some(&r_4_3));
+    assert_eq!(package.facts_generation(&db), generation + 1);
+    assert_eq!(package.export_names(&db), None);
+    assert_eq!(package.lazy_data(&db), ["dataset"]);
+    assert!(package.is_pending(&db));
+}
+
+/// Environments with different builds share one `Root` and one `Package` for
+/// a library they both list. The package reports its home's build, and moving
+/// the home to the environment with the other build invalidates its facts.
+#[test]
+fn test_shared_library_reports_home_build_and_home_move_invalidates_facts() {
+    let shared = library("shared");
+    let own = library("own");
+    let mut db = OakDatabase::new();
+    let envs = environments(&mut db, &["a", "b"]);
+    let r_4_5 = RBuild::new("/r/4.5/bin/R");
+    let r_4_3 = RBuild::new("/r/4.3/bin/R");
+    db.resolve_environment(envs[0], vec![listing(&shared)], Some(r_4_5.clone()));
+    db.resolve_environment(envs[1], vec![listing(&shared)], Some(r_4_3.clone()));
+    db.set_facts_may_be_computed(true);
+
+    let package = envs[0].package_by_name(&db, "shared").unwrap();
+    assert_eq!(envs[1].package_by_name(&db, "shared"), Some(package));
+    assert_eq!(package.environment(&db), envs[0]);
+    assert_eq!(package.r_build(&db), Some(&r_4_5));
+    db.merge_package_facts(package, SuppliedFacts {
+        export_names: Some(vec![String::from("old_export")]),
+        ..Default::default()
+    });
+    let generation = package.facts_generation(&db);
+
+    db.resolve_environment(envs[0], vec![listing(&own)], Some(r_4_5));
+    assert_eq!(package.environment(&db), envs[1]);
+    assert_eq!(package.r_build(&db), Some(&r_4_3));
+    assert_eq!(package.facts_generation(&db), generation + 1);
+    assert_eq!(package.export_names(&db), None);
+    assert!(package.is_pending(&db));
 }

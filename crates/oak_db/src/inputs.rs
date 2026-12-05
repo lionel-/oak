@@ -1,4 +1,7 @@
 use std::collections::HashSet;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use aether_path::FilePath;
 use salsa::Setter;
@@ -131,8 +134,9 @@ impl LibraryRoots {
 /// library roots once, in order of first occurrence across
 /// [`WorkspaceEnvironments`], then the default. Update `status` only through
 /// `oak_scan`'s environment writers, which maintain this list and evict roots
-/// that no live environment lists. Write `failure` and `pending` only through
-/// those writers too; see the `pending` field for its invariant.
+/// that no live environment lists. Write `failure`, `pending` and `build` only
+/// through those writers too; see the `pending` and `build` fields for their
+/// invariants.
 #[salsa::input(debug)]
 pub struct Environment {
     /// R startup directory for a workspace environment. `None` for the
@@ -156,6 +160,16 @@ pub struct Environment {
     /// Hosts write it through `oak_scan`'s environment writers.
     #[returns(copy)]
     pub(crate) pending: bool,
+    /// The R build whose session reported the libraries in `status`, or `None`
+    /// when no build is known: the environment is unresolved, or the host
+    /// that resolved it has no R. Source and sidecar jobs for packages whose
+    /// home this is run this build.
+    ///
+    /// **Invariant.** Written together with `status`, so it always describes
+    /// the libraries listed there. A failed run keeps both.
+    #[default]
+    #[returns(ref)]
+    pub build: Option<RBuild>,
 }
 
 impl Environment {
@@ -210,6 +224,24 @@ impl EnvironmentStatus {
             EnvironmentStatus::Unresolved => &[],
             EnvironmentStatus::Resolved(roots) => roots,
         }
+    }
+}
+
+/// An R installation, identified by the path of its executable as the
+/// environment scheduler chose it. Two paths to the same installation count
+/// as different builds, which at worst invalidates facts needlessly.
+///
+/// Clones share the path.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RBuild(Arc<Path>);
+
+impl RBuild {
+    pub fn new(executable: impl Into<PathBuf>) -> Self {
+        Self(Arc::from(executable.into()))
+    }
+
+    pub fn executable(&self) -> &Path {
+        &self.0
     }
 }
 

@@ -15,10 +15,8 @@ use oak_db::DbInputs;
 use oak_db::Environment;
 use oak_db::EnvironmentFailureKind;
 use oak_db::EnvironmentStatus;
+use oak_db::RBuild;
 use oak_db::SourceDb;
-use oak_r_versions::Installation;
-use oak_r_versions::Installations;
-use oak_r_versions::RVersion;
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -53,9 +51,14 @@ use super::utils::find_r;
 use super::utils::initialize;
 use super::utils::initialize_without_configuration;
 use super::utils::initialized;
+use super::utils::pinned_environments;
 use super::utils::test_client;
+use super::utils::write_renv_lock;
 use super::utils::DescriptionWriter;
 use super::utils::TestClient;
+use super::utils::R_4_3;
+use super::utils::R_4_5;
+use super::utils::SERVER_R;
 use crate::backend::LspMessage;
 use crate::backend::LspNotification;
 use crate::backend::LspRequest;
@@ -1486,6 +1489,90 @@ async fn test_disabled_r_ignores_pins() {
     assert_eq!(shown_warnings(&mut aux_rx), Vec::<String>::new());
 }
 
+/// Each environment records the build that resolved it: the pinned one for a
+/// pinned workspace, the server's R for the default, also when the host
+/// supplies the default's paths without running R.
+#[tokio::test]
+async fn test_environments_record_their_build() {
+    let _aux = init_aux_for_test();
+    let workspace = tempfile::tempdir().unwrap();
+    write_renv_lock(workspace.path(), "4.3.3");
+    let resolver = Arc::new(TestEnvironmentResolver::new([
+        (EnvironmentRequest::Default, TestBehavior::Success(vec![])),
+        (directory(workspace.path()), TestBehavior::Success(vec![])),
+    ]));
+    let mut state = pinned_global_state(&resolver);
+
+    let (event, _response_rx) = initialize(workspace.path());
+    state.handle_event_to_quiescence(event).await;
+
+    let default = state.world().db().default_environment();
+    let root = workspace_environment(&state, workspace.path());
+    let db = state.world().db();
+    assert_eq!(default.build(db), &Some(RBuild::new(SERVER_R)));
+    assert_eq!(root.build(db), &Some(RBuild::new(R_4_3)));
+
+    let lib = tempfile::tempdir().unwrap();
+    state
+        .handle_event_to_quiescence(default_library_paths(&[&lib]))
+        .await;
+    let db = state.world().db();
+    assert_eq!(resolved_paths(&state, default), Some(vec![path(&lib)]));
+    assert_eq!(default.build(db), &Some(RBuild::new(SERVER_R)));
+}
+
+/// A library listed by environments with different builds is one `Package`,
+/// which reports its home's build. The sharing is logged once per set of
+/// builds, not on every rerun.
+#[tokio::test]
+async fn test_library_shared_across_builds_reports_home_build_and_logs_once() {
+    let _aux = init_aux_for_test();
+    let workspace = tempfile::tempdir().unwrap();
+    let sub = workspace.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    write_renv_lock(workspace.path(), "4.5.2");
+    write_renv_lock(&sub, "4.3.3");
+    let lib = tempfile::tempdir().unwrap();
+    DescriptionWriter::new()
+        .package("shared")
+        .version("1.0.0")
+        .write_installed(&lib.path().join("shared"));
+    let libraries = vec![lib.path().to_path_buf()];
+    let resolver = Arc::new(TestEnvironmentResolver::new([
+        (EnvironmentRequest::Default, TestBehavior::Success(vec![])),
+        (
+            directory(workspace.path()),
+            TestBehavior::Success(libraries.clone()),
+        ),
+        (directory(&sub), TestBehavior::Success(libraries)),
+    ]));
+    let mut state = pinned_global_state(&resolver);
+    let mut aux_rx = state.install_auxiliary().unwrap();
+
+    let (event, _response_rx) = initialize(workspace.path());
+    state.handle_event_to_quiescence(event).await;
+
+    let root = workspace_environment(&state, workspace.path());
+    let nested = workspace_environment(&state, &sub);
+    let db = state.world().db();
+    let package = root.package_by_name(db, "shared").unwrap();
+    assert_eq!(nested.package_by_name(db, "shared"), Some(package));
+    assert_eq!(package.environment(db), root);
+    assert_eq!(package.r_build(db), Some(&RBuild::new(R_4_5)));
+    assert_eq!(shared_library_logs(&mut aux_rx), vec![format!(
+        "R library {lib} is listed by environments running different R builds \
+         ({R_4_3}, {R_4_5}). Its packages are analysed for {root_dir}, and their jobs run \
+         R at {R_4_5}.",
+        lib = FilePath::from_path_buf(lib.path().to_path_buf()).unwrap(),
+        root_dir = FilePath::from_path_buf(workspace.path().to_path_buf()).unwrap(),
+    )]);
+
+    state
+        .handle_event_to_quiescence(sentinel_changed(&[&sub.join("renv.lock")]))
+        .await;
+    assert_eq!(shared_library_logs(&mut aux_rx), Vec::<String>::new());
+}
+
 /// Make the R subprocesses started by [`RProcessResolver`] read only the
 /// fixture's user startup files, whatever the machine or CI configures.
 ///
@@ -1628,34 +1715,14 @@ fn lsp_state(resolver: Option<Arc<TestEnvironmentResolver>>) -> LspState {
     LspState::new().with_environment_scheduler(scheduler)
 }
 
-const SERVER_R: &str = "/r/server/bin/R";
-const R_4_5: &str = "/r/4.5.2/bin/R";
-const R_4_3: &str = "/r/4.3.3/bin/R";
-
 /// The server's R is 4.4.1, with 4.5.2 and 4.3.3 also installed.
 fn pinned_global_state(resolver: &Arc<TestEnvironmentResolver>) -> GlobalState<TestHandlers> {
-    let installations = Installations::from_parts(
-        Installation::fake(SERVER_R, Some(RVersion::new(4, 4, 1)), true),
-        vec![
-            Installation::fake(R_4_5, Some(RVersion::new(4, 5, 2)), false),
-            Installation::fake(R_4_3, Some(RVersion::new(4, 3, 3)), false),
-        ],
-    );
-    let resolver = Arc::clone(resolver);
-    let scheduler = EnvironmentScheduler::with_installations(installations, move |r: &Path| {
-        resolver.for_build(r)
-    });
     GlobalState::from_parts(
         TestHandlers,
         test_client(),
         WorldState::new(unresolved_database()),
-        LspState::new().with_environment_scheduler(scheduler),
+        LspState::new().with_environment_scheduler(pinned_environments(resolver)),
     )
-}
-
-fn write_renv_lock(dir: &Path, version: &str) {
-    let lock = format!(r#"{{"R": {{"Version": "{version}"}}}}"#);
-    fs::write(dir.join("renv.lock"), lock).unwrap();
 }
 
 fn unmatched_warning(version: &str, lock: &Path) -> String {
@@ -1664,6 +1731,19 @@ fn unmatched_warning(version: &str, lock: &Path) -> String {
          Using R 4.4.1 at `{SERVER_R}` instead.",
         lock = lock.display()
     )
+}
+
+/// Drain the log messages about libraries shared across builds so far.
+fn shared_library_logs(aux_rx: &mut UnboundedReceiver<AuxiliaryEvent>) -> Vec<String> {
+    let mut logs = Vec::new();
+    while let Ok(event) = aux_rx.try_recv() {
+        if let AuxiliaryEvent::Log(_level, message) = event {
+            if message.contains("different R builds") {
+                logs.push(message);
+            }
+        }
+    }
+    logs
 }
 
 /// Drain the warnings shown with `window/showMessage` so far.

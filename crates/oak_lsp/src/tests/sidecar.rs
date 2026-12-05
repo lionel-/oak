@@ -12,6 +12,7 @@ use oak_db::DbInputs;
 use oak_db::FileRevision;
 use oak_db::OakDatabase;
 use oak_db::Package;
+use oak_db::RBuild;
 use oak_db::SourceDb;
 use oak_package_metadata::namespace::Namespace;
 use oak_scan::DbScan;
@@ -20,6 +21,8 @@ use salsa::Setter;
 use serde_json::json;
 use tower_lsp_server::ls_types::FileChangeType;
 
+use super::environment_resolver::TestBehavior as EnvironmentBehavior;
+use super::environment_resolver::TestEnvironmentResolver;
 use super::sidecar_handler::install_package;
 use super::sidecar_handler::set_description_mtime;
 use super::sidecar_handler::sidecar_state;
@@ -28,15 +31,21 @@ use super::source_handler::gate;
 use super::source_handler::TestBehavior;
 use super::source_handler::TestSourceHandler;
 use super::utils::did_change_watched_file;
+use super::utils::did_change_workspace_folders;
 use super::utils::did_open;
 use super::utils::fixed_environments;
 use super::utils::initialize;
 use super::utils::initialized;
+use super::utils::pinned_environments;
 use super::utils::test_client;
 use super::utils::world_with_source_fetching;
+use super::utils::write_renv_lock;
 use super::utils::DescriptionWriter;
 use super::utils::TestClient;
+use super::utils::R_4_3;
+use super::utils::R_4_5;
 use crate::config::OAK_SOURCE_FETCHING_ENABLED_SETTING;
+use crate::environments::EnvironmentRequest;
 use crate::harness::TestHandlers;
 use crate::main_loop::init_aux_for_test;
 use crate::main_loop::CoreEvent;
@@ -1771,4 +1780,101 @@ async fn test_adopted_packages_settle_without_request_while_library_holds_them()
         );
         assert!(!package.is_pending(db));
     }
+}
+
+/// A pin edit that changes the home's build during a batch makes its result
+/// stale, even though the libraries are unchanged. The facts are dropped and
+/// requested again for the new build.
+#[tokio::test]
+async fn test_completion_for_another_build_is_dropped_and_requested_again() {
+    let _aux = init_aux_for_test();
+    let lib = tempfile::tempdir().unwrap();
+    install_package(lib.path(), "patpkg", 1_000, false);
+    std::fs::write(
+        lib.path().join("patpkg").join("NAMESPACE"),
+        "exportPattern(\"^[[:alpha:]]+\")\n",
+    )
+    .unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    write_renv_lock(workspace.path(), "4.5.2");
+
+    let resolver = Arc::new(TestEnvironmentResolver::new([(
+        EnvironmentRequest::Directory(workspace.path().to_path_buf()),
+        EnvironmentBehavior::Success(vec![lib.path().to_path_buf()]),
+    )]));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (gate, release) = gate(entered_tx);
+    let sidecar =
+        Arc::new(TestSidecarHandler::gated(gate, vec![]).with_export_names("patpkg", &["old"]));
+    let mut state = GlobalState::from_parts(
+        TestHandlers,
+        test_client(),
+        world_with_source_fetching(OakDatabase::new()),
+        LspState::new()
+            .with_source_scheduler(SourceScheduler::new_with_config_resolved(None))
+            .with_sidecar_scheduler(SidecarScheduler::new(Some(
+                Arc::clone(&sidecar) as Arc<dyn SidecarHandler>
+            )))
+            .with_environment_scheduler(pinned_environments(&resolver)),
+    );
+
+    state
+        .handle_event_once(did_change_workspace_folders(workspace.path()))
+        .await;
+    handle_environment_resolution(&mut state).await;
+    wait_entered(&entered_rx);
+    let db = state.world().db();
+    let environment = db.workspace_environments().environments(db)[0];
+    let patpkg = environment.package_by_name(db, "patpkg").unwrap();
+
+    write_renv_lock(workspace.path(), "4.3.3");
+    state
+        .handle_event_once(did_change_watched_file(
+            &workspace.path().join("renv.lock"),
+            FileChangeType::CHANGED,
+        ))
+        .await;
+    handle_environment_resolution(&mut state).await;
+    assert_eq!(
+        patpkg.r_build(state.world().db()),
+        Some(&RBuild::new(R_4_3))
+    );
+
+    release.send(()).unwrap();
+    finish_batch(&mut state).await;
+    assert_eq!(patpkg.export_names(state.world().db()), None);
+
+    wait_entered(&entered_rx);
+    sidecar.set_export_names("patpkg", &["new"]);
+    drop(release);
+    state.pump_sidecar_to_quiescence().await;
+
+    let db = state.world().db();
+    assert_eq!(patpkg.export_names(db).unwrap(), ["new"]);
+    let builds: Vec<Vec<Option<RBuild>>> = sidecar
+        .calls()
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| {
+            request
+                .packages()
+                .iter()
+                .map(|package| package.build().cloned())
+                .collect()
+        })
+        .collect();
+    assert_eq!(builds, vec![vec![Some(RBuild::new(R_4_5))], vec![Some(
+        RBuild::new(R_4_3)
+    )]]);
+}
+
+/// Handle events up to and including the next environment resolution, then
+/// the refresh it makes due, without waiting for the sidecar batch.
+async fn handle_environment_resolution(state: &mut GlobalState<TestHandlers>) {
+    let resolved = state
+        .take_event(|event| matches!(event, Event::Core(CoreEvent::EnvironmentResolved(_))))
+        .await;
+    state.handle_event_once(resolved).await;
+    state.pump_scans_to_quiescence().await;
 }

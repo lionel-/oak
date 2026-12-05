@@ -111,8 +111,8 @@ fn test_package_arguments_use_the_files_environment() {
     let library = fixture.project_dir().with_file_name("library");
     fixture
         .db
-        .resolve_environment(outer, list_libraries(vec![library]));
-    fixture.db.resolve_environment(inner, Vec::new());
+        .resolve_environment(outer, list_libraries(vec![library]), None);
+    fixture.db.resolve_environment(inner, Vec::new(), None);
     assert_eq!(labels(&fixture.complete("script.R", "library(<|>)")), vec![
         "pkg",
         "workspacepkg"

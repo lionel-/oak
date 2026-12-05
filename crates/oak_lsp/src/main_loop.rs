@@ -1062,6 +1062,7 @@ impl<H: Handlers> GlobalState<H> {
             CoreEvent::SourceCompleted(SourceCompleted {
                 package,
                 description_revision,
+                build,
                 response,
             }) => {
                 self.log_source_completed(package, &response);
@@ -1072,6 +1073,7 @@ impl<H: Handlers> GlobalState<H> {
                     self.world.db_mut(),
                     package,
                     description_revision,
+                    build,
                     response,
                 ) {
                     // Ignore sources for a `package` no live root holds. A library

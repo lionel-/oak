@@ -2799,7 +2799,7 @@ mod tests {
         );
         assert_eq!(*syntax, full_diagnostics()[0]);
 
-        state.db.resolve_environment(default, Vec::new());
+        state.db.resolve_environment(default, Vec::new(), None);
         let diagnostics = generate_diagnostics(SYNTAX_AND_SEMANTIC, &state);
         assert_eq!(diagnostics, full_diagnostics());
     }
@@ -2856,7 +2856,7 @@ mod tests {
         );
         assert_eq!(rest.to_vec(), full_diagnostics());
 
-        state.db.resolve_environment(default, Vec::new());
+        state.db.resolve_environment(default, Vec::new(), None);
         let diagnostics = generate_diagnostics(SYNTAX_AND_SEMANTIC, &state);
         assert_eq!(diagnostics, full_diagnostics());
     }
@@ -2936,7 +2936,7 @@ mod tests {
         assert_eq!(environments.len(), libraries.len());
         for (environment, paths) in environments.into_iter().zip(libraries) {
             let paths = paths.iter().map(|path| path.to_path_buf()).collect();
-            db.resolve_environment(environment, list_libraries(paths));
+            db.resolve_environment(environment, list_libraries(paths), None);
         }
     }
 

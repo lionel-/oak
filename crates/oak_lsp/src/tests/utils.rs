@@ -28,6 +28,12 @@ use oak_db::OakDatabase;
 use oak_db::Package;
 #[cfg(any(test, feature = "testing"))]
 use oak_db::SourceDb;
+#[cfg(test)]
+use oak_r_versions::Installation;
+#[cfg(test)]
+use oak_r_versions::Installations;
+#[cfg(test)]
+use oak_r_versions::RVersion;
 #[cfg(any(test, feature = "testing"))]
 use oak_scan::DbScan;
 #[cfg(test)]
@@ -48,6 +54,8 @@ pub use crate::harness::editor::notifications::initialized;
 use crate::sources::SourceHandler;
 use crate::sources::SourceScheduler;
 use crate::state::WorldState;
+#[cfg(test)]
+use crate::tests::environment_resolver::TestEnvironmentResolver;
 #[cfg(any(test, feature = "testing"))]
 use crate::traits::url::UriExt;
 
@@ -78,6 +86,35 @@ pub fn write_sources(dir: &Path, files: &[(&str, &str)]) {
     for (basename, contents) in files {
         std::fs::write(dir.join(basename), contents).unwrap();
     }
+}
+
+#[cfg(test)]
+pub(crate) const SERVER_R: &str = "/r/server/bin/R";
+#[cfg(test)]
+pub(crate) const R_4_5: &str = "/r/4.5.2/bin/R";
+#[cfg(test)]
+pub(crate) const R_4_3: &str = "/r/4.3.3/bin/R";
+
+/// Choose each environment's build among a server R 4.4.1 at [`SERVER_R`]
+/// and installed R 4.5.2 and 4.3.3, and resolve through `resolver`'s
+/// resolver for that build.
+#[cfg(test)]
+pub(crate) fn pinned_environments(resolver: &Arc<TestEnvironmentResolver>) -> EnvironmentScheduler {
+    let installations = Installations::from_parts(
+        Installation::fake(SERVER_R, Some(RVersion::new(4, 4, 1)), true),
+        vec![
+            Installation::fake(R_4_5, Some(RVersion::new(4, 5, 2)), false),
+            Installation::fake(R_4_3, Some(RVersion::new(4, 3, 3)), false),
+        ],
+    );
+    let resolver = Arc::clone(resolver);
+    EnvironmentScheduler::with_installations(installations, move |r: &Path| resolver.for_build(r))
+}
+
+#[cfg(test)]
+pub(crate) fn write_renv_lock(dir: &Path, version: &str) {
+    let lock = format!(r#"{{"R": {{"Version": "{version}"}}}}"#);
+    std::fs::write(dir.join("renv.lock"), lock).unwrap();
 }
 
 /// Resolve every environment to `libraries` without starting R. Pass the

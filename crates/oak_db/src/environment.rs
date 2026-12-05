@@ -26,6 +26,7 @@ use crate::load_context::load_context;
 use crate::Environment;
 use crate::File;
 use crate::Package;
+use crate::RBuild;
 use crate::Root;
 use crate::RootKind;
 use crate::SourceDb;
@@ -123,6 +124,14 @@ impl Package {
     pub fn import_source(self, db: &dyn SourceDb, name: &str) -> Option<Package> {
         let source = self.imported_from(db).get(name)?;
         self.dependency(db, source)
+    }
+
+    /// The R build of this package's [`Package::environment()`], which jobs
+    /// computing sources or facts for an installed package run: its library's
+    /// home build. `None` when that environment has no build
+    /// ([`Environment::build()`]).
+    pub fn r_build(self, db: &dyn SourceDb) -> Option<&RBuild> {
+        self.environment(db).build(db).as_ref()
     }
 }
 

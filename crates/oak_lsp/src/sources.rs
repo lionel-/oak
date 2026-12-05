@@ -9,6 +9,7 @@ use oak_db::FileRevision;
 use oak_db::OakDatabase;
 use oak_db::Package;
 use oak_db::Priority;
+use oak_db::RBuild;
 use oak_scan::DbScan;
 use oak_source::SourceCache;
 use oak_srcref::SrcrefCache;
@@ -151,6 +152,10 @@ pub struct SourceRequest {
     priority: Option<Priority>,
     library_path: PathBuf,
     install_dir: PathBuf,
+    /// The home build ([`Package::r_build()`]) when the fetch was dispatched.
+    /// [`SourceScheduler::finish()`] drops sources fetched for a build the
+    /// package's home no longer has.
+    build: Option<RBuild>,
 }
 
 #[derive(Debug)]
@@ -196,9 +201,11 @@ impl SourceResponse {
 pub struct SourceCompleted {
     pub(crate) package: Package,
 
-    /// The request's `DESCRIPTION` revision lets [`SourceScheduler::finish()`]
-    /// reject a completion after a request for a newer revision is recorded.
+    /// The request's `DESCRIPTION` revision and home build let
+    /// [`SourceScheduler::finish()`] reject a completion after a request for
+    /// a newer revision or another build is recorded.
     pub(crate) description_revision: FileRevision,
+    pub(crate) build: Option<RBuild>,
 
     pub(crate) response: SourceResponse,
 }
@@ -213,10 +220,10 @@ pub struct SourceCompleted {
 pub struct SourceScheduler {
     handler: Option<Arc<dyn SourceHandler>>,
 
-    /// Fetches in flight, each with the `DESCRIPTION` revision it was queued
-    /// for. Replacing the entry on a new revision makes [`Self::finish()`]
-    /// discard the older fetch's completion.
-    in_flight: HashMap<Package, FileRevision>,
+    /// Fetches in flight, each with the `DESCRIPTION` revision and home build
+    /// it was queued for. Replacing the entry on a new revision or build
+    /// makes [`Self::finish()`] discard the older fetch's completion.
+    in_flight: HashMap<Package, (FileRevision, Option<RBuild>)>,
 
     /// Blocks initial fetches until client configuration is resolved.
     awaiting_config: bool,
@@ -279,7 +286,7 @@ impl SourceScheduler {
         let may_fetch = self.handler.is_some() && (self.awaiting_config || enabled);
 
         if !may_fetch && db.package_jobs().sources_may_be_fetched(db) {
-            for (package, revision) in &self.in_flight {
+            for (package, (revision, _build)) in &self.in_flight {
                 db.set_package_fetch_running_after_disable(*package, Some(*revision));
             }
         }
@@ -358,7 +365,8 @@ impl SourceScheduler {
 
     /// Fetch sources on `pool` for packages in [`oak_db::package_fetch_demand()`]
     /// that lack sources for their current `DESCRIPTION` revision. Skip packages
-    /// with a fetch in flight or a recorded failure at that revision, and
+    /// with a fetch in flight for that revision and their home's current
+    /// build, or a recorded failure at that revision, and
     /// packages failing [`Package::can_request_sources()`], which
     /// [`Package::is_pending()`] treats as settled. Send each
     /// [`SourceResponse`] to the main loop as [`CoreEvent::SourceCompleted`].
@@ -400,7 +408,11 @@ impl SourceScheduler {
 
             if package.sources_revision(db) == Some(description_revision) ||
                 package.sources_failed_revision(db) == Some(description_revision) ||
-                self.in_flight.get(&package) == Some(&description_revision)
+                self.in_flight
+                    .get(&package)
+                    .is_some_and(|(revision, build)| {
+                        *revision == description_revision && build.as_ref() == package.r_build(db)
+                    })
             {
                 continue;
             }
@@ -421,12 +433,16 @@ impl SourceScheduler {
             let enabled_rx = self.enabled_tx.subscribe();
 
             // An older fetch may still be in flight. Replacing its recorded
-            // revision makes `finish()` discard its completion without cancelling it.
-            self.in_flight.insert(package, description_revision);
+            // revision and build makes `finish()` discard its completion
+            // without cancelling it.
+            let build = request.build.clone();
+            self.in_flight
+                .insert(package, (description_revision, build.clone()));
 
             let on_abort = CoreEvent::SourceCompleted(SourceCompleted {
                 package,
                 description_revision,
+                build: build.clone(),
                 response: SourceResponse::Failure,
             });
 
@@ -444,6 +460,7 @@ impl SourceScheduler {
                 CoreEvent::SourceCompleted(SourceCompleted {
                     package,
                     description_revision,
+                    build,
                     response,
                 })
             });
@@ -452,7 +469,8 @@ impl SourceScheduler {
 
     /// Settle a completion's request, returning successful sources for
     /// ingestion only if its `description_revision` is still the package's
-    /// current revision in `db`. Ingesting them records that revision as
+    /// current revision in `db` and its `build` is still the package's home
+    /// build ([`Package::r_build()`]). Ingesting them records that revision as
     /// [`Package::sources_revision()`], which prevents retries at that
     /// revision. A failure records [`Package::sources_failed_revision()`]
     /// and also prevents retries. A fetch job that panics or never runs
@@ -462,34 +480,39 @@ impl SourceScheduler {
     /// [`Package::fetch_running_after_disable()`] marker, whether or not its
     /// result is used.
     ///
-    /// A missing entry or a mismatch with the recorded revision returns `None`
-    /// without changing scheduler state, so an older completion cannot settle
-    /// a newer request.
+    /// A missing entry or a mismatch with the recorded revision and build
+    /// returns `None` without changing scheduler state, so an older completion
+    /// cannot settle a newer request.
     ///
-    /// The recorded revision alone is not enough: a library rescan can apply an
-    /// upgrade before `schedule()` records the new revision, because
-    /// `refresh_if_due()` defers scheduling while events are queued, and
-    /// `schedule()` records nothing while fetching is disabled. Such a
-    /// completion is dropped and its entry removed, so the next `schedule()`
-    /// requests the current revision.
+    /// The recorded entry alone is not enough: a library rescan can apply an
+    /// upgrade, or an environment resolution can change the home's build,
+    /// before `schedule()` records the new entry, because `refresh_if_due()`
+    /// defers scheduling while events are queued, and `schedule()` records
+    /// nothing while fetching is disabled. Such a completion is dropped and
+    /// its entry removed, so the next `schedule()` requests the current
+    /// revision with the current build.
     #[must_use]
     pub(crate) fn finish(
         &mut self,
         db: &mut OakDatabase,
         package: Package,
         description_revision: FileRevision,
+        build: Option<RBuild>,
         response: SourceResponse,
     ) -> Option<PathBuf> {
         if package.fetch_running_after_disable(db) == Some(description_revision) {
             db.set_package_fetch_running_after_disable(package, None);
         }
 
-        if self.in_flight.get(&package) != Some(&description_revision) {
+        let (recorded_revision, recorded_build) = self.in_flight.get(&package)?;
+        if *recorded_revision != description_revision || *recorded_build != build {
             return None;
         }
         self.in_flight.remove(&package);
 
-        if package.description_revision(db) != description_revision {
+        if package.description_revision(db) != description_revision ||
+            package.r_build(db) != build.as_ref()
+        {
             return None;
         }
 
@@ -548,6 +571,7 @@ impl SourceRequest {
         let library_path = library_path.as_std_path().to_path_buf();
 
         let install_dir = install_dir(db, *package)?;
+        let build = package.r_build(db).cloned();
 
         Ok(Self {
             name,
@@ -556,6 +580,7 @@ impl SourceRequest {
             priority,
             library_path,
             install_dir,
+            build,
         })
     }
 
@@ -581,5 +606,9 @@ impl SourceRequest {
 
     pub(crate) fn install_dir(&self) -> &Path {
         &self.install_dir
+    }
+
+    pub fn build(&self) -> Option<&RBuild> {
+        self.build.as_ref()
     }
 }

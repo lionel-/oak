@@ -31,6 +31,7 @@ use oak_db::File;
 use oak_db::FileRevision;
 use oak_db::Notebook;
 use oak_db::Package;
+use oak_db::RBuild;
 use oak_db::Root;
 use oak_db::SidecarFact;
 use salsa::Setter;
@@ -87,7 +88,8 @@ pub struct SuppliedFacts<'a> {
 /// needs scheduler state that can't be kept in salsa inputs.
 pub trait DbScan: Db + DbInputs {
     /// Resolve the default environment to `paths`, listing every library
-    /// synchronously before applying [`Self::resolve_environment()`].
+    /// synchronously before applying [`Self::resolve_environment()`] with no
+    /// build.
     ///
     /// With no workspace environments, the merged `LibraryRoots` follows
     /// `paths` in R's `.libPaths()` lookup order, ignoring duplicate paths and
@@ -133,18 +135,26 @@ pub trait DbScan: Db + DbInputs {
     fn mark_environment_pending(&mut self, environment: Environment);
 
     /// Resolve `environment` to the libraries its R session reported, in
-    /// `.libPaths()` lookup order, and clear its last failure and `pending`.
+    /// `.libPaths()` lookup order, record `build` as the session's R
+    /// ([`Environment::build()`]), and clear its last failure and `pending`.
     ///
     /// Reuse the live library root at each path, or create a new root, and
     /// apply its package listing without filesystem access. Duplicate paths
     /// and paths that cannot be represented as file URLs are skipped.
     /// Recompute the merged `LibraryRoots` and evict roots no environment lists.
+    /// A library whose home changes, or whose home's libraries or build
+    /// change, has its packages' context facts invalidated.
     /// If all input values are unchanged, including the last failure and
     /// `pending`, no Salsa revision is created.
     ///
     /// An environment that is no longer live ([`Environment::is_live()`]) is
     /// ignored, so a late completion can be handed over without checking.
-    fn resolve_environment(&mut self, environment: Environment, libraries: Vec<LibraryListing>);
+    fn resolve_environment(
+        &mut self,
+        environment: Environment,
+        libraries: Vec<LibraryListing>,
+        build: Option<RBuild>,
+    );
 
     /// Record a failed run and clear `pending`, without changing
     /// `environment`'s status, its library roots, or `LibraryRoots`.
@@ -274,8 +284,13 @@ impl<DB: Db + DbInputs> DbScan for DB {
         crate::environments::mark_default_environment_unresolved(self);
     }
 
-    fn resolve_environment(&mut self, environment: Environment, libraries: Vec<LibraryListing>) {
-        crate::environments::resolve_environment(self, environment, libraries);
+    fn resolve_environment(
+        &mut self,
+        environment: Environment,
+        libraries: Vec<LibraryListing>,
+        build: Option<RBuild>,
+    ) {
+        crate::environments::resolve_environment(self, environment, libraries, build);
     }
 
     fn mark_environment_pending(&mut self, environment: Environment) {

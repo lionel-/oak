@@ -24,6 +24,10 @@
 //! The pin is the nearest one at or above the environment's directory, up to
 //! its workspace root, so a nested environment without its own pin inherits
 //! its parent's. Unpinned environments and the default run the server's R.
+//! A successful run records its build with the libraries
+//! ([`Environment::build()`]), and host-supplied default paths record the
+//! server's R, so source and sidecar jobs for a library's packages can run
+//! its home environment's build.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -47,6 +51,8 @@ use oak_db::Environment;
 use oak_db::EnvironmentFailure;
 use oak_db::EnvironmentFailureKind;
 use oak_db::OakDatabase;
+use oak_db::RBuild;
+use oak_db::Root;
 use oak_r_versions::find_pin;
 #[cfg(any(test, feature = "testing"))]
 use oak_r_versions::Installation;
@@ -273,7 +279,7 @@ type ResolverFactory = dyn Fn(&Path) -> Arc<dyn EnvironmentResolver> + Send + Sy
 /// The R builds environments can run, shared by the scheduler and its jobs.
 struct RBuilds {
     /// The R the host gave the server, run by unpinned environments.
-    server: PathBuf,
+    server: RBuild,
 
     /// Discovered on the `oak-env` pool the first time an environment has a
     /// pin. Unpinned workspaces never pay for discovery, and its probe of the
@@ -299,10 +305,10 @@ impl RBuilds {
 
         let installations = self
             .installations
-            .get_or_init(|| Installations::discover(&self.server));
+            .get_or_init(|| Installations::discover(self.server.executable()));
         let choice = installations.choose(Some(&pin));
         ChosenBuild {
-            r: choice.installation.executable().to_path_buf(),
+            r: RBuild::new(choice.installation.executable()),
             pin: Some(pin.pin),
             warnings: choice.warnings,
         }
@@ -319,7 +325,7 @@ struct PinScope {
 /// The R build a job ran, and the pin problems found choosing it.
 #[derive(Debug)]
 pub(crate) struct ChosenBuild {
-    r: PathBuf,
+    r: RBuild,
     pin: Option<Pin>,
     warnings: Vec<PinWarning>,
 }
@@ -335,7 +341,7 @@ pub struct EnvironmentCompleted {
 /// Pin warnings already shown for one environment. They are shown again
 /// only once the environment's build or pinned version changes.
 struct ShownWarnings {
-    r: PathBuf,
+    r: RBuild,
     pinned: Option<PinSpec>,
     warnings: HashSet<PinWarning>,
 }
@@ -422,6 +428,14 @@ pub struct EnvironmentScheduler {
     host_default_paths: Option<Vec<PathBuf>>,
 
     shown_warnings: HashMap<Environment, ShownWarnings>,
+
+    /// Libraries listed by environments with different builds, with those
+    /// builds sorted, already logged by [`Self::log_shared_libraries()`].
+    logged_shared_libraries: HashSet<(Root, Vec<RBuild>)>,
+
+    /// Whether applied results record their build ([`Environment::build()`]).
+    /// Only [`Self::with_resolver()`] turns it off.
+    records_builds: bool,
 }
 
 impl EnvironmentScheduler {
@@ -432,7 +446,7 @@ impl EnvironmentScheduler {
     pub fn new(r_executable: RExecutable) -> Self {
         let builds = match r_executable {
             RExecutable::Found(server) => Ok(Arc::new(RBuilds {
-                server,
+                server: RBuild::new(server),
                 installations: OnceLock::new(),
                 make_resolver: Box::new(|r: &Path| {
                     Arc::new(RProcessResolver::new(r.to_path_buf())) as Arc<dyn EnvironmentResolver>
@@ -453,11 +467,18 @@ impl EnvironmentScheduler {
     /// Create a scheduler with a caller-supplied environment resolver, used
     /// for every environment. The only installation is a server R at `R`,
     /// so a pin never matches and falls back to it with a warning.
+    ///
+    /// Results record no build, as when the host has no R. Callers seed the
+    /// database with libraries, which carry no build, and expect resolving
+    /// the same libraries again to change nothing.
     #[cfg(any(test, feature = "testing"))]
     pub fn with_resolver(resolver: Arc<dyn EnvironmentResolver>) -> Self {
         let server = Installation::fake("R", None, true);
         let installations = Installations::from_parts(server, Vec::new());
-        Self::with_installations(installations, move |_r: &Path| Arc::clone(&resolver))
+        Self {
+            records_builds: false,
+            ..Self::with_installations(installations, move |_r: &Path| Arc::clone(&resolver))
+        }
     }
 
     /// Create a scheduler that chooses among `installations` instead of
@@ -469,7 +490,7 @@ impl EnvironmentScheduler {
         make_resolver: impl Fn(&Path) -> Arc<dyn EnvironmentResolver> + Send + Sync + 'static,
     ) -> Self {
         Self::from_builds(Ok(Arc::new(RBuilds {
-            server: installations.server().executable().to_path_buf(),
+            server: RBuild::new(installations.server().executable()),
             installations: OnceLock::from(installations),
             make_resolver: Box::new(make_resolver),
         })))
@@ -481,6 +502,8 @@ impl EnvironmentScheduler {
             jobs: HashMap::new(),
             host_default_paths: None,
             shown_warnings: HashMap::new(),
+            logged_shared_libraries: HashSet::new(),
+            records_builds: true,
         }
     }
 
@@ -613,7 +636,7 @@ impl EnvironmentScheduler {
                     pin_scope,
                 } => {
                     let build = builds.choose(pin_scope.as_ref());
-                    let resolver = (builds.make_resolver)(&build.r);
+                    let resolver = (builds.make_resolver)(build.r.executable());
                     let result = resolver.resolve(&request).map_err(failure_from_error);
                     (Some(build), result)
                 },
@@ -721,14 +744,22 @@ impl EnvironmentScheduler {
                     .map(|library| library.path.display().to_string())
                     .collect();
                 let with_r = match &build {
-                    Some(build) => format!(" with R at {}", build.r.display()),
+                    Some(build) => format!(" with R at {}", build.r.executable().display()),
                     None => String::new(),
                 };
                 crate::log_info!(
                     "Resolved R libraries for {name}{with_r}: {paths}",
                     paths = paths.join(", ")
                 );
-                db.resolve_environment(environment, libraries);
+                // Only host-supplied paths resolve without a chosen build.
+                // They come from the host's session, which runs the server's R.
+                let libraries_build = match build {
+                    Some(build) => Some(build.r),
+                    None => self.server_build(),
+                }
+                .filter(|_| self.records_builds);
+                db.resolve_environment(environment, libraries, libraries_build);
+                self.log_shared_libraries(db);
             },
             Err(failure) => {
                 log::warn!(
@@ -763,6 +794,65 @@ impl EnvironmentScheduler {
             .filter(|warning| shown.warnings.insert((*warning).clone()))
             .map(|warning| warning.to_string())
             .collect()
+    }
+
+    fn server_build(&self) -> Option<RBuild> {
+        self.builds
+            .as_ref()
+            .ok()
+            .map(|builds| builds.server.clone())
+    }
+
+    /// Log when environments with different R builds list the same library,
+    /// once per library and set of builds. Its packages resolve imports and
+    /// get facts for their home environment only, and their jobs run the
+    /// home's build, so the other environments see that build's view.
+    fn log_shared_libraries(&mut self, db: &OakDatabase) {
+        let environments = db
+            .workspace_environments()
+            .environments(db)
+            .iter()
+            .copied()
+            .chain([db.default_environment()]);
+
+        let mut builds_by_root: HashMap<Root, Vec<RBuild>> = HashMap::new();
+        for environment in environments {
+            let Some(build) = environment.build(db) else {
+                continue;
+            };
+            for &root in environment.status(db).library_roots() {
+                let builds = builds_by_root.entry(root).or_default();
+                if !builds.contains(build) {
+                    builds.push(build.clone());
+                }
+            }
+        }
+
+        for (root, mut builds) in builds_by_root {
+            if builds.len() < 2 {
+                continue;
+            }
+            builds.sort();
+            if !self.logged_shared_libraries.insert((root, builds.clone())) {
+                continue;
+            }
+            let home = root.home_environment(db);
+            let home_r = match home.build(db) {
+                Some(build) => build.executable().display().to_string(),
+                None => String::from("no R"),
+            };
+            let builds: Vec<String> = builds
+                .iter()
+                .map(|build| build.executable().display().to_string())
+                .collect();
+            crate::log_info!(
+                "R library {path} is listed by environments running different R builds ({builds}). \
+                 Its packages are analysed for {home}, and their jobs run R at {home_r}.",
+                path = root.path(db),
+                builds = builds.join(", "),
+                home = environment_name(db, home),
+            );
+        }
     }
 
     /// Resolution jobs are tracked outside the analysis pool counters, so

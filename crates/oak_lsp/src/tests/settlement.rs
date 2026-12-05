@@ -489,6 +489,7 @@ async fn test_stale_completion_keeps_the_running_fetch_marker() {
         .handle_event_once(Event::Core(CoreEvent::SourceCompleted(SourceCompleted {
             package: donor,
             description_revision: stale,
+            build: donor.r_build(db).cloned(),
             response: SourceResponse::Skipped,
         })))
         .await;
