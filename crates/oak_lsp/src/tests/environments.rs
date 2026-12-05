@@ -1378,8 +1378,7 @@ async fn test_disagreeing_pins_warn_and_use_higher_ranked_tool() {
 }
 
 /// A nested environment without a pin inherits its parent's, while a nested
-/// project with its own pin overrides it. A directory whose only marker is a
-/// pin file is an environment.
+/// environment with its own pin overrides it.
 #[tokio::test]
 async fn test_nested_environments_inherit_or_override_pin() {
     let _aux = init_aux_for_test();
@@ -1390,6 +1389,7 @@ async fn test_nested_environments_inherit_or_override_pin() {
     fs::create_dir(&own).unwrap();
     write_renv_lock(workspace.path(), "4.5.2");
     fs::write(inherit.join(".Rprofile"), "").unwrap();
+    fs::write(own.join(".Renviron"), "").unwrap();
     fs::write(
         own.join("rproject.toml"),
         "[project]\nr_version = \"4.3\"\n",
@@ -1448,49 +1448,105 @@ async fn test_pin_edit_reruns_environments_that_inherit_it() {
     ]);
 }
 
-/// A nested directory holding only a lock file is discovered at startup, and
-/// one whose lock file is created later is discovered from the watcher event.
-/// Both resolve with their pinned build.
+/// A nested directory holding only a lock file is not an environment, whether
+/// the lock exists at startup or is created later. Its lock doesn't override
+/// the pin of the enclosing environment, which resolves once with the root's
+/// pinned build.
 #[tokio::test]
-async fn test_lock_only_directories_are_environments() {
+async fn test_lock_only_directories_are_not_environments() {
     let _aux = init_aux_for_test();
     let workspace = tempfile::tempdir().unwrap();
     let locked = workspace.path().join("locked");
     let fresh = workspace.path().join("fresh");
     fs::create_dir(&locked).unwrap();
     fs::create_dir(&fresh).unwrap();
+    write_renv_lock(workspace.path(), "4.5.2");
     write_renv_lock(&locked, "4.3.3");
     let resolver = Arc::new(TestEnvironmentResolver::new([
         (EnvironmentRequest::Default, TestBehavior::Success(vec![])),
         (directory(workspace.path()), TestBehavior::Success(vec![])),
-        (directory(&locked), TestBehavior::Success(vec![])),
-        (directory(&fresh), TestBehavior::Success(vec![])),
     ]));
     let mut state = pinned_global_state(&resolver);
 
     let (event, _response_rx) = initialize(workspace.path());
     state.handle_event_to_quiescence(event).await;
-    assert_eq!(workspace_environment_dirs(&state), vec![
-        workspace.path().to_path_buf(),
-        locked.clone()
-    ]);
+    assert_eq!(workspace_environment_dirs(&state), vec![workspace
+        .path()
+        .to_path_buf()]);
 
-    write_renv_lock(&fresh, "4.5.2");
+    write_renv_lock(&fresh, "4.3.3");
     state
         .handle_event_to_quiescence(sentinel_changed(&[&fresh.join("renv.lock")]))
         .await;
 
-    assert_eq!(workspace_environment_dirs(&state), vec![
-        workspace.path().to_path_buf(),
-        fresh.clone(),
-        locked.clone()
-    ]);
+    assert_eq!(workspace_environment_dirs(&state), vec![workspace
+        .path()
+        .to_path_buf()]);
     assert_eq!(resolver.builds(), vec![
         (EnvironmentRequest::Default, PathBuf::from(SERVER_R)),
-        (directory(workspace.path()), PathBuf::from(SERVER_R)),
-        (directory(&locked), PathBuf::from(R_4_3)),
-        (directory(&fresh), PathBuf::from(R_4_5)),
+        (directory(workspace.path()), PathBuf::from(R_4_5)),
     ]);
+}
+
+/// Nested environments inheriting an unmatched pin produce the same warning,
+/// which is shown once. A pin edit shows the new pin's warning once, and
+/// editing the pin back shows the first warning again, since no environment
+/// produced it in between.
+#[tokio::test]
+async fn test_unmatched_pin_inherited_by_nested_environments_warns_once() {
+    let _aux = init_aux_for_test();
+    let workspace = tempfile::tempdir().unwrap();
+    let lock = workspace.path().join("renv.lock");
+    let a = workspace.path().join("a");
+    let b = workspace.path().join("b");
+    for dir in [&a, &b] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join(".Renviron"), "").unwrap();
+    }
+    write_renv_lock(workspace.path(), "4.2.0");
+    let resolver = Arc::new(TestEnvironmentResolver::new([
+        (EnvironmentRequest::Default, TestBehavior::Success(vec![])),
+        (directory(workspace.path()), TestBehavior::Success(vec![])),
+        (directory(&a), TestBehavior::Success(vec![])),
+        (directory(&b), TestBehavior::Success(vec![])),
+    ]));
+    let mut state = pinned_global_state(&resolver);
+    let mut aux_rx = state.install_auxiliary().unwrap();
+
+    let (event, _response_rx) = initialize(workspace.path());
+    state.handle_event_to_quiescence(event).await;
+    assert_eq!(workspace_environment_dirs(&state), vec![
+        workspace.path().to_path_buf(),
+        a.clone(),
+        b.clone()
+    ]);
+    assert_eq!(shown_warnings(&mut aux_rx), vec![unmatched_warning(
+        "4.2.0", &lock
+    )]);
+
+    write_renv_lock(workspace.path(), "4.1.0");
+    state
+        .handle_event_to_quiescence(sentinel_changed(&[&lock]))
+        .await;
+    assert_eq!(shown_warnings(&mut aux_rx), vec![unmatched_warning(
+        "4.1.0", &lock
+    )]);
+
+    write_renv_lock(workspace.path(), "4.2.0");
+    state
+        .handle_event_to_quiescence(sentinel_changed(&[&lock]))
+        .await;
+    assert_eq!(shown_warnings(&mut aux_rx), vec![unmatched_warning(
+        "4.2.0", &lock
+    )]);
+    let environment_runs = [directory(workspace.path()), directory(&a), directory(&b)]
+        .into_iter()
+        .map(|request| (request, PathBuf::from(SERVER_R)));
+    let expected: Vec<_> = [(EnvironmentRequest::Default, PathBuf::from(SERVER_R))]
+        .into_iter()
+        .chain(environment_runs.clone().cycle().take(9))
+        .collect();
+    assert_eq!(resolver.builds(), expected);
 }
 
 /// With R disabled, pins do not enable it. Environment resolutions fail
@@ -1559,6 +1615,7 @@ async fn test_library_shared_across_builds_reports_home_build_and_logs_once() {
     let sub = workspace.path().join("sub");
     fs::create_dir(&sub).unwrap();
     write_renv_lock(workspace.path(), "4.5.2");
+    fs::write(sub.join(".Rprofile"), "").unwrap();
     write_renv_lock(&sub, "4.3.3");
     let lib = tempfile::tempdir().unwrap();
     DescriptionWriter::new()

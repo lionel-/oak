@@ -20,12 +20,16 @@
 //! [`LspState::environment_pool`]: crate::main_loop::LspState::environment_pool
 //!
 //! Workspace environments use [`oak_r_versions`] to choose an installed R
-//! from a rig, rv or renv pin. Pin files also identify environment directories.
-//! The pin comes from the nearest directory, up to the workspace root, whose
-//! pin files yield one. A nested environment without a usable pin inherits
-//! its parent's pin. Without a pin or a matching
-//! installation, resolution falls back to the server's R. The default also
-//! uses the server's R.
+//! from a rig, rv or renv pin. Pin files don't identify environment
+//! directories: a directory with a lock file but no startup file belongs to
+//! its enclosing environment. The pin comes from the nearest directory, at or
+//! above the environment's, up to the workspace root, whose pin files yield
+//! one. A nested environment without a usable pin inherits its parent's pin.
+//! Without a pin or a matching installation, resolution falls back to the
+//! server's R. The default also uses the server's R.
+//!
+//! Pin warnings are shown once per distinct [`PinWarning`], however many
+//! environments produce it, see [`EnvironmentScheduler::finish()`].
 //!
 //! A successful run records its build with the libraries
 //! ([`Environment::build()`]). Host-supplied default paths record the server's
@@ -60,8 +64,6 @@ use oak_r_versions::find_pin;
 #[cfg(any(test, feature = "testing"))]
 use oak_r_versions::Installation;
 use oak_r_versions::Installations;
-use oak_r_versions::Pin;
-use oak_r_versions::PinSpec;
 use oak_r_versions::PinWarning;
 use oak_r_versions::PIN_FILES;
 use oak_scan::is_environment_sentinel;
@@ -79,8 +81,8 @@ pub(crate) const RESOLUTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Paths relative to an environment directory. Changes can affect R startup
 /// there, but these files do not discover new environment directories. Pin
-/// files ([`PIN_FILES`]) are environment sentinels instead, see
-/// [`environment_refresh_scope()`].
+/// files ([`PIN_FILES`]) don't either, but rerun every environment at or below
+/// their directory, see [`environment_refresh_scope()`].
 pub(crate) const ENVIRONMENT_REFRESH_PATHS: &[&str] = &[
     "renv/activate.R",
     "renv/settings.json",
@@ -292,7 +294,6 @@ impl RBuilds {
         let Some(pin) = pin else {
             return ChosenBuild {
                 r: self.server.clone(),
-                pin: None,
                 warnings: Vec::new(),
             };
         };
@@ -303,7 +304,6 @@ impl RBuilds {
         let choice = installations.choose(&pin);
         ChosenBuild {
             r: RBuild::new(choice.installation.executable()),
-            pin: Some(pin.pin),
             warnings: choice.warnings,
         }
     }
@@ -320,7 +320,6 @@ struct PinScope {
 #[derive(Debug)]
 pub(crate) struct ChosenBuild {
     r: RBuild,
-    pin: Option<Pin>,
     warnings: Vec<PinWarning>,
 }
 
@@ -330,14 +329,6 @@ pub struct EnvironmentCompleted {
     /// `None` when the job ran no R.
     pub(crate) build: Option<ChosenBuild>,
     pub(crate) result: Result<Vec<LibraryListing>, EnvironmentFailure>,
-}
-
-/// Warnings already shown for an environment's current build and pin spec.
-/// A change to either clears the set, allowing those warnings to appear again.
-struct ShownWarnings {
-    r: RBuild,
-    pinned: Option<PinSpec>,
-    warnings: HashSet<PinWarning>,
 }
 
 /// State of an environment's job. Environments without a job have no entry.
@@ -421,7 +412,10 @@ pub struct EnvironmentScheduler {
     /// `.libPaths()` order.
     host_default_paths: Option<Vec<PathBuf>>,
 
-    shown_warnings: HashMap<Environment, ShownWarnings>,
+    /// The pin warnings of each live environment's last applied run. Their
+    /// union holds the warnings already shown and not shown again until they
+    /// leave it, see [`Self::pin_warnings_to_show()`].
+    pin_warnings: HashMap<Environment, HashSet<PinWarning>>,
 
     /// Suppresses repeat logs for the same library and set of builds.
     /// Sorted builds make the key independent of environment order.
@@ -492,7 +486,7 @@ impl EnvironmentScheduler {
             builds,
             jobs: HashMap::new(),
             host_default_paths: None,
-            shown_warnings: HashMap::new(),
+            pin_warnings: HashMap::new(),
             logged_shared_libraries: HashSet::new(),
             records_builds: true,
         }
@@ -690,8 +684,8 @@ impl EnvironmentScheduler {
     /// Applying either result also clears `pending`. A queued rerun applies
     /// no result, so `pending` stays set.
     ///
-    /// Logs and returns new pin warnings for the caller to show the user.
-    /// See [`Self::new_pin_warnings()`] for warning deduplication.
+    /// Logs the run's pin warnings and returns those for the caller to show
+    /// the user. See [`Self::pin_warnings_to_show()`] for deduplication.
     pub(crate) fn finish(
         &mut self,
         db: &mut OakDatabase,
@@ -708,7 +702,6 @@ impl EnvironmentScheduler {
         let state = self.jobs.remove(&environment);
 
         if !environment.is_live(db) {
-            self.shown_warnings.remove(&environment);
             return Vec::new();
         }
 
@@ -722,13 +715,7 @@ impl EnvironmentScheduler {
         }
 
         let name = environment_name(db, environment);
-        let warnings = match &build {
-            Some(build) => self.new_pin_warnings(environment, build),
-            None => Vec::new(),
-        };
-        for warning in &warnings {
-            log::warn!("R version pin for {name}: {warning}");
-        }
+        let warnings = self.pin_warnings_to_show(db, environment, &name, build.as_ref());
 
         match result {
             Ok(libraries) => {
@@ -766,26 +753,47 @@ impl EnvironmentScheduler {
         warnings
     }
 
-    /// Return warnings not yet shown for this environment's build and pin
-    /// spec. A change to either clears its warning history.
-    fn new_pin_warnings(&mut self, environment: Environment, build: &ChosenBuild) -> Vec<String> {
-        let pinned = build.pin.as_ref().map(|pin| pin.spec.clone());
-        let fresh = || ShownWarnings {
-            r: build.r.clone(),
-            pinned: pinned.clone(),
-            warnings: HashSet::new(),
-        };
-        let shown = self.shown_warnings.entry(environment).or_insert_with(fresh);
-        if shown.r != build.r || shown.pinned != pinned {
-            *shown = fresh();
-        }
+    /// Record the pin warnings of `environment`'s run, log those its previous
+    /// run didn't produce, and return those no other environment produces.
+    ///
+    /// A warning is shown when it enters the union of the live environments'
+    /// warnings. Reruns that produce it again show nothing, and neither do
+    /// nested environments inheriting the same pin. Once no environment
+    /// produces it, for instance after a pin edit, the next run that produces
+    /// it shows it again. The key is the whole [`PinWarning`], which names the
+    /// pin file, the pin and the build used, so a change to any of them is a
+    /// new warning.
+    fn pin_warnings_to_show(
+        &mut self,
+        db: &OakDatabase,
+        environment: Environment,
+        name: &str,
+        build: Option<&ChosenBuild>,
+    ) -> Vec<String> {
+        // Environments removed while no job runs never reach `finish()`.
+        // Keeping their warnings would suppress those warnings for good.
+        self.pin_warnings
+            .retain(|environment, _| environment.is_live(db));
 
-        build
-            .warnings
-            .iter()
-            .filter(|warning| shown.warnings.insert((*warning).clone()))
-            .map(|warning| warning.to_string())
-            .collect()
+        let warnings = build.map_or(&[][..], |build| build.warnings.as_slice());
+        let previous = self.pin_warnings.remove(&environment).unwrap_or_default();
+        let mut to_show = Vec::new();
+        for warning in warnings {
+            if previous.contains(warning) {
+                continue;
+            }
+            log::warn!("R version pin for {name}: {warning}");
+            let shown = self
+                .pin_warnings
+                .values()
+                .any(|others| others.contains(warning));
+            if !shown {
+                to_show.push(warning.to_string());
+            }
+        }
+        self.pin_warnings
+            .insert(environment, warnings.iter().cloned().collect());
+        to_show
     }
 
     fn server_build(&self) -> Option<RBuild> {

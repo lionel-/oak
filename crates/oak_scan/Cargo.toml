@@ -26,7 +26,6 @@ log.workspace = true
 oak_core.workspace = true
 oak_db.workspace = true
 oak_package_metadata.workspace = true
-oak_r_versions.workspace = true
 rustc-hash.workspace = true
 salsa.workspace = true
 same-file.workspace = true

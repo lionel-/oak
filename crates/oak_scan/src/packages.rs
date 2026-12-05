@@ -17,7 +17,6 @@ use oak_db::FileRevision;
 use oak_db::PackagePlacement;
 use oak_db::RdFile;
 use oak_package_metadata::description::Description;
-use oak_r_versions::PIN_FILES;
 use stdext::result::ResultExt;
 
 use crate::cache_exclusion::CacheExclusion;
@@ -451,32 +450,33 @@ pub(crate) fn scan_workspace_scripts(
     collect_scripts(root, &package_dirs, cache)
 }
 
-/// R startup files that identify [`oak_db::Root::environment_dirs()`].
-const STARTUP_SENTINELS: [&str; 2] = [".Rprofile", ".Renviron"];
-
-/// Startup and pin files identify [`oak_db::Root::environment_dirs()`].
-/// Including pin files gives nested projects their own environment before
-/// activation creates any startup files.
-fn environment_sentinels() -> impl Iterator<Item = &'static str> {
-    STARTUP_SENTINELS.iter().chain(PIN_FILES).copied()
-}
+/// File names used to identify [`oak_db::Root::environment_dirs()`].
+///
+/// Pin files such as `renv.lock` are not sentinels. Without a startup file
+/// that activates the project, R started in a lock-only directory sees only
+/// the default libraries, so the directory stays in its enclosing environment.
+const ENVIRONMENT_SENTINELS: [&str; 2] = [".Rprofile", ".Renviron"];
 
 /// Compares ignoring ASCII case. On a case-insensitive volume,
 /// [`is_environment_dir()`] finds `.rprofile` through its `.Rprofile` probe, so
 /// an event for `.rprofile` must count as a sentinel event too. On a
 /// case-sensitive volume this only costs an unneeded rescan.
 pub fn is_environment_sentinel(file_name: &str) -> bool {
-    environment_sentinels().any(|sentinel| sentinel.eq_ignore_ascii_case(file_name))
+    ENVIRONMENT_SENTINELS
+        .iter()
+        .any(|sentinel| sentinel.eq_ignore_ascii_case(file_name))
 }
 
 pub(crate) fn is_environment_dir(dir: &Path) -> bool {
-    environment_sentinels().any(|sentinel| dir.join(sentinel).is_file())
+    ENVIRONMENT_SENTINELS
+        .iter()
+        .any(|sentinel| dir.join(sentinel).is_file())
 }
 
 /// Find environment directories without traversing hidden or ignored directories.
 ///
-/// Probe visited directories for sentinels because the walker excludes the
-/// hidden `.Rprofile` and `.Renviron`. Disabling that filter would also traverse
+/// Probe visited directories for `.Rprofile` and `.Renviron` because the walker
+/// excludes these hidden files. Disabling that filter would also traverse
 /// `.git/` and other hidden directories.
 pub(crate) fn scan_workspace_environment_dirs(
     root: &Path,

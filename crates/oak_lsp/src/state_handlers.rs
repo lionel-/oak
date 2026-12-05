@@ -228,8 +228,9 @@ pub(crate) async fn handle_initialized(
 
     // The contents of editor-owned R files come from `textDocument/did*`. Their
     // disk events still register files that exist on disk, but never remove
-    // them while open. `DESCRIPTION`, `NAMESPACE` and environment sentinels,
-    // including pin files, trigger rescans even when open in the editor.
+    // them while open. `DESCRIPTION`, `NAMESPACE` and environment sentinels
+    // trigger rescans even when open in the editor. Refresh paths and pin files
+    // only rerun environment resolution.
     let mut watchers = vec![
         FileSystemWatcher {
             glob_pattern: GlobPattern::String("**/*.{R,r}".to_string()),

@@ -17,8 +17,9 @@ const RV_MANIFEST: &str = "rproject.toml";
 const RENV_LOCK: &str = "renv.lock";
 
 /// Files that can pin a project's R version, relative to the project
-/// directory. A change to one can change the pin of every environment at or
-/// below its directory, see [`find_pin()`].
+/// directory. A pin file doesn't make its directory an environment, but a
+/// change to one can change the pin of every environment at or below its
+/// directory, see [`find_pin()`].
 pub const PIN_FILES: &[&str] = &[RIG_LOCK, RIG_MANIFEST, RV_LOCK, RV_MANIFEST, RENV_LOCK];
 
 /// Tool precedence within one directory, from highest to lowest.
