@@ -610,6 +610,7 @@ impl<H: Handlers> LspSession<H> {
             },
             AuxiliaryEvent::ReportBackgroundPanic => self.background_panics += 1,
             AuxiliaryEvent::Log(_level, _message) => {},
+            AuxiliaryEvent::ShowMessage(_typ, _message) => {},
             AuxiliaryEvent::Shutdown => {},
             #[cfg(feature = "testing")]
             AuxiliaryEvent::TestPanic => {},

@@ -41,7 +41,8 @@ pub struct Root {
     /// `Workspace`, installed packages for `Library`).
     #[returns(ref)]
     pub packages: Vec<Package>,
-    /// Directories containing `.Rprofile` (renv, rv) or `.Renviron` (rig).
+    /// Directories containing `.Rprofile` (renv, rv), `.Renviron` (rig), or
+    /// a file pinning the project's R version (rig, rv, renv).
     /// Relative `source()` paths anchor at the nearest enclosing entry,
     /// assuming a session started there to load that environment.
     ///

@@ -14,6 +14,7 @@ use aether_path::FilePath;
 use anyhow::anyhow;
 use oak_db::Db;
 use oak_db::File;
+use oak_r_versions::PIN_FILES;
 use oak_scan::DbScan;
 use oak_scan::RD_WATCHER_GLOBS;
 use stdext::result::ResultExt;
@@ -227,8 +228,8 @@ pub(crate) async fn handle_initialized(
 
     // The contents of editor-owned R files come from `textDocument/did*`. Their
     // disk events still register files that exist on disk, but never remove
-    // them while open. `DESCRIPTION`, `NAMESPACE` and environment sentinels
-    // trigger rescans even when open in the editor.
+    // them while open. `DESCRIPTION`, `NAMESPACE` and environment sentinels,
+    // including pin files, trigger rescans even when open in the editor.
     let mut watchers = vec![
         FileSystemWatcher {
             glob_pattern: GlobPattern::String("**/*.{R,r}".to_string()),
@@ -246,6 +247,7 @@ pub(crate) async fn handle_initialized(
     watchers.extend(
         ENVIRONMENT_REFRESH_PATHS
             .iter()
+            .chain(PIN_FILES)
             .map(|path| FileSystemWatcher {
                 glob_pattern: GlobPattern::String(format!("**/{path}")),
                 kind: None,

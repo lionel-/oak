@@ -534,8 +534,8 @@ impl ScanScheduler {
     /// spelling. A symlink or a case rename would change the next scan's
     /// listing even if the sentinel still resolves (see [`is_walkable_dir()`]).
     ///
-    /// Only the existence of `.Rprofile` and `.Renviron` affects scans, so
-    /// edits to them are skipped. `DESCRIPTION` always rescans because its
+    /// Only the existence of sentinels affects scans, so edits to them are
+    /// skipped. `DESCRIPTION` always rescans because its
     /// `Package:` field matters. The check counts every sentinel in the
     /// directory, so deleting `.Rprofile` next to a `.Renviron` is skipped too.
     ///

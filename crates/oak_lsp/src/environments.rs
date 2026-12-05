@@ -18,13 +18,21 @@
 //! [`EnvironmentScheduler::finish()`] for a main-loop database write.
 //!
 //! [`LspState::environment_pool`]: crate::main_loop::LspState::environment_pool
+//!
+//! Each workspace environment runs the R build its project pins (rig, rv or
+//! renv), chosen by [`oak_r_versions`] from the installations on the machine.
+//! The pin is the nearest one at or above the environment's directory, up to
+//! its workspace root, so a nested environment without its own pin inherits
+//! its parent's. Unpinned environments and the default run the server's R.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use aether_path::FilePath;
@@ -39,6 +47,14 @@ use oak_db::Environment;
 use oak_db::EnvironmentFailure;
 use oak_db::EnvironmentFailureKind;
 use oak_db::OakDatabase;
+use oak_r_versions::find_pin;
+#[cfg(any(test, feature = "testing"))]
+use oak_r_versions::Installation;
+use oak_r_versions::Installations;
+use oak_r_versions::Pin;
+use oak_r_versions::PinSpec;
+use oak_r_versions::PinWarning;
+use oak_r_versions::PIN_FILES;
 use oak_scan::is_environment_sentinel;
 use oak_scan::list_libraries;
 use oak_scan::DbScan;
@@ -53,11 +69,12 @@ use crate::main_loop::CoreSender;
 pub(crate) const RESOLUTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Paths relative to an environment directory. Changes can affect R startup
-/// there, but these files do not discover new environment directories.
+/// there, but these files do not discover new environment directories. Pin
+/// files ([`PIN_FILES`]) are environment sentinels instead, see
+/// [`environment_refresh_scope()`].
 pub(crate) const ENVIRONMENT_REFRESH_PATHS: &[&str] = &[
     "renv/activate.R",
     "renv/settings.json",
-    "rproject.toml",
     "rv/scripts/activate.R",
 ];
 
@@ -250,10 +267,77 @@ impl EnvironmentResolver for FixedEnvironmentResolver {
     }
 }
 
+/// Makes the resolver that runs one R executable.
+type ResolverFactory = dyn Fn(&Path) -> Arc<dyn EnvironmentResolver> + Send + Sync;
+
+/// The R builds environments can run, shared by the scheduler and its jobs.
+struct RBuilds {
+    /// The R the host gave the server, run by unpinned environments.
+    server: PathBuf,
+
+    /// Discovered on the `oak-env` pool the first time an environment has a
+    /// pin. Unpinned workspaces never pay for discovery, and its probe of the
+    /// server's R (up to 10 s, when its home can't be derived) blocks neither
+    /// server startup nor the main loop. Installations added after discovery
+    /// are seen only after a server restart.
+    installations: OnceLock<Installations>,
+
+    make_resolver: Box<ResolverFactory>,
+}
+
+impl RBuilds {
+    /// Reads the pin files, and may run discovery, so call it only from jobs.
+    fn choose(&self, scope: Option<&PinScope>) -> ChosenBuild {
+        let pin = scope.and_then(|scope| find_pin(&scope.dir, &scope.root));
+        let Some(pin) = pin else {
+            return ChosenBuild {
+                r: self.server.clone(),
+                pin: None,
+                warnings: Vec::new(),
+            };
+        };
+
+        let installations = self
+            .installations
+            .get_or_init(|| Installations::discover(&self.server));
+        let choice = installations.choose(Some(&pin));
+        ChosenBuild {
+            r: choice.installation.executable().to_path_buf(),
+            pin: Some(pin.pin),
+            warnings: choice.warnings,
+        }
+    }
+}
+
+/// Where a workspace environment's pin is searched, see [`find_pin()`].
+#[derive(Debug)]
+struct PinScope {
+    dir: PathBuf,
+    root: PathBuf,
+}
+
+/// The R build a job ran, and the pin problems found choosing it.
+#[derive(Debug)]
+pub(crate) struct ChosenBuild {
+    r: PathBuf,
+    pin: Option<Pin>,
+    warnings: Vec<PinWarning>,
+}
+
 #[derive(Debug)]
 pub struct EnvironmentCompleted {
     pub(crate) environment: Environment,
+    /// `None` when the job ran no R.
+    pub(crate) build: Option<ChosenBuild>,
     pub(crate) result: Result<Vec<LibraryListing>, EnvironmentFailure>,
+}
+
+/// Pin warnings already shown for one environment. They are shown again
+/// only once the environment's build or pinned version changes.
+struct ShownWarnings {
+    r: PathBuf,
+    pinned: Option<PinSpec>,
+    warnings: HashSet<PinWarning>,
 }
 
 /// State of an environment's job. Environments without a job have no entry.
@@ -268,15 +352,17 @@ enum JobState {
 
 /// The work one resolution job does on the `oak-env` pool.
 enum Job {
-    /// Start R through the resolver.
+    /// Choose the R build from the environment's pin, if `pin_scope` is set,
+    /// then start that R through its resolver.
     Resolve {
-        resolver: Arc<dyn EnvironmentResolver>,
+        builds: Arc<RBuilds>,
         request: EnvironmentRequest,
+        pin_scope: Option<PinScope>,
     },
     /// List host-supplied library paths.
     List(Vec<PathBuf>),
     /// Record a failure without I/O, when the job needs R and the scheduler
-    /// has no resolver, or the environment's directory isn't a file path.
+    /// has no R, or the environment's directory isn't a file path.
     Fail(EnvironmentFailure),
 }
 
@@ -324,7 +410,8 @@ impl RExecutable {
 pub struct EnvironmentScheduler {
     /// When R is unavailable, stores the failure returned by jobs that need R.
     /// Host-supplied paths still allow the default environment to resolve.
-    resolver: Result<Arc<dyn EnvironmentResolver>, EnvironmentFailure>,
+    /// No pin makes R available.
+    builds: Result<Arc<RBuilds>, EnvironmentFailure>,
 
     /// Includes queued and running jobs, even for removed environments. Entries
     /// remain until completion so settlement waits for those jobs too.
@@ -333,6 +420,8 @@ pub struct EnvironmentScheduler {
     /// The default's library paths as the host last supplied them, in
     /// `.libPaths()` order.
     host_default_paths: Option<Vec<PathBuf>>,
+
+    shown_warnings: HashMap<Environment, ShownWarnings>,
 }
 
 impl EnvironmentScheduler {
@@ -341,10 +430,14 @@ impl EnvironmentScheduler {
     /// for [`RExecutable::NotFound`], or [`EnvironmentFailureKind::RDisabled`]
     /// for [`RExecutable::Disabled`]. Host-supplied default paths need no R.
     pub fn new(r_executable: RExecutable) -> Self {
-        let resolver = match r_executable {
-            RExecutable::Found(r) => {
-                Ok(Arc::new(RProcessResolver::new(r)) as Arc<dyn EnvironmentResolver>)
-            },
+        let builds = match r_executable {
+            RExecutable::Found(server) => Ok(Arc::new(RBuilds {
+                server,
+                installations: OnceLock::new(),
+                make_resolver: Box::new(|r: &Path| {
+                    Arc::new(RProcessResolver::new(r.to_path_buf())) as Arc<dyn EnvironmentResolver>
+                }),
+            })),
             RExecutable::NotFound => Err(EnvironmentFailure::new(
                 EnvironmentFailureKind::NoRExecutable,
                 "no R executable was found",
@@ -354,20 +447,40 @@ impl EnvironmentScheduler {
                 "R is disabled",
             )),
         };
-        Self::from_resolver(resolver)
+        Self::from_builds(builds)
     }
 
-    /// Create a scheduler with a caller-supplied environment resolver.
+    /// Create a scheduler with a caller-supplied environment resolver, used
+    /// for every environment. The only installation is a server R at `R`,
+    /// so a pin never matches and falls back to it with a warning.
     #[cfg(any(test, feature = "testing"))]
     pub fn with_resolver(resolver: Arc<dyn EnvironmentResolver>) -> Self {
-        Self::from_resolver(Ok(resolver))
+        let server = Installation::fake("R", None, true);
+        let installations = Installations::from_parts(server, Vec::new());
+        Self::with_installations(installations, move |_r: &Path| Arc::clone(&resolver))
     }
 
-    fn from_resolver(resolver: Result<Arc<dyn EnvironmentResolver>, EnvironmentFailure>) -> Self {
+    /// Create a scheduler that chooses among `installations` instead of
+    /// discovering them, and resolves through the resolver `make_resolver`
+    /// returns for the chosen executable.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_installations(
+        installations: Installations,
+        make_resolver: impl Fn(&Path) -> Arc<dyn EnvironmentResolver> + Send + Sync + 'static,
+    ) -> Self {
+        Self::from_builds(Ok(Arc::new(RBuilds {
+            server: installations.server().executable().to_path_buf(),
+            installations: OnceLock::from(installations),
+            make_resolver: Box::new(make_resolver),
+        })))
+    }
+
+    fn from_builds(builds: Result<Arc<RBuilds>, EnvironmentFailure>) -> Self {
         Self {
-            resolver,
+            builds,
             jobs: HashMap::new(),
             host_default_paths: None,
+            shown_warnings: HashMap::new(),
         }
     }
 
@@ -414,7 +527,12 @@ impl EnvironmentScheduler {
     }
 
     /// Request one run per live workspace environment with a startup file
-    /// or project activation/configuration file in the watcher batch.
+    /// or project activation/configuration file in the watcher batch, and
+    /// per live workspace environment at or below a pin file in the batch.
+    ///
+    /// A pin file can change the build of nested environments that inherit
+    /// it. Rerunning nested environments with their own pin is harmless: they
+    /// choose the same build again.
     ///
     /// Directories without a live environment must first be discovered by a
     /// workspace scan, then added through [`Self::reconcile()`].
@@ -425,11 +543,11 @@ impl EnvironmentScheduler {
         pool: &IoPool,
         core_tx: &CoreSender,
     ) {
-        let refresh_dirs: Vec<&Utf8Path> = paths
+        let scopes: Vec<RefreshScope> = paths
             .iter()
-            .filter_map(|path| environment_refresh_dir(path.as_path()?))
+            .filter_map(|path| environment_refresh_scope(path.as_path()?))
             .collect();
-        if refresh_dirs.is_empty() {
+        if scopes.is_empty() {
             return;
         }
 
@@ -443,7 +561,7 @@ impl EnvironmentScheduler {
                     .dir(db)
                     .as_ref()
                     .and_then(|dir| dir.as_path())
-                    .is_some_and(|dir| refresh_dirs.contains(&dir))
+                    .is_some_and(|dir| scopes.iter().any(|scope| scope.contains(dir)))
             })
             .collect();
         self.request(db, environments, pool, core_tx);
@@ -481,21 +599,30 @@ impl EnvironmentScheduler {
 
         let on_abort = CoreEvent::EnvironmentResolved(EnvironmentCompleted {
             environment,
+            build: None,
             result: Err(EnvironmentFailure::new(
                 EnvironmentFailureKind::Startup,
                 "the library resolution job stopped before reporting a result",
             )),
         });
         pool.submit_reporting(core_tx, on_abort, move || {
-            let result = match job {
-                Job::Resolve { resolver, request } => {
-                    resolver.resolve(&request).map_err(failure_from_error)
+            let (build, result) = match job {
+                Job::Resolve {
+                    builds,
+                    request,
+                    pin_scope,
+                } => {
+                    let build = builds.choose(pin_scope.as_ref());
+                    let resolver = (builds.make_resolver)(&build.r);
+                    let result = resolver.resolve(&request).map_err(failure_from_error);
+                    (Some(build), result)
                 },
-                Job::List(paths) => Ok(list_libraries(paths)),
-                Job::Fail(failure) => Err(failure),
+                Job::List(paths) => (None, Ok(list_libraries(paths))),
+                Job::Fail(failure) => (None, Err(failure)),
             };
             CoreEvent::EnvironmentResolved(EnvironmentCompleted {
                 environment,
+                build,
                 result,
             })
         });
@@ -519,10 +646,20 @@ impl EnvironmentScheduler {
                 },
             },
         };
-        match &self.resolver {
-            Ok(resolver) => Job::Resolve {
-                resolver: Arc::clone(resolver),
-                request,
+        match &self.builds {
+            Ok(builds) => {
+                let pin_scope = match &request {
+                    EnvironmentRequest::Directory(dir) => Some(PinScope {
+                        dir: dir.clone(),
+                        root: workspace_root_of(db, environment).unwrap_or_else(|| dir.clone()),
+                    }),
+                    EnvironmentRequest::Default => None,
+                };
+                Job::Resolve {
+                    builds: Arc::clone(builds),
+                    request,
+                    pin_scope,
+                }
             },
             Err(failure) => Job::Fail(failure.clone()),
         }
@@ -536,42 +673,59 @@ impl EnvironmentScheduler {
     /// error, preserving the libraries from its last successful run, if any.
     /// Applying either result also clears `pending`. A queued rerun applies
     /// no result, so `pending` stays set.
+    ///
+    /// Returns the pin warnings to show the user, which applying a result
+    /// logs. See [`Self::new_pin_warnings()`] for when a warning is new.
     pub(crate) fn finish(
         &mut self,
         db: &mut OakDatabase,
         completed: EnvironmentCompleted,
         pool: &IoPool,
         core_tx: &CoreSender,
-    ) {
+    ) -> Vec<String> {
         let EnvironmentCompleted {
             environment,
+            build,
             result,
         } = completed;
 
         let state = self.jobs.remove(&environment);
 
         if !environment.is_live(db) {
-            return;
+            self.shown_warnings.remove(&environment);
+            return Vec::new();
         }
 
         match state {
             Some(JobState::RunningWithRerunQueued) => {
                 self.submit(db, environment, pool, core_tx);
-                return;
+                return Vec::new();
             },
             Some(JobState::Running) => {},
             None => log::warn!("Received an untracked environment resolution, applying it"),
         }
 
         let name = environment_name(db, environment);
+        let warnings = match &build {
+            Some(build) => self.new_pin_warnings(environment, build),
+            None => Vec::new(),
+        };
+        for warning in &warnings {
+            log::warn!("R version pin for {name}: {warning}");
+        }
+
         match result {
             Ok(libraries) => {
                 let paths: Vec<String> = libraries
                     .iter()
                     .map(|library| library.path.display().to_string())
                     .collect();
+                let with_r = match &build {
+                    Some(build) => format!(" with R at {}", build.r.display()),
+                    None => String::new(),
+                };
                 crate::log_info!(
-                    "Resolved R libraries for {name}: {paths}",
+                    "Resolved R libraries for {name}{with_r}: {paths}",
                     paths = paths.join(", ")
                 );
                 db.resolve_environment(environment, libraries);
@@ -584,6 +738,31 @@ impl EnvironmentScheduler {
                 db.record_environment_failure(environment, failure);
             },
         }
+
+        warnings
+    }
+
+    /// The warnings of `build` not yet shown for `environment` with the same
+    /// R build and pinned version. A change of either forgets what was shown,
+    /// so the next warning for the environment is shown again.
+    fn new_pin_warnings(&mut self, environment: Environment, build: &ChosenBuild) -> Vec<String> {
+        let pinned = build.pin.as_ref().map(|pin| pin.spec.clone());
+        let fresh = || ShownWarnings {
+            r: build.r.clone(),
+            pinned: pinned.clone(),
+            warnings: HashSet::new(),
+        };
+        let shown = self.shown_warnings.entry(environment).or_insert_with(fresh);
+        if shown.r != build.r || shown.pinned != pinned {
+            *shown = fresh();
+        }
+
+        build
+            .warnings
+            .iter()
+            .filter(|warning| shown.warnings.insert((*warning).clone()))
+            .map(|warning| warning.to_string())
+            .collect()
     }
 
     /// Resolution jobs are tracked outside the analysis pool counters, so
@@ -594,19 +773,58 @@ impl EnvironmentScheduler {
     }
 }
 
-fn environment_refresh_dir(path: &Utf8Path) -> Option<&Utf8Path> {
-    if path.file_name().is_some_and(is_environment_sentinel) {
-        return path.parent();
+/// The environments a changed file can affect.
+enum RefreshScope<'a> {
+    /// The environment in this directory, whose R startup reads the file.
+    Dir(&'a Utf8Path),
+    /// Environments at or below this directory, whose pin the file can be.
+    Tree(&'a Utf8Path),
+}
+
+impl RefreshScope<'_> {
+    fn contains(&self, dir: &Utf8Path) -> bool {
+        match self {
+            RefreshScope::Dir(scope) => dir == *scope,
+            RefreshScope::Tree(scope) => dir.starts_with(scope),
+        }
     }
-    ENVIRONMENT_REFRESH_PATHS.iter().find_map(|relative| {
-        relative.rsplit('/').try_fold(path, |path, component| {
-            if path.file_name()?.eq_ignore_ascii_case(component) {
-                path.parent()
-            } else {
-                None
-            }
+}
+
+fn environment_refresh_scope(path: &Utf8Path) -> Option<RefreshScope<'_>> {
+    let file_name = path.file_name()?;
+    if PIN_FILES
+        .iter()
+        .any(|pin_file| pin_file.eq_ignore_ascii_case(file_name))
+    {
+        return path.parent().map(RefreshScope::Tree);
+    }
+    if is_environment_sentinel(file_name) {
+        return path.parent().map(RefreshScope::Dir);
+    }
+    ENVIRONMENT_REFRESH_PATHS
+        .iter()
+        .find_map(|relative| {
+            relative.rsplit('/').try_fold(path, |path, component| {
+                if path.file_name()?.eq_ignore_ascii_case(component) {
+                    path.parent()
+                } else {
+                    None
+                }
+            })
         })
-    })
+        .map(RefreshScope::Dir)
+}
+
+/// The workspace root whose environment directories first list
+/// `environment`'s directory, matching how environments are reconciled.
+fn workspace_root_of(db: &OakDatabase, environment: Environment) -> Option<PathBuf> {
+    let dir = environment.dir(db).as_ref()?;
+    db.workspace_roots()
+        .roots(db)
+        .iter()
+        .find(|root| root.path(db) == dir || root.environment_dirs(db).contains(dir))
+        .and_then(|root| root.path(db).as_path())
+        .map(|root| root.as_std_path().to_path_buf())
 }
 
 /// Inspect the error chain so resolver context does not hide `TimeoutError`.

@@ -260,6 +260,7 @@ impl EventSender<CoreEvent> for CoreSender {
 #[derive(Debug)]
 pub enum AuxiliaryEvent {
     Log(lsp_types::MessageType, String),
+    ShowMessage(lsp_types::MessageType, String),
     PublishDiagnostics(DiagnosticsPublication),
     ReportBackgroundPanic,
     Shutdown,
@@ -308,8 +309,8 @@ pub struct GlobalState<H: Handlers> {
     events_rx: TokioUnboundedReceiver<Event<H>>,
     core_tx: CoreSender,
 
-    /// Sends this session's diagnostics to its own auxiliary loop, and so to
-    /// its own client. A session still tearing down after a reconnect keeps
+    /// Sends this session's diagnostics, and the messages it shows, to its
+    /// own auxiliary loop, and so to its own client. A session still tearing down after a reconnect keeps
     /// publishing here rather than through the process-global sender, which
     /// by then belongs to the next session.
     diagnostics_publisher: DiagnosticsPublisher,
@@ -513,6 +514,7 @@ impl LspState {
 /// - Log messages.
 /// - Diagnostics publication.
 /// - Background task panic reports.
+/// - Messages shown to the user, such as R version pin warnings.
 struct AuxiliaryState {
     client: Client,
     background_guidance: &'static str,
@@ -531,7 +533,10 @@ impl<H: Handlers> GlobalState<H> {
     /// * `client`: The tower-lsp client shared with the tower-lsp backend
     ///   and auxiliary loop.
     /// * `r_executable` selects the R executable for source fetching, sidecar
-    ///   jobs and library resolution, as described in [`RExecutable`].
+    ///   jobs and library resolution, as described in [`RExecutable`]. When
+    ///   it is found, environments whose project pins an R version resolve
+    ///   their libraries with a matching installation instead, see
+    ///   [`EnvironmentScheduler`].
     pub(crate) fn new(handlers: H, client: Client, r_executable: RExecutable) -> Self {
         let source_handler = r_executable.path().and_then(source_handler);
         let sidecar_handler = r_executable.path().and_then(sidecar_handler);
@@ -609,6 +614,16 @@ impl<H: Handlers> GlobalState<H> {
         let auxiliary_rx = self.auxiliary_rx.take()?;
         register_auxiliary_tx(self.diagnostics_publisher.tx.clone());
         Some(auxiliary_rx)
+    }
+
+    /// Show `message` through this session's auxiliary loop, so the main loop
+    /// doesn't wait on the client. Warns and drops the message if that loop
+    /// has stopped.
+    fn show_message(&self, typ: MessageType, message: String) {
+        let event = AuxiliaryEvent::ShowMessage(typ, message);
+        if let Err(err) = self.diagnostics_publisher.tx.send(event) {
+            log::warn!("LSP is shut down, can't show a message:\n{err:?}");
+        }
     }
 
     /// Get `Event` transmission channel
@@ -1119,12 +1134,15 @@ impl<H: Handlers> GlobalState<H> {
 
             CoreEvent::EnvironmentResolved(completed) => {
                 crate::log_info!("Received `EnvironmentResolved`");
-                self.lsp_state.environment_scheduler.finish(
+                let warnings = self.lsp_state.environment_scheduler.finish(
                     self.world.db_mut(),
                     completed,
                     &self.lsp_state.environment_pool,
                     &self.core_tx,
                 );
+                for warning in warnings {
+                    self.show_message(MessageType::WARNING, warning);
+                }
             },
 
             CoreEvent::DiagnosticsReady(DiagnosticsReady {
@@ -1872,6 +1890,9 @@ impl AuxiliaryState {
     ) -> ControlFlow<()> {
         match next_auxiliary_event(auxiliary_event_rx).await {
             AuxiliaryEvent::Log(level, message) => self.log(level, message).await,
+            AuxiliaryEvent::ShowMessage(typ, message) => {
+                self.client.show_message(typ, message).await
+            },
             AuxiliaryEvent::PublishDiagnostics(publication) => {
                 self.publish_diagnostics(publication).await
             },

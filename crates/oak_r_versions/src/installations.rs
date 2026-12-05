@@ -67,8 +67,10 @@ impl Installation {
         self.runnable
     }
 
-    #[cfg(test)]
-    pub(crate) fn fake(executable: &str, version: Option<RVersion>, server: bool) -> Self {
+    /// An installation that discovery didn't inspect, for tests that inject
+    /// an installation list.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fake(executable: &str, version: Option<RVersion>, server: bool) -> Self {
         Self {
             executable: PathBuf::from(executable),
             home: None,
@@ -140,8 +142,9 @@ impl Installations {
         Self { server, others }
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_parts(server: Installation, others: Vec<Installation>) -> Self {
+    /// `server` must be the server's R, see [`Installation::fake()`].
+    #[cfg(any(test, feature = "testing"))]
+    pub fn from_parts(server: Installation, others: Vec<Installation>) -> Self {
         Self { server, others }
     }
 

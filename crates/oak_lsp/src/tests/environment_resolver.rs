@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -14,9 +15,13 @@ use crate::environments::EnvironmentResolver;
 /// A test [`EnvironmentResolver`] that serves canned behavior per environment
 /// directory and records every call. Behaviors can be replaced between runs,
 /// so a test can model a `.Rprofile` edit that changes the libraries.
+///
+/// [`Self::for_build()`] gives the resolver of one R build, which also
+/// records the build each request ran.
 pub struct TestEnvironmentResolver {
     behavior: Mutex<HashMap<EnvironmentRequest, TestBehavior>>,
     calls: Mutex<Vec<EnvironmentRequest>>,
+    builds: Mutex<Vec<(EnvironmentRequest, PathBuf)>>,
 }
 
 #[derive(Clone)]
@@ -37,7 +42,22 @@ impl TestEnvironmentResolver {
         Self {
             behavior: Mutex::new(behavior.into_iter().collect()),
             calls: Mutex::new(Vec::new()),
+            builds: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The resolver for the R executable `r`, sharing this one's behavior.
+    pub fn for_build(self: &Arc<Self>, r: &Path) -> Arc<dyn EnvironmentResolver> {
+        Arc::new(BuildResolver {
+            r: r.to_path_buf(),
+            inner: Arc::clone(self),
+        })
+    }
+
+    /// Each request run through a [`Self::for_build()`] resolver, with its R
+    /// executable, in call order.
+    pub fn builds(&self) -> Vec<(EnvironmentRequest, PathBuf)> {
+        self.builds.lock().unwrap().clone()
     }
 
     /// Replace the behavior for `request`, taking effect on its next run.
@@ -80,5 +100,21 @@ impl EnvironmentResolver for TestEnvironmentResolver {
             },
             None => panic!("Unknown test environment {request:?}"),
         }
+    }
+}
+
+struct BuildResolver {
+    r: PathBuf,
+    inner: Arc<TestEnvironmentResolver>,
+}
+
+impl EnvironmentResolver for BuildResolver {
+    fn resolve(&self, request: &EnvironmentRequest) -> anyhow::Result<Vec<LibraryListing>> {
+        self.inner
+            .builds
+            .lock()
+            .unwrap()
+            .push((request.clone(), self.r.clone()));
+        self.inner.resolve(request)
     }
 }

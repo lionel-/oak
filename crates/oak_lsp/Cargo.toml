@@ -11,7 +11,12 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-testing = ["legacy_ide/testing", "oak_package_metadata/testing", "stdext/testing"]
+testing = [
+    "legacy_ide/testing",
+    "oak_package_metadata/testing",
+    "oak_r_versions/testing",
+    "stdext/testing",
+]
 
 [lints]
 workspace = true
@@ -35,6 +40,7 @@ oak_cache.workspace = true
 oak_db.workspace = true
 oak_ide.workspace = true
 oak_package_metadata.workspace = true
+oak_r_versions.workspace = true
 oak_scan.workspace = true
 oak_sidecar.workspace = true
 oak_source.workspace = true
@@ -62,6 +68,7 @@ biome_rowan.workspace = true
 criterion.workspace = true
 oak_core.workspace = true
 oak_package_metadata = { workspace = true, features = ["testing"] }
+oak_r_versions = { workspace = true, features = ["testing"] }
 oak_semantic.workspace = true
 stdext = { workspace = true, features = ["testing"] }
 walkdir.workspace = true

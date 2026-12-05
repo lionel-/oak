@@ -11,6 +11,9 @@ edition = "2021"
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+testing = []
+
 [lints]
 workspace = true
 

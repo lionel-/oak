@@ -16,6 +16,9 @@ use oak_db::Environment;
 use oak_db::EnvironmentFailureKind;
 use oak_db::EnvironmentStatus;
 use oak_db::SourceDb;
+use oak_r_versions::Installation;
+use oak_r_versions::Installations;
+use oak_r_versions::RVersion;
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -30,6 +33,7 @@ use tower_lsp_server::ls_types::FileChangeType;
 use tower_lsp_server::ls_types::FileEvent;
 use tower_lsp_server::ls_types::GlobPattern;
 use tower_lsp_server::ls_types::InitializeParams;
+use tower_lsp_server::ls_types::MessageType;
 use tower_lsp_server::ls_types::OneOf;
 use tower_lsp_server::ls_types::Position;
 use tower_lsp_server::ls_types::RegistrationParams;
@@ -1238,6 +1242,250 @@ fn test_r_process_resolver_reports_missing_directory() {
     );
 }
 
+/// A workspace whose `renv.lock` pins an installed version resolves with that
+/// installation, while the default keeps the server's R. Nothing is shown.
+#[tokio::test]
+async fn test_pinned_environment_resolves_with_matching_build() {
+    let _aux = init_aux_for_test();
+    let workspace = tempfile::tempdir().unwrap();
+    write_renv_lock(workspace.path(), "4.5.2");
+    let resolver = Arc::new(TestEnvironmentResolver::new([
+        (EnvironmentRequest::Default, TestBehavior::Success(vec![])),
+        (directory(workspace.path()), TestBehavior::Success(vec![])),
+    ]));
+    let mut state = pinned_global_state(&resolver);
+    let mut aux_rx = state.install_auxiliary().unwrap();
+
+    let (event, _response_rx) = initialize(workspace.path());
+    state.handle_event_to_quiescence(event).await;
+
+    assert_eq!(resolver.builds(), vec![
+        (EnvironmentRequest::Default, PathBuf::from(SERVER_R)),
+        (directory(workspace.path()), PathBuf::from(R_4_5)),
+    ]);
+    assert_eq!(shown_warnings(&mut aux_rx), Vec::<String>::new());
+}
+
+/// A pin no installation matches falls back to the server's R with one
+/// warning. Rerunning with the same outcome shows nothing, and changing the
+/// pinned version shows a new warning.
+#[tokio::test]
+async fn test_unmatched_pin_warns_once_per_build_and_pinned_version() {
+    let _aux = init_aux_for_test();
+    let workspace = tempfile::tempdir().unwrap();
+    let lock = workspace.path().join("renv.lock");
+    write_renv_lock(workspace.path(), "4.2.0");
+    let resolver = Arc::new(TestEnvironmentResolver::new([
+        (EnvironmentRequest::Default, TestBehavior::Success(vec![])),
+        (directory(workspace.path()), TestBehavior::Success(vec![])),
+    ]));
+    let mut state = pinned_global_state(&resolver);
+    let mut aux_rx = state.install_auxiliary().unwrap();
+
+    let (event, _response_rx) = initialize(workspace.path());
+    state.handle_event_to_quiescence(event).await;
+    assert_eq!(shown_warnings(&mut aux_rx), vec![unmatched_warning(
+        "4.2.0", &lock
+    )]);
+
+    state
+        .handle_event_to_quiescence(sentinel_changed(&[&lock]))
+        .await;
+    assert_eq!(shown_warnings(&mut aux_rx), Vec::<String>::new());
+
+    write_renv_lock(workspace.path(), "4.1.0");
+    state
+        .handle_event_to_quiescence(sentinel_changed(&[&lock]))
+        .await;
+    assert_eq!(shown_warnings(&mut aux_rx), vec![unmatched_warning(
+        "4.1.0", &lock
+    )]);
+
+    assert_eq!(resolver.builds(), vec![
+        (EnvironmentRequest::Default, PathBuf::from(SERVER_R)),
+        (directory(workspace.path()), PathBuf::from(SERVER_R)),
+        (directory(workspace.path()), PathBuf::from(SERVER_R)),
+        (directory(workspace.path()), PathBuf::from(SERVER_R)),
+    ]);
+    let root = workspace_environment(&state, workspace.path());
+    assert_eq!(failure_message(&state, root), None);
+}
+
+/// Pins from several tools that disagree warn once, naming the pin used.
+#[tokio::test]
+async fn test_disagreeing_pins_warn_and_use_higher_ranked_tool() {
+    let _aux = init_aux_for_test();
+    let workspace = tempfile::tempdir().unwrap();
+    let manifest = workspace.path().join("rproject.toml");
+    write_renv_lock(workspace.path(), "4.5.2");
+    fs::write(&manifest, "[project]\nr_version = \"4.3\"\n").unwrap();
+    let resolver = Arc::new(TestEnvironmentResolver::new([
+        (EnvironmentRequest::Default, TestBehavior::Success(vec![])),
+        (directory(workspace.path()), TestBehavior::Success(vec![])),
+    ]));
+    let mut state = pinned_global_state(&resolver);
+    let mut aux_rx = state.install_auxiliary().unwrap();
+
+    let (event, _response_rx) = initialize(workspace.path());
+    state.handle_event_to_quiescence(event).await;
+    state
+        .handle_event_to_quiescence(sentinel_changed(&[&manifest]))
+        .await;
+
+    assert_eq!(shown_warnings(&mut aux_rx), vec![format!(
+        "R version pins disagree: rv pins 4.3 in `{manifest}`, but renv pins 4.5.2 in \
+         `{lock}`. Using the rv pin.",
+        manifest = manifest.display(),
+        lock = workspace.path().join("renv.lock").display(),
+    )]);
+    assert_eq!(resolver.builds(), vec![
+        (EnvironmentRequest::Default, PathBuf::from(SERVER_R)),
+        (directory(workspace.path()), PathBuf::from(R_4_3)),
+        (directory(workspace.path()), PathBuf::from(R_4_3)),
+    ]);
+}
+
+/// A nested environment without a pin inherits its parent's, while a nested
+/// project with its own pin overrides it. A directory whose only marker is a
+/// pin file is an environment.
+#[tokio::test]
+async fn test_nested_environments_inherit_or_override_pin() {
+    let _aux = init_aux_for_test();
+    let workspace = tempfile::tempdir().unwrap();
+    let inherit = workspace.path().join("inherit");
+    let own = workspace.path().join("own");
+    fs::create_dir(&inherit).unwrap();
+    fs::create_dir(&own).unwrap();
+    write_renv_lock(workspace.path(), "4.5.2");
+    fs::write(inherit.join(".Rprofile"), "").unwrap();
+    fs::write(
+        own.join("rproject.toml"),
+        "[project]\nr_version = \"4.3\"\n",
+    )
+    .unwrap();
+    let resolver = Arc::new(TestEnvironmentResolver::new([
+        (EnvironmentRequest::Default, TestBehavior::Success(vec![])),
+        (directory(workspace.path()), TestBehavior::Success(vec![])),
+        (directory(&inherit), TestBehavior::Success(vec![])),
+        (directory(&own), TestBehavior::Success(vec![])),
+    ]));
+    let mut state = pinned_global_state(&resolver);
+
+    let (event, _response_rx) = initialize(workspace.path());
+    state.handle_event_to_quiescence(event).await;
+
+    assert_eq!(resolver.builds(), vec![
+        (EnvironmentRequest::Default, PathBuf::from(SERVER_R)),
+        (directory(workspace.path()), PathBuf::from(R_4_5)),
+        (directory(&inherit), PathBuf::from(R_4_5)),
+        (directory(&own), PathBuf::from(R_4_3)),
+    ]);
+}
+
+/// Editing a pin reruns its environment and the nested environments that
+/// inherit it, each with the newly chosen build.
+#[tokio::test]
+async fn test_pin_edit_reruns_environments_that_inherit_it() {
+    let _aux = init_aux_for_test();
+    let workspace = tempfile::tempdir().unwrap();
+    let sub = workspace.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    write_renv_lock(workspace.path(), "4.5.2");
+    fs::write(sub.join(".Rprofile"), "").unwrap();
+    let resolver = Arc::new(TestEnvironmentResolver::new([
+        (EnvironmentRequest::Default, TestBehavior::Success(vec![])),
+        (directory(workspace.path()), TestBehavior::Success(vec![])),
+        (directory(&sub), TestBehavior::Success(vec![])),
+    ]));
+    let mut state = pinned_global_state(&resolver);
+
+    let (event, _response_rx) = initialize(workspace.path());
+    state.handle_event_to_quiescence(event).await;
+
+    write_renv_lock(workspace.path(), "4.3.3");
+    state
+        .handle_event_to_quiescence(sentinel_changed(&[&workspace.path().join("renv.lock")]))
+        .await;
+
+    assert_eq!(resolver.builds(), vec![
+        (EnvironmentRequest::Default, PathBuf::from(SERVER_R)),
+        (directory(workspace.path()), PathBuf::from(R_4_5)),
+        (directory(&sub), PathBuf::from(R_4_5)),
+        (directory(workspace.path()), PathBuf::from(R_4_3)),
+        (directory(&sub), PathBuf::from(R_4_3)),
+    ]);
+}
+
+/// A nested directory holding only a lock file is discovered at startup, and
+/// one whose lock file is created later is discovered from the watcher event.
+/// Both resolve with their pinned build.
+#[tokio::test]
+async fn test_lock_only_directories_are_environments() {
+    let _aux = init_aux_for_test();
+    let workspace = tempfile::tempdir().unwrap();
+    let locked = workspace.path().join("locked");
+    let fresh = workspace.path().join("fresh");
+    fs::create_dir(&locked).unwrap();
+    fs::create_dir(&fresh).unwrap();
+    write_renv_lock(&locked, "4.3.3");
+    let resolver = Arc::new(TestEnvironmentResolver::new([
+        (EnvironmentRequest::Default, TestBehavior::Success(vec![])),
+        (directory(workspace.path()), TestBehavior::Success(vec![])),
+        (directory(&locked), TestBehavior::Success(vec![])),
+        (directory(&fresh), TestBehavior::Success(vec![])),
+    ]));
+    let mut state = pinned_global_state(&resolver);
+
+    let (event, _response_rx) = initialize(workspace.path());
+    state.handle_event_to_quiescence(event).await;
+    assert_eq!(workspace_environment_dirs(&state), vec![
+        workspace.path().to_path_buf(),
+        locked.clone()
+    ]);
+
+    write_renv_lock(&fresh, "4.5.2");
+    state
+        .handle_event_to_quiescence(sentinel_changed(&[&fresh.join("renv.lock")]))
+        .await;
+
+    assert_eq!(workspace_environment_dirs(&state), vec![
+        workspace.path().to_path_buf(),
+        fresh.clone(),
+        locked.clone()
+    ]);
+    assert_eq!(resolver.builds(), vec![
+        (EnvironmentRequest::Default, PathBuf::from(SERVER_R)),
+        (directory(workspace.path()), PathBuf::from(SERVER_R)),
+        (directory(&locked), PathBuf::from(R_4_3)),
+        (directory(&fresh), PathBuf::from(R_4_5)),
+    ]);
+}
+
+/// With R disabled, a pin doesn't turn it back on: every environment fails
+/// with `RDisabled` and nothing is shown.
+#[tokio::test]
+async fn test_disabled_r_ignores_pins() {
+    let _aux = init_aux_for_test();
+    let workspace = tempfile::tempdir().unwrap();
+    write_renv_lock(workspace.path(), "4.5.2");
+    let mut state = GlobalState::new(TestHandlers, test_client(), RExecutable::Disabled);
+    let mut aux_rx = state.install_auxiliary().unwrap();
+
+    let (event, _response_rx) = initialize(workspace.path());
+    state.handle_event_to_quiescence(event).await;
+
+    let default = state.world().db().default_environment();
+    let root = workspace_environment(&state, workspace.path());
+    for environment in [default, root] {
+        assert_eq!(resolved_paths(&state, environment), None);
+        assert_eq!(
+            failure_kind(&state, environment),
+            Some(EnvironmentFailureKind::RDisabled)
+        );
+    }
+    assert_eq!(shown_warnings(&mut aux_rx), Vec::<String>::new());
+}
+
 /// Make the R subprocesses started by [`RProcessResolver`] read only the
 /// fixture's user startup files, whatever the machine or CI configures.
 ///
@@ -1378,6 +1626,56 @@ fn lsp_state(resolver: Option<Arc<TestEnvironmentResolver>>) -> LspState {
         None => EnvironmentScheduler::new(RExecutable::NotFound),
     };
     LspState::new().with_environment_scheduler(scheduler)
+}
+
+const SERVER_R: &str = "/r/server/bin/R";
+const R_4_5: &str = "/r/4.5.2/bin/R";
+const R_4_3: &str = "/r/4.3.3/bin/R";
+
+/// The server's R is 4.4.1, with 4.5.2 and 4.3.3 also installed.
+fn pinned_global_state(resolver: &Arc<TestEnvironmentResolver>) -> GlobalState<TestHandlers> {
+    let installations = Installations::from_parts(
+        Installation::fake(SERVER_R, Some(RVersion::new(4, 4, 1)), true),
+        vec![
+            Installation::fake(R_4_5, Some(RVersion::new(4, 5, 2)), false),
+            Installation::fake(R_4_3, Some(RVersion::new(4, 3, 3)), false),
+        ],
+    );
+    let resolver = Arc::clone(resolver);
+    let scheduler = EnvironmentScheduler::with_installations(installations, move |r: &Path| {
+        resolver.for_build(r)
+    });
+    GlobalState::from_parts(
+        TestHandlers,
+        test_client(),
+        WorldState::new(unresolved_database()),
+        LspState::new().with_environment_scheduler(scheduler),
+    )
+}
+
+fn write_renv_lock(dir: &Path, version: &str) {
+    let lock = format!(r#"{{"R": {{"Version": "{version}"}}}}"#);
+    fs::write(dir.join("renv.lock"), lock).unwrap();
+}
+
+fn unmatched_warning(version: &str, lock: &Path) -> String {
+    format!(
+        "No installed R matches version {version} pinned by renv in `{lock}`. \
+         Using R 4.4.1 at `{SERVER_R}` instead.",
+        lock = lock.display()
+    )
+}
+
+/// Drain the warnings shown with `window/showMessage` so far.
+fn shown_warnings(aux_rx: &mut UnboundedReceiver<AuxiliaryEvent>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    while let Ok(event) = aux_rx.try_recv() {
+        if let AuxiliaryEvent::ShowMessage(typ, message) = event {
+            assert_eq!(typ, MessageType::WARNING);
+            warnings.push(message);
+        }
+    }
+    warnings
 }
 
 /// Empty directories suffice because these tests check library paths, not
