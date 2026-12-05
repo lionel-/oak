@@ -1314,6 +1314,37 @@ async fn test_unmatched_pin_warns_once_per_build_and_pinned_version() {
     assert_eq!(failure_message(&state, root), None);
 }
 
+/// Expects one warning that the console's R doesn't match the project's pin
+/// when a session host supplies default library paths and the pin picks
+/// another build.
+#[ignore = "open: the core can't tell which environment a session runs in; see the r-versions plan"]
+#[tokio::test]
+async fn test_session_r_not_matching_pin_warns_once() {
+    let _aux = init_aux_for_test();
+    let workspace = tempfile::tempdir().unwrap();
+    let [lib, _, _] = libraries();
+    write_renv_lock(workspace.path(), "4.5.2");
+    let resolver = Arc::new(TestEnvironmentResolver::new([
+        (EnvironmentRequest::Default, TestBehavior::Success(vec![])),
+        (directory(workspace.path()), TestBehavior::Success(vec![])),
+    ]));
+    let mut state = pinned_global_state(&resolver);
+    let mut aux_rx = state.install_auxiliary().unwrap();
+
+    let (event, _response_rx) = initialize(workspace.path());
+    state.handle_event_to_quiescence(event).await;
+    state
+        .handle_event_to_quiescence(default_library_paths(&[&lib]))
+        .await;
+
+    let warnings = shown_warnings(&mut aux_rx);
+    let mismatches: Vec<_> = warnings
+        .iter()
+        .filter(|warning| warning.contains("console") || warning.contains("session"))
+        .collect();
+    assert_eq!(mismatches.len(), 1, "warnings: {warnings:?}");
+}
+
 /// Pins from several tools that disagree warn once, naming the pin used.
 #[tokio::test]
 async fn test_disagreeing_pins_warn_and_use_higher_ranked_tool() {
