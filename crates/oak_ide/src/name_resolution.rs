@@ -34,7 +34,8 @@ pub(crate) struct NameResolution<'db> {
 /// Resolve the name expression spanning `expression` in `file`, such as `f`
 /// or `pkg::f`, for both signature help and documentation lookup. Bare names
 /// are treated as callees because hover and signature help only look them up
-/// in calls.
+/// in calls and at the names of function definitions, where the definition
+/// resolves to itself.
 ///
 /// For a qualified name, find the package in [`File::environment()`],
 /// then use [`Package::resolve()`] and follow

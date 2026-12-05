@@ -85,11 +85,14 @@ pub struct StaticHover {
     pub documentation: DocumentationLookup,
 }
 
-/// Recognizes a namespace-qualified name or a call's callee at or beside
-/// `offset`.
+/// Recognizes a namespace-qualified name, a call's callee, or the name bound
+/// by a function definition, at or beside `offset`. A definition's name, `f`
+/// in `f <- function(x) x`, resolves to that definition, so a package
+/// function gets its package's help and a script or function-local one gets
+/// its signature.
 ///
-/// Returns `None` for bare identifiers outside calls, incomplete names such
-/// as `utils::`, and offsets past the end of the file.
+/// Returns `None` for other bare identifiers outside calls, incomplete names
+/// such as `utils::`, and offsets past the end of the file.
 pub fn static_hover(db: &dyn Db, file: File, offset: TextSize) -> Option<StaticHover> {
     let root = syntax_tree_containing(db, file, offset)?;
     let token = hovered_token(&root, offset)?;
@@ -105,7 +108,8 @@ pub fn static_hover(db: &dyn Db, file: File, offset: TextSize) -> Option<StaticH
     let expression = AnyRExpression::cast(node)?;
 
     if !is_call_function(&expression) &&
-        !matches!(expression, AnyRExpression::RNamespaceExpression(_))
+        !matches!(expression, AnyRExpression::RNamespaceExpression(_)) &&
+        !is_function_definition_name(db, file, &expression)
     {
         return None;
     }
@@ -169,7 +173,7 @@ pub(crate) fn static_callee(db: &dyn Db, file: File, callee: &AnyRExpression) ->
 /// such as `pkg::f`, `pkg:::f`, `obj$m` or `obj@m`. Hosts pass the range's
 /// source text to R's help lookup.
 ///
-/// Unlike [`static_hover()`], accepts bare identifiers outside calls. Away
+/// Unlike [`static_hover()`], accepts any bare identifier outside calls. Away
 /// from an identifier, searches preceding siblings and ancestors without
 /// descending into sibling subtrees. Thus, after `1` or `)` in `f(x, 1)`, it
 /// selects `f`, not `x`, and in `pkg::f(1)` it selects `pkg::f`. See
@@ -476,6 +480,20 @@ fn is_call_function(expression: &AnyRExpression) -> bool {
     };
     call.function()
         .is_ok_and(|function| function.syntax() == expression.syntax())
+}
+
+/// Whether `expression` is the name a function definition binds, as `f` in
+/// `f <- function(x) x` or `"f" = \(x) x`.
+///
+/// Asks the semantic index rather than matching assignment syntax, so the
+/// rules for what binds a name stay in one place. [`File::resolve_at()`] on a
+/// binding's own name returns that binding, whose name range then equals the
+/// expression's. Parameters and non-function values have no formals.
+fn is_function_definition_name(db: &dyn Db, file: File, expression: &AnyRExpression) -> bool {
+    let range = expression.syntax().text_trimmed_range();
+    file.resolve_at(db, range.start()).iter().any(|definition| {
+        definition.name_range(db) == Some(range) && definition.formals(db).is_some()
+    })
 }
 
 fn single_token(node: &RSyntaxNode) -> Option<RSyntaxToken> {

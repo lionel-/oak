@@ -672,6 +672,24 @@ mod tests {
     }
 
     #[test]
+    fn test_hover_function_definition_hands_topic_to_documentation() {
+        let (state, uri) = open("f <- function(a, b = 1) NULL\n");
+
+        let mut seen = None;
+        let hover = handle_hover(hover_params(&uri, 0, 0), &state, |request| {
+            seen = Some(request);
+            Ok(HoverReply::Decline)
+        })
+        .unwrap();
+        assert_eq!(hover_markup(hover), Some(r_code("f(a, b = 1)")));
+
+        let request = seen.unwrap();
+        assert_eq!(request.callee, "f");
+        assert_eq!(request.topic.name, "f");
+        assert_eq!(target_packages(&state, &request.lookup), None);
+    }
+
+    #[test]
     fn test_hover_static_signature_drops_comments_in_defaults() {
         let contents = "f <- function(x = list(a = 1, # note\n  b = 2), y = 3) NULL\nf(1)\n";
         let hover = hover_at(contents, 2, 0, |_| Ok(HoverReply::Decline));

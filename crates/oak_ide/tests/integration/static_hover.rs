@@ -1,6 +1,7 @@
 use biome_rowan::TextRange;
 use oak_db::OakDatabase;
 use oak_ide::static_hover;
+use oak_ide::DocumentingPackage;
 use oak_ide::HelpTopic;
 use oak_ide::StaticHover;
 use oak_package_metadata::namespace::Namespace;
@@ -9,7 +10,9 @@ use salsa::Setter;
 use crate::support::default_package;
 use crate::support::install_library_package;
 use crate::support::install_library_package_files;
+use crate::support::install_workspace_package;
 use crate::support::offset;
+use crate::support::offset_of;
 use crate::support::range;
 use crate::support::upsert;
 use crate::support::upsert_at_cursor;
@@ -311,4 +314,119 @@ fn test_undescribed_callee_has_no_parameters() {
 
     let hover = static_hover_at_cursor("g <- function(x) NULL\nf <- g\nf<|>()").unwrap();
     assert_eq!(hover.parameters, None);
+}
+
+#[test]
+fn test_function_definition_in_workspace_package() {
+    let mut db = OakDatabase::new();
+    let file = install_workspace_package(
+        &mut db,
+        "pkg",
+        &["foo"],
+        "foo.R",
+        "foo <- function(x, y = 1) NULL\n",
+    );
+
+    let hover = static_hover(&db, file, offset(1)).unwrap();
+    assert_eq!(hover.topic, topic("foo", None, &["pkg"]));
+    assert_eq!(hover.range, range(0, 3));
+    assert_eq!(hover.callee, "foo");
+    assert_eq!(parameter_labels(&hover), Some(vec!["x", "y = 1"]));
+    assert_eq!(hover.documentation.target.unwrap().packages(), &[
+        DocumentingPackage::Workspace(file.package(&db).unwrap())
+    ]);
+}
+
+#[test]
+fn test_function_definition_in_fetched_sources() {
+    let mut db = OakDatabase::new();
+    let file = install_library_package(
+        &mut db,
+        "pkg",
+        &["foo"],
+        "foo.R",
+        "foo <- function(x) NULL\n",
+    );
+
+    let hover = static_hover(&db, file, offset(3)).unwrap();
+    assert_eq!(hover.topic, topic("foo", None, &["pkg"]));
+    assert_eq!(hover.documentation.target.unwrap().packages(), &[
+        DocumentingPackage::Installed(file.package(&db).unwrap())
+    ]);
+}
+
+#[test]
+fn test_unexported_function_definition_in_package() {
+    let mut db = OakDatabase::new();
+    let file = install_workspace_package(
+        &mut db,
+        "pkg",
+        &[],
+        "helper.R",
+        "helper <- function() NULL\n",
+    );
+
+    let hover = static_hover(&db, file, offset(0)).unwrap();
+    assert_eq!(hover.topic, topic("helper", None, &["pkg"]));
+}
+
+#[test]
+fn test_script_function_definition_is_described() {
+    for code in [
+        "f<|> <- function(a, b = 1) NULL",
+        "f<|> = function(a, b = 1) NULL",
+        "f<|> <- \\(a, b = 1) NULL",
+    ] {
+        let hover = static_hover_at_cursor(code).unwrap();
+        assert_eq!((code, &hover.topic), (code, &topic("f", None, &[])));
+        assert_eq!((code, hover.callee.as_str()), (code, "f"));
+        assert_eq!(
+            (code, parameter_labels(&hover)),
+            (code, Some(vec!["a", "b = 1"]))
+        );
+        assert_eq!((code, hover.documentation.target), (code, None));
+    }
+}
+
+#[test]
+fn test_string_definition_target_is_described() {
+    let hover = static_hover_at_cursor("\"f\"<|> <- function(a) NULL").unwrap();
+    assert_eq!(hover.topic, topic("f", None, &[]));
+    assert_eq!(hover.callee, "\"f\"");
+    assert_eq!(parameter_labels(&hover), Some(vec!["a"]));
+}
+
+#[test]
+fn test_redefinition_describes_the_hovered_definition() {
+    let hover =
+        static_hover_at_cursor("f <- function(a) NULL\nf<|> <- function(b) NULL\n").unwrap();
+    assert_eq!(parameter_labels(&hover), Some(vec!["b"]));
+}
+
+#[test]
+fn test_function_local_definition_in_package_has_no_target() {
+    let mut db = OakDatabase::new();
+    let file = install_workspace_package(
+        &mut db,
+        "pkg",
+        &["f"],
+        "f.R",
+        "f <- function() {\n  helper <- function(x) 1\n  helper()\n}\n",
+    );
+
+    let hover = static_hover(&db, file, offset_of(&db, file, "helper")).unwrap();
+    assert_eq!(hover.topic, topic("helper", None, &[]));
+    assert_eq!(parameter_labels(&hover), Some(vec!["x"]));
+    assert_eq!(hover.documentation.target, None);
+}
+
+#[test]
+fn test_definition_without_function_value_is_none() {
+    assert_eq!(static_hover_at_cursor("x<|> <- 1"), None);
+    assert_eq!(
+        static_hover_at_cursor("g <- function(x) NULL\nf<|> <- g"),
+        None
+    );
+    assert_eq!(static_hover_at_cursor("f <- function(x<|>) x"), None);
+    assert_eq!(static_hover_at_cursor("for (i<|> in 1:2) NULL"), None);
 }

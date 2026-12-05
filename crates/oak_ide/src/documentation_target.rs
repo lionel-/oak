@@ -130,8 +130,8 @@ impl DocumentingPackage {
 ///   the supplying package first, then the re-exporters back to the attached
 ///   or imported package.
 /// - Bare names are treated as callees because hover and signature help
-///   only look them up in calls. Lazy data is ignored because R's callee
-///   lookup skips non-functions.
+///   only look them up in calls and at the names of function definitions.
+///   Lazy data is ignored because R's callee lookup skips non-functions.
 /// - When no other candidate exists in any context, a consulted `base`
 ///   without fetched sources is the target. Its other exports remain unknown
 ///   even when generated primitive stubs are available.
