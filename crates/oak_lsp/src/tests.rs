@@ -1,4 +1,6 @@
 #[cfg(test)]
+mod connection_tasks;
+#[cfg(test)]
 mod document_symbols;
 #[cfg(test)]
 mod document_symbols_parity;
@@ -39,7 +41,7 @@ mod state;
 #[cfg(test)]
 pub(crate) mod state_handlers;
 #[cfg(test)]
-mod transport;
+pub(crate) mod transport;
 pub mod utils;
 #[cfg(test)]
 mod workspace_rd;

@@ -22,6 +22,14 @@ pub(crate) struct NameResolution<'db> {
     /// The packages that document the name, in help priority order, or `None`
     /// when no package does or the suppliers are ambiguous.
     pub(crate) documentation: Option<Vec<DocumentingPackage>>,
+    /// Whether `documentation` falls back to `base` because its exports are
+    /// unknown and no known supplier binds the bare name
+    /// ([`SupplierEvidence::Unindexed`]).
+    pub(crate) documentation_guessed: bool,
+    /// Whether a definition local to a function or outside any package's
+    /// namespace files may bind the name. See
+    /// [`DocumentationLookup::non_package_binding`](crate::DocumentationLookup::non_package_binding).
+    pub(crate) non_package_binding: bool,
     /// Definitions to read formals from, in lookup order. Empty if any bare
     /// name candidate lacks definitions or has unknown bindings, even when
     /// another candidate has definitions.
@@ -71,6 +79,8 @@ pub(crate) fn resolve_name<'db>(
                 qualified_packages(db, package, text, visibility, || definitions.clone());
             Some(NameResolution {
                 documentation: Some(documentation),
+                documentation_guessed: false,
+                non_package_binding: false,
                 packages: package
                     .reexport_chain(db, text, visibility)
                     .into_iter()
@@ -95,6 +105,9 @@ pub(crate) fn resolve_name<'db>(
 /// own context finds nothing.
 ///
 /// - Lazy data is ignored because R skips non-functions in callee lookup.
+/// - A candidate definition local to a function or outside package namespace
+///   files sets `non_package_binding`, even when no documentation target or
+///   formals can be resolved.
 /// - `base` without sources ([`SupplierEvidence::Unindexed`]) is retained
 ///   only when no other candidate exists in the prefix or any alternative.
 ///   Its generated stubs do not establish its other exports. For formals,
@@ -117,11 +130,14 @@ fn bare_resolution<'db>(db: &'db dyn Db, report: SupplierReport<'db>) -> NameRes
         packages,
         uncertain_eager_attach,
     } = report;
+    let non_package_binding = has_non_package_definition(db, &prefix, &alternatives);
     if uncertain_eager_attach {
         // A navigable package definition is not necessarily the callee on
         // the path where the optional attach did not run.
         return NameResolution {
             documentation: None,
+            documentation_guessed: false,
+            non_package_binding,
             definitions: Vec::new(),
             packages,
         };
@@ -145,7 +161,8 @@ fn bare_resolution<'db>(db: &'db dyn Db, report: SupplierReport<'db>) -> NameRes
     // Applying the `base` fallback per alternative would make a helper's
     // own context contradict a package attached by its sourcing file.
     // Across alternatives, a real `base` supplier can instead be ignored.
-    if !candidates.iter().all(is_unindexed) {
+    let documentation_guessed = !candidates.is_empty() && candidates.iter().all(is_unindexed);
+    if !documentation_guessed {
         candidates.retain(|evidence| !is_unindexed(evidence));
     }
 
@@ -158,6 +175,8 @@ fn bare_resolution<'db>(db: &'db dyn Db, report: SupplierReport<'db>) -> NameRes
     if declines {
         return NameResolution {
             documentation: None,
+            documentation_guessed: false,
+            non_package_binding,
             definitions: Vec::new(),
             packages,
         };
@@ -172,9 +191,35 @@ fn bare_resolution<'db>(db: &'db dyn Db, report: SupplierReport<'db>) -> NameRes
     };
     NameResolution {
         documentation: documenting_packages(db, &candidates),
+        documentation_guessed,
+        non_package_binding,
         definitions,
         packages,
     }
+}
+
+/// Definitions reached through package attaches or imports are namespace
+/// definitions, so they do not count as non-package bindings.
+fn has_non_package_definition(
+    db: &dyn Db,
+    prefix: &[Definition],
+    alternatives: &[SupplierAlternative],
+) -> bool {
+    let file_scope = ScopeId::from(0);
+    let alternative_definitions = alternatives
+        .iter()
+        .flat_map(|alternative| &alternative.suppliers)
+        .filter_map(|supplier| match &supplier.evidence {
+            SupplierEvidence::Definitions { definitions, .. } => Some(definitions),
+            _ => None,
+        })
+        .flatten();
+    prefix
+        .iter()
+        .chain(alternative_definitions)
+        .any(|definition| {
+            definition.scope(db) != file_scope || definition_package(db, *definition).is_none()
+        })
 }
 
 /// Ignore lazy data and possible exports in a callee lookup. A possible

@@ -38,7 +38,6 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::unbounded_channel as tokio_unbounded_channel;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::oneshot;
-use tokio::sync::watch;
 use tower_lsp_server::jsonrpc;
 use tower_lsp_server::ls_types as lsp_types;
 use tower_lsp_server::ls_types::request;
@@ -64,6 +63,7 @@ use crate::backend::LspResponse;
 use crate::backend::LspResult;
 use crate::capabilities::Capabilities;
 use crate::config::OAK_SOURCE_FETCHING_ENABLED_ENV_VAR;
+use crate::connection::ConnectionTasks;
 use crate::environments::unresolved_database;
 use crate::environments::EnvironmentCompleted;
 use crate::environments::EnvironmentScheduler;
@@ -273,7 +273,10 @@ pub enum AuxiliaryEvent {
 /// the main loop through the `Event` channel that is passed on construction.
 /// The host answers requests and handles its own events through `H`.
 pub struct GlobalState<H: Handlers> {
-    pub(crate) stopping: Option<watch::Receiver<bool>>,
+    /// The connection's tasks and stop signal. `None` when the loop is driven
+    /// without a connection, as in tests that build a `GlobalState` directly:
+    /// the session then never stops and host events can't spawn tasks.
+    pub(crate) connection: Option<Arc<ConnectionTasks>>,
     /// The global world state containing all inputs for LSP analysis lives
     /// here. The dispatcher provides refs, exclusive refs, or snapshots to
     /// handlers.
@@ -574,7 +577,7 @@ impl<H: Handlers> GlobalState<H> {
         let (auxiliary_tx, auxiliary_rx) = tokio_unbounded_channel::<AuxiliaryEvent>();
 
         Self {
-            stopping: None,
+            connection: None,
             world,
             lsp_state,
             handlers,
@@ -823,13 +826,13 @@ impl<H: Handlers> GlobalState<H> {
 
                     match notif {
                         LspNotification::Initialized(_params) => {
-                            while_session_active(&mut self.stopping, state_handlers::handle_initialized(&self.client, &mut self.lsp_state, &mut self.world, &self.core_tx, &self.host_watcher_globs)).await;
+                            while_session_active(self.connection.as_deref(), state_handlers::handle_initialized(&self.client, &mut self.lsp_state, &mut self.world, &self.core_tx, &self.host_watcher_globs)).await;
                         },
                         LspNotification::DidChangeWorkspaceFolders(params) => {
                             state_handlers::did_change_workspace_folders(params, &mut self.world, &mut self.lsp_state, &self.core_tx)?;
                         },
                         LspNotification::DidChangeConfiguration(params) => {
-                            let result = while_session_active(&mut self.stopping, state_handlers::did_change_configuration(params, &self.client, &self.lsp_state.capabilities, &mut self.world)).await;
+                            let result = while_session_active(self.connection.as_deref(), state_handlers::did_change_configuration(params, &self.client, &self.lsp_state.capabilities, &mut self.world)).await;
                             // Configuration can change before the handler returns an error.
                             let fetching_enabled = self.world.config.oak.source_fetching_enabled;
                             self.lsp_state.source_scheduler.set_fetching_enabled(self.world.db_mut(), fetching_enabled);
@@ -890,7 +893,7 @@ impl<H: Handlers> GlobalState<H> {
                             respond(tx, || host.folding_range(params, &self.request_context()), LspResponse::FoldingRange)
                         },
                         LspRequest::ExecuteCommand(_params) => {
-                            let response = while_session_active(&mut self.stopping, handlers::handle_execute_command(&self.client)).await
+                            let response = while_session_active(self.connection.as_deref(), handlers::handle_execute_command(&self.client)).await
                                 .unwrap_or_else(|| Err(jsonrpc::Error::request_cancelled().into()));
                             respond(tx, || response, LspResponse::ExecuteCommand)
                         },
@@ -981,7 +984,7 @@ impl<H: Handlers> GlobalState<H> {
         // Several handlers can change `LibraryRoots`. Checking here keeps the
         // watcher registration current without each writer reporting changes.
         while_session_active(
-            &mut self.stopping,
+            self.connection.as_deref(),
             state_handlers::update_library_watchers(&self.client, &mut self.lsp_state, &self.world),
         ).await;
 
@@ -1337,6 +1340,7 @@ impl<H: Handlers> GlobalState<H> {
             events: &self.host_events,
             pending: PendingIds::new(),
             capabilities: &self.lsp_state.capabilities,
+            connection: self.connection.as_deref(),
         }
     }
 
@@ -1358,6 +1362,8 @@ impl<H: Handlers> GlobalState<H> {
         let mut cx = EventContext {
             lsp_state: &mut self.lsp_state,
             core_tx: &self.core_tx,
+            events: &self.host_events,
+            connection: self.connection.as_deref(),
             client: &self.client,
             pending: PendingReplies {
                 world: &mut self.world,
@@ -1426,12 +1432,13 @@ pub(crate) async fn report_crash(client: &Client, message: &str) {
 // Stop waiting on outbound requests at shutdown or input EOF, so the main
 // loop can still drain inbound replies over the write half.
 async fn while_session_active<T>(
-    stopping: &mut Option<watch::Receiver<bool>>,
+    connection: Option<&ConnectionTasks>,
     work: impl Future<Output = T>,
 ) -> Option<T> {
-    let Some(stopping) = stopping else {
+    let Some(connection) = connection else {
         return Some(work.await);
     };
+    let mut stopping = connection.stopping();
     tokio::select! {
         biased;
         _ = stopping.wait_for(|stopping| *stopping) => None,

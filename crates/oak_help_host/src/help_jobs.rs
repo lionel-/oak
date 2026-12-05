@@ -3,6 +3,9 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::fmt;
+use std::fmt::Debug;
+use std::fmt::Formatter;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
@@ -26,6 +29,7 @@ use oak_help::HelpLookup;
 use oak_help::HelpTarget;
 use oak_help::InstalledPackage;
 use oak_ide::environment_library_paths;
+use oak_lsp::handlers::Handlers;
 use oak_lsp::handlers::ReplyId;
 use oak_lsp::handlers::ReplyKey;
 use oak_lsp::main_loop::Event;
@@ -35,7 +39,6 @@ use stdext::panic::catch_unwind;
 use stdext::panic::catch_unwind_async;
 use stdext::result::ResultExt;
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::mpsc::WeakUnboundedSender;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -55,9 +58,9 @@ use tower_lsp_server::ls_types::WorkDoneProgressEnd;
 use tower_lsp_server::ls_types::notification::Progress;
 use tower_lsp_server::ls_types::request::WorkDoneProgressCreate;
 
-use super::Oak;
-use super::help::ResolveData;
-use super::help::hover_job;
+use crate::help::FallbackAnswer;
+use crate::help::ResolveData;
+use crate::help::hover_job;
 
 const CONCURRENCY: usize = 2;
 const MAX_WAITERS: usize = 256;
@@ -67,29 +70,61 @@ const MAX_ATTEMPTS: u8 = 2;
 const PROGRESS_DELAY: Duration = Duration::from_millis(500);
 const PROGRESS_CREATE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// A help event posted to the host's main loop. The host wraps it in its own
+/// event type through `From<HelpEvent>` and passes it back to
+/// [`crate::HelpHost::event()`] unchanged.
 #[derive(Debug)]
-pub(super) enum HelpEvent {
+pub enum HelpEvent {
     Demand(Box<DemandEvent>),
     Finished(HelpJobId, bool),
     Timeout(ReplyKey),
     AdmitPrefetch,
 }
 
+/// A request's render job and optional waiting reply, carried to the main loop
+/// for scheduling.
 #[derive(Debug)]
-pub(super) struct DemandEvent {
-    pub(super) job: QueuedJob,
-    pub(super) waiter: Option<Waiter>,
-    pub(super) deadline: Instant,
+pub struct DemandEvent {
+    pub(crate) job: QueuedJob,
+    pub(crate) waiter: Option<Waiter>,
+    pub(crate) deadline: Instant,
     // The host can see posted demands until their events are consumed or dropped.
-    pub(super) _posted: Arc<()>,
+    pub(crate) _posted: Arc<()>,
+}
+
+/// A render job returned by a cache lookup, before it is queued with an R
+/// executable.
+#[derive(Debug)]
+pub(crate) struct RequestedRender {
+    job: HelpJob,
+    path: FilePath,
+    target: HelpTarget,
+    alias: String,
+}
+
+impl RequestedRender {
+    pub(crate) fn new(job: HelpJob, path: FilePath, target: &HelpTarget, alias: &str) -> Self {
+        Self {
+            job,
+            path,
+            target: target.clone(),
+            alias: alias.to_owned(),
+        }
+    }
+
+    pub(crate) fn into_job(self) -> HelpJob {
+        self.job
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct QueuedJob {
+pub(crate) struct QueuedJob {
     job: HelpJob,
     path: FilePath,
     environment: Environment,
     origin: Origin,
+    /// The R executable fixed when the job is queued.
+    r: PathBuf,
 }
 
 /// What a queued job is checked against before it starts.
@@ -102,30 +137,30 @@ enum Origin {
 }
 
 impl QueuedJob {
-    /// A job returned by looking up `alias` in `target` for the document at `path`.
-    pub(super) fn requested(
-        job: HelpJob,
-        path: FilePath,
-        target: &HelpTarget,
-        alias: &str,
-    ) -> Self {
+    fn requested(requested: RequestedRender, r: PathBuf) -> Self {
+        let RequestedRender {
+            job,
+            path,
+            target,
+            alias,
+        } = requested;
         Self {
             job,
             path,
             environment: target.environment(),
-            origin: Origin::Request {
-                target: target.clone(),
-                alias: alias.to_owned(),
-            },
+            origin: Origin::Request { target, alias },
+            r,
         }
     }
 
-    /// A prefetch of `job` for the document at `path` in `environment`.
+    /// A prefetch of `job` for the document at `path` in `environment`,
+    /// rendered by `r`.
     fn prefetch(
         job: HelpJob,
         world: &WorldState,
         path: FilePath,
         environment: Environment,
+        r: PathBuf,
     ) -> Self {
         let selected = HelpCandidate::for_job(world.db(), environment, &job);
         Self {
@@ -133,11 +168,8 @@ impl QueuedJob {
             path,
             environment,
             origin: Origin::Prefetch { selected },
+            r,
         }
-    }
-
-    pub(super) fn into_job(self) -> HelpJob {
-        self.job
     }
 
     /// A job is current only while its document still uses its environment.
@@ -190,15 +222,15 @@ impl QueuedJob {
 }
 
 #[derive(Debug)]
-pub(super) enum Waiter {
-    Hover(ReplyId<Option<Hover>>, HoverParams),
+pub(crate) enum Waiter {
+    Hover(ReplyId<Option<Hover>>, HoverParams, Option<FallbackAnswer>),
     Resolve(ReplyId<CompletionItem>, Box<CompletionItem>, ResolveData),
 }
 
 impl Waiter {
-    pub(super) fn key(&self) -> ReplyKey {
+    pub(crate) fn key(&self) -> ReplyKey {
         match self {
-            Self::Hover(id, _) => id.key(),
+            Self::Hover(id, _, _) => id.key(),
             Self::Resolve(id, _, _) => id.key(),
         }
     }
@@ -235,7 +267,7 @@ enum QueuedRender {
 
 /// All scheduling decisions are serial, on the LSP main loop.
 #[derive(Debug, Default)]
-pub(super) struct HelpSchedule {
+pub(crate) struct HelpSchedule {
     demand: VecDeque<Demand>,
     prefetch: VecDeque<QueuedJob>,
     prefetch_admission_pending: bool,
@@ -274,7 +306,7 @@ struct Failure {
 
 impl HelpSchedule {
     /// Returns a waiter for an immediate fallback if we cannot admit its job.
-    pub(super) fn demand(
+    pub(crate) fn demand(
         &mut self,
         workers: &HelpWorkers,
         job: QueuedJob,
@@ -340,7 +372,7 @@ impl HelpSchedule {
         true
     }
 
-    pub(super) fn withdraw_cancelled(&mut self, is_waiting: impl Fn(ReplyKey) -> bool) {
+    pub(crate) fn withdraw_cancelled(&mut self, is_waiting: impl Fn(ReplyKey) -> bool) {
         self.waiting.retain(|key, _| is_waiting(*key));
         self.prune_demand();
     }
@@ -354,7 +386,7 @@ impl HelpSchedule {
         });
     }
 
-    pub(super) fn prefetch(&mut self, world: &mut WorldState) {
+    pub(crate) fn prefetch(&mut self, workers: &HelpWorkers, world: &mut WorldState) {
         // Arc-free file IDs from the write-side editor registry. In
         // particular, a closed workspace script is not a prefetch source.
         let files = world.db_mut().editor_buffer_files();
@@ -367,17 +399,28 @@ impl HelpSchedule {
                 let Some(paths) = environment_library_paths(db, env) else {
                     return Vec::new();
                 };
+                let attached = file.attached_packages_anywhere(db);
+                if attached.is_empty() {
+                    return Vec::new();
+                }
                 let paths: Vec<_> = paths
                     .into_iter()
                     .map(|path| path.into_std_path_buf())
                     .collect();
-                file.attached_packages_anywhere(db)
+                attached
                     .iter()
                     .filter_map(|name| {
                         let package = env.package_by_name(db, name.text(db).as_str())?;
                         let package = InstalledPackage::from_package(db, package).ok()?;
                         let job = HelpJob::new(package, paths.clone());
-                        Some(QueuedJob::prefetch(job, world, file.path(db).clone(), env))
+                        let path = file.path(db).clone();
+                        Some(QueuedJob::prefetch(
+                            job,
+                            world,
+                            path,
+                            env,
+                            workers.r.clone(),
+                        ))
                     })
                     .collect::<Vec<_>>()
             });
@@ -402,11 +445,11 @@ impl HelpSchedule {
         }
     }
 
-    pub(super) fn prefetch_admission_received(&mut self) {
+    pub(crate) fn prefetch_admission_received(&mut self) {
         self.prefetch_admission_pending = false;
     }
 
-    pub(super) fn start(
+    pub(crate) fn start(
         &mut self,
         workers: &HelpWorkers,
         client: Option<&Client>,
@@ -415,7 +458,7 @@ impl HelpSchedule {
     ) -> Vec<Waiter> {
         let mut ready = Vec::new();
         while let Some(queued) = self.next_job(prefetch) {
-            let (id, job) = match queued {
+            let (id, job, r) = match queued {
                 QueuedRender::Demand(demand) => {
                     if demand
                         .origins
@@ -425,7 +468,7 @@ impl HelpSchedule {
                         ready.extend(self.take_waiters(&demand.id));
                         continue;
                     }
-                    let Some(job) = self.live_demand(
+                    let Some((job, r)) = self.live_demand(
                         &demand.id,
                         demand.origins,
                         world,
@@ -435,7 +478,7 @@ impl HelpSchedule {
                         ready.extend(self.take_waiters(&demand.id));
                         continue;
                     };
-                    (demand.id, job)
+                    (demand.id, job, r)
                 },
                 QueuedRender::Prefetch(queued) => {
                     let id = queued.job.id();
@@ -449,11 +492,12 @@ impl HelpSchedule {
                     {
                         continue;
                     }
-                    (id, queued.job)
+                    let QueuedJob { job, r, .. } = *queued;
+                    (id, job, r)
                 },
             };
             let running = Running::new(&job);
-            if workers.start(job, client) {
+            if workers.start(job, r, client) {
                 self.running.insert(id, running);
             } else {
                 ready.extend(self.take_waiters(&id));
@@ -472,14 +516,14 @@ impl HelpSchedule {
         world: &WorldState,
         cache: &HelpCache,
         ready: &mut Vec<Waiter>,
-    ) -> Option<HelpJob> {
+    ) -> Option<(HelpJob, PathBuf)> {
         let mut candidates = Vec::new();
         for (queued, key) in origins {
             let current = match key {
                 Some(key) => self.waiting.get(&key).is_some_and(|waiting| {
                     waiting.deadline > Instant::now() &&
                         match &waiting.waiter {
-                            Waiter::Hover(_, params) => {
+                            Waiter::Hover(_, params, _) => {
                                 hover_job(cache, params, world).is_some_and(|job| job == queued.job)
                             },
                             Waiter::Resolve(_, _, data) => {
@@ -494,17 +538,17 @@ impl HelpSchedule {
                     ready.extend(self.waiting.remove(&key).map(|waiting| waiting.waiter));
                 }
             } else if self.can_attempt(id, &queued.job, true) {
-                candidates.push((queued.job, key));
+                candidates.push((queued.job, queued.r, key));
             }
         }
         // Lookup can read installed files. Check the deadline again after all lookups.
-        candidates.into_iter().find_map(|(job, key)| {
+        candidates.into_iter().find_map(|(job, r, key)| {
             key.is_none_or(|key| {
                 self.waiting
                     .get(&key)
                     .is_some_and(|waiting| waiting.deadline > Instant::now())
             })
-            .then_some(job)
+            .then_some((job, r))
         })
     }
 
@@ -524,7 +568,7 @@ impl HelpSchedule {
         None
     }
 
-    pub(super) fn finish(&mut self, id: &HelpJobId, success: bool) -> Vec<Waiter> {
+    pub(crate) fn finish(&mut self, id: &HelpJobId, success: bool) -> Vec<Waiter> {
         if let Some(running) = self.running.remove(id) {
             if success {
                 self.failures.remove(id);
@@ -565,7 +609,7 @@ impl HelpSchedule {
             .collect()
     }
 
-    pub(super) fn remove_waiter(&mut self, key: ReplyKey) -> Option<Waiter> {
+    pub(crate) fn remove_waiter(&mut self, key: ReplyKey) -> Option<Waiter> {
         let waiting = self.waiting.remove(&key)?;
         self.prune_demand();
         Some(waiting.waiter)
@@ -583,10 +627,13 @@ impl HelpSchedule {
     }
 }
 
+/// Renders help in R subprocesses and posts completion events to the host's
+/// main loop.
+///
 /// Keeps admitted render tasks alive after the transport closes so R exits
 /// before the cache removes its staging directory or the runtime shuts down.
 #[derive(Debug)]
-pub(super) struct HelpWorkers {
+pub struct HelpWorkers {
     cache: Arc<HelpCache>,
     r: PathBuf,
     connection: OnceLock<Connection>,
@@ -595,12 +642,24 @@ pub(super) struct HelpWorkers {
 
 #[derive(Debug)]
 struct Connection {
-    events: WeakUnboundedSender<Event<Oak>>,
+    events: PostEvent,
     stopping: watch::Receiver<bool>,
 }
 
+/// Posts a help event wrapped in the host's event type, returning `true` if it
+/// was queued. Holds the main loop's sender weakly so render tasks do not keep
+/// the queue open.
+#[derive(Clone)]
+struct PostEvent(Arc<dyn Fn(HelpEvent) -> bool + Send + Sync>);
+
+impl Debug for PostEvent {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("PostEvent")
+    }
+}
+
 impl HelpWorkers {
-    pub(super) fn new(cache: Arc<HelpCache>, r: PathBuf) -> Self {
+    pub(crate) fn new(cache: Arc<HelpCache>, r: PathBuf) -> Self {
         Self {
             cache,
             r,
@@ -609,24 +668,39 @@ impl HelpWorkers {
         }
     }
 
-    pub(super) fn connect(
+    /// Connect to the main loop through `events`. Once `stopping` is true,
+    /// reject new renders and cancel running renders. Call once, from the
+    /// `on_start` hook of [`oak_lsp::backend::serve()`].
+    pub fn connect<H: Handlers>(
         &self,
-        events: &UnboundedSender<Event<Oak>>,
+        events: &UnboundedSender<Event<H>>,
         stopping: watch::Receiver<bool>,
-    ) {
+    ) where
+        H::Event: From<HelpEvent>,
+    {
+        let events = events.downgrade();
+        let events = PostEvent(Arc::new(move |event: HelpEvent| {
+            events
+                .upgrade()
+                .is_some_and(|events| events.send(Event::Host(event.into())).is_ok())
+        }));
         if self
             .connection
-            .set(Connection {
-                events: events.downgrade(),
-                stopping,
-            })
+            .set(Connection { events, stopping })
             .is_err()
         {
             log::warn!("Help workers already connected");
         }
     }
 
-    pub(super) async fn shutdown(&self) {
+    /// Wait for admitted render tasks to finish. Call after
+    /// [`oak_lsp::backend::serve()`] returns. The `stopping` signal passed to
+    /// [`Self::connect()`] cancels their R processes.
+    ///
+    /// Call it once, from the owner of the connection's lifecycle, and await it
+    /// to completion. The first call takes the task set, so a second call, or
+    /// one that is cancelled, does not wait for the renders.
+    pub async fn shutdown(&self) {
         let tasks = self
             .tasks
             .lock()
@@ -647,13 +721,16 @@ impl HelpWorkers {
             .is_some_and(|connection| post(&connection.events, HelpEvent::AdmitPrefetch))
     }
 
-    fn start(&self, job: HelpJob, client: Option<&Client>) -> bool {
+    pub(crate) fn queue(&self, requested: RequestedRender) -> QueuedJob {
+        QueuedJob::requested(requested, self.r.clone())
+    }
+
+    fn start(&self, job: HelpJob, r: PathBuf, client: Option<&Client>) -> bool {
         let Some(connection) = self.connection.get() else {
             return false;
         };
         let events = connection.events.clone();
         let cache = Arc::clone(&self.cache);
-        let r = self.r.clone();
         let client = client.cloned();
         let stopping = connection.stopping.clone();
         let progress_stopping = stopping.clone();
@@ -699,7 +776,7 @@ impl HelpWorkers {
         })
     }
 
-    pub(super) fn is_stopping(&self) -> bool {
+    pub(crate) fn is_stopping(&self) -> bool {
         self.connection
             .get()
             .is_none_or(|connection| *connection.stopping.borrow())
@@ -727,10 +804,8 @@ impl HelpWorkers {
     }
 }
 
-fn post(events: &WeakUnboundedSender<Event<Oak>>, event: HelpEvent) -> bool {
-    events
-        .upgrade()
-        .is_some_and(|events| events.send(Event::Host(event)).is_ok())
+fn post(events: &PostEvent, event: HelpEvent) -> bool {
+    (events.0)(event)
 }
 
 #[cfg(test)]

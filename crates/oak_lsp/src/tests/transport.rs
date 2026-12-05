@@ -18,7 +18,6 @@ use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
-use tokio::sync::watch;
 use tokio::time::timeout;
 use tower_lsp_server::jsonrpc::ErrorCode;
 use tower_lsp_server::ls_types::CompletionItem;
@@ -39,7 +38,7 @@ use crate::main_loop::Event;
 
 #[tokio::test]
 async fn transport_eof_does_not_wait_for_pending_reply() {
-    with_server(async |mut client, mut observed, _events, mut stopping| {
+    with_server(async |mut client, mut observed, _events, stopped| {
         client.resolve(2, "never resumed").await;
         let job = waiting(&mut observed).await;
         assert_eq!(job.item.label, "never resumed");
@@ -47,7 +46,7 @@ async fn transport_eof_does_not_wait_for_pending_reply() {
         // Signal real input EOF without `shutdown` or `exit` on the wire.
         // Keep reading so a broken stdout cannot cause an early return.
         client.write.shutdown().await.unwrap();
-        stopping.wait_for(|stopping| *stopping).await.unwrap();
+        stopped.await.unwrap();
         let response = client.response().await;
         assert_eq!(response["id"], 2);
         assert_eq!(
@@ -65,7 +64,7 @@ async fn transport_eof_does_not_wait_for_pending_reply() {
 
 #[tokio::test]
 async fn transport_eof_unblocks_outbound_registration() {
-    with_server(async |mut client, mut observed, _events, mut stopping| {
+    with_server(async |mut client, mut observed, _events, stopped| {
         client.resolve(2, "never resumed").await;
         let job = waiting(&mut observed).await;
         client
@@ -78,7 +77,7 @@ async fn transport_eof_unblocks_outbound_registration() {
 
         client.resolve(3, "immediate").await;
         client.write.shutdown().await.unwrap();
-        stopping.wait_for(|stopping| *stopping).await.unwrap();
+        stopped.await.unwrap();
         let mut replies = [client.response().await, client.response().await];
         replies.sort_by_key(|reply| reply["id"].as_u64());
         assert_eq!(replies[0]["id"], 2);
@@ -98,7 +97,7 @@ async fn transport_eof_unblocks_outbound_registration() {
 
 #[tokio::test]
 async fn transport_shutdown_signals_host_while_registration_is_unanswered() {
-    with_server(async |mut client, mut observed, _events, mut stopping| {
+    with_server(async |mut client, mut observed, _events, stopped| {
         client.resolve(2, "never resumed").await;
         let job = waiting(&mut observed).await;
         client
@@ -111,7 +110,7 @@ async fn transport_shutdown_signals_host_while_registration_is_unanswered() {
         client
             .send(json!({"jsonrpc":"2.0", "id":3, "method":"shutdown"}))
             .await;
-        stopping.wait_for(|stopping| *stopping).await.unwrap();
+        stopped.await.unwrap();
         let mut replies = [client.response().await, client.response().await];
         replies.sort_by_key(|reply| reply["id"].as_u64());
         assert_eq!(replies[0]["id"], 2);
@@ -131,7 +130,7 @@ async fn transport_shutdown_signals_host_while_registration_is_unanswered() {
 
 #[tokio::test]
 async fn transport_eof_flushes_a_pipelined_immediate_reply() {
-    with_server(async |mut client, _observed, _events, _stopping| {
+    with_server(async |mut client, _observed, _events, _stopped| {
         client.resolve(2, "immediate").await;
         client.write.shutdown().await.unwrap();
 
@@ -144,7 +143,7 @@ async fn transport_eof_flushes_a_pipelined_immediate_reply() {
 
 #[tokio::test]
 async fn transport_cancel_request_only_cancels_one_pending_resolve() {
-    with_server(async |mut client, mut observed, events, _stopping| {
+    with_server(async |mut client, mut observed, events, _stopped| {
         client.resolve(2, "cancelled").await;
         let cancelled = waiting(&mut observed).await;
         client.resolve(3, "kept").await;
@@ -185,15 +184,11 @@ async fn with_server(
         WireClient,
         UnboundedReceiver<Observation>,
         UnboundedSender<Event<ResolveHost>>,
-        watch::Receiver<bool>,
+        oneshot::Receiver<()>,
     ),
 ) {
     let (client, server) = duplex(64 * 1024);
-    let (read, write) = split(client);
-    let mut client = WireClient {
-        read: BufReader::new(read),
-        write,
-    };
+    let mut client = WireClient::new(client);
     let (read, write) = split(server);
     let (observations, observed) = unbounded_channel();
     let (started_tx, started_rx) = oneshot::channel();
@@ -202,43 +197,65 @@ async fn with_server(
         write,
         ResolveHost { observations },
         RExecutable::NotFound,
-        |events, stopping| {
-            started_tx.send((events.clone(), stopping)).unwrap();
+        |events, _stopping| {
+            started_tx.send(events.clone()).unwrap();
         },
         |builder| builder,
     );
     let client = async move {
-        let (events, stopping) = started_rx.await.unwrap();
+        let events = started_rx.await.unwrap();
         client.send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})).await;
         let response = client.response().await;
         assert_eq!(response["id"], 1);
         assert!(response["result"]["capabilities"].is_object());
-        run(client, observed, events, stopping).await;
+
+        // A connection task observes the stop signal independently of the
+        // main loop, which may be blocked on an outbound request.
+        let (admitted_tx, admitted_rx) = oneshot::channel();
+        let (stopped_tx, stopped_rx) = oneshot::channel();
+        events
+            .send(Event::Host(HostEvent::ObserveStop {
+                admitted: admitted_tx,
+                stopped: stopped_tx,
+            }))
+            .unwrap();
+        assert!(admitted_rx.await.unwrap());
+        run(client, observed, events, stopped_rx).await;
     };
-    timeout(Duration::from_secs(5), async {
+    let (served, ()) = timeout(Duration::from_secs(5), async {
         tokio::join!(server, client)
     })
     .await
     .unwrap();
+    assert!(served.is_ok());
 }
 
-struct WireClient {
+pub(super) struct WireClient {
     read: BufReader<ReadHalf<DuplexStream>>,
-    write: WriteHalf<DuplexStream>,
+    pub(super) write: WriteHalf<DuplexStream>,
 }
 
 impl WireClient {
+    pub(super) fn new(stream: DuplexStream) -> Self {
+        let (read, write) = split(stream);
+        Self {
+            read: BufReader::new(read),
+            write,
+        }
+    }
+
     async fn resolve(&mut self, id: u32, label: &str) {
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": "completionItem/resolve", "params": {"label": label}})).await;
     }
 
-    async fn send(&mut self, message: Value) {
+    pub(super) async fn send(&mut self, message: Value) {
         let body = message.to_string();
         let frame = format!("Content-Length: {}\r\n\r\n{body}", body.len());
         self.write.write_all(frame.as_bytes()).await.unwrap();
     }
 
-    async fn response(&mut self) -> Value {
+    /// The next message with an ID: a response, or a request from the server.
+    pub(super) async fn response(&mut self) -> Value {
         loop {
             let mut header = String::new();
             self.read.read_line(&mut header).await.unwrap();
@@ -272,6 +289,10 @@ enum HostEvent {
     Wait(ResolveJob),
     Finish(ResolveJob),
     TryCancelled(ReplyId<CompletionItem>),
+    ObserveStop {
+        admitted: oneshot::Sender<bool>,
+        stopped: oneshot::Sender<()>,
+    },
 }
 
 #[derive(Debug)]
@@ -342,6 +363,16 @@ impl Handlers for ResolveHost {
                     Ok(CompletionItem::default())
                 });
                 assert!(!ran);
+            },
+            HostEvent::ObserveStop { admitted, stopped } => {
+                let spawned = cx.try_spawn(|connection| async move {
+                    let mut stopping = connection.stopping;
+                    if stopping.wait_for(|stopping| *stopping).await.is_ok() {
+                        // A test that doesn't observe stop has dropped the receiver.
+                        stopped.send(()).ok();
+                    }
+                });
+                admitted.send(spawned).unwrap();
             },
         }
         Ok(())

@@ -28,6 +28,7 @@ pub use requests::RequestAnswer;
 pub use requests::RequestHandle;
 use requests::Requests;
 use serde_json::Value;
+use tokio::sync::watch;
 use tower_lsp_server::ls_types::Diagnostic;
 use tower_lsp_server::ls_types::GotoDefinitionResponse;
 use tower_lsp_server::ls_types::Position;
@@ -42,6 +43,7 @@ use crate::analysis::PoolMetrics;
 use crate::backend::LspMessage;
 use crate::backend::LspResponse;
 use crate::backend::RequestResponse;
+use crate::connection::ConnectionTasks;
 use crate::environments::EnvironmentScheduler;
 use crate::environments::FixedEnvironmentResolver;
 use crate::handlers::Handlers;
@@ -138,6 +140,10 @@ impl LspHarness {
             )
         };
 
+        let (stop, stopping) = watch::channel(false);
+        let tasks = Arc::new(ConnectionTasks::new(stopping));
+        state.connection = Some(Arc::clone(&tasks));
+
         // The session publishes diagnostics on its own channel, which also
         // becomes the process-global one for logs and panic reports.
         let auxiliary_rx = state.install_auxiliary().unwrap();
@@ -145,6 +151,8 @@ impl LspHarness {
         let mut session = LspSession {
             state,
             client,
+            stop,
+            tasks,
             auxiliary_rx,
             raw_publications: Vec::new(),
             definitions: Requests::new(definition_response),
@@ -178,6 +186,13 @@ enum Wakeup<H: Handlers> {
 pub struct LspSession<H: Handlers = TestHandlers> {
     state: GlobalState<H>,
     client: TestClient,
+
+    /// The connection's stop signal, set by [`LspSession::shutdown()`].
+    stop: watch::Sender<bool>,
+
+    /// Tasks admitted through `EventContext::try_spawn()`, as `serve()` owns
+    /// them for a real connection.
+    tasks: Arc<ConnectionTasks>,
 
     auxiliary_rx: TokioUnboundedReceiver<AuxiliaryEvent>,
 
@@ -454,8 +469,22 @@ impl<H: Handlers> LspSession<H> {
 
     /// Report whether the loop has no scheduler, analysis, or queued work
     /// left, so a caller can assert an idle starting point before measuring.
+    ///
+    /// Running connection tasks don't count, so a test can inspect settled
+    /// state while a task it gated is still running.
     pub fn is_settled(&self) -> bool {
         self.state.is_settled()
+    }
+
+    /// Set the connection's stop signal and await every connection task, as
+    /// `serve()` does when a connection ends. Tasks that post events after
+    /// the stop signal leave them queued, unhandled.
+    ///
+    /// A test that admits connection tasks calls this before releasing
+    /// resources the tasks use, such as a temporary directory.
+    pub async fn shutdown(&self) {
+        self.stop.send_replace(true);
+        self.tasks.close_and_drain().await;
     }
 
     /// Return the next unhandled main-loop event, or `None` once the loop

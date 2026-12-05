@@ -8,6 +8,8 @@ use oak_db::OakDatabase;
 use oak_help::HelpCache;
 use oak_help::HelpJob;
 use oak_help::InstalledPackage;
+use oak_help_host::HelpEvent;
+use oak_help_host::HelpHost;
 use oak_lsp::backend::LspMessage;
 use oak_lsp::backend::LspRequest;
 use oak_lsp::backend::LspResponse;
@@ -38,8 +40,6 @@ use tower_lsp_server::ls_types::CompletionResponse;
 use tower_lsp_server::ls_types::Position;
 
 use super::Oak;
-use super::help::HelpHost;
-use super::help_jobs::HelpEvent;
 
 #[tokio::test]
 async fn test_namespace_completion_uses_documents_environment() {

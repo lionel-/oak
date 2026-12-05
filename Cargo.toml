@@ -54,6 +54,7 @@ oak_completion = { path = "crates/oak_completion" }
 oak_core = { path = "crates/oak_core" }
 oak_db = { path = "crates/oak_db" }
 oak_help = { path = "crates/oak_help" }
+oak_help_host = { path = "crates/oak_help_host" }
 oak_ide = { path = "crates/oak_ide" }
 oak_index_vec = { path = "crates/oak_index_vec" }
 oak_lsp = { path = "crates/oak_lsp" }

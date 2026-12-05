@@ -5,6 +5,8 @@ use aether_lsp_utils::proto::from_proto;
 use oak_completion::CompletionOptions;
 use oak_completion::completions;
 use oak_help::HelpCache;
+use oak_help_host::HelpEvent;
+use oak_help_host::HelpHost;
 use oak_lsp::backend::LspResult;
 use oak_lsp::backend::serve;
 use oak_lsp::environments::RExecutable;
@@ -17,6 +19,7 @@ use oak_lsp::handlers::ReplyKey;
 use oak_lsp::handlers::RequestContext;
 use oak_lsp::traits::url::UriExt;
 use stdext::env_flag_opt;
+use stdext::panic::PanicPayload;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tower_lsp_server::ls_types::CompletionItem;
@@ -29,12 +32,7 @@ use tower_lsp_server::ls_types::ServerInfo;
 use tower_lsp_server::ls_types::SignatureHelp;
 use tower_lsp_server::ls_types::SignatureHelpParams;
 
-use self::help::HelpHost;
-use self::help_jobs::HelpEvent;
 use crate::find_r::find_r;
-
-mod help;
-mod help_jobs;
 
 pub(crate) fn run(configured_r: Option<PathBuf>, without_r: bool) -> anyhow::Result<()> {
     let r = match without_r {
@@ -62,12 +60,21 @@ pub(crate) fn run(configured_r: Option<PathBuf>, without_r: bool) -> anyhow::Res
             },
         },
     };
-    runtime.block_on(serve_oak(
+    let served = runtime.block_on(serve_oak(
         tokio::io::stdin(),
         tokio::io::stdout(),
         Oak { help },
         r,
     ));
+    // `serve()` has logged the panic. Resuming it exits with the panic status
+    // (101) instead of reporting a clean exit to the editor. Dropping the
+    // runtime during the unwind would wait for its blocking threads, among
+    // them the stdin read, which can't be cancelled and lasts until the
+    // editor closes stdin.
+    if let Err(payload) = served {
+        runtime.shutdown_background();
+        std::panic::resume_unwind(payload);
+    }
     Ok(())
 }
 
@@ -76,9 +83,9 @@ async fn serve_oak(
     write: impl AsyncWrite,
     host: Oak,
     r: RExecutable,
-) {
+) -> Result<(), PanicPayload> {
     let workers = host.help.workers();
-    serve(
+    let served = serve(
         read,
         write,
         host,
@@ -94,6 +101,7 @@ async fn serve_oak(
     if let Some(workers) = workers {
         workers.shutdown().await;
     }
+    served
 }
 
 fn chosen_r(configured_r: Option<PathBuf>) -> anyhow::Result<RExecutable> {
@@ -189,7 +197,7 @@ impl Handlers for Oak {
         params: HoverParams,
         cx: &RequestContext<'_, HelpEvent>,
     ) -> LspResult<Answer<Option<Hover>>> {
-        self.help.hover(params, cx)
+        self.help.hover(params, cx, |_, _| Ok(None))
     }
 
     fn signature_help(
@@ -197,7 +205,7 @@ impl Handlers for Oak {
         params: SignatureHelpParams,
         cx: &RequestContext<'_, HelpEvent>,
     ) -> LspResult<Option<SignatureHelp>> {
-        self.help.signature_help(params, cx)
+        self.help.signature_help(params, cx, |_, _| Ok(None))
     }
 
     fn completion_resolve(

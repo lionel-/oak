@@ -37,6 +37,7 @@ use tower_lsp_server::LspServiceBuilder;
 use tower_lsp_server::Server;
 
 use super::main_loop::LspServiceContext;
+use crate::connection::ConnectionTasks;
 use crate::environments::RExecutable;
 use crate::handlers::Handlers;
 #[cfg(feature = "testing")]
@@ -596,6 +597,18 @@ pub(crate) static ARK_TEST_PANIC_SERVICE: &str = "ark/testPanicService";
 /// true on shutdown, input EOF, or transport exit. `custom_methods()` registers
 /// host methods that can use [`Backend::host_request()`] and
 /// [`Backend::notify_host()`].
+///
+/// Before returning, `serve()` sets the stop signal and awaits every task
+/// admitted through [`EventContext::try_spawn()`](crate::handlers::EventContext::try_spawn),
+/// whether serving ended normally or a panic in setup or in the service was
+/// caught.
+///
+/// A caught panic is logged. After the tasks are drained, `serve()` returns
+/// its payload as `Err`, so the host decides whether to resume the unwind,
+/// as a standalone server does to exit with a failure status, or to end only
+/// the connection, as a host that outlives it does. A main-loop crash isn't
+/// a panic here: the main loop reports it and shuts the connection down, and
+/// `serve()` returns `Ok`.
 pub async fn serve<H: Handlers>(
     read: impl AsyncRead + Unpin,
     write: impl AsyncWrite,
@@ -603,16 +616,58 @@ pub async fn serve<H: Handlers>(
     r_executable: RExecutable,
     on_start: impl FnOnce(&TokioUnboundedSender<Event<H>>, watch::Receiver<bool>),
     custom_methods: impl FnOnce(LspServiceBuilder<Backend<H>>) -> LspServiceBuilder<Backend<H>>,
+) -> std::result::Result<(), panic::PanicPayload> {
+    let (stopping_tx, stopping_rx) = watch::channel(false);
+    let tasks = Arc::new(ConnectionTasks::new(stopping_rx));
+
+    // Building the service starts the main loop and runs `on_start()` and
+    // `custom_methods()`, so a panic there can follow the admission of a
+    // task. Catching construction and serving together gives every exit the
+    // same async epilogue below. A `Drop` guard couldn't replace it: it can
+    // signal stop but not await the tasks.
+    let outcome = panic::catch_unwind_async_payload(
+        Recovery::Always,
+        build_and_serve(
+            read,
+            write,
+            handlers,
+            r_executable,
+            on_start,
+            custom_methods,
+            &stopping_tx,
+            &tasks,
+        ),
+    )
+    .await;
+
+    stopping_tx.send_replace(true);
+    tasks.close_and_drain().await;
+
+    if let Err(payload) = &outcome {
+        log::error!("LSP: Panic in the service: {}", panic::message(payload));
+    }
+    outcome
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn build_and_serve<H: Handlers>(
+    read: impl AsyncRead + Unpin,
+    write: impl AsyncWrite,
+    handlers: H,
+    r_executable: RExecutable,
+    on_start: impl FnOnce(&TokioUnboundedSender<Event<H>>, watch::Receiver<bool>),
+    custom_methods: impl FnOnce(LspServiceBuilder<Backend<H>>) -> LspServiceBuilder<Backend<H>>,
+    stopping_tx: &watch::Sender<bool>,
+    tasks: &Arc<ConnectionTasks>,
 ) {
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
-    let (stopping_tx, stopping_rx) = watch::channel(false);
     let crash_client = OnceLock::<Client>::new();
     let crash_service_context = OnceLock::<Arc<LspServiceContext>>::new();
 
     let init = |client: Client| {
         let _ = crash_client.set(client.clone());
         let mut state = GlobalState::new(handlers, client, r_executable);
-        state.stopping = Some(stopping_rx.clone());
+        state.connection = Some(Arc::clone(tasks));
         let events_tx = state.events_tx();
         let service_context = Arc::clone(state.service_context());
         let _ = crash_service_context.set(Arc::clone(&service_context));
@@ -620,7 +675,7 @@ pub async fn serve<H: Handlers>(
         // Start main loop and hold onto the handle that keeps it alive
         let main_loop = state.start(shutdown_tx);
 
-        on_start(&events_tx, stopping_rx);
+        on_start(&events_tx, tasks.stopping());
 
         Backend {
             events_tx,
@@ -669,23 +724,16 @@ pub async fn serve<H: Handlers>(
     // Unlimited admission keeps the reader progressing without parallelizing main-loop handlers.
     let server = Server::new(read, write, socket).concurrency_level(usize::MAX);
 
-    let serving = async {
-        tokio::select! {
-            _ = server.serve(service) => {
-                log::trace!("LSP: Thread exiting after the transport stopped.");
-            },
-            _ = shutdown_rx.recv() => {
-                log::trace!("LSP: Thread exiting after receiving a shutdown request.");
-            }
+    // The enclosing catch in `serve()` covers `server.serve()`, which polls
+    // every `tower-lsp` handler.
+    tokio::select! {
+        _ = server.serve(service) => {
+            log::trace!("LSP: Thread exiting after the transport stopped.");
+        },
+        _ = shutdown_rx.recv() => {
+            log::trace!("LSP: Thread exiting after receiving a shutdown request.");
         }
-    };
-
-    // Catch handler panics around `server.serve()`, which polls every `tower-lsp`
-    // handler.
-    if let Err(msg) = panic::catch_unwind_async(Recovery::Always, serving).await {
-        log::error!("LSP: Panic in the service: {msg}");
     }
-    stopping_tx.send_replace(true);
 }
 
 /// At input EOF, tower-lsp drains in-flight requests rather than cancelling

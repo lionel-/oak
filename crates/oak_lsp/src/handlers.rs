@@ -9,6 +9,7 @@
 //! for requests that do not require an R session.
 
 use std::fmt::Debug;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -55,6 +56,8 @@ use crate::analysis::AnalysisPool;
 use crate::analysis::WorldStateSnapshot;
 use crate::backend::LspResult;
 use crate::capabilities::Capabilities;
+pub use crate::connection::ConnectionHandle;
+use crate::connection::ConnectionTasks;
 use crate::document_symbols::document_symbols;
 use crate::find_references::find_references;
 use crate::goto_definition::goto_definition;
@@ -206,8 +209,13 @@ pub trait Handlers: Debug + Send + 'static {
         params: HoverParams,
         cx: &RequestContext<'_, Self::Event>,
     ) -> LspResult<Answer<Option<Hover>>> {
-        help_handlers::handle_hover(params, cx.world, |_| Ok(HoverReply::Decline))
-            .map(Answer::Ready)
+        help_handlers::handle_hover(
+            params,
+            cx.world,
+            |_| Ok(HoverReply::Decline),
+            |_, _| Ok(None),
+        )
+        .map(Answer::Ready)
     }
 
     fn signature_help(
@@ -215,7 +223,12 @@ pub trait Handlers: Debug + Send + 'static {
         params: SignatureHelpParams,
         cx: &RequestContext<'_, Self::Event>,
     ) -> LspResult<Option<SignatureHelp>> {
-        help_handlers::handle_signature_help(params, cx.world, |_| Ok(SignatureHelpReply::Decline))
+        help_handlers::handle_signature_help(
+            params,
+            cx.world,
+            |_| Ok(SignatureHelpReply::Decline),
+            |_, _| Ok(None),
+        )
     }
 
     fn goto_definition(
@@ -346,6 +359,17 @@ pub struct RequestContext<'a, E> {
     pub events: &'a HostEventSender<E>,
     pub pending: PendingIds,
     pub(crate) capabilities: &'a Capabilities,
+    /// `None` when the main loop is driven without a connection, as in tests
+    /// that build a `GlobalState` directly.
+    pub(crate) connection: Option<&'a ConnectionTasks>,
+}
+
+impl<E> RequestContext<'_, E> {
+    /// Whether the connection is stopping: the client sent `shutdown`, input
+    /// reached EOF, or the transport ended.
+    pub fn is_stopping(&self) -> bool {
+        self.connection.is_some_and(ConnectionTasks::is_stopping)
+    }
 }
 
 /// A typed sender to the same queue as editor messages. It can be cloned for
@@ -406,6 +430,10 @@ impl<'a> SettledContext<'a> {
 pub struct EventContext<'a, H: Handlers> {
     pub(crate) lsp_state: &'a mut LspState,
     pub(crate) core_tx: &'a CoreSender,
+    pub(crate) events: &'a HostEventSender<H::Event>,
+    /// `None` when the main loop is driven without a connection, as in tests
+    /// that build a `GlobalState` directly. Such a context admits no tasks.
+    pub(crate) connection: Option<&'a ConnectionTasks>,
     pub client: &'a Client,
     pub pending: PendingReplies<'a, H>,
 }
@@ -413,6 +441,48 @@ pub struct EventContext<'a, H: Handlers> {
 impl<H: Handlers> EventContext<'_, H> {
     pub fn work_done_progress(&self) -> bool {
         self.lsp_state.capabilities.work_done_progress()
+    }
+
+    /// The sender to the main loop's queue, for posting host events.
+    pub fn events(&self) -> &HostEventSender<H::Event> {
+        self.events
+    }
+
+    /// Whether the connection is stopping: the client sent `shutdown`, input
+    /// reached EOF, or the transport ended. Once it is, [`Self::try_spawn()`]
+    /// refuses new tasks.
+    pub fn is_stopping(&self) -> bool {
+        self.connection.is_some_and(ConnectionTasks::is_stopping)
+    }
+
+    /// Run the future that `task` returns until it finishes. Returns `false`
+    /// once the connection is stopping, or if the main loop runs without a
+    /// connection, in which case the future is never polled.
+    ///
+    /// The connection's owner awaits every admitted task before the
+    /// connection ends, after setting the stop signal, so a task must finish
+    /// promptly once [`ConnectionHandle::stopping`] becomes true. A task that
+    /// ignores it holds the connection's teardown open.
+    ///
+    /// `task` is called before admission, outside the admission lock, and is
+    /// skipped when the connection is already stopping. A stop that races the
+    /// call can still refuse the future it built, so `task` should only build
+    /// the future and leave side effects to it.
+    pub fn try_spawn<F>(&self, task: impl FnOnce(ConnectionHandle<H::Event>) -> F) -> bool
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let Some(connection) = self.connection else {
+            return false;
+        };
+        if connection.is_stopping() {
+            return false;
+        }
+        let future = task(ConnectionHandle {
+            events: self.events.clone(),
+            stopping: connection.stopping(),
+        });
+        connection.try_spawn(future)
     }
 
     pub fn world_mut(&mut self) -> &mut WorldState {

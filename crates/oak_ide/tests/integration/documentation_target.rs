@@ -383,6 +383,73 @@ fn test_base_with_only_primitive_stubs_is_the_fallback() {
 }
 
 #[test]
+fn test_base_fallback_target_is_a_guess_unless_a_stub_defines_the_name() {
+    let mut db = OakDatabase::new();
+    install_library_package_files(&mut db, "utils", &["head"], &[]);
+    let base = install_base_without_sources(&mut db);
+    let stubs = File::new(
+        &db,
+        FilePath::from_url(&lib_url("base/primitives.R")),
+        FileRevision::zero(),
+        Some(String::from("sum <- function(..., na.rm = FALSE) NULL\n")),
+        Some(base),
+    );
+    base.set_generated_files(&mut db, vec![stubs]);
+    let file = upsert(&mut db, "test.R", "paste()\nsum()\nhead()\nbase::paste()\n");
+
+    let is_guess =
+        |db: &OakDatabase, expression| lookup(db, file, expression).target.unwrap().is_guess();
+    assert!(is_guess(&db, "paste"));
+    assert!(!is_guess(&db, "sum"));
+    assert!(!is_guess(&db, "head"));
+    assert!(!is_guess(&db, "base::paste"));
+
+    // Export-name metadata makes the `base` target definite without sources.
+    base.set_export_names(&mut db, Some(vec![String::from("paste")]));
+    assert!(!is_guess(&db, "paste"));
+}
+
+#[test]
+fn test_non_package_binding_is_reported_for_local_and_script_definitions() {
+    let mut db = OakDatabase::new();
+    install_library_package(&mut db, "pkg", &["f"], "f.R", "f <- function(a) NULL\n");
+    let file = upsert(
+        &mut db,
+        "test.R",
+        "library(pkg)\napply_one <- function(callback) callback()\nouter <- function() {\n  helper <- make()\n  helper()\n}\nadder <- make_adder(1)\nadder()\nif (cond) f <- function(b) NULL\nf()\npkg::f()\nunknown()\n",
+    );
+
+    let non_package_binding = |expression| lookup(&db, file, expression).non_package_binding;
+    assert!(non_package_binding("callback"));
+    assert!(non_package_binding("helper"));
+    assert!(non_package_binding("adder"));
+    // A conditional script definition may shadow `pkg`'s `f()`.
+    assert!(non_package_binding("f"));
+    assert!(!non_package_binding("pkg::f"));
+    assert!(!non_package_binding("unknown"));
+}
+
+#[test]
+fn test_package_definitions_are_not_non_package_bindings() {
+    let mut db = OakDatabase::new();
+    let files = install_workspace_package_files(&mut db, "pkg", &["foo"], &[
+        ("a.R", "foo <- make_foo()\n"),
+        ("b.R", "g <- function() foo()\n"),
+    ]);
+    install_library_package(
+        &mut db,
+        "lib",
+        &["bar"],
+        "bar.R",
+        "bar <- function(x) NULL\n",
+    );
+    let script = upsert(&mut db, "test.R", "library(lib)\nbar()\n");
+
+    assert!(!lookup(&db, files[1], "foo").non_package_binding);
+    assert!(!lookup(&db, script, "bar").non_package_binding);
+}
+
+#[test]
 fn test_unknown_name_with_base_sources_has_no_target() {
     let mut db = OakDatabase::new();
     install_library_package(

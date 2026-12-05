@@ -48,12 +48,13 @@ When Oak chooses between competing interpretations, report the ambiguity as a li
 
 The workspace's crates:
 
-- **oak**: The `oak` binary. Serves `oak_lsp` over stdio with Oak's host specifics: R discovery, static completions from `oak_completion` and help from `oak_help`.
+- **oak**: The `oak` binary. Serves `oak_lsp` over stdio with Oak's host specifics: R discovery, static completions from `oak_completion` and help from `oak_help_host`.
 - **oak_lsp**: The R language server core shared by Ark and Oak, including transport, the main loop, state, background jobs and shared request handlers. Hosts implement `Handlers`. The `check_crate_graph` test in `oak_tidy` enforces the "No R" rule, along with the absence of a direct `tree-sitter` dependency and of `testing` features in release builds of the workspace.
 - **oak_ide**: IDE features answered from Air's syntax tree and the semantic index: goto-definition, references, rename, document and workspace symbols, signature help and help targets.
 - **legacy_ide**: A stopgap until these features are ported to `oak_ide`. Tree-sitter-based IDE features for R, including folding and selection ranges, on-type indentation, code actions and diagnostics. Also provides the workspace symbol index and tree-sitter helpers used by Ark, and the document outline used as a reference in `oak_lsp`'s comparison tests. Does not depend on `oak_lsp`.
 - **oak_completion**: Completions: recognizes the context at the cursor and answers with items.
 - **oak_help**: Help for installed and workspace packages, rendered from Rd in R subprocesses and cached.
+- **oak_help_host**: Hover, signature help and completion documentation from `oak_help`'s cache. Hosts forward requests and lifecycle callbacks from `Handlers` to `HelpHost`. Renders run in R subprocesses scheduled on the host's main loop, with the R executable the host supplies recorded on each job.
 - **oak_semantic**: Per-file semantic index for R (scopes, symbols, definitions, uses).
 - **oak_db**: The Salsa database of cross-file queries. Read-only: queries walk the input graph.
 - **oak_scan**: The write side of `oak_db`: scans the filesystem and package metadata and updates the Salsa inputs.

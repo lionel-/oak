@@ -435,6 +435,36 @@ fn test_stdio_without_r() {
     );
 }
 
+/// A panic in the LSP service makes `oak` exit with the panic status (101)
+/// while the client still holds stdin open. The stdin read can't be
+/// cancelled, so the runtime must not wait for it on the way out.
+#[test]
+fn test_stdio_service_panic_exits_with_panic_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let r_home = tempfile::tempdir().unwrap();
+    let mut server = Server::start_without_r(dir.path(), r_home.path());
+    server.request(
+        "initialize",
+        json!({ "processId": null, "capabilities": {} }),
+    );
+    server.send(json!({"jsonrpc":"2.0", "method":"initialized", "params":{}}));
+    server.send(json!({"jsonrpc":"2.0", "method":"ark/testPanicService", "params":null}));
+    let report = server.wait_message(Duration::from_secs(15), |message| {
+        message["method"] == "window/showMessageRequest"
+    });
+    server.send(json!({"jsonrpc":"2.0", "id":report["id"], "result":null}));
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(101));
+}
+
 /// Write an R executable under `r_home` where discovery through `R_HOME`
 /// finds it, which creates `started` when run and prints nothing.
 fn write_stub_r(r_home: &Path, started: &Path) {

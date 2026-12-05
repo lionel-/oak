@@ -1,15 +1,24 @@
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use aether_path::FilePath;
 use oak_db::DbInputs;
+use oak_db::File;
+use oak_db::FileRevision;
+use oak_db::NamespaceVisibility;
 use oak_db::OakDatabase;
+use oak_db::Package;
+use oak_db::PackageFiles;
 use oak_help::HelpCache;
 use oak_help::HelpJob;
+use oak_help::HelpTarget;
 use oak_help::InstalledPackage;
+use oak_ide::namespace_documentation_target;
 use oak_lsp::main_loop::Event;
 use oak_lsp::state::WorldState;
+use stdext::panic::test_boundary;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -23,7 +32,10 @@ use super::HelpWorkers;
 use super::Origin;
 use super::QueuedJob;
 use super::QueuedRender;
+use super::RequestedRender;
 use super::Running;
+use crate::tests::TestEvent;
+use crate::tests::TestHost;
 
 #[test]
 fn test_full_pool_admits_demand_before_prefetch() {
@@ -35,6 +47,7 @@ fn test_full_pool_admits_demand_before_prefetch() {
         path: path.clone(),
         environment: env,
         origin: Origin::Prefetch { selected: None },
+        r: PathBuf::from("R"),
     };
     let mut schedule = HelpSchedule::default();
     let running_a = job("1.0").job.id();
@@ -70,8 +83,8 @@ fn test_full_pool_admits_demand_before_prefetch() {
 async fn test_finished_defers_prefetch_behind_demand_already_in_the_event_queue() {
     let dir = tempfile::tempdir().unwrap();
     let cache = Arc::new(HelpCache::open_in(dir.path().join("cache")).unwrap());
-    let workers = HelpWorkers::new(cache, dir.path().join("unused-r"));
-    let (events, mut receiver) = unbounded_channel();
+    let workers = HelpWorkers::new(cache, PathBuf::from("R"));
+    let (events, mut receiver) = unbounded_channel::<Event<TestHost>>();
     let (_stop, stopping) = watch::channel(false);
     workers.connect(&events, stopping);
     let env = OakDatabase::new().default_environment();
@@ -80,6 +93,7 @@ async fn test_finished_defers_prefetch_behind_demand_already_in_the_event_queue(
         path: FilePath::from_path_buf(dir.path().join("script.R")).unwrap(),
         environment: env,
         origin: Origin::Prefetch { selected: None },
+        r: PathBuf::from("R"),
     };
     let [a, b, c, d] = [job("1.0"), job("2.0"), job("3.0"), job("4.0")];
     let mut schedule = HelpSchedule::default();
@@ -89,18 +103,25 @@ async fn test_finished_defers_prefetch_behind_demand_already_in_the_event_queue(
     ]);
     schedule.prefetch.push_back(c.clone());
     events
-        .send(Event::Host(HelpEvent::Finished(a.job.id(), true)))
+        .send(Event::Host(TestEvent::Help(HelpEvent::Finished(
+            a.job.id(),
+            true,
+        ))))
         .unwrap();
     events
-        .send(Event::Host(HelpEvent::Demand(Box::new(DemandEvent {
-            job: d.clone(),
-            waiter: None,
-            deadline: Instant::now(),
-            _posted: Arc::new(()),
-        }))))
+        .send(Event::Host(TestEvent::Help(HelpEvent::Demand(Box::new(
+            DemandEvent {
+                job: d.clone(),
+                waiter: None,
+                deadline: Instant::now(),
+                _posted: Arc::new(()),
+            },
+        )))))
         .unwrap();
 
-    let Event::Host(HelpEvent::Finished(id, success)) = receiver.try_recv().unwrap() else {
+    let Event::Host(TestEvent::Help(HelpEvent::Finished(id, success))) =
+        receiver.try_recv().unwrap()
+    else {
         panic!("Expected completion first");
     };
     assert!(schedule.finish(&id, success).is_empty());
@@ -113,14 +134,15 @@ async fn test_finished_defers_prefetch_behind_demand_already_in_the_event_queue(
     // Even another refresh before the one-shot is received cannot queue a second one.
     schedule.defer_prefetch_admission(&workers);
 
-    let Event::Host(HelpEvent::Demand(demand)) = receiver.try_recv().unwrap() else {
+    let Event::Host(TestEvent::Help(HelpEvent::Demand(demand))) = receiver.try_recv().unwrap()
+    else {
         panic!("Prefetch admission jumped ahead of queued demand");
     };
     let id = demand.job.job.id();
     assert!(schedule.queue_demand(&id, demand.job, None));
     assert!(matches!(
         receiver.try_recv(),
-        Ok(Event::Host(HelpEvent::AdmitPrefetch))
+        Ok(Event::Host(TestEvent::Help(HelpEvent::AdmitPrefetch)))
     ));
     schedule.prefetch_admission_received();
     assert_eq!(
@@ -211,8 +233,8 @@ fn test_uncapped_failures_stay_retryable_and_are_pruned() {
 async fn test_idle_workers_do_not_post_prefetch_events() {
     let dir = tempfile::tempdir().unwrap();
     let cache = Arc::new(HelpCache::open_in(dir.path().join("cache")).unwrap());
-    let workers = HelpWorkers::new(cache, dir.path().join("unused-r"));
-    let (events, mut receiver) = unbounded_channel();
+    let workers = HelpWorkers::new(cache, PathBuf::from("R"));
+    let (events, mut receiver) = unbounded_channel::<Event<TestHost>>();
     let (stop, stopping) = watch::channel(false);
     workers.connect(&events, stopping);
 
@@ -230,13 +252,55 @@ async fn test_idle_workers_do_not_post_prefetch_events() {
 async fn test_workers_reject_new_jobs_after_stop_signal() {
     let dir = tempfile::tempdir().unwrap();
     let cache = Arc::new(HelpCache::open_in(dir.path().join("cache")).unwrap());
-    let workers = HelpWorkers::new(cache, dir.path().join("unused-r"));
-    let (events, _receiver) = unbounded_channel();
+    let workers = HelpWorkers::new(cache, PathBuf::from("R"));
+    let (events, _receiver) = unbounded_channel::<Event<TestHost>>();
     let (stop, stopping) = watch::channel(false);
     workers.connect(&events, stopping);
     stop.send_replace(true);
-    assert!(!workers.start(help_job(dir.path(), "1.0"), None));
+    assert!(!workers.start(help_job(dir.path(), "1.0"), PathBuf::from("R"), None));
     workers.shutdown().await;
+}
+
+#[test]
+fn test_requested_job_records_the_workers_r() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(HelpCache::open_in(dir.path().join("cache")).unwrap());
+    let mut world = WorldState::default();
+    let requested = requested_render(dir.path(), &mut world);
+    let r = dir.path().join("host-r");
+    let workers = HelpWorkers::new(cache, r.clone());
+
+    assert_eq!(workers.queue(requested).r, r);
+}
+
+/// A render requested for `fixture::topic` from `script.R`, whose target takes
+/// the script's environment in `world`.
+fn requested_render(dir: &Path, world: &mut WorldState) -> RequestedRender {
+    let _boundary = test_boundary();
+    let db = world.db_mut();
+    let path = FilePath::from_path_buf(dir.join("script.R")).unwrap();
+    let file = File::new(
+        db,
+        path.clone(),
+        FileRevision::zero(),
+        Some(String::from("fixture::topic\n")),
+        None,
+    );
+    let package = Package::new(
+        db,
+        FilePath::from_path_buf(dir.join("fixture/DESCRIPTION")).unwrap(),
+        String::from("fixture"),
+        FileRevision::zero(),
+        FileRevision::zero(),
+        None,
+        None,
+        PackageFiles::default(),
+        Vec::new(),
+    );
+    let target =
+        namespace_documentation_target(db, file, package, "topic", NamespaceVisibility::Exported);
+    let target = HelpTarget::snapshot(db, &target);
+    RequestedRender::new(help_job(dir, "1.0"), path, &target, "topic")
 }
 
 fn help_job(library: &Path, version: &str) -> HelpJob {

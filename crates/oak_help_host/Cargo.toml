@@ -1,0 +1,36 @@
+[package]
+name = "oak_help_host"
+version = "0.1.0"
+description = "Cached hover, signature help and completion documentation for language server hosts, with R subprocess rendering"
+publish = false
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aether_path.workspace = true
+aether_r_process.workspace = true
+anyhow.workspace = true
+log.workspace = true
+oak_completion.workspace = true
+oak_db.workspace = true
+oak_help.workspace = true
+oak_ide.workspace = true
+oak_lsp.workspace = true
+serde_json.workspace = true
+stdext.workspace = true
+tokio.workspace = true
+tower-lsp-server.workspace = true
+
+[dev-dependencies]
+oak_lsp = { workspace = true, features = ["testing"] }
+oak_scan.workspace = true
+stdext = { workspace = true, features = ["testing"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+url.workspace = true
+
+[lints]
+workspace = true

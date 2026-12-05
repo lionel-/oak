@@ -1656,7 +1656,6 @@ name = "oak"
 version = "0.1.0"
 dependencies = [
  "aether_lsp_utils",
- "aether_path",
  "aether_r_process",
  "anyhow",
  "clap",
@@ -1665,7 +1664,7 @@ dependencies = [
  "oak_completion",
  "oak_db",
  "oak_help",
- "oak_ide",
+ "oak_help_host",
  "oak_lsp",
  "oak_scan",
  "serde_json",
@@ -1782,6 +1781,28 @@ dependencies = [
  "oak_scan",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "oak_help_host"
+version = "0.1.0"
+dependencies = [
+ "aether_path",
+ "aether_r_process",
+ "anyhow",
+ "log",
+ "oak_completion",
+ "oak_db",
+ "oak_help",
+ "oak_ide",
+ "oak_lsp",
+ "oak_scan",
+ "serde_json",
+ "stdext",
+ "tempfile",
+ "tokio",
+ "tower-lsp-server",
+ "url",
 ]
 
 [[package]]

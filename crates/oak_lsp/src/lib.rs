@@ -43,6 +43,7 @@ pub mod analysis;
 pub mod backend;
 pub mod capabilities;
 pub mod config;
+mod connection;
 mod content_changes;
 pub mod document_symbols;
 pub mod environments;

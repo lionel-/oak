@@ -22,6 +22,13 @@ pub struct DocumentationLookup {
     /// The packages that can document the name, or `None` under the
     /// conditions listed on [`documentation_target()`].
     pub target: Option<DocumentationTarget>,
+    /// Whether a static binding outside any package may bind the name: a
+    /// definition local to a function, including a parameter, or one outside
+    /// any package's namespace files, such as in a script or a sourced file.
+    /// The value may be one static analysis can't describe, as in
+    /// `f <- make_adder(1)`. Always `false` for `pkg::f`. When `true`,
+    /// `target` is `None`.
+    pub non_package_binding: bool,
     /// The installed packages resolution consulted
     /// ([`Package::is_installed()`]), in lookup order, as in
     /// [`CalleeLookup::packages`](crate::CalleeLookup::packages). Pending
@@ -37,6 +44,7 @@ pub struct DocumentationLookup {
 pub struct DocumentationTarget {
     packages: Vec<DocumentingPackage>,
     environment: Environment,
+    guessed: bool,
 }
 
 impl DocumentationTarget {
@@ -53,6 +61,15 @@ impl DocumentationTarget {
     /// The [`File::environment()`] of the file the name was looked up in.
     pub fn environment(&self) -> Environment {
         self.environment
+    }
+
+    /// Whether the target is the `base` fallback for a bare name that nothing
+    /// else supplies, taken while `base`'s exports are unknown
+    /// ([`Package::exports_known()`]). `base`'s page applies if `base`
+    /// documents the name, but the name may be bound by something static
+    /// analysis doesn't see, such as a function defined in an R session.
+    pub fn is_guess(&self) -> bool {
+        self.guessed
     }
 
     /// The library paths of [`Self::environment()`], read now, as in
@@ -134,7 +151,9 @@ impl DocumentingPackage {
 ///   Lazy data is ignored because R's callee lookup skips non-functions.
 /// - When no other candidate exists in any context, a consulted `base`
 ///   without fetched sources is the target. Its other exports remain unknown
-///   even when generated primitive stubs are available.
+///   even when generated primitive stubs are available. Unless a stub
+///   defines the name, the target is a guess
+///   ([`DocumentationTarget::is_guess()`]).
 ///
 /// The target is `None` when the range doesn't span exactly a name or a
 /// namespace access, as with `obj$f` or `-f`, or when the expression names
@@ -173,7 +192,11 @@ pub(crate) fn lookup_resolution(
         target: resolved
             .documentation
             .clone()
-            .map(|packages| target(db, file, packages)),
+            .map(|packages| DocumentationTarget {
+                guessed: resolved.documentation_guessed,
+                ..target(db, file, packages)
+            }),
+        non_package_binding: resolved.non_package_binding,
         packages: resolved.packages.clone(),
     }
 }
@@ -317,5 +340,6 @@ fn target(db: &dyn Db, file: File, packages: Vec<DocumentingPackage>) -> Documen
     DocumentationTarget {
         packages,
         environment: file.environment(db),
+        guessed: false,
     }
 }
