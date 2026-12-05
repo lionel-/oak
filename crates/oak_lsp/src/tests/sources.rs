@@ -17,6 +17,8 @@ use oak_db::DbInputs;
 use oak_db::NamespaceVisibility;
 use oak_db::OakDatabase;
 use oak_db::RBuild;
+use oak_r_versions::Installation;
+use oak_r_versions::Installations;
 use oak_scan::DbScan;
 use serde_json::json;
 use serde_json::Value;
@@ -57,7 +59,9 @@ use crate::config::LspSettings;
 use crate::config::OAK_SOURCE_FETCHING_ENABLED_ENV_VAR;
 use crate::config::OAK_SOURCE_FETCHING_ENABLED_SETTING;
 use crate::environments::EnvironmentRequest;
+use crate::environments::EnvironmentResolver;
 use crate::environments::EnvironmentScheduler;
+use crate::environments::FixedEnvironmentResolver;
 use crate::harness::TestHandlers;
 use crate::main_loop::init_aux_for_test;
 use crate::main_loop::CoreEvent;
@@ -1650,19 +1654,27 @@ async fn test_source_pipeline_ingests_real_srcref_sources() {
     // The real handler, with both caches rooted in a temp dir so the test doesn't touch
     // the shared on disk cache
     let cache = tempfile::tempdir().unwrap();
-    let handler: Arc<dyn SourceHandler> =
-        Arc::new(OakSourceHandler::new_in(cache.path(), r).unwrap());
+    let handler: Arc<dyn SourceHandler> = Arc::new(OakSourceHandler::new_in(cache.path()).unwrap());
 
-    let mut db = OakDatabase::new();
-    db.set_library_paths(&[library.path().to_path_buf()]);
+    // The workspace environment lists the library and records `r` as its
+    // build, which the srcref recovery runs.
+    let installations =
+        Installations::from_parts(Installation::fake(r.to_str().unwrap(), None, true), vec![]);
+    let resolver: Arc<dyn EnvironmentResolver> =
+        Arc::new(FixedEnvironmentResolver::new(vec![library
+            .path()
+            .to_path_buf()]));
+    let environments = EnvironmentScheduler::with_installations(installations, move |_r: &Path| {
+        Arc::clone(&resolver)
+    });
 
     let mut state = GlobalState::from_parts(
         TestHandlers,
         test_client(),
-        world_with_source_fetching(db),
+        world_with_source_fetching(OakDatabase::new()),
         LspState::new()
             .with_source_scheduler(source_scheduler_for_test(handler))
-            .with_environment_scheduler(fixed_environments(&[library.path()])),
+            .with_environment_scheduler(environments),
     );
 
     // A workspace package that uses {generics} via `::`
@@ -1681,7 +1693,8 @@ async fn test_source_pipeline_ingests_real_srcref_sources() {
     // {generics} now carries its recovered sources, readable from disk. {generics} is a
     // package of S3 generics, so every recovered file is full of `UseMethod()` calls.
     let db = state.world().db();
-    let generics = default_package(db, "generics").unwrap();
+    let environment = db.workspace_environments().environments(db)[0];
+    let generics = environment.package_by_name(db, "generics").unwrap();
     let files = generics.files(db);
     assert!(!files.is_empty());
     assert!(files

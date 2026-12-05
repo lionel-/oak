@@ -470,7 +470,9 @@ impl EnvironmentScheduler {
     ///
     /// Results record no build, as when the host has no R. Callers seed the
     /// database with libraries, which carry no build, and expect resolving
-    /// the same libraries again to change nothing.
+    /// the same libraries again to change nothing. Without a build, the
+    /// production source and sidecar handlers start no R for these
+    /// libraries' packages.
     #[cfg(any(test, feature = "testing"))]
     pub fn with_resolver(resolver: Arc<dyn EnvironmentResolver>) -> Self {
         let server = Installation::fake("R", None, true);

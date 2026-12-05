@@ -46,6 +46,10 @@ pub trait SourceHandler: Send + Sync {
 ///   - A local `srcref`, if available
 ///   - A downloaded CRAN package tarball
 ///
+/// Recovering from `srcref` runs the request's R build
+/// ([`SourceRequest::build()`]). A request without a build skips that
+/// recovery, so a cached recovery is still used but no R runs.
+///
 /// Return paths in the package's [`InstallCache`] entry so two installs
 /// of the same version can ingest the same sources without sharing paths.
 pub(crate) struct OakSourceHandler {
@@ -56,9 +60,9 @@ pub(crate) struct OakSourceHandler {
 
 impl OakSourceHandler {
     /// Build the handler, opening every cache against the shared on disk cache
-    pub(crate) fn new(r: PathBuf) -> anyhow::Result<Self> {
+    pub(crate) fn new() -> anyhow::Result<Self> {
         Ok(Self {
-            srcref: SrcrefCache::open(r)?,
+            srcref: SrcrefCache::open()?,
             source: SourceCache::open()?,
             installs: InstallCache::open()?,
         })
@@ -67,9 +71,9 @@ impl OakSourceHandler {
     /// Build the handler with every cache rooted under `root`, so tests don't touch the
     /// real on disk cache
     #[cfg(test)]
-    pub(crate) fn new_in(root: &Path, r: PathBuf) -> anyhow::Result<Self> {
+    pub(crate) fn new_in(root: &Path) -> anyhow::Result<Self> {
         Ok(Self {
-            srcref: SrcrefCache::open_in(root.join("srcref"), r)?,
+            srcref: SrcrefCache::open_in(root.join("srcref"))?,
             source: SourceCache::open_in(root.join("source"))?,
             installs: InstallCache::open_in(root.join("install"))?,
         })
@@ -102,11 +106,16 @@ impl OakSourceHandler {
 
         // Prefer `srcref` to CRAN download since it doesn't require internet and would
         // be an exact match to the installed package
-        if let Some(dir) =
-            self.srcref
-                .insert(name, version, request.built(), request.library_path())
-        {
-            return SourceResponse::fetched(dir);
+        if let Some(build) = request.build() {
+            if let Some(dir) = self.srcref.insert(
+                build.executable(),
+                name,
+                version,
+                request.built(),
+                request.library_path(),
+            ) {
+                return SourceResponse::fetched(dir);
+            }
         }
         if let Some(root) = self.source.insert_cran(name, version) {
             return SourceResponse::fetched(r_dir_for_cran(&root));
@@ -152,9 +161,9 @@ pub struct SourceRequest {
     priority: Option<Priority>,
     library_path: PathBuf,
     install_dir: PathBuf,
-    /// The home build ([`Package::r_build()`]) when the fetch was dispatched.
-    /// [`SourceScheduler::finish()`] drops sources fetched for a build the
-    /// package's home no longer has.
+    /// The home build ([`Package::r_build()`]) when the fetch was dispatched,
+    /// which the fetch runs. [`SourceScheduler::finish()`] drops sources
+    /// fetched for a build the package's home no longer has.
     build: Option<RBuild>,
 }
 

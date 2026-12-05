@@ -22,6 +22,8 @@ mod main_loop;
 mod notebook;
 #[cfg(test)]
 mod pending;
+#[cfg(all(test, unix))]
+mod r_builds;
 #[cfg(test)]
 mod rename;
 #[cfg(test)]

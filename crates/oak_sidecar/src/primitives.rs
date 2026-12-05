@@ -21,22 +21,19 @@ const STUBS_FILE_NAME: &str = "primitives.R";
 /// Generates and caches primitive stubs for an R build.
 #[derive(Debug)]
 pub struct PrimitivesCache {
-    r: PathBuf,
     cache: Cache,
 }
 
 impl PrimitivesCache {
-    pub fn open(r: PathBuf) -> anyhow::Result<Self> {
+    pub fn open() -> anyhow::Result<Self> {
         Ok(Self {
-            r,
             cache: Cache::open(&Path::new("primitives").join(CACHE_VERSION))?,
         })
     }
 
     /// Open an isolated cache at `root`, without touching the shared cache.
-    pub fn open_in(root: PathBuf, r: PathBuf) -> anyhow::Result<Self> {
+    pub fn open_in(root: PathBuf) -> anyhow::Result<Self> {
         Ok(Self {
-            r,
             cache: Cache::open_in(root)?,
         })
     }
@@ -47,14 +44,15 @@ impl PrimitivesCache {
         self.cache.get(&key(version, built))
     }
 
-    /// Generate stubs and return their cache directory, keyed by base's
-    /// `Version:` and `Built:` fields.
+    /// Generate stubs with the R executable `r` and return their cache
+    /// directory, keyed by base's `Version:` and `Built:` fields. `r` must be
+    /// the build whose `base` has those fields: the key doesn't include `r`.
     ///
-    /// Return `None` if the executable's base version differs from `version`,
-    /// or if generation or caching fails.
-    pub fn insert(&self, version: &str, built: &str) -> Option<PathBuf> {
+    /// Return `None` if `r`'s base version differs from `version`, or if
+    /// generation or caching fails.
+    pub fn insert(&self, r: &Path, version: &str, built: &str) -> Option<PathBuf> {
         self.cache
-            .insert(&key(version, built), |dir| populate(&self.r, version, dir))
+            .insert(&key(version, built), |dir| populate(r, version, dir))
             .unwrap_or_else(|err| {
                 log::error!("Failed to generate primitive stubs for R {version}: {err:?}");
                 None

@@ -46,14 +46,17 @@ pub trait SidecarHandler: Send + Sync {
     fn handle(&self, request: &SidecarRequest) -> SidecarResponse;
 }
 
-/// Uses the local R to compute package facts. Primitive stubs are cached on
-/// disk for [`Package::files()`]. Each `base` install ingests stubs from its
-/// own [`InstallCache`] entry. Lazy data indexes for all packages in the
-/// request are read in a single R process. Export names are read in a
-/// separate R process per home environment, so each namespace and its
-/// dependencies load using that environment's library order.
+/// Runs R to compute package facts, each package's with its home build
+/// ([`SidecarPackage::build()`]). Primitive stubs are cached on disk for
+/// [`Package::files()`]. Each `base` install ingests stubs from its own
+/// [`InstallCache`] entry. Lazy data indexes are read in one R process per
+/// build. Export names are read in a separate R process per home environment,
+/// so each namespace and its dependencies load using that environment's
+/// library order.
+///
+/// Packages without a build get only cached stubs: no R runs for them, and
+/// their other requested facts stay unanswered.
 pub struct OakSidecarHandler {
-    r: PathBuf,
     primitives: PrimitivesCache,
 
     /// If the install cache fails to open, omit primitive stubs. Lazy data
@@ -62,13 +65,12 @@ pub struct OakSidecarHandler {
 }
 
 impl OakSidecarHandler {
-    pub(crate) fn new(r: PathBuf) -> anyhow::Result<Self> {
-        let primitives = PrimitivesCache::open(r.clone())?;
+    pub(crate) fn new() -> anyhow::Result<Self> {
+        let primitives = PrimitivesCache::open()?;
         let installs = InstallCache::open()
             .context("Can't open the install cache, primitive stubs are disabled")
             .log_err();
         Ok(Self {
-            r,
             primitives,
             installs,
         })
@@ -77,11 +79,10 @@ impl OakSidecarHandler {
     /// Build the handler with every cache rooted under `root`, so tests don't
     /// touch the real on-disk cache.
     #[cfg(any(test, feature = "testing"))]
-    pub fn new_in(root: &std::path::Path, r: PathBuf) -> anyhow::Result<Self> {
-        let primitives = PrimitivesCache::open_in(root.join("primitives"), r.clone())?;
+    pub fn new_in(root: &std::path::Path) -> anyhow::Result<Self> {
+        let primitives = PrimitivesCache::open_in(root.join("primitives"))?;
         let installs = InstallCache::open_in(root.join("install"))?;
         Ok(Self {
-            r,
             primitives,
             installs: Some(installs),
         })
@@ -90,25 +91,19 @@ impl OakSidecarHandler {
 
 impl SidecarHandler for OakSidecarHandler {
     fn handle(&self, request: &SidecarRequest) -> SidecarResponse {
-        // Lazy data results omit packages that didn't request them.
-        let mut lazy_data = self.lazy_data(request).into_iter();
+        let lazy_data = self.lazy_data(request);
         let export_names = self.export_names(request);
 
         let packages = request
             .packages
             .iter()
+            .zip(lazy_data)
             .zip(export_names)
-            .map(|(package, export_names)| {
-                let lazy_data = match package.lazy_data {
-                    Some(_) => lazy_data.next().flatten(),
-                    None => None,
-                };
-                PackageFacts {
-                    package: package.package,
-                    primitive_stubs: self.primitive_stubs(package),
-                    lazy_data,
-                    export_names,
-                }
+            .map(|((package, lazy_data), export_names)| PackageFacts {
+                package: package.package,
+                primitive_stubs: self.primitive_stubs(package),
+                lazy_data,
+                export_names,
             })
             .collect();
 
@@ -118,37 +113,48 @@ impl SidecarHandler for OakSidecarHandler {
 
 impl OakSidecarHandler {
     /// Find cached primitive stubs for `base`'s version and `Built:`,
-    /// generating them with the local R if needed. Return the per-install
-    /// directory, or `None` if this batch doesn't request stubs for `package`
-    /// or none could be obtained. Only `base` can request them, and an
-    /// exports-only refresh of `base` doesn't.
+    /// generating them with the package's build if needed. Return the
+    /// per-install directory, or `None` if this batch doesn't request stubs
+    /// for `package` or none could be obtained. Only `base` can request them,
+    /// and an exports-only refresh of `base` doesn't.
     fn primitive_stubs(&self, package: &SidecarPackage) -> Option<PathBuf> {
         let base = package.base.as_ref()?;
         let installs = self.installs.as_ref()?;
         let shared = match self.primitives.get(&base.version, &base.built) {
             Some(directory) => directory,
-            None => self.primitives.insert(&base.version, &base.built)?,
+            None => {
+                let r = package.build.as_ref()?.executable();
+                self.primitives.insert(r, &base.version, &base.built)?
+            },
         };
         installs.entry(&base.install_dir, &shared)
     }
 
-    /// Returns one entry per requested `Rdata.rds`, in request order.
-    /// If [`lazy_data::read_object_names()`] returns an error, every entry is
-    /// `None`. An unreadable individual index gives `None` for that package.
+    /// Returns one entry per package, in request order. A failed run leaves
+    /// the lazy data names of its build's packages unknown and doesn't affect
+    /// the other builds or facts. An unreadable individual index gives `None`
+    /// for that package.
     fn lazy_data(&self, request: &SidecarRequest) -> Vec<Option<Vec<String>>> {
-        let files: Vec<PathBuf> = request
-            .packages
-            .iter()
-            .filter_map(|package| package.lazy_data.clone())
-            .collect();
-
-        match lazy_data::read_object_names(&self.r, &files) {
-            Ok(names) => names,
-            Err(err) => {
-                log::error!("Failed to read lazy data names: {err:?}");
-                vec![None; files.len()]
-            },
+        let mut results = vec![None; request.packages.len()];
+        for batch in &request.lazy_data_batches {
+            let Some(build) = &batch.build else {
+                continue;
+            };
+            let names = match lazy_data::read_object_names(build.executable(), &batch.files) {
+                Ok(names) => names,
+                Err(err) => {
+                    log::error!(
+                        "Failed to read lazy data names with R at {}: {err:?}",
+                        build.executable().display()
+                    );
+                    continue;
+                },
+            };
+            for (&index, names) in batch.package_indices.iter().zip(names) {
+                results[index] = names;
+            }
         }
+        results
     }
 
     /// Returns one entry per package, in request order. A failed environment
@@ -157,8 +163,11 @@ impl OakSidecarHandler {
     fn export_names(&self, request: &SidecarRequest) -> Vec<Option<Vec<String>>> {
         let mut results = vec![None; request.packages.len()];
         for batch in &request.export_batches {
+            let Some(build) = &batch.build else {
+                continue;
+            };
             let names = match export_names::read_export_names_in(
-                &self.r,
+                build.executable(),
                 &batch.library_paths,
                 &batch.package_dirs,
             ) {
@@ -182,12 +191,24 @@ impl OakSidecarHandler {
 #[derive(Debug, Clone)]
 pub struct SidecarRequest {
     packages: Vec<SidecarPackage>,
+    lazy_data_batches: Vec<LazyDataBatch>,
     export_batches: Vec<ExportBatch>,
 }
 
-/// Namespaces share an R process only when their packages have the same home.
+/// Lazy data indexes share an R process when their packages have the same
+/// home build.
+#[derive(Debug, Clone)]
+struct LazyDataBatch {
+    build: Option<RBuild>,
+    package_indices: Vec<usize>,
+    files: Vec<PathBuf>,
+}
+
+/// Namespaces share an R process only when their packages have the same home,
+/// and so the same build.
 #[derive(Debug, Clone)]
 struct ExportBatch {
+    build: Option<RBuild>,
     library_paths: Vec<PathBuf>,
     package_indices: Vec<usize>,
     package_dirs: Vec<PathBuf>,
@@ -206,9 +227,9 @@ pub struct SidecarPackage {
     /// Invalidates requests even when the `DESCRIPTION` revision is unchanged.
     facts_generation: u64,
 
-    /// The home build ([`Package::r_build()`]) when the batch was dispatched.
-    /// [`SidecarScheduler::finish()`] drops facts computed for a build the
-    /// package's home no longer has.
+    /// The home build ([`Package::r_build()`]) when the batch was dispatched,
+    /// which computes the package's facts. [`SidecarScheduler::finish()`]
+    /// drops facts computed for a build the package's home no longer has.
     build: Option<RBuild>,
 
     /// The build fields that key the primitive-stub cache, when this batch
@@ -491,35 +512,10 @@ fn library_packages(db: &dyn Db) -> impl Iterator<Item = Package> + '_ {
 
 impl SidecarRequest {
     fn new(db: &dyn Db, packages: Vec<SidecarPackage>) -> Self {
-        let mut batches_by_home: HashMap<Environment, usize> = HashMap::new();
-        let mut export_batches = Vec::new();
-        for (index, package) in packages.iter().enumerate() {
-            let Some(dir) = &package.export_names else {
-                continue;
-            };
-            let home = package.package.environment(db);
-            let batch_index = *batches_by_home.entry(home).or_insert_with(|| {
-                let index = export_batches.len();
-                let library_paths = home
-                    .status(db)
-                    .library_roots()
-                    .iter()
-                    .filter_map(|root| Some(root.path(db).as_path()?.as_std_path().to_path_buf()))
-                    .collect();
-                export_batches.push(ExportBatch {
-                    library_paths,
-                    package_indices: Vec::new(),
-                    package_dirs: Vec::new(),
-                });
-                index
-            });
-            let batch = &mut export_batches[batch_index];
-            batch.package_indices.push(index);
-            batch.package_dirs.push(dir.clone());
-        }
         Self {
+            lazy_data_batches: lazy_data_batches(&packages),
+            export_batches: export_batches(db, &packages),
             packages,
-            export_batches,
         }
     }
 
@@ -537,6 +533,63 @@ impl SidecarRequest {
     pub fn packages(&self) -> &[SidecarPackage] {
         &self.packages
     }
+}
+
+/// Group the requested lazy data indexes by the build that reads them.
+fn lazy_data_batches(packages: &[SidecarPackage]) -> Vec<LazyDataBatch> {
+    let mut batches_by_build: HashMap<Option<&RBuild>, usize> = HashMap::new();
+    let mut batches = Vec::new();
+    for (index, package) in packages.iter().enumerate() {
+        let Some(file) = &package.lazy_data else {
+            continue;
+        };
+        let batch_index = *batches_by_build
+            .entry(package.build.as_ref())
+            .or_insert_with(|| {
+                batches.push(LazyDataBatch {
+                    build: package.build.clone(),
+                    package_indices: Vec::new(),
+                    files: Vec::new(),
+                });
+                batches.len() - 1
+            });
+        let batch = &mut batches[batch_index];
+        batch.package_indices.push(index);
+        batch.files.push(file.clone());
+    }
+    batches
+}
+
+/// Group the requested namespaces by home environment, which loads them with
+/// its ordered libraries and its build.
+fn export_batches(db: &dyn Db, packages: &[SidecarPackage]) -> Vec<ExportBatch> {
+    let mut batches_by_home: HashMap<Environment, usize> = HashMap::new();
+    let mut batches = Vec::new();
+    for (index, package) in packages.iter().enumerate() {
+        let Some(dir) = &package.export_names else {
+            continue;
+        };
+        let home = package.package.environment(db);
+        let batch_index = *batches_by_home.entry(home).or_insert_with(|| {
+            let library_paths = home
+                .status(db)
+                .library_roots()
+                .iter()
+                .filter_map(|root| Some(root.path(db).as_path()?.as_std_path().to_path_buf()))
+                .collect();
+            batches.push(ExportBatch {
+                build: package.build.clone(),
+                library_paths,
+                package_indices: Vec::new(),
+                package_dirs: Vec::new(),
+            });
+            batches.len() - 1
+        });
+        let batch = &mut batches[batch_index];
+        batch.package_indices.push(index);
+        batch.package_dirs.push(dir.clone());
+    }
+    batches
 }
 
 impl SidecarPackage {

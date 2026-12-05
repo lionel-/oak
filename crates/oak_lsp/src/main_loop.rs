@@ -12,7 +12,6 @@ use std::future::Future;
 use std::mem::discriminant;
 use std::mem::Discriminant;
 use std::ops::ControlFlow;
-use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -532,14 +531,16 @@ impl<H: Handlers> GlobalState<H> {
     /// * `handlers` supplies the host's request and event handlers.
     /// * `client`: The tower-lsp client shared with the tower-lsp backend
     ///   and auxiliary loop.
-    /// * `r_executable` selects the R executable for source fetching, sidecar
-    ///   jobs and library resolution, as described in [`RExecutable`]. When
-    ///   it is found, environments whose project pins an R version resolve
-    ///   their libraries with a matching installation instead, see
-    ///   [`EnvironmentScheduler`].
+    /// * `r_executable` is the server's R, as described in [`RExecutable`].
+    ///   Without it, source fetching and sidecar jobs are disabled. With it,
+    ///   each environment resolves its libraries with the server's R or, when
+    ///   its project pins an R version, a matching installation (see
+    ///   [`EnvironmentScheduler`]). Source and sidecar jobs for a package run
+    ///   the build its home environment resolved with.
     pub(crate) fn new(handlers: H, client: Client, r_executable: RExecutable) -> Self {
-        let source_handler = r_executable.path().and_then(source_handler);
-        let sidecar_handler = r_executable.path().and_then(sidecar_handler);
+        let has_r = r_executable.path().is_some();
+        let source_handler = has_r.then(source_handler).flatten();
+        let sidecar_handler = has_r.then(sidecar_handler).flatten();
 
         Self::from_parts(
             handlers,
@@ -1513,10 +1514,10 @@ fn cache_exclusion() -> anyhow::Result<CacheExclusion> {
     CacheExclusion::new(&dir)
 }
 
-/// Build the LSP's [`SourceHandler`] around the R executable `r`, or return
-/// `None` to disable fetching. The CI opt-out applies only to source fetching,
-/// not to environment resolution.
-fn source_handler(r: &Path) -> Option<Arc<dyn SourceHandler>> {
+/// Build the LSP's [`SourceHandler`], or return `None` to disable fetching.
+/// The CI opt-out applies only to source fetching, not to environment
+/// resolution.
+fn source_handler() -> Option<Arc<dyn SourceHandler>> {
     // Also reported to the LSP output channel from `handle_initialized()`.
     if source_fetching_disabled_by_ci() {
         log::info!(
@@ -1525,7 +1526,7 @@ fn source_handler(r: &Path) -> Option<Arc<dyn SourceHandler>> {
         return None;
     }
 
-    match OakSourceHandler::new(r.to_path_buf()) {
+    match OakSourceHandler::new() {
         Ok(handler) => Some(Arc::new(handler)),
         Err(err) => {
             log::error!(
@@ -1538,8 +1539,8 @@ fn source_handler(r: &Path) -> Option<Arc<dyn SourceHandler>> {
 
 /// Unlike [`source_handler()`], this also enables the sidecar job in CI,
 /// because generating primitive stubs and reading lazy data names need no network.
-fn sidecar_handler(r: &Path) -> Option<Arc<dyn SidecarHandler>> {
-    match OakSidecarHandler::new(r.to_path_buf()) {
+fn sidecar_handler() -> Option<Arc<dyn SidecarHandler>> {
+    match OakSidecarHandler::new() {
         Ok(handler) => Some(Arc::new(handler)),
         Err(err) => {
             log::error!("Can't create the sidecar handler, the sidecar job is disabled: {err:?}");

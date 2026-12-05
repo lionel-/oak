@@ -88,7 +88,7 @@ fn test_source_handler_gives_each_install_its_own_sources() {
     std::fs::create_dir(shared.join("R")).unwrap();
     std::fs::write(shared.join("R").join("fns.R"), "f <- function() 1\n").unwrap();
 
-    let handler = OakSourceHandler::new_in(cache.path(), PathBuf::new()).unwrap();
+    let handler = OakSourceHandler::new_in(cache.path()).unwrap();
     let directories: Vec<PathBuf> = packages
         .iter()
         .map(|package| {
@@ -122,7 +122,7 @@ fn test_source_handler_answers_data_only_package_with_empty_entry() {
     let cache = tempfile::tempdir().unwrap();
     shared_entry(&cache.path().join("source").join("cran"), "pkg_0.0.0", &[]);
 
-    let handler = OakSourceHandler::new_in(cache.path(), PathBuf::new()).unwrap();
+    let handler = OakSourceHandler::new_in(cache.path()).unwrap();
     let request = SourceRequest::from_package(&db, &package).unwrap();
     let SourceResponse::Success { directory, .. } = handler.handle(&request) else {
         panic!("Expected a successful response");
@@ -150,7 +150,7 @@ fn test_sidecar_handler_gives_each_base_install_its_own_stubs() {
         "sum <- function(..., na.rm = FALSE) NULL\n",
     )]);
 
-    let handler = OakSidecarHandler::new_in(cache.path(), PathBuf::new()).unwrap();
+    let handler = OakSidecarHandler::new_in(cache.path()).unwrap();
     let response = handler.handle(&SidecarRequest::from_db(&db));
 
     let stubs: Vec<PathBuf> = packages

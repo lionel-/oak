@@ -100,11 +100,22 @@ pub(crate) const R_4_3: &str = "/r/4.3.3/bin/R";
 /// resolver for that build.
 #[cfg(test)]
 pub(crate) fn pinned_environments(resolver: &Arc<TestEnvironmentResolver>) -> EnvironmentScheduler {
+    pinned_environments_at([SERVER_R, R_4_5, R_4_3].map(Path::new), resolver)
+}
+
+/// Like [`pinned_environments()`], with the server R 4.4.1, R 4.5.2 and
+/// R 4.3.3 executables at `executables`, in that order.
+#[cfg(test)]
+pub(crate) fn pinned_environments_at(
+    executables: [&Path; 3],
+    resolver: &Arc<TestEnvironmentResolver>,
+) -> EnvironmentScheduler {
+    let [server, r_4_5, r_4_3] = executables.map(|executable| executable.to_str().unwrap());
     let installations = Installations::from_parts(
-        Installation::fake(SERVER_R, Some(RVersion::new(4, 4, 1)), true),
+        Installation::fake(server, Some(RVersion::new(4, 4, 1)), true),
         vec![
-            Installation::fake(R_4_5, Some(RVersion::new(4, 5, 2)), false),
-            Installation::fake(R_4_3, Some(RVersion::new(4, 3, 3)), false),
+            Installation::fake(r_4_5, Some(RVersion::new(4, 5, 2)), false),
+            Installation::fake(r_4_3, Some(RVersion::new(4, 3, 3)), false),
         ],
     );
     let resolver = Arc::clone(resolver);

@@ -18,15 +18,12 @@ const CACHE_VERSION: &str = "v1";
 /// Recovers and caches an installed package's sources from `srcref` metadata
 #[derive(Debug)]
 pub struct SrcrefCache {
-    /// Path to an R executable used to run the recovery script
-    r: PathBuf,
     cache: Cache,
 }
 
 impl SrcrefCache {
-    pub fn open(r: PathBuf) -> anyhow::Result<Self> {
+    pub fn open() -> anyhow::Result<Self> {
         Ok(Self {
-            r,
             cache: Cache::open(&Path::new("srcref").join(CACHE_VERSION))?,
         })
     }
@@ -34,9 +31,8 @@ impl SrcrefCache {
     /// Open a `SrcrefCache` rooted at an explicit directory instead of the shared cache
     ///
     /// Useful for integration tests that don't want to touch the real on disk cache.
-    pub fn open_in(root: PathBuf, r: PathBuf) -> anyhow::Result<Self> {
+    pub fn open_in(root: PathBuf) -> anyhow::Result<Self> {
         Ok(Self {
-            r,
             cache: Cache::open_in(root)?,
         })
     }
@@ -46,12 +42,14 @@ impl SrcrefCache {
         self.cache.get(&key(name, version, built))
     }
 
-    /// Recover and cache srcref sources for an installed package
+    /// Recover and cache srcref sources for an installed package, running the
+    /// recovery script with the R executable `r`
     ///
     /// Returns `None` if the package wasn't installed with srcrefs preserved, or recovery
     /// fails for any other reason.
     pub fn insert(
         &self,
+        r: &Path,
         name: &str,
         version: &str,
         built: &str,
@@ -59,7 +57,7 @@ impl SrcrefCache {
     ) -> Option<PathBuf> {
         self.cache
             .insert(&key(name, version, built), |dir| {
-                srcref::populate(&self.r, name, version, library_path, dir)
+                srcref::populate(r, name, version, library_path, dir)
             })
             .unwrap_or_else(|err| {
                 log::error!("Failed to recover srcref sources for '{name}' {version}: {err:?}");
