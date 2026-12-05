@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use aether_r_process::ResultFile;
 use aether_r_process::RunOptions;
 use oak_cache::set_readonly;
 
@@ -23,7 +24,8 @@ pub(crate) fn populate(
     library_path: &Path,
     dir: &Path,
 ) -> anyhow::Result<bool> {
-    let args = &[name, version];
+    let result = ResultFile::new()?;
+    let args = &[name, version, result.arg()];
 
     // Set `R_LIBS` so the sidecar session finds the package in the same library it was
     // discovered in (see `?R_LIBS`)
@@ -54,11 +56,13 @@ pub(crate) fn populate(
         ));
     }
 
-    let stdout = String::from_utf8(output.stdout).map_err(|err| {
-        anyhow::anyhow!("R script output was not valid UTF-8 for {name} {version}: {err}")
-    })?;
+    let Some(sources) = result.read()? else {
+        return Err(anyhow::anyhow!(
+            "R script exited without writing sources for {name} {version}"
+        ));
+    };
 
-    for (file, contents) in parse_output(&stdout) {
+    for (file, contents) in parse_output(&sources) {
         let path = dir.join(file);
         std::fs::write(&path, contents)?;
         set_readonly(&path)?;

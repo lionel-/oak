@@ -284,12 +284,12 @@ while [ "$#" -gt 0 ] && [ "$1" != "--args" ]; do shift; done
 case "$first" in
 "# Write R stubs for the primitive functions"*)
     echo "@LABEL@ primitives" >> "@LOG@"
-    printf 'stub_@LABEL@ <- function() NULL\n'
+    printf 'stub_@LABEL@ <- function() NULL\n' > "$2"
     ;;
-"# Print the object names of installed packages' lazy data."*)
+"# Write the object names of installed packages' lazy data."*)
     echo "@LABEL@ lazy_data" >> "@LOG@"
     i=0
-    while IFS= read -r line; do printf '%s\n%s\t@LABEL@\n' "$i" "$i"; i=$((i + 1)); done < "$1"
+    while IFS= read -r line; do printf '%s\0%s\t@LABEL@\0' "$i" "$i" >> "$2"; i=$((i + 1)); done < "$1"
     ;;
 "# Write the names that installed packages export."*)
     echo "@LABEL@ export_names" >> "@LOG@"
@@ -298,7 +298,7 @@ case "$first" in
     ;;
 "# Extract source code from an installed R package using srcref metadata."*)
     echo "@LABEL@ srcref" >> "@LOG@"
-    printf '#line 1 "/pkg/R/from_@LABEL@.R"\nfrom_@LABEL@ <- function() 1\n'
+    printf '#line 1 "/pkg/R/from_@LABEL@.R"\nfrom_@LABEL@ <- function() 1\n' > "$3"
     ;;
 *)
     exit 1

@@ -13,6 +13,8 @@
 use std::path::Path;
 use std::path::PathBuf;
 
+use aether_r_process::ResultFile;
+
 const SCRIPT: &str = include_str!("../scripts/export_names.R");
 
 /// Reads export names using the requested directories' parent libraries in
@@ -38,28 +40,18 @@ pub fn read_export_names_in(
     library_paths: &[PathBuf],
     package_dirs: &[PathBuf],
 ) -> anyhow::Result<Vec<Option<Vec<String>>>> {
-    let mut names = vec![None; package_dirs.len()];
     if package_dirs.is_empty() {
-        return Ok(names);
+        return Ok(Vec::new());
     }
 
     let paths = crate::write_paths_file(package_dirs, "export names")?;
     let paths_arg = paths.path().to_string_lossy();
     let libraries = crate::write_paths_file(library_paths, "export names libraries")?;
     let libraries_arg = libraries.path().to_string_lossy();
-
-    let output_file = tempfile::Builder::new()
-        .suffix(".txt")
-        .tempfile()
-        .map_err(|err| anyhow::anyhow!("Failed to create temporary file: {err}"))?;
-    let output_arg = output_file.path().to_string_lossy();
+    let result = ResultFile::new()?;
 
     let output = aether_r_process::run_text(r, SCRIPT, &aether_r_process::RunOptions {
-        args: &[
-            paths_arg.as_ref(),
-            output_arg.as_ref(),
-            libraries_arg.as_ref(),
-        ],
+        args: &[paths_arg.as_ref(), result.arg(), libraries_arg.as_ref()],
         // The default packages would load namespaces before we set .libPaths().
         env: &[("R_DEFAULT_PACKAGES", "NULL")],
         timeout: Some(crate::R_TIMEOUT),
@@ -77,40 +69,10 @@ pub fn read_export_names_in(
         log::warn!("Export names script reported: {stderr}");
     }
 
-    let contents = std::fs::read(output_file.path())
-        .map_err(|err| anyhow::anyhow!("Failed to read export names output: {err}"))?;
-    let contents = String::from_utf8(contents)
-        .map_err(|err| anyhow::anyhow!("Export names output was not valid UTF-8: {err}"))?;
-
-    for record in contents.split_terminator('\0') {
-        // An index alone marks the package as read, so a package
-        // that exports nothing still gets `Some`.
-        let (index, name) = match record.split_once('\t') {
-            Some((index, name)) => (index, Some(name)),
-            None => (record, None),
-        };
-        let Some(package_names) = index
-            .parse::<usize>()
-            .ok()
-            .and_then(|index| names.get_mut(index))
-        else {
-            return Err(anyhow::anyhow!(
-                "Export names output has an invalid index: {record:?}"
-            ));
-        };
-
-        match name {
-            None => *package_names = Some(Vec::new()),
-            Some(name) => {
-                let Some(package_names) = package_names else {
-                    return Err(anyhow::anyhow!(
-                        "Export names output has a name before its package: {record:?}"
-                    ));
-                };
-                package_names.push(name.to_string());
-            },
-        }
-    }
-
-    Ok(names)
+    let Some(contents) = result.read()? else {
+        return Err(anyhow::anyhow!(
+            "Export names script exited without a result"
+        ));
+    };
+    crate::parse_name_records(&contents, package_dirs.len(), "export names")
 }

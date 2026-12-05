@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use aether_r_process::r_executable;
 use aether_r_process::run_text;
+use aether_r_process::ResultFile;
 use aether_r_process::RunOptions;
 
 use crate::version::RVersion;
@@ -517,11 +518,20 @@ fn is_devel(home: &Path) -> bool {
 
 /// Probe only the server's R, so discovery does not start every candidate.
 fn probe_home(server: &Path) -> Option<PathBuf> {
+    let result = match ResultFile::new() {
+        Ok(result) => result,
+        Err(err) => {
+            log::warn!("Can't probe R's home: {err:?}");
+            return None;
+        },
+    };
     let options = RunOptions {
         timeout: Some(PROBE_TIMEOUT),
+        args: &[result.arg()],
         ..Default::default()
     };
-    let output = match run_text(server, "cat(R.home())", &options) {
+    let script = "writeLines(R.home(), commandArgs(trailingOnly = TRUE)[[1L]])";
+    let output = match run_text(server, script, &options) {
         Ok(output) => output,
         Err(err) => {
             log::warn!(
@@ -539,8 +549,24 @@ fn probe_home(server: &Path) -> Option<PathBuf> {
         );
         return None;
     }
-    let home = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    canonicalize(Path::new(&home)).ok()
+    let home = match result.read() {
+        Ok(Some(home)) => home,
+        Ok(None) => {
+            log::warn!(
+                "R at {server} exited without reporting its home",
+                server = server.display()
+            );
+            return None;
+        },
+        Err(err) => {
+            log::warn!(
+                "Can't read the home R at {server} reported: {err:?}",
+                server = server.display()
+            );
+            return None;
+        },
+    };
+    canonicalize(Path::new(home.trim())).ok()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

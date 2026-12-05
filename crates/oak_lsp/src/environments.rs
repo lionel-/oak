@@ -35,7 +35,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
-use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -44,6 +43,7 @@ use std::time::Duration;
 
 use aether_path::FilePath;
 use aether_r_process::Profile;
+use aether_r_process::ResultFile;
 use aether_r_process::RunOptions;
 use aether_r_process::TimeoutError;
 use anyhow::anyhow;
@@ -135,8 +135,8 @@ pub enum EnvironmentRequest {
 pub(crate) struct RProcessResolver;
 
 impl RProcessResolver {
-    /// The temporary directory owns the script and result file, plus the
-    /// default environment's working directory. It is removed after the paths
+    /// The temporary directory owns the script, plus the default environment's
+    /// working directory. It and the result file are removed after the paths
     /// are read, before package listing begins.
     fn library_paths(r: &Path, request: &EnvironmentRequest) -> anyhow::Result<Vec<PathBuf>> {
         let job_dir = tempfile::tempdir()
@@ -146,13 +146,7 @@ impl RProcessResolver {
         fs::write(&script, LIBRARY_PATHS_SCRIPT)
             .map_err(|err| anyhow!("can't write the R script: {err}"))?;
 
-        let result = job_dir.path().join("library-paths.txt");
-        let Some(result_arg) = result.to_str() else {
-            return Err(anyhow!(
-                "the temporary directory {path} isn't valid UTF-8",
-                path = job_dir.path().display()
-            ));
-        };
+        let result = ResultFile::new()?;
 
         let working_dir = match request {
             // Spawning in a missing directory fails with the same error as a
@@ -176,7 +170,7 @@ impl RProcessResolver {
             profile: Profile::Startup,
             working_dir: Some(&working_dir),
             timeout: Some(RESOLUTION_TIMEOUT),
-            args: &[result_arg],
+            args: &[result.arg()],
             env: &[],
         };
 
@@ -198,16 +192,10 @@ impl RProcessResolver {
             });
         }
 
-        let contents = match fs::read_to_string(&result) {
-            Ok(contents) => contents,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Err(anyhow!(
-                    "R exited before reporting its library paths, a startup file may have quit R"
-                ));
-            },
-            Err(err) => {
-                return Err(anyhow!("can't read the library paths R reported: {err}"));
-            },
+        let Some(contents) = result.read()? else {
+            return Err(anyhow!(
+                "R exited before reporting its library paths, a startup file may have quit R"
+            ));
         };
 
         Ok(parse_library_paths(&contents))

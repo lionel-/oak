@@ -2,6 +2,8 @@
 
 use std::future::poll_fn;
 use std::future::Future;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
@@ -213,6 +215,54 @@ fn test_startup_environment_hides_later_variables() {
         },
     );
     assert_eq!(output, "unset caller");
+}
+
+/// `R_HOME` is only in the captured startup environment, which the runner
+/// restores for children. A fake R reports whether it sees it, since a real
+/// `bin/R` replaces it.
+#[cfg(unix)]
+#[test]
+fn test_captured_r_home_does_not_reach_r() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let r = dir.path().join("R");
+    std::fs::write(&r, "#!/bin/sh\nprintf '%s' \"${R_HOME-unset}\"\n")?;
+    std::fs::set_permissions(&r, std::fs::Permissions::from_mode(0o755))?;
+
+    std::env::set_var("R_HOME", dir.path());
+    capture_startup_environment();
+    std::env::remove_var("R_HOME");
+
+    let output = run_text(&r, "", &RunOptions::default())?;
+    assert_eq!(String::from_utf8(output.stdout)?, "unset");
+    Ok(())
+}
+
+#[test]
+fn test_result_file_ignores_stdout() -> anyhow::Result<()> {
+    let result = ResultFile::new()?;
+    let output = run_text(
+        &find_r(),
+        "cat('noise\\n'); writeLines('result', commandArgs(trailingOnly = TRUE)[[1L]])",
+        &RunOptions {
+            args: &[result.arg()],
+            ..Default::default()
+        },
+    )?;
+    assert!(output.status.success());
+    assert_eq!(result.read()?, Some(String::from("result\n")));
+    Ok(())
+}
+
+#[test]
+fn test_result_file_is_missing_until_written() -> anyhow::Result<()> {
+    let result = ResultFile::new()?;
+    let output = run_text(&find_r(), "cat('noise\\n')", &RunOptions {
+        args: &[result.arg()],
+        ..Default::default()
+    })?;
+    assert!(output.status.success());
+    assert_eq!(result.read()?, None);
+    Ok(())
 }
 
 #[test]

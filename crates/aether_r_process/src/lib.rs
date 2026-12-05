@@ -34,8 +34,10 @@ use tokio::sync::oneshot;
 use tokio::time::sleep_until;
 
 mod exit_wait;
+mod result_file;
 
 use exit_wait::ExitWait;
+pub use result_file::ResultFile;
 
 static STARTUP_ENVIRONMENT: OnceLock<Vec<(OsString, OsString)>> = OnceLock::new();
 

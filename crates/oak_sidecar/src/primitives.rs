@@ -8,6 +8,7 @@
 use std::path::Path;
 use std::path::PathBuf;
 
+use aether_r_process::ResultFile;
 use oak_cache::set_readonly;
 use oak_cache::short_hash;
 use oak_cache::Cache;
@@ -71,8 +72,9 @@ fn key(version: &str, built: &str) -> String {
 }
 
 fn populate(r: &Path, version: &str, dir: &Path) -> anyhow::Result<bool> {
+    let result = ResultFile::new()?;
     let output = aether_r_process::run_text(r, SCRIPT, &aether_r_process::RunOptions {
-        args: &[version],
+        args: &[version, result.arg()],
         timeout: Some(crate::R_TIMEOUT),
         ..Default::default()
     })?;
@@ -85,9 +87,11 @@ fn populate(r: &Path, version: &str, dir: &Path) -> anyhow::Result<bool> {
         ));
     }
 
-    let stubs = String::from_utf8(output.stdout).map_err(|err| {
-        anyhow::anyhow!("R script output was not valid UTF-8 for R {version}: {err}")
-    })?;
+    let Some(stubs) = result.read()? else {
+        return Err(anyhow::anyhow!(
+            "R script exited without writing stubs for R {version}"
+        ));
+    };
 
     let path = dir.join(STUBS_FILE_NAME);
     std::fs::write(&path, stubs)?;

@@ -1,24 +1,25 @@
-# Print the object names of installed packages' lazy data.
+# Write the object names of installed packages' lazy data.
 #
 # Each `data/Rdata.rds` is a named list from dataset names to the names of the
 # objects the dataset creates. `pkg::name` reaches objects, not datasets, so
-# only the object names are printed.
+# only the object names are written.
 #
-# The single command-line argument names a UTF-8 file with one `Rdata.rds`
-# path per line. A successful read prints the index alone, then one
-# `<index>\t<name>` line per object, where the
-# index is the input path's zero-based line number. An unreadable index file
-# produces a message on stderr and no names, without stopping other reads.
-# Exit with code 1 unless exactly one argument is supplied.
+# The first command-line argument names a UTF-8 file with one `Rdata.rds`
+# path per line, and the second names the output file. For each successful
+# read, the output has a record with the input's zero-based index alone, then
+# one `<index>\t<name>` record per object. An unreadable index file produces a
+# message on stderr and no records, without stopping other reads. Exit with
+# code 1 unless exactly two arguments are supplied.
 
 args <- commandArgs(trailingOnly = TRUE)
 
-if (length(args) != 1L) {
-    message("'paths' is a required argument.")
+if (length(args) != 2L) {
+    message("'paths' and 'output' are required arguments.")
     quit(status = 1L)
 }
 
 paths <- readLines(args[[1L]], encoding = "UTF-8", warn = FALSE)
+output <- file(args[[2L]], open = "wb")
 
 for (i in seq_along(paths)) {
     path <- paths[[i]]
@@ -42,14 +43,17 @@ for (i in seq_along(paths)) {
     }
 
     # A partial list cannot establish absence.
-    names <- enc2utf8(names)
-    if (anyNA(names) || any(grepl("[\r\n]", names))) {
+    if (anyNA(names)) {
         message("Can't represent all names in '", path, "'")
         next
     }
 
-    writeLines(as.character(i - 1L))
+    # `writeBin()` terminates each string with NUL, so names can contain
+    # tabs and newlines without splitting a record.
+    writeBin(as.character(i - 1L), output)
     if (length(names)) {
-        writeLines(paste0(i - 1L, "\t", names), useBytes = TRUE)
+        writeBin(enc2utf8(paste0(i - 1L, "\t", names)), output, useBytes = TRUE)
     }
 }
+
+close(output)

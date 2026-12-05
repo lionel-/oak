@@ -6,20 +6,21 @@
 # Arguments (via commandArgs):
 #   1. package - Package name
 #   2. version - Expected package version
+#   3. output - File to write the sources to
 #
 # Library paths have been set ahead of time via the `R_LIBS` environment
 # variable.
 #
-# On success: prints the concatenated source lines (with `#line` directives) to
-# stdout.
+# On success: writes the concatenated source lines (with `#line` directives) to
+# the output file.
 #
-# On failure: exits with code 1 (package unexpectedly not installed, version
-# mismatch) or 2 (no srcrefs).
+# On failure: exits with code 1 (missing arguments, package unexpectedly not
+# installed, version mismatch) or 2 (no srcrefs).
 
 args <- commandArgs(trailingOnly = TRUE)
 
-if (length(args) != 2L) {
-    message("'package' and 'version' are required arguments.")
+if (length(args) != 3L) {
+    message("'package', 'version' and 'output' are required arguments.")
     quit(status = 1L)
 }
 
@@ -101,4 +102,6 @@ if (is.null(lines)) {
     quit(status = 2L)
 }
 
-cat(lines, sep = "\n")
+output <- file(args[[3L]], open = "wb")
+writeLines(lines, output, useBytes = TRUE)
+close(output)

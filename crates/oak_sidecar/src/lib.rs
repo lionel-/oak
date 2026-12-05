@@ -47,3 +47,71 @@ fn write_paths_file(paths: &[PathBuf], script: &str) -> anyhow::Result<tempfile:
 
     Ok(file)
 }
+
+/// Parses the result of a script that reports names per input path, as
+/// NUL-terminated records written with R's `writeBin()`. A successful read of
+/// input `i` writes the record `i` alone, then one `i\t<name>` record per name,
+/// so an input without its index record gets `None` and a read that found no
+/// names gets `Some([])`. NUL terminators let names contain tabs and newlines.
+/// `script` names the script in errors.
+fn parse_name_records(
+    contents: &str,
+    count: usize,
+    script: &str,
+) -> anyhow::Result<Vec<Option<Vec<String>>>> {
+    let mut names = vec![None; count];
+    for record in contents.split_terminator('\0') {
+        let (index, name) = match record.split_once('\t') {
+            Some((index, name)) => (index, Some(name)),
+            None => (record, None),
+        };
+        let Some(input_names) = index
+            .parse::<usize>()
+            .ok()
+            .and_then(|index| names.get_mut(index))
+        else {
+            return Err(anyhow::anyhow!(
+                "The {script} script's result has an invalid index: {record:?}"
+            ));
+        };
+        match (name, input_names) {
+            (None, slot @ None) => *slot = Some(Vec::new()),
+            (Some(name), Some(input_names)) => input_names.push(name.to_string()),
+            _ => {
+                return Err(anyhow::anyhow!(
+                    "The {script} script's result has a misplaced record: {record:?}"
+                ));
+            },
+        }
+    }
+
+    Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_name_records;
+
+    #[test]
+    fn missing_empty_and_populated() {
+        assert_eq!(
+            parse_name_records("1\x002\x002\tobj\nline\x00", 3, "test").unwrap(),
+            [None, Some(vec![]), Some(vec![String::from("obj\nline")])]
+        );
+    }
+
+    #[test]
+    fn name_before_index_is_an_error() {
+        assert!(parse_name_records("0\tobj\x00", 1, "test").is_err());
+    }
+
+    #[test]
+    fn repeated_index_is_an_error() {
+        assert!(parse_name_records("0\x000\x00", 1, "test").is_err());
+    }
+
+    #[test]
+    fn out_of_range_index_is_an_error() {
+        assert!(parse_name_records("1\x00", 1, "test").is_err());
+    }
+}

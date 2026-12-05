@@ -5,14 +5,15 @@
 # Primitives without formals (language constructs such as `if` and operators
 # such as `[`) are bound to their `.Primitive()` call instead.
 #
-# The single command-line argument is the expected version of base.
-# Print the stub file to stdout on success. Exit with code 1 if the argument
-# is missing or the installed base version differs.
+# The first command-line argument is the expected version of base, and the
+# second names the output file. Write the stub file there on success. Exit
+# with code 1 unless exactly two arguments are supplied, or if the installed
+# base version differs.
 
 args <- commandArgs(trailingOnly = TRUE)
 
-if (length(args) != 1L) {
-    message("'version' is a required argument.")
+if (length(args) != 2L) {
+    message("'version' and 'output' are required arguments.")
     quit(status = 1L)
 }
 
@@ -96,4 +97,6 @@ header <- c(
     ""
 )
 
-cat(c(header, stubs), sep = "\n")
+output <- file(args[[2L]], open = "wb")
+writeLines(enc2utf8(c(header, stubs)), output, useBytes = TRUE)
+close(output)
