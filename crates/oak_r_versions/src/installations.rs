@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::fs::File;
+use std::io;
 use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
@@ -17,7 +18,8 @@ use crate::version::RVersion;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Bytes read from the start of `bin/R` to find `R_HOME_DIR`, which R's
-/// shell wrapper sets in its first lines.
+/// shell wrapper sets in its first lines, along with any relocatable
+/// override that follows.
 const SCRIPT_HEAD_BYTES: u64 = 4096;
 
 /// One R installation.
@@ -332,7 +334,7 @@ fn inspect_server(server: &Path, host_arch: &'static str) -> Installation {
 /// Inspect an executable without starting it. Reject candidates whose home
 /// or base version cannot be read.
 fn inspect(executable: &Path, host_arch: &'static str) -> Option<Installation> {
-    let executable = fs::canonicalize(executable).ok()?;
+    let executable = canonicalize(executable).ok()?;
     let Some(home) = derive_home(&executable) else {
         log::trace!(
             "Skipping R at {executable}: can't find its R_HOME",
@@ -362,13 +364,19 @@ fn installation_at_home(
 
 /// R's Unix wrapper uses `R_HOME_DIR`, which can point outside the wrapper's
 /// own installation, for example to macOS's current framework version.
-/// Trust that path rather than the wrapper's location, and reject it if it
-/// lacks a base package. Without `R_HOME_DIR`, infer the home from the parent
-/// of `bin`, allowing an `x64` or `i386` subdirectory on Windows.
+/// Trust a literal `R_HOME_DIR` rather than the wrapper's location, and
+/// reject it if it lacks a base package. A relocatable wrapper's home is
+/// derived from its location instead. Without `R_HOME_DIR`, infer the home
+/// from the parent of `bin`, allowing an `x64` or `i386` subdirectory on
+/// Windows.
 fn derive_home(executable: &Path) -> Option<PathBuf> {
-    if let Some(home) = script_home(executable) {
-        let home = fs::canonicalize(home).ok()?;
-        return has_base(&home).then_some(home);
+    match script_home(executable) {
+        ScriptHome::Literal(home) => {
+            let home = canonicalize(&home).ok()?;
+            return has_base(&home).then_some(home);
+        },
+        ScriptHome::Relocatable => return relocatable_home(executable),
+        ScriptHome::Absent => {},
     }
 
     let mut bin = executable.parent()?;
@@ -381,36 +389,96 @@ fn derive_home(executable: &Path) -> Option<PathBuf> {
     if bin.file_name()? != "bin" {
         return None;
     }
-    let home = fs::canonicalize(bin.parent()?).ok()?;
+    let home = canonicalize(bin.parent()?).ok()?;
     has_base(&home).then_some(home)
 }
 
-fn script_home(executable: &Path) -> Option<PathBuf> {
+/// What a wrapper's `R_HOME_DIR` assignments say about its home.
+enum ScriptHome {
+    /// Not a shell script, or no non-empty assignment.
+    Absent,
+    /// A single assignment of a literal path.
+    Literal(PathBuf),
+    /// Several assignments, or one computed by the shell. Posit's portable
+    /// builds keep the build-time literal and add a later assignment
+    /// computed from the script's location, so the literal can be stale.
+    Relocatable,
+}
+
+/// Only unindented assignments count. R's wrapper also assigns `R_HOME_DIR`
+/// inside an `if` block that chooses between `lib` and `lib64` while the
+/// home is still the configured one, which doesn't change a normal
+/// install's home.
+fn script_home(executable: &Path) -> ScriptHome {
     let mut head = Vec::new();
-    File::open(executable)
-        .ok()?
-        .take(SCRIPT_HEAD_BYTES)
-        .read_to_end(&mut head)
-        .ok()?;
-    if !head.starts_with(b"#!") {
-        return None;
+    let read =
+        File::open(executable).and_then(|file| file.take(SCRIPT_HEAD_BYTES).read_to_end(&mut head));
+    if read.is_err() || !head.starts_with(b"#!") {
+        return ScriptHome::Absent;
     }
     let head = String::from_utf8_lossy(&head);
-    let value = head
+    let assignments: Vec<&str> = head
         .lines()
-        .find_map(|line| line.trim().strip_prefix("R_HOME_DIR="))?;
+        .filter_map(|line| line.strip_prefix("R_HOME_DIR="))
+        .collect();
+
+    let [value] = assignments.as_slice() else {
+        return if assignments.is_empty() {
+            ScriptHome::Absent
+        } else {
+            ScriptHome::Relocatable
+        };
+    };
     let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
     if value.is_empty() {
-        return None;
+        ScriptHome::Absent
+    } else if value.contains(['$', '`']) {
+        ScriptHome::Relocatable
+    } else {
+        ScriptHome::Literal(PathBuf::from(value))
     }
-    Some(PathBuf::from(value))
+}
+
+/// Rather than evaluate the shell, try the homes Posit's portable builds
+/// compute from the wrapper's resolved location: `<dir>/..` for
+/// `<home>/bin/R`, and `<dir>/../lib/R` for the top-level `<prefix>/bin/R`.
+fn relocatable_home(executable: &Path) -> Option<PathBuf> {
+    let parent = executable.parent()?.parent()?;
+    [parent.to_path_buf(), parent.join("lib").join("R")]
+        .iter()
+        .filter_map(|home| canonicalize(home).ok())
+        .find(|home| has_base(home))
 }
 
 /// Use the canonical executable under `home` only if its wrapper also selects
 /// `home`. A version-specific wrapper can still point at a mutable alias.
 fn stable_executable(home: &Path) -> Option<PathBuf> {
-    let executable = fs::canonicalize(r_executable(home)?).ok()?;
+    let executable = canonicalize(&r_executable(home)?).ok()?;
     (derive_home(&executable).as_deref() == Some(home)).then_some(executable)
+}
+
+/// [`fs::canonicalize()`] without the verbatim prefix it adds on Windows.
+/// Canonical paths are used to start R and appear in messages.
+fn canonicalize(path: &Path) -> io::Result<PathBuf> {
+    let canonical = fs::canonicalize(path)?;
+    let simplified = canonical.to_str().and_then(strip_verbatim_prefix);
+    Ok(simplified.map(PathBuf::from).unwrap_or(canonical))
+}
+
+/// Turn `\\?\C:\R` into `C:\R` and `\\?\UNC\server\share` into
+/// `\\server\share`. Other verbatim paths, such as `\\?\Volume{...}`, have
+/// no plain spelling and are left alone.
+pub(crate) fn strip_verbatim_prefix(path: &str) -> Option<String> {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        return Some(format!(r"\\{rest}"));
+    }
+    let rest = path.strip_prefix(r"\\?\")?;
+    let mut chars = rest.chars();
+    let is_drive = chars
+        .next()
+        .is_some_and(|drive| drive.is_ascii_alphabetic()) &&
+        chars.next() == Some(':');
+    is_drive.then(|| rest.to_string())
 }
 
 fn base_description(home: &Path) -> PathBuf {
@@ -472,7 +540,7 @@ fn probe_home(server: &Path) -> Option<PathBuf> {
         return None;
     }
     let home = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    fs::canonicalize(home).ok()
+    canonicalize(Path::new(&home)).ok()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

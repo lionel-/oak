@@ -1367,7 +1367,7 @@ async fn test_disagreeing_pins_warn_and_use_higher_ranked_tool() {
         .await;
 
     assert_eq!(shown_warnings(&mut aux_rx), vec![format!(
-        "R version pins disagree: rv pins 4.3 in `{manifest}`, but renv pins 4.5.2 in \
+        "R version pins disagree: rv pins 4.3 in `{manifest}` and renv pins 4.5.2 in \
          `{lock}`. Using the rv pin.",
         manifest = manifest.display(),
         lock = workspace.path().join("renv.lock").display(),
@@ -1758,7 +1758,8 @@ fn pinned_global_state(resolver: &Arc<TestEnvironmentResolver>) -> GlobalState<T
 fn unmatched_warning(version: &str, lock: &Path) -> String {
     format!(
         "No installed R matches version {version} pinned by renv in `{lock}`. \
-         Using R 4.4.1 at `{SERVER_R}` instead.",
+         Using R 4.4.1 at `{SERVER_R}` instead. \
+         Restart the language server after installing a matching R.",
         lock = lock.display()
     )
 }

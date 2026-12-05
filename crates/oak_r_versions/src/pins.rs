@@ -17,8 +17,8 @@ const RV_MANIFEST: &str = "rproject.toml";
 const RENV_LOCK: &str = "renv.lock";
 
 /// Files that can pin a project's R version, relative to the project
-/// directory. A directory holding any of them bounds pin inheritance, see
-/// [`find_pin()`].
+/// directory. A change to one can change the pin of every environment at or
+/// below its directory, see [`find_pin()`].
 pub const PIN_FILES: &[&str] = &[RIG_LOCK, RIG_MANIFEST, RV_LOCK, RV_MANIFEST, RENV_LOCK];
 
 /// Tool precedence within one directory, from highest to lowest.
@@ -48,49 +48,54 @@ pub struct Pin {
     pub file: PathBuf,
 }
 
-/// The chosen pin and any other tools' pins in the same directory that
-/// accept no version in common with it.
+/// The chosen pin, and the pins in its directory that disagree.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ProjectPin {
     pub pin: Pin,
+    /// The directory's pins, in tool order, that accept no version in common
+    /// with at least one other pin there. May include `pin`. Empty when all
+    /// pins agree.
     pub conflicts: Vec<Pin>,
 }
 
 /// Find the pin for the environment in `env_dir`, inside workspace root
 /// `root`.
 ///
-/// Search the nearest directory at or above `env_dir`, up to and including
-/// `root`, that holds any of [`PIN_FILES`]. Stop there even if no usable pin
-/// is found, so a nested project with a malformed lock does not inherit its
-/// parent's pin. Unreadable or malformed files are logged and skipped.
-/// For rig and rv, an unusable lock falls back to the tool's manifest.
+/// The pin comes from the nearest directory at or above `env_dir`, up to and
+/// including `root`, that yields a pin. A directory whose pin files give no
+/// pin, such as an `rproj.toml` without an `R` requirement, doesn't hide its
+/// parent's pin. Unreadable or malformed files are logged and contribute
+/// nothing. For rig and rv, an unusable lock falls back to the tool's
+/// manifest.
 ///
 /// When `env_dir` isn't inside `root`, only `env_dir` is searched.
 pub fn find_pin(env_dir: &Path, root: &Path) -> Option<ProjectPin> {
-    let pin_dir = if env_dir.starts_with(root) {
-        env_dir
-            .ancestors()
-            .take_while(|dir| dir.starts_with(root))
-            .find(|dir| has_pin_file(dir))?
-    } else {
-        Some(env_dir).filter(|dir| has_pin_file(dir))?
-    };
-    directory_pin(pin_dir)
-}
-
-fn has_pin_file(dir: &Path) -> bool {
-    PIN_FILES.iter().any(|file| dir.join(file).is_file())
+    if !env_dir.starts_with(root) {
+        return directory_pin(env_dir);
+    }
+    env_dir
+        .ancestors()
+        .take_while(|dir| dir.starts_with(root))
+        .find_map(directory_pin)
 }
 
 fn directory_pin(dir: &Path) -> Option<ProjectPin> {
-    let mut pins = [rig_pin(dir), rv_pin(dir), renv_pin(dir)]
+    let pins: Vec<Pin> = [rig_pin(dir), rv_pin(dir), renv_pin(dir)]
         .into_iter()
-        .flatten();
-
-    let pin = pins.next()?;
-    let conflicts = pins
-        .filter(|other| !pin.spec.is_compatible_with(&other.spec))
+        .flatten()
         .collect();
+
+    let conflicts = pins
+        .iter()
+        .enumerate()
+        .filter(|(index, pin)| {
+            pins.iter().enumerate().any(|(other_index, other)| {
+                other_index != *index && !pin.spec.is_compatible_with(&other.spec)
+            })
+        })
+        .map(|(_, pin)| pin.clone())
+        .collect();
+    let pin = pins.into_iter().next()?;
     Some(ProjectPin { pin, conflicts })
 }
 
@@ -200,13 +205,26 @@ fn rig_manifest_spec(table: &toml::Table, manifest: &Path) -> Option<PinSpec> {
         }
     }
 
+    // As in rig, the detailed form `R = { version = ">= 4.5" }` without a
+    // `version` means any version.
     let requirement = table.get("dependencies")?.get("R")?;
-    let Some(text) = requirement.as_str() else {
-        log::warn!(
-            "The `R` requirement in `{}` isn't a string",
-            manifest.display()
-        );
-        return None;
+    let text = match requirement {
+        toml::Value::String(text) => text.as_str(),
+        toml::Value::Table(detailed) => match detailed.get("version") {
+            None => "*",
+            Some(toml::Value::String(text)) => text.as_str(),
+            Some(_) => {
+                log::warn!("The `R` version in `{}` isn't a string", manifest.display());
+                return None;
+            },
+        },
+        _ => {
+            log::warn!(
+                "The `R` requirement in `{}` isn't a string or a table",
+                manifest.display()
+            );
+            return None;
+        },
     };
     let range = RRange::parse(text);
     if range.is_none() {

@@ -21,9 +21,9 @@
 //!
 //! Workspace environments use [`oak_r_versions`] to choose an installed R
 //! from a rig, rv or renv pin. Pin files also identify environment directories.
-//! The search stops at the nearest directory containing a pin file, up to
-//! the workspace root, even if the file is malformed. A nested environment
-//! without pin files inherits its parent's pin. Without a pin or a matching
+//! The pin comes from the nearest directory, up to the workspace root, whose
+//! pin files yield one. A nested environment without a usable pin inherits
+//! its parent's pin. Without a pin or a matching
 //! installation, resolution falls back to the server's R. The default also
 //! uses the server's R.
 //!
@@ -307,7 +307,7 @@ impl RBuilds {
         let installations = self
             .installations
             .get_or_init(|| Installations::discover(self.server.executable()));
-        let choice = installations.choose(Some(&pin));
+        let choice = installations.choose(&pin);
         ChosenBuild {
             r: RBuild::new(choice.installation.executable()),
             pin: Some(pin.pin),

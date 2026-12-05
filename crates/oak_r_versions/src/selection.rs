@@ -25,40 +25,34 @@ pub enum PinWarning {
         used_version: Option<RVersion>,
         used_executable: PathBuf,
     },
-    /// Other tools in the pin's directory pin versions incompatible with it.
-    /// `pin` is the one used.
-    Conflict { pin: Pin, others: Vec<Pin> },
+    /// Pins in the directory of `pin`, the one used, disagree. `conflicts`
+    /// lists them, see [`ProjectPin::conflicts`].
+    Conflict { pin: Pin, conflicts: Vec<Pin> },
 }
 
 impl Installations {
-    /// Choose an installation for `pin`, or the server's R if no pin is given.
+    /// Choose an installation for `project`.
     ///
     /// Installations with unknown versions or recognized foreign architectures
     /// are excluded from matching. The server's R is exempt from the
     /// architecture filter.
     ///
-    /// For a version list, first consider matches to any listed exact version.
-    /// Only if none match, consider installations with the same major and
-    /// minor as any listed version. Thus `4.5.1` can fall back to `4.5.2`.
+    /// For a version list, first consider installations matching a listed
+    /// exact version or in a listed minor version. Only if none match,
+    /// consider installations with the same major and minor as a listed exact
+    /// version. Thus `4.5.1` can fall back to `4.5.2`.
     /// For a range, consider only installations the range accepts.
     ///
     /// Within the selected group, prefer the server's R, then release builds,
     /// then the newest version, then the earliest in discovery order.
     /// If no installation matches, use the server's R and return a warning.
     /// Conflicting tool pins also produce a warning.
-    pub fn choose(&self, pin: Option<&ProjectPin>) -> Choice<'_> {
-        let Some(project) = pin else {
-            return Choice {
-                installation: self.server(),
-                warnings: Vec::new(),
-            };
-        };
-
+    pub fn choose(&self, project: &ProjectPin) -> Choice<'_> {
         let mut warnings = Vec::new();
         if !project.conflicts.is_empty() {
             warnings.push(PinWarning::Conflict {
                 pin: project.pin.clone(),
-                others: project.conflicts.clone(),
+                conflicts: project.conflicts.clone(),
             });
         }
 
@@ -92,15 +86,15 @@ impl Installations {
 
         match spec {
             PinSpec::OneOf(versions) => {
-                let exact = best(
-                    eligible()
-                        .filter(|(_, version)| versions.contains(&VersionPin::Exact(*version))),
-                );
-                exact.or_else(|| {
+                let listed = best(eligible().filter(|(_, version)| spec.accepts(*version)));
+                listed.or_else(|| {
                     best(eligible().filter(|(_, version)| {
-                        versions
-                            .iter()
-                            .any(|pinned| pinned.minor_version() == version.minor_version())
+                        versions.iter().any(|pinned| match pinned {
+                            VersionPin::Exact(exact) => {
+                                exact.minor_version() == version.minor_version()
+                            },
+                            VersionPin::Minor(_) => false,
+                        })
                     }))
                 })
             },
@@ -128,12 +122,6 @@ fn best<'a>(
         .map(|(installation, _)| *installation)
 }
 
-impl Choice<'_> {
-    pub fn is_server(&self) -> bool {
-        self.installation.is_server()
-    }
-}
-
 impl fmt::Display for PinWarning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -152,30 +140,45 @@ impl fmt::Display for PinWarning {
                 if let Some(version) = used_version {
                     write!(f, "R {version} ")?;
                 }
-                write!(f, "at `{}` instead.", used_executable.display())
-            },
-            PinWarning::Conflict { pin, others } => {
                 write!(
                     f,
-                    "R version pins disagree: {tool} pins {spec} in `{file}`, but",
-                    tool = pin.tool,
-                    spec = pin.spec,
-                    file = pin.file.display(),
-                )?;
-                for (index, other) in others.iter().enumerate() {
+                    "at `{}` instead. Restart the language server after installing a matching R.",
+                    used_executable.display()
+                )
+            },
+            PinWarning::Conflict { pin, conflicts } => {
+                f.write_str("R version pins disagree: ")?;
+                for (index, conflict) in conflicts.iter().enumerate() {
                     if index > 0 {
-                        f.write_str(" and")?;
+                        f.write_str(if index + 1 == conflicts.len() {
+                            " and "
+                        } else {
+                            ", "
+                        })?;
                     }
+                    write_pin(f, conflict)?;
+                }
+                write!(f, ". Using the {} pin", pin.tool)?;
+                if !conflicts.contains(pin) {
                     write!(
                         f,
-                        " {tool} pins {spec} in `{file}`",
-                        tool = other.tool,
-                        spec = other.spec,
-                        file = other.file.display(),
+                        ", {spec} in `{file}`",
+                        spec = pin.spec,
+                        file = pin.file.display()
                     )?;
                 }
-                write!(f, ". Using the {} pin.", pin.tool)
+                f.write_str(".")
             },
         }
     }
+}
+
+fn write_pin(f: &mut fmt::Formatter<'_>, pin: &Pin) -> fmt::Result {
+    write!(
+        f,
+        "{tool} pins {spec} in `{file}`",
+        tool = pin.tool,
+        spec = pin.spec,
+        file = pin.file.display(),
+    )
 }
