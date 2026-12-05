@@ -454,9 +454,9 @@ pub(crate) fn scan_workspace_scripts(
 /// R startup files that identify [`oak_db::Root::environment_dirs()`].
 const STARTUP_SENTINELS: [&str; 2] = [".Rprofile", ".Renviron"];
 
-/// File names used to identify [`oak_db::Root::environment_dirs()`]: R startup
-/// files, and R version pin files, so a nested project whose only marker is
-/// its lock file (a fresh clone before activation) gets its own environment.
+/// Startup and pin files identify [`oak_db::Root::environment_dirs()`].
+/// Including pin files gives nested projects their own environment before
+/// activation creates any startup files.
 fn environment_sentinels() -> impl Iterator<Item = &'static str> {
     STARTUP_SENTINELS.iter().chain(PIN_FILES).copied()
 }

@@ -32,10 +32,10 @@ pub struct Installation {
 }
 
 impl Installation {
-    /// The path to start R with. For the server's R, the path the host gave.
-    /// For other installations, `<R_HOME>/bin/R` when that runs this same
-    /// installation, so the path doesn't go through a mutable alias such as
-    /// macOS's `R.framework/Resources` or rig's `current`.
+    /// The executable path to use when starting R. The server's R keeps the
+    /// path supplied by the host. Other installations prefer the canonical
+    /// executable under their `R_HOME`, if it resolves to the same home, to
+    /// avoid aliases such as macOS's `R.framework/Resources` or rig's `current`.
     pub fn executable(&self) -> &Path {
         &self.executable
     }
@@ -56,13 +56,13 @@ impl Installation {
         self.server
     }
 
-    /// An R-devel build, whose `R_STATUS` is "Under development".
+    /// Whether `include/Rversion.h` identifies an R-devel build.
     pub(crate) fn is_devel(&self) -> bool {
         self.devel
     }
 
-    /// False when the R binary is built for another architecture than the
-    /// host's, such as an `x86_64` build on Apple silicon.
+    /// False for a recognized binary architecture that differs from the
+    /// host's. Unknown architectures and universal binaries count as runnable.
     pub(crate) fn is_runnable(&self) -> bool {
         self.runnable
     }
@@ -94,8 +94,8 @@ impl Installation {
     }
 }
 
-/// The R installations a project pin can choose from. The server's R is
-/// always present, and no two installations share an `R_HOME`.
+/// The R installations a project pin can choose from. Discovery always keeps
+/// the server's R and deduplicates installations by canonical `R_HOME`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Installations {
     server: Installation,
@@ -109,9 +109,10 @@ impl Installations {
     /// `/opt/R` on Linux as rig and Posit's builds use, `R\R-*` under Program
     /// Files and the per-user programs directory on Windows).
     ///
-    /// Versions come from `<R_HOME>/library/base/DESCRIPTION` without
-    /// starting R. Only when the server's R has no derivable `R_HOME` is R
-    /// started to ask for it. Other candidates without one are skipped.
+    /// Versions come from `<R_HOME>/library/base/DESCRIPTION`. If inspecting
+    /// the server's executable fails to identify an installation, ask that R
+    /// for its home in a subprocess. Other candidates are never started and
+    /// are skipped if their home or version cannot be read.
     pub fn discover(server_r: &Path) -> Self {
         Self::discover_from(&Sources::system(server_r))
     }
@@ -158,7 +159,7 @@ impl Installations {
     }
 }
 
-/// Where discovery looks. Tests inject fake trees.
+/// Discovery inputs, kept separate so tests can supply fake installation trees.
 pub(crate) struct Sources {
     pub(crate) server: PathBuf,
     /// R executables, possibly symlinks or missing.
@@ -297,9 +298,8 @@ fn registry_homes() -> Vec<PathBuf> {
     crate::windows_registry::r_homes()
 }
 
-/// The server's R is kept with the path the host gave, even when its version
-/// is unknown, so a pin it satisfies picks it and an unmatched pin falls back
-/// to it.
+/// Keep the host's executable path even when inspection and probing fail,
+/// so unpinned projects and unmatched pins still have a fallback.
 fn inspect_server(server: &Path, host_arch: &'static str) -> Installation {
     let inspected = inspect(server, host_arch).or_else(|| {
         let home = probe_home(server)?;
@@ -329,8 +329,8 @@ fn inspect_server(server: &Path, host_arch: &'static str) -> Installation {
     }
 }
 
-/// `None` when the executable doesn't exist or its `R_HOME` can't be
-/// derived or has no base package.
+/// Inspect an executable without starting it. Reject candidates whose home
+/// or base version cannot be read.
 fn inspect(executable: &Path, host_arch: &'static str) -> Option<Installation> {
     let executable = fs::canonicalize(executable).ok()?;
     let Some(home) = derive_home(&executable) else {
@@ -360,14 +360,11 @@ fn installation_at_home(
     })
 }
 
-/// R's Unix wrapper script hardcodes its home in `R_HOME_DIR` and overrides
-/// any `R_HOME` from the environment with it. The script's location can
-/// differ from that home: macOS builds installed without rig often point at
-/// `R.framework/Resources`, the `Current` version, so they run whichever
-/// version is current. When the script's home has no base package, R fails
-/// to start, so there is no installation, even if the script's own
-/// directory has one. Without a script (Windows' `R.exe`), the home is the
-/// parent of `bin` (`bin\x64` on Windows).
+/// R's Unix wrapper uses `R_HOME_DIR`, which can point outside the wrapper's
+/// own installation, for example to macOS's current framework version.
+/// Trust that path rather than the wrapper's location, and reject it if it
+/// lacks a base package. Without `R_HOME_DIR`, infer the home from the parent
+/// of `bin`, allowing an `x64` or `i386` subdirectory on Windows.
 fn derive_home(executable: &Path) -> Option<PathBuf> {
     if let Some(home) = script_home(executable) {
         let home = fs::canonicalize(home).ok()?;
@@ -409,7 +406,8 @@ fn script_home(executable: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(value))
 }
 
-/// `<home>/bin/R`, when its own home is `home`.
+/// Use the canonical executable under `home` only if its wrapper also selects
+/// `home`. A version-specific wrapper can still point at a mutable alias.
 fn stable_executable(home: &Path) -> Option<PathBuf> {
     let executable = fs::canonicalize(r_executable(home)?).ok()?;
     (derive_home(&executable).as_deref() == Some(home)).then_some(executable)
@@ -442,15 +440,14 @@ fn read_base_version(home: &Path) -> Option<RVersion> {
     version
 }
 
-/// R-devel builds record their status in the C headers. Debian keeps the
-/// headers outside `R_HOME`, in which case the build counts as a release.
+/// Read R-devel status from `include/Rversion.h`. If the file is absent,
+/// unreadable or has no development marker, treat the build as a release.
 fn is_devel(home: &Path) -> bool {
     fs::read_to_string(home.join("include").join("Rversion.h"))
         .is_ok_and(|header| header.contains("R_STATUS \"Under development"))
 }
 
-/// Asks R for its home. Used for the server's R only, because starting R
-/// costs far more than reading a file.
+/// Probe only the server's R, so discovery does not start every candidate.
 fn probe_home(server: &Path) -> Option<PathBuf> {
     let options = RunOptions {
         timeout: Some(PROBE_TIMEOUT),
@@ -497,10 +494,9 @@ impl BinaryArch {
 /// The architecture of `<home>/bin/exec/R`, from its Mach-O or ELF header.
 /// `None` when unknown, including on Windows, where R has no `bin/exec`.
 ///
-/// An `x86_64` build can run on Apple silicon under Rosetta, but it doesn't
-/// count as runnable: its package libraries are separate from the native
-/// build's, and a native build of the same minor version is the better
-/// match.
+/// Selection excludes recognized foreign architectures, even those that can
+/// run through emulation, such as `x86_64` on Apple silicon. The server's R is
+/// exempt from that filter.
 fn binary_arch(home: &Path) -> Option<BinaryArch> {
     let mut header = [0u8; 20];
     File::open(home.join("bin").join("exec").join("R"))

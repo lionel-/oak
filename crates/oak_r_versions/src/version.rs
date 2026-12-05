@@ -32,8 +32,9 @@ impl RVersion {
         }
     }
 
-    /// The smallest version above `self`. Versions are discrete, so `> v` is
-    /// `>= v.next()` and `<= v` is `< v.next()`.
+    /// Advance the patch component, saturating at `u32::MAX`. Below that
+    /// limit, this converts exclusive lower bounds to inclusive ones, and
+    /// inclusive upper bounds to exclusive ones.
     pub(crate) fn next(&self) -> Self {
         Self::new(self.major, self.minor, self.patch.saturating_add(1))
     }

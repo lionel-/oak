@@ -685,9 +685,9 @@ fn test_home_build_change_invalidates_facts() {
     assert!(package.is_pending(&db));
 }
 
-/// Environments with different builds share one `Root` and one `Package` for
-/// a library they both list. The package reports its home's build, and moving
-/// the home to the environment with the other build invalidates its facts.
+/// Environments with different builds share a library root and its package
+/// identities. Moving the library's home to the other environment changes
+/// the package's reported build and invalidates its context facts.
 #[test]
 fn test_shared_library_reports_home_build_and_home_move_invalidates_facts() {
     let shared = library("shared");

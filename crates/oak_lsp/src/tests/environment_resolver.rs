@@ -16,8 +16,8 @@ use crate::environments::EnvironmentResolver;
 /// directory and records every call. Behaviors can be replaced between runs,
 /// so a test can model a `.Rprofile` edit that changes the libraries.
 ///
-/// [`Self::for_build()`] gives the resolver of one R build, which also
-/// records the build each request ran.
+/// [`Self::for_build()`] also records the executable chosen for each request,
+/// without starting it.
 pub struct TestEnvironmentResolver {
     behavior: Mutex<HashMap<EnvironmentRequest, TestBehavior>>,
     calls: Mutex<Vec<EnvironmentRequest>>,

@@ -4,9 +4,9 @@
 //! differs from their current `DESCRIPTION` revision, unless a request failed
 //! at that revision. Every [`FactChange`](oak_db::FactChange) the scanner
 //! observes resets both outcomes, including a change in a library's home
-//! environment, its ordered library paths or its R build. A batch then
-//! requests install facts only when they are not stored, and context facts
-//! whenever eligible ([`SidecarFact::needs_request()`]). Jobs run independently of source
+//! environment, its ordered library paths or its R build. Batches request
+//! missing install facts and eligible context facts
+//! ([`SidecarFact::needs_request()`]). Jobs run independently of source
 //! fetches in [`crate::sources`], regardless of
 //! `oak.sourceFetching.enabled` or the outcome of a source fetch.
 //! For installed `base`, they supply primitive stubs as generated files in
@@ -46,16 +46,15 @@ pub trait SidecarHandler: Send + Sync {
     fn handle(&self, request: &SidecarRequest) -> SidecarResponse;
 }
 
-/// Runs R to compute package facts, each package's with its home build
-/// ([`SidecarPackage::build()`]). Primitive stubs are cached on disk for
-/// [`Package::files()`]. Each `base` install ingests stubs from its own
-/// [`InstallCache`] entry. Lazy data indexes are read in one R process per
-/// build. Export names are read in a separate R process per home environment,
-/// so each namespace and its dependencies load using that environment's
-/// library order.
+/// Computes package facts with each package's home R build
+/// ([`SidecarPackage::build()`]). Lazy data indexes share one R process per
+/// build. Export names share a separate process per home environment, so
+/// namespaces and their dependencies load in that environment's library order.
 ///
-/// Packages without a build get only cached stubs: no R runs for them, and
-/// their other requested facts stay unanswered.
+/// Primitive stubs are cached on disk. Each `base` install gets distinct file
+/// paths through its own [`InstallCache`] entry for [`Package::files()`].
+/// Packages without a build can use cached stubs, but cannot generate stubs
+/// or answer requests for other facts.
 pub struct OakSidecarHandler {
     primitives: PrimitivesCache,
 
@@ -113,10 +112,10 @@ impl SidecarHandler for OakSidecarHandler {
 
 impl OakSidecarHandler {
     /// Find cached primitive stubs for `base`'s version and `Built:`,
-    /// generating them with the package's build if needed. Return the
-    /// per-install directory, or `None` if this batch doesn't request stubs
-    /// for `package` or none could be obtained. Only `base` can request them,
-    /// and an exports-only refresh of `base` doesn't.
+    /// generating them with the package's home build if needed and known.
+    /// Return the per-install directory, or `None` if stubs were not requested
+    /// or could not be obtained. An exports-only refresh of `base` does not
+    /// request stubs.
     fn primitive_stubs(&self, package: &SidecarPackage) -> Option<PathBuf> {
         let base = package.base.as_ref()?;
         let installs = self.installs.as_ref()?;
@@ -130,10 +129,9 @@ impl OakSidecarHandler {
         installs.entry(&base.install_dir, &shared)
     }
 
-    /// Returns one entry per package, in request order. A failed run leaves
-    /// the lazy data names of its build's packages unknown and doesn't affect
-    /// the other builds or facts. An unreadable individual index gives `None`
-    /// for that package.
+    /// Return one entry per package in request order. A failed R run gives
+    /// `None` for every lazy data index in that build's batch, without affecting
+    /// other batches or facts. An unreadable index gives `None` for that package.
     fn lazy_data(&self, request: &SidecarRequest) -> Vec<Option<Vec<String>>> {
         let mut results = vec![None; request.packages.len()];
         for batch in &request.lazy_data_batches {
@@ -204,8 +202,8 @@ struct LazyDataBatch {
     files: Vec<PathBuf>,
 }
 
-/// Namespaces share an R process only when their packages have the same home,
-/// and so the same build.
+/// Namespaces share an R process only within one home environment, so their
+/// dependencies load with the same build and library search order.
 #[derive(Debug, Clone)]
 struct ExportBatch {
     build: Option<RBuild>,
@@ -227,9 +225,9 @@ pub struct SidecarPackage {
     /// Invalidates requests even when the `DESCRIPTION` revision is unchanged.
     facts_generation: u64,
 
-    /// The home build ([`Package::r_build()`]) when the batch was dispatched,
-    /// which computes the package's facts. [`SidecarScheduler::finish()`]
-    /// drops facts computed for a build the package's home no longer has.
+    /// The home build ([`Package::r_build()`]) at dispatch.
+    /// [`SidecarScheduler::finish()`] rejects these facts if the home build
+    /// changes before completion.
     build: Option<RBuild>,
 
     /// The build fields that key the primitive-stub cache, when this batch
@@ -434,11 +432,11 @@ impl SidecarScheduler {
     /// [`Package::facts_revision()`].
     ///
     /// Completions without a matching batch ID are ignored. Within that batch,
-    /// drop requests for packages whose revision, facts generation or home
-    /// build changed, including removals and same-mtime reinstalls. The next
-    /// batch can request them again if installed and still needing facts.
-    /// A home build change also advances the facts generation through
-    /// context invalidation, but the build check doesn't rely on that.
+    /// drop requests for removed packages or those whose revision, facts
+    /// generation or home build changed. The generation check catches
+    /// same-mtime reinstalls. The build check also rejects results if context
+    /// invalidation has not advanced the generation. Packages still needing
+    /// facts can be requested in the next batch.
     ///
     /// If no requested fact succeeded, record
     /// [`Package::facts_failed_revision()`] instead. This includes jobs that
@@ -535,7 +533,6 @@ impl SidecarRequest {
     }
 }
 
-/// Group the requested lazy data indexes by the build that reads them.
 fn lazy_data_batches(packages: &[SidecarPackage]) -> Vec<LazyDataBatch> {
     let mut batches_by_build: HashMap<Option<&RBuild>, usize> = HashMap::new();
     let mut batches = Vec::new();
@@ -560,8 +557,6 @@ fn lazy_data_batches(packages: &[SidecarPackage]) -> Vec<LazyDataBatch> {
     batches
 }
 
-/// Group the requested namespaces by home environment, which loads them with
-/// its ordered libraries and its build.
 fn export_batches(db: &dyn Db, packages: &[SidecarPackage]) -> Vec<ExportBatch> {
     let mut batches_by_home: HashMap<Environment, usize> = HashMap::new();
     let mut batches = Vec::new();

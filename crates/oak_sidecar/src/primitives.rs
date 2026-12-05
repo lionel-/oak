@@ -44,11 +44,11 @@ impl PrimitivesCache {
         self.cache.get(&key(version, built))
     }
 
-    /// Generate stubs with the R executable `r` and return their cache
-    /// directory, keyed by base's `Version:` and `Built:` fields. `r` must be
-    /// the build whose `base` has those fields: the key doesn't include `r`.
+    /// Cache stubs under base's `Version:` and `Built:` fields, generating
+    /// them with `r` if absent. The caller must pass the fields from `r`'s
+    /// base package because the cache key does not include the executable.
     ///
-    /// Return `None` if `r`'s base version differs from `version`, or if
+    /// When generating, reject a base version mismatch. Return `None` if
     /// generation or caching fails.
     pub fn insert(&self, r: &Path, version: &str, built: &str) -> Option<PathBuf> {
         self.cache

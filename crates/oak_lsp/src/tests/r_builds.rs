@@ -159,9 +159,9 @@ async fn test_sources_are_recovered_with_the_pinned_build() {
     assert_eq!(rs.runs(), vec!["4.5.2 srcref"]);
 }
 
-/// Environments with different builds list the same library. Its packages
-/// are one set, homed in the root environment, and both source and sidecar
-/// jobs run the root's build only.
+/// Environments with different builds share package identities for a shared
+/// library. Its home is the root environment, so both source and sidecar
+/// jobs run only the root's build.
 #[tokio::test]
 async fn test_shared_library_jobs_run_the_home_build() {
     let _aux = init_aux_for_test();
@@ -224,11 +224,9 @@ async fn test_shared_library_jobs_run_the_home_build() {
     assert_eq!(rs.runs(), vec!["4.5.2 lazy_data", "4.5.2 srcref"]);
 }
 
-/// Fake R executables for the builds of
-/// [`pinned_environments_at()`](super::utils::pinned_environments_at),
-/// labelled `server`, `4.5.2` and `4.3.3`. Each run appends `<label> <job>`
-/// to a shared log, where `<job>` is the script it was asked to run, and
-/// answers that script with names and code containing its label.
+/// Fake R executables for [`pinned_environments_at()`], labelled `server`,
+/// `4.5.2` and `4.3.3`. Each logs its label and job name, then returns names
+/// or code containing its label so tests can identify the build used.
 struct FakeRs {
     dir: tempfile::TempDir,
     executables: [PathBuf; 3],
@@ -276,9 +274,9 @@ impl FakeRs {
     }
 }
 
-/// `aether_r_process` runs `R -f <script> <options> --no-echo [--args ...]`.
-/// The script's first line tells which job it is. Uses only shell builtins,
-/// so it doesn't depend on the `PATH`.
+/// `aether_r_process` passes the R script as the second argument. Its first
+/// line identifies the job. The fake executable uses only shell builtins,
+/// so it does not depend on `PATH`.
 const FAKE_R_SCRIPT: &str = r##"#!/bin/sh
 read -r first < "$2"
 while [ "$#" -gt 0 ] && [ "$1" != "--args" ]; do shift; done
@@ -308,8 +306,8 @@ case "$first" in
 esac
 "##;
 
-/// Install `base` at `version`, with a `Built:` field naming the version so
-/// two copies key different primitive-stub cache entries.
+/// Give each base version distinct `Version:` and `Built:` fields so the
+/// builds use separate primitive-stub cache entries.
 fn install_base(library: &Path, version: &str) {
     DescriptionWriter::new()
         .package("base")

@@ -308,8 +308,8 @@ pub struct GlobalState<H: Handlers> {
     events_rx: TokioUnboundedReceiver<Event<H>>,
     core_tx: CoreSender,
 
-    /// Sends this session's diagnostics, and the messages it shows, to its
-    /// own auxiliary loop, and so to its own client. A session still tearing down after a reconnect keeps
+    /// Sends diagnostics and user messages to this session's own client via
+    /// its auxiliary loop. A session still tearing down after a reconnect keeps
     /// publishing here rather than through the process-global sender, which
     /// by then belongs to the next session.
     diagnostics_publisher: DiagnosticsPublisher,
@@ -532,11 +532,11 @@ impl<H: Handlers> GlobalState<H> {
     /// * `client`: The tower-lsp client shared with the tower-lsp backend
     ///   and auxiliary loop.
     /// * `r_executable` is the server's R, as described in [`RExecutable`].
-    ///   Without it, source fetching and sidecar jobs are disabled. With it,
-    ///   each environment resolves its libraries with the server's R or, when
-    ///   its project pins an R version, a matching installation (see
-    ///   [`EnvironmentScheduler`]). Source and sidecar jobs for a package run
-    ///   the build its home environment resolved with.
+    ///   Without it, source fetching and sidecar jobs are disabled. Library
+    ///   resolution uses it unless a project pin selects another installation
+    ///   or the host supplies default library paths (see [`EnvironmentScheduler`]).
+    ///   When source and sidecar jobs need R, they use the build recorded by
+    ///   the package's home environment.
     pub(crate) fn new(handlers: H, client: Client, r_executable: RExecutable) -> Self {
         let has_r = r_executable.path().is_some();
         let source_handler = has_r.then(source_handler).flatten();

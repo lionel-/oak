@@ -126,10 +126,10 @@ impl Package {
         self.dependency(db, source)
     }
 
-    /// The R build of this package's [`Package::environment()`], which jobs
-    /// computing sources or facts for an installed package run: its library's
-    /// home build. `None` when that environment has no build
-    /// ([`Environment::build()`]).
+    /// The R build recorded by this package's [`Package::environment()`].
+    /// For an installed package, this is its library's home environment.
+    /// Source recovery and fact computation use this build when they need R.
+    /// Returns `None` when [`Environment::build()`] is unknown.
     pub fn r_build(self, db: &dyn SourceDb) -> Option<&RBuild> {
         self.environment(db).build(db).as_ref()
     }

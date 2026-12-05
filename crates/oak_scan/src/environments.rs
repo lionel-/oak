@@ -260,9 +260,9 @@ fn finish_environment_write<DB: Db + DbInputs>(db: &mut DB, previous_homes: Opti
     keep_open_files_visible(db);
 }
 
-/// Snapshot each live library's home, that home's ordered libraries and its
-/// build before changing the environment inputs. Share the snapshot across
-/// libraries with the same home.
+/// Captures each library's home, library order and R build before an
+/// environment write, so changes can invalidate context facts. Libraries
+/// with the same home share a snapshot.
 struct LibraryHomes(HashMap<Root, (Environment, Arc<HomeSnapshot>)>);
 
 struct HomeSnapshot {
@@ -291,8 +291,8 @@ impl LibraryHomes {
         Self(homes)
     }
 
-    /// Jobs for a library's packages run its home's build with its home's
-    /// libraries, so a change of either makes their context facts obsolete.
+    /// Export names depend on the home environment's R build and library
+    /// search order. A change to either invalidates context facts.
     fn invalidate_changed_facts<DB: Db + DbInputs>(self, db: &mut DB) {
         let mut changed = Vec::new();
         for &root in db.library_roots().roots(db) {

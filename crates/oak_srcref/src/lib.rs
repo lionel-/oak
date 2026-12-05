@@ -42,8 +42,8 @@ impl SrcrefCache {
         self.cache.get(&key(name, version, built))
     }
 
-    /// Recover and cache srcref sources for an installed package, running the
-    /// recovery script with the R executable `r`
+    /// Return cached srcref sources for an installed package, or recover and
+    /// cache them with the R executable `r`.
     ///
     /// Returns `None` if the package wasn't installed with srcrefs preserved, or recovery
     /// fails for any other reason.

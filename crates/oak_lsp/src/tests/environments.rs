@@ -1245,8 +1245,8 @@ fn test_r_process_resolver_reports_missing_directory() {
     );
 }
 
-/// A workspace whose `renv.lock` pins an installed version resolves with that
-/// installation, while the default keeps the server's R. Nothing is shown.
+/// A matching workspace pin selects its installation, while the default
+/// keeps the server's R. Neither produces a pin warning.
 #[tokio::test]
 async fn test_pinned_environment_resolves_with_matching_build() {
     let _aux = init_aux_for_test();
@@ -1314,9 +1314,9 @@ async fn test_unmatched_pin_warns_once_per_build_and_pinned_version() {
     assert_eq!(failure_message(&state, root), None);
 }
 
-/// Expects one warning that the console's R doesn't match the project's pin
-/// when a session host supplies default library paths and the pin picks
-/// another build.
+/// This ignored test specifies a console-R mismatch warning. It needs a way
+/// to identify the session's environment before the core can decide whether
+/// that environment's pin conflicts with the console's R.
 #[ignore = "open: the core can't tell which environment a session runs in; see the r-versions plan"]
 #[tokio::test]
 async fn test_session_r_not_matching_pin_warns_once() {
@@ -1495,8 +1495,8 @@ async fn test_lock_only_directories_are_environments() {
     ]);
 }
 
-/// With R disabled, a pin doesn't turn it back on: every environment fails
-/// with `RDisabled` and nothing is shown.
+/// With R disabled, pins do not enable it. Environment resolutions fail
+/// with `RDisabled` and produce no pin warnings.
 #[tokio::test]
 async fn test_disabled_r_ignores_pins() {
     let _aux = init_aux_for_test();
@@ -1520,9 +1520,8 @@ async fn test_disabled_r_ignores_pins() {
     assert_eq!(shown_warnings(&mut aux_rx), Vec::<String>::new());
 }
 
-/// Each environment records the build that resolved it: the pinned one for a
-/// pinned workspace, the server's R for the default, also when the host
-/// supplies the default's paths without running R.
+/// A workspace records its pinned build, while the default records the
+/// server's R even when the host supplies paths without running resolution.
 #[tokio::test]
 async fn test_environments_record_their_build() {
     let _aux = init_aux_for_test();
@@ -1552,9 +1551,9 @@ async fn test_environments_record_their_build() {
     assert_eq!(default.build(db), &Some(RBuild::new(SERVER_R)));
 }
 
-/// A library listed by environments with different builds is one `Package`,
-/// which reports its home's build. The sharing is logged once per set of
-/// builds, not on every rerun.
+/// Environments with different builds share the same package identity for a
+/// shared library. The package reports its home's build. Sharing is logged
+/// once per library and set of builds, not on every rerun.
 #[tokio::test]
 async fn test_library_shared_across_builds_reports_home_build_and_logs_once() {
     let _aux = init_aux_for_test();

@@ -95,9 +95,9 @@ pub(crate) const R_4_5: &str = "/r/4.5.2/bin/R";
 #[cfg(test)]
 pub(crate) const R_4_3: &str = "/r/4.3.3/bin/R";
 
-/// Choose each environment's build among a server R 4.4.1 at [`SERVER_R`]
-/// and installed R 4.5.2 and 4.3.3, and resolve through `resolver`'s
-/// resolver for that build.
+/// Offer fake R 4.4.1, 4.5.2 and 4.3.3 installations, with 4.4.1 as the
+/// server's R at [`SERVER_R`]. Record each chosen build through
+/// [`TestEnvironmentResolver::for_build()`] without starting R.
 #[cfg(test)]
 pub(crate) fn pinned_environments(resolver: &Arc<TestEnvironmentResolver>) -> EnvironmentScheduler {
     pinned_environments_at([SERVER_R, R_4_5, R_4_3].map(Path::new), resolver)

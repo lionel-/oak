@@ -28,11 +28,11 @@ use windows_sys::Win32::System::Registry::RRF_RT_REG_SZ;
 use windows_sys::Win32::System::Registry::RRF_SUBKEY_WOW6432KEY;
 use windows_sys::Win32::System::Registry::RRF_SUBKEY_WOW6464KEY;
 
-/// Registry key names are at most 255 characters.
+/// Allow 255 characters for a registry key name plus its NUL terminator.
 const MAX_KEY_NAME: usize = 256;
 
-/// Every registered home, the per-user hive before the machine hive, each in
-/// both registry views. May contain duplicates, which discovery removes.
+/// Read both registry views for each R key, checking the per-user hive
+/// before the machine hive within each key. Discovery removes duplicates.
 pub(crate) fn r_homes() -> Vec<PathBuf> {
     let mut homes = Vec::new();
     for key in [r"SOFTWARE\R-core\R64", r"SOFTWARE\R-core\R"] {
@@ -52,7 +52,8 @@ pub(crate) fn r_homes() -> Vec<PathBuf> {
     homes
 }
 
-/// Names of the direct subkeys of `key`, empty when it doesn't exist.
+/// Read direct subkey names, stopping on the first registry error.
+/// Return an empty list if the key cannot be opened.
 fn subkeys(hive: HKEY, key: &str, view: u32) -> Vec<String> {
     let key = wide(key);
     let mut handle: HKEY = null_mut();
@@ -67,8 +68,9 @@ fn subkeys(hive: HKEY, key: &str, view: u32) -> Vec<String> {
     loop {
         let mut buffer = [0u16; MAX_KEY_NAME];
         let mut len = buffer.len() as u32;
-        // SAFETY: `buffer` holds `len` UTF-16 units, the size `RegEnumKeyExW`
-        // may write including the terminator. Class and time aren't requested.
+        // SAFETY: `buffer` holds `len` UTF-16 units, including room for the
+        // terminator. `RegEnumKeyExW()` receives valid output pointers for the
+        // name and length. Null pointers omit the optional class and time.
         let status = unsafe {
             RegEnumKeyExW(
                 handle,
@@ -97,16 +99,15 @@ fn subkeys(hive: HKEY, key: &str, view: u32) -> Vec<String> {
     names
 }
 
-/// Read a `REG_SZ` value, or `None` when the key or value is absent.
+/// Read a `REG_SZ` value, returning `None` on any registry error.
 fn string(hive: HKEY, key: &str, value: &str, view: u32) -> Option<PathBuf> {
     let key = wide(key);
     let value = wide(value);
     let flags = RRF_RT_REG_SZ | view;
 
-    // The first call reports the size in bytes, including the terminator.
     let mut size: u32 = 0;
-    // SAFETY: `key` and `value` are NUL-terminated, and a null data pointer
-    // asks only for the size.
+    // SAFETY: `key` and `value` are NUL-terminated. A null data pointer asks
+    // only for the byte count, including the terminator, written to `size`.
     let status = unsafe {
         RegGetValueW(
             hive,
@@ -123,7 +124,8 @@ fn string(hive: HKEY, key: &str, value: &str, view: u32) -> Option<PathBuf> {
     }
 
     let mut buffer = vec![0u16; (size as usize).div_ceil(2)];
-    // SAFETY: `buffer` holds `size` bytes, which `RegGetValueW` won't exceed.
+    // SAFETY: `key` and `value` are NUL-terminated, and `buffer` holds at least
+    // `size` bytes. `RegGetValueW()` receives that capacity and won't exceed it.
     let status = unsafe {
         RegGetValueW(
             hive,

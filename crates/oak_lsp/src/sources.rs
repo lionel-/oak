@@ -46,9 +46,9 @@ pub trait SourceHandler: Send + Sync {
 ///   - A local `srcref`, if available
 ///   - A downloaded CRAN package tarball
 ///
-/// Recovering from `srcref` runs the request's R build
-/// ([`SourceRequest::build()`]). A request without a build skips that
-/// recovery, so a cached recovery is still used but no R runs.
+/// New `srcref` recoveries run the request's R build
+/// ([`SourceRequest::build()`]). Without a build, cached sources and archive
+/// downloads remain available, but no R process runs.
 ///
 /// Return paths in the package's [`InstallCache`] entry so two installs
 /// of the same version can ingest the same sources without sharing paths.
@@ -161,9 +161,9 @@ pub struct SourceRequest {
     priority: Option<Priority>,
     library_path: PathBuf,
     install_dir: PathBuf,
-    /// The home build ([`Package::r_build()`]) when the fetch was dispatched,
-    /// which the fetch runs. [`SourceScheduler::finish()`] drops sources
-    /// fetched for a build the package's home no longer has.
+    /// The home build ([`Package::r_build()`]) at dispatch, used for `srcref`
+    /// recovery. [`SourceScheduler::finish()`] rejects the result if the home
+    /// build changes, even when the sources came from a cache or archive.
     build: Option<RBuild>,
 }
 
@@ -493,13 +493,12 @@ impl SourceScheduler {
     /// returns `None` without changing scheduler state, so an older completion
     /// cannot settle a newer request.
     ///
-    /// The recorded entry alone is not enough: a library rescan can apply an
-    /// upgrade, or an environment resolution can change the home's build,
-    /// before `schedule()` records the new entry, because `refresh_if_due()`
-    /// defers scheduling while events are queued, and `schedule()` records
-    /// nothing while fetching is disabled. Such a completion is dropped and
-    /// its entry removed, so the next `schedule()` requests the current
-    /// revision with the current build.
+    /// Database state can change before scheduling records a new entry. A
+    /// library rescan can apply an upgrade, or resolution can change the home
+    /// build, while `refresh_if_due()` defers scheduling for queued events or
+    /// fetching is disabled. Check the database too, so such a completion is
+    /// dropped and its entry removed. The next scheduling pass can then
+    /// request sources for the current revision and build.
     #[must_use]
     pub(crate) fn finish(
         &mut self,

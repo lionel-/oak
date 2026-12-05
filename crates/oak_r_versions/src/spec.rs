@@ -8,9 +8,8 @@ use crate::version::RVersion;
 /// The R versions a pin accepts.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PinSpec {
-    /// One or more versions. A single exact version and a single minor
-    /// version are the common cases. Several come from rig: a lock with
-    /// several targets, or `[tool.rig] r-versions`.
+    /// A list of exact or minor versions. Rig can supply several through
+    /// lock targets or `[tool.rig] r-versions`.
     OneOf(Vec<VersionPin>),
     /// A requirement such as rig's `R = ">= 4.5, < 4.7"`.
     Range(RRange),
@@ -113,12 +112,12 @@ impl fmt::Display for VersionPin {
 
 /// A conjunction of comparators, kept with its source text for messages.
 ///
-/// Follows rig's requirement grammar: comma-separated pieces that all must
-/// hold, each `*`, an operator (`>=`, `>`, `<=`, `<`, `=`, `==`) followed by a
-/// version, `^VERSION`, `~VERSION`, or a bare version meaning `^VERSION`.
-/// Unlike rig, which compares component lists without padding, a missing
-/// component counts as zero: `= 4.5` means `4.5.0` and `> 4.5` excludes
-/// `4.5.0`.
+/// Requirements are comma-separated pieces that must all hold. Each piece
+/// is `*`, an operator (`>=`, `>`, `<=`, `<`, `=`, `==`) followed by a version,
+/// `^VERSION`, `~VERSION`, or a bare version meaning `^VERSION`.
+/// Unlike rig's unpadded component comparisons, these comparisons treat
+/// missing components as zero. For example, `= 4.5` means `4.5.0`, and
+/// `> 4.5` excludes `4.5.0`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RRange {
     text: String,
@@ -266,7 +265,8 @@ impl Operand {
         RVersion::new(self.major, self.minor.unwrap_or(0), self.patch.unwrap_or(0))
     }
 
-    /// `~4` allows `4.*`, `~4.5` and `~4.5.1` allow `4.5.*`.
+    /// The exclusive upper bound is `5.0.0` for `~4` and `4.6.0` for
+    /// `~4.5` or `~4.5.1`.
     fn tilde_bound(&self) -> RVersion {
         match self.minor {
             None => RVersion::new(self.major.saturating_add(1), 0, 0),
@@ -274,8 +274,9 @@ impl Operand {
         }
     }
 
-    /// Bumps the leftmost nonzero component: `^4.5` allows `4.*`, `^0.5`
-    /// allows `0.5.*`.
+    /// The exclusive upper bound is `5.0.0` for `^4.5` and `0.6.0` for
+    /// `^0.5`. When leading components are zero, precision matters.
+    /// `^0.0` ends at `0.1.0`, but `^0.0.1` ends at `0.0.2`.
     fn caret_bound(&self) -> RVersion {
         let minor = self.minor.unwrap_or(0);
         let patch = self.patch.unwrap_or(0);

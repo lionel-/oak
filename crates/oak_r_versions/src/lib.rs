@@ -7,8 +7,8 @@
 //! - [`Installations::choose()`] matches the pin against the installations
 //!   and returns the warnings to report.
 //!
-//! Nothing here starts R, except to ask the server's R for its home when it
-//! can't be derived from the executable.
+//! Only discovery can start R. If inspecting the server's executable fails
+//! to identify its installation, discovery asks that R for its home.
 
 mod installations;
 mod pins;

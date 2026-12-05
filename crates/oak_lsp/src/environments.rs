@@ -19,15 +19,18 @@
 //!
 //! [`LspState::environment_pool`]: crate::main_loop::LspState::environment_pool
 //!
-//! Each workspace environment runs the R build its project pins (rig, rv or
-//! renv), chosen by [`oak_r_versions`] from the installations on the machine.
-//! The pin is the nearest one at or above the environment's directory, up to
-//! its workspace root, so a nested environment without its own pin inherits
-//! its parent's. Unpinned environments and the default run the server's R.
+//! Workspace environments use [`oak_r_versions`] to choose an installed R
+//! from a rig, rv or renv pin. Pin files also identify environment directories.
+//! The search stops at the nearest directory containing a pin file, up to
+//! the workspace root, even if the file is malformed. A nested environment
+//! without pin files inherits its parent's pin. Without a pin or a matching
+//! installation, resolution falls back to the server's R. The default also
+//! uses the server's R.
+//!
 //! A successful run records its build with the libraries
-//! ([`Environment::build()`]), and host-supplied default paths record the
-//! server's R, so source and sidecar jobs for a library's packages can run
-//! its home environment's build.
+//! ([`Environment::build()`]). Host-supplied default paths record the server's
+//! R, if available. Source and sidecar jobs use a library's home environment's
+//! build when they need R.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -273,7 +276,6 @@ impl EnvironmentResolver for FixedEnvironmentResolver {
     }
 }
 
-/// Makes the resolver that runs one R executable.
 type ResolverFactory = dyn Fn(&Path) -> Arc<dyn EnvironmentResolver> + Send + Sync;
 
 /// The R builds environments can run, shared by the scheduler and its jobs.
@@ -281,11 +283,10 @@ struct RBuilds {
     /// The R the host gave the server, run by unpinned environments.
     server: RBuild,
 
-    /// Discovered on the `oak-env` pool the first time an environment has a
-    /// pin. Unpinned workspaces never pay for discovery, and its probe of the
-    /// server's R (up to 10 s, when its home can't be derived) blocks neither
-    /// server startup nor the main loop. Installations added after discovery
-    /// are seen only after a server restart.
+    /// Discovery runs once, on the `oak-env` pool, when a job first finds a
+    /// usable pin. Its R subprocess probe can take up to 10 seconds, so it
+    /// must not run on the main loop. Installations added later are not seen
+    /// until the server restarts.
     installations: OnceLock<Installations>,
 
     make_resolver: Box<ResolverFactory>,
@@ -338,8 +339,8 @@ pub struct EnvironmentCompleted {
     pub(crate) result: Result<Vec<LibraryListing>, EnvironmentFailure>,
 }
 
-/// Pin warnings already shown for one environment. They are shown again
-/// only once the environment's build or pinned version changes.
+/// Warnings already shown for an environment's current build and pin spec.
+/// A change to either clears the set, allowing those warnings to appear again.
 struct ShownWarnings {
     r: RBuild,
     pinned: Option<PinSpec>,
@@ -416,7 +417,7 @@ impl RExecutable {
 pub struct EnvironmentScheduler {
     /// When R is unavailable, stores the failure returned by jobs that need R.
     /// Host-supplied paths still allow the default environment to resolve.
-    /// No pin makes R available.
+    /// Pins cannot override a missing executable or the host disabling R.
     builds: Result<Arc<RBuilds>, EnvironmentFailure>,
 
     /// Includes queued and running jobs, even for removed environments. Entries
@@ -429,8 +430,8 @@ pub struct EnvironmentScheduler {
 
     shown_warnings: HashMap<Environment, ShownWarnings>,
 
-    /// Libraries listed by environments with different builds, with those
-    /// builds sorted, already logged by [`Self::log_shared_libraries()`].
+    /// Suppresses repeat logs for the same library and set of builds.
+    /// Sorted builds make the key independent of environment order.
     logged_shared_libraries: HashSet<(Root, Vec<RBuild>)>,
 
     /// Whether applied results record their build ([`Environment::build()`]).
@@ -464,15 +465,13 @@ impl EnvironmentScheduler {
         Self::from_builds(builds)
     }
 
-    /// Create a scheduler with a caller-supplied environment resolver, used
-    /// for every environment. The only installation is a server R at `R`,
-    /// so a pin never matches and falls back to it with a warning.
+    /// Use `resolver` for every environment without discovering installations.
+    /// The only installation is a fake server R with an unknown version, so
+    /// any pin is unmatched and produces a fallback warning.
     ///
-    /// Results record no build, as when the host has no R. Callers seed the
-    /// database with libraries, which carry no build, and expect resolving
-    /// the same libraries again to change nothing. Without a build, the
-    /// production source and sidecar handlers start no R for these
-    /// libraries' packages.
+    /// Results record no build. This preserves facts when tests seed the
+    /// database with libraries but no build, then resolve the same libraries.
+    /// Production source and sidecar handlers start no R for these packages.
     #[cfg(any(test, feature = "testing"))]
     pub fn with_resolver(resolver: Arc<dyn EnvironmentResolver>) -> Self {
         let server = Installation::fake("R", None, true);
@@ -483,9 +482,8 @@ impl EnvironmentScheduler {
         }
     }
 
-    /// Create a scheduler that chooses among `installations` instead of
-    /// discovering them, and resolves through the resolver `make_resolver`
-    /// returns for the chosen executable.
+    /// Choose from `installations` without discovery. Each job calls
+    /// `make_resolver` with its chosen executable to obtain its resolver.
     #[cfg(any(test, feature = "testing"))]
     pub fn with_installations(
         installations: Installations,
@@ -552,12 +550,12 @@ impl EnvironmentScheduler {
     }
 
     /// Request one run per live workspace environment with a startup file
-    /// or project activation/configuration file in the watcher batch, and
-    /// per live workspace environment at or below a pin file in the batch.
+    /// or project activation/configuration file in the watcher batch. A pin
+    /// file event also requests runs for environments at or below its directory,
+    /// because they may inherit its pin.
     ///
-    /// A pin file can change the build of nested environments that inherit
-    /// it. Rerunning nested environments with their own pin is harmless: they
-    /// choose the same build again.
+    /// Nested environments with their own pin files are rerun too. Their pin
+    /// search still stops at their own directory.
     ///
     /// Directories without a live environment must first be discovered by a
     /// workspace scan, then added through [`Self::reconcile()`].
@@ -699,8 +697,8 @@ impl EnvironmentScheduler {
     /// Applying either result also clears `pending`. A queued rerun applies
     /// no result, so `pending` stays set.
     ///
-    /// Returns the pin warnings to show the user, which applying a result
-    /// logs. See [`Self::new_pin_warnings()`] for when a warning is new.
+    /// Logs and returns new pin warnings for the caller to show the user.
+    /// See [`Self::new_pin_warnings()`] for warning deduplication.
     pub(crate) fn finish(
         &mut self,
         db: &mut OakDatabase,
@@ -753,8 +751,8 @@ impl EnvironmentScheduler {
                     "Resolved R libraries for {name}{with_r}: {paths}",
                     paths = paths.join(", ")
                 );
-                // Only host-supplied paths resolve without a chosen build.
-                // They come from the host's session, which runs the server's R.
+                // Host-supplied paths have no chosen build. Associate them
+                // with the server's R, if the host supplied one.
                 let libraries_build = match build {
                     Some(build) => Some(build.r),
                     None => self.server_build(),
@@ -775,9 +773,8 @@ impl EnvironmentScheduler {
         warnings
     }
 
-    /// The warnings of `build` not yet shown for `environment` with the same
-    /// R build and pinned version. A change of either forgets what was shown,
-    /// so the next warning for the environment is shown again.
+    /// Return warnings not yet shown for this environment's build and pin
+    /// spec. A change to either clears its warning history.
     fn new_pin_warnings(&mut self, environment: Environment, build: &ChosenBuild) -> Vec<String> {
         let pinned = build.pin.as_ref().map(|pin| pin.spec.clone());
         let fresh = || ShownWarnings {
@@ -869,7 +866,7 @@ impl EnvironmentScheduler {
 enum RefreshScope<'a> {
     /// The environment in this directory, whose R startup reads the file.
     Dir(&'a Utf8Path),
-    /// Environments at or below this directory, whose pin the file can be.
+    /// Environments at or below this directory that may inherit its pin.
     Tree(&'a Utf8Path),
 }
 
@@ -907,8 +904,8 @@ fn environment_refresh_scope(path: &Utf8Path) -> Option<RefreshScope<'_>> {
         .map(RefreshScope::Dir)
 }
 
-/// The workspace root whose environment directories first list
-/// `environment`'s directory, matching how environments are reconciled.
+/// Use the first workspace root that is or lists `environment`'s directory,
+/// matching the deduplication order in environment reconciliation.
 fn workspace_root_of(db: &OakDatabase, environment: Environment) -> Option<PathBuf> {
     let dir = environment.dir(db).as_ref()?;
     db.workspace_roots()

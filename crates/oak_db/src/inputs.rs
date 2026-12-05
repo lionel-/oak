@@ -135,7 +135,7 @@ impl LibraryRoots {
 /// [`WorkspaceEnvironments`], then the default. Update `status` only through
 /// `oak_scan`'s environment writers, which maintain this list and evict roots
 /// that no live environment lists. Write `failure`, `pending` and `build` only
-/// through those writers too; see the `pending` and `build` fields for their
+/// through those writers too. See the `pending` and `build` fields for their
 /// invariants.
 #[salsa::input(debug)]
 pub struct Environment {
@@ -160,13 +160,13 @@ pub struct Environment {
     /// Hosts write it through `oak_scan`'s environment writers.
     #[returns(copy)]
     pub(crate) pending: bool,
-    /// The R build whose session reported the libraries in `status`, or `None`
-    /// when no build is known: the environment is unresolved, or the host
-    /// that resolved it has no R. Source and sidecar jobs for packages whose
-    /// home this is run this build.
+    /// The R build associated with the libraries in `status`. Resolution
+    /// records the build it ran. Host-supplied paths use the server's R, if
+    /// available. `None` means no build is known. Source and sidecar jobs for
+    /// packages with this home environment use this build when they need R.
     ///
-    /// **Invariant.** Written together with `status`, so it always describes
-    /// the libraries listed there. A failed run keeps both.
+    /// Written together with `status`, so the build and libraries describe
+    /// the same resolution. A failed run preserves both.
     #[default]
     #[returns(ref)]
     pub build: Option<RBuild>,
@@ -227,11 +227,10 @@ impl EnvironmentStatus {
     }
 }
 
-/// An R installation, identified by the path of its executable as the
-/// environment scheduler chose it. Two paths to the same installation count
-/// as different builds, which at worst invalidates facts needlessly.
-///
-/// Clones share the path.
+/// An R installation identified by the executable path the environment
+/// scheduler chose. Paths are not canonicalized here, so two paths to the
+/// same installation compare as different builds and can invalidate facts
+/// unnecessarily.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RBuild(Arc<Path>);
 

@@ -16,7 +16,7 @@ pub struct Choice<'a> {
     pub warnings: Vec<PinWarning>,
 }
 
-/// A pin problem to report once per environment and chosen installation.
+/// A pin mismatch or conflict for the caller to report.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PinWarning {
     /// No installation matches the pin, so the server's R is used.
@@ -31,18 +31,21 @@ pub enum PinWarning {
 }
 
 impl Installations {
-    /// Choose the installation for an environment whose pin is `pin`:
+    /// Choose an installation for `pin`, or the server's R if no pin is given.
     ///
-    /// - A list of versions (a single exact or minor version being the
-    ///   common case) matches an installation of one of its exact versions.
-    ///   Failing that, it matches the same minor version as any of them, so
-    ///   an exact `4.5.1` accepts `4.5.2` when `4.5.1` isn't installed.
-    /// - A range matches any installation it accepts.
-    /// - Among matches, the server's R wins. Otherwise a release beats an
-    ///   R-devel build, then the newest version wins, then discovery order.
-    /// - Installations for another architecture don't match, unless they are
-    ///   the server's R.
-    /// - Without a match, or without a pin, the server's R is used.
+    /// Installations with unknown versions or recognized foreign architectures
+    /// are excluded from matching. The server's R is exempt from the
+    /// architecture filter.
+    ///
+    /// For a version list, first consider matches to any listed exact version.
+    /// Only if none match, consider installations with the same major and
+    /// minor as any listed version. Thus `4.5.1` can fall back to `4.5.2`.
+    /// For a range, consider only installations the range accepts.
+    ///
+    /// Within the selected group, prefer the server's R, then release builds,
+    /// then the newest version, then the earliest in discovery order.
+    /// If no installation matches, use the server's R and return a warning.
+    /// Conflicting tool pins also produce a warning.
     pub fn choose(&self, pin: Option<&ProjectPin>) -> Choice<'_> {
         let Some(project) = pin else {
             return Choice {
@@ -116,8 +119,8 @@ fn best<'a>(
     {
         return Some(server);
     }
-    // `max_by_key()` returns the last of equal maxima, so reversing makes
-    // the earliest discovered win ties.
+    // `max_by_key()` keeps the last equal maximum. Reverse discovery order
+    // so the earliest discovered installation wins ties.
     candidates
         .iter()
         .rev()
