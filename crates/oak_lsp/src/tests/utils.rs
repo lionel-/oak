@@ -96,8 +96,8 @@ pub(crate) const R_4_5: &str = "/r/4.5.2/bin/R";
 pub(crate) const R_4_3: &str = "/r/4.3.3/bin/R";
 
 /// Offer fake R 4.4.1, 4.5.2 and 4.3.3 installations, with 4.4.1 as the
-/// server's R at [`SERVER_R`]. Record each chosen build through
-/// [`TestEnvironmentResolver::for_build()`] without starting R.
+/// server's R at [`SERVER_R`]. `resolver` records each chosen build without
+/// starting R ([`TestEnvironmentResolver::builds()`]).
 #[cfg(test)]
 pub(crate) fn pinned_environments(resolver: &Arc<TestEnvironmentResolver>) -> EnvironmentScheduler {
     pinned_environments_at([SERVER_R, R_4_5, R_4_3].map(Path::new), resolver)
@@ -118,8 +118,7 @@ pub(crate) fn pinned_environments_at(
             Installation::fake(r_4_3, Some(RVersion::new(4, 3, 3)), false),
         ],
     );
-    let resolver = Arc::clone(resolver);
-    EnvironmentScheduler::with_installations(installations, move |r: &Path| resolver.for_build(r))
+    EnvironmentScheduler::with_installations(installations, Arc::clone(resolver) as _)
 }
 
 #[cfg(test)]

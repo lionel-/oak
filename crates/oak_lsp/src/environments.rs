@@ -108,12 +108,17 @@ const STDERR_TAIL_LINES: usize = 5;
 /// Tests can replace the R subprocess through this interface.
 pub trait EnvironmentResolver: Send + Sync {
     /// Return libraries in `.libPaths()` lookup order, each with its package
-    /// listing. On failure, the scheduler stores the error message in
+    /// listing, as reported by the R executable `r` chosen for the
+    /// environment. On failure, the scheduler stores the error message in
     /// [`Environment::failure()`] and logs it with the environment name.
     /// Errors whose chain contains [`TimeoutError`] are recorded as
     /// [`EnvironmentFailureKind::TimedOut`]. All other errors are recorded as
     /// [`EnvironmentFailureKind::Startup`].
-    fn resolve(&self, request: &EnvironmentRequest) -> anyhow::Result<Vec<LibraryListing>>;
+    fn resolve(
+        &self,
+        r: &Path,
+        request: &EnvironmentRequest,
+    ) -> anyhow::Result<Vec<LibraryListing>>;
 }
 
 /// The R startup directory of one environment.
@@ -127,19 +132,13 @@ pub enum EnvironmentRequest {
 
 /// Resolves libraries through a fresh R subprocess with normal startup-file
 /// discovery, then lists the packages in each reported library.
-pub(crate) struct RProcessResolver {
-    r: PathBuf,
-}
+pub(crate) struct RProcessResolver;
 
 impl RProcessResolver {
-    pub(crate) fn new(r: PathBuf) -> Self {
-        Self { r }
-    }
-
     /// The temporary directory owns the script and result file, plus the
     /// default environment's working directory. It is removed after the paths
     /// are read, before package listing begins.
-    fn library_paths(&self, request: &EnvironmentRequest) -> anyhow::Result<Vec<PathBuf>> {
+    fn library_paths(r: &Path, request: &EnvironmentRequest) -> anyhow::Result<Vec<PathBuf>> {
         let job_dir = tempfile::tempdir()
             .map_err(|err| anyhow!("can't create a temporary directory: {err}"))?;
 
@@ -184,8 +183,8 @@ impl RProcessResolver {
         // A timeout is one of these errors, and its message names the limit.
         // Preserve `TimeoutError` in the error chain so `failure_from_error()`
         // can classify it after context is added.
-        let output = aether_r_process::run_file(&self.r, &script, &options)
-            .with_context(|| format!("can't run R at {r}", r = self.r.display()))?;
+        let output = aether_r_process::run_file(r, &script, &options)
+            .with_context(|| format!("can't run R at {r}", r = r.display()))?;
 
         if !output.status.success() {
             let status = match output.status.code() {
@@ -216,8 +215,12 @@ impl RProcessResolver {
 }
 
 impl EnvironmentResolver for RProcessResolver {
-    fn resolve(&self, request: &EnvironmentRequest) -> anyhow::Result<Vec<LibraryListing>> {
-        let paths = self.library_paths(request)?;
+    fn resolve(
+        &self,
+        r: &Path,
+        request: &EnvironmentRequest,
+    ) -> anyhow::Result<Vec<LibraryListing>> {
+        let paths = Self::library_paths(r, request)?;
         Ok(list_libraries(paths))
     }
 }
@@ -271,12 +274,14 @@ impl FixedEnvironmentResolver {
 
 #[cfg(any(test, feature = "testing"))]
 impl EnvironmentResolver for FixedEnvironmentResolver {
-    fn resolve(&self, _request: &EnvironmentRequest) -> anyhow::Result<Vec<LibraryListing>> {
+    fn resolve(
+        &self,
+        _r: &Path,
+        _request: &EnvironmentRequest,
+    ) -> anyhow::Result<Vec<LibraryListing>> {
         Ok(list_libraries(self.paths.clone()))
     }
 }
-
-type ResolverFactory = dyn Fn(&Path) -> Arc<dyn EnvironmentResolver> + Send + Sync;
 
 /// The R builds environments can run, shared by the scheduler and its jobs.
 struct RBuilds {
@@ -289,7 +294,7 @@ struct RBuilds {
     /// until the server restarts.
     installations: OnceLock<Installations>,
 
-    make_resolver: Box<ResolverFactory>,
+    resolver: Arc<dyn EnvironmentResolver>,
 }
 
 impl RBuilds {
@@ -360,7 +365,7 @@ enum JobState {
 /// The work one resolution job does on the `oak-env` pool.
 enum Job {
     /// Choose the R build from the environment's pin, if `pin_scope` is set,
-    /// then start that R through its resolver.
+    /// then resolve the environment with that R.
     Resolve {
         builds: Arc<RBuilds>,
         request: EnvironmentRequest,
@@ -449,9 +454,7 @@ impl EnvironmentScheduler {
             RExecutable::Found(server) => Ok(Arc::new(RBuilds {
                 server: RBuild::new(server),
                 installations: OnceLock::new(),
-                make_resolver: Box::new(|r: &Path| {
-                    Arc::new(RProcessResolver::new(r.to_path_buf())) as Arc<dyn EnvironmentResolver>
-                }),
+                resolver: Arc::new(RProcessResolver),
             })),
             RExecutable::NotFound => Err(EnvironmentFailure::new(
                 EnvironmentFailureKind::NoRExecutable,
@@ -478,21 +481,21 @@ impl EnvironmentScheduler {
         let installations = Installations::from_parts(server, Vec::new());
         Self {
             records_builds: false,
-            ..Self::with_installations(installations, move |_r: &Path| Arc::clone(&resolver))
+            ..Self::with_installations(installations, resolver)
         }
     }
 
-    /// Choose from `installations` without discovery. Each job calls
-    /// `make_resolver` with its chosen executable to obtain its resolver.
+    /// Choose from `installations` without discovery. Each job passes its
+    /// chosen executable to `resolver`.
     #[cfg(any(test, feature = "testing"))]
     pub fn with_installations(
         installations: Installations,
-        make_resolver: impl Fn(&Path) -> Arc<dyn EnvironmentResolver> + Send + Sync + 'static,
+        resolver: Arc<dyn EnvironmentResolver>,
     ) -> Self {
         Self::from_builds(Ok(Arc::new(RBuilds {
             server: RBuild::new(installations.server().executable()),
             installations: OnceLock::from(installations),
-            make_resolver: Box::new(make_resolver),
+            resolver,
         })))
     }
 
@@ -636,8 +639,10 @@ impl EnvironmentScheduler {
                     pin_scope,
                 } => {
                     let build = builds.choose(pin_scope.as_ref());
-                    let resolver = (builds.make_resolver)(build.r.executable());
-                    let result = resolver.resolve(&request).map_err(failure_from_error);
+                    let result = builds
+                        .resolver
+                        .resolve(build.r.executable(), &request)
+                        .map_err(failure_from_error);
                     (Some(build), result)
                 },
                 Job::List(paths) => (None, Ok(list_libraries(paths))),

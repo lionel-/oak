@@ -214,6 +214,8 @@ pub struct Package {
     /// package unsettled, but outstanding facts can ([`Self::is_pending()`]).
     ///
     /// Written only by `oak_scan`, through `DbScan::record_package_fetch_failure()`.
+    /// `oak_scan` also clears it when the home environment's R build changes,
+    /// so the new build can retry.
     #[default]
     #[returns(copy)]
     pub sources_failed_revision: Option<FileRevision>,

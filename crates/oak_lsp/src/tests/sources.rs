@@ -1664,9 +1664,7 @@ async fn test_source_pipeline_ingests_real_srcref_sources() {
         Arc::new(FixedEnvironmentResolver::new(vec![library
             .path()
             .to_path_buf()]));
-    let environments = EnvironmentScheduler::with_installations(installations, move |_r: &Path| {
-        Arc::clone(&resolver)
-    });
+    let environments = EnvironmentScheduler::with_installations(installations, resolver);
 
     let mut state = GlobalState::from_parts(
         TestHandlers,
@@ -1859,4 +1857,142 @@ async fn test_completion_for_another_build_is_dropped_and_refetched() {
         Some(RBuild::new(R_4_5)),
         Some(RBuild::new(R_4_3))
     ]);
+}
+
+/// A failure recorded for one build doesn't stop a fetch with another. After a
+/// pin edit changes the home's build at the same `DESCRIPTION` revision, the
+/// package is fetched again with the new build.
+#[tokio::test]
+async fn test_failure_is_retried_after_the_build_changes() {
+    let _aux = init_aux_for_test();
+    let handler = Arc::new(TestSourceHandler::new(HashMap::from([(
+        String::from("donor"),
+        TestBehavior::Failure,
+    )])));
+    let lib = tempfile::tempdir().unwrap();
+    write_donor(&lib.path().join("donor"), "0.0.0", 1_000);
+    let workspace = tempfile::tempdir().unwrap();
+    write_renv_lock(workspace.path(), "4.5.2");
+    write_sources(workspace.path(), &[("a.R", "donor::foo()\n")]);
+
+    let resolver = Arc::new(TestEnvironmentResolver::new([(
+        EnvironmentRequest::Directory(workspace.path().to_path_buf()),
+        EnvironmentBehavior::Success(vec![lib.path().to_path_buf()]),
+    )]));
+    let mut state = GlobalState::from_parts(
+        TestHandlers,
+        test_client(),
+        world_with_source_fetching(OakDatabase::new()),
+        LspState::new()
+            .with_source_scheduler(source_scheduler_for_test(handler.clone()))
+            .with_environment_scheduler(pinned_environments(&resolver)),
+    );
+
+    state
+        .handle_event_to_quiescence(did_change_workspace_folders(workspace.path()))
+        .await;
+    let db = state.world().db();
+    let environment = db.workspace_environments().environments(db)[0];
+    let donor = environment.package_by_name(db, "donor").unwrap();
+    let revision = donor.description_revision(db);
+    assert_eq!(donor.r_build(db), Some(&RBuild::new(R_4_5)));
+    assert_eq!(donor.sources_failed_revision(db), Some(revision));
+
+    write_renv_lock(workspace.path(), "4.3.3");
+    state
+        .handle_event_to_quiescence(did_change_watched_file(
+            &workspace.path().join("renv.lock"),
+            FileChangeType::CHANGED,
+        ))
+        .await;
+
+    let db = state.world().db();
+    assert_eq!(environment.package_by_name(db, "donor"), Some(donor));
+    assert_eq!(donor.description_revision(db), revision);
+    assert_eq!(donor.r_build(db), Some(&RBuild::new(R_4_3)));
+    assert_eq!(donor.sources_failed_revision(db), Some(revision));
+    let builds: Vec<Option<RBuild>> = handler
+        .calls()
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request.build().cloned())
+        .collect();
+    assert_eq!(builds, vec![
+        Some(RBuild::new(R_4_5)),
+        Some(RBuild::new(R_4_3))
+    ]);
+}
+
+/// A pin edit at the same `DESCRIPTION` revision leaves fetches for both
+/// builds outstanding, and fetching is then disabled. The completion for the
+/// old build must leave the running fetch's marker in place, so `donor` stays
+/// unsettled until the fetch for the new build returns.
+#[tokio::test]
+async fn test_completion_for_another_build_keeps_the_running_fetch_marker() {
+    let _aux = init_aux_for_test();
+    let handler = Arc::new(TestSourceHandler::new(HashMap::from([(
+        String::from("donor"),
+        TestBehavior::Success(vec![("foo.R", "foo <- function() 1\n")]),
+    )])));
+    let lib = tempfile::tempdir().unwrap();
+    write_donor(&lib.path().join("donor"), "0.0.0", 1_000);
+    let workspace = tempfile::tempdir().unwrap();
+    write_renv_lock(workspace.path(), "4.5.2");
+    write_sources(workspace.path(), &[("a.R", "donor::foo()\n")]);
+
+    let resolver = Arc::new(TestEnvironmentResolver::new([(
+        EnvironmentRequest::Directory(workspace.path().to_path_buf()),
+        EnvironmentBehavior::Success(vec![lib.path().to_path_buf()]),
+    )]));
+    let client = TestClient::new(&[(OAK_SOURCE_FETCHING_ENABLED_SETTING, json!(true))]).await;
+    let mut state = GlobalState::from_parts(
+        TestHandlers,
+        client.client(),
+        world_with_source_fetching(OakDatabase::new()),
+        LspState::new()
+            .with_source_scheduler(SourceScheduler::new(Some(handler)))
+            .with_environment_scheduler(pinned_environments(&resolver)),
+    );
+
+    let (event, _response_rx) = initialize(workspace.path());
+    state.handle_event_once(event).await;
+    state.handle_event_once(initialized()).await;
+    let old_completion = state
+        .take_event(|event| matches!(event, Event::Core(CoreEvent::SourceCompleted(_))))
+        .await;
+
+    write_renv_lock(workspace.path(), "4.3.3");
+    state
+        .handle_event_once(did_change_watched_file(
+            &workspace.path().join("renv.lock"),
+            FileChangeType::CHANGED,
+        ))
+        .await;
+    let new_completion = state
+        .take_event(|event| matches!(event, Event::Core(CoreEvent::SourceCompleted(_))))
+        .await;
+
+    let db = state.world().db();
+    let environment = db.workspace_environments().environments(db)[0];
+    let donor = environment.package_by_name(db, "donor").unwrap();
+    let revision = donor.description_revision(db);
+    assert_eq!(donor.r_build(db), Some(&RBuild::new(R_4_3)));
+
+    client.set_setting(OAK_SOURCE_FETCHING_ENABLED_SETTING, json!(false));
+    state.handle_event_once(did_change_configuration()).await;
+    assert_eq!(
+        donor.fetch_running_after_disable(state.world().db()),
+        Some(revision)
+    );
+
+    state.handle_event_once(old_completion).await;
+    let db = state.world().db();
+    assert_eq!(donor.fetch_running_after_disable(db), Some(revision));
+    assert!(donor.is_pending(db));
+
+    state.handle_event_once(new_completion).await;
+    let db = state.world().db();
+    assert_eq!(donor.fetch_running_after_disable(db), None);
+    assert_eq!(donor.files(db).len(), 1);
 }

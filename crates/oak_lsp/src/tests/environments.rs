@@ -1234,9 +1234,7 @@ async fn test_r_process_resolver_reports_rprofile_that_quits() {
 fn test_r_process_resolver_reports_missing_directory() {
     let parent = tempfile::tempdir().unwrap();
     let missing = parent.path().join("deleted");
-    let resolver = RProcessResolver::new(PathBuf::from("R"));
-
-    let Err(err) = resolver.resolve(&directory(&missing)) else {
+    let Err(err) = RProcessResolver.resolve(Path::new("R"), &directory(&missing)) else {
         panic!("Expected a failure for a missing directory");
     };
     assert_eq!(

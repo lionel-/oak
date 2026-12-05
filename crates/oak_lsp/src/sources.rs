@@ -485,13 +485,13 @@ impl SourceScheduler {
     /// and also prevents retries. A fetch job that panics or never runs
     /// completes as [`SourceResponse::Failure`].
     ///
-    /// Any completion at `description_revision` clears a matching
-    /// [`Package::fetch_running_after_disable()`] marker, whether or not its
-    /// result is used.
-    ///
     /// A missing entry or a mismatch with the recorded revision and build
     /// returns `None` without changing scheduler state, so an older completion
-    /// cannot settle a newer request.
+    /// cannot settle a newer request. That includes the
+    /// [`Package::fetch_running_after_disable()`] marker: a completion for
+    /// another build at the same revision leaves it set while the recorded
+    /// fetch can still deliver. A matching completion clears the marker,
+    /// whether or not its result is used.
     ///
     /// Database state can change before scheduling records a new entry. A
     /// library rescan can apply an upgrade, or resolution can change the home
@@ -508,15 +508,15 @@ impl SourceScheduler {
         build: Option<RBuild>,
         response: SourceResponse,
     ) -> Option<PathBuf> {
-        if package.fetch_running_after_disable(db) == Some(description_revision) {
-            db.set_package_fetch_running_after_disable(package, None);
-        }
-
         let (recorded_revision, recorded_build) = self.in_flight.get(&package)?;
         if *recorded_revision != description_revision || *recorded_build != build {
             return None;
         }
         self.in_flight.remove(&package);
+
+        if package.fetch_running_after_disable(db) == Some(description_revision) {
+            db.set_package_fetch_running_after_disable(package, None);
+        }
 
         if package.description_revision(db) != description_revision ||
             package.r_build(db) != build.as_ref()

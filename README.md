@@ -13,7 +13,7 @@ cargo build
 
 The server reads LSP messages on stdin, writes them on stdout, and logs to stderr. Set `OAK_LOG` to an `env_logger` filter, for example `OAK_LOG=trace`, to change the log level.
 
-Pass `--r-executable PATH` to choose the R executable, or `--without-r` to serve without starting R. `oak language-server --help` lists the options.
+Pass `--r-executable PATH` to choose the R executable, or `--without-r` to serve without starting R. A project that pins an R version with rig, rv or renv uses a matching installed R instead, see [`docs/index.qmd`](docs/index.qmd). `oak language-server --help` lists the options.
 
 ## Documentation
 

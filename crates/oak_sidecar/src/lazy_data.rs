@@ -86,7 +86,17 @@ fn parse_names(stdout: &str, count: usize) -> anyhow::Result<Vec<Option<Vec<Stri
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(unix)]
+    use aether_r_process::capture_startup_environment;
+
     use super::parse_names;
+    #[cfg(unix)]
+    use super::read_object_names;
 
     #[test]
     fn missing_empty_and_populated() {
@@ -96,5 +106,33 @@ mod tests {
             Some(vec![String::from("obj")])
         ]);
         assert!(parse_names("0\tobj", 1).is_err());
+    }
+
+    /// The fake R prints the warning of R's `bin/R` wrapper when it sees an
+    /// `R_HOME`, as a pinned R does when the inherited `R_HOME` belongs to
+    /// another installation. `R_HOME` is only in the captured startup
+    /// environment, which the runner restores for children.
+    #[cfg(unix)]
+    #[test]
+    fn inherited_r_home_does_not_reach_r() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path().join("R");
+        fs::write(
+            &r,
+            "#!/bin/sh\n\
+             if [ -n \"${R_HOME+set}\" ]; then echo 'WARNING: ignoring environment value of R_HOME'; fi\n\
+             printf '0\\n0\\tobj\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&r, fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::env::set_var("R_HOME", dir.path());
+        capture_startup_environment();
+        std::env::remove_var("R_HOME");
+
+        let rdata = dir.path().join("Rdata.rds");
+        assert_eq!(read_object_names(&r, &[rdata]).unwrap(), [Some(vec![
+            String::from("obj")
+        ])]);
     }
 }

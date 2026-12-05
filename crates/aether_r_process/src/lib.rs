@@ -79,7 +79,8 @@ pub struct RunOptions<'a> {
     pub args: &'a [&'a str],
 
     /// Overrides the captured environment, or the current environment if no
-    /// snapshot has been captured. R startup files may change these values.
+    /// snapshot has been captured. Neither base passes on `R_HOME`, but this
+    /// can set it. R startup files may change these values.
     pub env: &'a [(&'a str, &'a str)],
 }
 
@@ -264,7 +265,8 @@ where
 /// Call after setting `R_HOME` but before starting the embedded R session.
 /// Session changes such as renv setting `R_LIBS_USER` would otherwise leak the
 /// session's library paths into subprocesses. Without a snapshot, subprocesses
-/// inherit the current environment. [`RunOptions::env`] overrides either base.
+/// inherit the current environment. Either way, they don't inherit `R_HOME`.
+/// [`RunOptions::env`] overrides either base.
 pub fn capture_startup_environment() {
     if STARTUP_ENVIRONMENT
         .set(std::env::vars_os().collect())
@@ -417,6 +419,12 @@ fn script_command(r: &Path, options: &RunOptions) -> Command {
     if let Some(environment) = STARTUP_ENVIRONMENT.get() {
         command.env_clear().envs(environment.iter().cloned());
     }
+    // An inherited `R_HOME` can belong to another R installation than `r`. R's
+    // Unix `bin/R` wrapper then prints `WARNING: ignoring environment value of
+    // R_HOME` to stdout, which corrupts output parsed by callers, before
+    // setting its own `R_HOME`. On Windows, `R.exe` derives `R_HOME` from its
+    // own location, so removing it loses nothing on either platform.
+    command.env_remove("R_HOME");
     for (key, value) in options.env {
         command.env(key, value);
     }

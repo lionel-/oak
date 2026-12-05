@@ -293,22 +293,36 @@ impl LibraryHomes {
 
     /// Export names depend on the home environment's R build and library
     /// search order. A change to either invalidates context facts.
+    ///
+    /// A failed source fetch is recorded against the `DESCRIPTION` revision
+    /// only, so a new home build clears that failure to let the scheduler try
+    /// the new build. Ingested sources are kept.
     fn invalidate_changed_facts<DB: Db + DbInputs>(self, db: &mut DB) {
         let mut changed = Vec::new();
+        let mut rebuilt = Vec::new();
         for &root in db.library_roots().roots(db) {
             let Some((previous_home, previous)) = self.0.get(&root) else {
                 continue;
             };
             let home = root.home_environment(db);
+            let build_changed = home.build(db) != &previous.build;
             if home != *previous_home ||
                 home.status(db).library_roots() != previous.roots.as_slice() ||
-                home.build(db) != &previous.build
+                build_changed
             {
                 changed.extend_from_slice(root.packages(db));
+            }
+            if build_changed {
+                rebuilt.extend_from_slice(root.packages(db));
             }
         }
         for package in changed {
             invalidate_package_facts(db, package, FactChange::LibraryContext);
+        }
+        for package in rebuilt {
+            if package.sources_failed_revision(db).is_some() {
+                package.set_sources_failed_revision(db).to(None);
+            }
         }
     }
 }
