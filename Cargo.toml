@@ -59,6 +59,7 @@ oak_ide = { path = "crates/oak_ide" }
 oak_index_vec = { path = "crates/oak_index_vec" }
 oak_lsp = { path = "crates/oak_lsp" }
 oak_package_metadata = { path = "crates/oak_package_metadata" }
+oak_r_versions = { path = "crates/oak_r_versions" }
 oak_scan = { path = "crates/oak_scan" }
 oak_semantic = { path = "crates/oak_semantic" }
 oak_sidecar = { path = "crates/oak_sidecar" }
@@ -88,6 +89,7 @@ syn = { version = "3.0.4", features = ["full"] }
 tar = "0.4.45"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["full"] }
+toml = "1.2.1"
 tower = { version = "0.5.3", default-features = false }
 tower-lsp-server = "0.23.0"
 tracing = "0.1.44"
