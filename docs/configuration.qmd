@@ -97,11 +97,11 @@ oak/
   source/v1/r/{release}_archive/      the downloaded r-source.tar.zst
   source/v1/r/{release}_{version}/    base R sources unpacked from it
   srcref/v1/{name}_{version}_{hash}/  sources recovered from local srcrefs
-  primitives/v1/{version}_{hash}/     stubs for base's primitive functions
+  primitives/v2/{version}_{hash}/     stubs for base's primitive functions
   install/v1/{name}_{sha256}/         per installed package and content entry
 ```
 
-The `v1` is a cache format version.
+The `v1` or `v2` segment is a cache format version.
 
 The `source/`, `srcref/` and `primitives/` entries are keyed by content, so one entry can serve the same package version installed in several libraries. Each installed package gets its own `install/` entry for each content entry it uses (an installed `base` has one for its sources and one for its primitive stubs), holding hard links (or copies, where linking fails) to that entry's files. Analysis and go-to-definition use the files under `install/`, so two installs of one version never share files.
 

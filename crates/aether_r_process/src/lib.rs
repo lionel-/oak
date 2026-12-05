@@ -421,11 +421,13 @@ fn script_command(r: &Path, options: &RunOptions) -> Command {
     if let Some(environment) = STARTUP_ENVIRONMENT.get() {
         command.env_clear().envs(environment.iter().cloned());
     }
-    // An inherited `R_HOME` can belong to another R installation than `r`. R's
-    // Unix `bin/R` wrapper then prints `WARNING: ignoring environment value of
-    // R_HOME` to stdout, which corrupts output parsed by callers, before
-    // setting its own `R_HOME`. On Windows, `R.exe` derives `R_HOME` from its
-    // own location, so removing it loses nothing on either platform.
+    // An inherited `R_HOME` belongs to the installation that started this
+    // process, not necessarily `r`'s, and `r` needs its own home. R's
+    // Unix `bin/R` wrapper replaces a mismatched value with its own home but
+    // first prints `WARNING: ignoring environment value of R_HOME` to stdout,
+    // where callers that read stdout would see it. On Windows, `R.exe` derives
+    // `R_HOME` from its own location, so removing it loses nothing on either
+    // platform.
     command.env_remove("R_HOME");
     for (key, value) in options.env {
         command.env(key, value);

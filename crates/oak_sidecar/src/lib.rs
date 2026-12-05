@@ -53,12 +53,20 @@ fn write_paths_file(paths: &[PathBuf], script: &str) -> anyhow::Result<tempfile:
 /// input `i` writes the record `i` alone, then one `i\t<name>` record per name,
 /// so an input without its index record gets `None` and a read that found no
 /// names gets `Some([])`. NUL terminators let names contain tabs and newlines.
+/// Contents that don't end in NUL are an error, since the last record may be
+/// cut short. Empty contents are valid: every input failed to read.
 /// `script` names the script in errors.
 fn parse_name_records(
     contents: &str,
     count: usize,
     script: &str,
 ) -> anyhow::Result<Vec<Option<Vec<String>>>> {
+    if !contents.is_empty() && !contents.ends_with('\0') {
+        return Err(anyhow::anyhow!(
+            "The {script} script's result has an unterminated record"
+        ));
+    }
+
     let mut names = vec![None; count];
     for record in contents.split_terminator('\0') {
         let (index, name) = match record.split_once('\t') {
@@ -98,6 +106,17 @@ mod tests {
             parse_name_records("1\x002\x002\tobj\nline\x00", 3, "test").unwrap(),
             [None, Some(vec![]), Some(vec![String::from("obj\nline")])]
         );
+    }
+
+    #[test]
+    fn empty_contents_are_all_missing() {
+        assert_eq!(parse_name_records("", 2, "test").unwrap(), [None, None]);
+    }
+
+    #[test]
+    fn unterminated_record_is_an_error() {
+        assert!(parse_name_records("0", 1, "test").is_err());
+        assert!(parse_name_records("0\x000\tobj", 1, "test").is_err());
     }
 
     #[test]

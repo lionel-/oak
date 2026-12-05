@@ -1271,7 +1271,7 @@ async fn test_pinned_environment_resolves_with_matching_build() {
 /// warning. Rerunning with the same outcome shows nothing, and changing the
 /// pinned version shows a new warning.
 #[tokio::test]
-async fn test_unmatched_pin_warns_once_per_build_and_pinned_version() {
+async fn test_unmatched_pin_repeated_warning_is_shown_once() {
     let _aux = init_aux_for_test();
     let workspace = tempfile::tempdir().unwrap();
     let lock = workspace.path().join("renv.lock");
@@ -1488,6 +1488,46 @@ async fn test_lock_only_directories_are_not_environments() {
     ]);
 }
 
+/// A directory without a startup file is not an environment even when it
+/// holds a pin, but an environment below it uses that pin. Editing the pin
+/// reruns that environment and not the enclosing one.
+#[tokio::test]
+async fn test_pin_in_intermediate_directory_applies_to_nested_environment() {
+    let _aux = init_aux_for_test();
+    let workspace = tempfile::tempdir().unwrap();
+    let intermediate = workspace.path().join("intermediate");
+    let child = intermediate.join("child");
+    fs::create_dir_all(&child).unwrap();
+    write_renv_lock(workspace.path(), "4.5.2");
+    write_renv_lock(&intermediate, "4.3.3");
+    fs::write(child.join(".Rprofile"), "").unwrap();
+    let resolver = Arc::new(TestEnvironmentResolver::new([
+        (EnvironmentRequest::Default, TestBehavior::Success(vec![])),
+        (directory(workspace.path()), TestBehavior::Success(vec![])),
+        (directory(&child), TestBehavior::Success(vec![])),
+    ]));
+    let mut state = pinned_global_state(&resolver);
+
+    let (event, _response_rx) = initialize(workspace.path());
+    state.handle_event_to_quiescence(event).await;
+    assert_eq!(workspace_environment_dirs(&state), vec![
+        workspace.path().to_path_buf(),
+        child.clone()
+    ]);
+
+    write_renv_lock(&intermediate, "4.5.2");
+    state
+        .handle_event_to_quiescence(sentinel_changed(&[&intermediate.join("renv.lock")]))
+        .await;
+
+    assert_eq!(resolver.builds(), vec![
+        (EnvironmentRequest::Default, PathBuf::from(SERVER_R)),
+        (directory(workspace.path()), PathBuf::from(R_4_5)),
+        (directory(&child), PathBuf::from(R_4_3)),
+        (directory(&child), PathBuf::from(R_4_5)),
+    ]);
+}
+
 /// Nested environments inheriting an unmatched pin produce the same warning,
 /// which is shown once. A pin edit shows the new pin's warning once, and
 /// editing the pin back shows the first warning again, since no environment
@@ -1547,6 +1587,43 @@ async fn test_unmatched_pin_inherited_by_nested_environments_warns_once() {
         .chain(environment_runs.clone().cycle().take(9))
         .collect();
     assert_eq!(resolver.builds(), expected);
+}
+
+/// Removing the folder whose environment produced a warning drops that
+/// warning, so adding the folder back shows it again.
+#[tokio::test]
+async fn test_unmatched_pin_warns_again_after_folder_is_removed_and_added() {
+    let _aux = init_aux_for_test();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let lock = second.path().join("renv.lock");
+    write_renv_lock(second.path(), "4.2.0");
+    let resolver = Arc::new(TestEnvironmentResolver::new([
+        (EnvironmentRequest::Default, TestBehavior::Success(vec![])),
+        (directory(first.path()), TestBehavior::Success(vec![])),
+        (directory(second.path()), TestBehavior::Success(vec![])),
+    ]));
+    let mut state = pinned_global_state(&resolver);
+    let mut aux_rx = state.install_auxiliary().unwrap();
+
+    let (event, _response_rx) = initialize(first.path());
+    state.handle_event_to_quiescence(event).await;
+    state
+        .handle_event_to_quiescence(did_change_workspace_folders(second.path()))
+        .await;
+    assert_eq!(shown_warnings(&mut aux_rx), vec![unmatched_warning(
+        "4.2.0", &lock
+    )]);
+
+    state
+        .handle_event_to_quiescence(folder_removed(second.path()))
+        .await;
+    state
+        .handle_event_to_quiescence(did_change_workspace_folders(second.path()))
+        .await;
+    assert_eq!(shown_warnings(&mut aux_rx), vec![unmatched_warning(
+        "4.2.0", &lock
+    )]);
 }
 
 /// With R disabled, pins do not enable it. Environment resolutions fail

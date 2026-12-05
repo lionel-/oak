@@ -412,9 +412,9 @@ pub struct EnvironmentScheduler {
     /// `.libPaths()` order.
     host_default_paths: Option<Vec<PathBuf>>,
 
-    /// The pin warnings of each live environment's last applied run. Their
-    /// union holds the warnings already shown and not shown again until they
-    /// leave it, see [`Self::pin_warnings_to_show()`].
+    /// The pin warnings of each live environment whose last applied run
+    /// produced any. Their union holds the warnings already shown and not
+    /// shown again until they leave it, see [`Self::pin_warnings_to_show()`].
     pin_warnings: HashMap<Environment, HashSet<PinWarning>>,
 
     /// Suppresses repeat logs for the same library and set of builds.
@@ -684,8 +684,10 @@ impl EnvironmentScheduler {
     /// Applying either result also clears `pending`. A queued rerun applies
     /// no result, so `pending` stays set.
     ///
-    /// Logs the run's pin warnings and returns those for the caller to show
-    /// the user. See [`Self::pin_warnings_to_show()`] for deduplication.
+    /// Logs the pin warnings this environment's previous run didn't produce,
+    /// and returns those newly entering the union of the live environments'
+    /// warnings for the caller to show the user. See
+    /// [`Self::pin_warnings_to_show()`].
     pub(crate) fn finish(
         &mut self,
         db: &mut OakDatabase,
@@ -754,15 +756,16 @@ impl EnvironmentScheduler {
     }
 
     /// Record the pin warnings of `environment`'s run, log those its previous
-    /// run didn't produce, and return those no other environment produces.
+    /// run didn't produce, and return those newly entering the union of the
+    /// live environments' warnings.
     ///
     /// A warning is shown when it enters the union of the live environments'
     /// warnings. Reruns that produce it again show nothing, and neither do
     /// nested environments inheriting the same pin. Once no environment
     /// produces it, for instance after a pin edit, the next run that produces
-    /// it shows it again. The key is the whole [`PinWarning`], which names the
-    /// pin file, the pin and the build used, so a change to any of them is a
-    /// new warning.
+    /// it shows it again. The key is the whole [`PinWarning`], so a change to
+    /// anything it names is a new warning: the pin file and pin, plus the
+    /// build used for an unmatched pin or the disagreeing pins for a conflict.
     fn pin_warnings_to_show(
         &mut self,
         db: &OakDatabase,
@@ -777,6 +780,10 @@ impl EnvironmentScheduler {
 
         let warnings = build.map_or(&[][..], |build| build.warnings.as_slice());
         let previous = self.pin_warnings.remove(&environment).unwrap_or_default();
+        if warnings.is_empty() {
+            return Vec::new();
+        }
+
         let mut to_show = Vec::new();
         for warning in warnings {
             if previous.contains(warning) {

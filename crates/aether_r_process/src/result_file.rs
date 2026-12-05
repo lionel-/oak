@@ -8,8 +8,9 @@ use tempfile::TempDir;
 /// result.
 ///
 /// Scripts don't return results on stdout because other code writes there too:
-/// R's `bin/R` wrapper, startup files and package hooks such as `.onLoad`. Only
-/// the script opens this file, so nothing else can corrupt its contents.
+/// R's `bin/R` wrapper, startup files and package hooks such as `.onLoad`. The
+/// file isolates the result from that incidental output, since only the
+/// script is meant to open it.
 ///
 /// The file is in a fresh temporary directory and doesn't exist until the
 /// script creates it. A missing file therefore means the script never wrote a

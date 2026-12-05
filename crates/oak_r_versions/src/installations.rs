@@ -530,7 +530,8 @@ fn probe_home(server: &Path) -> Option<PathBuf> {
         args: &[result.arg()],
         ..Default::default()
     };
-    let script = "writeLines(R.home(), commandArgs(trailingOnly = TRUE)[[1L]])";
+    let script =
+        "writeLines(enc2utf8(R.home()), commandArgs(trailingOnly = TRUE)[[1L]], useBytes = TRUE)";
     let output = match run_text(server, script, &options) {
         Ok(output) => output,
         Err(err) => {

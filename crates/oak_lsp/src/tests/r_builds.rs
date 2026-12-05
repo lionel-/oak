@@ -276,8 +276,11 @@ impl FakeRs {
 
 /// `aether_r_process` passes the R script as the second argument. Its first
 /// line identifies the job. The fake executable uses only shell builtins,
-/// so it does not depend on `PATH`.
+/// so it does not depend on `PATH`. It prints to stdout before every job, like
+/// R's startup output, so a caller that reads results from stdout fails the
+/// tests.
 const FAKE_R_SCRIPT: &str = r##"#!/bin/sh
+echo "stdout noise from @LABEL@"
 read -r first < "$2"
 while [ "$#" -gt 0 ] && [ "$1" != "--args" ]; do shift; done
 [ "$#" -gt 0 ] && shift

@@ -3,7 +3,7 @@
 //! Primitives are implemented in C, so base's R sources don't define them. A sidecar R
 //! process writes one stub per primitive into an R file that joins `base`'s files, so
 //! name resolution and function detection treat primitives like other base functions.
-//! [`PrimitivesCache`] caches that file per R build, under `primitives/v1/`.
+//! [`PrimitivesCache`] caches that file per R build, under `primitives/v2/`.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -15,7 +15,7 @@ use oak_cache::Cache;
 
 const SCRIPT: &str = include_str!("../scripts/primitives.R");
 
-const CACHE_VERSION: &str = "v1";
+const CACHE_VERSION: &str = "v2";
 
 const STUBS_FILE_NAME: &str = "primitives.R";
 

@@ -103,5 +103,5 @@ if (is.null(lines)) {
 }
 
 output <- file(args[[3L]], open = "wb")
-writeLines(lines, output, useBytes = TRUE)
+writeLines(enc2utf8(lines), output, useBytes = TRUE)
 close(output)

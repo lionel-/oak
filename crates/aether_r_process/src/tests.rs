@@ -242,7 +242,10 @@ fn test_result_file_ignores_stdout() -> anyhow::Result<()> {
     let result = ResultFile::new()?;
     let output = run_text(
         &find_r(),
-        "cat('noise\\n'); writeLines('result', commandArgs(trailingOnly = TRUE)[[1L]])",
+        "cat('noise\\n')
+         output <- file(commandArgs(trailingOnly = TRUE)[[1L]], open = 'wb')
+         writeLines('result', output)
+         close(output)",
         &RunOptions {
             args: &[result.arg()],
             ..Default::default()
