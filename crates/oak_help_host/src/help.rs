@@ -121,16 +121,17 @@ impl HelpHost {
         Instant::now() + self.waiter_timeout.unwrap_or(WAITER_TIMEOUT)
     }
 
-    /// Use `cache` for help and `r` to render missing installed and workspace
-    /// pages (see [`HelpCache::with_workspace_r()`]). Without `r` or a cache,
-    /// no renders are queued. Requests use cached pages, static signatures or
-    /// the host fallback. The fallback works without a cache, as when the
-    /// cache couldn't be opened.
+    /// Use `cache` for help. On a cache miss, an installed page renders with
+    /// the R build recorded by its library root's home environment. If the
+    /// root or build is unknown, it uses `r`. Workspace pages always render
+    /// with `r` (see [`HelpCache::with_workspace_r()`]).
     ///
-    /// `r` selects the executable for cache misses only. Pages in the shared
-    /// on-disk cache are served as is, even if another R rendered them.
-    /// Supply an absolute executable path because renders run in a different
-    /// working directory.
+    /// Without `r` or a cache, no renders are queued, even if a package has a
+    /// recorded R build. Requests use cached pages, static signatures or the
+    /// host fallback. The fallback works without a cache, as when the cache
+    /// couldn't be opened. Pages in the shared on-disk cache are served as is,
+    /// even if another R rendered them. Supply an absolute executable path
+    /// because renders run in a different working directory.
     ///
     /// `fallback` answers what static analysis and the cache can't, such as
     /// from an R session. Without it, no fallback work is done.
@@ -186,7 +187,7 @@ impl HelpHost {
             &self.fallback,
             renders,
         )?;
-        let Some(job) = self.queue(miss, renders) else {
+        let Some(job) = self.queue(cx.world, miss, renders) else {
             return Ok(Answer::Ready(result));
         };
         let id = cx.pending.next_id();
@@ -241,7 +242,7 @@ impl HelpHost {
         let result = handle_signature_help(params, cx.world, documentation, |request| {
             self.fallback.signature_help(request)
         })?;
-        if let Some(job) = self.queue(miss, self.renders(cx)) {
+        if let Some(job) = self.queue(cx.world, miss, self.renders(cx)) {
             self.post_demand(cx, job, None, Instant::now()).log_err();
         }
         Ok(result)
@@ -420,7 +421,7 @@ impl HelpHost {
         let mut miss = None;
         let deadline = self.waiter_deadline();
         let outcome = self.resolve_reply(&mut item, &data, cx.world, &mut miss);
-        let Some(job) = self.queue(miss, self.renders(cx)) else {
+        let Some(job) = self.queue(cx.world, miss, self.renders(cx)) else {
             self.finish_resolve(outcome, &request, &mut item);
             return Ok(Answer::Ready(item));
         };
@@ -461,16 +462,21 @@ impl HelpHost {
         })
     }
 
-    /// Fix the renderer's R executable for this job. If `renders` is false,
-    /// let the request answer immediately rather than wait for shutdown to
-    /// reject its pending reply. If the connection refuses the render after
-    /// demand is posted, [`HelpSchedule::start()`] returns the waiter for an
-    /// immediate reply using cached or fallback help.
-    fn queue(&self, miss: Option<RequestedRender>, renders: bool) -> Option<QueuedJob> {
+    /// Choose the job's R executable. If `renders` is false, let the request
+    /// answer immediately rather than wait for shutdown to reject its pending
+    /// reply. If the connection refuses the render after demand is posted,
+    /// [`HelpSchedule::start()`] returns the waiter for an immediate reply
+    /// using cached or fallback help.
+    fn queue(
+        &self,
+        world: &WorldState,
+        miss: Option<RequestedRender>,
+        renders: bool,
+    ) -> Option<QueuedJob> {
         if !renders {
             return None;
         }
-        Some(self.renderer.as_ref()?.queue(miss?))
+        Some(self.renderer.as_ref()?.queue(world, miss?))
     }
 
     /// Whether this request may queue a render: rendering is enabled and the

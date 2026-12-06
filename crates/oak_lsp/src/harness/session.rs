@@ -23,6 +23,8 @@ use std::time::Duration;
 use aether_path::FilePath;
 use anyhow::anyhow;
 use oak_db::DbInputs;
+use oak_r_versions::Installation;
+use oak_r_versions::Installations;
 use package_sources::PackageSources;
 pub use requests::RequestAnswer;
 pub use requests::RequestHandle;
@@ -129,6 +131,16 @@ impl LspHarness {
                 .map(|path| path.as_std_path().to_path_buf())
                 .collect();
             let resolver = Arc::new(FixedEnvironmentResolver::new(library_paths));
+            let environments = match self.server_r {
+                Some(server_r) => {
+                    let server = Installation::fake(&server_r.to_string_lossy(), None, true);
+                    EnvironmentScheduler::with_installations(
+                        Installations::from_parts(server, Vec::new()),
+                        resolver,
+                    )
+                },
+                None => EnvironmentScheduler::with_resolver(resolver),
+            };
 
             GlobalState::from_parts(
                 handlers,
@@ -136,7 +148,7 @@ impl LspHarness {
                 self.state,
                 LspState::new()
                     .with_source_scheduler(SourceScheduler::new(source_handler))
-                    .with_environment_scheduler(EnvironmentScheduler::with_resolver(resolver)),
+                    .with_environment_scheduler(environments),
             )
         };
 

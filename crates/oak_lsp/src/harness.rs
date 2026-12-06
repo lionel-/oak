@@ -48,6 +48,8 @@ pub(crate) mod editor;
 mod handlers;
 mod session;
 
+use std::path::PathBuf;
+
 use aether_path::AbsPathBuf;
 use aether_path::FilePath;
 pub use control::HarnessSnapshot;
@@ -77,12 +79,14 @@ use crate::state::WorldState;
 /// attached.
 pub struct LspHarness {
     state: WorldState,
+    server_r: Option<PathBuf>,
 }
 
 impl LspHarness {
     pub fn new(db: OakDatabase) -> Self {
         Self {
             state: WorldState::new(db),
+            server_r: None,
         }
     }
 
@@ -92,7 +96,17 @@ impl LspHarness {
     pub fn with_default_source_fetching(db: OakDatabase) -> Self {
         Self {
             state: WorldState::with_default_source_fetching(db),
+            server_r: None,
         }
+    }
+
+    /// Set the R executable recorded by environment resolutions in sessions
+    /// started from this harness (see [`oak_db::Package::r_build()`]).
+    ///
+    /// Resolution lists the harness's configured libraries without starting R.
+    /// Without this setting, resolutions record no R build.
+    pub fn set_server_r(&mut self, r: PathBuf) {
+        self.server_r = Some(r);
     }
 
     pub fn set_workspace_folders(&mut self, folders: Vec<AbsPathBuf>) {

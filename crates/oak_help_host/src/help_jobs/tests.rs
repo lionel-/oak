@@ -8,6 +8,7 @@ use std::time::Duration;
 use aether_path::FilePath;
 use oak_db::DbInputs;
 use oak_db::OakDatabase;
+use oak_db::RBuild;
 use oak_help::HelpCache;
 use oak_help::HelpJob;
 use oak_help::InstalledPackage;
@@ -16,6 +17,7 @@ use oak_lsp::main_loop::Event;
 use oak_lsp::state::WorldState;
 use oak_lsp::tests::utils::insert_file;
 use oak_scan::DbScan;
+use oak_scan::list_libraries;
 use stdext::panic::test_boundary;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::time::Instant;
@@ -35,6 +37,7 @@ use super::Running;
 use super::Timer;
 use super::Waiter;
 use super::Waiting;
+use super::job_r;
 use crate::help::hover_job;
 use crate::tests::TestEvent;
 use crate::tests::TestHost;
@@ -57,8 +60,11 @@ fn test_full_pool_admits_demand_before_prefetch() {
     let running_a = job("1.0").job.id();
     let running_b = job("2.0").job.id();
     schedule.running.extend([
-        (running_a.clone(), Running::new(&job("1.0").job)),
-        (running_b, Running::new(&job("2.0").job)),
+        (
+            running_a.clone(),
+            Running::new(&job("1.0").job, Path::new("R")),
+        ),
+        (running_b, Running::new(&job("2.0").job, Path::new("R"))),
     ]);
     schedule.prefetch.push_back(job("3.0"));
 
@@ -78,7 +84,9 @@ fn test_full_pool_admits_demand_before_prefetch() {
             origins: vec![(demand, None)]
         }))
     );
-    schedule.running.insert(id, Running::new(&job("4.0").job));
+    schedule
+        .running
+        .insert(id, Running::new(&job("4.0").job, Path::new("R")));
     assert_eq!(schedule.next_job(true), None);
     assert_eq!(schedule.prefetch.len(), 1);
 }
@@ -106,8 +114,8 @@ async fn test_finished_defers_prefetch_behind_demand_already_in_the_event_queue(
     let [a, b, c, d] = [job("1.0"), job("2.0"), job("3.0"), job("4.0")];
     let mut schedule = HelpSchedule::default();
     schedule.running.extend([
-        (a.job.id(), Running::new(&a.job)),
-        (b.job.id(), Running::new(&b.job)),
+        (a.job.id(), Running::new(&a.job, Path::new("R"))),
+        (b.job.id(), Running::new(&b.job, Path::new("R"))),
     ]);
     schedule.prefetch.push_back(c.clone());
     events
@@ -238,30 +246,35 @@ fn test_retry_is_bounded_and_requires_later_demand() {
     assert_eq!(different_install.id(), id);
     assert_eq!(different_paths.id(), id);
     let mut schedule = HelpSchedule::default();
-    assert!(schedule.can_attempt(&id, &job, false));
-    schedule.running.insert(id.clone(), Running::new(&job));
+    assert!(schedule.can_attempt(&id, &job, Path::new("R"), false));
+    schedule
+        .running
+        .insert(id.clone(), Running::new(&job, Path::new("R")));
     assert!(schedule.finish(&id, false).is_empty());
-    assert!(!schedule.can_attempt(&id, &job, true));
+    assert!(!schedule.can_attempt(&id, &job, Path::new("R"), true));
 
     let allow_retry = |schedule: &mut HelpSchedule| {
         schedule
             .failures
             .get_mut(&id)
             .unwrap()
-            .get_mut(&job.attempt())
+            .get_mut(&(job.attempt(), PathBuf::from("R")))
             .unwrap()
             .retry_at = Instant::now() - Duration::from_secs(1);
     };
     allow_retry(&mut schedule);
-    assert!(!schedule.can_attempt(&id, &job, false));
-    assert!(schedule.can_attempt(&id, &job, true));
-    schedule.running.insert(id.clone(), Running::new(&job));
+    assert!(!schedule.can_attempt(&id, &job, Path::new("R"), false));
+    assert!(schedule.can_attempt(&id, &job, Path::new("R"), true));
+    schedule
+        .running
+        .insert(id.clone(), Running::new(&job, Path::new("R")));
     assert!(schedule.finish(&id, false).is_empty());
 
     allow_retry(&mut schedule);
-    assert!(!schedule.can_attempt(&id, &job, true));
-    assert!(schedule.can_attempt(&id, &different_install, true));
-    assert!(schedule.can_attempt(&id, &different_paths, true));
+    assert!(!schedule.can_attempt(&id, &job, Path::new("R"), true));
+    assert!(schedule.can_attempt(&id, &different_install, Path::new("R"), true));
+    assert!(schedule.can_attempt(&id, &different_paths, Path::new("R"), true));
+    assert!(schedule.can_attempt(&id, &job, Path::new("other-R"), true));
 }
 
 /// Failures that cache nothing for a workspace topic, such as timeouts, only
@@ -274,7 +287,7 @@ fn test_uncapped_failures_stay_retryable_and_are_pruned() {
     let other = help_job(dir.path(), "2.0");
     let other_id = other.id();
     let uncapped = |job: &HelpJob| Running {
-        attempt: job.attempt(),
+        attempt: (job.attempt(), PathBuf::from("R")),
         capped: false,
     };
     let mut schedule = HelpSchedule::default();
@@ -282,21 +295,57 @@ fn test_uncapped_failures_stay_retryable_and_are_pruned() {
     for _ in 0..4 {
         schedule.running.insert(id.clone(), uncapped(&job));
         assert!(schedule.finish(&id, false).is_empty());
-        assert!(!schedule.can_attempt(&id, &job, true));
+        assert!(!schedule.can_attempt(&id, &job, Path::new("R"), true));
         schedule
             .failures
             .get_mut(&id)
             .unwrap()
-            .get_mut(&job.attempt())
+            .get_mut(&(job.attempt(), PathBuf::from("R")))
             .unwrap()
             .retry_at = Instant::now() - Duration::from_secs(1);
-        assert!(schedule.can_attempt(&id, &job, true));
+        assert!(schedule.can_attempt(&id, &job, Path::new("R"), true));
     }
 
     schedule.running.insert(other_id.clone(), uncapped(&other));
     assert!(schedule.finish(&other_id, false).is_empty());
     assert!(!schedule.failures.contains_key(&id));
     assert!(schedule.failures.contains_key(&other_id));
+}
+
+/// A change to the library home environment's R executable invalidates a
+/// queued job, even when the library path is unchanged.
+#[test]
+fn test_installed_job_takes_its_library_homes_build() {
+    let _boundary = test_boundary();
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    let mut world = WorldState::new(OakDatabase::new());
+    let default = world.db().default_environment();
+    let resolve = |world: &mut WorldState, r: &str| {
+        let libraries = list_libraries(vec![library.clone()]);
+        world
+            .db_mut()
+            .resolve_environment(default, libraries, Some(RBuild::new(r)));
+    };
+    resolve(&mut world, "pinned-R");
+
+    let job = help_job(&library, "1.0");
+    let host_r = Path::new("host-R");
+    assert_eq!(job_r(world.db(), &job, host_r), PathBuf::from("pinned-R"));
+    let elsewhere = help_job(&dir.path().join("elsewhere"), "1.0");
+    assert_eq!(job_r(world.db(), &elsewhere, host_r), host_r);
+
+    let queued = QueuedJob {
+        job,
+        path: FilePath::from_path_buf(dir.path().join("script.R")).unwrap(),
+        environment: default,
+        origin: Origin::Prefetch { selected: None },
+        r: PathBuf::from("pinned-R"),
+    };
+    assert!(queued.has_current_r(&world, host_r));
+    resolve(&mut world, "other-R");
+    assert!(!queued.has_current_r(&world, host_r));
 }
 
 fn help_job(library: &Path, version: &str) -> HelpJob {

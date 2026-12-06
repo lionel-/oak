@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::fmt::Debug;
+use std::path::Path;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use aether_path::FilePath;
 use aether_r_process::CancelledError;
 use oak_db::DbInputs;
 use oak_db::Environment;
+use oak_db::SourceDb;
 use oak_help::HelpAttempt;
 use oak_help::HelpCache;
 use oak_help::HelpCandidate;
@@ -118,7 +120,7 @@ pub(crate) struct QueuedJob {
     path: FilePath,
     environment: Environment,
     origin: Origin,
-    /// The R executable fixed when the job is queued.
+    /// The R executable chosen by [`job_r()`] when the job is queued.
     r: PathBuf,
 }
 
@@ -132,13 +134,14 @@ enum Origin {
 }
 
 impl QueuedJob {
-    fn requested(requested: RequestedRender, r: PathBuf) -> Self {
+    fn requested(requested: RequestedRender, world: &WorldState, host_r: &Path) -> Self {
         let RequestedRender {
             job,
             path,
             target,
             alias,
         } = requested;
+        let r = job_r(world.db(), &job, host_r);
         Self {
             job,
             path,
@@ -148,15 +151,14 @@ impl QueuedJob {
         }
     }
 
-    /// A prefetch of `job` for the document at `path` in `environment`,
-    /// rendered by `r`.
     fn prefetch(
         job: HelpJob,
         world: &WorldState,
         path: FilePath,
         environment: Environment,
-        r: PathBuf,
+        host_r: &Path,
     ) -> Self {
+        let r = job_r(world.db(), &job, host_r);
         let selected = HelpCandidate::for_job(world.db(), environment, &job);
         Self {
             job,
@@ -178,13 +180,17 @@ impl QueuedJob {
     /// A prefetch job's library paths must still be the environment's, and
     /// its candidate must be unchanged: the same installed build selected for
     /// its name.
-    fn is_current(&self, world: &WorldState, cache: &HelpCache) -> bool {
+    ///
+    /// If [`job_r()`] now chooses a different executable, discard the queued
+    /// job rather than start it with the old R.
+    fn is_current(&self, world: &WorldState, cache: &HelpCache, host_r: &Path) -> bool {
         let db = world.db();
         let in_use = self.environment.is_live(db) &&
             world
                 .open_file(&self.path)
                 .is_ok_and(|open| open.file().environment(db) == self.environment);
         in_use &&
+            self.has_current_r(world, host_r) &&
             match &self.origin {
                 Origin::Request { target, alias } => {
                     cache.lookup(db, target, alias).log_err().is_some_and(
@@ -203,9 +209,13 @@ impl QueuedJob {
             }
     }
 
-    fn is_current_prefetch(&self, world: &WorldState, cache: &HelpCache) -> bool {
+    fn has_current_r(&self, world: &WorldState, host_r: &Path) -> bool {
+        job_r(world.db(), &self.job, host_r) == self.r
+    }
+
+    fn is_current_prefetch(&self, world: &WorldState, cache: &HelpCache, host_r: &Path) -> bool {
         // A render may finish while the refresh for an editor change is deferred.
-        self.is_current(world, cache) &&
+        self.is_current(world, cache, host_r) &&
             world.open_file(&self.path).is_ok_and(|open| {
                 let db = world.db();
                 open.file()
@@ -213,6 +223,31 @@ impl QueuedJob {
                     .iter()
                     .any(|name| name.text(db).as_str() == self.job.package_name())
             })
+    }
+}
+
+/// Installed jobs use their library root's home-environment R build, as source
+/// recovery and fact computation do (see [`oak_db::Package::r_build()`]). Match
+/// the root by the job's library path. A name lookup in the requesting
+/// environment can find a different package, for example when it shadows the
+/// defining package of a re-export. Use `host_r` if no live root matches or
+/// its home environment has no recorded build.
+///
+/// Workspace jobs use `host_r`, which [`crate::HelpHost::new()`] sets as the
+/// cache's workspace R. [`HelpCache::render_async()`] rejects workspace renders
+/// with any other executable.
+fn job_r(db: &dyn SourceDb, job: &HelpJob, host_r: &Path) -> PathBuf {
+    let build = job.installed().and_then(|installed| {
+        let root = db.library_roots().roots(db).iter().copied().find(|root| {
+            root.path(db)
+                .as_path()
+                .is_some_and(|path| path.as_std_path() == installed.library())
+        })?;
+        root.home_environment(db).build(db).clone()
+    });
+    match build {
+        Some(build) => build.executable().to_path_buf(),
+        None => host_r.to_path_buf(),
     }
 }
 
@@ -273,19 +308,24 @@ pub(crate) struct HelpSchedule {
     // Bookkeeping holds attempts rather than jobs, which own workspace file contents.
     running: HashMap<HelpJobId, Running>,
     waiting: HashMap<ReplyKey, Waiting>,
-    failures: HashMap<HelpJobId, HashMap<HelpAttempt, Failure>>,
+    failures: HashMap<HelpJobId, HashMap<AttemptKey, Failure>>,
 }
+
+/// Key failures by attempt and R executable path so one executable's failures
+/// do not consume another's retry budget: a home environment that changes
+/// builds while its libraries stay the same retries with its new R.
+type AttemptKey = (HelpAttempt, PathBuf);
 
 #[derive(Debug)]
 struct Running {
-    attempt: HelpAttempt,
+    attempt: AttemptKey,
     capped: bool,
 }
 
 impl Running {
-    fn new(job: &HelpJob) -> Self {
+    fn new(job: &HelpJob, r: &Path) -> Self {
         Self {
-            attempt: job.attempt(),
+            attempt: (job.attempt(), r.to_path_buf()),
             capped: job.installed().is_some(),
         }
     }
@@ -319,7 +359,7 @@ impl HelpSchedule {
     ) -> Option<Waiter> {
         let id = job.job.id();
         if renderer.cache.is_cached(&job.job) ||
-            (!self.can_attempt(&id, &job.job, true) &&
+            (!self.can_attempt(&id, &job.job, &job.r, true) &&
                 !(waiter.is_some() && self.has_demand(&id))) ||
             (waiter.is_some() &&
                 (deadline <= Instant::now() || self.waiting.len() == MAX_WAITERS))
@@ -418,13 +458,7 @@ impl HelpSchedule {
                         let package = InstalledPackage::from_package(db, package).ok()?;
                         let job = HelpJob::new(package, paths.clone());
                         let path = file.path(db).clone();
-                        Some(QueuedJob::prefetch(
-                            job,
-                            world,
-                            path,
-                            env,
-                            renderer.r.clone(),
-                        ))
+                        Some(QueuedJob::prefetch(job, world, path, env, &renderer.r))
                     })
                     .collect::<Vec<_>>()
             });
@@ -475,13 +509,9 @@ impl HelpSchedule {
                         ready.extend(self.take_waiters(&demand.id));
                         continue;
                     }
-                    let Some((job, r)) = self.live_demand(
-                        &demand.id,
-                        demand.origins,
-                        world,
-                        &renderer.cache,
-                        &mut ready,
-                    ) else {
+                    let Some((job, r)) =
+                        self.live_demand(&demand.id, demand.origins, world, renderer, &mut ready)
+                    else {
                         ready.extend(self.take_waiters(&demand.id));
                         continue;
                     };
@@ -490,8 +520,8 @@ impl HelpSchedule {
                 QueuedRender::Prefetch(queued) => {
                     let id = queued.job.id();
                     if self.running.contains_key(&id) ||
-                        !self.can_attempt(&id, &queued.job, false) ||
-                        !queued.is_current_prefetch(world, &renderer.cache) ||
+                        !self.can_attempt(&id, &queued.job, &queued.r, false) ||
+                        !queued.is_current_prefetch(world, &renderer.cache, &renderer.r) ||
                         queued
                             .job
                             .installed()
@@ -503,7 +533,7 @@ impl HelpSchedule {
                     (id, job, r)
                 },
             };
-            let running = Running::new(&job);
+            let running = Running::new(&job, &r);
             if (launcher.start)(job, r) {
                 self.running.insert(id, running);
             } else {
@@ -521,9 +551,11 @@ impl HelpSchedule {
         id: &HelpJobId,
         origins: Vec<(QueuedJob, Option<ReplyKey>)>,
         world: &WorldState,
-        cache: &HelpCache,
+        renderer: &HelpRenderer,
         ready: &mut Vec<Waiter>,
     ) -> Option<(HelpJob, PathBuf)> {
+        let cache = &renderer.cache;
+        let host_r = renderer.r.as_path();
         let mut candidates = Vec::new();
         for (queued, key) in origins {
             let current = match key {
@@ -531,20 +563,22 @@ impl HelpSchedule {
                     waiting.deadline > Instant::now() &&
                         match &waiting.waiter {
                             Waiter::Hover(_, params) => {
-                                hover_job(cache, params, world).is_some_and(|job| job == queued.job)
+                                let same_job = hover_job(cache, params, world)
+                                    .is_some_and(|job| job == queued.job);
+                                same_job && queued.has_current_r(world, host_r)
                             },
                             Waiter::Resolve(_, _, data) => {
-                                data.is_current(world) && queued.is_current(world, cache)
+                                data.is_current(world) && queued.is_current(world, cache, host_r)
                             },
                         }
                 }),
-                None => queued.is_current(world, cache),
+                None => queued.is_current(world, cache, host_r),
             };
             if !current {
                 if let Some(key) = key {
                     ready.extend(self.waiting.remove(&key).map(|waiting| waiting.waiter));
                 }
-            } else if self.can_attempt(id, &queued.job, true) {
+            } else if self.can_attempt(id, &queued.job, &queued.r, true) {
                 candidates.push((queued.job, queued.r, key));
             }
         }
@@ -622,10 +656,10 @@ impl HelpSchedule {
         Some(waiting.waiter)
     }
 
-    fn can_attempt(&self, id: &HelpJobId, job: &HelpJob, demand: bool) -> bool {
+    fn can_attempt(&self, id: &HelpJobId, job: &HelpJob, r: &Path, demand: bool) -> bool {
         self.failures
             .get(id)
-            .and_then(|attempts| attempts.get(&job.attempt()))
+            .and_then(|attempts| attempts.get(&(job.attempt(), r.to_path_buf())))
             .is_none_or(|failure| {
                 demand &&
                     (!failure.capped || failure.attempts < MAX_ATTEMPTS) &&
@@ -638,6 +672,8 @@ impl HelpSchedule {
 #[derive(Debug)]
 pub(crate) struct HelpRenderer {
     cache: Arc<HelpCache>,
+    /// The host's R, used for workspace jobs and when [`job_r()`] finds no
+    /// recorded build for an installed job.
     r: PathBuf,
 }
 
@@ -646,8 +682,8 @@ impl HelpRenderer {
         Self { cache, r }
     }
 
-    pub(crate) fn queue(&self, requested: RequestedRender) -> QueuedJob {
-        QueuedJob::requested(requested, self.r.clone())
+    pub(crate) fn queue(&self, world: &WorldState, requested: RequestedRender) -> QueuedJob {
+        QueuedJob::requested(requested, world, &self.r)
     }
 
     /// Start rendering `job` with `r` as a task of `cx`'s connection. The

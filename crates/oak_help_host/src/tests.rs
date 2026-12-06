@@ -2,6 +2,8 @@
 
 use std::convert::Infallible;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::slice::from_ref;
@@ -196,6 +198,53 @@ async fn test_prefetch_render_runs_the_hosts_r() {
         finished,
         Event::Host(TestEvent::Help(HelpEvent::Finished(id, false))) if id == wanted_job(dir.path()).id()
     ));
+    fixture.session.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_demand_render_runs_the_home_environments_r() {
+    let dir = tempfile::tempdir().unwrap();
+    let (r, ran) = fake_r(dir.path(), "host-r");
+    let (pinned, pinned_ran) = fake_r(dir.path(), "pinned-r");
+    let harness = harness_with_build(dir.path(), &pinned);
+    let help = HelpHost::new(Some(open_cache(dir.path())), Some(r), None);
+    let mut fixture = start_rendering_with(harness, dir.path(), help).await;
+    let _reply = fixture.hover("wanted.R", "wanted::topic()\n", 9).await;
+
+    let finished = fixture.next_posted_event().await;
+    assert!(matches!(
+        finished,
+        Event::Host(TestEvent::Help(HelpEvent::Finished(id, false))) if id == wanted_job(dir.path()).id()
+    ));
+    assert!(pinned_ran.exists());
+    assert!(!ran.exists());
+    fixture.session.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_prefetch_render_runs_the_home_environments_r() {
+    let dir = tempfile::tempdir().unwrap();
+    let (r, ran) = fake_r(dir.path(), "host-r");
+    let (pinned, pinned_ran) = fake_r(dir.path(), "pinned-r");
+    let harness = harness_with_build(dir.path(), &pinned);
+    let help = HelpHost::new(Some(open_cache(dir.path())), Some(r), None);
+    let mut fixture = start_rendering_with(harness, dir.path(), help).await;
+    let path = dir.path().join("attach.R");
+    fixture.session.send_did_open(&path, "library(wanted)\n");
+
+    let held = fixture.session.settle_holding(is_admission).await;
+    let [admit] = <[_; 1]>::try_from(held).unwrap();
+    fixture.session.enqueue(admit);
+    fixture.session.settle().await;
+    let finished = fixture.next_posted_event().await;
+    assert!(matches!(
+        finished,
+        Event::Host(TestEvent::Help(HelpEvent::Finished(id, false))) if id == wanted_job(dir.path()).id()
+    ));
+    assert!(pinned_ran.exists());
+    assert!(!ran.exists());
     fixture.session.shutdown().await;
 }
 
@@ -1015,6 +1064,14 @@ fn harness(dir: &Path) -> LspHarness {
     LspHarness::new(db)
 }
 
+/// Record `r` as the build for `wanted`'s home environment when the session
+/// resolves its libraries.
+fn harness_with_build(dir: &Path, r: &Path) -> LspHarness {
+    let mut harness = harness(dir);
+    harness.set_server_r(r.to_owned());
+    harness
+}
+
 /// Write the library of [`harness()`] under `dir` and return its path.
 pub(crate) fn write_wanted_library(dir: &Path) -> PathBuf {
     let library = dir.join("library");
@@ -1077,6 +1134,18 @@ fn is_admission(event: &Event<TestHost>) -> bool {
         event,
         Event::Host(TestEvent::Help(HelpEvent::AdmitPrefetch))
     )
+}
+
+/// Create an executable named `name` that writes the returned marker file,
+/// then exits with failure to simulate a failed render. Deriving the marker
+/// path from `$0` avoids embedding a path that needs shell quoting.
+#[cfg(unix)]
+fn fake_r(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
+    let r = dir.join(name);
+    let ran = dir.join(format!("{name}-ran"));
+    fs::write(&r, "#!/bin/sh\ntouch \"$0-ran\"\nexit 1\n").unwrap();
+    fs::set_permissions(&r, fs::Permissions::from_mode(0o755)).unwrap();
+    (r, ran)
 }
 
 async fn send_hover(
