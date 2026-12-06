@@ -240,19 +240,25 @@ fn version_dir_homes(dir: &VersionDir) -> Vec<PathBuf> {
 }
 
 /// Where R's own installers, Homebrew and rig put R when it isn't on `PATH`.
-/// Duplicates the list `find_r()` in the `oak` binary searches.
+/// Editors started from a desktop launcher often get a minimal `PATH`. The
+/// macOS framework path is the `Current` version, which the CRAN installer
+/// and `rig default` point at.
 #[cfg(target_os = "macos")]
-const STANDARD_LOCATIONS: &[&str] = &[
+pub(crate) const STANDARD_LOCATIONS: &[&str] = &[
     "/Library/Frameworks/R.framework/Resources/bin/R",
     "/opt/homebrew/bin/R",
     "/usr/local/bin/R",
 ];
 
 #[cfg(all(unix, not(target_os = "macos")))]
-const STANDARD_LOCATIONS: &[&str] = &["/opt/R/current/bin/R", "/usr/bin/R", "/usr/local/bin/R"];
+pub(crate) const STANDARD_LOCATIONS: &[&str] =
+    &["/opt/R/current/bin/R", "/usr/bin/R", "/usr/local/bin/R"];
 
+/// Windows uses registry entries for the default installation and
+/// [`system_version_dirs()`] for versioned installation directories,
+/// so no fixed executable paths are needed here.
 #[cfg(windows)]
-const STANDARD_LOCATIONS: &[&str] = &[];
+pub(crate) const STANDARD_LOCATIONS: &[&str] = &[];
 
 #[cfg(target_os = "macos")]
 fn system_version_dirs() -> Vec<VersionDir> {

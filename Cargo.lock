@@ -1657,7 +1657,6 @@ name = "oak"
 version = "0.1.0"
 dependencies = [
  "aether_lsp_utils",
- "aether_r_process",
  "anyhow",
  "clap",
  "env_logger",
@@ -1667,6 +1666,7 @@ dependencies = [
  "oak_help",
  "oak_help_host",
  "oak_lsp",
+ "oak_r_versions",
  "oak_scan",
  "serde_json",
  "stdext",
@@ -1675,7 +1675,6 @@ dependencies = [
  "tower-lsp-server",
  "url",
  "which",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -31,9 +31,27 @@ use windows_sys::Win32::System::Registry::RRF_SUBKEY_WOW6464KEY;
 /// Allow 255 characters for a registry key name plus its NUL terminator.
 const MAX_KEY_NAME: usize = 256;
 
-/// Read both registry views for each R key, checking the per-user hive
-/// before the machine hive within each key. Discovery removes duplicates.
+/// Registered installation homes, including each R key's default and
+/// per-version entries. [`crate::Installations::discover()`] removes duplicates.
 pub(crate) fn r_homes() -> Vec<PathBuf> {
+    install_paths(true)
+}
+
+/// Default installation homes in the order [`crate::find_default_r()`] tries
+/// them. Only the R keys' own `InstallPath` values count, not the per-version
+/// subkeys.
+///
+/// The CRAN installer sets neither `PATH` nor `R_HOME`, so registry lookup
+/// lets hosts find R without either environment variable.
+pub(crate) fn default_homes() -> Vec<PathBuf> {
+    install_paths(false)
+}
+
+/// Return homes in default-R lookup order. Check `SOFTWARE\R-core\R64` before
+/// `SOFTWARE\R-core\R`, per-user before machine entries, and each hive's
+/// 64-bit view before its 32-bit view. When `versions` is true, include each
+/// view's per-version entries after its default.
+fn install_paths(versions: bool) -> Vec<PathBuf> {
     let mut homes = Vec::new();
     for key in [r"SOFTWARE\R-core\R64", r"SOFTWARE\R-core\R"] {
         for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
@@ -42,6 +60,9 @@ pub(crate) fn r_homes() -> Vec<PathBuf> {
                 (KEY_WOW64_32KEY, RRF_SUBKEY_WOW6432KEY),
             ] {
                 homes.extend(string(hive, key, "InstallPath", get_view));
+                if !versions {
+                    continue;
+                }
                 for version in subkeys(hive, key, open_view) {
                     let subkey = format!(r"{key}\{version}");
                     homes.extend(string(hive, &subkey, "InstallPath", get_view));
