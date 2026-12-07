@@ -39,6 +39,7 @@ use oak_semantic::semantic_index::SemanticDiagnostic;
 use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::semantic_index::SymbolFlags;
 use oak_semantic::semantic_index::UseId;
+use oak_semantic::value::Double;
 use oak_semantic::value::Value;
 use oak_semantic::EffectsHandlers;
 use oak_semantic::ExportWrites;
@@ -950,10 +951,81 @@ fn test_source_call_c_dynamic_element_ignored() {
 }
 
 #[test]
-fn test_source_call_c_non_character_element_ignored() {
-    // `c()` coerces `1` to `"1"`, which static evaluation does not model.
+fn test_source_call_c_coerced_to_several_paths_ignored() {
+    // Coercion produces two paths, but `source()` requires exactly one.
     let index = index_with_base("source(c(\"helpers.R\", 1))");
     assert_eq!(semantic_call_kinds(&index), Vec::<&SemanticCallKind>::new());
+    let index = index_with_base("source(c(1, \"a.R\"))");
+    assert_eq!(semantic_call_kinds(&index), Vec::<&SemanticCallKind>::new());
+}
+
+#[test]
+fn test_source_call_non_character_path_ignored() {
+    for source in [
+        "source(1)",
+        "source(1L)",
+        "source(TRUE)",
+        "source(c(NULL, 1L))",
+    ] {
+        let index = index_with_base(source);
+        assert_eq!(semantic_call_kinds(&index), Vec::<&SemanticCallKind>::new());
+    }
+}
+
+#[test]
+fn test_source_call_na_path_ignored() {
+    for source in [
+        "source(NA)",
+        "source(NA_character_)",
+        "source(c(NA, \"a.R\"))",
+        "p <- c(\"a.R\", NA)\nsource(p)",
+    ] {
+        let index = index_with_base(source);
+        assert_eq!(semantic_call_kinds(&index), Vec::<&SemanticCallKind>::new());
+    }
+}
+
+#[test]
+fn test_source_call_na_local_ignored() {
+    let index = index_with_base("source(\"helpers.R\", local = NA)");
+    assert_eq!(semantic_call_kinds(&index), Vec::<&SemanticCallKind>::new());
+}
+
+#[test]
+fn test_directive_character_only_with_na() {
+    let index = index_with_base("library(NA_character_, character.only = TRUE)");
+    assert_eq!(semantic_call_kinds(&index), Vec::<&SemanticCallKind>::new());
+    let index = index_with_base("p <- NA_character_\nlibrary(p, character.only = TRUE)");
+    assert_eq!(semantic_call_kinds(&index), Vec::<&SemanticCallKind>::new());
+
+    // An unknown `character.only` flag leaves the quoted package name as a
+    // possible attach, with an unknown region.
+    let index = index_with_base("library(dplyr, character.only = NA)");
+    assert_eq!(semantic_call_kinds(&index), [&SemanticCallKind::Attach {
+        package: "dplyr".into(),
+        region: AttachRegion::Unknown,
+    }]);
+    let index = index_with_base("library(dplyr, character.only = flag)");
+    assert_eq!(semantic_call_kinds(&index), [&SemanticCallKind::Attach {
+        package: "dplyr".into(),
+        region: AttachRegion::Unknown,
+    }]);
+}
+
+#[test]
+fn test_assign_na_name_binds_nothing() {
+    // R assigns to the name `"NA"` for `NA_character_`, but static evaluation
+    // rejects missing character elements and records no assignment.
+    let index = index_with_base("nm <- NA_character_\nassign(nm, 1)\n");
+    let file = ScopeId::from(0);
+    assert!(index.symbols(file).get("NA").is_none());
+}
+
+#[test]
+fn test_assign_non_character_name_binds_nothing() {
+    let index = index_with_base("assign(1L, 1)\n");
+    let file = ScopeId::from(0);
+    assert!(index.symbols(file).get("1").is_none());
 }
 
 #[test]
@@ -1074,6 +1146,15 @@ fn test_value_c_of_assigned_path() {
         "a.R"
     ]);
     assert_eq!(sourced_paths("a <- \"a.R\"\nsource(c(a))\n"), ["a.R"]);
+}
+
+#[test]
+fn test_value_c_of_coerced_assigned_paths() {
+    // A known character vector still cannot name multiple files for `source()`.
+    assert_eq!(
+        sourced_paths("files <- c(1, \"a.R\")\nsource(files)\n"),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
@@ -1725,13 +1806,77 @@ fn vetoing(names: &[&str]) -> ExportWrites {
 }
 
 fn path_value(path: &str) -> Value {
-    Value::Character(vec![path.to_string()])
+    character_value(&[Some(path)])
+}
+
+fn character_value(elements: &[Option<&str>]) -> Value {
+    Value::Character(
+        elements
+            .iter()
+            .map(|element| element.map(str::to_string))
+            .collect(),
+    )
+}
+
+fn logical_value(elements: &[Option<bool>]) -> Value {
+    Value::Logical(elements.to_vec())
+}
+
+fn integer_value(elements: &[Option<i32>]) -> Value {
+    Value::Integer(elements.to_vec())
+}
+
+fn double_value(elements: &[Option<f64>]) -> Value {
+    Value::Double(
+        elements
+            .iter()
+            .map(|element| element.map(Double::new))
+            .collect(),
+    )
 }
 
 fn modified_names(index: &SemanticIndex) -> Vec<&str> {
     let mut names: Vec<&str> = index.export_writes().non_exported_targets.names().collect();
     names.sort();
     names
+}
+
+#[test]
+fn test_sourced_report_na_and_number_constants() {
+    // Qualified calls such as `base::c()` do not depend on imports, so their
+    // known results can be exported to sourcing files.
+    let source = "\
+na <- NA
+na_chr <- base::c(\"a\", NA)
+int <- 1L
+dbl <- base::c(1, 2)
+neg <- -1
+coerced <- base::c(TRUE, 2L)
+chr <- base::c(1L, \"a\")
+inexact <- base::c(0.1, \"a\")
+";
+    let index = index_with_base(source);
+    let values = index.export_values();
+    assert_eq!(values.get("na"), Some(&logical_value(&[None])));
+    assert_eq!(
+        values.get("na_chr"),
+        Some(&character_value(&[Some("a"), None]))
+    );
+    assert_eq!(values.get("int"), Some(&integer_value(&[Some(1)])));
+    assert_eq!(
+        values.get("dbl"),
+        Some(&double_value(&[Some(1.0), Some(2.0)]))
+    );
+    assert_eq!(values.get("neg"), Some(&double_value(&[Some(-1.0)])));
+    assert_eq!(
+        values.get("coerced"),
+        Some(&integer_value(&[Some(1), Some(2)]))
+    );
+    assert_eq!(
+        values.get("chr"),
+        Some(&character_value(&[Some("1"), Some("a")]))
+    );
+    assert_eq!(values.get("inexact"), None);
 }
 
 #[test]
@@ -1743,7 +1888,7 @@ fn test_sourced_report_constants() {
     );
     assert_eq!(
         index.export_values().get("local"),
-        Some(&Value::Logical(vec![true]))
+        Some(&logical_value(&[Some(true)]))
     );
     assert_eq!(index.export_values().get("nothing"), Some(&Value::Null));
     assert!(!index.export_writes().has_dynamic_exports());
@@ -3265,7 +3410,7 @@ fn test_static_value_with_explicit_scope_context() {
     let mut ctx = CallContext::new(&mut scope);
     assert_eq!(
         ctx.resolve_static_value(&expr),
-        Some(Value::Character(vec!["a".to_string(), "b".to_string()]))
+        Some(character_value(&[Some("a"), Some("b")]))
     );
 }
 
@@ -3311,25 +3456,220 @@ fn test_static_value_records_each_call_site_once() {
 
 #[test]
 fn test_static_value_logical_literals() {
-    assert_eq!(static_value("TRUE"), Some(Value::Logical(vec![true])));
-    assert_eq!(static_value("FALSE"), Some(Value::Logical(vec![false])));
-    assert_eq!(static_value("NA"), None);
+    assert_eq!(static_value("TRUE"), Some(logical_value(&[Some(true)])));
+    assert_eq!(static_value("FALSE"), Some(logical_value(&[Some(false)])));
+}
+
+#[test]
+fn test_static_value_na_literals() {
+    assert_eq!(static_value("NA"), Some(logical_value(&[None])));
+    assert_eq!(static_value("NA_integer_"), Some(integer_value(&[None])));
+    assert_eq!(static_value("NA_real_"), Some(double_value(&[None])));
+    assert_eq!(
+        static_value("NA_character_"),
+        Some(character_value(&[None]))
+    );
+    assert_eq!(static_value("NA_complex_"), None);
+}
+
+#[test]
+fn test_static_value_number_literals() {
+    assert_eq!(static_value("1L"), Some(integer_value(&[Some(1)])));
+    assert_eq!(static_value("1e3L"), Some(integer_value(&[Some(1000)])));
+    assert_eq!(static_value("1"), Some(double_value(&[Some(1.0)])));
+    assert_eq!(static_value("1.5"), Some(double_value(&[Some(1.5)])));
+    assert_eq!(static_value(".5"), Some(double_value(&[Some(0.5)])));
+    assert_eq!(static_value("2."), Some(double_value(&[Some(2.0)])));
+    assert_eq!(static_value("1e-3"), Some(double_value(&[Some(0.001)])));
+    assert_eq!(static_value("0.1"), Some(double_value(&[Some(0.1)])));
+    assert_eq!(
+        static_value("Inf"),
+        Some(double_value(&[Some(f64::INFINITY)]))
+    );
+    assert_eq!(static_value("NaN"), Some(double_value(&[Some(f64::NAN)])));
+
+    // R reads these as doubles, with a warning.
+    assert_eq!(static_value("1.5L"), Some(double_value(&[Some(1.5)])));
+    assert_eq!(
+        static_value("3000000000L"),
+        Some(double_value(&[Some(3e9)]))
+    );
+
+    // These decimals are rejected because R and Rust round them differently.
+    // Hexadecimal and complex literals are unsupported.
+    assert_eq!(static_value("0x10"), None);
+    assert_eq!(static_value("0x10L"), None);
+    assert_eq!(static_value("1i"), None);
+    assert_eq!(static_value("0.1234567890123456789"), None);
+    assert_eq!(static_value("1e-300"), None);
+    assert_eq!(static_value("1.7976931348623157e308"), None);
+}
+
+#[test]
+fn test_static_value_negative_number_literals() {
+    assert_eq!(static_value("-1L"), Some(integer_value(&[Some(-1)])));
+    assert_eq!(static_value("-1.5"), Some(double_value(&[Some(-1.5)])));
+    assert_eq!(
+        static_value("-Inf"),
+        Some(double_value(&[Some(f64::NEG_INFINITY)]))
+    );
+    assert_eq!(
+        static_value("c(-1, 2)"),
+        Some(double_value(&[Some(-1.0), Some(2.0)]))
+    );
+    // Unary `+` and negation of anything but a supported number are unsupported.
+    assert_eq!(static_value("+1"), None);
+    assert_eq!(static_value("-NA"), None);
+    assert_eq!(static_value("-TRUE"), None);
+    assert_eq!(static_value("-(1)"), None);
+    assert_eq!(static_value("--1"), None);
+}
+
+#[test]
+fn test_static_value_double_equality_compares_bits() {
+    assert_eq!(static_value("NaN"), static_value("c(NaN)"));
+    assert_ne!(static_value("NaN"), static_value("NA_real_"));
+    assert_ne!(static_value("0"), static_value("-0"));
 }
 
 #[test]
 fn test_static_value_c_of_logicals() {
     assert_eq!(
         static_value("c(TRUE, NULL, c(FALSE, TRUE))"),
-        Some(Value::Logical(vec![true, false, true]))
+        Some(logical_value(&[Some(true), Some(false), Some(true)]))
     );
-    assert_eq!(static_value("c(TRUE, NA)"), None);
+    assert_eq!(
+        static_value("c(TRUE, NA)"),
+        Some(logical_value(&[Some(true), None]))
+    );
 }
 
 #[test]
-fn test_static_value_c_of_mixed_kinds_is_unknown() {
-    assert_eq!(static_value("c(\"a\", TRUE)"), None);
-    assert_eq!(static_value("c(FALSE, \"a\")"), None);
-    assert_eq!(static_value("c(NULL, \"a\", c(TRUE))"), None);
+fn test_static_value_c_of_numbers() {
+    assert_eq!(
+        static_value("c(1, 2)"),
+        Some(double_value(&[Some(1.0), Some(2.0)]))
+    );
+    assert_eq!(
+        static_value("c(1L, NA_integer_)"),
+        Some(integer_value(&[Some(1), None]))
+    );
+}
+
+#[test]
+fn test_static_value_c_with_na_character() {
+    assert_eq!(
+        static_value("c(\"a\", NA)"),
+        Some(character_value(&[Some("a"), None]))
+    );
+    assert_eq!(
+        static_value("c(NA_character_, \"a\")"),
+        Some(character_value(&[None, Some("a")]))
+    );
+}
+
+#[test]
+fn test_static_value_c_coerces_up_the_ladder() {
+    assert_eq!(
+        static_value("c(TRUE, 2L)"),
+        Some(integer_value(&[Some(1), Some(2)]))
+    );
+    assert_eq!(
+        static_value("c(FALSE, 2L, 3)"),
+        Some(double_value(&[Some(0.0), Some(2.0), Some(3.0)]))
+    );
+    assert_eq!(
+        static_value("c(1L, \"a\")"),
+        Some(character_value(&[Some("1"), Some("a")]))
+    );
+    assert_eq!(
+        static_value("c(\"a\", TRUE)"),
+        Some(character_value(&[Some("a"), Some("TRUE")]))
+    );
+    assert_eq!(
+        static_value("c(NULL, \"a\", c(FALSE))"),
+        Some(character_value(&[Some("a"), Some("FALSE")]))
+    );
+    assert_eq!(
+        static_value("c(-2L, \"a\")"),
+        Some(character_value(&[Some("-2"), Some("a")]))
+    );
+    assert_eq!(
+        static_value("c(c(TRUE, 2L), 0.5)"),
+        Some(double_value(&[Some(1.0), Some(2.0), Some(0.5)]))
+    );
+}
+
+#[test]
+fn test_static_value_c_coerces_each_argument_to_the_result_type() {
+    // R converts `100000L` straight to `"100000"`, without passing through
+    // the double `1e5`, whatever the argument order.
+    let expected = Some(character_value(&[Some("1"), Some("100000"), Some("a")]));
+    assert_eq!(static_value("c(1, 100000L, \"a\")"), expected);
+    assert_eq!(
+        static_value("c(\"a\", 1, 100000L)"),
+        Some(character_value(&[Some("a"), Some("1"), Some("100000")]))
+    );
+    assert_eq!(
+        static_value("c(TRUE, 2L, \"a\")"),
+        Some(character_value(&[Some("TRUE"), Some("2"), Some("a")]))
+    );
+}
+
+#[test]
+fn test_static_value_c_coerces_na_to_the_result_type() {
+    assert_eq!(
+        static_value("c(NA, 1L)"),
+        Some(integer_value(&[None, Some(1)]))
+    );
+    assert_eq!(
+        static_value("c(NA_integer_, 1)"),
+        Some(double_value(&[None, Some(1.0)]))
+    );
+    assert_eq!(
+        static_value("c(NA_real_, \"a\")"),
+        Some(character_value(&[None, Some("a")]))
+    );
+}
+
+#[test]
+fn test_static_value_c_coerces_exact_doubles_to_character() {
+    assert_eq!(
+        static_value("c(1, \"a\")"),
+        Some(character_value(&[Some("1"), Some("a")]))
+    );
+    // With default formatting options, R drops `.0` and the sign of zero.
+    assert_eq!(
+        static_value("c(1.0, -0, -3, 99999, \"a\")"),
+        Some(character_value(&[
+            Some("1"),
+            Some("0"),
+            Some("-3"),
+            Some("99999"),
+            Some("a")
+        ]))
+    );
+    assert_eq!(
+        static_value("c(Inf, -Inf, NaN, \"a\")"),
+        Some(character_value(&[
+            Some("Inf"),
+            Some("-Inf"),
+            Some("NaN"),
+            Some("a")
+        ]))
+    );
+}
+
+#[test]
+fn test_static_value_c_declines_inexact_doubles_to_character() {
+    // Division is not evaluated, so this is unknown before coercion.
+    assert_eq!(static_value("c(1/3, \"a\")"), None);
+    assert_eq!(static_value("c(0.1, \"a\")"), None);
+    assert_eq!(static_value("c(\"a\", 1.5)"), None);
+    // R's `as.character(1e5)` is `"1e+05"` by default, but `"100000"` with
+    // positive `scipen`.
+    assert_eq!(static_value("c(1e5, \"a\")"), None);
+    assert_eq!(static_value("c(c(1, 0.5), \"a\")"), None);
 }
 
 #[test]
@@ -3337,24 +3677,26 @@ fn test_static_value_c_with_named_element_is_unknown() {
     assert_eq!(static_value("c(a = \"x.R\")"), None);
     assert_eq!(static_value("c(\"a\" = \"x.R\")"), None);
     assert_eq!(static_value("c(\"y.R\", a = TRUE)"), None);
+    assert_eq!(static_value("c(1L, a = 2)"), None);
     // Even when a named `NULL` leaves no attribute, reject it conservatively.
     assert_eq!(static_value("c(\"y.R\", a = NULL)"), None);
     // Options are not elements, so their names don't count.
     assert_eq!(
         static_value("c(\"y.R\", use.names = TRUE)"),
-        Some(Value::Character(vec!["y.R".to_string()]))
+        Some(path_value("y.R"))
     );
+    assert_eq!(static_value("c(\"y.R\", use.names = NA)"), None);
 }
 
 #[test]
 fn test_static_value_string_escapes_are_decoded() {
-    let character = |text: &str| Some(Value::Character(vec![text.to_string()]));
+    let character = |text: &str| Some(path_value(text));
     assert_eq!(static_value(r#""\u0061.R""#), character("a.R"));
     assert_eq!(static_value(r#""dir\\file.R""#), character(r"dir\file.R"));
     assert_eq!(static_value(r#"'it\'s.R'"#), character("it's.R"));
     assert_eq!(
         static_value(r#"c("a.R", "\x62.R")"#),
-        Some(Value::Character(vec!["a.R".to_string(), "b.R".to_string()]))
+        Some(character_value(&[Some("a.R"), Some("b.R")]))
     );
 }
 
@@ -3370,12 +3712,9 @@ fn test_static_value_undecodable_string_is_unknown() {
 fn test_static_value_raw_string_keeps_contents() {
     assert_eq!(
         static_value(r#"r"(dir\file.R)""#),
-        Some(Value::Character(vec![r"dir\file.R".to_string()]))
+        Some(path_value(r"dir\file.R"))
     );
-    assert_eq!(
-        static_value(r#"R"-[a"b]-""#),
-        Some(Value::Character(vec![r#"a"b"#.to_string()]))
-    );
+    assert_eq!(static_value(r#"R"-[a"b]-""#), Some(path_value(r#"a"b"#)));
 }
 
 #[test]
@@ -3383,7 +3722,7 @@ fn test_static_value_folding_budget_on_elements() {
     let elements = |n: usize| vec!["\"a\""; n].join(", ");
     assert_eq!(
         static_value(&format!("c({})", elements(1024))),
-        Some(Value::Character(vec!["a".to_string(); 1024]))
+        Some(character_value(&[Some("a"); 1024]))
     );
     assert_eq!(static_value(&format!("c({})", elements(1025))), None);
     assert_eq!(
@@ -3393,6 +3732,8 @@ fn test_static_value_folding_budget_on_elements() {
 
     let logicals = vec!["TRUE"; 1025].join(", ");
     assert_eq!(static_value(&format!("c({logicals})")), None);
+    let numbers = vec!["1"; 1025].join(", ");
+    assert_eq!(static_value(&format!("c({numbers})")), None);
 }
 
 #[test]
@@ -3400,7 +3741,7 @@ fn test_static_value_folding_budget_on_bytes() {
     let half = "a".repeat(32 * 1024);
     assert_eq!(
         static_value(&format!("c(\"{half}\", \"{half}\")")),
-        Some(Value::Character(vec![half.clone(), half.clone()]))
+        Some(character_value(&[Some(&half), Some(&half)]))
     );
     assert_eq!(
         static_value(&format!("c(\"{half}\", \"{half}\", \"a\")")),

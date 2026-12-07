@@ -122,6 +122,23 @@ fn test_tar_source_c_of_script_and_directory() {
 }
 
 #[test]
+fn test_tar_source_c_coerces_elements_to_paths() {
+    // Unlike `source()`, `tar_source()` accepts both coerced paths. The test
+    // resolver has no file or directory named `"1"`, so that path stays unresolved.
+    let resolver =
+        targets_resolver().with_source_dir("R", DirWalk::Recursive, &[("R/a.R", &["a_name"])]);
+    let index = build_with("tar_source(c(1, \"R\"))\n", resolver);
+
+    assert_eq!(semantic_call_kinds(&index), [
+        &SemanticCallKind::Source {
+            path: "1".to_string(),
+            resolved: None,
+        },
+        &sourced("R", "file:///R/a.R"),
+    ]);
+}
+
+#[test]
 fn test_tar_source_c_with_dynamic_element_is_not_recognized() {
     let resolver =
         targets_resolver().with_source_dir("R", DirWalk::Recursive, &[("R/a.R", &["a_name"])]);

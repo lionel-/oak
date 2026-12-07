@@ -3,7 +3,10 @@ use std::sync::Arc;
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRValue;
 use aether_syntax::RCall;
+use aether_syntax::RNaExpression;
 use aether_syntax::RStringValue;
+use aether_syntax::RSyntaxKind;
+use aether_syntax::RUnaryExpression;
 use biome_rowan::AstNode;
 use biome_rowan::TextRange;
 use oak_core::string::decode_string;
@@ -15,6 +18,7 @@ use crate::effects::CalleeResolution;
 use crate::effects::FunctionHandlers;
 use crate::effects::ScopeContext;
 use crate::semantic_index::AmbiguityReason;
+use crate::value::Double;
 use crate::value::Value;
 
 /// Consulted when static evaluation needs a pure call's value, for an effect
@@ -88,10 +92,17 @@ impl StaticValue {
     ) -> Result<StaticValue, Lookups> {
         if !matches!(
             value,
-            AnyRExpression::AnyRValue(AnyRValue::RStringValue(_)) |
-                AnyRExpression::RTrueExpression(_) |
+            AnyRExpression::AnyRValue(
+                AnyRValue::RStringValue(_) |
+                    AnyRValue::RIntegerValue(_) |
+                    AnyRValue::RDoubleValue(_)
+            ) | AnyRExpression::RTrueExpression(_) |
                 AnyRExpression::RFalseExpression(_) |
                 AnyRExpression::RNullExpression(_) |
+                AnyRExpression::RNaExpression(_) |
+                AnyRExpression::RInfExpression(_) |
+                AnyRExpression::RNanExpression(_) |
+                AnyRExpression::RUnaryExpression(_) |
                 AnyRExpression::RIdentifier(_) |
                 AnyRExpression::RCall(_)
         ) {
@@ -252,10 +263,15 @@ impl<'a> CallContext<'a> {
 }
 
 impl CallContext<'_> {
-    /// Evaluate strings, `TRUE`, `FALSE`, `NULL`, identifiers and calls with
-    /// registered value handlers. Return `None` for other expressions or
-    /// values outside the folding budget (see [`within_budget()`]). No
-    /// coercion is performed.
+    /// Evaluate supported literals, identifiers and calls with registered
+    /// value handlers. Literals include strings, logicals, `NULL`, non-complex
+    /// `NA` constants and decimal numbers within [`parse_decimal()`]'s limits.
+    /// Also accept `Inf`, `NaN` and unary `-` directly on a supported number.
+    /// Return `None` for unsupported expressions or values outside the folding
+    /// budget (see [`within_budget()`]).
+    ///
+    /// Value handlers may coerce arguments, as in `c(1L, "a")`, but the result
+    /// is not coerced to the type a consumer requires.
     ///
     /// Identifier reads use [`ScopeContext::static_value()`] and record the
     /// binding's lookups even when no value is known. Calls return no value
@@ -265,11 +281,16 @@ impl CallContext<'_> {
     pub fn resolve_static_value(&mut self, value: &AnyRExpression) -> Option<Value> {
         let value = match value {
             AnyRExpression::AnyRValue(AnyRValue::RStringValue(s)) => {
-                Value::Character(vec![string_literal_text(s)?])
+                Value::Character(vec![Some(string_literal_text(s)?)])
             },
-            AnyRExpression::RTrueExpression(_) => Value::Logical(vec![true]),
-            AnyRExpression::RFalseExpression(_) => Value::Logical(vec![false]),
+            AnyRExpression::RTrueExpression(_) => Value::Logical(vec![Some(true)]),
+            AnyRExpression::RFalseExpression(_) => Value::Logical(vec![Some(false)]),
             AnyRExpression::RNullExpression(_) => Value::Null,
+            AnyRExpression::RNaExpression(na) => na_literal(na)?,
+            AnyRExpression::RUnaryExpression(unary) => negated_number_literal(unary)?,
+            AnyRExpression::AnyRValue(AnyRValue::RIntegerValue(_) | AnyRValue::RDoubleValue(_)) |
+            AnyRExpression::RInfExpression(_) |
+            AnyRExpression::RNanExpression(_) => number_literal(value)?,
             AnyRExpression::RIdentifier(ident) => self.read_binding(&ident.name_text())?,
             AnyRExpression::RCall(call) => {
                 let resolution = self.scope.resolve_callee(call);
@@ -340,16 +361,29 @@ const MAX_VALUE_ELEMENTS: usize = 1024;
 const MAX_VALUE_BYTES: usize = 64 * 1024;
 
 /// Limit folding so repeated `p <- c(p, p)` cannot double memory use at
-/// every line. `CHandler` checks after each concatenation, so its temporary
-/// result exceeds the budget by at most one already-budgeted argument.
+/// every line.
 pub(crate) fn within_budget(value: &Value) -> bool {
-    match value {
-        Value::Null => true,
-        Value::Logical(elements) => elements.len() <= MAX_VALUE_ELEMENTS,
-        Value::Character(elements) => {
-            elements.len() <= MAX_VALUE_ELEMENTS &&
-                elements.iter().map(String::len).sum::<usize>() <= MAX_VALUE_BYTES
-        },
+    ValueBudget::default().add(value)
+}
+
+/// Running totals of [`within_budget()`] over several values. `CHandler`
+/// adds each argument as it collects them, so the arguments it holds exceed
+/// the budget by at most one already-budgeted argument.
+#[derive(Debug, Default)]
+pub(crate) struct ValueBudget {
+    elements: usize,
+    bytes: usize,
+}
+
+impl ValueBudget {
+    /// Adds `value` to the totals and returns whether they stay within the
+    /// budget.
+    pub(crate) fn add(&mut self, value: &Value) -> bool {
+        self.elements += value.len();
+        if let Value::Character(elements) = value {
+            self.bytes += elements.iter().flatten().map(String::len).sum::<usize>();
+        }
+        self.elements <= MAX_VALUE_ELEMENTS && self.bytes <= MAX_VALUE_BYTES
     }
 }
 
@@ -357,4 +391,98 @@ pub(crate) fn within_budget(value: &Value) -> bool {
 /// or values that are not valid UTF-8 (`"\xff"`).
 fn string_literal_text(literal: &RStringValue) -> Option<String> {
     decode_string(literal.value().ok()?.text_trimmed())
+}
+
+/// Preserve the missing value's storage type. Complex values are not represented.
+fn na_literal(na: &RNaExpression) -> Option<Value> {
+    let value = match na.value().ok()?.kind() {
+        RSyntaxKind::NA_LOGICAL_KW => Value::Logical(vec![None]),
+        RSyntaxKind::NA_INTEGER_KW => Value::Integer(vec![None]),
+        RSyntaxKind::NA_DOUBLE_KW => Value::Double(vec![None]),
+        RSyntaxKind::NA_CHARACTER_KW => Value::Character(vec![None]),
+        _ => return None,
+    };
+    Some(value)
+}
+
+/// Fold unary `-` directly on a supported number, including `Inf` and `NaN`.
+/// This assumes base R's negation without checking whether `-` is rebound.
+fn negated_number_literal(unary: &RUnaryExpression) -> Option<Value> {
+    if unary.operator().ok()?.kind() != RSyntaxKind::MINUS {
+        return None;
+    }
+    let value = match number_literal(&unary.argument().ok()?)? {
+        Value::Integer(elements) => Value::Integer(
+            elements
+                .into_iter()
+                .map(|element| element.map(|number| -number))
+                .collect(),
+        ),
+        Value::Double(elements) => Value::Double(
+            elements
+                .into_iter()
+                .map(|element| element.map(|number| Double::new(-number.get())))
+                .collect(),
+        ),
+        Value::Null | Value::Logical(_) | Value::Character(_) => return None,
+    };
+    Some(value)
+}
+
+/// Evaluate a decimal number literal, `Inf` or `NaN`. Hexadecimal and complex
+/// literals are not evaluated.
+fn number_literal(value: &AnyRExpression) -> Option<Value> {
+    let value = match value {
+        AnyRExpression::AnyRValue(AnyRValue::RDoubleValue(literal)) => {
+            let number = parse_decimal(literal.value_token().ok()?.text_trimmed())?;
+            Value::Double(vec![Some(Double::new(number))])
+        },
+        AnyRExpression::AnyRValue(AnyRValue::RIntegerValue(literal)) => {
+            let token = literal.value_token().ok()?;
+            let number = parse_decimal(token.text_trimmed().strip_suffix('L')?)?;
+            // R reads `1.5L` and `3e9L` as doubles, with a warning. Literals
+            // have no sign, so `number` is non-negative.
+            if number.fract() == 0.0 && number <= f64::from(i32::MAX) {
+                Value::Integer(vec![Some(number as i32)])
+            } else {
+                Value::Double(vec![Some(Double::new(number))])
+            }
+        },
+        AnyRExpression::RInfExpression(_) => Value::Double(vec![Some(Double::new(f64::INFINITY))]),
+        AnyRExpression::RNanExpression(_) => Value::Double(vec![Some(Double::new(f64::NAN))]),
+        _ => return None,
+    };
+    Some(value)
+}
+
+/// Parse decimal literals only where Rust's parser agrees with R's rounding.
+///
+/// R's conversion of long or extreme decimal literals can differ from the
+/// nearest double, as with `0.1234567890123456789`, `1e-300` and
+/// `1.7976931348623157e308` (which can become `Inf`).
+///
+/// Accept at most 15 mantissa digits after leading zeros, with a scale
+/// (decimal exponent minus fractional digit count) between -22 and 22.
+/// Within these limits, the combined digits and `10` raised to the scale's
+/// absolute value are exactly representable as doubles. Multiplication for
+/// non-negative scales, or division for negative scales, gives one correctly
+/// rounded result that Rust's parser also produces.
+fn parse_decimal(text: &str) -> Option<f64> {
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
+        None => (text, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+
+    let digits = whole.chars().chain(fraction.chars());
+    if !digits.clone().all(|digit| digit.is_ascii_digit()) {
+        return None;
+    }
+    let significant_digits = digits.skip_while(|digit| *digit == '0').count();
+    let power_of_ten = i64::from(exponent) - i64::try_from(fraction.len()).ok()?;
+    if significant_digits > 15 || power_of_ten.abs() > 22 {
+        return None;
+    }
+
+    text.parse().ok()
 }

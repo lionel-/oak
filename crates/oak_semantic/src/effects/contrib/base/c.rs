@@ -5,11 +5,12 @@ use crate::effects::CallContext;
 use crate::effects::Formals;
 use crate::effects::ValueHandler;
 use crate::value::Value;
-use crate::value_eval::within_budget;
+use crate::value_eval::ValueBudget;
 
-/// Evaluate `c()` for unnamed character or logical vectors, with `NULL`
-/// elements ignored. All non-`NULL` elements must have the same kind because
-/// static evaluation does not model R's coercions.
+/// Evaluate `c()` for unnamed logical, integer, double and character
+/// vectors, ignoring `NULL`. Coerce elements to the highest storage type
+/// among them in that order. Return no value if double-to-character
+/// conversion is unsupported (see [`Value::coerce_up()`]).
 ///
 /// Reject named elements conservatively because [`Value`] cannot represent
 /// a `names` attribute.
@@ -21,7 +22,8 @@ impl ValueHandler for CHandler {
         let formals: Formals = &["...", "recursive", "use.names"];
         let bound = BoundArguments::new(call, formals)?;
 
-        let mut out = Value::Null;
+        let mut elements = Vec::new();
+        let mut budget = ValueBudget::default();
 
         for argument in bound.arguments() {
             // An empty argument such as `c("a", )` or `c("a", recursive = )`
@@ -40,30 +42,53 @@ impl ValueHandler for CHandler {
                         return None;
                     }
                     let element = ctx.resolve_static_value(value)?;
-                    out = concatenate(out, element)?;
-                    if !within_budget(&out) {
+                    if !budget.add(&element) {
                         return None;
                     }
+                    elements.push(element);
                 },
             }
         }
 
-        Some(out)
+        concatenate(elements)
     }
 }
 
-fn concatenate(out: Value, element: Value) -> Option<Value> {
-    match (out, element) {
-        (out, Value::Null) => Some(out),
-        (Value::Null, element) => Some(element),
-        (Value::Character(mut out), Value::Character(element)) => {
-            out.extend(element);
-            Some(Value::Character(out))
-        },
-        (Value::Logical(mut out), Value::Logical(element)) => {
-            out.extend(element);
-            Some(Value::Logical(out))
-        },
-        (Value::Character(_), Value::Logical(_)) | (Value::Logical(_), Value::Character(_)) => None,
+/// Coerce each element straight to the highest storage type, as R does.
+/// Coercing step by step would differ: in `c(1, 100000L, "a")`, R converts
+/// `100000L` to `"100000"`, while passing through the double `1e5` first
+/// gives no value (see [`Value::coerce_up()`]).
+fn concatenate(elements: Vec<Value>) -> Option<Value> {
+    let Some(target) = elements.iter().filter_map(Value::vector_type).max() else {
+        return Some(Value::Null);
+    };
+
+    let mut out = Value::Null;
+    for element in elements {
+        if element.vector_type().is_none() {
+            continue;
+        }
+        out = match (out, element.coerce_up(target)?) {
+            (Value::Null, element) => element,
+            (Value::Logical(mut out), Value::Logical(element)) => {
+                out.extend(element);
+                Value::Logical(out)
+            },
+            (Value::Integer(mut out), Value::Integer(element)) => {
+                out.extend(element);
+                Value::Integer(out)
+            },
+            (Value::Double(mut out), Value::Double(element)) => {
+                out.extend(element);
+                Value::Double(out)
+            },
+            (Value::Character(mut out), Value::Character(element)) => {
+                out.extend(element);
+                Value::Character(out)
+            },
+            // Every successful coercion has storage type `target`.
+            _ => return None,
+        };
     }
+    Some(out)
 }
