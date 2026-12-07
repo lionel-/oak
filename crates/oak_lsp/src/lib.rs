@@ -51,6 +51,10 @@ pub mod find_references;
 pub mod goto_definition;
 pub mod handlers;
 #[cfg(any(test, feature = "testing"))]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "The test editor's peer tasks run in tests, which install no aborting panic hook"
+)]
 pub mod harness;
 pub mod help;
 pub mod help_handlers;

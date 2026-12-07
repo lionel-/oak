@@ -42,6 +42,10 @@ async fn check_publication_race(sync_wins: bool) {
 
     let sync_r = gated_renderer(dir.path(), "sync");
     let async_r = gated_renderer(dir.path(), "async");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Awaited like the `tokio::spawn()` handle below, and the test runs without a panic hook"
+    )]
     let sync_render = {
         let cache = Arc::clone(&sync_cache);
         let package = package.clone();
@@ -55,6 +59,10 @@ async fn check_publication_race(sync_wins: bool) {
         })
     };
     wait_for_stage(dir.path(), "sync").await;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Awaited like the blocking handle above, and the test runs without a panic hook"
+    )]
     let async_render = tokio::spawn(async move {
         assert!(async_cache.render_async(&async_r, &job).await.unwrap());
         async_cache

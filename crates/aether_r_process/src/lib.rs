@@ -27,9 +27,10 @@ use nix::sys::signal::killpg;
 use nix::sys::signal::Signal;
 #[cfg(unix)]
 use nix::unistd::Pid;
+use stdext::panic::spawn_blocking;
+use stdext::panic::spawn_thread;
 use tempfile::NamedTempFile;
 use tokio::sync::oneshot;
-use tokio::task::spawn_blocking;
 use tokio::time::sleep_until;
 
 mod exit_wait;
@@ -368,35 +369,42 @@ async fn launch_script(
     // Dropping the receiver cancels queued work and any launch still in setup.
     // If spawn is already underway, dropping the result instead cleans up R.
     let (send, receive) = oneshot::channel();
-    spawn_blocking(move || {
-        if send.is_closed() {
-            return;
-        }
-        let (mut command, script, output) = match prepare() {
-            Ok(prepared) => prepared,
-            Err(err) => {
-                if let Err(Err(err)) = send.send(Err(err)) {
-                    log::trace!("R script preparation failed after cancellation: {err:?}");
-                }
-                return;
-            },
-        };
-        if send.is_closed() {
-            return;
-        }
-        let result = command.spawn().map(|child| {
-            PendingScript(Some(RunningScript {
-                child,
-                script,
-                output,
-                started: Instant::now(),
-            }))
-        });
-        if let Err(Err(err)) = send.send(result.map_err(Into::into)) {
-            log::trace!("R failed to start after cancellation: {err:?}");
-        }
-    });
+    // The task answers through `send`, so its own result isn't awaited. A
+    // panic drops `send`, so the receiver reports it as an error.
+    drop(spawn_blocking(move || launch(send, prepare)));
     receive.await?
+}
+
+fn launch(
+    send: oneshot::Sender<anyhow::Result<PendingScript>>,
+    prepare: impl FnOnce() -> anyhow::Result<(Command, NamedTempFile, CapturedOutput)>,
+) {
+    if send.is_closed() {
+        return;
+    }
+    let (mut command, script, output) = match prepare() {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            if let Err(Err(err)) = send.send(Err(err)) {
+                log::trace!("R script preparation failed after cancellation: {err:?}");
+            }
+            return;
+        },
+    };
+    if send.is_closed() {
+        return;
+    }
+    let result = command.spawn().map(|child| {
+        PendingScript(Some(RunningScript {
+            child,
+            script,
+            output,
+            started: Instant::now(),
+        }))
+    });
+    if let Err(Err(err)) = send.send(result.map_err(Into::into)) {
+        log::trace!("R failed to start after cancellation: {err:?}");
+    }
 }
 
 fn script_command(r: &Path, options: &RunOptions) -> Command {
@@ -591,8 +599,12 @@ impl Drop for PendingScript {
 }
 
 fn spawn_cleanup_thread(task: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
-    // Cleanup can block and must also work during Tokio shutdown.
-    ThreadBuilder::new().spawn(task).map(|_| ())
+    // Cleanup can block and must also work during Tokio shutdown. A panic
+    // drops the task's result sender, so the waiting caller gets an error.
+    spawn_thread(ThreadBuilder::new(), task, |message| {
+        log::error!("R subprocess cleanup panicked: {message}");
+    })
+    .map(|_| ())
 }
 
 fn wait_with_timeout(child: &mut Child, timeout: Duration) -> anyhow::Result<ExitStatus> {

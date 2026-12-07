@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 log.workspace = true
+stdext = { workspace = true, features = ["tokio"] }
 tempfile.workspace = true
 tokio.workspace = true
 

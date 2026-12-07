@@ -1,5 +1,48 @@
+# The only `clippy.toml` in the workspace: a crate-level one would replace this
+# file rather than extend it.
+
+await-holding-invalid-types = [
+    { path = "stdext::panic::CatchBoundary", reason = "The boundary state is thread-local. Use `stdext::panic::catch_unwind_async()` for async code" },
+]
+
 disallowed-macros = [
     { path = "std::debug_assert", reason = "Use `stdext::soft_assert!`, which also logs in release builds" },
     { path = "std::debug_assert_eq", reason = "Use `stdext::soft_assert!`, which also logs in release builds" },
     { path = "std::debug_assert_ne", reason = "Use `stdext::soft_assert!`, which also logs in release builds" },
+]
+
+# A host's panic hook may abort on a panic outside a recovery boundary, as
+# Ark's does. A boundary is thread-local and per poll, so it doesn't cover the
+# threads, blocking tasks or async tasks that code inside it starts. These
+# entries name the APIs that start them; they can't see what a dependency or an
+# external macro starts.
+disallowed-methods = [
+    { path = "std::panic::catch_unwind", reason = "Use `stdext::panic::catch_unwind()` or its payload and async variants to declare the boundary the host's panic hook checks before aborting" },
+
+    { path = "std::thread::spawn", reason = "Use `stdext::panic::spawn_thread()`, which runs the thread inside a panic recovery boundary" },
+    { path = "std::thread::Builder::spawn", reason = "Use `stdext::panic::spawn_thread()`, which runs the thread inside a panic recovery boundary" },
+    { path = "std::thread::Builder::spawn_unchecked", reason = "Use `stdext::panic::spawn_thread()`, which runs the thread inside a panic recovery boundary" },
+    { path = "std::thread::Builder::spawn_scoped", reason = "A scoped thread runs outside the caller's panic recovery boundary" },
+    { path = "std::thread::Scope::spawn", reason = "A scoped thread runs outside the caller's panic recovery boundary" },
+    { path = "crossbeam::scope", reason = "A scoped thread runs outside the caller's panic recovery boundary" },
+    { path = "crossbeam::thread::Scope::spawn", reason = "A scoped thread runs outside the caller's panic recovery boundary" },
+    { path = "crossbeam::thread::ScopedThreadBuilder::spawn", reason = "A scoped thread runs outside the caller's panic recovery boundary" },
+
+    { path = "tokio::task::spawn_blocking", reason = "Use `stdext::panic::spawn_blocking()`, which runs the task inside a panic recovery boundary" },
+    { path = "tokio::runtime::Handle::spawn_blocking", reason = "Use `stdext::panic::spawn_blocking()`, which runs the task inside a panic recovery boundary" },
+    { path = "tokio::runtime::Runtime::spawn_blocking", reason = "Use `stdext::panic::spawn_blocking()`, which runs the task inside a panic recovery boundary" },
+    { path = "tokio::task::JoinSet::spawn_blocking", reason = "Use `stdext::panic::spawn_blocking()`, which runs the task inside a panic recovery boundary" },
+    { path = "tokio::task::JoinSet::spawn_blocking_on", reason = "Use `stdext::panic::spawn_blocking()`, which runs the task inside a panic recovery boundary" },
+    { path = "tokio::runtime::LocalRuntime::spawn_blocking", reason = "Use `stdext::panic::spawn_blocking()`, which runs the task inside a panic recovery boundary" },
+
+    { path = "tokio::spawn", reason = "Use `stdext::panic::spawn_task()`, which runs the task inside a panic recovery boundary" },
+    { path = "tokio::task::spawn_local", reason = "A local task runs outside a panic recovery boundary. `stdext::panic::spawn_task()` needs a `Send` future" },
+    { path = "tokio::task::LocalSet::spawn_local", reason = "A local task runs outside a panic recovery boundary. `stdext::panic::spawn_task()` needs a `Send` future" },
+    { path = "tokio::runtime::LocalRuntime::spawn_local", reason = "A local task runs outside a panic recovery boundary. `stdext::panic::spawn_task()` needs a `Send` future" },
+    { path = "tokio::runtime::Handle::spawn", reason = "Use `stdext::panic::spawn_task()`, which runs the task inside a panic recovery boundary" },
+    { path = "tokio::runtime::Runtime::spawn", reason = "Use `stdext::panic::spawn_task()`, which runs the task inside a panic recovery boundary" },
+    { path = "tokio::task::JoinSet::spawn", reason = "Use `stdext::panic::spawn_task_on()`, which runs the task inside a panic recovery boundary" },
+    { path = "tokio::task::JoinSet::spawn_on", reason = "Use `stdext::panic::spawn_task_on()`, which runs the task inside a panic recovery boundary" },
+    { path = "tokio::task::JoinSet::spawn_local", reason = "A local task runs outside a panic recovery boundary. `stdext::panic::spawn_task_on()` needs a `Send` future" },
+    { path = "tokio::task::JoinSet::spawn_local_on", reason = "A local task runs outside a panic recovery boundary. `stdext::panic::spawn_task_on()` needs a `Send` future" },
 ]

@@ -34,6 +34,7 @@ use oak_lsp::state::WorldState;
 use stdext::panic::Recovery;
 use stdext::panic::catch_unwind;
 use stdext::panic::catch_unwind_async;
+use stdext::panic::spawn_task;
 use stdext::result::ResultExt;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
@@ -331,12 +332,16 @@ impl HelpSchedule {
         if let Some(waiter) = waiter {
             let key = waiter.key();
             let events = events.clone();
-            let timer = tokio::spawn(async move {
-                tokio::time::sleep_until(deadline).await;
-                if let Err(err) = events.send(HelpEvent::Timeout(key).into()) {
-                    log::trace!("Can't post a help waiter's timeout: {err:?}");
-                }
-            });
+            // The conversion into the host's event type is host code.
+            let timer = spawn_task(
+                async move {
+                    tokio::time::sleep_until(deadline).await;
+                    if let Err(err) = events.send(HelpEvent::Timeout(key).into()) {
+                        log::trace!("Can't post a help waiter's timeout: {err:?}");
+                    }
+                },
+                |message| log::error!("Panic in a help waiter's timer: {message}"),
+            );
             self.waiting.insert(key, Waiting {
                 job: id,
                 waiter,

@@ -10,6 +10,7 @@ use std::marker::PhantomData;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use stdext::panic::spawn_task;
 use tokio::task::JoinHandle;
 
 use crate::backend::LspResponse;
@@ -181,16 +182,18 @@ impl<H: Handlers> PendingResponses<H> {
         let watched_tx = tx.clone();
         let events = events.downgrade();
         let key = id.key;
-        #[allow(clippy::disallowed_methods)] // This task only waits for channel closure.
-        let watcher = tokio::spawn(async move {
-            watched_tx.closed().await;
-            let Some(events) = events.upgrade() else {
-                return;
-            };
-            if events.send(Event::CancelPendingReply(key)).is_err() {
-                log::trace!("LSP: Main loop stopped before pending reply cancellation");
-            }
-        });
+        let watcher = spawn_task(
+            async move {
+                watched_tx.closed().await;
+                let Some(events) = events.upgrade() else {
+                    return;
+                };
+                if events.send(Event::CancelPendingReply(key)).is_err() {
+                    log::trace!("LSP: Main loop stopped before pending reply cancellation");
+                }
+            },
+            |message| log::error!("Panic in a pending reply's cancellation watcher: {message}"),
+        );
         self.entries.insert(key, PendingResponse {
             tx,
             kind,

@@ -6,6 +6,9 @@ use std::process::ExitStatus;
 use std::ptr::null;
 use std::ptr::null_mut;
 
+use stdext::panic::catch_unwind_payload;
+use stdext::panic::panic_message;
+use stdext::panic::Recovery;
 use tokio::sync::oneshot;
 use windows_sys::Win32::System::Threading::CloseThreadpoolWait;
 use windows_sys::Win32::System::Threading::CreateThreadpoolWait;
@@ -82,7 +85,29 @@ unsafe extern "system" fn notify_exit(
 ) {
     // SAFETY: This is a one-shot wait. Only this callback accesses the sender
     // until the registration is disarmed and its callbacks have finished.
-    if let Some(send) = unsafe { &mut *context.cast::<Option<oneshot::Sender<()>>>() }.take() {
-        let _ = send.send(());
+    let Some(send) = unsafe { &mut *context.cast::<Option<oneshot::Sender<()>>>() }.take() else {
+        return;
+    };
+    // Sending can wake the receiving task on this thread-pool thread, and a
+    // panic must not unwind into Windows, which aborts the process. The
+    // boundary also keeps a host's aborting panic hook from firing first.
+    // Logging calls the host's logger, so it runs inside a catch too.
+    let notified = catch_unwind_payload(Recovery::Always, move || {
+        if send.send(()).is_err() {
+            // The waiting side was dropped, so nobody needs the notification.
+            log::trace!("R subprocess exit noticed after its waiter was dropped");
+        }
+    });
+    let Err(payload) = notified else {
+        return;
+    };
+    let message = panic_message(payload.as_ref());
+    // Dropping a payload can panic again, outside any catch, so payloads leak.
+    std::mem::forget(payload);
+    let logged = catch_unwind_payload(Recovery::Always, move || {
+        log::error!("Panic while notifying an R subprocess exit: {message}");
+    });
+    if let Err(payload) = logged {
+        std::mem::forget(payload);
     }
 }

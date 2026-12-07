@@ -38,8 +38,8 @@ use oak_db::RdTopicLookup;
 use oak_db::RootKind;
 use oak_db::SourceDb;
 use oak_package_metadata::description::Description;
+use stdext::panic::spawn_blocking;
 use tempfile::TempDir;
-use tokio::task::spawn_blocking;
 
 use crate::HelpCache;
 use crate::HelpJob;

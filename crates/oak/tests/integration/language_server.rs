@@ -81,6 +81,10 @@ impl Server {
         let stdin = child.stdin.take();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let (tx, messages) = mpsc::channel();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "A test-side reader of the server's output, outside any host's panic hook"
+        )]
         thread::spawn(move || {
             while let Some(message) = read_message(&mut stdout) {
                 if tx.send(message).is_err() {

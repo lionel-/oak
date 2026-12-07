@@ -5,13 +5,12 @@ use std::future::Future;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 
+use stdext::panic::spawn_task_on;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::handlers::HostEventSender;
-use crate::panic;
-use crate::panic::Recovery;
 
 /// A connection task's event sender and stop signal. The signal becomes true
 /// at the LSP `shutdown` request, input EOF, or the end of the transport.
@@ -75,16 +74,9 @@ impl ConnectionTasks {
             log_join_error(result);
         }
 
-        // A panic in a task would otherwise reach the host's panic hook, which
-        // aborts the process outside a recovery boundary.
-        tasks.spawn_on(
-            async move {
-                if let Err(message) = panic::catch_unwind_async(Recovery::Always, task).await {
-                    log::error!("Connection task panicked: {message}");
-                }
-            },
-            &self.runtime,
-        );
+        spawn_task_on(tasks, &self.runtime, task, |message| {
+            log::error!("Connection task panicked: {message}");
+        });
         true
     }
 

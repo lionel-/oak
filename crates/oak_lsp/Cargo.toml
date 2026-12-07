@@ -45,7 +45,7 @@ salsa.workspace = true
 scraper.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-stdext.workspace = true
+stdext = { workspace = true, features = ["tokio"] }
 tempfile.workspace = true
 tokio.workspace = true
 tower.workspace = true

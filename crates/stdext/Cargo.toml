@@ -16,11 +16,15 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 log.workspace = true
+tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio.workspace = true
 
 [features]
+# Enables `panic::spawn_blocking()`, `panic::spawn_task()` and
+# `panic::spawn_task_on()`.
+tokio = ["dep:tokio"]
 # Enables the panic test helpers (`panic::test_boundary()`,
 # `panic::install_abort_hook()`), and also turns on the process-wide
 # `IS_TESTING` flag.

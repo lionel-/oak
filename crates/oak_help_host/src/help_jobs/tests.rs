@@ -195,6 +195,7 @@ async fn test_refused_start_returns_waiters_without_running() {
         job: id.clone(),
         waiter: Waiter::Hover(reply, params),
         deadline: Instant::now() + Duration::from_secs(60),
+        #[expect(clippy::disallowed_methods, reason = "An empty task can't panic")]
         _timer: Timer(tokio::spawn(async {})),
     });
     let queued = QueuedJob {

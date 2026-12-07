@@ -22,6 +22,10 @@ mod file_visible_names;
 // omit this allowance, so they still report items unused by either path.
 #[cfg(feature = "fuzz")]
 #[cfg_attr(not(test), allow(dead_code))]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "The fuzz harness records panics as failures and installs its own panic hook"
+)]
 pub mod fuzz;
 mod identifier;
 mod imports;

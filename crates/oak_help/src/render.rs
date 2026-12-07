@@ -242,10 +242,10 @@ mod tests {
     use std::task::Poll;
     use std::time::Duration;
 
+    use stdext::panic::spawn_blocking;
     use tempfile::TempDir;
     use tokio::sync::Notify;
     use tokio::sync::oneshot;
-    use tokio::task::spawn_blocking;
     use tokio::time::timeout;
 
     use crate::HelpCache;

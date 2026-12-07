@@ -7,9 +7,10 @@
 
 use std::fmt::Debug;
 use std::sync::Arc;
+use std::thread::Builder as ThreadBuilder;
 
 use crossbeam::channel::Sender;
-use stdext::spawn_with_stack_size;
+use stdext::panic::spawn_thread;
 
 use crate::main_loop::LspServiceContext;
 use crate::panic;
@@ -45,22 +46,38 @@ impl IoPool {
 
         for _ in 0..threads {
             let jobs_rx = jobs_rx.clone();
-            let service_context = Arc::clone(&service_context);
-            spawn_with_stack_size!(name, stack_size, move || {
-                // `run_job()` recovers job panics. A panic that reaches this
-                // boundary comes from the worker loop itself, so let this
-                // worker exit rather than abort the process. The remaining
-                // workers keep draining the queue.
-                let outcome = panic::catch_unwind(Recovery::Always, || {
+            // Dropping the last receiver drops the queued jobs, whose
+            // `AbortReport`s send their `on_abort` events. The panic handler
+            // holds a receiver until it has reported, so the test harness sees
+            // the report before an abort event lets the loop settle.
+            let report_rx = jobs_rx.clone();
+            let worker_context = Arc::clone(&service_context);
+            let panic_context = Arc::clone(&service_context);
+            let builder = ThreadBuilder::new()
+                .name(name.to_string())
+                .stack_size(stack_size);
+            // `run_job()` recovers job panics. A panic that reaches the
+            // thread's boundary comes from the worker loop itself, so let this
+            // worker exit rather than abort the process. The remaining workers
+            // keep draining the queue.
+            let started = spawn_thread(
+                builder,
+                move || {
                     while let Ok(job) = jobs_rx.recv() {
-                        run_job(job, &service_context);
+                        run_job(job, &worker_context);
                     }
-                });
-                if let Err(message) = outcome {
+                },
+                move |message| {
                     crate::log_error!("Panic in an I/O worker: {message}");
-                    service_context.report_background_panic();
-                }
-            });
+                    panic_context.report_background_panic();
+                    drop(report_rx);
+                },
+            );
+            // A pool with no workers still answers each job with its
+            // `on_abort` event, see `submit_reporting()`.
+            if let Err(err) = started {
+                crate::log_error!("Can't start an I/O worker: {err:?}");
+            }
         }
 
         Self {
@@ -228,11 +245,12 @@ mod tests {
         );
         pool.submit(|| std::panic::panic_any(PanicOnDrop));
 
-        // The pool and each worker hold a clone of `context`. A worker drops
-        // its clone when its thread returns through the boundary. An escaped
-        // panic aborts before that.
+        // The pool holds a clone of `context`, and each worker two, one for its
+        // loop and one for its panic handler. A worker drops both when its
+        // thread returns through the boundary. An escaped panic aborts before
+        // that.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while Arc::strong_count(&context) > 3 {
+        while Arc::strong_count(&context) > 4 {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }

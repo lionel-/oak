@@ -20,6 +20,9 @@ use std::marker::PhantomData;
 use std::panic::AssertUnwindSafe;
 use std::task::Poll;
 
+#[cfg(feature = "tokio")]
+use anyhow::anyhow;
+
 pub type PanicPayload = Box<dyn Any + Send + 'static>;
 
 /// The message out of a panic payload, for logging. Takes `&dyn Any` so it
@@ -159,6 +162,10 @@ pub fn catch_unwind<T>(recovery: Recovery, f: impl FnOnce() -> T) -> Result<T, S
 /// elsewhere, or that must classify the payload, and so needs the payload rather
 /// than a message. For example, a typed payload such as `salsa::Cancelled` signals
 /// cancellation rather than a bug.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Declares the boundary around the catch"
+)]
 pub fn catch_unwind_payload<T>(
     recovery: Recovery,
     f: impl FnOnce() -> T,
@@ -180,6 +187,10 @@ pub async fn catch_unwind_async<T>(
 
 /// [`catch_unwind_async()`] for a caller that must classify the payload, for
 /// example to tell a typed payload such as `salsa::Cancelled` from a genuine panic.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Declares the boundary around each poll's catch"
+)]
 pub async fn catch_unwind_async_payload<T>(
     recovery: Recovery,
     future: impl Future<Output = T>,
@@ -196,6 +207,176 @@ pub async fn catch_unwind_async_payload<T>(
         }
     })
     .await
+}
+
+/// Start a thread whose `body` runs inside a recovery boundary, and pass the
+/// message of a panic in `body` to `on_panic`.
+///
+/// A boundary is thread-local, so the starting thread's boundary doesn't cover
+/// the new thread, and a host whose panic hook aborts outside boundaries, as
+/// Ark's does, would abort the process on a panic in `body`. Every thread and
+/// task Oak starts goes through this function, [`spawn_blocking()`] or
+/// [`spawn_task()`], which `clippy.toml` enforces by disallowing the bare spawn
+/// functions.
+///
+/// `on_panic` runs inside its own boundary, and a panic there is logged.
+///
+/// A boundary covers the whole thread, not only `body` and `on_panic`:
+/// `catch_unwind()` drops the panic payload after its own boundary closes, and
+/// an unused `on_panic` drops when `body` returns. A panic in either drop, such
+/// as a payload whose destructor panics, unwinds out of the thread and ends it
+/// instead of aborting.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "The one place that starts threads"
+)]
+pub fn spawn_thread(
+    builder: std::thread::Builder,
+    body: impl FnOnce() + Send + 'static,
+    on_panic: impl FnOnce(String) + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    builder.spawn(move || {
+        let _boundary = catch_boundary(Recovery::Always);
+        // Rebound after the boundary so it drops before the boundary closes.
+        let on_panic = on_panic;
+
+        let Err(message) = catch_unwind(Recovery::Always, body) else {
+            return;
+        };
+        if let Err(message) = catch_unwind(Recovery::Always, || on_panic(message)) {
+            log::error!("Panic in a thread's panic handler: {message}");
+        }
+    })
+}
+
+/// Run `f` on Tokio's blocking pool inside a recovery boundary. A panic in `f`
+/// is logged and becomes an error.
+///
+/// The awaiting task's boundary doesn't cover the blocking thread, see
+/// [`spawn_thread()`], which also explains why the boundary covers the whole
+/// task. A panic while dropping the payload becomes Tokio's `JoinError`. The
+/// task starts when this function is called, so dropping the returned future
+/// detaches the task without cancelling it.
+///
+/// The panic is logged here as well as returned, because a detached task's
+/// error reaches no caller.
+#[cfg(feature = "tokio")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "The one place that starts blocking tasks"
+)]
+pub fn spawn_blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> impl Future<Output = anyhow::Result<T>> {
+    let unrun = UnrunBoundary(Some(f));
+    let task = tokio::task::spawn_blocking(move || {
+        let _boundary = catch_boundary(Recovery::Always);
+        let mut unrun = unrun;
+        let Some(f) = unrun.0.take() else {
+            return Err(anyhow!("Blocking task started twice"));
+        };
+        catch_unwind(Recovery::Always, f).map_err(|message| {
+            log::error!("Blocking task panicked: {message}");
+            anyhow!("Blocking task panicked: {message}")
+        })
+    });
+    async move { task.await? }
+}
+
+/// Holds a blocking task's closure. If Tokio discards the task before it
+/// runs, as it does with a task spawned once the runtime is shutting down,
+/// the closure and its captures drop inside a recovery boundary.
+#[cfg(feature = "tokio")]
+struct UnrunBoundary<F>(Option<F>);
+
+#[cfg(feature = "tokio")]
+impl<F> Drop for UnrunBoundary<F> {
+    fn drop(&mut self) {
+        let _boundary = catch_boundary(Recovery::Always);
+        self.0 = None;
+    }
+}
+
+/// Start `task` on the current Tokio runtime inside a recovery boundary, and
+/// pass the message of a panic in `task` to `on_panic`.
+///
+/// The spawning task's boundary doesn't cover the Tokio worker that polls
+/// `task`, see [`spawn_thread()`]. The boundary is entered for each poll, so
+/// unrelated tasks on the worker can't inherit it, and also while the task is
+/// dropped, which an abort or runtime shutdown can do on any thread.
+/// `on_panic` runs inside its own boundary, and a panic there is logged. A
+/// panic while dropping the payload ends the task with Tokio's `JoinError`.
+#[cfg(feature = "tokio")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "The one place that starts async tasks on the current runtime"
+)]
+pub fn spawn_task(
+    task: impl Future<Output = ()> + Send + 'static,
+    on_panic: impl FnOnce(String) + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(recovered_task(task, on_panic))
+}
+
+/// [`spawn_task()`] into `set`, on the runtime behind `runtime`.
+#[cfg(feature = "tokio")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "The one place that starts async tasks in a `JoinSet`"
+)]
+pub fn spawn_task_on(
+    set: &mut tokio::task::JoinSet<()>,
+    runtime: &tokio::runtime::Handle,
+    task: impl Future<Output = ()> + Send + 'static,
+    on_panic: impl FnOnce(String) + Send + 'static,
+) -> tokio::task::AbortHandle {
+    set.spawn_on(recovered_task(task, on_panic), runtime)
+}
+
+#[cfg(feature = "tokio")]
+fn recovered_task(
+    task: impl Future<Output = ()> + Send + 'static,
+    on_panic: impl FnOnce(String) + Send + 'static,
+) -> impl Future<Output = ()> + Send + 'static {
+    TaskBoundary(Some(Box::pin(async move {
+        let Err(message) = catch_unwind_async(Recovery::Always, task).await else {
+            return;
+        };
+        if let Err(message) = catch_unwind(Recovery::Always, || on_panic(message)) {
+            log::error!("Panic in a task's panic handler: {message}");
+        }
+    })))
+}
+
+/// Enters a recovery boundary for each poll of the wrapped future and while
+/// dropping it. `Option` lets `Drop::drop()` take the future and drop it
+/// before the boundary closes.
+#[cfg(feature = "tokio")]
+struct TaskBoundary<F>(Option<std::pin::Pin<Box<F>>>);
+
+#[cfg(feature = "tokio")]
+impl<F: Future<Output = ()>> Future for TaskBoundary<F> {
+    type Output = ();
+
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<()> {
+        let _boundary = catch_boundary(Recovery::Always);
+        let Some(future) = self.0.as_mut() else {
+            return Poll::Ready(());
+        };
+        let poll = future.as_mut().poll(cx);
+        if poll.is_ready() {
+            self.0 = None;
+        }
+        poll
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl<F> Drop for TaskBoundary<F> {
+    fn drop(&mut self) {
+        let _boundary = catch_boundary(Recovery::Always);
+        self.0 = None;
+    }
 }
 
 pub fn message(payload: &PanicPayload) -> String {
@@ -243,6 +424,10 @@ fn catch_boundary(recovery: Recovery) -> CatchBoundary {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "Tests of the boundary itself catch panics without declaring one"
+)]
 mod tests {
     #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
@@ -408,6 +593,148 @@ mod tests {
                 assert_eq!(result, Err(String::from("recovered panic")));
                 println!("{ABORT_CHILD_RECOVERED}");
             },
+            "thread" => {
+                let (message_tx, message_rx) = std::sync::mpsc::channel();
+                let thread = spawn_thread(
+                    std::thread::Builder::new(),
+                    || panic!("thread panic"),
+                    move |message| message_tx.send(message).unwrap(),
+                )
+                .unwrap();
+                thread.join().unwrap();
+                assert_eq!(message_rx.recv().unwrap(), "thread panic");
+                println!("{ABORT_CHILD_RECOVERED}");
+            },
+            "panic handler" => {
+                let thread = spawn_thread(
+                    std::thread::Builder::new(),
+                    || panic!("thread panic"),
+                    |_message| panic!("handler panic"),
+                )
+                .unwrap();
+                thread.join().unwrap();
+                println!("{ABORT_CHILD_RECOVERED}");
+            },
+            "thread payload" => {
+                let thread = spawn_thread(
+                    std::thread::Builder::new(),
+                    || std::panic::panic_any(PanicOnDrop),
+                    |_message| {},
+                )
+                .unwrap();
+                // The payload's destructor panics after `body`'s boundary
+                // closes, which ends the thread under the thread's boundary.
+                assert!(thread.join().is_err());
+                println!("{ABORT_CHILD_RECOVERED}");
+            },
+            "unused handler" => {
+                let guard = PanicOnDrop;
+                let thread = spawn_thread(
+                    std::thread::Builder::new(),
+                    || {},
+                    move |_message| {
+                        let _guard = &guard;
+                    },
+                )
+                .unwrap();
+                assert!(thread.join().is_err());
+                println!("{ABORT_CHILD_RECOVERED}");
+            },
+            #[cfg(feature = "tokio")]
+            "blocking payload" => {
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                let result = runtime.block_on(async {
+                    spawn_blocking(|| -> u8 { std::panic::panic_any(PanicOnDrop) }).await
+                });
+                assert!(result.is_err());
+                println!("{ABORT_CHILD_RECOVERED}");
+            },
+            #[cfg(feature = "tokio")]
+            "blocking" => {
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                // `spawn_blocking()` starts the task when called, so it must
+                // be called inside the runtime.
+                let result = runtime.block_on(async {
+                    spawn_blocking(|| -> u8 { panic!("blocking panic") }).await
+                });
+                let Err(err) = result else {
+                    panic!("Expected an error");
+                };
+                assert_eq!(err.to_string(), "Blocking task panicked: blocking panic");
+                println!("{ABORT_CHILD_RECOVERED}");
+            },
+            #[cfg(feature = "tokio")]
+            "discarded blocking" => {
+                // A runtime that has shut down discards a new blocking task
+                // without running it, dropping the closure on this thread.
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                let handle = runtime.handle().clone();
+                runtime.shutdown_background();
+                let _runtime = handle.enter();
+                let guard = PanicOnDrop;
+                drop(spawn_blocking(move || {
+                    let _guard = &guard;
+                }));
+                println!("{ABORT_CHILD_RECOVERED}");
+            },
+            #[cfg(feature = "tokio")]
+            "task" => {
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                let (message_tx, message_rx) = std::sync::mpsc::channel();
+                let joined = runtime.block_on(async {
+                    spawn_task(async { panic!("task panic") }, move |message| {
+                        message_tx.send(message).unwrap()
+                    })
+                    .await
+                });
+                assert!(joined.is_ok());
+                assert_eq!(message_rx.recv().unwrap(), "task panic");
+                println!("{ABORT_CHILD_RECOVERED}");
+            },
+            #[cfg(feature = "tokio")]
+            "task in set" => {
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                let (message_tx, message_rx) = std::sync::mpsc::channel();
+                let mut set = tokio::task::JoinSet::new();
+                spawn_task_on(
+                    &mut set,
+                    runtime.handle(),
+                    async { panic!("task panic") },
+                    move |message| message_tx.send(message).unwrap(),
+                );
+                let joined = runtime.block_on(set.join_next()).unwrap();
+                assert!(joined.is_ok());
+                assert_eq!(message_rx.recv().unwrap(), "task panic");
+                println!("{ABORT_CHILD_RECOVERED}");
+            },
+            #[cfg(feature = "tokio")]
+            "task payload" => {
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                let joined = runtime.block_on(async {
+                    spawn_task(async { std::panic::panic_any(PanicOnDrop) }, |_message| {}).await
+                });
+                assert!(joined.is_err());
+                println!("{ABORT_CHILD_RECOVERED}");
+            },
+            #[cfg(feature = "tokio")]
+            "aborted task" => {
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                let joined = runtime.block_on(async {
+                    let guard = PanicOnDrop;
+                    let task = spawn_task(
+                        async move {
+                            let _guard = guard;
+                            std::future::pending::<()>().await
+                        },
+                        |_message| {},
+                    );
+                    task.abort();
+                    task.await
+                });
+                // The guard's destructor panics while the aborted task drops.
+                assert!(joined.is_err());
+                println!("{ABORT_CHILD_RECOVERED}");
+            },
             _ => panic!("Unknown mode: {mode}"),
         }
     }
@@ -429,6 +756,87 @@ mod tests {
         assert!(output.status.success());
 
         // Rules out a child that ran no test because the filter matched nothing
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains(ABORT_CHILD_RECOVERED));
+    }
+
+    #[test]
+    fn test_spawn_thread_recovers_body_panic() {
+        assert_child_recovered("thread");
+    }
+
+    #[test]
+    fn test_spawn_thread_recovers_panic_handler_panic() {
+        assert_child_recovered("panic handler");
+    }
+
+    #[test]
+    fn test_spawn_thread_recovers_panicking_payload_drop() {
+        assert_child_recovered("thread payload");
+    }
+
+    #[test]
+    fn test_spawn_thread_recovers_panicking_unused_handler_drop() {
+        assert_child_recovered("unused handler");
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn test_spawn_blocking_turns_panic_into_error() {
+        assert_child_recovered("blocking");
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn test_spawn_blocking_recovers_panicking_payload_drop() {
+        assert_child_recovered("blocking payload");
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn test_spawn_blocking_recovers_panicking_drop_of_discarded_task() {
+        assert_child_recovered("discarded blocking");
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn test_spawn_task_recovers_panic() {
+        assert_child_recovered("task");
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn test_spawn_task_on_recovers_panic() {
+        assert_child_recovered("task in set");
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn test_spawn_task_recovers_panicking_payload_drop() {
+        assert_child_recovered("task payload");
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn test_spawn_task_recovers_panicking_drop_after_abort() {
+        assert_child_recovered("aborted task");
+    }
+
+    /// Panics when dropped, so a panic with it as payload panics again when
+    /// `catch_unwind()` drops the payload.
+    struct PanicOnDrop;
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("Test panic while dropping");
+        }
+    }
+
+    /// Run `mode` under the aborting hook, so a panic that escapes the spawned
+    /// thread's boundary aborts the child instead of only ending that thread.
+    fn assert_child_recovered(mode: &str) {
+        let output = run_abort_hook_child(mode);
+        assert!(output.status.success());
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains(ABORT_CHILD_RECOVERED));
     }

@@ -10,6 +10,7 @@
 //! `handle_event()` in `main_loop.rs` arms one [`TickGuard`] per tick, and the
 //! poller thread here reports a tick still armed past the deadline.
 
+use std::thread::Builder as ThreadBuilder;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -17,8 +18,7 @@ use crossbeam::channel::select;
 use crossbeam::channel::unbounded;
 use crossbeam::channel::Receiver;
 use crossbeam::channel::Sender;
-use stdext::result::ResultExt;
-use stdext::spawn_with_stack_size;
+use stdext::panic::spawn_thread;
 
 const DEADLINE: Duration = Duration::from_secs(5);
 
@@ -34,7 +34,9 @@ enum Tick {
 }
 
 pub(crate) struct Watchdog {
-    tick_tx: Sender<Tick>,
+    /// `None` once the poller thread is gone (it failed to start or panicked,
+    /// both logged when they happen), so ticks stop being sent.
+    tick_tx: Option<Sender<Tick>>,
     next_tick: u64,
     /// Causes watchdog to shut down when dropped.
     _close_tx: Sender<()>,
@@ -45,9 +47,22 @@ impl Watchdog {
         let (tick_tx, tick_rx) = unbounded();
         let (close_tx, close_rx) = unbounded();
 
-        spawn_with_stack_size!("oak-watchdog", stdext::TINY_STACK_SIZE, move || poll(
-            tick_rx, close_rx
-        ));
+        // The watchdog only reports stuck ticks, so the server runs on without it.
+        let builder = ThreadBuilder::new()
+            .name(String::from("oak-watchdog"))
+            .stack_size(stdext::TINY_STACK_SIZE);
+        let started = spawn_thread(
+            builder,
+            move || poll(tick_rx, close_rx),
+            |message| log::error!("Panic in the LSP watchdog: {message}"),
+        );
+        let tick_tx = match started {
+            Ok(_) => Some(tick_tx),
+            Err(err) => {
+                log::error!("Can't start the LSP watchdog: {err:?}");
+                None
+            },
+        };
 
         Self {
             tick_tx,
@@ -61,28 +76,41 @@ impl Watchdog {
     /// returns and panics.
     pub(crate) fn tick(&mut self, holds: usize) -> TickGuard {
         self.next_tick += 1;
-        self.tick_tx
-            .send(Tick::Armed {
-                tick: self.next_tick,
-                holds,
-                at: Instant::now(),
-            })
-            .log_err();
+        let Some(tick_tx) = &self.tick_tx else {
+            return TickGuard { tick_tx: None };
+        };
+        let armed = Tick::Armed {
+            tick: self.next_tick,
+            holds,
+            at: Instant::now(),
+        };
+        if tick_tx.send(armed).is_err() {
+            log::trace!("The LSP watchdog has stopped, ticks are no longer watched");
+            self.tick_tx = None;
+            return TickGuard { tick_tx: None };
+        }
 
         TickGuard {
-            tick_tx: self.tick_tx.clone(),
+            tick_tx: Some(tick_tx.clone()),
         }
     }
 }
 
 /// Owns the arm for one main-loop tick.
 pub(crate) struct TickGuard {
-    tick_tx: Sender<Tick>,
+    tick_tx: Option<Sender<Tick>>,
 }
 
 impl Drop for TickGuard {
     fn drop(&mut self) {
-        self.tick_tx.send(Tick::Disarmed).log_err();
+        let Some(tick_tx) = &self.tick_tx else {
+            return;
+        };
+        // Fails only if the poller stopped during this tick. The next
+        // `tick()` notices and stops sending.
+        if tick_tx.send(Tick::Disarmed).is_err() {
+            log::trace!("The LSP watchdog stopped during a tick");
+        }
     }
 }
 
@@ -173,7 +201,7 @@ mod tests {
             let (close_tx, _close_rx) = unbounded();
 
             let watchdog = Self {
-                tick_tx,
+                tick_tx: Some(tick_tx),
                 _close_tx: close_tx,
                 next_tick: 0,
             };
@@ -216,5 +244,17 @@ mod tests {
         };
 
         assert!(second_tick > first_tick);
+    }
+
+    #[test]
+    fn test_stopped_poller_stops_ticks() {
+        let (mut watchdog, tick_rx) = Watchdog::new_test();
+        drop(tick_rx);
+
+        drop(watchdog.tick(0));
+        assert!(watchdog.tick_tx.is_none());
+
+        let guard = watchdog.tick(0);
+        assert!(guard.tick_tx.is_none());
     }
 }

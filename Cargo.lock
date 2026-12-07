@@ -51,6 +51,7 @@ dependencies = [
  "log",
  "nix",
  "rustix",
+ "stdext",
  "tempfile",
  "tokio",
  "windows-sys 0.61.2",
@@ -1779,6 +1780,7 @@ dependencies = [
  "oak_ide",
  "oak_package_metadata",
  "oak_scan",
+ "stdext",
  "tempfile",
  "tokio",
 ]

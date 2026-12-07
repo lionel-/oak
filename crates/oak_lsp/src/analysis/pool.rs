@@ -10,10 +10,11 @@ use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::thread::Builder as ThreadBuilder;
 
 use aether_path::FilePath;
+use stdext::panic::spawn_thread;
 use stdext::parse_positive_count;
-use stdext::spawn;
 
 use super::catch_cancellation;
 use super::snapshot::WorldStateSnapshot;
@@ -50,33 +51,45 @@ impl AnalysisPool {
     }
 
     fn with_threads(threads: usize, service_context: Arc<LspServiceContext>) -> Self {
-        let shared = Arc::new(Shared {
-            queue: Mutex::new(Queue {
-                entries: VecDeque::new(),
-                closed: false,
-                metrics: PoolMetrics::default(),
+        // Built before the workers start, so that if one can't start, the
+        // unwind runs `Drop`, which closes the queue and releases the workers
+        // already started.
+        let pool = Self {
+            shared: Arc::new(Shared {
+                queue: Mutex::new(Queue {
+                    entries: VecDeque::new(),
+                    closed: false,
+                    metrics: PoolMetrics::default(),
+                }),
+                ready: Condvar::new(),
             }),
-            ready: Condvar::new(),
-        });
+        };
 
         for _ in 0..threads {
-            let shared = Arc::clone(&shared);
-            let service_context = Arc::clone(&service_context);
-            spawn!("oak-analysis", move || {
-                // `run_entry()` recovers task panics. A panic that reaches this
-                // boundary comes from the worker loop itself, so let this
-                // worker exit rather than abort the process. The remaining
-                // workers keep draining the queue.
-                let outcome =
-                    panic::catch_unwind(Recovery::Always, || work(&shared, &service_context));
-                if let Err(message) = outcome {
+            let shared = Arc::clone(&pool.shared);
+            let worker_context = Arc::clone(&service_context);
+            let panic_context = Arc::clone(&service_context);
+            let builder = ThreadBuilder::new().name(String::from("oak-analysis"));
+            // `run_entry()` recovers task panics. A panic that reaches the
+            // thread's boundary comes from the worker loop itself, so let this
+            // worker exit rather than abort the process. The remaining workers
+            // keep draining the queue.
+            let started = spawn_thread(
+                builder,
+                move || work(&shared, &worker_context),
+                move |message| {
                     crate::log_error!("Panic in an analysis worker: {message}");
-                    service_context.report_background_panic();
-                }
-            });
+                    panic_context.report_background_panic();
+                },
+            );
+            // Unlike the I/O pool's jobs, entries carry no abort event, so with
+            // a worker missing their requests could go unanswered.
+            if let Err(err) = started {
+                panic!("Can't start an analysis worker: {err:?}");
+            }
         }
 
-        Self { shared }
+        pool
     }
 
     /// Queue `run` behind everything already queued.
@@ -433,10 +446,11 @@ mod tests {
             std::panic::panic_any(PanicOnDrop)
         });
 
-        // Each worker holds a clone of `context` and drops it when its thread
-        // returns through the boundary. An escaped panic aborts before that.
+        // Each worker holds two clones of `context`, one for its loop and one
+        // for its panic handler, and drops both when its thread returns
+        // through the boundary. An escaped panic aborts before that.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while Arc::strong_count(&context) > 2 {
+        while Arc::strong_count(&context) > 3 {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }

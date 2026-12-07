@@ -17,6 +17,7 @@ oak_cache.workspace = true
 oak_db.workspace = true
 oak_ide.workspace = true
 oak_package_metadata.workspace = true
+stdext = { workspace = true, features = ["tokio"] }
 tempfile.workspace = true
 tokio.workspace = true
 

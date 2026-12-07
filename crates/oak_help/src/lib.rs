@@ -42,7 +42,7 @@ use aether_r_process::CancelledError;
 use oak_cache::Cache;
 use oak_cache::cache_dir;
 use oak_cache::short_hash;
-use tokio::task::spawn_blocking;
+use stdext::panic::spawn_blocking;
 use tokio::time::sleep;
 
 pub use crate::alias_index::AliasIndex;

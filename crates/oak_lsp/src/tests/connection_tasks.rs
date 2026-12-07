@@ -82,6 +82,10 @@ async fn test_spawn_racing_close_is_drained_or_refused() {
         let barrier = Arc::new(Barrier::new(2));
         let (task, ran) = flagged_task();
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "The test joins the thread for its result and runs without a panic hook"
+        )]
         let spawner = std::thread::spawn({
             let tasks = Arc::clone(&tasks);
             let barrier = Arc::clone(&barrier);

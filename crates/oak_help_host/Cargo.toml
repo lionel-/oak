@@ -23,7 +23,7 @@ oak_lsp.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-stdext.workspace = true
+stdext = { workspace = true, features = ["tokio"] }
 tokio.workspace = true
 tower-lsp-server.workspace = true
 

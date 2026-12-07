@@ -561,6 +561,10 @@ fn test_dropping_async_run_kills_tree_and_removes_script() -> anyhow::Result<()>
     let dir = tempfile::tempdir()?;
     let runtime = Builder::new_current_thread().enable_all().build()?;
     let working_dir = dir.path().to_path_buf();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "The test drops the task with the runtime and installs no panic hook"
+    )]
     runtime.spawn(async move {
         run_text_async(&r, SLEEPING_TREE, &RunOptions {
             working_dir: Some(&working_dir),

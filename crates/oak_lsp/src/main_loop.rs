@@ -17,6 +17,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::RwLock;
+use std::thread::Builder as ThreadBuilder;
 use std::time::Duration;
 
 use aether_path::FilePath;
@@ -32,8 +33,9 @@ use oak_scan::ScanCompleted;
 use oak_scan::ScanRequest;
 use oak_scan::ScanScheduler;
 use oak_scan::SuppliedFacts;
+use stdext::panic::spawn_task_on;
+use stdext::panic::spawn_thread;
 use stdext::result::ResultExt;
-use stdext::spawn;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::unbounded_channel as tokio_unbounded_channel;
 use tokio::sync::mpsc::Sender;
@@ -631,7 +633,16 @@ impl<H: Handlers> GlobalState<H> {
             Some(auxiliary_event_rx) => {
                 let aux_state =
                     AuxiliaryState::new(self.client.clone(), H::HOST_PROFILE.background);
-                aux.spawn(async move { aux_state.start(auxiliary_event_rx).await });
+                // `AuxiliaryState::start()` recovers each event's panic and keeps
+                // looping, so this handler sees only a panic outside an event.
+                // `log::error!()` because `crate::log_error!()` queues an event
+                // on the loop that just ended.
+                spawn_task_on(
+                    &mut aux,
+                    &Handle::current(),
+                    aux_state.start(auxiliary_event_rx),
+                    |message| log::error!("Panic in the auxiliary loop: {message}"),
+                );
             },
             None => log::error!("The auxiliary receiver was taken before `start()`"),
         }
@@ -648,36 +659,40 @@ impl<H: Handlers> GlobalState<H> {
         let client = self.client.clone();
         let service_context = Arc::clone(&self.lsp_state.service_context);
 
-        let main_loop = spawn!("oak-main-loop", move || {
-            let outcome = panic::catch_unwind(Recovery::Always, {
-                let server_shutdown_tx = server_shutdown_tx.clone();
-                let handle = handle.clone();
-                let service_context = Arc::clone(&service_context);
-                move || {
-                    handle.block_on(self.main_loop(
-                        shutdown_rx,
-                        server_shutdown_tx,
-                        service_context,
-                    ))
-                }
-            });
-
-            // Handle panics that bypass `handle_event()`'s recovery boundary.
-            if let Err(message) = outcome {
-                crate::log_error!("Panic in the main loop: {message}");
-                service_context.set_crashed();
-
-                let report = panic::catch_unwind(Recovery::Always, || {
-                    handle.block_on(report_crash(&client, H::HOST_PROFILE.fatal))
-                });
-                if let Err(message) = report {
-                    log::error!("Panic while reporting an LSP crash: {message}");
-                }
-
-                // The runtime may be shutting down, so don't wait for channel capacity.
-                server_shutdown_tx.try_send(()).log_err();
+        let body = {
+            let server_shutdown_tx = server_shutdown_tx.clone();
+            let handle = handle.clone();
+            let service_context = Arc::clone(&service_context);
+            move || {
+                handle.block_on(self.main_loop(shutdown_rx, server_shutdown_tx, service_context))
             }
-        });
+        };
+
+        // Handle panics that bypass `handle_event()`'s recovery boundary.
+        let on_panic = move |message| {
+            service_context.set_crashed();
+
+            // Logging and the crash report go through the client, which can
+            // panic. Caught here rather than by `spawn_thread()` so the
+            // shutdown signal below is still sent.
+            let report = panic::catch_unwind(Recovery::Always, || {
+                crate::log_error!("Panic in the main loop: {message}");
+                handle.block_on(report_crash(&client, H::HOST_PROFILE.fatal))
+            });
+            if let Err(message) = report {
+                log::error!("Panic while reporting an LSP crash: {message}");
+            }
+
+            // The runtime may be shutting down, so don't wait for channel capacity.
+            server_shutdown_tx.try_send(()).log_err();
+        };
+
+        // Without the main loop the server can't answer any request.
+        let builder = ThreadBuilder::new().name(String::from("oak-main-loop"));
+        let main_loop = match spawn_thread(builder, body, on_panic) {
+            Ok(main_loop) => main_loop,
+            Err(err) => panic!("Can't start the main loop: {err:?}"),
+        };
 
         LoopHandles {
             _main_shutdown_tx: shutdown_tx,
@@ -2121,8 +2136,11 @@ mod tests {
         register_auxiliary_tx(auxiliary_event_tx);
         let auxiliary = AuxiliaryState::new(client.client(), TestHandlers::HOST_PROFILE.background);
         // Keep an unexpected loop panic visible through `auxiliary_loop.await`.
-        // `panic::spawn()` would log it and return a successful `JoinHandle`.
-        #[allow(clippy::disallowed_methods)]
+        // `spawn_task()` would log it and return a successful `JoinHandle`.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "The test must see a panic through the `JoinHandle`"
+        )]
         let auxiliary_loop = tokio::spawn(auxiliary.start(auxiliary_event_rx));
         let first_session = LspServiceContext::new();
         let second_session = LspServiceContext::new();
