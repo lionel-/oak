@@ -17,6 +17,7 @@ use oak_ide::DocumentationTarget;
 use oak_ide::VisibleNameDocumentation;
 use oak_ide::documentation_target;
 use oak_ide::namespace_documentation_target;
+use oak_ide::package_documentation_target;
 use oak_ide::visible_name_documentation;
 
 use crate::answer::ItemDocumentation;
@@ -60,6 +61,21 @@ pub(crate) fn visible_name_item_documentation(
         }),
         VisibleNameDocumentation::UserCode => ItemDocumentation::Undocumented,
     }
+}
+
+/// The documentation of a package-name candidate: the overview page of the
+/// package `file`'s environment selects for `name`. Unknown when it selects
+/// none, so a host may still document the name.
+pub(crate) fn package_name_documentation(db: &dyn Db, file: File, name: &str) -> ItemDocumentation {
+    let Some(package) = file.package_by_name(db, name) else {
+        return ItemDocumentation::Unknown;
+    };
+    ItemDocumentation::Documented(PackageDocumentation {
+        target: package_documentation_target(db, file, package),
+        route: DocumentationRoute::Package {
+            name: name.to_string(),
+        },
+    })
 }
 
 /// Use the callee's package-help target to document its formals. If the
@@ -114,6 +130,10 @@ pub enum DocumentationRoute {
     /// while the text up to the callee's end is unchanged, so that `range`
     /// still spans the same callee. `prefix` is a hash of that text.
     Callee { range: TextRange, prefix: u64 },
+    /// The package named `name`, whose overview page documents a package-name
+    /// candidate. Found by name through [`File::package_by_name()`], like the
+    /// package `library(name)` loads.
+    Package { name: String },
 }
 
 impl DocumentationRoute {
@@ -123,7 +143,7 @@ impl DocumentationRoute {
     }
 
     /// Resolve the route in the current `file`. Returns `None` if the
-    /// qualified package is unknown, the exporter is no longer live, the
+    /// qualified or named package is unknown, the exporter is no longer live, the
     /// text through the callee's end has changed, or the callee has no
     /// package target ([`oak_ide::DocumentationLookup::package_target()`]).
     /// A guessed `base` target is not enough to document parameters.
@@ -172,6 +192,10 @@ impl DocumentationRoute {
                 documentation_target(db, file, *range)
                     .package_target()
                     .cloned()
+            },
+            Self::Package { name } => {
+                let package = file.package_by_name(db, name)?;
+                Some(package_documentation_target(db, file, package))
             },
         }
     }

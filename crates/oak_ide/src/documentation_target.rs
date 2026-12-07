@@ -300,6 +300,17 @@ pub fn namespace_documentation_target(
     target(db, file, namespace_packages(db, package, name, visibility))
 }
 
+/// The documentation candidates for `package`'s overview page, such as for a
+/// package-name candidate in `library()`. Only `package` documents itself.
+/// The target takes `file`'s environment.
+pub fn package_documentation_target(
+    db: &dyn Db,
+    file: File,
+    package: Package,
+) -> DocumentationTarget {
+    target(db, file, vec![DocumentingPackage::new(db, package)])
+}
+
 /// The documentation of a completion candidate visible at a position, from
 /// [`visible_name_documentation()`].
 #[derive(Debug, Clone, PartialEq, Eq)]

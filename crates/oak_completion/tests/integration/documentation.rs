@@ -213,6 +213,29 @@ fn test_routes_find_targets_again() {
     assert_eq!(documentation.route.target(&fixture.db, file), None);
 }
 
+/// A package name at `library(|)` carries the package itself, for its
+/// overview page, and its route finds the target again.
+#[test]
+fn test_package_names_carry_their_package() {
+    let mut fixture = library();
+    let pkg = fixture.package("pkg");
+
+    let code = "library(pk<|>)";
+    let Some(documentation) =
+        package_documentation(&mut fixture, code, Source::ArgumentValues, "pkg")
+    else {
+        panic!("no documentation for `pkg` in {code:?}");
+    };
+    assert_eq!(
+        documentation.target.packages(),
+        installed(&[pkg]).as_slice()
+    );
+
+    let file = fixture.open("test.R", "library(pk)");
+    let target = documentation.route.target(&fixture.db, file);
+    assert_eq!(target, Some(documentation.target));
+}
+
 #[test]
 fn test_formals_carry_callee_package() {
     let mut fixture = library();

@@ -1,5 +1,6 @@
 //! Connect the shared request handlers to the help cache and renderer.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::fmt;
 use std::fmt::Debug;
@@ -243,8 +244,9 @@ impl HelpHost {
     ///   request offset with a hash of its line up to the offset, and its
     ///   label and kind. That is an
     ///   [`ItemDocumentation::Documented`] item whose resolve request names
-    ///   a help topic (a function's or namespace object's name, or the topic
-    ///   of a parameter's callee) when a cache is open, or an
+    ///   a help topic (a function's or namespace object's name, the topic
+    ///   of a parameter's callee, or a package's `<name>-package` topic) when
+    ///   a cache is open, a package item when a host fallback is available, or an
     ///   [`ItemDocumentation::Unknown`] item with a resolve request
     ///   ([`CompletionData::resolve_request()`]) when a host fallback is
     ///   available. Other Oak items get no `data`.
@@ -310,7 +312,8 @@ impl HelpHost {
         };
         match documentation {
             ItemDocumentation::Documented(_) => {
-                self.cache.is_some() && package_help_alias(&request).is_some()
+                (self.cache.is_some() && package_help_alias(&request).is_some()) ||
+                    (falls_back_on_miss(&request) && self.fallback.0.is_some())
             },
             ItemDocumentation::Unknown => self.fallback.0.is_some(),
             ItemDocumentation::Undocumented => false,
@@ -336,7 +339,9 @@ impl HelpHost {
     ///
     /// - For a package-help target, a page or parameter description replaces
     ///   existing documentation, including a definition's "Defined in"
-    ///   placeholder. If neither is found, the existing documentation stays.
+    ///   placeholder. If neither is found, the existing documentation stays,
+    ///   except that a package's overview goes to the fallback as below
+    ///   ([`falls_back_on_miss()`]).
     ///   A render the page needs is awaited as for hover. When the render
     ///   completes, the item's line must still read the same up to the
     ///   offset and the target must still be current.
@@ -391,16 +396,18 @@ impl HelpHost {
             },
             ItemDocumentation::Undocumented => return Ok(Answer::Ready(item)),
         };
-        let Some(data) = self.resolve_data(documentation, request, path, &oak.anchor, cx.world)
+        let Some(data) =
+            self.resolve_data(documentation, request.clone(), path, &oak.anchor, cx.world)
         else {
+            self.finish_resolve(ResolveOutcome::Missing, &request, &mut item);
             return Ok(Answer::Ready(item));
         };
 
         let mut miss = None;
         let deadline = Instant::now() + WAITER_TIMEOUT;
-        self.resolve_reply(&mut item, &data, cx.world, &mut miss)
-            .log_err();
+        let outcome = self.resolve_reply(&mut item, &data, cx.world, &mut miss);
         let Some(job) = self.queue(miss, self.renders(cx)) else {
+            self.finish_resolve(outcome, &request, &mut item);
             return Ok(Answer::Ready(item));
         };
         let id = cx.pending.next_id();
@@ -474,36 +481,64 @@ impl HelpHost {
             }))))
     }
 
+    /// Document `item` from package help, if `data` is still current.
     fn resolve_reply(
         &self,
         item: &mut CompletionItem,
         data: &ResolveData,
         world: &WorldState,
         miss: &mut Option<RequestedRender>,
-    ) -> anyhow::Result<()> {
-        let Some(cache) = &self.cache else {
-            return Ok(());
-        };
+    ) -> ResolveOutcome {
         if !data.is_current(world) {
-            return Ok(());
+            return ResolveOutcome::Stale;
         }
-        let Some(alias) = package_help_alias(&data.request) else {
-            return Ok(());
+        let Some(doc) = self.package_help(data, world, miss).log_err().flatten() else {
+            return ResolveOutcome::Missing;
         };
-        let Some(html) = lookup_html(cache, world, &data.path, &data.help, alias, miss) else {
-            return Ok(());
+        item.documentation = Some(Documentation::MarkupContent(doc));
+        ResolveOutcome::Documented
+    }
+
+    fn package_help(
+        &self,
+        data: &ResolveData,
+        world: &WorldState,
+        miss: &mut Option<RequestedRender>,
+    ) -> anyhow::Result<Option<MarkupContent>> {
+        let Some(cache) = &self.cache else {
+            return Ok(None);
+        };
+        let Some(alias) = package_help_alias(&data.request) else {
+            return Ok(None);
+        };
+        let Some(html) = lookup_html(cache, world, &data.path, &data.help, &alias, miss) else {
+            return Ok(None);
         };
         let help = RHtmlHelp::from_html(&html);
-        let doc = match &data.request {
-            ResolveRequest::Parameter { name, .. } => help.parameter(name)?,
+        match &data.request {
+            ResolveRequest::Parameter { name, .. } => help.parameter(name),
             ResolveRequest::Function { .. } |
             ResolveRequest::Topic { .. } |
-            ResolveRequest::Package { .. } => Some(page(&help)?),
-        };
-        if let Some(doc) = doc {
-            item.documentation = Some(Documentation::MarkupContent(doc));
+            ResolveRequest::Package { .. } => Ok(Some(page(&help)?)),
         }
-        Ok(())
+    }
+
+    /// Finish `item` after package help: if the lookup still held and found
+    /// nothing, the host fallback documents it when [`falls_back_on_miss()`]
+    /// allows it for `request`. A stale lookup leaves the item as it was,
+    /// like an item [`oak_completion::find_item()`] no longer finds.
+    fn finish_resolve(
+        &self,
+        outcome: ResolveOutcome,
+        request: &ResolveRequest,
+        item: &mut CompletionItem,
+    ) {
+        match outcome {
+            ResolveOutcome::Missing if falls_back_on_miss(request) => {
+                apply_patch(self.fallback.resolve(request), item);
+            },
+            ResolveOutcome::Missing | ResolveOutcome::Documented | ResolveOutcome::Stale => {},
+        }
     }
 
     /// Prefetch help for packages attached by open documents after a world
@@ -611,8 +646,8 @@ impl HelpHost {
                     )
                 }),
                 Waiter::Resolve(id, mut item, data) => cx.pending.complete(id, |world| {
-                    self.resolve_reply(&mut item, &data, world, &mut None)
-                        .log_err();
+                    let outcome = self.resolve_reply(&mut item, &data, world, &mut None);
+                    self.finish_resolve(outcome, &data.request, &mut item);
                     Ok(*item)
                 }),
             }
@@ -806,8 +841,8 @@ impl Debug for Fallback {
 
 /// Input for the host fallback of [`HelpHost::completion_resolve()`], for an
 /// Oak item whose documentation static analysis doesn't know
-/// ([`ItemDocumentation::Unknown`]). Built from the item Oak finds again at
-/// resolve time.
+/// ([`ItemDocumentation::Unknown`]), or a package item whose overview package
+/// help doesn't have. Built from the item Oak finds again at resolve time.
 pub use oak_completion::ResolveRequest as ResolveFallbackRequest;
 
 /// The resolve request of an Oak item, decoded from its raw [`CompletionData`].
@@ -818,13 +853,37 @@ fn resolve_request(item: &CompletionItem) -> Option<ResolveRequest> {
 
 /// The topic to look up in package help for `request`. `None` when package
 /// help has no page for it: a parameter of a callee that names no topic, as
-/// `obj$f`, or a package's overview.
-fn package_help_alias(request: &ResolveRequest) -> Option<&str> {
+/// `obj$f`. A package's overview is its `<name>-package` topic, which
+/// `R CMD build` and roxygen's package documentation create.
+fn package_help_alias(request: &ResolveRequest) -> Option<Cow<'_, str>> {
     match request {
-        ResolveRequest::Function { name } | ResolveRequest::Topic { name } => Some(name),
-        ResolveRequest::Parameter { topic, .. } => Some(&topic.as_ref()?.name),
-        ResolveRequest::Package { .. } => None,
+        ResolveRequest::Function { name } | ResolveRequest::Topic { name } => {
+            Some(Cow::Borrowed(name))
+        },
+        ResolveRequest::Parameter { topic, .. } => Some(Cow::Borrowed(&topic.as_ref()?.name)),
+        ResolveRequest::Package { name } => Some(Cow::Owned(format!("{name}-package"))),
     }
+}
+
+/// What package help did for a completion item at resolve.
+enum ResolveOutcome {
+    /// The item now has a page or parameter description.
+    Documented,
+    /// The lookup still holds, but package help has nothing for it, or not
+    /// yet.
+    Missing,
+    /// The document, environment or route changed since the item was listed
+    /// ([`ResolveData::is_current()`]).
+    Stale,
+}
+
+/// Whether the host fallback documents `request` when package help gives
+/// nothing for an item Oak documents. Only a package's overview does: not
+/// every package has a `<name>-package` topic, and the session can still find
+/// its page, such as one aliased only by the package's name. Other items keep
+/// their documentation, since their target rules out other packages' pages.
+fn falls_back_on_miss(request: &ResolveRequest) -> bool {
+    matches!(request, ResolveRequest::Package { .. })
 }
 
 /// What a host fallback adds to a completion item at resolve. It can't touch

@@ -12,6 +12,7 @@ use crate::answer::Origin;
 use crate::answer::Reach;
 use crate::answer::Relevance;
 use crate::answer::Source;
+use crate::documentation::package_name_documentation;
 use crate::item::ItemBuilder;
 
 /// A recognized domain owns the argument even when its package list is empty.
@@ -20,8 +21,11 @@ pub(crate) fn add(db: &dyn Db, file: File, items: &ItemBuilder, out: &mut Candid
         return false;
     };
     for name in values.values {
-        let item = match values.domain {
-            Domain::Package { .. } => items.package(&name, values.syntax),
+        let (item, documentation) = match values.domain {
+            Domain::Package { .. } => (
+                items.package(&name, values.syntax),
+                package_name_documentation(db, file, &name),
+            ),
         };
         let Some(item) = item.log_err() else {
             continue;
@@ -33,7 +37,7 @@ pub(crate) fn add(db: &dyn Db, file: File, items: &ItemBuilder, out: &mut Candid
             shape: NameShape::of(&name),
             origin: Origin::Package,
         };
-        out.push(Source::ArgumentValues, relevance, item);
+        out.push_with_documentation(Source::ArgumentValues, relevance, item, documentation);
     }
     true
 }

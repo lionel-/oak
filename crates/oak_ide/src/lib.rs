@@ -35,6 +35,7 @@ pub use document_symbols::DocumentSymbolOptions;
 pub use documentation_target::documentation_target;
 pub use documentation_target::environment_library_paths;
 pub use documentation_target::namespace_documentation_target;
+pub use documentation_target::package_documentation_target;
 pub use documentation_target::visible_name_documentation;
 pub use documentation_target::BindingOwner;
 pub use documentation_target::DocumentationLookup;

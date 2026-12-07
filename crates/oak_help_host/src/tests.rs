@@ -466,6 +466,51 @@ async fn test_completion_resolve_after_a_render_checks_the_line_again() {
     fixture.session.shutdown().await;
 }
 
+/// A package name at `library(|)` resolves to the package's
+/// `<name>-package` page without a host fallback.
+#[tokio::test]
+async fn test_package_name_resolves_to_its_overview_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut fixture = start_workspace_rendering(dir.path()).await;
+    let path = dir.path().join("script.R");
+
+    let item = fixture
+        .completion_item(&path, "library(wsp)\n", 0, 11, "wspkg")
+        .await;
+    let resolved = fixture.resolve(item).await;
+    let Some(Documentation::MarkupContent(page)) = resolved.documentation else {
+        panic!("Expected the page as markup");
+    };
+    assert!(page.value.contains("Overview of wspkg"), "{}", page.value);
+    fixture.session.shutdown().await;
+}
+
+/// A package resolve waits on the overview's render while a line inserted
+/// above moves the item's offset. The stale lookup leaves the item as it was
+/// and never reaches the fallback, which only fills a missing page.
+#[tokio::test]
+async fn test_stale_package_resolve_skips_the_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let (fallback, _calls) = Fallback::parameters();
+    let resolves = fallback.resolves();
+    let mut fixture = start_workspace_rendering_with(dir.path(), Some(fallback)).await;
+    let path = dir.path().join("script.R");
+
+    let item = fixture
+        .completion_item(&path, "library(wsp)\n", 0, 11, "wspkg")
+        .await;
+    let mut reply = fixture.send_resolve(item.clone()).await;
+    assert!(reply.try_recv().is_err());
+    fixture
+        .session
+        .send_did_change(&path, "# comment\nlibrary(wsp)\n", 1);
+    fixture.session.settle().await;
+
+    assert_eq!(fixture.resolved(reply).await, item);
+    assert!(resolves.lock().unwrap().is_empty());
+    fixture.session.shutdown().await;
+}
+
 /// A script definition has no package-help target, so resolving completion
 /// documentation preserves its "Defined in" placeholder.
 #[tokio::test]
@@ -570,10 +615,11 @@ async fn test_completion_resolve_asks_the_fallback_for_unknown_items_only() {
     assert!(host_resolves.lock().unwrap().is_empty());
 }
 
-/// A static item whose documentation is unknown, here an installed package
-/// at `library(|)`, reaches the fallback with its request.
+/// An installed package at `library(|)` has a package-help target, but
+/// `wanted`'s help index has no `wanted-package` topic, so the item reaches
+/// the fallback with its request.
 #[tokio::test]
-async fn test_completion_resolve_asks_the_fallback_for_a_static_unknown_item() {
+async fn test_completion_resolve_falls_back_for_a_package_without_an_overview_topic() {
     let dir = tempfile::tempdir().unwrap();
     let (fallback, calls) = Fallback::parameters();
     let resolves = fallback.resolves();
@@ -868,13 +914,19 @@ impl RenderFixture {
 }
 
 async fn start_rendering(dir: &Path, r: PathBuf, fallback: Option<Fallback>) -> RenderFixture {
-    start_rendering_with(harness(dir), dir, r, fallback).await
+    let help = HelpHost::new(Some(open_cache(dir)), Some(r), boxed(fallback));
+    start_rendering_with(harness(dir), dir, help).await
+}
+
+async fn start_workspace_rendering(dir: &Path) -> RenderFixture {
+    start_workspace_rendering_with(dir, None).await
 }
 
 /// Use R from `PATH` to render workspace help for `wspkg` in `project/`.
 /// `defined_fn()` has static formals, while `made_fn()` needs session
-/// formals. Both have Rd pages, and `R/use.R` is an empty request file.
-async fn start_workspace_rendering(dir: &Path) -> RenderFixture {
+/// formals. Both have Rd pages, as does the package's overview
+/// (`wspkg-package`), and `R/use.R` is an empty request file.
+async fn start_workspace_rendering_with(dir: &Path, fallback: Option<Fallback>) -> RenderFixture {
     let project = dir.join("project");
     DescriptionWriter::new()
         .package("wspkg")
@@ -903,11 +955,17 @@ async fn start_workspace_rendering(dir: &Path) -> RenderFixture {
             "made_fn.Rd",
             &rd("made_fn", "Made page", "x", "Arg x of the made page."),
         ),
+        (
+            "wspkg-package.Rd",
+            "\\name{wspkg-package}\n\\alias{wspkg-package}\n\\title{The wspkg package}\n\
+             \\description{\nOverview of wspkg.\n}\n",
+        ),
     ]);
 
     let mut harness = harness(dir);
     harness.set_workspace_folders(vec![AbsPathBuf::from_path_buf(project).unwrap()]);
-    start_rendering_with(harness, dir, find_r(), None).await
+    let help = HelpHost::new(Some(open_cache(dir)), Some(find_r()), boxed(fallback));
+    start_rendering_with(harness, dir, help).await
 }
 
 fn rd(name: &str, title: &str, parameter: &str, description: &str) -> String {
@@ -919,13 +977,7 @@ fn rd(name: &str, title: &str, parameter: &str, description: &str) -> String {
     )
 }
 
-async fn start_rendering_with(
-    harness: LspHarness,
-    dir: &Path,
-    r: PathBuf,
-    fallback: Option<Fallback>,
-) -> RenderFixture {
-    let help = HelpHost::new(Some(open_cache(dir)), Some(r), boxed(fallback));
+async fn start_rendering_with(harness: LspHarness, dir: &Path, help: HelpHost) -> RenderFixture {
     let host = TestHost { help };
     let session = harness.start_with_handlers(host, &[]).await;
     RenderFixture {
