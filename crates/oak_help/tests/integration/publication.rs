@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use oak_db::RBuild;
 use oak_help::HelpCache;
 use oak_help::HelpJob;
 use oak_help::InstalledPackage;
@@ -38,10 +39,9 @@ async fn check_publication_race(sync_wins: bool) {
     );
     let async_cache = Arc::new(HelpCache::open_in(root.clone()).unwrap());
     let package = fake_package(dir.path());
-    let job = HelpJob::new(package.clone(), Vec::new());
-
     let sync_r = gated_renderer(dir.path(), "sync");
     let async_r = gated_renderer(dir.path(), "async");
+    let job = HelpJob::new(package.clone(), Vec::new(), Some(RBuild::new(async_r)));
     #[expect(
         clippy::disallowed_methods,
         reason = "Awaited like the `tokio::spawn()` handle below, and the test runs without a panic hook"
@@ -64,7 +64,7 @@ async fn check_publication_race(sync_wins: bool) {
         reason = "Awaited like the blocking handle above, and the test runs without a panic hook"
     )]
     let async_render = tokio::spawn(async move {
-        assert!(async_cache.render_async(&async_r, &job).await.unwrap());
+        assert!(async_cache.render_async(&job).await.unwrap());
         async_cache
             .get(job.installed().unwrap())
             .unwrap()
@@ -123,9 +123,8 @@ async fn test_sync_and_async_render_reject_incomplete_output() {
     let root = dir.path().join("cache");
     let cache = Arc::new(HelpCache::open_in(root.clone()).unwrap());
     let package = fake_package(dir.path());
-    let job = HelpJob::new(package.clone(), Vec::new());
-
     let incomplete = renderer(dir.path().join("incomplete"), "touch manifest.tsv");
+    let job = HelpJob::new(package.clone(), Vec::new(), Some(RBuild::new(&incomplete)));
     let expected = "Help render didn't account for topics: plain";
 
     let err = cache.insert(&incomplete, &package, &[]).unwrap_err();
@@ -133,9 +132,40 @@ async fn test_sync_and_async_render_reject_incomplete_output() {
     assert!(cache.get(&package).is_none());
     assert!(staging_dirs(&root).is_empty());
 
-    let err = cache.render_async(&incomplete, &job).await.unwrap_err();
+    let err = cache.render_async(&job).await.unwrap_err();
     assert_eq!(err.to_string(), expected);
     assert!(cache.get(&package).is_none());
+    assert!(staging_dirs(&root).is_empty());
+}
+
+/// An installed job without an R build renders with the cache's workspace R,
+/// and fails without starting anything when the cache has none.
+#[tokio::test]
+async fn test_render_without_r_build_uses_the_workspace_r() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("cache");
+    let package = fake_package(dir.path());
+    let job = HelpJob::new(package.clone(), Vec::new(), None);
+
+    let cache = Arc::new(HelpCache::open_in(root.clone()).unwrap());
+    let err = cache.render_async(&job).await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Can't render help for 'fixture': the job has no R build and the help cache has no workspace R"
+    );
+    assert!(staging_dirs(&root).is_empty());
+
+    let incomplete = renderer(dir.path().join("incomplete"), "touch manifest.tsv");
+    let cache = Arc::new(
+        HelpCache::open_in(root.clone())
+            .unwrap()
+            .with_workspace_r(incomplete),
+    );
+    let err = cache.render_async(&job).await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Help render didn't account for topics: plain"
+    );
     assert!(staging_dirs(&root).is_empty());
 }
 

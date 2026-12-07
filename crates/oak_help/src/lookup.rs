@@ -4,6 +4,9 @@ use std::sync::Arc;
 
 use oak_db::Db;
 use oak_db::Environment;
+use oak_db::Package;
+use oak_db::RBuild;
+use oak_db::RootKind;
 use oak_ide::DocumentationTarget;
 use oak_ide::DocumentingPackage;
 use oak_ide::environment_library_paths;
@@ -82,8 +85,9 @@ pub enum HelpLookup {
 /// after rendering. A workspace candidate is skipped when its package is no
 /// longer in a live workspace root with the same name and directory.
 ///
-/// The snapshot keeps the originating [`Environment`], not its paths, so
-/// [`HelpCache::lookup()`] can use paths resolved after the snapshot was taken.
+/// The snapshot keeps the originating [`Environment`], not its paths, and each
+/// installed package's handle, not its R build, so [`HelpCache::lookup()`] can
+/// use paths and builds resolved after the snapshot was taken.
 /// Retrying lookup needs no new name resolution and uses the same build
 /// identities even if the environment's paths change.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,8 +99,15 @@ pub struct HelpTarget {
 /// A documentation candidate, searched in [`HelpTarget::candidates()`] order.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum HelpCandidate {
-    /// An installed build, documented by its installed help.
-    Installed(InstalledPackage),
+    /// An installed build, documented by its installed help. `handle` is the
+    /// live package the build was captured from. Renders read its
+    /// [`Package::r_build()`] when they are requested, so a change of the
+    /// library home environment's build reaches the job without a new
+    /// snapshot.
+    Installed {
+        package: InstalledPackage,
+        handle: Package,
+    },
     /// A workspace package, documented by its saved `man/*.Rd` files.
     Workspace(WorkspacePackage),
 }
@@ -112,10 +123,11 @@ pub struct HelpJob(Job);
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Job {
     /// Renders every topic of the build, with the library paths of the
-    /// environment that asked for it.
+    /// environment that asked for it, by `r` or else the cache's workspace R.
     Installed {
         package: InstalledPackage,
         library_paths: Vec<PathBuf>,
+        r: Option<RBuild>,
     },
     Workspace(WorkspaceJob),
 }
@@ -123,8 +135,8 @@ pub(crate) enum Job {
 /// The cache key of a [`HelpJob`], so a scheduler can deduplicate jobs.
 ///
 /// Installed jobs for the same build share an ID regardless of installation
-/// directory or render library paths. The key includes the package's name,
-/// version and `Built` field, and the render script. A workspace job's ID
+/// directory, render library paths or R build. The key includes the package's
+/// name, version and `Built` field, and the render script. A workspace job's ID
 /// covers all its inputs, including the library paths, but holds no file
 /// contents.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -137,14 +149,16 @@ enum JobId {
 }
 
 /// What distinguishes attempts at a [`HelpJob`] for retry bookkeeping: the
-/// installed build with its location and render library paths, or a workspace
-/// job's ID. Holds no file contents.
+/// installed build with its location, render library paths and R build, or a
+/// workspace job's ID. Holds no file contents. Including the R build means
+/// one R's failures don't consume another's retry budget, as when a library's
+/// home environment changes builds.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HelpAttempt(Attempt);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Attempt {
-    Installed(InstalledPackage, Vec<PathBuf>),
+    Installed(InstalledPackage, Vec<PathBuf>, Option<RBuild>),
     Workspace(Arc<WorkspaceKey>),
 }
 
@@ -171,7 +185,10 @@ impl HelpCache {
     /// unresolved. Workspace topics and renders wait for resolution with
     /// [`HelpLookup::NotReady`], except that an unavailable workspace Rd file
     /// answers [`HelpLookup::Unavailable`] first. Render jobs use the
-    /// environment's current library paths from `db`.
+    /// environment's current library paths from `db`, and an installed job
+    /// uses its package's current [`Package::r_build()`]. An installed
+    /// candidate whose library left the live roots is skipped instead of
+    /// rendered, though its cached topics are still served.
     ///
     /// Reads each visited installed build's `DESCRIPTION` and `help/AnIndex`
     /// on every call. Workspace topics are read through `db`, which reads
@@ -184,8 +201,8 @@ impl HelpCache {
         alias: &str,
     ) -> anyhow::Result<HelpLookup> {
         for candidate in &target.candidates {
-            let package = match candidate {
-                HelpCandidate::Installed(package) => package,
+            let (package, handle) = match candidate {
+                HelpCandidate::Installed { package, handle } => (package, *handle),
                 HelpCandidate::Workspace(package) => {
                     match self.lookup_workspace(db, target.environment, package, alias) {
                         ControlFlow::Continue(()) => continue,
@@ -218,7 +235,15 @@ impl HelpCache {
                 let Some(library_paths) = target.library_paths(db) else {
                     return Ok(HelpLookup::NotReady);
                 };
-                let job = HelpJob::new(package.clone(), library_paths);
+                // Checked after resolution: an unresolved environment's
+                // libraries leave the roots until it resolves again, and the
+                // handle returns with them.
+                if !in_live_library(db, handle) {
+                    log::trace!("Skipping help candidate for '{alias}': its library is gone");
+                    continue;
+                }
+                let r = handle.r_build(db).cloned();
+                let job = HelpJob::new(package.clone(), library_paths, r);
                 return Ok(HelpLookup::Render(job));
             };
 
@@ -237,6 +262,15 @@ impl HelpCache {
             Job::Workspace(job) => self.workspace.contains(job.key()),
         }
     }
+}
+
+/// Whether a live library root still holds `handle`. A handle whose library
+/// left the roots falls back to the default environment in
+/// [`Package::environment()`], so its [`Package::r_build()`] would name an
+/// unrelated R.
+fn in_live_library(db: &dyn Db, handle: Package) -> bool {
+    db.root_by_package(handle)
+        .is_some_and(|root| root.kind(db) == RootKind::Library)
 }
 
 fn matches_build(package: &InstalledPackage, alias: &str) -> bool {
@@ -289,8 +323,8 @@ impl HelpTarget {
             .iter()
             .filter_map(|documenting| match *documenting {
                 DocumentingPackage::Installed(package) => {
-                    match InstalledPackage::from_package(db, package) {
-                        Ok(package) => Some(HelpCandidate::Installed(package)),
+                    match HelpCandidate::installed(db, package) {
+                        Ok(candidate) => Some(candidate),
                         Err(err) => {
                             log::trace!("Can't identify a build for help: {err:?}");
                             None
@@ -345,9 +379,7 @@ impl HelpCandidate {
     pub fn selected(db: &dyn Db, environment: Environment, name: &str) -> Option<Self> {
         let package = environment.package_by_name(db, name)?;
         if package.is_installed(db) {
-            InstalledPackage::from_package(db, package)
-                .ok()
-                .map(Self::Installed)
+            Self::installed(db, package).ok()
         } else {
             WorkspacePackage::from_package(db, package).map(Self::Workspace)
         }
@@ -369,14 +401,37 @@ impl HelpCandidate {
         }
     }
 
+    /// An installed candidate for `package`. Fails when
+    /// [`InstalledPackage::from_package()`] rejects the package.
+    fn installed(db: &dyn Db, package: Package) -> anyhow::Result<Self> {
+        Ok(Self::Installed {
+            package: InstalledPackage::from_package(db, package)?,
+            handle: package,
+        })
+    }
+
+    /// The R build that renders this candidate now: the live
+    /// [`Package::r_build()`] of an installed candidate's package. `None` for
+    /// a workspace candidate, which renders with the cache's workspace R, and
+    /// for an installed package whose build is unknown or whose library left
+    /// the live roots.
+    pub fn r_build(&self, db: &dyn Db) -> Option<RBuild> {
+        match self {
+            Self::Installed { handle, .. } if in_live_library(db, *handle) => {
+                handle.r_build(db).cloned()
+            },
+            Self::Installed { .. } | Self::Workspace(_) => None,
+        }
+    }
+
     /// Whether `environment` can still use this candidate: it still selects
-    /// this installed build for the name, or this workspace package is still
-    /// live with the same name and directory. A workspace candidate is never
+    /// this installed build for the name, or
+    /// this workspace package is still live with the same name and directory. A workspace candidate is never
     /// looked up by name again, because documentation resolution can select
     /// a workspace package that another live checkout shadows by name.
     pub fn is_current(&self, db: &dyn Db, environment: Environment) -> bool {
         match self {
-            Self::Installed(_) => {
+            Self::Installed { .. } => {
                 Self::selected(db, environment, self.name()).as_ref() == Some(self)
             },
             Self::Workspace(package) => package.live(db).is_some(),
@@ -385,7 +440,7 @@ impl HelpCandidate {
 
     pub fn name(&self) -> &str {
         match self {
-            Self::Installed(package) => package.name(),
+            Self::Installed { package, .. } => package.name(),
             Self::Workspace(package) => package.name(),
         }
     }
@@ -394,11 +449,14 @@ impl HelpCandidate {
 impl HelpJob {
     /// A render of an installed build. `library_paths` are the environment's
     /// resolved library paths in search order, as [`HelpCache::insert()`]
-    /// takes them.
-    pub fn new(package: InstalledPackage, library_paths: Vec<PathBuf>) -> Self {
+    /// takes them. `r` is the R build that renders it, normally
+    /// [`oak_db::Package::r_build()`]. With `None`, the cache's
+    /// [`HelpCache::with_workspace_r()`] executable renders it.
+    pub fn new(package: InstalledPackage, library_paths: Vec<PathBuf>, r: Option<RBuild>) -> Self {
         Self(Job::Installed {
             package,
             library_paths,
+            r,
         })
     }
 
@@ -426,6 +484,15 @@ impl HelpJob {
         }
     }
 
+    /// The R build this job carries: an installed job's build, if known.
+    /// Workspace jobs return `None` and render with the cache's workspace R.
+    pub fn r(&self) -> Option<&RBuild> {
+        match &self.0 {
+            Job::Installed { r, .. } => r.as_ref(),
+            Job::Workspace(_) => None,
+        }
+    }
+
     /// The environment's library paths the render uses, in search order.
     pub fn library_paths(&self) -> &[PathBuf] {
         match &self.0 {
@@ -446,7 +513,12 @@ impl HelpJob {
             Job::Installed {
                 package,
                 library_paths,
-            } => HelpAttempt(Attempt::Installed(package.clone(), library_paths.clone())),
+                r,
+            } => HelpAttempt(Attempt::Installed(
+                package.clone(),
+                library_paths.clone(),
+                r.clone(),
+            )),
             Job::Workspace(job) => HelpAttempt(Attempt::Workspace(Arc::clone(job.key()))),
         }
     }

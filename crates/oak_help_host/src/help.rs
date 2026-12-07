@@ -122,9 +122,10 @@ impl HelpHost {
     }
 
     /// Use `cache` for help. On a cache miss, an installed page renders with
-    /// the R build recorded by its library root's home environment. If the
-    /// root or build is unknown, it uses `r`. Workspace pages always render
-    /// with `r` (see [`HelpCache::with_workspace_r()`]).
+    /// the R build recorded by its library's home environment (see
+    /// [`oak_db::Package::r_build()`]). If that build is unknown, it uses `r`.
+    /// Workspace pages always render with `r` (see
+    /// [`HelpCache::with_workspace_r()`]).
     ///
     /// Without `r` or a cache, no renders are queued, even if a package has a
     /// recorded R build. Requests use cached pages, static signatures or the
@@ -151,8 +152,8 @@ impl HelpHost {
                 };
             },
         };
-        let cache = Arc::new(cache.with_workspace_r(r.clone()));
-        let renderer = HelpRenderer::new(Arc::clone(&cache), r);
+        let cache = Arc::new(cache.with_workspace_r(r));
+        let renderer = HelpRenderer::new(Arc::clone(&cache));
         Self {
             cache: Some(cache),
             renderer: Some(renderer),
@@ -187,7 +188,7 @@ impl HelpHost {
             &self.fallback,
             renders,
         )?;
-        let Some(job) = self.queue(cx.world, miss, renders) else {
+        let Some(job) = self.queue(miss, renders) else {
             return Ok(Answer::Ready(result));
         };
         let id = cx.pending.next_id();
@@ -242,7 +243,7 @@ impl HelpHost {
         let result = handle_signature_help(params, cx.world, documentation, |request| {
             self.fallback.signature_help(request)
         })?;
-        if let Some(job) = self.queue(cx.world, miss, self.renders(cx)) {
+        if let Some(job) = self.queue(miss, self.renders(cx)) {
             self.post_demand(cx, job, None, Instant::now()).log_err();
         }
         Ok(result)
@@ -421,7 +422,7 @@ impl HelpHost {
         let mut miss = None;
         let deadline = self.waiter_deadline();
         let outcome = self.resolve_reply(&mut item, &data, cx.world, &mut miss);
-        let Some(job) = self.queue(cx.world, miss, self.renders(cx)) else {
+        let Some(job) = self.queue(miss, self.renders(cx)) else {
             self.finish_resolve(outcome, &request, &mut item);
             return Ok(Answer::Ready(item));
         };
@@ -462,21 +463,16 @@ impl HelpHost {
         })
     }
 
-    /// Choose the job's R executable. If `renders` is false, let the request
+    /// Queue the lookup's render job. If `renders` is false, let the request
     /// answer immediately rather than wait for shutdown to reject its pending
     /// reply. If the connection refuses the render after demand is posted,
     /// [`HelpSchedule::start()`] returns the waiter for an immediate reply
     /// using cached or fallback help.
-    fn queue(
-        &self,
-        world: &WorldState,
-        miss: Option<RequestedRender>,
-        renders: bool,
-    ) -> Option<QueuedJob> {
-        if !renders {
+    fn queue(&self, miss: Option<RequestedRender>, renders: bool) -> Option<QueuedJob> {
+        if !renders || self.renderer.is_none() {
             return None;
         }
-        Some(self.renderer.as_ref()?.queue(world, miss?))
+        Some(QueuedJob::requested(miss?))
     }
 
     /// Whether this request may queue a render: rendering is enabled and the
@@ -567,15 +563,12 @@ impl HelpHost {
     where
         H::Event: From<HelpEvent> + 'static,
     {
-        let Some(renderer) = &self.renderer else {
-            return;
-        };
-        if cx.is_stopping() {
+        if self.renderer.is_none() || cx.is_stopping() {
             return;
         }
         self.schedule
             .withdraw_cancelled(|key| cx.pending.is_waiting(key));
-        self.schedule.prefetch(renderer, cx.world_mut());
+        self.schedule.prefetch(cx.world_mut());
         self.admit(cx, Vec::new(), false);
     }
 
@@ -639,7 +632,7 @@ impl HelpHost {
             return;
         };
         let admit_prefetch = || cx.events().send(HelpEvent::AdmitPrefetch.into()).is_ok();
-        let start = |job, r| renderer.start(job, r, cx);
+        let start = |job| renderer.start(job, cx);
         let launcher = Launcher::new(&admit_prefetch, &start);
         ready.extend(
             self.schedule
@@ -714,15 +707,28 @@ pub(crate) fn hover_job(
     params: &HoverParams,
     world: &WorldState,
 ) -> Option<HelpJob> {
-    catch_unwind(Recovery::Always, || -> LspResult<Option<HelpJob>> {
-        let mut miss = None;
-        let documentation = |request: &HoverRequest| {
-            hover_html(Some(cache), world, request, &mut miss);
-            Ok(HoverReply::Decline)
-        };
-        handle_hover(params.clone(), world, documentation, |_| Ok(None))?;
-        Ok(miss.map(RequestedRender::into_job))
-    })
+    hover_render(cache, params, world).map(RequestedRender::into_job)
+}
+
+/// The render a hover at `params` would request now, with the lookup it came
+/// from.
+pub(crate) fn hover_render(
+    cache: &HelpCache,
+    params: &HoverParams,
+    world: &WorldState,
+) -> Option<RequestedRender> {
+    catch_unwind(
+        Recovery::Always,
+        || -> LspResult<Option<RequestedRender>> {
+            let mut miss = None;
+            let documentation = |request: &HoverRequest| {
+                hover_html(Some(cache), world, request, &mut miss);
+                Ok(HoverReply::Decline)
+            };
+            handle_hover(params.clone(), world, documentation, |_| Ok(None))?;
+            Ok(miss)
+        },
+    )
     .ok()?
     .ok()
     .flatten()

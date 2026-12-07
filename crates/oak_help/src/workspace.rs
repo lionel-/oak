@@ -441,25 +441,17 @@ impl HelpCache {
     /// use the job's library paths or an installed macro dependency no longer
     /// matches the key at publication. Timeouts, cancellations and errors that
     /// prevent R from reporting a result are returned as errors and cache
-    /// nothing, as is a render with another R than the cache's workspace R.
+    /// nothing, as is a render by a cache without a workspace R.
     pub(crate) async fn render_workspace(
         self: &Arc<Self>,
-        r: &Path,
         job: &WorkspaceJob,
         cancelled: impl Future<Output = ()>,
     ) -> anyhow::Result<bool> {
-        let Some(workspace_r) = self.workspace_r.as_deref() else {
+        let Some(r) = self.workspace_r.as_deref() else {
             return Err(anyhow!(
                 "Can't render workspace help: the help cache has no workspace R"
             ));
         };
-        if workspace_r != r {
-            return Err(anyhow!(
-                "Can't render workspace help with '{r}': the help cache renders it with '{workspace_r}'",
-                r = r.display(),
-                workspace_r = workspace_r.display()
-            ));
-        }
         if self.workspace.contains(&job.key) {
             return Ok(true);
         }

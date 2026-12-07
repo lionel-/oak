@@ -1125,6 +1125,7 @@ fn wanted_job(dir: &Path) -> HelpJob {
         )
         .unwrap(),
         vec![library],
+        None,
     )
 }
 

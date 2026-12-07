@@ -15,7 +15,9 @@ use aether_r_process::CancelledError;
 use aether_r_process::TimeoutError;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+use oak_db::DbInputs;
 use oak_db::OakDatabase;
+use oak_db::RBuild;
 use oak_help::HelpCache;
 use oak_help::HelpCandidate;
 use oak_help::HelpJob;
@@ -27,6 +29,7 @@ use oak_ide::documentation_target;
 use oak_scan::DbScan;
 use oak_scan::ScanRequest;
 use oak_scan::ScanScheduler;
+use oak_scan::list_libraries;
 use tempfile::TempDir;
 
 use crate::utils::base_library;
@@ -376,7 +379,7 @@ fn test_lookup_workspace_without_topic_falls_through_to_reexporter() {
     .unwrap();
     assert!(matches!(
         target.candidates(),
-        [HelpCandidate::Workspace(wspkg), HelpCandidate::Installed(installed)]
+        [HelpCandidate::Workspace(wspkg), HelpCandidate::Installed { package: installed, .. }]
             if wspkg.name() == "wspkg" && *installed == outer
     ));
     let reexporter = job(fixture.cache.lookup(&fixture.db, &target, "f").unwrap());
@@ -387,6 +390,60 @@ fn test_lookup_workspace_without_topic_falls_through_to_reexporter() {
     fixture.changed(&[rd]);
     let defining = job(fixture.cache.lookup(&fixture.db, &target, "f").unwrap());
     assert_eq!(defining.package_name(), "wspkg");
+}
+
+/// A re-export's defining package renders with the R of its own library's
+/// home environment, not the importer's.
+#[test]
+fn test_reexport_renders_with_the_defining_librarys_build() {
+    let mut fixture = Fixture::new(&[]);
+    let defining = fixture.library();
+    let importing = fixture.dir.path().join("importing");
+    fake_installed(
+        &defining,
+        "inner",
+        "",
+        Some(BUILT),
+        "export(f)\n",
+        Some("f\tf\n"),
+    );
+    fake_installed(
+        &importing,
+        "outer",
+        "",
+        Some(BUILT),
+        "importFrom(inner, f)\nexport(f)\n",
+        Some("f\treexports\n"),
+    );
+    fixture.scan();
+    let [project] = <[_; 1]>::try_from(fixture.db.reconcile_environments()).unwrap();
+    let default = fixture.db.default_environment();
+    fixture.db.resolve_environment(
+        default,
+        list_libraries(vec![defining.clone()]),
+        Some(RBuild::new("defining-R")),
+    );
+    fixture.db.resolve_environment(
+        project,
+        list_libraries(vec![importing.clone(), defining.clone()]),
+        Some(RBuild::new("importing-R")),
+    );
+    fixture.changed(&[defining.join("inner"), importing.join("outer")]);
+
+    let target = fixture.target("outer::f\n", "outer::f");
+    assert_eq!(target.environment(), project);
+    let builds: Vec<_> = target
+        .candidates()
+        .iter()
+        .map(|candidate| (candidate.name(), candidate.r_build(&fixture.db)))
+        .collect();
+    assert_eq!(builds, [
+        ("inner", Some(RBuild::new("defining-R"))),
+        ("outer", Some(RBuild::new("importing-R"))),
+    ]);
+    let job = job(fixture.cache.lookup(&fixture.db, &target, "f").unwrap());
+    assert_eq!(job.package_name(), "inner");
+    assert_eq!(job.r(), Some(&RBuild::new("defining-R")));
 }
 
 /// A workspace package shadows an installed copy of the same name, which
@@ -422,7 +479,20 @@ fn test_lookup_workspace_ignores_same_name_installed_copy() {
         String::from(BUILT),
     )
     .unwrap();
-    assert!(!HelpCandidate::Installed(installed).is_current(&fixture.db, target.environment()));
+    let db = &fixture.db;
+    let handle = db
+        .library_roots()
+        .roots(db)
+        .iter()
+        .flat_map(|root| root.packages(db))
+        .copied()
+        .find(|package| package.name(db) == "wspkg")
+        .unwrap();
+    let candidate = HelpCandidate::Installed {
+        package: installed,
+        handle,
+    };
+    assert!(!candidate.is_current(db, target.environment()));
 }
 
 #[test]
@@ -537,9 +607,9 @@ fn test_job_id_follows_contents_not_revisions() {
     assert_ne!(fixture.id("wspkg", "f"), initial);
 }
 
-/// Workspace pages depend on the R that renders them. A cache renders them
-/// only with its workspace R, and refuses another R before starting it, even
-/// for a key it has cached.
+/// Workspace pages depend on the R that renders them, so a cache renders them
+/// only with its workspace R. Without one, it refuses before starting R and
+/// caches nothing.
 #[tokio::test]
 async fn test_render_requires_the_cache_workspace_r() {
     let mut fixture = Fixture::new(&[]);
@@ -548,24 +618,11 @@ async fn test_render_requires_the_cache_workspace_r() {
     save(&root.join("man").join("f.Rd"), topic("f", &["f"], "F."));
     fixture.scan();
     let job = fixture.job("wspkg", "f");
-    let r = fixture.dir.path().join("bound").join("R");
-    let other = fixture.dir.path().join("other").join("R");
 
-    let err = fixture.cache.render_async(&r, &job).await.unwrap_err();
+    let err = fixture.cache.render_async(&job).await.unwrap_err();
     assert_eq!(
         err.to_string(),
         "Can't render workspace help: the help cache has no workspace R"
-    );
-
-    let mut fixture = fixture.with_workspace_r(&r);
-    let err = fixture.cache.render_async(&other, &job).await.unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        format!(
-            "Can't render workspace help with '{other}': the help cache renders it with '{r}'",
-            other = other.display(),
-            r = r.display()
-        )
     );
     assert!(!fixture.cache.is_cached(&job));
     assert_eq!(fixture.lookup("wspkg", "f"), HelpLookup::Render(job));
@@ -772,7 +829,7 @@ async fn test_render_workspace_topic_with_macros_and_working_directory() {
 
     let job = fixture.job("wspkg", "f");
     assert_eq!(job.library_paths(), fixture.library_paths());
-    assert!(fixture.cache.render_async(&r, &job).await.unwrap());
+    assert!(fixture.cache.render_async(&job).await.unwrap());
     assert!(fixture.cache.is_cached(&job));
     assert!(staging_dirs(&fixture.dir.path().join("cache")).is_empty());
 
@@ -828,11 +885,11 @@ async fn test_render_package_named_like_result_files() {
     fixture.scan();
 
     let job = fixture.job("topic.html", "f");
-    assert!(fixture.cache.render_async(&r, &job).await.unwrap());
+    assert!(fixture.cache.render_async(&job).await.unwrap());
     assert!(fixture.html("topic.html", "f").contains("PAGE-TOPIC"));
 
     let job = fixture.job("failure.txt", "f");
-    assert!(fixture.cache.render_async(&r, &job).await.unwrap());
+    assert!(fixture.cache.render_async(&job).await.unwrap());
     assert_eq!(fixture.lookup("failure.txt", "f"), HelpLookup::Failed);
 }
 
@@ -862,7 +919,7 @@ async fn test_render_stage_matches_pkgload() {
     fixture.scan();
 
     let job = fixture.job("wspkg", "f");
-    assert!(fixture.cache.render_async(&r, &job).await.unwrap());
+    assert!(fixture.cache.render_async(&job).await.unwrap());
     let html = fixture.html("wspkg", "f");
 
     let out = fixture.dir.path().join("pkgload.html");
@@ -898,7 +955,7 @@ async fn test_render_latin1_topic_under_c_locale() {
     fixture.scan();
 
     let job = fixture.job("wspkg", "f");
-    assert!(fixture.cache.render_async(&r_c, &job).await.unwrap());
+    assert!(fixture.cache.render_async(&job).await.unwrap());
     assert!(fixture.html("wspkg", "f").contains("caf\u{e9}"));
 }
 
@@ -917,7 +974,7 @@ async fn test_render_failure_is_cached() {
     fixture.scan();
 
     let job = fixture.job("wspkg", "f");
-    assert!(fixture.cache.render_async(&r, &job).await.unwrap());
+    assert!(fixture.cache.render_async(&job).await.unwrap());
     assert!(fixture.cache.is_cached(&job));
     assert_eq!(fixture.lookup("wspkg", "f"), HelpLookup::Failed);
 
@@ -944,14 +1001,14 @@ async fn test_render_timeout_and_cancellation_are_retryable() {
             .with_workspace_r(r.clone())
             .with_timeout(Duration::from_millis(1)),
     );
-    let err = impatient.render_async(&r, &job).await.unwrap_err();
+    let err = impatient.render_async(&job).await.unwrap_err();
     assert!(err.is::<TimeoutError>());
     assert!(!impatient.is_cached(&job));
     assert!(staging_dirs(&cache_root).is_empty());
 
     let err = fixture
         .cache
-        .render_async_until_cancelled(&r, &job, std::future::ready(()))
+        .render_async_until_cancelled(&job, std::future::ready(()))
         .await
         .unwrap_err();
     assert!(err.is::<CancelledError>());
@@ -962,7 +1019,7 @@ async fn test_render_timeout_and_cancellation_are_retryable() {
     );
     assert!(staging_dirs(&cache_root).is_empty());
 
-    assert!(fixture.cache.render_async(&r, &job).await.unwrap());
+    assert!(fixture.cache.render_async(&job).await.unwrap());
     assert!(fixture.html("wspkg", "f").contains("F."));
 }
 
@@ -987,7 +1044,7 @@ async fn test_render_uses_job_snapshot_not_later_saves() {
         &description,
         "Package: wspkg\nVersion: 9.0.0\nTitle: Workspace\n",
     );
-    assert!(fixture.cache.render_async(&r, &job).await.unwrap());
+    assert!(fixture.cache.render_async(&job).await.unwrap());
 
     let html = fixture.html("wspkg", "f");
     assert!(html.contains("OLD-TOPIC"));
@@ -997,7 +1054,7 @@ async fn test_render_uses_job_snapshot_not_later_saves() {
     fixture.changed(&[rd, local, description]);
     let current = fixture.job("wspkg", "f");
     assert_ne!(current.id(), job.id());
-    assert!(fixture.cache.render_async(&r, &current).await.unwrap());
+    assert!(fixture.cache.render_async(&current).await.unwrap());
     let html = fixture.html("wspkg", "f");
     assert!(html.contains("NEW-TOPIC"));
     assert!(html.contains("NEW-MACRO"));
@@ -1021,7 +1078,7 @@ async fn test_macro_dependency_changes_during_render() {
     );
     fixture.scan();
     let job = fixture.job("wspkg", "f");
-    assert!(!fixture.cache.render_async(&r, &job).await.unwrap());
+    assert!(!fixture.cache.render_async(&job).await.unwrap());
     assert!(!fixture.cache.is_cached(&job));
 }
 
@@ -1038,7 +1095,7 @@ async fn test_render_follows_macro_dependency_installs() {
     fixture.scan();
 
     let missing = fixture.job("wspkg", "f");
-    assert!(fixture.cache.render_async(&r, &missing).await.unwrap());
+    assert!(fixture.cache.render_async(&missing).await.unwrap());
     let page = fixture.lookup("wspkg", "f");
     assert!(!matches!(page, HelpLookup::Render(_)));
     assert!(!format!("{page:?}").contains("INSTALLED-MACRO"));
@@ -1068,8 +1125,8 @@ async fn test_render_follows_macro_dependency_installs() {
     fixture.changed(&[library.join("macpkg")]);
     let rebuilt = fixture.job("wspkg", "f");
     assert_ne!(rebuilt.id(), installed.id());
-    assert!(!fixture.cache.render_async(&r, &installed).await.unwrap());
-    assert!(fixture.cache.render_async(&r, &rebuilt).await.unwrap());
+    assert!(!fixture.cache.render_async(&installed).await.unwrap());
+    assert!(fixture.cache.render_async(&rebuilt).await.unwrap());
     assert!(fixture.html("wspkg", "f").contains("REBUILT-MACRO"));
 
     std::fs::remove_dir_all(&package).unwrap();
@@ -1077,6 +1134,6 @@ async fn test_render_follows_macro_dependency_installs() {
     fixture.changed(&[package]);
     let restored = fixture.job("wspkg", "f");
     assert_eq!(restored.id(), installed.id());
-    assert!(fixture.cache.render_async(&r, &restored).await.unwrap());
+    assert!(fixture.cache.render_async(&restored).await.unwrap());
     assert!(fixture.html("wspkg", "f").contains("INSTALLED-MACRO"));
 }

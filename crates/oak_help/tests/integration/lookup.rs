@@ -12,6 +12,7 @@ use oak_db::DbInputs;
 use oak_db::File;
 use oak_db::NamespaceVisibility;
 use oak_db::OakDatabase;
+use oak_db::RBuild;
 use oak_help::HelpCache;
 use oak_help::HelpCandidate;
 use oak_help::HelpJob;
@@ -145,9 +146,11 @@ fn test_lookup_cache_miss_names_render_job() {
     }]);
 
     let target = fixture.target("library(pkg)\nf\n", "f");
-    assert_eq!(target.candidates(), [HelpCandidate::Installed(
-        fixture.installed("pkg")
-    )]);
+    let installed = fixture.installed("pkg");
+    assert!(matches!(
+        target.candidates(),
+        [HelpCandidate::Installed { package, .. }] if *package == installed
+    ));
     let job = job(fixture.cache.lookup(&fixture.db, &target, "f").unwrap());
 
     assert_eq!(job.installed().unwrap(), &fixture.installed("pkg"));
@@ -349,12 +352,32 @@ fn test_job_id_is_the_build_not_the_location() {
         .unwrap()
     };
 
-    let here = HelpJob::new(package("one", BUILT), Vec::new());
-    let there = HelpJob::new(package("two", BUILT), vec![std::env::temp_dir()]);
-    let rebuilt = HelpJob::new(package("one", "rebuilt"), Vec::new());
+    let here = HelpJob::new(package("one", BUILT), Vec::new(), None);
+    let there = HelpJob::new(package("two", BUILT), vec![std::env::temp_dir()], None);
+    let rebuilt = HelpJob::new(package("one", "rebuilt"), Vec::new(), None);
 
     assert_eq!(here.id(), there.id());
     assert_ne!(here.id(), rebuilt.id());
+}
+
+/// An installed entry is keyed by the build alone, but each R gets its own
+/// retry budget and a job for another R is another job.
+#[test]
+fn test_job_r_is_in_the_attempt_but_not_the_id() {
+    let package = InstalledPackage::new(
+        std::env::temp_dir().join("library"),
+        String::from("pkg"),
+        String::from("1.0.0"),
+        String::from(BUILT),
+    )
+    .unwrap();
+    let job = |r: &str| HelpJob::new(package.clone(), Vec::new(), Some(RBuild::new(r)));
+    let pinned = job("pinned-R");
+    let other = job("other-R");
+
+    assert_eq!(pinned.id(), other.id());
+    assert_ne!(pinned.attempt(), other.attempt());
+    assert_ne!(pinned, other);
 }
 
 #[tokio::test]
@@ -382,8 +405,12 @@ async fn test_lookup_reads_async_rendered_html_and_failed_topics() {
     let target = HelpTarget::snapshot(&fixture.db, &target);
 
     let job = job(fixture.cache.lookup(&fixture.db, &target, "plain").unwrap());
-    let job = HelpJob::new(job.installed().unwrap().clone(), vec![base_library(&r)]);
-    assert!(fixture.cache.render_async(&r, &job).await.unwrap());
+    let job = HelpJob::new(
+        job.installed().unwrap().clone(),
+        vec![base_library(&r)],
+        Some(RBuild::new(&r)),
+    );
+    assert!(fixture.cache.render_async(&job).await.unwrap());
 
     let HelpLookup::Html(html) = fixture.cache.lookup(&fixture.db, &target, "plain").unwrap()
     else {

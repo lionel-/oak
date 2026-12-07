@@ -7,9 +7,11 @@ use std::time::Duration;
 
 use aether_path::FilePath;
 use oak_db::DbInputs;
+use oak_db::Environment;
 use oak_db::OakDatabase;
 use oak_db::RBuild;
 use oak_help::HelpCache;
+use oak_help::HelpCandidate;
 use oak_help::HelpJob;
 use oak_help::InstalledPackage;
 use oak_lsp::handlers::PendingIds;
@@ -33,12 +35,13 @@ use super::Launcher;
 use super::Origin;
 use super::QueuedJob;
 use super::QueuedRender;
+use super::RequestedRender;
 use super::Running;
 use super::Timer;
 use super::Waiter;
 use super::Waiting;
-use super::job_r;
 use crate::help::hover_job;
+use crate::help::hover_render;
 use crate::tests::TestEvent;
 use crate::tests::TestHost;
 use crate::tests::position;
@@ -54,17 +57,13 @@ fn test_full_pool_admits_demand_before_prefetch() {
         path: path.clone(),
         environment: env,
         origin: Origin::Prefetch { selected: None },
-        r: PathBuf::from("R"),
     };
     let mut schedule = HelpSchedule::default();
     let running_a = job("1.0").job.id();
     let running_b = job("2.0").job.id();
     schedule.running.extend([
-        (
-            running_a.clone(),
-            Running::new(&job("1.0").job, Path::new("R")),
-        ),
-        (running_b, Running::new(&job("2.0").job, Path::new("R"))),
+        (running_a.clone(), Running::new(&job("1.0").job)),
+        (running_b, Running::new(&job("2.0").job)),
     ]);
     schedule.prefetch.push_back(job("3.0"));
 
@@ -84,9 +83,7 @@ fn test_full_pool_admits_demand_before_prefetch() {
             origins: vec![(demand, None)]
         }))
     );
-    schedule
-        .running
-        .insert(id, Running::new(&job("4.0").job, Path::new("R")));
+    schedule.running.insert(id, Running::new(&job("4.0").job));
     assert_eq!(schedule.next_job(true), None);
     assert_eq!(schedule.prefetch.len(), 1);
 }
@@ -95,27 +92,26 @@ fn test_full_pool_admits_demand_before_prefetch() {
 async fn test_finished_defers_prefetch_behind_demand_already_in_the_event_queue() {
     let dir = tempfile::tempdir().unwrap();
     let cache = Arc::new(HelpCache::open_in(dir.path().join("cache")).unwrap());
-    let renderer = HelpRenderer::new(cache, PathBuf::from("R"));
+    let renderer = HelpRenderer::new(cache);
     let (events, mut receiver) = unbounded_channel::<Event<TestHost>>();
     let admit_prefetch = || {
         events
             .send(Event::Host(TestEvent::Help(HelpEvent::AdmitPrefetch)))
             .is_ok()
     };
-    let launcher = Launcher::new(&admit_prefetch, &|_, _| false);
+    let launcher = Launcher::new(&admit_prefetch, &|_| false);
     let env = OakDatabase::new().default_environment();
     let job = |version| QueuedJob {
         job: help_job(dir.path(), version),
         path: FilePath::from_path_buf(dir.path().join("script.R")).unwrap(),
         environment: env,
         origin: Origin::Prefetch { selected: None },
-        r: PathBuf::from("R"),
     };
     let [a, b, c, d] = [job("1.0"), job("2.0"), job("3.0"), job("4.0")];
     let mut schedule = HelpSchedule::default();
     schedule.running.extend([
-        (a.job.id(), Running::new(&a.job, Path::new("R"))),
-        (b.job.id(), Running::new(&b.job, Path::new("R"))),
+        (a.job.id(), Running::new(&a.job)),
+        (b.job.id(), Running::new(&b.job)),
     ]);
     schedule.prefetch.push_back(c.clone());
     events
@@ -191,7 +187,7 @@ async fn test_refused_start_returns_waiters_without_running() {
         .environment(world.db());
 
     let cache = Arc::new(HelpCache::open_in(dir.path().join("cache")).unwrap());
-    let renderer = HelpRenderer::new(Arc::clone(&cache), PathBuf::from("R"));
+    let renderer = HelpRenderer::new(Arc::clone(&cache));
     let params: HoverParams = serde_json::from_value(position(&path, 0, 9)).unwrap();
     let job = hover_job(&cache, &params, &world).unwrap();
     let id = job.id();
@@ -211,14 +207,13 @@ async fn test_refused_start_returns_waiters_without_running() {
         path: file_path,
         environment,
         origin: Origin::Prefetch { selected: None },
-        r: PathBuf::from("R"),
     };
     assert!(schedule.queue_demand(&id, queued, Some(key)));
 
     // A stale demand also returns its waiters without running, so record the
     // attempted start to tell refusal apart from stale-job cleanup.
     let attempted = RefCell::new(Vec::new());
-    let refuse = |job: HelpJob, _r: PathBuf| {
+    let refuse = |job: HelpJob| {
         attempted.borrow_mut().push(job.id());
         false
     };
@@ -240,41 +235,45 @@ fn test_retry_is_bounded_and_requires_later_demand() {
     let job = help_job(dir.path(), "1.0");
     let id = job.id();
     let different_install = help_job(&dir.path().join("other"), "1.0");
-    let different_paths = HelpJob::new(job.installed().unwrap().clone(), vec![
-        dir.path().join("deps"),
-    ]);
+    let different_paths = HelpJob::new(
+        job.installed().unwrap().clone(),
+        vec![dir.path().join("deps")],
+        job.r().cloned(),
+    );
+    let different_r = HelpJob::new(
+        job.installed().unwrap().clone(),
+        job.library_paths().to_vec(),
+        Some(RBuild::new("other-R")),
+    );
     assert_eq!(different_install.id(), id);
     assert_eq!(different_paths.id(), id);
+    assert_eq!(different_r.id(), id);
     let mut schedule = HelpSchedule::default();
-    assert!(schedule.can_attempt(&id, &job, Path::new("R"), false));
-    schedule
-        .running
-        .insert(id.clone(), Running::new(&job, Path::new("R")));
+    assert!(schedule.can_attempt(&id, &job, false));
+    schedule.running.insert(id.clone(), Running::new(&job));
     assert!(schedule.finish(&id, false).is_empty());
-    assert!(!schedule.can_attempt(&id, &job, Path::new("R"), true));
+    assert!(!schedule.can_attempt(&id, &job, true));
 
     let allow_retry = |schedule: &mut HelpSchedule| {
         schedule
             .failures
             .get_mut(&id)
             .unwrap()
-            .get_mut(&(job.attempt(), PathBuf::from("R")))
+            .get_mut(&job.attempt())
             .unwrap()
             .retry_at = Instant::now() - Duration::from_secs(1);
     };
     allow_retry(&mut schedule);
-    assert!(!schedule.can_attempt(&id, &job, Path::new("R"), false));
-    assert!(schedule.can_attempt(&id, &job, Path::new("R"), true));
-    schedule
-        .running
-        .insert(id.clone(), Running::new(&job, Path::new("R")));
+    assert!(!schedule.can_attempt(&id, &job, false));
+    assert!(schedule.can_attempt(&id, &job, true));
+    schedule.running.insert(id.clone(), Running::new(&job));
     assert!(schedule.finish(&id, false).is_empty());
 
     allow_retry(&mut schedule);
-    assert!(!schedule.can_attempt(&id, &job, Path::new("R"), true));
-    assert!(schedule.can_attempt(&id, &different_install, Path::new("R"), true));
-    assert!(schedule.can_attempt(&id, &different_paths, Path::new("R"), true));
-    assert!(schedule.can_attempt(&id, &job, Path::new("other-R"), true));
+    assert!(!schedule.can_attempt(&id, &job, true));
+    assert!(schedule.can_attempt(&id, &different_install, true));
+    assert!(schedule.can_attempt(&id, &different_paths, true));
+    assert!(schedule.can_attempt(&id, &different_r, true));
 }
 
 /// Failures that cache nothing for a workspace topic, such as timeouts, only
@@ -287,7 +286,7 @@ fn test_uncapped_failures_stay_retryable_and_are_pruned() {
     let other = help_job(dir.path(), "2.0");
     let other_id = other.id();
     let uncapped = |job: &HelpJob| Running {
-        attempt: (job.attempt(), PathBuf::from("R")),
+        attempt: job.attempt(),
         capped: false,
     };
     let mut schedule = HelpSchedule::default();
@@ -295,15 +294,15 @@ fn test_uncapped_failures_stay_retryable_and_are_pruned() {
     for _ in 0..4 {
         schedule.running.insert(id.clone(), uncapped(&job));
         assert!(schedule.finish(&id, false).is_empty());
-        assert!(!schedule.can_attempt(&id, &job, Path::new("R"), true));
+        assert!(!schedule.can_attempt(&id, &job, true));
         schedule
             .failures
             .get_mut(&id)
             .unwrap()
-            .get_mut(&(job.attempt(), PathBuf::from("R")))
+            .get_mut(&job.attempt())
             .unwrap()
             .retry_at = Instant::now() - Duration::from_secs(1);
-        assert!(schedule.can_attempt(&id, &job, Path::new("R"), true));
+        assert!(schedule.can_attempt(&id, &job, true));
     }
 
     schedule.running.insert(other_id.clone(), uncapped(&other));
@@ -312,40 +311,158 @@ fn test_uncapped_failures_stay_retryable_and_are_pruned() {
     assert!(schedule.failures.contains_key(&other_id));
 }
 
-/// A change to the library home environment's R executable invalidates a
-/// queued job, even when the library path is unchanged.
+/// An installed job carries the R build of its package's library home
+/// environment, and a change to that build invalidates a queued job even when
+/// the library path is unchanged.
 #[test]
 fn test_installed_job_takes_its_library_homes_build() {
     let _boundary = test_boundary();
     let dir = tempfile::tempdir().unwrap();
-    let library = dir.path().join("library");
-    std::fs::create_dir_all(&library).unwrap();
-    let mut world = WorldState::new(OakDatabase::new());
-    let default = world.db().default_environment();
-    let resolve = |world: &mut WorldState, r: &str| {
-        let libraries = list_libraries(vec![library.clone()]);
-        world
+    let mut wanted = WantedWorld::new(dir.path());
+
+    wanted.resolve(None);
+    let unknown = wanted.hover_job().unwrap();
+    assert_eq!(unknown.r(), None);
+
+    wanted.resolve(Some("pinned-R"));
+    let job = wanted.hover_job().unwrap();
+    assert_eq!(job.r(), Some(&RBuild::new("pinned-R")));
+    assert_eq!(job.id(), unknown.id());
+    let db = wanted.world.db();
+    let candidate = HelpCandidate::for_job(db, wanted.environment, &job).unwrap();
+    assert_eq!(candidate.r_build(db), Some(RBuild::new("pinned-R")));
+
+    let path = FilePath::from_path_buf(wanted.path.clone()).unwrap();
+    let queued = QueuedJob::prefetch(job.clone(), &wanted.world, path, wanted.environment);
+    assert!(queued.is_current(&wanted.world, &wanted.cache));
+    wanted.resolve(Some("other-R"));
+    assert!(!queued.is_current(&wanted.world, &wanted.cache));
+    let rebuilt = wanted.hover_job().unwrap();
+    assert_eq!(rebuilt.r(), Some(&RBuild::new("other-R")));
+    assert_ne!(rebuilt, job);
+}
+
+/// A demand without a waiter, as signature help posts, isn't started once the
+/// home environment's build changes, because its lookup reads the new build.
+#[tokio::test]
+async fn test_waiterless_demand_is_dropped_when_the_home_build_changes() {
+    let _boundary = test_boundary();
+    let dir = tempfile::tempdir().unwrap();
+    let mut wanted = WantedWorld::new(dir.path());
+    wanted.resolve(Some("pinned-R"));
+    let old = QueuedJob::requested(wanted.hover_render().unwrap());
+    let id = old.job.id();
+    let mut schedule = HelpSchedule::default();
+    assert!(schedule.queue_demand(&id, old, None));
+
+    wanted.resolve(Some("other-R"));
+    let started = RefCell::new(Vec::new());
+    let start = |job: HelpJob| {
+        started.borrow_mut().push(job.r().cloned());
+        true
+    };
+    let launcher = Launcher::new(&|| false, &start);
+    let renderer = HelpRenderer::new(Arc::clone(&wanted.cache));
+    assert!(
+        schedule
+            .start(&renderer, &launcher, &wanted.world, false)
+            .is_empty()
+    );
+    assert_eq!(started.into_inner(), Vec::<Option<RBuild>>::new());
+    assert!(schedule.running.is_empty());
+    assert!(schedule.demand.is_empty());
+}
+
+/// A stale waiterless demand queued first doesn't win over a fresh hover for
+/// the same build and paths: the render starts with the new R.
+#[tokio::test]
+async fn test_fresh_hover_after_stale_demand_starts_with_the_new_build() {
+    let _boundary = test_boundary();
+    let dir = tempfile::tempdir().unwrap();
+    let mut wanted = WantedWorld::new(dir.path());
+    wanted.resolve(Some("pinned-R"));
+    let old = QueuedJob::requested(wanted.hover_render().unwrap());
+    let id = old.job.id();
+    let mut schedule = HelpSchedule::default();
+    assert!(schedule.queue_demand(&id, old, None));
+
+    wanted.resolve(Some("other-R"));
+    let fresh = QueuedJob::requested(wanted.hover_render().unwrap());
+    assert_eq!(fresh.job.id(), id);
+    let reply = PendingIds::for_testing().next_id();
+    let key = reply.key();
+    schedule.waiting.insert(key, Waiting {
+        job: id.clone(),
+        waiter: Waiter::Hover(reply, wanted.params.clone()),
+        deadline: Instant::now() + Duration::from_secs(60),
+        #[expect(clippy::disallowed_methods, reason = "An empty task can't panic")]
+        _timer: Timer(tokio::spawn(async {})),
+    });
+    assert!(schedule.queue_demand(&id, fresh, Some(key)));
+    assert_eq!(schedule.demand.len(), 1);
+
+    let started = RefCell::new(Vec::new());
+    let start = |job: HelpJob| {
+        started.borrow_mut().push(job.r().cloned());
+        true
+    };
+    let launcher = Launcher::new(&|| false, &start);
+    let renderer = HelpRenderer::new(Arc::clone(&wanted.cache));
+    assert!(
+        schedule
+            .start(&renderer, &launcher, &wanted.world, false)
+            .is_empty()
+    );
+    assert_eq!(started.into_inner(), vec![Some(RBuild::new("other-R"))]);
+    assert!(schedule.running.contains_key(&id));
+}
+
+/// A world whose default environment lists the `wanted` library, with
+/// `wanted.R` open on a hover target in it.
+struct WantedWorld {
+    world: WorldState,
+    environment: Environment,
+    library: PathBuf,
+    path: PathBuf,
+    params: HoverParams,
+    cache: Arc<HelpCache>,
+}
+
+impl WantedWorld {
+    fn new(dir: &Path) -> Self {
+        let library = write_wanted_library(dir);
+        let mut world = WorldState::new(OakDatabase::new());
+        let environment = world.db().default_environment();
+        let path = dir.join("wanted.R");
+        let uri = Url::from_file_path(&path).unwrap();
+        insert_file(&mut world, uri.as_str(), "wanted::topic()\n");
+        let params = serde_json::from_value(position(&path, 0, 9)).unwrap();
+        let cache = Arc::new(HelpCache::open_in(dir.join("cache")).unwrap());
+        Self {
+            world,
+            environment,
+            library,
+            path,
+            params,
+            cache,
+        }
+    }
+
+    /// Resolve the default environment to the library, recording `r` as its build.
+    fn resolve(&mut self, r: Option<&str>) {
+        let libraries = list_libraries(vec![self.library.clone()]);
+        self.world
             .db_mut()
-            .resolve_environment(default, libraries, Some(RBuild::new(r)));
-    };
-    resolve(&mut world, "pinned-R");
+            .resolve_environment(self.environment, libraries, r.map(RBuild::new));
+    }
 
-    let job = help_job(&library, "1.0");
-    let host_r = Path::new("host-R");
-    assert_eq!(job_r(world.db(), &job, host_r), PathBuf::from("pinned-R"));
-    let elsewhere = help_job(&dir.path().join("elsewhere"), "1.0");
-    assert_eq!(job_r(world.db(), &elsewhere, host_r), host_r);
+    fn hover_job(&self) -> Option<HelpJob> {
+        hover_job(&self.cache, &self.params, &self.world)
+    }
 
-    let queued = QueuedJob {
-        job,
-        path: FilePath::from_path_buf(dir.path().join("script.R")).unwrap(),
-        environment: default,
-        origin: Origin::Prefetch { selected: None },
-        r: PathBuf::from("pinned-R"),
-    };
-    assert!(queued.has_current_r(&world, host_r));
-    resolve(&mut world, "other-R");
-    assert!(!queued.has_current_r(&world, host_r));
+    fn hover_render(&self) -> Option<RequestedRender> {
+        hover_render(&self.cache, &self.params, &self.world)
+    }
 }
 
 fn help_job(library: &Path, version: &str) -> HelpJob {
@@ -356,5 +473,5 @@ fn help_job(library: &Path, version: &str) -> HelpJob {
         String::from("R 4.5.0"),
     )
     .unwrap();
-    HelpJob::new(package, vec![library.to_owned()])
+    HelpJob::new(package, vec![library.to_owned()], Some(RBuild::new("R")))
 }

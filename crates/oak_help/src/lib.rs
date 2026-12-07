@@ -8,8 +8,11 @@
 //! the environment's library paths.
 //! [`HelpCache`] renders topics to HTML in separate R processes. Installed
 //! topics are stored in an [`oak_cache::Cache`] under `help/v2/` in the shared
-//! cache directory and can be read without R. Workspace topics are rendered
-//! one topic per render from their saved Rd files by the R executable given to
+//! cache directory and can be read without R. An installed render uses the R
+//! build its [`HelpJob`] carries, the build of the package's library home
+//! environment, or the workspace R below when that build is unknown. Workspace
+//! topics are rendered one topic per render from their
+//! saved Rd files by the R executable given to
 //! [`HelpCache::with_workspace_r()`], and kept in a bounded, process-local
 //! cache keyed by the saved inputs (see [`WorkspacePackage`]).
 //!
@@ -39,9 +42,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aether_r_process::CancelledError;
+use anyhow::anyhow;
 use oak_cache::Cache;
 use oak_cache::cache_dir;
 use oak_cache::short_hash;
+use oak_db::RBuild;
 use stdext::panic::spawn_blocking;
 use tokio::time::sleep;
 
@@ -70,10 +75,12 @@ const PUBLICATION_RETRY: Duration = Duration::from_millis(50);
 
 /// Renders and caches help for installed and workspace packages.
 ///
-/// Reading needs no R. [`HelpCache::insert()`] and
-/// [`HelpCache::render_async()`] take the R executable that renders. Workspace
-/// pages depend on the R that renders them, so a cache renders and serves them
-/// only for its [`HelpCache::with_workspace_r()`] executable.
+/// Reading needs no R. [`HelpCache::insert()`] takes the R executable that
+/// renders. [`HelpCache::render_async()`] renders an installed job with the R
+/// build the job carries, or else with the cache's
+/// [`HelpCache::with_workspace_r()`] executable. Workspace pages depend on the
+/// R that renders them, so a cache renders and serves them only for its
+/// workspace R.
 #[derive(Debug)]
 pub struct HelpCache {
     timeout: Duration,
@@ -100,10 +107,10 @@ impl HelpCache {
     }
 
     /// Render workspace topics with `r`, the only R executable this cache
-    /// renders and serves workspace pages for. Workspace jobs given to
-    /// [`Self::render_async()`] with another R, or before this is set, fail
-    /// and cache nothing. Use another cache for another R. Clears any
-    /// workspace pages already cached.
+    /// renders and serves workspace pages for. Installed jobs without an R
+    /// build also render with `r`. Jobs given to [`Self::render_async()`]
+    /// that need this R before it is set fail and cache nothing. Use another
+    /// cache for another R. Clears any workspace pages already cached.
     pub fn with_workspace_r(mut self, r: PathBuf) -> Self {
         self.workspace_r = Some(r);
         self.workspace = WorkspacePages::default();
@@ -207,8 +214,11 @@ impl HelpCache {
     /// R runs in private staging without the entry lock.
     ///
     /// An installed job reports whether its build has an entry, as
-    /// [`HelpCache::get()`] reads it. If another writer publishes first, this
-    /// job keeps that entry and discards its own staging.
+    /// [`HelpCache::get()`] reads it. An existing entry returns `Ok(true)`
+    /// without starting R. Otherwise the job renders with its
+    /// [`HelpJob::r()`] build, or with the cache's [`Self::with_workspace_r()`]
+    /// executable when it has none, and fails when neither exists. If another writer publishes first,
+    /// this job keeps that entry and discards its own staging.
     ///
     /// A workspace job stages the job's own topic, `DESCRIPTION` and local
     /// macro bytes in their package-relative layout and renders the topic with
@@ -216,13 +226,13 @@ impl HelpCache {
     /// failure reported by R, such as an Rd error, is cached under the job's
     /// key and reported as `Ok(true)`. Timeouts, cancellations and R failures
     /// that leave no result are errors and cache nothing, so a later attempt
-    /// can retry. `r` must be the cache's [`Self::with_workspace_r()`]
-    /// executable.
+    /// can retry. It renders with the cache's [`Self::with_workspace_r()`]
+    /// executable and fails when the cache has none.
     ///
     /// This can wait indefinitely for the entry lock. Use
     /// [`Self::render_async_until_cancelled()`] for jobs that must stop on shutdown.
-    pub async fn render_async(self: &Arc<Self>, r: &Path, job: &HelpJob) -> anyhow::Result<bool> {
-        self.render_async_until_cancelled(r, job, std::future::pending())
+    pub async fn render_async(self: &Arc<Self>, job: &HelpJob) -> anyhow::Result<bool> {
+        self.render_async_until_cancelled(job, std::future::pending())
             .await
     }
 
@@ -232,16 +242,16 @@ impl HelpCache {
     /// finishes normally.
     pub async fn render_async_until_cancelled(
         self: &Arc<Self>,
-        r: &Path,
         job: &HelpJob,
         cancelled: impl Future<Output = ()>,
     ) -> anyhow::Result<bool> {
-        let (package, library_paths) = match job.job() {
+        let (package, library_paths, r) = match job.job() {
             Job::Installed {
                 package,
                 library_paths,
-            } => (package.clone(), library_paths.clone()),
-            Job::Workspace(job) => return self.render_workspace(r, job, cancelled).await,
+                r,
+            } => (package.clone(), library_paths.clone(), r),
+            Job::Workspace(job) => return self.render_workspace(job, cancelled).await,
         };
         let cache = Arc::clone(self);
         let prepared = spawn_blocking(move || {
@@ -260,6 +270,16 @@ impl HelpCache {
         let (cache, package, index, mut staging) = match prepared {
             ControlFlow::Continue(prepared) => prepared,
             ControlFlow::Break(available) => return Ok(available),
+        };
+        let Some(r) = r
+            .as_ref()
+            .map(RBuild::executable)
+            .or(cache.workspace_r.as_deref())
+        else {
+            return Err(anyhow!(
+                "Can't render help for '{name}': the job has no R build and the help cache has no workspace R",
+                name = package.name()
+            ));
         };
 
         let mut cancelled = pin!(cancelled);
@@ -431,8 +451,8 @@ mod tests {
             err.to_string(),
             "Malformed help manifest line: \"malformed\""
         );
-        let job = HelpJob::new(package, Vec::new());
-        let err = cache.render_async(&r, &job).await.unwrap_err();
+        let job = HelpJob::new(package, Vec::new(), None);
+        let err = cache.render_async(&job).await.unwrap_err();
         assert_eq!(
             err.to_string(),
             "Malformed help manifest line: \"malformed\""

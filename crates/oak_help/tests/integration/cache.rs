@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aether_r_process::TimeoutError;
+use oak_db::RBuild;
 use oak_help::AliasIndex;
 use oak_help::HelpCache;
 use oak_help::HelpJob;
@@ -44,10 +45,15 @@ async fn test_render_base_async_covers_every_alias_stem() {
 
     let library = base_library(&r);
     let base = installed_package(&library.join("base"));
-    let job = HelpJob::new(base.clone(), vec![library]);
+    let job = HelpJob::new(base.clone(), vec![library], Some(RBuild::new(r)));
+    let without_r = HelpJob::new(
+        base.clone(),
+        job.library_paths().to_vec(),
+        Some(RBuild::new(no_r())),
+    );
 
-    assert!(cache.render_async(&r, &job).await.unwrap());
-    assert!(cache.render_async(&no_r(), &job).await.unwrap());
+    assert!(cache.render_async(&job).await.unwrap());
+    assert!(cache.render_async(&without_r).await.unwrap());
     assert!(staging_dirs(root.path()).is_empty());
 
     let help = cache.get(&base).unwrap();
@@ -172,8 +178,6 @@ async fn test_description_changed_during_async_render_leaves_no_entry() {
     let cache = Arc::new(HelpCache::open_in(root.path().to_path_buf()).unwrap());
 
     let package = install_fixture(&r, library.path());
-    let job = HelpJob::new(package.clone(), vec![base_library(&r)]);
-
     // R produces its output, then a reinstall changes `Built` before the driver
     // publishes it
     let description = package.dir().join("DESCRIPTION");
@@ -182,8 +186,13 @@ async fn test_description_changed_during_async_render_leaves_no_entry() {
     let rebuilt = format!("{} rebuilt", package.built());
     std::fs::write(&reinstalled, contents.replace(package.built(), &rebuilt)).unwrap();
     let wrapper = r_then_copying(&r, bin.path(), &reinstalled, &description);
+    let job = HelpJob::new(
+        package.clone(),
+        vec![base_library(&r)],
+        Some(RBuild::new(wrapper)),
+    );
 
-    assert!(!cache.render_async(&wrapper, &job).await.unwrap());
+    assert!(!cache.render_async(&job).await.unwrap());
     assert!(cache.get(&package).is_none());
     assert!(staging_dirs(root.path()).is_empty());
 }
@@ -418,7 +427,7 @@ async fn test_render_async_timeout_leaves_no_entry() {
     let root = TempDir::new().unwrap();
     let library = base_library(&r);
     let package = installed_package(&library.join("base"));
-    let job = HelpJob::new(package.clone(), vec![library]);
+    let job = HelpJob::new(package.clone(), vec![library], Some(RBuild::new(r)));
 
     let cache = Arc::new(
         HelpCache::open_in(root.path().to_path_buf())
@@ -426,7 +435,7 @@ async fn test_render_async_timeout_leaves_no_entry() {
             .with_timeout(Duration::from_millis(1)),
     );
 
-    let err = cache.render_async(&r, &job).await.unwrap_err();
+    let err = cache.render_async(&job).await.unwrap_err();
     assert_eq!(
         err.downcast_ref::<TimeoutError>().unwrap().timeout,
         Duration::from_millis(1)
