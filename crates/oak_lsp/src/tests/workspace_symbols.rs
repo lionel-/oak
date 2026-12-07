@@ -1,10 +1,13 @@
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use aether_path::FilePath;
 use assert_matches::assert_matches;
 use oak_db::OakDatabase;
 use oak_scan::DbScan;
+use oak_scan::ScanScheduler;
 use serde_json::json;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -47,7 +50,9 @@ use crate::main_loop::init_aux_for_test;
 use crate::main_loop::Event;
 use crate::main_loop::GlobalState;
 use crate::main_loop::LspState;
+use crate::state::Workspace;
 use crate::state::WorldState;
+use crate::tests::fixtures;
 use crate::tests::utils::default_package;
 use crate::workspace_symbols::workspace_symbols;
 
@@ -386,4 +391,56 @@ async fn test_non_syntactic_names_display_backticked() {
     // Display backticks are not part of the name matched by the query.
     assert_eq!(search(session.state.world(), "my fun"), vec![my_fun]);
     assert_eq!(search(session.state.world(), "`"), vec![]);
+}
+
+/// Pins the symbol count of the pinned dplyr corpus, per top-level folder,
+/// so that a change in what the scan or the search includes points at the
+/// folders it affects. The `workspace_symbols` bench asserts the total.
+#[test]
+fn test_workspace_symbol_counts_on_dplyr() {
+    let Some(dplyr) = fixtures::dplyr_for_test() else {
+        return;
+    };
+
+    let mut db = OakDatabase::new();
+    let mut scheduler = ScanScheduler::new();
+    for request in scheduler.set_workspace_paths(&mut db, std::slice::from_ref(&dplyr)) {
+        let completed = request.run();
+        scheduler.apply_scan_completed(&mut db, completed);
+    }
+    let mut world = WorldState::new(db);
+    let Some(folder) =
+        FilePath::from_path_buf(dplyr.clone()).and_then(|path| path.as_file().cloned())
+    else {
+        panic!("The dplyr checkout is not under an absolute path");
+    };
+    world.workspace = Workspace {
+        folders: vec![folder],
+    };
+
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for symbol in search(&world, "") {
+        let path = symbol.location.uri.to_file_path().unwrap();
+        let Ok(relative) = path.strip_prefix(&dplyr) else {
+            panic!("Symbol outside the corpus: {}", path.display());
+        };
+        let folder = relative.components().next().unwrap();
+        *counts
+            .entry(folder.as_os_str().to_string_lossy().into_owned())
+            .or_default() += 1;
+    }
+
+    // Each `archive/<version>/` holds an old project snapshot with its own
+    // `.Rprofile` and a `packrat/init.R`.
+    assert_eq!(
+        counts,
+        BTreeMap::from([
+            ("R".to_string(), 874),
+            ("archive".to_string(), 240),
+            ("data-raw".to_string(), 25),
+            ("inst".to_string(), 10),
+            ("revdep".to_string(), 33),
+            ("tests".to_string(), 696),
+        ])
+    );
 }

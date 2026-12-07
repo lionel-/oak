@@ -31,6 +31,22 @@ pub fn dplyr_path(fixtures_dir: &Path) -> PathBuf {
     fixtures_dir.join(format!("dplyr-{DPLYR_TAG}"))
 }
 
+/// [dplyr()] for tests over the corpus. Panics on CI (`CI` set) when the
+/// checkout can't be had, and returns `None` elsewhere so that a first run
+/// offline skips these tests instead of failing.
+pub fn dplyr_for_test() -> Option<PathBuf> {
+    match dplyr() {
+        Ok(dplyr) => Some(dplyr),
+        Err(err) if std::env::var_os("CI").is_some() => {
+            panic!("Can't get the dplyr corpus: {err:?}")
+        },
+        Err(err) => {
+            eprintln!("Skipping: can't get the dplyr corpus: {err:?}");
+            None
+        },
+    }
+}
+
 /// The dplyr checkout, cloned on first use. Uses the network only when the
 /// checkout is missing.
 pub fn dplyr() -> anyhow::Result<PathBuf> {

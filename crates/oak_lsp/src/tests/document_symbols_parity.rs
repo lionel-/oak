@@ -529,19 +529,10 @@ fn test_document_symbols_assign_resolved_name() {
     ]);
 }
 
-/// Clones the corpus on first use. Without it, the test fails on CI and is
-/// skipped elsewhere, so that a first run offline doesn't fail.
 #[test]
 fn test_document_symbols_match_legacy_on_dplyr() {
-    let dplyr = match fixtures::dplyr() {
-        Ok(dplyr) => dplyr,
-        Err(err) if std::env::var_os("CI").is_some() => {
-            panic!("Can't get the dplyr corpus: {err:?}")
-        },
-        Err(err) => {
-            eprintln!("Skipping: can't get the dplyr corpus: {err:?}");
-            return;
-        },
+    let Some(dplyr) = fixtures::dplyr_for_test() else {
+        return;
     };
 
     let mut paths: Vec<_> = WalkDir::new(&dplyr)
