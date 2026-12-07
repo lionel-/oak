@@ -1,6 +1,5 @@
 use oak_completion::CompletionData;
-use oak_completion::ResolveTarget;
-use oak_completion::resolve_target;
+use oak_completion::ResolveRequest;
 use oak_ide::DocumentingPackage;
 use tower_lsp_server::ls_types::CompletionItemKind;
 use tower_lsp_server::ls_types::CompletionItemLabelDetails;
@@ -15,6 +14,7 @@ use crate::support::complete;
 use crate::support::documenting_packages;
 use crate::support::item;
 use crate::support::labels;
+use crate::support::resolve_request;
 
 /// The labels of the answer that aren't keywords or keyword snippets.
 fn names(code: &str) -> Vec<String> {
@@ -116,7 +116,7 @@ fn test_local_variable_item() {
             value: "Defined in this document on line 1.".to_string(),
         }))
     );
-    assert_eq!(resolve_target(x).unwrap(), None);
+    assert_eq!(resolve_request(x), None);
 
     let answer = complete("`a b` <- 1\n<|>");
     assert_eq!(item(&answer, "a b").insert_text.as_deref(), Some("`a b`"));
@@ -136,7 +136,7 @@ fn test_local_function_item() {
     );
 
     // Script functions have definition-site documentation, not package help to resolve.
-    assert_eq!(resolve_target(f).unwrap(), None);
+    assert_eq!(resolve_request(f), None);
 
     let answer = complete("f <- function(a, b = 2) 1\ndebug(f<|>)");
     let f = item(&answer, "f");
@@ -185,8 +185,8 @@ fn test_attached_package_names() {
         })
     );
     assert_eq!(
-        resolve_target(function).unwrap(),
-        Some(ResolveTarget::Function {
+        resolve_request(function),
+        Some(ResolveRequest::Function {
             name: "pkg_fun".to_string()
         })
     );
@@ -196,8 +196,8 @@ fn test_attached_package_names() {
     let object = item(&answer, "pkg_data");
     assert_eq!(object.kind, Some(CompletionItemKind::STRUCT));
     assert_eq!(
-        resolve_target(object).unwrap(),
-        Some(ResolveTarget::Topic {
+        resolve_request(object),
+        Some(ResolveRequest::Topic {
             name: "pkg_data".to_string()
         })
     );

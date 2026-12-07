@@ -2,9 +2,10 @@
 //! Each test keeps the name of the Ark test it ports.
 //!
 //! Ark merges static items and session replies by source order. These tests
-//! simulate a session host adding [Candidates] with [Source::Host]. Search
-//! path candidates use [Reach::Visible] and [Origin::Package], and collisions
-//! keep the most relevant candidate.
+//! build [Candidates] with [`Candidates::push_host()`], each named after the
+//! source it stands for, since ranking reads only the relevance. Search path
+//! candidates use [Reach::Visible] and [Origin::Package], and collisions keep
+//! the most relevant candidate.
 
 use oak_completion::ArgumentsStatus;
 use oak_completion::Candidates;
@@ -16,7 +17,6 @@ use oak_completion::Origin;
 use oak_completion::Reach;
 use oak_completion::Reference;
 use oak_completion::Relevance;
-use oak_completion::Source;
 use tower_lsp_server::ls_types::CompletionItem;
 use tower_lsp_server::ls_types::CompletionItemKind;
 
@@ -47,8 +47,6 @@ fn relevance(reach: Reach, origin: Origin) -> Relevance {
         origin,
     }
 }
-
-const SEARCH_PATH: Source = Source::Host("search_path");
 
 fn search_path_relevance() -> Relevance {
     relevance(Reach::Visible, Origin::Package)
@@ -115,20 +113,23 @@ fn test_get_completions_on_empty_line_in_non_empty_document() {
 #[test]
 fn test_session_search_path_item_is_replaced_by_document_variable() {
     let mut candidates = Candidates::default();
-    candidates.push(
-        Source::Names,
+    candidates.push_host(
+        "document",
         document_relevance(),
         item("outPath", CompletionItemKind::VARIABLE, "document"),
+        None,
     );
-    candidates.push(
-        SEARCH_PATH,
+    candidates.push_host(
+        "search_path",
         search_path_relevance(),
         item("outPath", CompletionItemKind::STRUCT, "search path"),
+        None,
     );
-    candidates.push(
-        SEARCH_PATH,
+    candidates.push_host(
+        "search_path",
         search_path_relevance(),
         item("outer", CompletionItemKind::FUNCTION, "search path"),
+        None,
     );
 
     let answer = CompletionAnswer::new(candidates);
@@ -142,15 +143,17 @@ fn test_session_search_path_item_is_replaced_by_document_variable() {
 #[test]
 fn test_search_path_function_wins_over_workspace_function() {
     let mut candidates = Candidates::default();
-    candidates.push(
-        Source::Workspace,
+    candidates.push_host(
+        "workspace",
         workspace_relevance(),
         item("ark_fn", CompletionItemKind::FUNCTION, "workspace"),
+        None,
     );
-    candidates.push(
-        SEARCH_PATH,
+    candidates.push_host(
+        "search_path",
         search_path_relevance(),
         item("ark_fn", CompletionItemKind::FUNCTION, "search path"),
+        None,
     );
 
     let answer = CompletionAnswer::new(candidates);
@@ -165,15 +168,17 @@ fn test_search_path_function_wins_over_workspace_function() {
 #[test]
 fn test_object_without_variable_collision_keeps_own_sort_bin() {
     let mut candidates = Candidates::default();
-    candidates.push(
-        SEARCH_PATH,
+    candidates.push_host(
+        "search_path",
         search_path_relevance(),
         item("outPath", CompletionItemKind::STRUCT, "search path"),
+        None,
     );
-    candidates.push(
-        Source::Workspace,
+    candidates.push_host(
+        "workspace",
         workspace_relevance(),
         item("outPath", CompletionItemKind::VALUE, "workspace"),
+        None,
     );
 
     let answer = CompletionAnswer::new(candidates);

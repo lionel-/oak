@@ -190,8 +190,8 @@ pub struct LspSession<H: Handlers = TestHandlers> {
     /// The connection's stop signal, set by [`LspSession::shutdown()`].
     stop: watch::Sender<bool>,
 
-    /// Tasks admitted through `EventContext::try_spawn()`, as `serve()` owns
-    /// them for a real connection.
+    /// Owned here so [`Self::shutdown()`] can await connection tasks, as
+    /// `serve()` does for a real transport.
     tasks: Arc<ConnectionTasks>,
 
     auxiliary_rx: TokioUnboundedReceiver<AuxiliaryEvent>,
@@ -467,18 +467,52 @@ impl<H: Handlers> LspSession<H> {
         }
     }
 
+    /// Like [`Self::settle()`], but set aside the events that `hold` selects
+    /// and return them unhandled, in queue order. A test can then reorder
+    /// them against other events with [`Self::enqueue()`].
+    pub async fn settle_holding(&mut self, hold: impl Fn(&Event<H>) -> bool) -> Vec<Event<H>> {
+        let mut held = Vec::new();
+        while let Some(event) = self.next_event().await {
+            if hold(&event) {
+                held.push(event);
+            } else {
+                self.handle_once(event).await;
+            }
+        }
+        held
+    }
+
+    /// Wait for the next event to reach the main loop's queue and return it
+    /// unhandled. Unlike [`Self::settle()`], this doesn't return once the loop
+    /// is settled, so it can wait for an event that a connection task posts
+    /// later. Callers must bound the wait with a timeout.
+    pub async fn next_posted_event(&mut self) -> Event<H> {
+        loop {
+            self.check_background_failures();
+            let wakeup = tokio::select! {
+                event = self.state.next_event() => Wakeup::Event(event),
+                Some(event) = self.auxiliary_rx.recv() => Wakeup::Auxiliary(event),
+            };
+            match wakeup {
+                Wakeup::Event(event) => return event,
+                Wakeup::Auxiliary(event) => self.record_auxiliary(event),
+                Wakeup::Tick => {},
+            }
+        }
+    }
+
     /// Report whether the loop has no scheduler, analysis, or queued work
     /// left, so a caller can assert an idle starting point before measuring.
     ///
     /// Running connection tasks don't count, so a test can inspect settled
-    /// state while a task it gated is still running.
+    /// state while a task waits for the test to release it.
     pub fn is_settled(&self) -> bool {
         self.state.is_settled()
     }
 
     /// Set the connection's stop signal and await every connection task, as
-    /// `serve()` does when a connection ends. Tasks that post events after
-    /// the stop signal leave them queued, unhandled.
+    /// `serve()` does when a connection ends. This does not handle any events
+    /// the tasks post during shutdown.
     ///
     /// A test that admits connection tasks calls this before releasing
     /// resources the tasks use, such as a temporary directory.

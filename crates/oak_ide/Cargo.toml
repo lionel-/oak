@@ -23,6 +23,7 @@ log.workspace = true
 oak_core.workspace = true
 oak_db.workspace = true
 oak_semantic.workspace = true
+serde.workspace = true
 url.workspace = true
 
 [dev-dependencies]

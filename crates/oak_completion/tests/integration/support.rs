@@ -9,16 +9,21 @@ use aether_path::FilePath;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_completion::ArgumentsStatus;
+use oak_completion::Candidate;
 use oak_completion::Candidates;
 use oak_completion::CompletionAnswer;
 use oak_completion::CompletionContext;
+use oak_completion::CompletionData;
 use oak_completion::CompletionOptions;
 use oak_completion::ContextKind;
 use oak_completion::CursorFacts;
+use oak_completion::EnclosingCall;
 use oak_completion::GeneralContext;
+use oak_completion::ItemBuilder;
 use oak_completion::NameUsage;
 use oak_completion::PipeSite;
 use oak_completion::Reference;
+use oak_completion::ResolveRequest;
 use oak_completion::SubsetSite;
 use oak_completion::TypedText;
 use oak_completion::candidates;
@@ -30,6 +35,7 @@ use oak_db::OakDatabase;
 use oak_db::Package;
 use oak_ide::CallArgument;
 use oak_ide::CallSite;
+use oak_ide::CalleeTopic;
 use oak_ide::DocumentingPackage;
 use oak_scan::DbScan;
 use oak_scan::ScanScheduler;
@@ -72,6 +78,12 @@ pub fn item<'a>(answer: &'a CompletionAnswer, label: &str) -> &'a CompletionItem
     }
 }
 
+/// The resolve request decoded from `item`'s [`CompletionData`].
+pub fn resolve_request(item: &CompletionItem) -> Option<ResolveRequest> {
+    let data: CompletionData = serde_json::from_value(item.data.clone().unwrap()).unwrap();
+    data.resolve_request(&item.label)
+}
+
 /// The packages of the documentation target carried by the first item
 /// labelled `label`, or `None` when it has no target.
 pub fn documenting_packages(
@@ -85,7 +97,7 @@ pub fn documenting_packages(
     match found {
         Some(documented) => documented
             .documentation
-            .as_ref()
+            .package()
             .map(|documentation| documentation.target.packages().to_vec()),
         None => panic!("no item {label:?} in {:?}", labels(answer)),
     }
@@ -223,6 +235,31 @@ impl Fixture {
             panic!("nothing to complete in {code:?}");
         };
         candidates(&self.db, file, &context, &options())
+    }
+
+    /// The call enclosing the cursor of `code`, opened as `project/{name}`.
+    pub fn enclosing_call(&mut self, name: &str, code: &str) -> Option<EnclosingCall> {
+        self.candidates(name, code).call().cloned()
+    }
+
+    /// The candidates [`Candidates::supply_formals()`] adds for `formals` at
+    /// the cursor of `code`, opened as `project/{name}`.
+    pub fn supplied_formals(&mut self, name: &str, code: &str, formals: &[&str]) -> Vec<Candidate> {
+        let (text, offset) = split_cursor(code);
+        let file = self.open(name, &text);
+        let Some(context) = recognize(&self.db, file, offset, None) else {
+            panic!("nothing to complete in {code:?}");
+        };
+        let mut out = candidates(&self.db, file, &context, &options());
+        let items = ItemBuilder::new(
+            &context.cursor,
+            file.line_index(&self.db),
+            PositionEncoding::Utf8,
+        );
+        let formals: Vec<String> = formals.iter().map(|name| name.to_string()).collect();
+        let before = out.candidates().len();
+        out.supply_formals(&items, &formals);
+        out.candidates()[before..].to_vec()
     }
 
     /// Opens `code` as the editor file at `path`, which may be a virtual
@@ -406,4 +443,12 @@ pub fn argument(name: Option<&str>, value: Option<&str>, start: u32, end: u32) -
         value: value.map(str::to_string),
         range: range(start, end),
     }
+}
+
+/// The topic [`oak_ide::call_site()`] parses from a bare callee `name`.
+pub fn bare_topic(name: &str) -> Option<CalleeTopic> {
+    Some(CalleeTopic {
+        name: name.to_string(),
+        written_package: None,
+    })
 }

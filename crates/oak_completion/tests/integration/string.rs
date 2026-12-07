@@ -7,6 +7,7 @@ use oak_ide::ArgumentPosition;
 use oak_ide::CallSite;
 
 use crate::support::argument;
+use crate::support::bare_topic;
 use crate::support::context;
 use crate::support::context_at;
 use crate::support::context_triggered_at;
@@ -149,6 +150,7 @@ fn test_string_in_call_records_the_call() {
                 call: Some(CallSite {
                     callee: String::from("Sys.getenv"),
                     callee_range: range(0, 10),
+                    topic: bare_topic("Sys.getenv"),
                     arguments: vec![argument(None, Some("\"\""), 11, 13)],
                     active: 0,
                     position: ArgumentPosition::Value,
@@ -167,6 +169,7 @@ fn test_string_in_call_records_the_call() {
                 call: Some(CallSite {
                     callee: String::from("Sys.getenv"),
                     callee_range: range(0, 10),
+                    topic: bare_topic("Sys.getenv"),
                     arguments: vec![argument(None, Some("\""), 11, 12)],
                     active: 0,
                     position: ArgumentPosition::Value,
@@ -251,6 +254,7 @@ fn test_string_in_other_call_inside_subset_is_not_a_name() {
                 call: Some(CallSite {
                     callee: String::from("match"),
                     callee_range: range(2, 7),
+                    topic: bare_topic("match"),
                     arguments: vec![
                         argument(None, Some("y"), 8, 9),
                         argument(None, Some("\"\""), 11, 13),

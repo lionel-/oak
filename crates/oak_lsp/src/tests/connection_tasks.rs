@@ -1,6 +1,5 @@
-//! Tests for tasks scoped to a connection: admission through
-//! `EventContext::try_spawn()`, and the drain that `serve()` and
-//! `LspSession::shutdown()` run when a connection ends.
+//! Test connection-task admission through `EventContext::try_spawn()` and
+//! waiting for tasks in `serve()` and `LspSession::shutdown()`.
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -23,7 +22,6 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 use tower_lsp_server::ls_types::ServerInfo;
 
-use super::transport::WireClient;
 use crate::backend::serve;
 use crate::backend::LspResult;
 use crate::connection::ConnectionTasks;
@@ -37,8 +35,10 @@ use crate::harness::TestHandlers;
 use crate::main_loop::Event;
 use crate::panic;
 use crate::panic::PanicPayload;
+use crate::tests::utils::WireClient;
 
-/// Bounds every wait so a lost wakeup fails rather than hanging.
+/// Bounds asynchronous waits and channel receives so a lost wakeup fails
+/// rather than hangs.
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a future must stay pending to count as waiting on a gated task.
@@ -105,7 +105,8 @@ async fn test_spawn_racing_close_is_drained_or_refused() {
 }
 
 /// After `shutdown` and before `exit`, the transport is still open but the
-/// connection is stopping, so admission is refused.
+/// connection is stopping, so admission is refused without running the
+/// host's task factory.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_serve_refuses_tasks_after_shutdown_before_exit() {
     let (mut server, mut client, events) = start_server().await;
@@ -117,7 +118,9 @@ async fn test_serve_refuses_tasks_after_shutdown_before_exit() {
         assert_eq!(response, json!({"jsonrpc": "2.0", "id": 2, "result": null}));
 
         let (gated, _release) = GatedTask::new();
+        let built = Arc::clone(&gated.built);
         assert!(!gated.spawn(&events));
+        assert!(!built.load(Ordering::SeqCst));
 
         let (stopping_tx, stopping_rx) = mpsc::channel();
         events
@@ -164,9 +167,8 @@ async fn test_serve_awaits_running_task_across_main_loop_panic() {
         .send(json!({"jsonrpc": "2.0", "method": ARK_TEST_PANIC_MAIN_LOOP, "params": {}}))
         .await;
 
-    // Acknowledge the crash report so the main-loop thread signals the
-    // server to shut down without waiting out its timeout. The server writes
-    // the report only while polled.
+    // The main-loop thread waits for this acknowledgement before requesting
+    // shutdown. Poll the server so it can write the crash report.
     let report = tokio::select! {
         _ = &mut server => panic!("Server stopped before reporting the crash"),
         report = timeout(TIMEOUT, client.response()) => report.unwrap(),
@@ -182,9 +184,8 @@ async fn test_serve_awaits_running_task_across_main_loop_panic() {
         .is_ok());
 }
 
-/// A panic in `on_start()`, after the main loop admitted a task, is caught
-/// with construction, and the same epilogue stops and drains the task.
-/// `serve()` then returns the panic.
+/// If `on_start()` panics after task admission, `serve()` must still stop
+/// and await the task, then return the panic.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_serve_drains_task_admitted_before_setup_panic() {
     let (_client, server) = duplex(64 * 1024);
@@ -196,7 +197,7 @@ async fn test_serve_drains_task_admitted_before_setup_panic() {
         write,
         TaskHost,
         RExecutable::NotFound,
-        move |events, _stopping| {
+        move |events| {
             assert!(gated.spawn(events));
             panic!("Test panic in `on_start()`");
         },
@@ -221,7 +222,6 @@ async fn test_session_shutdown_drains_tasks() {
     session.settle().await;
     assert!(admitted_rx.try_recv().unwrap());
 
-    // Settlement doesn't wait on a running task.
     assert!(session.is_settled());
 
     assert_waits_for_task(session.shutdown(), release, &finished).await;
@@ -233,8 +233,6 @@ async fn test_session_shutdown_drains_tasks() {
     assert!(!admitted_rx.try_recv().unwrap());
 }
 
-/// Check that `future` stays pending while the gated task waits for
-/// `release`, then completes once released, with the task finished.
 async fn assert_waits_for_task<T>(
     future: impl Future<Output = T>,
     release: oneshot::Sender<()>,
@@ -251,7 +249,6 @@ async fn assert_waits_for_task<T>(
     output
 }
 
-/// Serve `TaskHost` over an in-memory transport, through `initialize`.
 async fn start_server() -> (
     impl Future<Output = Result<(), PanicPayload>> + Unpin,
     WireClient,
@@ -266,14 +263,14 @@ async fn start_server() -> (
         write,
         TaskHost,
         RExecutable::NotFound,
-        |events, _stopping| {
+        |events| {
             started_tx.send(events.clone()).unwrap();
         },
         |builder| builder,
     );
 
-    // Building the service and answering `initialize` both happen while
-    // `serve()` is polled, so drive it until the reply arrives.
+    // Poll `serve()` concurrently with `initialize`, or the client cannot
+    // receive its reply.
     let mut server = Box::pin(server);
     let initialize = async {
         client
@@ -303,6 +300,8 @@ fn flagged_task() -> (impl Future<Output = ()> + Send + 'static, Arc<AtomicBool>
 /// so a test controls when it finishes after the connection stops.
 struct GatedTask {
     gate: oneshot::Receiver<()>,
+    /// Set when `try_spawn()` calls the factory that builds the task.
+    built: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
 }
 
@@ -311,14 +310,15 @@ impl GatedTask {
         let (release, gate) = oneshot::channel();
         let task = Self {
             gate,
+            built: Arc::new(AtomicBool::new(false)),
             finished: Arc::new(AtomicBool::new(false)),
         };
         (task, release)
     }
 
     /// Post the task to the main loop and wait for its admission decision.
-    /// Blocks the calling thread, which is safe because the main loop runs
-    /// on its own thread.
+    /// Blocks the calling thread. The main loop handles admission on its
+    /// own thread.
     fn spawn(self, events: &UnboundedSender<Event<TaskHost>>) -> bool {
         let (admitted_tx, admitted_rx) = mpsc::channel();
         events.send(self.event(admitted_tx)).unwrap();
@@ -373,12 +373,19 @@ impl Handlers for TaskHost {
     fn event(&mut self, event: TaskEvent, cx: &mut EventContext<'_, Self>) -> anyhow::Result<()> {
         match event {
             TaskEvent::Spawn { task, admitted } => {
-                let GatedTask { gate, finished } = task;
-                let spawned = cx.try_spawn(|connection| async move {
-                    let mut stopping = connection.stopping;
-                    stopping.wait_for(|stopping| *stopping).await.unwrap();
-                    gate.await.unwrap();
-                    finished.store(true, Ordering::SeqCst);
+                let GatedTask {
+                    gate,
+                    built,
+                    finished,
+                } = task;
+                let spawned = cx.try_spawn(move |connection| {
+                    built.store(true, Ordering::SeqCst);
+                    async move {
+                        let mut stopping = connection.stopping;
+                        stopping.wait_for(|stopping| *stopping).await.unwrap();
+                        gate.await.unwrap();
+                        finished.store(true, Ordering::SeqCst);
+                    }
                 });
                 admitted.send(spawned)?;
             },

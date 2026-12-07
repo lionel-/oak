@@ -10,20 +10,19 @@ use oak_db::Formal;
 use oak_db::VisibleBinding;
 use oak_db::VisibleNames;
 use oak_db::workspace_files;
-use oak_ide::visible_name_documentation_target;
 use stdext::result::ResultExt;
 use tower_lsp_server::ls_types::CompletionItem;
 
 use crate::answer::Candidates;
 use crate::answer::Exactness;
 use crate::answer::Fit;
+use crate::answer::ItemDocumentation;
 use crate::answer::NameShape;
 use crate::answer::Origin;
 use crate::answer::Reach;
 use crate::answer::Relevance;
 use crate::answer::Source;
-use crate::documentation::DocumentationRoute;
-use crate::documentation::PackageDocumentation;
+use crate::documentation::visible_name_item_documentation;
 use crate::item::CompletionData;
 use crate::item::ItemBuilder;
 use crate::item::markdown;
@@ -32,9 +31,11 @@ use crate::symbol::is_reserved_word;
 /// Builds each visible name from its first binding in lookup order. Names
 /// starting with `.` are excluded unless the typed name starts with `.`,
 /// and reserved words are left to the keyword source. Package-help targets
-/// follow [`visible_name_documentation_target()`]. Only a single package-export
-/// binding with no earlier matching `exportPattern()` from a package without
-/// sources gets a target. Earlier means higher priority in lookup order.
+/// follow [`visible_name_documentation()`]: a single package-export binding
+/// that no higher-priority layer may bind unseen, or function definitions
+/// that identify one package's namespace. A name a definition outside
+/// package namespaces may bind keeps its item's documentation
+/// ([`crate::ItemDocumentation::Undocumented`]).
 pub(crate) fn add_visible(
     db: &dyn Db,
     file: File,
@@ -53,10 +54,12 @@ pub(crate) fn add_visible(
             continue;
         };
 
-        let (item, origin, exporter) = match binding {
-            VisibleBinding::Definition { definition, kind } => {
+        let (item, origin) = match binding {
+            VisibleBinding::Definition {
+                definition, kind, ..
+            } => {
                 let item = definition_item(db, file, name, *definition, *kind, items);
-                (item, Origin::File, None)
+                (item, Origin::File)
             },
             VisibleBinding::PackageExport { package, kind } => {
                 let package_name = package.name(db);
@@ -69,7 +72,7 @@ pub(crate) fn add_visible(
                     },
                     BindingKind::Unknown => items.namespace_object(name, package_name),
                 };
-                (item, Origin::Package, Some(*package))
+                (item, Origin::Package)
             },
         };
         let Some(item) = item.log_err() else {
@@ -83,16 +86,7 @@ pub(crate) fn add_visible(
             shape: NameShape::of(name),
             origin,
         };
-        // A target requires the export to be the name's only binding.
-        let documentation = visible_name_documentation_target(db, file, entry)
-            .zip(exporter)
-            .map(|(target, package)| PackageDocumentation {
-                target,
-                route: DocumentationRoute::Export {
-                    package,
-                    name: name.to_string(),
-                },
-            });
+        let documentation = visible_name_item_documentation(db, file, entry);
         out.push_with_documentation(Source::Names, relevance, item, documentation);
     }
 }
@@ -135,6 +129,11 @@ fn definition_item(
 /// request file. Excluding the request file keeps its later top-level
 /// bindings out of script completions. Marks the answer incomplete even
 /// when no names pass the gate, so the editor asks again as the user types.
+///
+/// Every item is [`ItemDocumentation::Undocumented`] and keeps its "Defined
+/// in" text: Oak knows the workspace definition that produced it, and a
+/// session object of the same name may be unrelated, as when the file isn't
+/// in the namespace of the package it sits in.
 pub(crate) fn add_workspace(
     db: &dyn Db,
     file: File,
@@ -200,7 +199,12 @@ pub(crate) fn add_workspace(
                 shape: NameShape::of(name),
                 origin: Origin::Workspace,
             };
-            out.push(Source::Workspace, relevance, item);
+            out.push_with_documentation(
+                Source::Workspace,
+                relevance,
+                item,
+                ItemDocumentation::Undocumented,
+            );
         }
     }
 }

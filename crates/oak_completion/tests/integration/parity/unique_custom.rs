@@ -11,6 +11,7 @@ use oak_ide::CallSite;
 
 use super::general_at;
 use crate::support::argument;
+use crate::support::bare_topic;
 use crate::support::range;
 
 #[test]
@@ -21,6 +22,7 @@ fn test_custom_request() {
         Some(CallSite {
             callee: String::from("Sys.setenv"),
             callee_range: range(0, 10),
+            topic: bare_topic("Sys.setenv"),
             arguments: vec![argument(Some("AAA"), None, 11, 16)],
             active: 0,
             position: ArgumentPosition::Value,

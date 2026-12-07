@@ -10,9 +10,16 @@ use oak_db::File;
 use oak_db::NamespaceVisibility;
 use oak_db::Package;
 use oak_db::RootKind;
+use oak_db::VisibleName;
+use oak_ide::BindingOwner;
+use oak_ide::DocumentationLookup;
 use oak_ide::DocumentationTarget;
+use oak_ide::VisibleNameDocumentation;
 use oak_ide::documentation_target;
 use oak_ide::namespace_documentation_target;
+use oak_ide::visible_name_documentation;
+
+use crate::answer::ItemDocumentation;
 
 /// A candidate's target for package-help lookup during resolve, with the
 /// route that found it.
@@ -27,6 +34,60 @@ pub struct PackageDocumentation {
     pub route: DocumentationRoute,
 }
 
+/// The documentation of a visible name's candidate under
+/// [`visible_name_documentation()`], with the route matching its supplier.
+pub(crate) fn visible_name_item_documentation(
+    db: &dyn Db,
+    file: File,
+    name: &VisibleName,
+) -> ItemDocumentation {
+    let text = name.name.text(db).to_string();
+    let Some(documentation) = visible_name_documentation(db, file, name) else {
+        return ItemDocumentation::Unknown;
+    };
+    match documentation {
+        VisibleNameDocumentation::Package {
+            package,
+            visibility,
+            target,
+        } => ItemDocumentation::Documented(PackageDocumentation {
+            target,
+            route: DocumentationRoute::Visible {
+                package,
+                name: text,
+                visibility,
+            },
+        }),
+        VisibleNameDocumentation::UserCode => ItemDocumentation::Undocumented,
+    }
+}
+
+/// Use the callee's package-help target to document its formals. If the
+/// source text cannot be read to build a [`DocumentationRoute::Callee`],
+/// leave the items undocumented rather than use another function's page.
+/// User-code bindings also stay undocumented. Unknown owners allow fallback
+/// documentation.
+pub(crate) fn callee_formal_documentation(
+    db: &dyn Db,
+    file: File,
+    callee: TextRange,
+    lookup: &DocumentationLookup,
+) -> ItemDocumentation {
+    match lookup.owner() {
+        BindingOwner::Unknown => ItemDocumentation::Unknown,
+        BindingOwner::UserCode => ItemDocumentation::Undocumented,
+        BindingOwner::Packages(_) => {
+            let route = DocumentationRoute::callee(db, file, callee);
+            match lookup.package_target().cloned().zip(route) {
+                Some((target, route)) => {
+                    ItemDocumentation::Documented(PackageDocumentation { target, route })
+                },
+                None => ItemDocumentation::Undocumented,
+            }
+        },
+    }
+}
+
 /// How a completion source found a [`DocumentationTarget`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum DocumentationRoute {
@@ -37,11 +98,18 @@ pub enum DocumentationRoute {
         name: String,
         visibility: NamespaceVisibility,
     },
-    /// A visible export of `package`, documented like `package::name`. The
-    /// route holds only while `package` is live: a workspace package still in
-    /// a workspace root, or the installed package that the request file's
-    /// environment still selects for its name.
-    Export { package: Package, name: String },
+    /// A visible name that `package` supplies, through an export
+    /// ([`NamespaceVisibility::Exported`], documented like `package::name`)
+    /// or definitions in its namespace files
+    /// ([`NamespaceVisibility::Internal`], documented like
+    /// `package:::name`). The route holds only while `package` is live: a
+    /// workspace package still in a workspace root, or the installed package
+    /// that the request file's environment still selects for its name.
+    Visible {
+        package: Package,
+        name: String,
+        visibility: NamespaceVisibility,
+    },
     /// The callee spanning `range` in the request file. The route holds only
     /// while the text up to the callee's end is unchanged, so that `range`
     /// still spans the same callee. `prefix` is a hash of that text.
@@ -54,12 +122,14 @@ impl DocumentationRoute {
         Some(Self::Callee { range, prefix })
     }
 
-    /// Follow the route again in `file` as it is now. `None` when it leads
-    /// to no target, including when the qualified package is unknown, the
-    /// exporter is no longer live or an edit changed the text up to the
-    /// callee. The target's packages come from resolving the route now, so a
-    /// re-export's donor is the one the re-exporting package imports in its
-    /// own environment.
+    /// Resolve the route in the current `file`. Returns `None` if the
+    /// qualified package is unknown, the exporter is no longer live, the
+    /// text through the callee's end has changed, or the callee has no
+    /// package target ([`oak_ide::DocumentationLookup::package_target()`]).
+    /// A guessed `base` target is not enough to document parameters.
+    ///
+    /// Packages are resolved again, so a re-export's donor is the one the
+    /// re-exporting package imports in its current environment.
     ///
     /// This doesn't recheck conditions on the completion position, such as
     /// whether the export is still the only visible binding of the name.
@@ -79,7 +149,11 @@ impl DocumentationRoute {
                     *visibility,
                 ))
             },
-            Self::Export { package, name } => {
+            Self::Visible {
+                package,
+                name,
+                visibility,
+            } => {
                 if !is_live_exporter(db, file, *package) {
                     return None;
                 }
@@ -88,22 +162,24 @@ impl DocumentationRoute {
                     file,
                     *package,
                     name,
-                    NamespaceVisibility::Exported,
+                    *visibility,
                 ))
             },
             Self::Callee { range, prefix } => {
                 if prefix_hash(db, file, *range) != Some(*prefix) {
                     return None;
                 }
-                documentation_target(db, file, *range).target
+                documentation_target(db, file, *range)
+                    .package_target()
+                    .cloned()
             },
         }
     }
 }
 
-/// Whether `package` is live, as [`DocumentationRoute::Export`] requires. A
-/// workspace package isn't looked up by name, because another live checkout
-/// of the package can shadow it by name.
+/// Whether `package` is live, as [`DocumentationRoute::Visible`] requires.
+/// A workspace package isn't looked up by name, because another live
+/// checkout of the package can shadow it by name.
 fn is_live_exporter(db: &dyn Db, file: File, package: Package) -> bool {
     let Some(root) = db.root_by_package(package) else {
         return false;

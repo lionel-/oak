@@ -19,11 +19,7 @@ use oak_lsp::handlers::ReplyKey;
 use oak_lsp::handlers::RequestContext;
 use oak_lsp::traits::url::UriExt;
 use stdext::env_flag_opt;
-use stdext::panic::PanicPayload;
-use tokio::io::AsyncRead;
-use tokio::io::AsyncWrite;
 use tower_lsp_server::ls_types::CompletionItem;
-use tower_lsp_server::ls_types::CompletionList;
 use tower_lsp_server::ls_types::CompletionParams;
 use tower_lsp_server::ls_types::CompletionResponse;
 use tower_lsp_server::ls_types::Hover;
@@ -53,18 +49,20 @@ pub(crate) fn run(configured_r: Option<PathBuf>, without_r: bool) -> anyhow::Res
         // would only delay the `initialize` reply.
         None => HelpHost::default(),
         Some(path) => match HelpCache::open() {
-            Ok(cache) => HelpHost::new(cache, render_help.then(|| path.to_path_buf())),
+            Ok(cache) => HelpHost::new(Some(cache), render_help.then(|| path.to_path_buf()), None),
             Err(err) => {
                 log::warn!("Package help disabled because its cache could not be opened: {err:?}");
                 HelpHost::default()
             },
         },
     };
-    let served = runtime.block_on(serve_oak(
+    let served = runtime.block_on(serve(
         tokio::io::stdin(),
         tokio::io::stdout(),
         Oak { help },
         r,
+        |_events| {},
+        |builder| builder,
     ));
     // `serve()` has logged the panic. Resuming it exits with the panic status
     // (101) instead of reporting a clean exit to the editor. Dropping the
@@ -76,32 +74,6 @@ pub(crate) fn run(configured_r: Option<PathBuf>, without_r: bool) -> anyhow::Res
         std::panic::resume_unwind(payload);
     }
     Ok(())
-}
-
-async fn serve_oak(
-    read: impl AsyncRead + Unpin,
-    write: impl AsyncWrite,
-    host: Oak,
-    r: RExecutable,
-) -> Result<(), PanicPayload> {
-    let workers = host.help.workers();
-    let served = serve(
-        read,
-        write,
-        host,
-        r,
-        |events, stopping| {
-            if let Some(workers) = &workers {
-                workers.connect(events, stopping);
-            }
-        },
-        |builder| builder,
-    )
-    .await;
-    if let Some(workers) = workers {
-        workers.shutdown().await;
-    }
-    served
 }
 
 fn chosen_r(configured_r: Option<PathBuf>) -> anyhow::Result<RExecutable> {
@@ -182,14 +154,10 @@ impl Handlers for Oak {
                 .first()
                 .map(|root| root.as_path().as_std_path()),
         };
-        let (items, retry) = completions(db, file, offset, trigger, &options).into_parts();
-        Ok(Some(CompletionResponse::List(CompletionList {
-            is_incomplete: retry.any(),
-            items: items
-                .into_iter()
-                .map(|item| self.help.completion_item(item, &path, cx))
-                .collect(),
-        })))
+        let answer = completions(db, file, offset, trigger, &options);
+        Ok(Some(CompletionResponse::List(
+            self.help.completion_list(answer, &path, cx),
+        )))
     }
 
     fn hover(
@@ -197,7 +165,7 @@ impl Handlers for Oak {
         params: HoverParams,
         cx: &RequestContext<'_, HelpEvent>,
     ) -> LspResult<Answer<Option<Hover>>> {
-        self.help.hover(params, cx, |_, _| Ok(None))
+        self.help.hover(params, cx)
     }
 
     fn signature_help(
@@ -205,7 +173,7 @@ impl Handlers for Oak {
         params: SignatureHelpParams,
         cx: &RequestContext<'_, HelpEvent>,
     ) -> LspResult<Option<SignatureHelp>> {
-        self.help.signature_help(params, cx, |_, _| Ok(None))
+        self.help.signature_help(params, cx)
     }
 
     fn completion_resolve(

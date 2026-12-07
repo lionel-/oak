@@ -19,6 +19,8 @@ use oak_core::syntax_ext::AnyRSelectorExt;
 use oak_core::syntax_ext::RIdentifierExt;
 use oak_db::Db;
 use oak_db::File;
+use serde::Deserialize;
+use serde::Serialize;
 
 use crate::callee_help;
 use crate::signature_help::static_parameters;
@@ -26,50 +28,26 @@ use crate::CalleeHelp;
 use crate::DocumentationLookup;
 use crate::SignatureParameter;
 
-/// A function name and package candidates for finding its help page.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HelpTopic {
-    /// The function name without backquotes or quotes, `f` in `f(x)` or
-    /// `pkg::f`.
+/// The help topic a callee expression names, as written, before any
+/// resolution: `f` for `f`, `` `f` `` or `"f"`, with written package `pkg`
+/// for `pkg::f` or `pkg:::f`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalleeTopic {
+    /// The alias to look up on a help page. This is `f` for `f`, `` `f` ``,
+    /// `"f"`, `pkg::f`, `pkg :: f` or ``pkg::`f` ``.
     pub name: String,
-    /// The package written in `pkg::f`. `None` for a bare name.
+    /// The explicitly written package, `pkg` for `pkg::f` or `pkg:::f`.
+    /// `None` for a bare name.
     pub written_package: Option<String>,
-    /// The packages [`documentation_target()`] finds, in help priority order.
-    /// If `wrapper` re-exports `f` from `relay`, which re-exports it from
-    /// `donor`, the order is `donor`, `relay`, `wrapper`. Empty when the lookup
-    /// finds no target, such as for a function defined in a script or local
-    /// to a function. [`Self::packages()`] puts the written package first
-    /// instead.
-    ///
-    /// [`documentation_target()`]: crate::documentation_target()
-    pub resolved_packages: Vec<String>,
-}
-
-impl HelpTopic {
-    /// Packages to search for the topic's help page, with the written
-    /// package first, followed by resolved packages other than the written
-    /// package, in their existing order.
-    ///
-    /// The written package comes first because it is what the code names.
-    /// If it documents a re-export on a page that isn't the function's own,
-    /// packages further along the re-export chain provide fallbacks.
-    pub fn packages(&self) -> impl Iterator<Item = &str> {
-        let written = self.written_package.as_deref();
-        let resolved = self
-            .resolved_packages
-            .iter()
-            .map(String::as_str)
-            .filter(move |resolved| Some(*resolved) != written);
-        written.into_iter().chain(resolved)
-    }
 }
 
 /// A help topic recognized under the cursor by [`static_hover()`], with any
 /// statically resolved parameters and documentation candidates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaticHover {
-    /// The recognized name and package candidates for its help page.
-    pub topic: HelpTopic,
+    /// The recognized name, as written. [`Self::documentation`] holds what
+    /// resolution finds for it.
+    pub topic: CalleeTopic,
     /// The name's byte range, such as `f` in `pkg::f`. This can differ from
     /// the cursor's location, as in `f  (x)` with the cursor before `(`.
     pub range: TextRange,
@@ -130,14 +108,12 @@ pub fn static_hover(db: &dyn Db, file: File, offset: TextSize) -> Option<StaticH
     })
 }
 
-/// What static analysis finds for a callee expression, shared by hover and
-/// signature help.
+/// What static analysis finds for a hovered callee expression.
 pub(crate) struct StaticCallee {
-    /// The help topic named by the expression, with the packages
-    /// [`documentation_target()`](crate::documentation_target()) finds, and
-    /// the name's range. `None` when the expression names no topic, such as
-    /// `obj$f` or an incomplete `utils::`.
-    pub(crate) topic: Option<(HelpTopic, TextRange)>,
+    /// The help topic named by the expression, and the name's range. `None`
+    /// when the expression names no topic, such as `obj$f` or an incomplete
+    /// `utils::`.
+    pub(crate) topic: Option<(CalleeTopic, TextRange)>,
     /// The callee's formals, `None` when static analysis can't describe it.
     pub(crate) parameters: Option<Vec<SignatureParameter>>,
     pub(crate) documentation: DocumentationLookup,
@@ -152,16 +128,8 @@ pub(crate) fn static_callee(db: &dyn Db, file: File, callee: &AnyRExpression) ->
         documentation,
     } = callee_help(db, file, callee.syntax().text_trimmed_range());
 
-    let topic = expression_topic(callee).map(|(topic, range)| {
-        let topic = HelpTopic {
-            resolved_packages: resolved_packages(db, &documentation),
-            ..topic
-        };
-        (topic, range)
-    });
-
     StaticCallee {
-        topic,
+        topic: expression_topic(callee),
         parameters: static_parameters(&lookup),
         documentation,
     }
@@ -342,10 +310,10 @@ fn enclosing_statement(token: &RSyntaxToken) -> Option<RSyntaxNode> {
     })
 }
 
-/// The help topic named by a call's function expression, without its
-/// resolved package, and the range of the name. `None` for expressions that
-/// name no topic, such as `obj$f` or an incomplete `utils::`.
-fn expression_topic(expression: &AnyRExpression) -> Option<(HelpTopic, TextRange)> {
+/// The help topic named by a call's function expression and the range of the
+/// name. `None` for expressions that name no topic, such as `obj$f` or an
+/// incomplete `utils::`.
+pub(crate) fn expression_topic(expression: &AnyRExpression) -> Option<(CalleeTopic, TextRange)> {
     let (name, written_package, range) = match expression {
         AnyRExpression::RNamespaceExpression(namespace) => {
             let package = namespace.left().ok()?.identifier_text()?;
@@ -377,23 +345,11 @@ fn expression_topic(expression: &AnyRExpression) -> Option<(HelpTopic, TextRange
         },
     };
 
-    let topic = HelpTopic {
+    let topic = CalleeTopic {
         name,
         written_package,
-        resolved_packages: Vec::new(),
     };
     Some((topic, range))
-}
-
-fn resolved_packages(db: &dyn Db, lookup: &DocumentationLookup) -> Vec<String> {
-    let Some(target) = &lookup.target else {
-        return Vec::new();
-    };
-    target
-        .packages()
-        .iter()
-        .map(|package| package.package().name(db).clone())
-        .collect()
 }
 
 /// At token boundaries, prefers the name on the left, then a name starting at

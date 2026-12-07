@@ -1,41 +1,45 @@
+use std::cell::RefCell;
 use std::path::Path;
 use std::path::PathBuf;
+use std::slice::from_ref;
 use std::sync::Arc;
 use std::time::Duration;
 
 use aether_path::FilePath;
 use oak_db::DbInputs;
-use oak_db::File;
-use oak_db::FileRevision;
-use oak_db::NamespaceVisibility;
 use oak_db::OakDatabase;
-use oak_db::Package;
-use oak_db::PackageFiles;
 use oak_help::HelpCache;
 use oak_help::HelpJob;
-use oak_help::HelpTarget;
 use oak_help::InstalledPackage;
-use oak_ide::namespace_documentation_target;
+use oak_lsp::handlers::PendingIds;
 use oak_lsp::main_loop::Event;
 use oak_lsp::state::WorldState;
+use oak_lsp::tests::utils::insert_file;
+use oak_scan::DbScan;
 use stdext::panic::test_boundary;
 use tokio::sync::mpsc::unbounded_channel;
-use tokio::sync::watch;
 use tokio::time::Instant;
-use tokio::time::timeout;
+use tower_lsp_server::ls_types::HoverParams;
+use url::Url;
 
 use super::Demand;
 use super::DemandEvent;
 use super::HelpEvent;
+use super::HelpRenderer;
 use super::HelpSchedule;
-use super::HelpWorkers;
+use super::Launcher;
 use super::Origin;
 use super::QueuedJob;
 use super::QueuedRender;
-use super::RequestedRender;
 use super::Running;
+use super::Timer;
+use super::Waiter;
+use super::Waiting;
+use crate::help::hover_job;
 use crate::tests::TestEvent;
 use crate::tests::TestHost;
+use crate::tests::position;
+use crate::tests::write_wanted_library;
 
 #[test]
 fn test_full_pool_admits_demand_before_prefetch() {
@@ -83,10 +87,14 @@ fn test_full_pool_admits_demand_before_prefetch() {
 async fn test_finished_defers_prefetch_behind_demand_already_in_the_event_queue() {
     let dir = tempfile::tempdir().unwrap();
     let cache = Arc::new(HelpCache::open_in(dir.path().join("cache")).unwrap());
-    let workers = HelpWorkers::new(cache, PathBuf::from("R"));
+    let renderer = HelpRenderer::new(cache, PathBuf::from("R"));
     let (events, mut receiver) = unbounded_channel::<Event<TestHost>>();
-    let (_stop, stopping) = watch::channel(false);
-    workers.connect(&events, stopping);
+    let admit_prefetch = || {
+        events
+            .send(Event::Host(TestEvent::Help(HelpEvent::AdmitPrefetch)))
+            .is_ok()
+    };
+    let launcher = Launcher::new(&admit_prefetch, &|_, _| false);
     let env = OakDatabase::new().default_environment();
     let job = |version| QueuedJob {
         job: help_job(dir.path(), version),
@@ -127,12 +135,12 @@ async fn test_finished_defers_prefetch_behind_demand_already_in_the_event_queue(
     assert!(schedule.finish(&id, success).is_empty());
     assert!(
         schedule
-            .start(&workers, None, &WorldState::default(), false)
+            .start(&renderer, &launcher, &WorldState::default(), false)
             .is_empty()
     );
     assert_eq!(schedule.prefetch.front(), Some(&c));
     // Even another refresh before the one-shot is received cannot queue a second one.
-    schedule.defer_prefetch_admission(&workers);
+    schedule.defer_prefetch_admission(&launcher);
 
     let Event::Host(TestEvent::Help(HelpEvent::Demand(demand))) = receiver.try_recv().unwrap()
     else {
@@ -154,6 +162,67 @@ async fn test_finished_defers_prefetch_behind_demand_already_in_the_event_queue(
     );
     assert_eq!(schedule.prefetch.front(), Some(&c));
     assert!(receiver.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn test_refused_start_returns_waiters_without_running() {
+    let _boundary = test_boundary();
+    let dir = tempfile::tempdir().unwrap();
+    let library = write_wanted_library(dir.path());
+    let mut db = OakDatabase::new();
+    db.set_library_paths(from_ref(&library));
+    let mut world = WorldState::new(db);
+    let path = dir.path().join("wanted.R");
+    let uri = Url::from_file_path(&path).unwrap();
+    insert_file(&mut world, uri.as_str(), "wanted::topic()\n");
+    let file_path = FilePath::from_path_buf(path.clone()).unwrap();
+    let environment = world
+        .open_file(&file_path)
+        .unwrap()
+        .file()
+        .environment(world.db());
+
+    let cache = Arc::new(HelpCache::open_in(dir.path().join("cache")).unwrap());
+    let renderer = HelpRenderer::new(Arc::clone(&cache), PathBuf::from("R"));
+    let params: HoverParams = serde_json::from_value(position(&path, 0, 9)).unwrap();
+    let job = hover_job(&cache, &params, &world).unwrap();
+    let id = job.id();
+
+    let reply = PendingIds::for_testing().next_id();
+    let key = reply.key();
+    let mut schedule = HelpSchedule::default();
+    schedule.waiting.insert(key, Waiting {
+        job: id.clone(),
+        waiter: Waiter::Hover(reply, params),
+        deadline: Instant::now() + Duration::from_secs(60),
+        _timer: Timer(tokio::spawn(async {})),
+    });
+    let queued = QueuedJob {
+        job,
+        path: file_path,
+        environment,
+        origin: Origin::Prefetch { selected: None },
+        r: PathBuf::from("R"),
+    };
+    assert!(schedule.queue_demand(&id, queued, Some(key)));
+
+    // A stale demand also returns its waiters without running, so record the
+    // attempted start to tell refusal apart from stale-job cleanup.
+    let attempted = RefCell::new(Vec::new());
+    let refuse = |job: HelpJob, _r: PathBuf| {
+        attempted.borrow_mut().push(job.id());
+        false
+    };
+    let launcher = Launcher::new(&|| false, &refuse);
+    let ready = schedule.start(&renderer, &launcher, &world, false);
+    let [Waiter::Hover(answered, _)] = ready.as_slice() else {
+        panic!("Expected the hover's waiter");
+    };
+    assert_eq!(attempted.into_inner(), vec![id]);
+    assert_eq!(answered.key(), key);
+    assert!(schedule.running.is_empty());
+    assert!(schedule.waiting.is_empty());
+    assert!(schedule.demand.is_empty());
 }
 
 #[test]
@@ -227,80 +296,6 @@ fn test_uncapped_failures_stay_retryable_and_are_pruned() {
     assert!(schedule.finish(&other_id, false).is_empty());
     assert!(!schedule.failures.contains_key(&id));
     assert!(schedule.failures.contains_key(&other_id));
-}
-
-#[tokio::test(start_paused = true)]
-async fn test_idle_workers_do_not_post_prefetch_events() {
-    let dir = tempfile::tempdir().unwrap();
-    let cache = Arc::new(HelpCache::open_in(dir.path().join("cache")).unwrap());
-    let workers = HelpWorkers::new(cache, PathBuf::from("R"));
-    let (events, mut receiver) = unbounded_channel::<Event<TestHost>>();
-    let (stop, stopping) = watch::channel(false);
-    workers.connect(&events, stopping);
-
-    assert!(
-        timeout(Duration::from_secs(2), receiver.recv())
-            .await
-            .is_err()
-    );
-
-    stop.send_replace(true);
-    workers.shutdown().await;
-}
-
-#[tokio::test]
-async fn test_workers_reject_new_jobs_after_stop_signal() {
-    let dir = tempfile::tempdir().unwrap();
-    let cache = Arc::new(HelpCache::open_in(dir.path().join("cache")).unwrap());
-    let workers = HelpWorkers::new(cache, PathBuf::from("R"));
-    let (events, _receiver) = unbounded_channel::<Event<TestHost>>();
-    let (stop, stopping) = watch::channel(false);
-    workers.connect(&events, stopping);
-    stop.send_replace(true);
-    assert!(!workers.start(help_job(dir.path(), "1.0"), PathBuf::from("R"), None));
-    workers.shutdown().await;
-}
-
-#[test]
-fn test_requested_job_records_the_workers_r() {
-    let dir = tempfile::tempdir().unwrap();
-    let cache = Arc::new(HelpCache::open_in(dir.path().join("cache")).unwrap());
-    let mut world = WorldState::default();
-    let requested = requested_render(dir.path(), &mut world);
-    let r = dir.path().join("host-r");
-    let workers = HelpWorkers::new(cache, r.clone());
-
-    assert_eq!(workers.queue(requested).r, r);
-}
-
-/// A render requested for `fixture::topic` from `script.R`, whose target takes
-/// the script's environment in `world`.
-fn requested_render(dir: &Path, world: &mut WorldState) -> RequestedRender {
-    let _boundary = test_boundary();
-    let db = world.db_mut();
-    let path = FilePath::from_path_buf(dir.join("script.R")).unwrap();
-    let file = File::new(
-        db,
-        path.clone(),
-        FileRevision::zero(),
-        Some(String::from("fixture::topic\n")),
-        None,
-    );
-    let package = Package::new(
-        db,
-        FilePath::from_path_buf(dir.join("fixture/DESCRIPTION")).unwrap(),
-        String::from("fixture"),
-        FileRevision::zero(),
-        FileRevision::zero(),
-        None,
-        None,
-        PackageFiles::default(),
-        Vec::new(),
-    );
-    let target =
-        namespace_documentation_target(db, file, package, "topic", NamespaceVisibility::Exported);
-    let target = HelpTarget::snapshot(db, &target);
-    RequestedRender::new(help_job(dir, "1.0"), path, &target, "topic")
 }
 
 fn help_job(library: &Path, version: &str) -> HelpJob {

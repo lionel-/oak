@@ -3,15 +3,10 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::fmt;
 use std::fmt::Debug;
-use std::fmt::Formatter;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::OnceLock;
-use std::sync::PoisonError;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -29,20 +24,20 @@ use oak_help::HelpLookup;
 use oak_help::HelpTarget;
 use oak_help::InstalledPackage;
 use oak_ide::environment_library_paths;
+use oak_lsp::handlers::ConnectionHandle;
+use oak_lsp::handlers::EventContext;
 use oak_lsp::handlers::Handlers;
+use oak_lsp::handlers::HostEventSender;
 use oak_lsp::handlers::ReplyId;
 use oak_lsp::handlers::ReplyKey;
-use oak_lsp::main_loop::Event;
 use oak_lsp::state::WorldState;
 use stdext::panic::Recovery;
 use stdext::panic::catch_unwind;
 use stdext::panic::catch_unwind_async;
 use stdext::result::ResultExt;
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tower_lsp_server::Client;
 use tower_lsp_server::ls_types::CompletionItem;
@@ -58,7 +53,6 @@ use tower_lsp_server::ls_types::WorkDoneProgressEnd;
 use tower_lsp_server::ls_types::notification::Progress;
 use tower_lsp_server::ls_types::request::WorkDoneProgressCreate;
 
-use crate::help::FallbackAnswer;
 use crate::help::ResolveData;
 use crate::help::hover_job;
 
@@ -223,14 +217,18 @@ impl QueuedJob {
 
 #[derive(Debug)]
 pub(crate) enum Waiter {
-    Hover(ReplyId<Option<Hover>>, HoverParams, Option<FallbackAnswer>),
-    Resolve(ReplyId<CompletionItem>, Box<CompletionItem>, ResolveData),
+    Hover(ReplyId<Option<Hover>>, HoverParams),
+    Resolve(
+        ReplyId<CompletionItem>,
+        Box<CompletionItem>,
+        Box<ResolveData>,
+    ),
 }
 
 impl Waiter {
     pub(crate) fn key(&self) -> ReplyKey {
         match self {
-            Self::Hover(id, _, _) => id.key(),
+            Self::Hover(id, _) => id.key(),
             Self::Resolve(id, _, _) => id.key(),
         }
     }
@@ -306,15 +304,20 @@ struct Failure {
 
 impl HelpSchedule {
     /// Returns a waiter for an immediate fallback if we cannot admit its job.
-    pub(crate) fn demand(
+    ///
+    /// The waiter's timeout timer is an ordinary task, aborted when the waiter
+    /// is removed, rather than a connection task, so a pending timeout can't
+    /// hold the connection's teardown open.
+    pub(crate) fn demand<E: From<HelpEvent> + Send + 'static>(
         &mut self,
-        workers: &HelpWorkers,
+        renderer: &HelpRenderer,
+        events: &HostEventSender<E>,
         job: QueuedJob,
         waiter: Option<Waiter>,
         deadline: Instant,
     ) -> Option<Waiter> {
         let id = job.job.id();
-        if workers.cache.is_cached(&job.job) ||
+        if renderer.cache.is_cached(&job.job) ||
             (!self.can_attempt(&id, &job.job, true) &&
                 !(waiter.is_some() && self.has_demand(&id))) ||
             (waiter.is_some() &&
@@ -322,21 +325,17 @@ impl HelpSchedule {
         {
             return waiter;
         }
-        let Some(events) = workers
-            .connection
-            .get()
-            .map(|connection| connection.events.clone())
-        else {
-            return waiter;
-        };
         if !self.queue_demand(&id, job, waiter.as_ref().map(Waiter::key)) {
             return waiter;
         }
         if let Some(waiter) = waiter {
             let key = waiter.key();
+            let events = events.clone();
             let timer = tokio::spawn(async move {
                 tokio::time::sleep_until(deadline).await;
-                post(&events, HelpEvent::Timeout(key));
+                if let Err(err) = events.send(HelpEvent::Timeout(key).into()) {
+                    log::trace!("Can't post a help waiter's timeout: {err:?}");
+                }
             });
             self.waiting.insert(key, Waiting {
                 job: id,
@@ -386,7 +385,7 @@ impl HelpSchedule {
         });
     }
 
-    pub(crate) fn prefetch(&mut self, workers: &HelpWorkers, world: &mut WorldState) {
+    pub(crate) fn prefetch(&mut self, renderer: &HelpRenderer, world: &mut WorldState) {
         // Arc-free file IDs from the write-side editor registry. In
         // particular, a closed workspace script is not a prefetch source.
         let files = world.db_mut().editor_buffer_files();
@@ -419,7 +418,7 @@ impl HelpSchedule {
                             world,
                             path,
                             env,
-                            workers.r.clone(),
+                            renderer.r.clone(),
                         ))
                     })
                     .collect::<Vec<_>>()
@@ -435,13 +434,13 @@ impl HelpSchedule {
         }
     }
 
-    fn defer_prefetch_admission(&mut self, workers: &HelpWorkers) {
+    fn defer_prefetch_admission(&mut self, launcher: &Launcher<'_>) {
         if !self.prefetch_admission_pending &&
             self.running.len() < CONCURRENCY &&
             !self.prefetch.is_empty()
         {
             // A demand already in the host queue must get the free slot first.
-            self.prefetch_admission_pending = workers.post_prefetch_admission();
+            self.prefetch_admission_pending = (launcher.admit_prefetch)();
         }
     }
 
@@ -449,10 +448,13 @@ impl HelpSchedule {
         self.prefetch_admission_pending = false;
     }
 
+    /// Start queued jobs in free slots, giving demand priority over prefetch.
+    /// Admit prefetch jobs only when `prefetch` is true. If `launcher` refuses
+    /// a job, return its waiters without recording the job as running.
     pub(crate) fn start(
         &mut self,
-        workers: &HelpWorkers,
-        client: Option<&Client>,
+        renderer: &HelpRenderer,
+        launcher: &Launcher<'_>,
         world: &WorldState,
         prefetch: bool,
     ) -> Vec<Waiter> {
@@ -463,7 +465,7 @@ impl HelpSchedule {
                     if demand
                         .origins
                         .first()
-                        .is_some_and(|(queued, _)| workers.cache.is_cached(&queued.job))
+                        .is_some_and(|(queued, _)| renderer.cache.is_cached(&queued.job))
                     {
                         ready.extend(self.take_waiters(&demand.id));
                         continue;
@@ -472,7 +474,7 @@ impl HelpSchedule {
                         &demand.id,
                         demand.origins,
                         world,
-                        &workers.cache,
+                        &renderer.cache,
                         &mut ready,
                     ) else {
                         ready.extend(self.take_waiters(&demand.id));
@@ -484,11 +486,11 @@ impl HelpSchedule {
                     let id = queued.job.id();
                     if self.running.contains_key(&id) ||
                         !self.can_attempt(&id, &queued.job, false) ||
-                        !queued.is_current_prefetch(world, &workers.cache) ||
+                        !queued.is_current_prefetch(world, &renderer.cache) ||
                         queued
                             .job
                             .installed()
-                            .is_none_or(|package| workers.cache.is_published(package))
+                            .is_none_or(|package| renderer.cache.is_published(package))
                     {
                         continue;
                     }
@@ -497,14 +499,14 @@ impl HelpSchedule {
                 },
             };
             let running = Running::new(&job);
-            if workers.start(job, r, client) {
+            if (launcher.start)(job, r) {
                 self.running.insert(id, running);
             } else {
                 ready.extend(self.take_waiters(&id));
             }
         }
         if !prefetch {
-            self.defer_prefetch_admission(workers);
+            self.defer_prefetch_admission(launcher);
         }
         ready
     }
@@ -523,7 +525,7 @@ impl HelpSchedule {
                 Some(key) => self.waiting.get(&key).is_some_and(|waiting| {
                     waiting.deadline > Instant::now() &&
                         match &waiting.waiter {
-                            Waiter::Hover(_, params, _) => {
+                            Waiter::Hover(_, params) => {
                                 hover_job(cache, params, world).is_some_and(|job| job == queued.job)
                             },
                             Waiter::Resolve(_, _, data) => {
@@ -627,114 +629,40 @@ impl HelpSchedule {
     }
 }
 
-/// Renders help in R subprocesses and posts completion events to the host's
-/// main loop.
-///
-/// Keeps admitted render tasks alive after the transport closes so R exits
-/// before the cache removes its staging directory or the runtime shuts down.
+/// Renders help in R subprocesses, each render a task of the connection.
 #[derive(Debug)]
-pub struct HelpWorkers {
+pub(crate) struct HelpRenderer {
     cache: Arc<HelpCache>,
     r: PathBuf,
-    connection: OnceLock<Connection>,
-    tasks: Mutex<Option<JoinSet<()>>>,
 }
 
-#[derive(Debug)]
-struct Connection {
-    events: PostEvent,
-    stopping: watch::Receiver<bool>,
-}
-
-/// Posts a help event wrapped in the host's event type, returning `true` if it
-/// was queued. Holds the main loop's sender weakly so render tasks do not keep
-/// the queue open.
-#[derive(Clone)]
-struct PostEvent(Arc<dyn Fn(HelpEvent) -> bool + Send + Sync>);
-
-impl Debug for PostEvent {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str("PostEvent")
-    }
-}
-
-impl HelpWorkers {
+impl HelpRenderer {
     pub(crate) fn new(cache: Arc<HelpCache>, r: PathBuf) -> Self {
-        Self {
-            cache,
-            r,
-            connection: OnceLock::new(),
-            tasks: Mutex::new(Some(JoinSet::new())),
-        }
-    }
-
-    /// Connect to the main loop through `events`. Once `stopping` is true,
-    /// reject new renders and cancel running renders. Call once, from the
-    /// `on_start` hook of [`oak_lsp::backend::serve()`].
-    pub fn connect<H: Handlers>(
-        &self,
-        events: &UnboundedSender<Event<H>>,
-        stopping: watch::Receiver<bool>,
-    ) where
-        H::Event: From<HelpEvent>,
-    {
-        let events = events.downgrade();
-        let events = PostEvent(Arc::new(move |event: HelpEvent| {
-            events
-                .upgrade()
-                .is_some_and(|events| events.send(Event::Host(event.into())).is_ok())
-        }));
-        if self
-            .connection
-            .set(Connection { events, stopping })
-            .is_err()
-        {
-            log::warn!("Help workers already connected");
-        }
-    }
-
-    /// Wait for admitted render tasks to finish. Call after
-    /// [`oak_lsp::backend::serve()`] returns. The `stopping` signal passed to
-    /// [`Self::connect()`] cancels their R processes.
-    ///
-    /// Call it once, from the owner of the connection's lifecycle, and await it
-    /// to completion. The first call takes the task set, so a second call, or
-    /// one that is cancelled, does not wait for the renders.
-    pub async fn shutdown(&self) {
-        let tasks = self
-            .tasks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(mut tasks) = tasks {
-            while let Some(result) = tasks.join_next().await {
-                if let Err(err) = result {
-                    log::error!("Help task failed: {err:?}");
-                }
-            }
-        }
-    }
-
-    fn post_prefetch_admission(&self) -> bool {
-        self.connection
-            .get()
-            .is_some_and(|connection| post(&connection.events, HelpEvent::AdmitPrefetch))
+        Self { cache, r }
     }
 
     pub(crate) fn queue(&self, requested: RequestedRender) -> QueuedJob {
         QueuedJob::requested(requested, self.r.clone())
     }
 
-    fn start(&self, job: HelpJob, r: PathBuf, client: Option<&Client>) -> bool {
-        let Some(connection) = self.connection.get() else {
-            return false;
-        };
-        let events = connection.events.clone();
+    /// Start rendering `job` with `r` as a task of `cx`'s connection. The
+    /// render is cancelled when the connection stops, and it posts
+    /// [`HelpEvent::Finished`] when done. Returns `false` if the connection
+    /// is stopping or `cx` has no connection.
+    pub(crate) fn start<H: Handlers>(
+        &self,
+        job: HelpJob,
+        r: PathBuf,
+        cx: &EventContext<'_, H>,
+    ) -> bool
+    where
+        H::Event: From<HelpEvent> + 'static,
+    {
         let cache = Arc::clone(&self.cache);
-        let client = client.cloned();
-        let stopping = connection.stopping.clone();
-        let progress_stopping = stopping.clone();
-        self.spawn(async move {
+        let client = cx.work_done_progress().then(|| cx.client.clone());
+        cx.try_spawn(move |connection| async move {
+            let ConnectionHandle { events, stopping } = connection;
+            let progress_stopping = stopping.clone();
             let (finished, rendered) = oneshot::channel();
             let name = job.package_name().to_owned();
             let render = async {
@@ -758,7 +686,9 @@ impl HelpWorkers {
                 if finished.send(()).is_err() {
                     log::trace!("Help progress observer already stopped for '{name}'");
                 }
-                post(&events, HelpEvent::Finished(job.id(), success));
+                if let Err(err) = events.send(HelpEvent::Finished(job.id(), success).into()) {
+                    log::trace!("Can't report the help render of '{name}': {err:?}");
+                }
             };
             let progress = async {
                 if let Some(client) = client &&
@@ -775,37 +705,27 @@ impl HelpWorkers {
             tokio::join!(render, progress);
         })
     }
-
-    pub(crate) fn is_stopping(&self) -> bool {
-        self.connection
-            .get()
-            .is_none_or(|connection| *connection.stopping.borrow())
-    }
-
-    fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) -> bool {
-        let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(tasks) = tasks.as_mut() else {
-            return false;
-        };
-        let Some(connection) = self.connection.get() else {
-            return false;
-        };
-        let stopping = connection.stopping.borrow();
-        if *stopping {
-            return false;
-        }
-        while let Some(result) = tasks.try_join_next() {
-            if let Err(err) = result {
-                log::error!("Help task failed: {err:?}");
-            }
-        }
-        tasks.spawn(work);
-        true
-    }
 }
 
-fn post(events: &PostEvent, event: HelpEvent) -> bool {
-    (events.0)(event)
+/// The scheduler's connection operations. `admit_prefetch` posts
+/// [`HelpEvent::AdmitPrefetch`] and returns `true` if it was queued. `start`
+/// returns `false` when the connection refuses a render, so its waiters can be
+/// answered immediately.
+pub(crate) struct Launcher<'a> {
+    admit_prefetch: &'a dyn Fn() -> bool,
+    start: &'a dyn Fn(HelpJob, PathBuf) -> bool,
+}
+
+impl<'a> Launcher<'a> {
+    pub(crate) fn new(
+        admit_prefetch: &'a dyn Fn() -> bool,
+        start: &'a dyn Fn(HelpJob, PathBuf) -> bool,
+    ) -> Self {
+        Self {
+            admit_prefetch,
+            start,
+        }
+    }
 }
 
 #[cfg(test)]

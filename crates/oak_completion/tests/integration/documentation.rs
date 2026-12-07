@@ -1,14 +1,17 @@
 //! Documentation targets carried by candidates and answers.
 
 use oak_completion::CompletionAnswer;
+use oak_completion::ItemDocumentation;
 use oak_completion::PackageDocumentation;
 use oak_completion::Source;
 use oak_db::Package;
 use oak_ide::DocumentationTarget;
 use oak_ide::DocumentingPackage;
+use oak_ide::documentation_target;
 
 use crate::support::Fixture;
 use crate::support::LibraryPackage;
+use crate::support::range;
 
 fn library() -> Fixture {
     Fixture::with_library(&[
@@ -46,14 +49,44 @@ fn package_documentation(
     source: Source,
     label: &str,
 ) -> Option<PackageDocumentation> {
-    let candidates = fixture.candidates("test.R", code);
+    package_documentation_in(fixture, "test.R", code, source, label)
+}
+
+fn package_documentation_in(
+    fixture: &mut Fixture,
+    name: &str,
+    code: &str,
+    source: Source,
+    label: &str,
+) -> Option<PackageDocumentation> {
+    item_documentation_in(fixture, name, code, source, label)
+        .package()
+        .cloned()
+}
+
+fn item_documentation_in(
+    fixture: &mut Fixture,
+    name: &str,
+    code: &str,
+    source: Source,
+    label: &str,
+) -> ItemDocumentation {
+    let candidates = fixture.candidates(name, code);
     let found = candidates
-        .candidates
-        .into_iter()
+        .candidates()
+        .iter()
         .find(|candidate| candidate.source == source && candidate.item.label == label);
     match found {
-        Some(candidate) => candidate.documentation,
+        Some(candidate) => candidate.documentation.clone(),
         None => panic!("no candidate {label:?} from {source:?} in {code:?}"),
+    }
+}
+
+fn workspace_package(fixture: &mut Fixture) -> Package {
+    let file = fixture.open("R/b.R", "");
+    match file.package(&fixture.db) {
+        Some(package) => package,
+        None => panic!("`R/b.R` isn't in a workspace package"),
     }
 }
 
@@ -82,7 +115,7 @@ fn answer_documentation<'a>(
     match found {
         Some(documented) => documented
             .documentation
-            .as_ref()
+            .package()
             .map(|documentation| &documentation.target),
         None => panic!("no item {label:?}"),
     }
@@ -193,63 +226,212 @@ fn test_formals_carry_callee_package() {
     assert_eq!(packages(target), installed(&[pkg]));
 }
 
+/// A script definition has no package help, and the session's function of
+/// the same name is unrelated, so its items keep their documentation. Like
+/// signature help, this holds when static analysis can't describe the value.
 #[test]
-fn test_script_definitions_carry_none() {
+fn test_script_definitions_keep_their_documentation() {
     let mut fixture = library();
+    let keep = |fixture: &mut Fixture, code, source, label| {
+        item_documentation_in(fixture, "test.R", code, source, label)
+    };
 
-    let code = "my_fun <- function(a) a\nmy_fun(<|>)";
+    let code = "mean <- function(x) x\nmean(<|>)";
     assert_eq!(
-        documentation(&mut fixture, code, Source::Formals, "a = "),
-        None
+        keep(&mut fixture, code, Source::Formals, "x = "),
+        ItemDocumentation::Undocumented
     );
 
-    let code = "my_fun <- function(a) a\nmy_<|>";
+    let code = "mean <- function(x) x\nmea<|>";
     assert_eq!(
-        documentation(&mut fixture, code, Source::Names, "my_fun"),
-        None
+        keep(&mut fixture, code, Source::Names, "mean"),
+        ItemDocumentation::Undocumented
+    );
+
+    let code = "adder <- make_adder(1)\nadd<|>";
+    assert_eq!(
+        keep(&mut fixture, code, Source::Names, "adder"),
+        ItemDocumentation::Undocumented
     );
 }
 
 /// Match hover's refusal to use package help for script or function-local
-/// definitions that shadow an export.
+/// definitions that shadow an export. The session must not document them
+/// either.
 #[test]
-fn test_shadowing_definitions_carry_none() {
+fn test_shadowing_definitions_keep_their_documentation() {
     let mut fixture = library();
 
     let code = "library(pkg)\nfun <- function() 1\nfu<|>";
     assert_eq!(
-        documentation(&mut fixture, code, Source::Names, "fun"),
-        None
+        item_documentation_in(&mut fixture, "test.R", code, Source::Names, "fun"),
+        ItemDocumentation::Undocumented
     );
 
     let code = "library(pkg)\nf <- function() {\n  fun <- 1\n  fu<|>\n}";
     assert_eq!(
-        documentation(&mut fixture, code, Source::Names, "fun"),
-        None
+        item_documentation_in(&mut fixture, "test.R", code, Source::Names, "fun"),
+        ItemDocumentation::Undocumented
     );
 }
 
-/// Visible-name completion withholds help for all definition bindings because
-/// they are not flow-sensitive. This includes workspace namespace definitions
-/// that hover can resolve to the workspace package.
+/// Items without static bindings, such as keywords, leave documentation to
+/// the host.
 #[test]
-fn test_workspace_package_definitions_carry_none() {
+fn test_keywords_leave_documentation_to_the_host() {
+    let mut fixture = library();
+    let code = "i<|>";
+    assert_eq!(
+        item_documentation_in(&mut fixture, "test.R", code, Source::Keywords, "if"),
+        ItemDocumentation::Unknown
+    );
+}
+
+/// Completion and hover use the defining package's help. The saved route
+/// resolves to the same target.
+#[test]
+fn test_workspace_package_definitions_carry_their_package() {
     let mut fixture = library();
     fixture.write("DESCRIPTION", "Package: wspkg\nVersion: 1.0.0\n");
     fixture.write("NAMESPACE", "export(helper_fn)\n");
     fixture.write("R/a.R", "helper_fn <- function() 1\n");
     fixture.write("R/b.R", "");
     fixture.scan_workspace();
+    let wspkg = workspace_package(&mut fixture);
 
-    let candidates = fixture.candidates("R/b.R", "helper<|>");
-    let Some(candidate) = candidates
-        .candidates
-        .into_iter()
-        .find(|candidate| candidate.source == Source::Names && candidate.item.label == "helper_fn")
-    else {
-        panic!("no candidate `helper_fn`");
+    let Some(documentation) = package_documentation_in(
+        &mut fixture,
+        "R/b.R",
+        "helper<|>",
+        Source::Names,
+        "helper_fn",
+    ) else {
+        panic!("no documentation for `helper_fn`");
     };
-    assert_eq!(candidate.documentation, None);
+    assert_eq!(documentation.target.packages(), &[
+        DocumentingPackage::Workspace(wspkg)
+    ]);
+    let file = fixture.open("R/b.R", "helper");
+    assert_eq!(
+        documentation.route.target(&fixture.db, file),
+        Some(documentation.target)
+    );
+}
+
+/// The unconditional definition of `fun()` in `wspkg` shadows the import
+/// from `pkg`, so the candidate carries `wspkg`'s documentation target.
+#[test]
+fn test_workspace_definition_shadowing_an_attached_export_carries_its_package() {
+    let mut fixture = library();
+    fixture.write("DESCRIPTION", "Package: wspkg\nVersion: 1.0.0\n");
+    fixture.write("NAMESPACE", "import(pkg)\nexport(fun)\n");
+    fixture.write("R/a.R", "fun <- function(z) z\n");
+    fixture.write("R/b.R", "");
+    fixture.scan_workspace();
+    let wspkg = workspace_package(&mut fixture);
+
+    let documentation =
+        package_documentation_in(&mut fixture, "R/b.R", "fu<|>", Source::Names, "fun");
+    assert_eq!(
+        packages(documentation.map(|documentation| documentation.target)),
+        vec![DocumentingPackage::Workspace(wspkg)]
+    );
+}
+
+/// A function-local definition is not a namespace definition, even in a
+/// package file. Like hover, completion gives it no package-help target.
+#[test]
+fn test_local_definitions_in_package_files_carry_none() {
+    let mut fixture = library();
+    fixture.write("DESCRIPTION", "Package: wspkg\nVersion: 1.0.0\n");
+    fixture.write("NAMESPACE", "export(outer)\n");
+    fixture.write("R/a.R", "outer <- function() 1\n");
+    fixture.write("R/b.R", "");
+    fixture.scan_workspace();
+
+    let code = "f <- function() {\n  local_fn <- function() 2\n  local_<|>\n}";
+    assert_eq!(
+        package_documentation_in(&mut fixture, "R/b.R", code, Source::Names, "local_fn"),
+        None
+    );
+}
+
+/// Like hover, completion gives package-help targets only to function
+/// definitions.
+#[test]
+fn test_workspace_package_object_definitions_carry_none() {
+    let mut fixture = library();
+    fixture.write("DESCRIPTION", "Package: wspkg\nVersion: 1.0.0\n");
+    fixture.write("NAMESPACE", "export(helper_obj)\n");
+    fixture.write("R/a.R", "helper_obj <- 1\n");
+    fixture.write("R/b.R", "");
+    fixture.scan_workspace();
+
+    assert_eq!(
+        package_documentation_in(
+            &mut fixture,
+            "R/b.R",
+            "helper<|>",
+            Source::Names,
+            "helper_obj"
+        ),
+        None
+    );
+}
+
+/// Workspace-tier items keep their "Defined in" text, whether the
+/// definition is in a namespace file or not: a session object of the same
+/// name may be unrelated, as with a package's `tests/helper.R`.
+#[test]
+fn test_workspace_tier_definitions_keep_their_documentation() {
+    let mut fixture = Fixture::new();
+    fixture.write("DESCRIPTION", "Package: wspkg\nVersion: 1.0.0\n");
+    fixture.write("NAMESPACE", "");
+    fixture.write("R/a.R", "helper_ns <- function() 1\n");
+    fixture.write("tests/helper.R", "helper_test <- function() 1\n");
+    fixture.scan_workspace();
+
+    let documentation = |fixture: &mut Fixture, label| {
+        item_documentation_in(fixture, "scratch.R", "helper<|>", Source::Workspace, label)
+    };
+    assert_eq!(
+        documentation(&mut fixture, "helper_ns"),
+        ItemDocumentation::Undocumented
+    );
+    assert_eq!(
+        documentation(&mut fixture, "helper_test"),
+        ItemDocumentation::Undocumented
+    );
+}
+
+/// Without a competing supplier, a conditional definition is the only
+/// binding R can find, so completion and hover both use its package.
+#[test]
+fn test_conditional_definition_alone_carries_its_package() {
+    let mut fixture = Fixture::new();
+    fixture.write("DESCRIPTION", "Package: wspkg\nVersion: 1.0.0\n");
+    fixture.write("NAMESPACE", "export(g)\n");
+    fixture.write("R/a.R", "if (cond) f <- function(x) x\n");
+    fixture.write("R/b.R", "g <- function() f()\n");
+    fixture.scan_workspace();
+    let wspkg = workspace_package(&mut fixture);
+
+    let file = fixture.open("R/b.R", "g <- function() f()\n");
+    let hover = documentation_target(&fixture.db, file, range(16, 17))
+        .package_target()
+        .cloned();
+    let completion = package_documentation_in(
+        &mut fixture,
+        "R/b.R",
+        "g <- function() f<|>",
+        Source::Names,
+        "f",
+    )
+    .map(|documentation| documentation.target);
+    assert_eq!(packages(completion.clone()), vec![
+        DocumentingPackage::Workspace(wspkg)
+    ]);
+    assert_eq!(completion, hover);
 }
 
 /// Even with unconditional `library()` calls, visible-name completion withholds
@@ -272,6 +454,11 @@ fn test_name_exported_by_two_attached_packages_carries_none() {
     let one = fixture.package("one");
 
     let code = "library(one)\nlibrary(two)\n<|>";
+    // Both bindings are packages', so the session may still document it.
+    assert_eq!(
+        item_documentation_in(&mut fixture, "test.R", code, Source::Names, "shared"),
+        ItemDocumentation::Unknown
+    );
     assert_eq!(
         documentation(&mut fixture, code, Source::Names, "shared"),
         None
@@ -311,10 +498,11 @@ fn test_pattern_package_without_sources_withholds_later_exports() {
     assert_eq!(packages(target), installed(&[pkg]));
 }
 
-/// A conditional definition may leave the imported function in place, so
-/// neither package's page is offered, as hover offers none.
+/// When the conditional definition does not run, the imported function can
+/// supply the name. Completion still uses the definition's package because
+/// visible bindings are not flow-sensitive.
 #[test]
-fn test_definition_beside_import_of_other_package_carries_none() {
+fn test_conditional_definition_beside_import_of_other_package_carries_its_package() {
     let mut fixture = library();
     fixture.write("DESCRIPTION", "Package: wspkg\nVersion: 1.0.0\n");
     fixture.write("NAMESPACE", "importFrom(inner, helper)\n");
@@ -324,11 +512,48 @@ fn test_definition_beside_import_of_other_package_carries_none() {
 
     let candidates = fixture.candidates("R/b.R", "hel<|>");
     let Some(candidate) = candidates
-        .candidates
-        .into_iter()
+        .candidates()
+        .iter()
         .find(|candidate| candidate.source == Source::Names && candidate.item.label == "helper")
     else {
         panic!("no candidate `helper`");
     };
-    assert_eq!(candidate.documentation, None);
+    let wspkg = workspace_package(&mut fixture);
+    let target = candidate
+        .documentation
+        .package()
+        .map(|documentation| documentation.target.clone());
+    assert_eq!(packages(target), vec![DocumentingPackage::Workspace(wspkg)]);
+}
+
+/// A script that sources a package file shadows the attached export with
+/// the sourced definition, in hover and completion alike.
+#[test]
+fn test_sourced_definition_beside_an_export_carries_its_package() {
+    let mut fixture = library();
+    fixture.write("DESCRIPTION", "Package: wspkg\nVersion: 1.0.0\n");
+    fixture.write("NAMESPACE", "export(fun)\n");
+    fixture.write("R/a.R", "fun <- function(z) z\n");
+    fixture.write("R/b.R", "");
+    fixture.scan_workspace();
+    let wspkg = workspace_package(&mut fixture);
+
+    let code = "library(pkg)\nsource(\"R/a.R\")\nfun()\n";
+    let offset = (code.len() - "fun()\n".len()) as u32;
+    let file = fixture.open("script.R", code);
+    let hover = documentation_target(&fixture.db, file, range(offset, offset + 3))
+        .package_target()
+        .cloned();
+    let completion = package_documentation_in(
+        &mut fixture,
+        "script.R",
+        "library(pkg)\nsource(\"R/a.R\")\nfu<|>",
+        Source::Names,
+        "fun",
+    )
+    .map(|documentation| documentation.target);
+    assert_eq!(packages(completion.clone()), vec![
+        DocumentingPackage::Workspace(wspkg)
+    ]);
+    assert_eq!(completion, hover);
 }

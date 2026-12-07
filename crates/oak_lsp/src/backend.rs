@@ -582,7 +582,7 @@ pub(crate) static ARK_TEST_PANIC_REQUEST: &str = "ark/testPanic";
 #[cfg(feature = "testing")]
 pub(crate) static ARK_TEST_PANIC_NOTIFICATION: &str = "ark/testPanicNotification";
 #[cfg(feature = "testing")]
-pub(crate) static ARK_TEST_PANIC_MAIN_LOOP: &str = "ark/testPanicMainLoop";
+pub static ARK_TEST_PANIC_MAIN_LOOP: &str = "ark/testPanicMainLoop";
 #[cfg(feature = "testing")]
 pub(crate) static ARK_TEST_PANIC_AUXILIARY: &str = "ark/testPanicAuxiliary";
 #[cfg(feature = "testing")]
@@ -593,38 +593,36 @@ pub(crate) static ARK_TEST_PANIC_SERVICE: &str = "ark/testPanicService";
 ///
 /// `handlers` handles requests and host events. `r_executable` selects the R
 /// executable, if any, as described in [`RExecutable`]. `on_start()` receives
-/// the event channel after the main loop is started, and a signal that becomes
-/// true on shutdown, input EOF, or transport exit. `custom_methods()` registers
+/// the event channel after the main loop starts. `custom_methods()` registers
 /// host methods that can use [`Backend::host_request()`] and
 /// [`Backend::notify_host()`].
 ///
-/// Before returning, `serve()` sets the stop signal and awaits every task
-/// admitted through [`EventContext::try_spawn()`](crate::handlers::EventContext::try_spawn),
-/// whether serving ended normally or a panic in setup or in the service was
-/// caught.
+/// Before returning, sets the connection's stop signal and awaits every task
+/// admitted through
+/// [`EventContext::try_spawn()`](crate::handlers::EventContext::try_spawn()).
+/// An LSP `shutdown` request or input EOF sets the stop signal before serving
+/// ends.
 ///
-/// A caught panic is logged. After the tasks are drained, `serve()` returns
-/// its payload as `Err`, so the host decides whether to resume the unwind,
-/// as a standalone server does to exit with a failure status, or to end only
-/// the connection, as a host that outlives it does. A main-loop crash isn't
-/// a panic here: the main loop reports it and shuts the connection down, and
-/// `serve()` returns `Ok`.
+/// A panic during setup or serving is caught and logged. After the tasks are
+/// drained, `serve()` returns its payload as `Err`, so the host decides
+/// whether to resume the unwind, as a standalone server does to exit with a
+/// failure status, or to end only the connection, as a host that outlives it
+/// does. A main-loop crash isn't a panic here: the main loop reports it and
+/// shuts the connection down, and `serve()` returns `Ok`.
 pub async fn serve<H: Handlers>(
     read: impl AsyncRead + Unpin,
     write: impl AsyncWrite,
     handlers: H,
     r_executable: RExecutable,
-    on_start: impl FnOnce(&TokioUnboundedSender<Event<H>>, watch::Receiver<bool>),
+    on_start: impl FnOnce(&TokioUnboundedSender<Event<H>>),
     custom_methods: impl FnOnce(LspServiceBuilder<Backend<H>>) -> LspServiceBuilder<Backend<H>>,
 ) -> std::result::Result<(), panic::PanicPayload> {
     let (stopping_tx, stopping_rx) = watch::channel(false);
     let tasks = Arc::new(ConnectionTasks::new(stopping_rx));
 
-    // Building the service starts the main loop and runs `on_start()` and
-    // `custom_methods()`, so a panic there can follow the admission of a
-    // task. Catching construction and serving together gives every exit the
-    // same async epilogue below. A `Drop` guard couldn't replace it: it can
-    // signal stop but not await the tasks.
+    // Setup can admit tasks before `on_start()` or `custom_methods()` panics.
+    // Catch setup and serving together so both paths stop and await tasks.
+    // A `Drop` guard could signal stop but could not await them.
     let outcome = panic::catch_unwind_async_payload(
         Recovery::Always,
         build_and_serve(
@@ -655,7 +653,7 @@ async fn build_and_serve<H: Handlers>(
     write: impl AsyncWrite,
     handlers: H,
     r_executable: RExecutable,
-    on_start: impl FnOnce(&TokioUnboundedSender<Event<H>>, watch::Receiver<bool>),
+    on_start: impl FnOnce(&TokioUnboundedSender<Event<H>>),
     custom_methods: impl FnOnce(LspServiceBuilder<Backend<H>>) -> LspServiceBuilder<Backend<H>>,
     stopping_tx: &watch::Sender<bool>,
     tasks: &Arc<ConnectionTasks>,
@@ -675,7 +673,7 @@ async fn build_and_serve<H: Handlers>(
         // Start main loop and hold onto the handle that keeps it alive
         let main_loop = state.start(shutdown_tx);
 
-        on_start(&events_tx, tasks.stopping());
+        on_start(&events_tx);
 
         Backend {
             events_tx,

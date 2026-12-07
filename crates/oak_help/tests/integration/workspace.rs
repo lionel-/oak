@@ -132,8 +132,8 @@ impl Fixture {
             TextSize::from(start as u32),
             TextSize::from(expression.len() as u32),
         );
-        match documentation_target(&self.db, file, range).target {
-            Some(target) => HelpTarget::snapshot(&self.db, &target),
+        match documentation_target(&self.db, file, range).page_target() {
+            Some(target) => HelpTarget::snapshot(&self.db, target),
             None => panic!("no documentation target for {expression:?} in {code:?}"),
         }
     }

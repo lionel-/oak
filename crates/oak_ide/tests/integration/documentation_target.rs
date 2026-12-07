@@ -13,9 +13,11 @@ use oak_ide::callee_help;
 use oak_ide::documentation_target;
 use oak_ide::goto_definition;
 use oak_ide::namespace_documentation_target;
-use oak_ide::visible_name_documentation_target;
+use oak_ide::visible_name_documentation;
+use oak_ide::BindingOwner;
 use oak_ide::DocumentationLookup;
 use oak_ide::DocumentingPackage;
+use oak_ide::VisibleNameDocumentation;
 use oak_package_metadata::namespace::Namespace;
 use oak_package_metadata::tests::temp_palmerpenguin;
 use oak_scan::DbScan;
@@ -46,7 +48,8 @@ fn definition_count(db: &OakDatabase, file: File, expression: &str) -> usize {
 
 fn target(db: &OakDatabase, file: File, expression: &str) -> Option<Vec<DocumentingPackage>> {
     lookup(db, file, expression)
-        .target
+        .page_target()
+        .cloned()
         .map(|target| target.packages().to_vec())
 }
 
@@ -86,10 +89,10 @@ fn test_namespace_access_uses_written_package() {
     assert_eq!(target(&db, file, "pkg::typo"), installed);
 
     let lookup = lookup(&db, file, "pending::foo");
-    assert_eq!(lookup.target.unwrap().packages(), [
+    assert_eq!(lookup.page_target().cloned().unwrap().packages(), [
         DocumentingPackage::Installed(pending)
     ]);
-    assert_eq!(lookup.packages, vec![pending]);
+    assert_eq!(lookup.packages(), vec![pending]);
 }
 
 #[test]
@@ -111,10 +114,10 @@ fn test_namespace_access_to_workspace_package() {
     let file = upsert(&mut db, "test.R", "pkg::foo()\n");
 
     let lookup = lookup(&db, file, "pkg::foo");
-    assert_eq!(lookup.target.unwrap().packages(), [
+    assert_eq!(lookup.page_target().cloned().unwrap().packages(), [
         DocumentingPackage::Workspace(pkg)
     ]);
-    assert_eq!(lookup.packages, vec![]);
+    assert_eq!(lookup.packages(), vec![]);
 }
 
 #[test]
@@ -130,7 +133,12 @@ fn test_function_local_binding_has_no_target() {
     // The local function shadows `pkg::f()`.
     let start = file.source_text(&db).find("  f()").unwrap() as u32 + 2;
     let range = TextRange::at(TextSize::from(start), TextSize::from(1));
-    assert_eq!(documentation_target(&db, file, range).target, None);
+    assert_eq!(
+        documentation_target(&db, file, range)
+            .page_target()
+            .cloned(),
+        None
+    );
 
     // The last `f` is a parameter use, not a package binding.
     assert_eq!(target(&db, file, "f"), None);
@@ -179,10 +187,10 @@ fn test_definition_in_fetched_sources() {
     let file = upsert(&mut db, "test.R", "library(pkg)\nfoo()\n");
 
     let lookup = lookup(&db, file, "foo");
-    assert_eq!(lookup.target.unwrap().packages(), [
+    assert_eq!(lookup.page_target().cloned().unwrap().packages(), [
         DocumentingPackage::Installed(pkg)
     ]);
-    assert_eq!(lookup.packages, vec![pkg]);
+    assert_eq!(lookup.packages(), vec![pkg]);
 }
 
 #[test]
@@ -266,14 +274,14 @@ fn test_attached_package_without_sources() {
 
     // `other` is consulted first but doesn't export `foo`.
     let lookup_foo = lookup(&db, file, "foo");
-    assert_eq!(lookup_foo.target.unwrap().packages(), [
+    assert_eq!(lookup_foo.page_target().cloned().unwrap().packages(), [
         DocumentingPackage::Installed(pkg)
     ]);
-    assert_eq!(lookup_foo.packages, vec![other, pkg]);
+    assert_eq!(lookup_foo.packages(), vec![other, pkg]);
 
     let lookup_unknown = lookup(&db, file, "unknown");
-    assert_eq!(lookup_unknown.target, None);
-    assert_eq!(lookup_unknown.packages, vec![other, pkg]);
+    assert_eq!(lookup_unknown.page_target().cloned(), None);
+    assert_eq!(lookup_unknown.packages(), vec![other, pkg]);
 }
 
 #[test]
@@ -324,11 +332,11 @@ fn test_nothing_attached_consults_default_search_path() {
     let file = upsert(&mut db, "test.R", "head()\npaste()\n");
 
     let lookup_head = lookup(&db, file, "head");
-    assert_eq!(lookup_head.target.unwrap().packages(), [
+    assert_eq!(lookup_head.page_target().cloned().unwrap().packages(), [
         DocumentingPackage::Installed(utils)
     ]);
     // `utils` exports `head`, so the walk stops before `base`.
-    assert_eq!(lookup_head.packages, vec![utils]);
+    assert_eq!(lookup_head.packages(), vec![utils]);
 
     assert_eq!(
         target(&db, file, "paste"),
@@ -348,10 +356,10 @@ fn test_base_without_sources_is_the_fallback() {
     let file = upsert(&mut db, "test.R", "paste()\nhead()\n");
 
     let lookup_paste = lookup(&db, file, "paste");
-    assert_eq!(lookup_paste.target.unwrap().packages(), [
+    assert_eq!(lookup_paste.page_target().cloned().unwrap().packages(), [
         DocumentingPackage::Installed(base)
     ]);
-    assert_eq!(lookup_paste.packages, vec![utils, base]);
+    assert_eq!(lookup_paste.packages(), vec![utils, base]);
 
     // Known exports take precedence over the `base` fallback.
     assert_eq!(
@@ -397,10 +405,22 @@ fn test_base_fallback_target_is_a_guess_unless_a_stub_defines_the_name() {
     base.set_generated_files(&mut db, vec![stubs]);
     let file = upsert(&mut db, "test.R", "paste()\nsum()\nhead()\nbase::paste()\n");
 
-    let is_guess =
-        |db: &OakDatabase, expression| lookup(db, file, expression).target.unwrap().is_guess();
+    // A guess is a page target without a package target.
+    let is_guess = |db: &OakDatabase, expression| {
+        let lookup = lookup(db, file, expression);
+        lookup.page_target().is_some() && lookup.package_target().is_none()
+    };
     assert!(is_guess(&db, "paste"));
     assert!(!is_guess(&db, "sum"));
+    // A guess tells nothing about who owns the binding.
+    assert_eq!(
+        lookup(&db, file, "paste").owner().clone(),
+        BindingOwner::Unknown
+    );
+    assert_eq!(
+        lookup(&db, file, "sum").owner().clone(),
+        BindingOwner::Packages(vec![String::from("base")])
+    );
     assert!(!is_guess(&db, "head"));
     assert!(!is_guess(&db, "base::paste"));
 
@@ -410,7 +430,7 @@ fn test_base_fallback_target_is_a_guess_unless_a_stub_defines_the_name() {
 }
 
 #[test]
-fn test_non_package_binding_is_reported_for_local_and_script_definitions() {
+fn test_user_code_owns_local_and_script_definitions() {
     let mut db = OakDatabase::new();
     install_library_package(&mut db, "pkg", &["f"], "f.R", "f <- function(a) NULL\n");
     let file = upsert(
@@ -419,18 +439,21 @@ fn test_non_package_binding_is_reported_for_local_and_script_definitions() {
         "library(pkg)\napply_one <- function(callback) callback()\nouter <- function() {\n  helper <- make()\n  helper()\n}\nadder <- make_adder(1)\nadder()\nif (cond) f <- function(b) NULL\nf()\npkg::f()\nunknown()\n",
     );
 
-    let non_package_binding = |expression| lookup(&db, file, expression).non_package_binding;
-    assert!(non_package_binding("callback"));
-    assert!(non_package_binding("helper"));
-    assert!(non_package_binding("adder"));
+    let owner = |expression| lookup(&db, file, expression).owner().clone();
+    assert_eq!(owner("callback"), BindingOwner::UserCode);
+    assert_eq!(owner("helper"), BindingOwner::UserCode);
+    assert_eq!(owner("adder"), BindingOwner::UserCode);
     // A conditional script definition may shadow `pkg`'s `f()`.
-    assert!(non_package_binding("f"));
-    assert!(!non_package_binding("pkg::f"));
-    assert!(!non_package_binding("unknown"));
+    assert_eq!(owner("f"), BindingOwner::UserCode);
+    assert_eq!(
+        owner("pkg::f"),
+        BindingOwner::Packages(vec![String::from("pkg")])
+    );
+    assert_eq!(owner("unknown"), BindingOwner::Unknown);
 }
 
 #[test]
-fn test_package_definitions_are_not_non_package_bindings() {
+fn test_package_definitions_are_owned_by_their_package() {
     let mut db = OakDatabase::new();
     let files = install_workspace_package_files(&mut db, "pkg", &["foo"], &[
         ("a.R", "foo <- make_foo()\n"),
@@ -445,8 +468,14 @@ fn test_package_definitions_are_not_non_package_bindings() {
     );
     let script = upsert(&mut db, "test.R", "library(lib)\nbar()\n");
 
-    assert!(!lookup(&db, files[1], "foo").non_package_binding);
-    assert!(!lookup(&db, script, "bar").non_package_binding);
+    assert_eq!(
+        lookup(&db, files[1], "foo").owner().clone(),
+        BindingOwner::Packages(vec![String::from("pkg")])
+    );
+    assert_eq!(
+        lookup(&db, script, "bar").owner().clone(),
+        BindingOwner::Packages(vec![String::from("lib")])
+    );
 }
 
 #[test]
@@ -463,8 +492,8 @@ fn test_unknown_name_with_base_sources_has_no_target() {
     let file = upsert(&mut db, "test.R", "unknown()\n");
 
     let lookup = lookup(&db, file, "unknown");
-    assert_eq!(lookup.target, None);
-    assert_eq!(lookup.packages, vec![base]);
+    assert_eq!(lookup.page_target().cloned(), None);
+    assert_eq!(lookup.packages(), vec![base]);
 }
 
 #[test]
@@ -526,11 +555,11 @@ fn test_namespace_reexport_lists_defining_then_written_package() {
         let (db, file, reexport, source) = reexport_fixture(sources);
 
         let lookup = lookup(&db, file, "reexport::foo");
-        assert_eq!(lookup.target.unwrap().packages(), [
+        assert_eq!(lookup.page_target().cloned().unwrap().packages(), [
             DocumentingPackage::Installed(source),
             DocumentingPackage::Installed(reexport),
         ]);
-        assert_eq!(lookup.packages, vec![reexport, source]);
+        assert_eq!(lookup.packages(), vec![reexport, source]);
     }
 }
 
@@ -674,12 +703,13 @@ fn test_attached_package_without_sources_supplies_masked_name() {
     assert_eq!(definition_count(&db, file, "filter"), 1);
     assert_eq!(
         lookup_filter
-            .target
+            .page_target()
+            .cloned()
             .map(|target| target.packages().to_vec()),
         installed_dplyr
     );
     // `dplyr` stops the walk, so `stats` can't change the answer.
-    assert_eq!(lookup_filter.packages, vec![dplyr]);
+    assert_eq!(lookup_filter.packages(), vec![dplyr]);
     assert_eq!(callee_formals(&db, file, "filter"), None);
 
     assert_eq!(target(&db, file, "mutate"), installed_dplyr);
@@ -743,13 +773,17 @@ fn test_visible_name_documentation_target_for_completions() {
     );
     let cursor = TextSize::from(file.source_text(&db).rfind("  \n").unwrap() as u32 + 2);
     let visible = file.visible_names_at(&db, cursor);
-    let visible_target = |name: &str| {
+    let visible_documentation = |name: &str| {
         let entry = visible
             .entries
             .iter()
             .find(|entry| entry.name.text(&db) == name)
             .unwrap();
-        visible_name_documentation_target(&db, file, entry).map(|target| target.packages().to_vec())
+        visible_name_documentation(&db, file, entry)
+    };
+    let visible_target = |name: &str| match visible_documentation(name) {
+        Some(VisibleNameDocumentation::Package { target, .. }) => Some(target.packages().to_vec()),
+        Some(VisibleNameDocumentation::UserCode) | None => None,
     };
 
     // A single package export can use the donor's documentation.
@@ -773,6 +807,16 @@ fn test_visible_name_documentation_target_for_completions() {
 
     assert_eq!(visible_target("g"), None);
     assert_eq!(visible_target("local"), None);
+
+    // Script definitions and parameters are bindings outside any package,
+    // so a host's function of the same name must not document them.
+    for name in ["shadowed", "g", "local"] {
+        assert_eq!(
+            visible_documentation(name),
+            Some(VisibleNameDocumentation::UserCode)
+        );
+    }
+    assert_eq!(visible_documentation("shared"), None);
 }
 
 #[test]
@@ -802,8 +846,8 @@ fn test_import_without_export_is_not_searched() {
         let file = upsert(&mut db, "test.R", "library(importer)\nhelper()\n");
 
         let lookup = lookup(&db, file, "helper");
-        assert_eq!(lookup.target, None);
-        assert_eq!(lookup.packages, vec![importer]);
+        assert_eq!(lookup.page_target().cloned(), None);
+        assert_eq!(lookup.packages(), vec![importer]);
     }
 }
 
@@ -823,10 +867,10 @@ fn test_import_without_export_does_not_mask() {
     );
 
     let lookup = lookup(&db, file, "f");
-    assert_eq!(lookup.target.unwrap().packages(), [
+    assert_eq!(lookup.page_target().cloned().unwrap().packages(), [
         DocumentingPackage::Installed(owner)
     ]);
-    assert_eq!(lookup.packages, vec![importer, owner]);
+    assert_eq!(lookup.packages(), vec![importer, owner]);
 }
 
 #[test]
@@ -840,7 +884,7 @@ fn test_callee_help_matches_separate_lookups() {
         assert_eq!(help.callee, callee_description(&db, file, range));
         assert_eq!(help.documentation, documentation_target(&db, file, range));
         assert!(help.callee.description.is_some());
-        assert!(help.documentation.target.is_some());
+        assert!(help.documentation.page_target().cloned().is_some());
     }
 }
 
@@ -852,7 +896,10 @@ fn test_library_paths_come_from_the_file_environment() {
     let file = upsert(&mut db, "test.R", "penguins::path_to_file()\n");
     let root = db.library_roots().roots(&db)[0];
 
-    let target = lookup(&db, file, "penguins::path_to_file").target.unwrap();
+    let target = lookup(&db, file, "penguins::path_to_file")
+        .page_target()
+        .cloned()
+        .unwrap();
     assert_eq!(target.packages(), [DocumentingPackage::Installed(package(
         &db, "penguins"
     ))]);
@@ -867,7 +914,7 @@ fn test_library_paths_are_none_while_the_environment_is_unresolved() {
     install_library_package_files(&mut db, "pkg", &["f"], &[]);
     let file = upsert(&mut db, "test.R", "pkg::f()\n");
 
-    let target = lookup(&db, file, "pkg::f").target.unwrap();
+    let target = lookup(&db, file, "pkg::f").page_target().cloned().unwrap();
     let library = FilePath::from_url(&lib_url("pkg"));
     assert_eq!(
         target.library_paths(&db),
@@ -882,7 +929,7 @@ fn test_library_paths_are_none_while_the_environment_is_unresolved() {
     assert_eq!(target.library_paths(&db), None);
 
     // An unresolved environment lists no libraries, so `pkg` isn't found.
-    assert!(lookup(&db, file, "pkg::f").target.is_none());
+    assert!(lookup(&db, file, "pkg::f").page_target().cloned().is_none());
 }
 
 fn install_base_without_sources(db: &mut OakDatabase) -> Package {
@@ -914,10 +961,10 @@ fn test_export_without_definition_keeps_help() {
     assert!(!failed.is_pending(&db));
 
     let lookup = lookup(&db, file, "path_to_file");
-    assert_eq!(lookup.target.unwrap().packages(), [
+    assert_eq!(lookup.page_target().cloned().unwrap().packages(), [
         DocumentingPackage::Installed(failed)
     ]);
-    assert_eq!(lookup.packages, vec![failed]);
+    assert_eq!(lookup.packages(), vec![failed]);
     assert_eq!(callee_formals(&db, file, "path_to_file"), None);
 }
 
@@ -940,8 +987,8 @@ fn test_pattern_package_without_sources_declines() {
 
     let lookup = lookup(&db, file, "filter");
     assert_eq!(definition_count(&db, file, "filter"), 1);
-    assert_eq!(lookup.target, None);
-    assert!(lookup.packages.contains(&pattern));
+    assert_eq!(lookup.page_target().cloned(), None);
+    assert!(lookup.packages().contains(&pattern));
     assert_eq!(callee_formals(&db, file, "filter"), None);
 }
 
@@ -994,10 +1041,10 @@ fn test_base_with_known_names_is_a_definite_target() {
     let file = upsert(&mut db, "test.R", "mean()\nunknown()\n");
 
     let lookup_mean = lookup(&db, file, "mean");
-    assert_eq!(lookup_mean.target.unwrap().packages(), [
+    assert_eq!(lookup_mean.page_target().cloned().unwrap().packages(), [
         DocumentingPackage::Installed(base)
     ]);
-    assert_eq!(lookup_mean.packages, vec![base]);
+    assert_eq!(lookup_mean.packages(), vec![base]);
     // Names carry no signatures.
     assert_eq!(callee_formals(&db, file, "mean"), None);
 
@@ -1142,8 +1189,8 @@ fn test_sourcing_files_attaching_different_exporters_have_no_target() {
     place_in_workspace_scripts(&mut db, vec![main_a, main_b, helpers]);
 
     let lookup = lookup(&db, helpers, "f");
-    assert_eq!(lookup.target, None);
-    assert_eq!(lookup.packages, vec![a, b]);
+    assert_eq!(lookup.page_target().cloned(), None);
+    assert_eq!(lookup.packages(), vec![a, b]);
     assert_eq!(callee_formals(&db, helpers, "f"), None);
 }
 

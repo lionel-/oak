@@ -1,16 +1,7 @@
-use oak_completion::CompletionAnswer;
+use oak_completion::CalleeTopic;
 use oak_completion::CompletionData;
-use oak_completion::Exactness;
-use oak_completion::Fit;
-use oak_completion::NameShape;
-use oak_completion::Origin;
-use oak_completion::Reach;
-use oak_completion::Relevance;
-use oak_completion::ResolveTarget;
-use oak_completion::Source;
-use oak_completion::resolve_target;
+use oak_completion::ResolveRequest;
 use oak_ide::DocumentingPackage;
-use tower_lsp_server::ls_types::CompletionItem;
 use tower_lsp_server::ls_types::CompletionItemKind;
 use tower_lsp_server::ls_types::CompletionTextEdit;
 use tower_lsp_server::ls_types::InsertTextFormat;
@@ -23,6 +14,7 @@ use crate::support::complete;
 use crate::support::documenting_packages;
 use crate::support::item;
 use crate::support::labels;
+use crate::support::resolve_request;
 
 const MY_FUN: &str = "my_fun <- function(y, x = 1, ...) x + y\n";
 
@@ -79,10 +71,14 @@ fn test_formal_items() {
 
     // Script functions have no package identity for parameter help.
     assert_eq!(
-        resolve_target(y).unwrap(),
-        Some(ResolveTarget::Parameter {
+        resolve_request(y),
+        Some(ResolveRequest::Parameter {
             name: "y".to_string(),
-            function: "my_fun".to_string(),
+            callee: "my_fun".to_string(),
+            topic: Some(CalleeTopic {
+                name: "my_fun".to_string(),
+                written_package: None,
+            }),
         })
     );
     assert_eq!(documenting_packages(&answer, "y = "), None);
@@ -124,10 +120,14 @@ fn test_namespaced_callee_from_package_sources() {
     assert!(answer.retry.packages_unsettled);
 
     assert_eq!(
-        resolve_target(item(&answer, "x = ")).unwrap(),
-        Some(ResolveTarget::Parameter {
+        resolve_request(item(&answer, "x = ")),
+        Some(ResolveRequest::Parameter {
             name: "x".to_string(),
-            function: "adist".to_string(),
+            callee: "pkg::adist".to_string(),
+            topic: Some(CalleeTopic {
+                name: "adist".to_string(),
+                written_package: Some("pkg".to_string()),
+            }),
         })
     );
     assert_eq!(
@@ -228,10 +228,14 @@ fn test_script_redefinition_of_a_sourced_package_function_has_no_package() {
     );
     assert_eq!(labels(&answer), vec!["local = "]);
     assert_eq!(
-        resolve_target(item(&answer, "local = ")).unwrap(),
-        Some(ResolveTarget::Parameter {
+        resolve_request(item(&answer, "local = ")),
+        Some(ResolveRequest::Parameter {
             name: "local".to_string(),
-            function: "foo".to_string(),
+            callee: "foo".to_string(),
+            topic: Some(CalleeTopic {
+                name: "foo".to_string(),
+                written_package: None,
+            }),
         })
     );
     assert_eq!(documenting_packages(&answer, "local = "), None);
@@ -292,39 +296,10 @@ fn test_formal_data_round_trips() {
         serde_json::from_value(item(&answer, "x = ").data.clone().unwrap()).unwrap();
     assert_eq!(data, CompletionData::Parameter {
         name: "x".to_string(),
-        function: "my_fun".to_string(),
+        callee: "my_fun".to_string(),
+        topic: Some(CalleeTopic {
+            name: "my_fun".to_string(),
+            written_package: None,
+        }),
     });
-}
-
-#[test]
-fn test_host_replaces_the_formals_before_the_answer() {
-    let mut fixture = Fixture::new();
-    let mut candidates = fixture.candidates("test.R", &format!("{MY_FUN}my_fun(<|>)"));
-    assert!(
-        candidates
-            .candidates
-            .iter()
-            .all(|candidate| candidate.source == Source::Formals)
-    );
-
-    // A host must remove static formals before adding a session's replacements.
-    candidates
-        .candidates
-        .retain(|candidate| candidate.source != Source::Formals);
-    let session = CompletionItem {
-        label: "session = ".to_string(),
-        kind: Some(CompletionItemKind::FIELD),
-        ..Default::default()
-    };
-    let relevance = Relevance {
-        fit: Fit::Specific,
-        exact: Exactness::Partial,
-        reach: Reach::Visible,
-        shape: NameShape::Word,
-        origin: Origin::Package,
-    };
-    candidates.push(Source::Host("call"), relevance, session);
-
-    let answer = CompletionAnswer::new(candidates);
-    assert_eq!(labels(&answer), vec!["session = "]);
 }

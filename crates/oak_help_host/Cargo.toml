@@ -13,12 +13,15 @@ rust-version.workspace = true
 aether_path.workspace = true
 aether_r_process.workspace = true
 anyhow.workspace = true
+biome_rowan.workspace = true
 log.workspace = true
 oak_completion.workspace = true
 oak_db.workspace = true
 oak_help.workspace = true
 oak_ide.workspace = true
 oak_lsp.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 stdext.workspace = true
 tokio.workspace = true
@@ -27,7 +30,6 @@ tower-lsp-server.workspace = true
 [dev-dependencies]
 oak_lsp = { workspace = true, features = ["testing"] }
 oak_scan.workspace = true
-stdext = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 url.workspace = true

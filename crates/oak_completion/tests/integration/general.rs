@@ -9,6 +9,7 @@ use oak_ide::ArgumentPosition;
 use oak_ide::CallSite;
 
 use crate::support::argument;
+use crate::support::bare_topic;
 use crate::support::context;
 use crate::support::context_at;
 use crate::support::general;
@@ -29,6 +30,7 @@ fn call(
     Some(CallSite {
         callee: callee.to_string(),
         callee_range: range(callee_start, callee_start + callee.len() as u32),
+        topic: bare_topic(callee),
         arguments,
         active,
         position,

@@ -1,5 +1,6 @@
 use oak_ide::ArgumentPosition;
 use oak_ide::CallSite;
+use oak_ide::CalleeTopic;
 
 use crate::support::argument;
 use crate::support::call_site_at_cursor;
@@ -12,6 +13,7 @@ fn test_arguments_before_and_after_cursor() {
         Some(CallSite {
             callee: String::from("f"),
             callee_range: range(0, 1),
+            topic: topic("f", None),
             arguments: vec![
                 argument(None, Some("a"), 2, 3),
                 argument(Some("b"), Some("1"), 5, 10),
@@ -31,6 +33,7 @@ fn test_namespaced_callee_and_named_argument() {
         Some(CallSite {
             callee: String::from("pkg::f"),
             callee_range: range(0, 6),
+            topic: topic("f", Some("pkg")),
             arguments: vec![argument(Some("x"), None, 7, 10)],
             active: 0,
             position: ArgumentPosition::Value,
@@ -45,6 +48,7 @@ fn test_quoted_argument_names() {
         Some(CallSite {
             callee: String::from("f"),
             callee_range: range(0, 1),
+            topic: topic("f", None),
             arguments: vec![
                 argument(Some("a"), Some("1"), 2, 9),
                 argument(None, None, 11, 11),
@@ -59,6 +63,7 @@ fn test_quoted_argument_names() {
         Some(CallSite {
             callee: String::from("f"),
             callee_range: range(0, 1),
+            topic: topic("f", None),
             arguments: vec![
                 argument(Some("a"), Some("1"), 2, 9),
                 argument(Some("b"), Some("2"), 11, 18),
@@ -75,6 +80,7 @@ fn test_quoted_argument_names() {
         Some(CallSite {
             callee: String::from("`my f`"),
             callee_range: range(0, 6),
+            topic: topic("my f", None),
             arguments: vec![
                 argument(None, Some("`my x`"), 7, 13),
                 argument(None, None, 15, 15),
@@ -92,6 +98,7 @@ fn test_cursor_before_a_comma_is_in_the_argument_before_it() {
         Some(CallSite {
             callee: String::from("f"),
             callee_range: range(0, 1),
+            topic: topic("f", None),
             arguments: vec![
                 argument(Some("x"), None, 2, 5),
                 argument(None, Some("y"), 8, 9),
@@ -110,6 +117,7 @@ fn test_value_after_cursor_leaves_a_name_position() {
         Some(CallSite {
             callee: String::from("f"),
             callee_range: range(0, 1),
+            topic: topic("f", None),
             arguments: vec![
                 argument(Some("x"), Some("1"), 2, 7),
                 argument(None, Some("2"), 9, 10),
@@ -162,4 +170,11 @@ fn test_active_formal() {
 
     // An unknown name falls back to positional matching.
     assert_eq!(active_formal("f(zzz = <|>)"), Some(0));
+}
+
+fn topic(name: &str, written_package: Option<&str>) -> Option<CalleeTopic> {
+    Some(CalleeTopic {
+        name: name.to_string(),
+        written_package: written_package.map(String::from),
+    })
 }

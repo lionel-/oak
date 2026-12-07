@@ -1,6 +1,7 @@
 mod answer;
 mod comment;
 mod documentation;
+mod enclosing_call;
 mod extract;
 mod formals;
 mod general;

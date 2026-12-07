@@ -1,8 +1,11 @@
 mod description_writer;
 pub mod events;
+#[cfg(unix)]
+mod gated_r;
 mod namespace_writer;
 #[cfg(test)]
 mod query_executions;
+mod wire_client;
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -18,6 +21,8 @@ pub use events::initialize;
 pub use events::initialize_with_hierarchical_document_symbols;
 pub use events::initialize_with_options;
 pub use events::initialize_without_configuration;
+#[cfg(unix)]
+pub use gated_r::GatedR;
 pub use namespace_writer::NamespaceWriter;
 use oak_db::OakDatabase;
 use oak_db::Package;
@@ -30,6 +35,7 @@ pub(crate) use query_executions::QueryExecutions;
 use tower_lsp_server::ls_types as lsp_types;
 #[cfg(any(test, feature = "testing"))]
 use tower_lsp_server::ls_types::Uri;
+pub use wire_client::WireClient;
 
 use crate::environments::EnvironmentScheduler;
 use crate::environments::FixedEnvironmentResolver;

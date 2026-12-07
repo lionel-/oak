@@ -6,7 +6,6 @@ use oak_completion::NameShape;
 use oak_completion::Origin;
 use oak_completion::Reach;
 use oak_completion::Relevance;
-use oak_completion::Source;
 use tower_lsp_server::ls_types::CompletionItem;
 use tower_lsp_server::ls_types::CompletionItemKind;
 
@@ -40,7 +39,7 @@ fn relevance(origin: Origin) -> Relevance {
 fn answer(candidates: Vec<(Relevance, CompletionItem)>) -> CompletionAnswer {
     let mut out = Candidates::default();
     for (relevance, item) in candidates {
-        out.push(Source::Names, relevance, item);
+        out.push_host("candidate", relevance, item, None);
     }
     CompletionAnswer::new(out)
 }

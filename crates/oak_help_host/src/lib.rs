@@ -7,18 +7,24 @@
 //! implement `From<HelpEvent>` so help events can be posted to the main loop.
 //! The host unwraps those events and passes them to [`HelpHost::event()`].
 //!
-//! Connect the [`HelpWorkers`] returned by [`HelpHost::workers()`] in the
-//! `on_start` hook of [`oak_lsp::backend::serve()`]. After `serve()` returns,
-//! await [`HelpWorkers::shutdown()`] so render tasks finish before the cache
-//! and runtime are dropped.
+//! Renders run as connection tasks through
+//! [`oak_lsp::handlers::EventContext::try_spawn()`]. When the connection stops,
+//! each render cancels its R subprocess. [`oak_lsp::backend::serve()`] awaits
+//! the render tasks before returning, so hosts need no separate render
+//! teardown. On ordinary cancellation, a render kills and reaps R before its
+//! task finishes. If a render unwinds, or killing or reaping R fails, R's
+//! cleanup may be handed to a background thread that outlives `serve()`, or
+//! skipped with a logged error.
 
 mod help;
 mod help_jobs;
 
 pub use help::HelpHost;
+pub use help::HostFallback;
+pub use help::ResolveFallbackRequest;
+pub use help::ResolvePatch;
 pub use help_jobs::DemandEvent;
 pub use help_jobs::HelpEvent;
-pub use help_jobs::HelpWorkers;
 
 #[cfg(test)]
 mod tests;

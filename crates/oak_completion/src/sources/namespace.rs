@@ -11,6 +11,7 @@ use stdext::result::ResultExt;
 use crate::answer::Candidates;
 use crate::answer::Exactness;
 use crate::answer::Fit;
+use crate::answer::ItemDocumentation;
 use crate::answer::NameShape;
 use crate::answer::Origin;
 use crate::answer::Reach;
@@ -69,6 +70,11 @@ pub(crate) fn add_names(
                 visibility,
             },
         };
-        out.push_with_documentation(Source::Namespace, relevance, item, Some(documentation));
+        out.push_with_documentation(
+            Source::Namespace,
+            relevance,
+            item,
+            ItemDocumentation::Documented(documentation),
+        );
     }
 }

@@ -17,9 +17,10 @@
 //! - Differs: `empty_parentheses_no_function` offers names before `()`.
 //!
 //! `completions/resolve.rs` -> `resolve`
-//! - Ported: `resolve_target`.
+//! - Ported: `resolve_target`, as `CompletionData::resolve_request()`.
 //! - Unlike Ark, serialized items omit the package. The candidate's documentation
-//!   target identifies it. Ark's `Package` target has no counterpart.
+//!   target identifies it. A package item's request takes its name from the
+//!   item's label.
 //!
 //! `completions/provide.rs` -> `provide`
 //! - Ported: `dollar_is_empty_without_session`,

@@ -209,13 +209,8 @@ pub trait Handlers: Debug + Send + 'static {
         params: HoverParams,
         cx: &RequestContext<'_, Self::Event>,
     ) -> LspResult<Answer<Option<Hover>>> {
-        help_handlers::handle_hover(
-            params,
-            cx.world,
-            |_| Ok(HoverReply::Decline),
-            |_, _| Ok(None),
-        )
-        .map(Answer::Ready)
+        help_handlers::handle_hover(params, cx.world, |_| Ok(HoverReply::Decline), |_| Ok(None))
+            .map(Answer::Ready)
     }
 
     fn signature_help(
@@ -227,7 +222,7 @@ pub trait Handlers: Debug + Send + 'static {
             params,
             cx.world,
             |_| Ok(SignatureHelpReply::Decline),
-            |_, _| Ok(None),
+            |_| Ok(None),
         )
     }
 
@@ -365,8 +360,8 @@ pub struct RequestContext<'a, E> {
 }
 
 impl<E> RequestContext<'_, E> {
-    /// Whether the connection is stopping: the client sent `shutdown`, input
-    /// reached EOF, or the transport ended.
+    /// Whether the client sent `shutdown`, input reached EOF, or the
+    /// transport ended. Returns `false` without a connection.
     pub fn is_stopping(&self) -> bool {
         self.connection.is_some_and(ConnectionTasks::is_stopping)
     }
@@ -448,41 +443,46 @@ impl<H: Handlers> EventContext<'_, H> {
         self.events
     }
 
-    /// Whether the connection is stopping: the client sent `shutdown`, input
-    /// reached EOF, or the transport ended. Once it is, [`Self::try_spawn()`]
-    /// refuses new tasks.
+    /// Whether the client sent `shutdown`, input reached EOF, or the
+    /// transport ended. Once stopping, [`Self::try_spawn()`] refuses new
+    /// tasks. Returns `false` without a connection.
     pub fn is_stopping(&self) -> bool {
         self.connection.is_some_and(ConnectionTasks::is_stopping)
     }
 
-    /// Run the future that `task` returns until it finishes. Returns `false`
-    /// once the connection is stopping, or if the main loop runs without a
-    /// connection, in which case the future is never polled.
+    /// Spawn the future returned by `task` as a connection task. If the
+    /// connection is stopping or absent, return `false` without calling
+    /// `task`.
     ///
     /// The connection's owner awaits every admitted task before the
     /// connection ends, after setting the stop signal, so a task must finish
     /// promptly once [`ConnectionHandle::stopping`] becomes true. A task that
     /// ignores it holds the connection's teardown open.
     ///
-    /// `task` is called before admission, outside the admission lock, and is
-    /// skipped when the connection is already stopping. A stop that races the
-    /// call can still refuse the future it built, so `task` should only build
-    /// the future and leave side effects to it.
-    pub fn try_spawn<F>(&self, task: impl FnOnce(ConnectionHandle<H::Event>) -> F) -> bool
+    /// `task` is called on the runtime, at the start of the admitted task,
+    /// never on the calling thread or under the admission lock. A refused
+    /// spawn runs none of its code, so `task` may register work before
+    /// returning its future.
+    pub fn try_spawn<F>(
+        &self,
+        task: impl FnOnce(ConnectionHandle<H::Event>) -> F + Send + 'static,
+    ) -> bool
     where
         F: Future<Output = ()> + Send + 'static,
+        H::Event: 'static,
     {
         let Some(connection) = self.connection else {
             return false;
         };
-        if connection.is_stopping() {
-            return false;
-        }
-        let future = task(ConnectionHandle {
+        let handle = ConnectionHandle {
             events: self.events.clone(),
             stopping: connection.stopping(),
-        });
-        connection.try_spawn(future)
+        };
+        connection.try_spawn(async move { task(handle).await })
+    }
+
+    pub fn world(&self) -> &WorldState {
+        self.pending.world
     }
 
     pub fn world_mut(&mut self) -> &mut WorldState {

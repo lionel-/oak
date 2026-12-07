@@ -1,18 +1,26 @@
-//! Connect the shared request handlers to the help cache and render workers.
+//! Connect the shared request handlers to the help cache and renderer.
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::cell::Cell;
+use std::fmt;
+use std::fmt::Debug;
+use std::fmt::Formatter;
+use std::hash::Hasher;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use aether_path::FilePath;
+use biome_rowan::TextSize;
+use oak_completion::CompletionAnswer;
+use oak_completion::CompletionData;
+use oak_completion::CompletionOptions;
 use oak_completion::DocumentationRoute;
 use oak_completion::DocumentedItem;
-use oak_completion::ResolveTarget;
-use oak_completion::resolve_target;
+use oak_completion::ItemDocumentation;
+use oak_completion::PackageDocumentation;
+use oak_completion::ResolveRequest;
+use oak_completion::Source;
+use oak_completion::find_item;
 use oak_db::Environment;
 use oak_help::HelpCache;
 use oak_help::HelpJob;
@@ -27,7 +35,7 @@ use oak_lsp::handlers::ReplyKey;
 use oak_lsp::handlers::RequestContext;
 use oak_lsp::help::RHtmlHelp;
 use oak_lsp::help_handlers::DocumentedParameter;
-use oak_lsp::help_handlers::FallbackScope;
+use oak_lsp::help_handlers::FallbackRequest;
 use oak_lsp::help_handlers::HoverFallback;
 use oak_lsp::help_handlers::HoverReply;
 use oak_lsp::help_handlers::HoverRequest;
@@ -37,12 +45,16 @@ use oak_lsp::help_handlers::handle_hover;
 use oak_lsp::help_handlers::handle_signature_help;
 use oak_lsp::state::WorldState;
 use oak_lsp::traits::url::UriExt;
-use serde_json::json;
+use rustc_hash::FxHasher;
+use serde::Deserialize;
+use serde::Serialize;
 use stdext::panic::Recovery;
 use stdext::panic::catch_unwind;
 use stdext::result::ResultExt;
 use tokio::time::Instant;
 use tower_lsp_server::ls_types::CompletionItem;
+use tower_lsp_server::ls_types::CompletionItemKind;
+use tower_lsp_server::ls_types::CompletionList;
 use tower_lsp_server::ls_types::Documentation;
 use tower_lsp_server::ls_types::Hover;
 use tower_lsp_server::ls_types::HoverParams;
@@ -50,24 +62,25 @@ use tower_lsp_server::ls_types::MarkupContent;
 use tower_lsp_server::ls_types::MarkupKind;
 use tower_lsp_server::ls_types::SignatureHelp;
 use tower_lsp_server::ls_types::SignatureHelpParams;
+use tower_lsp_server::ls_types::Uri;
 
 use crate::help_jobs::DemandEvent;
 use crate::help_jobs::HelpEvent;
+use crate::help_jobs::HelpRenderer;
 use crate::help_jobs::HelpSchedule;
-use crate::help_jobs::HelpWorkers;
+use crate::help_jobs::Launcher;
 use crate::help_jobs::QueuedJob;
 use crate::help_jobs::RequestedRender;
 use crate::help_jobs::Waiter;
 
 const WAITER_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_RESOLVE_ITEMS: usize = 8192;
 
 /// Cached help and render scheduling for one language server host, used on its
 /// main loop.
 ///
 /// The host's [`Handlers`] implementation forwards [`Handlers::hover()`],
 /// [`Handlers::signature_help()`] and [`Handlers::completion_resolve()`] here,
-/// and passes completion items through [`Self::completion_item()`]. It also
+/// and builds completion lists with [`Self::completion_list()`]. It also
 /// forwards [`Handlers::world_changed()`], help events and
 /// [`Handlers::pending_reply_cancelled()`].
 ///
@@ -75,116 +88,113 @@ const MAX_RESOLVE_ITEMS: usize = 8192;
 /// queue a render. Hover and completion resolution return [`Answer::Pending`]
 /// while waiting for the render, with a timeout. Signature help does not wait.
 ///
-/// The host can pass a fallback that supplies formals, and for callees
-/// without a documentation target also pages and parameter descriptions,
-/// such as from an R session. [`handle_hover()`] and
-/// [`handle_signature_help()`] decide when it is consulted and which parts of
-/// its answer are used.
+/// A [`HostFallback`] can supply missing formals from an R session. When
+/// the callee's owner is [`oak_ide::BindingOwner::Unknown`], it can also supply
+/// pages and parameter descriptions. It documents completion items marked
+/// [`ItemDocumentation::Unknown`] and resolves the host's own items.
+/// [`handle_hover()`] and [`handle_signature_help()`] define when the
+/// fallback is consulted and which parts of its answer are used.
 ///
-/// The default has no help cache or render workers.
+/// The default has no help cache, renderer or fallback.
 #[derive(Debug, Default)]
 pub struct HelpHost {
     cache: Option<Arc<HelpCache>>,
-    workers: Option<Arc<HelpWorkers>>,
+    renderer: Option<HelpRenderer>,
+    fallback: Fallback,
     schedule: HelpSchedule,
     posted_demand: Arc<()>,
-    resolve_items: RefCell<ResolveItems>,
 }
 
 impl HelpHost {
-    /// Use `cache` for help and `r` to render missing pages, installed and
-    /// workspace alike (see [`HelpCache::with_workspace_r()`]). Without `r`,
-    /// no renders are queued: requests answer from cached pages and static
-    /// signatures.
+    /// Use `cache` for help and `r` to render missing installed and workspace
+    /// pages (see [`HelpCache::with_workspace_r()`]). Without `r` or a cache,
+    /// no renders are queued. Requests use cached pages, static signatures or
+    /// the host fallback. The fallback works without a cache, as when the
+    /// cache couldn't be opened.
     ///
-    /// `r` decides only which R renders a cache miss. A page already in the
-    /// shared on-disk cache, possibly rendered by another process with another
-    /// R, is served as is. `r` should be an absolute executable path, because
-    /// renders run with another working directory.
-    pub fn new(cache: HelpCache, r: Option<PathBuf>) -> Self {
-        let Some(r) = r else {
-            return Self {
-                cache: Some(Arc::new(cache)),
-                ..Self::default()
-            };
+    /// `r` selects the executable for cache misses only. Pages in the shared
+    /// on-disk cache are served as is, even if another R rendered them.
+    /// Supply an absolute executable path because renders run in a different
+    /// working directory.
+    ///
+    /// `fallback` answers what static analysis and the cache can't, such as
+    /// from an R session. Without it, no fallback work is done.
+    pub fn new(
+        cache: Option<HelpCache>,
+        r: Option<PathBuf>,
+        fallback: Option<Box<dyn HostFallback>>,
+    ) -> Self {
+        let fallback = Fallback(fallback);
+        let (cache, r) = match (cache, r) {
+            (Some(cache), Some(r)) => (cache, r),
+            (cache, None) | (cache @ None, Some(_)) => {
+                return Self {
+                    cache: cache.map(Arc::new),
+                    fallback,
+                    ..Self::default()
+                };
+            },
         };
         let cache = Arc::new(cache.with_workspace_r(r.clone()));
-        let workers = Arc::new(HelpWorkers::new(Arc::clone(&cache), r));
+        let renderer = HelpRenderer::new(Arc::clone(&cache), r);
         Self {
             cache: Some(cache),
-            workers: Some(workers),
+            renderer: Some(renderer),
+            fallback,
             ..Self::default()
         }
     }
 
-    /// Return the render workers, if rendering is enabled. Call
-    /// [`HelpWorkers::connect()`] in the `on_start` hook of
-    /// [`oak_lsp::backend::serve()`], and await [`HelpWorkers::shutdown()`]
-    /// after `serve()` returns.
-    pub fn workers(&self) -> Option<Arc<HelpWorkers>> {
-        self.workers.as_ref().map(Arc::clone)
-    }
-
-    /// Return help for the symbol at the cursor: its cached page, or else its
-    /// static signature or the fallback's answer. A miss that can be rendered
-    /// returns [`Answer::Pending`] and completes when the render finishes or
-    /// times out.
-    ///
-    /// `fallback` answers as described in [`handle_hover()`]. Pass
-    /// `|_, _| Ok(None)` for no fallback.
+    /// Return the cached help page for the symbol at the cursor, or its
+    /// static signature or fallback help, as described in [`handle_hover()`].
+    /// If rendering is enabled and a miss can be rendered, return
+    /// [`Answer::Pending`] without asking the fallback. After the render
+    /// finishes or the wait times out, retry the cache and static analysis
+    /// before asking the fallback. This lets a session that was busy at
+    /// request time answer after the wait.
     pub fn hover<E: From<HelpEvent> + Send>(
         &self,
         params: HoverParams,
         cx: &RequestContext<'_, E>,
-        fallback: impl FnOnce(&HoverRequest, &FallbackScope) -> anyhow::Result<Option<HoverFallback>>,
     ) -> LspResult<Answer<Option<Hover>>> {
         let mut miss = None;
-        let mut fallback_answer = None;
         let deadline = Instant::now() + WAITER_TIMEOUT;
+        // One decision for both the fallback skip and the queueing: a stop
+        // between two reads would skip the fallback without queueing a render,
+        // leaving the hover without session help.
+        let renders = self.renders(cx);
         let result = hover_reply(
             self.cache.as_deref(),
             params.clone(),
             cx.world,
             &mut miss,
-            |request, scope| {
-                let answer = fallback(request, scope);
-                if let Ok(Some(reply)) = &answer {
-                    fallback_answer = Some(FallbackAnswer {
-                        callee: request.callee.clone(),
-                        scope: scope.clone(),
-                        reply: reply.clone(),
-                    });
-                }
-                answer
-            },
+            &self.fallback,
+            renders,
         )?;
-        let Some(job) = self.queue(miss) else {
+        let Some(job) = self.queue(miss, renders) else {
             return Ok(Answer::Ready(result));
         };
         let id = cx.pending.next_id();
-        let waiter = Waiter::Hover(id, params, fallback_answer);
+        let waiter = Waiter::Hover(id, params);
         self.post_demand(cx, job, Some(waiter), deadline)?;
         Ok(Answer::Pending(id))
     }
 
     /// Return signature help from the shared handler, with parameter
-    /// descriptions from the called function's cached help page. If rendering
-    /// is enabled and the lookup returns a render job, queue it for later
-    /// requests without waiting.
+    /// descriptions from the called function's cached help page. Only a
+    /// package target ([`oak_ide::DocumentationLookup::package_target()`])
+    /// is looked up, not a guessed `base` page. If rendering is enabled and
+    /// the lookup returns a render job, queue it for later requests without
+    /// waiting.
     ///
-    /// `fallback` supplies parameters as described in
-    /// [`handle_signature_help()`], and the page's descriptions attach to them
-    /// when static analysis can't describe the callee. Pass `|_, _| Ok(None)`
-    /// for no fallback. Return `None` outside a call, or when neither static
-    /// analysis nor `fallback` supplies parameters.
+    /// The fallback supplies parameters, which the page describes, as
+    /// described in [`handle_signature_help()`]. Return `None` outside a
+    /// call, or when neither static analysis nor the fallback supplies
+    /// parameters.
     pub fn signature_help<E: From<HelpEvent> + Send>(
         &self,
         params: SignatureHelpParams,
         cx: &RequestContext<'_, E>,
-        fallback: impl FnOnce(
-            &SignatureHelpRequest,
-            &FallbackScope,
-        ) -> anyhow::Result<Option<Vec<DocumentedParameter>>>,
     ) -> LspResult<Option<SignatureHelp>> {
         let mut miss = None;
         let path = params
@@ -196,11 +206,13 @@ impl HelpHost {
             let Some(topic) = &request.topic else {
                 return Ok(SignatureHelpReply::Decline);
             };
+            // A guessed `base` page may describe another function, so it
+            // can't describe parameters, and isn't worth a render.
             let Some(html) = lookup(
                 self.cache.as_deref(),
                 cx.world,
                 &path,
-                request.lookup.target.as_ref(),
+                request.lookup.package_target(),
                 &topic.name,
                 &mut miss,
             ) else {
@@ -211,90 +223,239 @@ impl HelpHost {
                 help.parameter_descriptions().unwrap_or_default(),
             ))
         };
-        let result = handle_signature_help(params, cx.world, documentation, fallback)?;
-        if let Some(job) = self.queue(miss) {
+        let result = handle_signature_help(params, cx.world, documentation, |request| {
+            self.fallback.signature_help(request)
+        })?;
+        if let Some(job) = self.queue(miss, self.renders(cx)) {
             self.post_demand(cx, job, None, Instant::now()).log_err();
         }
         Ok(result)
     }
 
-    /// Prepare a completion item from `candidate` for the document at `path`.
-    /// Register its documentation target, if available, so
-    /// [`Self::completion_resolve()`] can retrieve help later.
-    pub fn completion_item<E>(
+    /// Build a completion list for the document at `path`. The answer's
+    /// retry reasons determine whether the list is incomplete.
+    ///
+    /// Every item's `data` is replaced, so the client never sees Oak's raw
+    /// [`CompletionData`]. [`Self::completion_resolve()`] works from the
+    /// `data` alone, so the server keeps no state per list.
+    ///
+    /// - An Oak item that may have documentation gets the document's URI, the
+    ///   request offset with a hash of its line up to the offset, and its
+    ///   label and kind. That is an
+    ///   [`ItemDocumentation::Documented`] item whose resolve request names
+    ///   a help topic (a function's or namespace object's name, or the topic
+    ///   of a parameter's callee) when a cache is open, or an
+    ///   [`ItemDocumentation::Unknown`] item with a resolve request
+    ///   ([`CompletionData::resolve_request()`]) when a host fallback is
+    ///   available. Other Oak items get no `data`.
+    /// - A host's own item ([`Source::Host`]) gets the payload the host gave
+    ///   [`oak_completion::Candidates::push_host()`], if any, wrapped so
+    ///   resolve can tell it from Oak's.
+    pub fn completion_list<E>(
         &self,
-        candidate: DocumentedItem,
+        answer: CompletionAnswer,
         path: &FilePath,
         cx: &RequestContext<'_, E>,
-    ) -> CompletionItem {
-        let mut item = candidate.item;
-        let (Some(_), Some(documentation)) = (&self.cache, candidate.documentation) else {
-            return item;
-        };
-        let target = documentation.target;
-        let help = HelpTarget::snapshot(cx.world.db(), &target);
-        if help.candidates().is_empty() {
-            return item;
+    ) -> CompletionList {
+        let offset = answer.offset();
+        let (items, retry) = answer.into_parts();
+        let document = cx
+            .world
+            .open_file(path)
+            .and_then(|open| {
+                let file = open.file();
+                let uri = cx.world.wire_uri(file)?;
+                let anchor = LineAnchor::new(file.source_text(cx.world.db()), offset);
+                Ok(anchor.map(|anchor| (uri, anchor)))
+            })
+            .log_err()
+            .flatten();
+        let items = items
+            .into_iter()
+            .map(|documented| {
+                let DocumentedItem {
+                    mut item,
+                    documentation,
+                    source,
+                } = documented;
+                let data = match source {
+                    Source::Host(_) => item.data.take().map(ItemData::Host),
+                    _ => document
+                        .as_ref()
+                        .filter(|_| self.may_resolve(&item, &documentation))
+                        .map(|(uri, anchor)| {
+                            ItemData::Oak(OakItem {
+                                uri: uri.clone(),
+                                anchor: anchor.clone(),
+                                label: item.label.clone(),
+                                kind: item.kind,
+                            })
+                        }),
+                };
+                item.data = data.and_then(|data| serde_json::to_value(data).log_err());
+                item
+            })
+            .collect();
+        CompletionList {
+            is_incomplete: retry.any(),
+            items,
         }
-        let Some(request) = resolve_target(&item).log_err().flatten() else {
-            return item;
-        };
-        let id = self.resolve_items.borrow_mut().insert(ResolveData {
-            path: path.clone(),
-            environment: target.environment(),
-            help,
-            route: documentation.route,
-            request,
-        });
-        // Never deserialize a library path or a Salsa ID supplied by the client.
-        item.data = Some(json!({ "oakHelp": id }));
-        item
     }
 
-    /// Add help documentation to `item` if [`Self::completion_item()`]
-    /// registered its target and that target is still current. Leave existing
-    /// documentation unchanged.
+    /// Whether resolving the Oak item `item` may add documentation, as
+    /// described in [`Self::completion_list()`].
+    fn may_resolve(&self, item: &CompletionItem, documentation: &ItemDocumentation) -> bool {
+        let Some(request) = resolve_request(item) else {
+            return false;
+        };
+        match documentation {
+            ItemDocumentation::Documented(_) => {
+                self.cache.is_some() && package_help_alias(&request).is_some()
+            },
+            ItemDocumentation::Unknown => self.fallback.0.is_some(),
+            ItemDocumentation::Undocumented => false,
+        }
+    }
+
+    /// Add documentation to an item from [`Self::completion_list()`], using
+    /// only its `data`. An item without `data`, or whose `data` that method
+    /// didn't write, comes back unchanged.
+    ///
+    /// A host's own item goes to [`HostFallback::resolve_host()`] with the
+    /// host's payload, and the returned [`ResolvePatch`] applies. Without a
+    /// fallback, the item comes back unchanged.
+    ///
+    /// An Oak item is looked up again where it was listed
+    /// ([`oak_completion::find_item()`]), so its documentation comes from the
+    /// current analysis there, never from the client. It comes back unchanged
+    /// if the document is closed, if the text of the item's line up to the
+    /// listed offset has changed, or if the item is no longer offered there.
+    /// Edits after the offset are allowed because clients filter a complete
+    /// list locally as the user types and resolve items from the original
+    /// list. Otherwise:
+    ///
+    /// - For a package-help target, a page or parameter description replaces
+    ///   existing documentation, including a definition's "Defined in"
+    ///   placeholder. If neither is found, the existing documentation stays.
+    ///   A render the page needs is awaited as for hover. When the render
+    ///   completes, the item's line must still read the same up to the
+    ///   offset and the target must still be current.
+    /// - For an item whose documentation is unknown, the fallback's
+    ///   [`ResolvePatch`] applies ([`HostFallback::resolve()`]).
+    /// - An undocumented item comes back unchanged.
+    ///
+    /// A fallback returning `None` or an error keeps the item.
     pub fn completion_resolve<E: From<HelpEvent> + Send>(
         &self,
         mut item: CompletionItem,
         cx: &RequestContext<'_, E>,
     ) -> LspResult<Answer<CompletionItem>> {
-        let items = self.resolve_items.borrow();
-        let Some(data) = items.get(&item) else {
+        let Some(data) = item.data.clone() else {
             return Ok(Answer::Ready(item));
         };
+        let data = match serde_json::from_value::<ItemData>(data) {
+            Ok(data) => data,
+            Err(err) => {
+                log::trace!("Not resolving completion `{}`: {err:?}", item.label);
+                return Ok(Answer::Ready(item));
+            },
+        };
+        match data {
+            ItemData::Host(data) => {
+                let patch = self.fallback.resolve_host(data);
+                apply_patch(patch, &mut item);
+                Ok(Answer::Ready(item))
+            },
+            ItemData::Oak(oak) => self.resolve_oak(&oak, item, cx),
+        }
+    }
+
+    fn resolve_oak<E: From<HelpEvent> + Send>(
+        &self,
+        oak: &OakItem,
+        mut item: CompletionItem,
+        cx: &RequestContext<'_, E>,
+    ) -> LspResult<Answer<CompletionItem>> {
+        let Some((path, found)) = oak.find(cx.world) else {
+            return Ok(Answer::Ready(item));
+        };
+        let Some(request) = resolve_request(&found.item) else {
+            return Ok(Answer::Ready(item));
+        };
+        let documentation = match found.documentation {
+            ItemDocumentation::Documented(documentation) => documentation,
+            ItemDocumentation::Unknown => {
+                let patch = self.fallback.resolve(&request);
+                apply_patch(patch, &mut item);
+                return Ok(Answer::Ready(item));
+            },
+            ItemDocumentation::Undocumented => return Ok(Answer::Ready(item)),
+        };
+        let Some(data) = self.resolve_data(documentation, request, path, &oak.anchor, cx.world)
+        else {
+            return Ok(Answer::Ready(item));
+        };
+
         let mut miss = None;
         let deadline = Instant::now() + WAITER_TIMEOUT;
-        self.resolve_reply(&mut item, data, cx.world, &mut miss)
+        self.resolve_reply(&mut item, &data, cx.world, &mut miss)
             .log_err();
-        let Some(job) = self.queue(miss) else {
+        let Some(job) = self.queue(miss, self.renders(cx)) else {
             return Ok(Answer::Ready(item));
         };
         let id = cx.pending.next_id();
         self.post_demand(
             cx,
             job,
-            Some(Waiter::Resolve(id, Box::new(item), data.clone())),
+            Some(Waiter::Resolve(id, Box::new(item), Box::new(data))),
             deadline,
         )?;
         Ok(Answer::Pending(id))
     }
 
-    /// Return the job queued with the workers' R, or `None` when this host
-    /// does not render or its workers are unconnected or stopping.
-    ///
-    /// Workers that were never connected would drop the demand event, leaving a
-    /// pending reply that never completes, so the request answers at once from
-    /// the cache instead. Stopping workers would not strand a reply, because
-    /// `oak_lsp::backend::serve()` rejects pending replies when the session
-    /// stops, but the request still answers at once from the cache rather than
-    /// wait for that rejection.
-    fn queue(&self, miss: Option<RequestedRender>) -> Option<QueuedJob> {
-        let workers = self.workers.as_ref()?;
-        if workers.is_stopping() {
+    /// The package-help lookup for `request`, if a cache is open, the target
+    /// has candidate packages, and the request names a help topic.
+    fn resolve_data(
+        &self,
+        documentation: PackageDocumentation,
+        request: ResolveRequest,
+        path: FilePath,
+        anchor: &LineAnchor,
+        world: &WorldState,
+    ) -> Option<ResolveData> {
+        self.cache.as_ref()?;
+        package_help_alias(&request)?;
+        let target = documentation.target;
+        let help = HelpTarget::snapshot(world.db(), &target);
+        if help.candidates().is_empty() {
             return None;
         }
-        Some(workers.queue(miss?))
+        Some(ResolveData {
+            path,
+            anchor: anchor.clone(),
+            environment: target.environment(),
+            help,
+            route: documentation.route,
+            request,
+        })
+    }
+
+    /// Fix the renderer's R executable for this job. If `renders` is false,
+    /// let the request answer immediately rather than wait for shutdown to
+    /// reject its pending reply. If the connection refuses the render after
+    /// demand is posted, [`HelpSchedule::start()`] returns the waiter for an
+    /// immediate reply using cached or fallback help.
+    fn queue(&self, miss: Option<RequestedRender>, renders: bool) -> Option<QueuedJob> {
+        if !renders {
+            return None;
+        }
+        Some(self.renderer.as_ref()?.queue(miss?))
+    }
+
+    /// Whether this request may queue a render: rendering is enabled and the
+    /// connection isn't stopping.
+    fn renders<E>(&self, cx: &RequestContext<'_, E>) -> bool {
+        self.renderer.is_some() && !cx.is_stopping()
     }
 
     fn post_demand<E: From<HelpEvent> + Send>(
@@ -323,47 +484,57 @@ impl HelpHost {
         let Some(cache) = &self.cache else {
             return Ok(());
         };
-        if item.documentation.is_some() || !data.is_current(world) {
+        if !data.is_current(world) {
             return Ok(());
         }
-        let alias = match &data.request {
-            ResolveTarget::Parameter { function, .. } => function,
-            ResolveTarget::Function { name } | ResolveTarget::Topic { name } => name,
+        let Some(alias) = package_help_alias(&data.request) else {
+            return Ok(());
         };
         let Some(html) = lookup_html(cache, world, &data.path, &data.help, alias, miss) else {
             return Ok(());
         };
         let help = RHtmlHelp::from_html(&html);
         let doc = match &data.request {
-            ResolveTarget::Parameter { name, .. } => help.parameter(name)?,
-            ResolveTarget::Function { .. } | ResolveTarget::Topic { .. } => Some(page(&help)?),
+            ResolveRequest::Parameter { name, .. } => help.parameter(name)?,
+            ResolveRequest::Function { .. } |
+            ResolveRequest::Topic { .. } |
+            ResolveRequest::Package { .. } => Some(page(&help)?),
         };
-        item.documentation = doc.map(Documentation::MarkupContent);
+        if let Some(doc) = doc {
+            item.documentation = Some(Documentation::MarkupContent(doc));
+        }
         Ok(())
     }
 
     /// Prefetch help for packages attached by open documents after a world
     /// refresh. Call from [`Handlers::world_changed()`].
-    pub fn world_changed<H: Handlers>(&mut self, cx: &mut EventContext<'_, H>) {
-        let Some(workers) = &self.workers else {
+    pub fn world_changed<H: Handlers>(&mut self, cx: &mut EventContext<'_, H>)
+    where
+        H::Event: From<HelpEvent> + 'static,
+    {
+        let Some(renderer) = &self.renderer else {
             return;
         };
-        if workers.is_stopping() {
+        if cx.is_stopping() {
             return;
         }
         self.schedule
             .withdraw_cancelled(|key| cx.pending.is_waiting(key));
-        self.schedule.prefetch(workers, cx.world_mut());
+        self.schedule.prefetch(renderer, cx.world_mut());
         self.admit(cx, Vec::new(), false);
     }
 
     /// Handle a help event unwrapped from the host's event type by
-    /// [`Handlers::event()`].
-    pub fn event<H: Handlers>(&mut self, event: HelpEvent, cx: &mut EventContext<'_, H>) {
-        let Some(workers) = &self.workers else {
+    /// [`Handlers::event()`]. Renders start here, as tasks of the connection,
+    /// never from requests, which only post demand.
+    pub fn event<H: Handlers>(&mut self, event: HelpEvent, cx: &mut EventContext<'_, H>)
+    where
+        H::Event: From<HelpEvent> + 'static,
+    {
+        let Some(renderer) = &self.renderer else {
             return;
         };
-        if workers.is_stopping() {
+        if cx.is_stopping() {
             return;
         }
         self.schedule
@@ -382,7 +553,8 @@ impl HelpHost {
                 {
                     None
                 } else {
-                    self.schedule.demand(workers, job, waiter, deadline)
+                    self.schedule
+                        .demand(renderer, cx.events(), job, waiter, deadline)
                 };
                 (ready.into_iter().collect(), false)
             },
@@ -405,25 +577,22 @@ impl HelpHost {
         cx: &mut EventContext<'_, H>,
         mut ready: Vec<Waiter>,
         prefetch: bool,
-    ) {
-        let Some(workers) = &self.workers else {
+    ) where
+        H::Event: From<HelpEvent> + 'static,
+    {
+        let Some(renderer) = &self.renderer else {
             return;
         };
-        let client = cx.work_done_progress().then_some(cx.client);
+        let admit_prefetch = || cx.events().send(HelpEvent::AdmitPrefetch.into()).is_ok();
+        let start = |job, r| renderer.start(job, r, cx);
+        let launcher = Launcher::new(&admit_prefetch, &start);
         ready.extend(
             self.schedule
-                .start(workers, client, cx.world_mut(), prefetch),
+                .start(renderer, &launcher, cx.world(), prefetch),
         );
         for waiter in ready {
             match waiter {
-                // The host fallback is a non-`'static` `FnOnce` that borrows
-                // the host for one request, so it can't be called again here.
-                // Its answer from the request stands in for it, and
-                // `handle_hover()` applies its rules again, now against the
-                // current world: the answer is used only if the render left no
-                // page, static analysis still can't describe the callee, and
-                // the callee and scope are unchanged.
-                Waiter::Hover(id, params, fallback_answer) => cx.pending.complete(id, |world| {
+                Waiter::Hover(id, params) => cx.pending.complete(id, |world| {
                     let path = params
                         .text_document_position_params
                         .text_document
@@ -437,9 +606,8 @@ impl HelpHost {
                         params,
                         world,
                         &mut None,
-                        |request, scope| {
-                            Ok(fallback_answer.and_then(|answer| answer.reply_for(request, scope)))
-                        },
+                        &self.fallback,
+                        false,
                     )
                 }),
                 Waiter::Resolve(id, mut item, data) => cx.pending.complete(id, |world| {
@@ -458,20 +626,32 @@ impl HelpHost {
     }
 }
 
+/// When `renders` is true, defer fallback lookup for a renderable miss.
+/// The caller posts render demand, then retries hover after the render or
+/// wait ends.
 fn hover_reply(
     cache: Option<&HelpCache>,
     params: HoverParams,
     world: &WorldState,
     miss: &mut Option<RequestedRender>,
-    fallback: impl FnOnce(&HoverRequest, &FallbackScope) -> anyhow::Result<Option<HoverFallback>>,
+    fallback: &Fallback,
+    renders: bool,
 ) -> LspResult<Option<Hover>> {
+    let renderable_miss = Cell::new(false);
     let documentation = |request: &HoverRequest| {
-        let Some(html) = hover_html(cache, world, request, miss) else {
+        let html = hover_html(cache, world, request, miss);
+        renderable_miss.set(miss.is_some());
+        let Some(html) = html else {
             return Ok(HoverReply::Decline);
         };
         Ok(HoverReply::Page(page(&RHtmlHelp::from_html(&html))?))
     };
-    handle_hover(params, world, documentation, fallback)
+    handle_hover(params, world, documentation, |request| {
+        if renders && renderable_miss.get() {
+            return Ok(None);
+        }
+        fallback.hover(request)
+    })
 }
 
 pub(crate) fn hover_job(
@@ -485,7 +665,7 @@ pub(crate) fn hover_job(
             hover_html(Some(cache), world, request, &mut miss);
             Ok(HoverReply::Decline)
         };
-        handle_hover(params.clone(), world, documentation, |_, _| Ok(None))?;
+        handle_hover(params.clone(), world, documentation, |_| Ok(None))?;
         Ok(miss.map(RequestedRender::into_job))
     })
     .ok()?
@@ -503,7 +683,7 @@ fn hover_html(
         cache,
         world,
         request.file.path(world.db()),
-        request.lookup.target.as_ref(),
+        request.lookup.page_target(),
         &request.topic.name,
         miss,
     )
@@ -550,20 +730,133 @@ fn lookup_html(
     }
 }
 
-/// The host fallback's hover answer, kept with a hover waiting for a render.
-#[derive(Debug)]
-pub(crate) struct FallbackAnswer {
-    callee: String,
-    scope: FallbackScope,
-    reply: HoverFallback,
+/// Answers what static analysis and the help cache can't, from the host's
+/// own state such as an R session. A [`HelpHost`] owns it and calls it on the
+/// host's main loop, so it needn't be `Sync`.
+///
+/// Since the methods run on the main loop, waiting in them stalls every
+/// request of the connection, including the deferred hovers that complete
+/// there. When the session is busy, a method must decline by returning
+/// `Ok(None)` rather than wait for it.
+pub trait HostFallback: Send {
+    /// Answer hover, as [`handle_hover()`]'s `host_fallback`.
+    fn hover(&self, request: &FallbackRequest) -> anyhow::Result<Option<HoverFallback>>;
+
+    /// Supply parameters for signature help, as
+    /// [`handle_signature_help()`]'s `host_fallback`.
+    fn signature_help(
+        &self,
+        request: &FallbackRequest,
+    ) -> anyhow::Result<Option<Vec<DocumentedParameter>>>;
+
+    /// Document an Oak completion item whose documentation static analysis
+    /// doesn't know ([`ItemDocumentation::Unknown`]).
+    fn resolve(&self, request: &ResolveFallbackRequest) -> anyhow::Result<Option<ResolvePatch>>;
+
+    /// Document one of the host's own completion items, from the payload the
+    /// host gave [`oak_completion::Candidates::push_host()`]. The payload
+    /// comes back from the client, so the host validates it as its own input.
+    fn resolve_host(&self, data: serde_json::Value) -> anyhow::Result<Option<ResolvePatch>>;
 }
 
-impl FallbackAnswer {
-    /// The kept reply, if the completed hover asks about the same callee in
-    /// the same scope. An edit processed meanwhile can put another name under
-    /// the cursor, or give it a target or a static binding.
-    fn reply_for(self, request: &HoverRequest, scope: &FallbackScope) -> Option<HoverFallback> {
-        (self.callee == request.callee && self.scope == *scope).then_some(self.reply)
+#[derive(Default)]
+struct Fallback(Option<Box<dyn HostFallback>>);
+
+impl Fallback {
+    fn hover(&self, request: &FallbackRequest) -> anyhow::Result<Option<HoverFallback>> {
+        let Some(fallback) = &self.0 else {
+            return Ok(None);
+        };
+        fallback.hover(request)
+    }
+
+    fn signature_help(
+        &self,
+        request: &FallbackRequest,
+    ) -> anyhow::Result<Option<Vec<DocumentedParameter>>> {
+        let Some(fallback) = &self.0 else {
+            return Ok(None);
+        };
+        fallback.signature_help(request)
+    }
+
+    fn resolve(&self, request: &ResolveFallbackRequest) -> anyhow::Result<Option<ResolvePatch>> {
+        let Some(fallback) = &self.0 else {
+            return Ok(None);
+        };
+        fallback.resolve(request)
+    }
+
+    fn resolve_host(&self, data: serde_json::Value) -> anyhow::Result<Option<ResolvePatch>> {
+        let Some(fallback) = &self.0 else {
+            return Ok(None);
+        };
+        fallback.resolve_host(data)
+    }
+}
+
+impl Debug for Fallback {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(_) => f.write_str("Fallback(Some(..))"),
+            None => f.write_str("Fallback(None)"),
+        }
+    }
+}
+
+/// Input for the host fallback of [`HelpHost::completion_resolve()`], for an
+/// Oak item whose documentation static analysis doesn't know
+/// ([`ItemDocumentation::Unknown`]). Built from the item Oak finds again at
+/// resolve time.
+pub use oak_completion::ResolveRequest as ResolveFallbackRequest;
+
+/// The resolve request of an Oak item, decoded from its raw [`CompletionData`].
+fn resolve_request(item: &CompletionItem) -> Option<ResolveRequest> {
+    let data: CompletionData = serde_json::from_value(item.data.clone()?).log_err()?;
+    data.resolve_request(&item.label)
+}
+
+/// The topic to look up in package help for `request`. `None` when package
+/// help has no page for it: a parameter of a callee that names no topic, as
+/// `obj$f`, or a package's overview.
+fn package_help_alias(request: &ResolveRequest) -> Option<&str> {
+    match request {
+        ResolveRequest::Function { name } | ResolveRequest::Topic { name } => Some(name),
+        ResolveRequest::Parameter { topic, .. } => Some(&topic.as_ref()?.name),
+        ResolveRequest::Package { .. } => None,
+    }
+}
+
+/// What a host fallback adds to a completion item at resolve. It can't touch
+/// the item's insertion or ranking fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvePatch {
+    /// Replaces the item's documentation. `None` keeps it.
+    pub documentation: Option<MarkupContent>,
+    /// Replaces the item's detail. `None` keeps it.
+    pub detail: Option<String>,
+}
+
+impl ResolvePatch {
+    /// Replace `item`'s documentation and detail with the patch's, keeping
+    /// the fields the patch leaves `None`.
+    pub fn apply(self, item: &mut CompletionItem) {
+        if let Some(documentation) = self.documentation {
+            item.documentation = Some(Documentation::MarkupContent(documentation));
+        }
+        if let Some(detail) = self.detail {
+            item.detail = Some(detail);
+        }
+    }
+}
+
+/// Apply a fallback's answer to `item`, keeping the item on `None` or an
+/// error.
+fn apply_patch(patch: anyhow::Result<Option<ResolvePatch>>, item: &mut CompletionItem) {
+    match patch {
+        Ok(Some(patch)) => patch.apply(item),
+        Ok(None) => {},
+        Err(err) => log::error!("Can't document completion `{}`: {err:?}", item.label),
     }
 }
 
@@ -574,59 +867,124 @@ fn page(help: &RHtmlHelp) -> anyhow::Result<MarkupContent> {
     })
 }
 
-/// Resolve data for completion items, keyed by the id in an item's `data`.
+/// The `data` of the items [`HelpHost::completion_list()`] builds, and the
+/// only thing [`HelpHost::completion_resolve()`] reads from an item. Each
+/// side's payload is opaque to the other.
+#[derive(Debug, Serialize, Deserialize)]
+enum ItemData {
+    Oak(OakItem),
+    /// The host's payload, which Oak never reads.
+    Host(serde_json::Value),
+}
+
+/// Where Oak offered an item, enough to find it again
+/// ([`oak_completion::find_item()`]). It names no documentation target, so a
+/// client can only name a position and label in its own document, and gets
+/// at most what Oak documents for that label there.
+#[derive(Debug, Serialize, Deserialize)]
+struct OakItem {
+    uri: Uri,
+    #[serde(flatten)]
+    anchor: LineAnchor,
+    label: String,
+    /// Tells apart items that share a label, as a function and a variable.
+    kind: Option<CompletionItemKind>,
+}
+
+impl OakItem {
+    /// The item in the current analysis, with its document's path. `None`
+    /// if the document is closed, the anchor no longer holds, or the item is
+    /// gone.
+    fn find(&self, world: &WorldState) -> Option<(FilePath, DocumentedItem)> {
+        let path = self.uri.to_document_path().log_err()?;
+        let Ok(open) = world.open_file(&path) else {
+            log::trace!("Not resolving completion `{}`: document closed", self.label);
+            return None;
+        };
+        let db = world.db();
+        let file = open.file();
+        let Some(offset) = self.anchor.offset_in(file.source_text(db)) else {
+            log::trace!("Not resolving completion `{}`: line changed", self.label);
+            return None;
+        };
+        let options = CompletionOptions {
+            position_encoding: world.config().position_encoding,
+            fallback_dir: None,
+        };
+        let found = find_item(db, file, offset, &self.label, self.kind, &options)?;
+        Some((path, found))
+    }
+}
+
+/// An offset in a document, valid while its line reads the same from the
+/// line's start up to the offset. Text after the offset may change, so
+/// typing at the cursor keeps the anchor. An edit earlier on the line, or a
+/// line added or removed above it, moves the offset onto other text and
+/// breaks the anchor.
 ///
-/// A host may create a [`HelpHost`] per connection, and a client may send an
-/// item from an earlier one. Ids come from a process-wide counter, so such an
-/// id names no entry here.
-#[derive(Debug)]
-struct ResolveItems<T = ResolveData> {
-    entries: BTreeMap<u64, T>,
+/// The line prefix is kept as a hash so the item data stays small on long
+/// lines. A collision only lets the item resolve against other text, which
+/// at worst gives what Oak documents for the label at that offset.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LineAnchor {
+    offset: u32,
+    /// Hex rather than a number because JavaScript clients round JSON
+    /// numbers above 2^53 when they hand `data` back.
+    line_prefix: String,
 }
 
-// Derived `Default` would require `T: Default`, which `ResolveData` lacks.
-impl<T> Default for ResolveItems<T> {
-    fn default() -> Self {
-        Self {
-            entries: BTreeMap::new(),
-        }
+impl LineAnchor {
+    /// `None` if `offset` is out of bounds or not on a char boundary.
+    pub(crate) fn new(text: &str, offset: TextSize) -> Option<Self> {
+        let prefix = line_prefix(text, offset)?;
+        Some(Self {
+            offset: u32::from(offset),
+            line_prefix: prefix_hash(prefix),
+        })
+    }
+
+    /// The anchor's offset in `text`, checked before analysis slices the
+    /// text there since it comes from the client.
+    fn offset_in(&self, text: &str) -> Option<TextSize> {
+        let offset = TextSize::from(self.offset);
+        let prefix = line_prefix(text, offset)?;
+        (prefix_hash(prefix) == self.line_prefix).then_some(offset)
     }
 }
 
-impl<T> ResolveItems<T> {
-    fn insert(&mut self, data: T) -> u64 {
-        static NEXT_RESOLVE_ID: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT_RESOLVE_ID.fetch_add(1, Ordering::Relaxed);
-        // Ids increase, so the first entry is the oldest.
-        if self.entries.len() == MAX_RESOLVE_ITEMS {
-            self.entries.pop_first();
-        }
-        self.entries.insert(id, data);
-        id
-    }
+/// The text from the start of `offset`'s line up to `offset`.
+fn line_prefix(text: &str, offset: TextSize) -> Option<&str> {
+    let before = text.get(..usize::from(offset))?;
+    let start = before.rfind('\n').map_or(0, |newline| newline + 1);
+    Some(&before[start..])
+}
 
-    fn get(&self, item: &CompletionItem) -> Option<&T> {
-        let id = item.data.as_ref()?.get("oakHelp")?.as_u64()?;
-        self.entries.get(&id)
-    }
+/// `FxHasher` is deterministic, unlike `std`'s randomly seeded hasher.
+fn prefix_hash(prefix: &str) -> String {
+    let mut hasher = FxHasher::default();
+    hasher.write(prefix.as_bytes());
+    format!("{:016x}", hasher.finish())
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct ResolveData {
     path: FilePath,
+    anchor: LineAnchor,
     environment: Environment,
     help: HelpTarget,
     route: DocumentationRoute,
-    request: ResolveTarget,
+    request: ResolveRequest,
 }
 
 impl ResolveData {
     /// Whether the item's documentation still comes from the snapshotted
-    /// candidates: following the route again in the current document and
+    /// candidates: the item's [`LineAnchor`] still holds, and following the
+    /// route again in the current document and
     /// environment gives the same candidates with the same builds. The route
     /// decides where each candidate is selected, so a re-export's donor is
     /// checked in the re-exporting package's environment, not the document's.
-    /// Otherwise the item stays undocumented, rather than showing a page of a
+    /// Otherwise the item keeps its existing documentation, such as a
+    /// definition's "Defined in" placeholder, rather than showing a page of a
     /// package that no longer supplies the name, such as a re-export's
     /// previous donor.
     pub(crate) fn is_current(&self, world: &WorldState) -> bool {
@@ -635,13 +993,11 @@ impl ResolveData {
             return false;
         };
         let file = open.file();
-        self.environment.is_live(db) &&
+        self.anchor.offset_in(file.source_text(db)).is_some() &&
+            self.environment.is_live(db) &&
             file.environment(db) == self.environment &&
             self.route
                 .target(db, file)
                 .is_some_and(|target| HelpTarget::snapshot(db, &target) == self.help)
     }
 }
-
-#[cfg(test)]
-mod tests;

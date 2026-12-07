@@ -4,16 +4,9 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use serde_json::json;
-use serde_json::Value;
 use tokio::io::duplex;
 use tokio::io::split;
-use tokio::io::AsyncBufReadExt;
-use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
-use tokio::io::BufReader;
-use tokio::io::DuplexStream;
-use tokio::io::ReadHalf;
-use tokio::io::WriteHalf;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
@@ -35,11 +28,12 @@ use crate::handlers::ReplyKey;
 use crate::handlers::RequestContext;
 use crate::harness::TestHandlers;
 use crate::main_loop::Event;
+use crate::tests::utils::WireClient;
 
 #[tokio::test]
 async fn transport_eof_does_not_wait_for_pending_reply() {
     with_server(async |mut client, mut observed, _events, stopped| {
-        client.resolve(2, "never resumed").await;
+        send_resolve(&mut client, 2, "never resumed").await;
         let job = waiting(&mut observed).await;
         assert_eq!(job.item.label, "never resumed");
 
@@ -65,7 +59,7 @@ async fn transport_eof_does_not_wait_for_pending_reply() {
 #[tokio::test]
 async fn transport_eof_unblocks_outbound_registration() {
     with_server(async |mut client, mut observed, _events, stopped| {
-        client.resolve(2, "never resumed").await;
+        send_resolve(&mut client, 2, "never resumed").await;
         let job = waiting(&mut observed).await;
         client
             .send(json!({"jsonrpc":"2.0", "method":"initialized", "params":{}}))
@@ -75,7 +69,7 @@ async fn transport_eof_unblocks_outbound_registration() {
             "client/registerCapability"
         );
 
-        client.resolve(3, "immediate").await;
+        send_resolve(&mut client, 3, "immediate").await;
         client.write.shutdown().await.unwrap();
         stopped.await.unwrap();
         let mut replies = [client.response().await, client.response().await];
@@ -98,7 +92,7 @@ async fn transport_eof_unblocks_outbound_registration() {
 #[tokio::test]
 async fn transport_shutdown_signals_host_while_registration_is_unanswered() {
     with_server(async |mut client, mut observed, _events, stopped| {
-        client.resolve(2, "never resumed").await;
+        send_resolve(&mut client, 2, "never resumed").await;
         let job = waiting(&mut observed).await;
         client
             .send(json!({"jsonrpc":"2.0", "method":"initialized", "params":{}}))
@@ -131,7 +125,7 @@ async fn transport_shutdown_signals_host_while_registration_is_unanswered() {
 #[tokio::test]
 async fn transport_eof_flushes_a_pipelined_immediate_reply() {
     with_server(async |mut client, _observed, _events, _stopped| {
-        client.resolve(2, "immediate").await;
+        send_resolve(&mut client, 2, "immediate").await;
         client.write.shutdown().await.unwrap();
 
         let response = client.response().await;
@@ -144,9 +138,9 @@ async fn transport_eof_flushes_a_pipelined_immediate_reply() {
 #[tokio::test]
 async fn transport_cancel_request_only_cancels_one_pending_resolve() {
     with_server(async |mut client, mut observed, events, _stopped| {
-        client.resolve(2, "cancelled").await;
+        send_resolve(&mut client, 2, "cancelled").await;
         let cancelled = waiting(&mut observed).await;
-        client.resolve(3, "kept").await;
+        send_resolve(&mut client, 3, "kept").await;
         let kept = waiting(&mut observed).await;
         assert_eq!(cancelled.item.label, "cancelled");
         assert_eq!(kept.item.label, "kept");
@@ -197,7 +191,7 @@ async fn with_server(
         write,
         ResolveHost { observations },
         RExecutable::NotFound,
-        |events, _stopping| {
+        |events| {
             started_tx.send(events.clone()).unwrap();
         },
         |builder| builder,
@@ -230,52 +224,10 @@ async fn with_server(
     assert!(served.is_ok());
 }
 
-pub(super) struct WireClient {
-    read: BufReader<ReadHalf<DuplexStream>>,
-    pub(super) write: WriteHalf<DuplexStream>,
-}
-
-impl WireClient {
-    pub(super) fn new(stream: DuplexStream) -> Self {
-        let (read, write) = split(stream);
-        Self {
-            read: BufReader::new(read),
-            write,
-        }
-    }
-
-    async fn resolve(&mut self, id: u32, label: &str) {
-        self.send(json!({"jsonrpc": "2.0", "id": id, "method": "completionItem/resolve", "params": {"label": label}})).await;
-    }
-
-    pub(super) async fn send(&mut self, message: Value) {
-        let body = message.to_string();
-        let frame = format!("Content-Length: {}\r\n\r\n{body}", body.len());
-        self.write.write_all(frame.as_bytes()).await.unwrap();
-    }
-
-    /// The next message with an ID: a response, or a request from the server.
-    pub(super) async fn response(&mut self) -> Value {
-        loop {
-            let mut header = String::new();
-            self.read.read_line(&mut header).await.unwrap();
-            let len: usize = header
-                .strip_prefix("Content-Length: ")
-                .unwrap()
-                .trim_end()
-                .parse()
-                .unwrap();
-            header.clear();
-            self.read.read_line(&mut header).await.unwrap();
-            assert_eq!(header, "\r\n");
-            let mut body = vec![0; len];
-            self.read.read_exact(&mut body).await.unwrap();
-            let message: Value = serde_json::from_slice(&body).unwrap();
-            if message.get("id").is_some() {
-                return message;
-            }
-        }
-    }
+async fn send_resolve(client: &mut WireClient, id: u32, label: &str) {
+    client
+        .send(json!({"jsonrpc": "2.0", "id": id, "method": "completionItem/resolve", "params": {"label": label}}))
+        .await;
 }
 
 #[derive(Debug)]

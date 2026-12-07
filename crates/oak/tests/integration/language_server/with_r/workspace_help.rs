@@ -547,12 +547,12 @@ fn test_stdio_workspace_help_second_checkout() {
     stop_help(server);
 }
 
-/// A completion item for a re-export keeps its documentation only while
-/// following the item's route again leads to the same donor. After the
-/// re-exporting package's `NAMESPACE` switches donors, with both still live,
-/// the old item stays undocumented, both in a reply deferred behind the old
-/// donor's render and once that page is cached. A fresh hover and a fresh
-/// item get the new donor's page.
+/// A reply deferred behind a render keeps the page only while following the
+/// item's route again leads to the same donor. After the re-exporting
+/// package's `NAMESPACE` switches donors, with both still live, the reply
+/// deferred behind the old donor's render stays undocumented. Resolving the
+/// item again finds it anew in the unchanged document and gets the new
+/// donor's page, as a fresh hover does.
 #[test]
 fn test_stdio_workspace_help_reexport_route_change() {
     let workspace = Workspace::new();
@@ -596,12 +596,8 @@ fn test_stdio_workspace_help_reexport_route_change() {
     assert_eq!(reply["result"].get("documentation"), None);
 
     let resolved = server.request("completionItem/resolve", item);
-    assert_eq!(resolved.get("documentation"), None);
-    assert_eq!(workspace.starts("donora"), 1);
-
-    let fresh = wait_for_completion_item(&mut server, &uri, (1, 11), "foo");
-    let resolved = server.request("completionItem/resolve", fresh);
     assert_help(&resolved["documentation"], "Donor donorb page");
+    assert_eq!(workspace.starts("donora"), 1);
     stop_help(server);
 }
 
@@ -611,9 +607,9 @@ fn test_stdio_workspace_help_reexport_route_change() {
 /// `donor` build, from library B. Completion resolve in that document uses
 /// `outerpkg`'s workspace page like hover, in a reply deferred behind the
 /// render and once the page is cached, also after a save. Once the donor in
-/// library A is replaced while a reply waits, the old item stays
-/// undocumented, even with the new donor's page cached, and a fresh item gets
-/// that page.
+/// library A is replaced while a reply waits, that reply stays undocumented,
+/// even with the new donor's page cached. Resolving the item again finds it
+/// anew in the unchanged document and gets that page.
 #[test]
 fn test_stdio_workspace_help_reexport_donor_from_importer_environment() {
     let workspace = Workspace::new();
@@ -693,7 +689,7 @@ fn test_stdio_workspace_help_reexport_donor_from_importer_environment() {
 
     // Unchanged route.
     let item = wait_for_completion_item(&mut server, &uri, (1, 11), "foo");
-    assert!(item["data"]["oakHelp"].is_u64());
+    assert!(item["data"]["Oak"].is_object());
     workspace.gate("outerpkg");
     let deferred = server.send_request("completionItem/resolve", item.clone());
     workspace.wait_for_starts(&mut server, "outerpkg", 1);
@@ -730,10 +726,6 @@ fn test_stdio_workspace_help_reexport_donor_from_importer_environment() {
     assert_eq!(reply["result"]["label"], "foo");
     assert_eq!(reply["result"].get("documentation"), None);
     let resolved = server.request("completionItem/resolve", item);
-    assert_eq!(resolved.get("documentation"), None);
-
-    let fresh = wait_for_completion_item(&mut server, &uri, (1, 11), "foo");
-    let resolved = server.request("completionItem/resolve", fresh);
     assert_help(&resolved["documentation"], "Donor A two page");
     assert_eq!(workspace.starts("outerpkg"), 2);
     stop_help(server);

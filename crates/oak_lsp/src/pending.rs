@@ -57,6 +57,14 @@ impl PendingIds {
         Self(Cell::new(None))
     }
 
+    /// Authority outside a request, so a host's unit tests can build the
+    /// waiters it keeps for pending replies. The core never registers IDs it
+    /// issues, so they can't complete a reply.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn for_testing() -> Self {
+        Self::new()
+    }
+
     /// Issue an ID for this request. Prepare the owned parameters and job data,
     /// then synchronously queue a host event with that data and the ID. Make
     /// the send the last fallible action and immediately return

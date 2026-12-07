@@ -2,6 +2,7 @@
 
 use biome_rowan::TextRange;
 use camino::Utf8PathBuf;
+use oak_db::BindingKind;
 use oak_db::Db;
 use oak_db::Definition;
 use oak_db::Environment;
@@ -12,29 +13,98 @@ use oak_db::NamespaceVisibility;
 use oak_db::Package;
 use oak_db::VisibleBinding;
 use oak_db::VisibleName;
+use oak_semantic::ScopeId;
 
 use crate::name_resolution::resolve_name;
 use crate::name_resolution::NameResolution;
 
-/// What [`documentation_target()`] finds for a name.
+/// The result of [`documentation_target()`] for a name. Name resolution
+/// constructs the binding owner and targets together, so they agree.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DocumentationLookup {
-    /// The packages that can document the name, or `None` under the
-    /// conditions listed on [`documentation_target()`].
-    pub target: Option<DocumentationTarget>,
-    /// Whether a static binding outside any package may bind the name: a
-    /// definition local to a function, including a parameter, or one outside
-    /// any package's namespace files, such as in a script or a sourced file.
-    /// The value may be one static analysis can't describe, as in
-    /// `f <- make_adder(1)`. Always `false` for `pkg::f`. When `true`,
-    /// `target` is `None`.
-    pub non_package_binding: bool,
+    state: LookupState,
+    owner: BindingOwner,
+    packages: Vec<Package>,
+}
+
+/// Keep guessed `base` targets separate from resolved package targets, so
+/// only page lookup can use a guess.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+enum LookupState {
+    UserCode,
+    Packages(DocumentationTarget),
+    /// The fallback to `base` for a bare name with no known supplier while
+    /// `base`'s exports are unknown ([`Package::exports_known()`]). The name
+    /// may belong to `base` or to a function static analysis cannot see,
+    /// such as one defined in an R session.
+    GuessedBase(DocumentationTarget),
+    #[default]
+    Unknown,
+}
+
+impl DocumentationLookup {
+    /// Who owns the binding the name resolves to.
+    pub fn owner(&self) -> &BindingOwner {
+        &self.owner
+    }
+
+    /// The help-page target for [`BindingOwner::Packages`], or a guessed
+    /// `base` target for some [`BindingOwner::Unknown`] lookups.
+    /// A guessed page may describe a different function, so it may be shown
+    /// as a whole but must not document parameters supplied elsewhere.
+    pub fn page_target(&self) -> Option<&DocumentationTarget> {
+        match &self.state {
+            LookupState::Packages(target) | LookupState::GuessedBase(target) => Some(target),
+            LookupState::UserCode | LookupState::Unknown => None,
+        }
+    }
+
+    /// The target for [`BindingOwner::Packages`], without guessed `base`
+    /// targets. Use this for parameter descriptions and completion resolve,
+    /// which must document the bound function rather than a guessed one.
+    pub fn package_target(&self) -> Option<&DocumentationTarget> {
+        match &self.state {
+            LookupState::Packages(target) => Some(target),
+            LookupState::UserCode | LookupState::GuessedBase(_) | LookupState::Unknown => None,
+        }
+    }
+
     /// The installed packages resolution consulted
     /// ([`Package::is_installed()`]), in lookup order, as in
     /// [`CalleeLookup::packages`](crate::CalleeLookup::packages). Pending
     /// sources can supply definitions and change the target. Hosts need this
-    /// list to track incomplete answers even when `target` is `None`.
-    pub packages: Vec<Package>,
+    /// list to track incomplete answers even without a target.
+    pub fn packages(&self) -> &[Package] {
+        &self.packages
+    }
+}
+
+/// Who owns the binding a name resolves to, as far as static analysis can
+/// tell. This describes the resolved binding as a whole, unlike the
+/// per-layer bindings of [`oak_db::VisibleBinding`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum BindingOwner {
+    /// A definition local to a function or outside package namespace files
+    /// may bind the name. This includes parameters and definitions in
+    /// scripts or sourced files, even when static analysis cannot describe
+    /// their values, as in `f <- make_adder(1)`. Such a binding has no
+    /// package-help target. A function of the same name in an R session may
+    /// be unrelated.
+    ///
+    /// A definition reached through a package's exports belongs to that
+    /// package, wherever it is defined. This applies both to `pkg::f` and
+    /// to a bare `f` resolved through `library(pkg)`.
+    UserCode,
+    /// The packages of the documentation target, by namespace name, in help
+    /// priority order ([`DocumentationTarget::packages()`]), so the defining
+    /// package comes first. Their help documents the binding.
+    Packages(Vec<String>),
+    /// Static analysis cannot identify an owner because the name is
+    /// unresolved, its possible suppliers disagree or are unknown, or it has
+    /// only a guessed `base` target ([`DocumentationLookup::page_target()`]).
+    /// The function may be defined in an R session, outside static analysis.
+    #[default]
+    Unknown,
 }
 
 /// Packages to search for a name's documentation, with the environment of
@@ -44,7 +114,6 @@ pub struct DocumentationLookup {
 pub struct DocumentationTarget {
     packages: Vec<DocumentingPackage>,
     environment: Environment,
-    guessed: bool,
 }
 
 impl DocumentationTarget {
@@ -61,15 +130,6 @@ impl DocumentationTarget {
     /// The [`File::environment()`] of the file the name was looked up in.
     pub fn environment(&self) -> Environment {
         self.environment
-    }
-
-    /// Whether the target is the `base` fallback for a bare name that nothing
-    /// else supplies, taken while `base`'s exports are unknown
-    /// ([`Package::exports_known()`]). `base`'s page applies if `base`
-    /// documents the name, but the name may be bound by something static
-    /// analysis doesn't see, such as a function defined in an R session.
-    pub fn is_guess(&self) -> bool {
-        self.guessed
     }
 
     /// The library paths of [`Self::environment()`], read now, as in
@@ -149,31 +209,39 @@ impl DocumentingPackage {
 /// - Bare names are treated as callees because hover and signature help
 ///   only look them up in calls and at the names of function definitions.
 ///   Lazy data is ignored because R's callee lookup skips non-functions.
-/// - When no other candidate exists in any context, a consulted `base`
-///   without fetched sources is the target. Its other exports remain unknown
-///   even when generated primitive stubs are available. Unless a stub
-///   defines the name, the target is a guess
-///   ([`DocumentationTarget::is_guess()`]).
+/// - When no other candidate exists in any context, a consulted `base` is
+///   the target while its exports are unknown, with neither fetched sources
+///   nor export names ([`Package::exports_known()`]). Generated primitive
+///   stubs don't make them known. Unless a stub defines the name, the target
+///   is a guess, available only as [`DocumentationLookup::page_target()`],
+///   and the owner is [`BindingOwner::Unknown`]. Once `base`'s exports are
+///   known, it is the target only for a name it exports.
 ///
 /// The target is `None` when the range doesn't span exactly a name or a
 /// namespace access, as with `obj$f` or `-f`, or when the expression names
-/// a package the file's environment doesn't know. For a bare name, it is
-/// also `None` under any of these conditions.
+/// a package the file's environment doesn't know. The owner is then
+/// [`BindingOwner::Unknown`]. For a bare name, the target is also `None`
+/// under any of these conditions, with the owner given for each.
 ///
 /// - A definition is local to a function, including a parameter. It wins
 ///   over same-named package functions, and its documentation, if any, isn't
-///   in a package.
+///   in a package. The owner is [`BindingOwner::UserCode`].
 /// - A definition is outside any package's namespace files, such as in a
-///   script.
+///   script. The owner is [`BindingOwner::UserCode`].
 /// - Possible suppliers disagree across definitions or lookup contexts,
 ///   including layers visible at only some merged `source()` calls.
 ///   Choosing one could show the wrong documentation. Two packages
-///   re-exporting the same donor count as one supplier.
+///   re-exporting the same donor count as one supplier. The owner is
+///   [`BindingOwner::Unknown`], unless a disagreeing candidate is a
+///   definition of the two kinds above, which makes it
+///   [`BindingOwner::UserCode`].
 /// - A possible supplier is unknown. This includes a package with a matching
 ///   `exportPattern()` but no fetched sources, or an `importFrom()` entry
-///   naming a package its importer's environment doesn't know.
-/// - Nothing supplies the name, and `base` is either not consulted or
-///   already has sources.
+///   naming a package its importer's environment doesn't know. The owner is
+///   [`BindingOwner::Unknown`], unless another candidate is a definition of
+///   the first two kinds.
+/// - Nothing supplies the name, and `base` is either not consulted or its
+///   exports are known. The owner is [`BindingOwner::Unknown`].
 ///
 /// [`callee_description()`]: crate::callee_description()
 pub fn documentation_target(db: &dyn Db, file: File, expression: TextRange) -> DocumentationLookup {
@@ -188,15 +256,32 @@ pub(crate) fn lookup_resolution(
     file: File,
     resolved: &NameResolution,
 ) -> DocumentationLookup {
+    // `documenting_packages()` returns no target if any candidate is a
+    // non-package definition, so `UserCode` cannot discard a package target.
+    let target = resolved
+        .documentation
+        .clone()
+        .map(|packages| target(db, file, packages));
+    let state = match target {
+        _ if resolved.non_package_binding => LookupState::UserCode,
+        Some(target) if resolved.documentation_guessed => LookupState::GuessedBase(target),
+        Some(target) => LookupState::Packages(target),
+        None => LookupState::Unknown,
+    };
+    let owner = match &state {
+        LookupState::UserCode => BindingOwner::UserCode,
+        LookupState::Packages(target) => BindingOwner::Packages(
+            target
+                .packages()
+                .iter()
+                .map(|package| package.package().name(db).clone())
+                .collect(),
+        ),
+        LookupState::GuessedBase(_) | LookupState::Unknown => BindingOwner::Unknown,
+    };
     DocumentationLookup {
-        target: resolved
-            .documentation
-            .clone()
-            .map(|packages| DocumentationTarget {
-                guessed: resolved.documentation_guessed,
-                ..target(db, file, packages)
-            }),
-        non_package_binding: resolved.non_package_binding,
+        state,
+        owner,
         packages: resolved.packages.clone(),
     }
 }
@@ -215,39 +300,116 @@ pub fn namespace_documentation_target(
     target(db, file, namespace_packages(db, package, name, visibility))
 }
 
-/// Find the packages that document a completion candidate visible at a
-/// position in `file`, from its entry in [`File::visible_names_at()`].
+/// The documentation of a completion candidate visible at a position, from
+/// [`visible_name_documentation()`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VisibleNameDocumentation {
+    /// `package` supplies the name, through function definitions in its
+    /// namespace files ([`NamespaceVisibility::Internal`], documented like
+    /// `package:::name`) or an export ([`NamespaceVisibility::Exported`],
+    /// documented like `package::name`). `target` is
+    /// [`namespace_documentation_target()`] for these arguments.
+    Package {
+        package: Package,
+        visibility: NamespaceVisibility,
+        target: DocumentationTarget,
+    },
+    /// No package documents the name, and a definition local to a function
+    /// or outside package namespace files may bind it, as for
+    /// [`BindingOwner::UserCode`].
+    UserCode,
+}
+
+/// Find the documentation of a completion candidate visible at a position in
+/// `file`, from its entry in [`File::visible_names_at()`].
 ///
-/// The name has a target only when its bindings are exactly one
-/// [`VisibleBinding::PackageExport`] and no layer that may bind the name
-/// unseen ranks before it ([`VisibleName::export_blocked`]: an
-/// `exportPattern()` package without sources, or an `importFrom()` from an
-/// unknown package). The target then follows
-/// [`documentation_target()`]'s rules for `package::name`, so a re-export
-/// lists the defining package first.
+/// The name is documented in either of these cases.
 ///
-/// This is stricter than [`documentation_target()`] for a name written in
-/// the file. Visible bindings are not flow-sensitive, so the lookup cannot
-/// tell which binding masks another at the cursor. It withholds documentation
-/// for all definition bindings and for names with multiple package exports.
-pub fn visible_name_documentation_target(
+/// - Its first binding is a function definition, and all its definitions are
+///   top-level in one package's namespace files and come before any package
+///   export. That package alone is the target, matching
+///   [`documentation_target()`] for calls resolved to those definitions. Like
+///   hover, only function definitions get pages.
+/// - Its bindings are exactly one [`VisibleBinding::PackageExport`] and no
+///   higher-priority lookup layer may bind the name unseen
+///   ([`VisibleName::export_blocked`]), such as an `exportPattern()` package
+///   without sources or an `importFrom()` from an unknown package. The
+///   target follows [`documentation_target()`]'s rules for `package::name`,
+///   so a re-export lists the defining package first.
+///
+/// A name with a definition binding outside package namespaces, local to a
+/// function or in a script or sourced file, never meets these cases and
+/// gives [`VisibleNameDocumentation::UserCode`]. Any other name
+/// gives `None`.
+///
+/// Unlike [`documentation_target()`], this lookup does not use flow-sensitive
+/// filtering to determine which binding masks another at the cursor. It
+/// withholds documentation when package exports compete, but accepts
+/// conditional definitions as described in the first case.
+pub fn visible_name_documentation(
     db: &dyn Db,
     file: File,
     name: &VisibleName,
-) -> Option<DocumentationTarget> {
-    if name.export_blocked {
+) -> Option<VisibleNameDocumentation> {
+    let text = name.name.text(db);
+    let non_package_binding = || {
+        name.bindings.iter().any(|binding| match binding {
+            VisibleBinding::Definition { definition, .. } => {
+                namespace_definition_package(db, *definition).is_none()
+            },
+            VisibleBinding::PackageExport { .. } => false,
+        })
+    };
+    let (package, visibility) = match name.bindings.as_slice() {
+        _ if non_package_binding() => return Some(VisibleNameDocumentation::UserCode),
+        [VisibleBinding::Definition {
+            kind: BindingKind::Function,
+            ..
+        }, ..] => (
+            visible_definition_package(db, name)?,
+            NamespaceVisibility::Internal,
+        ),
+        [VisibleBinding::PackageExport { package, .. }] if !name.export_blocked => {
+            (*package, NamespaceVisibility::Exported)
+        },
+        _ => return None,
+    };
+    Some(VisibleNameDocumentation::Package {
+        package,
+        visibility,
+        target: namespace_documentation_target(db, file, package, text, visibility),
+    })
+}
+
+/// Identify the package supplying a visible name's definitions. Returns
+/// `None` unless all definitions are at the top level of one package's
+/// namespace files ([`namespace_definition_package()`]) and precede all
+/// package exports in lookup priority order, not source order.
+///
+/// A conditional definition still counts, even if a lower-priority export
+/// can supply the name when the definition does not run. Hover uses
+/// flow-sensitive resolution and may withhold the page that completion shows.
+fn visible_definition_package<'db>(db: &'db dyn Db, name: &VisibleName<'db>) -> Option<Package> {
+    let definition = |binding: &VisibleBinding<'db>| match binding {
+        VisibleBinding::Definition { definition, .. } => Some(*definition),
+        VisibleBinding::PackageExport { .. } => None,
+    };
+    let first_export = name
+        .bindings
+        .iter()
+        .position(|binding| definition(binding).is_none())
+        .unwrap_or(name.bindings.len());
+    let (leading, exports) = name.bindings.split_at(first_export);
+    if exports.iter().any(|binding| definition(binding).is_some()) {
         return None;
     }
-    let [VisibleBinding::PackageExport { package, .. }] = name.bindings.as_slice() else {
-        return None;
-    };
-    Some(namespace_documentation_target(
-        db,
-        file,
-        *package,
-        name.name.text(db),
-        NamespaceVisibility::Exported,
-    ))
+    let definitions: Vec<Definition> = leading.iter().filter_map(definition).collect();
+
+    let (first, _) = definitions.split_first()?;
+    let package = namespace_definition_package(db, *first)?;
+    let in_package =
+        |definition: &Definition| namespace_definition_package(db, *definition) == Some(package);
+    definitions.iter().all(in_package).then_some(package)
 }
 
 fn namespace_packages(
@@ -307,7 +469,7 @@ fn reexport_packages(
 ) -> Vec<DocumentingPackage> {
     let defining = definitions
         .iter()
-        .find_map(|definition| definition_package(db, *definition));
+        .find_map(|definition| namespace_definition_package(db, *definition));
     if let Some(position) =
         defining.and_then(|defining| chain.iter().position(|package| *package == defining))
     {
@@ -327,10 +489,19 @@ pub(crate) fn reversed_route(db: &dyn Db, route: &[Package]) -> Vec<DocumentingP
         .collect()
 }
 
-/// Package membership alone does not imply namespace membership. For
-/// example, `tests/` files point back to their package but cannot supply
-/// namespace definitions.
-pub(crate) fn definition_package(db: &dyn Db, definition: Definition) -> Option<Package> {
+/// The package whose namespace `definition` binds in: a top-level definition
+/// in one of the package's namespace files. `None` for a definition local to
+/// a function, or in a file outside any namespace, such as a script or a
+/// file a package file sources from `inst/`. Package membership alone does
+/// not imply namespace membership: `tests/` files point back to their
+/// package but cannot supply namespace definitions.
+///
+/// This is the one rule that classifies definitions for documentation
+/// targets, [`BindingOwner::UserCode`] and completion candidates.
+pub(crate) fn namespace_definition_package(db: &dyn Db, definition: Definition) -> Option<Package> {
+    if definition.scope(db) != ScopeId::from(0) {
+        return None;
+    }
     let file = definition.file(db);
     let package = file.package(db)?;
     package.files(db).contains(&file).then_some(package)
@@ -340,6 +511,5 @@ fn target(db: &dyn Db, file: File, packages: Vec<DocumentingPackage>) -> Documen
     DocumentationTarget {
         packages,
         environment: file.environment(db),
-        guessed: false,
     }
 }

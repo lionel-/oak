@@ -7,9 +7,8 @@ use oak_db::Package;
 use oak_db::SupplierAlternative;
 use oak_db::SupplierEvidence;
 use oak_db::SupplierReport;
-use oak_semantic::ScopeId;
 
-use crate::documentation_target::definition_package;
+use crate::documentation_target::namespace_definition_package;
 use crate::documentation_target::qualified_packages;
 use crate::documentation_target::reversed_route;
 use crate::DocumentingPackage;
@@ -28,7 +27,7 @@ pub(crate) struct NameResolution<'db> {
     pub(crate) documentation_guessed: bool,
     /// Whether a definition local to a function or outside any package's
     /// namespace files may bind the name. See
-    /// [`DocumentationLookup::non_package_binding`](crate::DocumentationLookup::non_package_binding).
+    /// [`BindingOwner::UserCode`](crate::BindingOwner::UserCode).
     pub(crate) non_package_binding: bool,
     /// Definitions to read formals from, in lookup order. Empty if any bare
     /// name candidate lacks definitions or has unknown bindings, even when
@@ -105,9 +104,9 @@ pub(crate) fn resolve_name<'db>(
 /// own context finds nothing.
 ///
 /// - Lazy data is ignored because R skips non-functions in callee lookup.
-/// - A candidate definition local to a function or outside package namespace
-///   files sets `non_package_binding`, even when no documentation target or
-///   formals can be resolved.
+/// - A candidate definition in the prefix or a file layer that is local to a
+///   function or outside package namespace files sets `non_package_binding`,
+///   even when no documentation target or formals can be resolved.
 /// - `base` without sources ([`SupplierEvidence::Unindexed`]) is retained
 ///   only when no other candidate exists in the prefix or any alternative.
 ///   Its generated stubs do not establish its other exports. For formals,
@@ -198,28 +197,31 @@ fn bare_resolution<'db>(db: &'db dyn Db, report: SupplierReport<'db>) -> NameRes
     }
 }
 
-/// Definitions reached through package attaches or imports are namespace
-/// definitions, so they do not count as non-package bindings.
+/// Only the prefix and file layers (definitions with an empty route) can hold
+/// a non-package binding. Definitions reached through a package's exports
+/// belong to that package even when they live outside its namespace files,
+/// as when a package file sources `inst/h.R`, so they are classified by
+/// their supplier, as in [`documenting_packages()`]. Otherwise `f` after
+/// `library(pkg)` would disagree with `pkg::f`.
 fn has_non_package_definition(
     db: &dyn Db,
     prefix: &[Definition],
     alternatives: &[SupplierAlternative],
 ) -> bool {
-    let file_scope = ScopeId::from(0);
     let alternative_definitions = alternatives
         .iter()
         .flat_map(|alternative| &alternative.suppliers)
         .filter_map(|supplier| match &supplier.evidence {
-            SupplierEvidence::Definitions { definitions, .. } => Some(definitions),
+            SupplierEvidence::Definitions { definitions, route } if route.is_empty() => {
+                Some(definitions)
+            },
             _ => None,
         })
         .flatten();
     prefix
         .iter()
         .chain(alternative_definitions)
-        .any(|definition| {
-            definition.scope(db) != file_scope || definition_package(db, *definition).is_none()
-        })
+        .any(|definition| namespace_definition_package(db, *definition).is_none())
 }
 
 /// Ignore lazy data and possible exports in a callee lookup. A possible
@@ -242,14 +244,6 @@ fn alternative_candidates<'a, 'db>(
         })
 }
 
-/// Package namespace definitions share an identity across files. Definitions
-/// outside package namespaces keep their file identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SupplierIdentity {
-    Package(Package),
-    File(File),
-}
-
 /// Require one supplying package across all candidates. When several
 /// wrappers re-export the same donor, use the first available route in help
 /// priority order. The donor comes first, then that route's wrappers.
@@ -257,29 +251,23 @@ fn documenting_packages(
     db: &dyn Db,
     candidates: &[&SupplierEvidence],
 ) -> Option<Vec<DocumentingPackage>> {
-    let file_scope = ScopeId::from(0);
-    let is_local = |definition: &Definition| definition.scope(db) != file_scope;
-    let mut identities = Vec::new();
+    let mut suppliers = Vec::new();
     for evidence in candidates {
         match evidence {
             SupplierEvidence::Definitions { definitions, route } if route.is_empty() => {
-                // A local binding wins over package functions, and its
-                // documentation, if any, isn't in a package.
-                if definitions.iter().any(is_local) {
-                    return None;
+                // A local binding or a definition outside package namespace
+                // files wins over package functions, and its documentation,
+                // if any, isn't in a package.
+                for definition in definitions {
+                    suppliers.push(namespace_definition_package(db, *definition)?);
                 }
-                identities.extend(
-                    definitions
-                        .iter()
-                        .map(|definition| definition_identity(db, *definition)),
-                );
             },
             SupplierEvidence::Definitions { route, .. } |
             SupplierEvidence::ExplicitExport { route } => {
-                identities.push(SupplierIdentity::Package(*route.last()?));
+                suppliers.push(*route.last()?);
             },
             SupplierEvidence::LazyData { package } | SupplierEvidence::Unindexed { package } => {
-                identities.push(SupplierIdentity::Package(*package));
+                suppliers.push(*package);
             },
             SupplierEvidence::PatternBlocker { .. } |
             SupplierEvidence::UnknownPackage { .. } |
@@ -289,13 +277,10 @@ fn documenting_packages(
         }
     }
 
-    let (first, rest) = identities.split_first()?;
-    if rest.iter().any(|identity| identity != first) {
+    let (package, rest) = suppliers.split_first()?;
+    if rest.iter().any(|supplier| supplier != package) {
         return None;
     }
-    let SupplierIdentity::Package(package) = *first else {
-        return None;
-    };
 
     let route = candidates.iter().find_map(|evidence| match evidence {
         SupplierEvidence::Definitions { route, .. } |
@@ -308,14 +293,7 @@ fn documenting_packages(
     });
     match route {
         Some(route) => Some(reversed_route(db, route)),
-        None => Some(vec![DocumentingPackage::new(db, package)]),
-    }
-}
-
-fn definition_identity(db: &dyn Db, definition: Definition) -> SupplierIdentity {
-    match definition_package(db, definition) {
-        Some(package) => SupplierIdentity::Package(package),
-        None => SupplierIdentity::File(definition.file(db)),
+        None => Some(vec![DocumentingPackage::new(db, *package)]),
     }
 }
 

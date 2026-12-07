@@ -4,10 +4,10 @@ use std::path::PathBuf;
 
 use aether_lsp_utils::proto::PositionEncoding;
 use aether_lsp_utils::proto::to_proto;
-use anyhow::anyhow;
 use biome_line_index::LineIndex;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+use oak_ide::CalleeTopic;
 use oak_ide::FilePathItem;
 use oak_ide::ValueSyntax;
 use serde::Deserialize;
@@ -30,8 +30,8 @@ use crate::symbol::is_valid_symbol;
 use crate::symbol::sym_quote;
 use crate::symbol::sym_quote_invalid;
 
-/// Serialized completion data decoded by [`resolve_target()`] to select the
-/// kind of documentation to request. The candidate's
+/// Serialized completion data, decoded by [`Self::resolve_request()`] to
+/// select the kind of documentation to request. The candidate's
 /// [`oak_ide::DocumentationTarget`] identifies the packages to search, so this
 /// data contains no package identity.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -59,8 +59,10 @@ pub enum CompletionData {
     },
     Parameter {
         name: String,
-        /// The callee's name, without its namespace.
-        function: String,
+        /// The callee's source text, such as `pkg::f`, `` `f` `` or `obj$f`.
+        callee: String,
+        /// The parsed help topic, or `None` for expressions such as `obj$f`.
+        topic: Option<CalleeTopic>,
     },
     RoxygenTag {
         tag: String,
@@ -73,51 +75,57 @@ pub enum CompletionData {
     },
 }
 
-/// A documentation request decoded from [CompletionData] without reading
-/// the database.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ResolveTarget {
-    Function {
-        name: String,
-    },
-    Parameter {
-        name: String,
-        function: String,
-    },
-    /// A package help topic, without requiring function usage information.
-    Topic {
-        name: String,
-    },
+impl CompletionData {
+    /// The documentation that resolving an item with this data and label
+    /// `label` asks for. `None` for kinds without documentation to add, such
+    /// as keywords, files, snippets and roxygen tags.
+    pub fn resolve_request(&self, label: &str) -> Option<ResolveRequest> {
+        let request = match self {
+            Self::Function { name } => ResolveRequest::Function { name: name.clone() },
+            Self::Parameter {
+                name,
+                callee,
+                topic,
+            } => ResolveRequest::Parameter {
+                name: name.clone(),
+                callee: callee.clone(),
+                topic: topic.clone(),
+            },
+            Self::NamespaceObject { name } => ResolveRequest::Topic { name: name.clone() },
+            Self::Package => ResolveRequest::Package {
+                name: label.to_string(),
+            },
+            Self::Directory { .. } |
+            Self::File { .. } |
+            Self::Keyword { .. } |
+            Self::Object { .. } |
+            Self::RoxygenTag { .. } |
+            Self::ScopeVariable { .. } |
+            Self::Snippet { .. } => return None,
+        };
+        Some(request)
+    }
 }
 
-/// What resolving `item` needs, or `None` when its kind has no documentation
-/// to add.
-pub fn resolve_target(item: &CompletionItem) -> anyhow::Result<Option<ResolveTarget>> {
-    let Some(data) = item.data.clone() else {
-        return Err(anyhow!(
-            "Completion '{label}' has no associated data",
-            label = item.label
-        ));
-    };
-
-    let data: CompletionData = serde_json::from_value(data)
-        .map_err(|err| anyhow!("Completion `data` can't be deserialized: {err:?}."))?;
-
-    let target = match data {
-        CompletionData::Function { name } => ResolveTarget::Function { name },
-        CompletionData::Parameter { name, function } => ResolveTarget::Parameter { name, function },
-        CompletionData::NamespaceObject { name } => ResolveTarget::Topic { name },
-        CompletionData::Package |
-        CompletionData::Directory { .. } |
-        CompletionData::File { .. } |
-        CompletionData::Keyword { .. } |
-        CompletionData::Object { .. } |
-        CompletionData::RoxygenTag { .. } |
-        CompletionData::ScopeVariable { .. } |
-        CompletionData::Snippet { .. } => return Ok(None),
-    };
-
-    Ok(Some(target))
+/// The documentation a completion item can be resolved with, from
+/// [`CompletionData::resolve_request()`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolveRequest {
+    /// A function's page, by the function's name.
+    Function { name: String },
+    /// The description of parameter `name` for the source expression `callee`,
+    /// such as `pkg::f` or `obj$f`. The parsed `topic` is separate from that
+    /// text. For `obj$f`, it is `None`, so `obj$f` must not be treated as a
+    /// help-topic name.
+    Parameter {
+        name: String,
+        callee: String,
+        topic: Option<CalleeTopic>,
+    },
+    /// A help topic that needn't document a function, such as a dataset's.
+    Topic { name: String },
+    /// A package's overview page.
+    Package { name: String },
 }
 
 /// Builds the items of one request. Edits are converted to LSP ranges in the
@@ -317,13 +325,20 @@ impl<'a> ItemBuilder<'a> {
         Ok(item)
     }
 
-    /// The formal `parameter` of `function`, inserted as `parameter = `. The
-    /// `...` item has an empty edit at the cursor instead, which shows its
-    /// documentation without inserting text.
-    pub fn parameter(&self, parameter: &str, function: &str) -> anyhow::Result<CompletionItem> {
+    /// The formal `parameter` of the callee written `callee`, with help topic
+    /// `topic`, inserted as `parameter = `. The `...` item has an empty edit
+    /// at the cursor instead, which shows its documentation without inserting
+    /// text.
+    pub(crate) fn parameter(
+        &self,
+        parameter: &str,
+        callee: &str,
+        topic: Option<&CalleeTopic>,
+    ) -> anyhow::Result<CompletionItem> {
         let data = CompletionData::Parameter {
             name: parameter.to_string(),
-            function: function.to_string(),
+            callee: callee.to_string(),
+            topic: topic.cloned(),
         };
 
         if parameter == "..." {
@@ -418,6 +433,32 @@ impl<'a> ItemBuilder<'a> {
     }
 }
 
+/// The formal name behind a label built by [`ItemBuilder::parameter()`]:
+/// `...`, or `name = ` with `name` backquoted when it isn't syntactic.
+/// `None` for a label of another shape.
+pub(crate) fn parameter_name(label: &str) -> Option<String> {
+    if label == "..." {
+        return Some(label.to_string());
+    }
+    let written = label.strip_suffix(" = ")?;
+    let Some(quoted) = written
+        .strip_prefix('`')
+        .and_then(|rest| rest.strip_suffix('`'))
+    else {
+        return Some(written.to_string());
+    };
+    // Undo `sym_quote()`, which escapes backslashes and backquotes.
+    let mut name = String::with_capacity(quoted.len());
+    let mut chars = quoted.chars();
+    while let Some(char) = chars.next() {
+        match char {
+            '\\' => name.push(chars.next()?),
+            char => name.push(char),
+        }
+    }
+    Some(name)
+}
+
 fn completion_item(
     label: impl Into<String>,
     data: CompletionData,
@@ -466,5 +507,21 @@ fn trigger_parameter_hints() -> Command {
         title: "Trigger Parameter Hints".to_string(),
         command: "editor.action.triggerParameterHints".to_string(),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parameter_name;
+    use crate::symbol::sym_quote_invalid;
+
+    #[test]
+    fn test_parameter_name_inverts_parameter_labels() {
+        for name in ["x", ".data", "my arg", "a`b\\c", "if"] {
+            let label = format!("{} = ", sym_quote_invalid(name));
+            assert_eq!(parameter_name(&label), Some(String::from(name)));
+        }
+        assert_eq!(parameter_name("..."), Some(String::from("...")));
+        assert_eq!(parameter_name("x"), None);
     }
 }

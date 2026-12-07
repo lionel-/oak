@@ -7,6 +7,7 @@ use oak_ide::ArgumentPosition;
 use oak_ide::CallSite;
 
 use crate::support::argument;
+use crate::support::bare_topic;
 use crate::support::context;
 use crate::support::context_at;
 use crate::support::general;
@@ -206,6 +207,7 @@ fn test_backquoted_member_in_call() {
                     call: Some(CallSite {
                         callee: String::from("f"),
                         callee_range: range(0, 1),
+                        topic: bare_topic("f"),
                         arguments: vec![
                             argument(None, Some("foo$"), 2, 6),
                             argument(None, Some(name_value), 6, name_end),
@@ -232,6 +234,7 @@ fn test_backquoted_member_in_call() {
                 call: Some(CallSite {
                     callee: String::from("f"),
                     callee_range: range(0, 1),
+                    topic: bare_topic("f"),
                     arguments: vec![argument(None, Some("foo$`ba`"), 2, 10)],
                     active: 0,
                     position: ArgumentPosition::Value,
@@ -283,6 +286,7 @@ fn test_extract_in_call_records_the_call() {
                 call: Some(CallSite {
                     callee: String::from("Sys.getenv"),
                     callee_range: range(0, 10),
+                    topic: bare_topic("Sys.getenv"),
                     arguments: vec![argument(None, Some("foo$"), 11, 15)],
                     active: 0,
                     position: ArgumentPosition::Value,

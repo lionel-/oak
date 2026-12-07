@@ -11,27 +11,22 @@ use oak_db::File;
 use oak_db::Formal;
 
 use crate::call_site;
+use crate::callee_help;
 use crate::enclosing_call;
-use crate::help_topic::static_callee;
-use crate::help_topic::StaticCallee;
 use crate::CallSite;
+use crate::CalleeHelp;
 use crate::CalleeLookup;
 use crate::DocumentationLookup;
-use crate::HelpTopic;
 
 /// A recognized call, its help topic, and any statically resolved parameters.
 /// Does not evaluate R code.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StaticSignatureHelp {
-    /// The call as written. [`CallSite::active_formal()`] can match its
+    /// The call as written, with the callee's help topic
+    /// ([`CallSite::topic`]). [`CallSite::active_formal()`] can match its
     /// arguments against either the static parameters or parameters
     /// supplied by a host.
     pub call: CallSite,
-    /// The callee's help topic, with the package
-    /// [`documentation_target()`](crate::documentation_target()) finds for
-    /// it. `None` when the callee names no topic, such as `obj$f` or an
-    /// incomplete `utils::`.
-    pub topic: Option<HelpTopic>,
     /// The callee's formals from
     /// [`callee_description()`](crate::callee_description()), in order.
     /// `None` when static analysis can't describe the callee.
@@ -79,18 +74,15 @@ pub fn static_signature_help(
     let last = last_token_before(&root, offset)?;
     let call_node = enclosing_call(&last, offset)?;
     let call = call_site(&call_node, offset)?;
-    let function = call_node.function().ok()?;
 
-    let StaticCallee {
-        topic,
-        parameters,
+    let CalleeHelp {
+        callee,
         documentation,
-    } = static_callee(db, file, &function);
+    } = callee_help(db, file, call.callee_range);
 
     Some(StaticSignatureHelp {
         call,
-        topic: topic.map(|(topic, _range)| topic),
-        parameters,
+        parameters: static_parameters(&callee),
         documentation,
     })
 }

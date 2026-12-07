@@ -1,8 +1,7 @@
 //! The namespace, file path and roxygen tag sources.
 
 use oak_completion::CompletionData;
-use oak_completion::ResolveTarget;
-use oak_completion::resolve_target;
+use oak_completion::ResolveRequest;
 use oak_ide::DocumentingPackage;
 use oak_scan::DbScan;
 use oak_scan::list_libraries;
@@ -22,6 +21,7 @@ use crate::support::complete;
 use crate::support::documenting_packages;
 use crate::support::item;
 use crate::support::labels;
+use crate::support::resolve_request;
 
 fn pkg_fixture(sources: &'static [(&'static str, &'static str)]) -> Fixture {
     Fixture::with_library(&[LibraryPackage {
@@ -52,7 +52,12 @@ fn test_package_argument_values() {
         let package = item(&answer, "pkg");
         assert_eq!(package.kind, Some(CompletionItemKind::MODULE));
         assert_eq!(package.insert_text.as_deref(), Some("pkg"));
-        assert_eq!(resolve_target(package).unwrap(), None);
+        assert_eq!(
+            resolve_request(package),
+            Some(ResolveRequest::Package {
+                name: "pkg".to_string()
+            })
+        );
     }
     for code in [
         "requireNamespace(pk<|>)",
@@ -74,6 +79,21 @@ fn test_package_argument_values() {
             .retry
             .libraries_pending
     );
+}
+
+/// The domain takes the request even with no installed packages, so a host
+/// learns that from the candidates rather than from their values.
+#[test]
+fn test_argument_domain_taking_the_request_is_reported() {
+    let mut fixture = Fixture::new();
+    for code in ["library(<|>)", "library(\"<|>\")"] {
+        let candidates = fixture.candidates("test.R", code);
+        assert!(candidates.argument_values());
+        assert!(candidates.candidates().is_empty());
+    }
+    for code in ["console_fn(<|>)", "fu<|>", "requireNamespace(pk<|>)"] {
+        assert!(!fixture.candidates("test.R", code).argument_values());
+    }
 }
 
 #[test]
@@ -121,8 +141,8 @@ fn test_namespace_exports() {
     assert_eq!(fun.kind, Some(CompletionItemKind::FUNCTION));
     assert_eq!(fun.insert_text.as_deref(), Some("fun($0)"));
     assert_eq!(
-        resolve_target(fun).unwrap(),
-        Some(ResolveTarget::Function {
+        resolve_request(fun),
+        Some(ResolveRequest::Function {
             name: "fun".to_string()
         })
     );
@@ -308,7 +328,7 @@ fn test_roxygen_tags() {
             value: "Add additional aliases to the topic.\n".to_string(),
         }))
     );
-    assert_eq!(resolve_target(aliases).unwrap(), None);
+    assert_eq!(resolve_request(aliases), None);
 
     // Each line of the template continues the roxygen comment
     assert_eq!(

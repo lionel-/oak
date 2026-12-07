@@ -22,6 +22,9 @@ use oak_core::syntax_ext::last_token_before;
 use oak_core::syntax_ext::touches;
 use oak_core::syntax_ext::RIdentifierExt;
 
+use crate::help_topic::expression_topic;
+use crate::CalleeTopic;
+
 /// A call around the cursor, with owned text and ranges.
 ///
 /// R calls mix named and unnamed arguments, as in `foo(a = 1, b, c = 2, d)`,
@@ -36,6 +39,10 @@ pub struct CallSite {
     /// Range of the callee, which identifies it for
     /// `oak_ide::callee_description()`.
     pub callee_range: TextRange,
+    /// The help topic the callee names, parsed as hover parses it: `f` for
+    /// `f`, `` `f` `` or `"f"`, with written package `pkg` for `pkg::f`.
+    /// `None` for expressions that name no topic, such as `obj$f`.
+    pub topic: Option<CalleeTopic>,
     /// The arguments in the tree, in order. An empty argument, as after the
     /// comma in `f(1, )`, has neither name nor value. `f()` has none.
     pub arguments: Vec<CallArgument>,
@@ -177,6 +184,7 @@ pub fn call_site(call: &RCall, offset: TextSize) -> Option<CallSite> {
     Some(CallSite {
         callee: callee.syntax().text_trimmed().to_string(),
         callee_range: callee.syntax().text_trimmed_range(),
+        topic: expression_topic(&callee).map(|(topic, _)| topic),
         arguments,
         active,
         position,

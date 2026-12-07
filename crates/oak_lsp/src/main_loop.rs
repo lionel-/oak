@@ -273,9 +273,9 @@ pub enum AuxiliaryEvent {
 /// the main loop through the `Event` channel that is passed on construction.
 /// The host answers requests and handles its own events through `H`.
 pub struct GlobalState<H: Handlers> {
-    /// The connection's tasks and stop signal. `None` when the loop is driven
-    /// without a connection, as in tests that build a `GlobalState` directly:
-    /// the session then never stops and host events can't spawn tasks.
+    /// The connection's tasks and stop signal. When tests drive the loop
+    /// without a connection, this is `None`, context methods report no stop
+    /// signal, and `EventContext::try_spawn()` refuses tasks.
     pub(crate) connection: Option<Arc<ConnectionTasks>>,
     /// The global world state containing all inputs for LSP analysis lives
     /// here. The dispatcher provides refs, exclusive refs, or snapshots to

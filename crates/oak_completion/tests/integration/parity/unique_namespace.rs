@@ -6,8 +6,7 @@
 //! Its sources are unavailable, matching Ark's installed-R fixture.
 
 use oak_completion::ContextKind;
-use oak_completion::ResolveTarget;
-use oak_completion::resolve_target;
+use oak_completion::ResolveRequest;
 use oak_ide::DocumentingPackage;
 use oak_scan::DbScan;
 use oak_scan::SuppliedFacts;
@@ -19,6 +18,7 @@ use crate::support::LibraryPackage;
 use crate::support::documenting_packages;
 use crate::support::item;
 use crate::support::labels;
+use crate::support::resolve_request;
 
 fn utils_fixture() -> Fixture {
     Fixture::with_library(&[LibraryPackage {
@@ -51,7 +51,7 @@ fn test_namespace_completions_after_colons() {
     assert!(answer.retry.packages_unsettled);
 }
 
-// The candidate's documentation target, not `ResolveTarget::Topic`,
+// The candidate's documentation target, not `ResolveRequest::Topic`,
 // identifies the package.
 #[test]
 fn test_namespace_object_resolves_to_topic() {
@@ -62,8 +62,8 @@ fn test_namespace_object_resolves_to_topic() {
     let os_version = item(&answer, "osVersion");
     assert_eq!(os_version.kind, Some(CompletionItemKind::STRUCT));
     assert_eq!(
-        resolve_target(os_version).unwrap(),
-        Some(ResolveTarget::Topic {
+        resolve_request(os_version),
+        Some(ResolveRequest::Topic {
             name: "osVersion".to_string()
         })
     );
@@ -94,8 +94,8 @@ fn test_lazy_data_object_resolves_to_topic() {
     let mtcars = &answer.documented_items()[0].item;
     assert_eq!(mtcars.kind, Some(CompletionItemKind::STRUCT));
     assert_eq!(
-        resolve_target(mtcars).unwrap(),
-        Some(ResolveTarget::Topic {
+        resolve_request(mtcars),
+        Some(ResolveRequest::Topic {
             name: "mtcars".to_string()
         })
     );
@@ -163,8 +163,8 @@ fn test_library_package_items_take_kinds_from_sources() {
     ]);
 
     assert_eq!(
-        resolve_target(&answer.documented_items()[0].item).unwrap(),
-        Some(ResolveTarget::Function {
+        resolve_request(&answer.documented_items()[0].item),
+        Some(ResolveRequest::Function {
             name: "f".to_string()
         })
     );

@@ -1,5 +1,5 @@
-//! Tasks scoped to one connection, owned by whoever owns the connection's
-//! lifecycle: `serve()` for a real transport, `LspSession` for the harness.
+//! Tasks owned by [`serve()`](crate::backend::serve()) for a real transport
+//! or by `LspSession` for a test connection.
 
 use std::future::Future;
 use std::sync::Mutex;
@@ -13,9 +13,8 @@ use crate::handlers::HostEventSender;
 use crate::panic;
 use crate::panic::Recovery;
 
-/// What a connection task receives: the main loop's event sender, and the
-/// connection's stop signal, which becomes true at the LSP `shutdown`
-/// request, input EOF, or the end of the transport.
+/// A connection task's event sender and stop signal. The signal becomes true
+/// at the LSP `shutdown` request, input EOF, or the end of the transport.
 pub struct ConnectionHandle<E> {
     pub events: HostEventSender<E>,
     pub stopping: watch::Receiver<bool>,
@@ -23,16 +22,13 @@ pub struct ConnectionHandle<E> {
 
 /// The set of tasks admitted on a connection.
 ///
-/// Admission has two closing transitions. Stop (`stopping` becomes true)
-/// refuses new tasks while the set is still open, which can happen well
-/// before the transport ends, for example between `shutdown` and `exit`.
-/// [`Self::close_and_drain()`] then takes the set and awaits every admitted
-/// task.
+/// Setting `stopping` refuses new tasks before the transport ends, for
+/// example between `shutdown` and `exit`. Once serving ends,
+/// [`Self::close_and_drain()`] closes the set and awaits its tasks.
 ///
-/// The set lives in the frame of the connection's owner rather than in the
-/// handlers or the main loop, because the main loop runs on an OS thread that
-/// is signalled but not joined, and a main-loop panic outside the per-event
-/// boundary unwinds the handlers.
+/// The connection's owner holds the set because the main-loop OS thread is
+/// signalled but not joined. A panic outside its per-event recovery boundary
+/// unwinds the handlers, but must not prevent the owner from awaiting tasks.
 #[derive(Debug)]
 pub(crate) struct ConnectionTasks {
     tasks: Mutex<Option<JoinSet<()>>>,
@@ -62,11 +58,10 @@ impl ConnectionTasks {
     /// Returns whether `task` was admitted. A refused `task` is dropped
     /// without being polled.
     ///
-    /// The stop check and the insertion happen under the set's lock and the
-    /// `watch` read guard, so a concurrent stop is ordered either after the
-    /// insertion, and [`Self::close_and_drain()`] awaits the task, or before
-    /// the check, and the task is refused. No caller code runs under either
-    /// lock: `task` is already built and spawning doesn't poll it.
+    /// The set's lock and the `watch` read guard order admission against
+    /// stopping. If insertion wins, [`Self::close_and_drain()`] awaits the
+    /// task. If stopping wins, admission is refused. The future is already
+    /// built and spawning does not poll it on the calling thread.
     pub(crate) fn try_spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> bool {
         let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(tasks) = tasks.as_mut() else {
@@ -96,8 +91,8 @@ impl ConnectionTasks {
     /// Close admission and await every admitted task. Call once the stop
     /// signal is set, since tasks are expected to finish promptly after it.
     ///
-    /// Only the first call waits: it takes the set, so a later call, or one
-    /// racing it, returns immediately.
+    /// Only the first call waits. It takes the set, so later or concurrent
+    /// calls return immediately.
     pub(crate) async fn close_and_drain(&self) {
         let tasks = self
             .tasks

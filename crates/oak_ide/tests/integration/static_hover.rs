@@ -1,8 +1,9 @@
 use biome_rowan::TextRange;
 use oak_db::OakDatabase;
 use oak_ide::static_hover;
+use oak_ide::BindingOwner;
+use oak_ide::CalleeTopic;
 use oak_ide::DocumentingPackage;
-use oak_ide::HelpTopic;
 use oak_ide::StaticHover;
 use oak_package_metadata::namespace::Namespace;
 use salsa::Setter;
@@ -23,19 +24,34 @@ fn static_hover_at_cursor(code: &str) -> Option<StaticHover> {
     static_hover(&db, file, cursor)
 }
 
-fn recognized_at_cursor(code: &str) -> Option<(HelpTopic, TextRange)> {
-    static_hover_at_cursor(code).map(|hover| (hover.topic, hover.range))
+fn recognized_at_cursor(code: &str) -> Option<((CalleeTopic, Vec<String>), TextRange)> {
+    static_hover_at_cursor(code).map(|hover| (found(&hover), hover.range))
 }
 
-fn topic(name: &str, written_package: Option<&str>, resolved_packages: &[&str]) -> HelpTopic {
-    HelpTopic {
+/// The hovered topic, with its owner's packages. Empty unless the owner is
+/// [`BindingOwner::Packages`].
+fn found(hover: &StaticHover) -> (CalleeTopic, Vec<String>) {
+    let packages = match hover.documentation.owner() {
+        BindingOwner::Packages(packages) => packages.clone(),
+        BindingOwner::UserCode | BindingOwner::Unknown => Vec::new(),
+    };
+    (hover.topic.clone(), packages)
+}
+
+fn topic(
+    name: &str,
+    written_package: Option<&str>,
+    owner_packages: &[&str],
+) -> (CalleeTopic, Vec<String>) {
+    let topic = CalleeTopic {
         name: name.to_string(),
         written_package: written_package.map(str::to_string),
-        resolved_packages: resolved_packages
-            .iter()
-            .map(|package| package.to_string())
-            .collect(),
-    }
+    };
+    let packages = owner_packages
+        .iter()
+        .map(|package| package.to_string())
+        .collect();
+    (topic, packages)
 }
 
 #[test]
@@ -119,11 +135,11 @@ fn test_member_call_is_none() {
 #[test]
 fn test_backquoted_and_string_callee() {
     let hover = static_hover_at_cursor("`my f`<|>(1)").unwrap();
-    assert_eq!(hover.topic, topic("my f", None, &[]));
+    assert_eq!(found(&hover), topic("my f", None, &[]));
     assert_eq!(hover.range, range(0, 6));
 
     let hover = static_hover_at_cursor("\"f\"<|>(1)").unwrap();
-    assert_eq!(hover.topic, topic("f", None, &[]));
+    assert_eq!(found(&hover), topic("f", None, &[]));
     assert_eq!(hover.range, range(0, 3));
 }
 
@@ -153,8 +169,7 @@ fn test_call_resolves_package() {
     let (file, cursor) = upsert_at_cursor(&mut db, "library(pkg)\nfo<|>o()\n");
 
     let hover = static_hover(&db, file, cursor).unwrap();
-    assert_eq!(hover.topic, topic("foo", None, &["pkg"]));
-    assert_eq!(hover.topic.packages().collect::<Vec<_>>(), vec!["pkg"]);
+    assert_eq!(found(&hover), topic("foo", None, &["pkg"]));
 }
 
 #[test]
@@ -170,7 +185,7 @@ fn test_namespace_call_resolves_package() {
     let (file, cursor) = upsert_at_cursor(&mut db, "p<|>kg::foo()\n");
 
     let hover = static_hover(&db, file, cursor).unwrap();
-    assert_eq!(hover.topic, topic("foo", Some("pkg"), &["pkg"]));
+    assert_eq!(found(&hover), topic("foo", Some("pkg"), &["pkg"]));
 }
 
 #[test]
@@ -186,27 +201,7 @@ fn test_namespace_outside_call_resolves_package() {
     let (file, cursor) = upsert_at_cursor(&mut db, "pkg::fo<|>o\n");
 
     let hover = static_hover(&db, file, cursor).unwrap();
-    assert_eq!(hover.topic, topic("foo", Some("pkg"), &["pkg"]));
-    assert_eq!(hover.topic.packages().collect::<Vec<_>>(), vec!["pkg"]);
-}
-
-#[test]
-fn test_packages_lists_written_then_resolved() {
-    let packages = |written: Option<&str>, resolved: &[&str]| {
-        let topic = topic("f", written, resolved);
-        topic.packages().map(String::from).collect::<Vec<_>>()
-    };
-    assert_eq!(packages(None, &[]), Vec::<String>::new());
-    assert_eq!(packages(Some("dplyr"), &[]), vec!["dplyr"]);
-    assert_eq!(packages(None, &["tibble"]), vec!["tibble"]);
-    assert_eq!(packages(Some("dplyr"), &["tibble"]), vec![
-        "dplyr", "tibble"
-    ]);
-    assert_eq!(packages(Some("pkg"), &["pkg"]), vec!["pkg"]);
-    assert_eq!(
-        packages(Some("wrapper"), &["donor", "relay", "wrapper"]),
-        vec!["wrapper", "donor", "relay"]
-    );
+    assert_eq!(found(&hover), topic("foo", Some("pkg"), &["pkg"]));
 }
 
 #[test]
@@ -216,7 +211,7 @@ fn test_call_without_sources_resolves_package() {
     let (file, cursor) = upsert_at_cursor(&mut db, "library(pkg)\nfo<|>o()\n");
 
     let hover = static_hover(&db, file, cursor).unwrap();
-    assert_eq!(hover.topic, topic("foo", None, &["pkg"]));
+    assert_eq!(found(&hover), topic("foo", None, &["pkg"]));
 }
 
 #[test]
@@ -237,12 +232,9 @@ fn test_reexport_resolves_defining_package() {
 
     let hover = static_hover(&db, file, cursor).unwrap();
     assert_eq!(
-        hover.topic,
+        found(&hover),
         topic("foo", Some("reexport"), &["source", "reexport"])
     );
-    assert_eq!(hover.topic.packages().collect::<Vec<_>>(), vec![
-        "reexport", "source"
-    ]);
 }
 
 #[test]
@@ -261,7 +253,7 @@ fn test_call_to_masked_name_resolves_attached_package() {
     let (file, cursor) = upsert_at_cursor(&mut db, "library(dplyr)\nfil<|>ter()\n");
 
     let hover = static_hover(&db, file, cursor).unwrap();
-    assert_eq!(hover.topic, topic("filter", None, &["dplyr"]));
+    assert_eq!(found(&hover), topic("filter", None, &["dplyr"]));
 }
 
 fn parameter_labels(hover: &StaticHover) -> Option<Vec<&str>> {
@@ -279,7 +271,7 @@ fn test_script_function_is_described() {
     let hover = static_hover_at_cursor("f <- function(a, b = 1) NULL\nf<|>()").unwrap();
     assert_eq!(hover.callee, "f");
     assert_eq!(parameter_labels(&hover), Some(vec!["a", "b = 1"]));
-    assert_eq!(hover.documentation.target, None);
+    assert_eq!(hover.documentation.page_target().cloned(), None);
 }
 
 #[test]
@@ -298,7 +290,7 @@ fn test_namespace_outside_call_is_described() {
     assert_eq!(hover.callee, "pkg::foo");
     assert_eq!(parameter_labels(&hover), Some(vec!["x", "y = 1"]));
 
-    let target = hover.documentation.target.unwrap();
+    let target = hover.documentation.page_target().cloned().unwrap();
     let packages: Vec<_> = target
         .packages()
         .iter()
@@ -328,13 +320,19 @@ fn test_function_definition_in_workspace_package() {
     );
 
     let hover = static_hover(&db, file, offset(1)).unwrap();
-    assert_eq!(hover.topic, topic("foo", None, &["pkg"]));
+    assert_eq!(found(&hover), topic("foo", None, &["pkg"]));
     assert_eq!(hover.range, range(0, 3));
     assert_eq!(hover.callee, "foo");
     assert_eq!(parameter_labels(&hover), Some(vec!["x", "y = 1"]));
-    assert_eq!(hover.documentation.target.unwrap().packages(), &[
-        DocumentingPackage::Workspace(file.package(&db).unwrap())
-    ]);
+    assert_eq!(
+        hover
+            .documentation
+            .page_target()
+            .cloned()
+            .unwrap()
+            .packages(),
+        &[DocumentingPackage::Workspace(file.package(&db).unwrap())]
+    );
 }
 
 #[test]
@@ -349,10 +347,16 @@ fn test_function_definition_in_fetched_sources() {
     );
 
     let hover = static_hover(&db, file, offset(3)).unwrap();
-    assert_eq!(hover.topic, topic("foo", None, &["pkg"]));
-    assert_eq!(hover.documentation.target.unwrap().packages(), &[
-        DocumentingPackage::Installed(file.package(&db).unwrap())
-    ]);
+    assert_eq!(found(&hover), topic("foo", None, &["pkg"]));
+    assert_eq!(
+        hover
+            .documentation
+            .page_target()
+            .cloned()
+            .unwrap()
+            .packages(),
+        &[DocumentingPackage::Installed(file.package(&db).unwrap())]
+    );
 }
 
 #[test]
@@ -367,7 +371,7 @@ fn test_unexported_function_definition_in_package() {
     );
 
     let hover = static_hover(&db, file, offset(0)).unwrap();
-    assert_eq!(hover.topic, topic("helper", None, &["pkg"]));
+    assert_eq!(found(&hover), topic("helper", None, &["pkg"]));
 }
 
 #[test]
@@ -378,20 +382,23 @@ fn test_script_function_definition_is_described() {
         "f<|> <- \\(a, b = 1) NULL",
     ] {
         let hover = static_hover_at_cursor(code).unwrap();
-        assert_eq!((code, &hover.topic), (code, &topic("f", None, &[])));
+        assert_eq!((code, found(&hover)), (code, topic("f", None, &[])));
         assert_eq!((code, hover.callee.as_str()), (code, "f"));
         assert_eq!(
             (code, parameter_labels(&hover)),
             (code, Some(vec!["a", "b = 1"]))
         );
-        assert_eq!((code, hover.documentation.target), (code, None));
+        assert_eq!(
+            (code, hover.documentation.page_target().cloned()),
+            (code, None)
+        );
     }
 }
 
 #[test]
 fn test_string_definition_target_is_described() {
     let hover = static_hover_at_cursor("\"f\"<|> <- function(a) NULL").unwrap();
-    assert_eq!(hover.topic, topic("f", None, &[]));
+    assert_eq!(found(&hover), topic("f", None, &[]));
     assert_eq!(hover.callee, "\"f\"");
     assert_eq!(parameter_labels(&hover), Some(vec!["a"]));
 }
@@ -415,9 +422,9 @@ fn test_function_local_definition_in_package_has_no_target() {
     );
 
     let hover = static_hover(&db, file, offset_of(&db, file, "helper")).unwrap();
-    assert_eq!(hover.topic, topic("helper", None, &[]));
+    assert_eq!(found(&hover), topic("helper", None, &[]));
     assert_eq!(parameter_labels(&hover), Some(vec!["x"]));
-    assert_eq!(hover.documentation.target, None);
+    assert_eq!(hover.documentation.page_target().cloned(), None);
 }
 
 #[test]

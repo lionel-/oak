@@ -1,7 +1,8 @@
 use oak_db::OakDatabase;
 use oak_ide::signature_label;
 use oak_ide::static_signature_help;
-use oak_ide::HelpTopic;
+use oak_ide::BindingOwner;
+use oak_ide::CalleeTopic;
 use oak_ide::SignatureLabel;
 use oak_ide::SignatureParameter;
 use oak_ide::StaticSignatureHelp;
@@ -139,13 +140,13 @@ fn test_topic_of_local_function() {
     let help = signature_help_at_cursor("f <- function(a, b) NULL\nf(<|>)").unwrap();
     assert_eq!(help.call.callee, "f");
     assert_eq!(
-        help.topic,
-        Some(HelpTopic {
+        help.call.topic,
+        Some(CalleeTopic {
             name: String::from("f"),
             written_package: None,
-            resolved_packages: Vec::new(),
         })
     );
+    assert_eq!(help.documentation.owner(), &BindingOwner::UserCode);
     assert_eq!(names(&help), vec!["a", "b"]);
 }
 
@@ -153,14 +154,14 @@ fn test_topic_of_local_function() {
 fn test_undescribed_callee_has_topic_without_parameters() {
     let help = signature_help_at_cursor("g(<|>)").unwrap();
     assert_eq!(help.parameters, None);
-    assert_eq!(help.topic.unwrap().name, "g");
+    assert_eq!(help.call.topic.unwrap().name, "g");
 }
 
 #[test]
 fn test_member_callee_has_no_topic() {
     let help = signature_help_at_cursor("obj$f(<|>)").unwrap();
     assert_eq!(help.call.callee, "obj$f");
-    assert_eq!(help.topic, None);
+    assert_eq!(help.call.topic, None);
     assert_eq!(help.parameters, None);
 }
 
@@ -178,15 +179,16 @@ fn test_bare_call_after_library_resolves_package() {
 
     let help = static_signature_help(&db, file, cursor).unwrap();
     assert_eq!(
-        help.topic,
-        Some(HelpTopic {
+        help.call.topic,
+        Some(CalleeTopic {
             name: String::from("foo"),
             written_package: None,
-            resolved_packages: vec![String::from("pkg")],
         })
     );
-    let topic = help.topic.unwrap();
-    assert_eq!(topic.packages().collect::<Vec<_>>(), vec!["pkg"]);
+    assert_eq!(
+        help.documentation.owner(),
+        &BindingOwner::Packages(vec![String::from("pkg")])
+    );
     assert_eq!(
         help.parameters,
         Some(vec![parameter("x", "x"), parameter("y", "y = 1"),])
@@ -196,13 +198,14 @@ fn test_bare_call_after_library_resolves_package() {
 #[test]
 fn test_namespace_call_falls_back_to_written_package() {
     let help = signature_help_at_cursor("pkg::foo(<|>)").unwrap();
-    let topic = help.topic.unwrap();
-    assert_eq!(topic, HelpTopic {
-        name: String::from("foo"),
-        written_package: Some(String::from("pkg")),
-        resolved_packages: Vec::new(),
-    });
-    assert_eq!(topic.packages().collect::<Vec<_>>(), vec!["pkg"]);
+    assert_eq!(
+        help.call.topic,
+        Some(CalleeTopic {
+            name: String::from("foo"),
+            written_package: Some(String::from("pkg")),
+        })
+    );
+    assert_eq!(help.documentation.owner(), &BindingOwner::Unknown);
 }
 
 #[test]
@@ -294,14 +297,15 @@ fn test_undescribed_callee_resolves_package() {
         let (file, cursor) = upsert_at_cursor(&mut db, code);
         let help = static_signature_help(&db, file, cursor).unwrap();
         assert_eq!(help.parameters, None);
-        assert_eq!(help.topic.unwrap().resolved_packages, vec![String::from(
-            package
-        )]);
+        assert_eq!(
+            help.documentation.owner(),
+            &BindingOwner::Packages(vec![String::from(package)])
+        );
     }
 }
 
 #[test]
-fn test_function_local_to_package_function_has_no_resolved_packages() {
+fn test_function_local_to_package_function_is_user_code() {
     let mut db = OakDatabase::new();
     install_workspace_package(
         &mut db,
@@ -315,7 +319,7 @@ fn test_function_local_to_package_function_has_no_resolved_packages() {
 
     let help = static_signature_help(&db, file, offset(cursor)).unwrap();
     assert_eq!(names(&help), vec!["x"]);
-    assert_eq!(help.topic.unwrap().resolved_packages, Vec::<String>::new());
+    assert_eq!(help.documentation.owner(), &BindingOwner::UserCode);
 }
 
 #[test]
@@ -335,12 +339,15 @@ fn test_masked_name_has_attached_package_and_no_parameters() {
 
     let help = static_signature_help(&db, file, cursor).unwrap();
     assert_eq!(
-        help.topic,
-        Some(HelpTopic {
+        help.call.topic,
+        Some(CalleeTopic {
             name: String::from("filter"),
             written_package: None,
-            resolved_packages: vec![String::from("dplyr")],
         })
+    );
+    assert_eq!(
+        help.documentation.owner(),
+        &BindingOwner::Packages(vec![String::from("dplyr")])
     );
     assert_eq!(help.parameters, None);
 }

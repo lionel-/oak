@@ -1362,7 +1362,7 @@ mod with_r {
             if result["isIncomplete"] == false &&
                 let Some(item) = result["items"].as_array().unwrap().iter().find(|item| {
                     item["label"] == "fixture_fun" &&
-                        item["data"]["oakHelp"].is_u64() &&
+                        item["data"]["Oak"].is_object() &&
                         item["kind"] == 3
                 })
             {

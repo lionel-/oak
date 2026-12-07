@@ -3,42 +3,137 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
+use biome_rowan::TextSize;
 use tower_lsp_server::ls_types::CompletionItem;
 use tower_lsp_server::ls_types::CompletionItemKind;
 
 use crate::context::CursorFacts;
 use crate::documentation::PackageDocumentation;
+use crate::enclosing_call::EnclosingCall;
+use crate::item::ItemBuilder;
 
 /// Candidates collected for one request, with the reasons the editor should
 /// request completions again instead of filtering the answer built from them.
 ///
 /// A host with an R session merges its own candidates here before building
-/// the answer with [CompletionAnswer::new()]. It can replace a source's
-/// candidates, as when a session reply for the call's formals replaces
-/// [Source::Formals], because each candidate keeps its source until then.
+/// the answer with [CompletionAnswer::new()]: its own items with
+/// [`Self::push_host()`], and a callee's formals with
+/// [`Self::supply_formals()`]. Each candidate keeps its source until then.
+/// Only Oak's sources add candidates of other sources, so a
+/// [`Source::Host`] candidate is always the host's own.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Candidates {
     /// In insertion order. Equally relevant collisions keep the first
     /// candidate. Ranking ties preserve the order in which deduplication
     /// keys first appeared.
-    pub candidates: Vec<Candidate>,
+    pub(crate) candidates: Vec<Candidate>,
     pub retry: RetryReasons,
+    pub(crate) call: Option<EnclosingCall>,
+    pub(crate) argument_values: bool,
+    /// The request offset the candidates were collected at.
+    pub(crate) offset: TextSize,
 }
 
 impl Candidates {
-    /// Add a candidate without a package-help lookup target.
-    pub fn push(&mut self, source: Source, relevance: Relevance, item: CompletionItem) {
-        self.push_with_documentation(source, relevance, item, None);
+    /// The candidates in insertion order.
+    pub fn candidates(&self) -> &[Candidate] {
+        &self.candidates
     }
 
-    /// Add a candidate with an optional package-help lookup target.
-    /// The target can document the name itself or the callee of a formal.
-    pub fn push_with_documentation(
+    /// The call enclosing the cursor and the static analysis of its callee.
+    /// `None` unless the cursor is in a general context, as in `f(|)` or
+    /// `f(x = |)`, or an extraction, as in `f(df$|)`, inside a call. So it is
+    /// `None` outside a call, inside a string, after `pkg::`, in a roxygen
+    /// comment, and where completions suggest argument values instead, as in
+    /// `library(|)`.
+    pub fn call(&self) -> Option<&EnclosingCall> {
+        self.call.as_ref()
+    }
+
+    /// Whether a recognized argument domain answered the request, as the
+    /// installed packages do at `library(|)` or `library("|")`. Set even when
+    /// the domain has no values. The domain's values are then the only
+    /// candidates, and [`Self::call()`] is `None`.
+    pub fn argument_values(&self) -> bool {
+        self.argument_values
+    }
+
+    /// Add parameter names from another source, such as an R session, in
+    /// signature order. These [`Source::Formals`] candidates use
+    /// [`ItemBuilder::parameter()`] and the same ranking as static formals.
+    ///
+    /// `items` must be the builder for the completion request these
+    /// candidates were collected for. Its cursor decides the items' ranking
+    /// and edits, so a builder from another request produces edits at that
+    /// request's position, possibly on a line the document doesn't have.
+    ///
+    /// Adds nothing if there is no enclosing call or the call doesn't accept
+    /// supplied formals ([`EnclosingCall::accepts_supplied_formals()`]):
+    /// static formals are known, user code owns the callee, or the cursor
+    /// doesn't accept argument names.
+    ///
+    /// When the call's owner is [`oak_ide::BindingOwner::Packages`], Oak
+    /// documents the names as parameters of those packages' function. The
+    /// host must establish that the function supplying `formals` belongs to
+    /// one of the listed namespaces, or supply nothing. A console function of
+    /// the same name would otherwise have its names documented as the
+    /// package function's.
+    ///
+    /// The items' data ([`crate::CompletionData::Parameter`]) holds the
+    /// callee's source text and parsed help topic. For `base::toupper`, the
+    /// topic is `toupper` with written package `base`. For `obj$f`, there is
+    /// no topic. Package-owned callees use their help page
+    /// ([`ItemDocumentation::Documented`]). If the source text cannot be read
+    /// to build a route back to that page, the items are
+    /// [`ItemDocumentation::Undocumented`]. Callees with unknown owners
+    /// produce [`ItemDocumentation::Unknown`] items.
+    ///
+    /// A formal whose item can't be built is logged and skipped, as for
+    /// static formals.
+    pub fn supply_formals(&mut self, items: &ItemBuilder, formals: &[String]) {
+        let Some(call) = &self.call else {
+            return;
+        };
+        let candidates = call.supplied_formal_candidates(items, formals);
+        self.candidates.extend(candidates);
+    }
+
+    /// Add a host's own candidate from its source `name`, as
+    /// [`Source::Host`]. The host builds and documents the item, so its
+    /// documentation is [`ItemDocumentation::Unknown`] to Oak.
+    ///
+    /// `data` is the host's payload for resolving the item, or `None` when
+    /// it has nothing to resolve. It replaces any `data` the item already
+    /// carries, because Oak owns the `data` of every item it lists:
+    /// `oak_help_host::HelpHost::completion_list()` wraps the payload in its
+    /// own envelope, and `oak_help_host::HostFallback::resolve_host()`
+    /// receives it back unchanged.
+    pub fn push_host(
+        &mut self,
+        name: &'static str,
+        relevance: Relevance,
+        mut item: CompletionItem,
+        data: Option<serde_json::Value>,
+    ) {
+        item.data = data;
+        self.push(Source::Host(name), relevance, item);
+    }
+
+    /// Add a candidate whose documentation static analysis doesn't know
+    /// ([`ItemDocumentation::Unknown`]).
+    pub(crate) fn push(&mut self, source: Source, relevance: Relevance, item: CompletionItem) {
+        self.push_with_documentation(source, relevance, item, ItemDocumentation::Unknown);
+    }
+
+    /// Add a candidate with its documentation source for completion resolve.
+    /// A package-help target can document the completed name or, for a
+    /// parameter item, the callee.
+    pub(crate) fn push_with_documentation(
         &mut self,
         source: Source,
         relevance: Relevance,
         item: CompletionItem,
-        documentation: Option<PackageDocumentation>,
+        documentation: ItemDocumentation,
     ) {
         self.candidates.push(Candidate {
             source,
@@ -56,17 +151,64 @@ pub struct Candidate {
     pub relevance: Relevance,
     /// The item without `sort_text`, which the answer writes from the rank.
     pub item: CompletionItem,
-    /// The target for package-help lookup during completion resolve, with
-    /// the route that finds it again. Kept separate from `item` so hosts
-    /// choose how to encode a reference in its `data`.
-    pub documentation: Option<PackageDocumentation>,
+    /// The documentation source for completion resolve. Kept separate from
+    /// `item`, whose `data` the host's completion list replaces.
+    pub documentation: ItemDocumentation,
+}
+
+/// A candidate's documentation source for completion resolve, as far as
+/// static analysis can tell.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ItemDocumentation {
+    /// Package help documents the item: the target for package-help lookup,
+    /// with the route that finds it again.
+    Documented(PackageDocumentation),
+    /// No documentation source is safe to consult, so only what the item
+    /// already holds should be shown. Another page may exist, but Oak can't
+    /// establish that it describes this item. This covers four cases.
+    ///
+    /// - A binding owned by user code ([`oak_ide::BindingOwner::UserCode`])
+    ///   binds the item's name or its callee, as with the formals of a
+    ///   script's `mean <- function(x) x`. A function of the same name
+    ///   elsewhere, such as `base::mean()`, is unrelated.
+    /// - The item is a workspace-tier definition outside the file's reach,
+    ///   whose "Defined in" text names the definition that produced it.
+    /// - A package documents the callee, but its source text cannot be read
+    ///   to build a [`DocumentationRoute::Callee`](crate::DocumentationRoute::Callee)
+    ///   back to the page, and another function's page would be wrong.
+    /// - The item is a static formal of a callee whose owner is
+    ///   [`oak_ide::BindingOwner::Unknown`], as when its possible suppliers
+    ///   agree on the formals but not on a package. A session function of
+    ///   the same name may be a different function, whose page would
+    ///   describe other parameters.
+    Undocumented,
+    /// Static analysis doesn't know what documents the item.
+    ///
+    /// `oak_help_host::HelpHost::completion_resolve()` hands such an Oak item
+    /// to the host's fallback only if its data has a resolve request
+    /// ([`crate::CompletionData::resolve_request()`]): a function, parameter,
+    /// namespace object or package. Unknown items of other kinds, such as
+    /// keywords or files, aren't resolved.
+    Unknown,
+}
+
+impl ItemDocumentation {
+    /// The package-help target, for [`Self::Documented`].
+    pub fn package(&self) -> Option<&PackageDocumentation> {
+        match self {
+            Self::Documented(documentation) => Some(documentation),
+            Self::Undocumented | Self::Unknown => None,
+        }
+    }
 }
 
 /// Where a candidate comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     ArgumentValues,
-    /// The formals of the call at the cursor, from its static description.
+    /// The formals of the call at the cursor, from its static description
+    /// or, when it has none, supplied by the host through
+    /// [`Candidates::supply_formals()`].
     Formals,
     /// Keywords and keyword snippets.
     Keywords,
@@ -80,7 +222,8 @@ pub enum Source {
     FilePaths,
     /// Tags in a roxygen comment.
     RoxygenTags,
-    /// A source of a host with an R session, named by the host.
+    /// A source of a host with an R session, named by the host. Only
+    /// [`Candidates::push_host()`] adds these.
     Host(&'static str),
 }
 
@@ -192,19 +335,23 @@ impl RetryReasons {
 }
 
 /// Ranked and deduplicated completion items with rank-based `sort_text` and
-/// optional [documentation targets][Candidate::documentation].
+/// [how each may be documented][Candidate::documentation].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CompletionAnswer {
     items: Vec<DocumentedItem>,
     pub retry: RetryReasons,
+    offset: TextSize,
 }
 
-/// A ranked item with the target for package-help lookup during resolve and
-/// its route.
+/// A ranked item with how it may be documented during resolve.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DocumentedItem {
     pub item: CompletionItem,
-    pub documentation: Option<PackageDocumentation>,
+    pub documentation: ItemDocumentation,
+    /// Where the item comes from. [`Source::Host`] items are a host's own,
+    /// built and documented by the host. Their `data` is the payload the host
+    /// passed to [`Candidates::push_host()`].
+    pub source: Source,
 }
 
 impl CompletionAnswer {
@@ -212,7 +359,12 @@ impl CompletionAnswer {
     /// objects, insert text. Ties keep the first candidate. Assigns each
     /// survivor a zero-padded rank as `sort_text` for client-side sorting.
     pub fn new(candidates: Candidates) -> CompletionAnswer {
-        let Candidates { candidates, retry } = candidates;
+        let Candidates {
+            candidates,
+            retry,
+            offset,
+            ..
+        } = candidates;
 
         let mut kept = deduplicate(candidates);
 
@@ -229,19 +381,34 @@ impl CompletionAnswer {
                 DocumentedItem {
                     item,
                     documentation: candidate.documentation,
+                    source: candidate.source,
                 }
             })
             .collect();
 
-        CompletionAnswer { items, retry }
+        CompletionAnswer {
+            items,
+            retry,
+            offset,
+        }
     }
 
     pub fn documented_items(&self) -> &[DocumentedItem] {
         &self.items
     }
 
+    /// The offset of the completion request in its file.
+    pub fn offset(&self) -> TextSize {
+        self.offset
+    }
+
     /// Consume the answer, returning its ranked items and the reasons the
     /// editor should request completions again.
+    ///
+    /// Oak's items still carry their raw [`crate::CompletionData`], which
+    /// isn't meant for clients. Hosts build their completion lists with
+    /// `oak_help_host::HelpHost::completion_list()`, which replaces every
+    /// item's `data`.
     pub fn into_parts(self) -> (Vec<DocumentedItem>, RetryReasons) {
         (self.items, self.retry)
     }

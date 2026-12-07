@@ -23,30 +23,30 @@
 //! does an R error escaping Ark's `try_r_task()`, which re-raises it as a
 //! panic.
 //!
-//! The host fallback stands in for missing static formals, typically from an
-//! R session. The handlers decide when it is consulted and what of its answer
-//! is used:
+//! The host fallback supplies formals that static analysis cannot describe,
+//! typically from an R session. The owner of the callee's binding
+//! ([`BindingOwner`]) restricts its use.
 //!
-//! - Static formals win. The fallback is consulted only when the documentation
-//!   source has no page for hover, and only when static analysis can't
-//!   describe the callee.
-//! - A static binding outside any package shuts the fallback out
-//!   ([`DocumentationLookup::non_package_binding`]): a parameter, a definition
-//!   in a script or a sourced file, or `f <- make_adder(1)`. The session's
-//!   unrelated binding of the same name would be wrong.
-//! - With a documentation target, the fallback is told the target's packages
-//!   ([`FallbackScope::Targeted`]) and may supply only the formals of the
-//!   package's own function. Its pages and parameter descriptions are
-//!   dropped: the documentation source's page supplies them, so a binding
-//!   that shadows the package's function, such as one defined at the console,
-//!   can't override its documentation.
-//! - Without a target ([`FallbackScope::Untargeted`]), the fallback may also
-//!   supply a hover page and parameter descriptions. The guessed `base`
-//!   target ([`DocumentationTarget::is_guess()`]) counts as no target here,
-//!   while the documentation source still looks up `base`'s page with it.
+//! - Static formals take precedence. Hover consults the fallback only when
+//!   the documentation source has no page and static formals are unavailable.
+//!   Signature help consults it whenever static formals are unavailable,
+//!   regardless of the documentation source's reply.
+//! - For [`BindingOwner::UserCode`], the fallback is not consulted. This
+//!   includes parameters and bindings such as `f <- make_adder(1)` in
+//!   scripts. The session's binding of the same name may be unrelated.
+//! - For [`BindingOwner::Packages`], the host must verify that its function
+//!   is defined by one of the listed packages before returning formals. The
+//!   handlers discard fallback pages and parameter descriptions. Only the
+//!   documentation source may document the package function, not a session
+//!   binding that shadows it.
+//! - For [`BindingOwner::Unknown`], the fallback may also supply a hover page
+//!   and parameter descriptions. This includes a guessed `base` target, which
+//!   the hover documentation source still uses to look up `base`'s page
+//!   ([`DocumentationLookup::page_target()`]). The source's parameter
+//!   descriptions never replace the fallback's.
 //!
-//! Fallbacks supply parameters rather than signature text, so hover and
-//! signature help share signature formatting.
+//! Fallback signatures use parameters rather than preformatted text, so hover
+//! and signature help share signature formatting.
 
 use std::collections::HashMap;
 
@@ -55,11 +55,10 @@ use anyhow::anyhow;
 use biome_line_index::WideEncoding;
 use biome_text_size::TextRange;
 use biome_text_size::TextSize;
-use oak_db::Db;
 use oak_db::File;
+use oak_ide::BindingOwner;
+use oak_ide::CalleeTopic;
 use oak_ide::DocumentationLookup;
-use oak_ide::DocumentationTarget;
-use oak_ide::HelpTopic;
 use oak_ide::SignatureParameter;
 use oak_ide::StaticHover;
 use oak_ide::StaticSignatureHelp;
@@ -82,8 +81,7 @@ use crate::markdown::md_codeblock;
 use crate::state::WorldState;
 use crate::traits::url::UriExt;
 
-/// Input for the hover documentation source, which returns a [`HoverReply`],
-/// and for the host fallback.
+/// Input for the hover documentation source, which returns a [`HoverReply`].
 /// The file and name's range let the source perform further lookup without
 /// relying on spelling alone.
 #[derive(Debug, Clone)]
@@ -92,35 +90,35 @@ pub struct HoverRequest {
     /// Source text of the hovered expression, `f`, `pkg::f` or `pkg:::f`, as
     /// in [`SignatureHelpRequest::callee`].
     pub callee: String,
-    /// The hovered help topic, including any statically resolved package.
-    /// [`HelpTopic::packages()`] is the search order for name-based lookup,
-    /// written package first.
-    pub topic: HelpTopic,
+    /// The hovered help topic, as written. [`Self::lookup`] holds what
+    /// resolution finds for it.
+    pub topic: CalleeTopic,
     /// The name's byte range, such as `f` in `pkg::f`, not the range of the
     /// whole expression that resolution covers.
     pub range: TextRange,
     /// The static documentation lookup, so the source need not repeat name
-    /// resolution. Its `target` lists the defining package first for
-    /// re-exports, and is what a cache lookup such as Oak's
-    /// `oak_help::HelpTarget::snapshot()` takes, with `topic.name` as the
-    /// alias. It includes consulted installed packages even when no target is
-    /// found. A fallback reads its [`FallbackScope`] argument rather than
-    /// `target`, which can be a guess.
+    /// resolution. For re-exports, [`DocumentationLookup::page_target()`]
+    /// lists the defining package first. A cache can snapshot that target
+    /// and look up `topic.name` as the alias.
+    /// [`DocumentationLookup::packages()`] lists consulted installed packages
+    /// even when no target is found.
     pub lookup: DocumentationLookup,
 }
 
-/// Input for the signature help documentation source and the host fallback.
+/// Input for the signature help documentation source.
 #[derive(Debug, Clone)]
 pub struct SignatureHelpRequest {
     /// Source text of the callee, `f`, `pkg::f` or `obj$f`, which a session
     /// evaluates to find the function a call would invoke.
     pub callee: String,
-    /// The callee's help topic, including any statically resolved package.
-    /// [`HelpTopic::packages()`] is the search order for name-based lookup,
-    /// written package first. `None` for expressions that name no topic, such
-    /// as `obj$f` or an incomplete `utils::`.
-    pub topic: Option<HelpTopic>,
-    /// The static documentation lookup, as in [`HoverRequest::lookup`].
+    /// The callee's help topic, as written. `None` for expressions that name
+    /// no topic, such as `obj$f` or an incomplete `utils::`.
+    pub topic: Option<CalleeTopic>,
+    /// The static documentation lookup, as in [`HoverRequest::lookup`]. The
+    /// handler applies the reply's descriptions only when
+    /// [`DocumentationLookup::package_target()`] is some, since any other
+    /// page, such as a guessed `base` page, may describe a different
+    /// function.
     pub lookup: DocumentationLookup,
 }
 
@@ -132,10 +130,13 @@ pub struct SignatureHelpRequest {
 pub enum SignatureHelpReply {
     /// The documentation source has no answer.
     Decline,
-    /// Adds documentation by name to the static parameters or, when static
-    /// analysis cannot describe the callee, to the fallback's parameters,
-    /// replacing the fallback's own documentation for those names. Extra
-    /// names are ignored.
+    /// Descriptions by parameter name. Applied only when the request's
+    /// lookup has a package target
+    /// ([`DocumentationLookup::package_target()`]), and ignored otherwise.
+    /// With a package target, they describe the static parameters or, for
+    /// [`BindingOwner::Packages`] without static formals, the fallback's
+    /// parameters, whose own descriptions are discarded. Names absent from
+    /// the parameter list are ignored.
     Describe(HashMap<String, MarkupContent>),
 }
 
@@ -157,32 +158,31 @@ pub struct DocumentedParameter {
     /// Truncated by [`oak_ide::signature_label()`].
     pub label: String,
     /// The parameter's description, such as from an R session's help page.
-    /// Dropped for [`FallbackScope::Targeted`].
+    /// Dropped for [`BindingOwner::Packages`].
     pub documentation: Option<MarkupContent>,
 }
 
-/// What the host fallback may describe, passed with the request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FallbackScope {
-    /// The callee has no documentation target, or only the guessed `base`
-    /// target ([`DocumentationTarget::is_guess()`]). The fallback may describe
-    /// whatever function the host binds to the callee, and its hover page and
-    /// parameter descriptions are used.
-    Untargeted,
-    /// The callee's documentation target names these packages, in help
-    /// priority order ([`DocumentationTarget::packages()`]). The fallback
-    /// should supply formals only when the function the host binds to the
-    /// callee is defined by one of them, so a binding that shadows the
-    /// package's function doesn't apply. Its hover page and parameter
-    /// descriptions are ignored.
-    Targeted { packages: Vec<String> },
+/// Input for the host fallback of hover and signature help.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FallbackRequest<'a> {
+    /// Source text of the callee or hovered expression, `f`, `pkg::f` or
+    /// `obj$f`, which a session evaluates to find the function a call would
+    /// invoke.
+    pub callee: &'a str,
+    /// The callee's help topic, as written. `None` for expressions that name
+    /// no topic, such as `obj$f`.
+    pub topic: Option<&'a CalleeTopic>,
+    /// The callee's binding owner, which restricts fallback help as described
+    /// in the module documentation. The handlers never pass
+    /// [`BindingOwner::UserCode`] to the fallback.
+    pub owner: &'a BindingOwner,
 }
 
 /// The host fallback's answer to a [`HoverRequest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HoverFallback {
     /// Help markup, such as an R session's help page, displayed as is.
-    /// Ignored for [`FallbackScope::Targeted`].
+    /// Ignored unless the owner is [`BindingOwner::Unknown`].
     Page(MarkupContent),
     /// Formals, displayed as the callee's signature.
     Parameters(Vec<DocumentedParameter>),
@@ -191,15 +191,16 @@ pub enum HoverFallback {
 /// Answers hover with a page from `documentation`. If the source declines or
 /// returns an error, renders the static signature as an R code block, or,
 /// when static analysis cannot describe the callee, the answer from
-/// `fallback`. Returns `None` if no topic is recognized, or if neither static
-/// analysis nor `fallback` answers.
+/// `host_fallback`. Returns `None` if no topic is recognized, or if neither
+/// static analysis nor `host_fallback` answers.
 ///
-/// `fallback` is called only when the source declines or returns an error,
-/// static analysis cannot describe the callee and the callee has no static
-/// binding outside a package, with the scope described in the module docs.
-/// For [`FallbackScope::Targeted`], a [`HoverFallback::Page`] is dropped and
-/// the hover has no answer. `fallback` returns `None` or an error to produce
-/// no answer. Callers without a fallback pass `|_, _| Ok(None)`.
+/// `host_fallback` is called only when the source declines or returns an
+/// error, static formals are unavailable and the callee's binding isn't
+/// [`BindingOwner::UserCode`]. The module docs describe the host's
+/// obligations for each owner. Unless the owner is [`BindingOwner::Unknown`],
+/// returning [`HoverFallback::Page`] produces no hover. Returning `None` or
+/// an error also produces no hover. Callers without a fallback pass
+/// `|_| Ok(None)`.
 ///
 /// Returns an error when the document isn't open, like the other request
 /// handlers.
@@ -208,7 +209,7 @@ pub fn handle_hover(
     params: HoverParams,
     state: &WorldState,
     documentation: impl FnOnce(&HoverRequest) -> anyhow::Result<HoverReply>,
-    fallback: impl FnOnce(&HoverRequest, &FallbackScope) -> anyhow::Result<Option<HoverFallback>>,
+    host_fallback: impl FnOnce(&FallbackRequest) -> anyhow::Result<Option<HoverFallback>>,
 ) -> LspResult<Option<Hover>> {
     let Some((file, offset)) = request_offset(
         &params.text_document_position_params.text_document.uri,
@@ -245,7 +246,7 @@ pub fn handle_hover(
     let markup = match reply {
         HoverReply::Page(markup) => markup,
         HoverReply::Decline => {
-            let Some(markup) = declined_hover(state.db(), parameters, fallback, &request) else {
+            let Some(markup) = declined_hover(parameters, host_fallback, &request) else {
                 return Ok(None);
             };
             markup
@@ -261,16 +262,19 @@ pub fn handle_hover(
 /// Answers signature help from the callee's static description, which
 /// `documentation` may supplement with parameter documentation. The static
 /// help stands when the source declines or returns an error. When static
-/// analysis cannot describe the callee, uses the parameters from `fallback`,
-/// with the source's descriptions attached by name. Returns `None` outside a
-/// call's parentheses, or when neither static analysis nor `fallback`
+/// analysis cannot describe the callee, uses parameters from `host_fallback`.
+/// If the callee has a package target, attaches the source's descriptions by
+/// name to the static or fallback parameters. Otherwise, ignores them, and
+/// fallback parameters keep their own descriptions. Returns `None` outside
+/// a call's parentheses, or when neither static analysis nor `host_fallback`
 /// supplies parameters.
 ///
-/// `fallback` is called whatever the source's reply, when static analysis
-/// cannot describe the callee and the callee has no static binding outside a
-/// package, with the scope described in the module docs. For
-/// [`FallbackScope::Targeted`], the fallback's parameter documentation is
-/// dropped. Callers without a fallback pass `|_, _| Ok(None)`.
+/// Regardless of the source's reply, `host_fallback` is called when static
+/// formals are unavailable and the callee's binding isn't
+/// [`BindingOwner::UserCode`]. The module docs describe the host's
+/// obligations for each owner. For [`BindingOwner::Packages`], the
+/// fallback's parameter descriptions are discarded before the source's
+/// descriptions are applied. Callers without a fallback pass `|_| Ok(None)`.
 ///
 /// Returns an error when the document isn't open, like the other request
 /// handlers.
@@ -279,10 +283,7 @@ pub fn handle_signature_help(
     params: SignatureHelpParams,
     state: &WorldState,
     documentation: impl FnOnce(&SignatureHelpRequest) -> anyhow::Result<SignatureHelpReply>,
-    fallback: impl FnOnce(
-        &SignatureHelpRequest,
-        &FallbackScope,
-    ) -> anyhow::Result<Option<Vec<DocumentedParameter>>>,
+    host_fallback: impl FnOnce(&FallbackRequest) -> anyhow::Result<Option<Vec<DocumentedParameter>>>,
 ) -> LspResult<Option<SignatureHelp>> {
     let Some((file, offset)) = request_offset(
         &params.text_document_position_params.text_document.uri,
@@ -295,7 +296,6 @@ pub fn handle_signature_help(
 
     let Some(StaticSignatureHelp {
         call,
-        topic,
         parameters,
         documentation: lookup,
     }) = oak_ide::static_signature_help(state.db(), file, offset)
@@ -305,7 +305,7 @@ pub fn handle_signature_help(
 
     let request = SignatureHelpRequest {
         callee: call.callee.clone(),
-        topic,
+        topic: call.topic.clone(),
         lookup,
     };
     let reply = documentation(&request).unwrap_or_else(|err| {
@@ -313,20 +313,26 @@ pub fn handle_signature_help(
         SignatureHelpReply::Decline
     });
 
-    let descriptions = match reply {
-        SignatureHelpReply::Decline => HashMap::new(),
-        SignatureHelpReply::Describe(descriptions) => descriptions,
-    };
-    let parameters = match parameters {
-        Some(parameters) => undocumented(parameters),
-        None => {
-            let Some(parameters) = fallback_parameters(state.db(), fallback, &request) else {
-                return Ok(None);
-            };
-            parameters
+    let descriptions = match (reply, request.lookup.package_target()) {
+        (SignatureHelpReply::Describe(descriptions), Some(_)) => descriptions,
+        (SignatureHelpReply::Describe(_), None) | (SignatureHelpReply::Decline, _) => {
+            HashMap::new()
         },
     };
-    let parameters = describe(parameters, descriptions);
+    let parameters = match parameters {
+        Some(parameters) => describe(undocumented(parameters), descriptions),
+        None => {
+            let fallback = FallbackRequest {
+                callee: &request.callee,
+                topic: request.topic.as_ref(),
+                owner: request.lookup.owner(),
+            };
+            let Some(parameters) = call_fallback(host_fallback, &fallback) else {
+                return Ok(None);
+            };
+            describe_fallback(parameters, fallback.owner, descriptions)
+        },
+    };
 
     let names: Vec<&str> = parameters
         .iter()
@@ -397,27 +403,29 @@ fn signature_markup<'a>(callee: &str, labels: impl IntoIterator<Item = &'a str>)
     }
 }
 
-/// The hover markup when the documentation source declines or returns an
-/// error: the static signature, or else the fallback's answer under
-/// [`fallback_scope()`]. A page from the fallback is used only for
-/// [`FallbackScope::Untargeted`].
+/// Static signatures take precedence over the fallback. Fallback pages
+/// apply only to [`BindingOwner::Unknown`], since packages' functions use the
+/// documentation source's page.
 fn declined_hover(
-    db: &dyn Db,
     parameters: Option<Vec<SignatureParameter>>,
-    fallback: impl FnOnce(&HoverRequest, &FallbackScope) -> anyhow::Result<Option<HoverFallback>>,
+    host_fallback: impl FnOnce(&FallbackRequest) -> anyhow::Result<Option<HoverFallback>>,
     request: &HoverRequest,
 ) -> Option<MarkupContent> {
     if let Some(parameters) = parameters {
         let labels = parameters.iter().map(|parameter| parameter.label.as_str());
         return Some(signature_markup(&request.callee, labels));
     }
-    let scope = fallback_scope(db, &request.lookup)?;
-    match call_fallback(fallback, request, &scope)? {
-        HoverFallback::Page(markup) => match scope {
-            FallbackScope::Untargeted => Some(markup),
-            FallbackScope::Targeted { .. } => {
+    let fallback = FallbackRequest {
+        callee: &request.callee,
+        topic: Some(&request.topic),
+        owner: request.lookup.owner(),
+    };
+    match call_fallback(host_fallback, &fallback)? {
+        HoverFallback::Page(markup) => match fallback.owner {
+            BindingOwner::Unknown => Some(markup),
+            BindingOwner::Packages(_) | BindingOwner::UserCode => {
                 log::trace!(
-                    "Ignoring the fallback's page for `{callee}`, which has a documentation target",
+                    "Ignoring the fallback's page for `{callee}`, which packages document",
                     callee = request.callee
                 );
                 None
@@ -430,65 +438,48 @@ fn declined_hover(
     }
 }
 
-/// The fallback's parameters for a callee static analysis cannot describe,
-/// under [`fallback_scope()`]. For [`FallbackScope::Targeted`], their
-/// documentation is dropped, so only the documentation source's descriptions
-/// can attach to them.
-fn fallback_parameters(
-    db: &dyn Db,
-    fallback: impl FnOnce(
-        &SignatureHelpRequest,
-        &FallbackScope,
-    ) -> anyhow::Result<Option<Vec<DocumentedParameter>>>,
-    request: &SignatureHelpRequest,
-) -> Option<Vec<DocumentedParameter>> {
-    let scope = fallback_scope(db, &request.lookup)?;
-    let mut parameters = call_fallback(fallback, request, &scope)?;
-    if let FallbackScope::Targeted { .. } = scope {
-        for parameter in &mut parameters {
-            parameter.documentation = None;
-        }
+/// Choose who describes the fallback's parameters, by the callee's owner.
+///
+/// - [`BindingOwner::Packages`]: the package's page, through the
+///   documentation source's `descriptions`. The fallback's descriptions are
+///   discarded so they cannot document parameters missing from the page.
+/// - [`BindingOwner::Unknown`]: the fallback. No package page is known to
+///   describe the function, so `descriptions` is empty
+///   ([`SignatureHelpReply::Describe`]).
+///
+/// [`BindingOwner::UserCode`] gets no fallback parameters
+/// ([`call_fallback()`]).
+fn describe_fallback(
+    mut parameters: Vec<DocumentedParameter>,
+    owner: &BindingOwner,
+    descriptions: HashMap<String, MarkupContent>,
+) -> Vec<DocumentedParameter> {
+    match owner {
+        BindingOwner::Packages(_) => {
+            for parameter in &mut parameters {
+                parameter.documentation = None;
+            }
+            describe(parameters, descriptions)
+        },
+        BindingOwner::Unknown | BindingOwner::UserCode => parameters,
     }
-    Some(parameters)
 }
 
-/// The scope the fallback is consulted with, or `None` when a static binding
-/// outside any package shuts it out. The guessed `base` target counts as no
-/// target.
-fn fallback_scope(db: &dyn Db, lookup: &DocumentationLookup) -> Option<FallbackScope> {
-    if lookup.non_package_binding {
+/// A host's function of the same name may be unrelated to a user-code
+/// binding, so do not ask the fallback to describe it.
+fn call_fallback<T>(
+    host_fallback: impl FnOnce(&FallbackRequest) -> anyhow::Result<Option<T>>,
+    request: &FallbackRequest,
+) -> Option<T> {
+    if let BindingOwner::UserCode = request.owner {
         return None;
     }
-    match &lookup.target {
-        Some(target) if !target.is_guess() => Some(FallbackScope::Targeted {
-            packages: target_package_names(db, target),
-        }),
-        Some(_) | None => Some(FallbackScope::Untargeted),
-    }
-}
-
-fn target_package_names(db: &dyn Db, target: &DocumentationTarget) -> Vec<String> {
-    target
-        .packages()
-        .iter()
-        .map(|package| package.package().name(db).clone())
-        .collect()
-}
-
-/// Logs an error from `fallback` as a missing answer, like a documentation
-/// source's error.
-fn call_fallback<R, T>(
-    fallback: impl FnOnce(&R, &FallbackScope) -> anyhow::Result<Option<T>>,
-    request: &R,
-    scope: &FallbackScope,
-) -> Option<T> {
-    fallback(request, scope).unwrap_or_else(|err| {
+    host_fallback(request).unwrap_or_else(|err| {
         crate::log_error!("{err:?}");
         None
     })
 }
 
-/// Replaces the documentation of each parameter named in `descriptions`.
 fn describe(
     mut parameters: Vec<DocumentedParameter>,
     mut descriptions: HashMap<String, MarkupContent>,
@@ -543,8 +534,9 @@ mod tests {
     use oak_db::PackageFiles;
     use oak_db::Root;
     use oak_db::RootKind;
+    use oak_ide::BindingOwner;
+    use oak_ide::CalleeTopic;
     use oak_ide::DocumentationLookup;
-    use oak_ide::HelpTopic;
     use oak_package_metadata::namespace::Namespace;
     use salsa::Setter;
     use stdext::SortedVec;
@@ -567,7 +559,6 @@ mod tests {
     use crate::help_handlers::handle_signature_help;
     use crate::help_handlers::request_offset;
     use crate::help_handlers::DocumentedParameter;
-    use crate::help_handlers::FallbackScope;
     use crate::help_handlers::HoverFallback;
     use crate::help_handlers::HoverReply;
     use crate::help_handlers::HoverRequest;
@@ -612,7 +603,7 @@ mod tests {
     ) -> Option<Hover> {
         let (state, uri) = open(contents);
         let params = hover_params(&uri, line, character);
-        handle_hover(params, &state, documentation, |_, _| Ok(None)).unwrap()
+        handle_hover(params, &state, documentation, |_| Ok(None)).unwrap()
     }
 
     fn signature_help_at(
@@ -623,7 +614,7 @@ mod tests {
     ) -> Option<SignatureHelp> {
         let (state, uri) = open(contents);
         let params = signature_help_params(&uri, line, character);
-        handle_signature_help(params, &state, documentation, |_, _| Ok(None)).unwrap()
+        handle_signature_help(params, &state, documentation, |_| Ok(None)).unwrap()
     }
 
     fn markdown(value: &str) -> MarkupContent {
@@ -645,7 +636,7 @@ mod tests {
     }
 
     fn target_packages(state: &WorldState, lookup: &DocumentationLookup) -> Option<Vec<String>> {
-        let target = lookup.target.as_ref()?;
+        let target = lookup.page_target()?;
         let names = target
             .packages()
             .iter()
@@ -656,7 +647,7 @@ mod tests {
 
     fn consulted_packages(state: &WorldState, lookup: &DocumentationLookup) -> Vec<String> {
         lookup
-            .packages
+            .packages()
             .iter()
             .map(|package| package.name(state.db()).clone())
             .collect()
@@ -739,8 +730,6 @@ mod tests {
         )
     }
 
-    /// Resolves the default environment to one library root holding
-    /// `packages`.
     fn install_library(db: &mut OakDatabase, packages: Vec<Package>) {
         let root = Root::new(
             db,
@@ -777,7 +766,7 @@ mod tests {
                 seen = Some(request.clone());
                 Ok(HoverReply::Page(markdown("docs")))
             },
-            |_, _| Ok(None),
+            |_| Ok(None),
         )
         .unwrap()
         .unwrap();
@@ -789,10 +778,9 @@ mod tests {
 
         let request = seen.unwrap();
         assert_eq!(request.callee, "utils::head");
-        assert_eq!(request.topic, HelpTopic {
+        assert_eq!(request.topic, CalleeTopic {
             name: String::from("head"),
             written_package: Some(String::from("utils")),
-            resolved_packages: Vec::new(),
         });
         assert_eq!(u32::from(request.range.start()), 14);
         assert_eq!(u32::from(request.range.end()), 18);
@@ -819,7 +807,7 @@ mod tests {
                     seen = Some(request.clone());
                     Ok(HoverReply::Decline)
                 },
-                |_, _| Ok(None),
+                |_| Ok(None),
             )
             .unwrap();
             assert_eq!(seen.unwrap().callee, expected);
@@ -839,13 +827,16 @@ mod tests {
                 seen = Some(request.clone());
                 Ok(HoverReply::Decline)
             },
-            |_, _| Ok(None),
+            |_| Ok(None),
         )
         .unwrap();
 
         let request = seen.unwrap();
         assert_eq!(request.topic.name, "foo");
-        assert_eq!(request.topic.packages().collect::<Vec<_>>(), vec!["pkg"]);
+        assert_eq!(
+            request.lookup.owner(),
+            &BindingOwner::Packages(vec![String::from("pkg")])
+        );
         assert_eq!(
             target_packages(&state, &request.lookup),
             Some(vec![String::from("pkg")])
@@ -865,7 +856,7 @@ mod tests {
                 seen = Some(request.clone());
                 Ok(HoverReply::Decline)
             },
-            |_, _| Ok(None),
+            |_| Ok(None),
         )
         .unwrap();
 
@@ -894,7 +885,7 @@ mod tests {
                 seen = Some(request.clone());
                 Ok(HoverReply::Decline)
             },
-            |_, _| Ok(None),
+            |_| Ok(None),
         )
         .unwrap();
         assert_eq!(hover_markup(hover), Some(r_code("f(a, b = 1)")));
@@ -924,7 +915,7 @@ mod tests {
             hover_params(&uri, 1, 1),
             &state,
             |_| Ok(HoverReply::Decline),
-            |_, _| Ok(None),
+            |_| Ok(None),
         )
         .unwrap();
         assert_eq!(hover_markup(hover), Some(r_code("foo(x, y = 1)")));
@@ -933,7 +924,7 @@ mod tests {
             hover_params(&uri, 1, 1),
             &state,
             |_| Err(anyhow::anyhow!("No session")),
-            |_, _| Ok(None),
+            |_| Ok(None),
         )
         .unwrap();
         assert_eq!(hover_markup(hover), Some(r_code("foo(x, y = 1)")));
@@ -942,7 +933,7 @@ mod tests {
             hover_params(&uri, 2, 6),
             &state,
             |_| Ok(HoverReply::Decline),
-            |_, _| Ok(None),
+            |_| Ok(None),
         )
         .unwrap();
         assert_eq!(hover_markup(hover), Some(r_code("pkg::foo(x, y = 1)")));
@@ -1065,21 +1056,46 @@ mod tests {
 
     #[test]
     fn test_signature_help_describe_documents_static_parameters() {
+        let (mut state, uri) = open("pkg::foo(y = )\n");
+        install_pkg_with_foo(&mut state);
+
         let mut seen = None;
-        let help = signature_help_at("f <- function(a, b) NULL\nf(b = )", 1, 6, |request| {
-            seen = Some(request.clone());
-            Ok(SignatureHelpReply::Describe(HashMap::from([
-                (String::from("b"), markdown("The b")),
-                (String::from("z"), markdown("The z")),
-            ])))
+        let help = handle_signature_help(
+            signature_help_params(&uri, 0, 13),
+            &state,
+            |request| {
+                seen = Some(request.clone());
+                Ok(SignatureHelpReply::Describe(HashMap::from([
+                    (String::from("y"), markdown("The y")),
+                    (String::from("z"), markdown("The z")),
+                ])))
+            },
+            |_| panic!("Expected no fallback request"),
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(signature_label(&help), "pkg::foo(x, y = 1)");
+        assert_eq!(label_offsets(&help), vec![[9, 10], [12, 17]]);
+        assert_eq!(documentation(&help), vec![None, Some(markdown("The y"))]);
+        assert_eq!(help.active_parameter, Some(1));
+        assert_eq!(seen.unwrap().callee, "pkg::foo");
+    }
+
+    /// Without a package target, no page is known to describe the callee, so
+    /// the source's descriptions are ignored even for static parameters.
+    #[test]
+    fn test_signature_help_ignores_descriptions_without_package_target() {
+        let help = signature_help_at("f <- function(a, b) NULL\nf(b = )", 1, 6, |_| {
+            Ok(SignatureHelpReply::Describe(HashMap::from([(
+                String::from("b"),
+                markdown("The b"),
+            )])))
         })
         .unwrap();
 
         assert_eq!(signature_label(&help), "f(a, b)");
-        assert_eq!(label_offsets(&help), vec![[2, 3], [5, 6]]);
-        assert_eq!(documentation(&help), vec![None, Some(markdown("The b"))]);
-        assert_eq!(help.active_parameter, Some(1));
-        assert_eq!(seen.unwrap().callee, "f");
+        assert_eq!(documentation(&help), vec![None, None]);
     }
 
     #[test]
@@ -1166,7 +1182,7 @@ mod tests {
                 seen = Some(request.clone());
                 Ok(SignatureHelpReply::Decline)
             },
-            |_, _| Ok(None),
+            |_| Ok(None),
         )
         .unwrap()
         .unwrap();
@@ -1175,7 +1191,10 @@ mod tests {
         let request = seen.unwrap();
         let topic = request.topic.unwrap();
         assert_eq!(topic.name, "foo");
-        assert_eq!(topic.packages().collect::<Vec<_>>(), vec!["pkg"]);
+        assert_eq!(
+            request.lookup.owner(),
+            &BindingOwner::Packages(vec![String::from("pkg")])
+        );
         assert_eq!(
             target_packages(&state, &request.lookup),
             Some(vec![String::from("pkg")])
@@ -1195,7 +1214,7 @@ mod tests {
                 seen = Some(request.clone());
                 Ok(SignatureHelpReply::Decline)
             },
-            |_, _| Ok(None),
+            |_| Ok(None),
         )
         .unwrap();
 
@@ -1214,7 +1233,6 @@ mod tests {
         Ok(Some(vec![parameter("x", "x = 1", Some("session"))]))
     }
 
-    /// Session formals `x = 1` and `y`, both with session documentation.
     fn fallback_x_y() -> Vec<DocumentedParameter> {
         vec![
             parameter("x", "x = 1", Some("session x")),
@@ -1222,10 +1240,8 @@ mod tests {
         ]
     }
 
-    fn targeted(packages: &[&str]) -> FallbackScope {
-        FallbackScope::Targeted {
-            packages: packages.iter().map(|name| String::from(*name)).collect(),
-        }
+    fn targeted(packages: &[&str]) -> BindingOwner {
+        BindingOwner::Packages(packages.iter().map(|name| String::from(*name)).collect())
     }
 
     #[test]
@@ -1236,20 +1252,20 @@ mod tests {
             hover_params(&uri, 0, 0),
             &state,
             |_| Ok(HoverReply::Decline),
-            |request, scope| {
-                seen = Some((request.callee.clone(), scope.clone()));
+            |request| {
+                seen = Some((request.callee.to_string(), request.owner.clone()));
                 Ok(fallback_x()?.map(HoverFallback::Parameters))
             },
         )
         .unwrap();
         assert_eq!(hover_markup(hover), Some(r_code("g(x = 1)")));
-        assert_eq!(seen, Some((String::from("g"), FallbackScope::Untargeted)));
+        assert_eq!(seen, Some((String::from("g"), BindingOwner::Unknown)));
 
         let hover = handle_hover(
             hover_params(&uri, 0, 0),
             &state,
             |_| Err(anyhow::anyhow!("No page")),
-            |_, _| Ok(fallback_x()?.map(HoverFallback::Parameters)),
+            |_| Ok(fallback_x()?.map(HoverFallback::Parameters)),
         )
         .unwrap();
         assert_eq!(hover_markup(hover), Some(r_code("g(x = 1)")));
@@ -1262,7 +1278,7 @@ mod tests {
             hover_params(&uri, 0, 0),
             &state,
             |_| Ok(HoverReply::Decline),
-            |_, _| Ok(Some(HoverFallback::Page(markdown("session page")))),
+            |_| Ok(Some(HoverFallback::Page(markdown("session page")))),
         )
         .unwrap();
         assert_eq!(hover_markup(hover), Some(markdown("session page")));
@@ -1275,7 +1291,7 @@ mod tests {
             hover_params(&uri, 1, 0),
             &state,
             |_| Ok(HoverReply::Decline),
-            |_, _| panic!("Expected no fallback request"),
+            |_| panic!("Expected no fallback request"),
         )
         .unwrap();
         assert_eq!(hover_markup(hover), Some(r_code("f(a, b = 1)")));
@@ -1290,15 +1306,15 @@ mod tests {
                 hover_params(&uri, line, character),
                 &state,
                 |_| Ok(HoverReply::Page(markdown("docs"))),
-                |_, _| panic!("Expected no fallback request"),
+                |_| panic!("Expected no fallback request"),
             )
             .unwrap();
             assert_eq!(hover_markup(hover), Some(markdown("docs")));
         }
     }
 
-    /// `bar` has a documentation target but no static formals. Without a
-    /// page, the fallback supplies the formals of the package's own function.
+    /// Without a page or static formals for `bar()`, the fallback may supply
+    /// formals, but only for the package's function.
     #[test]
     fn test_hover_targeted_callee_without_static_formals_takes_fallback_formals() {
         let (mut state, uri) = open("pkg::bar()\nlibrary(pkg)\nbar()\n");
@@ -1310,8 +1326,8 @@ mod tests {
                 hover_params(&uri, line, character),
                 &state,
                 |_| Ok(HoverReply::Decline),
-                |_, scope| {
-                    seen = Some(scope.clone());
+                |request| {
+                    seen = Some(request.owner.clone());
                     Ok(fallback_x()?.map(HoverFallback::Parameters))
                 },
             )
@@ -1329,7 +1345,7 @@ mod tests {
             hover_params(&uri, 0, 6),
             &state,
             |_| Ok(HoverReply::Decline),
-            |_, _| Ok(Some(HoverFallback::Page(markdown("session page")))),
+            |_| Ok(Some(HoverFallback::Page(markdown("session page")))),
         )
         .unwrap();
         assert_eq!(hover, None);
@@ -1343,8 +1359,8 @@ mod tests {
             signature_help_params(&uri, 0, 2),
             &state,
             |_| Ok(SignatureHelpReply::Decline),
-            |request, scope| {
-                seen = Some((request.callee.clone(), scope.clone()));
+            |request| {
+                seen = Some((request.callee.to_string(), request.owner.clone()));
                 fallback_x()
             },
         )
@@ -1352,13 +1368,13 @@ mod tests {
         .unwrap();
         assert_eq!(signature_label(&help), "g(x = 1)");
         assert_eq!(documentation(&help), vec![Some(markdown("session"))]);
-        assert_eq!(seen, Some((String::from("g"), FallbackScope::Untargeted)));
+        assert_eq!(seen, Some((String::from("g"), BindingOwner::Unknown)));
 
         let help = handle_signature_help(
             signature_help_params(&uri, 0, 2),
             &state,
             |_| Err(anyhow::anyhow!("No page")),
-            |_, _| fallback_x(),
+            |_| fallback_x(),
         )
         .unwrap()
         .unwrap();
@@ -1368,14 +1384,14 @@ mod tests {
             signature_help_params(&uri, 0, 2),
             &state,
             |_| Ok(SignatureHelpReply::Decline),
-            |_, _| Err(anyhow::anyhow!("No session")),
+            |_| Err(anyhow::anyhow!("No session")),
         )
         .unwrap();
         assert_eq!(help, None);
     }
 
-    /// The page's descriptions attach to the session's formals by name, and
-    /// the session's own descriptions are dropped, with or without a page.
+    /// A targeted callee uses only the page's parameter descriptions, even
+    /// when the session supplies its formals. Missing descriptions stay empty.
     #[test]
     fn test_signature_help_targeted_callee_describes_fallback_formals() {
         let (mut state, uri) = open("pkg::bar()\n");
@@ -1391,8 +1407,8 @@ mod tests {
                     (String::from("z"), markdown("page z")),
                 ])))
             },
-            |_, scope| {
-                seen = Some(scope.clone());
+            |request| {
+                seen = Some(request.owner.clone());
                 Ok(Some(fallback_x_y()))
             },
         )
@@ -1406,7 +1422,7 @@ mod tests {
             signature_help_params(&uri, 0, 9),
             &state,
             |_| Ok(SignatureHelpReply::Decline),
-            |_, _| Ok(Some(fallback_x_y())),
+            |_| Ok(Some(fallback_x_y())),
         )
         .unwrap()
         .unwrap();
@@ -1421,16 +1437,16 @@ mod tests {
             signature_help_params(&uri, 1, 2),
             &state,
             |_| Ok(SignatureHelpReply::Decline),
-            |_, _| panic!("Expected no fallback request"),
+            |_| panic!("Expected no fallback request"),
         )
         .unwrap()
         .unwrap();
         assert_eq!(signature_label(&help), "f(a, b = 1)");
     }
 
-    /// A parameter, a script definition static analysis can't describe and a
-    /// function-local one: the session's binding of the same name is
-    /// unrelated, so the fallback isn't consulted.
+    /// Parameters, script definitions and function-local definitions may
+    /// have values static analysis cannot describe. The session's binding
+    /// may be unrelated, so it must not supply fallback help.
     #[test]
     fn test_static_binding_outside_package_skips_fallback() {
         let cases = [
@@ -1453,19 +1469,19 @@ mod tests {
                     seen = Some(request.lookup.clone());
                     Ok(HoverReply::Decline)
                 },
-                |_, _| panic!("Expected no fallback request"),
+                |_| panic!("Expected no fallback request"),
             )
             .unwrap();
             assert_eq!(hover, None);
             let lookup = seen.unwrap();
-            assert!(lookup.non_package_binding);
-            assert_eq!(lookup.target, None);
+            assert_eq!(lookup.owner(), &BindingOwner::UserCode);
+            assert_eq!(lookup.page_target(), None);
 
             let help = handle_signature_help(
                 signature_help_params(&uri, signature_at.0, signature_at.1),
                 &state,
                 |_| Ok(SignatureHelpReply::Decline),
-                |_, _| panic!("Expected no fallback request"),
+                |_| panic!("Expected no fallback request"),
             )
             .unwrap();
             assert_eq!(help, None);
@@ -1484,16 +1500,16 @@ mod tests {
                 seen = Some(request.lookup.clone());
                 Ok(HoverReply::Decline)
             },
-            |_, _| Ok(None),
+            |_| Ok(None),
         )
         .unwrap();
-        assert!(!seen.unwrap().non_package_binding);
+        assert_eq!(seen.unwrap().owner(), &targeted(&["pkg"]));
     }
 
-    /// While `base`'s exports are unknown, `myfun` gets `base` as its target.
-    /// The documentation source still looks it up in `base`, but the fallback
-    /// is consulted as for a name without a target, so a function defined in
-    /// the session supplies its page, formals and descriptions.
+    /// A guessed `base` target permits lookup of `base`'s page without
+    /// restricting the fallback to `base` functions. Session pages, formals
+    /// and parameter descriptions remain eligible, and the guessed page's
+    /// descriptions never replace the session's.
     #[test]
     fn test_guessed_base_target_counts_as_no_target_for_fallback() {
         let (mut state, uri) = open("myfun(1)\nmyfun()\n");
@@ -1508,20 +1524,20 @@ mod tests {
                 seen = Some(request.lookup.clone());
                 Ok(HoverReply::Decline)
             },
-            |_, fallback_scope| {
-                scope = Some(fallback_scope.clone());
+            |request| {
+                scope = Some(request.owner.clone());
                 Ok(Some(HoverFallback::Page(markdown("session page"))))
             },
         )
         .unwrap();
         assert_eq!(hover_markup(hover), Some(markdown("session page")));
-        assert_eq!(scope, Some(FallbackScope::Untargeted));
+        assert_eq!(scope, Some(BindingOwner::Unknown));
         let lookup = seen.unwrap();
         assert_eq!(
             target_packages(&state, &lookup),
             Some(vec![String::from("base")])
         );
-        assert!(lookup.target.unwrap().is_guess());
+        assert_eq!(lookup.package_target(), None);
 
         let mut scope = None;
         let help = handle_signature_help(
@@ -1533,23 +1549,25 @@ mod tests {
                     markdown("page x"),
                 )])))
             },
-            |_, fallback_scope| {
-                scope = Some(fallback_scope.clone());
+            |request| {
+                scope = Some(request.owner.clone());
                 Ok(Some(fallback_x_y()))
             },
         )
         .unwrap()
         .unwrap();
         assert_eq!(signature_label(&help), "myfun(x = 1, y)");
+        // The guessed page may describe another `myfun`, so its description
+        // of `x` doesn't replace the session's.
         assert_eq!(documentation(&help), vec![
-            Some(markdown("page x")),
+            Some(markdown("session x")),
             Some(markdown("session y"))
         ]);
-        assert_eq!(scope, Some(FallbackScope::Untargeted));
+        assert_eq!(scope, Some(BindingOwner::Unknown));
     }
 
-    /// Once `base`'s export names are known, a listed name has a real `base`
-    /// target and the fallback is consulted for `base`'s own function only.
+    /// When `base`'s export names are known, a listed name restricts the
+    /// fallback to `base`'s own function.
     #[test]
     fn test_known_base_export_is_a_target_for_fallback() {
         let (mut state, uri) = open("myfun(1)\n");
@@ -1561,8 +1579,8 @@ mod tests {
             hover_params(&uri, 0, 0),
             &state,
             |_| Ok(HoverReply::Decline),
-            |_, fallback_scope| {
-                scope = Some(fallback_scope.clone());
+            |request| {
+                scope = Some(request.owner.clone());
                 Ok(Some(HoverFallback::Page(markdown("session page"))))
             },
         )

@@ -1,67 +1,82 @@
 //! Port of `test_resolve_target()` in
 //! `crates/ark/src/lsp/completions/resolve.rs`.
 
+use oak_completion::CalleeTopic;
 use oak_completion::CompletionData;
-use oak_completion::ResolveTarget;
-use oak_completion::resolve_target;
+use oak_completion::ResolveRequest;
 use serde_json::json;
-use tower_lsp_server::ls_types::CompletionItem;
-
-fn item_with_data(data: Option<serde_json::Value>) -> CompletionItem {
-    CompletionItem {
-        label: "item".to_string(),
-        data,
-        ..Default::default()
-    }
-}
-
-fn item_for(data: CompletionData) -> CompletionItem {
-    item_with_data(Some(serde_json::to_value(data).unwrap()))
-}
 
 // Ark serializes the package name. Oak keeps package identity in the
-// candidate's documentation target instead. Oak has no `Package` target
-// because only Ark's session sources (the search path and custom callbacks)
-// build package-name items.
+// candidate's documentation target instead, and a package item's request
+// takes the package name from the item's label. Oak builds package-name items
+// for `library(|)`, which are `Unknown` and can get a host fallback request,
+// like the ones Ark's session sources build.
 #[test]
 fn test_resolve_target() {
-    let keyword = item_for(CompletionData::Keyword {
+    let keyword = CompletionData::Keyword {
         name: "for".to_string(),
-    });
-    assert_eq!(resolve_target(&keyword).unwrap(), None);
+    };
+    assert_eq!(keyword.resolve_request("for"), None);
 
-    let function = item_for(CompletionData::Function {
+    let function = CompletionData::Function {
         name: "paste".to_string(),
-    });
+    };
     assert_eq!(
-        resolve_target(&function).unwrap(),
-        Some(ResolveTarget::Function {
+        function.resolve_request("paste"),
+        Some(ResolveRequest::Function {
             name: String::from("paste"),
         })
     );
 
-    let parameter = item_for(CompletionData::Parameter {
+    let topic = CalleeTopic {
+        name: "paste".to_string(),
+        written_package: Some("base".to_string()),
+    };
+    let parameter = CompletionData::Parameter {
         name: "sep".to_string(),
-        function: "paste".to_string(),
-    });
+        callee: "base::paste".to_string(),
+        topic: Some(topic.clone()),
+    };
     assert_eq!(
-        resolve_target(&parameter).unwrap(),
-        Some(ResolveTarget::Parameter {
+        parameter.resolve_request("sep = "),
+        Some(ResolveRequest::Parameter {
             name: String::from("sep"),
-            function: String::from("paste"),
+            callee: String::from("base::paste"),
+            topic: Some(topic),
         })
     );
 
-    let namespace_object = item_for(CompletionData::NamespaceObject {
-        name: "osVersion".to_string(),
-    });
+    // A callee naming no topic, as `obj$f`, keeps only its source text.
+    let member_parameter = CompletionData::Parameter {
+        name: "x".to_string(),
+        callee: "obj$f".to_string(),
+        topic: None,
+    };
     assert_eq!(
-        resolve_target(&namespace_object).unwrap(),
-        Some(ResolveTarget::Topic {
+        member_parameter.resolve_request("x = "),
+        Some(ResolveRequest::Parameter {
+            name: String::from("x"),
+            callee: String::from("obj$f"),
+            topic: None,
+        })
+    );
+
+    let namespace_object = CompletionData::NamespaceObject {
+        name: "osVersion".to_string(),
+    };
+    assert_eq!(
+        namespace_object.resolve_request("osVersion"),
+        Some(ResolveRequest::Topic {
             name: String::from("osVersion"),
         })
     );
 
-    assert!(resolve_target(&item_with_data(None)).is_err());
-    assert!(resolve_target(&item_with_data(Some(json!({ "Bogus": {} })))).is_err());
+    assert_eq!(
+        CompletionData::Package.resolve_request("pkg"),
+        Some(ResolveRequest::Package {
+            name: String::from("pkg"),
+        })
+    );
+
+    assert!(serde_json::from_value::<CompletionData>(json!({ "Bogus": {} })).is_err());
 }
