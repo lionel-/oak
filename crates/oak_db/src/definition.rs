@@ -1,13 +1,12 @@
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRParameterName;
-use aether_syntax::RBinaryExpression;
 use aether_syntax::RParameter;
-use aether_syntax::RSyntaxKind;
 use aether_syntax::RSyntaxNode;
 use biome_rowan::AstNode;
 use biome_rowan::AstSeparatedList;
 use biome_rowan::Direction;
 use biome_rowan::TextRange;
+use oak_core::syntax_ext::RBinaryExpressionExt;
 use oak_core::syntax_ext::RIdentifierExt;
 use oak_semantic::semantic_index::DefinitionId;
 use oak_semantic::semantic_index::DefinitionKind;
@@ -144,7 +143,7 @@ fn name_node(kind: &DefinitionKind, root: &RSyntaxNode) -> Option<RSyntaxNode> {
             // Right-assign (`rhs -> x`, `rhs ->> x`) puts the target on
             // the right, every other form (`x <- rhs`, `x <<- rhs`,
             // `x = rhs`) puts it on the left.
-            let target = if is_right_assignment(&node) {
+            let target = if node.is_right_assignment() {
                 node.right().ok()?
             } else {
                 node.left().ok()?
@@ -172,7 +171,7 @@ pub(crate) fn value_node(kind: &DefinitionKind, root: &RSyntaxNode) -> Option<An
     match kind {
         DefinitionKind::Assignment(ptr) | DefinitionKind::SuperAssignment(ptr) => {
             let node = ptr.to_node(root);
-            if is_right_assignment(&node) {
+            if node.is_right_assignment() {
                 node.left().ok()
             } else {
                 node.right().ok()
@@ -183,15 +182,6 @@ pub(crate) fn value_node(kind: &DefinitionKind, root: &RSyntaxNode) -> Option<An
         DefinitionKind::ForVariable(_) |
         DefinitionKind::Import { .. } => None,
     }
-}
-
-pub(crate) fn is_right_assignment(node: &RBinaryExpression) -> bool {
-    node.operator().is_ok_and(|op| {
-        matches!(
-            op.kind(),
-            RSyntaxKind::ASSIGN_RIGHT | RSyntaxKind::SUPER_ASSIGN_RIGHT
-        )
-    })
 }
 
 #[salsa::tracked]

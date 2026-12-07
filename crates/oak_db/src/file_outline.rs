@@ -19,14 +19,14 @@ use biome_rowan::SyntaxNodePtr;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_core::identifier::sym_quote_invalid;
+use oak_core::syntax_ext::strip_parentheses;
+use oak_core::syntax_ext::RBinaryExpressionExt;
 use oak_core::syntax_ext::RIdentifierExt;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::SemanticIndex;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
-use crate::definition::is_right_assignment;
-use crate::file_exports::strip_parentheses;
 use crate::file_sections::list_entries;
 use crate::file_sections::trivia_headings;
 use crate::file_sections::SectionHeading;
@@ -557,7 +557,7 @@ impl Collector<'_> {
     }
 
     fn assignment(&mut self, binary: &RBinaryExpression, ctx: Context) {
-        let right_assignment = is_right_assignment(binary);
+        let right_assignment = binary.is_right_assignment();
         let (target, value) = if right_assignment {
             (binary.right(), binary.left())
         } else {

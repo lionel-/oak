@@ -2,6 +2,7 @@ use aether_path::FilePath;
 use aether_syntax::AnyRExpression;
 use aether_syntax::RSyntaxNode;
 use biome_rowan::TextRange;
+use oak_core::syntax_ext::strip_parentheses;
 use oak_semantic::semantic_index::Definition as SemanticDefinition;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::SemanticIndex;
@@ -297,18 +298,6 @@ fn classify(def: &SemanticDefinition, root: &RSyntaxNode) -> ExportedSymbolKind 
         Some(AnyRExpression::RFunctionDefinition(_)) => ExportedSymbolKind::Function { name_range },
         _ => ExportedSymbolKind::Variable { name_range },
     }
-}
-
-/// Strips nested parentheses, so `((x))` gives `x`. A parenthesis without a
-/// body, as in malformed code, is left intact.
-pub(crate) fn strip_parentheses(mut expr: AnyRExpression) -> AnyRExpression {
-    while let AnyRExpression::RParenthesizedExpression(paren) = &expr {
-        let Ok(body) = paren.body() else {
-            break;
-        };
-        expr = body;
-    }
-    expr
 }
 
 fn exports_cycle_result(db: &dyn Db, _id: salsa::Id, file: File) -> FileExports {

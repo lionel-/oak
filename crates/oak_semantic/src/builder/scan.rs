@@ -20,7 +20,9 @@ use biome_rowan::SyntaxNodeCast;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use biome_rowan::WalkEvent;
+use oak_core::syntax_ext::strip_parentheses;
 use oak_core::syntax_ext::AnyRStatementExt;
+use oak_core::syntax_ext::RBinaryExpressionExt;
 use oak_core::syntax_ext::RIdentifierExt;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
@@ -47,9 +49,7 @@ use super::for_variable_name;
 use super::frame_writes;
 use super::insert_call_writes;
 use super::is_assignment;
-use super::is_right_assignment;
 use super::is_super_assignment;
-use super::strip_parentheses;
 use super::CallHead;
 use super::SemanticIndexBuilder;
 use crate::effects::AssignBinding;
@@ -326,7 +326,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// statement position.
     /// Only plain assignments to names can establish values.
     fn scan_assignment(&mut self, bin: &RBinaryExpression) -> FlowValue {
-        let right = is_right_assignment(bin);
+        let right = bin.is_right_assignment();
 
         let value = if right { bin.left() } else { bin.right() };
         let value = value.ok().map(strip_parentheses);

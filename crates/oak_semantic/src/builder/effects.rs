@@ -5,6 +5,7 @@ use aether_syntax::RSyntaxKind;
 use biome_rowan::AstNode;
 use biome_rowan::AstSeparatedList;
 use biome_rowan::TextRange;
+use oak_core::syntax_ext::strip_parentheses;
 
 use super::call_head;
 use super::first_argument;
@@ -12,7 +13,6 @@ use super::function_head;
 use super::is_string_literal;
 use super::scan::is_sole_argument;
 use super::scan::ScanBindings;
-use super::strip_parentheses;
 use super::CallHead;
 use super::SemanticIndexBuilder;
 use crate::effects;

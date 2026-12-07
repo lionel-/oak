@@ -13,6 +13,7 @@ use biome_rowan::SyntaxNodeCast;
 use biome_rowan::TextSize;
 use biome_rowan::WalkEvent;
 use oak_core::syntax_ext::AnyRStatementExt;
+use oak_core::syntax_ext::RBinaryExpressionExt;
 
 use super::control::Cursor;
 use super::control::LoopVisitor;
@@ -20,7 +21,6 @@ use super::control::Snapshot;
 use super::insert_call_super_targets;
 use super::insert_target_root;
 use super::is_assignment;
-use super::is_right_assignment;
 use super::is_super_assignment;
 use crate::name_set::NameSet;
 
@@ -105,7 +105,7 @@ impl LoopVisitor<()> for Collector {
                 );
             },
             RBinaryExpression(bin) if is_assignment(bin) => {
-                let (value, target) = if is_right_assignment(bin) {
+                let (value, target) = if bin.is_right_assignment() {
                     (bin.left(), bin.right())
                 } else {
                     (bin.right(), bin.left())

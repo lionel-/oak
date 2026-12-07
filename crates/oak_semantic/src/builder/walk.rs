@@ -25,6 +25,7 @@ use biome_rowan::TextSize;
 use biome_rowan::WalkEvent;
 use oak_core::syntax_ext::AnyRSelectorExt;
 use oak_core::syntax_ext::AnyRStatementExt;
+use oak_core::syntax_ext::RBinaryExpressionExt;
 use oak_core::syntax_ext::RIdentifierExt;
 use smallvec::SmallVec;
 
@@ -37,7 +38,6 @@ use super::control::Snapshot;
 use super::control::Walk;
 use super::for_variable_name;
 use super::is_assignment;
-use super::is_right_assignment;
 use super::is_super_assignment;
 use super::scan::Actual;
 use super::scan::BodyScan;
@@ -367,7 +367,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     fn walk_assignment(&mut self, op: &RBinaryExpression) {
-        let right = is_right_assignment(op);
+        let right = op.is_right_assignment();
         let super_assign = is_super_assignment(op);
 
         // Value side first to record uses before the binding. The uses

@@ -57,6 +57,8 @@ use effects::writer_argument;
 use effects::writes_names;
 use effects::EffectSelection;
 use oak_core::string::decode_string;
+use oak_core::syntax_ext::strip_parentheses;
+use oak_core::syntax_ext::RBinaryExpressionExt;
 use oak_core::syntax_ext::RIdentifierExt;
 use oak_index_vec::Idx;
 use oak_index_vec::IndexVec;
@@ -573,16 +575,6 @@ fn is_assignment(bin: &RBinaryExpression) -> bool {
     )
 }
 
-fn is_right_assignment(bin: &RBinaryExpression) -> bool {
-    let Ok(op) = bin.operator() else {
-        return false;
-    };
-    matches!(
-        op.kind(),
-        RSyntaxKind::ASSIGN_RIGHT | RSyntaxKind::SUPER_ASSIGN_RIGHT
-    )
-}
-
 /// Extract the binding name and range from an assignment target expression.
 /// Returns `None` for complex targets (`x$foo`, `x[1]`, etc.) that don't
 /// represent simple name bindings.
@@ -703,7 +695,7 @@ fn frame_writes(expr: &AnyRExpression) -> NameSet {
 
 fn insert_operator_writes(writes: &mut NameSet, bin: &RBinaryExpression) {
     if is_assignment(bin) {
-        let target = if is_right_assignment(bin) {
+        let target = if bin.is_right_assignment() {
             bin.right()
         } else {
             bin.left()
@@ -793,19 +785,6 @@ impl AssignmentOperator {
 /// direct call to an assignment operator treats as its target.
 fn first_argument(call: &RCall) -> Option<AnyRExpression> {
     call.arguments().ok()?.items().iter().next()?.ok()?.value()
-}
-
-/// The expression inside any number of parentheses, which R evaluates as
-/// the expression itself. A parenthesized expression without a body is
-/// returned as is.
-fn strip_parentheses(mut expr: AnyRExpression) -> AnyRExpression {
-    while let AnyRExpression::RParenthesizedExpression(paren) = &expr {
-        let Ok(body) = paren.body() else {
-            break;
-        };
-        expr = body;
-    }
-    expr
 }
 
 /// Whether `expr` is a string literal, possibly in parentheses.

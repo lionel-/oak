@@ -107,6 +107,36 @@ impl RCallExt for RCall {
     }
 }
 
+pub trait RBinaryExpressionExt {
+    /// Whether the operator is `->` or `->>`, which bind the right operand
+    /// to the value on the left.
+    fn is_right_assignment(&self) -> bool;
+}
+
+impl RBinaryExpressionExt for RBinaryExpression {
+    fn is_right_assignment(&self) -> bool {
+        self.operator().is_ok_and(|operator| {
+            matches!(
+                operator.kind(),
+                RSyntaxKind::ASSIGN_RIGHT | RSyntaxKind::SUPER_ASSIGN_RIGHT
+            )
+        })
+    }
+}
+
+/// The expression inside any number of parentheses, which R evaluates as the
+/// expression itself, so `((x))` gives `x`. A parenthesized expression without
+/// a body, as in malformed code, is returned as is.
+pub fn strip_parentheses(mut expr: AnyRExpression) -> AnyRExpression {
+    while let AnyRExpression::RParenthesizedExpression(paren) = &expr {
+        let Ok(body) = paren.body() else {
+            break;
+        };
+        expr = body;
+    }
+    expr
+}
+
 /// The last token that starts before `offset`, ignoring trivia.
 ///
 /// Recognition starts here rather than at the token covering the cursor.
