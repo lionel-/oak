@@ -7,6 +7,7 @@ pub mod environment_resolver;
 mod environments;
 #[cfg(test)]
 mod find_references;
+pub mod fixtures;
 #[cfg(test)]
 mod goto_definition;
 #[cfg(test)]

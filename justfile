@@ -61,10 +61,11 @@ bench *ARGS: bench-fixtures
 bench-compare *ARGS: bench-fixtures
   @cargo bench --quiet -p oak_lsp --features testing --bench diagnostics --bench workspace_symbols {{ARGS}}
 
-# Populate `target/bench-fixtures/` with the pinned dplyr corpus and its CRAN
-# imports. `bench` and `bench-compare` run this first, as a separate process,
-# so measured runs never use the network. Fixtures that are already present
-# are not downloaded again.
+# Download the pinned dplyr corpus and its CRAN imports to the shared fixtures
+# directory (see `crates/oak_lsp/src/tests/fixtures.rs`). `bench` and
+# `bench-compare` run this first, as a separate process, so measured runs
+# never use the network. Fixtures that are already present are not
+# downloaded again.
 bench-fixtures:
   @cargo bench --quiet -p oak_lsp --features testing --bench diagnostics -- --populate
 

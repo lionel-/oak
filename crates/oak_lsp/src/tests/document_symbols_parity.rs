@@ -74,7 +74,6 @@
 //!   named `a = b`.
 
 use std::fs::read_to_string;
-use std::path::Path;
 
 use aether_lsp_utils::proto::from_proto;
 use aether_lsp_utils::proto::to_proto;
@@ -116,6 +115,7 @@ use walkdir::WalkDir;
 
 use crate::document_symbols::document_symbols;
 use crate::state::WorldState;
+use crate::tests::fixtures;
 use crate::tests::utils::make_state;
 use crate::tests::utils::test_path;
 use crate::traits::url::UriExt;
@@ -529,21 +529,20 @@ fn test_document_symbols_assign_resolved_name() {
     ]);
 }
 
-/// Skipped when the corpus is absent. `just bench-fixtures` fetches it.
+/// Clones the corpus on first use. Without it, the test fails on CI and is
+/// skipped elsewhere, so that a first run offline doesn't fail.
 #[test]
 fn test_document_symbols_match_legacy_on_dplyr() {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .unwrap_or_else(|| panic!("Can't find the workspace root above the oak_lsp crate"));
-    let dplyr = workspace
-        .join("target")
-        .join("bench-fixtures")
-        .join("dplyr");
-    if !dplyr.is_dir() {
-        eprintln!("Skipping: no dplyr corpus at {}", dplyr.display());
-        return;
-    }
+    let dplyr = match fixtures::dplyr() {
+        Ok(dplyr) => dplyr,
+        Err(err) if std::env::var_os("CI").is_some() => {
+            panic!("Can't get the dplyr corpus: {err:?}")
+        },
+        Err(err) => {
+            eprintln!("Skipping: can't get the dplyr corpus: {err:?}");
+            return;
+        },
+    };
 
     let mut paths: Vec<_> = WalkDir::new(&dplyr)
         .into_iter()

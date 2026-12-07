@@ -26,6 +26,7 @@ biome_text_size.workspace = true
 camino.workspace = true
 crossbeam.workspace = true
 ego-tree.workspace = true
+etcetera.workspace = true
 futures.workspace = true
 ignore.workspace = true
 legacy_ide.workspace = true

@@ -2,8 +2,11 @@
 //!
 //! The dplyr v1.1.4 corpus contains 109 files and 19k lines under `R/`, and
 //! 219 R files in all, counting tests and other scripts outside `R/`.
-//! It and its eleven CRAN imports live under `target/bench-fixtures/`, so
-//! measured runs neither download packages nor use the machine's R library.
+//! It and its eleven CRAN imports are downloaded to the shared fixtures
+//! directory described in `oak_lsp::tests::fixtures`, so measured runs
+//! neither download packages nor use the machine's R library. Fixtures that
+//! the benchmarks generate rather than download go under
+//! `target/bench-fixtures/`.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -17,16 +20,11 @@ use oak_db::DbInputs;
 use oak_db::OakDatabase;
 use oak_lsp::harness::LspHarness;
 use oak_lsp::harness::LspSession;
+use oak_lsp::tests::fixtures;
 use oak_scan::DbScan;
 use oak_scan::ScanScheduler;
 use oak_source::SourceCache;
 use tokio::runtime::Runtime;
-
-/// dplyr v1.1.4. Cloned by tag and checked against this SHA, so the corpus
-/// can't drift under a moved tag.
-const DPLYR_URL: &str = "https://github.com/tidyverse/dplyr";
-const DPLYR_TAG: &str = "v1.1.4";
-const DPLYR_SHA: &str = "74de24448833278fc03c8ba5f455aa7c888295b8";
 
 /// dplyr's `Imports`, excluding the base packages `methods` and `utils`.
 /// CRAN archives provide the versions released with dplyr v1.1.4.
@@ -44,9 +42,11 @@ const PACKAGES: [(&str, &str); 11] = [
     ("vctrs", "0.6.5"),
 ];
 
-/// All benchmark fixtures under `target/bench-fixtures/`.
 pub struct Fixtures {
+    /// Generated fixtures, under `target/bench-fixtures/`
     pub root: PathBuf,
+    /// Downloaded fixtures, in the shared fixtures directory
+    shared: PathBuf,
 }
 
 impl Fixtures {
@@ -56,23 +56,27 @@ impl Fixtures {
             .nth(2)
             .unwrap_or_else(|| panic!("Can't find the workspace root above the oak_lsp crate"));
 
+        let shared = fixtures::fixtures_dir()
+            .unwrap_or_else(|err| panic!("Can't find the shared fixtures directory: {err:?}"));
+
         Self {
             root: workspace.join("target").join("bench-fixtures"),
+            shared,
         }
     }
 
     pub fn dplyr(&self) -> PathBuf {
-        self.root.join("dplyr")
+        fixtures::dplyr_path(&self.shared)
     }
 
     /// Provides `DESCRIPTION`, `NAMESPACE` and `Meta/package.rds` stubs so
     /// package discovery treats cached imports as installed.
     pub fn library(&self) -> PathBuf {
-        self.root.join("library")
+        self.shared.join("library")
     }
 
     fn source_cache(&self) -> PathBuf {
-        self.root.join("source")
+        self.shared.join("source")
     }
 
     pub fn open_source_cache(&self) -> SourceCache {
@@ -96,7 +100,7 @@ impl Fixtures {
     /// Download fixtures before benchmarking so measured runs need no network.
     pub fn populate(&self) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.root)?;
-        self.clone_dplyr()?;
+        fixtures::dplyr()?;
 
         let cache = SourceCache::open_in(self.source_cache())?;
         for (name, version) in PACKAGES {
@@ -121,48 +125,6 @@ impl Fixtures {
 
         Ok(())
     }
-
-    /// Verify `DPLYR_SHA` because `DPLYR_TAG` can move and existing checkouts
-    /// can drift.
-    fn clone_dplyr(&self) -> anyhow::Result<()> {
-        if !self.dplyr().is_dir() {
-            eprintln!("Cloning dplyr {DPLYR_TAG}");
-            run_git(&[
-                "clone",
-                "--filter=blob:none",
-                "--single-branch",
-                "--branch",
-                DPLYR_TAG,
-                DPLYR_URL,
-                &self.dplyr().to_string_lossy(),
-            ])?;
-        }
-
-        let head = run_git(&["-C", &self.dplyr().to_string_lossy(), "rev-parse", "HEAD"])?;
-        if head.trim() != DPLYR_SHA {
-            return Err(anyhow!(
-                "{DPLYR_TAG} resolved to {head}, expected {DPLYR_SHA}. Delete {dir} and retry.",
-                head = head.trim(),
-                dir = self.dplyr().display()
-            ));
-        }
-
-        Ok(())
-    }
-}
-
-fn run_git(args: &[&str]) -> anyhow::Result<String> {
-    let output = std::process::Command::new("git").args(args).output()?;
-
-    if !output.status.success() {
-        return Err(anyhow!(
-            "`git {args}` failed: {stderr}",
-            args = args.join(" "),
-            stderr = String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-
-    Ok(String::from_utf8(output.stdout)?)
 }
 
 /// A harness over the scanned corpus with the fixture imports installed and

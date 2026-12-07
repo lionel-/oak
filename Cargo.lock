@@ -1834,6 +1834,7 @@ dependencies = [
  "criterion",
  "crossbeam",
  "ego-tree",
+ "etcetera",
  "futures",
  "ignore",
  "legacy_ide",
