@@ -227,9 +227,16 @@ impl EnvironmentStatus {
     }
 }
 
-/// An R installation identified by the executable path the environment
-/// scheduler chose. Paths are not canonicalized here, so two paths to the
-/// same installation compare as different builds and can invalidate facts
+/// The R executable the environment scheduler chose for an environment.
+/// Equality compares paths, not the installation a path reaches now.
+///
+/// Discovery gives each installation one canonical executable, but the
+/// server's R keeps the host's spelling. If that spelling is an alias, such
+/// as rig's `current`, and the alias moves to another R, the build still
+/// compares equal and facts computed with the old R are kept until the
+/// server restarts. If the server's home can't be read, discovery can't
+/// recognize it among the other installations, and the same R reached
+/// through both paths compares as two builds, which only invalidates facts
 /// unnecessarily.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RBuild(Arc<Path>);
