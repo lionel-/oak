@@ -18,6 +18,17 @@ use serde_json::Value;
 use serde_json::json;
 use tower_lsp_server::ls_types::Uri;
 
+/// How long a server's help waiter lets hover and completion resolve wait for
+/// a render. Its 5 s default is shorter than a real R render takes while
+/// nextest runs other R-backed tests, which turns a page into the static
+/// fallback. Tests of the timeout itself restore the default.
+const WAITER_TIMEOUT_VAR: &str = "OAK_TEST_HELP_WAITER_TIMEOUT_MS";
+const TEST_WAITER_TIMEOUT_MS: &str = "60000";
+
+/// Upper bound on a wait that includes R starting or rendering. Only a failing
+/// test waits this long.
+const R_WAIT: Duration = Duration::from_secs(30);
+
 /// An `oak language-server` process driven over its stdio, with LSP's
 /// `Content-Length` framing.
 struct Server {
@@ -114,7 +125,7 @@ impl Server {
 
     fn request(&mut self, method: &str, params: Value) -> Value {
         let id = self.send_request(method, params);
-        let message = self.response(id, Duration::from_secs(15));
+        let message = self.response(id, R_WAIT);
         assert_eq!(message.get("error"), None);
         message["result"].clone()
     }
@@ -162,7 +173,7 @@ impl Server {
     }
 
     fn receive(&mut self) -> Value {
-        self.receive_with_timeout(Duration::from_secs(15))
+        self.receive_with_timeout(R_WAIT)
     }
 
     #[track_caller]
@@ -210,7 +221,9 @@ fn oak_command() -> Command {
     let binary =
         std::env::var_os("OAK_TEST_BINARY").unwrap_or_else(|| env!("CARGO_BIN_EXE_oak").into());
     let mut command = Command::new(binary);
-    command.arg("language-server");
+    command
+        .arg("language-server")
+        .env(WAITER_TIMEOUT_VAR, TEST_WAITER_TIMEOUT_MS);
     command
 }
 
@@ -695,7 +708,7 @@ mod with_r {
         assert_ne!(token_a, token_b);
         backend.release("a");
         backend.release("b");
-        let deadline = Duration::from_secs(3);
+        let deadline = R_WAIT;
         assert_help(
             &server.response(a_hover, deadline)["result"]["contents"],
             "a: fixture_alt",
@@ -762,10 +775,7 @@ mod with_r {
         let token = progress_token(&mut server, "begin", None);
         std::fs::write(dir.path().join("fail-a"), "").unwrap();
         backend.release("a");
-        assert_eq!(
-            server.response(resolve, Duration::from_secs(3))["result"],
-            item
-        );
+        assert_eq!(server.response(resolve, R_WAIT)["result"], item);
         progress_token(&mut server, "end", Some(&token));
         assert_eq!(backend.starts("a"), 1);
 
@@ -824,7 +834,7 @@ mod with_r {
         backend.release("b");
         for request in [from_a, from_b] {
             assert_help(
-                &server.response(request, Duration::from_secs(3))["result"]["contents"],
+                &server.response(request, R_WAIT)["result"]["contents"],
                 "b: fixture_fun",
             );
         }
@@ -889,7 +899,7 @@ mod with_r {
         let dir = tempfile::tempdir().unwrap();
         let backend = GatedR::new(dir.path(), &r);
         let (a, root) = help_project(dir.path(), &r, "a", "1.0.0");
-        let mut server = backend.start(true);
+        let mut server = backend.start_with_default_waiter();
         initialize_help(&mut server, &[root]);
         open_help(&mut server, &a, "fixpkg::fixture_fun(1)\nlibrary(fixpkg)\n");
         // The attachment starts prefetch without any help request.
@@ -989,7 +999,7 @@ mod with_r {
         backend.wait_for_start(&mut server, "a");
         let [leader, _] = backend.render_pids("a");
         backend.release("a");
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + R_WAIT;
         while process_exists(leader) {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(10));
@@ -1005,12 +1015,9 @@ mod with_r {
         assert_eq!(backend.staging_count(), 1);
         assert!(!entry.join(".complete").exists());
 
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + R_WAIT;
         let shutdown = server.send_request("shutdown", Value::Null);
-        assert_eq!(
-            server.response(shutdown, Duration::from_secs(2))["result"],
-            Value::Null
-        );
+        assert_eq!(server.response(shutdown, R_WAIT)["result"], Value::Null);
         while backend.staging_count() != 0 {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(10));
@@ -1092,7 +1099,7 @@ mod with_r {
         }
         backend.release("a");
         assert_help(
-            &server.response(hover, Duration::from_secs(2))["result"]["contents"],
+            &server.response(hover, R_WAIT)["result"]["contents"],
             "a: fixture_fun",
         );
         assert!(!server.inbox.iter().any(|message| {
@@ -1123,7 +1130,10 @@ mod with_r {
             ("d", "4.0.0"),
         ]
         .map(|(label, version)| help_project(dir.path(), &r, label, version));
-        let mut server = backend.start(true);
+        let mut server = match expire {
+            true => backend.start_with_default_waiter(),
+            false => backend.start(true),
+        };
         initialize_help_with_progress(&mut server, &[root_a, root_b, root_c, root_d], false);
         for uri in [&a, &b, &c, &d] {
             open_help(&mut server, uri, "fixpkg::fixture_fun(1)\n");
@@ -1198,7 +1208,8 @@ mod with_r {
             server.send_request("textDocument/hover", help_position(uri, 10));
             backend.wait_for_start(&mut server, label);
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // Shorter than the waiter's timeout, so the reply is the recheck's.
+        let deadline = Instant::now() + R_WAIT;
         let queued = server.send_request("textDocument/hover", help_position(&c, 10));
         server.request(
             "textDocument/documentSymbol",
@@ -1276,7 +1287,7 @@ mod with_r {
         wait_for_export(&mut server, &shared_uri, "only_c");
 
         backend.release("a");
-        let fallback = server.response(queued, Duration::from_secs(2));
+        let fallback = server.response(queued, R_WAIT);
         assert_eq!(
             fallback["result"]["contents"]["value"],
             "``` r\nfixpkg::fixture_fun(x)\n```\n"
@@ -1314,8 +1325,12 @@ mod with_r {
     #[track_caller]
     fn progress_token(server: &mut Server, kind: &str, token: Option<&Value>) -> Value {
         // Ending progress can require a real R render after the gate opens.
-        let timeout = if kind == "end" { 10 } else { 2 };
-        server.wait_message(Duration::from_secs(timeout), |message| {
+        let timeout = if kind == "end" {
+            R_WAIT
+        } else {
+            Duration::from_secs(2)
+        };
+        server.wait_message(timeout, |message| {
             message["method"] == "$/progress" &&
                 message["params"]["value"]["kind"] == kind &&
                 token.is_none_or(|token| message["params"]["token"] == *token)
@@ -1495,6 +1510,18 @@ exec "$OAK_TEST_REAL_R" "$@"
         }
 
         fn start(&self, enabled: bool) -> Server {
+            Server::spawn(self.command(enabled))
+        }
+
+        /// Start with the server's default help waiter timeout, for tests of
+        /// the timeout.
+        fn start_with_default_waiter(&self) -> Server {
+            let mut command = self.command(true);
+            command.env_remove(WAITER_TIMEOUT_VAR);
+            Server::spawn(command)
+        }
+
+        fn command(&self, enabled: bool) -> Command {
             let mut command = oak_command();
             command
                 .arg("--r-executable")
@@ -1508,11 +1535,11 @@ exec "$OAK_TEST_REAL_R" "$@"
                 )
                 .env("OAK_SOURCE_FETCHING_ENABLED", "1")
                 .current_dir(&self.dir);
-            Server::spawn(command)
+            command
         }
 
         fn wait_for_start(&self, server: &mut Server, label: &str) {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + R_WAIT;
             while self.starts(label) == 0 {
                 assert!(Instant::now() < deadline, "No help render for {label}");
                 match server.try_receive(Duration::from_millis(25)) {

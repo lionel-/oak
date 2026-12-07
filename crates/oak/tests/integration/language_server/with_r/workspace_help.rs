@@ -216,7 +216,7 @@ fn test_stdio_workspace_help_gated_save() {
     notify(&mut server, &[(&topic, 2)]);
     sync(&mut server, &uri);
     workspace.release("devpkg");
-    let reply = server.response(first, Duration::from_secs(10));
+    let reply = server.response(first, R_WAIT);
     assert_eq!(reply["result"]["contents"]["value"], fallback);
     let staged = workspace.staged("devpkg", 2);
     assert!(read(&staged.join("man/dev_fun.Rd")).contains("Version one"));
@@ -243,7 +243,7 @@ fn test_stdio_workspace_help_gated_save() {
     notify(&mut server, &[(&local, 2)]);
     wait_for_parameter_doc(&mut server, &uri, probe, None);
     workspace.release("devpkg");
-    let reply = server.response(second, Duration::from_secs(10));
+    let reply = server.response(second, R_WAIT);
     assert_eq!(reply["result"]["contents"]["value"], fallback);
     let staged = workspace.staged("devpkg", starts + 1);
     assert!(read(&staged.join("man/macros/local.Rd")).contains("local-one"));
@@ -271,7 +271,7 @@ fn test_stdio_workspace_help_gated_save() {
     notify(&mut server, &[(&description, 2)]);
     wait_for_parameter_doc(&mut server, &uri, probe, None);
     workspace.release("devpkg");
-    let reply = server.response(third, Duration::from_secs(10));
+    let reply = server.response(third, R_WAIT);
     assert_eq!(reply["result"]["contents"]["value"], fallback);
     let staged = workspace.staged("devpkg", starts + 1);
     assert!(read(&staged.join("DESCRIPTION")).contains("Version: 1.0.0"));
@@ -369,7 +369,7 @@ fn test_stdio_workspace_signature_help_and_warm_requests() {
 
     for (label, id) in busy_hovers {
         workspace.release(label);
-        let reply = server.response(id, Duration::from_secs(10));
+        let reply = server.response(id, R_WAIT);
         assert_help(&reply["result"]["contents"], &format!("Busy page {label}"));
     }
     stop_help(server);
@@ -520,7 +520,7 @@ fn test_stdio_workspace_help_second_checkout() {
     let deferred = server.send_request("textDocument/hover", at(&uri, 0, 2));
     workspace.wait_for_starts(&mut server, "samepkg-b", 1);
     workspace.release("samepkg-b");
-    let reply = server.response(deferred, Duration::from_secs(10));
+    let reply = server.response(deferred, R_WAIT);
     assert_help(&reply["result"]["contents"], "Checkout B page");
     assert_eq!(
         parameter_doc(&mut server, &uri, (0, 9))["value"]
@@ -583,15 +583,21 @@ fn test_stdio_workspace_help_reexport_route_change() {
 
     let item = wait_for_completion_item(&mut server, &uri, (1, 11), "foo");
     workspace.gate("donora");
+    // Within `R_WAIT` of sending, shorter than the waiter's timeout, the
+    // reply can only come from the render finishing.
+    let deadline = Instant::now() + R_WAIT;
     let deferred = server.send_request("completionItem/resolve", item.clone());
     workspace.wait_for_starts(&mut server, "donora", 1);
     save(&namespace, "importFrom(donorb, foo)\nexport(foo)\n");
     // Workspace `NAMESPACE` files aren't watched. A `DESCRIPTION` event
     // rescans the package, which reads the new `NAMESPACE` revision.
     notify(&mut server, &[(&outer.join("DESCRIPTION"), 2)]);
+    // A hover before the rescan lands would wait on `donora`'s gated render.
+    // Go-to-definition doesn't wait on renders.
+    wait_for_definition(&mut server, &uri, (0, 10), "donorb");
     wait_for_hover(&mut server, &uri, (0, 10), "Donor donorb page");
     workspace.release("donora");
-    let reply = server.response(deferred, Duration::from_secs(10));
+    let reply = server.response(deferred, deadline.saturating_duration_since(Instant::now()));
     assert_eq!(reply["result"]["label"], "foo");
     assert_eq!(reply["result"].get("documentation"), None);
 
@@ -694,7 +700,7 @@ fn test_stdio_workspace_help_reexport_donor_from_importer_environment() {
     let deferred = server.send_request("completionItem/resolve", item.clone());
     workspace.wait_for_starts(&mut server, "outerpkg", 1);
     workspace.release("outerpkg");
-    let reply = server.response(deferred, Duration::from_secs(10));
+    let reply = server.response(deferred, R_WAIT);
     assert_help(&reply["result"]["documentation"], "Reexports one");
     let resolved = server.request("completionItem/resolve", item.clone());
     assert_help(&resolved["documentation"], "Reexports one");
@@ -707,7 +713,9 @@ fn test_stdio_workspace_help_reexport_donor_from_importer_environment() {
     notify(&mut server, &[(&topic, 2)]);
     sync(&mut server, &uri);
     workspace.hold("outerpkg");
-    let sent = Instant::now();
+    // Within `R_WAIT` of sending, shorter than the waiter's timeout, the
+    // reply can only come from the render finishing.
+    let deadline = Instant::now() + R_WAIT;
     let deferred = server.send_request("completionItem/resolve", item.clone());
     workspace.wait_for_starts(&mut server, "outerpkg", 2);
     let installed = workspace.library().join("donor");
@@ -719,10 +727,8 @@ fn test_stdio_workspace_help_reexport_donor_from_importer_environment() {
     // The new donor's page is cached, so only the stale route keeps it out.
     let page = wait_for_hover(&mut server, &uri, (0, 10), "Donor A two page");
     assert!(!page.to_string().contains("Donor B page"));
-    // The reply must come from the render, not the waiter's timeout.
-    assert!(sent.elapsed() < Duration::from_secs(4));
     workspace.release("outerpkg");
-    let reply = server.response(deferred, Duration::from_secs(10));
+    let reply = server.response(deferred, deadline.saturating_duration_since(Instant::now()));
     assert_eq!(reply["result"]["label"], "foo");
     assert_eq!(reply["result"].get("documentation"), None);
     let resolved = server.request("completionItem/resolve", item);
@@ -967,7 +973,7 @@ exec "$OAK_TEST_REAL_R" "$@"
 
     #[track_caller]
     fn wait_for_starts(&self, server: &mut Server, label: &str, count: usize) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + R_WAIT;
         while self.starts(label) < count {
             assert!(Instant::now() < deadline, "No workspace render for {label}");
             match server.try_receive(Duration::from_millis(25)) {
@@ -1168,6 +1174,28 @@ fn wait_for_completion_item(
 /// The contents of a hover on the callee at the start of `line`.
 fn hover(server: &mut Server, uri: &str, line: u32) -> Value {
     server.request("textDocument/hover", at(uri, line, 2))["contents"].clone()
+}
+
+/// Ask for the definition at `(line, character)` until a target's URI
+/// contains `text`.
+fn wait_for_definition(server: &mut Server, uri: &str, (line, character): (u32, u32), text: &str) {
+    let deadline = Instant::now() + LIBRARY_WAIT;
+    loop {
+        let result = server.request("textDocument/definition", at(uri, line, character));
+        let targets = result.as_array().cloned().unwrap_or_default();
+        if targets.iter().any(|target| {
+            target["targetUri"]
+                .as_str()
+                .is_some_and(|target| target.contains(text))
+        }) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Expected {text:?} in definition: {result}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Hover at `(line, character)` until the page contains `text`.

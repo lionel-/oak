@@ -1,5 +1,6 @@
 use std::convert::Infallible;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use aether_lsp_utils::proto::from_proto;
 use oak_completion::CompletionOptions;
@@ -56,6 +57,10 @@ pub(crate) fn run(configured_r: Option<PathBuf>, without_r: bool) -> anyhow::Res
             },
         },
     };
+    let help = match test_waiter_timeout() {
+        Some(timeout) => help.with_waiter_timeout(timeout),
+        None => help,
+    };
     let served = runtime.block_on(serve(
         tokio::io::stdin(),
         tokio::io::stdout(),
@@ -88,6 +93,19 @@ fn chosen_r(configured_r: Option<PathBuf>) -> anyhow::Result<RExecutable> {
         source = found.source
     );
     Ok(RExecutable::Found(path))
+}
+
+/// `OAK_TEST_HELP_WAITER_TIMEOUT_MS`, set by the integration tests so that a
+/// help render slowed by parallel tests still answers with its page.
+fn test_waiter_timeout() -> Option<Duration> {
+    let value = std::env::var("OAK_TEST_HELP_WAITER_TIMEOUT_MS").ok()?;
+    match value.parse::<u64>() {
+        Ok(millis) => Some(Duration::from_millis(millis)),
+        Err(err) => {
+            log::warn!("Ignoring `OAK_TEST_HELP_WAITER_TIMEOUT_MS={value}`: {err:?}");
+            None
+        },
+    }
 }
 
 #[derive(Debug, Default)]

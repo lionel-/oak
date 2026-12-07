@@ -104,9 +104,23 @@ pub struct HelpHost {
     fallback: Fallback,
     schedule: HelpSchedule,
     posted_demand: Arc<()>,
+    /// `None` waits [`WAITER_TIMEOUT`].
+    waiter_timeout: Option<Duration>,
 }
 
 impl HelpHost {
+    /// Wait up to `timeout` for a render before answering a hover or
+    /// completion resolve without its page, instead of [`WAITER_TIMEOUT`].
+    /// For tests whose renders run slower than that under load.
+    pub fn with_waiter_timeout(mut self, timeout: Duration) -> Self {
+        self.waiter_timeout = Some(timeout);
+        self
+    }
+
+    fn waiter_deadline(&self) -> Instant {
+        Instant::now() + self.waiter_timeout.unwrap_or(WAITER_TIMEOUT)
+    }
+
     /// Use `cache` for help and `r` to render missing installed and workspace
     /// pages (see [`HelpCache::with_workspace_r()`]). Without `r` or a cache,
     /// no renders are queued. Requests use cached pages, static signatures or
@@ -159,7 +173,7 @@ impl HelpHost {
         cx: &RequestContext<'_, E>,
     ) -> LspResult<Answer<Option<Hover>>> {
         let mut miss = None;
-        let deadline = Instant::now() + WAITER_TIMEOUT;
+        let deadline = self.waiter_deadline();
         // One decision for both the fallback skip and the queueing: a stop
         // between two reads would skip the fallback without queueing a render,
         // leaving the hover without session help.
@@ -404,7 +418,7 @@ impl HelpHost {
         };
 
         let mut miss = None;
-        let deadline = Instant::now() + WAITER_TIMEOUT;
+        let deadline = self.waiter_deadline();
         let outcome = self.resolve_reply(&mut item, &data, cx.world, &mut miss);
         let Some(job) = self.queue(miss, self.renders(cx)) else {
             self.finish_resolve(outcome, &request, &mut item);

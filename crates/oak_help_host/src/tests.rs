@@ -926,6 +926,9 @@ async fn start_workspace_rendering(dir: &Path) -> RenderFixture {
 /// `defined_fn()` has static formals, while `made_fn()` needs session
 /// formals. Both have Rd pages, as does the package's overview
 /// (`wspkg-package`), and `R/use.R` is an empty request file.
+///
+/// The tests expect rendered pages, so requests wait for renders longer
+/// than the default, which a real R can exceed while other tests run.
 async fn start_workspace_rendering_with(dir: &Path, fallback: Option<Fallback>) -> RenderFixture {
     let project = dir.join("project");
     DescriptionWriter::new()
@@ -964,7 +967,8 @@ async fn start_workspace_rendering_with(dir: &Path, fallback: Option<Fallback>) 
 
     let mut harness = harness(dir);
     harness.set_workspace_folders(vec![AbsPathBuf::from_path_buf(project).unwrap()]);
-    let help = HelpHost::new(Some(open_cache(dir)), Some(find_r()), boxed(fallback));
+    let help = HelpHost::new(Some(open_cache(dir)), Some(find_r()), boxed(fallback))
+        .with_waiter_timeout(Duration::from_secs(60));
     start_rendering_with(harness, dir, help).await
 }
 
