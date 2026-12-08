@@ -9,7 +9,6 @@ use aether_syntax::RCall;
 use aether_syntax::RFunctionDefinition;
 use aether_syntax::RLanguage;
 use aether_syntax::RRoot;
-use aether_syntax::RSyntaxKind;
 use aether_syntax::RSyntaxNode;
 use aether_syntax::RSyntaxToken;
 use biome_rowan::AstNode;
@@ -389,7 +388,7 @@ impl Collector<'_> {
             },
 
             AnyRExpression::RBinaryExpression(binary) => {
-                if is_assignment(binary) {
+                if binary.is_assignment() {
                     self.assignment(binary, ctx);
                 } else {
                     self.assign_site(binary.syntax(), ctx);
@@ -675,19 +674,6 @@ impl Collector<'_> {
         self.symbols.push(symbol);
         self.symbols.len() - 1
     }
-}
-
-fn is_assignment(binary: &RBinaryExpression) -> bool {
-    binary.operator().is_ok_and(|operator| {
-        matches!(
-            operator.kind(),
-            RSyntaxKind::ASSIGN |
-                RSyntaxKind::EQUAL |
-                RSyntaxKind::ASSIGN_RIGHT |
-                RSyntaxKind::SUPER_ASSIGN |
-                RSyntaxKind::SUPER_ASSIGN_RIGHT
-        )
-    })
 }
 
 /// The display name of an identifier or string assignment target. `None` for

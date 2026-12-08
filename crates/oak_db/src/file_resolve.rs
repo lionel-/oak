@@ -380,7 +380,7 @@ impl<'db> File {
         // position-only edits can backdate this query. Unlike the supplier
         // report, it records no packages, which would read each walked
         // package's `importFrom()` chain and root.
-        let mut lookup = Lookup::default();
+        let mut lookup = Lookup::new(db);
         LookupWalk::at_end_of_file(db, self, name, StopRule::Definitions).run(&mut lookup);
         lookup.definitions
     }
@@ -462,21 +462,15 @@ impl<'db> File {
             },
         };
 
-        let mut projection = SupplierProjection {
-            db,
-            name: use_lookup.name(),
-            lexical: Vec::new(),
-            paths: Vec::new(),
-            uncertain_eager_attach: false,
-            consulted: Vec::new(),
-        };
+        let mut projection = SupplierProjection::new(db, use_lookup.name());
         LookupWalk::at_use(use_lookup, StopRule::Coverage).run(&mut projection);
         Some(projection.into_report())
     }
 
     /// Return the definition at `(scope_id, def_id)`, or, for a `source()`
-    /// import, the definitions it forwards to in the sourced file.
-    pub(crate) fn resolve_definition(
+    /// import, the definitions it forwards to in the sourced file. Empty when
+    /// the sourced file is unknown.
+    pub fn resolve_definition(
         self,
         db: &'db dyn Db,
         scope_id: ScopeId,
@@ -514,7 +508,7 @@ impl<'db> File {
     ///
     /// Cycles resolve to empty via `exports`'s `cycle_result`.
     #[salsa::tracked(returns(clone))]
-    pub(crate) fn resolve_export(self, db: &'db dyn Db, name: Name<'db>) -> Vec<Definition<'db>> {
+    pub fn resolve_export(self, db: &'db dyn Db, name: Name<'db>) -> Vec<Definition<'db>> {
         let mut results = Vec::new();
 
         // `visited` keys on `(file, name)` so each binding is minted once even
@@ -530,6 +524,30 @@ impl<'db> File {
         );
 
         results
+    }
+
+    /// Whether this file's end-of-file exports bind `name`, as a file layer
+    /// of a lookup walk covers it: `binds` when [`File::resolve_export()`]
+    /// gives a definition, and `bound` when one does and
+    /// [`File::export_is_bound()`] holds.
+    ///
+    /// The walk reads this for a file layer's coverage instead of the
+    /// definitions, so a reader that never asks for a step's candidates, such
+    /// as the value reader, doesn't depend on the file's definition
+    /// identities. An edit that changes them but not these two answers, as
+    /// `x <- 1` to `if (cond) x <- 1 else x <- 1`, backdates here.
+    ///
+    /// In a `source()` cycle, `exports()` falls back to empty, so `binds` and
+    /// `bound` are both false even when [`File::export_is_bound()`] holds.
+    /// The file layer then has no candidates and doesn't cover the name, as
+    /// with the definitions read directly. Reads only `resolve_export()` and
+    /// `export_is_bound()`, which reach `exports()` and `semantic_index()`
+    /// but no lookup walk, so it cannot take part in a cycle.
+    #[salsa::tracked(returns(copy))]
+    pub(crate) fn export_binding(self, db: &'db dyn Db, name: Name<'db>) -> ExportBinding {
+        let binds = !self.resolve_export(db, name).is_empty();
+        let bound = binds && self.export_is_bound(db, name);
+        ExportBinding { binds, bound }
     }
 
     /// Append every definition `name` reaches in `self`'s exports to `results`,
@@ -585,6 +603,17 @@ impl<'db> File {
     }
 }
 
+/// What a file's end-of-file exports bind a name to, from
+/// [`File::export_binding()`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, salsa::SalsaValue)]
+pub(crate) struct ExportBinding {
+    /// Some definition of the name resolves.
+    pub(crate) binds: bool,
+    /// Some definition resolves and the name is bound on every path through
+    /// the file.
+    pub(crate) bound: bool,
+}
+
 /// The package that the route's last hop re-exports `name` from, when that
 /// package is absent from the last hop's environment.
 /// [`Package::reexport_chain()`] stops there without recording the missing
@@ -624,14 +653,14 @@ pub(crate) fn defining_route(
 /// Goto's projection of a use's [`LookupWalk`]: every candidate of every
 /// step, in lookup order.
 fn resolve_lookup(use_lookup: UseLookup<'_>) -> Vec<Definition<'_>> {
-    let mut lookup = Lookup::default();
+    let mut lookup = Lookup::new(use_lookup.db());
     LookupWalk::at_use(use_lookup, StopRule::Coverage).run(&mut lookup);
     lookup.definitions
 }
 
 /// The candidates a lookup collects across steps.
-#[derive(Default)]
-struct Lookup<'db> {
+pub(crate) struct Lookup<'db> {
+    db: &'db dyn Db,
     definitions: Vec<Definition<'db>>,
 }
 
@@ -642,12 +671,20 @@ impl<'db> Visit<'db> for Lookup<'db> {
 }
 
 impl<'db> Lookup<'db> {
+    pub(crate) fn new(db: &'db dyn Db) -> Self {
+        Self {
+            db,
+            definitions: Vec::new(),
+        }
+    }
+
     /// Add a step's candidates. A lexical scope's candidates are kept as the
     /// scope gives them, so two `source()` imports forwarding to the same
     /// definition list it twice. Later steps skip definitions already listed.
     fn add(&mut self, step: Step<'db>) {
-        let candidates = step.candidates;
-        match step.segment {
+        let segment = step.segment;
+        let candidates = step.into_candidates(self.db);
+        match segment {
             Segment::Lexical => self.definitions.extend(candidates),
             Segment::Alternative => self.extend(candidates),
         }
@@ -667,7 +704,7 @@ impl<'db> Lookup<'db> {
 /// gives one [`SupplierPath`], which starts with the lexical scopes'
 /// evidence and stays empty when no step on it has evidence. A walk that
 /// ends in the lexical scopes gives the file's own context alone.
-struct SupplierProjection<'db> {
+pub(crate) struct SupplierProjection<'db> {
     db: &'db dyn Db,
     name: Name<'db>,
     /// The lexical scopes' evidence, which starts every path.
@@ -705,6 +742,17 @@ impl<'db> Visit<'db> for SupplierProjection<'db> {
 }
 
 impl<'db> SupplierProjection<'db> {
+    pub(crate) fn new(db: &'db dyn Db, name: Name<'db>) -> Self {
+        Self {
+            db,
+            name,
+            lexical: Vec::new(),
+            paths: Vec::new(),
+            uncertain_eager_attach: false,
+            consulted: Vec::new(),
+        }
+    }
+
     fn add_lexical(&mut self, step: Step<'db>) {
         if let Some(supplier) = step_supplier(self.db, self.name, step, &mut self.consulted) {
             self.lexical.push(supplier);
@@ -792,15 +840,12 @@ fn step_supplier<'db>(
 fn step_evidence<'db>(
     db: &'db dyn Db,
     name: Name<'db>,
-    step: Step<'db>,
+    mut step: Step<'db>,
     consulted: &mut Vec<Package>,
 ) -> Option<SupplierEvidence<'db>> {
-    let Step {
-        candidates,
-        coverage,
-        package,
-        ..
-    } = step;
+    let coverage = step.coverage;
+    let package = step.package.take();
+    let candidates = step.into_candidates(db);
     let Some(package_step) = package else {
         // Only a scope covers the name without candidates: it binds the name
         // on every path through writes none of which resolves. It ends the

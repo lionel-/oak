@@ -1,0 +1,35 @@
+//! Lazy types over the finished semantic index.
+//!
+//! The eager layers (`oak_semantic`, `oak_db`) never read these types. This
+//! crate consumes semantic information through `oak_db`. Per-scope queries
+//! isolate some reads from unrelated index changes, while definition and
+//! scope accessors can still read the whole index.
+
+mod display;
+mod events;
+mod infer;
+mod length;
+mod place;
+mod place_load;
+mod printer;
+mod semantic_model;
+mod types;
+mod union;
+#[cfg(feature = "testing")]
+mod value_trace;
+
+#[cfg(test)]
+mod tests;
+
+pub use display::DisplayType;
+pub use length::Length;
+pub use printer::print_types;
+pub use semantic_model::SemanticModel;
+pub use types::AtomicKind;
+pub use types::AtomicType;
+pub use types::DivergentType;
+pub use types::LiteralType;
+pub use types::Type;
+pub use union::UnionType;
+#[cfg(feature = "testing")]
+pub use value_trace::value_steps;

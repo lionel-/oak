@@ -1,14 +1,67 @@
-use super::render_from_sources;
+use super::render_report;
+use super::CallerReport;
+use super::BROAD_ACCESSORS;
+use super::INDEX_ACCESSORS;
 
 fn report(files: &[(&str, &str)]) -> String {
+    report_of(files, &BROAD_ACCESSORS)
+}
+
+fn report_of(files: &[(&str, &str)], report: &CallerReport) -> String {
     let owned: Vec<(String, String)> = files
         .iter()
         .map(|(rel_path, source)| (rel_path.to_string(), source.to_string()))
         .collect();
-    render_from_sources(&owned)
+    render_report(&owned, report)
 }
 
 const EMPTY_REPORT: &str = "== broad accessor callers ==";
+
+#[test]
+fn lists_index_callers_outside_oak_db_and_oak_semantic() {
+    let source = "\
+fn place_load(db: &dyn Db, scope: Scope, use_id: UseId) {
+    let bindings = scope.use_def_map(db).bindings_at_use(use_id);
+    let symbols = scope.symbol_table(db);
+    let root = scope.file(db).syntax_tree(db);
+}
+";
+    let expected = "\
+== semantic index callers ==
+oak_types/src/place_load.rs: place_load -> symbol_table
+oak_types/src/place_load.rs: place_load -> use_def_map";
+    assert_eq!(
+        report_of(
+            &[
+                ("oak_types/src/place_load.rs", source),
+                ("oak_db/src/scope_queries.rs", source),
+                ("oak_semantic/src/semantic_index.rs", source),
+            ],
+            &INDEX_ACCESSORS
+        ),
+        expected
+    );
+}
+
+#[test]
+fn tells_index_accessors_from_same_named_methods_by_argument_count() {
+    let source = "\
+fn place_load(db: &dyn Db, scope: Scope, bindings: &Bindings) {
+    let ids = bindings.definitions();
+}
+
+fn print_types(db: &dyn Db, scope: Scope) {
+    let definitions = scope.definitions(db);
+}
+";
+    let expected = "\
+== semantic index callers ==
+oak_types/src/printer.rs: print_types -> definitions";
+    assert_eq!(
+        report_of(&[("oak_types/src/printer.rs", source)], &INDEX_ACCESSORS),
+        expected
+    );
+}
 
 #[test]
 fn lists_method_call() {

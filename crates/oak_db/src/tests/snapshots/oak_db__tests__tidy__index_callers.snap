@@ -1,0 +1,17 @@
+---
+source: crates/oak_db/src/tests/tidy.rs
+description: "Updating this snapshot means code outside `oak_db` gained or lost a call to a per-scope or per-file view of the semantic index such as `Scope::use_def_map()`. These views serve the type layer in `oak_types`. For each new caller in another crate, check whether a narrow `oak_db` query answers its question instead. If none does, ask the human before accepting the snapshot."
+expression: "oak_tidy::index_callers(&crates_dir)"
+---
+== semantic index callers ==
+oak_types/src/infer/builder.rs: InferenceBuilder::infer_definition -> scope_at
+oak_types/src/infer/builder.rs: assignment_definitions -> definitions
+oak_types/src/infer/builder.rs: assignment_definitions -> scopes
+oak_types/src/infer/builder.rs: child_scope_ranges -> child_scopes
+oak_types/src/infer/builder.rs: use_ids -> use_sites
+oak_types/src/place_load.rs: bindings_type -> resolve_definition
+oak_types/src/place_load.rs: place_load -> use_lookup
+oak_types/src/printer.rs: print_types -> definitions
+oak_types/src/printer.rs: print_types -> scopes
+oak_types/src/printer.rs: print_types -> use_sites
+oak_types/src/semantic_model.rs: SemanticModel::type_at -> scope_at

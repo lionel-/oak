@@ -44,6 +44,24 @@ These rules describe what `oak_semantic` records and what consumers may infer fr
 
 When Oak chooses between competing interpretations, report the ambiguity as a lint. When it cannot choose, an unknown answer is normal. If an effect needs a value that Oak cannot determine, trace the failed lookup at the effect site, not every branch join that loses a value. For `source(p)`, distinguish “no static character value for `p`” from “the path is known but no indexed file matched.” Give the source location and the known reason; don't guess which earlier write caused the failure. Use `log::trace!`, not `log::info!`, so routine reindexing stays quiet. To inspect these decisions, run Oak with `OAK_LOG=oak_semantic=trace`.
 
+## Type inference principles
+
+These rules describe what `oak_types` infers from the semantic index. They are not guarantees about what R does at runtime.
+
+- **Uncertainty lives in the type.** `Unknown` never produces a diagnostic, alone or as a union member. A check reads the type and nothing else. It never asks how the type was obtained.
+
+- **Trust the bindings recorded in the index.** The type at a use comes from the definitions that reach it. Assume no funny business: a write that the index doesn't attribute to a name doesn't change types. Examples are an `assign()` with an unknown name and `attach()`. A write whose name is known but whose time is not, such as a closure's `<<-`, is a different case: once the index records it, it is one more possible definition for reads that run later.
+
+- **Widen before giving up.** When the kind of a value is trusted but the exact value is not, widen the literal to its `Atomic` type: `"a"` becomes `character[1]`. A read across a `source()` boundary whose timing is unknown is the main case. Use `Unknown` only when the kind is not trusted either.
+
+- **An effect loses only what it can change.** A call to an unannotated function doesn't change types. `names(x) <- v` loses the exact value of `x` but keeps its storage and length.
+
+- **The index says what happens; the type layer says what it means.** Bindings, writes, effects, the callee of a call and reachability come from the index and the scan. The type layer does not walk syntax to rediscover them, and does not match function spellings. If inference needs a fact the index doesn't record, add it to the index or to an effect handler.
+
+- **A call's type covers every candidate callee.** In `p <- c("a.R")`, the type of `p` is `"a.R"` only if every function the call may run gives `"a.R"`. After `if (flag) c <- toupper`, the call may run either function, so its type is the join of both results. A candidate Oak can't type contributes `Unknown`. Likewise a call is `Never` only if every candidate is. Take the candidates from the scan's decision for the call and from `UseLookup`; don't choose one with a separate lookup.
+
+- **Boundness is not a type.** A name that is unbound on some paths has the type of the paths that bind it, joined with the type the next scope in the lookup chain gives. When no further scope binds the name, nothing is added: the type is not joined with `Unknown`. `Place` carries "possibly undefined" separately, for a lint to report.
+
 ## Repository Structure
 
 The workspace's crates:

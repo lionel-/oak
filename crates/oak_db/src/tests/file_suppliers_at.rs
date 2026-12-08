@@ -15,11 +15,14 @@ use crate::Name;
 use crate::NamespaceVisibility;
 use crate::Package;
 use crate::Root;
+use crate::StepView;
 use crate::Supplier;
 use crate::SupplierEvidence;
 use crate::SupplierPath;
 use crate::SupplierPaths;
 use crate::SupplierReport;
+use crate::ValueStep;
+use crate::ValueVisit;
 
 /// A package's name, `NAMESPACE` text, and optional source for its single
 /// `R/` file. `None` models a package without fetched sources.
@@ -195,6 +198,41 @@ fn test_pattern_package_without_sources_is_a_possible_binding() {
     ]);
     let suppliers = script_suppliers(&mut db, "library(pat)\n|filter\n");
     assert_eq!(suppliers, vec!["pattern pat", "definitions stats"]);
+}
+
+/// A value lookup doesn't stop at a pattern export, since `pat` may not
+/// export the name.
+#[test]
+fn test_pattern_package_without_sources_is_not_a_definite_binding() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[
+        ("pat", "exportPattern(\"^[a-z]\")\n", None),
+        ("stats", "export(filter)\n", Some(FILTER_SOURCE)),
+    ]);
+    let (file, offset) = script(&mut db, "library(pat)\n|filter\n");
+    let (scope, use_id, _) = file.semantic_index(&db).use_at(offset).unwrap();
+    let mut steps = PackageSteps::default();
+    file.use_lookup(&db, scope, use_id).walk_values(&mut steps);
+    assert_eq!(steps.definite, vec![false, true]);
+}
+
+/// Whether each package step of a value walk that binds the name is
+/// definite, in lookup order.
+#[derive(Default)]
+struct PackageSteps {
+    definite: Vec<bool>,
+}
+
+impl<'db> ValueVisit<'db> for PackageSteps {
+    fn step(&mut self, step: ValueStep<'db>) {
+        if matches!(step.view, StepView::Package) && step.binds {
+            self.definite.push(step.definite);
+        }
+    }
+
+    fn path(&mut self, _sourcing_file: Option<File>) {}
+
+    fn gap(&mut self) {}
 }
 
 #[test]

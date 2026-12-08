@@ -44,11 +44,14 @@ mod package_roxygen;
 mod parse;
 mod recovery;
 mod resolver_db;
+mod scope;
+mod scope_queries;
 mod search;
 mod storage;
 #[cfg(any(test, feature = "fuzz"))]
 mod test_path;
 mod use_lookup;
+mod value_walk;
 mod workspace;
 
 #[cfg(test)]
@@ -78,7 +81,9 @@ pub use file_exports::ExportEntry;
 pub use file_exports::ExportedSymbol;
 pub use file_exports::ExportedSymbolKind;
 pub use file_exports::FileExports;
+pub use file_imports::BindingAtSourceCall;
 pub use file_imports::ImportLayer;
+pub use file_imports::LookupLayer;
 pub use file_imports::SourceCallView;
 pub use file_outline::OutlineSymbol;
 pub use file_outline::OutlineSymbolKind;
@@ -143,7 +148,16 @@ pub use package_rd::RdTopic;
 pub use package_rd::RdTopicLookup;
 pub use package_resolve::ExportStatus;
 pub use package_roxygen::RoxygenTag;
+pub use scope::Scope;
 pub use search::implied_attach_names;
 pub use storage::OakDatabase;
+pub use use_lookup::UseLookup;
+#[cfg(feature = "testing")]
+pub use value_walk::walk_labels;
+pub use value_walk::StepView;
+pub use value_walk::ValueStep;
+pub use value_walk::ValueVisit;
+#[cfg(feature = "testing")]
+pub use value_walk::WalkReader;
 pub use workspace::all_package_dependencies;
 pub use workspace::package_fetch_demand;

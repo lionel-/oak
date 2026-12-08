@@ -19,3 +19,12 @@ fn accessor_callers() {
         insta::assert_snapshot!(oak_tidy::accessor_callers(&crates_dir));
     });
 }
+
+#[test]
+fn index_callers() {
+    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+
+    insta::with_settings!({description => oak_tidy::INDEX_CALLERS_CHECKLIST}, {
+        insta::assert_snapshot!(oak_tidy::index_callers(&crates_dir));
+    });
+}

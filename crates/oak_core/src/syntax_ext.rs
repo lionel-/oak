@@ -108,12 +108,29 @@ impl RCallExt for RCall {
 }
 
 pub trait RBinaryExpressionExt {
+    /// Whether the operator is one of `<-`, `=`, `->`, `<<-` or `->>`, the
+    /// operators the semantic index treats as assignments.
+    fn is_assignment(&self) -> bool;
+
     /// Whether the operator is `->` or `->>`, which bind the right operand
     /// to the value on the left.
     fn is_right_assignment(&self) -> bool;
 }
 
 impl RBinaryExpressionExt for RBinaryExpression {
+    fn is_assignment(&self) -> bool {
+        self.operator().is_ok_and(|operator| {
+            matches!(
+                operator.kind(),
+                RSyntaxKind::ASSIGN |
+                    RSyntaxKind::EQUAL |
+                    RSyntaxKind::ASSIGN_RIGHT |
+                    RSyntaxKind::SUPER_ASSIGN |
+                    RSyntaxKind::SUPER_ASSIGN_RIGHT
+            )
+        })
+    }
+
     fn is_right_assignment(&self) -> bool {
         self.operator().is_ok_and(|operator| {
             matches!(

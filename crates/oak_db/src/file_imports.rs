@@ -36,6 +36,7 @@ mod source_call_view;
 mod sourcing_edges;
 mod unknown_names;
 
+pub use source_call_view::BindingAtSourceCall;
 pub use source_call_view::SourceCallView;
 use sourcing_edges::PinnedCalls;
 use sourcing_edges::Unpinned;
@@ -81,7 +82,7 @@ pub enum ImportLayer {
 /// position. Each such position is a `PossibleAttach`. `UnknownAttaches`
 /// stands for packages that an unread attach or Depends list might have added.
 #[derive(Clone)]
-pub(crate) enum LookupLayer {
+pub enum LookupLayer {
     Import { layer: ImportLayer, certain: bool },
     PossibleAttach(Package),
     UnknownAttaches,

@@ -1,0 +1,402 @@
+//! One test per inference rule, read through `SemanticModel::type_at()`.
+
+use crate::support::shown;
+use crate::support::type_in;
+
+#[test]
+fn test_literals_read_as_the_evaluator_reads_them() {
+    assert_eq!(
+        type_in("x <- \"helpers.R\"\nx\n", "x"),
+        shown("\"helpers.R\"")
+    );
+    assert_eq!(type_in("x <- TRUE\nx\n", "x"), shown("TRUE"));
+    assert_eq!(type_in("x <- 1L\nx\n", "x"), shown("1L"));
+    assert_eq!(type_in("x <- 1\nx\n", "x"), shown("1"));
+    assert_eq!(type_in("x <- -2.5\nx\n", "x"), shown("-2.5"));
+    assert_eq!(type_in("x <- NA\nx\n", "x"), shown("NA"));
+    assert_eq!(
+        type_in("x <- NA_character_\nx\n", "x"),
+        shown("NA_character_")
+    );
+    assert_eq!(type_in("x <- Inf\nx\n", "x"), shown("Inf"));
+}
+
+#[test]
+fn test_literal_the_evaluator_declines_is_unknown() {
+    assert_eq!(
+        type_in("x <- 0.1234567890123456789\nx\n", "x"),
+        shown("Unknown")
+    );
+}
+
+#[test]
+fn test_null() {
+    assert_eq!(type_in("x <- NULL\nx\n", "x"), shown("NULL"));
+}
+
+#[test]
+fn test_c_of_known_values_folds() {
+    assert_eq!(
+        type_in("x <- c(\"a\", \"b\")\nx\n", "x"),
+        shown("c(\"a\", \"b\")")
+    );
+    assert_eq!(
+        type_in("x <- c(c(\"a\"), \"b\")\nx\n", "x"),
+        shown("c(\"a\", \"b\")")
+    );
+    assert_eq!(type_in("x <- c(1, 2)\nx\n", "x"), shown("c(1, 2)"));
+    assert_eq!(
+        type_in("x <- c(\"a\", NA)\nx\n", "x"),
+        shown("c(\"a\", NA)")
+    );
+    assert_eq!(type_in("x <- c()\nx\n", "x"), shown("NULL"));
+}
+
+#[test]
+fn test_c_coerces_along_the_ladder() {
+    assert_eq!(type_in("x <- c(TRUE, 2L)\nx\n", "x"), shown("c(1L, 2L)"));
+    assert_eq!(
+        type_in("x <- c(1L, \"a\")\nx\n", "x"),
+        shown("c(\"1\", \"a\")")
+    );
+}
+
+#[test]
+fn test_c_reads_known_values_of_names() {
+    assert_eq!(
+        type_in("y <- \"a\"\nx <- c(y, \"b\")\nx\n", "x"),
+        shown("c(\"a\", \"b\")")
+    );
+}
+
+#[test]
+fn test_c_of_a_name_whose_value_changes_inside_the_call_is_not_folded() {
+    // The second `y` reads the reassigned, unknown value.
+    assert_eq!(
+        type_in("y <- \"a\"\nx <- c(y, {\n  y <- f()\n  y\n})\nx\n", "x\n"),
+        shown("Unknown")
+    );
+}
+
+#[test]
+fn test_c_without_a_value_computes_on_widened_types() {
+    // `1/3` has no arithmetic rule. The evaluator also declines nonintegral
+    // double-to-character conversion, so `0.5` uses the widened type rule.
+    assert_eq!(type_in("x <- c(1/3, \"a\")\nx\n", "x"), shown("Unknown"));
+    assert_eq!(
+        type_in("x <- c(0.5, \"a\")\nx\n", "x"),
+        shown("character[2]")
+    );
+    assert_eq!(
+        type_in("y <- if (k) c(1, 2) else 3\nx <- c(y, NA)\nx\n", "x"),
+        shown("double[?, NA?]")
+    );
+    assert_eq!(
+        type_in(
+            "y <- if (k) \"a\" else \"b\"\nx <- c(y, \"c\", NULL)\nx\n",
+            "x"
+        ),
+        shown("character[2]")
+    );
+}
+
+#[test]
+fn test_c_of_arguments_that_may_all_be_null_may_be_null() {
+    // `c(NULL)` is `NULL`, so the result is `NULL` when every argument is.
+    assert_eq!(
+        type_in("y <- if (k) NULL else \"a\"\nx <- c(y)\nx\n", "x"),
+        shown("NULL | character[?]")
+    );
+    assert_eq!(
+        type_in("y <- if (k) NULL else \"a\"\nx <- c(y, NULL, y)\nx\n", "x"),
+        shown("NULL | character[?]")
+    );
+    assert_eq!(
+        type_in("y <- if (k) NULL else \"a\"\nx <- c(y, \"b\")\nx\n", "x"),
+        shown("character[?]")
+    );
+}
+
+#[test]
+fn test_c_whose_storage_depends_on_null_arguments_is_unknown() {
+    // When `y` is `NULL`, the result is `1L`.
+    assert_eq!(
+        type_in("y <- if (k) \"a\" else NULL\nx <- c(y, 1L)\nx\n", "x"),
+        shown("Unknown")
+    );
+    assert_eq!(
+        type_in(
+            "y <- if (k) \"a\" else NULL\nz <- if (k) 1L else NULL\nx <- c(y, z)\nx\n",
+            "x"
+        ),
+        shown("Unknown")
+    );
+    // The definite argument already has the highest storage.
+    assert_eq!(
+        type_in("y <- if (k) 1L else NULL\nx <- c(y, \"a\")\nx\n", "x"),
+        shown("character[?]")
+    );
+}
+
+#[test]
+fn test_c_of_nan_may_be_na() {
+    // `is.na(NaN)` is `TRUE`.
+    assert_eq!(
+        type_in("y <- if (k) NaN else 1\nx <- c(y, 2)\nx\n", "x"),
+        shown("double[2, NA?]")
+    );
+}
+
+#[test]
+fn test_c_of_several_storages_in_one_argument_is_unknown() {
+    assert_eq!(
+        type_in("y <- if (k) 1L else 2\nx <- c(y, 3)\nx\n", "x"),
+        shown("Unknown")
+    );
+}
+
+#[test]
+fn test_c_of_an_argument_with_an_unknown_member_keeps_the_known_result() {
+    assert_eq!(
+        type_in("y <- if (k) \"a\" else f()\nx <- c(y, \"b\")\nx\n", "x"),
+        shown("character[2] | Unknown")
+    );
+    assert_eq!(
+        type_in("y <- if (k) NULL else f()\nx <- c(y)\nx\n", "x"),
+        shown("NULL | Unknown")
+    );
+    // `z` has two storage kinds, which this rule does not support.
+    assert_eq!(
+        type_in(
+            "y <- if (k) \"a\" else f()\nz <- if (k) 1L else 2\nx <- c(y, z)\nx\n",
+            "x"
+        ),
+        shown("Unknown")
+    );
+    // A bare `Unknown` argument has no known alternatives.
+    assert_eq!(
+        type_in("y <- if (k) \"a\" else f()\nx <- c(y, f())\nx\n", "x"),
+        shown("Unknown")
+    );
+    // Here `stop()` makes the call `Never`, so only the `"z"` arm contributes.
+    assert_eq!(
+        type_in(
+            "y <- if (k) \"a\" else f()\nx <- if (k) \"z\" else c(y, stop())\nx\n",
+            "x"
+        ),
+        shown("\"z\"")
+    );
+}
+
+#[test]
+fn test_c_with_named_arguments_is_unknown() {
+    assert_eq!(type_in("x <- c(a = 1)\nx\n", "x"), shown("Unknown"));
+}
+
+#[test]
+fn test_qualified_c_folds() {
+    assert_eq!(type_in("x <- base::c(1, 2)\nx\n", "x"), shown("c(1, 2)"));
+}
+
+#[test]
+fn test_local_c_shadows_base() {
+    assert_eq!(
+        type_in("c <- function(...) NULL\nx <- c(1, 2)\nx\n", "x"),
+        shown("Unknown")
+    );
+}
+
+#[test]
+fn test_if_is_the_union_of_its_arms() {
+    assert_eq!(
+        type_in("x <- if (k) \"a\" else \"b\"\nx\n", "x"),
+        shown("\"a\" | \"b\"")
+    );
+    assert_eq!(
+        type_in("x <- if (k) c(1, 2) else 3\nx\n", "x"),
+        shown("c(1, 2) | 3")
+    );
+}
+
+#[test]
+fn test_if_with_an_unknown_arm_keeps_the_known_arm() {
+    assert_eq!(
+        type_in("x <- if (k) \"a\" else f()\nx\n", "x"),
+        shown("\"a\" | Unknown")
+    );
+    assert_eq!(
+        type_in("x <- if (k) f() else \"a\"\nx\n", "x"),
+        shown("Unknown | \"a\"")
+    );
+}
+
+#[test]
+fn test_if_without_else_may_be_null() {
+    assert_eq!(
+        type_in("x <- if (k) \"a\"\nx\n", "x"),
+        shown("\"a\" | NULL")
+    );
+}
+
+#[test]
+fn test_arm_ending_in_stop_is_never() {
+    assert_eq!(
+        type_in("x <- if (k) \"a\" else stop()\nx\n", "x"),
+        shown("\"a\"")
+    );
+    assert_eq!(
+        type_in(
+            "x <- if (k) \"a\" else { message(\"no\"); stop(\"no\") }\nx\n",
+            "x"
+        ),
+        shown("\"a\"")
+    );
+}
+
+#[test]
+fn test_braces_are_their_last_expression() {
+    assert_eq!(type_in("x <- { 1; \"a\" }\nx\n", "x"), shown("\"a\""));
+    assert_eq!(type_in("x <- {}\nx\n", "x"), shown("NULL"));
+}
+
+#[test]
+fn test_parentheses_are_their_body() {
+    assert_eq!(type_in("x <- (\"a\")\nx\n", "x"), shown("\"a\""));
+}
+
+#[test]
+fn test_other_expressions_are_unknown() {
+    assert_eq!(type_in("x <- 1 + 2\nx\n", "x"), shown("Unknown"));
+    assert_eq!(type_in("x <- function() 1\nx\n", "x"), shown("Unknown"));
+    assert_eq!(type_in("x <- foo(1)\nx\n", "x"), shown("Unknown"));
+}
+
+#[test]
+fn test_bound_name_has_the_bound_type() {
+    assert_eq!(type_in("x <- \"a\"\n", "x"), shown("\"a\""));
+    assert_eq!(type_in("\"a\" -> x\n", "x"), shown("\"a\""));
+}
+
+#[test]
+fn test_subexpressions_have_types() {
+    assert_eq!(type_in("x <- c(\"a\", NA)\n", "\"a\""), shown("\"a\""));
+    assert_eq!(type_in("f(\"a\")\n", "\"a\""), shown("\"a\""));
+    assert_eq!(type_in("x <- \"a\"\nf(x)\n", "x"), shown("\"a\""));
+}
+
+#[test]
+fn test_offset_off_a_token_has_no_type() {
+    assert_eq!(type_in("x <- 1\n\n# comment\n", "comment"), None);
+}
+
+#[test]
+fn test_call_on_the_right_of_a_native_pipe_is_unknown() {
+    // R splices the left-hand side in as the first argument.
+    assert_eq!(type_in("x <- \"a\" |> c(\"b\")\n", "("), shown("Unknown"));
+    assert_eq!(type_in("x <- 1 |> c()\n", "("), shown("Unknown"));
+    assert_eq!(type_in("x <- 1 |> base::c(2)\n", "("), shown("Unknown"));
+    // The written arguments are still inferred.
+    assert_eq!(type_in("x <- 1 |> c(\"b\")\n", "\"b\""), shown("\"b\""));
+}
+
+#[test]
+fn test_callee_name_is_unknown() {
+    // R skips non-function bindings when it looks up a callee.
+    let contents = "c <- 1\nx <- c(2)\ny <- c\n";
+    assert_eq!(type_in(contents, "c(2)"), shown("Unknown"));
+    assert_eq!(type_in(contents, "c\n"), shown("1"));
+}
+
+#[test]
+fn test_braces_with_a_statement_that_never_returns_are_never() {
+    assert_eq!(
+        type_in("x <- if (k) \"a\" else { stop(\"e\"); \"b\" }\nx\n", "x\n"),
+        shown("\"a\"")
+    );
+    // Statements after the exit are still inferred.
+    assert_eq!(
+        type_in("x <- if (k) \"a\" else { stop(\"e\"); \"b\" }\n", "\"b\""),
+        shown("\"b\"")
+    );
+}
+
+#[test]
+fn test_if_whose_condition_never_returns_is_never() {
+    assert_eq!(
+        type_in(
+            "x <- if (k) \"a\" else if (stop(\"e\")) \"b\" else \"c\"\nx\n",
+            "x\n"
+        ),
+        shown("\"a\"")
+    );
+}
+
+#[test]
+fn test_c_options_are_not_elements() {
+    assert_eq!(
+        type_in("x <- c(TRUE, \"a\", recursive = FALSE)\nx\n", "x\n"),
+        shown("c(\"TRUE\", \"a\")")
+    );
+    assert_eq!(
+        type_in("x <- c(0.5, \"a\", use.names = FALSE)\nx\n", "x\n"),
+        shown("character[2]")
+    );
+    // `CHandler` accepts either flag value, since neither changes unnamed
+    // atomic elements.
+    assert_eq!(
+        type_in("x <- c(0.5, \"a\", recursive = TRUE)\nx\n", "x\n"),
+        shown("character[2]")
+    );
+    assert_eq!(
+        type_in("x <- c(0.5, \"a\", recursive = NA)\nx\n", "x\n"),
+        shown("Unknown")
+    );
+    assert_eq!(
+        type_in("x <- c(0.5, a = \"a\")\nx\n", "x\n"),
+        shown("Unknown")
+    );
+}
+
+#[test]
+fn test_quoted_arguments_are_not_inferred() {
+    // Nothing inside is recorded, so the quoting call supplies the type.
+    assert_eq!(
+        type_in("q <- quote(base::c(1, 2))\n", "base::c"),
+        shown("Unknown")
+    );
+    assert_eq!(type_in("q <- quote(x <- 1)\n", "x"), shown("Unknown"));
+    assert_eq!(type_in("q <- quote(\"a\")\n", "\"a\""), shown("Unknown"));
+    // `bquote()` evaluates its `.()` holes.
+    assert_eq!(
+        type_in("q <- bquote(f(.(\"a\"), \"b\"))\n", "\"a\""),
+        shown("\"a\"")
+    );
+    assert_eq!(
+        type_in("q <- bquote(f(.(\"a\"), \"b\"))\n", "\"b\""),
+        shown("Unknown")
+    );
+    // A quoted call is not evaluated, so it doesn't stop.
+    assert_eq!(
+        type_in("x <- if (k) \"a\" else quote(stop())\nx\n", "x\n"),
+        shown("\"a\" | Unknown")
+    );
+}
+
+#[test]
+fn test_argument_name_has_no_type() {
+    let contents = "x <- c(1, recursive = TRUE)\n";
+    assert_eq!(type_in(contents, "recursive"), None);
+    assert_eq!(type_in("f(\"a\" = 1)\n", "\"a\""), None);
+}
+
+#[test]
+#[ignore = "callee resolution falls back to `base` without evidence, so a dynamic attach can't veto it"]
+fn test_attached_stop_is_not_known_to_exit() {
+    assert_eq!(
+        type_in(
+            "attach(list(stop = function(...) 42))\nx <- if (FALSE) \"ok\" else stop()\nx\n",
+            "x\n"
+        ),
+        shown("\"ok\" | Unknown")
+    );
+}

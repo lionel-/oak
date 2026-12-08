@@ -84,7 +84,7 @@ impl File {
     /// The workspace files `self` sources, sorted by path and deduplicated.
     ///
     /// Omits source-call offsets so text edits that preserve targets do not
-    /// invalidate [`sourcing_files_by_target`].
+    /// invalidate [`sourcing_files_by_target()`].
     #[salsa::tracked(returns(ref))]
     pub(crate) fn source_targets(self, db: &dyn Db) -> Vec<File> {
         let mut targets: Vec<File> = self

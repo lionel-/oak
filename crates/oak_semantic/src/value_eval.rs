@@ -49,10 +49,11 @@ pub struct CalleeImport {
     pub ambiguity: Option<AmbiguityReason>,
 }
 
-/// An exactly evaluated value paired with its import lookups. Construction
-/// is restricted to evaluation, joins and sourced constants
-/// ([`StaticValue::sourced()`]) so a binding cannot lose the lookups that
-/// produced its value.
+/// An exactly evaluated value paired with the import lookups that produced it.
+///
+/// The scan must preserve those lookups through evaluation and joins. Sourced
+/// constants have none ([`StaticValue::sourced()`]). Contexts outside the scan
+/// that do not track import lookups use [`StaticValue::without_lookups()`].
 ///
 /// Cloning shares the value and lookups, so the scan can snapshot its flow
 /// state at every branch, loop and region in time proportional to the
@@ -125,6 +126,14 @@ impl StaticValue {
     /// Wrap a constant reported by a sourced file. Exported constants have
     /// no import lookups (see `into_lookup_free_value()`), so this adds none.
     pub(crate) fn sourced(value: Value) -> StaticValue {
+        StaticValue::without_lookups(value)
+    }
+
+    /// Wrap a value obtained outside the scan, such as an inferred literal,
+    /// without import lookups. This lets other [`ScopeContext`]
+    /// implementations reuse the evaluator. Do not use it to discard lookup
+    /// dependencies that the scan needs to report ambiguities.
+    pub fn without_lookups(value: Value) -> StaticValue {
         StaticValue {
             value: Arc::new(value),
             lookups: Lookups::default(),
@@ -291,7 +300,13 @@ impl CallContext<'_> {
             AnyRExpression::AnyRValue(AnyRValue::RIntegerValue(_) | AnyRValue::RDoubleValue(_)) |
             AnyRExpression::RInfExpression(_) |
             AnyRExpression::RNanExpression(_) => number_literal(value)?,
-            AnyRExpression::RIdentifier(ident) => self.read_binding(&ident.name_text())?,
+            AnyRExpression::RIdentifier(ident) => {
+                let value = self.read_binding(&ident.name_text())?;
+                #[cfg(feature = "testing")]
+                self.scope
+                    .record_static_read(ident.syntax().text_trimmed_range(), &value);
+                value
+            },
             AnyRExpression::RCall(call) => {
                 let resolution = self.scope.resolve_callee(call);
                 self.record_callee_import(call, &resolution);

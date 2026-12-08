@@ -8,3 +8,6 @@ oak_completion/src/recognize.rs: recognize -> syntax_tree
 oak_ide/src/argument_values.rs: argument_values -> syntax_tree
 oak_ide/src/help_topic.rs: syntax_tree_containing -> syntax_tree
 oak_ide/src/signature_help.rs: static_signature_help -> syntax_tree
+oak_types/src/infer/builder.rs: InferenceBuilder::infer_definition -> syntax_tree
+oak_types/src/infer/builder.rs: InferenceBuilder::infer_scope -> syntax_tree
+oak_types/src/semantic_model.rs: SemanticModel::type_at -> syntax_tree

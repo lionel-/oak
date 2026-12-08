@@ -20,7 +20,6 @@ use super::control::LoopVisitor;
 use super::control::Snapshot;
 use super::insert_call_super_targets;
 use super::insert_target_root;
-use super::is_assignment;
 use super::is_super_assignment;
 use crate::name_set::NameSet;
 
@@ -104,7 +103,7 @@ impl LoopVisitor<()> for Collector {
                     expr.syntax().text_trimmed_range().end(),
                 );
             },
-            RBinaryExpression(bin) if is_assignment(bin) => {
+            RBinaryExpression(bin) if bin.is_assignment() => {
                 let (value, target) = if bin.is_right_assignment() {
                     (bin.left(), bin.right())
                 } else {

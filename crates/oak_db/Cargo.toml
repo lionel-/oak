@@ -12,9 +12,10 @@ rust-version.workspace = true
 
 [features]
 fuzz = ["dep:anyhow", "dep:mutatis", "dep:rand", "dep:serde", "dep:serde_json", "oak_semantic/serde", "oak_semantic/testing"]
-# Counts of lookup work, read by tests (`LookupCounts`), and
-# `count_lookup_work()` for other crates' test builds.
-testing = []
+# Counts of lookup work, read by tests (`LookupCounts`),
+# `count_lookup_work()` for other crates' test builds, and the semantic
+# index's test-only records.
+testing = ["oak_semantic/testing"]
 
 [lints]
 workspace = true
@@ -33,6 +34,7 @@ indexmap.workspace = true
 log.workspace = true
 mutatis = { workspace = true, optional = true }
 oak_core.workspace = true
+oak_index_vec.workspace = true
 oak_package_metadata.workspace = true
 oak_semantic = { workspace = true, features = ["salsa"] }
 rand = { workspace = true, optional = true }

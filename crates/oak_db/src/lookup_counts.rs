@@ -60,11 +60,15 @@ mod counting {
         TailExpansion,
         SourceCallView,
         SourceCallBinding,
+        SourceCallCandidates,
         FileLayerBinding,
         ReexportChain,
         ReexportHop,
         DefiningRoute,
         LoadContext,
+        /// Counted only from `oak_types`, through [`count_lookup_work()`].
+        #[cfg(feature = "testing")]
+        EndOfFileRead,
     }
 
     /// Work counted on this thread since the last [`reset_lookup_counts()`].
@@ -79,13 +83,17 @@ mod counting {
     /// - The report consults one `reexport_chains` for each step of its walk
     ///   on a layer bound to an installed or workspace package, and its route
     ///   for a step with definitions makes one `defining_routes`.
+    /// - The value reader of `oak_types` makes one `end_of_file_reads` for
+    ///   each step it reads at the end of a file: a loader sibling, or a file
+    ///   layer read lazily or on the file's own path.
     /// - Each `reexport_chains` adds its `reexport_hops`.
     /// - Each `alternative_builds` adds its `alternative_chains` and the
     ///   `tail_expansions` those chains need. Tracked queries it reads, such
     ///   as `File::inherited_layers()`, add `tail_expansions` and
     ///   `source_call_views` only when they execute.
     /// - Each file layer binding of a sourcing file adds its
-    ///   `source_call_bindings`.
+    ///   `source_call_bindings`, and each read of its candidates its
+    ///   `source_call_candidates`.
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
     pub struct LookupCounts {
         /// Scopes and layers evaluated for a name: one per lexical scope, one
@@ -95,8 +103,10 @@ mod counting {
         /// (`LookupLayer::UnknownAttaches`) and possible attaches. The lookup
         /// walk counts them for every reader: goto
         /// ([`File::resolve_at()`](crate::File::resolve_at)), the tracked
-        /// [`File::resolve()`](crate::File::resolve) and the report
-        /// ([`File::suppliers_at()`](crate::File::suppliers_at)).
+        /// [`File::resolve()`](crate::File::resolve), the report
+        /// ([`File::suppliers_at()`](crate::File::suppliers_at)) and the
+        /// value reader
+        /// ([`UseLookup::walk_values()`](crate::UseLookup::walk_values)).
         pub step_evaluations: usize,
         /// Calls to `File::lookup_alternatives_in()`, which builds the layer
         /// chains behind `UseLookup::alternatives()`.
@@ -110,13 +120,21 @@ mod counting {
         /// `SourceCallView`s built for the `source()` calls of a sourcing
         /// file, by the tracked `File::inherited_layers()`.
         pub source_call_views: usize,
-        /// Calls from `SourceCallView::binding()` to the tracked
-        /// `File::binding_at_source_call()`, one per call of the view,
-        /// counted whether or not Salsa answers from memo.
+        /// Reads of a `SourceCallView`'s bindings at each of its calls, one
+        /// per call of the view, counted whether or not Salsa answers from
+        /// memo: the tracked `File::source_call_binds()` that the walk reads
+        /// for a sourcing-call step's coverage
+        /// (`SourceCallView::binds()`), or `File::binding_at_source_call()`
+        /// for effect resolution (`SourceCallView::binding()`).
         pub source_call_bindings: usize,
-        /// File layers read by `file_layer_binding()`: a sibling's end-of-file
-        /// exports or a sourcing file's bindings at its calls. Package layers,
-        /// which it answers with `None`, are not counted.
+        /// Reads of `File::binding_at_source_call()` for a sourcing-call
+        /// step's candidates (`SourceCallView::definitions()`), one per call
+        /// of the view, by a reader that asks for candidates: goto and the
+        /// report.
+        pub source_call_candidates: usize,
+        /// File layer steps the walk evaluates: a file's end-of-file exports
+        /// through `File::export_binding()`, or a sourcing file's bindings at
+        /// its calls. Package layers are not counted.
         pub file_layer_bindings: usize,
         /// Calls to `Package::reexport_chain()`, from any caller.
         pub reexport_chains: usize,
@@ -130,6 +148,10 @@ mod counting {
         /// environments, from any caller. Tracked queries that call it, such
         /// as `File::cross_file_layers()`, add to it only when they execute.
         pub load_contexts: usize,
+        /// Reads of the tracked `end_of_file_place()` in `oak_types`, the
+        /// value of a file's binding after its top level has run, counted
+        /// whether or not Salsa answers from memo.
+        pub end_of_file_reads: usize,
     }
 
     thread_local! {
@@ -147,11 +169,14 @@ mod counting {
                 Work::TailExpansion => &mut current.tail_expansions,
                 Work::SourceCallView => &mut current.source_call_views,
                 Work::SourceCallBinding => &mut current.source_call_bindings,
+                Work::SourceCallCandidates => &mut current.source_call_candidates,
                 Work::FileLayerBinding => &mut current.file_layer_bindings,
                 Work::ReexportChain => &mut current.reexport_chains,
                 Work::ReexportHop => &mut current.reexport_hops,
                 Work::DefiningRoute => &mut current.defining_routes,
                 Work::LoadContext => &mut current.load_contexts,
+                #[cfg(feature = "testing")]
+                Work::EndOfFileRead => &mut current.end_of_file_reads,
             };
             *field += amount;
             counts.set(current);

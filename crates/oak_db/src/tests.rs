@@ -35,6 +35,7 @@ mod package_resolve;
 mod package_roxygen;
 mod recovery;
 mod resolver;
+mod scope;
 mod sidecar_fact;
 mod source_call_caching;
 mod source_call_view;

@@ -7,8 +7,8 @@ use aether_syntax::RSyntaxKind;
 use biome_rowan::AstNode;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+use oak_core::syntax_ext::RBinaryExpressionExt;
 
-use super::is_assignment;
 use crate::effects::QuoteHole;
 use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
@@ -265,7 +265,7 @@ pub(super) trait LoopVisitor<Pass>: Sized {
                 }
                 return;
             },
-            RBinaryExpression(bin) if is_assignment(bin) => Evaluation::Immediate,
+            RBinaryExpression(bin) if bin.is_assignment() => Evaluation::Immediate,
             RFunctionDefinition(_) => Evaluation::Isolated,
             // Operator operands and ordinary call arguments can be promises.
             // Visiting them for editor support does not prove they ran.

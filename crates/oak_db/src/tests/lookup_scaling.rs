@@ -27,6 +27,7 @@ fn test_repeated_calls() {
                 alternative_chains: 1,
                 tail_expansions: 1,
                 source_call_bindings: 1,
+                source_call_candidates: 1,
                 file_layer_bindings: 1,
                 ..LookupCounts::default()
             };
@@ -87,6 +88,7 @@ fn test_fan_in() {
                 alternative_chains: 1,
                 tail_expansions: 1,
                 source_call_bindings: eager,
+                source_call_candidates: eager,
                 file_layer_bindings: 1,
                 reexport_chains: report,
                 defining_routes: report,
@@ -139,6 +141,7 @@ fn test_chain() {
             let warm = LookupCounts {
                 step_evaluations: 1,
                 source_call_bindings: 1,
+                source_call_candidates: 1,
                 file_layer_bindings: 1,
                 ..LookupCounts::default()
             };
@@ -190,6 +193,7 @@ fn test_lattice() {
                     alternative_chains: width + 1,
                     tail_expansions: width + 1,
                     source_call_bindings: visits,
+                    source_call_candidates: visits,
                     file_layer_bindings: visits,
                     load_contexts: 1,
                     ..LookupCounts::default()
@@ -336,6 +340,7 @@ fn assert_linear(
                 check!(work.tail_expansions);
                 check!(work.source_call_views);
                 check!(work.source_call_bindings);
+                check!(work.source_call_candidates);
                 check!(work.file_layer_bindings);
                 check!(work.reexport_chains);
                 check!(work.reexport_hops);

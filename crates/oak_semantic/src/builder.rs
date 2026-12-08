@@ -271,6 +271,9 @@ struct ScanState {
     // `Current + Lazy` bodies (e.g. `rlang::on_load()`) queued at their call
     // sites, scanned when their enclosing scan unit finishes.
     deferred_bodies: Vec<DeferredBody>,
+    // See `SemanticIndex::static_reads()` for ordering and duplicate reads.
+    #[cfg(feature = "testing")]
+    static_reads: Vec<(TextRange, Value)>,
 }
 
 /// State written by the walk pass: the per-scope arenas and the flat outputs
@@ -354,6 +357,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 attached_anywhere: Vec::new(),
                 open_scopes: Vec::new(),
                 deferred_bodies: Vec::new(),
+                #[cfg(feature = "testing")]
+                static_reads: Vec::new(),
             },
             walk: WalkState {
                 cursor: Default::default(),
@@ -465,6 +470,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.walk.use_def_maps[scope].first_published(symbol)
     }
 
+    // The test-only static reads require a binding before returning the index.
+    #[cfg_attr(not(feature = "testing"), allow(clippy::let_and_return))]
     fn finish(mut self) -> SemanticIndex {
         self.scopes[ScopeId::from(0)].descendants.end = self.scopes.next_id();
 
@@ -499,7 +506,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.callee_dependencies
             .sort_by_key(|dependency| (dependency.range.start(), dependency.range.end()));
 
-        SemanticIndex::new(
+        let index = SemanticIndex::new(
             self.scopes,
             symbol_tables,
             self.walk.definitions,
@@ -517,7 +524,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             export_writes,
             export_values,
             source_calls,
-        )
+        );
+        #[cfg(feature = "testing")]
+        let index = index.with_static_reads(self.scan.static_reads);
+        index
     }
 
     /// Report non-exported writes, closure `<<-` targets, delayed writes and
@@ -560,20 +570,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .collect();
         (writes, export_values)
     }
-}
-
-fn is_assignment(bin: &RBinaryExpression) -> bool {
-    let Ok(op) = bin.operator() else {
-        return false;
-    };
-    matches!(
-        op.kind(),
-        RSyntaxKind::ASSIGN |
-            RSyntaxKind::EQUAL |
-            RSyntaxKind::ASSIGN_RIGHT |
-            RSyntaxKind::SUPER_ASSIGN |
-            RSyntaxKind::SUPER_ASSIGN_RIGHT
-    )
 }
 
 /// Extract the binding name and range from an assignment target expression.
@@ -738,7 +734,7 @@ fn frame_writes(expr: &AnyRExpression) -> NameSet {
 }
 
 fn insert_operator_writes(writes: &mut NameSet, bin: &RBinaryExpression) {
-    if is_assignment(bin) {
+    if bin.is_assignment() {
         let target = if bin.is_right_assignment() {
             bin.right()
         } else {

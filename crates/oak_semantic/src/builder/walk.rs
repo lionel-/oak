@@ -37,7 +37,6 @@ use super::control::LoopVisitor;
 use super::control::Snapshot;
 use super::control::Walk;
 use super::for_variable_name;
-use super::is_assignment;
 use super::is_super_assignment;
 use super::replacement_root;
 use super::scan::Actual;
@@ -120,7 +119,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // `RBinaryExpression`. In call arguments, `=` is consumed by
                 // the parser into `RArgumentNameClause` instead, so it never
                 // reaches here.
-                if is_assignment(bin) {
+                if bin.is_assignment() {
                     self.walk_assignment(bin);
                 } else {
                     let range = bin.syntax().text_trimmed_range();

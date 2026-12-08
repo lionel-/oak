@@ -67,10 +67,9 @@ define_index!(SourceRank);
 pub struct SemanticIndex {
     scopes: IndexVec<ScopeId, Scope>,
 
-    // Heavy per-scope tables are `Arc`-wrapped so narrow tracked queries
-    // (e.g. `symbol_table(db, file, scope) -> Arc<SymbolTable>`) can
-    // return them cheaply, and salsa's storage uses `Arc::ptr_eq` as a
-    // fast path during update comparisons. Matches ty's pattern.
+    // `Arc` lets `oak_db`'s per-scope queries, such as `Scope::symbol_table()`,
+    // return these tables without copying them. Salsa can compare shared
+    // tables by pointer before comparing their contents.
     symbol_tables: IndexVec<ScopeId, Arc<SymbolTable>>,
 
     // Flat per-scope lists of definition and use sites. These support rename
@@ -86,7 +85,7 @@ pub struct SemanticIndex {
     // definitions reach each use through control flow, referencing
     // `DefinitionId` and `UseId` indices into these arenas.
     definitions: IndexVec<ScopeId, IndexVec<DefinitionId, Definition>>,
-    uses: IndexVec<ScopeId, IndexVec<UseId, Use>>,
+    uses: IndexVec<ScopeId, Arc<IndexVec<UseId, Use>>>,
 
     // Per-scope flow-sensitive map from each use site to the set of
     // definitions that can reach it. Built alongside the other arrays
@@ -129,6 +128,10 @@ pub struct SemanticIndex {
     export_values: FxHashMap<String, Value>,
 
     source_calls: SourceCallBindings,
+
+    // See `SemanticIndex::static_reads()`.
+    #[cfg(feature = "testing")]
+    static_reads: Vec<(TextRange, Value)>,
 }
 
 impl SemanticIndex {
@@ -158,7 +161,7 @@ impl SemanticIndex {
             scopes,
             symbol_tables,
             definitions,
-            uses,
+            uses: uses.into_iter().map(Arc::new).collect(),
             use_def_maps,
             enclosing_snapshots,
             semantic_calls,
@@ -172,7 +175,24 @@ impl SemanticIndex {
             export_writes,
             export_values,
             source_calls,
+            #[cfg(feature = "testing")]
+            static_reads: Vec::new(),
         }
+    }
+
+    #[cfg(feature = "testing")]
+    pub(crate) fn with_static_reads(mut self, static_reads: Vec<(TextRange, Value)>) -> Self {
+        self.static_reads = static_reads;
+        self
+    }
+
+    /// Identifier ranges and values read by the scan's static evaluator, in
+    /// scan order. Repeated evaluations of an identifier produce repeated
+    /// entries. The type layer's agreement test checks that each inferred
+    /// type contains the recorded value.
+    #[cfg(feature = "testing")]
+    pub fn static_reads(&self) -> &[(TextRange, Value)] {
+        &self.static_reads
     }
 
     /// Attach a diagnostic the builder couldn't have known about, for the
@@ -247,7 +267,7 @@ impl SemanticIndex {
         })
     }
 
-    pub fn uses(&self, scope: ScopeId) -> &IndexVec<UseId, Use> {
+    pub fn uses(&self, scope: ScopeId) -> &Arc<IndexVec<UseId, Use>> {
         &self.uses[scope]
     }
 
@@ -614,7 +634,8 @@ impl SemanticIndex {
 
     /// Yields bindings for the use at `(scope, use_id)`, from the local scope
     /// outward while each closer scope may be unbound. Stops after the first
-    /// definitely-bound scope, which shadows every outer scope.
+    /// definitely-bound scope, which shadows every outer scope. The first item
+    /// is always the local bindings in `scope`.
     pub fn reaching_bindings(
         &self,
         scope: ScopeId,

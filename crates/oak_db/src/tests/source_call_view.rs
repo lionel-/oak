@@ -188,10 +188,11 @@ fn test_binding_is_definite_only_when_bound_on_every_path_to_every_call() {
         views
             .iter()
             .map(|view| {
-                let binding = view.binding(&db, Name::new(&db, name));
+                let name = Name::new(&db, name);
+                let binding = view.binding(&db, name);
                 (
                     binding.is_bound(),
-                    binding.is_definite(),
+                    view.binds(&db, name).bound,
                     binding.definitions.len(),
                 )
             })

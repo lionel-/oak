@@ -20,6 +20,8 @@ use rustc_hash::FxHashMap;
 use crate::semantic_index::AmbiguityReason;
 use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
+#[cfg(feature = "testing")]
+use crate::value::Value;
 
 /// Per-package tables of the functions that carry effects, static value
 /// handlers or argument domains. Private data behind the `lookup()`,
@@ -521,6 +523,12 @@ pub trait ScopeContext {
     /// Return `None` if the name is not bound on every path or the current
     /// region forbids reading values.
     fn static_value(&self, name: &str) -> Option<Result<&StaticValue, &Lookups>>;
+
+    /// Records a successful identifier read through [`Self::static_value()`].
+    /// The scan records these values so that tests outside it can check that
+    /// inferred types contain them. The scan itself checks nothing.
+    #[cfg(feature = "testing")]
+    fn record_static_read(&mut self, _range: TextRange, _value: &Value) {}
 }
 
 /// Whether an assign effect reads its target before writing it.

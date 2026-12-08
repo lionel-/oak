@@ -48,7 +48,6 @@ use super::effects::EvaluatedExpr;
 use super::for_variable_name;
 use super::frame_writes;
 use super::insert_call_writes;
-use super::is_assignment;
 use super::is_super_assignment;
 use super::replacement_root;
 use super::CallHead;
@@ -77,6 +76,8 @@ use crate::semantic_index::ScopeId;
 use crate::semantic_index::ScopeKind;
 use crate::semantic_index::SemanticDiagnostic;
 use crate::semantic_index::SymbolFlags;
+#[cfg(feature = "testing")]
+use crate::value::Value;
 
 // Traversal
 
@@ -265,7 +266,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             },
 
             AnyRExpression::RBinaryExpression(bin) => {
-                if is_assignment(bin) {
+                if bin.is_assignment() {
                     self.scan_assignment(bin);
                 } else {
                     // A binding operator (`x %<>% f()`) binds its left operand.
@@ -332,7 +333,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let value = if right { bin.left() } else { bin.right() };
         let value = value.ok().map(strip_parentheses);
         let chained = match &value {
-            Some(AnyRExpression::RBinaryExpression(inner)) if is_assignment(inner) => {
+            Some(AnyRExpression::RBinaryExpression(inner)) if inner.is_assignment() => {
                 Some(self.scan_assignment(inner))
             },
             Some(value) => {
@@ -1790,6 +1791,11 @@ impl<R: ImportsResolver> ScopeContext for ScanBindings<'_, R> {
             return None;
         }
         self.builder.scan.bound_so_far.static_value(name)
+    }
+
+    #[cfg(feature = "testing")]
+    fn record_static_read(&mut self, range: TextRange, value: &Value) {
+        self.builder.scan.static_reads.push((range, value.clone()));
     }
 }
 

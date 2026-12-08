@@ -1,3 +1,5 @@
+use std::cell::OnceCell;
+
 use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::use_def_map::Bindings;
 use oak_semantic::ScopeId;
@@ -24,19 +26,19 @@ use crate::Name;
 ///    per context the file runs in, the file's own fallback and then each
 ///    sourcing context. Readers union results across these chains.
 ///
-/// Within alternatives, the walk stops goto and the supplier report at the
-/// same layer: the first that is certainly in front of the use and covers the
-/// name definitely
+/// Within alternatives, the walk stops goto, the supplier report and the
+/// value reader ([`UseLookup::walk_values()`]) at the same layer: the first
+/// that is certainly in front of the use and covers the name definitely
 /// ([`StopRule::Coverage`](crate::lookup_walk::StopRule::Coverage)). A
 /// possible attach and an attach gap never stop lookup.
-#[derive(Clone, Copy)]
-pub(crate) struct UseLookup<'db> {
+pub struct UseLookup<'db> {
     db: &'db dyn Db,
     file: File,
     index: &'db SemanticIndex,
     scope: ScopeId,
     use_id: UseId,
     name: Name<'db>,
+    top_level: OnceCell<Option<&'db Bindings>>,
 }
 
 /// A source of the [`UseLookup::environment()`] chain.
@@ -50,15 +52,10 @@ pub(crate) enum EnvironmentSource<'db> {
 }
 
 impl File {
-    /// Prepare name lookup at the use `use_id` of `scope`. Cross-file queries
-    /// are read only when [`UseLookup::environment()`] or
-    /// [`UseLookup::alternatives()`] is called.
-    pub(crate) fn use_lookup<'db>(
-        self,
-        db: &'db dyn Db,
-        scope: ScopeId,
-        use_id: UseId,
-    ) -> UseLookup<'db> {
+    /// Prepare name lookup at the use `use_id` of `scope`. Preparing reads
+    /// only this file's semantic index, and a lookup that a non-file scope
+    /// binds on every path reads no other file.
+    pub fn use_lookup<'db>(self, db: &'db dyn Db, scope: ScopeId, use_id: UseId) -> UseLookup<'db> {
         let index = self.semantic_index(db);
         let symbol = index.uses(scope)[use_id].symbol();
         let name = Name::new(db, index.symbols(scope).symbol(symbol).name());
@@ -69,6 +66,7 @@ impl File {
             scope,
             use_id,
             name,
+            top_level: OnceCell::new(),
         }
     }
 }
@@ -82,7 +80,7 @@ impl<'db> UseLookup<'db> {
         self.file
     }
 
-    pub(crate) fn name(&self) -> Name<'db> {
+    pub fn name(&self) -> Name<'db> {
         self.name
     }
 
@@ -107,10 +105,12 @@ impl<'db> UseLookup<'db> {
     /// top level, even if a later sibling stops [`Self::environment()`]
     /// before this file is reached.
     pub(crate) fn top_level(&self) -> Option<&'db Bindings> {
-        self.index
-            .reaching_bindings(self.scope, self.use_id)
-            .find(|(scope, _)| is_file_scope(*scope))
-            .map(|(_, bindings)| bindings)
+        *self.top_level.get_or_init(|| {
+            self.index
+                .reaching_bindings(self.scope, self.use_id)
+                .find(|(scope, _)| is_file_scope(*scope))
+                .map(|(_, bindings)| bindings)
+        })
     }
 
     /// Loader environments in child-to-parent lookup order, with files in
@@ -157,8 +157,14 @@ impl<'db> UseLookup<'db> {
         self.file.sourcing_context_files(self.db)
     }
 
+    /// Whether the use runs as its file's top level runs, rather than when a
+    /// function or other lazy scope is called later.
+    pub(crate) fn is_eager(&self) -> bool {
+        self.index.scope_is_eager(self.scope)
+    }
+
     fn collation_view(&self) -> CollationView {
-        if self.index.scope_is_eager(self.scope) {
+        if self.is_eager() {
             CollationView::Eager
         } else {
             CollationView::Deferred

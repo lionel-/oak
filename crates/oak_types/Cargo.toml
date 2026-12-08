@@ -1,0 +1,40 @@
+[package]
+name = "oak_types"
+version = "0.1.0"
+description = """
+Lazy type inference over the semantic index of `oak_db`.
+"""
+
+authors.workspace = true
+edition = "2021"
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+testing = ["oak_db/testing"]
+
+[lints]
+workspace = true
+
+[dependencies]
+aether_syntax.workspace = true
+biome_rowan.workspace = true
+indexmap.workspace = true
+oak_core.workspace = true
+oak_db.workspace = true
+oak_semantic.workspace = true
+rustc-hash.workspace = true
+salsa.workspace = true
+
+[dev-dependencies]
+aether_path.workspace = true
+insta.workspace = true
+oak_db = { workspace = true, features = ["testing"] }
+oak_package_metadata.workspace = true
+oak_scan.workspace = true
+oak_tidy.workspace = true
+oak_types = { workspace = true, features = ["testing"] }
+stdext.workspace = true
+syn = { workspace = true, features = ["visit"] }
+tempfile.workspace = true
+url.workspace = true

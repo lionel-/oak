@@ -2,10 +2,14 @@ use std::borrow::Cow;
 
 use aether_path::FilePath;
 use aether_syntax::RSyntaxNode;
+#[cfg(feature = "testing")]
+use biome_rowan::TextRange;
 use camino::Utf8Path;
 use camino::Utf8PathBuf;
 use oak_semantic::semantic_index::SemanticDiagnostic;
 use oak_semantic::semantic_index::SemanticIndex;
+#[cfg(feature = "testing")]
+use oak_semantic::value::Value;
 
 use crate::db::notebook_by_cell;
 use crate::db::root_by_file;
@@ -561,6 +565,16 @@ fn semantic_index_fallback(db: &dyn SourceDb, file: File) -> SemanticIndex {
     let parsed = file.parse(db);
     oak_semantic::build_index(&parsed.tree(), oak_semantic::NoopImportsResolver)
         .recovered_from_source_cycle()
+}
+
+#[cfg(feature = "testing")]
+impl File {
+    /// Identifier ranges and values read by the scan's static evaluator.
+    /// Used to check that inferred types contain the scan's known values.
+    /// See [`SemanticIndex::static_reads()`].
+    pub fn static_reads(self, db: &dyn Db) -> Vec<(TextRange, Value)> {
+        self.semantic_index(db).static_reads().to_vec()
+    }
 }
 
 /// Test-only recorder for the deepest `build_semantic_index` nesting.

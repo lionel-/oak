@@ -245,9 +245,11 @@ impl File {
             .collect()
     }
 
-    /// Read certainty for one name without depending on other exports.
+    /// Whether this file's top level definitely binds `name` once it has
+    /// run to the end. Reads certainty for one name without depending on
+    /// other exports.
     #[salsa::tracked(returns(copy))]
-    pub(crate) fn export_is_bound(self, db: &dyn Db, name: Name<'_>) -> bool {
+    pub fn export_is_bound(self, db: &dyn Db, name: Name<'_>) -> bool {
         self.semantic_index(db).export_is_bound(name.text(db))
     }
 

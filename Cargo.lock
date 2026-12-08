@@ -1748,6 +1748,7 @@ dependencies = [
  "mutatis",
  "oak_core",
  "oak_db",
+ "oak_index_vec",
  "oak_package_metadata",
  "oak_semantic",
  "oak_tidy",
@@ -2015,6 +2016,30 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "walkdir",
+]
+
+[[package]]
+name = "oak_types"
+version = "0.1.0"
+dependencies = [
+ "aether_path",
+ "air_r_syntax",
+ "biome_rowan",
+ "indexmap",
+ "insta",
+ "oak_core",
+ "oak_db",
+ "oak_package_metadata",
+ "oak_scan",
+ "oak_semantic",
+ "oak_tidy",
+ "oak_types",
+ "rustc-hash",
+ "salsa",
+ "stdext",
+ "syn 3.0.10",
+ "tempfile",
+ "url",
 ]
 
 [[package]]

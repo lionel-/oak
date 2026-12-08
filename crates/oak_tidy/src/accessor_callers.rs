@@ -27,13 +27,81 @@ use crate::salsa_inventory::normalize_tokens;
 pub const ACCESSOR_CALLERS_CHECKLIST: &str = "\
 Updating this snapshot means code outside `oak_db` gained or lost a call to a broad accessor such as `File::syntax_tree()`. For each new caller, check whether a narrow `oak_db` query answers its question instead. If none does, ask the human before accepting the snapshot.";
 
-/// Broad accessors are matched by name because `syn` does not resolve types.
-/// Each name must be unique in the workspace to avoid unrelated matches.
-const BROAD_ACCESSORS: [&str; 1] = ["syntax_tree"];
+pub const INDEX_CALLERS_CHECKLIST: &str = "\
+Updating this snapshot means code outside `oak_db` gained or lost a call to a per-scope or per-file view of the semantic index such as `Scope::use_def_map()`. These views serve the type layer in `oak_types`. For each new caller in another crate, check whether a narrow `oak_db` query answers its question instead. If none does, ask the human before accepting the snapshot.";
 
-/// Calls within the owning crate are implementation details, not external
-/// callers subject to review.
-const OWNING_CRATE: &str = "oak_db";
+/// Configuration for an accessor-caller snapshot.
+///
+/// `syn` does not resolve types, so accessor names must be unique among the
+/// scanned crates to avoid matching unrelated methods, or be told apart by
+/// their argument count (see [`Accessor`]).
+struct CallerReport {
+    title: &'static str,
+    accessors: &'static [Accessor],
+    /// Excludes the owning crate's internal calls and dependencies with
+    /// same-named methods. Those dependencies cannot call the accessors
+    /// without creating a crate cycle.
+    skipped_crates: &'static [&'static str],
+}
+
+/// An accessor matched by name. With `method_args`, a method call must also
+/// pass that many arguments, which tells the accessor apart from a
+/// same-named method that the scanned crates call on another type, such as
+/// `Bindings::definitions()` against `Scope::definitions(db)`. Path calls,
+/// function references and calls inside macros are matched by name only.
+struct Accessor {
+    name: &'static str,
+    method_args: Option<usize>,
+}
+
+impl Accessor {
+    const fn named(name: &'static str) -> Self {
+        Self {
+            name,
+            method_args: None,
+        }
+    }
+
+    const fn with_method_args(name: &'static str, method_args: usize) -> Self {
+        Self {
+            name,
+            method_args: Some(method_args),
+        }
+    }
+
+    /// `method_args` is `None` when the call's argument count is unknown.
+    fn matches(&self, name: &str, method_args: Option<usize>) -> bool {
+        self.name == name &&
+            match (self.method_args, method_args) {
+                (Some(expected), Some(actual)) => expected == actual,
+                (None, _) | (_, None) => true,
+            }
+    }
+}
+
+const BROAD_ACCESSORS: CallerReport = CallerReport {
+    title: "broad accessor callers",
+    accessors: &[Accessor::named("syntax_tree")],
+    skipped_crates: &["oak_db"],
+};
+
+// Exclude `oak_semantic` because its same-named methods, such as
+// `SemanticIndex::use_def_map()`, cannot be calls into `oak_db`.
+const INDEX_ACCESSORS: CallerReport = CallerReport {
+    title: "semantic index callers",
+    accessors: &[
+        Accessor::named("child_scopes"),
+        Accessor::with_method_args("definitions", 1),
+        Accessor::named("resolve_definition"),
+        Accessor::named("scope_at"),
+        Accessor::named("scopes"),
+        Accessor::named("symbol_table"),
+        Accessor::named("use_def_map"),
+        Accessor::named("use_lookup"),
+        Accessor::named("use_sites"),
+    ],
+    skipped_crates: &["oak_db", "oak_semantic"],
+};
 
 /// Returns a stable list of calls to broad `oak_db` accessors from the
 /// non-test sources of the crates below `crates_dir`, one
@@ -44,6 +112,19 @@ const OWNING_CRATE: &str = "oak_db";
 /// of whether a narrow query would serve the caller. Tests inspecting trees
 /// do not need that review.
 pub fn accessor_callers(crates_dir: &Path) -> String {
+    render_report(&read_sources(crates_dir), &BROAD_ACCESSORS)
+}
+
+/// Returns a stable list of calls to `oak_db`'s per-scope views of the
+/// semantic index, such as `Scope::use_def_map()`, in the format and with the
+/// test exclusions of [`accessor_callers()`].
+pub fn index_callers(crates_dir: &Path) -> String {
+    render_report(&read_sources(crates_dir), &INDEX_ACCESSORS)
+}
+
+/// The `(path, source_text)` pairs of the Rust sources under each crate's
+/// `src/` directory below `crates_dir`, with paths relative to `crates_dir`.
+fn read_sources(crates_dir: &Path) -> Vec<(String, String)> {
     let mut crate_dirs = match fs::read_dir(crates_dir) {
         Ok(entries) => entries
             .map(|entry| match entry {
@@ -96,24 +177,22 @@ pub fn accessor_callers(crates_dir: &Path) -> String {
         }
     }
 
-    render_from_sources(&files)
+    files
 }
 
 /// Renders the caller list from in-memory `(path, source_text)` pairs, where
 /// each path is relative to the crates directory and so starts with the
-/// crate's directory name. Applies the same exclusions as
-/// `accessor_callers()`.
-fn render_from_sources(files: &[(String, String)]) -> String {
+/// crate's directory name.
+fn render_report(files: &[(String, String)], report: &CallerReport) -> String {
     let mut entries = Vec::new();
 
     for (rel_path, source) in files {
         let path = Path::new(rel_path);
-        if path
+        let crate_name = path
             .components()
             .next()
-            .map(|component| component.as_os_str()) ==
-            Some(OWNING_CRATE.as_ref())
-        {
+            .and_then(|component| component.as_os_str().to_str());
+        if crate_name.is_some_and(|crate_name| report.skipped_crates.contains(&crate_name)) {
             continue;
         }
         if is_test_path(path) {
@@ -125,7 +204,7 @@ fn render_from_sources(files: &[(String, String)]) -> String {
             Err(err) => panic!("failed to parse {rel_path}: {err}"),
         };
 
-        let mut visitor = CallerVisitor::default();
+        let mut visitor = CallerVisitor::new(report.accessors);
         visitor.visit_file(&file);
 
         for (caller, accessor) in visitor.calls {
@@ -136,7 +215,7 @@ fn render_from_sources(files: &[(String, String)]) -> String {
     entries.sort();
     entries.dedup();
 
-    let mut lines = vec!["== broad accessor callers ==".to_string()];
+    let mut lines = vec![format!("== {} ==", report.title)];
     lines.extend(entries);
     lines.join("\n")
 }
@@ -144,15 +223,29 @@ fn render_from_sources(files: &[(String, String)]) -> String {
 /// Collects `(enclosing item path, accessor)` pairs. Paths include inline
 /// modules, impl types, traits and function names. Closures retain the
 /// enclosing path, while named nested functions add their own segment.
-#[derive(Default)]
 struct CallerVisitor {
+    accessors: &'static [Accessor],
     scope: Vec<String>,
     calls: Vec<(String, &'static str)>,
 }
 
 impl CallerVisitor {
-    fn record(&mut self, name: &str) {
-        let Some(accessor) = BROAD_ACCESSORS.iter().find(|accessor| **accessor == name) else {
+    fn new(accessors: &'static [Accessor]) -> Self {
+        Self {
+            accessors,
+            scope: Vec::new(),
+            calls: Vec::new(),
+        }
+    }
+
+    /// `method_args` is the argument count of a method call, `None` for
+    /// other calls and references.
+    fn record(&mut self, name: &str, method_args: Option<usize>) {
+        let Some(accessor) = self
+            .accessors
+            .iter()
+            .find(|accessor| accessor.matches(name, method_args))
+        else {
             return;
         };
         let caller = if self.scope.is_empty() {
@@ -160,7 +253,7 @@ impl CallerVisitor {
         } else {
             self.scope.join("::")
         };
-        self.calls.push((caller, accessor));
+        self.calls.push((caller, accessor.name));
     }
 
     fn in_scope(&mut self, name: String, walk: impl FnOnce(&mut Self)) {
@@ -226,7 +319,7 @@ impl<'ast> Visit<'ast> for CallerVisitor {
     }
 
     fn visit_expr_method_call(&mut self, call: &'ast ExprMethodCall) {
-        self.record(&call.method.to_string());
+        self.record(&call.method.to_string(), Some(call.args.len()));
         visit::visit_expr_method_call(self, call);
     }
 
@@ -237,7 +330,7 @@ impl<'ast> Visit<'ast> for CallerVisitor {
     fn visit_expr_path(&mut self, expr: &'ast ExprPath) {
         if expr.qself.is_some() || expr.path.segments.len() > 1 {
             if let Some(segment) = expr.path.segments.last() {
-                self.record(&segment.ident.to_string());
+                self.record(&segment.ident.to_string(), None);
             }
         }
         visit::visit_expr_path(self, expr);
@@ -247,7 +340,7 @@ impl<'ast> Visit<'ast> for CallerVisitor {
     /// `format!()`, `assert_eq!()` and the like are found by scanning tokens.
     fn visit_macro(&mut self, mac: &'ast Macro) {
         for name in accessor_names_in_tokens(mac.tokens.clone()) {
-            self.record(&name);
+            self.record(&name, None);
         }
         visit::visit_macro(self, mac);
     }

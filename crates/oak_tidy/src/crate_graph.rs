@@ -4,7 +4,8 @@
 //! rejecting `ark`, `harp` and `libr` anywhere in their dependency graphs. It
 //! does not prohibit separate R processes. It also keeps `testing` features
 //! out of release builds and `tree-sitter` out of `oak_lsp`'s direct
-//! dependencies.
+//! dependencies, and the lazy type layer `oak_types` out of the eager layers
+//! `oak_semantic` and `oak_db`.
 
 use std::collections::BTreeSet;
 use std::env;
@@ -37,6 +38,15 @@ fn check_crate_graph() {
         &["legacy_ide"],
         &["oak_lsp"],
         "`legacy_ide` sits below `oak_lsp` and must not depend on it, even for tests.",
+        &mut failures,
+    );
+
+    // Dev-dependencies count too, so tests comparing the scan with the type
+    // layer live in `oak_types`.
+    check_absent(
+        &["oak_semantic", "oak_db"],
+        &["oak_types"],
+        "Eager decisions never read lazy types: `oak_types` sits above the semantic index.",
         &mut failures,
     );
 

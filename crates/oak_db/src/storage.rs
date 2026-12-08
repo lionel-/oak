@@ -45,6 +45,16 @@ impl OakDatabase {
         Self::default()
     }
 
+    /// A database that passes every Salsa event to `callback`, so tests in
+    /// other crates can count query executions.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_event_callback(callback: impl Fn(salsa::Event) + Send + Sync + 'static) -> Self {
+        Self {
+            storage: salsa::Storage::new(Some(Box::new(callback))),
+            ..Self::default()
+        }
+    }
+
     /// Construct a database whose queries read from the supplied reader.
     pub(crate) fn with_file_reader(reader: impl FileReader + 'static) -> Self {
         Self {

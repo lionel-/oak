@@ -55,14 +55,52 @@ impl SourceCallView {
         self.file
     }
 
+    /// The ranks of the `source()` calls, sorted. A rank is a position among
+    /// the load-time calls in the current version of the file, so a rank kept
+    /// across an edit can name a different call.
+    pub fn ranks(&self) -> &[SourceRank] {
+        &self.ranks
+    }
+
+    /// Whether `name` is bound at the view's calls as a lookup walk covers
+    /// it, joined from [`File::source_call_binds()`] at each call: `binds`
+    /// when some definition resolves at some call, `bound` when the name is
+    /// bound on every path to every call.
+    pub(crate) fn binds(&self, db: &dyn Db, name: Name<'_>) -> SourceCallBinds {
+        let mut binds = false;
+        let mut bound = true;
+        for &rank in &self.ranks {
+            count_work!(SourceCallBinding);
+            let at_call = self.file.source_call_binds(db, rank, name);
+            binds |= at_call.binds;
+            bound &= at_call.bound;
+        }
+        SourceCallBinds { binds, bound }
+    }
+
+    /// `name`'s definitions at the view's calls, as [`Self::binding()`]
+    /// joins them, for a reader that asks for a step's candidates.
+    pub(crate) fn definitions<'db>(
+        &self,
+        db: &'db dyn Db,
+        name: Name<'db>,
+    ) -> Vec<Definition<'db>> {
+        count_work!(SourceCallCandidates, self.ranks.len());
+        self.join(db, name).definitions
+    }
+
     /// Joins `name`'s definitions and boundness across the view's calls in
     /// rank order.
     pub(crate) fn binding<'db>(&self, db: &'db dyn Db, name: Name<'db>) -> SourceCallBinding<'db> {
+        count_work!(SourceCallBinding, self.ranks.len());
+        self.join(db, name)
+    }
+
+    fn join<'db>(&self, db: &'db dyn Db, name: Name<'db>) -> SourceCallBinding<'db> {
         let mut definitions: Vec<Definition<'db>> = Vec::new();
         let mut bound_somewhere = false;
         let mut bound_everywhere = true;
         for &rank in &self.ranks {
-            count_work!(SourceCallBinding);
             let Some(at_call) = self.file.binding_at_source_call(db, rank, name) else {
                 bound_everywhere = false;
                 continue;
@@ -136,12 +174,6 @@ impl SourceCallBinding<'_> {
     pub(crate) fn is_bound(&self) -> bool {
         self.boundness != Boundness::Unbound
     }
-
-    /// Whether the name is bound on every path to every call. The layer's
-    /// certainty separately describes whether the calls themselves run.
-    pub(crate) fn is_definite(&self) -> bool {
-        self.boundness == Boundness::Definite
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,14 +187,39 @@ pub(crate) enum Boundness {
     Definite,
 }
 
+/// Whether a name is bound at one `source()` call as a lookup walk covers it,
+/// from [`File::source_call_binds()`], or at several, from
+/// [`SourceCallView::binds()`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, salsa::SalsaValue)]
+pub(crate) struct SourceCallBinds {
+    /// Some definition of the name resolves at a call.
+    pub(crate) binds: bool,
+    /// The name is bound on every path to every call. Read only when
+    /// [`Self::binds`].
+    pub(crate) bound: bool,
+}
+
 /// The bindings of a name at one `source()` call, from
 /// [`File::binding_at_source_call()`].
 #[derive(Debug, PartialEq, Eq, salsa::SalsaValue)]
-pub(crate) struct BindingAtSourceCall<'db> {
+pub struct BindingAtSourceCall<'db> {
     /// See [`SourceCallBinding::definitions`].
     definitions: Vec<Definition<'db>>,
     /// The name is bound on every path to the call.
     definite: bool,
+}
+
+impl<'db> BindingAtSourceCall<'db> {
+    /// The definitions that reach the call, as
+    /// [`SourceCallBinding::definitions`] describes them for one call.
+    pub fn definitions(&self) -> &[Definition<'db>] {
+        &self.definitions
+    }
+
+    /// Whether the name is bound on every path to the call.
+    pub fn is_definite(&self) -> bool {
+        self.definite
+    }
 }
 
 #[salsa::tracked]
@@ -170,6 +227,10 @@ impl<'db> File {
     /// The file-scope bindings of `name` at load-time `source()` call `rank`,
     /// as [`Definition`] entities. Imports resolve through their target's
     /// exports. Returns `None` if no definition reaches the call.
+    ///
+    /// `rank` is a position among the load-time calls in the current version
+    /// of the file, so after an edit that adds or removes a call before it,
+    /// the same key names a different call.
     ///
     /// Isolates callers from the sourcing file's `no_eq` semantic index. After
     /// an edit, this query recomputes when next read, but Salsa backdates an
@@ -181,7 +242,7 @@ impl<'db> File {
     /// re-enter this per-call query. Recursive `source()` dependencies are
     /// handled by [`File::semantic_index()`] and [`File::exports()`].
     #[salsa::tracked(returns(ref))]
-    pub(crate) fn binding_at_source_call(
+    pub fn binding_at_source_call(
         self,
         db: &'db dyn Db,
         rank: SourceRank,
@@ -201,6 +262,41 @@ impl<'db> File {
             definitions,
             definite: !bindings.may_be_unbound(),
         })
+    }
+
+    /// Whether `name` is bound at load-time `source()` call `rank`, as a
+    /// lookup walk covers it: `binds` when some definition resolves there,
+    /// `bound` when the name is bound on every path to the call. Derived from
+    /// [`File::binding_at_source_call()`].
+    ///
+    /// The walk reads this for a sourcing-call step's coverage instead of the
+    /// definitions, so a reader that never asks for a step's candidates, such
+    /// as the value reader, doesn't depend on the sourcing file's definition
+    /// identities. An edit that changes them but not these two answers, as
+    /// `x <- 1` to `if (cond) x <- 1 else x <- 1` in front of the call,
+    /// backdates here.
+    ///
+    /// Not on a cycle path of its own: only the lookup walk reads it, and
+    /// neither semantic index construction nor `exports()` runs the walk. Its
+    /// one read, `binding_at_source_call()`, needs no cycle handler (see
+    /// there).
+    #[salsa::tracked(returns(copy))]
+    pub(crate) fn source_call_binds(
+        self,
+        db: &'db dyn Db,
+        rank: SourceRank,
+        name: Name<'db>,
+    ) -> SourceCallBinds {
+        match self.binding_at_source_call(db, rank, name) {
+            Some(at_call) => SourceCallBinds {
+                binds: !at_call.definitions.is_empty(),
+                bound: at_call.definite,
+            },
+            None => SourceCallBinds {
+                binds: false,
+                bound: false,
+            },
+        }
     }
 
     /// The names with definitions at load-time `source()` calls `ranks`, sorted

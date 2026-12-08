@@ -516,6 +516,7 @@ fn test_sourced_file_unbound_read() {
                         tail_expansions: 9,
                         source_call_views: 4,
                         source_call_bindings: 3,
+                        source_call_candidates: 3,
                         file_layer_bindings: 3,
                         ..LookupCounts::default()
                     },
@@ -531,6 +532,7 @@ fn test_sourced_file_unbound_read() {
                         alternative_chains: 4,
                         tail_expansions: 4,
                         source_call_bindings: 3,
+                        source_call_candidates: 3,
                         file_layer_bindings: 3,
                         ..LookupCounts::default()
                     },
@@ -546,6 +548,7 @@ fn test_sourced_file_unbound_read() {
                         tail_expansions: 9,
                         source_call_views: 4,
                         source_call_bindings: 3,
+                        source_call_candidates: 3,
                         file_layer_bindings: 3,
                         reexport_chains: 4,
                         defining_routes: 2,
@@ -563,6 +566,7 @@ fn test_sourced_file_unbound_read() {
                         alternative_chains: 4,
                         tail_expansions: 4,
                         source_call_bindings: 3,
+                        source_call_candidates: 3,
                         file_layer_bindings: 3,
                         reexport_chains: 4,
                         defining_routes: 2,
@@ -589,6 +593,7 @@ fn test_sourced_file_conditionally_bound_read() {
                         tail_expansions: 9,
                         source_call_views: 4,
                         source_call_bindings: 3,
+                        source_call_candidates: 3,
                         file_layer_bindings: 3,
                         ..LookupCounts::default()
                     },
@@ -604,6 +609,7 @@ fn test_sourced_file_conditionally_bound_read() {
                         alternative_chains: 4,
                         tail_expansions: 4,
                         source_call_bindings: 3,
+                        source_call_candidates: 3,
                         file_layer_bindings: 3,
                         ..LookupCounts::default()
                     },
@@ -619,6 +625,7 @@ fn test_sourced_file_conditionally_bound_read() {
                         tail_expansions: 9,
                         source_call_views: 4,
                         source_call_bindings: 3,
+                        source_call_candidates: 3,
                         file_layer_bindings: 3,
                         reexport_chains: 6,
                         ..LookupCounts::default()
@@ -635,6 +642,7 @@ fn test_sourced_file_conditionally_bound_read() {
                         alternative_chains: 4,
                         tail_expansions: 4,
                         source_call_bindings: 3,
+                        source_call_candidates: 3,
                         file_layer_bindings: 3,
                         reexport_chains: 6,
                         ..LookupCounts::default()
