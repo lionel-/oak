@@ -331,9 +331,10 @@ fn test_stdio_without_r() {
     let edits = rename["changes"][&uri].as_array().unwrap();
     assert_eq!(edits.len(), 2);
     assert!(edits.iter().all(|edit| edit["newText"] == "renamed"));
+    // A user binding has no help, so hover shows its inferred type.
     assert_eq!(
         server.request("textDocument/hover", position.clone()),
-        Value::Null
+        json!({"contents": {"kind": "markdown", "value": "``` r\n1\n```\n"}})
     );
     let call = json!({"textDocument":doc, "position":{"line":7,"character":2}});
     assert_eq!(

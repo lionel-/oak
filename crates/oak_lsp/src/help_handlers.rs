@@ -191,8 +191,9 @@ pub enum HoverFallback {
 /// Answers hover with a page from `documentation`. If the source declines or
 /// returns an error, renders the static signature as an R code block, or,
 /// when static analysis cannot describe the callee, the answer from
-/// `host_fallback`. Returns `None` if no topic is recognized, or if neither
-/// static analysis nor `host_fallback` answers.
+/// `host_fallback`. If no topic is recognized, or neither static analysis
+/// nor `host_fallback` answers, shows the inferred type of the expression at
+/// the cursor, and returns `None` when that type is unknown.
 ///
 /// `host_fallback` is called only when the source declines or returns an
 /// error, static formals are unavailable and the callee's binding isn't
@@ -220,16 +221,30 @@ pub fn handle_hover(
         return Ok(None);
     };
 
-    let Some(StaticHover {
+    let markup = help_hover(state, file, offset, documentation, host_fallback)
+        .or_else(|| type_hover(state, file, offset));
+    Ok(markup.map(|markup| Hover {
+        contents: HoverContents::Markup(markup),
+        range: None,
+    }))
+}
+
+/// The help part of [`handle_hover()`]: a page from `documentation`, or the
+/// static signature or `host_fallback`'s answer when the source declines.
+fn help_hover(
+    state: &WorldState,
+    file: File,
+    offset: TextSize,
+    documentation: impl FnOnce(&HoverRequest) -> anyhow::Result<HoverReply>,
+    host_fallback: impl FnOnce(&FallbackRequest) -> anyhow::Result<Option<HoverFallback>>,
+) -> Option<MarkupContent> {
+    let StaticHover {
         topic,
         range,
         callee,
         parameters,
         documentation: lookup,
-    }) = oak_ide::static_hover(state.db(), file, offset)
-    else {
-        return Ok(None);
-    };
+    } = oak_ide::static_hover(state.db(), file, offset)?;
 
     let request = HoverRequest {
         file,
@@ -243,20 +258,21 @@ pub fn handle_hover(
         HoverReply::Decline
     });
 
-    let markup = match reply {
-        HoverReply::Page(markup) => markup,
-        HoverReply::Decline => {
-            let Some(markup) = declined_hover(parameters, host_fallback, &request) else {
-                return Ok(None);
-            };
-            markup
-        },
-    };
+    match reply {
+        HoverReply::Page(markup) => Some(markup),
+        HoverReply::Decline => declined_hover(parameters, host_fallback, &request),
+    }
+}
 
-    Ok(Some(Hover {
-        contents: HoverContents::Markup(markup),
-        range: None,
-    }))
+/// The inferred type at `offset` as an R code block. Shown only when help
+/// has no answer, so help pages and signatures display as they would without
+/// types.
+fn type_hover(state: &WorldState, file: File, offset: TextSize) -> Option<MarkupContent> {
+    let text = oak_ide::type_hover(state.db(), file, offset)?;
+    Some(MarkupContent {
+        kind: MarkupKind::Markdown,
+        value: md_codeblock("r", &text),
+    })
 }
 
 /// Answers signature help from the callee's static description, which

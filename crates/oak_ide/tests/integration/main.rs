@@ -16,4 +16,5 @@ mod rename;
 mod replacement;
 mod signature_help;
 mod static_hover;
+mod type_hover;
 mod workspace_symbols;

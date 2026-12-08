@@ -367,6 +367,50 @@ async fn test_host_without_overrides_answers_session_requests_without_documentat
     assert_eq!(resolved, item);
 }
 
+/// Hover on a name without help shows its inferred type, and shows nothing
+/// when the type is unknown.
+#[tokio::test]
+async fn test_hover_without_help_shows_the_inferred_type() {
+    let _aux = init_aux_for_test();
+    let mut state = GlobalState::from_parts(
+        TestHandlers,
+        test_client(),
+        WorldState::new(OakDatabase::new()),
+        LspState::new(),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("script.R");
+    state
+        .handle_event_once(did_open(&path, "a <- \"helpers.R\"\na\nb <- g()\nb\n"))
+        .await;
+
+    let hover_params = |line| HoverParams {
+        text_document_position_params: TextDocumentPositionParams {
+            text_document: TextDocumentIdentifier {
+                uri: Uri::from_file_path(&path).unwrap(),
+            },
+            position: Position::new(line, 0),
+        },
+        work_done_progress_params: Default::default(),
+    };
+
+    let hover = answer(&mut state, LspRequest::Hover(hover_params(1))).await;
+    let LspResponse::Hover(Some(hover)) = hover else {
+        panic!("Expected hover, got {hover:?}");
+    };
+    assert_eq!(
+        hover.contents,
+        HoverContents::Markup(MarkupContent {
+            kind: MarkupKind::Markdown,
+            value: String::from("``` r\n\"helpers.R\"\n```\n"),
+        })
+    );
+
+    let hover = answer(&mut state, LspRequest::Hover(hover_params(3))).await;
+    assert!(matches!(hover, LspResponse::Hover(None)));
+}
+
 /// A position past the end of the document, as in a request sent before the
 /// buffer shrank, answers no hover or signature help rather than failing.
 #[tokio::test]
