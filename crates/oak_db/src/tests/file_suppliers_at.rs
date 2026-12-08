@@ -11,9 +11,12 @@ use crate::tests::test_db::TestDb;
 use crate::DbInputs;
 use crate::File;
 use crate::FileRevision;
+use crate::Name;
+use crate::NamespaceVisibility;
 use crate::Package;
 use crate::Root;
 use crate::Supplier;
+use crate::SupplierAlternative;
 use crate::SupplierEvidence;
 use crate::SupplierReport;
 
@@ -666,4 +669,62 @@ fn test_merged_grandparent_binding_keeps_later_supplier() {
         "definitions main.R?",
         "definitions pkga"
     ]);
+}
+
+/// Goto stops at the sourcing file's binding, while the report keeps walking
+/// because `main.R` binds `f` before only one of its two `source()` calls.
+#[test]
+fn test_merged_grandparent_goto_and_report_are_pinned() {
+    let mut db = TestDb::new();
+    let packages = install_library(&mut db, &[(
+        "pkga",
+        "export(f)\n",
+        Some("f <- function() 1\n"),
+    )]);
+    let main = "library(pkga)\nsource(\"mid.R\")\nf <- function() 2\nsource(\"mid.R\")\n";
+    let (_, files) = workspace_scripts(&mut db, &[
+        ("w/main.R", main),
+        ("w/mid.R", "source(\"leaf.R\")\n"),
+        ("w/leaf.R", "f()\n"),
+    ]);
+    let main_f = files[0].resolve_at(&db, TextSize::from(main.find("f <-").unwrap() as u32));
+    let pkga_f = packages[0].resolve(&db, Name::new(&db, "f"), NamespaceVisibility::Exported);
+    assert_eq!(main_f.len(), 1);
+    assert_eq!(pkga_f.len(), 1);
+
+    let offset = TextSize::from(0);
+    assert_eq!(files[2].resolve_at(&db, offset), main_f);
+    assert_eq!(
+        files[2].suppliers_at(&db, offset).unwrap(),
+        SupplierReport {
+            prefix: Vec::new(),
+            alternatives: vec![
+                SupplierAlternative {
+                    sourcing_file: None,
+                    suppliers: Vec::new(),
+                },
+                SupplierAlternative {
+                    sourcing_file: Some(files[1]),
+                    suppliers: vec![
+                        Supplier {
+                            evidence: SupplierEvidence::Definitions {
+                                definitions: main_f,
+                                route: Vec::new(),
+                            },
+                            definite: false,
+                        },
+                        Supplier {
+                            evidence: SupplierEvidence::Definitions {
+                                definitions: pkga_f,
+                                route: vec![packages[0]],
+                            },
+                            definite: true,
+                        },
+                    ],
+                },
+            ],
+            uncertain_eager_attach: false,
+            packages: vec![packages[0]],
+        }
+    );
 }

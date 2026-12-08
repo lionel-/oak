@@ -721,7 +721,7 @@ impl SemanticIndex {
     /// Yields bindings for the use at `(scope, use_id)`, from the local scope
     /// outward while each closer scope may be unbound. Stops after the first
     /// definitely-bound scope, which shadows every outer scope.
-    fn reaching_bindings(
+    pub fn reaching_bindings(
         &self,
         scope: ScopeId,
         use_id: UseId,

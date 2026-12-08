@@ -12,6 +12,10 @@ use crate::FileRevision;
 use crate::Name;
 use crate::Package;
 use crate::PackageFiles;
+use crate::Supplier;
+use crate::SupplierAlternative;
+use crate::SupplierEvidence;
+use crate::SupplierReport;
 
 fn script_workspace(db: &mut TestDb, scripts: &[(&str, &str)]) -> (crate::Root, Vec<File>) {
     let root = workspace_root(db, "ws");
@@ -636,4 +640,44 @@ fn test_forward_source_into_collation_predecessor_does_not_cycle() {
         "Package(shiny)".to_string(),
         "Package(base)".to_string(),
     ]);
+}
+
+/// An autoloaded `R/` file that `app.R` also sources. A lazy use sees the
+/// sibling `R/b.R` in the loader environment and, since `R/a.R` doesn't bind
+/// the name itself, also the sourcing context, where `app.R` binds it before
+/// the `source()` call.
+#[test]
+fn test_sourced_shiny_r_file_sees_sibling_and_sourcing_file() {
+    let mut db = TestDb::new();
+    let (_, files) = script_workspace(&mut db, &[
+        (
+            "ws/app.R",
+            "x <- 1\nsource(\"R/a.R\")\nshinyApp(ui, server)\n",
+        ),
+        ("ws/R/a.R", "f <- function() x\n"),
+        ("ws/R/b.R", "x <- 2\n"),
+    ]);
+    let (app, file, sibling) = (files[0], files[1], files[2]);
+    let app_x = app.resolve_at(&db, TextSize::from(0));
+    let sibling_x = sibling.resolve_at(&db, TextSize::from(0));
+    assert_eq!(app_x.len(), 1);
+    assert_eq!(sibling_x.len(), 1);
+
+    let offset = last_offset(&db, file, "x");
+    assert_eq!(file.resolve_at(&db, offset), vec![sibling_x[0], app_x[0]]);
+    assert_eq!(file.suppliers_at(&db, offset).unwrap(), SupplierReport {
+        prefix: sibling_x,
+        alternatives: vec![SupplierAlternative {
+            sourcing_file: Some(app),
+            suppliers: vec![Supplier {
+                evidence: SupplierEvidence::Definitions {
+                    definitions: app_x,
+                    route: Vec::new(),
+                },
+                definite: true,
+            }],
+        }],
+        uncertain_eager_attach: false,
+        packages: Vec::new(),
+    });
 }

@@ -1,0 +1,158 @@
+use oak_semantic::semantic_index::SemanticIndex;
+use oak_semantic::use_def_map::Bindings;
+use oak_semantic::ScopeId;
+use oak_semantic::UseId;
+
+use crate::file_imports::CollationView;
+use crate::file_imports::LookupLayer;
+use crate::Db;
+use crate::File;
+use crate::Name;
+
+/// The sources that can supply the name at one use, in lookup order, for a
+/// consumer that evaluates them and decides where to stop.
+///
+/// Lookup runs through three stages, each built only when the consumer asks
+/// for it.
+///
+/// 1. [`UseLookup::lexical()`] covers non-file scopes, innermost first,
+///    and reads the semantic index only.
+/// 2. [`UseLookup::environment()`] places this file's top-level bindings at
+///    its load position among the loader's other files.
+/// 3. [`UseLookup::alternatives()`] supplies one chain of [`LookupLayer`]s
+///    per context the file runs in, the file's own fallback and then each
+///    sourcing context. The consumer unions results across these chains.
+///
+/// Within alternatives, goto stops on definitions from a certain layer,
+/// except that an [`ImportLayer::File`](crate::ImportLayer::File) layer must
+/// also definitely bind the name. The supplier report requires definite
+/// evidence, which can include exports without definitions, and continues
+/// past lazy data.
+pub(crate) struct UseLookup<'db> {
+    db: &'db dyn Db,
+    file: File,
+    index: &'db SemanticIndex,
+    scope: ScopeId,
+    use_id: UseId,
+    name: Name<'db>,
+}
+
+/// A source of the [`UseLookup::environment()`] chain.
+pub(crate) enum EnvironmentSource<'db> {
+    /// This file's top-level bindings that reach the use.
+    OwnTopLevel(&'db Bindings),
+    /// Another file in the loader environment chain, such as a collation
+    /// sibling, a Shiny `R/` file, a testthat helper or a notebook cell. It is
+    /// read through its end-of-file exports.
+    Sibling(File),
+}
+
+impl File {
+    /// Prepare name lookup at the use `use_id` of `scope`. Cross-file queries
+    /// are read only when [`UseLookup::environment()`] or
+    /// [`UseLookup::alternatives()`] is called.
+    pub(crate) fn use_lookup<'db>(
+        self,
+        db: &'db dyn Db,
+        scope: ScopeId,
+        use_id: UseId,
+    ) -> UseLookup<'db> {
+        let index = self.semantic_index(db);
+        let symbol = index.uses(scope)[use_id].symbol();
+        let name = Name::new(db, index.symbols(scope).symbol(symbol).name());
+        UseLookup {
+            db,
+            file: self,
+            index,
+            scope,
+            use_id,
+            name,
+        }
+    }
+}
+
+impl<'db> UseLookup<'db> {
+    pub(crate) fn file(&self) -> File {
+        self.file
+    }
+
+    pub(crate) fn name(&self) -> Name<'db> {
+        self.name
+    }
+
+    /// The use's own non-file scope, then enclosing non-file scopes that bind the
+    /// name, innermost first, each with the bindings that reach the use. The
+    /// chain ends after a scope that definitely binds the name, since that
+    /// scope shadows every outer one.
+    ///
+    /// The file scope is excluded because its bindings join the loader
+    /// environment at the file's load position ([`Self::environment()`]).
+    pub(crate) fn lexical(&self) -> impl Iterator<Item = (ScopeId, &'db Bindings)> + 'db {
+        self.index
+            .reaching_bindings(self.scope, self.use_id)
+            .take_while(|(scope, _)| !is_file_scope(*scope))
+    }
+
+    /// The file-scope bindings that reach the use, or `None` when a non-file
+    /// scope definitely binds the name or no file-scope snapshot exists.
+    /// The bindings can be empty or may be unbound on some paths.
+    ///
+    /// A definite binding here excludes sourcing contexts, even if a later
+    /// sibling stops [`Self::environment()`] before this file is reached.
+    pub(crate) fn top_level(&self) -> Option<&'db Bindings> {
+        self.index
+            .reaching_bindings(self.scope, self.use_id)
+            .find(|(scope, _)| is_file_scope(*scope))
+            .map(|(_, bindings)| bindings)
+    }
+
+    /// Loader environments in child-to-parent lookup order, with files in
+    /// reverse load order within each environment. This file contributes its
+    /// [`Self::top_level()`] bindings at its load position. A file no loader
+    /// runs contributes only its own bindings.
+    ///
+    /// An eager use excludes later files in its own loader environment.
+    /// Parent environments remain visible because they have already loaded.
+    pub(crate) fn environment(&self) -> impl Iterator<Item = EnvironmentSource<'db>> + 'db {
+        let file = self.file;
+        let top_level = self.top_level();
+        let layers = file.cross_file_layers(self.db, self.collation_view());
+        layers
+            .environments
+            .lookup_files()
+            .filter_map(move |member| {
+                if member == file {
+                    top_level.map(EnvironmentSource::OwnTopLevel)
+                } else {
+                    Some(EnvironmentSource::Sibling(member))
+                }
+            })
+    }
+
+    /// One chain of [`LookupLayer`]s per context, each paired with the
+    /// sourcing file that gives it (`None` for the file's own context).
+    /// A sourcing file can supply multiple chains for distinct calls and
+    /// search-path tails. `own_fallback` includes the file's own fallback
+    /// context, and `sourcing` includes the sourcing contexts.
+    pub(crate) fn alternatives(
+        &self,
+        own_fallback: bool,
+        sourcing: bool,
+    ) -> Vec<(Option<File>, Vec<LookupLayer>)> {
+        let offset = self.index.uses(self.scope)[self.use_id].range().start();
+        self.file
+            .lookup_alternatives_in_scope(self.db, self.scope, offset, own_fallback, sourcing)
+    }
+
+    fn collation_view(&self) -> CollationView {
+        if self.index.scope_is_eager(self.scope) {
+            CollationView::Eager
+        } else {
+            CollationView::Deferred
+        }
+    }
+}
+
+fn is_file_scope(scope: ScopeId) -> bool {
+    scope == ScopeId::from(0)
+}

@@ -4,12 +4,15 @@ use std::rc::Rc;
 use aether_path::FilePath;
 use biome_rowan::TextSize;
 use oak_semantic::semantic_index::DefinitionKind;
+use oak_semantic::use_def_map::Bindings;
 use oak_semantic::DefinitionId;
 use oak_semantic::ScopeId;
 
 use crate::file_imports::CollationView;
 use crate::file_imports::LookupLayer;
 use crate::imports::attached_package_may_bind;
+use crate::use_lookup::EnvironmentSource;
+use crate::use_lookup::UseLookup;
 use crate::Db;
 use crate::Definition;
 use crate::ExportEntry;
@@ -322,7 +325,23 @@ impl<'db> File {
     /// though this lookup isn't.
     pub fn resolve_at(self, db: &'db dyn Db, offset: TextSize) -> Vec<Definition<'db>> {
         let mut lookup = Lookup::default();
-        self.lookup_at(db, offset, &mut lookup);
+        let Some(Prefix::Open {
+            use_lookup,
+            environment_bound,
+            own_bound,
+        }) = self.lookup_prefix_at(db, offset, &mut lookup)
+        else {
+            return lookup.definitions;
+        };
+        let name = use_lookup.name();
+        for (_, layers) in use_lookup.alternatives(!environment_bound, !own_bound) {
+            let visible = layers.into_iter().filter_map(LookupLayer::into_visible);
+            for (layer, certain) in visible {
+                if resolve_visible_layer(db, &layer, certain, name, &mut lookup) {
+                    break;
+                }
+            }
+        }
         lookup.definitions
     }
 
@@ -347,7 +366,7 @@ impl<'db> File {
             packages: Vec::new(),
         };
         let Prefix::Open {
-            name,
+            use_lookup,
             environment_bound,
             own_bound,
         } = prefix
@@ -355,9 +374,8 @@ impl<'db> File {
             return Some(report);
         };
 
-        for (sourcing_file, layers) in
-            self.lookup_alternatives_at(db, offset, !environment_bound, !own_bound)
-        {
+        let name = use_lookup.name();
+        for (sourcing_file, layers) in use_lookup.alternatives(!environment_bound, !own_bound) {
             let suppliers = report_layers(db, layers, name, &mut report);
             report.alternatives.push(SupplierAlternative {
                 sourcing_file,
@@ -365,25 +383,6 @@ impl<'db> File {
             });
         }
         Some(report)
-    }
-
-    fn lookup_at(self, db: &'db dyn Db, offset: TextSize, lookup: &mut Lookup<'db>) {
-        let Some(Prefix::Open {
-            name,
-            environment_bound,
-            own_bound,
-        }) = self.lookup_prefix_at(db, offset, lookup)
-        else {
-            return;
-        };
-        for (_, layers) in self.lookup_alternatives_at(db, offset, !environment_bound, !own_bound) {
-            let visible = layers.into_iter().filter_map(LookupLayer::into_visible);
-            for (layer, certain) in visible {
-                if resolve_visible_layer(db, &layer, certain, name, lookup) {
-                    break;
-                }
-            }
-        }
     }
 
     /// Collect definitions searched before all fallback and sourcing
@@ -395,55 +394,18 @@ impl<'db> File {
         lookup: &mut Lookup<'db>,
     ) -> Option<Prefix<'db>> {
         let index = self.semantic_index(db);
-        let Some((use_scope, use_id, use_site)) = index.use_at(offset) else {
+        let Some((scope, use_id, _)) = index.use_at(offset) else {
             // Cursor on a binding's own name (a def site, not a use): jump to
             // it, like rust-analyzer / ty.
             let (scope, def_id, _) = index.definition_at(offset)?;
             lookup.extend(self.definition(db, scope, def_id));
             return Some(Prefix::Bound);
         };
-        let name = index
-            .symbols(use_scope)
-            .symbol(use_site.symbol())
-            .name()
-            .to_string();
-        let name = Name::new(db, name.as_str());
-
-        // File-scope definitions join the loader's load order. Nested-scope
-        // definitions are lexical and keep precedence over that environment.
-        let file_scope = ScopeId::from(0);
-        let (globals, lexical): (Vec<_>, Vec<_>) = index
-            .reaching_definitions(use_scope, use_id)
-            .partition(|(scope, _)| *scope == file_scope);
-
-        lookup.definitions.extend(
-            lexical
-                .into_iter()
-                .flat_map(|(scope, def_id)| self.resolve_definition(db, scope, def_id)),
-        );
-
-        let own_bound = index.use_is_bound(use_scope, use_id);
-        if own_bound && globals.is_empty() {
-            return Some(Prefix::Bound);
-        }
-        let view = if index.scope_is_eager(use_scope) {
-            CollationView::Eager
-        } else {
-            CollationView::Deferred
-        };
-        let own: Vec<_> = globals
-            .into_iter()
-            .flat_map(|(scope, def_id)| self.resolve_definition(db, scope, def_id))
-            .collect();
-        let environment_bound = resolve_environments(db, self, view, name, &own, own_bound, lookup);
-        if environment_bound && own_bound {
-            return Some(Prefix::Bound);
-        }
-        Some(Prefix::Open {
-            name,
-            environment_bound,
-            own_bound,
-        })
+        Some(lookup_prefix(
+            db,
+            self.use_lookup(db, scope, use_id),
+            lookup,
+        ))
     }
 
     /// Return the definition at `(scope_id, def_id)`, or, for a `source()`
@@ -555,6 +517,71 @@ impl<'db> File {
             }
         }
     }
+}
+
+/// Both [`File::resolve_at()`] and [`File::suppliers_at()`] use this lexical
+/// and loader prefix. Definite loader bindings suppress the own fallback,
+/// while this file's definite top-level bindings suppress sourcing alternatives.
+fn lookup_prefix<'db>(
+    db: &'db dyn Db,
+    use_lookup: UseLookup<'db>,
+    lookup: &mut Lookup<'db>,
+) -> Prefix<'db> {
+    let file = use_lookup.file();
+    for (scope, bindings) in use_lookup.lexical() {
+        lookup
+            .definitions
+            .extend(resolve_bindings(db, file, scope, bindings));
+        if !bindings.may_be_unbound() {
+            return Prefix::Bound;
+        }
+    }
+
+    // Only this file's own definite bindings exclude sourcing contexts. A
+    // later sibling can stop the environment walk before these are visited.
+    let own_bound = use_lookup
+        .top_level()
+        .is_some_and(|bindings| !bindings.may_be_unbound());
+    let name = use_lookup.name();
+    let mut environment_bound = false;
+    for source in use_lookup.environment() {
+        let bound = match source {
+            EnvironmentSource::OwnTopLevel(bindings) => {
+                lookup.extend(resolve_bindings(db, file, ScopeId::from(0), bindings));
+                !bindings.may_be_unbound()
+            },
+            EnvironmentSource::Sibling(member) => {
+                resolve_visible_layer(db, &ImportLayer::File(member), true, name, lookup)
+            },
+        };
+        if bound {
+            environment_bound = true;
+            break;
+        }
+    }
+    if environment_bound && own_bound {
+        return Prefix::Bound;
+    }
+    Prefix::Open {
+        use_lookup,
+        environment_bound,
+        own_bound,
+    }
+}
+
+/// The definitions of `bindings` in `scope`, with `source()` imports
+/// forwarded to the sourced file's definitions.
+fn resolve_bindings<'db>(
+    db: &'db dyn Db,
+    file: File,
+    scope: ScopeId,
+    bindings: &Bindings,
+) -> Vec<Definition<'db>> {
+    bindings
+        .definitions()
+        .iter()
+        .flat_map(|&def_id| file.resolve_definition(db, scope, def_id))
+        .collect()
 }
 
 /// Walk loader environments without resolving the current file recursively.
@@ -693,7 +720,7 @@ enum Prefix<'db> {
     /// The prefix definitely binds the name, so no alternative is walked.
     Bound,
     Open {
-        name: Name<'db>,
+        use_lookup: UseLookup<'db>,
         /// The loader environments definitely bind the name, so the file's own
         /// context isn't walked.
         environment_bound: bool,

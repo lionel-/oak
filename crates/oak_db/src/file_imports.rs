@@ -733,9 +733,13 @@ impl<'a> ImportView<'a> {
     /// containing scope. The scope comes from [`File::cursor_scope()`].
     fn at(db: &dyn Db, file: File, offset: &'a TextSize) -> Self {
         let index = file.semantic_index(db);
-        let cursor_scope = file.cursor_scope(db, *offset);
+        Self::in_scope(index, file.cursor_scope(db, *offset), offset)
+    }
 
-        match index.scope_is_eager(cursor_scope) {
+    /// The view at `offset` in `scope`, for a caller that already knows the
+    /// scope, such as a use site.
+    fn in_scope(index: &SemanticIndex, scope: ScopeId, offset: &'a TextSize) -> Self {
+        match index.scope_is_eager(scope) {
             true => Self {
                 collation: CollationView::Eager,
                 attaches: AttachView::Eager(slice::from_ref(offset)),
@@ -744,7 +748,7 @@ impl<'a> ImportView<'a> {
                 collation: CollationView::Deferred,
                 attaches: AttachView::Lazy {
                     offset: *offset,
-                    scope_id: cursor_scope,
+                    scope_id: scope,
                 },
             },
         }
@@ -959,8 +963,9 @@ impl File {
             .collect()
     }
 
-    /// Keep a local eager attach in the same band as the ordinary local
-    /// attaches. In particular it cannot mask an enclosing namespace import.
+    /// [`File::lookup_alternatives_in_scope()`] for a cursor at `offset`,
+    /// whose scope comes from [`File::cursor_scope()`].
+    #[cfg(test)]
     pub(crate) fn lookup_alternatives_at(
         self,
         db: &dyn Db,
@@ -969,6 +974,36 @@ impl File {
         sourcing: bool,
     ) -> Vec<(Option<File>, Vec<LookupLayer>)> {
         let view = ImportView::at(db, self, &offset);
+        self.lookup_alternatives_in(db, offset, view, loader, sourcing)
+    }
+
+    /// The file's own fallback context when `loader` is set, followed by
+    /// sourcing alternatives when `sourcing` is set. A sourcing file can supply
+    /// multiple chains for distinct calls and search-path tails. `scope`
+    /// selects eager or lazy visibility, and `offset` limits position-dependent
+    /// attaches.
+    pub(crate) fn lookup_alternatives_in_scope(
+        self,
+        db: &dyn Db,
+        scope: ScopeId,
+        offset: TextSize,
+        loader: bool,
+        sourcing: bool,
+    ) -> Vec<(Option<File>, Vec<LookupLayer>)> {
+        let view = ImportView::in_scope(self.semantic_index(db), scope, &offset);
+        self.lookup_alternatives_in(db, offset, view, loader, sourcing)
+    }
+
+    /// Keep a local eager attach in the same band as the ordinary local
+    /// attaches. In particular it cannot mask an enclosing namespace import.
+    fn lookup_alternatives_in(
+        self,
+        db: &dyn Db,
+        offset: TextSize,
+        view: ImportView<'_>,
+        loader: bool,
+        sourcing: bool,
+    ) -> Vec<(Option<File>, Vec<LookupLayer>)> {
         let own = OnceCell::new();
         let own = || own.get_or_init(|| self.own_attaches(db, view.attaches));
         let events = self.eager_lookup_events(db, offset, &view);

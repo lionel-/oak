@@ -46,6 +46,7 @@ mod search;
 mod storage;
 #[cfg(any(test, feature = "fuzz"))]
 mod test_path;
+mod use_lookup;
 mod workspace;
 
 #[cfg(test)]
