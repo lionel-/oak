@@ -146,7 +146,7 @@ impl Gate<'_, '_> {
     fn layer(&mut self, layer: &ImportLayer) {
         let db = self.db;
         match layer {
-            ImportLayer::File(_) | ImportLayer::SourcingFile { .. } => {},
+            ImportLayer::File(_) | ImportLayer::SourcingFile(_) => {},
             ImportLayer::Import(package) => self.package(*package, false),
             ImportLayer::Package(package) => self.package(*package, true),
             ImportLayer::From(importer) => {

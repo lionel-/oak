@@ -245,13 +245,8 @@ impl<'db> VisibleNamesBuilder<'db> {
                 exported.sort_unstable();
                 self.add_file_exports(file, *member, exported);
             },
-            ImportLayer::SourcingFile {
-                file: sourcing,
-                exports_so_far,
-            } => {
-                let mut exported: Vec<&str> = exports_so_far.names().collect();
-                exported.sort_unstable();
-                self.add_file_exports(file, *sourcing, exported);
+            ImportLayer::SourcingFile(view) => {
+                self.add_file_exports(file, view.file(), view.names(db));
             },
             ImportLayer::Import(package) => self.add_package_names(*package, false),
             ImportLayer::Package(package) => self.add_package_names(*package, true),

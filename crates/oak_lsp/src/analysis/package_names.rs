@@ -71,7 +71,7 @@ fn visible_packages(db: &dyn Db, file: File) -> Vec<Package> {
                         .filter_map(|source| importer.dependency(db, source)),
                 );
             },
-            ImportLayer::File(_) | ImportLayer::SourcingFile { .. } => {},
+            ImportLayer::File(_) | ImportLayer::SourcingFile(_) => {},
         }
     }
     packages

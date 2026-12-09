@@ -20,6 +20,7 @@ use crate::directory::files_in_directory_recursive;
 use crate::file_imports::CollationView;
 use crate::file_imports::ImportLayer;
 use crate::file_imports::OwnAttaches;
+use crate::file_imports::SourceCallView;
 use crate::recovery::record;
 use crate::recovery::Recovery;
 use crate::resolver_db::ResolverDb;
@@ -374,7 +375,16 @@ impl<'db> SalsaImportsResolver<'db> {
         // already filtered `attached` for eager/lazy visibility.
         let own = OwnAttaches::from_builder(self.file, attached);
 
-        effect_in_layers(self.db, layers.lookup_order(source_db, &own).iter(), name).copied()
+        // The resolver builds this file's index without inherited sourcing
+        // layers, so this callback is never used.
+        let sourcing_binds = |_: &SourceCallView| false;
+        effect_in_layers(
+            self.db,
+            layers.lookup_order(source_db, &own).iter(),
+            name,
+            sourcing_binds,
+        )
+        .copied()
     }
 
     /// Check base's source bindings for locks even when they have no registry
@@ -491,22 +501,31 @@ pub(crate) fn resolve_effect(
     layers: &[ImportLayer],
     name: &str,
 ) -> Option<&'static FunctionHandlers> {
-    let db = ResolverDb::new(db);
-    effect_in_layers(db, layers.iter(), name)
+    let sourcing_binds = |view: &SourceCallView| view.binding(db, Name::new(db, name)).is_bound();
+    effect_in_layers(ResolverDb::new(db), layers.iter(), name, sourcing_binds)
 }
 
 /// Base is always on R's search path. Fall back to its registry when its
 /// install hasn't been scanned. Once present, its layer decides which
 /// handlers are visible using the same export facts as other packages.
+///
+/// `sourcing_binds` checks bindings at a sourcing layer's calls. The callback
+/// keeps per-call semantic-index reads outside [`ResolverDb`], which restricts
+/// the recursive queries available while building an index.
 fn effect_in_layers(
     db: ResolverDb<'_>,
     layers: impl Iterator<Item = impl Borrow<ImportLayer>>,
     name: &str,
+    sourcing_binds: impl Fn(&SourceCallView) -> bool,
 ) -> Option<&'static FunctionHandlers> {
     let mut fallback = effects::lookup("base", name);
     for layer in layers {
         let layer = layer.borrow();
-        match layer_binding(db, layer, name) {
+        let binding = match layer {
+            ImportLayer::SourcingFile(view) => sourcing_binds(view).then_some(LayerBinding::File),
+            _ => layer_binding(db, layer, name),
+        };
+        match binding {
             Some(LayerBinding::File) => return None,
             Some(LayerBinding::Package { handlers, .. }) => return handlers,
             None => {},
@@ -545,12 +564,9 @@ fn layer_binding<'db>(
             .is_some()
             .then_some(LayerBinding::File),
         // These layers cannot occur while the resolver builds the file's index.
-        // `build_inherited_layers()` creates them only after the index exists.
-        ImportLayer::SourcingFile {
-            file,
-            exports_so_far,
-        } => (exports_so_far.contains(name) && db.exports(*file).get(name).is_some())
-            .then_some(LayerBinding::File),
+        // `build_inherited_layers()` creates them after the index exists.
+        // `effect_in_layers()` handles them through its callback instead.
+        ImportLayer::SourcingFile(_) => None,
         ImportLayer::Import(package) | ImportLayer::Package(package) => {
             if !package_layer_binds(source_db, *package, Name::new(source_db, name)) {
                 return None;

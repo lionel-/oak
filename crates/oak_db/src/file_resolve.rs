@@ -630,18 +630,7 @@ pub(crate) fn resolve_import_layer<'db>(
     // through its own exports chain.
     match layer {
         ImportLayer::File(file) => file.resolve_export(db, name),
-        ImportLayer::SourcingFile {
-            file,
-            exports_so_far,
-        } => {
-            // Checking the snapshot here rather than inside `resolve_export()`
-            // prevents a `semantic_index` read. Since the index is `no_eq` this
-            // would compromise the `File::resolve` firewall.
-            if !exports_so_far.contains(name.text(db).as_str()) {
-                return Vec::new();
-            }
-            file.resolve_export(db, name)
-        },
+        ImportLayer::SourcingFile(view) => view.binding(db, name).definitions,
         // Lazy data has no definition to resolve to, so import and attach
         // layers both resolve exports only.
         ImportLayer::Import(_) | ImportLayer::Package(_) | ImportLayer::From(_) => {
@@ -659,7 +648,7 @@ pub(crate) fn resolve_import_layer<'db>(
 /// environment.
 fn layer_package(db: &dyn Db, layer: &ImportLayer, name: Name) -> Option<Package> {
     match layer {
-        ImportLayer::File(_) | ImportLayer::SourcingFile { .. } => None,
+        ImportLayer::File(_) | ImportLayer::SourcingFile(_) => None,
         ImportLayer::Import(package) | ImportLayer::Package(package) => Some(*package),
         ImportLayer::From(importer) => importer.import_source(db, name.text(db).as_str()),
     }
@@ -703,16 +692,59 @@ fn resolve_visible_layer<'db>(
     name: Name<'db>,
     lookup: &mut Lookup<'db>,
 ) -> bool {
-    let defs = resolve_import_layer(db, layer, name);
-    if defs.is_empty() {
+    let (definitions, stops) = match file_layer_binding(db, layer, name) {
+        Some(binding) => (binding.definitions, certain && binding.definite),
+        None => (resolve_import_layer(db, layer, name), certain),
+    };
+    if definitions.is_empty() {
         return false;
     }
-    lookup.extend(defs);
-    certain &&
-        match layer {
-            ImportLayer::File(file) => file.export_is_bound(db, name),
-            _ => true,
-        }
+    lookup.extend(definitions);
+    stops
+}
+
+/// What a file layer binds a name to, from [`file_layer_binding()`].
+struct FileLayerBinding<'db> {
+    definitions: Vec<Definition<'db>>,
+    /// The name is bound on every path through the file, or to every call of
+    /// a [`SourceCallView`](crate::SourceCallView). The layer's certainty is
+    /// separate.
+    definite: bool,
+}
+
+/// `name`'s definitions and boundness in a file layer: a sibling's
+/// end-of-file exports, or a sourcing file's bindings at its calls. `None` for
+/// package layers.
+///
+/// Callers skip a layer whose definitions are empty, even when the name is
+/// bound there to an import that resolves to nothing. Effect resolution counts
+/// such a name as bound.
+fn file_layer_binding<'db>(
+    db: &'db dyn Db,
+    layer: &ImportLayer,
+    name: Name<'db>,
+) -> Option<FileLayerBinding<'db>> {
+    match layer {
+        ImportLayer::File(file) => {
+            let definitions = file.resolve_export(db, name);
+            // `export_is_bound()` is memoized per name, so it is read only for
+            // a layer callers don't skip.
+            let definite = !definitions.is_empty() && file.export_is_bound(db, name);
+            Some(FileLayerBinding {
+                definitions,
+                definite,
+            })
+        },
+        ImportLayer::SourcingFile(view) => {
+            let binding = view.binding(db, name);
+            let definite = binding.is_definite();
+            Some(FileLayerBinding {
+                definitions: binding.definitions,
+                definite,
+            })
+        },
+        ImportLayer::Import(_) | ImportLayer::Package(_) | ImportLayer::From(_) => None,
+    }
 }
 
 /// Which alternatives remain after [`File::lookup_prefix_at()`].
@@ -781,32 +813,22 @@ fn layer_supplier<'db>(
     layer: &ImportLayer,
     name: Name<'db>,
 ) -> Option<Supplier<'db>> {
-    let file_definitions = |file: File, definite: bool| {
-        let definitions = file.resolve_export(db, name);
-        if definitions.is_empty() {
+    if let Some(binding) = file_layer_binding(db, layer, name) {
+        if binding.definitions.is_empty() {
             return None;
         }
-        Some(Supplier {
+        return Some(Supplier {
             evidence: SupplierEvidence::Definitions {
-                definitions,
+                definitions: binding.definitions,
                 route: Vec::new(),
             },
-            definite,
-        })
-    };
+            definite: binding.definite,
+        });
+    }
 
     match layer {
-        ImportLayer::File(file) => file_definitions(*file, file.export_is_bound(db, name)),
-        ImportLayer::SourcingFile {
-            file,
-            exports_so_far,
-        } => {
-            let text = name.text(db).as_str();
-            if !exports_so_far.contains(text) {
-                return None;
-            }
-            file_definitions(*file, exports_so_far.contains_at_every_source(text))
-        },
+        // Answered by `file_layer_binding()`.
+        ImportLayer::File(_) | ImportLayer::SourcingFile(_) => None,
         ImportLayer::Import(package) => package_supplier(db, *package, name, false),
         ImportLayer::Package(package) => package_supplier(db, *package, name, true),
         ImportLayer::From(importer) => {

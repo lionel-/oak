@@ -222,8 +222,9 @@ fn describe_resolution<'db>(db: &'db dyn Db, layers: &[ImportLayer], name: Name<
 
 fn describe_source(db: &dyn Db, layer: &ImportLayer) -> String {
     match layer {
-        ImportLayer::File(file) | ImportLayer::SourcingFile { file, .. } => {
-            format!("a binding in `{}`", file_name(db, *file))
+        ImportLayer::File(file) => format!("a binding in `{}`", file_name(db, *file)),
+        ImportLayer::SourcingFile(view) => {
+            format!("a binding in `{}`", file_name(db, view.file()))
         },
         ImportLayer::Import(package) | ImportLayer::Package(package) => {
             format!("package `{}`", package.name(db))

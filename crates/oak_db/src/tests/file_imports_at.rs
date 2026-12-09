@@ -105,7 +105,8 @@ fn package_files(layers: &[ImportLayer]) -> Vec<File> {
     layers
         .iter()
         .filter_map(|layer| match layer {
-            ImportLayer::File(file) | ImportLayer::SourcingFile { file, .. } => Some(*file),
+            ImportLayer::File(file) => Some(*file),
+            ImportLayer::SourcingFile(view) => Some(view.file()),
             _ => None,
         })
         .collect()
@@ -123,13 +124,9 @@ fn layer_keys(db: &TestDb, layers: &[ImportLayer]) -> Vec<String> {
 fn layer_key(db: &TestDb, layer: &ImportLayer) -> String {
     match layer {
         ImportLayer::File(file) => format!("File({})", file.path(db)),
-        ImportLayer::SourcingFile {
-            file,
-            exports_so_far,
-        } => {
-            let mut names: Vec<&str> = exports_so_far.names().collect();
-            names.sort();
-            format!("SourcingFile({}, {names:?})", file.path(db))
+        ImportLayer::SourcingFile(view) => {
+            let names = view.names(db);
+            format!("SourcingFile({}, {names:?})", view.file().path(db))
         },
         ImportLayer::Import(package) => format!("Import({})", package.name(db)),
         ImportLayer::Package(package) => format!("Package({})", package.name(db)),

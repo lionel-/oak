@@ -6,7 +6,6 @@ use biome_rowan::TextSize;
 use camino::Utf8Path;
 use oak_package_metadata::namespace::Namespace;
 use oak_semantic::semantic_index::AttachRegion;
-use oak_semantic::semantic_index::ExportsAtSource;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::SemanticCall;
 use oak_semantic::semantic_index::SemanticCallKind;
@@ -31,7 +30,10 @@ use crate::File;
 use crate::Package;
 use crate::SourceDb;
 
+mod source_call_view;
 mod unknown_names;
+
+pub use source_call_view::SourceCallView;
 
 /// A layer in a file's import chain.
 ///
@@ -44,12 +46,10 @@ pub enum ImportLayer {
     /// Names are resolved through `file.exports(db)`.
     File(File),
     /// A file that sources the one being resolved, seen as of its `source()`
-    /// call. The rest of `file` hadn't run by then, so only `exports_so_far`
-    /// counts.
-    SourcingFile {
-        file: File,
-        exports_so_far: ExportsAtSource,
-    },
+    /// calls. Lookup uses the bindings at those calls because later assignments
+    /// have not run yet. The file's end-of-file exports do not determine these
+    /// bindings.
+    SourcingFile(SourceCallView),
     /// The package whose NAMESPACE declares `importFrom(pkg, name)` entries.
     /// [`Package::import_index`] says which entry, if any, binds a given name.
     From(Package),
@@ -1326,14 +1326,13 @@ fn build_inherited_layers(
                         .into_iter()
                         .map(ImportLayer::File),
                 );
-                let snapshot = source_site.semantic_index(db).exports_at_sources(positions);
-                enclosing.push(match snapshot {
-                    Some(exports_so_far) => ImportLayer::SourcingFile {
-                        file: source_site,
-                        exports_so_far,
+                let index = source_site.semantic_index(db);
+                enclosing.push(
+                    match SourceCallView::at_calls(index, source_site, positions) {
+                        Some(view) => ImportLayer::SourcingFile(view),
+                        None => ImportLayer::File(source_site),
                     },
-                    None => ImportLayer::File(source_site),
-                });
+                );
                 AttachView::Eager(positions)
             },
             None => {

@@ -671,8 +671,8 @@ fn test_merged_grandparent_binding_keeps_later_supplier() {
     ]);
 }
 
-/// Goto stops at the sourcing file's binding, while the report keeps walking
-/// because `main.R` binds `f` before only one of its two `source()` calls.
+/// `main.R` binds `f` before only one of its two `source()` calls, so
+/// go-to-definition and supplier reporting also include the package binding.
 #[test]
 fn test_merged_grandparent_goto_and_report_are_pinned() {
     let mut db = TestDb::new();
@@ -693,7 +693,7 @@ fn test_merged_grandparent_goto_and_report_are_pinned() {
     assert_eq!(pkga_f.len(), 1);
 
     let offset = TextSize::from(0);
-    assert_eq!(files[2].resolve_at(&db, offset), main_f);
+    assert_eq!(files[2].resolve_at(&db, offset), vec![main_f[0], pkga_f[0]]);
     assert_eq!(
         files[2].suppliers_at(&db, offset).unwrap(),
         SupplierReport {
@@ -727,4 +727,35 @@ fn test_merged_grandparent_goto_and_report_are_pinned() {
             packages: vec![packages[0]],
         }
     );
+}
+
+/// When the binding before `source()` is conditional, go-to-definition and
+/// supplier reporting also include the attached package in the same alternative.
+#[test]
+fn test_conditional_binding_before_the_only_call_keeps_the_later_supplier() {
+    let mut db = TestDb::new();
+    let packages = install_library(&mut db, &[(
+        "pkga",
+        "export(f)\n",
+        Some("f <- function() 1\n"),
+    )]);
+    let main = "library(pkga)\nif (cond) f <- function() 2\nsource(\"leaf.R\")\n";
+    let (_, files) = workspace_scripts(&mut db, &[("w/main.R", main), ("w/leaf.R", "f()\n")]);
+    let Some(f_offset) = main.find("f <-") else {
+        panic!("`main.R` binds `f`");
+    };
+    let main_f = files[0].resolve_at(&db, TextSize::from(f_offset as u32));
+    let pkga_f = packages[0].resolve(&db, Name::new(&db, "f"), NamespaceVisibility::Exported);
+    assert_eq!(main_f.len(), 1);
+    assert_eq!(pkga_f.len(), 1);
+
+    let offset = TextSize::from(0);
+    assert_eq!(files[1].resolve_at(&db, offset), vec![main_f[0], pkga_f[0]]);
+    let Some(report) = files[1].suppliers_at(&db, offset) else {
+        panic!("`f` is a name");
+    };
+    assert_eq!(sourcing_alternative(&db, &report, files[0]), vec![
+        "definitions main.R?",
+        "definitions pkga"
+    ]);
 }

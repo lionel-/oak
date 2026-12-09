@@ -24,7 +24,8 @@ use crate::Name;
 ///    sourcing context. The consumer unions results across these chains.
 ///
 /// Within alternatives, goto stops on definitions from a certain layer,
-/// except that an [`ImportLayer::File`](crate::ImportLayer::File) layer must
+/// except that an [`ImportLayer::File`](crate::ImportLayer::File) or
+/// [`ImportLayer::SourcingFile`](crate::ImportLayer::SourcingFile) layer must
 /// also definitely bind the name. The supplier report requires definite
 /// evidence, which can include exports without definitions, and continues
 /// past lazy data.

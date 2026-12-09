@@ -488,8 +488,9 @@ impl World {
                 ImportLayer::From(package) => format!("From({})", package.name(&self.db)),
                 ImportLayer::Import(package) => format!("Import({})", package.name(&self.db)),
                 ImportLayer::Package(package) => format!("Package({})", package.name(&self.db)),
-                ImportLayer::File(file) | ImportLayer::SourcingFile { file, .. } => {
-                    format!("File({})", path_name(file.path(&self.db)))
+                ImportLayer::File(file) => format!("File({})", path_name(file.path(&self.db))),
+                ImportLayer::SourcingFile(view) => {
+                    format!("File({})", path_name(view.file().path(&self.db)))
                 },
             })
             .collect()

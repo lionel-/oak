@@ -195,8 +195,15 @@ fn test_package_file_emits_namespace_and_collation_layers() {
             ImportLayer::Package(p) => {
                 shape.push(format!("Package({})", p.name(&db)));
             },
-            ImportLayer::File(file) | ImportLayer::SourcingFile { file, .. } => {
+            ImportLayer::File(file) => {
                 let url = file.path(&db).to_url();
+                shape.push(format!(
+                    "File({})",
+                    url.path().rsplit('/').next().unwrap_or("?")
+                ));
+            },
+            ImportLayer::SourcingFile(view) => {
+                let url = view.file().path(&db).to_url();
                 shape.push(format!(
                     "File({})",
                     url.path().rsplit('/').next().unwrap_or("?")
@@ -331,8 +338,12 @@ pub(super) fn shape(db: &TestDb, layers: &[ImportLayer]) -> Vec<String> {
             },
             ImportLayer::Import(p) => format!("Import({})", p.name(db)),
             ImportLayer::Package(p) => format!("Package({})", p.name(db)),
-            ImportLayer::File(file) | ImportLayer::SourcingFile { file, .. } => {
+            ImportLayer::File(file) => {
                 let url = file.path(db).to_url();
+                format!("File({})", url.path().rsplit('/').next().unwrap_or("?"))
+            },
+            ImportLayer::SourcingFile(view) => {
+                let url = view.file().path(db).to_url();
                 format!("File({})", url.path().rsplit('/').next().unwrap_or("?"))
             },
         })
@@ -875,7 +886,7 @@ fn test_cross_file_layers_never_carries_inherited_layers() {
     assert!(helpers
         .imports_at(&db, offset)
         .iter()
-        .any(|layer| { matches!(layer, ImportLayer::SourcingFile { file, .. } if *file == main) }));
+        .any(|layer| { matches!(layer, ImportLayer::SourcingFile(view) if view.file() == main) }));
 
     // The scan side has `File` layers but never a `SourcingFile`, either view.
     for view in [CollationView::Eager, CollationView::Deferred] {
@@ -887,7 +898,7 @@ fn test_cross_file_layers_never_carries_inherited_layers() {
         assert!(!scan_side
             .lookup_order(&db, &OwnAttaches::from_builder(helpers, &[]))
             .into_iter()
-            .any(|layer| matches!(layer, ImportLayer::SourcingFile { .. })));
+            .any(|layer| matches!(layer, ImportLayer::SourcingFile(_))));
     }
 }
 

@@ -33,6 +33,8 @@ mod package_roxygen;
 mod recovery;
 mod resolver;
 mod sidecar_fact;
+mod source_call_caching;
+mod source_call_view;
 mod source_firewall;
 pub(crate) mod test_db;
 mod tidy;

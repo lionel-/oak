@@ -75,6 +75,7 @@ pub use file_exports::ExportedSymbol;
 pub use file_exports::ExportedSymbolKind;
 pub use file_exports::FileExports;
 pub use file_imports::ImportLayer;
+pub use file_imports::SourceCallView;
 pub use file_outline::OutlineSymbol;
 pub use file_outline::OutlineSymbolKind;
 pub use file_resolve::Supplier;
