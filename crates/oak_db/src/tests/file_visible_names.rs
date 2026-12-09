@@ -331,6 +331,157 @@ fn test_sourcing_files_bindings_at_the_call_take_their_merged_kind() {
 }
 
 #[test]
+fn test_sourcing_files_replacement_at_the_call_lists_the_replaced_binding() {
+    // The replacement reaching the call stands for the function it modifies,
+    // which gives the listed binding its kind and formals.
+    let mut db = TestDb::new();
+    let root = workspace_root(&db, "w");
+    let main = make_file(
+        &db,
+        "w/main.R",
+        "f <- function(a) a\nenvironment(f) <- e\nsource(\"helpers.R\")\n",
+    );
+    let (text, offset) = cursor("|\n");
+    let helpers = make_file(&db, "w/helpers.R", &text);
+    root.set_scripts(&mut db).to(vec![main, helpers]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+
+    let names = helpers.visible_names_at(&db, offset);
+    assert_eq!(binding_kinds(&db, &names, "f"), vec![BindingKind::Function]);
+    assert_eq!(first_formals(&db, &names, "f"), vec!["a"]);
+    let entry = names
+        .entries
+        .iter()
+        .find(|entry| entry.name.text(&db) == "f")
+        .unwrap();
+    let VisibleBinding::Definition { definition, .. } = entry.bindings[0] else {
+        panic!("Expected a definition");
+    };
+    assert_eq!(definition.file(&db), main);
+    assert_eq!(
+        definition.name_range(&db),
+        Some(TextRange::new(TextSize::from(0), TextSize::from(1)))
+    );
+}
+
+#[test]
+fn test_sourcing_files_replacement_at_the_call_lists_the_latest_origin_first() {
+    // The write modifies either function. The later one, from the `else`
+    // arm, comes first, as for competing plain bindings.
+    let mut db = TestDb::new();
+    let root = workspace_root(&db, "w");
+    let main = make_file(
+        &db,
+        "w/main.R",
+        "if (flag) f <- function(a) a else f <- function(b) b\nenvironment(f) <- e\nsource(\"helpers.R\")\n",
+    );
+    let (text, offset) = cursor("|\n");
+    let helpers = make_file(&db, "w/helpers.R", &text);
+    root.set_scripts(&mut db).to(vec![main, helpers]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+
+    let names = helpers.visible_names_at(&db, offset);
+    assert_eq!(first_formals(&db, &names, "f"), vec!["b", "a"]);
+    assert_eq!(binding_kinds(&db, &names, "f"), vec![
+        BindingKind::Function,
+        BindingKind::Function
+    ]);
+}
+
+#[test]
+fn test_sourcing_files_replacement_without_origin_is_not_listed() {
+    let mut db = TestDb::new();
+    let root = workspace_root(&db, "w");
+    let main = make_file(&db, "w/main.R", "y$a <- 1\nsource(\"helpers.R\")\n");
+    let (text, offset) = cursor("|\n");
+    let helpers = make_file(&db, "w/helpers.R", &text);
+    root.set_scripts(&mut db).to(vec![main, helpers]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+
+    let names = helpers.visible_names_at(&db, offset);
+    assert!(!names
+        .entries
+        .iter()
+        .any(|entry| entry.name.text(&db) == "y"));
+}
+
+#[test]
+fn test_sourcing_files_replacement_of_an_import_lists_the_imported_binding() {
+    // The write's root reads the `source()` import, which forwards to
+    // `donor.R`'s `f`. That definition takes `donor.R`'s kind, as when the
+    // import itself reaches the call.
+    let mut db = TestDb::new();
+    let root = workspace_root(&db, "w");
+    let main = make_file(
+        &db,
+        "w/main.R",
+        "source(\"donor.R\")\nenvironment(f) <- e\nsource(\"helpers.R\")\n",
+    );
+    let donor = make_file(&db, "w/donor.R", "f <- function(a) a\n");
+    let (text, offset) = cursor("|\n");
+    let helpers = make_file(&db, "w/helpers.R", &text);
+    root.set_scripts(&mut db).to(vec![main, donor, helpers]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+
+    let names = helpers.visible_names_at(&db, offset);
+    assert_eq!(first_formals(&db, &names, "f"), vec!["a"]);
+    assert_eq!(binding_kinds(&db, &names, "f"), vec![BindingKind::Function]);
+    let entry = names
+        .entries
+        .iter()
+        .find(|entry| entry.name.text(&db) == "f")
+        .unwrap();
+    let VisibleBinding::Definition { definition, .. } = entry.bindings[0] else {
+        panic!("Expected a definition");
+    };
+    assert_eq!(definition.file(&db), donor);
+}
+
+#[test]
+fn test_sourcing_files_import_reaching_twice_lists_its_latest_position() {
+    // The call may see `a.R`'s `f`, then `b.R`'s, then `a.R`'s again. The
+    // latest possible write is `a.R`'s, so it comes first.
+    let mut db = TestDb::new();
+    let root = workspace_root(&db, "w");
+    let main = make_file(
+        &db,
+        "w/main.R",
+        "source(\"a.R\")\nif (flag) source(\"b.R\")\nif (other) source(\"a.R\")\nsource(\"helpers.R\")\n",
+    );
+    let a = make_file(&db, "w/a.R", "f <- function(a) a\n");
+    let b = make_file(&db, "w/b.R", "f <- function(b) b\n");
+    let (text, offset) = cursor("|\n");
+    let helpers = make_file(&db, "w/helpers.R", &text);
+    root.set_scripts(&mut db).to(vec![main, a, b, helpers]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+
+    let names = helpers.visible_names_at(&db, offset);
+    assert_eq!(first_formals(&db, &names, "f"), vec!["a", "b"]);
+}
+
+#[test]
+fn test_sourcing_files_replacement_reaching_an_import_twice_lists_its_latest_position() {
+    // The write's root may read `a.R`'s `f`, then `b.R`'s, then `a.R`'s
+    // again. The latest possible write is `a.R`'s, so it comes first.
+    let mut db = TestDb::new();
+    let root = workspace_root(&db, "w");
+    let main = make_file(
+        &db,
+        "w/main.R",
+        "source(\"a.R\")\nif (flag) source(\"b.R\")\nif (other) source(\"a.R\")\nenvironment(f) <- e\nsource(\"helpers.R\")\n",
+    );
+    let a = make_file(&db, "w/a.R", "f <- function(a) a\n");
+    let b = make_file(&db, "w/b.R", "f <- function(b) b\n");
+    let (text, offset) = cursor("|\n");
+    let helpers = make_file(&db, "w/helpers.R", &text);
+    root.set_scripts(&mut db).to(vec![main, a, b, helpers]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+
+    let names = helpers.visible_names_at(&db, offset);
+    assert_eq!(first_formals(&db, &names, "f"), vec!["a", "b"]);
+}
+
+#[test]
 fn test_sourcing_files_bindings_list_the_latest_call_first() {
     // The first and last calls see `donor.R`'s `f`, the middle one sees
     // `main.R`'s. The last call's binding comes first, so completion offers
@@ -942,4 +1093,63 @@ fn test_import_from_unknown_package_blocks_later_exports() {
     assert_eq!(export_blocked(&db, &names, &["filter", "other"]), vec![
         true, false
     ]);
+}
+
+#[test]
+fn test_sourced_replacement_lists_the_replaced_binding() {
+    let mut db = TestDb::new();
+    let root = workspace_root(&db, "w");
+    let helpers = make_file(
+        &db,
+        "w/helpers.R",
+        "foo <- function(a, b) a + b\nenvironment(foo) <- e\n",
+    );
+    let (text, after) = cursor("source(\"helpers.R\")\n|");
+    let script = make_file(&db, "w/script.R", &text);
+    root.set_scripts(&mut db).to(vec![helpers, script]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+
+    let names = script.visible_names_at(&db, after);
+    assert_eq!(first_formals(&db, &names, "foo"), vec!["a"]);
+    let entry = names
+        .entries
+        .iter()
+        .find(|entry| entry.name.text(&db) == "foo")
+        .unwrap();
+    let VisibleBinding::Definition { definition, .. } = entry.bindings[0] else {
+        panic!("Expected a definition");
+    };
+    assert_eq!(definition.file(&db), helpers);
+    assert_eq!(
+        definition.name_range(&db),
+        Some(TextRange::new(TextSize::from(0), TextSize::from(3)))
+    );
+}
+
+#[test]
+fn test_local_replacement_lists_the_replaced_binding() {
+    let db = TestDb::new();
+    let (text, after) = cursor("foo <- function(a) 1\nfoo$x <- 2\n|");
+    let file = make_file(&db, "a.R", &text);
+
+    let names = file.visible_names_at(&db, after);
+    assert_eq!(definition_names(&db, &names), vec!["foo"]);
+    assert_eq!(first_formals(&db, &names, "foo"), vec!["a"]);
+}
+
+#[test]
+fn test_sibling_replacement_lists_the_replaced_binding() {
+    let mut db = TestDb::new();
+    let (text, top_level) = cursor("|\n");
+    let (package, files) = make_package(&mut db, "pkg", Namespace::default(), &[
+        ("ws/pkg/R/a.R", "foo <- function(a) 1\n"),
+        ("ws/pkg/R/b.R", "foo$x <- 2\n"),
+        ("ws/pkg/R/c.R", &text),
+    ]);
+    let root = workspace_root(&db, "ws/pkg");
+    root.set_packages(&mut db).to(vec![package]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+
+    let names = files[2].visible_names_at(&db, top_level);
+    assert_eq!(first_formals(&db, &names, "foo"), vec!["a"]);
 }

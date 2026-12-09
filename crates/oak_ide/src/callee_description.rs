@@ -67,6 +67,9 @@ pub struct CalleeDescription<'db> {
 /// - A definition isn't a function definition. This includes `.Primitive()`
 ///   stubs, aliases such as `f <- g`, and wrapped functions such as
 ///   `f <- memoise(g)`.
+/// - A replacement write reaches the call. Oak does not infer formals
+///   through replacement writes, since writes such as `formals(f) <- v`
+///   can change them.
 /// - Several definitions reach the call and their formals differ, including
 ///   their defaults' source text. Choosing one could show the wrong formals.
 ///

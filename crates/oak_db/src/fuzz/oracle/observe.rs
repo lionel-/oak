@@ -67,6 +67,7 @@ pub(crate) struct Resolved {
 pub(crate) enum KindTag {
     Assignment,
     SuperAssignment,
+    Replacement,
     Parameter,
     ForVariable,
     Import,
@@ -143,6 +144,7 @@ fn project(kind: &DefinitionKind) -> (KindTag, TextRange, Option<Forward>) {
     match kind {
         DefinitionKind::Assignment(ptr) => (KindTag::Assignment, node_range(ptr), None),
         DefinitionKind::SuperAssignment(ptr) => (KindTag::SuperAssignment, node_range(ptr), None),
+        DefinitionKind::Replacement { node, .. } => (KindTag::Replacement, node_range(node), None),
         DefinitionKind::Parameter(ptr) => (KindTag::Parameter, node_range(ptr), None),
         DefinitionKind::ForVariable(ptr) => (KindTag::ForVariable, node_range(ptr), None),
         DefinitionKind::Import { call, file, name } => {

@@ -151,6 +151,16 @@ fn test_topic_of_local_function() {
 }
 
 #[test]
+fn test_replacement_reaching_the_call_hides_parameters() {
+    // Oak does not infer parameters across any replacement write, since a
+    // write such as `formals(f) <- v` can change them.
+    let help =
+        signature_help_at_cursor("f <- function(a, b) NULL\nenvironment(f) <- e\nf(<|>)").unwrap();
+    assert_eq!(help.call.callee, "f");
+    assert_eq!(help.parameters, None);
+}
+
+#[test]
 fn test_undescribed_callee_has_topic_without_parameters() {
     let help = signature_help_at_cursor("g(<|>)").unwrap();
     assert_eq!(help.parameters, None);

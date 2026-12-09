@@ -1,10 +1,12 @@
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::ScopeId;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
+use crate::trace_replacements;
 use crate::BindingKind;
 use crate::Db;
 use crate::Definition;
@@ -197,6 +199,11 @@ impl<'db> VisibleNamesBuilder<'db> {
         let mut names: Vec<ScopeName<'_, 'db>> = Vec::new();
         let mut positions: FxHashMap<&str, usize> = FxHashMap::default();
         for (def_id, def) in index.scope_bindings(scope_id) {
+            // List the binding at its non-replacement definitions in this or
+            // an enclosing scope, rather than at each replacement write.
+            if matches!(def.kind(), DefinitionKind::Replacement { .. }) {
+                continue;
+            }
             let Some(has_run) = bindings.has_run(def.range()) else {
                 continue;
             };
@@ -209,7 +216,11 @@ impl<'db> VisibleNamesBuilder<'db> {
                 });
                 names.len() - 1
             });
-            for definition in file.resolve_definition(self.db, scope_id, def_id) {
+            // A `source()` import may resolve to a replacement write rather
+            // than the definition it modifies.
+            let definitions =
+                trace_replacements(self.db, file.resolve_definition(self.db, scope_id, def_id));
+            for definition in definitions.origins {
                 let binding = self.definition_binding(file, definition);
                 let entry = &mut names[position];
                 if has_run {
@@ -277,12 +288,12 @@ impl<'db> VisibleNamesBuilder<'db> {
     fn add_file_exports(&mut self, file: File, member: File, names: Vec<&str>) {
         let db = self.db;
         for name in names {
-            // `resolve_export()` normally puts the binding R uses last.
-            for definition in member
-                .resolve_export(db, Name::new(db, name))
-                .into_iter()
-                .rev()
-            {
+            // `resolve_export()` normally lists the runtime winner last.
+            // Follow replacements to their bindings, then reverse for lookup
+            // priority so the runtime winner is offered first.
+            let definitions =
+                trace_replacements(db, member.resolve_export(db, Name::new(db, name))).origins;
+            for definition in definitions.into_iter().rev() {
                 self.push(name, self.definition_binding(file, definition));
             }
         }

@@ -50,6 +50,7 @@ use super::frame_writes;
 use super::insert_call_writes;
 use super::is_assignment;
 use super::is_super_assignment;
+use super::replacement_root;
 use super::CallHead;
 use super::SemanticIndexBuilder;
 use crate::effects::AssignBinding;
@@ -363,14 +364,36 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 };
                 StaticValue::evaluate(&mut ScanBindings { builder: this }, value).into()
             }),
-            // `x$foo <- v` changes the root's value without creating a plain
-            // binding. The target may also contain NSE calls.
+            // Target calls such as `quote()` can hide the root from lookup.
+            // Scan them first so `replacement_root()` has their argument effects.
             None => {
                 self.with_promise_writes(|this| this.scan_expression(&target));
-                self.invalidate_target(Some(&target));
+                self.scan_replacement(bin, &target);
                 FlowValue::unknown()
             },
         }
+    }
+
+    /// Keep the scan's binding tables consistent with the definitions recorded
+    /// by `walk_replacement()`, using [`replacement_root()`] in both passes.
+    /// The value is unknown because R rebinds the root to the replacement
+    /// function's result.
+    ///
+    /// A `<<-` replacement records no definition, and neither does a target
+    /// for which [`replacement_root()`] returns `None`. For these, invalidate
+    /// any root the scan can still name.
+    fn scan_replacement(&mut self, bin: &RBinaryExpression, target: &AnyRExpression) {
+        let root = if is_super_assignment(bin) {
+            None
+        } else {
+            replacement_root(target, &self.scan.call_resolutions)
+        };
+        let Some(root) = root else {
+            self.invalidate_target(Some(target));
+            return;
+        };
+        let range = root.syntax().text_trimmed_range();
+        self.record_binding(root.name_text(), range, |_| FlowValue::unknown());
     }
 
     /// End the value of the binding an assignment target modifies. A target
@@ -1540,8 +1563,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     /// Invalidate `name`'s value without making it definitely bound. Used for
-    /// element writes (`x[1] <- v`) and writes whose frame is not tracked
-    /// separately (`x <<- v`).
+    /// writes whose frame is not tracked separately (`x <<- v`, `x[1] <<- v`)
+    /// and writes the index records no binding for (`"x"[1] <- v`).
     fn invalidate_value(&mut self, name: &str) {
         if self.scan.cursor.dead {
             return;

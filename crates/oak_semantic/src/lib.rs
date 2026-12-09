@@ -20,4 +20,5 @@ pub use resolver::NoopImportsResolver;
 pub use resolver::SourceResolution;
 pub use semantic_index::DefinitionId;
 pub use semantic_index::ScopeId;
+pub use semantic_index::ScopedUseId;
 pub use semantic_index::UseId;

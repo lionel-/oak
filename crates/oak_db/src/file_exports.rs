@@ -7,13 +7,18 @@ use oak_semantic::semantic_index::Definition as SemanticDefinition;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::value::Value;
+use oak_semantic::DefinitionId;
 use oak_semantic::ExportWrites;
+use oak_semantic::ScopeId;
 use rustc_hash::FxHashMap;
 
+use crate::definition::trace_replacements_locally;
 use crate::definition::value_node;
+use crate::definition::OriginOrder;
 use crate::recovery::record;
 use crate::recovery::Recovery;
 use crate::Db;
+use crate::Definition;
 use crate::File;
 use crate::Name;
 
@@ -106,11 +111,16 @@ impl FileExports {
 impl File {
     /// Names this file exports.
     ///
-    /// Reads the same definitions as [`Self::exports_classified()`], without
-    /// classes or ranges. When an edit only shifts name ranges, the result
-    /// compares equal, so Salsa backdates it. Sourcing files are not
-    /// invalidated through this query. This requires [`FileExports`] to remain
-    /// position-independent and its equality to ignore map iteration order.
+    /// Replacement writes are local entries here. [`Self::exports_classified()`]
+    /// instead lists the non-replacement top-level definitions they modify,
+    /// with classes and name ranges. A name with no such definition, as in
+    /// `y$a <- 1` with no other top-level binding of `y`, is exported here but
+    /// has no classified symbol.
+    ///
+    /// When an edit only shifts name ranges, the result compares equal, so
+    /// Salsa backdates it. Sourcing files are not invalidated through this
+    /// query. This requires [`FileExports`] to remain position-independent
+    /// and its equality to ignore map iteration order.
     ///
     /// `cycle_result` (FallbackImmediate) recovers from cyclic `source()`
     /// chains by returning empty exports for every cycle participant.
@@ -119,7 +129,10 @@ impl File {
         let mut entries: FxHashMap<String, ExportedName> = FxHashMap::default();
         let index = self.semantic_index(db);
 
-        for (name, definition) in export_definitions(db, index) {
+        for (name, def_id) in export_definitions(index) {
+            let Some(definition) = export_definition(db, index, def_id) else {
+                continue;
+            };
             let entry = match definition {
                 ExportDefinition::Local(_) => ExportEntry::Local,
                 ExportDefinition::Import { file, name } => ExportEntry::Import {
@@ -161,6 +174,12 @@ impl File {
     /// [`SalsaImportsResolver`] only injects imports for resolvable targets,
     /// so this omission is defensive.
     ///
+    /// Replacement writes are classified at the top-level definitions in this
+    /// file that they modify, from [`trace_replacements_locally()`]. A
+    /// modified definition reached through a `source()` import, or outside
+    /// this file, has no symbol here. A replaced name with no modified
+    /// definition in this file is omitted.
+    ///
     /// The result holds name ranges, so it changes on any edit that moves a
     /// definition. Files that `source()` this one read [`Self::exports()`]
     /// instead, which drops the ranges.
@@ -170,21 +189,58 @@ impl File {
     pub fn exports_classified(self, db: &dyn Db) -> Vec<ExportedSymbol> {
         let index = self.semantic_index(db);
         let root = self.parse(db).syntax();
+        let file_scope = ScopeId::from(0);
+        let definitions = index.definitions(file_scope);
+        // Maps traced origins back to their sites. Built for the first
+        // replacement, since most files have none.
+        let mut site_ids: Option<FxHashMap<Definition<'_>, DefinitionId>> = None;
 
-        export_definitions(db, index)
+        let mut origins: Vec<(DefinitionId, &str)> = Vec::new();
+        for (name, def_id) in export_definitions(index) {
+            if !matches!(
+                definitions[def_id].kind(),
+                DefinitionKind::Replacement { .. }
+            ) {
+                origins.push((def_id, name));
+                continue;
+            }
+            let site_ids = site_ids.get_or_insert_with(|| {
+                definitions
+                    .iter()
+                    .filter_map(|(def_id, _)| {
+                        Some((self.definition(db, file_scope, def_id)?, def_id))
+                    })
+                    .collect()
+            });
+            let replacement = self.definition(db, file_scope, def_id);
+            // The local trace leaves out roots that read another file's
+            // bindings, and `site_ids` leaves out origins outside the file
+            // scope.
+            let traced =
+                trace_replacements_locally(db, replacement, OriginOrder::FirstSeen).origins;
+            origins.extend(
+                traced
+                    .iter()
+                    .filter_map(|origin| Some((*site_ids.get(origin)?, name))),
+            );
+        }
+        origins.sort_unstable_by_key(|(origin, _)| *origin);
+        origins.dedup_by_key(|(origin, _)| *origin);
+
+        origins
             .into_iter()
-            .map(|(name, definition)| {
-                let kind = match definition {
+            .filter_map(|(origin, name)| {
+                let kind = match export_definition(db, index, origin)? {
                     ExportDefinition::Local(definition) => classify(definition, &root),
                     ExportDefinition::Import { file, name } => ExportedSymbolKind::Import {
                         file,
                         name: name.to_string(),
                     },
                 };
-                ExportedSymbol {
+                Some(ExportedSymbol {
                     kind,
                     name: name.to_string(),
-                }
+                })
             })
             .collect()
     }
@@ -237,46 +293,42 @@ enum ExportDefinition<'index> {
     },
 }
 
-/// The definitions behind both [`File::exports()`] and
+/// The live top-level definitions behind both [`File::exports()`] and
 /// [`File::exports_classified()`], with their exported names, in
-/// `DefinitionId` order. An import whose target file is not interned is
-/// dropped.
+/// `DefinitionId` order.
 ///
 /// [`SemanticIndex::exports()`] returns a hash map. `DefinitionId` order
 /// makes the result deterministic and preserves per-name definition order,
 /// including imports recorded at `source()` calls.
-fn export_definitions<'index>(
-    db: &dyn Db,
-    index: &'index SemanticIndex,
-) -> Vec<(&'index str, ExportDefinition<'index>)> {
+fn export_definitions(index: &SemanticIndex) -> Vec<(&str, DefinitionId)> {
     let mut definitions: Vec<_> = index
         .exports()
         .into_iter()
-        .flat_map(|(name, defs)| {
-            defs.into_iter()
-                .map(move |(def_id, def)| (def_id, name, def))
-        })
-        .filter_map(|(def_id, name, def)| {
-            let definition = match def.kind() {
-                DefinitionKind::Import {
-                    file: target_url,
-                    name: target_name,
-                    ..
-                } => ExportDefinition::Import {
-                    file: db.file_by_path(&FilePath::from_url(target_url))?,
-                    name: target_name,
-                },
-                _ => ExportDefinition::Local(def),
-            };
-            Some((def_id, name, definition))
-        })
+        .flat_map(|(name, defs)| defs.into_iter().map(move |(def_id, _)| (name, def_id)))
         .collect();
-    definitions.sort_unstable_by_key(|(def_id, ..)| *def_id);
-
+    definitions.sort_unstable_by_key(|(_, def_id)| *def_id);
     definitions
-        .into_iter()
-        .map(|(_, name, definition)| (name, definition))
-        .collect()
+}
+
+/// Returns `None` for an import whose target file is not interned.
+fn export_definition<'index>(
+    db: &dyn Db,
+    index: &'index SemanticIndex,
+    def_id: DefinitionId,
+) -> Option<ExportDefinition<'index>> {
+    let def = &index.definitions(ScopeId::from(0))[def_id];
+    let definition = match def.kind() {
+        DefinitionKind::Import {
+            file: target_url,
+            name: target_name,
+            ..
+        } => ExportDefinition::Import {
+            file: db.file_by_path(&FilePath::from_url(target_url))?,
+            name: target_name,
+        },
+        _ => ExportDefinition::Local(def),
+    };
+    Some(definition)
 }
 
 /// Classifies a local definition. Imports carry no value to classify.

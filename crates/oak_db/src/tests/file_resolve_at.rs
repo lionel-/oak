@@ -1,5 +1,7 @@
+use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_package_metadata::namespace::Namespace;
+use oak_semantic::semantic_index::DefinitionKind;
 use salsa::Setter;
 use stdext::SortedVec;
 
@@ -7,6 +9,7 @@ use crate::test_path::file_path;
 use crate::tests::test_db::set_library_roots;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
+use crate::trace_replacements;
 use crate::DbInputs;
 use crate::Definition;
 use crate::File;
@@ -428,6 +431,195 @@ fn test_conditional_successor_source_keeps_own_package_binding() {
     let files: Vec<File> = defs.iter().map(|def| def.file(&db)).collect();
     assert_eq!(files, vec![target, own]);
     assert_eq!(own.resolve(&db, Name::new(&db, "x")), defs);
+}
+
+#[test]
+fn test_function_body_sees_a_later_replacement_in_its_file() {
+    let mut db = TestDb::new();
+    let source = "f <- function() x\nx[1] <- \"b\"\n";
+    let file = make_file(&mut db, "a.R", source);
+
+    let offset = TextSize::from(source.find('x').unwrap() as u32);
+    let def = resolve_one(&db, file, offset);
+
+    assert!(matches!(def.kind(&db), DefinitionKind::Replacement { .. }));
+    assert_eq!(
+        def.name_range(&db),
+        Some(TextRange::at(
+            TextSize::from(source.rfind('x').unwrap() as u32),
+            TextSize::from(1)
+        ))
+    );
+}
+
+#[test]
+fn test_package_function_body_sees_a_later_replacement_in_its_file() {
+    let mut db = TestDb::new();
+    let (_root, pkg) = install_workspace_package(&mut db, "pkg");
+
+    let a = make_package_file(&mut db, "workspace/pkg/R/a.R", "x <- \"a\"\n", pkg);
+    let b_source = "f <- function() x\nx[1] <- \"b\"\n";
+    let b = make_package_file(&mut db, "workspace/pkg/R/b.R", b_source, pkg);
+    pkg.set_source_files(&mut db, vec![a, b]);
+
+    // As with `x <- "b"`, lookup in `f()` includes both the write in this
+    // file and the sibling file's binding.
+    let offset = TextSize::from(b_source.find('x').unwrap() as u32);
+    let defs = b.resolve_at(&db, offset);
+    let kinds: Vec<(File, bool)> = defs
+        .iter()
+        .map(|def| {
+            let replacement = matches!(def.kind(&db), DefinitionKind::Replacement { .. });
+            (def.file(&db), replacement)
+        })
+        .collect();
+    assert_eq!(kinds, vec![(b, true), (a, false)]);
+
+    // The write modifies the sibling's binding.
+    let origins = trace_replacements(&db, defs).origins;
+    let files: Vec<File> = origins.iter().map(|def| def.file(&db)).collect();
+    assert_eq!(files, vec![a]);
+}
+
+/// Each definition's file and name start.
+fn sites(db: &TestDb, definitions: &[Definition<'_>]) -> Vec<(File, u32)> {
+    definitions
+        .iter()
+        .map(|def| (def.file(db), u32::from(def.name_range(db).unwrap().start())))
+        .collect()
+}
+
+#[test]
+fn test_trace_replacements_follows_successive_writes() {
+    let mut db = TestDb::new();
+    // "x <- 1\nx$a <- 2\nnames(x)[1] <- \"b\"\nx\n"
+    //  0      7        16    22
+    let source = "x <- 1\nx$a <- 2\nnames(x)[1] <- \"b\"\nx\n";
+    let file = make_file(&mut db, "a.R", source);
+
+    let offset = TextSize::from(source.rfind('x').unwrap() as u32);
+    let trace = trace_replacements(&db, file.resolve_at(&db, offset));
+    assert_eq!(sites(&db, &trace.replacements), vec![(file, 22), (file, 7)]);
+    assert_eq!(sites(&db, &trace.origins), vec![(file, 0)]);
+}
+
+#[test]
+fn test_trace_replacements_ends_at_a_loop_back_edge() {
+    let mut db = TestDb::new();
+    // "x <- 1\nfor (i in 1:2) x[i] <- i\nx\n"
+    //  0                     22
+    let source = "x <- 1\nfor (i in 1:2) x[i] <- i\nx\n";
+    let file = make_file(&mut db, "a.R", source);
+
+    let offset = TextSize::from(source.rfind('x').unwrap() as u32);
+    let trace = trace_replacements(&db, file.resolve_at(&db, offset));
+    assert_eq!(sites(&db, &trace.replacements), vec![(file, 22)]);
+    assert_eq!(sites(&db, &trace.origins), vec![(file, 0)]);
+}
+
+#[test]
+fn test_trace_replacements_through_a_file_sourced_twice() {
+    let mut db = TestDb::new();
+    let files = setup_sourced(&mut db, &[
+        (
+            "w/main.R",
+            "x <- 1\nsource(\"helpers.R\")\nsource(\"helpers.R\")\n",
+        ),
+        ("w/helpers.R", "x$a <- 2\n"),
+    ]);
+    let (main, helpers) = (files[0], files[1]);
+
+    // At the second call, `x` is the first call's write, so the root reads
+    // the write it belongs to.
+    let defs = helpers.resolve_at(&db, TextSize::from(0));
+    assert_eq!(sites(&db, &defs), vec![(main, 0), (helpers, 0)]);
+
+    let trace = trace_replacements(&db, [defs[1]]);
+    assert_eq!(sites(&db, &trace.replacements), vec![(helpers, 0)]);
+    assert_eq!(sites(&db, &trace.origins), vec![(main, 0)]);
+}
+
+#[test]
+fn test_trace_replacements_from_an_on_load_hook() {
+    let mut db = TestDb::new();
+    // "x <- 1\ny <- 2\nrlang::on_load(x$a <- 3)\n"
+    //  0      7      14             29
+    let source = "x <- 1\ny <- 2\nrlang::on_load(x$a <- 3)\n";
+    let file = make_file(&mut db, "a.R", source);
+
+    // The write belongs to the file scope while its root use is in the hook's
+    // scope. The hook runs after the file, so its root reads the file's final
+    // bindings, the write included.
+    let replacements: Vec<_> = file
+        .resolved_uses_of(&db, Name::new(&db, "x"))
+        .into_iter()
+        .filter_map(|resolved| resolved.replacement)
+        .collect();
+    assert_eq!(sites(&db, &replacements), vec![(file, 29)]);
+    let trace = trace_replacements(&db, replacements);
+    assert_eq!(sites(&db, &trace.replacements), vec![(file, 29)]);
+    assert_eq!(sites(&db, &trace.origins), vec![(file, 0)]);
+}
+
+#[test]
+fn test_trace_replacements_from_an_on_exit_hook() {
+    let mut db = TestDb::new();
+    // "f <- function() {\n  y <- 0\n  x <- 1\n  on.exit(x$a <- 2)\n}\n"
+    //  0                  20       29          46
+    let source = "f <- function() {\n  y <- 0\n  x <- 1\n  on.exit(x$a <- 2)\n}\n";
+    let file = make_file(&mut db, "a.R", source);
+
+    let replacements: Vec<_> = file
+        .resolved_uses_of(&db, Name::new(&db, "x"))
+        .into_iter()
+        .filter_map(|resolved| resolved.replacement)
+        .collect();
+    assert_eq!(sites(&db, &replacements), vec![(file, 46)]);
+    let trace = trace_replacements(&db, replacements);
+    assert_eq!(sites(&db, &trace.origins), vec![(file, 29)]);
+}
+
+#[test]
+fn test_replacement_rooted_at_an_on_exit_hook() {
+    let mut db = TestDb::new();
+    // "f <- function() {\n  x <- 1\n  on.exit(x$a <- 2)\n}\n"
+    //  0                  20         37
+    let source = "f <- function() {\n  x <- 1\n  on.exit(x$a <- 2)\n}\n";
+    let file = make_file(&mut db, "a.R", source);
+    let name = Name::new(&db, "x");
+
+    // The root lies in the hook's scope while the write belongs to `f`'s.
+    let root = file.replacement_rooted_at(&db, name, TextRange::new(37.into(), 38.into()));
+    assert_eq!(sites(&db, &Vec::from_iter(root)), vec![(file, 37)]);
+    let binding = file.replacement_rooted_at(&db, name, TextRange::new(20.into(), 21.into()));
+    assert_eq!(binding, None);
+}
+
+#[test]
+fn test_resolved_uses_link_successive_replacements() {
+    let mut db = TestDb::new();
+    // "x <- 1\nx$a <- 2\nx$b <- 3\nx\n"
+    //  0      7        16        25
+    let source = "x <- 1\nx$a <- 2\nx$b <- 3\nx\n";
+    let file = make_file(&mut db, "a.R", source);
+
+    // Each root resolves to the previous write itself, not to `x <- 1`.
+    let resolved: Vec<_> = file
+        .resolved_uses_of(&db, Name::new(&db, "x"))
+        .into_iter()
+        .map(|resolved| {
+            (
+                u32::from(resolved.range.start()),
+                sites(&db, &resolved.definitions),
+                sites(&db, &Vec::from_iter(resolved.replacement)),
+            )
+        })
+        .collect();
+    assert_eq!(resolved, vec![
+        (7, vec![(file, 0)], vec![(file, 7)]),
+        (16, vec![(file, 7)], vec![(file, 16)]),
+        (25, vec![(file, 16)], vec![]),
+    ]);
 }
 
 #[test]

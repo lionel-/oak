@@ -57,6 +57,7 @@ use effects::writer_argument;
 use effects::writes_names;
 use effects::EffectSelection;
 use oak_core::string::decode_string;
+use oak_core::syntax_ext::assignment_target_root;
 use oak_core::syntax_ext::strip_parentheses;
 use oak_core::syntax_ext::RBinaryExpressionExt;
 use oak_core::syntax_ext::RIdentifierExt;
@@ -79,6 +80,7 @@ use crate::effects::lookup;
 use crate::effects::lookup_any;
 use crate::effects::EnclosingWrite;
 use crate::effects::FunctionHandlers;
+use crate::effects::ResolvedArgumentEffect;
 use crate::name_set::NameSet;
 use crate::resolver::ExportWrites;
 use crate::resolver::ImportsResolver;
@@ -88,6 +90,7 @@ use crate::semantic_index::Definition;
 use crate::semantic_index::DefinitionId;
 use crate::semantic_index::EnclosingSnapshotId;
 use crate::semantic_index::EnclosingSnapshotKey;
+use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
 use crate::semantic_index::NamespaceAccess;
 use crate::semantic_index::Scope;
@@ -593,22 +596,12 @@ fn assignment_name(target: &AnyRExpression) -> Option<(String, TextRange)> {
     }
 }
 
-/// Find the binding an assignment target modifies: the name itself for a
-/// plain target, and the root for a complex one, such as `x` in `x$a` or
-/// `names(x)[1]`. R evaluates `names(x) <- v` as
-/// `` x <- `names<-`(x, value = v) ``, so a replacement call modifies the
-/// root of its first argument.
-///
-/// Decode string targets as R does. Return `None` if no root can be found
-/// or if it cannot be decoded. Backtick names with escapes are undecodable
-/// here because `name_text()` strips their delimiters but does not decode
-/// their escapes.
+/// Decode the binding name from [`assignment_target_root()`], including
+/// string targets. Returns `None` if the root is missing, is not a name, or
+/// cannot be decoded. Backtick names with escapes are undecodable here
+/// because `name_text()` strips their delimiters but does not decode escapes.
 fn assignment_root(target: &AnyRExpression) -> Option<String> {
-    match target {
-        AnyRExpression::RSubset(subset) => assignment_root(&subset.function().ok()?),
-        AnyRExpression::RSubset2(subset) => assignment_root(&subset.function().ok()?),
-        AnyRExpression::RExtractExpression(extract) => assignment_root(&extract.left().ok()?),
-        AnyRExpression::RCall(call) => assignment_root(&first_argument(call)?),
+    match assignment_target_root(target)? {
         AnyRExpression::RIdentifier(ident) => {
             let name = ident.name_text();
             (!name.contains('\\')).then_some(name)
@@ -618,6 +611,59 @@ fn assignment_root(target: &AnyRExpression) -> Option<String> {
         },
         _ => None,
     }
+}
+
+/// Return the identifier bound by a replacement write, or `None` if the
+/// index records no binding. For `x$a <- v` and `names(x)[2] <- v`, the root
+/// is `x`. The scan and walk share this rule so their bindings agree. Callers
+/// exclude `<<-` forms, which record no binding.
+///
+/// Consumers resolve preceding bindings through the root's use, so the
+/// walk must record that use while evaluating the target and store it, with
+/// its scope, in the definition. String roots such as `"x"[1] <- v` are
+/// errors in R. Each call on the path to the root must
+/// evaluate its first argument in the current frame, either as an ordinary
+/// argument or through eager `evalq()`. `quote(x)[1] <- v` hides the root,
+/// while `local(x)[1] <- v` evaluates it in a child scope.
+///
+/// The scan must process `target` first, because its `call_resolutions`
+/// supply the argument effects.
+fn replacement_root(
+    target: &AnyRExpression,
+    call_resolutions: &FxHashMap<TextRange, CallResolution>,
+) -> Option<RIdentifier> {
+    let AnyRExpression::RIdentifier(root) = assignment_target_root(target)? else {
+        return None;
+    };
+    for node in root.syntax().ancestors() {
+        if let Some(call) = RCall::cast_ref(&node) {
+            if !evaluates_first_argument_here(&call, call_resolutions) {
+                return None;
+            }
+        }
+        if &node == target.syntax() {
+            break;
+        }
+    }
+    Some(root)
+}
+
+fn evaluates_first_argument_here(
+    call: &RCall,
+    call_resolutions: &FxHashMap<TextRange, CallResolution>,
+) -> bool {
+    let effect = call_resolutions
+        .get(&call.syntax().text_trimmed_range())
+        .and_then(|resolution| resolution.arguments.as_ref())
+        .and_then(|(actuals, _)| actuals.first())
+        .and_then(|actual| actual.effect.as_ref());
+    matches!(
+        effect,
+        None | Some(ResolvedArgumentEffect::EvalQ {
+            env: EvalEnv::Current,
+            timing: EvalTiming::Eager,
+        })
+    )
 }
 
 /// Add the names `call` may bind in an enclosing frame to `targets`. A

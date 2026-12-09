@@ -5,8 +5,12 @@ use aether_syntax::RSyntaxNode;
 use oak_core::syntax_ext::RIdentifierExt;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::SemanticIndex;
+use oak_semantic::ScopeId;
 
+use crate::definition::trace_replacements_locally;
 use crate::definition::value_node;
+use crate::definition::LocalReplacementTrace;
+use crate::definition::OriginOrder;
 use crate::Db;
 use crate::Definition;
 use crate::ExportEntry;
@@ -87,7 +91,7 @@ impl File {
         let mut bindings = Bindings::default();
         for (name, entries) in self.exports(db).iter() {
             let kind = if entries.iter().all(|entry| *entry == ExportEntry::Local) {
-                local_kind(index, &root, name)
+                local_kind(db, self, index, &root, name)
             } else {
                 BindingKind::Unknown
             };
@@ -130,24 +134,53 @@ impl<'db> Definition<'db> {
     }
 }
 
-// `source()` imports are classified separately through `ExportEntry::Import`.
-// Only local definitions contribute to this kind.
-fn local_kind(index: &SemanticIndex, root: &RSyntaxNode, name: &str) -> BindingKind {
-    let kinds = index
+// Replacement writes take the kind of the definitions they modify in this
+// file, from `trace_replacements_locally()`.
+fn local_kind(
+    db: &dyn Db,
+    file: File,
+    index: &SemanticIndex,
+    root: &RSyntaxNode,
+    name: &str,
+) -> BindingKind {
+    let file_scope = ScopeId::from(0);
+    let exported = index
         .export(name)
-        .map(|(_, def)| def.kind())
-        .filter(|kind| !matches!(kind, DefinitionKind::Import { .. }));
-    merged_kind(kinds, root)
+        .filter_map(|(def_id, _)| file.definition(db, file_scope, def_id));
+    merged_kind(
+        db,
+        file,
+        root,
+        &trace_replacements_locally(db, exported, OriginOrder::FirstSeen),
+    )
 }
 
-/// A name is a function only if every reaching definition assigns one.
-/// A `source()` import has no local value to classify, so its kind is unknown.
-pub(crate) fn merged_kind<'a>(
-    kinds: impl Iterator<Item = &'a DefinitionKind>,
+/// A name is a function only if every origin of `trace` assigns one. `root`
+/// is `file`'s syntax tree. The kind is unknown when a replacement's root may
+/// read a binding outside its file, or when there are no origins. A
+/// definition in another file, such as one a `source()` import forwards to,
+/// also has unknown kind. Reading the other file's [`File::bindings()`]
+/// instead could form a query cycle, as when a sourced file modifies a
+/// binding of the file that sources it.
+pub(crate) fn merged_kind(
+    db: &dyn Db,
+    file: File,
     root: &RSyntaxNode,
+    trace: &LocalReplacementTrace<'_>,
 ) -> BindingKind {
-    kinds
-        .map(|kind| definition_kind(kind, root))
+    if trace.leaves_file {
+        return BindingKind::Unknown;
+    }
+    trace
+        .origins
+        .iter()
+        .map(|definition| {
+            if definition.file(db) == file {
+                definition_kind(definition.kind(db), root)
+            } else {
+                BindingKind::Unknown
+            }
+        })
         .reduce(BindingKind::merge)
         .unwrap_or(BindingKind::Unknown)
 }

@@ -1,5 +1,6 @@
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+use oak_db::trace_replacements;
 use oak_db::Db;
 use oak_db::Definition;
 use oak_db::File;
@@ -35,7 +36,9 @@ pub fn goto_definition(db: &dyn Db, file: File, offset: TextSize) -> Vec<Navigat
         None => return Vec::new(),
     };
 
-    defs.into_iter()
+    trace_replacements(db, defs)
+        .origins
+        .into_iter()
         .filter_map(|def| navigation_target(db, def))
         .collect()
 }

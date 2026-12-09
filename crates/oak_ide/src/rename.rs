@@ -2,6 +2,7 @@ use anyhow::anyhow;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_core::identifier::RName;
+use oak_db::trace_replacements;
 use oak_db::Db;
 use oak_db::Definition;
 use oak_db::File;
@@ -9,7 +10,7 @@ use oak_db::Name;
 use oak_db::NameSpelling;
 use oak_db::RootKind;
 
-use crate::find_references;
+use crate::find_references::rename_sites;
 use crate::RenameEdit;
 
 /// Identify the renamable identifier at `offset`, returning its range and
@@ -38,8 +39,9 @@ pub fn prepare_rename(
 ///
 /// Returns `Err` when the cursor isn't on a renamable identifier, when the
 /// symbol resolves to a definition in an installed package (which we can't
-/// edit), when `new_name` isn't a valid R name, when nothing in the database
-/// binds the cursor's symbol, or when a site isn't a name we can rewrite in
+/// edit) or shares a use with one, when `new_name` isn't a valid R name, when
+/// nothing in the database binds the cursor's symbol, or when a site isn't a
+/// name we can rewrite in
 /// place (a computed name or a raw string). With no binding a rename would
 /// produce no edits, so we refuse rather than silently succeed.
 pub fn rename(
@@ -54,7 +56,7 @@ pub fn rename(
 
     let new_name = RName::parse(new_name)?;
 
-    let sites = find_references(db, file, offset, true);
+    let sites = rename_sites(db, file, offset)?;
     if sites.is_empty() {
         return Err(anyhow!(
             "Can't rename: symbol has no binding in the workspace."
@@ -113,12 +115,8 @@ fn renamable_at<'db>(
     let Some((name, range, defs)) = file.resolve_variable_at(db, offset) else {
         return Ok(None);
     };
-
-    if defs.iter().any(|&def| is_library_def(db, def)) {
-        return Err(anyhow!(
-            "Can't rename: symbol is defined in an installed package."
-        ));
-    }
+    let defs = trace_replacements(db, defs).origins;
+    ensure_editable_definitions(db, &defs)?;
 
     // Refuse at prepare time when a definition reaching the cursor can't be
     // rewritten, so the client doesn't ask for a new name in vain. `rename()`
@@ -132,6 +130,17 @@ fn renamable_at<'db>(
     }
 
     Ok(Some((range, name)))
+}
+
+/// Errors when one of `defs` lies in an installed package, whose sources a
+/// rename can't edit.
+pub(crate) fn ensure_editable_definitions(db: &dyn Db, defs: &[Definition]) -> anyhow::Result<()> {
+    if defs.iter().any(|&def| is_library_def(db, def)) {
+        return Err(anyhow!(
+            "Can't rename: symbol is defined in an installed package."
+        ));
+    }
+    Ok(())
 }
 
 fn is_library_def(db: &dyn Db, def: Definition) -> bool {

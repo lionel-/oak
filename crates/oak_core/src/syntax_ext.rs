@@ -124,6 +124,26 @@ impl RBinaryExpressionExt for RBinaryExpression {
     }
 }
 
+/// The root expression an assignment target modifies, such as `x` in `x$a`,
+/// `x@a`, `x[[i]]` or `names(x)[2]`. Plain targets are returned unchanged.
+/// R evaluates `names(x) <- v` as `` x <- `names<-`(x, value = v) ``, so a
+/// replacement call modifies the root of its first argument. Returns `None`
+/// if a required child expression or first argument is missing.
+///
+/// The root is returned as written. Callers decide whether it names a
+/// binding, as an identifier or a string does.
+pub fn assignment_target_root(target: &AnyRExpression) -> Option<AnyRExpression> {
+    match target {
+        AnyRExpression::RSubset(subset) => assignment_target_root(&subset.function().ok()?),
+        AnyRExpression::RSubset2(subset) => assignment_target_root(&subset.function().ok()?),
+        AnyRExpression::RExtractExpression(extract) => {
+            assignment_target_root(&extract.left().ok()?)
+        },
+        AnyRExpression::RCall(call) => assignment_target_root(&call.argument_value(0)?),
+        _ => Some(target.clone()),
+    }
+}
+
 /// The expression inside any number of parentheses, which R evaluates as the
 /// expression itself, so `((x))` gives `x`. A parenthesized expression without
 /// a body, as in malformed code, is returned as is.

@@ -204,19 +204,6 @@ fn test_call_argument_equals_not_assignment() {
 }
 
 #[test]
-fn test_complex_lhs_not_binding() {
-    // `x$foo <- 1` -- `x` is a use, not a binding
-    let index = index("x$foo <- 1");
-    let file = ScopeId::from(0);
-
-    let x = index.symbols(file).get("x").unwrap();
-    assert_eq!(x.flags(), SymbolFlags::IS_USED);
-
-    assert!(index.symbols(file).get("foo").is_none());
-    assert_eq!(index.definitions(file).len(), 0);
-}
-
-#[test]
 fn test_resolve_symbol_in_scope() {
     let index = index("x <- 1\nf <- function(y) x + y");
     let inner = ScopeId::from(1);
@@ -469,43 +456,6 @@ fn test_right_assignment_rhs_collected_before_lhs() {
     let def_site = &index.definitions(file)[DefinitionId::from(0)];
     let def_sym = index.symbols(file).symbol(def_site.symbol());
     assert_eq!(def_sym.name(), "x");
-}
-
-#[test]
-fn test_right_assignment_complex_target() {
-    // `1 -> x$foo` -- `x` is a use, not a binding
-    let index = index("1 -> x$foo");
-    let file = ScopeId::from(0);
-
-    let x = index.symbols(file).get("x").unwrap();
-    assert_eq!(x.flags(), SymbolFlags::IS_USED);
-
-    assert_eq!(index.definitions(file).len(), 0);
-}
-
-#[test]
-fn test_subset_assignment_complex_lhs() {
-    let index = index("x[1] <- value");
-    let file = ScopeId::from(0);
-
-    let x = index.symbols(file).get("x").unwrap();
-    assert_eq!(x.flags(), SymbolFlags::IS_USED);
-
-    let value = index.symbols(file).get("value").unwrap();
-    assert_eq!(value.flags(), SymbolFlags::IS_USED);
-
-    assert_eq!(index.definitions(file).len(), 0);
-}
-
-#[test]
-fn test_double_bracket_assignment_complex_lhs() {
-    let index = index("x[[1]] <- value");
-    let file = ScopeId::from(0);
-
-    let x = index.symbols(file).get("x").unwrap();
-    assert_eq!(x.flags(), SymbolFlags::IS_USED);
-
-    assert_eq!(index.definitions(file).len(), 0);
 }
 
 #[test]

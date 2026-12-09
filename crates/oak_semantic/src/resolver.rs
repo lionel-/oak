@@ -42,11 +42,10 @@ pub struct SourceResolution {
 /// [`SemanticIndex::export_writes()`]: crate::semantic_index::SemanticIndex::export_writes
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExportWrites {
-    /// Names the file's top-level code may write without exporting them,
-    /// such as `p` in `p[1] <- v`, a name bound inside a `local()` body, or
-    /// writes reported by files it sources. The set is incomplete if the scan
-    /// cannot identify a write's target, as in `assign(nm, v)` with a dynamic
-    /// `nm`.
+    /// Names the file's top-level code may write without exporting them.
+    /// Includes names bound inside `local()` bodies and names reported as
+    /// writes by sourced files. The set is incomplete when the scan cannot
+    /// identify a target, as in `assign(nm, v)` with a dynamic `nm`.
     pub non_exported_targets: NameSet,
 
     /// Names that closures defined in the file, or in the files it sources,

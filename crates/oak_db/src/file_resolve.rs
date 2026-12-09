@@ -7,6 +7,7 @@ use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::use_def_map::Bindings;
 use oak_semantic::DefinitionId;
 use oak_semantic::ScopeId;
+use oak_semantic::UseId;
 
 use crate::file_imports::CollationView;
 use crate::file_imports::LookupLayer;
@@ -324,12 +325,32 @@ impl<'db> File {
     /// [`File::definition()`], so they stay cached and identity-stable even
     /// though this lookup isn't.
     pub fn resolve_at(self, db: &'db dyn Db, offset: TextSize) -> Vec<Definition<'db>> {
+        let index = self.semantic_index(db);
+        let Some((scope, use_id, _)) = index.use_at(offset) else {
+            // Cursor on a binding's own name (a def site, not a use): jump to
+            // it, like rust-analyzer / ty.
+            let Some((scope, def_id, _)) = index.definition_at(offset) else {
+                return Vec::new();
+            };
+            return self.definition(db, scope, def_id).into_iter().collect();
+        };
+        self.resolve_use(db, scope, use_id)
+    }
+
+    /// Resolve the use at `(scope, use_id)` as [`File::resolve_at()`] resolves
+    /// a cursor on it.
+    pub(crate) fn resolve_use(
+        self,
+        db: &'db dyn Db,
+        scope: ScopeId,
+        use_id: UseId,
+    ) -> Vec<Definition<'db>> {
         let mut lookup = Lookup::default();
-        let Some(Prefix::Open {
+        let Prefix::Open {
             use_lookup,
             environment_bound,
             own_bound,
-        }) = self.lookup_prefix_at(db, offset, &mut lookup)
+        } = lookup_prefix(db, self.use_lookup(db, scope, use_id), &mut lookup)
         else {
             return lookup.definitions;
         };

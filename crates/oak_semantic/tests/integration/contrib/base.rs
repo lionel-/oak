@@ -1935,9 +1935,12 @@ fn test_sourced_report_super_assignment_targets() {
 
 #[test]
 fn test_sourced_report_modified_names() {
-    // `p` and `tmp` are written without being exported, `x` is exported.
+    // Replacement writes export names even when their values are unknown.
+    // Only `tmp`, inside `local()`, is written without being exported.
     let index = index_with_base("p[1] <- \"b.R\"\nlocal({\n  tmp <- 1\n})\nx <- 1\n");
-    assert_eq!(modified_names(&index), ["p", "tmp"]);
+    assert_eq!(modified_names(&index), ["tmp"]);
+    assert_eq!(index.export("p").count(), 1);
+    assert_eq!(index.export_values().get("p"), None);
     assert!(!index.export_writes().has_dynamic_exports());
 }
 

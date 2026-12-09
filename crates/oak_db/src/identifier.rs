@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use aether_syntax::RExtractExpression;
 use aether_syntax::RNamespaceExpression;
 use aether_syntax::RSyntaxKind;
@@ -8,6 +10,8 @@ use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use biome_rowan::TokenAtOffset;
 use oak_core::syntax_ext::AnyRSelectorExt;
+use oak_semantic::semantic_index::DefinitionKind;
+use oak_semantic::semantic_index::ScopedUseId;
 
 use crate::Db;
 use crate::Definition;
@@ -156,6 +160,69 @@ impl<'db> File {
             .collect()
     }
 
+    /// The uses of `name` in this file, across every scope, in the order of
+    /// [`File::uses_of()`], each with the definitions it may resolve to and
+    /// the replacement write it is the root of.
+    pub fn resolved_uses_of(self, db: &'db dyn Db, name: Name<'db>) -> Vec<ResolvedUse<'db>> {
+        let roots = self.replacement_roots(db, name);
+        self.semantic_index(db)
+            .uses_of(name.text(db).as_str())
+            .into_iter()
+            .map(|(scope, use_id, use_site)| ResolvedUse {
+                range: use_site.range(),
+                definitions: self.resolve_use(db, scope, use_id),
+                replacement: roots.get(&ScopedUseId { scope, use_id }).copied(),
+            })
+            .collect()
+    }
+
+    /// The replacement write whose root is the use of `name` at `range`, as
+    /// [`ResolvedUse::replacement`] reports it, without resolving any use.
+    pub fn replacement_rooted_at(
+        self,
+        db: &'db dyn Db,
+        name: Name<'db>,
+        range: TextRange,
+    ) -> Option<Definition<'db>> {
+        let (scope, use_id, use_site) = self.semantic_index(db).use_at(range.start())?;
+        if use_site.range() != range {
+            return None;
+        }
+        self.replacement_roots(db, name)
+            .get(&ScopedUseId { scope, use_id })
+            .copied()
+    }
+
+    /// The replacement writes of `name` in this file, keyed by their root
+    /// use. A root can lie in another scope than its write, as in
+    /// `on.exit(x$a <- v)`, so roots are keyed by their scoped use.
+    fn replacement_roots(
+        self,
+        db: &'db dyn Db,
+        name: Name<'db>,
+    ) -> HashMap<ScopedUseId, Definition<'db>> {
+        let index = self.semantic_index(db);
+        let name = name.text(db).as_str();
+        let mut roots = HashMap::new();
+        for scope_id in index.scope_ids() {
+            let Some(symbol_id) = index.symbols(scope_id).id(name) else {
+                continue;
+            };
+            for (def_id, def) in index.definitions(scope_id).iter() {
+                if def.symbol() != symbol_id {
+                    continue;
+                }
+                let DefinitionKind::Replacement { root_use, .. } = *def.kind() else {
+                    continue;
+                };
+                if let Some(replacement) = self.definition(db, scope_id, def_id) {
+                    roots.insert(root_use, replacement);
+                }
+            }
+        }
+        roots
+    }
+
     /// All ranges where `name` appears as the RHS of a `$` or `@` with the
     /// given `kind` in this file. Structural scan of the parse tree.
     pub fn member_uses_of(self, db: &'db dyn Db, name: &str, kind: MemberKind) -> Vec<TextRange> {
@@ -204,6 +271,20 @@ impl<'db> File {
             })
             .collect()
     }
+}
+
+/// A use site from [`File::resolved_uses_of()`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedUse<'db> {
+    pub range: TextRange,
+    /// The definitions the use may resolve to, as [`File::resolve_at()`]
+    /// returns them. A replacement write among them is not traced to the
+    /// bindings it modifies.
+    pub definitions: Vec<Definition<'db>>,
+    /// The replacement write whose root is this use, as for `x` in
+    /// `x$a <- v`. The write's [`Definition::name_range()`] is the use's
+    /// range.
+    pub replacement: Option<Definition<'db>>,
 }
 
 /// How a single name token is written in the source.

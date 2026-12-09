@@ -39,6 +39,7 @@ use super::control::Walk;
 use super::for_variable_name;
 use super::is_assignment;
 use super::is_super_assignment;
+use super::replacement_root;
 use super::scan::Actual;
 use super::scan::BodyScan;
 use super::scan::EffectSite;
@@ -63,6 +64,7 @@ use crate::semantic_index::NamespaceAccessKind;
 use crate::semantic_index::PathCoverage;
 use crate::semantic_index::ScopeId;
 use crate::semantic_index::ScopeKind;
+use crate::semantic_index::ScopedUseId;
 use crate::semantic_index::SemanticCall;
 use crate::semantic_index::SemanticCallKind;
 use crate::semantic_index::SemanticDiagnostic;
@@ -383,9 +385,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let Ok(target) = target else { return };
 
         let Some((name, range)) = assignment_name(&target) else {
-            // Complex target (`x$foo <- rhs`, `x[1] <- rhs`, etc.) does
-            // not represent a binding. We recurse for uses.
-            self.walk_expression(&target);
+            // The root of a `<<-` replacement such as `x$a <<- v` stays a plain
+            // use. R reads and rebinds `x` in an enclosing frame, and the
+            // index records no definition there.
+            if super_assign {
+                self.walk_expression(&target);
+            } else {
+                self.walk_replacement(op, &target);
+            }
             return;
         };
 
@@ -403,6 +410,42 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 range,
             );
         }
+    }
+
+    /// R rebinds the root of a complex target, as in
+    /// `` x$a <- v `` becoming `` x <- `$<-`(x, "a", v) ``.
+    ///
+    /// The scan also uses [`replacement_root()`], so its binding tables agree
+    /// with the definitions recorded here.
+    fn walk_replacement(&mut self, op: &RBinaryExpression, target: &AnyRExpression) {
+        let scope = self.current_scope;
+        let first_target_use = self.walk.uses[scope].len();
+        self.walk_expression(target);
+
+        let Some(root) = replacement_root(target, &self.scan.call_resolutions) else {
+            return;
+        };
+        let range = root.syntax().text_trimmed_range();
+        let root_use = self.walk.uses[scope]
+            .iter()
+            .skip(first_target_use)
+            .find(|(_, use_site)| use_site.range == range)
+            .map(|(use_id, _)| use_id);
+        let Some(root_use) = root_use else {
+            stdext::debug_panic!("Replacement root at {range:?} is not a use of its scope");
+            return;
+        };
+
+        // `add_definition()` may route the definition to an owner scope, so
+        // the use keeps its own scope.
+        let kind = DefinitionKind::Replacement {
+            node: AstPtr::new(op),
+            root_use: ScopedUseId {
+                scope,
+                use_id: root_use,
+            },
+        };
+        self.add_definition(&root.name_text(), SymbolFlags::IS_BOUND, kind, range);
     }
 
     fn walk_arguments(&mut self, args: &RArgumentList) {

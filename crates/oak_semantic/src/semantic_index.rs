@@ -36,6 +36,14 @@ define_index!(DefinitionId);
 // Scope-local use site identifier
 define_index!(UseId);
 
+/// A use site identified across the file: [`UseId`]s are scope-local, so
+/// a use stored apart from its scope needs both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ScopedUseId {
+    pub scope: ScopeId,
+    pub use_id: UseId,
+}
+
 // Scope-local enclosing snapshot identifier
 define_index!(EnclosingSnapshotId);
 
@@ -970,6 +978,22 @@ pub struct Definition {
 pub enum DefinitionKind {
     Assignment(AstPtr<RBinaryExpression>),
     SuperAssignment(AstPtr<RBinaryExpression>),
+    /// A replacement write such as `x$a <- v`, `x[i] <- v` or `names(x)[2] <- v`.
+    /// R rebinds the root name using its previous value. For example,
+    /// `x$a <- v` becomes `` x <- `$<-`(x, "a", v) ``. `node` covers the whole
+    /// assignment. A `<<-` form records no definition: its root stays a plain
+    /// use.
+    ///
+    /// The definition's range is the root identifier. `root_use` is the root's
+    /// use, recorded while the walk evaluates the target, before the write.
+    /// Its reaching definitions are the bindings the write modifies, so
+    /// consumers follow it to find them. The use carries its own scope,
+    /// which differs from the definition's scope when the write is routed to
+    /// an owner scope, as in `on.exit(x$a <- v)`.
+    Replacement {
+        node: AstPtr<RBinaryExpression>,
+        root_use: ScopedUseId,
+    },
     Parameter(AstPtr<RParameter>),
     ForVariable(AstPtr<RForStatement>),
     /// A forwarding binding that resolves to a definition in another file.

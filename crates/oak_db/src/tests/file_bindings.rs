@@ -160,3 +160,51 @@ fn test_package_bindings_exclude_reexports() {
         BindingKind::Function
     )]);
 }
+
+#[test]
+fn test_file_bindings_replacement_takes_the_kind_of_its_origin() {
+    let mut db = TestDb::new();
+    let source = "\
+f <- function(x) x
+environment(f) <- e
+v <- 1
+names(v) <- \"a\"
+y$a <- function() 1
+";
+    let files = setup_workspace(&mut db, &[("w/a.R", source)]);
+
+    let mut actual = kinds(files[0].bindings(&db));
+    actual.sort_by_key(|(name, _)| *name);
+    assert_eq!(actual, vec![
+        ("f", BindingKind::Function),
+        ("v", BindingKind::Unknown),
+        ("y", BindingKind::Unknown),
+    ]);
+}
+
+#[test]
+fn test_file_bindings_super_replacement_binds_nothing_at_file_scope() {
+    let mut db = TestDb::new();
+    let source = "f <- function() {\n  x <- function() 1\n  x$a <<- 2\n}\n";
+    let files = setup_workspace(&mut db, &[("w/a.R", source)]);
+
+    assert_eq!(kinds(files[0].bindings(&db)), vec![(
+        "f",
+        BindingKind::Function
+    )]);
+}
+
+#[test]
+fn test_file_bindings_replacement_of_an_import_is_unknown() {
+    let mut db = TestDb::new();
+    let source = "\
+if (flag) f <- function() 1 else source(\"helpers.R\")
+environment(f) <- e
+";
+    let files = setup_workspace(&mut db, &[("w/a.R", source), ("w/helpers.R", "f <- 1\n")]);
+
+    assert_eq!(kinds(files[0].bindings(&db)), vec![(
+        "f",
+        BindingKind::Unknown
+    )]);
+}

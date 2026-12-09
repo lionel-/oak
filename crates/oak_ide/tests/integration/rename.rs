@@ -13,17 +13,21 @@ use oak_db::Package;
 use oak_db::PackageFiles;
 use oak_db::Root;
 use oak_db::RootKind;
+use oak_ide::find_references;
 use oak_ide::prepare_rename;
 use oak_ide::rename;
 use salsa::Setter;
 use url::Url;
 
+use crate::support::add_workspace_package;
 use crate::support::edit_pairs;
 use crate::support::edit_ranges;
 use crate::support::install_library_package;
 use crate::support::install_workspace_package;
 use crate::support::offset;
+use crate::support::offset_of;
 use crate::support::open_notebook;
+use crate::support::pairs;
 use crate::support::place_in_workspace_scripts;
 use crate::support::range;
 use crate::support::upsert;
@@ -120,6 +124,45 @@ fn test_rename_excludes_shadowed_outer() {
         range(inner_def, inner_def + 1),
         range(inner_use, inner_use + 1),
     ]);
+}
+
+#[test]
+fn test_rename_from_either_arm_renames_both_arms() {
+    // The later use reads either arm's binding, so renaming one arm renames
+    // the other too.
+    let mut db = OakDatabase::new();
+    // "if (c) x <- 1 else x <- 2\nx\n"
+    //  0      7           19     26
+    let file = upsert(&mut db, "test.R", "if (c) x <- 1 else x <- 2\nx\n");
+
+    for cursor in [7, 19, 26] {
+        let edits = rename(&db, file, offset(cursor), "y").unwrap();
+        assert_eq!(edit_ranges(&edits), vec![
+            range(7, 8),
+            range(19, 20),
+            range(26, 27),
+        ]);
+    }
+}
+
+#[test]
+fn test_rename_links_successive_replacements() {
+    // Each write's root reads the write before it, which links the chain
+    // back to `x <- 1`.
+    let mut db = OakDatabase::new();
+    // "x <- 1\nx$a <- 2\nx$b <- 3\nx\n"
+    //  0      7        16        25
+    let file = upsert(&mut db, "test.R", "x <- 1\nx$a <- 2\nx$b <- 3\nx\n");
+
+    for cursor in [0, 7, 16, 25] {
+        let edits = rename(&db, file, offset(cursor), "y").unwrap();
+        assert_eq!(edit_ranges(&edits), vec![
+            range(0, 1),
+            range(7, 8),
+            range(16, 17),
+            range(25, 26),
+        ]);
+    }
 }
 
 // --- rename: validation ---
@@ -372,6 +415,36 @@ fn test_rename_spans_both_sourcing_files() {
     ]);
 }
 
+#[test]
+fn test_rename_from_either_declaration_renames_both_sourcing_files() {
+    // The helper's use reads `a.R`'s `x` or `b.R`'s, depending on which file
+    // sources it, so renaming either declaration renames the other.
+    let mut db = OakDatabase::new();
+    let a = upsert(&mut db, "a.R", "x <- 1\nsource(\"helpers.R\")\n");
+    let b = upsert(&mut db, "b.R", "x <- 2\nsource(\"helpers.R\")\n");
+    let helpers = upsert(&mut db, "helpers.R", "x\n");
+    place_in_workspace_scripts(&mut db, vec![a, b, helpers]);
+
+    let edits = rename(&db, a, offset(0), "y").unwrap();
+    assert_eq!(edit_pairs(&edits), vec![
+        (a, range(0, 1)),
+        (b, range(0, 1)),
+        (helpers, range(0, 1)),
+    ]);
+    let edits = rename(&db, b, offset(0), "y").unwrap();
+    assert_eq!(edit_pairs(&edits), vec![
+        (b, range(0, 1)),
+        (a, range(0, 1)),
+        (helpers, range(0, 1)),
+    ]);
+
+    // References keep matching uses that may read the cursor's binding.
+    let refs = find_references(&db, a, offset(0), true);
+    assert_eq!(pairs(&refs), vec![(a, range(0, 1)), (helpers, range(0, 1))]);
+    let refs = find_references(&db, b, offset(0), true);
+    assert_eq!(pairs(&refs), vec![(b, range(0, 1)), (helpers, range(0, 1))]);
+}
+
 // --- rename: cross-file workspace package ---
 
 #[test]
@@ -392,6 +465,60 @@ fn test_rename_cross_file_workspace_package() {
     assert_eq!(edit_pairs(&targets), vec![
         (a, range(0, 6)),
         (b, range(use_start, use_start + 6)),
+    ]);
+}
+
+#[test]
+fn test_rename_from_either_arm_renames_both_arms_through_a_qualified_use() {
+    // `p::x` names either arm's binding, so renaming one arm renames the
+    // other too, as a bare use after the `if` would.
+    let mut db = OakDatabase::new();
+    // "if (c) x <- 1 else x <- 2\n"
+    //  0      7           19
+    let p = add_workspace_package(&mut db, "p", "export(x)\n", &[(
+        "a.R",
+        "if (c) x <- 1 else x <- 2\n",
+    )])[0];
+    // "p::x\n"
+    //  0  3
+    let user = add_workspace_package(&mut db, "user", "", &[("use.R", "p::x\n")])[0];
+
+    for cursor in [7, 19] {
+        let edits = rename(&db, p, offset(cursor), "y").unwrap();
+        assert_eq!(edit_pairs(&edits), vec![
+            (p, range(7, 8)),
+            (p, range(19, 20)),
+            (user, range(3, 4)),
+        ]);
+    }
+
+    // References keep matching uses that may read the cursor's binding.
+    let refs = find_references(&db, p, offset(7), true);
+    assert_eq!(pairs(&refs), vec![(p, range(7, 8)), (user, range(3, 4))]);
+}
+
+#[test]
+fn test_rename_from_one_arm_of_a_package_renames_that_arm_only() {
+    // No use reads both arms' bindings, and no `p::x` site exists to link
+    // them, so each arm renames alone.
+    let mut db = OakDatabase::new();
+    // "if (c) { x <- 1; print(x) } else { x <- 2; print(x) }\n"
+    //  0        9             23          35            49
+    let p = add_workspace_package(&mut db, "p", "export(x)\n", &[(
+        "a.R",
+        "if (c) { x <- 1; print(x) } else { x <- 2; print(x) }\n",
+    )])[0];
+
+    let edits = rename(&db, p, offset(9), "y").unwrap();
+    assert_eq!(edit_pairs(&edits), vec![
+        (p, range(9, 10)),
+        (p, range(23, 24))
+    ]);
+
+    let edits = rename(&db, p, offset(35), "y").unwrap();
+    assert_eq!(edit_pairs(&edits), vec![
+        (p, range(35, 36)),
+        (p, range(49, 50))
     ]);
 }
 
@@ -448,6 +575,23 @@ fn test_rename_succeeds_for_workspace_package_export_via_library() {
         (script, range(use_start, use_start + 3)),
         (pkg_file, range(0, 3)),
     ]);
+}
+
+#[test]
+fn test_rename_refuses_a_declaration_linked_to_an_installed_binding() {
+    // When `flag` is false, the last use reads `mypkg`'s `x`, which rename
+    // can't edit. Renaming the declaration would leave that use reading the
+    // installed binding on one path and nothing on the other.
+    let mut db = OakDatabase::new();
+    install_library_package(&mut db, "mypkg", &["x"], "a.R", "x <- 1\n");
+    let script = upsert(&mut db, "script.R", "library(mypkg)\nif (flag) x <- 1\nx\n");
+    let declaration = offset_of(&db, script, "x <- 1");
+
+    let err = rename(&db, script, declaration, "y").unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Can't rename: symbol is defined in an installed package."
+    );
 }
 
 // --- rename: notebooks ---

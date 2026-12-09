@@ -535,3 +535,55 @@ fn test_exports_classified_includes_super_assignment_in_function_body() {
         function("f", first(text, "f")),
     ]);
 }
+
+#[test]
+fn test_exports_classified_replacement_stands_for_its_origin() {
+    // Symbols point to the bindings behind live replacement definitions.
+    // `y` has no plain binding, so it has no classified symbol.
+    let text = "\
+f <- function() 1
+environment(f) <- e
+v <- list()
+if (c) v$a <- 1
+y$a <- 1
+";
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[("w/a.R", text)]);
+
+    assert_eq!(classified(&db, files[0]), vec![
+        function("f", first(text, "f")),
+        variable(
+            "v",
+            TextRange::at(first(text, "v <-").start(), TextSize::of("v"))
+        ),
+    ]);
+    // Unlike `exports_classified()`, `exports()` includes names without a plain binding.
+    let map = entries(&db, files[0]);
+    assert_eq!(map.get("y"), Some(&vec![ExportEntry::Local]));
+}
+
+#[test]
+fn test_exports_classified_replacement_keeps_definition_order() {
+    let text = "a <- 1\nb <- 2\na[1] <- 3\n";
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[("w/a.R", text)]);
+
+    assert_eq!(classified(&db, files[0]), vec![
+        variable("a", first(text, "a")),
+        variable("b", first(text, "b")),
+    ]);
+}
+
+#[test]
+fn test_exports_classified_replacement_of_an_import_has_no_symbol() {
+    // The write modifies the `f` that `helpers.R` exports, which has no
+    // symbol in this file.
+    let text = "source(\"helpers.R\")\nenvironment(f) <- e\n";
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[
+        ("w/a.R", text),
+        ("w/helpers.R", "f <- function() 1\n"),
+    ]);
+
+    assert_eq!(classified(&db, files[0]), vec![]);
+}

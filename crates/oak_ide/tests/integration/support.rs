@@ -199,6 +199,23 @@ pub fn install_workspace_package_files(
     install_pkg(db, RootKind::Workspace, name, exports, files)
 }
 
+/// Add a workspace package with `files` under `R/` in a root of its own,
+/// keeping the workspace roots already installed. `namespace` is the text of
+/// its `NAMESPACE` file. Returns files in input order.
+pub fn add_workspace_package(
+    db: &mut OakDatabase,
+    name: &str,
+    namespace: &str,
+    files: &[(&str, &str)],
+) -> Vec<File> {
+    let namespace = Namespace::parse(namespace).unwrap();
+    let (root, files) = new_pkg_root(db, RootKind::Workspace, name, namespace, files);
+    let mut roots = db.workspace_roots().roots(db).clone();
+    roots.push(root);
+    db.workspace_roots().set_roots(db).to(roots);
+    files
+}
+
 fn install_pkg(
     db: &mut OakDatabase,
     kind: RootKind,
@@ -206,6 +223,37 @@ fn install_pkg(
     exports: &[&str],
     sources: &[(&str, &str)],
 ) -> Vec<File> {
+    let namespace = Namespace {
+        exports: SortedVec::from_vec(exports.iter().map(|s| s.to_string()).collect()),
+        ..Default::default()
+    };
+    let (root, files) = new_pkg_root(db, kind, name, namespace, sources);
+    match kind {
+        // Append rather than replace, so a test can install several library
+        // packages into the database. Also list them in the default environment
+        // so lookups from scratch files can find them.
+        RootKind::Library => {
+            let mut roots = db.library_roots().roots(db).clone();
+            roots.push(root);
+            db.default_environment()
+                .set_status(db)
+                .to(EnvironmentStatus::Resolved(roots.clone()));
+            db.library_roots().set_roots(db).to(roots);
+        },
+        RootKind::Workspace => {
+            db.workspace_roots().set_roots(db).to(vec![root]);
+        },
+    };
+    files
+}
+
+fn new_pkg_root(
+    db: &mut OakDatabase,
+    kind: RootKind,
+    name: &str,
+    namespace: Namespace,
+    sources: &[(&str, &str)],
+) -> (Root, Vec<File>) {
     let (pkg_url, root_url) = match kind {
         RootKind::Library => (lib_url(&format!("{name}/DESCRIPTION")), lib_url(name)),
         RootKind::Workspace => (
@@ -216,10 +264,6 @@ fn install_pkg(
     let file_url = |file_name: &str| match kind {
         RootKind::Library => lib_url(&format!("{name}/R/{file_name}")),
         RootKind::Workspace => workspace_url(&format!("{name}/R/{file_name}")),
-    };
-    let namespace = Namespace {
-        exports: SortedVec::from_vec(exports.iter().map(|s| s.to_string()).collect()),
-        ..Default::default()
     };
     let pkg = Package::new(
         db,
@@ -253,23 +297,7 @@ fn install_pkg(
         vec![pkg],
         Vec::new(),
     );
-    match kind {
-        // Append rather than replace, so a test can install several library
-        // packages into the database. Also list them in the default environment
-        // so lookups from scratch files can find them.
-        RootKind::Library => {
-            let mut roots = db.library_roots().roots(db).clone();
-            roots.push(root);
-            db.default_environment()
-                .set_status(db)
-                .to(EnvironmentStatus::Resolved(roots.clone()));
-            db.library_roots().set_roots(db).to(roots);
-        },
-        RootKind::Workspace => {
-            db.workspace_roots().set_roots(db).to(vec![root]);
-        },
-    };
-    files
+    (root, files)
 }
 
 pub fn call_site_at_cursor(code: &str) -> Option<CallSite> {

@@ -3,6 +3,7 @@ mod common;
 mod contrib;
 mod diagnostics;
 mod fuzz;
+mod replacement;
 mod resolvers;
 mod source_calls;
 mod use_def_map;

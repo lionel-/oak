@@ -1,10 +1,12 @@
 //! A sourcing file seen from the file it sources, as of its `source()` calls.
 
 use biome_rowan::TextSize;
-use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::SourceRank;
 
+use crate::definition::trace_replacements_locally;
+use crate::definition::LocalReplacementTrace;
+use crate::definition::OriginOrder;
 use crate::file_bindings::merged_kind;
 use crate::BindingKind;
 use crate::Db;
@@ -96,11 +98,21 @@ impl SourceCallView {
 pub(crate) struct ListedName<'db> {
     pub(crate) name: Name<'db>,
     /// Definitions at the latest call first, and within one call the latest
-    /// definition first, without duplicates. Each comes with its kind: for a
-    /// definition in the sourcing file, the kind merged across every
-    /// definition of the name at the view's calls (unknown when an earlier
-    /// `source()` import reaches a call). A definition forwarded from another
-    /// file takes that file's [`File::bindings()`] kind.
+    /// definition first, without duplicates. A replacement write reaching a
+    /// call is listed at the definitions it modifies, from
+    /// [`trace_replacements_locally()`], as completions list replacements
+    /// elsewhere: those of its own file, and those a `source()` import
+    /// reaching its root forwards to. A definition the write's root could
+    /// only find through full use lookup, such as a binding of a file that
+    /// sources this one, is not listed.
+    ///
+    /// Each definition comes with its kind. A definition in the sourcing file
+    /// takes the kind merged across every listed definition of the name. That
+    /// kind is unknown when one of them lies in another file, as when an
+    /// earlier `source()` import reaches a call or a replacement's root, or
+    /// when a replacement's root may read a binding the trace doesn't list. A
+    /// definition in another file takes that file's [`File::bindings()`]
+    /// kind.
     pub(crate) bindings: Vec<(Definition<'db>, BindingKind)>,
 }
 
@@ -191,16 +203,18 @@ impl<'db> File {
     }
 
     /// The names with definitions at load-time `source()` calls `ranks`, sorted
-    /// by name, as described in [`ListedName`]. A name bound only to an import
-    /// that resolves to nothing is omitted.
+    /// by name, as described in [`ListedName`]. A name is omitted when its
+    /// imports resolve to nothing and its replacement writes modify no
+    /// definition in their own files.
     ///
     /// One memo per view keeps retained memory proportional to the view's
     /// names. Assembling the listing from [`File::binding_at_source_call()`]
     /// would retain one memo per name and call. Like that query, this one
     /// isolates tracked callers from the `no_eq` semantic index, and needs no
-    /// cycle handler for the same reasons: it reads [`File::resolve_definition()`]
-    /// and the [`File::bindings()`] of the files that forwarded definitions
-    /// come from, neither of which builds import layers.
+    /// cycle handler for the same reasons: it reads [`File::resolve_definition()`],
+    /// the semantic indexes behind [`trace_replacements_locally()`] and the
+    /// [`File::bindings()`] of the files that forwarded definitions come from.
+    /// None of these reads a listing or use lookup.
     #[salsa::tracked(returns(ref))]
     pub(crate) fn listing_at_source_calls(
         self,
@@ -210,7 +224,6 @@ impl<'db> File {
         let index = self.semantic_index(db);
         let root = self.parse(db).syntax();
         let file_scope = ScopeId::from(0);
-        let defs = index.definitions(file_scope);
 
         let mut names: Vec<&str> = ranks
             .iter()
@@ -221,36 +234,40 @@ impl<'db> File {
 
         let mut listing = Vec::with_capacity(names.len());
         for text in names {
-            let mut definitions: Vec<Definition<'db>> = Vec::new();
-            let mut kinds: Vec<&DefinitionKind> = Vec::new();
+            let mut traced = LocalReplacementTrace::default();
             for &rank in ranks.iter().rev() {
                 let Some(at_call) = index.bindings_at_source(rank, text) else {
                     continue;
                 };
-                kinds.extend(
-                    at_call
-                        .definitions()
-                        .iter()
-                        .map(|&def_id| defs[def_id].kind()),
-                );
                 // `resolve_definition()` puts an import's runtime winner last.
-                for &def_id in at_call.definitions().iter().rev() {
-                    for definition in self
-                        .resolve_definition(db, file_scope, def_id)
-                        .into_iter()
-                        .rev()
-                    {
-                        if !definitions.contains(&definition) {
-                            definitions.push(definition);
+                // Each reaching definition is traced on its own, latest
+                // first, so a definition that also reaches the call through
+                // an earlier import keeps its latest position. Within one
+                // trace, a replacement's root can reach an origin through
+                // several imports too, so the trace lists each origin at its
+                // latest position.
+                let reaching: Vec<Definition<'db>> = at_call
+                    .definitions()
+                    .iter()
+                    .flat_map(|&def_id| self.resolve_definition(db, file_scope, def_id))
+                    .collect();
+                for definition in reaching.into_iter().rev() {
+                    let at_definition =
+                        trace_replacements_locally(db, [definition], OriginOrder::LatestFirst);
+                    traced.leaves_file |= at_definition.leaves_file;
+                    for origin in at_definition.origins {
+                        if !traced.origins.contains(&origin) {
+                            traced.origins.push(origin);
                         }
                     }
                 }
             }
-            if definitions.is_empty() {
+            if traced.origins.is_empty() {
                 continue;
             }
 
-            let own_kind = merged_kind(kinds.into_iter(), &root);
+            let own_kind = merged_kind(db, self, &root, &traced);
+            let definitions = traced.origins;
             let bindings = definitions
                 .into_iter()
                 .map(|definition| {
