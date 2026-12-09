@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::ptr;
 
+use biome_rowan::TextSize;
 use oak_semantic::effects;
 use oak_semantic::semantic_index::CalleeUsage;
 use oak_semantic::FunctionHandlers;
@@ -68,13 +69,14 @@ pub(crate) fn inherited_shadow_diagnostics(db: &dyn Db, file: File) -> Vec<Diagn
         let name = Name::new(db, callee);
         let usage = dependency.usage();
 
-        // A binding defined in this file wins in every context, so its effect
-        // cannot differ.
-        if !file.resolve_export(db, name).is_empty() {
+        // A binding of this file that wins at the call wins in every context,
+        // so its effect cannot differ.
+        let offset = dependency.range().start();
+        if own_binding_wins_at(db, file, name, offset) {
             continue;
         }
 
-        let lookups = lookups_at.at(db, dependency.range().start());
+        let lookups = lookups_at.at(db, offset);
         let standalone_effect = resolve_usage(db, &lookups.own, callee, usage);
         let clauses = sourcing_context_conflict_clauses(
             db,
@@ -109,6 +111,29 @@ pub(crate) fn inherited_shadow_diagnostics(db: &dyn Db, file: File) -> Vec<Diagn
     }
 
     diagnostics
+}
+
+/// Whether `file`'s own bindings decide the callee `name` of the call starting
+/// at `offset` in every context, so no sourcing context can change its effect.
+///
+/// A call in a lazy scope, such as a function body, reads the file's top-level
+/// bindings at the end of the file, so any export of `name` wins.
+///
+/// A call in an eager scope runs while the file loads, so only bindings that
+/// definitely reach the callee win: in `source("a.R"); source <- 2`, the call
+/// runs the inherited `source`. This needs the callee's use, which is indexed
+/// at `offset` only when the callee is an identifier. A callee that isn't,
+/// such as the string in `"source"("a.R")` or the parenthesized
+/// `(source)("a.R")`, falls back to the export test of lazy scopes.
+fn own_binding_wins_at(db: &dyn Db, file: File, name: Name, offset: TextSize) -> bool {
+    let index = file.semantic_index(db);
+    let (scope, _) = index.scope_at(offset);
+    if index.scope_is_eager(scope) {
+        if let Some((use_scope, use_id, _)) = index.use_at(offset) {
+            return index.use_is_bound(use_scope, use_id);
+        }
+    }
+    !file.resolve_export(db, name).is_empty()
 }
 
 /// Treat entries without a value handler as `None` for value lookups.

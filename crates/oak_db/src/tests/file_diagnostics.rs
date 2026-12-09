@@ -450,11 +450,11 @@ fn test_diagnostic_no_inherited_shadow_for_ordinary_sourcing() {
 }
 
 #[test]
-fn test_diagnostic_no_inherited_shadow_when_file_binds_the_name_itself() {
-    // `helpers.R` binds `source` itself, after the call, so the scan does treat
-    // the call as effectful. But `imports()` resolves `source` to that own
-    // binding rather than to the inherited one, so the inherited layer isn't what
-    // makes this call uncertain. Authored shadowing is `EffectAmbiguity`'s job.
+fn test_diagnostic_inherited_shadow_when_file_binds_the_name_after_the_call() {
+    // `helpers.R` binds `source` itself, but only after the call. When
+    // `source("more.R")` runs at top level, `helpers.R` hasn't bound `source`
+    // yet, so the inherited `identity` runs when sourced by `main.R` and the
+    // warning is valid.
     let mut db = TestDb::new();
     let root = workspace_root(&db, "w");
     let main = new_file(
@@ -472,6 +472,95 @@ fn test_diagnostic_no_inherited_shadow_when_file_binds_the_name_itself() {
         "w/helpers.R",
         helpers_source,
         helpers.diagnostics(&db)
+    ));
+}
+
+/// Renders `h.R`'s diagnostics when `main.R` binds `source` to `identity`
+/// before sourcing `h.R` through `base::source`.
+fn inherited_source_binding_diagnostics(h_source: &str) -> String {
+    let mut db = TestDb::new();
+    let root = workspace_root(&db, "w");
+    let main = new_file(
+        &db,
+        "w/main.R",
+        "source <- identity\nbase::source(\"h.R\")\n",
+    );
+    let h = new_file(&db, "w/h.R", h_source);
+    let donor = new_file(&db, "w/donor.R", "x <- 1\n");
+    root.set_scripts(&mut db).to(vec![main, h, donor]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+    render("w/h.R", h_source, h.diagnostics(&db))
+}
+
+#[test]
+fn test_diagnostic_no_inherited_shadow_in_a_function_body_when_file_binds_the_name() {
+    // A function body reads the file's end-of-file bindings, where `h.R`'s own
+    // `source <- identity` wins in every context. A `load()` call made at top
+    // level before that binding would run the inherited `identity`, which this
+    // view doesn't model.
+    insta::assert_snapshot!(inherited_source_binding_diagnostics(
+        "load <- function() source(\"donor.R\")\nsource <- identity\n"
+    ));
+}
+
+#[test]
+fn test_diagnostic_inherited_shadow_in_a_function_body() {
+    // Without an own binding of `source`, the function body's call reads the
+    // inherited `identity` when sourced by `main.R`.
+    insta::assert_snapshot!(inherited_source_binding_diagnostics(
+        "load <- function() source(\"donor.R\")\n"
+    ));
+}
+
+#[test]
+fn test_diagnostic_inherited_shadow_in_nested_local_blocks_before_a_later_binding() {
+    // `local()` bodies run at their call site while the file loads, so the call
+    // runs before `h.R` binds `source` and still reads the inherited `identity`.
+    insta::assert_snapshot!(inherited_source_binding_diagnostics(
+        "local({ local(source(\"donor.R\")) })\nsource <- identity\n"
+    ));
+}
+
+#[test]
+fn test_diagnostic_no_inherited_shadow_in_a_local_block_inside_a_function_body() {
+    // The `local()` block runs whenever `f()` is called, so the call reads the
+    // file's end-of-file `source <- identity`.
+    insta::assert_snapshot!(inherited_source_binding_diagnostics(
+        "f <- function() local(source(\"donor.R\"))\nsource <- identity\n"
+    ));
+}
+
+#[test]
+fn test_diagnostic_no_inherited_shadow_in_a_function_body_inside_a_local_block() {
+    // The function body is lazy even though the `local()` block around it runs
+    // while the file loads.
+    insta::assert_snapshot!(inherited_source_binding_diagnostics(
+        "local({ f <- function() source(\"donor.R\") })\nsource <- identity\n"
+    ));
+}
+
+#[test]
+fn test_diagnostic_inherited_shadow_after_a_conditional_binding() {
+    // When `flag` is false, the call reads the inherited `identity`.
+    insta::assert_snapshot!(inherited_source_binding_diagnostics(
+        "if (flag) source <- identity\nsource(\"donor.R\")\n"
+    ));
+}
+
+#[test]
+fn test_diagnostic_no_inherited_shadow_for_a_string_callee_in_a_function_body() {
+    // The callee is a string, so no use of `source` is indexed at the call's
+    // start. The function body still reads the end-of-file binding.
+    insta::assert_snapshot!(inherited_source_binding_diagnostics(
+        "load <- function() \"source\"(\"donor.R\")\nsource <- identity\n"
+    ));
+}
+
+#[test]
+fn test_diagnostic_no_inherited_shadow_for_a_parenthesized_callee_in_a_function_body() {
+    // The call starts at the parenthesis rather than at the use of `source`.
+    insta::assert_snapshot!(inherited_source_binding_diagnostics(
+        "load <- function() (source)(\"donor.R\")\nsource <- identity\n"
     ));
 }
 
