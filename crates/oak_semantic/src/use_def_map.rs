@@ -106,18 +106,18 @@ use crate::semantic_index::UseId;
 //
 // A load-time `source()` call runs the sourced file's top level at that point,
 // so the builder records the live file-scope bindings at each such call, like
-// a use of every name at once. In a loop, the same repair as for uses applies:
+// a use of every name at once. In a loop, a call can see a later write from
+// the previous iteration.
 //
 // ```r
 // while (cond) {
-//     source("h.R") # should see def A from the previous iteration
+//     source("h.R") # can see def A from the previous iteration
 //     x <- 2        # def A
 // }
 // ```
 //
-// `finish_loop_defs()` patches recorded calls with the test it applies to
-// uses, so a name first bound after the call in the loop body reaches the
-// call.
+// `finish_loop_defs()` adds loop-carried definitions only where the call's
+// bindings still depend on loop entry, just as it does for uses.
 //
 // ## Non-shadowing definitions
 //
@@ -326,50 +326,133 @@ fn sorted_union(a: &[DefinitionId], b: &[DefinitionId]) -> SmallVec<[DefinitionI
         .collect()
 }
 
-/// The file scope's bindings at each load-time `source()` call, by
-/// [`SourceRank`]. Built by [`UseDefMapBuilder::record_source_call()`] and
-/// patched by loop repair before it is taken.
+/// The file scope's bindings at each load-time `source()` call, stored per
+/// symbol as runs of consecutive [`SourceRank`]s that share one [`Bindings`].
+///
+/// Per-call tables repeat unchanged bindings at every later call and can take
+/// quadratic space as both names and calls increase. Runs store each symbol's
+/// unchanged bindings once for a consecutive group of calls. Calls where the
+/// symbol is unbound on every path have no run.
+///
+/// Built by [`Self::from_calls()`] after loop repair patches the per-call tables.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct SourceCallBindings {
-    calls: IndexVec<SourceRank, CallBindings>,
+    /// Symbols bound at one or more calls, sorted by [`SymbolId`]. A symbol's
+    /// runs are `runs[start..next_start]`, where `next_start` is the next
+    /// symbol's `start` or `runs.len()` for the last symbol.
+    symbols: Vec<SymbolRuns>,
+    /// Grouped by symbol, then ordered by rank. Runs of one symbol don't
+    /// overlap.
+    runs: Vec<BindingsRun>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SymbolRuns {
+    symbol_id: SymbolId,
+    start: usize,
+}
+
+/// The bindings of one symbol at the calls `first..=last`.
+#[derive(Debug, PartialEq, Eq)]
+struct BindingsRun {
+    first: SourceRank,
+    last: SourceRank,
+    bindings: Bindings,
 }
 
 impl SourceCallBindings {
-    /// `None` when no definition of `symbol_id` reaches the call, which then
-    /// is unbound on every path, or when `rank` is not a recorded call.
-    pub(crate) fn bindings(&self, rank: SourceRank, symbol_id: SymbolId) -> Option<&Bindings> {
-        self.calls.get(rank)?.get(symbol_id)
+    /// Consumes tables one call at a time so their storage is freed as the
+    /// runs are built.
+    fn from_calls(calls: IndexVec<SourceRank, CallBindings>) -> Self {
+        let mut by_symbol: Vec<Vec<BindingsRun>> = Vec::new();
+
+        for (i, call) in calls.into_iter().enumerate() {
+            let rank = SourceRank::new(i);
+            for (symbol_id, bindings) in call.0 {
+                if by_symbol.len() <= symbol_id.index() {
+                    by_symbol.resize_with(symbol_id.index() + 1, Vec::new);
+                }
+                let runs = &mut by_symbol[symbol_id.index()];
+                if let Some(run) = runs.last_mut() {
+                    if run.last.index() + 1 == i && run.bindings == bindings {
+                        run.last = rank;
+                        continue;
+                    }
+                }
+                runs.push(BindingsRun {
+                    first: rank,
+                    last: rank,
+                    bindings,
+                });
+            }
+        }
+
+        let mut symbols =
+            Vec::with_capacity(by_symbol.iter().filter(|runs| !runs.is_empty()).count());
+        let mut runs = Vec::with_capacity(by_symbol.iter().map(Vec::len).sum());
+        for (i, symbol_runs) in by_symbol.into_iter().enumerate() {
+            if symbol_runs.is_empty() {
+                continue;
+            }
+            symbols.push(SymbolRuns {
+                symbol_id: SymbolId::new(i),
+                start: runs.len(),
+            });
+            runs.extend(symbol_runs);
+        }
+
+        Self { symbols, runs }
     }
 
-    /// Symbols that at least one definition reaches at the call, in
-    /// `SymbolId` order. Empty when `rank` is not a recorded call.
+    /// Returns `None` if `symbol_id` is unbound on every path to the call, or
+    /// if `rank` is not a recorded call.
+    pub(crate) fn bindings(&self, rank: SourceRank, symbol_id: SymbolId) -> Option<&Bindings> {
+        let pos = self
+            .symbols
+            .binary_search_by_key(&symbol_id, |symbol| symbol.symbol_id)
+            .ok()?;
+        self.bindings_in(pos, rank)
+    }
+
+    /// Symbols bound on at least one path to the call, in [`SymbolId`] order.
+    /// Returns an empty iterator if `rank` is not a recorded call.
+    ///
+    /// Requires a binary search through each symbol's runs, including symbols
+    /// bound only at other calls.
     pub(crate) fn bound_symbols(&self, rank: SourceRank) -> impl Iterator<Item = SymbolId> + '_ {
-        self.calls
-            .get(rank)
-            .into_iter()
-            .flat_map(|call| call.0.iter().map(|(symbol_id, _)| *symbol_id))
+        self.symbols
+            .iter()
+            .enumerate()
+            .filter(move |(pos, _)| self.bindings_in(*pos, rank).is_some())
+            .map(|(_, symbol)| symbol.symbol_id)
+    }
+
+    fn bindings_in(&self, pos: usize, rank: SourceRank) -> Option<&Bindings> {
+        let start = self.symbols[pos].start;
+        let end = self
+            .symbols
+            .get(pos + 1)
+            .map_or(self.runs.len(), |next| next.start);
+        let runs = &self.runs[start..end];
+
+        // Runs do not overlap, so only the first run ending at or after
+        // `rank` can cover it.
+        let run = runs.get(runs.partition_point(|run| run.last < rank))?;
+        (run.first <= rank).then_some(&run.bindings)
     }
 }
 
-/// The bindings live at one `source()` call, sorted by `SymbolId`. A symbol
-/// has an entry only if at least one definition reaches the call: an entry
-/// with no definitions would be unbound on every path, which is what a missing
-/// entry already says.
+/// Live bindings at one `source()` call, sorted by [`SymbolId`]. A missing
+/// entry means the symbol is unbound on every path to the call.
+///
+/// Per-call tables let loop repair patch each call independently. After
+/// repair, these tables are merged into [`SourceCallBindings`] runs.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CallBindings(Vec<(SymbolId, Bindings)>);
 
 impl CallBindings {
-    fn get(&self, symbol_id: SymbolId) -> Option<&Bindings> {
-        let pos = self
-            .0
-            .binary_search_by_key(&symbol_id, |(id, _)| *id)
-            .ok()?;
-        Some(&self.0[pos].1)
-    }
-
-    /// Add loop-carried definitions where the bindings at the call still
-    /// depend on the loop entry. A symbol without an entry is unbound at the
-    /// call, so it depends on entry.
+    /// Add loop-carried definitions only where the call's bindings still
+    /// depend on loop entry. A missing symbol is unbound, so it depends on entry.
     fn add_carried(
         &mut self,
         symbol_id: SymbolId,
@@ -408,8 +491,7 @@ pub(crate) struct UseDefMapBuilder {
     // A definition-site marker alone is not evidence that a name can bind.
     first_published: IndexVec<SymbolId, Option<DefinitionId>>,
     bindings_by_use: IndexVec<UseId, Bindings>,
-    // Live bindings at each load-time `source()` call. Only the file scope's
-    // builder records calls.
+    // Only the file scope's builder records calls.
     source_calls: IndexVec<SourceRank, CallBindings>,
     /// `Current + Lazy` assignments. They reach lazy snapshots and final
     /// bindings, but not the eager `symbol_states` or `bindings_by_use`.
@@ -499,9 +581,8 @@ impl UseDefMapBuilder {
     /// Compare entry with the joined back edges, not with the last syntax
     /// visited: `break` and dead writes never supply another iteration.
     /// `first_use` includes a repeated `while` condition but not a `for`
-    /// sequence. `source()` calls recorded from `first_source_call` on are
-    /// patched like uses. Also carry new definitions to exits that still see
-    /// entry.
+    /// sequence. Calls at or after `first_source_call` receive the same repair.
+    /// Also carry new definitions to exits that still see entry.
     pub(crate) fn finish_loop_defs(
         &mut self,
         pre_loop: &FlowSnapshot,
@@ -566,7 +647,6 @@ impl UseDefMapBuilder {
                 }
             }
 
-            // Patch `source()` calls in the loop the same way
             for j in first_source_call.index()..self.source_calls.len() {
                 let call = &mut self.source_calls[SourceRank::new(j)];
                 call.add_carried(symbol_id, &new_defs, depends_on_entry);
@@ -631,22 +711,13 @@ impl UseDefMapBuilder {
         self.source_calls.push(CallBindings(bindings))
     }
 
-    /// The rank the next recorded `source()` call will get.
     pub(crate) fn next_source_call(&self) -> SourceRank {
         self.source_calls.next_id()
     }
 
-    /// Take the bindings recorded at `source()` calls. Call after the walk,
-    /// once loop repair has patched every call.
+    /// Call after the walk so the stored bindings include all loop repairs.
     pub(crate) fn take_source_calls(&mut self) -> SourceCallBindings {
-        let calls = std::mem::take(&mut self.source_calls)
-            .into_iter()
-            .map(|mut call| {
-                call.0.shrink_to_fit();
-                call
-            })
-            .collect();
-        SourceCallBindings { calls }
+        SourceCallBindings::from_calls(std::mem::take(&mut self.source_calls))
     }
 
     /// Take a snapshot of the current symbol states.
@@ -799,5 +870,83 @@ fn merge_symbol_states(states: &mut IndexVec<SymbolId, Bindings>, snapshot: Flow
             // that path
             states[id].merge(Bindings::unbound());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oak_index_vec::Idx;
+    use oak_index_vec::IndexVec;
+
+    use super::Bindings;
+    use super::CallBindings;
+    use super::SourceCallBindings;
+    use crate::semantic_index::DefinitionId;
+    use crate::semantic_index::SourceRank;
+    use crate::semantic_index::SymbolId;
+
+    fn defined(def: usize) -> Bindings {
+        let mut bindings = Bindings::unbound();
+        bindings.record_definition(DefinitionId::new(def));
+        bindings
+    }
+
+    fn call(entries: &[(usize, usize)]) -> CallBindings {
+        CallBindings(
+            entries
+                .iter()
+                .map(|&(symbol, def)| (SymbolId::new(symbol), defined(def)))
+                .collect(),
+        )
+    }
+
+    fn bound_at(source_calls: &SourceCallBindings, rank: usize) -> Vec<usize> {
+        source_calls
+            .bound_symbols(SourceRank::new(rank))
+            .map(|symbol_id| symbol_id.index())
+            .collect()
+    }
+
+    fn def_at(source_calls: &SourceCallBindings, rank: usize, symbol: usize) -> Option<Vec<usize>> {
+        let bindings = source_calls.bindings(SourceRank::new(rank), SymbolId::new(symbol))?;
+        Some(
+            bindings
+                .definitions()
+                .iter()
+                .map(|def| def.index())
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn test_source_call_runs() {
+        let calls: IndexVec<SourceRank, CallBindings> = [
+            call(&[(0, 0), (1, 10)]),
+            call(&[(0, 0), (1, 11), (2, 20)]),
+            call(&[(1, 12), (2, 20)]),
+            call(&[(0, 0), (1, 13), (2, 20)]),
+        ]
+        .into_iter()
+        .collect();
+        let source_calls = SourceCallBindings::from_calls(calls);
+
+        // Symbol 0 has two runs, symbol 1 four and symbol 2 one. The per-call
+        // tables hold eleven entries.
+        assert_eq!(source_calls.runs.len(), 7);
+
+        assert_eq!(bound_at(&source_calls, 0), vec![0, 1]);
+        assert_eq!(bound_at(&source_calls, 1), vec![0, 1, 2]);
+        assert_eq!(bound_at(&source_calls, 2), vec![1, 2]);
+        assert_eq!(bound_at(&source_calls, 3), vec![0, 1, 2]);
+        assert_eq!(bound_at(&source_calls, 4), Vec::<usize>::new());
+
+        assert_eq!(def_at(&source_calls, 1, 0), Some(vec![0]));
+        assert_eq!(def_at(&source_calls, 2, 0), None);
+        assert_eq!(def_at(&source_calls, 3, 0), Some(vec![0]));
+        assert_eq!(def_at(&source_calls, 2, 1), Some(vec![12]));
+        assert_eq!(def_at(&source_calls, 0, 2), None);
+        assert_eq!(def_at(&source_calls, 3, 2), Some(vec![20]));
+        assert_eq!(def_at(&source_calls, 4, 1), None);
+        assert_eq!(def_at(&source_calls, 0, 3), None);
     }
 }
