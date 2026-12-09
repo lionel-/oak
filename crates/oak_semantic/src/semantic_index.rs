@@ -40,8 +40,8 @@ define_index!(UseId);
 define_index!(EnclosingSnapshotId);
 
 // Zero-based walk-order position of a load-time `source()` call. Import layers
-// hold ranks instead of offsets, so text shifted above a call without changing
-// its bindings leaves equal values that Salsa can backdate.
+// store ranks rather than offsets so edits that only move a call's text leave
+// the layers equal and let Salsa backdate them.
 define_index!(SourceRank);
 
 // One `SemanticIndex` per R source file. This reflects the physical reality of
@@ -120,49 +120,10 @@ pub struct SemanticIndex {
     export_writes: ExportWrites,
     export_values: FxHashMap<String, Value>,
 
-    // The file scope's bindings at each load-time `source()` call. See
-    // `bindings_at_source()` and `names_at_source()`.
     source_calls: SourceCallBindings,
 
-    // Ranks of load-time `source()` calls. The map and `source_calls` are built
-    // together, so a lookup cannot mix versions.
+    // Built with `source_calls` so offsets and bindings refer to the same walk.
     source_ranks: FxHashMap<TextSize, SourceRank>,
-}
-
-/// File-scope names bound at one or more load-time `source()` calls, derived
-/// from [`SemanticIndex::names_at_source()`].
-///
-/// Equality compares only these names, so an import layer holding this value
-/// stays equal across edits that leave the names bound at its calls unchanged.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExportsAtSource {
-    // Sorted by name. The flag says whether the name is bound at every call.
-    names: Arc<[(String, bool)]>,
-}
-
-impl ExportsAtSource {
-    pub fn contains(&self, name: &str) -> bool {
-        self.entry(name).is_some()
-    }
-
-    /// Whether `name` is bound at every `source()` call represented by this
-    /// view. Unlike [`Self::contains()`], a binding seen at only some merged
-    /// calls does not count.
-    pub fn contains_at_every_source(&self, name: &str) -> bool {
-        self.entry(name).is_some_and(|(_, every)| *every)
-    }
-
-    pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.names.iter().map(|(name, _)| name.as_str())
-    }
-
-    fn entry(&self, name: &str) -> Option<&(String, bool)> {
-        let pos = self
-            .names
-            .binary_search_by(|(entry, _)| entry.as_str().cmp(name))
-            .ok()?;
-        Some(&self.names[pos])
-    }
 }
 
 impl SemanticIndex {
@@ -459,73 +420,33 @@ impl SemanticIndex {
 
     /// The rank of the load-time `source()` call starting at `offset`.
     ///
-    /// Returns `None` if no load-time call starts there. A call in a lazy body
-    /// can run after the file has finished, so the index records nothing for
-    /// it.
+    /// Returns `None` if no load-time call starts there. Calls in lazy bodies
+    /// have no rank because they can run after the file's top level finishes.
     pub fn source_rank(&self, offset: TextSize) -> Option<SourceRank> {
         self.source_ranks.get(&offset).copied()
     }
 
-    /// The file-scope bindings of `name` at the load-time `source()` call
-    /// `rank`: the definitions that reach the call, and whether `name` may be
-    /// unbound there. This is what a file-scope use of `name` placed just
-    /// before the call would see, loop-carried definitions included.
+    /// Definitions of `name` that reach load-time `source()` call `rank`, and
+    /// whether `name` may be unbound there. Includes loop-carried definitions.
     ///
-    /// The call's own `Import` definitions come after it and are not included.
-    /// `<<-` assignments reached so far are candidates; `Current + Lazy`
-    /// assignments such as `on_load()` bodies are not.
+    /// Imports from this execution of the call are excluded. Earlier `<<-`
+    /// assignments are candidates, but `Current + Lazy` assignments, such as
+    /// those in `on_load()` bodies, are not.
     ///
-    /// Returns `None` when no definition of `name` reaches the call (it is
-    /// unbound on every path there), or when `rank` is not one of this index's
-    /// calls.
+    /// Returns `None` if no file-scope definition reaches the call, or if
+    /// `rank` is not a recorded call.
     pub fn bindings_at_source(&self, rank: SourceRank, name: &str) -> Option<&Bindings> {
         let symbol_id = self.symbol_tables[ScopeId::from(0)].id(name)?;
         self.source_calls.bindings(rank, symbol_id)
     }
 
-    /// File-scope names that at least one definition reaches at the load-time
-    /// `source()` call `rank`, including names bound only on some paths. Empty
-    /// when `rank` is not one of this index's calls.
+    /// File-scope names bound on at least one path to load-time `source()` call
+    /// `rank`. Returns an empty iterator if `rank` is not a recorded call.
     pub fn names_at_source(&self, rank: SourceRank) -> impl Iterator<Item = &str> {
         let symbols = &self.symbol_tables[ScopeId::from(0)];
         self.source_calls
             .bound_symbols(rank)
             .map(|symbol_id| symbols.symbol(symbol_id).name())
-    }
-
-    /// Returns file-scope names bound at any load-time `source()` call in
-    /// `offsets`.
-    ///
-    /// Returns `None` if `offsets` is empty or an offset is not a load-time
-    /// `source()` call (see [`Self::source_rank()`]).
-    pub fn exports_at_sources(&self, offsets: &[TextSize]) -> Option<ExportsAtSource> {
-        if offsets.is_empty() {
-            return None;
-        }
-
-        let mut ranks: SmallVec<[SourceRank; 1]> = offsets
-            .iter()
-            .map(|&offset| self.source_rank(offset))
-            .collect::<Option<_>>()?;
-        ranks.sort_unstable();
-        ranks.dedup();
-
-        let mut counts: FxHashMap<&str, usize> = FxHashMap::default();
-        for &rank in &ranks {
-            for name in self.names_at_source(rank) {
-                *counts.entry(name).or_default() += 1;
-            }
-        }
-
-        let mut names: Vec<(String, bool)> = counts
-            .into_iter()
-            .map(|(name, count)| (name.to_owned(), count == ranks.len()))
-            .collect();
-        names.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-
-        Some(ExportsAtSource {
-            names: names.into(),
-        })
     }
 
     /// Find the innermost scope containing `offset`.

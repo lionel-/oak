@@ -1,3 +1,4 @@
+use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_package_metadata::namespace::Namespace;
 use salsa::Setter;
@@ -10,6 +11,7 @@ use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
 use crate::BindingKind;
 use crate::DbInputs;
+use crate::Definition;
 use crate::File;
 use crate::FileRevision;
 use crate::ImportLayer;
@@ -256,6 +258,155 @@ fn test_sourced_file_sees_sourcing_file_names_bound_before_the_call() {
 
     let names = helpers.visible_names_at(&db, offset);
     assert_eq!(definition_names(&db, &names), vec!["h", "x"]);
+}
+
+#[test]
+fn test_sourced_file_sees_the_sourcing_files_binding_at_the_call() {
+    // `f <- 0` runs after `helpers.R`, so completion uses the earlier
+    // function's definition, kind and formals.
+    let mut db = TestDb::new();
+    let root = workspace_root(&db, "w");
+    let main = make_file(
+        &db,
+        "w/main.R",
+        "f <- function(a) a\nsource(\"helpers.R\")\nf <- 0\n",
+    );
+    let (text, offset) = cursor("h <- 1\n|");
+    let helpers = make_file(&db, "w/helpers.R", &text);
+    root.set_scripts(&mut db).to(vec![main, helpers]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+
+    let names = helpers.visible_names_at(&db, offset);
+    assert_eq!(definition_names(&db, &names), vec!["h", "f"]);
+    assert_eq!(binding_kinds(&db, &names, "f"), vec![BindingKind::Function]);
+    assert_eq!(first_formals(&db, &names, "f"), vec!["a"]);
+
+    let VisibleBinding::Definition { definition, .. } = names.entries[1].bindings[0] else {
+        panic!("Expected a definition");
+    };
+    assert_eq!(definition.file(&db), main);
+    assert_eq!(
+        definition.name_range(&db),
+        Some(TextRange::new(TextSize::from(0), TextSize::from(1)))
+    );
+}
+
+#[test]
+fn test_sourcing_files_bindings_at_the_call_take_their_merged_kind() {
+    // Either branch can reach the call, so both definitions get the merged
+    // unknown kind. The later function does not contribute to that kind.
+    let mut db = TestDb::new();
+    let root = workspace_root(&db, "w");
+    let main = make_file(
+        &db,
+        "w/main.R",
+        "if (cond) f <- function(a) a else f <- 1\nsource(\"helpers.R\")\nf <- function(b) b\n",
+    );
+    let (text, offset) = cursor("|\n");
+    let helpers = make_file(&db, "w/helpers.R", &text);
+    root.set_scripts(&mut db).to(vec![main, helpers]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+
+    let names = helpers.visible_names_at(&db, offset);
+    assert_eq!(binding_kinds(&db, &names, "f"), vec![
+        BindingKind::Unknown,
+        BindingKind::Unknown
+    ]);
+    let entry = names
+        .entries
+        .iter()
+        .find(|entry| entry.name.text(&db) == "f")
+        .unwrap();
+    let own_kinds: Vec<BindingKind> = entry
+        .bindings
+        .iter()
+        .map(|binding| {
+            let VisibleBinding::Definition { definition, .. } = binding else {
+                panic!("Expected a definition");
+            };
+            definition.binding_kind(&db)
+        })
+        .collect();
+    assert_eq!(own_kinds, vec![BindingKind::Unknown, BindingKind::Function]);
+}
+
+#[test]
+fn test_sourcing_files_bindings_list_the_latest_call_first() {
+    // The first and last calls see `donor.R`'s `f`, the middle one sees
+    // `main.R`'s. The last call's binding comes first, so completion offers
+    // `donor.R`'s signature.
+    let mut db = TestDb::new();
+    let root = workspace_root(&db, "w");
+    let main = make_file(
+        &db,
+        "w/main.R",
+        "source(\"donor.R\")\nsource(\"helpers.R\")\nf <- function(b) b\nsource(\"helpers.R\")\nsource(\"donor.R\")\nsource(\"helpers.R\")\n",
+    );
+    let donor = make_file(&db, "w/donor.R", "f <- function(a) a\n");
+    let (text, offset) = cursor("|\n");
+    let helpers = make_file(&db, "w/helpers.R", &text);
+    root.set_scripts(&mut db).to(vec![main, donor, helpers]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+
+    let names = helpers.visible_names_at(&db, offset);
+    assert_eq!(first_formals(&db, &names, "f"), vec!["a", "b"]);
+    // `main.R`'s `f` merges with the `source()` imports at the other calls.
+    assert_eq!(binding_kinds(&db, &names, "f"), vec![
+        BindingKind::Function,
+        BindingKind::Unknown
+    ]);
+}
+
+#[test]
+fn test_function_body_call_lists_the_eager_calls_bindings_too() {
+    // Lookup walks the eager call, which sees `f <- function(a) a`, and the
+    // function-body call, which may see the whole file. Completion lists what
+    // both find.
+    let mut db = TestDb::new();
+    let root = workspace_root(&db, "w");
+    let main_text = "f <- function(a) a\nsource(\"helpers.R\")\ng <- function() source(\"helpers.R\")\nf <- 42\n";
+    let main = make_file(&db, "w/main.R", main_text);
+    let helpers_text = "f\n";
+    let helpers = make_file(&db, "w/helpers.R", helpers_text);
+    root.set_scripts(&mut db).to(vec![main, helpers]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+
+    let first_f = TextRange::new(TextSize::from(0), TextSize::from(1));
+    let second_f = TextRange::at(
+        TextSize::from(main_text.rfind('f').unwrap() as u32),
+        1.into(),
+    );
+    let ranges = |definitions: Vec<Definition>| -> Vec<Option<TextRange>> {
+        definitions
+            .into_iter()
+            .map(|definition| definition.name_range(&db))
+            .collect()
+    };
+
+    let goto = helpers.resolve_at(&db, TextSize::from(0));
+    assert_eq!(ranges(goto), vec![Some(first_f), Some(second_f)]);
+
+    let names = helpers.visible_names_at(&db, TextSize::from(helpers_text.len() as u32));
+    let entry = names
+        .entries
+        .iter()
+        .find(|entry| entry.name.text(&db) == "f")
+        .unwrap();
+    let listed: Vec<Definition> = entry
+        .bindings
+        .iter()
+        .map(|binding| {
+            let VisibleBinding::Definition { definition, .. } = binding else {
+                panic!("Expected a definition");
+            };
+            *definition
+        })
+        .collect();
+    assert_eq!(ranges(listed), vec![Some(first_f), Some(second_f)]);
+    assert_eq!(binding_kinds(&db, &names, "f"), vec![
+        BindingKind::Function,
+        BindingKind::Unknown
+    ]);
 }
 
 #[test]

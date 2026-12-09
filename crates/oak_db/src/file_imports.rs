@@ -313,17 +313,19 @@ impl FileLoadLayers {
 
     /// The file's own context and its sourcing contexts `sites`, flattened
     /// into one lookup order ending in this context's tail. Walks `own` as
-    /// [`InheritedLayers::lookup_orders()`] does.
+    /// [`InheritedLayers::lookup_orders()`] does. `direct` picks each site's
+    /// own definition layers.
     fn flattened_lookup_order(
         &self,
         db: &dyn SourceDb,
         sites: &[InheritedLayers],
         own: &OwnAttaches,
+        direct: DirectLayers,
     ) -> Vec<ImportLayer> {
         let mut enclosing: Vec<ImportLayer> = self.definition_layers().collect();
         let mut attaches = self.attaches().layers;
         for site in sites {
-            enclosing.extend(site.layers.enclosing.iter().cloned());
+            enclosing.extend(site.enclosing(direct).cloned());
             attaches.extend(site.layers.attaches.layers().iter().cloned());
         }
 
@@ -605,8 +607,25 @@ pub(crate) struct InheritedLayers {
     /// Eager call alternatives replace the direct parent's contribution. The
     /// remaining layers are shared with the flattened completion view.
     calls: Vec<SourceCallLayers>,
+    /// The direct parent's definition layers that some call alternative reads,
+    /// when `layers.enclosing` lacks some of them: with a function-body call,
+    /// `layers.enclosing` holds the whole file, marked possible, while the
+    /// eager calls' alternatives read the definitions at those calls. `None`
+    /// when `layers.enclosing[..shared_enclosing]` covers every alternative.
+    listed_direct: Option<Vec<ImportLayer>>,
     shared_enclosing: usize,
     shared_attaches: usize,
+}
+
+/// Which of a sourcing file's own definition layers a flattened lookup order
+/// includes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectLayers {
+    /// The merged layers in [`InheritedLayers::layers`].
+    Merged,
+    /// Every layer some call alternative reads, so that a listing of visible
+    /// names covers what lookup through those alternatives can find.
+    Listed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -622,6 +641,18 @@ impl InheritedLayers {
     /// environments passes both tails on to the files it sources.
     fn tails(&self) -> impl Iterator<Item = SearchPathTail> + '_ {
         iter::once(self.layers.tail).chain(self.outer_tails.iter().copied())
+    }
+
+    /// The definition layers `direct` asks for, in lookup order.
+    fn enclosing(&self, direct: DirectLayers) -> impl Iterator<Item = &ImportLayer> + '_ {
+        let (direct, rest) = match (direct, &self.listed_direct) {
+            (DirectLayers::Listed, Some(listed)) => (
+                listed.as_slice(),
+                &self.layers.enclosing[self.shared_enclosing..],
+            ),
+            _ => (self.layers.enclosing.as_slice(), &[][..]),
+        };
+        direct.iter().chain(rest)
     }
 
     /// One lookup order per tail from [`Self::tails()`], including the sourced
@@ -825,7 +856,7 @@ impl File {
     /// [`File::imports_at`] for the position-specific variant.
     #[salsa::tracked(returns(ref))]
     pub fn imports(self, db: &dyn Db) -> Vec<ImportLayer> {
-        self.imports_in(db, ImportView::DEFERRED)
+        self.imports_in(db, ImportView::DEFERRED, DirectLayers::Merged)
     }
 
     /// Import layers visible at an `offset` in a file:
@@ -861,13 +892,18 @@ impl File {
     /// cached layers. A sourced file gets the flattened view described in
     /// [`File::imports()`], with one walk of its own attaches.
     pub fn imports_at(self, db: &dyn Db, offset: TextSize) -> Vec<ImportLayer> {
-        self.imports_in(db, ImportView::at(db, self, &offset))
+        self.imports_in(db, ImportView::at(db, self, &offset), DirectLayers::Merged)
     }
 
-    /// Return [`File::imports_at()`] and the insertion index for this file's
-    /// top-level definitions. Loader environment files loaded after this file
-    /// outrank its definitions in lookup order. Earlier files and the remaining
-    /// layers rank below them.
+    /// Return the layers [`File::visible_names_at()`] lists and the insertion
+    /// index for this file's top-level definitions. Loader environment files
+    /// loaded after this file outrank its definitions in lookup order. Earlier
+    /// files and the remaining layers rank below them.
+    ///
+    /// The layers are [`File::imports_at()`]'s, except that a sourcing file
+    /// with both a function-body call and eager calls to this file
+    /// contributes its definitions at the eager calls ahead of its whole file.
+    /// Lookup walks each call separately and can find either.
     pub(crate) fn imports_and_own_position_at(
         self,
         db: &dyn Db,
@@ -882,19 +918,27 @@ impl File {
             .lookup_files()
             .take_while(|file| *file != self)
             .count();
-        (self.imports_in(db, view), own_position)
+        (
+            self.imports_in(db, view, DirectLayers::Listed),
+            own_position,
+        )
     }
 
     /// The own context when no file sources this one, otherwise the own and
     /// sourcing contexts flattened into one lookup order.
-    fn imports_in(self, db: &dyn Db, view: ImportView<'_>) -> Vec<ImportLayer> {
+    fn imports_in(
+        self,
+        db: &dyn Db,
+        view: ImportView<'_>,
+        direct: DirectLayers,
+    ) -> Vec<ImportLayer> {
         let own = self.own_attaches(db, view.attaches);
         let context = self.cross_file_layers(db, view.collation);
         let sites = self.inherited_layers(db, view.collation);
         if sites.is_empty() {
             return context.lookup_order(db, &own);
         }
-        context.flattened_lookup_order(db, sites, &own)
+        context.flattened_lookup_order(db, sites, &own, direct)
     }
 
     /// Namespace imports, own attaches, loader attaches, and the search-path
@@ -1317,27 +1361,22 @@ fn build_inherited_layers(
             }
         }
     }
+    let pinned_enclosing = |positions: &[TextSize]| {
+        let mut enclosing: Vec<ImportLayer> = loaded_before(db, source_site, file, positions)
+            .into_iter()
+            .map(ImportLayer::File)
+            .collect();
+        enclosing.push(match SourceCallView::at_calls(db, source_site, positions) {
+            Some(view) => ImportLayer::SourcingFile(view),
+            None => ImportLayer::File(source_site),
+        });
+        enclosing
+    };
     let direct = |positions: Option<&[TextSize]>| {
-        let mut enclosing = Vec::new();
-        let attach_view = match positions {
-            Some(positions) => {
-                enclosing.extend(
-                    loaded_before(db, source_site, file, positions)
-                        .into_iter()
-                        .map(ImportLayer::File),
-                );
-                let index = source_site.semantic_index(db);
-                enclosing.push(
-                    match SourceCallView::at_calls(index, source_site, positions) {
-                        Some(view) => ImportLayer::SourcingFile(view),
-                        None => ImportLayer::File(source_site),
-                    },
-                );
-                AttachView::Eager(positions)
-            },
+        let (enclosing, attach_view) = match positions {
+            Some(positions) => (pinned_enclosing(positions), AttachView::Eager(positions)),
             None => {
-                enclosing.push(ImportLayer::File(source_site));
-                match view {
+                let attach_view = match view {
                     // A call without a known position may run after any
                     // attach.
                     CollationView::Eager => AttachView::Anywhere,
@@ -1345,7 +1384,8 @@ fn build_inherited_layers(
                     // state, whose certain attaches are its unconditional
                     // top-level ones.
                     CollationView::Deferred => AttachView::Eof,
-                }
+                };
+                (vec![ImportLayer::File(source_site)], attach_view)
             },
         };
         let band = source_site
@@ -1374,6 +1414,17 @@ fn build_inherited_layers(
     if view == CollationView::Eager && (lazy || offsets.is_empty()) {
         calls.push(merged.clone());
     }
+    // With a function-body call, `merged` holds only the whole file, while
+    // lookup also walks each eager call's layers.
+    let listed_direct = (lazy && !offsets.is_empty()).then(|| {
+        let mut listed = pinned_enclosing(&offsets);
+        for layer in &merged.enclosing {
+            if !listed.contains(layer) {
+                listed.push(layer.clone());
+            }
+        }
+        listed
+    });
     let mut enclosing = merged.enclosing;
     let mut attaches = AttachBand::new(merged.attaches, complete);
     let shared_enclosing = enclosing.len();
@@ -1409,6 +1460,7 @@ fn build_inherited_layers(
         },
         outer_tails,
         calls,
+        listed_direct,
         shared_enclosing,
         shared_attaches,
     }

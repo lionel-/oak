@@ -14,7 +14,7 @@ use crate::File;
 use crate::Package;
 
 /// What a top-level name is bound to, as far as the syntax shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, salsa::SalsaValue)]
 pub enum BindingKind {
     /// Every indexed definition assigns a function expression or a
     /// `.Primitive()` call, including values passed to `assign()`.
@@ -133,10 +133,21 @@ impl<'db> Definition<'db> {
 // `source()` imports are classified separately through `ExportEntry::Import`.
 // Only local definitions contribute to this kind.
 fn local_kind(index: &SemanticIndex, root: &RSyntaxNode, name: &str) -> BindingKind {
-    index
+    let kinds = index
         .export(name)
-        .filter(|(_, def)| !matches!(def.kind(), DefinitionKind::Import { .. }))
-        .map(|(_, def)| definition_kind(def.kind(), root))
+        .map(|(_, def)| def.kind())
+        .filter(|kind| !matches!(kind, DefinitionKind::Import { .. }));
+    merged_kind(kinds, root)
+}
+
+/// A name is a function only if every reaching definition assigns one.
+/// A `source()` import has no local value to classify, so its kind is unknown.
+pub(crate) fn merged_kind<'a>(
+    kinds: impl Iterator<Item = &'a DefinitionKind>,
+    root: &RSyntaxNode,
+) -> BindingKind {
+    kinds
+        .map(|kind| definition_kind(kind, root))
         .reduce(BindingKind::merge)
         .unwrap_or(BindingKind::Unknown)
 }

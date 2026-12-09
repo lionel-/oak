@@ -10,9 +10,8 @@ use oak_semantic::use_def_map::Bindings;
 use crate::common::build_with;
 use crate::resolvers::TestImportsResolver;
 
-/// Index `source` with base attached and `h.R` resolving to a file that
-/// exports nothing, so `source('h.R')` is a recorded call that adds no
-/// definitions.
+/// Resolves `h.R` with no exports so `source('h.R')` records a call without
+/// adding import definitions.
 fn index(source: &str) -> SemanticIndex {
     build_with(
         source,
@@ -20,9 +19,8 @@ fn index(source: &str) -> SemanticIndex {
     )
 }
 
-/// The definitions reaching `name` at the `source()` call that starts at the
-/// `nth` occurrence of `call` in `source`, as `(lines, may_be_unbound)`. A name
-/// no definition reaches is unbound on every path.
+/// Describes bindings at the call's zero-based `nth` occurrence as
+/// `(lines, may_be_unbound)`. No reaching definition means unbound on every path.
 fn at_call(
     index: &SemanticIndex,
     source: &str,
@@ -37,7 +35,7 @@ fn at_call(
     }
 }
 
-/// What the file-scope read of `name` that ends right before `marker` sees,
+/// Describes bindings at the last file-scope read of `name` before `marker`,
 /// in the same form as [`at_call()`].
 fn at_read(index: &SemanticIndex, source: &str, marker: &str, name: &str) -> (Vec<String>, bool) {
     let file = ScopeId::from(0);
@@ -70,8 +68,8 @@ fn offset_of(source: &str, needle: &str, nth: usize) -> TextSize {
     TextSize::from(offset as u32)
 }
 
-/// Each definition as its one-based line, or `import <path>` for a `source()`
-/// import, which has no text of its own.
+/// Formats definitions as one-based line numbers, or `import <path>` for
+/// `source()` imports, whose ranges are empty.
 fn describe(index: &SemanticIndex, source: &str, bindings: &Bindings) -> (Vec<String>, bool) {
     let lines = bindings
         .definitions()
@@ -325,7 +323,7 @@ source('h.R')
         at_call(&index, source, "source(", 0, "x"),
         (lines(&["line 1"]), false)
     );
-    // The write still reaches the end of the file.
+    // The lazy write contributes to exports even though it cannot reach the call.
     assert_eq!(index.export("x").count(), 2);
 }
 
@@ -355,9 +353,8 @@ if (cond) {
 
 #[test]
 fn test_source_dir_call_is_one_observation_before_every_target() {
-    // The targets of one `sourceDir()` call share the call's observation: the
-    // second target reading what the first overwrote is ordered across files,
-    // not by the index.
+    // All targets share the caller's pre-call bindings. Cross-file lookup,
+    // not this index, places earlier targets ahead of those bindings.
     let source = "\
 x <- 1
 sourceDir('dir')
@@ -378,50 +375,30 @@ end <- 0
         names_at(&index, rank_of(&index, source, "sourceDir(", 0)),
         ["x"]
     );
-    // A read after the call sees the first target's import.
     assert_eq!(
         at_read(&index, source, "end <- 0", "x"),
         (lines(&["import /dir/a.R"]), false)
     );
 }
 
-// --- `ExportsAtSource` ---
+// --- Names at a call ---
 
 #[test]
-fn test_exports_at_sources_counts_conditional_bindings_as_bound() {
+fn test_names_at_call_include_conditional_bindings_only_once_bound() {
     let source = "\
+source('h.R')
 if (cond) x <- 1
 source('h.R')
 ";
     let index = index(source);
-    let Some(exports) = index.exports_at_sources(&[offset_of(source, "source(", 0)]) else {
-        panic!("expected a load-time `source()` call");
-    };
 
-    assert!(exports.contains("x"));
-    assert!(exports.contains_at_every_source("x"));
-}
-
-#[test]
-fn test_exports_at_sources_merges_calls() {
-    let source = "\
-source('h.R')
-x <- 1
-source('h.R')
-";
-    let index = index(source);
-    let offsets = [
-        offset_of(source, "source(", 0),
-        offset_of(source, "source(", 1),
-    ];
-    let Some(exports) = index.exports_at_sources(&offsets) else {
-        panic!("expected load-time `source()` calls");
-    };
-
-    assert_eq!(exports.names().collect::<Vec<_>>(), ["x"]);
-    assert!(exports.contains("x"));
-    assert!(!exports.contains_at_every_source("x"));
-    assert!(!exports.contains("y"));
-    assert_eq!(index.exports_at_sources(&[]), None);
-    assert_eq!(index.exports_at_sources(&[TextSize::from(1)]), None);
+    assert!(names_at(&index, rank_of(&index, source, "source(", 0)).is_empty());
+    assert_eq!(names_at(&index, rank_of(&index, source, "source(", 1)), [
+        "x"
+    ]);
+    assert_eq!(
+        at_call(&index, source, "source(", 1, "x"),
+        (lines(&["line 2"]), true)
+    );
+    assert_eq!(index.source_rank(TextSize::from(1)), None);
 }

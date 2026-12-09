@@ -125,7 +125,11 @@ fn layer_key(db: &TestDb, layer: &ImportLayer) -> String {
     match layer {
         ImportLayer::File(file) => format!("File({})", file.path(db)),
         ImportLayer::SourcingFile(view) => {
-            let names = view.names(db);
+            let names: Vec<&str> = view
+                .listing(db)
+                .iter()
+                .map(|listed| listed.name.text(db).as_str())
+                .collect();
             format!("SourcingFile({}, {names:?})", view.file().path(db))
         },
         ImportLayer::Import(package) => format!("Import({})", package.name(db)),

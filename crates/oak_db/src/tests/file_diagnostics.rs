@@ -598,6 +598,36 @@ fn test_diagnostic_inherited_shadow_at_top_level_before_a_later_siblings_binding
 }
 
 #[test]
+fn test_diagnostic_inherited_shadow_follows_the_binding_at_the_call() {
+    // `library(dplyr)` runs during `source()`. A possible binding of `library`
+    // before that call makes the callee ambiguous, but a later binding does not.
+    let inherited_shadows = |main_source: &str| {
+        let mut db = TestDb::new();
+        install_package_binding(&mut db, "base", &["source", "library"]);
+        install_package_binding(&mut db, "dplyr", &[]);
+        let root = workspace_root(&db, "w");
+        let main = new_file(&db, "w/main.R", main_source);
+        let helpers = new_file(&db, "w/helpers.R", "library(dplyr)\n");
+        root.set_scripts(&mut db).to(vec![main, helpers]);
+        db.workspace_roots().set_roots(&mut db).to(vec![root]);
+        helpers
+            .diagnostics(&db)
+            .iter()
+            .filter(|diagnostic| diagnostic.kind() == DiagnosticKind::InheritedShadow)
+            .count()
+    };
+
+    assert_eq!(
+        inherited_shadows("if (cond) library <- identity\nsource(\"helpers.R\")\n"),
+        1
+    );
+    assert_eq!(
+        inherited_shadows("source(\"helpers.R\")\nlibrary <- identity\n"),
+        0
+    );
+}
+
+#[test]
 fn test_diagnostic_inherited_namespace_import_shadows_a_callee() {
     // Same shape as `test_diagnostic_inherited_attach_shadows_a_callee`, but the
     // sourcing side reaches `library` through `mypkg`'s NAMESPACE

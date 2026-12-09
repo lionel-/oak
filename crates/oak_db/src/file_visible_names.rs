@@ -14,6 +14,7 @@ use crate::ImportLayer;
 use crate::Name;
 use crate::NamespaceVisibility;
 use crate::Package;
+use crate::SourceCallView;
 
 /// The names that can be seen at a position, from [`File::visible_names_at()`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,7 +68,8 @@ pub enum VisibleBinding<'db> {
     /// ([`Definition::binding_kind()`]). A top-level binding in another file,
     /// reached through a `source()` call or that file's exports, takes that
     /// file's kind for the name ([`File::bindings()`]), merged across its
-    /// definitions there.
+    /// definitions there. For a sourcing file seen at its `source()` calls,
+    /// the kind is merged only across definitions that reach those calls.
     Definition {
         definition: Definition<'db>,
         kind: BindingKind,
@@ -245,9 +247,7 @@ impl<'db> VisibleNamesBuilder<'db> {
                 exported.sort_unstable();
                 self.add_file_exports(file, *member, exported);
             },
-            ImportLayer::SourcingFile(view) => {
-                self.add_file_exports(file, view.file(), view.names(db));
-            },
+            ImportLayer::SourcingFile(view) => self.add_source_call_view(view),
             ImportLayer::Import(package) => self.add_package_names(*package, false),
             ImportLayer::Package(package) => self.add_package_names(*package, true),
             ImportLayer::From(importer) => {
@@ -284,6 +284,21 @@ impl<'db> VisibleNamesBuilder<'db> {
                 .rev()
             {
                 self.push(name, self.definition_binding(file, definition));
+            }
+        }
+    }
+
+    /// As with file exports, listing the latest call and definition first is a
+    /// lookup preference, not a guarantee of which assignment runs last at
+    /// runtime.
+    fn add_source_call_view(&mut self, view: &SourceCallView) {
+        let db = self.db;
+        for listed in view.listing(db) {
+            for &(definition, kind) in &listed.bindings {
+                self.push(listed.name.text(db), VisibleBinding::Definition {
+                    definition,
+                    kind,
+                });
             }
         }
     }
