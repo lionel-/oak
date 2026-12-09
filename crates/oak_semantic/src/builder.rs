@@ -83,7 +83,6 @@ use crate::name_set::NameSet;
 use crate::resolver::ExportWrites;
 use crate::resolver::ImportsResolver;
 use crate::semantic_index::AttachCandidates;
-use crate::semantic_index::BindingTimelineBuilder;
 use crate::semantic_index::CalleeDependency;
 use crate::semantic_index::Definition;
 use crate::semantic_index::DefinitionId;
@@ -97,6 +96,7 @@ use crate::semantic_index::ScopeKind;
 use crate::semantic_index::SemanticCall;
 use crate::semantic_index::SemanticDiagnostic;
 use crate::semantic_index::SemanticIndex;
+use crate::semantic_index::SourceRank;
 use crate::semantic_index::SymbolFlags;
 use crate::semantic_index::SymbolId;
 use crate::semantic_index::SymbolTableBuilder;
@@ -288,7 +288,8 @@ struct WalkState {
     lazy_snapshots: FxHashMap<(ScopeId, SymbolId, ScopeId), EnclosingSnapshotId>,
     semantic_calls: Vec<SemanticCall>,
     namespace_accesses: Vec<NamespaceAccess>,
-    bindings_at_sources: BindingTimelineBuilder,
+    // The file scope's use-def map builder assigns these ranks.
+    source_ranks: FxHashMap<TextSize, SourceRank>,
 }
 
 impl<R: ImportsResolver> SemanticIndexBuilder<R> {
@@ -364,7 +365,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 lazy_snapshots: FxHashMap::default(),
                 semantic_calls: Vec::new(),
                 namespace_accesses: Vec::new(),
-                bindings_at_sources: BindingTimelineBuilder::default(),
+                source_ranks: FxHashMap::default(),
             },
         }
     }
@@ -472,6 +473,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // uses and snapshots are complete, since these contexts are not live
         // during initial execution.
         self.walk.use_def_maps[ScopeId::from(0)].fold_lazy_defs();
+        let source_calls = self.walk.use_def_maps[ScopeId::from(0)].take_source_calls();
         let file_final_bindings = self.walk.use_def_maps[ScopeId::from(0)]
             .final_bindings()
             .clone();
@@ -515,7 +517,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             file_final_bindings,
             export_writes,
             export_values,
-            self.walk.bindings_at_sources,
+            source_calls,
+            self.walk.source_ranks,
         )
     }
 

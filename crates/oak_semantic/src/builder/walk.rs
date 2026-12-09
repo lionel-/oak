@@ -66,6 +66,7 @@ use crate::semantic_index::ScopeKind;
 use crate::semantic_index::SemanticCall;
 use crate::semantic_index::SemanticCallKind;
 use crate::semantic_index::SemanticDiagnostic;
+use crate::semantic_index::SourceRank;
 use crate::semantic_index::SymbolFlags;
 use crate::semantic_index::SymbolId;
 use crate::semantic_index::Use;
@@ -551,16 +552,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // file's top level can see. One inside a function body might never
         // run, or might run after the rest of this file, so we record
         // nothing there and let the sourced file fall back to whole-file
-        // exports.
+        // exports. Record before adding imports so the snapshot excludes
+        // writes from this execution of the call.
         if self.enclosing_lazy_scope(self.current_scope).is_none() {
-            let file_scope = ScopeId::from(0);
-            let symbols = &self.walk.symbol_tables[file_scope];
-            let bound = self.walk.use_def_maps[file_scope]
-                .bound_symbol_ids()
-                .map(|symbol_id| symbols.symbol(symbol_id).name());
-            self.walk
-                .bindings_at_sources
-                .record_source_call(call_offset, bound);
+            let rank = self.walk.use_def_maps[ScopeId::from(0)].record_source_call();
+            self.walk.source_ranks.insert(call_offset, rank);
         }
 
         for SourcedFile {
@@ -1180,7 +1176,7 @@ impl Snapshot for FlowSnapshot {
 
 impl<R: ImportsResolver> LoopVisitor<Walk> for SemanticIndexBuilder<R> {
     type State = FlowSnapshot;
-    type Mark = (FlowSnapshot, UseId);
+    type Mark = (FlowSnapshot, UseId, SourceRank);
     fn visit_other(&mut self, expr: &AnyRExpression) {
         self.walk_expression_inner(expr);
     }
@@ -1217,14 +1213,16 @@ impl<R: ImportsResolver> LoopVisitor<Walk> for SemanticIndexBuilder<R> {
         }
     }
     fn enter_loop(&mut self, _: &AnyRExpression) -> Self::Mark {
+        let use_def_map = &self.walk.use_def_maps[self.current_scope];
         (
-            self.walk.use_def_maps[self.current_scope].snapshot(),
+            use_def_map.snapshot(),
             self.walk.uses[self.current_scope].next_id(),
+            use_def_map.next_source_call(),
         )
     }
     fn leave_loop(
         &mut self,
-        (entry, first_use): Self::Mark,
+        (entry, first_use, first_source_call): Self::Mark,
         header: Option<FlowSnapshot>,
         exit: Option<&mut FlowSnapshot>,
     ) {
@@ -1234,6 +1232,7 @@ impl<R: ImportsResolver> LoopVisitor<Walk> for SemanticIndexBuilder<R> {
             &header,
             exit,
             first_use,
+            first_source_call,
             &self.walk.uses[self.current_scope],
         );
     }

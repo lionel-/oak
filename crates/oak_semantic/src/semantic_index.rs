@@ -20,6 +20,7 @@ use url::Url;
 
 use crate::resolver::ExportWrites;
 use crate::use_def_map::Bindings;
+use crate::use_def_map::SourceCallBindings;
 use crate::use_def_map::UseDefMap;
 use crate::value::Value;
 
@@ -37,6 +38,11 @@ define_index!(UseId);
 
 // Scope-local enclosing snapshot identifier
 define_index!(EnclosingSnapshotId);
+
+// Zero-based walk-order position of a load-time `source()` call. Import layers
+// hold ranks instead of offsets, so text shifted above a call without changing
+// its bindings leaves equal values that Salsa can backdate.
+define_index!(SourceRank);
 
 // One `SemanticIndex` per R source file. This reflects the physical reality of
 // a single file. Cross-file resolution (e.g. package namespaces, sourced
@@ -114,132 +120,48 @@ pub struct SemanticIndex {
     export_writes: ExportWrites,
     export_values: FxHashMap<String, Value>,
 
-    bindings_at_sources: Arc<BindingTimeline>,
+    // The file scope's bindings at each load-time `source()` call. See
+    // `bindings_at_source()` and `names_at_source()`.
+    source_calls: SourceCallBindings,
 
-    // Ranks load-time `source()` calls without storing offsets in import layers.
-    // The map and timeline are built together, so a lookup cannot mix versions.
+    // Ranks of load-time `source()` calls. The map and `source_calls` are built
+    // together, so a lookup cannot mix versions.
     source_ranks: FxHashMap<TextSize, SourceRank>,
 }
 
-/// Zero-based source-order position of a load-time `source()` call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct SourceRank(u32);
-
-/// Maps each file-scope name to the load-time `source()` calls that can see it.
+/// File-scope names bound at one or more load-time `source()` calls, derived
+/// from [`SemanticIndex::names_at_source()`].
 ///
-/// Use a bitmap rather than a low-water mark because visibility can be
-/// nonmonotone in source order. Restoring the pre-branch flow state before
-/// `else` hides `if`-arm bindings from calls in the `else` arm.
-///
-/// Ranks avoid invalidating the timeline when text above a `source()` call
-/// shifts offsets without changing bindings. Salsa backdates the equal value,
-/// avoiding re-resolution of every transitively sourced file.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct BindingTimeline {
-    visible_at: FxHashMap<String, RankSet>,
-}
-
-/// Stores [`SourceRank`]s as a bitmap. The first 64 ranks remain inline,
-/// avoiding a name set for every load-time `source()` call.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct RankSet {
-    words: SmallVec<[u64; 1]>,
-}
-
-impl RankSet {
-    fn insert(&mut self, rank: SourceRank) {
-        let (word, bit) = rank.position();
-        if self.words.len() <= word {
-            self.words.resize(word + 1, 0);
-        }
-        self.words[word] |= 1 << bit;
-    }
-
-    fn contains(&self, rank: SourceRank) -> bool {
-        let (word, bit) = rank.position();
-        self.words
-            .get(word)
-            .is_some_and(|word| word & (1 << bit) != 0)
-    }
-}
-
-impl SourceRank {
-    fn position(self) -> (usize, u32) {
-        (self.0 as usize / 64, self.0 % 64)
-    }
-}
-
-/// Builds a [`BindingTimeline`] and maps source offsets to timeline ranks.
-#[derive(Debug, Default)]
-pub(crate) struct BindingTimelineBuilder {
-    timeline: BindingTimeline,
-    ranks: FxHashMap<TextSize, SourceRank>,
-}
-
-impl BindingTimelineBuilder {
-    pub(crate) fn record_source_call<'a>(
-        &mut self,
-        offset: TextSize,
-        bound: impl Iterator<Item = &'a str>,
-    ) {
-        let rank = SourceRank(self.ranks.len() as u32);
-        self.ranks.insert(offset, rank);
-
-        for name in bound {
-            match self.timeline.visible_at.get_mut(name) {
-                Some(ranks) => ranks.insert(rank),
-                None => {
-                    let mut ranks = RankSet::default();
-                    ranks.insert(rank);
-                    self.timeline.visible_at.insert(name.to_owned(), ranks);
-                },
-            }
-        }
-    }
-
-    pub(crate) fn finish(self) -> (BindingTimeline, FxHashMap<TextSize, SourceRank>) {
-        (self.timeline, self.ranks)
-    }
-}
-
-/// File-scope names visible at one or more load-time `source()` calls.
-///
-/// Import layers retain the shared timeline and source-call ranks instead of
-/// copying visible names.
+/// Equality compares only these names, so an import layer holding this value
+/// stays equal across edits that leave the names bound at its calls unchanged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportsAtSource {
-    timeline: Arc<BindingTimeline>,
-    ranks: SmallVec<[SourceRank; 1]>,
+    // Sorted by name. The flag says whether the name is bound at every call.
+    names: Arc<[(String, bool)]>,
 }
 
 impl ExportsAtSource {
     pub fn contains(&self, name: &str) -> bool {
-        self.timeline
-            .visible_at
-            .get(name)
-            .is_some_and(|visible| self.sees(visible))
+        self.entry(name).is_some()
     }
 
-    /// Whether `name` is visible at every `source()` call represented by this
+    /// Whether `name` is bound at every `source()` call represented by this
     /// view. Unlike [`Self::contains()`], a binding seen at only some merged
     /// calls does not count.
     pub fn contains_at_every_source(&self, name: &str) -> bool {
-        self.timeline
-            .visible_at
-            .get(name)
-            .is_some_and(|visible| self.ranks.iter().all(|&rank| visible.contains(rank)))
+        self.entry(name).is_some_and(|(_, every)| *every)
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.timeline
-            .visible_at
-            .iter()
-            .filter(|(_, visible)| self.sees(visible))
-            .map(|(name, _)| name.as_str())
+        self.names.iter().map(|(name, _)| name.as_str())
     }
 
-    fn sees(&self, visible: &RankSet) -> bool {
-        self.ranks.iter().any(|&rank| visible.contains(rank))
+    fn entry(&self, name: &str) -> Option<&(String, bool)> {
+        let pos = self
+            .names
+            .binary_search_by(|(entry, _)| entry.as_str().cmp(name))
+            .ok()?;
+        Some(&self.names[pos])
     }
 }
 
@@ -264,10 +186,9 @@ impl SemanticIndex {
         final_bindings: IndexVec<SymbolId, Bindings>,
         export_writes: ExportWrites,
         export_values: FxHashMap<String, Value>,
-        bindings_at_sources: BindingTimelineBuilder,
+        source_calls: SourceCallBindings,
+        source_ranks: FxHashMap<TextSize, SourceRank>,
     ) -> Self {
-        let (timeline, source_ranks) = bindings_at_sources.finish();
-
         Self {
             scopes,
             symbol_tables,
@@ -285,7 +206,7 @@ impl SemanticIndex {
             final_bindings,
             export_writes,
             export_values,
-            bindings_at_sources: Arc::new(timeline),
+            source_calls,
             source_ranks,
         }
     }
@@ -536,25 +457,74 @@ impl SemanticIndex {
         &self.diagnostics
     }
 
-    /// Returns file-scope names visible at any load-time `source()` call in
+    /// The rank of the load-time `source()` call starting at `offset`.
+    ///
+    /// Returns `None` if no load-time call starts there. A call in a lazy body
+    /// can run after the file has finished, so the index records nothing for
+    /// it.
+    pub fn source_rank(&self, offset: TextSize) -> Option<SourceRank> {
+        self.source_ranks.get(&offset).copied()
+    }
+
+    /// The file-scope bindings of `name` at the load-time `source()` call
+    /// `rank`: the definitions that reach the call, and whether `name` may be
+    /// unbound there. This is what a file-scope use of `name` placed just
+    /// before the call would see, loop-carried definitions included.
+    ///
+    /// The call's own `Import` definitions come after it and are not included.
+    /// `<<-` assignments reached so far are candidates; `Current + Lazy`
+    /// assignments such as `on_load()` bodies are not.
+    ///
+    /// Returns `None` when no definition of `name` reaches the call (it is
+    /// unbound on every path there), or when `rank` is not one of this index's
+    /// calls.
+    pub fn bindings_at_source(&self, rank: SourceRank, name: &str) -> Option<&Bindings> {
+        let symbol_id = self.symbol_tables[ScopeId::from(0)].id(name)?;
+        self.source_calls.bindings(rank, symbol_id)
+    }
+
+    /// File-scope names that at least one definition reaches at the load-time
+    /// `source()` call `rank`, including names bound only on some paths. Empty
+    /// when `rank` is not one of this index's calls.
+    pub fn names_at_source(&self, rank: SourceRank) -> impl Iterator<Item = &str> {
+        let symbols = &self.symbol_tables[ScopeId::from(0)];
+        self.source_calls
+            .bound_symbols(rank)
+            .map(|symbol_id| symbols.symbol(symbol_id).name())
+    }
+
+    /// Returns file-scope names bound at any load-time `source()` call in
     /// `offsets`.
     ///
     /// Returns `None` if `offsets` is empty or an offset is not a load-time
-    /// `source()` call. Lazy calls can run after the file has finished, so their
-    /// view is not fixed.
+    /// `source()` call (see [`Self::source_rank()`]).
     pub fn exports_at_sources(&self, offsets: &[TextSize]) -> Option<ExportsAtSource> {
         if offsets.is_empty() {
             return None;
         }
 
-        let ranks: Option<SmallVec<[SourceRank; 1]>> = offsets
+        let mut ranks: SmallVec<[SourceRank; 1]> = offsets
             .iter()
-            .map(|offset| self.source_ranks.get(offset).copied())
+            .map(|&offset| self.source_rank(offset))
+            .collect::<Option<_>>()?;
+        ranks.sort_unstable();
+        ranks.dedup();
+
+        let mut counts: FxHashMap<&str, usize> = FxHashMap::default();
+        for &rank in &ranks {
+            for name in self.names_at_source(rank) {
+                *counts.entry(name).or_default() += 1;
+            }
+        }
+
+        let mut names: Vec<(String, bool)> = counts
+            .into_iter()
+            .map(|(name, count)| (name.to_owned(), count == ranks.len()))
             .collect();
+        names.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
 
         Some(ExportsAtSource {
-            timeline: Arc::clone(&self.bindings_at_sources),
-            ranks: ranks?,
+            names: names.into(),
         })
     }
 
@@ -1471,39 +1441,5 @@ impl<'a> Iterator for AncestorScopeIdsIter<'a> {
         let id = self.current?;
         self.current = self.index.scopes[id].parent;
         Some(id)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn names(exports: &ExportsAtSource) -> Vec<&str> {
-        let mut names: Vec<&str> = exports.names().collect();
-        names.sort();
-        names
-    }
-
-    #[test]
-    fn test_a_call_sees_only_the_names_recorded_against_it() {
-        let mut builder = BindingTimelineBuilder::default();
-        builder.record_source_call(TextSize::from(10), ["a"].into_iter());
-        builder.record_source_call(TextSize::from(20), ["a", "b"].into_iter());
-        let (timeline, ranks) = builder.finish();
-        let timeline = Arc::new(timeline);
-
-        let early = ExportsAtSource {
-            timeline: Arc::clone(&timeline),
-            ranks: [ranks[&TextSize::from(10)]].into_iter().collect(),
-        };
-        let late = ExportsAtSource {
-            timeline,
-            ranks: [ranks[&TextSize::from(20)]].into_iter().collect(),
-        };
-
-        assert_eq!(names(&early), vec!["a"]);
-        assert_eq!(names(&late), vec!["a", "b"]);
-        assert!(!early.contains("b"));
-        assert!(late.contains("b"));
     }
 }

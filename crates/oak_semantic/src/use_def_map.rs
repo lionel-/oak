@@ -8,6 +8,7 @@ use smallvec::SmallVec;
 use crate::semantic_index::DefinitionId;
 use crate::semantic_index::EnclosingSnapshotId;
 use crate::semantic_index::PathCoverage;
+use crate::semantic_index::SourceRank;
 use crate::semantic_index::SymbolId;
 use crate::semantic_index::Use;
 use crate::semantic_index::UseId;
@@ -100,6 +101,23 @@ use crate::semantic_index::UseId;
 // `finish_loop_defs()` diffs the entry and back-edge symbol states.
 // A new definition (here, B) is added only where entry bindings could
 // still reach the use. Result: `print(x)` sees `{A, B}`.
+//
+// ### Bindings at `source()` calls (`record_source_call()`)
+//
+// A load-time `source()` call runs the sourced file's top level at that point,
+// so the builder records the live file-scope bindings at each such call, like
+// a use of every name at once. In a loop, the same repair as for uses applies:
+//
+// ```r
+// while (cond) {
+//     source("h.R") # should see def A from the previous iteration
+//     x <- 2        # def A
+// }
+// ```
+//
+// `finish_loop_defs()` patches recorded calls with the test it applies to
+// uses, so a name first bound after the call in the loop body reaches the
+// call.
 //
 // ## Non-shadowing definitions
 //
@@ -308,6 +326,76 @@ fn sorted_union(a: &[DefinitionId], b: &[DefinitionId]) -> SmallVec<[DefinitionI
         .collect()
 }
 
+/// The file scope's bindings at each load-time `source()` call, by
+/// [`SourceRank`]. Built by [`UseDefMapBuilder::record_source_call()`] and
+/// patched by loop repair before it is taken.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct SourceCallBindings {
+    calls: IndexVec<SourceRank, CallBindings>,
+}
+
+impl SourceCallBindings {
+    /// `None` when no definition of `symbol_id` reaches the call, which then
+    /// is unbound on every path, or when `rank` is not a recorded call.
+    pub(crate) fn bindings(&self, rank: SourceRank, symbol_id: SymbolId) -> Option<&Bindings> {
+        self.calls.get(rank)?.get(symbol_id)
+    }
+
+    /// Symbols that at least one definition reaches at the call, in
+    /// `SymbolId` order. Empty when `rank` is not a recorded call.
+    pub(crate) fn bound_symbols(&self, rank: SourceRank) -> impl Iterator<Item = SymbolId> + '_ {
+        self.calls
+            .get(rank)
+            .into_iter()
+            .flat_map(|call| call.0.iter().map(|(symbol_id, _)| *symbol_id))
+    }
+}
+
+/// The bindings live at one `source()` call, sorted by `SymbolId`. A symbol
+/// has an entry only if at least one definition reaches the call: an entry
+/// with no definitions would be unbound on every path, which is what a missing
+/// entry already says.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CallBindings(Vec<(SymbolId, Bindings)>);
+
+impl CallBindings {
+    fn get(&self, symbol_id: SymbolId) -> Option<&Bindings> {
+        let pos = self
+            .0
+            .binary_search_by_key(&symbol_id, |(id, _)| *id)
+            .ok()?;
+        Some(&self.0[pos].1)
+    }
+
+    /// Add loop-carried definitions where the bindings at the call still
+    /// depend on the loop entry. A symbol without an entry is unbound at the
+    /// call, so it depends on entry.
+    fn add_carried(
+        &mut self,
+        symbol_id: SymbolId,
+        new_defs: &[DefinitionId],
+        depends_on_entry: impl Fn(&Bindings) -> bool,
+    ) {
+        match self.0.binary_search_by_key(&symbol_id, |(id, _)| *id) {
+            Ok(pos) => {
+                let at_call = &mut self.0[pos].1;
+                if depends_on_entry(at_call) {
+                    for &def_id in new_defs {
+                        at_call.add_definition(def_id);
+                    }
+                }
+            },
+            Err(pos) => {
+                let mut at_call = Bindings::unbound();
+                for &def_id in new_defs {
+                    at_call.add_definition(def_id);
+                }
+                self.0.insert(pos, (symbol_id, at_call));
+            },
+        }
+    }
+}
+
 /// Mutable builder for constructing a [`UseDefMap`] during the tree walk.
 /// One builder exists per scope. When entering a nested scope the current
 /// builder is pushed onto a stack and a fresh one takes over.
@@ -320,6 +408,9 @@ pub(crate) struct UseDefMapBuilder {
     // A definition-site marker alone is not evidence that a name can bind.
     first_published: IndexVec<SymbolId, Option<DefinitionId>>,
     bindings_by_use: IndexVec<UseId, Bindings>,
+    // Live bindings at each load-time `source()` call. Only the file scope's
+    // builder records calls.
+    source_calls: IndexVec<SourceRank, CallBindings>,
     /// `Current + Lazy` assignments. They reach lazy snapshots and final
     /// bindings, but not the eager `symbol_states` or `bindings_by_use`.
     lazy_defs: FxHashMap<SymbolId, SmallVec<[DefinitionId; 2]>>,
@@ -337,6 +428,7 @@ impl UseDefMapBuilder {
             index_only: FxHashMap::default(),
             first_published: IndexVec::new(),
             bindings_by_use: IndexVec::new(),
+            source_calls: IndexVec::new(),
             lazy_defs: FxHashMap::default(),
             enclosing_snapshots: IndexVec::new(),
             lazy_watchers: FxHashMap::default(),
@@ -407,13 +499,16 @@ impl UseDefMapBuilder {
     /// Compare entry with the joined back edges, not with the last syntax
     /// visited: `break` and dead writes never supply another iteration.
     /// `first_use` includes a repeated `while` condition but not a `for`
-    /// sequence. Also carry new definitions to exits that still see entry.
+    /// sequence. `source()` calls recorded from `first_source_call` on are
+    /// patched like uses. Also carry new definitions to exits that still see
+    /// entry.
     pub(crate) fn finish_loop_defs(
         &mut self,
         pre_loop: &FlowSnapshot,
         header: &FlowSnapshot,
         mut exit: Option<&mut FlowSnapshot>,
         first_use: UseId,
+        first_source_call: SourceRank,
         uses: &IndexVec<UseId, Use>,
     ) {
         for i in 0..header.symbol_states.len() {
@@ -470,6 +565,12 @@ impl UseDefMapBuilder {
                     }
                 }
             }
+
+            // Patch `source()` calls in the loop the same way
+            for j in first_source_call.index()..self.source_calls.len() {
+                let call = &mut self.source_calls[SourceRank::new(j)];
+                call.add_carried(symbol_id, &new_defs, depends_on_entry);
+            }
         }
     }
 
@@ -512,6 +613,40 @@ impl UseDefMapBuilder {
         let bindings = self.local_bindings(symbol_id).clone();
         let pushed_id = self.bindings_by_use.push(bindings);
         stdext::soft_assert!(use_id == pushed_id);
+    }
+
+    /// Record the live bindings at a load-time `source()` call and return its
+    /// rank. Ranks count calls in walk order.
+    ///
+    /// Reads the eager flow state, so `<<-` assignments recorded so far are
+    /// included and `Current + Lazy` assignments are not (see
+    /// [`Self::fold_lazy_defs()`]).
+    pub(crate) fn record_source_call(&mut self) -> SourceRank {
+        let bindings = self
+            .symbol_states
+            .iter()
+            .filter(|(_, bindings)| !bindings.definitions().is_empty())
+            .map(|(symbol_id, bindings)| (symbol_id, bindings.clone()))
+            .collect();
+        self.source_calls.push(CallBindings(bindings))
+    }
+
+    /// The rank the next recorded `source()` call will get.
+    pub(crate) fn next_source_call(&self) -> SourceRank {
+        self.source_calls.next_id()
+    }
+
+    /// Take the bindings recorded at `source()` calls. Call after the walk,
+    /// once loop repair has patched every call.
+    pub(crate) fn take_source_calls(&mut self) -> SourceCallBindings {
+        let calls = std::mem::take(&mut self.source_calls)
+            .into_iter()
+            .map(|mut call| {
+                call.0.shrink_to_fit();
+                call
+            })
+            .collect();
+        SourceCallBindings { calls }
     }
 
     /// Take a snapshot of the current symbol states.
@@ -625,19 +760,6 @@ impl UseDefMapBuilder {
     /// effect once the last statement has run
     pub(crate) fn final_bindings(&self) -> &IndexVec<SymbolId, Bindings> {
         &self.symbol_states
-    }
-
-    /// Yields symbols with live definitions, matching
-    /// [`crate::semantic_index::SemanticIndex::exports()`]. Conditional bindings
-    /// such as `if (cond) foo <- 1` are included, which safely over-approximates.
-    ///
-    /// Yields IDs so callers borrow names until the timeline needs to retain a
-    /// new one.
-    pub(crate) fn bound_symbol_ids(&self) -> impl Iterator<Item = SymbolId> + '_ {
-        self.symbol_states
-            .iter()
-            .filter(|(_, bindings)| !bindings.definitions().is_empty())
-            .map(|(symbol_id, _)| symbol_id)
     }
 
     /// Finalize into an immutable [`UseDefMap`].
