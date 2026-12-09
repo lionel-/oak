@@ -121,9 +121,6 @@ pub struct SemanticIndex {
     export_values: FxHashMap<String, Value>,
 
     source_calls: SourceCallBindings,
-
-    // Built with `source_calls` so offsets and bindings refer to the same walk.
-    source_ranks: FxHashMap<TextSize, SourceRank>,
 }
 
 impl SemanticIndex {
@@ -148,7 +145,6 @@ impl SemanticIndex {
         export_writes: ExportWrites,
         export_values: FxHashMap<String, Value>,
         source_calls: SourceCallBindings,
-        source_ranks: FxHashMap<TextSize, SourceRank>,
     ) -> Self {
         Self {
             scopes,
@@ -168,7 +164,6 @@ impl SemanticIndex {
             export_writes,
             export_values,
             source_calls,
-            source_ranks,
         }
     }
 
@@ -423,7 +418,7 @@ impl SemanticIndex {
     /// Returns `None` if no load-time call starts there. Calls in lazy bodies
     /// have no rank because they can run after the file's top level finishes.
     pub fn source_rank(&self, offset: TextSize) -> Option<SourceRank> {
-        self.source_ranks.get(&offset).copied()
+        self.source_calls.rank(offset)
     }
 
     /// Definitions of `name` that reach load-time `source()` call `rank`, and

@@ -96,7 +96,6 @@ use crate::semantic_index::ScopeKind;
 use crate::semantic_index::SemanticCall;
 use crate::semantic_index::SemanticDiagnostic;
 use crate::semantic_index::SemanticIndex;
-use crate::semantic_index::SourceRank;
 use crate::semantic_index::SymbolFlags;
 use crate::semantic_index::SymbolId;
 use crate::semantic_index::SymbolTableBuilder;
@@ -288,8 +287,6 @@ struct WalkState {
     lazy_snapshots: FxHashMap<(ScopeId, SymbolId, ScopeId), EnclosingSnapshotId>,
     semantic_calls: Vec<SemanticCall>,
     namespace_accesses: Vec<NamespaceAccess>,
-    // The file scope's use-def map builder assigns these ranks.
-    source_ranks: FxHashMap<TextSize, SourceRank>,
 }
 
 impl<R: ImportsResolver> SemanticIndexBuilder<R> {
@@ -365,7 +362,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 lazy_snapshots: FxHashMap::default(),
                 semantic_calls: Vec::new(),
                 namespace_accesses: Vec::new(),
-                source_ranks: FxHashMap::default(),
             },
         }
     }
@@ -518,7 +514,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             export_writes,
             export_values,
             source_calls,
-            self.walk.source_ranks,
         )
     }
 

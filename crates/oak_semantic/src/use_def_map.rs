@@ -1,3 +1,4 @@
+use biome_rowan::TextSize;
 use itertools::EitherOrBoth;
 use itertools::Itertools;
 use oak_index_vec::Idx;
@@ -327,7 +328,8 @@ fn sorted_union(a: &[DefinitionId], b: &[DefinitionId]) -> SmallVec<[DefinitionI
 }
 
 /// The file scope's bindings at each load-time `source()` call, stored per
-/// symbol as runs of consecutive [`SourceRank`]s that share one [`Bindings`].
+/// symbol as runs of consecutive [`SourceRank`]s that share one [`Bindings`],
+/// and the rank of the call starting at each offset.
 ///
 /// Per-call tables repeat unchanged bindings at every later call and can take
 /// quadratic space as both names and calls increase. Runs store each symbol's
@@ -344,6 +346,8 @@ pub(crate) struct SourceCallBindings {
     /// Grouped by symbol, then ordered by rank. Runs of one symbol don't
     /// overlap.
     runs: Vec<BindingsRun>,
+    /// The rank of the recorded call starting at each offset.
+    ranks: FxHashMap<TextSize, SourceRank>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -363,7 +367,10 @@ struct BindingsRun {
 impl SourceCallBindings {
     /// Consumes tables one call at a time so their storage is freed as the
     /// runs are built.
-    fn from_calls(calls: IndexVec<SourceRank, CallBindings>) -> Self {
+    fn from_calls(
+        calls: IndexVec<SourceRank, CallBindings>,
+        ranks: FxHashMap<TextSize, SourceRank>,
+    ) -> Self {
         let mut by_symbol: Vec<Vec<BindingsRun>> = Vec::new();
 
         for (i, call) in calls.into_iter().enumerate() {
@@ -401,7 +408,16 @@ impl SourceCallBindings {
             runs.extend(symbol_runs);
         }
 
-        Self { symbols, runs }
+        Self {
+            symbols,
+            runs,
+            ranks,
+        }
+    }
+
+    /// The rank of the recorded call starting at `offset`.
+    pub(crate) fn rank(&self, offset: TextSize) -> Option<SourceRank> {
+        self.ranks.get(&offset).copied()
     }
 
     /// Returns `None` if `symbol_id` is unbound on every path to the call, or
@@ -493,6 +509,7 @@ pub(crate) struct UseDefMapBuilder {
     bindings_by_use: IndexVec<UseId, Bindings>,
     // Only the file scope's builder records calls.
     source_calls: IndexVec<SourceRank, CallBindings>,
+    source_ranks: FxHashMap<TextSize, SourceRank>,
     /// `Current + Lazy` assignments. They reach lazy snapshots and final
     /// bindings, but not the eager `symbol_states` or `bindings_by_use`.
     lazy_defs: FxHashMap<SymbolId, SmallVec<[DefinitionId; 2]>>,
@@ -511,6 +528,7 @@ impl UseDefMapBuilder {
             first_published: IndexVec::new(),
             bindings_by_use: IndexVec::new(),
             source_calls: IndexVec::new(),
+            source_ranks: FxHashMap::default(),
             lazy_defs: FxHashMap::default(),
             enclosing_snapshots: IndexVec::new(),
             lazy_watchers: FxHashMap::default(),
@@ -695,20 +713,21 @@ impl UseDefMapBuilder {
         stdext::soft_assert!(use_id == pushed_id);
     }
 
-    /// Record the live bindings at a load-time `source()` call and return its
-    /// rank. Ranks count calls in walk order.
+    /// Record the live bindings at the load-time `source()` call starting at
+    /// `offset`, under the next rank. Ranks count calls in walk order.
     ///
     /// Reads the eager flow state, so `<<-` assignments recorded so far are
     /// included and `Current + Lazy` assignments are not (see
     /// [`Self::fold_lazy_defs()`]).
-    pub(crate) fn record_source_call(&mut self) -> SourceRank {
+    pub(crate) fn record_source_call(&mut self, offset: TextSize) {
         let bindings = self
             .symbol_states
             .iter()
             .filter(|(_, bindings)| !bindings.definitions().is_empty())
             .map(|(symbol_id, bindings)| (symbol_id, bindings.clone()))
             .collect();
-        self.source_calls.push(CallBindings(bindings))
+        let rank = self.source_calls.push(CallBindings(bindings));
+        self.source_ranks.insert(offset, rank);
     }
 
     pub(crate) fn next_source_call(&self) -> SourceRank {
@@ -717,7 +736,10 @@ impl UseDefMapBuilder {
 
     /// Call after the walk so the stored bindings include all loop repairs.
     pub(crate) fn take_source_calls(&mut self) -> SourceCallBindings {
-        SourceCallBindings::from_calls(std::mem::take(&mut self.source_calls))
+        SourceCallBindings::from_calls(
+            std::mem::take(&mut self.source_calls),
+            std::mem::take(&mut self.source_ranks),
+        )
     }
 
     /// Take a snapshot of the current symbol states.
@@ -877,6 +899,7 @@ fn merge_symbol_states(states: &mut IndexVec<SymbolId, Bindings>, snapshot: Flow
 mod tests {
     use oak_index_vec::Idx;
     use oak_index_vec::IndexVec;
+    use rustc_hash::FxHashMap;
 
     use super::Bindings;
     use super::CallBindings;
@@ -928,7 +951,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let source_calls = SourceCallBindings::from_calls(calls);
+        let source_calls = SourceCallBindings::from_calls(calls, FxHashMap::default());
 
         // Symbol 0 has two runs, symbol 1 four and symbol 2 one. The per-call
         // tables hold eleven entries.

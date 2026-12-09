@@ -555,8 +555,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // exports. Record before adding imports so the snapshot excludes
         // writes from this execution of the call.
         if self.enclosing_lazy_scope(self.current_scope).is_none() {
-            let rank = self.walk.use_def_maps[ScopeId::from(0)].record_source_call();
-            self.walk.source_ranks.insert(call_offset, rank);
+            self.walk.use_def_maps[ScopeId::from(0)].record_source_call(call_offset);
         }
 
         for SourcedFile {
