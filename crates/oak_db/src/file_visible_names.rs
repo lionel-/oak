@@ -6,7 +6,7 @@ use oak_semantic::ScopeId;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
-use crate::trace_replacements;
+use crate::navigation_targets;
 use crate::BindingKind;
 use crate::Db;
 use crate::Definition;
@@ -219,7 +219,7 @@ impl<'db> VisibleNamesBuilder<'db> {
             // A `source()` import may resolve to a replacement write rather
             // than the definition it modifies.
             let definitions =
-                trace_replacements(self.db, file.resolve_definition(self.db, scope_id, def_id));
+                navigation_targets(self.db, file.resolve_definition(self.db, scope_id, def_id));
             for definition in definitions.origins {
                 let binding = self.definition_binding(file, definition);
                 let entry = &mut names[position];
@@ -292,7 +292,7 @@ impl<'db> VisibleNamesBuilder<'db> {
             // Follow replacements to their bindings, then reverse for lookup
             // priority so the runtime winner is offered first.
             let definitions =
-                trace_replacements(db, member.resolve_export(db, Name::new(db, name))).origins;
+                navigation_targets(db, member.resolve_export(db, Name::new(db, name))).origins;
             for definition in definitions.into_iter().rev() {
                 self.push(name, self.definition_binding(file, definition));
             }

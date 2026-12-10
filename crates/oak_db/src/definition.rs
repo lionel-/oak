@@ -92,7 +92,8 @@ impl<'db> Definition<'db> {
     }
 }
 
-/// What [`trace_replacements()`] finds behind a set of definitions.
+/// What [`navigation_targets()`] and [`trace_replacements()`] find behind a
+/// set of definitions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReplacementTrace<'db> {
     /// The replacement writes met along the way, inputs included, in
@@ -117,6 +118,30 @@ pub(crate) struct LocalReplacementTrace<'db> {
     pub(crate) leaves_file: bool,
 }
 
+/// The navigation targets of a lookup's `definitions`: each replacement write
+/// is followed back to the bindings it modifies, through
+/// [`trace_replacements()`]. Goto, references, rename and completions call
+/// this on the definitions a lookup returns, whether the lookup is at a use
+/// ([`File::resolve_at()`], [`File::resolved_uses_of()`]), behind a
+/// `source()` import or a file's export (`File::resolve_definition()`,
+/// `File::resolve_export()`), or in a package namespace
+/// ([`Package::resolve()`]).
+///
+/// Raw lookup never calls this projection. Replacement traversal resolves
+/// each root through `File::resolve_use()`, and the lookup walk, tracked
+/// queries such as [`File::resolve()`] and `binding_at_source_call()`, and
+/// rename's closure over uses all read the raw definitions. A raw answer
+/// keeps each replacement write as a definition of its own, which a chain of
+/// writes needs to link each write to the next.
+///
+/// [`Package::resolve()`]: crate::Package::resolve
+pub fn navigation_targets<'db>(
+    db: &'db dyn Db,
+    definitions: impl IntoIterator<Item = Definition<'db>>,
+) -> ReplacementTrace<'db> {
+    trace_replacements(db, definitions)
+}
+
 /// Follows each replacement write such as `x$a <- v` to the definitions its
 /// root use reads, recursively, so successive writes like
 /// `x$a <- 1; x$b <- 2` lead back to `x`'s plain bindings. The root use
@@ -132,7 +157,7 @@ pub(crate) struct LocalReplacementTrace<'db> {
 ///
 /// Tracked queries use [`trace_replacements_locally()`] instead, which stays
 /// within each root's file.
-pub fn trace_replacements<'db>(
+pub(crate) fn trace_replacements<'db>(
     db: &'db dyn Db,
     definitions: impl IntoIterator<Item = Definition<'db>>,
 ) -> ReplacementTrace<'db> {

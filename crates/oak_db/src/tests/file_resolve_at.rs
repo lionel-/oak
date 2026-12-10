@@ -5,11 +5,11 @@ use oak_semantic::semantic_index::DefinitionKind;
 use salsa::Setter;
 use stdext::SortedVec;
 
+use crate::definition::trace_replacements;
 use crate::test_path::file_path;
 use crate::tests::test_db::set_library_roots;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
-use crate::trace_replacements;
 use crate::DbInputs;
 use crate::Definition;
 use crate::File;

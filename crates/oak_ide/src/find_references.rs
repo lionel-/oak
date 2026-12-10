@@ -3,7 +3,7 @@ use std::collections::HashSet;
 
 use biome_rowan::TextSize;
 use oak_db::all_used_files;
-use oak_db::trace_replacements;
+use oak_db::navigation_targets;
 use oak_db::Db;
 use oak_db::Definition;
 use oak_db::File;
@@ -157,7 +157,7 @@ fn collect_definition_references<'db>(
     include_declaration: bool,
     targets: Targets,
 ) -> anyhow::Result<Vec<FileRange>> {
-    let trace = trace_replacements(db, target_defs);
+    let trace = navigation_targets(db, target_defs);
 
     // Rust-Analyzer does a pure text search across all files, then resolves
     // each occurrences. We are more aligned with ty: we filter files by a text
@@ -232,7 +232,7 @@ fn reaching_uses<'db>(
 
     for file in reference_files(db, file, name, target_defs) {
         for resolved in file.resolved_uses_of(db, name) {
-            let origins = trace_replacements(db, resolved.definitions).origins;
+            let origins = navigation_targets(db, resolved.definitions).origins;
             if origins.iter().any(|origin| targets.contains(origin)) {
                 results.push(FileRange {
                     file,
@@ -517,7 +517,7 @@ fn find_namespace_references<'db>(
         // If a replacement has no non-replacement definition, as in
         // `foo$a <- 1` with no other binding of `foo`, match qualified uses
         // by text.
-        let defs = trace_replacements(db, defs).origins;
+        let defs = navigation_targets(db, defs).origins;
         if !defs.is_empty() {
             return collect_definition_references(
                 db,

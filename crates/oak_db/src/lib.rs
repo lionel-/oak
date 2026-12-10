@@ -63,7 +63,7 @@ pub use db::DbInputs;
 pub use db::EditorBuffers;
 pub use db::IdentityMap;
 pub use db::SourceDb;
-pub use definition::trace_replacements;
+pub use definition::navigation_targets;
 pub use definition::Definition;
 pub use definition::Formal;
 pub use definition::ReplacementTrace;

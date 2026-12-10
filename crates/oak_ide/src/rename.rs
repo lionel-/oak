@@ -2,7 +2,7 @@ use anyhow::anyhow;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_core::identifier::RName;
-use oak_db::trace_replacements;
+use oak_db::navigation_targets;
 use oak_db::Db;
 use oak_db::Definition;
 use oak_db::File;
@@ -115,7 +115,7 @@ fn renamable_at<'db>(
     let Some((name, range, defs)) = file.resolve_variable_at(db, offset) else {
         return Ok(None);
     };
-    let defs = trace_replacements(db, defs).origins;
+    let defs = navigation_targets(db, defs).origins;
     ensure_editable_definitions(db, &defs)?;
 
     // Refuse at prepare time when a definition reaching the cursor can't be
