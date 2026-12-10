@@ -248,7 +248,10 @@ pub enum SupplierEvidence<'db> {
     PatternExport { package: Package },
     /// A conditional `NAMESPACE` directive lists the name in
     /// [`Namespace::possible_exports`], but the package's export list is
-    /// unavailable. This evidence does not stop lookup.
+    /// unavailable and no definition of the name resolves in its sources.
+    /// When one does, the layer reports not-definite
+    /// [`SupplierEvidence::Definitions`] instead, as a conditional write
+    /// does. This evidence does not stop lookup.
     ///
     /// [`Namespace::possible_exports`]: oak_package_metadata::namespace::Namespace::possible_exports
     ConditionalExport { package: Package },
@@ -289,7 +292,8 @@ impl<'db> File {
     ///    across contexts. `File` siblings are checked via their
     ///    exports chain only (not their full `resolve`), to avoid the cycle
     ///    that recursing would create. `Package` and `From` layers call
-    ///    [`Package::resolve`] with `Exported` visibility.
+    ///    [`Package::resolve`] with `Exported` visibility, and with
+    ///    `Internal` visibility for a conditional export.
     ///
     /// Conditional bindings retain candidates from lower-priority layers;
     /// a definitely-bound layer ends lookup in that context. Unlike

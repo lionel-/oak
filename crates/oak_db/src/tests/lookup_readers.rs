@@ -564,14 +564,110 @@ fn test_conditional_export() {
         "filter",
     );
     assert_eq!(readers, Readers {
-        goto: strings(&["stats.R:1:1"]),
+        goto: strings(&["cond.R:1:1", "stats.R:1:1"]),
         prefix: strings(&[]),
         alternatives: alternatives(&[("own", &[
-            "conditional cond?",
+            "definitions cond cond.R:1:1?",
             "definitions stats stats.R:1:1"
         ],)]),
         uncertain_eager_attach: false,
         packages: strings(&["cond", "stats"]),
+        supplying_package: Some(String::from("stats")),
+    });
+}
+
+/// A conditional `export()` of a name that an unconditional directive or the
+/// known export list also exports adds nothing: `front` binds `filter`
+/// definitely, for goto, the report and the tracked `File::resolve()`.
+#[test]
+fn test_conditional_export_overlapping_another_export_is_definite() {
+    for (namespace, export_names) in [
+        ("export(filter)\nif (unix) export(filter)\n", None),
+        (
+            "exportPattern(\"^filter$\")\nif (unix) export(filter)\n",
+            None,
+        ),
+        (
+            "if (unix) export(filter)\n",
+            Some(vec![String::from("filter")]),
+        ),
+    ] {
+        let mut db = TestDb::new();
+        let packages = install_library(&mut db, &[
+            ("front", namespace, Some("filter <- function(x) x\n"), ""),
+            STATS,
+        ]);
+        if export_names.is_some() {
+            packages[0].set_export_names(&mut db, export_names);
+        }
+        let files = workspace_scripts(&mut db, &[("main.R", "library(front)\nfilter\n")]);
+        assert_eq!(
+            readers(&db, files[0], last(&db, files[0], "filter")),
+            Readers {
+                goto: strings(&["front.R:1:1"]),
+                prefix: strings(&[]),
+                alternatives: alternatives(&[("own", &["definitions front front.R:1:1"])]),
+                uncertain_eager_attach: false,
+                packages: strings(&["front"]),
+                supplying_package: Some(String::from("front")),
+            }
+        );
+        assert_eq!(
+            positions(&db, &files[0].resolve(&db, Name::new(&db, "filter"))),
+            strings(&["front.R:1:1"])
+        );
+    }
+}
+
+/// A conditional export offers only the package's own definitions. A
+/// conditional re-export of an import stays metadata evidence and doesn't
+/// follow the import to `donor`; with an own definition, the route ends at
+/// `wrapper`.
+#[test]
+fn test_conditional_reexport_offers_only_own_definitions() {
+    let donor: Library = (
+        "donor",
+        "export(filter)\n",
+        Some("filter <- function(d) d\n"),
+        "",
+    );
+    let namespace = "importFrom(donor, filter)\nif (unix) export(filter)\n";
+
+    let readers_without_own = script_readers(
+        &[("wrapper", namespace, Some(""), ""), donor, STATS],
+        "library(wrapper)\nfilter\n",
+        "filter",
+    );
+    assert_eq!(readers_without_own, Readers {
+        goto: strings(&["stats.R:1:1"]),
+        prefix: strings(&[]),
+        alternatives: alternatives(&[("own", &[
+            "conditional wrapper?",
+            "definitions stats stats.R:1:1"
+        ],)]),
+        uncertain_eager_attach: false,
+        packages: strings(&["wrapper", "stats"]),
+        supplying_package: Some(String::from("stats")),
+    });
+
+    let readers_with_own = script_readers(
+        &[
+            ("wrapper", namespace, Some("filter <- function(w) w\n"), ""),
+            donor,
+            STATS,
+        ],
+        "library(wrapper)\nfilter\n",
+        "filter",
+    );
+    assert_eq!(readers_with_own, Readers {
+        goto: strings(&["wrapper.R:1:1", "stats.R:1:1"]),
+        prefix: strings(&[]),
+        alternatives: alternatives(&[("own", &[
+            "definitions wrapper wrapper.R:1:1?",
+            "definitions stats stats.R:1:1"
+        ],)]),
+        uncertain_eager_attach: false,
+        packages: strings(&["wrapper", "stats"]),
         supplying_package: Some(String::from("stats")),
     });
 }
@@ -789,14 +885,18 @@ fn test_coverage_rule() {
             "pattern front?",
             stats
         ]),
-        row("conditional export", true, &["stats.R:1:1"], &[
-            "conditional front?",
-            stats
-        ]),
-        row("conditional export", false, &["stats.R:1:1"], &[
-            "conditional front?",
-            stats
-        ]),
+        row(
+            "conditional export",
+            true,
+            &["front.R:1:1", "stats.R:1:1"],
+            &["definitions front front.R:1:1?", stats]
+        ),
+        row(
+            "conditional export",
+            false,
+            &["front.R:1:1", "stats.R:1:1"],
+            &["definitions front front.R:1:1?", stats]
+        ),
         row("lazy data", true, &["stats.R:1:1"], &["lazy front", stats]),
         row("lazy data", false, &["stats.R:1:1"], &[
             "lazy front?",
@@ -813,31 +913,19 @@ fn test_coverage_rule() {
     ]);
 }
 
-/// A conditional export whose package defines the name offers that
-/// definition as a possible navigation target, as a conditional write in a
-/// file layer does, and keeps `stats` behind it.
+/// The tracked [`File::resolve()`] offers a conditional export's own
+/// definition as it offers a conditional write in a file layer: a candidate
+/// that doesn't end lookup, so `stats` follows.
 #[test]
-#[ignore = "Open decision: whether goto offers a conditional export's known definition as a possible navigation target"]
-fn test_conditional_export_offers_its_known_definition() {
-    let rows = [
-        coverage_row(&CONDITIONAL_EXPORT, true),
-        coverage_row(&CONDITIONAL_EXPORT, false),
-    ];
-    let stats = "definitions stats stats.R:1:1";
-    assert_eq!(rows, [
-        row(
-            "conditional export",
-            true,
-            &["front.R:1:1", "stats.R:1:1"],
-            &["conditional front?", stats]
-        ),
-        row(
-            "conditional export",
-            false,
-            &["front.R:1:1", "stats.R:1:1"],
-            &["conditional front?", stats]
-        ),
-    ]);
+fn test_lazy_resolve_offers_a_conditional_export_and_continues() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[CONDITIONAL_EXPORT.front, STATS]);
+    let files = workspace_scripts(&mut db, &[("main.R", "library(front)\n")]);
+    let filter = Name::new(&db, "filter");
+    assert_eq!(
+        positions(&db, &files[0].resolve(&db, filter)),
+        strings(&["front.R:1:1", "stats.R:1:1"])
+    );
 }
 
 /// The tracked [`File::resolve()`] keeps a stop rule of its own: a layer

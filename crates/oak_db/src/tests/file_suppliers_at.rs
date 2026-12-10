@@ -206,11 +206,22 @@ fn test_conditional_export_is_possible_until_export_names_are_known() {
     ]);
     let source = "library(cond)\n|filter\n";
     let suppliers = script_suppliers(&mut db, source);
-    assert_eq!(suppliers, vec!["conditional cond?", "definitions stats"]);
+    assert_eq!(suppliers, vec!["definitions cond?", "definitions stats"]);
 
     packages[0].set_export_names(&mut db, Some(Vec::new()));
     let suppliers = script_suppliers(&mut db, source);
     assert_eq!(suppliers, vec!["definitions stats"]);
+}
+
+#[test]
+fn test_conditional_export_without_sources_is_possible_evidence() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[
+        ("cond", "if (unix) export(filter)\n", None),
+        ("stats", "export(filter)\n", Some(FILTER_SOURCE)),
+    ]);
+    let suppliers = script_suppliers(&mut db, "library(cond)\n|filter\n");
+    assert_eq!(suppliers, vec!["conditional cond?", "definitions stats"]);
 }
 
 #[test]

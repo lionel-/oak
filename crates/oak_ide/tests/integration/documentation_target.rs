@@ -1767,3 +1767,89 @@ fn test_unconditional_and_conditional_definitions_in_one_scope_need_agreeing_for
     assert_eq!(target(&db, file, "f"), None);
     assert_eq!(callee_formals(&db, file, "f"), None);
 }
+
+/// `front` conditionally exports a `filter` its sources define, in front of
+/// `stats`. Goto lists both; help answers from `stats`, which ends the lookup
+/// whichever way the condition goes.
+#[test]
+fn test_conditional_export_in_front_of_a_package_defers_to_the_package() {
+    let mut db = OakDatabase::new();
+    install_library_package(
+        &mut db,
+        "stats",
+        &["filter"],
+        "f.R",
+        "filter <- function(x) NULL\n",
+    );
+    install_library_package(
+        &mut db,
+        "front",
+        &[],
+        "f.R",
+        "filter <- function(own) NULL\n",
+    );
+    set_package_namespace(&mut db, "front", "if (unix) export(filter)\n");
+    let stats = package(&db, "stats");
+    let file = upsert(
+        &mut db,
+        "test.R",
+        "library(stats)\nlibrary(front)\nfilter()\n",
+    );
+
+    assert_eq!(definition_count(&db, file, "filter"), 2);
+    assert_eq!(
+        target(&db, file, "filter"),
+        Some(vec![DocumentingPackage::Installed(stats)])
+    );
+    assert_eq!(
+        callee_formals(&db, file, "filter"),
+        Some(vec![String::from("x")])
+    );
+}
+
+/// With nothing definite behind it, a conditional export whose sources define
+/// the name is the only candidate, and help offers it.
+#[test]
+fn test_sole_conditional_export_offers_its_definition() {
+    let mut db = OakDatabase::new();
+    install_library_package(
+        &mut db,
+        "front",
+        &[],
+        "f.R",
+        "filter <- function(own) NULL\n",
+    );
+    set_package_namespace(&mut db, "front", "if (unix) export(filter)\n");
+    let front = package(&db, "front");
+    let file = upsert(&mut db, "test.R", "library(front)\nfilter()\n");
+
+    assert_eq!(
+        target(&db, file, "filter"),
+        Some(vec![DocumentingPackage::Installed(front)])
+    );
+    assert_eq!(
+        callee_formals(&db, file, "filter"),
+        Some(vec![String::from("own")])
+    );
+}
+
+/// When the conditional export doesn't apply, lookup reaches `base`, whose
+/// exports are unknown without sources. Neither the page nor the formals of
+/// `front`'s `filter` are then certainly the callee's.
+#[test]
+fn test_conditional_export_in_front_of_unindexed_base_withholds_help() {
+    let mut db = OakDatabase::new();
+    install_library_package(
+        &mut db,
+        "front",
+        &[],
+        "f.R",
+        "filter <- function(own) NULL\n",
+    );
+    set_package_namespace(&mut db, "front", "if (unix) export(filter)\n");
+    install_base_without_sources(&mut db);
+    let file = upsert(&mut db, "test.R", "library(front)\nfilter()\n");
+
+    assert_eq!(target(&db, file, "filter"), None);
+    assert_eq!(callee_formals(&db, file, "filter"), None);
+}

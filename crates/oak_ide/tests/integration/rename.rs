@@ -16,10 +16,12 @@ use oak_db::RootKind;
 use oak_ide::find_references;
 use oak_ide::prepare_rename;
 use oak_ide::rename;
+use oak_package_metadata::namespace::Namespace;
 use salsa::Setter;
 use url::Url;
 
 use crate::support::add_workspace_package;
+use crate::support::default_package;
 use crate::support::edit_pairs;
 use crate::support::edit_ranges;
 use crate::support::install_library_package;
@@ -636,6 +638,72 @@ fn test_rename_succeeds_for_workspace_package_export_via_library() {
         (script, range(use_start, use_start + 3)),
         (pkg_file, range(0, 3)),
     ]);
+}
+
+#[test]
+fn test_rename_through_a_conditional_export_of_a_workspace_package() {
+    // `mypkg` exports `foo` only when `unix` holds, and its sources define
+    // it. The script's use may read that definition, so rename edits both.
+    let mut db = OakDatabase::new();
+    let pkg_file = add_workspace_package(&mut db, "mypkg", "if (unix) export(foo)\n", &[(
+        "a.R",
+        "foo <- function() 42\n",
+    )])[0];
+    let script = upsert(&mut db, "script.R", "library(mypkg)\nfoo\n");
+
+    let use_start = "library(mypkg)\n".len() as u32;
+    let result = rename(&db, script, offset(use_start), "bar").unwrap();
+    assert_eq!(edit_pairs(&result), vec![
+        (script, range(use_start, use_start + 3)),
+        (pkg_file, range(0, 3)),
+    ]);
+}
+
+#[test]
+fn test_rename_refuses_a_use_that_may_read_an_installed_conditional_export() {
+    // The use may read installed `mypkg`'s conditionally exported `foo`,
+    // which rename can't edit.
+    let mut db = OakDatabase::new();
+    install_library_package(&mut db, "mypkg", &[], "a.R", "foo <- function() 42\n");
+    let namespace = Namespace::parse("if (unix) export(foo)\n").unwrap();
+    default_package(&db, "mypkg")
+        .unwrap()
+        .set_namespace_override(&mut db)
+        .to(Some(namespace));
+    let script = upsert(&mut db, "script.R", "library(mypkg)\nfoo\n");
+
+    let use_start = "library(mypkg)\n".len() as u32;
+    let err = rename(&db, script, offset(use_start), "bar").unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Can't rename: symbol is defined in an installed package."
+    );
+}
+
+#[test]
+fn test_conditional_workspace_export_in_front_of_an_installed_export_links_both() {
+    // The script's use reads `mypkg`'s `foo` when `unix` holds and installed
+    // `back`'s `foo` otherwise. References from the declaration include the
+    // use, and rename refuses because the use also reads `back`'s `foo`.
+    let mut db = OakDatabase::new();
+    install_library_package(&mut db, "back", &["foo"], "a.R", "foo <- function() 1\n");
+    let pkg_file = add_workspace_package(&mut db, "mypkg", "if (unix) export(foo)\n", &[(
+        "a.R",
+        "foo <- function() 42\n",
+    )])[0];
+    let script = upsert(&mut db, "script.R", "library(back)\nlibrary(mypkg)\nfoo\n");
+
+    let use_start = "library(back)\nlibrary(mypkg)\n".len() as u32;
+    let refs = find_references(&db, pkg_file, offset(0), true);
+    assert_eq!(pairs(&refs), vec![
+        (pkg_file, range(0, 3)),
+        (script, range(use_start, use_start + 3)),
+    ]);
+    let err = rename(&db, pkg_file, offset(0), "bar").unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Can't rename: symbol is defined in an installed package."
+    );
 }
 
 #[test]

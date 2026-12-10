@@ -21,6 +21,7 @@ use crate::ImportLayer;
 use crate::Name;
 use crate::NamespaceVisibility;
 use crate::Package;
+use crate::SourceDb;
 
 /// Which layers definitely cover the name, so that their path ends there.
 /// Scopes, and this file's own top level, cover the name definitely when
@@ -37,8 +38,10 @@ pub(crate) enum StopRule {
     Coverage,
     /// A layer covers the name definitely only when it has definitions that
     /// bind the name on every path through it. A layer without definitions
-    /// never ends lookup, and export metadata isn't read, so a tracked caller
-    /// doesn't depend on the metadata of packages it walks past.
+    /// never ends lookup. Export metadata is read only through
+    /// [`Package::resolve()`] and the tracked conditional export check
+    /// [`is_possible_export()`], so a tracked caller depends on answers about
+    /// the one name, not on the export claims of packages it walks past.
     Definitions,
 }
 
@@ -58,7 +61,10 @@ pub(crate) enum Coverage {
 enum Known<'a> {
     /// Writes of a scope or layer, `bound` when they bind the name on every
     /// path through it. A scope's writes count whether or not each resolves
-    /// to a definition; a layer's count only when one does.
+    /// to a definition; a layer's count only when one does. A package layer's
+    /// definitions are bound, except for a conditional export, whose
+    /// package's own definitions bind the name only when the directive's
+    /// condition holds.
     ///
     /// The resolver can't produce a definite scope with no resolved write:
     /// writes other than imports always resolve, and `source()` imports come
@@ -75,7 +81,8 @@ enum Known<'a> {
 impl Coverage {
     /// The coverage rule: one place for every step and reader.
     ///
-    /// Writes cover the name when they bind it on every path. A layer
+    /// Writes cover the name when they bind it on every path; a conditional
+    /// export's definitions don't. A layer
     /// without definitions covers it only under [`StopRule::Coverage`], from
     /// its package: an explicit or listed export, an `importFrom()` of a
     /// pattern export or of an unindexed `base` (R refuses to install the
@@ -161,8 +168,10 @@ pub(crate) struct PackageStep<'db> {
     pub(crate) supplier: PackageSupplier<'db>,
     /// The supplier's export metadata for the name, read when no definition
     /// resolves and either the step can end its path or the reader asks for
-    /// every claim ([`Visit::READ_CLAIMS`]). `None` otherwise, for a missing
-    /// supplier, and when the metadata says nothing about the name.
+    /// every claim ([`Visit::READ_CLAIMS`]). Always
+    /// [`ExportClaim::Conditional`] for a conditional export whose package's
+    /// own definitions are the step's candidates. `None` otherwise, for a
+    /// missing supplier, and when the metadata says nothing about the name.
     pub(crate) claim: Option<ExportClaim>,
 }
 
@@ -554,9 +563,10 @@ impl<'db> LookupWalk<'db> {
         })
     }
 
-    /// A layer's step under [`Self::rule`]. Package definitions bind the name
-    /// on every path. A file layer's definitions do when the file binds the
-    /// name on every path, or at every call of a
+    /// A layer's step under [`Self::rule`]. Exported package definitions bind
+    /// the name on every path; a conditional export's own definitions may
+    /// not. A file layer's definitions bind it when the file binds the name
+    /// on every path, or at every call of a
     /// [`SourceCallView`](crate::SourceCallView).
     ///
     /// A package layer queries the one name through [`Package::resolve()`]
@@ -597,24 +607,38 @@ impl<'db> LookupWalk<'db> {
             let coverage = Coverage::of(self.rule, certain, Known::NoCandidates(None));
             return step(Vec::new(), coverage, None);
         };
-        let (candidates, claim) = match supplier {
+        let (candidates, claim, bound) = match supplier {
             PackageSupplier::Package(package) => {
                 let candidates = package.resolve(db, name, NamespaceVisibility::Exported);
-                // Export metadata is read only for a layer that can end the
-                // path, or for a reader that asks for every claim.
-                let reads_claim = self.rule == StopRule::Coverage && (certain || read_claims);
-                let claim = (candidates.is_empty() && reads_claim)
-                    .then(|| export_claim(db, package, name.text(db).as_str(), access))
-                    .flatten();
-                (candidates, claim)
+                let conditional =
+                    match candidates.is_empty() && is_possible_export(db, package, name) {
+                        true => package.resolve(db, name, NamespaceVisibility::Internal),
+                        false => Vec::new(),
+                    };
+                if !conditional.is_empty() {
+                    // A conditional export whose package defines the name is
+                    // a possible binding with known definitions, as a
+                    // conditional write in a file layer is. Own definitions
+                    // with no exported ones mean `export_status()` is
+                    // `NotExported`, so no other claim applies.
+                    (conditional, Some(ExportClaim::Conditional), false)
+                } else {
+                    // Export metadata is read only for a layer that can end
+                    // the path, or for a reader that asks for every claim.
+                    let reads_claim = self.rule == StopRule::Coverage && (certain || read_claims);
+                    let claim = (candidates.is_empty() && reads_claim)
+                        .then(|| export_claim(db, package, name, access))
+                        .flatten();
+                    (candidates, claim, true)
+                }
             },
-            PackageSupplier::Missing(_) => (Vec::new(), None),
+            PackageSupplier::Missing(_) => (Vec::new(), None, true),
         };
         let package = PackageStep { supplier, claim };
         let known = if candidates.is_empty() {
             Known::NoCandidates(Some(&package))
         } else {
-            Known::Writes { bound: true }
+            Known::Writes { bound }
         };
         let coverage = Coverage::of(self.rule, certain, known);
         step(candidates, coverage, Some(package))
@@ -800,8 +824,9 @@ enum ExportAccess {
     ImportFrom,
 }
 
-/// What a package's export metadata says about a name when no definition
-/// resolves, from [`export_claim()`].
+/// What a package's export metadata says about a name: from
+/// [`export_claim()`] when no definition resolves, or
+/// [`ExportClaim::Conditional`] for a conditional export's own definitions.
 #[derive(Clone, Copy)]
 pub(crate) enum ExportClaim {
     /// [`ExportStatus::Explicit`], which can re-export an import.
@@ -818,31 +843,27 @@ pub(crate) enum ExportClaim {
 
 /// Classify `package`'s export metadata for `name`, read through `access`.
 /// `None` when the metadata gives no evidence about `name`.
-fn export_claim(
-    db: &dyn Db,
+fn export_claim<'db>(
+    db: &'db dyn Db,
     package: Package,
-    name: &str,
+    name: Name<'db>,
     access: ExportAccess,
 ) -> Option<ExportClaim> {
+    let text = name.text(db).as_str();
     let exports_known = package.exports_known(db);
     let is_lazy_data = || {
         matches!(access, ExportAccess::Attach) &&
             package
                 .lazy_data(db)
-                .binary_search_by(|lazy| lazy.as_str().cmp(name))
+                .binary_search_by(|lazy| lazy.as_str().cmp(text))
                 .is_ok()
     };
-    // When the export list is known, it settles both presence and absence.
-    let is_possible_export = || {
-        package.export_names(db).is_none() &&
-            package.namespace(db).possible_exports.contains_str(name)
-    };
-    let claim = match package.export_status(db, name) {
+    let claim = match package.export_status(db, text) {
         ExportStatus::Explicit => ExportClaim::Explicit,
         ExportStatus::Listed => ExportClaim::Listed,
         ExportStatus::Pattern if !exports_known => ExportClaim::Pattern,
         ExportStatus::Unrestricted if !exports_known => ExportClaim::Unindexed,
-        _ if is_possible_export() => ExportClaim::Conditional,
+        _ if is_possible_export(db, package, name) => ExportClaim::Conditional,
         _ if is_lazy_data() => ExportClaim::LazyData,
         _ => return None,
     };
@@ -852,6 +873,26 @@ fn export_claim(
         },
         _ => Some(claim),
     }
+}
+
+/// Whether a conditional `NAMESPACE` directive lists `name` while
+/// `package`'s export list is unknown. A known export list settles both
+/// presence and absence.
+///
+/// Tracked so [`File::resolve()`] depends on this answer rather than on
+/// [`Package::export_names()`] and [`Package::namespace()`] as a whole. Every
+/// package step that misses the name asks this, so a direct read would
+/// re-execute the resolution after any edit to the package's exports, even
+/// one that leaves `name` unexported. The `bool` compares equal across such
+/// edits, so Salsa backdates it. Reads only package inputs and `SourceDb`
+/// queries over them, so it cannot take part in a cycle.
+#[salsa::tracked(returns(copy))]
+fn is_possible_export<'db>(db: &'db dyn SourceDb, package: Package, name: Name<'db>) -> bool {
+    package.export_names(db).is_none() &&
+        package
+            .namespace(db)
+            .possible_exports
+            .contains_str(name.text(db))
 }
 
 /// What a cursor at an offset looks up, from [`File::cursor_lookup()`].

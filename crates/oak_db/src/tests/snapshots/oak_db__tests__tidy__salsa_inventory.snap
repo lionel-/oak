@@ -133,6 +133,7 @@ imports.rs: fn source_dir_scripts(db: &dyn SourceDb, file: File, path: String, w
 load_context.rs: fn load_kind(db: &dyn SourceDb, file: File) -> LoadKind [returns(copy)]
 load_context/contrib/shiny.rs: fn is_shiny_entry_file(db: &dyn SourceDb, file: File) -> bool [returns(copy)]
 load_context/contrib/shiny.rs: fn shiny_autoload(db: &dyn SourceDb, file: File) -> Option<Vec<File>> [returns(ref)]
+lookup_walk.rs: fn is_possible_export(db: &'db dyn SourceDb, package: Package, name: Name<'db>) -> bool [returns(copy)]
 package.rs: fn Package::collation(self, db: &dyn SourceDb) -> Option<Vec<String>> [returns(ref)]
 package.rs: fn Package::depends(self, db: &dyn SourceDb) -> Option<Vec<String>> [returns(ref)]
 package.rs: fn Package::description(self, db: &dyn SourceDb) -> Option<Description> [returns(ref)]

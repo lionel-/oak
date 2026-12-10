@@ -110,11 +110,11 @@ pub(crate) fn resolve_name<'db>(
 ///   even when no documentation target or formals can be resolved.
 /// - `base` without sources ([`SupplierEvidence::Unindexed`]) is retained
 ///   only when no other candidate exists on any path. Its generated stubs do
-///   not establish its other exports. For formals, it is neutral only on a
-///   path where it is the sole candidate. When a path's other candidates may
-///   not bind the name (a conditional binding with no definite binding
-///   behind it, or an attach from a parent with an unknown call position),
-///   that path can fall through to `base`, so formals are withheld.
+///   not establish its other exports. It is neutral only on a path where it
+///   is the sole candidate. When a path's other candidates may not bind the
+///   name (a conditional binding with no definite binding behind it, or an
+///   attach from a parent with an unknown call position), that path can fall
+///   through to `base`, so documentation and formals are withheld.
 /// - A pattern export or unknown package withholds both documentation and
 ///   formals because its bindings cannot be checked.
 /// - Documentation requires all candidates to identify the same supplying
@@ -186,15 +186,16 @@ fn bare_resolution<'db>(db: &'db dyn Db, report: SupplierReport<'db>) -> NameRes
         };
     }
 
-    // A path whose other candidates don't stop its walk before
-    // `base` can call `base`'s function, whose formals are unknown. Formals
-    // need every candidate's definitions, so they are withheld.
+    // A path whose other candidates don't stop its walk before `base` can
+    // call `base`'s function, whose page and formals are unknown.
     let definitions = match reaches_base_past_others {
         true => Vec::new(),
         false => candidate_definitions(&candidates),
     };
     NameResolution {
-        documentation: documenting_packages(db, &candidates),
+        documentation: (!reaches_base_past_others)
+            .then(|| documenting_packages(db, &candidates))
+            .flatten(),
         documentation_guessed,
         non_package_binding,
         definitions,
