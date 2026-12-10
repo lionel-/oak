@@ -1,5 +1,7 @@
 //! A sourcing file seen from the file it sources, as of its `source()` calls.
 
+use std::iter;
+
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::SourceRank;
 
@@ -35,21 +37,17 @@ pub struct SourceCallView {
 }
 
 impl SourceCallView {
-    /// The view at the calls `ranks` in `file`. Returns `None` if `ranks` is
-    /// empty or any call has no rank: the index records a rank for every
-    /// load-time `source()` call, so a missing one means the call isn't one.
+    /// The view at the calls `first` and `rest` in `file`.
     pub(super) fn at_calls(
         file: File,
-        ranks: impl IntoIterator<Item = Option<SourceRank>>,
-    ) -> Option<Self> {
-        let mut ranks = ranks.into_iter().collect::<Option<Vec<_>>>()?;
-        if ranks.is_empty() {
-            return None;
-        }
+        first: SourceRank,
+        rest: impl IntoIterator<Item = SourceRank>,
+    ) -> Self {
+        let mut ranks: Vec<SourceRank> = iter::once(first).chain(rest).collect();
         ranks.sort_unstable();
         ranks.dedup();
         count_work!(SourceCallView);
-        Some(Self { file, ranks })
+        Self { file, ranks }
     }
 
     /// The file holding the `source()` calls.

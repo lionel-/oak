@@ -1,6 +1,6 @@
 //! What a file's `source()` calls give the files they source.
 
-use std::slice;
+use std::iter;
 
 use biome_rowan::TextSize;
 use oak_semantic::semantic_index::SourceRank;
@@ -63,9 +63,9 @@ struct CallIndex(usize);
 /// such as a function body, may run at any time or never.
 #[derive(Debug, PartialEq, Eq)]
 struct SourceCall {
-    /// `None` when the index recorded no rank for the call, which lowers to
-    /// the whole file (see [`SourceCallView::at_calls()`]).
-    rank: Option<SourceRank>,
+    /// The call's place among the load-time calls whose bindings the index
+    /// records. Every eager call has one.
+    rank: SourceRank,
     /// The attaches visible at the call.
     sees: AttachSet,
     /// The call's resolved workspace targets in load order: one for
@@ -128,17 +128,16 @@ impl File {
             let call_index = match current {
                 Some((call_offset, call_index)) if call_offset == offset => call_index,
                 _ => {
-                    let call_index = match index.scope_is_eager(site.scope()) {
-                        true => {
-                            calls.push(SourceCall {
-                                rank: index.source_rank(offset),
-                                sees: attach_set(AttachView::Eager(offset)),
-                                targets: Vec::new(),
-                            });
-                            Some(CallIndex(calls.len() - 1))
-                        },
-                        false => None,
-                    };
+                    // The walk records a rank exactly for the calls outside
+                    // every lazy scope, so the rank decides the call's kind.
+                    let call_index = index.source_rank(offset).map(|rank| {
+                        calls.push(SourceCall {
+                            rank,
+                            sees: attach_set(AttachView::Eager(offset)),
+                            targets: Vec::new(),
+                        });
+                        CallIndex(calls.len() - 1)
+                    });
                     current = Some((offset, call_index));
                     call_index
                 },
@@ -210,13 +209,11 @@ impl<'a> SourcingEdge<'a> {
     /// which reads the end-of-file state, or when no eager call sources the
     /// target.
     pub(crate) fn all_pinned(&self) -> Option<PinnedCalls<'a>> {
-        let entries = self.eager_entries();
-        if entries.is_empty() {
-            return None;
-        }
+        let (first, rest) = self.eager_entries().split_first()?;
         Some(PinnedCalls {
             edges: self.edges,
-            entries,
+            first,
+            rest,
         })
     }
 
@@ -224,9 +221,10 @@ impl<'a> SourcingEdge<'a> {
     /// deferred view.
     pub(crate) fn each_pinned(&self) -> impl Iterator<Item = PinnedCalls<'a>> + use<'a> {
         let edges = self.edges;
-        self.eager_entries().iter().map(move |entry| PinnedCalls {
+        self.eager_entries().iter().map(move |first| PinnedCalls {
             edges,
-            entries: slice::from_ref(entry),
+            first,
+            rest: &[],
         })
     }
 
@@ -257,16 +255,22 @@ impl<'a> SourcingEdge<'a> {
 /// targets, call view and attaches are all for the same set.
 pub(crate) struct PinnedCalls<'a> {
     edges: &'a SourcingEdges,
-    entries: &'a [PinnedEntry],
+    first: &'a PinnedEntry,
+    rest: &'a [PinnedEntry],
 }
 
 impl<'a> PinnedCalls<'a> {
+    /// The calls in call order.
+    fn entries(&self) -> impl DoubleEndedIterator<Item = &'a PinnedEntry> + use<'a> {
+        iter::once(self.first).chain(self.rest)
+    }
+
     /// The files these calls load before the target, in reverse load order:
     /// the latest call first, and within a call's group (`sourceDir()`) the
     /// targets ahead of this one, nearest first, each file once.
     pub(crate) fn loaded_before(&self) -> Vec<File> {
         let mut loaded = Vec::new();
-        for entry in self.entries.iter().rev() {
+        for entry in self.entries().rev() {
             let targets = &self.edges.call(entry.call).targets;
             for &target in targets[..entry.position].iter().rev() {
                 if !loaded.contains(&target) {
@@ -277,20 +281,20 @@ impl<'a> PinnedCalls<'a> {
         loaded
     }
 
-    /// The file's bindings at these calls. `None` when a call has no rank.
-    pub(crate) fn call_view(&self) -> Option<SourceCallView> {
-        let ranks = self
-            .entries
-            .iter()
-            .map(|entry| self.edges.call(entry.call).rank);
-        SourceCallView::at_calls(self.edges.file, ranks)
+    /// The file's bindings at these calls.
+    pub(crate) fn call_view(&self) -> SourceCallView {
+        let rank = |entry: &PinnedEntry| self.edges.call(entry.call).rank;
+        SourceCallView::at_calls(
+            self.edges.file,
+            rank(self.first),
+            self.rest.iter().map(rank),
+        )
     }
 
     /// The file's attaches visible at any of these calls.
     pub(crate) fn attaches(&self) -> OwnAttaches<'a> {
         let mut indices: Vec<AttachIndex> = self
-            .entries
-            .iter()
+            .entries()
             .flat_map(|entry| self.edges.call(entry.call).sees.0.as_slice())
             .copied()
             .collect();

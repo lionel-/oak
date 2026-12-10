@@ -1378,10 +1378,7 @@ fn build_inherited_layers(
             .into_iter()
             .map(ImportLayer::File)
             .collect();
-        enclosing.push(match calls.call_view() {
-            Some(view) => ImportLayer::SourcingFile(view),
-            None => ImportLayer::File(source_site),
-        });
+        enclosing.push(ImportLayer::SourcingFile(calls.call_view()));
         enclosing
     };
     let lower = |enclosing: Vec<ImportLayer>, own: OwnAttaches, possible: bool| {
