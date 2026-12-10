@@ -12,8 +12,8 @@ use crate::diagnostic::DiagnosticKind;
 use crate::file_imports::CollationView;
 use crate::file_imports::ContextLookupsAt;
 use crate::file_imports::ImportLayer;
-use crate::file_resolve::resolve_import_layer;
 use crate::imports::resolve_effect;
+use crate::imports::ResolvedEffect;
 use crate::Db;
 use crate::File;
 use crate::Name;
@@ -77,12 +77,12 @@ pub(crate) fn inherited_shadow_diagnostics(db: &dyn Db, file: File) -> Vec<Diagn
         }
 
         let lookups = lookups_at.at(db, offset);
-        let standalone_effect = resolve_usage(db, &lookups.own, callee, usage);
+        let standalone = resolve_usage(db, &lookups.own, callee, usage);
         let clauses = sourcing_context_conflict_clauses(
             db,
             &lookups.sourcing,
-            standalone_effect,
-            name,
+            standalone.handlers,
+            callee,
             usage,
         );
         if clauses.is_empty() {
@@ -102,7 +102,7 @@ pub(crate) fn inherited_shadow_diagnostics(db: &dyn Db, file: File) -> Vec<Diagn
             format!(
                 "{summary}\nIt resolves through {alone} when the file is sourced on its own, \
                  {clauses}.",
-                alone = describe_resolution(db, &lookups.own, name),
+                alone = describe_resolution(db, &standalone),
                 clauses = join_clauses(&clauses),
             ),
             dependency.range(),
@@ -139,17 +139,17 @@ fn own_binding_wins_at(db: &dyn Db, file: File, name: Name, offset: TextSize) ->
 /// Treat entries without a value handler as `None` for value lookups.
 /// Contexts that both lack a value handler agree for static evaluation,
 /// even if their effect handlers differ.
-fn resolve_usage(
+fn resolve_usage<'layers>(
     db: &dyn Db,
-    layers: &[ImportLayer],
+    layers: &'layers [ImportLayer],
     name: &str,
     usage: CalleeUsage,
-) -> Option<&'static FunctionHandlers> {
-    let entry = resolve_effect(db, layers, name);
-    match usage {
-        CalleeUsage::Effects => entry,
-        CalleeUsage::Value => entry.filter(|handlers| handlers.has_value()),
+) -> ResolvedEffect<&'layers ImportLayer> {
+    let mut resolved = resolve_effect(db, layers, name);
+    if let CalleeUsage::Value = usage {
+        resolved.handlers = resolved.handlers.filter(|handlers| handlers.has_value());
     }
+    resolved
 }
 
 /// Builds one message clause for each sourcing context whose effect differs from
@@ -157,25 +157,22 @@ fn resolve_usage(
 ///
 /// Sourcing contexts are alternative runtimes, not lookup-priority bands.
 /// Combining them could let a matching context hide a differing one.
-fn sourcing_context_conflict_clauses<'db>(
-    db: &'db dyn Db,
+fn sourcing_context_conflict_clauses(
+    db: &dyn Db,
     contexts: &[(File, Vec<ImportLayer>)],
     standalone_effect: Option<&'static FunctionHandlers>,
-    name: Name<'db>,
+    callee: &str,
     usage: CalleeUsage,
 ) -> Vec<String> {
-    let callee_text = name.text(db);
     let mut clauses: Vec<String> = Vec::new();
-    let differing = contexts.iter().filter(|(_, layers)| {
-        !same_effect(
-            resolve_usage(db, layers, callee_text.as_str(), usage),
-            standalone_effect,
-        )
-    });
-    for (sourcing, layers) in differing {
+    for (sourcing, layers) in contexts {
+        let resolved = resolve_usage(db, layers, callee, usage);
+        if same_effect(resolved.handlers, standalone_effect) {
+            continue;
+        }
         let clause = format!(
             "to {resolution} when sourced by `{sourcing}`",
-            resolution = describe_resolution(db, layers, name),
+            resolution = describe_resolution(db, &resolved),
             sourcing = file_name(db, *sourcing),
         );
         // A sourcing file run under several search-path tails contributes one
@@ -222,25 +219,14 @@ fn same_effect(
     }
 }
 
-/// The first layer that binds `name`, i.e. the one a lookup would settle on.
-fn resolve_layer<'db>(
-    db: &'db dyn Db,
-    layers: &[ImportLayer],
-    name: Name<'db>,
-) -> Option<ImportLayer> {
-    layers
-        .iter()
-        .find(|layer| !resolve_import_layer(db, layer, name).is_empty())
-        .cloned()
-}
-
-/// Describes the binding reached by looking up `name` in `layers`.
+/// Describes the binding that decided `resolved`, so the message names the
+/// same binding the effect comparison used.
 ///
-/// If no layer binds `name`, the lookup falls through to base builtins, which
-/// resolve by name without a scanned base root.
-fn describe_resolution<'db>(db: &'db dyn Db, layers: &[ImportLayer], name: Name<'db>) -> String {
-    match resolve_layer(db, layers, name) {
-        Some(layer) => describe_source(db, &layer),
+/// If no layer binds the name, the lookup falls through to base builtins,
+/// which resolve by name without a scanned base root.
+fn describe_resolution(db: &dyn Db, resolved: &ResolvedEffect<&ImportLayer>) -> String {
+    match resolved.layer {
+        Some(layer) => describe_source(db, layer),
         None => "package `base`".to_string(),
     }
 }

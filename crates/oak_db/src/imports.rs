@@ -384,6 +384,7 @@ impl<'db> SalsaImportsResolver<'db> {
             name,
             sourcing_binds,
         )
+        .handlers
         .copied()
     }
 
@@ -496,13 +497,22 @@ fn base_binds_cycle_result<'db>(
 ///
 /// Falls through to base's builtins when no layer binds `name`, matching
 /// [`SalsaImportsResolver::resolve_effects_uncached`].
-pub(crate) fn resolve_effect(
+pub(crate) fn resolve_effect<'layers>(
     db: &dyn Db,
-    layers: &[ImportLayer],
+    layers: &'layers [ImportLayer],
     name: &str,
-) -> Option<&'static FunctionHandlers> {
+) -> ResolvedEffect<&'layers ImportLayer> {
     let sourcing_binds = |view: &SourceCallView| view.binding(db, Name::new(db, name)).is_bound();
     effect_in_layers(ResolverDb::new(db), layers.iter(), name, sourcing_binds)
+}
+
+/// The effect a bare call resolves to, with the layer that decided it, so
+/// that a description of the resolution names what decided it.
+pub(crate) struct ResolvedEffect<L> {
+    pub handlers: Option<&'static FunctionHandlers>,
+    /// The first layer that binds the name. `None` when no layer does and
+    /// lookup falls through to base's builtins.
+    pub layer: Option<L>,
 }
 
 /// Base is always on R's search path. Fall back to its registry when its
@@ -512,31 +522,40 @@ pub(crate) fn resolve_effect(
 /// `sourcing_binds` checks bindings at a sourcing layer's calls. The callback
 /// keeps per-call semantic-index reads outside [`ResolverDb`], which restricts
 /// the recursive queries available while building an index.
-fn effect_in_layers(
+fn effect_in_layers<L: Borrow<ImportLayer>>(
     db: ResolverDb<'_>,
-    layers: impl Iterator<Item = impl Borrow<ImportLayer>>,
+    layers: impl Iterator<Item = L>,
     name: &str,
     sourcing_binds: impl Fn(&SourceCallView) -> bool,
-) -> Option<&'static FunctionHandlers> {
+) -> ResolvedEffect<L> {
     let mut fallback = effects::lookup("base", name);
-    for layer in layers {
-        let layer = layer.borrow();
+    for item in layers {
+        let layer = item.borrow();
         let binding = match layer {
             ImportLayer::SourcingFile(view) => sourcing_binds(view).then_some(LayerBinding::File),
             _ => layer_binding(db, layer, name),
         };
-        match binding {
-            Some(LayerBinding::File) => return None,
-            Some(LayerBinding::Package { handlers, .. }) => return handlers,
-            None => {},
-        }
-        if let ImportLayer::Package(package) = layer {
-            if package.name(db.as_source_db()) == "base" {
-                fallback = None;
-            }
-        }
+        let handlers = match binding {
+            Some(LayerBinding::File) => None,
+            Some(LayerBinding::Package { handlers, .. }) => handlers,
+            None => {
+                if let ImportLayer::Package(package) = layer {
+                    if package.name(db.as_source_db()) == "base" {
+                        fallback = None;
+                    }
+                }
+                continue;
+            },
+        };
+        return ResolvedEffect {
+            handlers,
+            layer: Some(item),
+        };
     }
-    fallback
+    ResolvedEffect {
+        handlers: fallback,
+        layer: None,
+    }
 }
 
 enum LayerBinding<'db> {

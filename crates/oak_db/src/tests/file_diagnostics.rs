@@ -595,6 +595,29 @@ fn test_diagnostic_inherited_attach_shadows_a_callee() {
 }
 
 #[test]
+fn test_diagnostic_inherited_attach_without_sources_shadows_a_callee() {
+    // As above, but `shadowr` only exports `library`, with no sources. The
+    // export alone shadows base `library` at runtime, and the effect check
+    // decides by it, so the message must name `shadowr` too.
+    let mut db = TestDb::new();
+    install_package_binding(&mut db, "base", &["source", "library"]);
+    install_package_exports(&mut db, "shadowr", &["library"]);
+    install_package_binding(&mut db, "dplyr", &[]);
+    let root = workspace_root(&db, "w");
+    let main = new_file(&db, "w/main.R", "library(shadowr)\nsource(\"helpers.R\")\n");
+    let helpers_source = "library(dplyr)\n";
+    let helpers = new_file(&db, "w/helpers.R", helpers_source);
+    root.set_scripts(&mut db).to(vec![main, helpers]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+
+    insta::assert_snapshot!(render(
+        "w/helpers.R",
+        helpers_source,
+        helpers.diagnostics(&db)
+    ));
+}
+
+#[test]
 fn test_diagnostic_no_inherited_shadow_when_neither_binding_is_effectful() {
     // `zzz-shadow.R` (autoloaded alongside `helpers.R` by the Shiny app) and
     // `main.R` both bind `library` to a plain function, so either winner leaves
@@ -1174,6 +1197,24 @@ fn test_diagnostic_no_inherited_shadow_for_a_value_callee_in_ordinary_sourcing()
 /// files, which makes every `Package` layer inert. Additive across calls, so
 /// several fixtures can coexist.
 fn install_package_binding(db: &mut TestDb, name: &str, symbols: &[&str]) {
+    let pkg = install_package_exports(db, name, symbols);
+    let contents: String = symbols
+        .iter()
+        .map(|symbol| format!("{symbol} <- function(...) NULL\n"))
+        .collect();
+    let file = File::new(
+        db,
+        file_path(&format!("libs/{name}/R/exports.R")),
+        FileRevision::zero(),
+        Some(contents),
+        Some(pkg),
+    );
+    pkg.set_source_files(db, vec![file]);
+}
+
+/// Register an installed package whose NAMESPACE exports `symbols` but which
+/// has no source files, so it binds the names without definitions.
+fn install_package_exports(db: &mut TestDb, name: &str, symbols: &[&str]) -> Package {
     let root = library_root(db, &format!("libs/{name}"));
     let namespace = Namespace {
         exports: SortedVec::from_vec(symbols.iter().map(|s| s.to_string()).collect()),
@@ -1190,23 +1231,12 @@ fn install_package_binding(db: &mut TestDb, name: &str, symbols: &[&str]) {
         PackageFiles::default(),
         Vec::new(),
     );
-    let contents: String = symbols
-        .iter()
-        .map(|symbol| format!("{symbol} <- function(...) NULL\n"))
-        .collect();
-    let file = File::new(
-        db,
-        file_path(&format!("libs/{name}/R/exports.R")),
-        FileRevision::zero(),
-        Some(contents),
-        Some(pkg),
-    );
-    pkg.set_source_files(db, vec![file]);
     root.set_packages(db).to(vec![pkg]);
 
     let mut roots = db.library_roots().roots(db).clone();
     roots.push(root);
     set_library_roots(db, roots);
+    pkg
 }
 
 /// Two workspace scripts at `w/a.R` and `w/b.R`, whose contents are expected to
