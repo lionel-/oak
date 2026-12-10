@@ -18,7 +18,6 @@ use crate::use_lookup::EnvironmentSource;
 use crate::use_lookup::UseLookup;
 #[cfg(feature = "testing")]
 use crate::value_walk::LayerLabel;
-use crate::value_walk::StepView;
 use crate::Db;
 use crate::Definition;
 use crate::ExportStatus;
@@ -157,8 +156,8 @@ pub(crate) enum Segment {
 #[derive(Clone)]
 pub(crate) struct Step<'db> {
     pub(crate) segment: Segment,
-    /// Where [`Self::into_candidates()`] reads the step's definitions.
-    candidates: StepCandidates<'db>,
+    /// The walk's name, which [`Self::into_candidates()`] resolves.
+    name: Name<'db>,
     pub(crate) coverage: Coverage,
     /// Whether the step may bind the name, established with its coverage:
     /// some write of a scope reaches the use or the scope binds the name on
@@ -178,9 +177,14 @@ pub(crate) struct Step<'db> {
     /// What a package layer binds the name to. `None` for scopes, file
     /// layers and an `importFrom()` layer that doesn't import the name.
     pub(crate) package: Option<PackageStep<'db>>,
-    /// As of when the step's writes describe the value at the use, for a
-    /// reader of values.
-    pub(crate) view: StepView<'db>,
+    /// Where the step's writes come from and as of when they describe the
+    /// value at the use. A reader of values matches on it, and
+    /// [`Self::into_candidates()`] projects it to definitions.
+    pub(crate) source: StepSource<'db>,
+    /// Candidates that the clones of one step resolve at most once between
+    /// them ([`Self::shared()`]). Request-local: the walk's steps never
+    /// outlive the walk.
+    shared: Option<Rc<OnceCell<Vec<Definition<'db>>>>>,
     /// The layer the step was evaluated from, `None` for a scope or this
     /// file's own top level, so tests can name the step.
     #[cfg(feature = "testing")]
@@ -201,78 +205,94 @@ impl<'db> Step<'db> {
     /// those identities. A package's exported definitions are still read
     /// while the walk evaluates the step, and this hands them over.
     pub(crate) fn into_candidates(self, db: &'db dyn Db) -> Vec<Definition<'db>> {
-        self.candidates.resolve(db)
+        let (source, name) = (self.source, self.name);
+        match self.shared {
+            Some(shared) => shared.get_or_init(|| source.candidates(db, name)).clone(),
+            None => source.candidates(db, name),
+        }
     }
 
     /// This step with candidates that its clones resolve at most once
     /// between them, for the own top level step the walk hands to every
     /// path that starts with it.
     fn shared(mut self) -> Self {
-        let source = match self.candidates {
-            StepCandidates::Shared(_) => return self,
-            source => source,
-        };
-        self.candidates = StepCandidates::Shared(Rc::new(SharedCandidates {
-            source,
-            resolved: OnceCell::new(),
-        }));
+        self.shared.get_or_insert_with(Rc::default);
         self
     }
 }
 
-/// Where a [`Step`]'s candidates come from, for [`Step::into_candidates()`].
+/// Where a step's writes come from, and as of when they describe the value
+/// at the use. The walk assigns it from the step's role on its path, so a
+/// reader of values never infers it from a layer's kind, its certainty or a
+/// definition's file.
 #[derive(Clone)]
-enum StepCandidates<'db> {
-    /// Definitions the walk read to evaluate the step: a package's exported
-    /// definitions.
-    Read(Vec<Definition<'db>>),
-    /// The definitions of `bindings` in `scope` of `file`.
+pub enum StepSource<'db> {
+    /// The bindings of `scope` of `file` that reach the use, read at the use:
+    /// a lexical scope or this file's own top level. A write that resolves to
+    /// no definition still binds the name, to an unknown value.
     Bindings {
         file: File,
         scope: ScopeId,
         bindings: &'db Bindings,
     },
-    /// `file`'s end-of-file exports of `name`.
-    Exports { file: File, name: Name<'db> },
-    /// The definitions of `name` at the calls of `view`.
-    SourceCall {
-        view: SourceCallView,
-        name: Name<'db>,
-    },
-    /// The package's own definitions of a conditional export, which it
-    /// exports only when the directive's condition holds.
-    Internal { package: Package, name: Name<'db> },
-    /// Candidates of a step handed to several paths ([`Step::shared()`]).
-    Shared(Rc<SharedCandidates<'db>>),
+    /// `file`'s bindings after its top level has run: a loader sibling, a
+    /// file layer of the file's own path, a file layer of a sourcing path
+    /// read by a lazy use, or this file's own end-of-file exports.
+    EndOfFile(File),
+    /// A file layer of a sourcing path read by an eager use. The use runs
+    /// while a `source()` call of its file runs, so `file`'s end-of-file
+    /// writes can postdate it, as in
+    /// `x <- 1L; load <- function() source("defs.R"); load(); x <- "after"`.
+    /// They say only that the file may bind the name.
+    EagerFile(File),
+    /// A sourcing file seen at its `source()` calls.
+    SourceCall(SourceCallView),
+    /// A package layer. Package values are not modeled.
+    Package(PackageSource<'db>),
 }
 
-impl<'db> StepCandidates<'db> {
-    fn resolve(self, db: &'db dyn Db) -> Vec<Definition<'db>> {
+impl<'db> StepSource<'db> {
+    /// The definitions of `name` that the step gives, for
+    /// [`Step::into_candidates()`].
+    fn candidates(self, db: &'db dyn Db, name: Name<'db>) -> Vec<Definition<'db>> {
         match self {
-            StepCandidates::Read(definitions) => definitions,
-            StepCandidates::Bindings {
+            StepSource::Bindings {
                 file,
                 scope,
                 bindings,
             } => resolve_bindings(db, file, scope, bindings),
-            StepCandidates::Exports { file, name } => file.resolve_export(db, name),
-            StepCandidates::SourceCall { view, name } => view.definitions(db, name),
-            StepCandidates::Internal { package, name } => {
-                package.resolve(db, name, NamespaceVisibility::Internal)
+            StepSource::EndOfFile(file) | StepSource::EagerFile(file) => {
+                file.resolve_export(db, name)
             },
-            StepCandidates::Shared(shared) => shared
-                .resolved
-                .get_or_init(|| shared.source.clone().resolve(db))
-                .clone(),
+            StepSource::SourceCall(view) => view.definitions(db, name),
+            StepSource::Package(package) => package.candidates(db, name),
         }
     }
 }
 
-/// Candidates that the clones of one step resolve at most once between them.
-/// Request-local: the walk's steps never outlive the walk.
-struct SharedCandidates<'db> {
-    source: StepCandidates<'db>,
-    resolved: OnceCell<Vec<Definition<'db>>>,
+/// Where a package step's candidates come from.
+#[derive(Clone)]
+pub struct PackageSource<'db>(PackageCandidates<'db>);
+
+#[derive(Clone)]
+enum PackageCandidates<'db> {
+    /// The package's exported definitions, which the walk reads to evaluate
+    /// the step. Empty when the step has no candidates.
+    Exported(Vec<Definition<'db>>),
+    /// The package of a conditional export, whose own definitions, read on
+    /// demand, bind the name only when the directive's condition holds.
+    Conditional(Package),
+}
+
+impl<'db> PackageSource<'db> {
+    fn candidates(self, db: &'db dyn Db, name: Name<'db>) -> Vec<Definition<'db>> {
+        match self.0 {
+            PackageCandidates::Exported(definitions) => definitions,
+            PackageCandidates::Conditional(package) => {
+                package.resolve(db, name, NamespaceVisibility::Internal)
+            },
+        }
+    }
 }
 
 /// The package facts of a [`Step`]: the supplier the layer binds the name
@@ -393,7 +413,7 @@ enum Position<'db> {
 }
 
 /// How the writes of a file layer describe the value at the use, which
-/// decides its [`StepView`].
+/// decides its [`StepSource`].
 #[derive(Clone, Copy)]
 enum FileRead {
     /// The file's top level has run when the use runs: a loader sibling, a
@@ -657,18 +677,17 @@ impl<'db> LookupWalk<'db> {
         read_claims: bool,
     ) -> Option<Step<'db>> {
         let file = self.file();
-        let (candidates, bound, binds, view) = match position {
+        let (source, bound, binds) = match position {
             Position::Bindings { scope, bindings } => {
                 let bound = !bindings.may_be_unbound();
                 (
-                    StepCandidates::Bindings {
+                    StepSource::Bindings {
                         file,
                         scope,
                         bindings,
                     },
                     bound,
                     bound || !bindings.definitions().is_empty(),
-                    StepView::Bindings { scope, bindings },
                 )
             },
             // Bound from the semantic index whether or not a definition
@@ -677,28 +696,42 @@ impl<'db> LookupWalk<'db> {
                 let name = self.name();
                 let bound = file.export_is_bound(self.db, name);
                 (
-                    StepCandidates::Exports { file, name },
+                    StepSource::EndOfFile(file),
                     bound,
                     bound || file.export_binding(self.db, name).binds,
-                    StepView::EndOfFile(file),
                 )
             },
             Position::Layer { layer, read } => {
                 return self.evaluate_layer(segment, layer, read, read_claims);
             },
         };
-        Some(Step {
+        let coverage = Coverage::of(self.rule, true, Known::Writes { bound });
+        Some(self.new_step(segment, source, coverage, binds))
+    }
+
+    /// A step of the walk's name that is certainly in front of the use and
+    /// has no package facts or layer, as a scope or this file's own top
+    /// level gives.
+    fn new_step(
+        &self,
+        segment: Segment,
+        source: StepSource<'db>,
+        coverage: Coverage,
+        binds: bool,
+    ) -> Step<'db> {
+        Step {
             segment,
-            candidates,
-            coverage: Coverage::of(self.rule, true, Known::Writes { bound }),
+            name: self.name(),
+            coverage,
             binds,
             certain: true,
             possible_attach: None,
             package: None,
-            view,
+            source,
+            shared: None,
             #[cfg(feature = "testing")]
             layer: None,
-        })
+        }
     }
 
     /// A layer's step under [`Self::rule`], or `None` for an attach gap
@@ -729,49 +762,35 @@ impl<'db> LookupWalk<'db> {
         };
         let db = self.db;
         let name = self.name();
-        let step = |candidates: StepCandidates<'db>, coverage, binds, package, view| {
+        let step = |source, coverage, binds, package| {
             Some(Step {
-                segment,
-                candidates,
-                coverage,
-                binds,
                 certain,
                 possible_attach,
                 package,
-                view,
                 #[cfg(feature = "testing")]
                 layer: layer_label,
+                ..self.new_step(segment, source, coverage, binds)
             })
         };
 
-        let no_candidates = || StepCandidates::Read(Vec::new());
+        let no_package_candidates =
+            || StepSource::Package(PackageSource(PackageCandidates::Exported(Vec::new())));
         let (supplier, access) = match layer {
             ImportLayer::File(file) => {
                 count_work!(FileLayerBinding);
                 let binding = file.export_binding(db, name);
                 let coverage = self.file_layer_coverage(certain, binding.binds, binding.bound);
-                let view = match read {
-                    FileRead::EndOfFile => StepView::EndOfFile(file),
-                    FileRead::Eager => StepView::EagerFile(file),
+                let source = match read {
+                    FileRead::EndOfFile => StepSource::EndOfFile(file),
+                    FileRead::Eager => StepSource::EagerFile(file),
                 };
-                let candidates = StepCandidates::Exports { file, name };
-                return step(candidates, coverage, binding.binds, None, view);
+                return step(source, coverage, binding.binds, None);
             },
             ImportLayer::SourcingFile(view) => {
                 count_work!(FileLayerBinding);
                 let binding = view.binds(db, name);
                 let coverage = self.file_layer_coverage(certain, binding.binds, binding.bound);
-                let candidates = StepCandidates::SourceCall {
-                    view: view.clone(),
-                    name,
-                };
-                return step(
-                    candidates,
-                    coverage,
-                    binding.binds,
-                    None,
-                    StepView::SourceCall(view),
-                );
+                return step(StepSource::SourceCall(view), coverage, binding.binds, None);
             },
             ImportLayer::Import(package) => {
                 (PackageSupplier::Package(package), ExportAccess::Import)
@@ -783,7 +802,7 @@ impl<'db> LookupWalk<'db> {
                 let Some(source) = importer.imported_from(db).get(name.text(db).as_str()) else {
                     // The layer doesn't import the name.
                     let coverage = Coverage::of(self.rule, certain, Known::NoWrites(None));
-                    return step(no_candidates(), coverage, false, None, StepView::Package);
+                    return step(no_package_candidates(), coverage, false, None);
                 };
                 let supplier = match importer.dependency(db, source) {
                     Some(package) => PackageSupplier::Package(package),
@@ -792,11 +811,13 @@ impl<'db> LookupWalk<'db> {
                 (supplier, ExportAccess::ImportFrom)
             },
         };
-        let (exported, candidates, claim) = match supplier {
+        let (exported, source, claim) = match supplier {
             PackageSupplier::Package(package) => {
                 let exported = package.resolve(db, name, NamespaceVisibility::Exported);
                 if !exported.is_empty() {
-                    (true, StepCandidates::Read(exported), None)
+                    let source =
+                        StepSource::Package(PackageSource(PackageCandidates::Exported(exported)));
+                    (true, source, None)
                 } else {
                     // Export metadata is read only for a layer that can end
                     // the path, or for a reader that asks for every claim.
@@ -816,16 +837,16 @@ impl<'db> LookupWalk<'db> {
                     // definitions with no exported ones mean
                     // `export_status()` is `NotExported`, so `export_claim()`
                     // gives `Conditional` whenever they exist.
-                    let candidates = match claim {
-                        Some(ExportClaim::Conditional) => {
-                            StepCandidates::Internal { package, name }
-                        },
-                        _ => no_candidates(),
+                    let source = match claim {
+                        Some(ExportClaim::Conditional) => StepSource::Package(PackageSource(
+                            PackageCandidates::Conditional(package),
+                        )),
+                        _ => no_package_candidates(),
                     };
-                    (false, candidates, claim)
+                    (false, source, claim)
                 }
             },
-            PackageSupplier::Missing(_) => (false, no_candidates(), None),
+            PackageSupplier::Missing(_) => (false, no_package_candidates(), None),
         };
         let binds = exported || claim.is_some() || matches!(supplier, PackageSupplier::Missing(_));
         let package = PackageStep { supplier, claim };
@@ -835,13 +856,7 @@ impl<'db> LookupWalk<'db> {
             Known::NoWrites(Some(&package))
         };
         let coverage = Coverage::of(self.rule, certain, known);
-        step(
-            candidates,
-            coverage,
-            binds,
-            Some(package),
-            StepView::Package,
-        )
+        step(source, coverage, binds, Some(package))
     }
 
     /// A file layer's coverage: its writes when some definition of the name

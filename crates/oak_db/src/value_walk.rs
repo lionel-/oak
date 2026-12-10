@@ -1,52 +1,21 @@
 //! Name lookup at a use for a reader of values, projected from the
 //! [`LookupWalk`].
 
-use oak_semantic::use_def_map::Bindings;
-use oak_semantic::ScopeId;
-
 use crate::imports::attached_package_may_bind;
 use crate::lookup_walk::Coverage;
 use crate::lookup_walk::LookupWalk;
 use crate::lookup_walk::Step;
+use crate::lookup_walk::StepSource;
 use crate::lookup_walk::StopRule;
 use crate::lookup_walk::Visit;
 use crate::use_lookup::UseLookup;
 use crate::Db;
 use crate::File;
 use crate::Name;
-use crate::SourceCallView;
-
-/// As of when a step's writes describe the value at the use. The walk
-/// assigns it from the step's role on its path, so a reader of values never
-/// infers it from a layer's kind, its certainty or a definition's file.
-#[derive(Clone)]
-pub enum StepView<'db> {
-    /// The bindings of `scope` that reach the use, read at the use: a
-    /// lexical scope or this file's own top level. A write that resolves to
-    /// no definition still binds the name, to an unknown value.
-    Bindings {
-        scope: ScopeId,
-        bindings: &'db Bindings,
-    },
-    /// `file`'s bindings after its top level has run: a loader sibling, a
-    /// file layer of the file's own path, or a file layer of a sourcing path
-    /// read by a lazy use.
-    EndOfFile(File),
-    /// A file layer of a sourcing path read by an eager use. The use runs
-    /// while a `source()` call of its file runs, so `file`'s end-of-file
-    /// writes can postdate it, as in
-    /// `x <- 1L; load <- function() source("defs.R"); load(); x <- "after"`.
-    /// They say only that the file may bind the name.
-    EagerFile(File),
-    /// A sourcing file seen at its `source()` calls.
-    SourceCall(SourceCallView),
-    /// A package layer. Package values are not modeled.
-    Package,
-}
 
 /// One step of a use's lookup, as a reader of values sees it.
 pub struct ValueStep<'db> {
-    pub view: StepView<'db>,
+    pub source: StepSource<'db>,
     /// Whether the step may bind the name: some write reaches the use, the
     /// scope binds it on every path, or the package's export metadata or an
     /// unread attach leaves room for a binding. A step that doesn't bind the
@@ -115,7 +84,7 @@ impl<'db, V: ValueVisit<'db>> Visit<'db> for ValueProjection<'_, 'db, V> {
         #[cfg(feature = "testing")]
         let label = StepLabel::of(&step);
         self.visit.step(ValueStep {
-            view: step.view,
+            source: step.source,
             binds,
             definite: step.coverage == Coverage::Definite,
             #[cfg(feature = "testing")]

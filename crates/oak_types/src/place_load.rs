@@ -8,7 +8,7 @@ use oak_db::LookupWork;
 use oak_db::Name;
 use oak_db::Scope;
 use oak_db::SourceCallView;
-use oak_db::StepView;
+use oak_db::StepSource;
 use oak_db::ValueStep;
 use oak_db::ValueVisit;
 use oak_semantic::semantic_index::ScopeId;
@@ -42,7 +42,6 @@ pub(crate) fn place_load<'db>(db: &'db dyn Db, scope: Scope<'db>, use_id: UseId)
     let lookup = file.use_lookup(db, scope.scope_id(db), use_id);
     let mut fold = PathFold {
         db,
-        file,
         name: lookup.name(),
         lexical: Place::Undefined,
         top_level: None,
@@ -56,7 +55,6 @@ pub(crate) fn place_load<'db>(db: &'db dyn Db, scope: Scope<'db>, use_id: UseId)
 /// Folds the paths of a value walk into the use's type.
 struct PathFold<'db> {
     db: &'db dyn Db,
-    file: File,
     name: Name<'db>,
     /// The use's non-file scopes, folded. They start every path.
     lexical: Place<'db>,
@@ -73,7 +71,7 @@ impl<'db> ValueVisit<'db> for PathFold<'db> {
     fn step(&mut self, step: ValueStep<'db>) {
         let Some(path) = self.path else {
             self.lexical = self.lexical.or_fall_back_to(self.db, || {
-                let place = step_place(self.db, self.file, self.name, &step);
+                let place = step_place(self.db, self.name, &step);
                 #[cfg(feature = "testing")]
                 value_trace::record_step(|| step.label(self.db), &place);
                 place
@@ -81,11 +79,11 @@ impl<'db> ValueVisit<'db> for PathFold<'db> {
             return;
         };
         // On a path, only this file's own top level is read from bindings.
-        let top_level = matches!(step.view, StepView::Bindings { .. });
+        let top_level = matches!(step.source, StepSource::Bindings { .. });
         let path = path.or_fall_back_to(self.db, || {
             let place = match self.top_level {
                 Some(place) if top_level => place,
-                _ => step_place(self.db, self.file, self.name, &step),
+                _ => step_place(self.db, self.name, &step),
             };
             if top_level {
                 self.top_level = Some(place);
@@ -144,31 +142,30 @@ impl<'db> PathFold<'db> {
 }
 
 /// What `step` contributes to its path. Its definedness is the step's
-/// ([`ValueStep::definite`]), and its view says how its writes are typed. A
+/// ([`ValueStep::definite`]), and its source says how its writes are typed. A
 /// sourcing file is typed from its writes at its `source()` calls
 /// ([`source_call_place()`]). An eager file read's end-of-file writes can
 /// postdate the use and package values are not modeled, so these steps
 /// contribute `Unknown` when they bind the name.
-fn step_place<'db>(
-    db: &'db dyn Db,
-    file: File,
-    name: Name<'db>,
-    step: &ValueStep<'db>,
-) -> Place<'db> {
+fn step_place<'db>(db: &'db dyn Db, name: Name<'db>, step: &ValueStep<'db>) -> Place<'db> {
     if !step.binds {
         return Place::Undefined;
     }
-    let ty = match &step.view {
-        StepView::Bindings { scope, bindings } => bindings_type(db, file, *scope, bindings),
-        StepView::EndOfFile(layer_file) => match read_end_of_file_place(db, *layer_file, name) {
+    let ty = match &step.source {
+        StepSource::Bindings {
+            file,
+            scope,
+            bindings,
+        } => bindings_type(db, *file, *scope, bindings),
+        StepSource::EndOfFile(layer_file) => match read_end_of_file_place(db, *layer_file, name) {
             Place::Defined { ty, .. } => ty,
             Place::Undefined => return Place::Undefined,
         },
-        StepView::SourceCall(view) => match source_call_view_type(db, view, name) {
+        StepSource::SourceCall(view) => match source_call_view_type(db, view, name) {
             Some(ty) => ty,
             None => return Place::Undefined,
         },
-        StepView::EagerFile(_) | StepView::Package => Type::Unknown,
+        StepSource::EagerFile(_) | StepSource::Package(_) => Type::Unknown,
     };
     Place::defined(ty, Definedness::from_definite(step.definite))
 }

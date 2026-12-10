@@ -130,6 +130,8 @@ pub use lookup_counts::reset_lookup_counts;
 pub use lookup_counts::LookupCounts;
 #[cfg(feature = "testing")]
 pub use lookup_counts::Work as LookupWork;
+pub use lookup_walk::PackageSource;
+pub use lookup_walk::StepSource;
 pub use name::Name;
 pub use oak_package_metadata::description::MacroDependencyFields;
 pub use oak_package_metadata::description::Priority;
@@ -154,7 +156,6 @@ pub use storage::OakDatabase;
 pub use use_lookup::UseLookup;
 #[cfg(feature = "testing")]
 pub use value_walk::walk_labels;
-pub use value_walk::StepView;
 pub use value_walk::ValueStep;
 pub use value_walk::ValueVisit;
 #[cfg(feature = "testing")]

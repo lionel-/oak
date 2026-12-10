@@ -1,10 +1,10 @@
-//! The view `oak_db` assigns to each kind of step of a value walk
+//! The source `oak_db` assigns to each kind of step of a value walk
 //! ([`UseLookup::walk_values()`]), one test per kind.
 
 use biome_rowan::TextSize;
 use oak_db::File;
 use oak_db::OakDatabase;
-use oak_db::StepView;
+use oak_db::StepSource;
 use oak_db::UseLookup;
 use oak_db::ValueStep;
 use oak_db::ValueVisit;
@@ -14,7 +14,7 @@ use crate::support::workspace_package;
 use crate::support::workspace_scripts;
 
 /// The value walk at the last occurrence of `needle` in `file`: each path's
-/// start as `own` or `from <sourcing file>`, and each step as its view, then
+/// start as `own` or `from <sourcing file>`, and each step as its source, then
 /// `definite`, `possible` or, for a step that doesn't bind the name,
 /// `unbound`.
 fn views_at(db: &OakDatabase, file: File, needle: &str) -> Vec<String> {
@@ -42,21 +42,21 @@ struct Views<'a> {
 
 impl<'db> ValueVisit<'db> for Views<'_> {
     fn step(&mut self, step: ValueStep<'db>) {
-        let view = match &step.view {
-            StepView::Bindings { .. } => String::from("bindings"),
-            StepView::EndOfFile(file) => format!("end of file {}", file_name(self.db, *file)),
-            StepView::EagerFile(file) => format!("eager file {}", file_name(self.db, *file)),
-            StepView::SourceCall(view) => {
+        let source = match &step.source {
+            StepSource::Bindings { .. } => String::from("bindings"),
+            StepSource::EndOfFile(file) => format!("end of file {}", file_name(self.db, *file)),
+            StepSource::EagerFile(file) => format!("eager file {}", file_name(self.db, *file)),
+            StepSource::SourceCall(view) => {
                 format!("source call {}", file_name(self.db, view.file()))
             },
-            StepView::Package => String::from("package"),
+            StepSource::Package(_) => String::from("package"),
         };
         let coverage = match (step.binds, step.definite) {
             (false, _) => "unbound",
             (true, false) => "possible",
             (true, true) => "definite",
         };
-        self.lines.push(format!("{view}: {coverage}"));
+        self.lines.push(format!("{source}: {coverage}"));
     }
 
     fn path(&mut self, sourcing_file: Option<File>) {

@@ -15,7 +15,7 @@ use crate::Name;
 use crate::NamespaceVisibility;
 use crate::Package;
 use crate::Root;
-use crate::StepView;
+use crate::StepSource;
 use crate::Supplier;
 use crate::SupplierEvidence;
 use crate::SupplierPath;
@@ -225,7 +225,7 @@ struct PackageSteps {
 
 impl<'db> ValueVisit<'db> for PackageSteps {
     fn step(&mut self, step: ValueStep<'db>) {
-        if matches!(step.view, StepView::Package) && step.binds {
+        if matches!(step.source, StepSource::Package(_)) && step.binds {
             self.definite.push(step.definite);
         }
     }
