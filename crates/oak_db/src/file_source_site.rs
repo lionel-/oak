@@ -6,6 +6,7 @@ use rustc_hash::FxHashMap;
 
 use crate::Db;
 use crate::File;
+use crate::SourceDb;
 
 /// A `source()` call (or more generally a `Source` effect), from the file it's
 /// written in to the file it names.
@@ -87,18 +88,21 @@ impl File {
     /// invalidate [`sourcing_files_by_target()`].
     #[salsa::tracked(returns(ref))]
     pub(crate) fn source_targets(self, db: &dyn Db) -> Vec<File> {
-        let mut targets: Vec<File> = self
+        collect_targets(db, self.source_sites(db).iter())
+    }
+
+    /// The workspace files `self` sources in its file scope, without offsets.
+    #[salsa::tracked(returns(ref))]
+    fn top_level_source_targets(self, db: &dyn Db) -> Vec<File> {
+        let sites = self
             .source_sites(db)
             .iter()
-            .filter_map(|site| site.target())
-            .collect();
-
-        targets.sort_by_cached_key(|target| target.path(db).to_string());
-        targets.dedup();
-        targets
+            .filter(|site| site.scope() == ScopeId::from(0));
+        collect_targets(db, sites)
     }
 
     /// The workspace files that source `self`.
+    /// A call counts in any scope, including a function body.
     ///
     /// Sorted by path and deduped. This is a firewall query that deliberately
     /// does not carry offsets. Use [`File::source_sites`] to get the call
@@ -112,19 +116,56 @@ impl File {
             .cloned()
             .unwrap_or_default()
     }
+
+    /// The workspace files that source `self` in their file scope.
+    /// This includes top-level braces and branches but excludes function bodies
+    /// and `local()` blocks. Oak treats these file-scope calls as writing to
+    /// the sourcing file's top-level frame.
+    ///
+    /// Sorted by path and deduplicated. As with [`File::sourced_by`], changes
+    /// to call offsets do not change this list. Index construction reads
+    /// neither reverse map, so this query needs no `cycle_result`.
+    #[salsa::tracked(returns(ref))]
+    pub(crate) fn sourced_by_at_top_level(self, db: &dyn Db) -> Vec<File> {
+        top_level_sourcing_files_by_target(db)
+            .get(&self)
+            .cloned()
+            .unwrap_or_default()
+    }
 }
 
-/// For each file in the workspace, the files that source it.
-///
-/// Sorted by path and deduped. `workspace_files()`' iteration order isn't
-/// a stable contract, and an unstable order here would prevent
-/// [`File::sourced_by`] from backdating.
+fn collect_targets<'a>(
+    db: &dyn SourceDb,
+    sites: impl Iterator<Item = &'a SourceSite>,
+) -> Vec<File> {
+    let mut targets: Vec<_> = sites.filter_map(SourceSite::target).collect();
+    targets.sort_by_cached_key(|target| target.path(db).to_string());
+    targets.dedup();
+    targets
+}
+
+/// For each workspace target, the files that source it in any scope, sorted by path.
 #[salsa::tracked(returns(ref))]
 fn sourcing_files_by_target(db: &dyn Db) -> FxHashMap<File, Vec<File>> {
+    reverse_targets(db, |file| file.source_targets(db))
+}
+
+/// File-scope callers by target, in the same order as [`sourcing_files_by_target`].
+#[salsa::tracked(returns(ref))]
+fn top_level_sourcing_files_by_target(db: &dyn Db) -> FxHashMap<File, Vec<File>> {
+    reverse_targets(db, |file| file.top_level_source_targets(db))
+}
+
+/// Sort and deduplicate callers by path for both reverse maps. Workspace file
+/// order is not stable; a change in that order must not prevent backdating.
+fn reverse_targets<'db>(
+    db: &'db dyn SourceDb,
+    targets: impl Fn(File) -> &'db [File],
+) -> FxHashMap<File, Vec<File>> {
     let mut by_target: FxHashMap<File, Vec<File>> = FxHashMap::default();
 
     for &file in crate::workspace_files(db) {
-        for &target in file.source_targets(db) {
+        for &target in targets(file) {
             by_target.entry(target).or_default().push(file);
         }
     }

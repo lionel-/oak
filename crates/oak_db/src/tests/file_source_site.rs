@@ -165,6 +165,105 @@ fn test_source_call_registers_reverse_site() {
 }
 
 #[test]
+fn test_sourced_by_at_top_level_includes_only_callers_with_file_scope_sites() {
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[
+        ("w/target.R", "x <- 1\n"),
+        ("w/top.R", "source('target.R')\n"),
+        ("w/local.R", "local({ source('target.R') })\n"),
+        ("w/function.R", "f <- function() source('target.R')\n"),
+        ("w/braces.R", "{ source('target.R') }\n"),
+        (
+            "w/both.R",
+            "f <- function() source('target.R')\nsource('target.R')\nsource('target.R')\n",
+        ),
+    ]);
+    let target = files[0];
+    let top = files[1];
+    let local = files[2];
+    let function = files[3];
+    let braces = files[4];
+    let both = files[5];
+
+    assert_eq!(braces.source_sites(&db)[0].scope(), ScopeId::from(0));
+    assert_ne!(local.source_sites(&db)[0].scope(), ScopeId::from(0));
+    assert_eq!(target.sourced_by(&db), &[
+        both, braces, function, local, top
+    ]);
+    assert_eq!(target.sourced_by_at_top_level(&db), &[both, braces, top]);
+}
+
+#[test]
+fn test_sourced_by_at_top_level_backdates_when_only_the_call_offset_changes() {
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[
+        ("w/target.R", "x <- 1\n"),
+        ("w/caller.R", "source('target.R')\n"),
+    ]);
+    let target = files[0];
+    let caller = files[1];
+
+    assert_eq!(target.sourced_by_at_top_level(&db), &[caller]);
+    let offset = caller.source_sites(&db)[0].offset();
+    caller
+        .set_source_text_override(&mut db)
+        .to(Some("\nsource('target.R')\n".to_string()));
+
+    assert_eq!(target.sourced_by_at_top_level(&db), &[caller]);
+    assert!(caller.source_sites(&db)[0].offset() > offset);
+    assert_eq!(db.executions("top_level_sourcing_files_by_target"), 1);
+    assert_eq!(db.executions("File::sourced_by_at_top_level"), 1);
+}
+
+/// The top-level callers of `target.R` after each edit to `caller.R`, with
+/// the executions of `File::sourced_by_at_top_level()` and of its reverse
+/// map since the previous stage. A call in a function body isn't listed, and
+/// the caller's top-level targets stay empty and backdate, so neither
+/// re-executes. The same call in a top-level branch is listed. An edit that
+/// only moves that call leaves the caller's top-level targets equal, so
+/// neither re-executes either.
+#[test]
+fn test_sourced_by_at_top_level_follows_the_call_scope() {
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[
+        ("w/target.R", "x <- 1\n"),
+        ("w/caller.R", "y <- 1\n"),
+    ]);
+    let target = files[0];
+    let caller = files[1];
+    let mut last = (0, 0);
+    let mut stage = |db: &mut TestDb, text: Option<&str>| {
+        if let Some(text) = text {
+            caller
+                .set_source_text_override(db)
+                .to(Some(text.to_string()));
+        }
+        let callers = target.sourced_by_at_top_level(db).clone();
+        let executions = (
+            db.executions_of("File::sourced_by_at_top_level"),
+            db.executions_of("top_level_sourcing_files_by_target"),
+        );
+        let delta = (executions.0 - last.0, executions.1 - last.1);
+        last = executions;
+        (callers, delta)
+    };
+
+    let empty = stage(&mut db, None);
+    let function_body = stage(&mut db, Some("f <- function() source('target.R')\n"));
+    let branch = stage(&mut db, Some("if (k) source('target.R')\n"));
+    let moved = stage(&mut db, Some("\nif (k) source('target.R')\n"));
+    let removed = stage(&mut db, Some("y <- 1\n"));
+
+    assert_eq!([empty, function_body, branch, moved, removed], [
+        (vec![], (1, 1)),
+        (vec![], (0, 0)),
+        (vec![caller], (1, 1)),
+        (vec![caller], (0, 0)),
+        (vec![], (1, 1)),
+    ]);
+}
+
+#[test]
 fn test_two_sourcing_files_are_ordered_by_path() {
     let mut db = TestDb::new();
     let files = setup_workspace(&mut db, &[

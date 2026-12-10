@@ -101,6 +101,20 @@ impl TestDb {
         self.count_executions(|key| format!("{key:?}").contains(name))
     }
 
+    /// Executions of the query named exactly `name`, such as
+    /// `sourcing_files_by_target` or `File::semantic_index`. A key's `Debug`
+    /// representation is the query's name, with a trailing `_` for a tracked
+    /// method, then its arguments in parentheses.
+    pub(super) fn executions_of(&self, name: &str) -> usize {
+        self.count_executions(|key| {
+            let key = format!("{key:?}");
+            let Some((query, _)) = key.split_once('(') else {
+                return false;
+            };
+            query.strip_suffix('_').unwrap_or(query) == name
+        })
+    }
+
     /// Like [`TestDb::executions()`], restricted to `file`.
     ///
     /// Only valid when [`File`] is the query's sole key, so Salsa uses its ID

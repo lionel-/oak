@@ -134,7 +134,10 @@ file_sections.rs: fn File::top_level_sections(self, db: &dyn SourceDb) -> Vec<Co
 file_source_site.rs: fn File::source_sites(self, db: &dyn Db) -> Vec<SourceSite> [returns(ref)]
 file_source_site.rs: fn File::source_targets(self, db: &dyn Db) -> Vec<File> [returns(ref)]
 file_source_site.rs: fn File::sourced_by(self, db: &dyn Db) -> Vec<File> [returns(ref)]
+file_source_site.rs: fn File::sourced_by_at_top_level(self, db: &dyn Db) -> Vec<File> [returns(ref)]
+file_source_site.rs: fn File::top_level_source_targets(self, db: &dyn Db) -> Vec<File> [returns(ref)]
 file_source_site.rs: fn sourcing_files_by_target(db: &dyn Db) -> FxHashMap<File, Vec<File>> [returns(ref)]
+file_source_site.rs: fn top_level_sourcing_files_by_target(db: &dyn Db) -> FxHashMap<File, Vec<File>> [returns(ref)]
 imports.rs: fn base_binds(db: &'db dyn Db, base: Package, name: Name<'db>) -> bool [cycle_result = base_binds_cycle_result]
 imports.rs: fn package_layer_binds(db: &'db dyn SourceDb, package: Package, name: Name<'db>) -> bool
 imports.rs: fn source_dir_scripts(db: &dyn SourceDb, file: File, path: String, walk: DirWalk) -> Vec<File> [returns(ref)]
