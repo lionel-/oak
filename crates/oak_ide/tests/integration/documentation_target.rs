@@ -8,6 +8,8 @@ use oak_db::FileRevision;
 use oak_db::NamespaceVisibility;
 use oak_db::OakDatabase;
 use oak_db::Package;
+use oak_db::Supplier;
+use oak_db::SupplierEvidence;
 use oak_ide::callee_description;
 use oak_ide::callee_help;
 use oak_ide::documentation_target;
@@ -995,7 +997,7 @@ fn test_pattern_package_without_sources_declines() {
 #[test]
 fn test_broad_pattern_package_with_known_names() {
     // Known names tell whether `pattern` exports `filter`, so its broad
-    // pattern no longer blocks the walk.
+    // pattern no longer leaves the binding unknown.
     let mut db = OakDatabase::new();
     install_library_package(
         &mut db,
@@ -1027,9 +1029,62 @@ fn test_broad_pattern_package_with_known_names() {
     );
     assert_eq!(callee_formals(&db, file, "filter"), None);
 
-    // Unknown names, as after a failed read, keep the blocker.
+    // Unknown names, as after a failed read, leave a pattern export that
+    // help declines on.
     pattern.set_export_names(&mut db, None);
     assert_eq!(target(&db, file, "filter"), None);
+    assert_eq!(callee_formals(&db, file, "filter"), None);
+}
+
+#[test]
+fn test_pattern_export_before_a_definite_supplier_declines_help_where_goto_navigates() {
+    let mut db = OakDatabase::new();
+    install_library_package(
+        &mut db,
+        "stats",
+        &["filter"],
+        "filter.R",
+        "filter <- function(x) NULL\n",
+    );
+    install_library_package_files(&mut db, "pattern", &[], &[]);
+    set_package_namespace(&mut db, "pattern", "exportPattern(\"^[[:alpha:]]+\")\n");
+    let stats = package(&db, "stats");
+    let pattern = package(&db, "pattern");
+    let file = upsert(&mut db, "test.R", "library(pattern)\nfilter()\n");
+    let offset = last_unqualified_offset(&db, file, "filter");
+
+    let definitions = file.resolve_at(&db, offset);
+    assert_eq!(definitions.len(), 1);
+    assert_eq!(definitions[0].file(&db).package(&db), Some(stats));
+
+    // The pattern export may not bind `filter`, so `stats` stays behind it.
+    let report = file.suppliers_at(&db, offset).unwrap();
+    assert_eq!(report.prefix, Vec::new());
+    assert_eq!(report.alternatives.len(), 1);
+    assert_eq!(report.alternatives[0].suppliers, vec![
+        Supplier {
+            evidence: SupplierEvidence::PatternExport { package: pattern },
+            definite: true,
+        },
+        Supplier {
+            evidence: SupplierEvidence::Definitions {
+                definitions,
+                route: vec![stats],
+            },
+            definite: true,
+        },
+    ]);
+    assert!(!report.uncertain_eager_attach);
+
+    assert_eq!(report.packages, vec![pattern, stats]);
+
+    // Effect resolution skips the pattern export.
+    assert_eq!(report.supplying_package(&db), Some("stats"));
+
+    // Help can't check the pattern export's binding, so it declines.
+    let lookup_filter = lookup(&db, file, "filter");
+    assert_eq!(lookup_filter.page_target(), None);
+    assert_eq!(lookup_filter.packages(), vec![pattern, stats]);
     assert_eq!(callee_formals(&db, file, "filter"), None);
 }
 

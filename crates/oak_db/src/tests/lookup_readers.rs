@@ -504,10 +504,10 @@ fn test_pattern_export() {
     assert_eq!(readers, Readers {
         goto: strings(&["stats.R:1:1"]),
         prefix: strings(&[]),
-        alternatives: alternatives(&[("own", &["pattern pat"])]),
+        alternatives: alternatives(&[("own", &["pattern pat", "definitions stats stats.R:1:1"])]),
         uncertain_eager_attach: false,
-        packages: strings(&["pat"]),
-        supplying_package: Some(String::from("base")),
+        packages: strings(&["pat", "stats"]),
+        supplying_package: Some(String::from("stats")),
     });
 }
 

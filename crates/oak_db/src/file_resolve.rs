@@ -82,10 +82,6 @@ impl SupplierReport<'_> {
     /// - When no alternative names a package, the result is `base`, which is
     ///   always on the search path, unless a consulted `base` with known
     ///   exports does not bind the name.
-    ///
-    /// A pattern export stops its alternative's walk, so this cannot see a
-    /// later layer that exports the name, and gives `base` where effect
-    /// resolution would reach that layer.
     pub fn supplying_package<'a>(&'a self, db: &'a dyn Db) -> Option<&'a str> {
         if self.uncertain_eager_attach || !self.prefix.is_empty() || self.alternatives.is_empty() {
             return None;
@@ -167,18 +163,31 @@ pub struct SupplierAlternative<'db> {
 pub struct Supplier<'db> {
     pub evidence: SupplierEvidence<'db>,
     /// Whether the report treats this evidence as unconditional. False for
-    /// conditional bindings and direct layers of function-body sourcing calls. A definite pattern export can still leave the
-    /// existence of a binding unknown.
+    /// conditional bindings and direct layers of function-body sourcing
+    /// calls. Definite evidence can still leave the existence of a binding
+    /// unknown, as a pattern export does.
     pub definite: bool,
 }
 
 impl Supplier<'_> {
-    /// Whether later layers can be omitted from this alternative's report.
-    /// Definite evidence stops the walk, except for lazy data, which does not
-    /// mask callees since R's lookup for a call skips non-functions.
-    /// [`SupplierEvidence::Unindexed`] is never definite.
+    /// Whether this evidence covers the name definitely, so later layers can
+    /// be omitted from this alternative's report. Coverage is definite for
+    /// definite evidence that binds the name on every path: definitions, an
+    /// explicit or listed export, or an `importFrom()` of an unknown package.
+    ///
+    /// Other evidence is a possible binding and keeps the candidates behind
+    /// it. A pattern export may not bind the name at all. Lazy data does not
+    /// mask callees, since R's lookup for a call skips non-functions.
+    /// [`SupplierEvidence::ConditionalExport`] and
+    /// [`SupplierEvidence::Unindexed`] are never definite.
     pub fn stops(&self) -> bool {
-        self.definite && !matches!(self.evidence, SupplierEvidence::LazyData { .. })
+        self.definite &&
+            matches!(
+                self.evidence,
+                SupplierEvidence::Definitions { .. } |
+                    SupplierEvidence::Exported { .. } |
+                    SupplierEvidence::UnknownPackage { .. }
+            )
     }
 }
 
@@ -215,7 +224,7 @@ pub enum SupplierEvidence<'db> {
     /// The package can export the name only through `exportPattern()`
     /// ([`ExportStatus::Pattern`]) and its exports aren't known from fetched
     /// sources or export names ([`Package::exports_known()`]), so whether it
-    /// binds the name is unknown.
+    /// binds the name is unknown. This evidence does not stop lookup.
     PatternExport { package: Package },
     /// A conditional `NAMESPACE` directive lists the name in
     /// [`Namespace::possible_exports`], but the package's export list is
@@ -374,9 +383,9 @@ impl<'db> File {
     /// when `offset` is not on a name.
     ///
     /// Unlike [`File::resolve_at()`], this reports evidence without a
-    /// definition. Explicit exports, matching export patterns without sources,
-    /// and imports from unknown packages can stop an alternative's walk
-    /// ([`Supplier::stops()`]). Direct layers of a function-body sourcing call can contribute
+    /// definition. Explicit exports and imports from unknown packages can stop
+    /// an alternative's walk ([`Supplier::stops()`]), while matching export
+    /// patterns without sources are possible bindings that don't. Direct layers of a function-body sourcing call can contribute
     /// candidates without stopping lookup.
     ///
     /// Not tracked, like [`File::resolve_at()`], to avoid caching each offset.

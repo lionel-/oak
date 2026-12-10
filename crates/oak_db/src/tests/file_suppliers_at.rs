@@ -187,14 +187,14 @@ fn test_attached_export_with_sources_reports_its_definitions() {
 }
 
 #[test]
-fn test_pattern_package_without_sources_blocks_the_walk() {
+fn test_pattern_package_without_sources_is_a_possible_binding() {
     let mut db = TestDb::new();
     install_library(&mut db, &[
         ("pat", "exportPattern(\"^[a-z]\")\n", None),
         ("stats", "export(filter)\n", Some(FILTER_SOURCE)),
     ]);
     let suppliers = script_suppliers(&mut db, "library(pat)\n|filter\n");
-    assert_eq!(suppliers, vec!["pattern pat"]);
+    assert_eq!(suppliers, vec!["pattern pat", "definitions stats"]);
 }
 
 #[test]
@@ -251,10 +251,10 @@ fn test_pattern_package_with_known_names_supplies_only_listed_names() {
     let suppliers = script_suppliers(&mut db, "library(pat)\n|filter\n");
     assert_eq!(suppliers, vec!["export pat"]);
 
-    // Unknown names, as after a failed read, keep the blocker.
+    // Unknown names, as after a failed read, make `pat` a possible binding.
     pat.set_export_names(&mut db, None);
     let suppliers = script_suppliers(&mut db, "library(pat)\n|filter\n");
-    assert_eq!(suppliers, vec!["pattern pat"]);
+    assert_eq!(suppliers, vec!["pattern pat", "definitions stats"]);
 }
 
 #[test]
