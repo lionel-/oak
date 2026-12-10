@@ -1,0 +1,15 @@
+---
+source: crates/oak_db/src/tests/tidy.rs
+description: "Updating this snapshot means non-test code gained or lost a call to `exports()`, which answers for the end of a file. For each new caller, check that its question is about the end of the file and not about a point in it."
+expression: "oak_tidy::exports_callers(&workspace_root)"
+---
+== end-of-file exports callers ==
+crates/oak_db/src/file_bindings.rs: File::bindings -> exports
+crates/oak_db/src/file_exports.rs: export_definitions -> exports
+crates/oak_db/src/file_resolve.rs: File::collect_exports -> exports
+crates/oak_db/src/file_visible_names.rs: VisibleNamesBuilder::add_layer -> exports
+crates/oak_db/src/fuzz/run/world.rs: World::query -> exports
+crates/oak_db/src/imports.rs: SalsaImportsResolver::source_resolution -> exports
+crates/oak_db/src/imports.rs: base_binds -> exports
+crates/oak_db/src/imports.rs: layer_binding -> exports
+crates/oak_db/src/resolver_db.rs: ResolverDb::exports -> exports

@@ -24,6 +24,8 @@ Oak's repository holds the server code shared with Ark: the LSP core (`oak_lsp`)
 
 `File::syntax_tree()` exposes the whole parse tree. The `accessor_callers` snapshot in `crates/oak_db/src/tests/tidy.rs` records its non-test callers in every workspace crate. For each new caller, check whether a narrow `oak_db` query answers its question instead. If none does, ask the human before accepting the snapshot. For example, a caller that needs only another file’s exported names should depend on those names, not its syntax tree. An edit that leaves the names unchanged shouldn’t make the caller redo that work. Keep syntax nodes request-local, as the accessor's documentation requires. In `oak_completion`, only recognition may read the tree. Code that builds items reads the `CompletionContext` and the database.
 
+The `exports_callers` snapshot records non-test callers of `exports()` across the workspace. For each new caller, check whether its question is about the end of the file or about a point in it; a point needs the bindings at that point.
+
 ## Static analysis principles
 
 These rules describe what `oak_semantic` records and what consumers may infer from it; they are not guarantees about what R does at runtime.

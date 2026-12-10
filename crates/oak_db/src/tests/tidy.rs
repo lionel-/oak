@@ -28,3 +28,12 @@ fn index_callers() {
         insta::assert_snapshot!(oak_tidy::index_callers(&crates_dir));
     });
 }
+
+#[test]
+fn exports_callers() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+    insta::with_settings!({description => oak_tidy::EXPORTS_CALLERS_CHECKLIST}, {
+        insta::assert_snapshot!(oak_tidy::exports_callers(&workspace_root));
+    });
+}

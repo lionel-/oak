@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::Path;
+use std::path::PathBuf;
 
 use proc_macro2::Delimiter;
 use proc_macro2::Spacing;
@@ -30,6 +31,9 @@ Updating this snapshot means code outside `oak_db` gained or lost a call to a br
 pub const INDEX_CALLERS_CHECKLIST: &str = "\
 Updating this snapshot means code outside `oak_db` gained or lost a call to a per-scope or per-file view of the semantic index such as `Scope::use_def_map()`. These views serve the type layer in `oak_types`. For each new caller in another crate, check whether a narrow `oak_db` query answers its question instead. If none does, ask the human before accepting the snapshot.";
 
+pub const EXPORTS_CALLERS_CHECKLIST: &str = "\
+Updating this snapshot means non-test code gained or lost a call to `exports()`, which answers for the end of a file. For each new caller, check that its question is about the end of the file and not about a point in it.";
+
 /// Configuration for an accessor-caller snapshot.
 ///
 /// `syn` does not resolve types, so accessor names must be unique among the
@@ -40,7 +44,8 @@ struct CallerReport {
     accessors: &'static [Accessor],
     /// Excludes the owning crate's internal calls and dependencies with
     /// same-named methods. Those dependencies cannot call the accessors
-    /// without creating a crate cycle.
+    /// without creating a crate cycle. Matched against the first component
+    /// of each scanned path.
     skipped_crates: &'static [&'static str],
 }
 
@@ -103,6 +108,15 @@ const INDEX_ACCESSORS: CallerReport = CallerReport {
     skipped_crates: &["oak_db", "oak_semantic"],
 };
 
+// The file query, its resolver wrapper and the semantic index method share
+// this name. All three answer for the end of a file, so callers inside
+// `oak_db` and `oak_semantic` are listed too.
+const EXPORTS: CallerReport = CallerReport {
+    title: "end-of-file exports callers",
+    accessors: &[Accessor::named("exports")],
+    skipped_crates: &[],
+};
+
 /// Returns a stable list of calls to broad `oak_db` accessors from the
 /// non-test sources of the crates below `crates_dir`, one
 /// `path: enclosing fn -> accessor` line per caller.
@@ -112,19 +126,29 @@ const INDEX_ACCESSORS: CallerReport = CallerReport {
 /// of whether a narrow query would serve the caller. Tests inspecting trees
 /// do not need that review.
 pub fn accessor_callers(crates_dir: &Path) -> String {
-    render_report(&read_sources(crates_dir), &BROAD_ACCESSORS)
+    let files = read_sources(crates_dir, &crate_dirs_in(crates_dir));
+    render_report(&files, &BROAD_ACCESSORS)
 }
 
 /// Returns a stable list of calls to `oak_db`'s per-scope views of the
 /// semantic index, such as `Scope::use_def_map()`, in the format and with the
 /// test exclusions of [`accessor_callers()`].
 pub fn index_callers(crates_dir: &Path) -> String {
-    render_report(&read_sources(crates_dir), &INDEX_ACCESSORS)
+    let files = read_sources(crates_dir, &crate_dirs_in(crates_dir));
+    render_report(&files, &INDEX_ACCESSORS)
 }
 
-/// The `(path, source_text)` pairs of the Rust sources under each crate's
-/// `src/` directory below `crates_dir`, with paths relative to `crates_dir`.
-fn read_sources(crates_dir: &Path) -> Vec<(String, String)> {
+/// Returns a stable list of calls to end-of-file `exports()` from the
+/// non-test sources of every workspace crate, including `oak_db` and the Zed
+/// extension, with paths relative to `workspace_root`.
+pub fn exports_callers(workspace_root: &Path) -> String {
+    let mut crate_dirs = crate_dirs_in(&workspace_root.join("crates"));
+    crate_dirs.push(workspace_root.join("editors/zed"));
+    let files = read_sources(workspace_root, &crate_dirs);
+    render_report(&files, &EXPORTS)
+}
+
+fn crate_dirs_in(crates_dir: &Path) -> Vec<PathBuf> {
     let mut crate_dirs = match fs::read_dir(crates_dir) {
         Ok(entries) => entries
             .map(|entry| match entry {
@@ -136,7 +160,12 @@ fn read_sources(crates_dir: &Path) -> Vec<(String, String)> {
         Err(err) => panic!("failed to read {}: {err}", crates_dir.display()),
     };
     crate_dirs.sort();
+    crate_dirs
+}
 
+/// The `(path, source_text)` pairs of the Rust sources under each crate's
+/// `src/` directory, with paths relative to `root`.
+fn read_sources(root: &Path, crate_dirs: &[PathBuf]) -> Vec<(String, String)> {
     let mut files = Vec::new();
 
     for crate_dir in crate_dirs {
@@ -159,9 +188,9 @@ fn read_sources(crates_dir: &Path) -> Vec<(String, String)> {
                 continue;
             }
 
-            let rel_path = match path.strip_prefix(crates_dir) {
+            let rel_path = match path.strip_prefix(root) {
                 Ok(rel_path) => rel_path,
-                Err(_) => panic!("{} is not under {}", path.display(), crates_dir.display()),
+                Err(_) => panic!("{} is not under {}", path.display(), root.display()),
             };
             let rel_path = match rel_path.to_str() {
                 Some(rel_path) => rel_path.replace('\\', "/"),
@@ -180,9 +209,8 @@ fn read_sources(crates_dir: &Path) -> Vec<(String, String)> {
     files
 }
 
-/// Renders the caller list from in-memory `(path, source_text)` pairs, where
-/// each path is relative to the crates directory and so starts with the
-/// crate's directory name.
+/// Renders the caller list from in-memory `(path, source_text)` pairs. Files
+/// gated by an inner `#![cfg(test)]` count as test code.
 fn render_report(files: &[(String, String)], report: &CallerReport) -> String {
     let mut entries = Vec::new();
 
@@ -203,6 +231,9 @@ fn render_report(files: &[(String, String)], report: &CallerReport) -> String {
             Ok(file) => file,
             Err(err) => panic!("failed to parse {rel_path}: {err}"),
         };
+        if has_cfg_test(&file.attrs) {
+            continue;
+        }
 
         let mut visitor = CallerVisitor::new(report.accessors);
         visitor.visit_file(&file);
