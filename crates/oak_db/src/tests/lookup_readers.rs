@@ -117,14 +117,14 @@ fn describe(db: &TestDb, suppliers: &[Supplier]) -> Vec<String> {
                     route(path),
                     positions(db, definitions).join(",")
                 ),
-                SupplierEvidence::ExplicitExport { route: path } => {
+                SupplierEvidence::Exported { route: path } => {
                     format!("export {}", route(path))
                 },
                 SupplierEvidence::LazyData { package } => format!("lazy {}", package_name(package)),
-                SupplierEvidence::PatternBlocker { package } => {
+                SupplierEvidence::PatternExport { package } => {
                     format!("pattern {}", package_name(package))
                 },
-                SupplierEvidence::PossibleExport { package } => {
+                SupplierEvidence::ConditionalExport { package } => {
                     format!("possible {}", package_name(package))
                 },
                 SupplierEvidence::UnknownPackage { name } => format!("unknown {name}"),

@@ -50,7 +50,7 @@ pub struct SupplierReport<'db> {
 
 impl SupplierReport<'_> {
     /// Whether the resolver found a binding or evidence that one may exist.
-    /// Uncertain evidence, such as a possible export, counts even without a
+    /// Uncertain evidence, such as a conditional export, counts even without a
     /// definition. A report with no alternatives means the prefix established
     /// a binding, even if no definition resolved.
     ///
@@ -73,7 +73,7 @@ impl SupplierReport<'_> {
     /// - A definition in the prefix or in a file layer, or a binding the
     ///   prefix establishes, gives `None`: user code supplies the name.
     /// - In each alternative, evidence that is not definite, pattern
-    ///   blockers and lazy data are skipped, as effect resolution skips a
+    ///   exports and lazy data are skipped, as effect resolution skips a
     ///   package layer that doesn't certainly bind the name. The first other
     ///   evidence names the package at the end of its route, or the
     ///   `importFrom()` source when that package is unknown.
@@ -83,7 +83,7 @@ impl SupplierReport<'_> {
     ///   always on the search path, unless a consulted `base` with known
     ///   exports does not bind the name.
     ///
-    /// A pattern blocker stops its alternative's walk, so this cannot see a
+    /// A pattern export stops its alternative's walk, so this cannot see a
     /// later layer that exports the name, and gives `base` where effect
     /// resolution would reach that layer.
     pub fn supplying_package<'a>(&'a self, db: &'a dyn Db) -> Option<&'a str> {
@@ -137,14 +137,13 @@ fn alternative_package<'a>(
         match &supplier.evidence {
             SupplierEvidence::Definitions { route, .. } if route.is_empty() => return None,
             _ if !supplier.definite => {},
-            SupplierEvidence::Definitions { route, .. } |
-            SupplierEvidence::ExplicitExport { route } => {
+            SupplierEvidence::Definitions { route, .. } | SupplierEvidence::Exported { route } => {
                 return Some(route.last().map(|package| package.name(db).as_str()));
             },
             SupplierEvidence::UnknownPackage { name } => return Some(Some(name.as_str())),
             SupplierEvidence::LazyData { .. } |
-            SupplierEvidence::PatternBlocker { .. } |
-            SupplierEvidence::PossibleExport { .. } |
+            SupplierEvidence::PatternExport { .. } |
+            SupplierEvidence::ConditionalExport { .. } |
             SupplierEvidence::Unindexed { .. } => {},
         }
     }
@@ -168,7 +167,7 @@ pub struct SupplierAlternative<'db> {
 pub struct Supplier<'db> {
     pub evidence: SupplierEvidence<'db>,
     /// Whether the report treats this evidence as unconditional. False for
-    /// conditional bindings and direct layers of function-body sourcing calls. A definite pattern blocker can still leave the
+    /// conditional bindings and direct layers of function-body sourcing calls. A definite pattern export can still leave the
     /// existence of a binding unknown.
     pub definite: bool,
 }
@@ -209,7 +208,7 @@ pub enum SupplierEvidence<'db> {
     /// its export is otherwise unknown without sources (a matching
     /// `exportPattern()`, or `base`), since R refuses to install the importer
     /// unless the source package exports the name.
-    ExplicitExport { route: Vec<Package> },
+    Exported { route: Vec<Package> },
     /// The name is only a lazy dataset of an attached package. A bulk
     /// `import()` doesn't bring in lazy data, so it never reports this.
     LazyData { package: Package },
@@ -217,13 +216,13 @@ pub enum SupplierEvidence<'db> {
     /// ([`ExportStatus::Pattern`]) and its exports aren't known from fetched
     /// sources or export names ([`Package::exports_known()`]), so whether it
     /// binds the name is unknown.
-    PatternBlocker { package: Package },
+    PatternExport { package: Package },
     /// A conditional `NAMESPACE` directive lists the name in
     /// [`Namespace::possible_exports`], but the package's export list is
     /// unavailable. This evidence does not stop lookup.
     ///
     /// [`Namespace::possible_exports`]: oak_package_metadata::namespace::Namespace::possible_exports
-    PossibleExport { package: Package },
+    ConditionalExport { package: Package },
     /// An `importFrom()` entry binds the name from a package absent from
     /// the importer's environment. The entry comes from the layer itself or, when no
     /// definition resolves, the one at the end of a re-export route.
@@ -878,9 +877,9 @@ fn layer_supplier<'db>(
                 // R refuses to install the importer unless `package` exports
                 // the name, so the import binds it even though `package`'s
                 // metadata alone can't confirm the export.
-                SupplierEvidence::PatternBlocker { .. } | SupplierEvidence::Unindexed { .. } => {
+                SupplierEvidence::PatternExport { .. } | SupplierEvidence::Unindexed { .. } => {
                     Some(Supplier {
-                        evidence: SupplierEvidence::ExplicitExport {
+                        evidence: SupplierEvidence::Exported {
                             route: vec![package],
                         },
                         definite: true,
@@ -929,18 +928,18 @@ fn package_supplier<'db>(
     let evidence = match package.export_status(db, text) {
         ExportStatus::Explicit => match unknown_import_source(db, &route, text) {
             Some(name) => SupplierEvidence::UnknownPackage { name },
-            None => SupplierEvidence::ExplicitExport { route },
+            None => SupplierEvidence::Exported { route },
         },
-        ExportStatus::Listed => SupplierEvidence::ExplicitExport { route },
-        ExportStatus::Pattern if !exports_known => SupplierEvidence::PatternBlocker { package },
+        ExportStatus::Listed => SupplierEvidence::Exported { route },
+        ExportStatus::Pattern if !exports_known => SupplierEvidence::PatternExport { package },
         ExportStatus::Unrestricted if !exports_known => SupplierEvidence::Unindexed { package },
-        _ if is_possible_export() => SupplierEvidence::PossibleExport { package },
+        _ if is_possible_export() => SupplierEvidence::ConditionalExport { package },
         _ if is_lazy_data() => SupplierEvidence::LazyData { package },
         _ => return None,
     };
     let definite = !matches!(
         evidence,
-        SupplierEvidence::Unindexed { .. } | SupplierEvidence::PossibleExport { .. }
+        SupplierEvidence::Unindexed { .. } | SupplierEvidence::ConditionalExport { .. }
     );
     Some(Supplier { evidence, definite })
 }

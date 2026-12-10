@@ -114,7 +114,7 @@ pub(crate) fn resolve_name<'db>(
 ///   When an alternative's other candidates may not bind the name (a
 ///   conditional binding, or an attach from a parent with an unknown call position),
 ///   that alternative can fall through to `base`, so formals are withheld.
-/// - A pattern blocker or unknown package withholds both documentation and
+/// - A pattern export or unknown package withholds both documentation and
 ///   formals because its bindings cannot be checked.
 /// - Documentation requires all candidates to identify the same supplying
 ///   package. Function-local definitions and definitions outside package
@@ -168,7 +168,7 @@ fn bare_resolution<'db>(db: &'db dyn Db, report: SupplierReport<'db>) -> NameRes
     let declines = candidates.iter().any(|evidence| {
         matches!(
             evidence,
-            SupplierEvidence::PatternBlocker { .. } | SupplierEvidence::UnknownPackage { .. }
+            SupplierEvidence::PatternExport { .. } | SupplierEvidence::UnknownPackage { .. }
         )
     });
     if declines {
@@ -224,7 +224,7 @@ fn has_non_package_definition(
         .any(|definition| namespace_definition_package(db, *definition).is_none())
 }
 
-/// Ignore lazy data and possible exports in a callee lookup. A possible
+/// Ignore lazy data and conditional exports in a callee lookup. A conditional
 /// export has neither a definition nor a definite documentation package.
 /// The report already stops at the first entry for which
 /// [`oak_db::Supplier::stops()`] is true, and `base` fallback evidence is
@@ -239,7 +239,7 @@ fn alternative_candidates<'a, 'db>(
         .filter(|evidence| {
             !matches!(
                 evidence,
-                SupplierEvidence::LazyData { .. } | SupplierEvidence::PossibleExport { .. }
+                SupplierEvidence::LazyData { .. } | SupplierEvidence::ConditionalExport { .. }
             )
         })
 }
@@ -262,16 +262,15 @@ fn documenting_packages(
                     suppliers.push(namespace_definition_package(db, *definition)?);
                 }
             },
-            SupplierEvidence::Definitions { route, .. } |
-            SupplierEvidence::ExplicitExport { route } => {
+            SupplierEvidence::Definitions { route, .. } | SupplierEvidence::Exported { route } => {
                 suppliers.push(*route.last()?);
             },
             SupplierEvidence::LazyData { package } | SupplierEvidence::Unindexed { package } => {
                 suppliers.push(*package);
             },
-            SupplierEvidence::PatternBlocker { .. } |
+            SupplierEvidence::PatternExport { .. } |
             SupplierEvidence::UnknownPackage { .. } |
-            SupplierEvidence::PossibleExport { .. } => {
+            SupplierEvidence::ConditionalExport { .. } => {
                 return None;
             },
         }
@@ -283,8 +282,7 @@ fn documenting_packages(
     }
 
     let route = candidates.iter().find_map(|evidence| match evidence {
-        SupplierEvidence::Definitions { route, .. } |
-        SupplierEvidence::ExplicitExport { route }
+        SupplierEvidence::Definitions { route, .. } | SupplierEvidence::Exported { route }
             if !route.is_empty() =>
         {
             Some(route)
