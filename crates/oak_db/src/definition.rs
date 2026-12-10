@@ -244,20 +244,10 @@ fn trace<'db>(
         trace.replacements.push(definition);
 
         let file = definition.file(db);
-        let local = local_root_definitions(db, file, root_use);
         let replaced = match lookup {
-            // File-scope bindings join the loader environment at the file's
-            // load position, where another file can shadow them, so only a
-            // root bound in a function or other inner scope keeps its local
-            // answer. A root reading a `source()` import also defers to use
-            // lookup, which owns how navigation follows imports.
-            RootLookup::CrossFile
-                if local.leaves_file || local.reaches_file_scope || local.forwards_import =>
-            {
-                file.resolve_use(db, root_use.scope, root_use.use_id)
-            },
-            RootLookup::CrossFile => local.definitions,
+            RootLookup::CrossFile => file.resolve_use(db, root_use.scope, root_use.use_id),
             RootLookup::Local => {
+                let local = local_root_definitions(db, file, root_use);
                 leaves_file |= local.leaves_file;
                 local.definitions
             },
@@ -274,32 +264,23 @@ struct LocalRoot<'db> {
     /// The use may fall through the file's scopes, or read a `source()`
     /// import that forwards to no definition.
     leaves_file: bool,
-    reaches_file_scope: bool,
-    /// The use may read a `source()` import, whose forwarded definitions are
-    /// in `definitions`.
-    forwards_import: bool,
 }
 
 fn local_root_definitions<'db>(db: &'db dyn Db, file: File, root: ScopedUseId) -> LocalRoot<'db> {
     let index = file.semantic_index(db);
-    let file_scope = ScopeId::from(0);
     let mut local = LocalRoot {
         definitions: Vec::new(),
         leaves_file: false,
-        reaches_file_scope: false,
-        forwards_import: false,
     };
     let mut may_be_unbound = true;
     for (scope, bindings) in index.reaching_bindings(root.scope, root.use_id) {
         may_be_unbound = bindings.may_be_unbound();
-        local.reaches_file_scope |= scope == file_scope;
         for &def_id in bindings.definitions() {
             if matches!(
                 index.definitions(scope)[def_id].kind(),
                 DefinitionKind::Import { .. }
             ) {
                 let forwarded = file.resolve_definition(db, scope, def_id);
-                local.forwards_import = true;
                 local.leaves_file |= forwarded.is_empty();
                 local.definitions.extend(forwarded);
                 continue;
