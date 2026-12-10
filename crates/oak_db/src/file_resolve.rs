@@ -4,16 +4,19 @@ use std::rc::Rc;
 use aether_path::FilePath;
 use biome_rowan::TextSize;
 use oak_semantic::semantic_index::DefinitionKind;
-use oak_semantic::use_def_map::Bindings;
 use oak_semantic::DefinitionId;
 use oak_semantic::ScopeId;
 use oak_semantic::UseId;
 
-use crate::file_imports::CollationView;
 use crate::file_imports::LookupLayer;
 use crate::imports::attached_package_may_bind;
 use crate::lookup_counts::count_work;
-use crate::use_lookup::EnvironmentSource;
+use crate::lookup_walk::AfterPrefix;
+use crate::lookup_walk::CursorLookup;
+use crate::lookup_walk::LookupWalk;
+use crate::lookup_walk::Segment;
+use crate::lookup_walk::Step;
+use crate::lookup_walk::StopRule;
 use crate::use_lookup::UseLookup;
 use crate::Db;
 use crate::Definition;
@@ -270,9 +273,13 @@ impl<'db> File {
     ///    [`Package::resolve`] with `Exported` visibility.
     ///
     /// Conditional bindings retain candidates from lower-priority layers;
-    /// a definitely-bound layer ends lookup in that context. Files that source
-    /// this one supply alternative contexts, whose results are unioned (see
-    /// [`resolve_per_sourcing_file`]).
+    /// a definitely-bound layer ends lookup in that context. Unlike
+    /// [`File::resolve_at()`], a layer without definitions never ends lookup,
+    /// even when its package exports the name explicitly
+    /// ([`StopRule::Definitions`]). Files that source this one supply
+    /// alternative contexts, whose results are unioned: two files sourcing the
+    /// same target do not mask each other, and contexts converging on one
+    /// binding (a shared sourced file, a search-path package) dedupe.
     ///
     /// Each returned `Definition` is keyed by `(file, scope, name)`, so
     /// downstream queries that only depend on identity stay cached across
@@ -286,32 +293,14 @@ impl<'db> File {
     /// position-specific visibility.
     #[salsa::tracked(returns(clone))]
     pub fn resolve(self, db: &'db dyn Db, name: Name<'db>) -> Vec<Definition<'db>> {
-        // Depend on `cross_file_layers()` and sibling `exports()` projections,
-        // not the `no_eq` semantic index, so position-only edits can backdate
-        // this query.
-        // Recording packages would read each walked package's `importFrom()`
-        // chain and root, dependencies this query's result doesn't need.
+        // The end-of-file walk depends on `cross_file_layers()` and sibling
+        // `exports()` projections, not the `no_eq` semantic index, so
+        // position-only edits can backdate this query. Unlike the supplier
+        // report, it records no packages, which would read each walked
+        // package's `importFrom()` chain and root.
         let mut lookup = Lookup::default();
-        let own_bound = self.export_is_bound(db, name);
-        let own = self.resolve_export(db, name);
-        let environment_bound = resolve_environments(
-            db,
-            self,
-            CollationView::Deferred,
-            name,
-            &own,
-            own_bound,
-            &mut lookup,
-        );
-        if environment_bound && own_bound {
-            return lookup.definitions;
-        }
-        if !environment_bound {
-            resolve_import_layers(db, self.loader_fallback(db), name, &mut lookup);
-        }
-        if !own_bound {
-            resolve_per_sourcing_file(db, self.imports_by_sourcing_file(db), name, &mut lookup);
-        }
+        LookupWalk::at_end_of_file(db, self, name, StopRule::Definitions)
+            .run(|step| lookup.add(step));
         lookup.definitions
     }
 
@@ -335,16 +324,11 @@ impl<'db> File {
     /// [`File::definition()`], so they stay cached and identity-stable even
     /// though this lookup isn't.
     pub fn resolve_at(self, db: &'db dyn Db, offset: TextSize) -> Vec<Definition<'db>> {
-        let index = self.semantic_index(db);
-        let Some((scope, use_id, _)) = index.use_at(offset) else {
-            // Cursor on a binding's own name (a def site, not a use): jump to
-            // it, like rust-analyzer / ty.
-            let Some((scope, def_id, _)) = index.definition_at(offset) else {
-                return Vec::new();
-            };
-            return self.definition(db, scope, def_id).into_iter().collect();
-        };
-        self.resolve_use(db, scope, use_id)
+        match self.cursor_lookup(db, offset) {
+            Some(CursorLookup::Use(use_lookup)) => resolve_lookup(use_lookup),
+            Some(CursorLookup::DefinitionSite(definition)) => definition.into_iter().collect(),
+            None => Vec::new(),
+        }
     }
 
     /// Resolve the use at `(scope, use_id)` as [`File::resolve_at()`] resolves
@@ -355,28 +339,7 @@ impl<'db> File {
         scope: ScopeId,
         use_id: UseId,
     ) -> Vec<Definition<'db>> {
-        let mut lookup = Lookup::default();
-        let Prefix::Open {
-            use_lookup,
-            environment_bound,
-            own_bound,
-        } = lookup_prefix(db, self.use_lookup(db, scope, use_id), &mut lookup)
-        else {
-            return lookup.definitions;
-        };
-        let name = use_lookup.name();
-        for (_, layers) in use_lookup.alternatives(!environment_bound, !own_bound) {
-            for position in layers {
-                count_work!(StepEvaluation);
-                let Some((layer, certain)) = position.into_visible() else {
-                    continue;
-                };
-                if resolve_visible_layer(db, &layer, certain, name, &mut lookup) {
-                    break;
-                }
-            }
-        }
-        lookup.definitions
+        resolve_lookup(self.use_lookup(db, scope, use_id))
     }
 
     /// Report possible suppliers of the bare name at `offset`, grouped by
@@ -391,25 +354,34 @@ impl<'db> File {
     ///
     /// Not tracked, like [`File::resolve_at()`], to avoid caching each offset.
     pub fn suppliers_at(self, db: &'db dyn Db, offset: TextSize) -> Option<SupplierReport<'db>> {
-        let mut lookup = Lookup::default();
-        let prefix = self.lookup_prefix_at(db, offset, &mut lookup)?;
         let mut report = SupplierReport {
-            prefix: lookup.definitions,
+            prefix: Vec::new(),
             alternatives: Vec::new(),
             uncertain_eager_attach: false,
             packages: Vec::new(),
         };
-        let Prefix::Open {
-            use_lookup,
-            environment_bound,
-            own_bound,
-        } = prefix
+        let use_lookup = match self.cursor_lookup(db, offset)? {
+            CursorLookup::Use(use_lookup) => use_lookup,
+            CursorLookup::DefinitionSite(definition) => {
+                report.prefix.extend(definition);
+                return Some(report);
+            },
+        };
+
+        let mut lookup = Lookup::default();
+        let after = LookupWalk::at_use(use_lookup, StopRule::Coverage)
+            .prefix(&mut |step: &Step<'db>| lookup.add(step));
+        report.prefix = lookup.definitions;
+        let AfterPrefix::Open {
+            own_fallback,
+            sourcing,
+        } = after
         else {
             return Some(report);
         };
 
         let name = use_lookup.name();
-        for (sourcing_file, layers) in use_lookup.alternatives(!environment_bound, !own_bound) {
+        for (sourcing_file, layers) in use_lookup.alternatives(own_fallback, sourcing) {
             let suppliers = report_layers(db, layers, name, &mut report);
             report.alternatives.push(SupplierAlternative {
                 sourcing_file,
@@ -417,29 +389,6 @@ impl<'db> File {
             });
         }
         Some(report)
-    }
-
-    /// Collect definitions searched before all fallback and sourcing
-    /// alternatives. Returns `None` when `offset` is not on a name.
-    fn lookup_prefix_at(
-        self,
-        db: &'db dyn Db,
-        offset: TextSize,
-        lookup: &mut Lookup<'db>,
-    ) -> Option<Prefix<'db>> {
-        let index = self.semantic_index(db);
-        let Some((scope, use_id, _)) = index.use_at(offset) else {
-            // Cursor on a binding's own name (a def site, not a use): jump to
-            // it, like rust-analyzer / ty.
-            let (scope, def_id, _) = index.definition_at(offset)?;
-            lookup.extend(self.definition(db, scope, def_id));
-            return Some(Prefix::Bound);
-        };
-        Some(lookup_prefix(
-            db,
-            self.use_lookup(db, scope, use_id),
-            lookup,
-        ))
     }
 
     /// Return the definition at `(scope_id, def_id)`, or, for a `source()`
@@ -553,105 +502,10 @@ impl<'db> File {
     }
 }
 
-/// Both [`File::resolve_at()`] and [`File::suppliers_at()`] use this lexical
-/// and loader prefix. Definite loader bindings suppress the own fallback,
-/// while this file's definite top-level bindings suppress sourcing alternatives.
-fn lookup_prefix<'db>(
-    db: &'db dyn Db,
-    use_lookup: UseLookup<'db>,
-    lookup: &mut Lookup<'db>,
-) -> Prefix<'db> {
-    let file = use_lookup.file();
-    for (scope, bindings) in use_lookup.lexical() {
-        count_work!(StepEvaluation);
-        lookup
-            .definitions
-            .extend(resolve_bindings(db, file, scope, bindings));
-        if !bindings.may_be_unbound() {
-            return Prefix::Bound;
-        }
-    }
-
-    // Only this file's own definite bindings exclude sourcing contexts. A
-    // later sibling can stop the environment walk before these are visited.
-    let own_bound = use_lookup
-        .top_level()
-        .is_some_and(|bindings| !bindings.may_be_unbound());
-    let name = use_lookup.name();
-    let mut environment_bound = false;
-    for source in use_lookup.environment() {
-        count_work!(StepEvaluation);
-        let bound = match source {
-            EnvironmentSource::OwnTopLevel(bindings) => {
-                lookup.extend(resolve_bindings(db, file, ScopeId::from(0), bindings));
-                !bindings.may_be_unbound()
-            },
-            EnvironmentSource::Sibling(member) => {
-                resolve_visible_layer(db, &ImportLayer::File(member), true, name, lookup)
-            },
-        };
-        if bound {
-            environment_bound = true;
-            break;
-        }
-    }
-    if environment_bound && own_bound {
-        return Prefix::Bound;
-    }
-    Prefix::Open {
-        use_lookup,
-        environment_bound,
-        own_bound,
-    }
-}
-
-/// The definitions of `bindings` in `scope`, with `source()` imports
-/// forwarded to the sourced file's definitions.
-fn resolve_bindings<'db>(
-    db: &'db dyn Db,
-    file: File,
-    scope: ScopeId,
-    bindings: &Bindings,
-) -> Vec<Definition<'db>> {
-    bindings
-        .definitions()
-        .iter()
-        .flat_map(|&def_id| file.resolve_definition(db, scope, def_id))
-        .collect()
-}
-
-/// Walk loader environments without resolving the current file recursively.
-/// Its contribution comes from the caller's position-specific reaching
-/// definitions or EOF exports, not from a full-file lookup.
-fn resolve_environments<'db>(
-    db: &'db dyn Db,
-    file: File,
-    view: CollationView,
-    name: Name<'db>,
-    own: &[Definition<'db>],
-    own_bound: bool,
-    lookup: &mut Lookup<'db>,
-) -> bool {
-    let layers = file.cross_file_layers(db, view);
-    for member in layers.environments.lookup_files() {
-        if member == layers.current_file {
-            lookup.extend(own.iter().copied());
-            if own_bound {
-                return true;
-            }
-        } else if resolve_import_layers(db, &[ImportLayer::File(member)], name, lookup) {
-            return true;
-        }
-    }
-    false
-}
-
 /// Resolve `name` against a single import layer, returning every definition it
-/// reaches there. Shared by [`File::resolve`] and [`File::resolve_at`], which
-/// each decide whether lookup continues past the layer. An empty result means
-/// the layer has no definition, not that it doesn't bind the name: an
-/// explicit export without sources or an `importFrom()` of a package that
-/// isn't installed binds it, and goto stops there.
+/// reaches there. An empty result means the layer has no definition, not that
+/// it doesn't bind the name: an explicit export without sources or an
+/// `importFrom()` of a package that isn't installed binds it.
 ///
 /// `File` siblings are chased through their exports only, not their full
 /// `resolve`: recursing would walk the sibling's own imports, which include
@@ -692,103 +546,13 @@ fn layer_package(db: &dyn Db, layer: &ImportLayer, name: Name) -> Option<Package
     }
 }
 
-/// Resolve `name` in every context of [`File::imports_by_sourcing_file`] and
-/// union the results.
-///
-/// Two files sourcing the same target do not mask each other: they provide
-/// alternative contexts. Contexts converging on one binding (a shared sourced
-/// file, a search-path package) dedupe.
-fn resolve_per_sourcing_file<'db>(
-    db: &'db dyn Db,
-    contexts: &[Vec<ImportLayer>],
-    name: Name<'db>,
-    lookup: &mut Lookup<'db>,
-) {
-    for context in contexts {
-        resolve_import_layers(db, context, name, lookup);
-    }
-}
-
-/// Collect candidates until a layer definitely binds `name`. A conditional
-/// file export cannot hide bindings from earlier files or parent environments.
-/// Returns whether lookup stopped at a definitely-bound layer.
-fn resolve_import_layers<'db>(
-    db: &'db dyn Db,
-    layers: &[ImportLayer],
-    name: Name<'db>,
-    lookup: &mut Lookup<'db>,
-) -> bool {
-    layers
-        .iter()
-        .any(|layer| resolve_lazy_layer(db, layer, name, lookup))
-}
-
-/// Resolve `name` in one layer for the tracked [`File::resolve()`]. Returns
-/// whether lookup stops there. Unlike goto's [`resolve_visible_layer()`], a
-/// layer that resolves no definition never stops lookup, even when its
-/// package exports the name explicitly.
-fn resolve_lazy_layer<'db>(
-    db: &'db dyn Db,
-    layer: &ImportLayer,
-    name: Name<'db>,
-    lookup: &mut Lookup<'db>,
-) -> bool {
-    count_work!(VisibleLayerResolution);
-    let (definitions, definite) = layer_definitions(db, layer, name);
-    if definitions.is_empty() {
-        return false;
-    }
-    lookup.extend(definitions);
-    definite
-}
-
-/// Resolve `name` in one layer for goto. Returns whether the layer covers the
-/// name definitely, so lookup stops there: the layer is `certain` to be in
-/// front of the use, and the report's evidence for it would stop the walk
-/// ([`Supplier::stops()`]).
-///
-/// A package layer can cover the name without a definition: an explicit or
-/// listed export whose sources aren't available, or an `importFrom()` of a
-/// package that isn't installed. R finds the binding there, so goto offers
-/// no deeper definition. Goto decides this from the export metadata
-/// ([`undefined_layer_covers()`]) and builds no routes.
-fn resolve_visible_layer<'db>(
-    db: &'db dyn Db,
-    layer: &ImportLayer,
-    certain: bool,
-    name: Name<'db>,
-    lookup: &mut Lookup<'db>,
-) -> bool {
-    count_work!(VisibleLayerResolution);
-    let (definitions, definite) = layer_definitions(db, layer, name);
-    if definitions.is_empty() {
-        return certain && undefined_layer_covers(db, layer, name);
-    }
-    lookup.extend(definitions);
-    certain && definite
-}
-
-/// `name`'s definitions in `layer`, and whether they bind it on every path
-/// through the layer, regardless of the layer's certainty. Package
-/// definitions always do.
-fn layer_definitions<'db>(
-    db: &'db dyn Db,
-    layer: &ImportLayer,
-    name: Name<'db>,
-) -> (Vec<Definition<'db>>, bool) {
-    match file_layer_binding(db, layer, name) {
-        Some(binding) => (binding.definitions, binding.definite),
-        None => (resolve_import_layer(db, layer, name), true),
-    }
-}
-
 /// What a file layer binds a name to, from [`file_layer_binding()`].
-struct FileLayerBinding<'db> {
-    definitions: Vec<Definition<'db>>,
+pub(crate) struct FileLayerBinding<'db> {
+    pub(crate) definitions: Vec<Definition<'db>>,
     /// The name is bound on every path through the file, or to every call of
     /// a [`SourceCallView`](crate::SourceCallView). The layer's certainty is
     /// separate.
-    definite: bool,
+    pub(crate) definite: bool,
 }
 
 /// `name`'s definitions and boundness in a file layer: a sibling's
@@ -798,7 +562,7 @@ struct FileLayerBinding<'db> {
 /// Callers skip a layer whose definitions are empty, even when the name is
 /// bound there to an import that resolves to nothing. Effect resolution counts
 /// such a name as bound.
-fn file_layer_binding<'db>(
+pub(crate) fn file_layer_binding<'db>(
     db: &'db dyn Db,
     layer: &ImportLayer,
     name: Name<'db>,
@@ -826,21 +590,6 @@ fn file_layer_binding<'db>(
         },
         ImportLayer::Import(_) | ImportLayer::Package(_) | ImportLayer::From(_) => None,
     }
-}
-
-/// Which alternatives remain after [`File::lookup_prefix_at()`].
-enum Prefix<'db> {
-    /// The prefix definitely binds the name, so no alternative is walked.
-    Bound,
-    Open {
-        use_lookup: UseLookup<'db>,
-        /// The loader environments definitely bind the name, so the file's own
-        /// context isn't walked.
-        environment_bound: bool,
-        /// The file itself definitely binds the name, so the sourcing
-        /// contexts aren't walked.
-        own_bound: bool,
-    },
 }
 
 /// Collect supplier evidence until [`Supplier::stops()`] is true. A layer
@@ -929,36 +678,9 @@ fn layer_supplier<'db>(
     }
 }
 
-/// Whether a layer that resolves no definition of `name` still covers it
-/// definitely, as [`layer_supplier()`]'s evidence would, but from the export
-/// metadata alone ([`ExportClaim::covers()`]), without routes. False for
-/// file layers.
-fn undefined_layer_covers(db: &dyn Db, layer: &ImportLayer, name: Name) -> bool {
-    let text = name.text(db).as_str();
-    let covers = |package: Package, access: ExportAccess| {
-        export_claim(db, package, text, access).is_some_and(ExportClaim::covers)
-    };
-    match layer {
-        ImportLayer::File(_) | ImportLayer::SourcingFile(_) => false,
-        ImportLayer::Import(package) => covers(*package, ExportAccess::Import),
-        ImportLayer::Package(package) => covers(*package, ExportAccess::Attach),
-        ImportLayer::From(importer) => {
-            let Some(source) = importer.imported_from(db).get(text) else {
-                return false;
-            };
-            match importer.dependency(db, source) {
-                Some(package) => covers(package, ExportAccess::ImportFrom),
-                // Reported as `SupplierEvidence::UnknownPackage`, which covers
-                // the name.
-                None => true,
-            }
-        },
-    }
-}
-
 /// How a package layer reaches the package whose exports it searches.
 #[derive(Clone, Copy)]
-enum ExportAccess {
+pub(crate) enum ExportAccess {
     /// A bulk `import()`, which doesn't bring in lazy data.
     Import,
     /// An attach, which also finds lazy datasets.
@@ -972,7 +694,7 @@ enum ExportAccess {
 /// What a package's export metadata says about a name when no definition
 /// resolves, from [`export_claim()`].
 #[derive(Clone, Copy)]
-enum ExportClaim {
+pub(crate) enum ExportClaim {
     /// [`ExportStatus::Explicit`], which can re-export an import.
     Explicit,
     /// [`ExportStatus::Listed`].
@@ -992,7 +714,7 @@ impl ExportClaim {
     /// explicit export becomes [`SupplierEvidence::Exported`] or, when its
     /// route ends at a package that isn't installed,
     /// [`SupplierEvidence::UnknownPackage`], which both cover the name.
-    fn covers(self) -> bool {
+    pub(crate) fn covers(self) -> bool {
         matches!(
             self,
             ExportClaim::Explicit | ExportClaim::Listed | ExportClaim::Imported
@@ -1002,7 +724,7 @@ impl ExportClaim {
 
 /// Classify `package`'s export metadata for `name`, read through `access`.
 /// `None` when the metadata gives no evidence about `name`.
-fn export_claim(
+pub(crate) fn export_claim(
     db: &dyn Db,
     package: Package,
     name: &str,
@@ -1116,13 +838,32 @@ pub(crate) fn defining_route(
     route
 }
 
-/// What a lookup collects across layers.
+/// Goto's projection of a use's [`LookupWalk`]: every candidate of every
+/// step, in lookup order.
+fn resolve_lookup(use_lookup: UseLookup<'_>) -> Vec<Definition<'_>> {
+    let mut lookup = Lookup::default();
+    LookupWalk::at_use(use_lookup, StopRule::Coverage).run(|step| lookup.add(step));
+    lookup.definitions
+}
+
+/// The candidates a lookup collects across steps.
 #[derive(Default)]
 struct Lookup<'db> {
     definitions: Vec<Definition<'db>>,
 }
 
 impl<'db> Lookup<'db> {
+    /// Add a step's candidates. A lexical scope's candidates are kept as the
+    /// scope gives them, so two `source()` imports forwarding to the same
+    /// definition list it twice. Later steps skip definitions already listed.
+    fn add(&mut self, step: &Step<'db>) {
+        let candidates = step.candidates.iter().copied();
+        match step.segment {
+            Segment::Lexical => self.definitions.extend(candidates),
+            Segment::Environment | Segment::Alternative => self.extend(candidates),
+        }
+    }
+
     fn extend(&mut self, candidates: impl IntoIterator<Item = Definition<'db>>) {
         // `Vec::contains()` preserves lookup order; each layer yields few definitions.
         for def in candidates {

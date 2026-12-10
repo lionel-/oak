@@ -33,6 +33,7 @@ mod inputs;
 mod library_readiness;
 mod load_context;
 mod lookup_counts;
+mod lookup_walk;
 mod name;
 mod package;
 mod package_layout;

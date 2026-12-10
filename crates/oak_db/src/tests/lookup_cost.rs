@@ -270,7 +270,6 @@ fn test_repeated_end_of_file_sibling_reads() {
     let work = LookupCounts {
         step_evaluations: 2,
         alternative_builds: 1,
-        visible_layer_resolutions: 1,
         file_layer_bindings: 1,
         ..LookupCounts::default()
     };
@@ -319,7 +318,6 @@ fn test_routed_package_hit_and_miss() {
                         alternative_builds: 1,
                         alternative_chains: 1,
                         tail_expansions: 2,
-                        visible_layer_resolutions: 1,
                         ..LookupCounts::default()
                     },
                     cross_file_layers: 1,
@@ -333,7 +331,6 @@ fn test_routed_package_hit_and_miss() {
                         alternative_builds: 1,
                         alternative_chains: 1,
                         tail_expansions: 1,
-                        visible_layer_resolutions: 1,
                         ..LookupCounts::default()
                     },
                     ..Cost::default()
@@ -344,7 +341,6 @@ fn test_routed_package_hit_and_miss() {
                         alternative_builds: 1,
                         alternative_chains: 1,
                         tail_expansions: 1,
-                        visible_layer_resolutions: 1,
                         ..LookupCounts::default()
                     },
                     ..Cost::default()
@@ -355,7 +351,6 @@ fn test_routed_package_hit_and_miss() {
                         alternative_builds: 1,
                         alternative_chains: 1,
                         tail_expansions: 1,
-                        visible_layer_resolutions: 1,
                         ..LookupCounts::default()
                     },
                     ..Cost::default()
@@ -478,7 +473,6 @@ fn test_sourced_file_unbound_read() {
                         tail_expansions: 9,
                         source_call_views: 4,
                         source_call_bindings: 3,
-                        visible_layer_resolutions: 7,
                         file_layer_bindings: 3,
                         ..LookupCounts::default()
                     },
@@ -494,7 +488,6 @@ fn test_sourced_file_unbound_read() {
                         alternative_chains: 4,
                         tail_expansions: 4,
                         source_call_bindings: 3,
-                        visible_layer_resolutions: 7,
                         file_layer_bindings: 3,
                         ..LookupCounts::default()
                     },
@@ -557,7 +550,6 @@ fn test_sourced_file_conditionally_bound_read() {
                         tail_expansions: 9,
                         source_call_views: 4,
                         source_call_bindings: 3,
-                        visible_layer_resolutions: 9,
                         file_layer_bindings: 3,
                         ..LookupCounts::default()
                     },
@@ -573,7 +565,6 @@ fn test_sourced_file_conditionally_bound_read() {
                         alternative_chains: 4,
                         tail_expansions: 4,
                         source_call_bindings: 3,
-                        visible_layer_resolutions: 9,
                         file_layer_bindings: 3,
                         ..LookupCounts::default()
                     },

@@ -9,11 +9,12 @@ use crate::Db;
 use crate::File;
 use crate::Name;
 
-/// The sources that can supply the name at one use, in lookup order, for a
-/// consumer that evaluates them and decides where to stop.
+/// The sources that can supply the name at one use, in lookup order, for
+/// [`LookupWalk`](crate::lookup_walk::LookupWalk), which evaluates them and
+/// decides where each path stops.
 ///
-/// Lookup runs through three stages, each built only when the consumer asks
-/// for it.
+/// Lookup runs through three stages, each built only when the walk asks for
+/// it.
 ///
 /// 1. [`UseLookup::lexical()`] covers non-file scopes, innermost first,
 ///    and reads the semantic index only.
@@ -21,16 +22,13 @@ use crate::Name;
 ///    its load position among the loader's other files.
 /// 3. [`UseLookup::alternatives()`] supplies one chain of [`LookupLayer`]s
 ///    per context the file runs in, the file's own fallback and then each
-///    sourcing context. The consumer unions results across these chains.
+///    sourcing context. Readers union results across these chains.
 ///
-/// Within alternatives, goto and the supplier report stop at the same layer:
-/// the first that is certainly in front of the use and covers the name
-/// definitely. An [`ImportLayer::File`](crate::ImportLayer::File) or
-/// [`ImportLayer::SourcingFile`](crate::ImportLayer::SourcingFile) layer
-/// covers it when it binds the name on every path. A package layer covers it
-/// with definitions, an explicit or listed export, or an `importFrom()` of a
-/// package that isn't installed. Pattern and conditional exports, an
-/// unindexed `base`, a possible attach and lazy data never stop lookup.
+/// Within alternatives, the walk and the supplier report stop at the same
+/// layer: the first that is certainly in front of the use and covers the name
+/// definitely ([`StopRule::Coverage`](crate::lookup_walk::StopRule::Coverage)).
+/// A possible attach and an attach gap never stop lookup.
+#[derive(Clone, Copy)]
 pub(crate) struct UseLookup<'db> {
     db: &'db dyn Db,
     file: File,
@@ -75,6 +73,10 @@ impl File {
 }
 
 impl<'db> UseLookup<'db> {
+    pub(crate) fn db(&self) -> &'db dyn Db {
+        self.db
+    }
+
     pub(crate) fn file(&self) -> File {
         self.file
     }

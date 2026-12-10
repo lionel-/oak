@@ -60,7 +60,6 @@ mod counting {
         TailExpansion,
         SourceCallView,
         SourceCallBinding,
-        VisibleLayerResolution,
         FileLayerBinding,
         LayerSupplier,
         PackageConsultation,
@@ -76,9 +75,8 @@ mod counting {
     /// another. Nested counts are not independent units of work, so don't sum
     /// fields. The nesting:
     ///
-    /// - A goto step for a loader sibling or an alternative's layer makes one
-    ///   `visible_layer_resolutions`, which reads one `file_layer_bindings`
-    ///   for a file layer.
+    /// - A step of the lookup walk for a loader sibling or an alternative's
+    ///   file layer reads one `file_layer_bindings`.
     /// - A report step for an alternative's layer makes one
     ///   `package_consultations` and one `layer_suppliers`. A layer supplier
     ///   reads one `file_layer_bindings` for a file layer, and makes one
@@ -94,13 +92,17 @@ mod counting {
     ///   `source_call_bindings`.
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
     pub struct LookupCounts {
-        /// Scopes and layers a reader evaluates for the name at a use, the same
-        /// way in goto ([`File::resolve_at()`](crate::File::resolve_at)) and
-        /// the report ([`File::suppliers_at()`](crate::File::suppliers_at)):
-        /// one per lexical scope, one for the file's own top level and one
-        /// per loader sibling of the environment walk, and one per position of
-        /// each alternative's layer chain the walk reaches, including attach
-        /// gaps (`LookupLayer::UnknownAttaches`) and possible attaches.
+        /// Scopes and layers evaluated for a name: one per lexical scope, one
+        /// for the file's own top level and one per loader sibling of the
+        /// environment walk, and one per position of each alternative's layer
+        /// chain the walk reaches, including attach gaps
+        /// (`LookupLayer::UnknownAttaches`) and possible attaches. The lookup
+        /// walk counts the steps of goto
+        /// ([`File::resolve_at()`](crate::File::resolve_at)), of the tracked
+        /// [`File::resolve()`](crate::File::resolve) and of the report's
+        /// shared prefix. The report
+        /// ([`File::suppliers_at()`](crate::File::suppliers_at)) counts its
+        /// alternatives' layers the same way.
         pub step_evaluations: usize,
         /// Calls to `File::lookup_alternatives_in()`, which builds the layer
         /// chains behind `UseLookup::alternatives()`.
@@ -118,9 +120,6 @@ mod counting {
         /// `File::binding_at_source_call()`, one per call of the view,
         /// counted whether or not Salsa answers from memo.
         pub source_call_bindings: usize,
-        /// Calls to `resolve_visible_layer()`, goto's evaluation of one layer,
-        /// and to `resolve_lazy_layer()`, the tracked `File::resolve()`'s.
-        pub visible_layer_resolutions: usize,
         /// File layers read by `file_layer_binding()`: a sibling's end-of-file
         /// exports or a sourcing file's bindings at its calls. Package layers,
         /// which it answers with `None`, are not counted.
@@ -155,7 +154,6 @@ mod counting {
                 Work::TailExpansion => &mut current.tail_expansions,
                 Work::SourceCallView => &mut current.source_call_views,
                 Work::SourceCallBinding => &mut current.source_call_bindings,
-                Work::VisibleLayerResolution => &mut current.visible_layer_resolutions,
                 Work::FileLayerBinding => &mut current.file_layer_bindings,
                 Work::LayerSupplier => &mut current.layer_suppliers,
                 Work::PackageConsultation => &mut current.package_consultations,

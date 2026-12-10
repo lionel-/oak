@@ -92,7 +92,7 @@ impl LookupLayer {
         }
     }
 
-    fn certain(layer: &ImportLayer) -> Self {
+    pub(crate) fn certain(layer: &ImportLayer) -> Self {
         Self::Import {
             layer: layer.clone(),
             certain: true,
