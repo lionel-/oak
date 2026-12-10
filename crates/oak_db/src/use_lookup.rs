@@ -24,10 +24,11 @@ use crate::Name;
 ///    per context the file runs in, the file's own fallback and then each
 ///    sourcing context. Readers union results across these chains.
 ///
-/// Within alternatives, the walk and the supplier report stop at the same
-/// layer: the first that is certainly in front of the use and covers the name
-/// definitely ([`StopRule::Coverage`](crate::lookup_walk::StopRule::Coverage)).
-/// A possible attach and an attach gap never stop lookup.
+/// Within alternatives, the walk stops goto and the supplier report at the
+/// same layer: the first that is certainly in front of the use and covers the
+/// name definitely
+/// ([`StopRule::Coverage`](crate::lookup_walk::StopRule::Coverage)). A
+/// possible attach and an attach gap never stop lookup.
 #[derive(Clone, Copy)]
 pub(crate) struct UseLookup<'db> {
     db: &'db dyn Db,

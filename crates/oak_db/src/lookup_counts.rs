@@ -61,8 +61,6 @@ mod counting {
         SourceCallView,
         SourceCallBinding,
         FileLayerBinding,
-        LayerSupplier,
-        PackageConsultation,
         ReexportChain,
         ReexportHop,
         DefiningRoute,
@@ -77,12 +75,9 @@ mod counting {
     ///
     /// - A step of the lookup walk for a loader sibling or an alternative's
     ///   file layer reads one `file_layer_bindings`.
-    /// - A report step for an alternative's layer makes one
-    ///   `package_consultations` and one `layer_suppliers`. A layer supplier
-    ///   reads one `file_layer_bindings` for a file layer, and makes one
-    ///   `reexport_chains` plus at most one `defining_routes` for a package
-    ///   layer. A consultation makes one `reexport_chains` for a layer bound
-    ///   to a package.
+    /// - The report consults one `reexport_chains` for each step of its walk
+    ///   on a layer bound to an installed or workspace package, and its route
+    ///   for a step with definitions makes one `defining_routes`.
     /// - Each `reexport_chains` adds its `reexport_hops`.
     /// - Each `alternative_builds` adds its `alternative_chains` and the
     ///   `tail_expansions` those chains need. Tracked queries it reads, such
@@ -97,12 +92,10 @@ mod counting {
         /// environment walk, and one per position of each alternative's layer
         /// chain the walk reaches, including attach gaps
         /// (`LookupLayer::UnknownAttaches`) and possible attaches. The lookup
-        /// walk counts the steps of goto
-        /// ([`File::resolve_at()`](crate::File::resolve_at)), of the tracked
-        /// [`File::resolve()`](crate::File::resolve) and of the report's
-        /// shared prefix. The report
-        /// ([`File::suppliers_at()`](crate::File::suppliers_at)) counts its
-        /// alternatives' layers the same way.
+        /// walk counts them for every reader: goto
+        /// ([`File::resolve_at()`](crate::File::resolve_at)), the tracked
+        /// [`File::resolve()`](crate::File::resolve) and the report
+        /// ([`File::suppliers_at()`](crate::File::suppliers_at)).
         pub step_evaluations: usize,
         /// Calls to `File::lookup_alternatives_in()`, which builds the layer
         /// chains behind `UseLookup::alternatives()`.
@@ -124,11 +117,6 @@ mod counting {
         /// exports or a sourcing file's bindings at its calls. Package layers,
         /// which it answers with `None`, are not counted.
         pub file_layer_bindings: usize,
-        /// Calls to `layer_supplier()`, the report's evidence for one layer.
-        pub layer_suppliers: usize,
-        /// Calls to `consult_packages()`, which records the installed packages
-        /// on a layer's re-export chain for the report.
-        pub package_consultations: usize,
         /// Calls to `Package::reexport_chain()`, from any caller.
         pub reexport_chains: usize,
         /// `importFrom()` hops those calls followed: the packages each chain
@@ -155,8 +143,6 @@ mod counting {
                 Work::SourceCallView => &mut current.source_call_views,
                 Work::SourceCallBinding => &mut current.source_call_bindings,
                 Work::FileLayerBinding => &mut current.file_layer_bindings,
-                Work::LayerSupplier => &mut current.layer_suppliers,
-                Work::PackageConsultation => &mut current.package_consultations,
                 Work::ReexportChain => &mut current.reexport_chains,
                 Work::ReexportHop => &mut current.reexport_hops,
                 Work::DefiningRoute => &mut current.defining_routes,

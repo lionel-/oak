@@ -363,10 +363,8 @@ fn test_routed_package_hit_and_miss() {
                         alternative_builds: 1,
                         alternative_chains: 1,
                         tail_expansions: 2,
-                        layer_suppliers: 1,
-                        package_consultations: 1,
-                        reexport_chains: 2,
-                        reexport_hops: 2,
+                        reexport_chains: 1,
+                        reexport_hops: 1,
                         defining_routes: 1,
                         ..LookupCounts::default()
                     },
@@ -381,10 +379,8 @@ fn test_routed_package_hit_and_miss() {
                         alternative_builds: 1,
                         alternative_chains: 1,
                         tail_expansions: 1,
-                        layer_suppliers: 1,
-                        package_consultations: 1,
-                        reexport_chains: 2,
-                        reexport_hops: 2,
+                        reexport_chains: 1,
+                        reexport_hops: 1,
                         defining_routes: 1,
                         ..LookupCounts::default()
                     },
@@ -396,10 +392,8 @@ fn test_routed_package_hit_and_miss() {
                         alternative_builds: 1,
                         alternative_chains: 1,
                         tail_expansions: 1,
-                        layer_suppliers: 1,
-                        package_consultations: 1,
-                        reexport_chains: 2,
-                        reexport_hops: 2,
+                        reexport_chains: 1,
+                        reexport_hops: 1,
                         ..LookupCounts::default()
                     },
                     ..Cost::default()
@@ -410,10 +404,8 @@ fn test_routed_package_hit_and_miss() {
                         alternative_builds: 1,
                         alternative_chains: 1,
                         tail_expansions: 1,
-                        layer_suppliers: 1,
-                        package_consultations: 1,
-                        reexport_chains: 2,
-                        reexport_hops: 2,
+                        reexport_chains: 1,
+                        reexport_hops: 1,
                         ..LookupCounts::default()
                     },
                     ..Cost::default()
@@ -504,9 +496,7 @@ fn test_sourced_file_unbound_read() {
                         source_call_views: 4,
                         source_call_bindings: 3,
                         file_layer_bindings: 3,
-                        layer_suppliers: 7,
-                        package_consultations: 7,
-                        reexport_chains: 8,
+                        reexport_chains: 4,
                         defining_routes: 2,
                         ..LookupCounts::default()
                     },
@@ -523,9 +513,7 @@ fn test_sourced_file_unbound_read() {
                         tail_expansions: 4,
                         source_call_bindings: 3,
                         file_layer_bindings: 3,
-                        layer_suppliers: 7,
-                        package_consultations: 7,
-                        reexport_chains: 8,
+                        reexport_chains: 4,
                         defining_routes: 2,
                         ..LookupCounts::default()
                     },
@@ -581,9 +569,7 @@ fn test_sourced_file_conditionally_bound_read() {
                         source_call_views: 4,
                         source_call_bindings: 3,
                         file_layer_bindings: 3,
-                        layer_suppliers: 9,
-                        package_consultations: 9,
-                        reexport_chains: 12,
+                        reexport_chains: 6,
                         ..LookupCounts::default()
                     },
                     cross_file_layers: 3,
@@ -599,9 +585,7 @@ fn test_sourced_file_conditionally_bound_read() {
                         tail_expansions: 4,
                         source_call_bindings: 3,
                         file_layer_bindings: 3,
-                        layer_suppliers: 9,
-                        package_consultations: 9,
-                        reexport_chains: 12,
+                        reexport_chains: 6,
                         ..LookupCounts::default()
                     },
                     ..Cost::default()

@@ -226,9 +226,9 @@ fn has_non_package_definition(
 
 /// Ignore lazy data and conditional exports in a callee lookup. A conditional
 /// export has neither a definition nor a definite documentation package.
-/// The report already stops at the first entry for which
-/// [`oak_db::Supplier::stops()`] is true, and `base` fallback evidence is
-/// handled across alternatives by [`bare_resolution()`].
+/// The report already stops each alternative at the first layer that covers
+/// the name definitely ([`SupplierAlternative::suppliers`]), and `base`
+/// fallback evidence is handled across alternatives by [`bare_resolution()`].
 fn alternative_candidates<'a, 'db>(
     alternative: &'a SupplierAlternative<'db>,
 ) -> impl Iterator<Item = &'a SupplierEvidence<'db>> {

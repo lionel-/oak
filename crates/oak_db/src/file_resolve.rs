@@ -8,20 +8,21 @@ use oak_semantic::DefinitionId;
 use oak_semantic::ScopeId;
 use oak_semantic::UseId;
 
-use crate::file_imports::LookupLayer;
 use crate::imports::attached_package_may_bind;
 use crate::lookup_counts::count_work;
-use crate::lookup_walk::AfterPrefix;
+use crate::lookup_walk::Coverage;
 use crate::lookup_walk::CursorLookup;
+use crate::lookup_walk::ExportClaim;
 use crate::lookup_walk::LookupWalk;
+use crate::lookup_walk::PackageSupplier;
 use crate::lookup_walk::Segment;
 use crate::lookup_walk::Step;
 use crate::lookup_walk::StopRule;
+use crate::lookup_walk::Visit;
 use crate::use_lookup::UseLookup;
 use crate::Db;
 use crate::Definition;
 use crate::ExportEntry;
-use crate::ExportStatus;
 use crate::File;
 use crate::ImportLayer;
 use crate::Name;
@@ -155,9 +156,18 @@ pub struct SupplierAlternative<'db> {
     /// The file whose `source()` calls give this alternative, `None` for the
     /// file's own context.
     pub sourcing_file: Option<File>,
-    /// Evidence in lookup order, up to and including the first entry for
-    /// which [`Supplier::stops()`] is true. Empty when this alternative has
+    /// Evidence in lookup order, up to and including the evidence of the
+    /// first layer that covers the name definitely: a layer certainly in
+    /// front of the use with definite evidence that binds the name on every
+    /// path, that is definitions, an explicit or listed export, or an
+    /// `importFrom()` of an unknown package. Empty when this alternative has
     /// no evidence about the name.
+    ///
+    /// Other evidence is a possible binding and keeps the evidence behind it.
+    /// A pattern export may not bind the name at all. Lazy data does not
+    /// mask callees, since R's lookup for a call skips non-functions.
+    /// [`SupplierEvidence::ConditionalExport`] and
+    /// [`SupplierEvidence::Unindexed`] are never definite.
     pub suppliers: Vec<Supplier<'db>>,
 }
 
@@ -170,28 +180,6 @@ pub struct Supplier<'db> {
     /// calls. Definite evidence can still leave the existence of a binding
     /// unknown, as a pattern export does.
     pub definite: bool,
-}
-
-impl Supplier<'_> {
-    /// Whether this evidence covers the name definitely, so later layers can
-    /// be omitted from this alternative's report. Coverage is definite for
-    /// definite evidence that binds the name on every path: definitions, an
-    /// explicit or listed export, or an `importFrom()` of an unknown package.
-    ///
-    /// Other evidence is a possible binding and keeps the candidates behind
-    /// it. A pattern export may not bind the name at all. Lazy data does not
-    /// mask callees, since R's lookup for a call skips non-functions.
-    /// [`SupplierEvidence::ConditionalExport`] and
-    /// [`SupplierEvidence::Unindexed`] are never definite.
-    pub fn stops(&self) -> bool {
-        self.definite &&
-            matches!(
-                self.evidence,
-                SupplierEvidence::Definitions { .. } |
-                    SupplierEvidence::Exported { .. } |
-                    SupplierEvidence::UnknownPackage { .. }
-            )
-    }
 }
 
 /// The kinds of [`Supplier`] evidence.
@@ -220,6 +208,9 @@ pub enum SupplierEvidence<'db> {
     /// its export is otherwise unknown without sources (a matching
     /// `exportPattern()`, or `base`), since R refuses to install the importer
     /// unless the source package exports the name.
+    ///
+    /// [`ExportStatus::Explicit`]: crate::ExportStatus::Explicit
+    /// [`ExportStatus::Listed`]: crate::ExportStatus::Listed
     Exported { route: Vec<Package> },
     /// The name is only a lazy dataset of an attached package. A bulk
     /// `import()` doesn't bring in lazy data, so it never reports this.
@@ -228,6 +219,8 @@ pub enum SupplierEvidence<'db> {
     /// ([`ExportStatus::Pattern`]) and its exports aren't known from fetched
     /// sources or export names ([`Package::exports_known()`]), so whether it
     /// binds the name is unknown. This evidence does not stop lookup.
+    ///
+    /// [`ExportStatus::Pattern`]: crate::ExportStatus::Pattern
     PatternExport { package: Package },
     /// A conditional `NAMESPACE` directive lists the name in
     /// [`Namespace::possible_exports`], but the package's export list is
@@ -244,6 +237,8 @@ pub enum SupplierEvidence<'db> {
     /// ([`Package::exports_known()`]). Its generated stubs cover only
     /// primitives, so other bindings remain unknown. This evidence is never
     /// definite.
+    ///
+    /// [`ExportStatus::Unrestricted`]: crate::ExportStatus::Unrestricted
     Unindexed { package: Package },
 }
 
@@ -299,8 +294,7 @@ impl<'db> File {
         // report, it records no packages, which would read each walked
         // package's `importFrom()` chain and root.
         let mut lookup = Lookup::default();
-        LookupWalk::at_end_of_file(db, self, name, StopRule::Definitions)
-            .run(|step| lookup.add(step));
+        LookupWalk::at_end_of_file(db, self, name, StopRule::Definitions).run(&mut lookup);
         lookup.definitions
     }
 
@@ -347,48 +341,41 @@ impl<'db> File {
     /// when `offset` is not on a name.
     ///
     /// Unlike [`File::resolve_at()`], this reports evidence without a
-    /// definition. Explicit exports and imports from unknown packages can stop
-    /// an alternative's walk ([`Supplier::stops()`]), while matching export
-    /// patterns without sources are possible bindings that don't. Direct layers of a function-body sourcing call can contribute
-    /// candidates without stopping lookup.
+    /// definition, from the same walk. Explicit exports and imports from
+    /// unknown packages end an alternative's walk, while matching export
+    /// patterns without sources are possible bindings that don't. Direct
+    /// layers of a function-body sourcing call can contribute candidates
+    /// without stopping lookup.
     ///
     /// Not tracked, like [`File::resolve_at()`], to avoid caching each offset.
     pub fn suppliers_at(self, db: &'db dyn Db, offset: TextSize) -> Option<SupplierReport<'db>> {
-        let mut report = SupplierReport {
-            prefix: Vec::new(),
-            alternatives: Vec::new(),
-            uncertain_eager_attach: false,
-            packages: Vec::new(),
-        };
         let use_lookup = match self.cursor_lookup(db, offset)? {
             CursorLookup::Use(use_lookup) => use_lookup,
             CursorLookup::DefinitionSite(definition) => {
-                report.prefix.extend(definition);
-                return Some(report);
+                return Some(SupplierReport {
+                    prefix: definition.into_iter().collect(),
+                    alternatives: Vec::new(),
+                    uncertain_eager_attach: false,
+                    packages: Vec::new(),
+                });
             },
         };
 
-        let mut lookup = Lookup::default();
-        let after = LookupWalk::at_use(use_lookup, StopRule::Coverage)
-            .prefix(&mut |step: &Step<'db>| lookup.add(step));
-        report.prefix = lookup.definitions;
-        let AfterPrefix::Open {
-            own_fallback,
-            sourcing,
-        } = after
-        else {
-            return Some(report);
+        let mut projection = SupplierProjection {
+            db,
+            name: use_lookup.name(),
+            prefix: Lookup::default(),
+            alternatives: Vec::new(),
+            uncertain_eager_attach: false,
+            consulted: Vec::new(),
         };
-
-        let name = use_lookup.name();
-        for (sourcing_file, layers) in use_lookup.alternatives(own_fallback, sourcing) {
-            let suppliers = report_layers(db, layers, name, &mut report);
-            report.alternatives.push(SupplierAlternative {
-                sourcing_file,
-                suppliers,
-            });
-        }
-        Some(report)
+        LookupWalk::at_use(use_lookup, StopRule::Coverage).run(&mut projection);
+        Some(SupplierReport {
+            prefix: projection.prefix.definitions,
+            alternatives: projection.alternatives,
+            uncertain_eager_attach: projection.uncertain_eager_attach,
+            packages: projection.consulted,
+        })
     }
 
     /// Return the definition at `(scope_id, def_id)`, or, for a `source()`
@@ -546,262 +533,6 @@ fn layer_package(db: &dyn Db, layer: &ImportLayer, name: Name) -> Option<Package
     }
 }
 
-/// What a file layer binds a name to, from [`file_layer_binding()`].
-pub(crate) struct FileLayerBinding<'db> {
-    pub(crate) definitions: Vec<Definition<'db>>,
-    /// The name is bound on every path through the file, or to every call of
-    /// a [`SourceCallView`](crate::SourceCallView). The layer's certainty is
-    /// separate.
-    pub(crate) definite: bool,
-}
-
-/// `name`'s definitions and boundness in a file layer: a sibling's
-/// end-of-file exports, or a sourcing file's bindings at its calls. `None` for
-/// package layers.
-///
-/// Callers skip a layer whose definitions are empty, even when the name is
-/// bound there to an import that resolves to nothing. Effect resolution counts
-/// such a name as bound.
-pub(crate) fn file_layer_binding<'db>(
-    db: &'db dyn Db,
-    layer: &ImportLayer,
-    name: Name<'db>,
-) -> Option<FileLayerBinding<'db>> {
-    match layer {
-        ImportLayer::File(file) => {
-            count_work!(FileLayerBinding);
-            let definitions = file.resolve_export(db, name);
-            // `export_is_bound()` is memoized per name, so it is read only for
-            // a layer callers don't skip.
-            let definite = !definitions.is_empty() && file.export_is_bound(db, name);
-            Some(FileLayerBinding {
-                definitions,
-                definite,
-            })
-        },
-        ImportLayer::SourcingFile(view) => {
-            count_work!(FileLayerBinding);
-            let binding = view.binding(db, name);
-            let definite = binding.is_definite();
-            Some(FileLayerBinding {
-                definitions: binding.definitions,
-                definite,
-            })
-        },
-        ImportLayer::Import(_) | ImportLayer::Package(_) | ImportLayer::From(_) => None,
-    }
-}
-
-/// Collect supplier evidence until [`Supplier::stops()`] is true. A layer
-/// contributed by a function-body sourcing call cannot stop the walk.
-/// `packages` records installed packages and their re-export chains
-/// for tracking pending sources.
-fn report_layers<'db>(
-    db: &'db dyn Db,
-    layers: Vec<LookupLayer>,
-    name: Name<'db>,
-    report: &mut SupplierReport<'db>,
-) -> Vec<Supplier<'db>> {
-    let mut suppliers = Vec::new();
-    for position in layers {
-        count_work!(StepEvaluation);
-        let (layer, certain, possible_attach) = match position {
-            LookupLayer::Import { layer, certain } => (layer, certain, None),
-            LookupLayer::PossibleAttach(package) => {
-                (ImportLayer::Package(package), false, Some(package))
-            },
-            LookupLayer::UnknownAttaches => {
-                report.uncertain_eager_attach = true;
-                continue;
-            },
-        };
-        consult_packages(db, &layer, name, &mut report.packages);
-        let supplier = layer_supplier(db, &layer, name);
-        if let Some(package) = possible_attach {
-            report.uncertain_eager_attach |=
-                supplier.is_some() || attached_package_may_bind(db, package, name.text(db));
-        }
-        let Some(mut supplier) = supplier else {
-            continue;
-        };
-        supplier.definite &= certain;
-        let stops = supplier.stops();
-        if possible_attach.is_none() || !suppliers.contains(&supplier) {
-            suppliers.push(supplier);
-        }
-        if stops {
-            break;
-        }
-    }
-    suppliers
-}
-
-/// Like [`resolve_import_layer()`], but also reports exports and uncertain
-/// bindings without definitions. Returns `None` when the layer has no
-/// evidence about `name`.
-fn layer_supplier<'db>(
-    db: &'db dyn Db,
-    layer: &ImportLayer,
-    name: Name<'db>,
-) -> Option<Supplier<'db>> {
-    count_work!(LayerSupplier);
-    if let Some(binding) = file_layer_binding(db, layer, name) {
-        if binding.definitions.is_empty() {
-            return None;
-        }
-        return Some(Supplier {
-            evidence: SupplierEvidence::Definitions {
-                definitions: binding.definitions,
-                route: Vec::new(),
-            },
-            definite: binding.definite,
-        });
-    }
-
-    match layer {
-        // Answered by `file_layer_binding()`.
-        ImportLayer::File(_) | ImportLayer::SourcingFile(_) => None,
-        ImportLayer::Import(package) => package_supplier(db, *package, name, ExportAccess::Import),
-        ImportLayer::Package(package) => package_supplier(db, *package, name, ExportAccess::Attach),
-        ImportLayer::From(importer) => {
-            let source = importer.imported_from(db).get(name.text(db).as_str())?;
-            let Some(package) = importer.dependency(db, source) else {
-                return Some(Supplier {
-                    evidence: SupplierEvidence::UnknownPackage {
-                        name: source.clone(),
-                    },
-                    definite: true,
-                });
-            };
-            package_supplier(db, package, name, ExportAccess::ImportFrom)
-        },
-    }
-}
-
-/// How a package layer reaches the package whose exports it searches.
-#[derive(Clone, Copy)]
-pub(crate) enum ExportAccess {
-    /// A bulk `import()`, which doesn't bring in lazy data.
-    Import,
-    /// An attach, which also finds lazy datasets.
-    Attach,
-    /// An `importFrom()` of the name. R refuses to install the importer
-    /// unless the package exports the name, so the import binds it even when
-    /// the package's metadata alone can't confirm the export.
-    ImportFrom,
-}
-
-/// What a package's export metadata says about a name when no definition
-/// resolves, from [`export_claim()`].
-#[derive(Clone, Copy)]
-pub(crate) enum ExportClaim {
-    /// [`ExportStatus::Explicit`], which can re-export an import.
-    Explicit,
-    /// [`ExportStatus::Listed`].
-    Listed,
-    /// An `importFrom()` of a pattern export or of unindexed `base`.
-    Imported,
-    Pattern,
-    Unindexed,
-    Conditional,
-    LazyData,
-}
-
-impl ExportClaim {
-    /// Whether the claim covers the name definitely when its layer is
-    /// certainly in front of the use. This agrees with [`Supplier::stops()`]
-    /// on the evidence [`package_supplier()`] builds from the claim: an
-    /// explicit export becomes [`SupplierEvidence::Exported`] or, when its
-    /// route ends at a package that isn't installed,
-    /// [`SupplierEvidence::UnknownPackage`], which both cover the name.
-    pub(crate) fn covers(self) -> bool {
-        matches!(
-            self,
-            ExportClaim::Explicit | ExportClaim::Listed | ExportClaim::Imported
-        )
-    }
-}
-
-/// Classify `package`'s export metadata for `name`, read through `access`.
-/// `None` when the metadata gives no evidence about `name`.
-pub(crate) fn export_claim(
-    db: &dyn Db,
-    package: Package,
-    name: &str,
-    access: ExportAccess,
-) -> Option<ExportClaim> {
-    let exports_known = package.exports_known(db);
-    let is_lazy_data = || {
-        matches!(access, ExportAccess::Attach) &&
-            package
-                .lazy_data(db)
-                .binary_search_by(|lazy| lazy.as_str().cmp(name))
-                .is_ok()
-    };
-    // When the export list is known, it settles both presence and absence.
-    let is_possible_export = || {
-        package.export_names(db).is_none() &&
-            package.namespace(db).possible_exports.contains_str(name)
-    };
-    let claim = match package.export_status(db, name) {
-        ExportStatus::Explicit => ExportClaim::Explicit,
-        ExportStatus::Listed => ExportClaim::Listed,
-        ExportStatus::Pattern if !exports_known => ExportClaim::Pattern,
-        ExportStatus::Unrestricted if !exports_known => ExportClaim::Unindexed,
-        _ if is_possible_export() => ExportClaim::Conditional,
-        _ if is_lazy_data() => ExportClaim::LazyData,
-        _ => return None,
-    };
-    match (access, claim) {
-        (ExportAccess::ImportFrom, ExportClaim::Pattern | ExportClaim::Unindexed) => {
-            Some(ExportClaim::Imported)
-        },
-        _ => Some(claim),
-    }
-}
-
-/// Query one name through [`Package::resolve()`] and
-/// [`Package::export_status()`]. Enumerating [`Package::names()`] instead
-/// would parse every file in each consulted package, even for a lookup miss.
-fn package_supplier<'db>(
-    db: &'db dyn Db,
-    package: Package,
-    name: Name<'db>,
-    access: ExportAccess,
-) -> Option<Supplier<'db>> {
-    let text = name.text(db).as_str();
-    let route = package.reexport_chain(db, text, NamespaceVisibility::Exported);
-
-    let definitions = package.resolve(db, name, NamespaceVisibility::Exported);
-    if !definitions.is_empty() {
-        let route = defining_route(db, route, &definitions);
-        return Some(Supplier {
-            evidence: SupplierEvidence::Definitions { definitions, route },
-            definite: true,
-        });
-    }
-
-    let evidence = match export_claim(db, package, text, access)? {
-        ExportClaim::Explicit => match unknown_import_source(db, &route, text) {
-            Some(name) => SupplierEvidence::UnknownPackage { name },
-            None => SupplierEvidence::Exported { route },
-        },
-        ExportClaim::Listed => SupplierEvidence::Exported { route },
-        ExportClaim::Imported => SupplierEvidence::Exported {
-            route: vec![package],
-        },
-        ExportClaim::Pattern => SupplierEvidence::PatternExport { package },
-        ExportClaim::Unindexed => SupplierEvidence::Unindexed { package },
-        ExportClaim::Conditional => SupplierEvidence::ConditionalExport { package },
-        ExportClaim::LazyData => SupplierEvidence::LazyData { package },
-    };
-    let definite = !matches!(
-        evidence,
-        SupplierEvidence::Unindexed { .. } | SupplierEvidence::ConditionalExport { .. }
-    );
-    Some(Supplier { evidence, definite })
-}
-
 /// The package that the route's last hop re-exports `name` from, when that
 /// package is absent from the last hop's environment.
 /// [`Package::reexport_chain()`] stops there without recording the missing
@@ -842,7 +573,7 @@ pub(crate) fn defining_route(
 /// step, in lookup order.
 fn resolve_lookup(use_lookup: UseLookup<'_>) -> Vec<Definition<'_>> {
     let mut lookup = Lookup::default();
-    LookupWalk::at_use(use_lookup, StopRule::Coverage).run(|step| lookup.add(step));
+    LookupWalk::at_use(use_lookup, StopRule::Coverage).run(&mut lookup);
     lookup.definitions
 }
 
@@ -852,12 +583,18 @@ struct Lookup<'db> {
     definitions: Vec<Definition<'db>>,
 }
 
+impl<'db> Visit<'db> for Lookup<'db> {
+    fn step(&mut self, step: Step<'db>) {
+        self.add(step);
+    }
+}
+
 impl<'db> Lookup<'db> {
     /// Add a step's candidates. A lexical scope's candidates are kept as the
     /// scope gives them, so two `source()` imports forwarding to the same
     /// definition list it twice. Later steps skip definitions already listed.
-    fn add(&mut self, step: &Step<'db>) {
-        let candidates = step.candidates.iter().copied();
+    fn add(&mut self, step: Step<'db>) {
+        let candidates = step.candidates;
         match step.segment {
             Segment::Lexical => self.definitions.extend(candidates),
             Segment::Environment | Segment::Alternative => self.extend(candidates),
@@ -874,18 +611,172 @@ impl<'db> Lookup<'db> {
     }
 }
 
-/// Record the installed package `layer` resolves `name` through, plus its
-/// full re-export chain. Pending sources can change where resolution stops.
-fn consult_packages(db: &dyn Db, layer: &ImportLayer, name: Name, packages: &mut Vec<Package>) {
-    count_work!(PackageConsultation);
-    let Some(package) = layer_package(db, layer, name) else {
-        return;
-    };
-    // Match `resolve_import_layer()`'s export visibility so an unexported
-    // import does not extend the dependency chain.
-    for package in package.reexport_chain(db, name.text(db), NamespaceVisibility::Exported) {
-        if package.is_installed(db) && !packages.contains(&package) {
-            packages.push(package);
+/// The supplier report's projection of a use's [`LookupWalk`]. The steps
+/// shared by every path give the prefix's definitions, as goto collects them.
+/// Each path gives one alternative, which stays empty when no step on it has
+/// evidence. A walk that ends in the prefix gives no alternative.
+struct SupplierProjection<'db> {
+    db: &'db dyn Db,
+    name: Name<'db>,
+    prefix: Lookup<'db>,
+    alternatives: Vec<SupplierAlternative<'db>>,
+    uncertain_eager_attach: bool,
+    /// The installed packages ([`Package::is_installed()`]) on the re-export
+    /// chains of the package steps visited so far, in first-encounter order.
+    consulted: Vec<Package>,
+}
+
+impl<'db> Visit<'db> for SupplierProjection<'db> {
+    const READ_CLAIMS: bool = true;
+
+    fn step(&mut self, step: Step<'db>) {
+        match step.segment {
+            Segment::Lexical | Segment::Environment => self.prefix.add(step),
+            Segment::Alternative => self.add_supplier(step),
         }
     }
+
+    fn path(&mut self, sourcing_file: Option<File>) {
+        self.alternatives.push(SupplierAlternative {
+            sourcing_file,
+            suppliers: Vec::new(),
+        });
+    }
+
+    /// A reached gap leaves the alternative without a supplier but means a
+    /// local eager attach could change the lookup.
+    fn gap(&mut self) {
+        self.uncertain_eager_attach = true;
+    }
+}
+
+impl<'db> SupplierProjection<'db> {
+    /// Add the evidence of a step of the current alternative. A possible
+    /// attach adds its evidence like any step, without repeating evidence the
+    /// alternative already lists, and makes the attach uncertain when its
+    /// package supplies or may supply the name.
+    fn add_supplier(&mut self, step: Step<'db>) {
+        let possible_attach = step.possible_attach;
+        let supplier = step_supplier(self.db, self.name, step, &mut self.consulted);
+        if let Some(package) = possible_attach {
+            self.uncertain_eager_attach |= supplier.is_some() ||
+                attached_package_may_bind(self.db, package, self.name.text(self.db));
+        }
+        let Some(supplier) = supplier else {
+            return;
+        };
+        let Some(alternative) = self.alternatives.last_mut() else {
+            return;
+        };
+        if possible_attach.is_none() || !alternative.suppliers.contains(&supplier) {
+            alternative.suppliers.push(supplier);
+        }
+    }
+}
+
+/// The evidence `step` gives about `name`. `None` when the step has none: no
+/// definition resolves in a scope or file layer, or the package's metadata
+/// says nothing about the name or wasn't read.
+fn step_supplier<'db>(
+    db: &'db dyn Db,
+    name: Name<'db>,
+    step: Step<'db>,
+    consulted: &mut Vec<Package>,
+) -> Option<Supplier<'db>> {
+    let coverage = step.coverage;
+    let certain = step.certain;
+    let evidence = step_evidence(db, name, step, consulted)?;
+    let definite = match &evidence {
+        // Evidence that binds the name is definite when the step covers it.
+        SupplierEvidence::Definitions { .. } |
+        SupplierEvidence::Exported { .. } |
+        SupplierEvidence::UnknownPackage { .. } => coverage == Coverage::Definite,
+        // The report's own classification, not the walk's coverage: a pattern
+        // export or a lazy dataset of a certain step is definite evidence,
+        // though it covers the name only possibly, since a pattern export
+        // may not bind it and lazy data doesn't mask callees.
+        SupplierEvidence::PatternExport { .. } | SupplierEvidence::LazyData { .. } => certain,
+        SupplierEvidence::ConditionalExport { .. } | SupplierEvidence::Unindexed { .. } => false,
+    };
+    Some(Supplier { evidence, definite })
+}
+
+/// The report's evidence kind for `step`, with its route for a package step.
+/// A package step's route starts from the supplier's re-export chain, which
+/// is consulted ([`consult()`]) whether or not the step has evidence.
+fn step_evidence<'db>(
+    db: &'db dyn Db,
+    name: Name<'db>,
+    step: Step<'db>,
+    consulted: &mut Vec<Package>,
+) -> Option<SupplierEvidence<'db>> {
+    let Step {
+        candidates,
+        package,
+        ..
+    } = step;
+    let Some(package_step) = package else {
+        if candidates.is_empty() {
+            return None;
+        }
+        return Some(SupplierEvidence::Definitions {
+            definitions: candidates,
+            route: Vec::new(),
+        });
+    };
+    let package = match package_step.supplier {
+        PackageSupplier::Package(package) => package,
+        PackageSupplier::Missing(source) => {
+            return Some(SupplierEvidence::UnknownPackage {
+                name: source.to_string(),
+            });
+        },
+    };
+    let text = name.text(db).as_str();
+    let chain = consult(db, package, text, consulted);
+
+    if !candidates.is_empty() {
+        let route = defining_route(db, chain, &candidates);
+        return Some(SupplierEvidence::Definitions {
+            definitions: candidates,
+            route,
+        });
+    }
+
+    let evidence = match package_step.claim? {
+        ExportClaim::Explicit => match unknown_import_source(db, &chain, text) {
+            Some(name) => SupplierEvidence::UnknownPackage { name },
+            None => SupplierEvidence::Exported { route: chain },
+        },
+        ExportClaim::Listed => SupplierEvidence::Exported { route: chain },
+        ExportClaim::Imported => SupplierEvidence::Exported {
+            route: vec![package],
+        },
+        ExportClaim::Pattern => SupplierEvidence::PatternExport { package },
+        ExportClaim::Unindexed => SupplierEvidence::Unindexed { package },
+        ExportClaim::Conditional => SupplierEvidence::ConditionalExport { package },
+        ExportClaim::LazyData => SupplierEvidence::LazyData { package },
+    };
+    Some(evidence)
+}
+
+/// Read `package`'s full re-export chain for `name` and record its installed
+/// packages in `consulted`, in first-encounter order. The report records them
+/// whether or not the step resolves the name, since pending sources in any of
+/// them can change where resolution stops.
+fn consult(
+    db: &dyn Db,
+    package: Package,
+    name: &str,
+    consulted: &mut Vec<Package>,
+) -> Vec<Package> {
+    // The export visibility of `Package::resolve()` here, so that an
+    // unexported import does not extend the chain.
+    let chain = package.reexport_chain(db, name, NamespaceVisibility::Exported);
+    for member in &chain {
+        if member.is_installed(db) && !consulted.contains(member) {
+            consulted.push(*member);
+        }
+    }
+    chain
 }

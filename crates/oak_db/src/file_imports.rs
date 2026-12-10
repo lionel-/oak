@@ -84,6 +84,7 @@ pub(crate) enum LookupLayer {
 }
 
 impl LookupLayer {
+    #[cfg(test)]
     pub(crate) fn into_visible(self) -> Option<(ImportLayer, bool)> {
         match self {
             Self::Import { layer, certain } => Some((layer, certain)),
