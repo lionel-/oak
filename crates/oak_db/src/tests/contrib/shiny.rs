@@ -67,9 +67,7 @@ fn test_case_folded_collation_tie_locates_self_exactly() {
 fn test_deferred_successor_hit_still_unions_inherited_contexts() {
     // `b.R` wins in the Shiny environment. The sourcing path starts at
     // `a.R`'s own top level, whose conditional `x` contributes, then
-    // `main.R`'s assignment after `source()` wins there. The end-of-file
-    // `resolve()` doesn't start the sourcing path at `a.R`'s top level when
-    // `b.R` ends the Shiny environment first, so it lacks `a.R`'s `x`.
+    // `main.R`'s assignment after `source()` wins there.
     let mut db = TestDb::new();
     let (_, files) = script_workspace(&mut db, &[
         ("ws/app.R", "shinyApp(ui, server)\n"),
@@ -87,7 +85,7 @@ fn test_deferred_successor_hit_still_unions_inherited_contexts() {
     assert_eq!(defs[0].file(&db), b);
     assert_eq!(defs[1].file(&db), a);
     assert_eq!(defs[2].file(&db), main);
-    assert_eq!(a.resolve(&db, Name::new(&db, "x")), vec![defs[0], defs[2]]);
+    assert_eq!(a.resolve(&db, Name::new(&db, "x")), defs);
 }
 
 #[test]
@@ -130,6 +128,7 @@ fn test_deferred_successor_and_inherited_converge_and_dedupe() {
     assert_eq!(defs.len(), 2);
     assert_eq!(defs[0].file(&db), shared);
     assert_eq!(defs[1].file(&db), a);
+    assert_eq!(a.resolve(&db, Name::new(&db, "x")), defs);
 }
 
 #[test]
@@ -700,4 +699,22 @@ fn test_sourced_shiny_r_file_sees_sibling_and_sourcing_file() {
         uncertain_eager_attach: false,
         packages: Vec::new(),
     });
+}
+
+/// `app.R` sources `R/a.R`, which the app also autoloads before `R/b.R`.
+/// Both bind `x` definitely. The end-of-file read of `a.R` gets `b.R`'s `x`
+/// on the loader path, and `a.R`'s own `x` on the sourcing path, which
+/// starts at `a.R`'s exports even though `b.R` hides them on the loader path.
+#[test]
+fn test_end_of_file_sourcing_path_keeps_a_definite_own_binding_behind_a_sibling() {
+    let mut db = TestDb::new();
+    let (_, files) = script_workspace(&mut db, &[
+        ("ws/app.R", "source(\"R/a.R\")\nshinyApp(ui, server)\n"),
+        ("ws/R/a.R", "x <- 1L\n"),
+        ("ws/R/b.R", "x <- \"b\"\n"),
+    ]);
+    let (a, b) = (files[1], files[2]);
+    let a_x = a.resolve_at(&db, TextSize::from(0));
+    let b_x = b.resolve_at(&db, TextSize::from(0));
+    assert_eq!(a.resolve(&db, Name::new(&db, "x")), [b_x, a_x].concat());
 }

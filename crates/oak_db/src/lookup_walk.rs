@@ -198,22 +198,6 @@ pub(crate) trait Visit<'db> {
     fn gap(&mut self) {}
 }
 
-/// Whether a sourcing path visits this file's own top level when the own
-/// path's loader environment ended at a sibling before reaching it. This is
-/// the one difference in how the walk's entries fork.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SourcingStart {
-    /// Every sourcing path starts at this file's own top level, wherever the
-    /// own path ended, so a sourcing path keeps its own candidates when a
-    /// later loader sibling hides them on the own path. A use walks this way.
-    OwnTopLevel,
-    /// A sourcing path visits this file's own top level only when the own
-    /// path reached it, so a loader sibling that ends the own path first
-    /// hides the file's own candidates on every path. The tracked
-    /// [`File::resolve()`] walks this way.
-    OwnPathOnly,
-}
-
 /// The layer chains of the paths after the loader environment, from
 /// [`LookupWalk::chains()`].
 #[derive(Default)]
@@ -255,15 +239,6 @@ enum Entry<'db> {
     /// ([`File::loader_fallback()`]) and the sourcing contexts come from
     /// [`File::imports_by_sourcing_file()`], every layer certainly in front.
     EndOfFile { file: File, name: Name<'db> },
-}
-
-impl Entry<'_> {
-    fn sourcing_start(&self) -> SourcingStart {
-        match self {
-            Entry::Use(_) => SourcingStart::OwnTopLevel,
-            Entry::EndOfFile { .. } => SourcingStart::OwnPathOnly,
-        }
-    }
 }
 
 /// What a step is evaluated from.
@@ -377,7 +352,7 @@ impl<'db> LookupWalk<'db> {
         let own_bound = self.own_bound();
         let mut ended = Vec::new();
         let own_skipped = environment_bound && !own_first && own_top_level.is_none();
-        if own_skipped && self.entry.sourcing_start() == SourcingStart::OwnTopLevel {
+        if own_skipped {
             if let Some((step, files)) = self.skipped_own_top_level::<V>() {
                 if covers(&step) {
                     ended = files;

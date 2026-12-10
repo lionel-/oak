@@ -286,13 +286,11 @@ impl<'db> File {
     /// a definitely-bound layer ends lookup in that context. Unlike
     /// [`File::resolve_at()`], a layer without definitions never ends lookup,
     /// even when its package exports the name explicitly
-    /// ([`StopRule::Definitions`]). Also unlike [`File::resolve_at()`], a
-    /// loader sibling that definitely binds the name before this file's load
-    /// position hides this file's own exports on the sourcing alternatives
-    /// too (`SourcingStart::OwnPathOnly` in the lookup walk). Files that
-    /// source this one supply alternative contexts, whose results are
-    /// unioned: two files sourcing the same target do not mask each other,
-    /// and contexts converging on one binding (a shared sourced file, a
+    /// ([`StopRule::Definitions`]). Files that source this one supply
+    /// alternative contexts, each starting at this file's own exports even
+    /// when a loader sibling hides them in step 1. Their results are unioned:
+    /// two files sourcing the same target do not mask each other, and
+    /// contexts converging on one binding (a shared sourced file, a
     /// search-path package) dedupe.
     ///
     /// Each returned `Definition` is keyed by `(file, scope, name)`, so
