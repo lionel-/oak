@@ -27,12 +27,14 @@ use oak_scan::DbScan;
 use salsa::Setter;
 
 use crate::support::default_package;
+use crate::support::install_described_library_packages;
 use crate::support::install_library_package;
 use crate::support::install_library_package_files;
 use crate::support::install_workspace_package;
 use crate::support::install_workspace_package_files;
 use crate::support::last_unqualified_offset;
 use crate::support::lib_url;
+use crate::support::offset_of;
 use crate::support::place_in_workspace_scripts;
 use crate::support::upsert;
 
@@ -248,10 +250,14 @@ fn test_definition_in_script_has_no_target() {
     assert_eq!(target(&db, file, "g"), None);
 }
 
+/// A conditional script definition in front of `pkg`'s `f` is a possible
+/// binding, and `pkg`'s `f` ends the lookup whichever way `cond` goes, so
+/// help answers from `pkg`. Goto still lists both.
 #[test]
-fn test_script_and_package_definitions_have_no_target() {
+fn test_conditional_script_definition_in_front_of_a_package_defers_to_the_package() {
     let mut db = OakDatabase::new();
     install_library_package(&mut db, "pkg", &["f"], "f.R", "f <- function(a) NULL\n");
+    let pkg = package(&db, "pkg");
     let file = upsert(
         &mut db,
         "test.R",
@@ -259,7 +265,14 @@ fn test_script_and_package_definitions_have_no_target() {
     );
 
     assert_eq!(definition_count(&db, file, "f"), 2);
-    assert_eq!(target(&db, file, "f"), None);
+    assert_eq!(
+        target(&db, file, "f"),
+        Some(vec![DocumentingPackage::Installed(pkg)])
+    );
+    assert_eq!(
+        callee_formals(&db, file, "f"),
+        Some(vec![String::from("a")])
+    );
 }
 
 #[test]
@@ -446,8 +459,12 @@ fn test_user_code_owns_local_and_script_definitions() {
     assert_eq!(owner("callback"), BindingOwner::UserCode);
     assert_eq!(owner("helper"), BindingOwner::UserCode);
     assert_eq!(owner("adder"), BindingOwner::UserCode);
-    // A conditional script definition may shadow `pkg`'s `f()`.
-    assert_eq!(owner("f"), BindingOwner::UserCode);
+    // A conditional script definition in front of `pkg`'s `f()` is a possible
+    // binding, so help answers from `pkg`, which ends the lookup.
+    assert_eq!(
+        owner("f"),
+        BindingOwner::Packages(vec![String::from("pkg")])
+    );
     assert_eq!(
         owner("pkg::f"),
         BindingOwner::Packages(vec![String::from("pkg")])
@@ -1458,4 +1475,295 @@ fn test_shiny_conditional_sibling_in_front_of_unindexed_base() {
     assert_eq!(callee_formals(&db, a, "f"), None);
     let help = static_signature_help(&db, a, callee + TextSize::from(2)).unwrap();
     assert_eq!(help.parameters, None);
+}
+
+/// With no definite binding behind it, a conditional definition is the only
+/// candidate, and its formals are offered.
+#[test]
+fn test_sole_conditional_definition_offers_its_formals() {
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", "if (flag) f <- function(x) NULL\nf()\n");
+
+    assert_eq!(target(&db, file, "f"), None);
+    assert_eq!(
+        callee_formals(&db, file, "f"),
+        Some(vec![String::from("x")])
+    );
+}
+
+/// A conditional local definition in a function body is a possible binding
+/// in front of `pkg`'s `f`, which ends the lookup, so help answers from
+/// `pkg`.
+#[test]
+fn test_conditional_local_definition_in_front_of_a_package_defers_to_the_package() {
+    let mut db = OakDatabase::new();
+    install_library_package(&mut db, "pkg", &["f"], "f.R", "f <- function(a) NULL\n");
+    let pkg = package(&db, "pkg");
+    let file = upsert(
+        &mut db,
+        "test.R",
+        "library(pkg)\ng <- function() {\n  if (cond) f <- function(b) NULL\n  f()\n}\n",
+    );
+
+    assert_eq!(definition_count(&db, file, "f"), 2);
+    assert_eq!(
+        target(&db, file, "f"),
+        Some(vec![DocumentingPackage::Installed(pkg)])
+    );
+    assert_eq!(
+        callee_formals(&db, file, "f"),
+        Some(vec![String::from("a")])
+    );
+}
+
+/// Inside the branch that defines it, the local `f` binds the call
+/// definitely, so help answers from it. After the branch it is a possible
+/// binding in front of `pkg`'s `f`, so help answers from `pkg`.
+#[test]
+fn test_conditional_local_definition_answers_help_inside_its_branch() {
+    let mut db = OakDatabase::new();
+    install_library_package(
+        &mut db,
+        "pkg",
+        &["f"],
+        "f.R",
+        "f <- function(package_arg) NULL\n",
+    );
+    let pkg = package(&db, "pkg");
+    let file = upsert(
+        &mut db,
+        "test.R",
+        "library(pkg)\ng <- function() {\n  if (cond) {\n    f <- function(local_arg) NULL\n    f()\n  }\n  f()\n}\n",
+    );
+    let inside = offset_of(&db, file, "    f()") + TextSize::from(4);
+    let outside = offset_of(&db, file, "  f()\n}") + TextSize::from(2);
+
+    assert_eq!(
+        help_at(&db, file, inside),
+        (None, Some(vec![String::from("local_arg")]))
+    );
+    assert_eq!(
+        help_at(&db, file, outside),
+        (
+            Some(vec![DocumentingPackage::Installed(pkg)]),
+            Some(vec![String::from("package_arg")])
+        )
+    );
+}
+
+/// A conditional definition in the inner function is a possible binding in
+/// front of the outer function's definite one, so help answers from the
+/// outer definition.
+#[test]
+fn test_conditional_inner_definition_in_front_of_a_definite_outer_one_defers_to_it() {
+    let mut db = OakDatabase::new();
+    let file = upsert(
+        &mut db,
+        "test.R",
+        "g <- function() {\n  f <- function(outer) NULL\n  h <- function() {\n    if (cond) f <- function(inner) NULL\n    f()\n  }\n}\n",
+    );
+
+    assert_eq!(definition_count(&db, file, "f"), 2);
+    assert_eq!(target(&db, file, "f"), None);
+    assert_eq!(
+        callee_formals(&db, file, "f"),
+        Some(vec![String::from("outer")])
+    );
+}
+
+/// The documentation target and formals for the callee named at `offset`,
+/// with the static signature help's parameters checked against the formals.
+fn help_at(
+    db: &OakDatabase,
+    file: File,
+    offset: TextSize,
+) -> (Option<Vec<DocumentingPackage>>, Option<Vec<String>>) {
+    let range = TextRange::at(offset, TextSize::from(1));
+    let help = callee_help(db, file, range);
+    let target = documentation_target(db, file, range)
+        .page_target()
+        .cloned()
+        .map(|target| target.packages().to_vec());
+    let formals = help.callee.description.map(|description| {
+        description
+            .formals
+            .into_iter()
+            .map(|formal| formal.name)
+            .collect::<Vec<_>>()
+    });
+    let parameters = static_signature_help(db, file, offset + TextSize::from(2))
+        .and_then(|help| help.parameters)
+        .map(|parameters| {
+            parameters
+                .into_iter()
+                .map(|parameter| parameter.name)
+                .collect::<Vec<_>>()
+        });
+    assert_eq!(parameters, formals);
+    (target, formals)
+}
+
+/// A package file's conditional `f` is a possible binding in front of the
+/// `importFrom()` of `other`'s `f`, which ends the lookup.
+#[test]
+fn test_conditional_package_sibling_in_front_of_an_import_defers_to_the_import() {
+    let mut db = OakDatabase::new();
+    install_library_package(&mut db, "other", &["f"], "f.R", "f <- function(x) NULL\n");
+    let other = package(&db, "other");
+    let files = install_workspace_package_files(&mut db, "pkg", &[], &[
+        ("a.R", "if (cond) f <- function(own) NULL\n"),
+        ("b.R", "g <- function() f()\n"),
+    ]);
+    set_package_namespace(&mut db, "pkg", "importFrom(other, f)\n");
+
+    assert_eq!(definition_count(&db, files[1], "f"), 2);
+    assert_eq!(
+        target(&db, files[1], "f"),
+        Some(vec![DocumentingPackage::Installed(other)])
+    );
+    assert_eq!(
+        callee_formals(&db, files[1], "f"),
+        Some(vec![String::from("x")])
+    );
+}
+
+/// The function body possibly binds `f` to `a.R`'s definition, and the top
+/// level definitely binds it to `a.R`'s or `b.R`'s. Help answers from the top
+/// level, whose two definitions disagree, so it offers no formals even though
+/// the body already listed `a.R`'s.
+#[test]
+fn test_definite_binding_keeps_a_definition_an_earlier_possible_binding_lists() {
+    let mut db = OakDatabase::new();
+    let a = upsert(&mut db, "a.R", "f <- function(a) NULL\n");
+    let b = upsert(&mut db, "b.R", "f <- function(b) NULL\n");
+    let main = upsert(
+        &mut db,
+        "main.R",
+        "if (flag) source(\"a.R\") else source(\"b.R\")\ng <- function() {\n  if (cond) source(\"a.R\", local = TRUE)\n  f()\n}\n",
+    );
+    place_in_workspace_scripts(&mut db, vec![a, b, main]);
+
+    assert_eq!(definition_count(&db, main, "f"), 2);
+    assert_eq!(target(&db, main, "f"), None);
+    assert_eq!(callee_formals(&db, main, "f"), None);
+}
+
+/// An attach that may not run in front of an attached package's `foo` still
+/// withholds help. The unconditional reading would document `base2`, but the
+/// report's possible package steps also cover attaches that certainly run at
+/// an uncertain position (see the re-attach tests below), so help can't drop
+/// them.
+///
+/// Both packages declare their `Depends`, so the walk places `base2`
+/// definitely behind the possible `pkg` rather than behind a gap.
+#[test]
+fn test_possible_attach_in_front_of_a_definite_attach_withholds_help() {
+    let mut db = OakDatabase::new();
+    let dir = tempfile::tempdir().unwrap();
+    install_described_library_packages(&mut db, dir.path(), &[
+        ("pkg", "", "foo <- function(x) NULL\n"),
+        ("base2", "", "foo <- function(y) NULL\n"),
+    ]);
+    let file = upsert(
+        &mut db,
+        "test.R",
+        "library(base2)\nif (flag) library(pkg)\nfoo()\n",
+    );
+
+    assert_eq!(attach_fallback(&db, file, "foo"), vec!["base2"]);
+    assert_eq!(target(&db, file, "foo"), None);
+    assert_eq!(callee_formals(&db, file, "foo"), None);
+}
+
+/// The packages that definitely supply `callee` in its supplier report,
+/// asserting that a possible attach makes the report uncertain. Help is
+/// withheld although one of these ends the lookup.
+fn attach_fallback(db: &OakDatabase, file: File, callee: &str) -> Vec<String> {
+    let offset = last_unqualified_offset(db, file, &format!("{callee}("));
+    let report = file.suppliers_at(db, offset).unwrap();
+    assert!(report.uncertain_eager_attach);
+    report
+        .prefix
+        .iter()
+        .chain(
+            report
+                .alternatives
+                .iter()
+                .flat_map(|alternative| &alternative.suppliers),
+        )
+        .filter(|supplier| supplier.definite)
+        .filter_map(|supplier| match &supplier.evidence {
+            SupplierEvidence::Definitions { route, .. } | SupplierEvidence::Exported { route } => {
+                route.first().map(|package| package.name(db).clone())
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// One mask always attaches after `shiny`: `library()` of an attached package
+/// does nothing, so the trailing `library()` of the mask the branch attached
+/// leaves it in place, and the other mask attaches in front of `shiny`.
+/// Answering `shiny`, the first definite package in the report, would be
+/// wrong on every execution: the report marks both trailing attaches
+/// possible because their positions are uncertain, not because they may not
+/// run.
+#[test]
+fn test_reattach_after_a_branch_attach_withholds_help() {
+    let mut db = OakDatabase::new();
+    let dir = tempfile::tempdir().unwrap();
+    install_described_library_packages(&mut db, dir.path(), &[
+        ("maskA", "", "foo <- function(a) NULL\n"),
+        ("maskB", "", "foo <- function(b) NULL\n"),
+        ("shiny", "", "foo <- function(s) NULL\n"),
+    ]);
+    let file = upsert(
+        &mut db,
+        "test.R",
+        "if (flag) library(maskA) else library(maskB)\nlibrary(shiny)\nlibrary(maskA)\nlibrary(maskB)\nfoo()\n",
+    );
+
+    assert_eq!(attach_fallback(&db, file, "foo"), vec!["shiny"]);
+    assert_eq!(target(&db, file, "foo"), None);
+    assert_eq!(callee_formals(&db, file, "foo"), None);
+}
+
+/// `wrapper` attaches `p` through `Depends` when the branch runs, which
+/// makes the trailing `library(p)` a no-op and leaves `q` in front.
+/// Otherwise `p` attaches last and is in front. Answering `q` from the
+/// report would be wrong whenever the branch doesn't run.
+#[test]
+fn test_reattach_of_a_depends_after_a_branch_attach_withholds_help() {
+    let mut db = OakDatabase::new();
+    let dir = tempfile::tempdir().unwrap();
+    install_described_library_packages(&mut db, dir.path(), &[
+        ("p", "", "foo <- function(p) NULL\n"),
+        ("q", "", "foo <- function(q) NULL\n"),
+        ("wrapper", "p", ""),
+    ]);
+    let file = upsert(
+        &mut db,
+        "test.R",
+        "if (flag) library(wrapper)\nlibrary(q)\nlibrary(p)\nfoo()\n",
+    );
+
+    assert_eq!(attach_fallback(&db, file, "foo"), vec!["q"]);
+    assert_eq!(target(&db, file, "foo"), None);
+    assert_eq!(callee_formals(&db, file, "foo"), None);
+}
+
+/// Both script definitions reach the call from one scope. The report doesn't
+/// say which one is conditional, so formals need the two to agree.
+#[test]
+fn test_unconditional_and_conditional_definitions_in_one_scope_need_agreeing_formals() {
+    let mut db = OakDatabase::new();
+    let file = upsert(
+        &mut db,
+        "test.R",
+        "f <- function(y) NULL\nif (cond) f <- function(x) NULL\nf()\n",
+    );
+
+    assert_eq!(definition_count(&db, file, "f"), 2);
+    assert_eq!(target(&db, file, "f"), None);
+    assert_eq!(callee_formals(&db, file, "f"), None);
 }

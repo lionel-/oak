@@ -4,7 +4,7 @@ use oak_db::Definition;
 use oak_db::File;
 use oak_db::Identifier;
 use oak_db::Package;
-use oak_db::SupplierAlternative;
+use oak_db::Supplier;
 use oak_db::SupplierEvidence;
 use oak_db::SupplierReport;
 
@@ -97,23 +97,24 @@ pub(crate) fn resolve_name<'db>(
 /// Decide documentation candidates and definitions for formals from a bare
 /// name's supplier report.
 ///
-/// Candidates include the shared prefix definitions and the evidence from
-/// each alternative. An entry before the stopping entry is still a candidate
-/// because it may bind the name. An alternative with no candidates is neutral,
-/// so a helper can use a package attached by its sourcing file even when its
-/// own context finds nothing.
+/// Each path, the prefix followed by one alternative (or the prefix alone
+/// when there is none), gives its candidates through [`path_candidates()`]:
+/// the binding that definitely ends the path, without the possible bindings
+/// in front of it. A path with no candidates is neutral, so a helper can use
+/// a package attached by its sourcing file even when its own context finds
+/// nothing.
 ///
 /// - Lazy data is ignored because R skips non-functions in callee lookup.
 /// - A candidate definition in the prefix or a file layer that is local to a
 ///   function or outside package namespace files sets `non_package_binding`,
 ///   even when no documentation target or formals can be resolved.
 /// - `base` without sources ([`SupplierEvidence::Unindexed`]) is retained
-///   only when no other candidate exists in the prefix or any alternative.
-///   Its generated stubs do not establish its other exports. For formals,
-///   it is neutral only in an alternative where it is the sole candidate.
-///   When an alternative's other candidates may not bind the name (a
-///   conditional binding, or an attach from a parent with an unknown call position),
-///   that alternative can fall through to `base`, so formals are withheld.
+///   only when no other candidate exists on any path. Its generated stubs do
+///   not establish its other exports. For formals, it is neutral only on a
+///   path where it is the sole candidate. When a path's other candidates may
+///   not bind the name (a conditional binding with no definite binding
+///   behind it, or an attach from a parent with an unknown call position),
+///   that path can fall through to `base`, so formals are withheld.
 /// - A pattern export or unknown package withholds both documentation and
 ///   formals because its bindings cannot be checked.
 /// - Documentation requires all candidates to identify the same supplying
@@ -129,7 +130,18 @@ fn bare_resolution<'db>(db: &'db dyn Db, report: SupplierReport<'db>) -> NameRes
         packages,
         uncertain_eager_attach,
     } = report;
-    let non_package_binding = has_non_package_definition(db, &prefix, &alternatives);
+
+    let paths: Vec<Vec<&SupplierEvidence>> = match alternatives.is_empty() {
+        true => vec![path_candidates(prefix.iter())],
+        false => alternatives
+            .iter()
+            .map(|alternative| path_candidates(prefix.iter().chain(&alternative.suppliers)))
+            .collect(),
+    };
+    let non_package_binding = paths
+        .iter()
+        .flatten()
+        .any(|evidence| has_non_package_definition(db, evidence));
     if uncertain_eager_attach {
         // A navigable package definition is not necessarily the callee on
         // the path where the optional attach did not run.
@@ -142,20 +154,13 @@ fn bare_resolution<'db>(db: &'db dyn Db, report: SupplierReport<'db>) -> NameRes
         };
     }
 
-    let prefix = (!prefix.is_empty()).then(|| SupplierEvidence::Definitions {
-        definitions: prefix,
-        route: Vec::new(),
-    });
     let is_unindexed =
         |evidence: &&SupplierEvidence| matches!(evidence, SupplierEvidence::Unindexed { .. });
-    let mut candidates: Vec<&SupplierEvidence> = prefix.iter().collect();
+    let mut candidates: Vec<&SupplierEvidence> = Vec::new();
     let mut reaches_base_past_others = false;
-    for alternative in &alternatives {
-        let start = candidates.len();
-        candidates.extend(alternative_candidates(alternative));
-        let added = &candidates[start..];
-        reaches_base_past_others |=
-            added.iter().any(is_unindexed) && !added.iter().all(is_unindexed);
+    for path in paths {
+        reaches_base_past_others |= path.iter().any(is_unindexed) && !path.iter().all(is_unindexed);
+        candidates.extend(path);
     }
     // Applying the `base` fallback per alternative would make a helper's
     // own context contradict a package attached by its sourcing file.
@@ -181,7 +186,7 @@ fn bare_resolution<'db>(db: &'db dyn Db, report: SupplierReport<'db>) -> NameRes
         };
     }
 
-    // An alternative whose other candidates don't stop its walk before
+    // A path whose other candidates don't stop its walk before
     // `base` can call `base`'s function, whose formals are unknown. Formals
     // need every candidate's definitions, so they are withheld.
     let definitions = match reaches_base_past_others {
@@ -197,51 +202,69 @@ fn bare_resolution<'db>(db: &'db dyn Db, report: SupplierReport<'db>) -> NameRes
     }
 }
 
+/// The help candidates of one path, from its suppliers in lookup order.
+///
+/// A possible binding is a known candidate that may not be in effect at the
+/// use: a definition or export that doesn't bind the name on every path, or
+/// isn't certainly in front of the use. When a definite binding ends the
+/// path, the possible bindings in front of it are dropped, so help answers
+/// from the binding that holds whichever way the conditions go. Inside the
+/// branch that makes a conditional binding, flow already binds the use
+/// definitely, so no rule is needed there. Without a definite binding, the
+/// possible ones stay candidates.
+///
+/// An unknown is different: Oak can't tell what is there. Unindexed `base`,
+/// a pattern export without sources and an `importFrom()` of an unknown
+/// package are kept in front of a definite binding, since they may hold the
+/// callee, and [`bare_resolution()`] withholds help for them.
+///
+/// Lazy data and a conditional export without definitions are skipped: R's
+/// callee lookup skips non-functions, and the conditional export has nothing
+/// to offer.
+fn path_candidates<'a, 'db>(
+    suppliers: impl Iterator<Item = &'a Supplier<'db>>,
+) -> Vec<&'a SupplierEvidence<'db>> {
+    let suppliers: Vec<&Supplier> = suppliers
+        .filter(|supplier| {
+            !matches!(
+                supplier.evidence,
+                SupplierEvidence::LazyData { .. } | SupplierEvidence::ConditionalExport { .. }
+            )
+        })
+        .collect();
+    let binds = |supplier: &Supplier| {
+        matches!(
+            supplier.evidence,
+            SupplierEvidence::Definitions { .. } | SupplierEvidence::Exported { .. }
+        )
+    };
+    let end = suppliers
+        .iter()
+        .position(|supplier| supplier.definite && binds(supplier));
+    suppliers
+        .iter()
+        .enumerate()
+        .filter(|(position, supplier)| match end {
+            Some(end) => *position == end || (*position < end && !binds(supplier)),
+            None => true,
+        })
+        .map(|(_, supplier)| &supplier.evidence)
+        .collect()
+}
+
 /// Only the prefix and file layers (definitions with an empty route) can hold
 /// a non-package binding. Definitions reached through a package's exports
 /// belong to that package even when they live outside its namespace files,
 /// as when a package file sources `inst/h.R`, so they are classified by
 /// their supplier, as in [`documenting_packages()`]. Otherwise `f` after
 /// `library(pkg)` would disagree with `pkg::f`.
-fn has_non_package_definition(
-    db: &dyn Db,
-    prefix: &[Definition],
-    alternatives: &[SupplierAlternative],
-) -> bool {
-    let alternative_definitions = alternatives
-        .iter()
-        .flat_map(|alternative| &alternative.suppliers)
-        .filter_map(|supplier| match &supplier.evidence {
-            SupplierEvidence::Definitions { definitions, route } if route.is_empty() => {
-                Some(definitions)
-            },
-            _ => None,
-        })
-        .flatten();
-    prefix
-        .iter()
-        .chain(alternative_definitions)
-        .any(|definition| namespace_definition_package(db, *definition).is_none())
-}
-
-/// Ignore lazy data and conditional exports in a callee lookup. A conditional
-/// export has neither a definition nor a definite documentation package.
-/// The report already stops each alternative at the first layer that covers
-/// the name definitely ([`SupplierAlternative::suppliers`]), and `base`
-/// fallback evidence is handled across alternatives by [`bare_resolution()`].
-fn alternative_candidates<'a, 'db>(
-    alternative: &'a SupplierAlternative<'db>,
-) -> impl Iterator<Item = &'a SupplierEvidence<'db>> {
-    alternative
-        .suppliers
-        .iter()
-        .map(|supplier| &supplier.evidence)
-        .filter(|evidence| {
-            !matches!(
-                evidence,
-                SupplierEvidence::LazyData { .. } | SupplierEvidence::ConditionalExport { .. }
-            )
-        })
+fn has_non_package_definition(db: &dyn Db, evidence: &SupplierEvidence) -> bool {
+    match evidence {
+        SupplierEvidence::Definitions { definitions, route } if route.is_empty() => definitions
+            .iter()
+            .any(|definition| namespace_definition_package(db, *definition).is_none()),
+        _ => false,
+    }
 }
 
 /// Require one supplying package across all candidates. When several

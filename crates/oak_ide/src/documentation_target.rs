@@ -221,7 +221,10 @@ impl DocumentingPackage {
 /// namespace access, as with `obj$f` or `-f`, or when the expression names
 /// a package the file's environment doesn't know. The owner is then
 /// [`BindingOwner::Unknown`]. For a bare name, the target is also `None`
-/// under any of these conditions, with the owner given for each.
+/// under any of these conditions, with the owner given for each. They
+/// concern the help candidates: a known binding that may not be in effect,
+/// such as a conditional definition, is passed over when a definite binding
+/// is behind it on the same lookup path.
 ///
 /// - A definition is local to a function, including a parameter. It wins
 ///   over same-named package functions, and its documentation, if any, isn't

@@ -1,5 +1,7 @@
 //! Shared test helpers for the oak_ide integration suite.
 
+use std::path::Path;
+
 use aether_path::FilePath;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
@@ -160,6 +162,46 @@ pub fn install_library_package(
         file_name, contents,
     )]);
     files[0]
+}
+
+/// Install library packages as `install_library_package()` does, each with a
+/// `DESCRIPTION` in `dir` that declares `depends`. A package with `contents`
+/// exports `foo` from `R/foo.R`; one with empty `contents` exports nothing.
+/// The other helpers leave
+/// `DESCRIPTION` unreadable, so an attach of their packages has an unknown
+/// `Depends` closure and an eager attach lookup reaches a gap in front of
+/// it. Returns each package's file in input order.
+pub fn install_described_library_packages(
+    db: &mut OakDatabase,
+    dir: &Path,
+    packages: &[(&str, &str, &str)],
+) -> Vec<File> {
+    packages
+        .iter()
+        .map(|&(name, depends, contents)| {
+            let exports: &[&str] = if contents.is_empty() { &[] } else { &["foo"] };
+            let file = install_library_package(db, name, exports, "foo.R", contents);
+            let Some(package) = file.package(db) else {
+                panic!("`{name}` has no package");
+            };
+            let package_dir = dir.join(name);
+            let description = package_dir.join("DESCRIPTION");
+            let mut text = format!("Package: {name}\nVersion: 1.0\n");
+            if !depends.is_empty() {
+                text.push_str(&format!("Depends: {depends}\n"));
+            }
+            if let Err(err) = std::fs::create_dir_all(&package_dir)
+                .and_then(|()| std::fs::write(&description, text))
+            {
+                panic!("Can't write `{}`: {err:?}", description.display());
+            }
+            let Some(path) = FilePath::from_path_buf(description) else {
+                panic!("`DESCRIPTION` path is not a file path");
+            };
+            package.set_description_path(db).to(path);
+            file
+        })
+        .collect()
 }
 
 /// Install a library package with `files` under `R/`. Returns files in input

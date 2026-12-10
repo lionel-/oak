@@ -32,14 +32,21 @@ use crate::Package;
 /// What can supply a bare name at a position, from [`File::suppliers_at()`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupplierReport<'db> {
-    /// Definitions every alternative searches first, in lookup order.
-    /// Function-local bindings and parameters come first, then this file's
-    /// own top level when it comes first in the loader environments. The
-    /// rest of the loader environments follows, in their lookup order with
-    /// this file at its load position, when no sourcing alternative is
-    /// walked: no file sources this one, or this file's own top level,
-    /// reached after a loader sibling, binds the name on every path.
-    pub prefix: Vec<Definition<'db>>,
+    /// Evidence every alternative searches first, in lookup order, one
+    /// [`SupplierEvidence::Definitions`] with an empty route per scope or
+    /// layer that has definitions. Function-local bindings and parameters
+    /// come first, then this file's own top level when it comes first in the
+    /// loader environments. The rest of the loader environments follows, in
+    /// their lookup order with this file at its load position, when no
+    /// sourcing alternative is walked: no file sources this one, or this
+    /// file's own top level, reached after a loader sibling, binds the name
+    /// on every path.
+    ///
+    /// Only the last entry can be definite, and when it is, it ends every
+    /// path and no alternative follows. Each entry lists every definition its
+    /// step reaches, even one an earlier entry lists, so the definite entry
+    /// alone shows whether its definitions agree.
+    pub prefix: Vec<Supplier<'db>>,
     /// The file's own context, then one alternative per sourcing context.
     /// The contexts match those walked by [`File::resolve_at()`].
     ///
@@ -84,9 +91,11 @@ impl SupplierReport<'_> {
     }
 
     /// The package that supplies the bare name according to effect
-    /// resolution's rule, which registry lookups by package name use. Unlike
-    /// help candidates, this skips evidence that may not bind the name instead
-    /// of declining.
+    /// resolution's rule, which registry lookups by package name use. Like
+    /// help, this passes over a package's possible bindings; unlike help, it
+    /// also skips pattern exports and other evidence it can't check instead
+    /// of declining, and any definition in user code gives `None`, possible
+    /// or not.
     ///
     /// - An unresolved local eager attach that could change the answer gives `None`.
     /// - A definition in the prefix or in a file layer, or a binding the
@@ -369,8 +378,18 @@ impl<'db> File {
         let use_lookup = match self.cursor_lookup(db, offset)? {
             CursorLookup::Use(use_lookup) => use_lookup,
             CursorLookup::DefinitionSite(definition) => {
+                let prefix = definition
+                    .map(|definition| Supplier {
+                        evidence: SupplierEvidence::Definitions {
+                            definitions: vec![definition],
+                            route: Vec::new(),
+                        },
+                        definite: true,
+                    })
+                    .into_iter()
+                    .collect();
                 return Some(SupplierReport {
-                    prefix: definition.into_iter().collect(),
+                    prefix,
                     alternatives: Vec::new(),
                     uncertain_eager_attach: false,
                     packages: Vec::new(),
@@ -381,14 +400,14 @@ impl<'db> File {
         let mut projection = SupplierProjection {
             db,
             name: use_lookup.name(),
-            prefix: Lookup::default(),
+            prefix: Vec::new(),
             alternatives: Vec::new(),
             uncertain_eager_attach: false,
             consulted: Vec::new(),
         };
         LookupWalk::at_use(use_lookup, StopRule::Coverage).run(&mut projection);
         Some(SupplierReport {
-            prefix: projection.prefix.definitions,
+            prefix: projection.prefix,
             alternatives: projection.alternatives,
             uncertain_eager_attach: projection.uncertain_eager_attach,
             packages: projection.consulted,
@@ -628,14 +647,15 @@ impl<'db> Lookup<'db> {
     }
 }
 
-/// The supplier report's projection of a use's [`LookupWalk`]. The steps
-/// shared by every path give the prefix's definitions, as goto collects them.
+/// The supplier report's projection of a use's [`LookupWalk`]. Each step
+/// shared by every path that has definitions gives one prefix entry, with all
+/// of its definitions.
 /// Each path gives one alternative, which stays empty when no step on it has
 /// evidence. A walk that ends in the shared steps gives no alternative.
 struct SupplierProjection<'db> {
     db: &'db dyn Db,
     name: Name<'db>,
-    prefix: Lookup<'db>,
+    prefix: Vec<Supplier<'db>>,
     alternatives: Vec<SupplierAlternative<'db>>,
     uncertain_eager_attach: bool,
     /// The installed packages ([`Package::is_installed()`]) on the re-export
@@ -648,7 +668,7 @@ impl<'db> Visit<'db> for SupplierProjection<'db> {
 
     fn step(&mut self, step: Step<'db>) {
         match step.segment {
-            Segment::Lexical | Segment::Environment => self.prefix.add(step),
+            Segment::Lexical | Segment::Environment => self.add_prefix(step),
             Segment::Alternative => self.add_supplier(step),
         }
     }
@@ -668,6 +688,23 @@ impl<'db> Visit<'db> for SupplierProjection<'db> {
 }
 
 impl<'db> SupplierProjection<'db> {
+    /// Add a shared step's definitions as one prefix entry. Each entry keeps
+    /// every definition its step reaches, including ones an earlier entry
+    /// lists: help answers from the definite entry alone, so removing a
+    /// definition there would hide a disagreement between its definitions.
+    fn add_prefix(&mut self, step: Step<'db>) {
+        if step.candidates.is_empty() {
+            return;
+        }
+        self.prefix.push(Supplier {
+            evidence: SupplierEvidence::Definitions {
+                definitions: step.candidates,
+                route: Vec::new(),
+            },
+            definite: step.coverage == Coverage::Definite,
+        });
+    }
+
     /// Add the evidence of a step of the current alternative. A possible
     /// attach adds its evidence like any step, without repeating evidence the
     /// alternative already lists, and makes the attach uncertain when its

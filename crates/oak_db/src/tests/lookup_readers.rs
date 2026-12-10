@@ -25,6 +25,7 @@ use crate::Package;
 use crate::PackageFiles;
 use crate::Supplier;
 use crate::SupplierEvidence;
+use crate::SupplierReport;
 
 /// A library package: name, `NAMESPACE` text, source of its single `R/` file
 /// (`None` for a package without fetched sources) and `Depends` field.
@@ -54,7 +55,7 @@ fn readers(db: &TestDb, file: File, offset: TextSize) -> Readers {
     let report = file.suppliers_at(db, offset).unwrap();
     Readers {
         goto: positions(db, &file.resolve_at(db, offset)),
-        prefix: positions(db, &report.prefix),
+        prefix: prefix_positions(db, &report),
         alternatives: report
             .alternatives
             .iter()
@@ -74,6 +75,37 @@ fn readers(db: &TestDb, file: File, offset: TextSize) -> Readers {
             .collect(),
         supplying_package: report.supplying_package(db).map(String::from),
     }
+}
+
+/// The prefix's definitions as [`positions()`], after checking its shape:
+/// definitions only, and only the last entry definite, in which case no
+/// alternative follows.
+fn prefix_positions(db: &TestDb, report: &SupplierReport) -> Vec<String> {
+    let definite: Vec<bool> = report
+        .prefix
+        .iter()
+        .map(|supplier| supplier.definite)
+        .collect();
+    if let Some((last, front)) = definite.split_last() {
+        assert!(!front.contains(&true));
+        assert!(!*last || report.alternatives.is_empty());
+    }
+    let mut definitions = Vec::new();
+    for supplier in &report.prefix {
+        let SupplierEvidence::Definitions {
+            definitions: step,
+            route,
+        } = &supplier.evidence
+        else {
+            panic!(
+                "prefix evidence other than definitions: {:?}",
+                supplier.evidence
+            );
+        };
+        assert!(route.is_empty());
+        definitions.extend(step.iter().copied());
+    }
+    positions(db, &definitions)
 }
 
 fn file_name(db: &TestDb, file: File) -> String {
