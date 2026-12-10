@@ -766,6 +766,297 @@ fn test_merged_grandparent_goto_and_report_are_pinned() {
     );
 }
 
+// --- Definitions lifted from the files that source a parent ---
+
+/// Installs `pkga`, which exports and defines `f`.
+fn install_pkga(db: &mut TestDb) -> Package {
+    install_library(db, &[("pkga", "export(f)\n", Some("f <- function() 1\n"))])[0]
+}
+
+/// The suppliers on `leaf`'s path through `parent`, at the first `f` in
+/// `leaf_text`.
+fn path_through(db: &TestDb, leaf: File, leaf_text: &str, parent: File) -> Vec<String> {
+    let offset = TextSize::from(leaf_text.find('f').unwrap() as u32);
+    let report = leaf.suppliers_at(db, offset).unwrap();
+    sourcing_alternative(db, &report, parent)
+}
+
+#[test]
+fn test_two_grandparents_definitions_are_possible() {
+    // `mid.R` runs under `a.R` or under `b.R`, so each grandparent's `f`
+    // binds only on its own runs: both are possible and both reach goto.
+    //
+    // Over-approximation: the path continues to `pkga`, whose `f` no run
+    // reaches, since both grandparents define `f` before sourcing `mid.R`.
+    let mut db = TestDb::new();
+    install_pkga(&mut db);
+    let (_, files) = workspace_scripts(&mut db, &[
+        (
+            "w/a.R",
+            "library(pkga)\nf <- function() 2\nsource(\"mid.R\")\n",
+        ),
+        (
+            "w/b.R",
+            "library(pkga)\nf <- function() 3\nsource(\"mid.R\")\n",
+        ),
+        ("w/mid.R", "source(\"leaf.R\")\n"),
+        ("w/leaf.R", "f()\n"),
+    ]);
+    let (mid, leaf) = (files[2], files[3]);
+
+    assert_eq!(path_through(&db, leaf, "f()\n", mid), vec![
+        "definitions a.R?",
+        "definitions b.R?",
+        "definitions pkga",
+    ]);
+    assert_eq!(leaf.resolve_at(&db, TextSize::from(0)).len(), 3);
+    let report = leaf.suppliers_at(&db, TextSize::from(0)).unwrap();
+    assert_eq!(report.supplying_package(&db), None);
+
+    // Known limit: the end-of-file reader (`imports_by_sourcing_file()`)
+    // carries no certainty, so `File::resolve()` still stops at the first
+    // grandparent's definition.
+    assert_eq!(leaf.resolve(&db, Name::new(&db, "f")).len(), 1);
+}
+
+#[test]
+fn test_two_grandparents_definitions_without_a_package() {
+    let mut db = TestDb::new();
+    let (_, files) = workspace_scripts(&mut db, &[
+        ("w/a.R", "f <- function() 2\nsource(\"mid.R\")\n"),
+        ("w/b.R", "f <- function() 3\nsource(\"mid.R\")\n"),
+        ("w/mid.R", "source(\"leaf.R\")\n"),
+        ("w/leaf.R", "f()\n"),
+    ]);
+    let (mid, leaf) = (files[2], files[3]);
+
+    assert_eq!(path_through(&db, leaf, "f()\n", mid), vec![
+        "definitions a.R?",
+        "definitions b.R?",
+    ]);
+    assert_eq!(leaf.resolve_at(&db, TextSize::from(0)).len(), 2);
+}
+
+#[test]
+fn test_two_grandparents_definitions_are_possible_in_a_function_body() {
+    // The deferred view lifts the grandparents' end-of-file layers, which are
+    // certain for each of them but not for `mid.R`.
+    let mut db = TestDb::new();
+    install_pkga(&mut db);
+    let leaf_text = "g <- function() f()\n";
+    let (_, files) = workspace_scripts(&mut db, &[
+        (
+            "w/a.R",
+            "library(pkga)\nf <- function() 2\nsource(\"mid.R\")\n",
+        ),
+        (
+            "w/b.R",
+            "library(pkga)\nf <- function() 3\nsource(\"mid.R\")\n",
+        ),
+        ("w/mid.R", "source(\"leaf.R\")\n"),
+        ("w/leaf.R", leaf_text),
+    ]);
+    let (mid, leaf) = (files[2], files[3]);
+
+    let offset = TextSize::from(leaf_text.find("f()").unwrap() as u32);
+    let report = leaf.suppliers_at(&db, offset).unwrap();
+    assert_eq!(sourcing_alternative(&db, &report, mid), vec![
+        "definitions a.R?",
+        "definitions b.R?",
+        "definitions pkga",
+    ]);
+}
+
+#[test]
+fn test_one_of_two_grandparents_defines_the_name() {
+    // On `b.R`'s runs `f` is `pkga`'s, so `a.R`'s `f` is possible and the
+    // path continues to `pkga`.
+    let mut db = TestDb::new();
+    install_pkga(&mut db);
+    let (_, files) = workspace_scripts(&mut db, &[
+        (
+            "w/a.R",
+            "library(pkga)\nf <- function() 2\nsource(\"mid.R\")\n",
+        ),
+        ("w/b.R", "library(pkga)\nsource(\"mid.R\")\n"),
+        ("w/mid.R", "source(\"leaf.R\")\n"),
+        ("w/leaf.R", "f()\n"),
+    ]);
+    let (mid, leaf) = (files[2], files[3]);
+
+    assert_eq!(path_through(&db, leaf, "f()\n", mid), vec![
+        "definitions a.R?",
+        "definitions pkga",
+    ]);
+    assert_eq!(leaf.resolve_at(&db, TextSize::from(0)).len(), 2);
+}
+
+#[test]
+fn test_lazily_sourcing_grandparent_definitions_stay_possible() {
+    // `a.R` sources `mid.R` from a function body, which may run before `f`
+    // is defined. From `mid.R` the path through `a.R` is `[a.R?, pkga?]`;
+    // lifted into `leaf.R`, `a.R`'s definitions stay possible. Its attaches
+    // are lifted as certain, so `pkga` ends the path.
+    let mut db = TestDb::new();
+    install_pkga(&mut db);
+    let mid_text = "source(\"leaf.R\")\nf()\n";
+    let (_, files) = workspace_scripts(&mut db, &[
+        (
+            "w/a.R",
+            "library(pkga)\ng <- function() source(\"mid.R\")\nf <- function() 2\n",
+        ),
+        ("w/mid.R", mid_text),
+        ("w/leaf.R", "f()\n"),
+    ]);
+    let (a, mid, leaf) = (files[0], files[1], files[2]);
+
+    let offset = TextSize::from(mid_text.find("f()").unwrap() as u32);
+    let report = mid.suppliers_at(&db, offset).unwrap();
+    assert_eq!(sourcing_alternative(&db, &report, a), vec![
+        "definitions a.R?",
+        "definitions pkga?",
+    ]);
+    assert_eq!(path_through(&db, leaf, "f()\n", mid), vec![
+        "definitions a.R?",
+        "definitions pkga",
+    ]);
+    assert_eq!(leaf.resolve_at(&db, TextSize::from(0)).len(), 2);
+    let report = leaf.suppliers_at(&db, TextSize::from(0)).unwrap();
+    assert_eq!(report.supplying_package(&db), None);
+}
+
+#[test]
+fn test_possible_grandparent_definitions_stay_possible_when_lifted_again() {
+    let mut db = TestDb::new();
+    let (_, files) = workspace_scripts(&mut db, &[
+        (
+            "w/a.R",
+            "g <- function() source(\"mid.R\")\nf <- function() 2\n",
+        ),
+        ("w/mid.R", "source(\"mid2.R\")\n"),
+        ("w/mid2.R", "source(\"leaf.R\")\n"),
+        ("w/leaf.R", "f()\n"),
+    ]);
+    let (mid2, leaf) = (files[2], files[3]);
+
+    assert_eq!(path_through(&db, leaf, "f()\n", mid2), vec![
+        "definitions a.R?"
+    ]);
+}
+
+#[test]
+fn test_fan_in_two_levels_up_keeps_definitions_possible() {
+    // `mid.R` has one sourcing context, `g.R`, whose own entry already marks
+    // `a.R`'s and `b.R`'s definitions possible. They stay possible when
+    // lifted into `leaf.R`.
+    let mut db = TestDb::new();
+    let (_, files) = workspace_scripts(&mut db, &[
+        ("w/a.R", "f <- function() 2\nsource(\"g.R\")\n"),
+        ("w/b.R", "f <- function() 3\nsource(\"g.R\")\n"),
+        ("w/g.R", "source(\"mid.R\")\n"),
+        ("w/mid.R", "source(\"leaf.R\")\n"),
+        ("w/leaf.R", "f()\n"),
+    ]);
+    let (mid, leaf) = (files[3], files[4]);
+
+    assert_eq!(path_through(&db, leaf, "f()\n", mid), vec![
+        "definitions a.R?",
+        "definitions b.R?",
+    ]);
+    assert_eq!(leaf.resolve_at(&db, TextSize::from(0)).len(), 2);
+}
+
+#[test]
+fn test_two_grandparents_definitions_are_possible_in_each_call_alternative() {
+    // `mid.R` sources `leaf.R` twice, so each call has its own alternative.
+    // The grandparents' definitions are lifted possible into both.
+    let mut db = TestDb::new();
+    let (_, files) = workspace_scripts(&mut db, &[
+        ("w/a.R", "f <- function() 2\nsource(\"mid.R\")\n"),
+        ("w/b.R", "f <- function() 3\nsource(\"mid.R\")\n"),
+        ("w/mid.R", "source(\"leaf.R\")\nsource(\"leaf.R\")\n"),
+        ("w/leaf.R", "f()\n"),
+    ]);
+    let (mid, leaf) = (files[2], files[3]);
+
+    let report = leaf.suppliers_at(&db, TextSize::from(0)).unwrap();
+    assert_eq!(call_suppliers(&db, &report, mid), vec![
+        vec!["definitions a.R?", "definitions b.R?"],
+        vec!["definitions a.R?", "definitions b.R?"],
+    ]);
+    assert_eq!(leaf.resolve_at(&db, TextSize::from(0)).len(), 2);
+}
+
+#[test]
+fn test_single_chain_grandparent_definition_stays_certain() {
+    let mut db = TestDb::new();
+    install_pkga(&mut db);
+    let (_, files) = workspace_scripts(&mut db, &[
+        (
+            "w/main.R",
+            "library(pkga)\nf <- function() 2\nsource(\"mid.R\")\n",
+        ),
+        ("w/mid.R", "source(\"leaf.R\")\n"),
+        ("w/leaf.R", "f()\n"),
+    ]);
+    let (mid, leaf) = (files[1], files[2]);
+
+    assert_eq!(path_through(&db, leaf, "f()\n", mid), vec![
+        "definitions main.R"
+    ]);
+    assert_eq!(leaf.resolve_at(&db, TextSize::from(0)).len(), 1);
+}
+
+#[test]
+fn test_one_of_two_grandparents_attaches_the_package() {
+    // Known limit: grandparent attaches are lifted as certain. On `b.R`'s
+    // runs `pkga` isn't attached and `f` is unbound, but the path through
+    // `mid.R` ends definitely at `pkga`.
+    let mut db = TestDb::new();
+    let pkga = install_pkga(&mut db);
+    let (_, files) = workspace_scripts(&mut db, &[
+        ("w/a.R", "library(pkga)\nsource(\"mid.R\")\n"),
+        ("w/b.R", "source(\"mid.R\")\n"),
+        ("w/mid.R", "source(\"leaf.R\")\n"),
+        ("w/leaf.R", "f()\n"),
+    ]);
+    let (mid, leaf) = (files[2], files[3]);
+
+    assert_eq!(path_through(&db, leaf, "f()\n", mid), vec![
+        "definitions pkga"
+    ]);
+    let report = leaf.suppliers_at(&db, TextSize::from(0)).unwrap();
+    assert_eq!(report.supplying_package(&db), Some(pkga.name(&db).as_str()));
+}
+
+#[test]
+fn test_definition_above_a_fan_in_is_possible() {
+    // Known limit: `top.R`'s `f` binds on every run, but `mid.R` runs under
+    // `a.R` or `b.R`, so the layers lifted through either are possible. `f`
+    // arrives once through each, at different calls of `top.R`, and the path
+    // continues to `pkga`, whose `f` no run reaches.
+    let mut db = TestDb::new();
+    install_pkga(&mut db);
+    let (_, files) = workspace_scripts(&mut db, &[
+        (
+            "w/top.R",
+            "library(pkga)\nf <- function() 2\nsource(\"a.R\")\nsource(\"b.R\")\n",
+        ),
+        ("w/a.R", "source(\"mid.R\")\n"),
+        ("w/b.R", "source(\"mid.R\")\n"),
+        ("w/mid.R", "source(\"leaf.R\")\n"),
+        ("w/leaf.R", "f()\n"),
+    ]);
+    let (mid, leaf) = (files[3], files[4]);
+
+    assert_eq!(path_through(&db, leaf, "f()\n", mid), vec![
+        "definitions top.R?",
+        "definitions top.R?",
+        "definitions pkga",
+    ]);
+    assert_eq!(leaf.resolve_at(&db, TextSize::from(0)).len(), 2);
+}
+
 /// When the binding before `source()` is conditional, go-to-definition and
 /// supplier reporting also include the attached package in the same alternative.
 #[test]

@@ -1195,7 +1195,7 @@ fn inherited_complete(db: &TestDb, file: File) -> [Vec<bool>; 2] {
     [CollationView::Eager, CollationView::Deferred].map(|view| {
         file.inherited_layers(db, view)
             .iter()
-            .map(|site| site.layers.attaches.is_complete())
+            .map(|site| site.attaches.is_complete())
             .collect()
     })
 }

@@ -585,6 +585,64 @@ fn test_rename_from_one_arm_of_a_package_renames_that_arm_only() {
     ]);
 }
 
+/// `a.R` and `b.R` attach workspace package `pkg`, define `f` and source
+/// `mid.R`, which sources `leaf.R` with the use `f()`. `other.R` reads
+/// `pkg::f`. Returns `[a, b, leaf, other, pkg_file]`.
+fn grandparents_in_front_of_a_workspace_package(db: &mut OakDatabase) -> [File; 5] {
+    let a = upsert(
+        db,
+        "a.R",
+        "library(pkg)\nf <- function() 2\nsource(\"mid.R\")\n",
+    );
+    let b = upsert(
+        db,
+        "b.R",
+        "library(pkg)\nf <- function() 3\nsource(\"mid.R\")\n",
+    );
+    let mid = upsert(db, "mid.R", "source(\"leaf.R\")\n");
+    let leaf = upsert(db, "leaf.R", "f()\n");
+    let other = upsert(db, "other.R", "pkg::f()\n");
+    place_in_workspace_scripts(db, vec![a, b, mid, leaf, other]);
+    let pkg_file =
+        add_workspace_package(db, "pkg", "export(f)\n", &[("f.R", "f <- function() 1\n")])[0];
+    [a, b, leaf, other, pkg_file]
+}
+
+#[test]
+fn test_rename_through_grandparent_definitions_edits_the_package() {
+    // Known false link: no run of `leaf.R` reads `pkg`'s `f`, since both
+    // grandparents define `f` before sourcing `mid.R`. Lookup treats
+    // definitions lifted through several sourcing contexts as possible, so
+    // `pkg`'s `f` stays on the path and joins the linked set, and rename
+    // edits it and the unrelated `pkg::f` use.
+    let mut db = OakDatabase::new();
+    let [a, b, leaf, other, pkg_file] = grandparents_in_front_of_a_workspace_package(&mut db);
+    let declaration = offset_of(&db, a, "f <-");
+
+    let edits = rename(&db, a, declaration, "g").unwrap();
+    assert_eq!(edit_pairs(&edits), vec![
+        (a, range(13, 14)),
+        (b, range(13, 14)),
+        (leaf, range(0, 1)),
+        (other, range(5, 6)),
+        (pkg_file, range(0, 1)),
+    ]);
+}
+
+#[test]
+fn test_references_from_the_package_reach_a_use_behind_grandparent_definitions() {
+    // The same known false link, seen from `pkg`'s declaration.
+    let mut db = OakDatabase::new();
+    let [_, _, leaf, other, pkg_file] = grandparents_in_front_of_a_workspace_package(&mut db);
+
+    let refs = find_references(&db, pkg_file, offset(0), true);
+    assert_eq!(pairs(&refs), vec![
+        (pkg_file, range(0, 1)),
+        (leaf, range(0, 1)),
+        (other, range(5, 6)),
+    ]);
+}
+
 // --- rename: installed packages ---
 
 #[test]

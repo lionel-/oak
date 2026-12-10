@@ -11,9 +11,9 @@ use super::attach_calls;
 use super::AttachBand;
 use super::AttachView;
 use super::CollationView;
-use super::CrossFileLayers;
 use super::FileLoadLayers;
 use super::ImportLayer;
+use super::InheritedLayers;
 use crate::imports::attach_may_bind;
 use crate::load_context::load_context;
 use crate::load_context::search_path_kind;
@@ -92,7 +92,7 @@ impl File {
                 // names with the same seed and environment, so this band's
                 // packages cover the calls' attaches. Its completeness
                 // includes each call's walk (see `build_inherited_layers()`).
-                gate.layers(&site.layers);
+                gate.inherited_layers(site);
                 for &tail in &site.outer_tails {
                     gate.tail(tail);
                 }
@@ -126,10 +126,12 @@ impl Gate<'_, '_> {
         self.tail(context.tail());
     }
 
-    fn layers(&mut self, layers: &CrossFileLayers) {
-        self.layer_list(&layers.enclosing);
-        self.attach_band(&layers.attaches);
-        self.tail(layers.tail);
+    fn inherited_layers(&mut self, site: &InheritedLayers) {
+        for layer in site.enclosing_layers() {
+            self.layer(layer);
+        }
+        self.attach_band(&site.attaches);
+        self.tail(site.tail);
     }
 
     fn attach_band(&mut self, band: &AttachBand) {

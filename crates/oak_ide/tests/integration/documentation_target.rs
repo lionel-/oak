@@ -37,6 +37,7 @@ use crate::support::lib_url;
 use crate::support::offset_of;
 use crate::support::place_in_workspace_scripts;
 use crate::support::upsert;
+use crate::support::workspace_url;
 
 // Ignore earlier definitions and uses, and skip the `name` in `pkg::name`
 // so the range spans the whole name expression.
@@ -538,6 +539,187 @@ fn test_packages_from_conditional_attaches_have_no_target() {
 
     assert_eq!(definition_count(&db, helpers, "f"), 2);
     assert_eq!(target(&db, helpers, "f"), None);
+}
+
+/// Places `a.R`, `b.R`, `mid.R` and `leaf.R` in the workspace, where `a.R`
+/// and `b.R` source `mid.R`, which sources `leaf.R` with the use `f()`.
+/// Returns `leaf.R`.
+fn grandparent_fixture(db: &mut OakDatabase, a_text: &str, b_text: &str) -> File {
+    let a = upsert(db, "a.R", a_text);
+    let b = upsert(db, "b.R", b_text);
+    let mid = upsert(db, "mid.R", "source(\"leaf.R\")\n");
+    let leaf = upsert(db, "leaf.R", "f()\n");
+    place_in_workspace_scripts(db, vec![a, b, mid, leaf]);
+    leaf
+}
+
+/// Wrong on every run, and accepted: both grandparents define `f` before
+/// sourcing `mid.R`, so no run reaches `pkg`'s `f`. Each grandparent's `f` is
+/// only possible from `leaf.R`, because `mid.R` runs under one or the other,
+/// and help passes over possible bindings to the definite `pkg` behind them.
+/// Recognising that the possible bindings cover every run would need a
+/// coverage analysis across sourcing contexts. The same holds for any name
+/// defined above a fan-in, as in
+/// `test_definition_above_a_fan_in_defers_to_the_package()`.
+#[test]
+fn test_grandparent_definitions_in_front_of_a_package_defer_to_the_package() {
+    let mut db = OakDatabase::new();
+    install_library_package(&mut db, "pkg", &["f"], "f.R", "f <- function(a) NULL\n");
+    let pkg = package(&db, "pkg");
+    let leaf = grandparent_fixture(
+        &mut db,
+        "library(pkg)\nf <- function(b) NULL\nsource(\"mid.R\")\n",
+        "library(pkg)\nf <- function(c) NULL\nsource(\"mid.R\")\n",
+    );
+
+    assert_eq!(definition_count(&db, leaf, "f"), 3);
+    assert_eq!(
+        target(&db, leaf, "f"),
+        Some(vec![DocumentingPackage::Installed(pkg)])
+    );
+}
+
+/// Wrong on every run, and accepted: `top.R`'s `f` binds before `mid.R` runs
+/// under either `a.R` or `b.R`. Lifted through two contexts it is only
+/// possible from `leaf.R`, so goto adds `pkg`'s `f` and help answers from
+/// `pkg`. Seeing that both arrivals are the same binding would need lookup
+/// to follow each sourcing route separately.
+#[test]
+fn test_definition_above_a_fan_in_defers_to_the_package() {
+    let mut db = OakDatabase::new();
+    install_library_package(&mut db, "pkg", &["f"], "f.R", "f <- function(a) NULL\n");
+    let pkg = package(&db, "pkg");
+    let top = upsert(
+        &mut db,
+        "top.R",
+        "library(pkg)\nf <- function(b) NULL\nsource(\"a.R\")\nsource(\"b.R\")\n",
+    );
+    let a = upsert(&mut db, "a.R", "source(\"mid.R\")\n");
+    let b = upsert(&mut db, "b.R", "source(\"mid.R\")\n");
+    let mid = upsert(&mut db, "mid.R", "source(\"leaf.R\")\n");
+    let leaf = upsert(&mut db, "leaf.R", "f()\n");
+    place_in_workspace_scripts(&mut db, vec![top, a, b, mid, leaf]);
+
+    assert_eq!(definition_count(&db, leaf, "f"), 2);
+    assert_eq!(
+        target(&db, leaf, "f"),
+        Some(vec![DocumentingPackage::Installed(pkg)])
+    );
+}
+
+#[test]
+fn test_grandparent_definitions_without_a_package_are_user_code() {
+    let mut db = OakDatabase::new();
+    let leaf = grandparent_fixture(
+        &mut db,
+        "f <- function(b) NULL\nsource(\"mid.R\")\n",
+        "f <- function(c) NULL\nsource(\"mid.R\")\n",
+    );
+
+    assert_eq!(definition_count(&db, leaf, "f"), 2);
+    assert_eq!(target(&db, leaf, "f"), None);
+    assert_eq!(lookup(&db, leaf, "f").owner(), &BindingOwner::UserCode);
+}
+
+/// On `b.R`'s runs `f` is `pkg`'s, so help answers from `pkg`.
+#[test]
+fn test_one_grandparent_definition_in_front_of_a_package_defers_to_the_package() {
+    let mut db = OakDatabase::new();
+    install_library_package(&mut db, "pkg", &["f"], "f.R", "f <- function(a) NULL\n");
+    let pkg = package(&db, "pkg");
+    let leaf = grandparent_fixture(
+        &mut db,
+        "library(pkg)\nf <- function(b) NULL\nsource(\"mid.R\")\n",
+        "library(pkg)\nsource(\"mid.R\")\n",
+    );
+
+    assert_eq!(definition_count(&db, leaf, "f"), 2);
+    assert_eq!(
+        target(&db, leaf, "f"),
+        Some(vec![DocumentingPackage::Installed(pkg)])
+    );
+}
+
+/// `a.R` may source `mid.R` before defining `f`, so its `f` is possible from
+/// `leaf.R` and help answers from `pkg`.
+#[test]
+fn test_lazily_sourcing_grandparent_definition_defers_to_the_package() {
+    let mut db = OakDatabase::new();
+    install_library_package(&mut db, "pkg", &["f"], "f.R", "f <- function(a) NULL\n");
+    let pkg = package(&db, "pkg");
+    let a = upsert(
+        &mut db,
+        "a.R",
+        "library(pkg)\ng <- function() source(\"mid.R\")\nf <- function(b) NULL\n",
+    );
+    let mid = upsert(&mut db, "mid.R", "source(\"leaf.R\")\n");
+    let leaf = upsert(&mut db, "leaf.R", "f()\n");
+    place_in_workspace_scripts(&mut db, vec![a, mid, leaf]);
+
+    assert_eq!(definition_count(&db, leaf, "f"), 2);
+    assert_eq!(
+        target(&db, leaf, "f"),
+        Some(vec![DocumentingPackage::Installed(pkg)])
+    );
+}
+
+/// The package grandparent's load context lifts `base` possible into
+/// `leaf.R`, and the search path's own `base` still ends the path.
+#[test]
+fn test_possible_base_from_a_package_grandparent_keeps_the_definite_base() {
+    let mut db = OakDatabase::new();
+    install_library_package(
+        &mut db,
+        "base",
+        &["foo", "source"],
+        "base.R",
+        "foo <- function() 0\n",
+    );
+    install_workspace_package(&mut db, "mypkg", &[], "a.R", "source('mid.R')\n");
+    let root = db.workspace_roots().roots(&db)[0];
+    let script = |db: &OakDatabase, name: &str, text: &str| {
+        File::new(
+            db,
+            FilePath::from_url(&workspace_url(&format!("mypkg/{name}"))),
+            FileRevision::zero(),
+            Some(text.to_string()),
+            None,
+        )
+    };
+    let b = script(&db, "b.R", "source('mid.R')\n");
+    let mid = script(&db, "mid.R", "source('leaf.R')\n");
+    let leaf = script(&db, "leaf.R", "foo()\n");
+    root.set_scripts(&mut db).to(vec![b, mid, leaf]);
+    assert_eq!(mid.sourced_by(&db).len(), 2);
+
+    let report = leaf.suppliers_at(&db, TextSize::from(0)).unwrap();
+    let definite: Vec<bool> = report
+        .paths
+        .iter()
+        .map(|path| path.suppliers.iter().any(|supplier| supplier.definite))
+        .collect();
+    assert_eq!(definite, vec![true, true, true]);
+    assert_eq!(report.supplying_package(&db), Some("base"));
+}
+
+/// Known limit: grandparent attaches are lifted as certain, so `pkg` answers
+/// although `f` is unbound on `b.R`'s runs.
+#[test]
+fn test_one_grandparent_attaching_the_package_answers_from_the_package() {
+    let mut db = OakDatabase::new();
+    install_library_package(&mut db, "pkg", &["f"], "f.R", "f <- function(a) NULL\n");
+    let pkg = package(&db, "pkg");
+    let leaf = grandparent_fixture(
+        &mut db,
+        "library(pkg)\nsource(\"mid.R\")\n",
+        "source(\"mid.R\")\n",
+    );
+
+    assert_eq!(definition_count(&db, leaf, "f"), 1);
+    assert_eq!(
+        target(&db, leaf, "f"),
+        Some(vec![DocumentingPackage::Installed(pkg)])
+    );
 }
 
 fn reexport_fixture(sources: bool) -> (OakDatabase, File, Package, Package) {

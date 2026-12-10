@@ -144,29 +144,6 @@ impl AttachBand {
     }
 }
 
-/// Cross-file layers that a sourcing file passes on to the file it sources.
-///
-/// `enclosing` contains definitions, NAMESPACE imports and, for a namespace
-/// context, the base namespace, in lookup order.
-/// `attaches` holds inherited, loader, and load-environment attaches in lookup
-/// order. `tail` is the search-path suffix R searches last.
-///
-/// Keep `tail` unexpanded until lookup. Materializing a sourced file's tail
-/// first would put its caller's attaches below `base`.
-///
-/// The sourced file's own attaches are omitted because which of them apply
-/// depends on the cursor's view, which a query keyed on `(file,
-/// CollationView)` can't hold, and reading them would tie
-/// [`File::inherited_layers()`] to the file's `no_eq` semantic index.
-/// [`InheritedLayers`] receives them as [`OwnAttaches`] names and chooses the
-/// seed for the walk.
-#[derive(Debug, Clone, PartialEq, Eq, salsa::SalsaValue)]
-pub(crate) struct CrossFileLayers {
-    pub enclosing: Vec<ImportLayer>,
-    pub attaches: AttachBand,
-    pub tail: SearchPathTail,
-}
-
 /// The layers of a file's own load context.
 ///
 /// Loader environments retain the current file's execution position without
@@ -183,7 +160,7 @@ pub(crate) struct CrossFileLayers {
 /// top-level attaches in the seed (see [`Self::loader_lookup_order()`]).
 /// Every other reader sees the bands through [`Self::attaches()`].
 ///
-/// Like [`CrossFileLayers`], this omits the file's own attaches.
+/// Like [`InheritedLayers`], this omits the file's own attaches.
 #[derive(Debug, Clone, PartialEq, Eq, salsa::SalsaValue)]
 pub(crate) struct FileLoadLayers {
     pub environments: EnvironmentChain,
@@ -332,7 +309,7 @@ impl FileLoadLayers {
         let mut attaches = self.attaches().layers;
         for site in sites {
             enclosing.extend(site.enclosing(direct).cloned());
-            attaches.extend(site.layers.attaches.layers().iter().cloned());
+            attaches.extend(site.attaches.layers().iter().cloned());
         }
 
         // The flattened view expands only the sourced file's own tail in
@@ -598,38 +575,74 @@ impl AttachView {
 
 /// Layers that a sourcing file makes visible to the sourced file. `file` is the
 /// file holding the `source()` call.
+///
+/// The sourced file's own attaches are omitted because which of them apply
+/// depends on the cursor's view, which a query keyed on `(file,
+/// CollationView)` can't hold, and reading them would tie
+/// [`File::inherited_layers()`] to the file's `no_eq` semantic index. Lookup
+/// receives them as [`OwnAttaches`] names and chooses the seed for the walk.
 #[derive(Debug, Clone, PartialEq, Eq, salsa::SalsaValue)]
 pub(crate) struct InheritedLayers {
     pub file: File,
-    /// `layers.attaches` is complete only when every walk behind it is: the
-    /// walks over `file`'s own attaches for each `source()` call, `file`'s
-    /// own load context ([`FileLoadLayers::attaches()`]) and the bands `file`
-    /// inherits in turn. It also covers the attaches of `calls`.
-    pub layers: CrossFileLayers,
+    /// Definition layers in lookup order: `file`'s own at its calls (or its
+    /// whole file), those of `file`'s own load context, then those lifted
+    /// from the files that source `file`, each with whether it is certainly
+    /// in front of the use. See [`build_inherited_layers()`] for which lifted
+    /// layers are possible.
+    enclosing: Vec<InheritedLayer>,
+    /// Inherited, loader and load-environment attaches in lookup order.
+    /// Complete only when every walk behind it is: the walks over `file`'s
+    /// own attaches for each `source()` call, `file`'s own load context
+    /// ([`FileLoadLayers::attaches()`]) and the bands `file` inherits in
+    /// turn. It also covers the attaches of `calls`.
+    pub attaches: AttachBand,
+    /// `file`'s own search-path tail, which R searches last. Kept unexpanded
+    /// until lookup: materializing a sourced file's tail first would put its
+    /// caller's attaches below `base`.
+    pub tail: SearchPathTail,
     /// Search-path tails of the files that source `file`, transitively,
-    /// deduplicated and excluding `layers.tail`. `layers.tail` is `file`'s
-    /// own. Grandparent layers are merged into `layers`, but each tail
-    /// expands in its own environment, so every tail is a separate lookup
-    /// context (see [`InheritedLayers::tails()`]).
+    /// deduplicated and excluding `tail`. Grandparent layers are merged into
+    /// `enclosing` and `attaches`, but each tail expands in its own
+    /// environment, so every tail is a separate lookup context (see
+    /// [`InheritedLayers::tails()`]).
     pub outer_tails: Vec<SearchPathTail>,
     /// Eager call alternatives replace the direct parent's contribution. The
     /// remaining layers are shared with the flattened completion view.
     calls: Vec<SourceCallLayers>,
     /// The direct parent's definition layers that some call alternative reads,
-    /// when `layers.enclosing` lacks some of them: with a function-body call,
-    /// `layers.enclosing` holds the whole file, marked possible, while the
-    /// eager calls' alternatives read the definitions at those calls. `None`
-    /// when `layers.enclosing[..shared_enclosing]` covers every alternative.
+    /// when `enclosing` lacks some of them: with a function-body call,
+    /// `enclosing` holds the whole file, marked possible, while the eager
+    /// calls' alternatives read the definitions at those calls. `None` when
+    /// `enclosing[..shared_enclosing]` covers every alternative.
     listed_direct: Option<Vec<ImportLayer>>,
     shared_enclosing: usize,
     shared_attaches: usize,
+}
+
+/// A definition layer of [`InheritedLayers`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InheritedLayer {
+    layer: ImportLayer,
+    /// Whether the layer is certainly in front of the use on every run the
+    /// entry stands for. A possible layer offers candidates without ending
+    /// the lookup path.
+    certain: bool,
+}
+
+impl InheritedLayer {
+    fn lookup_layer(&self) -> LookupLayer {
+        LookupLayer::Import {
+            layer: self.layer.clone(),
+            certain: self.certain,
+        }
+    }
 }
 
 /// Which of a sourcing file's own definition layers a flattened lookup order
 /// includes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DirectLayers {
-    /// The merged layers in [`InheritedLayers::layers`].
+    /// The merged definition layers of [`InheritedLayers`].
     Merged,
     /// Every layer some call alternative reads, so that a listing of visible
     /// names covers what lookup through those alternatives can find.
@@ -648,19 +661,34 @@ impl InheritedLayers {
     /// distinct tail of the files that source it. A helper sourced from two
     /// environments passes both tails on to the files it sources.
     fn tails(&self) -> impl Iterator<Item = SearchPathTail> + '_ {
-        iter::once(self.layers.tail).chain(self.outer_tails.iter().copied())
+        iter::once(self.tail).chain(self.outer_tails.iter().copied())
+    }
+
+    /// The definition layers without their certainty, for listings and the
+    /// walks that don't stop at a binding, such as the unknown-names check.
+    /// Lookup reads [`Self::alternatives()`], which keeps the certainty.
+    ///
+    /// [`Self::lookup_orders()`] reads these for the two readers that stop at
+    /// a binding but treat every layer as certain on purpose: the end-of-file
+    /// reader ([`File::imports_by_sourcing_file()`]), whose value carries no
+    /// certainty, and the inherited-shadow diagnostics, which resolve callees
+    /// through [`File::context_lookups()`]. A possible layer there can end
+    /// the path.
+    pub(crate) fn enclosing_layers(&self) -> impl Iterator<Item = &ImportLayer> + '_ {
+        self.enclosing.iter().map(|inherited| &inherited.layer)
     }
 
     /// The definition layers `direct` asks for, in lookup order.
     fn enclosing(&self, direct: DirectLayers) -> impl Iterator<Item = &ImportLayer> + '_ {
         let (direct, rest) = match (direct, &self.listed_direct) {
-            (DirectLayers::Listed, Some(listed)) => (
-                listed.as_slice(),
-                &self.layers.enclosing[self.shared_enclosing..],
-            ),
-            _ => (self.layers.enclosing.as_slice(), &[][..]),
+            (DirectLayers::Listed, Some(listed)) => {
+                (listed.as_slice(), &self.enclosing[self.shared_enclosing..])
+            },
+            _ => (&[][..], self.enclosing.as_slice()),
         };
-        direct.iter().chain(rest)
+        direct
+            .iter()
+            .chain(rest.iter().map(|inherited| &inherited.layer))
     }
 
     /// One lookup order per tail from [`Self::tails()`], including the sourced
@@ -671,13 +699,14 @@ impl InheritedLayers {
     /// have run in another, so sourcing-file attaches do not seed the walk.
     fn lookup_orders(&self, db: &dyn SourceDb, own: &OwnAttaches) -> Vec<Vec<ImportLayer>> {
         let own = own.band_after_tail(db).layers();
+        let enclosing: Vec<ImportLayer> = self.enclosing_layers().cloned().collect();
         self.tails()
             .map(|tail| {
                 lookup_order_with_tail(
                     db,
-                    &self.layers.enclosing,
+                    &enclosing,
                     own.iter().cloned(),
-                    self.layers.attaches.layers(),
+                    self.attaches.layers(),
                     tail,
                     Clone::clone,
                 )
@@ -689,20 +718,34 @@ impl InheritedLayers {
     /// paired with whether it is certain. Eager calls have separate lookup
     /// orders. A function-body call can run before the parent's definitions
     /// and attaches, so those layers contribute candidates without masking
-    /// lower-priority layers.
+    /// lower-priority layers. Definition layers lifted from the files that
+    /// source the parent keep their own certainty.
     fn alternatives(&self, db: &dyn SourceDb, own: &[LookupLayer]) -> Vec<Vec<LookupLayer>> {
         if self.calls.is_empty() {
             return self
                 .tails()
                 .map(|tail| {
-                    lookup_order_with_tail(
-                        db,
-                        &self.layers.enclosing,
-                        own.iter().cloned(),
-                        self.layers.attaches.layers(),
-                        tail,
-                        LookupLayer::certain,
-                    )
+                    // As in `lookup_order_with_tail()`, the tail skips imports
+                    // the definition layers already searched, but only certain
+                    // ones: a possible `base` lifted from a package's load
+                    // context must not drop the tail's definite `base`.
+                    let searched = |layer: &&ImportLayer| {
+                        self.enclosing
+                            .iter()
+                            .any(|seen| seen.certain && seen.layer == **layer)
+                    };
+                    self.enclosing
+                        .iter()
+                        .map(InheritedLayer::lookup_layer)
+                        .chain(own.iter().cloned())
+                        .chain(self.attaches.layers().iter().map(LookupLayer::certain))
+                        .chain(
+                            tail.layers(db)
+                                .iter()
+                                .filter(|layer| !searched(layer))
+                                .map(LookupLayer::certain),
+                        )
+                        .collect()
                 })
                 .collect();
         }
@@ -718,14 +761,14 @@ impl InheritedLayers {
                     .iter()
                     .map(direct)
                     .chain(
-                        self.layers.enclosing[self.shared_enclosing..]
+                        self.enclosing[self.shared_enclosing..]
                             .iter()
-                            .map(LookupLayer::certain),
+                            .map(InheritedLayer::lookup_layer),
                     )
                     .chain(own.iter().cloned())
                     .chain(call.attaches.iter().map(direct))
                     .chain(
-                        self.layers.attaches.layers()[self.shared_attaches..]
+                        self.attaches.layers()[self.shared_attaches..]
                             .iter()
                             .map(LookupLayer::certain),
                     )
@@ -1267,7 +1310,7 @@ impl File {
     }
 
     /// The cross-file layers this file sees at load time, excluding its own
-    /// attaches (see [`CrossFileLayers`]). Never reads the file's own semantic
+    /// attaches (see [`FileLoadLayers`]). Never reads the file's own semantic
     /// index directly. Only the [`CollationView::Eager`] view is safe to call
     /// while that index is being built, and index-time callers use only that
     /// view. The `Deferred` view reads the later files' indexes, whose own
@@ -1429,21 +1472,40 @@ fn build_inherited_layers(
         }
         listed
     });
-    let mut enclosing = merged.enclosing;
+    // The merged layers are possible only for a whole file the eager view
+    // can't pin down. `calls` then holds them too, so lookup at this level
+    // reads them there, but a file this one sources lifts them from here.
+    let certain = |certain: bool| move |layer: ImportLayer| InheritedLayer { layer, certain };
+    let mut enclosing: Vec<InheritedLayer> = merged
+        .enclosing
+        .into_iter()
+        .map(certain(!merged.possible))
+        .collect();
     let mut attaches = AttachBand::new(merged.attaches, complete);
     let shared_enclosing = enclosing.len();
     let shared_attaches = attaches.layers.len();
     let own_cross = source_site.cross_file_layers(db, view);
     let grandparents = source_site.inherited_layers(db, view);
-    enclosing.extend(own_cross.definition_layers());
-    enclosing.extend(
-        grandparents
-            .iter()
-            .flat_map(|site| site.layers.enclosing.iter().cloned()),
-    );
+    enclosing.extend(own_cross.definition_layers().map(certain(true)));
+
+    // With several sourcing contexts above `source_site`, each context's
+    // definitions bind only on its own runs, so none of them can end the
+    // path: two grandparents that both define a name would otherwise hide
+    // the second. With one context, its layers keep the certainty it stored,
+    // so a layer that was possible stays possible however often it is lifted.
+    // Attaches stay certain: marking them possible would let help and
+    // `supplying_package()` pass over a package one context attaches and
+    // name a deeper one, which is wrong on that context's runs.
+    let merged_contexts = grandparents.len() > 1;
+    enclosing.extend(grandparents.iter().flat_map(|site| {
+        site.enclosing.iter().map(move |inherited| InheritedLayer {
+            layer: inherited.layer.clone(),
+            certain: inherited.certain && !merged_contexts,
+        })
+    }));
 
     for site in grandparents {
-        attaches.append(site.layers.attaches.clone());
+        attaches.append(site.attaches.clone());
     }
     attaches.append(own_cross.attaches());
 
@@ -1457,11 +1519,9 @@ fn build_inherited_layers(
 
     InheritedLayers {
         file: source_site,
-        layers: CrossFileLayers {
-            enclosing,
-            attaches,
-            tail,
-        },
+        enclosing,
+        attaches,
+        tail,
         outer_tails,
         calls,
         listed_direct,
