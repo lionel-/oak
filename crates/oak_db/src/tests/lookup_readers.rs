@@ -126,7 +126,7 @@ fn describe(db: &TestDb, suppliers: &[Supplier]) -> Vec<String> {
                     format!("pattern {}", package_name(package))
                 },
                 SupplierEvidence::ConditionalExport { package } => {
-                    format!("possible {}", package_name(package))
+                    format!("conditional {}", package_name(package))
                 },
                 SupplierEvidence::UnknownPackage { name } => format!("unknown {name}"),
                 SupplierEvidence::Unindexed { package } => {
@@ -531,7 +531,7 @@ fn test_conditional_export() {
         goto: strings(&["stats.R:1:1"]),
         prefix: strings(&[]),
         alternatives: alternatives(&[("own", &[
-            "possible cond?",
+            "conditional cond?",
             "definitions stats stats.R:1:1"
         ],)]),
         uncertain_eager_attach: false,
@@ -558,6 +558,17 @@ fn test_lazy_data() {
         }
     );
 }
+
+/// The source of a front package's `R/` file that defines `filter`.
+const FILTER: Option<&str> = Some("filter <- function(x) x\n");
+
+/// A front package that exports `filter` under a condition and defines it.
+const CONDITIONAL_EXPORT: CoverageCase = CoverageCase {
+    kind: "conditional export",
+    front: ("front", "if (unix) export(filter)\n", FILTER, ""),
+    export_names: None,
+    lazy_data: &[],
+};
 
 /// One evidence kind of an attached package in front of `stats`.
 struct CoverageCase {
@@ -660,7 +671,6 @@ fn row(kind: &'static str, certain: bool, goto: &[&str], suppliers: &[&str]) -> 
 /// some paths only and an unindexed `base`.
 #[test]
 fn test_coverage_rule() {
-    const FILTER: Option<&str> = Some("filter <- function(x) x\n");
     let cases = [
         CoverageCase {
             kind: "definitions",
@@ -697,12 +707,7 @@ fn test_coverage_rule() {
             export_names: None,
             lazy_data: &[],
         },
-        CoverageCase {
-            kind: "conditional export",
-            front: ("front", "if (unix) export(filter)\n", FILTER, ""),
-            export_names: None,
-            lazy_data: &[],
-        },
+        CONDITIONAL_EXPORT,
         CoverageCase {
             kind: "lazy data",
             front: ("front", "", Some(""), ""),
@@ -749,11 +754,11 @@ fn test_coverage_rule() {
             stats
         ]),
         row("conditional export", true, &["stats.R:1:1"], &[
-            "possible front?",
+            "conditional front?",
             stats
         ]),
         row("conditional export", false, &["stats.R:1:1"], &[
-            "possible front?",
+            "conditional front?",
             stats
         ]),
         row("lazy data", true, &["stats.R:1:1"], &["lazy front", stats]),
@@ -769,6 +774,33 @@ fn test_coverage_rule() {
             "definitions main.R:2:11?",
             "definitions q q.R:1:1"
         ]),
+    ]);
+}
+
+/// A conditional export whose package defines the name offers that
+/// definition as a possible navigation target, as a conditional write in a
+/// file layer does, and keeps `stats` behind it.
+#[test]
+#[ignore = "Open decision: whether goto offers a conditional export's known definition as a possible navigation target"]
+fn test_conditional_export_offers_its_known_definition() {
+    let rows = [
+        coverage_row(&CONDITIONAL_EXPORT, true),
+        coverage_row(&CONDITIONAL_EXPORT, false),
+    ];
+    let stats = "definitions stats stats.R:1:1";
+    assert_eq!(rows, [
+        row(
+            "conditional export",
+            true,
+            &["front.R:1:1", "stats.R:1:1"],
+            &["conditional front?", stats]
+        ),
+        row(
+            "conditional export",
+            false,
+            &["front.R:1:1", "stats.R:1:1"],
+            &["conditional front?", stats]
+        ),
     ]);
 }
 

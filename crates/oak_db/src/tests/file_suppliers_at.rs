@@ -117,7 +117,7 @@ fn describe(db: &TestDb, suppliers: &[Supplier]) -> Vec<String> {
                     format!("pattern {}", package_name(package))
                 },
                 SupplierEvidence::ConditionalExport { package } => {
-                    format!("possible {}", package_name(package))
+                    format!("conditional {}", package_name(package))
                 },
                 SupplierEvidence::UnknownPackage { name } => format!("unknown {name}"),
                 SupplierEvidence::Unindexed { package } => {
@@ -206,7 +206,7 @@ fn test_conditional_export_is_possible_until_export_names_are_known() {
     ]);
     let source = "library(cond)\n|filter\n";
     let suppliers = script_suppliers(&mut db, source);
-    assert_eq!(suppliers, vec!["possible cond?", "definitions stats"]);
+    assert_eq!(suppliers, vec!["conditional cond?", "definitions stats"]);
 
     packages[0].set_export_names(&mut db, Some(Vec::new()));
     let suppliers = script_suppliers(&mut db, source);
