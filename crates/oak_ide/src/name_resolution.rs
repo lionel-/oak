@@ -97,15 +97,14 @@ pub(crate) fn resolve_name<'db>(
 /// Decide documentation candidates and definitions for formals from a bare
 /// name's supplier report.
 ///
-/// Each path, the prefix followed by one alternative (or the prefix alone
-/// when there is none), gives its candidates through [`path_candidates()`]:
+/// Each path gives its candidates through [`path_candidates()`]:
 /// the binding that definitely ends the path, without the possible bindings
 /// in front of it. A path with no candidates is neutral, so a helper can use
 /// a package attached by its sourcing file even when its own context finds
 /// nothing.
 ///
 /// - Lazy data is ignored because R skips non-functions in callee lookup.
-/// - A candidate definition in the prefix or a file layer that is local to a
+/// - A candidate definition in a scope or file layer that is local to a
 ///   function or outside package namespace files sets `non_package_binding`,
 ///   even when no documentation target or formals can be resolved.
 /// - `base` without sources ([`SupplierEvidence::Unindexed`]) is retained
@@ -125,19 +124,15 @@ pub(crate) fn resolve_name<'db>(
 ///   provide formals.
 fn bare_resolution<'db>(db: &'db dyn Db, report: SupplierReport<'db>) -> NameResolution<'db> {
     let SupplierReport {
-        prefix,
-        alternatives,
+        paths,
         packages,
         uncertain_eager_attach,
     } = report;
 
-    let paths: Vec<Vec<&SupplierEvidence>> = match alternatives.is_empty() {
-        true => vec![path_candidates(prefix.iter())],
-        false => alternatives
-            .iter()
-            .map(|alternative| path_candidates(prefix.iter().chain(&alternative.suppliers)))
-            .collect(),
-    };
+    let paths: Vec<Vec<&SupplierEvidence>> = paths
+        .iter()
+        .map(|path| path_candidates(path.suppliers.iter()))
+        .collect();
     let non_package_binding = paths
         .iter()
         .flatten()
@@ -162,9 +157,9 @@ fn bare_resolution<'db>(db: &'db dyn Db, report: SupplierReport<'db>) -> NameRes
         reaches_base_past_others |= path.iter().any(is_unindexed) && !path.iter().all(is_unindexed);
         candidates.extend(path);
     }
-    // Applying the `base` fallback per alternative would make a helper's
-    // own context contradict a package attached by its sourcing file.
-    // Across alternatives, a real `base` supplier can instead be ignored.
+    // Applying the `base` fallback per path would make a helper's own
+    // context contradict a package attached by its sourcing file. Across
+    // paths, a real `base` supplier can instead be ignored.
     let documentation_guessed = !candidates.is_empty() && candidates.iter().all(is_unindexed);
     if !documentation_guessed {
         candidates.retain(|evidence| !is_unindexed(evidence));
@@ -239,9 +234,11 @@ fn path_candidates<'a, 'db>(
             SupplierEvidence::Definitions { .. } | SupplierEvidence::Exported { .. }
         )
     };
+    // An `importFrom()` of an unknown package ends the path but is an unknown
+    // here, so it doesn't drop the possible bindings in front of it.
     let end = suppliers
         .iter()
-        .position(|supplier| supplier.definite && binds(supplier));
+        .position(|supplier| supplier.ends_path() && binds(supplier));
     suppliers
         .iter()
         .enumerate()
@@ -253,7 +250,7 @@ fn path_candidates<'a, 'db>(
         .collect()
 }
 
-/// Only the prefix and file layers (definitions with an empty route) can hold
+/// Only scopes and file layers (definitions with an empty route) can hold
 /// a non-package binding. Definitions reached through a package's exports
 /// belong to that package even when they live outside its namespace files,
 /// as when a package file sources `inst/h.R`, so they are classified by

@@ -1047,7 +1047,7 @@ fn test_conditional_library_reaches_join_but_not_sibling() {
     assert_eq!(resolve_one(&db, script, after).file(&db), pkg_file);
     let report = script.suppliers_at(&db, after).unwrap();
     assert!(report.has_evidence());
-    assert!(!report.alternatives[0].suppliers[0].definite);
+    assert!(!report.paths[0].suppliers[0].definite);
     assert_eq!(report.supplying_package(&db), None);
 }
 

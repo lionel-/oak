@@ -16,8 +16,9 @@ use crate::NamespaceVisibility;
 use crate::Package;
 use crate::Root;
 use crate::Supplier;
-use crate::SupplierAlternative;
 use crate::SupplierEvidence;
+use crate::SupplierPath;
+use crate::SupplierPaths;
 use crate::SupplierReport;
 
 /// A package's name, `NAMESPACE` text, and optional source for its single
@@ -133,26 +134,26 @@ fn describe(db: &TestDb, suppliers: &[Supplier]) -> Vec<String> {
 }
 
 fn own_alternative(db: &TestDb, report: &SupplierReport) -> Vec<String> {
-    let own = &report.alternatives[0];
+    let own = &report.paths[0];
     assert_eq!(own.sourcing_file, None);
     describe(db, &own.suppliers)
 }
 
 fn sourcing_alternative(db: &TestDb, report: &SupplierReport, sourcing_file: File) -> Vec<String> {
-    let alternative = report
-        .alternatives
+    let path = report
+        .paths
         .iter()
-        .find(|alternative| alternative.sourcing_file == Some(sourcing_file))
+        .find(|path| path.sourcing_file == Some(sourcing_file))
         .unwrap();
-    describe(db, &alternative.suppliers)
+    describe(db, &path.suppliers)
 }
 
 fn call_suppliers(db: &TestDb, report: &SupplierReport, file: File) -> Vec<Vec<String>> {
     report
-        .alternatives
+        .paths
         .iter()
-        .filter(|alternative| alternative.sourcing_file == Some(file))
-        .map(|alternative| describe(db, &alternative.suppliers))
+        .filter(|path| path.sourcing_file == Some(file))
+        .map(|path| describe(db, &path.suppliers))
         .collect()
 }
 
@@ -169,8 +170,7 @@ fn test_attached_export_without_sources_stops_the_walk() {
     ]);
     let (file, offset) = script(&mut db, "library(dplyr)\n|filter\n");
     let report = file.suppliers_at(&db, offset).unwrap();
-    assert_eq!(report.prefix, Vec::new());
-    assert_eq!(report.alternatives.len(), 1);
+    assert_eq!(report.paths.len(), 1);
     assert_eq!(own_alternative(&db, &report), vec!["export dplyr"]);
     assert_eq!(report.packages, vec![packages[0]]);
 }
@@ -402,7 +402,7 @@ fn test_helper_sees_the_parents_attach_in_the_parents_alternative() {
     let (main, helper) = (files[0], files[1]);
 
     let report = helper.suppliers_at(&db, TextSize::from(0)).unwrap();
-    assert_eq!(report.alternatives.len(), 2);
+    assert_eq!(report.paths.len(), 2);
     assert_eq!(own_alternative(&db, &report), Vec::<String>::new());
     assert_eq!(sourcing_alternative(&db, &report, main), vec![
         "export dplyr"
@@ -641,7 +641,7 @@ fn test_base_with_known_names_supplies_only_listed_names() {
 }
 
 #[test]
-fn test_local_binding_is_a_bound_prefix() {
+fn test_local_binding_ends_the_only_path() {
     let mut db = TestDb::new();
     install_library(&mut db, &[(
         "stats",
@@ -650,8 +650,33 @@ fn test_local_binding_is_a_bound_prefix() {
     )]);
     let (file, offset) = script(&mut db, "f <- function(filter) |filter\n");
     let report = file.suppliers_at(&db, offset).unwrap();
-    assert_eq!(report.prefix.len(), 1);
-    assert_eq!(report.alternatives, Vec::new());
+    assert_eq!(report.paths.len(), 1);
+    assert_eq!(own_alternative(&db, &report), vec!["definitions main.R"]);
+}
+
+#[test]
+fn test_definition_site_gives_one_path_ending_at_its_definition() {
+    let mut db = TestDb::new();
+    let (file, offset) = script(&mut db, "|filter <- 1\n");
+    let definitions = file.resolve_at(&db, offset);
+    assert_eq!(definitions.len(), 1);
+    assert_eq!(file.suppliers_at(&db, offset).unwrap(), SupplierReport {
+        paths: SupplierPaths::new(
+            SupplierPath {
+                sourcing_file: None,
+                suppliers: vec![Supplier {
+                    evidence: SupplierEvidence::Definitions {
+                        definitions,
+                        route: Vec::new(),
+                    },
+                    definite: true,
+                }],
+            },
+            Vec::new(),
+        ),
+        uncertain_eager_attach: false,
+        packages: Vec::new(),
+    });
 }
 
 #[test]
@@ -710,13 +735,12 @@ fn test_merged_grandparent_goto_and_report_are_pinned() {
     assert_eq!(
         files[2].suppliers_at(&db, offset).unwrap(),
         SupplierReport {
-            prefix: Vec::new(),
-            alternatives: vec![
-                SupplierAlternative {
+            paths: SupplierPaths::new(
+                SupplierPath {
                     sourcing_file: None,
                     suppliers: Vec::new(),
                 },
-                SupplierAlternative {
+                vec![SupplierPath {
                     sourcing_file: Some(files[1]),
                     suppliers: vec![
                         Supplier {
@@ -734,8 +758,8 @@ fn test_merged_grandparent_goto_and_report_are_pinned() {
                             definite: true,
                         },
                     ],
-                },
-            ],
+                }],
+            ),
             uncertain_eager_attach: false,
             packages: vec![packages[0]],
         }

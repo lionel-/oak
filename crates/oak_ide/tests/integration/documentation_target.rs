@@ -1078,9 +1078,8 @@ fn test_pattern_export_before_a_definite_supplier_declines_help_where_goto_navig
 
     // The pattern export may not bind `filter`, so `stats` stays behind it.
     let report = file.suppliers_at(&db, offset).unwrap();
-    assert_eq!(report.prefix, Vec::new());
-    assert_eq!(report.alternatives.len(), 1);
-    assert_eq!(report.alternatives[0].suppliers, vec![
+    assert_eq!(report.paths.len(), 1);
+    assert_eq!(report.paths[0].suppliers, vec![
         Supplier {
             evidence: SupplierEvidence::PatternExport { package: pattern },
             definite: true,
@@ -1683,14 +1682,9 @@ fn attach_fallback(db: &OakDatabase, file: File, callee: &str) -> Vec<String> {
     let report = file.suppliers_at(db, offset).unwrap();
     assert!(report.uncertain_eager_attach);
     report
-        .prefix
+        .paths
         .iter()
-        .chain(
-            report
-                .alternatives
-                .iter()
-                .flat_map(|alternative| &alternative.suppliers),
-        )
+        .flat_map(|path| &path.suppliers)
         .filter(|supplier| supplier.definite)
         .filter_map(|supplier| match &supplier.evidence {
             SupplierEvidence::Definitions { route, .. } | SupplierEvidence::Exported { route } => {

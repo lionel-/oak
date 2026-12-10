@@ -1,5 +1,8 @@
 use std::collections::HashSet;
+use std::iter;
+use std::ops::Deref;
 use std::rc::Rc;
+use std::slice;
 
 use aether_path::FilePath;
 use biome_rowan::TextSize;
@@ -32,42 +35,32 @@ use crate::Package;
 /// What can supply a bare name at a position, from [`File::suppliers_at()`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupplierReport<'db> {
-    /// Evidence every alternative searches first, in lookup order, one
-    /// [`SupplierEvidence::Definitions`] with an empty route per scope or
-    /// layer that has definitions. Function-local bindings and parameters
-    /// come first, then this file's own top level when it comes first in the
-    /// loader environments. The rest of the loader environments follows, in
-    /// their lookup order with this file at its load position, when no
-    /// sourcing alternative is walked: no file sources this one, or this
-    /// file's own top level, reached after a loader sibling, binds the name
-    /// on every path.
+    /// The file's own context, then one path per sourcing context, each
+    /// whole from the use's function-local bindings and parameters to the
+    /// evidence that ends it. The contexts match those walked by
+    /// [`File::resolve_at()`]. There is always at least one path.
     ///
-    /// Only the last entry can be definite, and when it is, it ends every
-    /// path and no alternative follows. Each entry lists every definition its
-    /// step reaches, even one an earlier entry lists, so the definite entry
-    /// alone shows whether its definitions agree.
-    pub prefix: Vec<Supplier<'db>>,
-    /// The file's own context, then one alternative per sourcing context.
-    /// The contexts match those walked by [`File::resolve_at()`].
+    /// Every path starts with the use's non-file scopes. The own context
+    /// then walks the loader environments, in their lookup order with this
+    /// file's own top level at its load position, then its fallback layers.
+    /// Each sourcing context walks this file's own top level, then its
+    /// layers. The loader environments' other files aren't steps of a
+    /// sourcing context, though the same file can be one of its layers in
+    /// another role, as a file the sourcing file sources.
     ///
-    /// When a sourcing alternative is walked, the loader environments'
-    /// steps outside the prefix start the own context, and this file's own
-    /// top level, unless the prefix holds it, starts each sourcing context.
-    /// The loader environments' other files aren't steps of a sourcing
-    /// context, though the same file can be one of its layers in another
-    /// role, as a file the sourcing file sources.
-    ///
-    /// The own context is present unless the prefix definitely binds the
-    /// name, or the loader environments do and no sourcing alternative is
-    /// walked. Sourcing contexts are present when this file's own top level
-    /// doesn't bind the name on every path. When it does but a loader
-    /// sibling ended the own context before it, each sourcing file gives one
-    /// alternative holding only that top level.
-    pub alternatives: Vec<SupplierAlternative<'db>>,
+    /// Only the own context is present when a non-file scope binds the name
+    /// on every path, or when the own context reaches this file's own top
+    /// level and it binds the name on every path: a sourcing context would
+    /// hold only steps the own context ends with. When a loader sibling ended
+    /// the own context before that top level and the top level binds the
+    /// name on every path, each sourcing file gives one path holding the
+    /// non-file scopes and that top level. When the top level may leave the
+    /// name unbound, each sourcing context continues into its layers.
+    pub paths: SupplierPaths<'db>,
     /// A local eager attach could change this lookup. This includes missing
     /// package metadata; it is not proof of a competing supplier.
     pub uncertain_eager_attach: bool,
-    /// The installed packages ([`Package::is_installed()`]) the alternatives'
+    /// The installed packages ([`Package::is_installed()`]) the paths'
     /// walks consulted, with their re-export chains, in first-encounter
     /// order. Pending sources in any of them can change
     /// the report.
@@ -77,17 +70,13 @@ pub struct SupplierReport<'db> {
 impl SupplierReport<'_> {
     /// Whether the resolver found a binding or evidence that one may exist.
     /// Uncertain evidence, such as a conditional export, counts even without a
-    /// definition. A report with no alternatives means the prefix established
-    /// a binding, even if no definition resolved.
+    /// definition, as does a scope that binds the name with no definition
+    /// resolved.
     ///
     /// `false` means none of the layers searched supplied evidence. It does
     /// not check whether the inputs to lookup were complete.
     pub fn has_evidence(&self) -> bool {
-        !self.prefix.is_empty() ||
-            self.alternatives.is_empty() ||
-            self.alternatives
-                .iter()
-                .any(|alternative| !alternative.suppliers.is_empty())
+        self.paths.iter().any(|path| !path.suppliers.is_empty())
     }
 
     /// The package that supplies the bare name according to effect
@@ -98,26 +87,27 @@ impl SupplierReport<'_> {
     /// or not.
     ///
     /// - An unresolved local eager attach that could change the answer gives `None`.
-    /// - A definition in the prefix or in a file layer, or a binding the
-    ///   prefix establishes, gives `None`: user code supplies the name.
-    /// - In each alternative, evidence that is not definite, pattern
-    ///   exports and lazy data are skipped, as effect resolution skips a
-    ///   package layer that doesn't certainly bind the name. The first other
-    ///   evidence names the package at the end of its route, or the
-    ///   `importFrom()` source when that package is unknown.
-    /// - An alternative without such evidence is neutral. Alternatives that
-    ///   name different packages give `None`.
-    /// - When no alternative names a package, the result is `base`, which is
+    /// - A definition in a scope or file layer, possible or not, gives
+    ///   `None`: user code supplies the name. So does a scope that binds the
+    ///   name with no definition resolved.
+    /// - In each path, evidence that is not definite, pattern exports and
+    ///   lazy data are skipped, as effect resolution skips a package layer
+    ///   that doesn't certainly bind the name. The first other evidence names
+    ///   the package at the end of its route, or the `importFrom()` source
+    ///   when that package is unknown.
+    /// - A path without such evidence is neutral. Paths that name different
+    ///   packages give `None`.
+    /// - When no path names a package, the result is `base`, which is
     ///   always on the search path, unless a consulted `base` with known
     ///   exports does not bind the name.
     pub fn supplying_package<'a>(&'a self, db: &'a dyn Db) -> Option<&'a str> {
-        if self.uncertain_eager_attach || !self.prefix.is_empty() || self.alternatives.is_empty() {
+        if self.uncertain_eager_attach {
             return None;
         }
 
         let mut supplier = None;
-        for alternative in &self.alternatives {
-            let Some(package) = alternative_package(db, alternative)? else {
+        for path in &self.paths {
+            let Some(package) = alternative_package(db, path)? else {
                 continue;
             };
             match supplier {
@@ -134,9 +124,9 @@ impl SupplierReport<'_> {
             .iter()
             .any(|package| package.name(db) == "base");
         let base_unindexed = self
-            .alternatives
+            .paths
             .iter()
-            .flat_map(|alternative| &alternative.suppliers)
+            .flat_map(|path| &path.suppliers)
             .any(|supplier| {
                 matches!(
                     supplier.evidence,
@@ -150,21 +140,19 @@ impl SupplierReport<'_> {
     }
 }
 
-/// The package that supplies the name in `alternative` for
-/// [`SupplierReport::supplying_package()`]. `None` when a file layer supplies
-/// it, `Some(None)` when no package evidence counts.
-fn alternative_package<'a>(
-    db: &'a dyn Db,
-    alternative: &'a SupplierAlternative<'_>,
-) -> Option<Option<&'a str>> {
-    for supplier in &alternative.suppliers {
+/// The package that supplies the name in `path` for
+/// [`SupplierReport::supplying_package()`]. `None` when a scope or file layer
+/// supplies it, `Some(None)` when no package evidence counts.
+fn alternative_package<'a>(db: &'a dyn Db, path: &'a SupplierPath<'_>) -> Option<Option<&'a str>> {
+    for supplier in &path.suppliers {
         match &supplier.evidence {
             SupplierEvidence::Definitions { route, .. } if route.is_empty() => return None,
-            _ if !supplier.definite => {},
+            _ if !supplier.ends_path() => {},
             SupplierEvidence::Definitions { route, .. } | SupplierEvidence::Exported { route } => {
                 return Some(route.last().map(|package| package.name(db).as_str()));
             },
             SupplierEvidence::UnknownPackage { name } => return Some(Some(name.as_str())),
+            // Never ends a path, so skipped by the guard above.
             SupplierEvidence::LazyData { .. } |
             SupplierEvidence::PatternExport { .. } |
             SupplierEvidence::ConditionalExport { .. } |
@@ -174,18 +162,52 @@ fn alternative_package<'a>(
     Some(None)
 }
 
-/// One lookup alternative of a [`SupplierReport`].
+/// The paths of a [`SupplierReport`], never empty. Reads as a slice.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SupplierAlternative<'db> {
-    /// The file whose `source()` calls give this alternative, `None` for the
+pub struct SupplierPaths<'db>(Vec<SupplierPath<'db>>);
+
+impl<'db> SupplierPaths<'db> {
+    pub fn new(
+        first: SupplierPath<'db>,
+        rest: impl IntoIterator<Item = SupplierPath<'db>>,
+    ) -> Self {
+        Self(iter::once(first).chain(rest).collect())
+    }
+}
+
+impl<'db> Deref for SupplierPaths<'db> {
+    type Target = [SupplierPath<'db>];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a, 'db> IntoIterator for &'a SupplierPaths<'db> {
+    type Item = &'a SupplierPath<'db>;
+    type IntoIter = slice::Iter<'a, SupplierPath<'db>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+/// One lookup path of a [`SupplierReport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupplierPath<'db> {
+    /// The file whose `source()` calls give this path, `None` for the
     /// file's own context.
     pub sourcing_file: Option<File>,
     /// Evidence in lookup order, up to and including the evidence of the
-    /// first layer that covers the name definitely: a layer certainly in
-    /// front of the use with definite evidence that binds the name on every
-    /// path, that is definitions, an explicit or listed export, or an
-    /// `importFrom()` of an unknown package. Empty when this alternative has
-    /// no evidence about the name.
+    /// first scope or layer that covers the name definitely
+    /// ([`Supplier::ends_path()`]): one certainly in front of the use with
+    /// definite evidence that binds the name on every path, that is
+    /// definitions, an explicit or listed export, or an `importFrom()` of an
+    /// unknown package. Empty when this path has no
+    /// evidence about the name. A step that more than one path walks gives
+    /// evidence on each, and each scope or layer lists every definition it
+    /// reaches, even one an earlier entry lists, so the entry that ends the
+    /// path alone shows whether its definitions agree.
     ///
     /// Other evidence is a possible binding and keeps the evidence behind it.
     /// A pattern export may not bind the name at all. Lazy data does not
@@ -195,7 +217,7 @@ pub struct SupplierAlternative<'db> {
     pub suppliers: Vec<Supplier<'db>>,
 }
 
-/// Evidence about a name from one layer of a lookup alternative.
+/// Evidence about a name from one scope or layer of a lookup path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Supplier<'db> {
     pub evidence: SupplierEvidence<'db>,
@@ -204,6 +226,32 @@ pub struct Supplier<'db> {
     /// calls. Definite evidence can still leave the existence of a binding
     /// unknown, as a pattern export does.
     pub definite: bool,
+}
+
+impl Supplier<'_> {
+    /// Whether this evidence ends its [`SupplierPath`]: definite evidence
+    /// that binds the name, that is definitions, an explicit or listed
+    /// export, or an `importFrom()` of an unknown package. A definite pattern
+    /// export or lazy dataset doesn't, since the export may not bind the name
+    /// and lazy data doesn't mask callees.
+    pub fn ends_path(&self) -> bool {
+        self.definite && self.evidence.binds_name()
+    }
+}
+
+impl SupplierEvidence<'_> {
+    /// Whether this kind of evidence binds the name: definitions, an
+    /// explicit or listed export, or an `importFrom()` of an unknown package.
+    /// Such evidence is definite when its step covers the name definitely,
+    /// and then ends its path ([`Supplier::ends_path()`]).
+    pub fn binds_name(&self) -> bool {
+        matches!(
+            self,
+            SupplierEvidence::Definitions { .. } |
+                SupplierEvidence::Exported { .. } |
+                SupplierEvidence::UnknownPackage { .. }
+        )
+    }
 }
 
 /// The kinds of [`Supplier`] evidence.
@@ -215,8 +263,15 @@ pub struct Supplier<'db> {
 /// layer, the route starts at the imported package.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SupplierEvidence<'db> {
-    /// Definitions reached in a file layer (empty `route`) or through a
-    /// package's exports, as [`Package::resolve()`] finds them.
+    /// Definitions reached in a scope or file layer (empty `route`) or
+    /// through a package's exports, as [`Package::resolve()`] finds them.
+    ///
+    /// The list is empty for a scope that binds the name on every path
+    /// though none of its definitions resolves. The scope still ends the
+    /// path. At a use, this needs a `source()` import that resolves to
+    /// nothing, which the resolver doesn't create today: it injects imports
+    /// only for names the target file exports. A definition site with no
+    /// definition gives the same evidence.
     Definitions {
         definitions: Vec<Definition<'db>>,
         route: Vec<Package>,
@@ -299,7 +354,10 @@ impl<'db> File {
     /// a definitely-bound layer ends lookup in that context. Unlike
     /// [`File::resolve_at()`], a layer without definitions never ends lookup,
     /// even when its package exports the name explicitly
-    /// ([`StopRule::Definitions`]). Files that source this one supply
+    /// ([`StopRule::Definitions`]). This file's own exports are not a layer:
+    /// they end lookup when the name is bound on every path, even with no
+    /// definitions, as in a `source()` cycle, whose `exports()` fallback is
+    /// empty. Files that source this one supply
     /// alternative contexts, each starting at this file's own exports even
     /// when a loader sibling hides them in step 1. Their results are unioned:
     /// two files sourcing the same target do not mask each other, and
@@ -382,19 +440,23 @@ impl<'db> File {
         let use_lookup = match self.cursor_lookup(db, offset)? {
             CursorLookup::Use(use_lookup) => use_lookup,
             CursorLookup::DefinitionSite(definition) => {
-                let prefix = definition
-                    .map(|definition| Supplier {
-                        evidence: SupplierEvidence::Definitions {
-                            definitions: vec![definition],
-                            route: Vec::new(),
-                        },
-                        definite: true,
-                    })
-                    .into_iter()
-                    .collect();
+                // The site binds the name, so it ends the path even when no
+                // definition resolves there.
+                let supplier = Supplier {
+                    evidence: SupplierEvidence::Definitions {
+                        definitions: definition.into_iter().collect(),
+                        route: Vec::new(),
+                    },
+                    definite: true,
+                };
                 return Some(SupplierReport {
-                    prefix,
-                    alternatives: Vec::new(),
+                    paths: SupplierPaths::new(
+                        SupplierPath {
+                            sourcing_file: None,
+                            suppliers: vec![supplier],
+                        },
+                        Vec::new(),
+                    ),
                     uncertain_eager_attach: false,
                     packages: Vec::new(),
                 });
@@ -404,18 +466,13 @@ impl<'db> File {
         let mut projection = SupplierProjection {
             db,
             name: use_lookup.name(),
-            prefix: Vec::new(),
-            alternatives: Vec::new(),
+            lexical: Vec::new(),
+            paths: Vec::new(),
             uncertain_eager_attach: false,
             consulted: Vec::new(),
         };
         LookupWalk::at_use(use_lookup, StopRule::Coverage).run(&mut projection);
-        Some(SupplierReport {
-            prefix: projection.prefix,
-            alternatives: projection.alternatives,
-            uncertain_eager_attach: projection.uncertain_eager_attach,
-            packages: projection.consulted,
-        })
+        Some(projection.into_report())
     }
 
     /// Return the definition at `(scope_id, def_id)`, or, for a `source()`
@@ -637,7 +694,7 @@ impl<'db> Lookup<'db> {
         let candidates = step.candidates;
         match step.segment {
             Segment::Lexical => self.definitions.extend(candidates),
-            Segment::Environment | Segment::Alternative => self.extend(candidates),
+            Segment::Alternative => self.extend(candidates),
         }
     }
 
@@ -651,16 +708,17 @@ impl<'db> Lookup<'db> {
     }
 }
 
-/// The supplier report's projection of a use's [`LookupWalk`]. Each step
-/// shared by every path that has definitions gives one prefix entry, with all
-/// of its definitions.
-/// Each path gives one alternative, which stays empty when no step on it has
-/// evidence. A walk that ends in the shared steps gives no alternative.
+/// The supplier report's projection of a use's [`LookupWalk`]. Each path
+/// gives one [`SupplierPath`], which starts with the lexical scopes'
+/// evidence and stays empty when no step on it has evidence. A walk that
+/// ends in the lexical scopes gives the file's own context alone.
 struct SupplierProjection<'db> {
     db: &'db dyn Db,
     name: Name<'db>,
-    prefix: Vec<Supplier<'db>>,
-    alternatives: Vec<SupplierAlternative<'db>>,
+    /// The lexical scopes' evidence, which starts every path.
+    lexical: Vec<Supplier<'db>>,
+    /// The paths after the lexical scopes, without their evidence.
+    paths: Vec<SupplierPath<'db>>,
     uncertain_eager_attach: bool,
     /// The installed packages ([`Package::is_installed()`]) on the re-export
     /// chains of the package steps visited so far, in first-encounter order.
@@ -672,47 +730,36 @@ impl<'db> Visit<'db> for SupplierProjection<'db> {
 
     fn step(&mut self, step: Step<'db>) {
         match step.segment {
-            Segment::Lexical | Segment::Environment => self.add_prefix(step),
+            Segment::Lexical => self.add_lexical(step),
             Segment::Alternative => self.add_supplier(step),
         }
     }
 
     fn path(&mut self, sourcing_file: Option<File>) {
-        self.alternatives.push(SupplierAlternative {
+        self.paths.push(SupplierPath {
             sourcing_file,
             suppliers: Vec::new(),
         });
     }
 
-    /// A reached gap leaves the alternative without a supplier but means a
-    /// local eager attach could change the lookup.
+    /// A reached gap adds no supplier but means a local eager attach could
+    /// change the lookup.
     fn gap(&mut self) {
         self.uncertain_eager_attach = true;
     }
 }
 
 impl<'db> SupplierProjection<'db> {
-    /// Add a shared step's definitions as one prefix entry. Each entry keeps
-    /// every definition its step reaches, including ones an earlier entry
-    /// lists: help answers from the definite entry alone, so removing a
-    /// definition there would hide a disagreement between its definitions.
-    fn add_prefix(&mut self, step: Step<'db>) {
-        if step.candidates.is_empty() {
-            return;
+    fn add_lexical(&mut self, step: Step<'db>) {
+        if let Some(supplier) = step_supplier(self.db, self.name, step, &mut self.consulted) {
+            self.lexical.push(supplier);
         }
-        self.prefix.push(Supplier {
-            evidence: SupplierEvidence::Definitions {
-                definitions: step.candidates,
-                route: Vec::new(),
-            },
-            definite: step.coverage == Coverage::Definite,
-        });
     }
 
-    /// Add the evidence of a step of the current alternative. A possible
-    /// attach adds its evidence like any step, without repeating evidence the
-    /// alternative already lists, and makes the attach uncertain when its
-    /// package supplies or may supply the name.
+    /// Add the evidence of a step of the current path. A possible attach
+    /// adds its evidence like any step, without repeating evidence the path
+    /// already lists, and makes the attach uncertain when its package
+    /// supplies or may supply the name.
     fn add_supplier(&mut self, step: Step<'db>) {
         let possible_attach = step.possible_attach;
         let supplier = step_supplier(self.db, self.name, step, &mut self.consulted);
@@ -723,18 +770,44 @@ impl<'db> SupplierProjection<'db> {
         let Some(supplier) = supplier else {
             return;
         };
-        let Some(alternative) = self.alternatives.last_mut() else {
+        let Some(path) = self.paths.last_mut() else {
             return;
         };
-        if possible_attach.is_none() || !alternative.suppliers.contains(&supplier) {
-            alternative.suppliers.push(supplier);
+        if possible_attach.is_none() || !path.suppliers.contains(&supplier) {
+            path.suppliers.push(supplier);
+        }
+    }
+
+    /// The report, with the lexical scopes' evidence in front of each path.
+    fn into_report(self) -> SupplierReport<'db> {
+        let lexical = self.lexical;
+        let with_lexical = |path: SupplierPath<'db>| SupplierPath {
+            sourcing_file: path.sourcing_file,
+            suppliers: lexical.iter().cloned().chain(path.suppliers).collect(),
+        };
+        let mut rest = self.paths.into_iter();
+        let paths = match rest.next() {
+            None => SupplierPaths::new(
+                SupplierPath {
+                    sourcing_file: None,
+                    suppliers: lexical,
+                },
+                Vec::new(),
+            ),
+            Some(first) => SupplierPaths::new(with_lexical(first), rest.map(with_lexical)),
+        };
+        SupplierReport {
+            paths,
+            uncertain_eager_attach: self.uncertain_eager_attach,
+            packages: self.consulted,
         }
     }
 }
 
 /// The evidence `step` gives about `name`. `None` when the step has none: no
-/// definition resolves in a scope or file layer, or the package's metadata
-/// says nothing about the name or wasn't read.
+/// definition resolves in a scope or file layer that doesn't cover the name
+/// definitely, or the package's metadata says nothing about the name or
+/// wasn't read.
 fn step_supplier<'db>(
     db: &'db dyn Db,
     name: Name<'db>,
@@ -746,15 +819,14 @@ fn step_supplier<'db>(
     let evidence = step_evidence(db, name, step, consulted)?;
     let definite = match &evidence {
         // Evidence that binds the name is definite when the step covers it.
-        SupplierEvidence::Definitions { .. } |
-        SupplierEvidence::Exported { .. } |
-        SupplierEvidence::UnknownPackage { .. } => coverage == Coverage::Definite,
+        evidence if evidence.binds_name() => coverage == Coverage::Definite,
         // The report's own classification, not the walk's coverage: a pattern
         // export or a lazy dataset of a certain step is definite evidence,
         // though it covers the name only possibly, since a pattern export
         // may not bind it and lazy data doesn't mask callees.
         SupplierEvidence::PatternExport { .. } | SupplierEvidence::LazyData { .. } => certain,
-        SupplierEvidence::ConditionalExport { .. } | SupplierEvidence::Unindexed { .. } => false,
+        // Conditional exports and unindexed layers.
+        _ => false,
     };
     Some(Supplier { evidence, definite })
 }
@@ -770,11 +842,15 @@ fn step_evidence<'db>(
 ) -> Option<SupplierEvidence<'db>> {
     let Step {
         candidates,
+        coverage,
         package,
         ..
     } = step;
     let Some(package_step) = package else {
-        if candidates.is_empty() {
+        // Only a scope covers the name without candidates: it binds the name
+        // on every path through writes none of which resolves. It ends the
+        // path, so it stays as evidence with no definitions.
+        if candidates.is_empty() && coverage != Coverage::Definite {
             return None;
         }
         return Some(SupplierEvidence::Definitions {

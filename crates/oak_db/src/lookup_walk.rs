@@ -66,12 +66,16 @@ enum Known<'a> {
     /// package's own definitions bind the name only when the directive's
     /// condition holds.
     ///
-    /// The resolver can't produce a definite scope with no resolved write:
-    /// writes other than imports always resolve, and `source()` imports come
-    /// from the target's `exports()`, which [`File::resolve_export()`] also
-    /// reads. The rule still counts such writes because an unresolved write
-    /// binds the name in R, and the value reader treats it as an unknown
-    /// value.
+    /// At a use, the resolver can't produce a definite scope with no resolved
+    /// write: writes other than imports always resolve, and `source()`
+    /// imports come from the target's `exports()`, which
+    /// [`File::resolve_export()`] also reads. At the end of a file in a
+    /// `source()` cycle it can: `exports()` falls back to empty while
+    /// [`File::export_is_bound()`] still reads the bindings from the semantic
+    /// index, so the own exports step covers the name with no candidates
+    /// (`test_cycle_participant_loses_end_of_file_resolution_through_exports`).
+    /// The rule counts such writes because an unresolved write binds the name
+    /// in R, and the value reader treats it as an unknown value.
     Writes { bound: bool },
     /// A layer where no definition resolves, with what its package says, if
     /// it binds the name to one.
@@ -122,20 +126,11 @@ impl Coverage {
 pub(crate) enum Segment {
     /// A non-file scope around the use, shared by every path.
     Lexical,
-    /// A step of the loader environment shared by every path: this file's
-    /// own top level when it comes first in the environment, and the rest of
-    /// the environment when no sourcing path is walked.
-    ///
-    /// The rest is also labelled shared when this file's own top level,
-    /// reached after a loader sibling, binds the name on every path, though a
-    /// file sources this one: the sourcing files aren't read then, so the
-    /// siblings in front of the top level stay shared and no sourcing path
-    /// appears.
-    Environment,
     /// A step of one path, after [`Visit::path()`] begins it: the file's own
-    /// context, whose loader environment steps come first when a file
-    /// sources this one, or one sourcing context, which starts at this
-    /// file's own top level unless that step is shared.
+    /// context, which walks the loader environment and then its fallback
+    /// chain, or one sourcing context, which walks this file's own top level
+    /// and then its chain. A step that more than one path walks, such as
+    /// this file's own top level, is visited once on each.
     Alternative,
 }
 
@@ -194,10 +189,11 @@ pub(crate) trait Visit<'db> {
 
     fn step(&mut self, step: Step<'db>);
 
-    /// A path after the steps shared by every path begins: the file's own
-    /// fallback context, with `sourcing_file` `None`, or the context of a
-    /// file that sources this one. The end-of-file walk doesn't identify the
-    /// sourcing file and gives `None` for every path.
+    /// A path after the lexical scopes begins: the file's own context, with
+    /// `sourcing_file` `None`, or the context of a file that sources this
+    /// one. The end-of-file walk doesn't identify the sourcing file and gives
+    /// `None` for every path. A walk that ends in the lexical scopes begins
+    /// no path.
     fn path(&mut self, _sourcing_file: Option<File>) {}
 
     /// The path reached an attach gap ([`LookupLayer::UnknownAttaches`]):
@@ -222,16 +218,27 @@ struct Chains {
 /// first step that covers the name definitely is queried.
 ///
 /// The use's non-file scopes come first, innermost first, shared by every
-/// path. Then the paths fork. The file's own path walks the loader
-/// environment, with this file's own top level at its load position, then
-/// its fallback chain. Each sourcing path walks this file's own top level,
-/// then its sourcing context's chain. The own top level is shared when it
-/// comes first in the environment, and the whole environment is shared when
-/// no sourcing path is walked. That includes a known gap in the layout:
-/// when this file's own top level binds the name on every path after a
-/// loader sibling, the sourcing files aren't read, so the siblings in front
-/// of it stay shared and no sourcing path appears, though a file may source
-/// this one. Goto's candidates are the same either way.
+/// path. Then the paths fork, and each is visited whole after
+/// [`Visit::path()`]. The file's own path walks the loader environment, with
+/// this file's own top level at its load position, then its fallback chain.
+/// Each sourcing path walks this file's own top level, then its sourcing
+/// context's chain. The lexical scopes and this file's own top level are
+/// evaluated once; each sourcing path visits a copy of the own top level's
+/// step. Layers of the chains are evaluated on each chain that reaches them.
+///
+/// The sourcing paths are not visited when this file's own top level binds
+/// the name on every path and the own path reaches it, first in the loader
+/// environment or after loader siblings. After the lexical scopes, each
+/// would hold only that top level, which is the step that ends the own path,
+/// and the steps in front of it there are loader siblings. So every path
+/// left out is a suffix of the own path, past the lexical scopes, with the
+/// same last step. A reader may rely on this only when a suffix contributes
+/// nothing the full path doesn't already contribute: a union of candidates
+/// across paths, a verdict taken from each path's last definite binding, or
+/// a join of path values where a path's value contains its suffix's. Leaving
+/// the paths out avoids reading [`File::sourced_by()`]. A reader that needs
+/// the set of sourcing files, an answer per sourcing file, or a count over
+/// paths, must not take it from the walk's paths.
 pub(crate) struct LookupWalk<'db> {
     db: &'db dyn Db,
     entry: Entry<'db>,
@@ -293,7 +300,8 @@ impl<'db> LookupWalk<'db> {
         }
     }
 
-    /// Visit every step of every path, in lookup order.
+    /// Visit every step of every path the walk keeps, in lookup order (see
+    /// [`LookupWalk`] for the sourcing paths it leaves out).
     pub(crate) fn run(&self, visit: &mut impl Visit<'db>) {
         if self.lexical(visit) {
             return;
@@ -320,38 +328,26 @@ impl<'db> LookupWalk<'db> {
     /// Walk the paths after the lexical scopes, each up to its first step
     /// that covers the name definitely.
     ///
-    /// The own path's environment steps are evaluated before any is visited,
-    /// because whether they are shared depends on whether a sourcing path
-    /// exists, which the chains tell. A sourcing path that ends at this
-    /// file's own top level builds no chain: its sourcing files come from
-    /// [`File::sourced_by()`], read only when the own path ended at a loader
-    /// sibling before this file's own top level.
+    /// The sourcing chains are built after the own path's environment, whose
+    /// own top level tells whether they are walked. A sourcing path that ends
+    /// at this file's own top level builds no chain. When the own path ended
+    /// at a loader sibling before reaching that top level, the sourcing files
+    /// are read from [`File::sourced_by()`] first, and the top level is
+    /// evaluated only if a file sources this one. If it binds the name on
+    /// every path, each sourcing file gives one path holding it.
     fn fork<V: Visit<'db>>(&self, visit: &mut V) {
-        let mut positions = self.environment_positions().peekable();
-        let own_first = positions
-            .peek()
-            .is_some_and(|position| position.is_own_top_level());
-        if own_first {
-            if let Some(position) = positions.next() {
-                if self.visit_step(Segment::Environment, position, visit) {
-                    return;
-                }
-            }
-        }
-
-        let mut environment = Vec::new();
+        visit.path(None);
         let mut environment_bound = false;
-        // This file's own top level as each sourcing path starts with it,
-        // when it isn't shared.
+        // This file's own top level, which starts each sourcing path.
         let mut own_top_level = None;
-        for position in positions {
+        for position in self.environment_positions() {
             let own = position.is_own_top_level();
-            let step = self.evaluate_counted(Segment::Environment, position, V::READ_CLAIMS);
+            let step = self.evaluate_counted(Segment::Alternative, position, V::READ_CLAIMS);
             if own {
                 own_top_level = step.clone();
             }
             let definite = covers(&step);
-            environment.push(step);
+            emit(step, Segment::Alternative, visit);
             if definite {
                 environment_bound = true;
                 break;
@@ -360,7 +356,7 @@ impl<'db> LookupWalk<'db> {
 
         let own_bound = self.own_bound();
         let mut ended = Vec::new();
-        let own_skipped = environment_bound && !own_first && own_top_level.is_none();
+        let own_skipped = environment_bound && own_top_level.is_none();
         if own_skipped {
             if let Some((step, files)) = self.skipped_own_top_level::<V>() {
                 if covers(&step) {
@@ -376,22 +372,8 @@ impl<'db> LookupWalk<'db> {
             true => self.chains(own_fallback, sourcing),
             false => Chains::default(),
         };
-        let forked = !chains.sourcing.is_empty() || !ended.is_empty();
 
-        let environment_segment = match forked {
-            true => {
-                visit.path(None);
-                Segment::Alternative
-            },
-            false => Segment::Environment,
-        };
-        for step in environment {
-            emit(step, environment_segment, visit);
-        }
         if let Some(layers) = chains.own {
-            if !forked {
-                visit.path(None);
-            }
             self.path(layers.into_iter(), visit);
         }
         for (sourcing_file, layers) in chains.sourcing {

@@ -13,8 +13,9 @@ use crate::Name;
 use crate::Package;
 use crate::PackageFiles;
 use crate::Supplier;
-use crate::SupplierAlternative;
 use crate::SupplierEvidence;
+use crate::SupplierPath;
+use crate::SupplierPaths;
 use crate::SupplierReport;
 
 fn script_workspace(db: &mut TestDb, scripts: &[(&str, &str)]) -> (crate::Root, Vec<File>) {
@@ -651,8 +652,7 @@ fn test_forward_source_into_collation_predecessor_does_not_cycle() {
 /// sibling `R/b.R` on its own path, through the loader environment, and,
 /// since `R/a.R` doesn't bind the name itself, also the sourcing context,
 /// where `app.R` binds it before the `source()` call. The sibling isn't on
-/// the sourcing path, so the report lists it in the own alternative rather
-/// than the shared prefix.
+/// the sourcing path, so the report lists it on the own path only.
 #[test]
 fn test_sourced_shiny_r_file_sees_sibling_and_sourcing_file() {
     let mut db = TestDb::new();
@@ -673,9 +673,8 @@ fn test_sourced_shiny_r_file_sees_sibling_and_sourcing_file() {
     let offset = last_offset(&db, file, "x");
     assert_eq!(file.resolve_at(&db, offset), vec![sibling_x[0], app_x[0]]);
     assert_eq!(file.suppliers_at(&db, offset).unwrap(), SupplierReport {
-        prefix: Vec::new(),
-        alternatives: vec![
-            SupplierAlternative {
+        paths: SupplierPaths::new(
+            SupplierPath {
                 sourcing_file: None,
                 suppliers: vec![Supplier {
                     evidence: SupplierEvidence::Definitions {
@@ -685,7 +684,7 @@ fn test_sourced_shiny_r_file_sees_sibling_and_sourcing_file() {
                     definite: true,
                 }],
             },
-            SupplierAlternative {
+            vec![SupplierPath {
                 sourcing_file: Some(app),
                 suppliers: vec![Supplier {
                     evidence: SupplierEvidence::Definitions {
@@ -694,11 +693,70 @@ fn test_sourced_shiny_r_file_sees_sibling_and_sourcing_file() {
                     },
                     definite: true,
                 }],
-            },
-        ],
+            }],
+        ),
         uncertain_eager_attach: false,
         packages: Vec::new(),
     });
+}
+
+/// `app.R` sources `R/a.R`, whose own top level binds `x` on every path
+/// behind the sibling `R/b.R`'s conditional `x`. The own path ends at that
+/// top level, so the walk leaves out `app.R`'s sourcing path, which past the
+/// lexical scope would hold only the same top level. The report has one
+/// path, in lookup order.
+#[test]
+fn test_definite_own_top_level_behind_a_possible_sibling_leaves_out_the_sourcing_path() {
+    let mut db = TestDb::new();
+    let (_, files) = script_workspace(&mut db, &[
+        ("ws/app.R", "source(\"R/a.R\")\nshinyApp(ui, server)\n"),
+        (
+            "ws/R/a.R",
+            "x <- 1\nf <- function() {\n  if (flag) x <- 2\n  x\n}\n",
+        ),
+        ("ws/R/b.R", "if (flag) x <- 3\n"),
+    ]);
+    let (file, sibling) = (files[1], files[2]);
+    let definition = |file: File, needle: &str| {
+        let offset = TextSize::from(file.source_text(&db).find(needle).unwrap() as u32);
+        let definitions = file.resolve_at(&db, offset);
+        assert_eq!(definitions.len(), 1);
+        definitions
+    };
+    let top_x = definition(file, "x <- 1");
+    let local_x = definition(file, "x <- 2");
+    let sibling_x = definition(sibling, "x <- 3");
+    let supplier = |definitions, definite| Supplier {
+        evidence: SupplierEvidence::Definitions {
+            definitions,
+            route: Vec::new(),
+        },
+        definite,
+    };
+
+    let offset = last_offset(&db, file, "x");
+    assert_eq!(file.resolve_at(&db, offset), vec![
+        local_x[0],
+        sibling_x[0],
+        top_x[0]
+    ]);
+    let report = file.suppliers_at(&db, offset).unwrap();
+    assert_eq!(report, SupplierReport {
+        paths: SupplierPaths::new(
+            SupplierPath {
+                sourcing_file: None,
+                suppliers: vec![
+                    supplier(local_x, false),
+                    supplier(sibling_x, false),
+                    supplier(top_x, true),
+                ],
+            },
+            Vec::new(),
+        ),
+        uncertain_eager_attach: false,
+        packages: Vec::new(),
+    });
+    assert_eq!(report.supplying_package(&db), None);
 }
 
 /// `app.R` sources `R/a.R`, which the app also autoloads before `R/b.R`.

@@ -258,7 +258,7 @@ fn resolved_packages(db: &TestDb, file: File, offset: TextSize) -> Vec<String> {
 /// The packages supplying the name at `offset` in the file's own context.
 fn supplier_packages(db: &TestDb, file: File, offset: TextSize) -> Vec<String> {
     let report = file.suppliers_at(db, offset).unwrap();
-    let own = &report.alternatives[0];
+    let own = &report.paths[0];
     assert_eq!(own.sourcing_file, None);
     own.suppliers
         .iter()
@@ -886,7 +886,7 @@ fn eager_join_unconfirmed_source_forwards_navigable_depends() {
     ]);
     assert_eq!(resolved_packages(&db, files[1], offset), ["mask"]);
     let report = files[1].suppliers_at(&db, offset).unwrap();
-    assert!(!report.alternatives[0].suppliers[0].definite);
+    assert!(!report.paths[0].suppliers[0].definite);
     assert_eq!(report.supplying_package(&db), None);
 }
 

@@ -25,7 +25,6 @@ use crate::Package;
 use crate::PackageFiles;
 use crate::Supplier;
 use crate::SupplierEvidence;
-use crate::SupplierReport;
 
 /// A library package: name, `NAMESPACE` text, source of its single `R/` file
 /// (`None` for a package without fetched sources) and `Depends` field.
@@ -40,12 +39,11 @@ pub(super) const STATS: Library = (
 
 /// What goto and the report give at one use. Definitions are named as
 /// [`positions()`] gives them, suppliers as [`describe()`] gives them, and
-/// alternatives by their sourcing file (`own` for the file's own context).
+/// paths by their sourcing file (`own` for the file's own context).
 #[derive(Debug, PartialEq, Eq)]
 struct Readers {
     goto: Vec<String>,
-    prefix: Vec<String>,
-    alternatives: Vec<(String, Vec<String>)>,
+    paths: Vec<(String, Vec<String>)>,
     uncertain_eager_attach: bool,
     packages: Vec<String>,
     supplying_package: Option<String>,
@@ -55,16 +53,16 @@ fn readers(db: &TestDb, file: File, offset: TextSize) -> Readers {
     let report = file.suppliers_at(db, offset).unwrap();
     Readers {
         goto: positions(db, &file.resolve_at(db, offset)),
-        prefix: prefix_positions(db, &report),
-        alternatives: report
-            .alternatives
+        paths: report
+            .paths
             .iter()
-            .map(|alternative| {
-                let context = match alternative.sourcing_file {
+            .map(|path| {
+                assert_ends_at_definite_binding(&path.suppliers);
+                let context = match path.sourcing_file {
                     Some(file) => file_name(db, file),
                     None => String::from("own"),
                 };
-                (context, describe(db, &alternative.suppliers))
+                (context, describe(db, &path.suppliers))
             })
             .collect(),
         uncertain_eager_attach: report.uncertain_eager_attach,
@@ -77,35 +75,11 @@ fn readers(db: &TestDb, file: File, offset: TextSize) -> Readers {
     }
 }
 
-/// The prefix's definitions as [`positions()`], after checking its shape:
-/// definitions only, and only the last entry definite, in which case no
-/// alternative follows.
-fn prefix_positions(db: &TestDb, report: &SupplierReport) -> Vec<String> {
-    let definite: Vec<bool> = report
-        .prefix
-        .iter()
-        .map(|supplier| supplier.definite)
-        .collect();
-    if let Some((last, front)) = definite.split_last() {
-        assert!(!front.contains(&true));
-        assert!(!*last || report.alternatives.is_empty());
+/// Check a path's shape: only the last supplier can end the path.
+fn assert_ends_at_definite_binding(suppliers: &[Supplier]) {
+    if let Some((_, front)) = suppliers.split_last() {
+        assert!(!front.iter().any(Supplier::ends_path));
     }
-    let mut definitions = Vec::new();
-    for supplier in &report.prefix {
-        let SupplierEvidence::Definitions {
-            definitions: step,
-            route,
-        } = &supplier.evidence
-        else {
-            panic!(
-                "prefix evidence other than definitions: {:?}",
-                supplier.evidence
-            );
-        };
-        assert!(route.is_empty());
-        definitions.extend(step.iter().copied());
-    }
-    positions(db, &definitions)
 }
 
 fn file_name(db: &TestDb, file: File) -> String {
@@ -178,7 +152,7 @@ fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| item.to_string()).collect()
 }
 
-fn alternatives(items: &[(&str, &[&str])]) -> Vec<(String, Vec<String>)> {
+fn paths(items: &[(&str, &[&str])]) -> Vec<(String, Vec<String>)> {
     items
         .iter()
         .map(|(context, suppliers)| (context.to_string(), strings(suppliers)))
@@ -311,8 +285,7 @@ fn test_top_level_scope_with_a_local_write_and_a_resolved_forward() {
         readers(&db, files[0], last(&db, files[0], "filter")),
         Readers {
             goto: strings(&["main.R:1:11", "helper.R:1:1"]),
-            prefix: strings(&["main.R:1:11", "helper.R:1:1"]),
-            alternatives: alternatives(&[]),
+            paths: paths(&[("own", &["definitions main.R:1:11,helper.R:1:1"])]),
             uncertain_eager_attach: false,
             packages: strings(&[]),
             supplying_package: None,
@@ -329,8 +302,10 @@ fn test_top_level_scope_with_a_local_write_and_an_unresolved_source() {
     );
     assert_eq!(readers, Readers {
         goto: strings(&["main.R:1:11", "stats.R:1:1"]),
-        prefix: strings(&["main.R:1:11"]),
-        alternatives: alternatives(&[("own", &["definitions stats stats.R:1:1"])]),
+        paths: paths(&[("own", &[
+            "definitions main.R:1:11?",
+            "definitions stats stats.R:1:1"
+        ],)]),
         uncertain_eager_attach: false,
         packages: strings(&["stats"]),
         supplying_package: None,
@@ -352,8 +327,7 @@ fn test_function_scope_with_a_local_write_and_a_resolved_forward() {
         readers(&db, files[0], last(&db, files[0], "filter")),
         Readers {
             goto: strings(&["main.R:2:13", "helper.R:1:1"]),
-            prefix: strings(&["main.R:2:13", "helper.R:1:1"]),
-            alternatives: alternatives(&[]),
+            paths: paths(&[("own", &["definitions main.R:2:13,helper.R:1:1"])]),
             uncertain_eager_attach: false,
             packages: strings(&[]),
             supplying_package: None,
@@ -370,8 +344,43 @@ fn test_function_scope_with_a_local_write_and_an_unresolved_source() {
     );
     assert_eq!(readers, Readers {
         goto: strings(&["main.R:2:13", "stats.R:1:1"]),
-        prefix: strings(&["main.R:2:13"]),
-        alternatives: alternatives(&[("own", &["definitions stats stats.R:1:1"])]),
+        paths: paths(&[("own", &[
+            "definitions main.R:2:13?",
+            "definitions stats stats.R:1:1"
+        ],)]),
+        uncertain_eager_attach: false,
+        packages: strings(&["stats"]),
+        supplying_package: None,
+    });
+}
+
+/// A conditional write in a function and a conditional write at the top
+/// level of a sourced file. Both are on every path, in lookup order, in
+/// front of each context's own layers; goto lists each definition once. The
+/// use runs lazily, so `main.R`'s layer is its end-of-file state, which
+/// forwards `helper.R`'s top-level write again.
+#[test]
+fn test_lexical_and_own_top_level_evidence_start_every_path() {
+    let readers = sourced_readers(
+        "source(\"helper.R\")\n",
+        "if (flag) filter <- function(y) y\nf <- function() {\n  if (flag) filter <- function(x) x\n  filter()\n}\n",
+        "filter()",
+    );
+    assert_eq!(readers, Readers {
+        goto: strings(&["helper.R:3:13", "helper.R:1:11", "stats.R:1:1"]),
+        paths: paths(&[
+            ("own", &[
+                "definitions helper.R:3:13?",
+                "definitions helper.R:1:11?",
+                "definitions stats stats.R:1:1",
+            ]),
+            ("main.R", &[
+                "definitions helper.R:3:13?",
+                "definitions helper.R:1:11?",
+                "definitions helper.R:1:11?",
+                "definitions stats stats.R:1:1",
+            ]),
+        ]),
         uncertain_eager_attach: false,
         packages: strings(&["stats"]),
         supplying_package: None,
@@ -387,8 +396,7 @@ fn test_lexical_winner() {
     );
     assert_eq!(readers, Readers {
         goto: strings(&["main.R:2:3"]),
-        prefix: strings(&["main.R:2:3"]),
-        alternatives: alternatives(&[]),
+        paths: paths(&[("own", &["definitions main.R:2:3"])]),
         uncertain_eager_attach: false,
         packages: strings(&[]),
         supplying_package: None,
@@ -405,8 +413,7 @@ fn test_shiny_loader_sibling_and_sourcing_call_bind_the_name() {
     ]);
     assert_eq!(readers(&db, files[1], last(&db, files[1], "x")), Readers {
         goto: strings(&["b.R:1:1", "a.R:1:1"]),
-        prefix: strings(&[]),
-        alternatives: alternatives(&[
+        paths: paths(&[
             ("own", &["definitions b.R:1:1"]),
             ("app.R", &["definitions a.R:1:1"])
         ]),
@@ -433,8 +440,7 @@ fn test_possible_attach_with_a_definition() {
     );
     assert_eq!(readers, Readers {
         goto: strings(&["pkga.R:1:1", "stats.R:1:1"]),
-        prefix: strings(&[]),
-        alternatives: alternatives(&[("own", &[
+        paths: paths(&[("own", &[
             "definitions pkga pkga.R:1:1?",
             "definitions stats stats.R:1:1"
         ],)]),
@@ -457,8 +463,7 @@ fn test_reached_gap_without_a_supplier() {
     );
     assert_eq!(readers, Readers {
         goto: strings(&[]),
-        prefix: strings(&[]),
-        alternatives: alternatives(&[("own", &[])]),
+        paths: paths(&[("own", &[])]),
         uncertain_eager_attach: true,
         packages: strings(&["wrapper"]),
         supplying_package: None,
@@ -474,8 +479,7 @@ fn test_reached_gap_in_front_of_a_supplier() {
     );
     assert_eq!(readers, Readers {
         goto: strings(&["q.R:1:1"]),
-        prefix: strings(&[]),
-        alternatives: alternatives(&[("own", &["definitions q q.R:1:1"])]),
+        paths: paths(&[("own", &["definitions q q.R:1:1"])]),
         uncertain_eager_attach: true,
         packages: strings(&["wrapper", "q"]),
         supplying_package: None,
@@ -491,8 +495,7 @@ fn test_gap_before_an_attach_leaves_it_possible() {
     );
     assert_eq!(readers, Readers {
         goto: strings(&["q.R:1:1"]),
-        prefix: strings(&[]),
-        alternatives: alternatives(&[("own", &["definitions q q.R:1:1?"])]),
+        paths: paths(&[("own", &["definitions q q.R:1:1?"])]),
         uncertain_eager_attach: true,
         packages: strings(&["q", "wrapper"]),
         supplying_package: None,
@@ -508,8 +511,7 @@ fn test_explicit_export_without_sources() {
     );
     assert_eq!(readers, Readers {
         goto: strings(&[]),
-        prefix: strings(&[]),
-        alternatives: alternatives(&[("own", &["export dplyr"])]),
+        paths: paths(&[("own", &["export dplyr"])]),
         uncertain_eager_attach: false,
         packages: strings(&["dplyr"]),
         supplying_package: Some(String::from("dplyr")),
@@ -523,8 +525,7 @@ fn test_import_from_a_package_that_is_not_installed() {
     let file = workspace_package(&mut db, "importFrom(missing, f)\n", "g <- function() f()\n");
     assert_eq!(readers(&db, file, last(&db, file, "f()")), Readers {
         goto: strings(&[]),
-        prefix: strings(&[]),
-        alternatives: alternatives(&[("own", &["unknown missing"])]),
+        paths: paths(&[("own", &["unknown missing"])]),
         uncertain_eager_attach: false,
         packages: strings(&[]),
         supplying_package: Some(String::from("missing")),
@@ -540,8 +541,7 @@ fn test_pattern_export() {
     );
     assert_eq!(readers, Readers {
         goto: strings(&["stats.R:1:1"]),
-        prefix: strings(&[]),
-        alternatives: alternatives(&[("own", &["pattern pat", "definitions stats stats.R:1:1"])]),
+        paths: paths(&[("own", &["pattern pat", "definitions stats stats.R:1:1"])]),
         uncertain_eager_attach: false,
         packages: strings(&["pat", "stats"]),
         supplying_package: Some(String::from("stats")),
@@ -565,8 +565,7 @@ fn test_conditional_export() {
     );
     assert_eq!(readers, Readers {
         goto: strings(&["cond.R:1:1", "stats.R:1:1"]),
-        prefix: strings(&[]),
-        alternatives: alternatives(&[("own", &[
+        paths: paths(&[("own", &[
             "definitions cond cond.R:1:1?",
             "definitions stats stats.R:1:1"
         ],)]),
@@ -605,8 +604,7 @@ fn test_conditional_export_overlapping_another_export_is_definite() {
             readers(&db, files[0], last(&db, files[0], "filter")),
             Readers {
                 goto: strings(&["front.R:1:1"]),
-                prefix: strings(&[]),
-                alternatives: alternatives(&[("own", &["definitions front front.R:1:1"])]),
+                paths: paths(&[("own", &["definitions front front.R:1:1"])]),
                 uncertain_eager_attach: false,
                 packages: strings(&["front"]),
                 supplying_package: Some(String::from("front")),
@@ -640,8 +638,7 @@ fn test_conditional_reexport_offers_only_own_definitions() {
     );
     assert_eq!(readers_without_own, Readers {
         goto: strings(&["stats.R:1:1"]),
-        prefix: strings(&[]),
-        alternatives: alternatives(&[("own", &[
+        paths: paths(&[("own", &[
             "conditional wrapper?",
             "definitions stats stats.R:1:1"
         ],)]),
@@ -661,8 +658,7 @@ fn test_conditional_reexport_offers_only_own_definitions() {
     );
     assert_eq!(readers_with_own, Readers {
         goto: strings(&["wrapper.R:1:1", "stats.R:1:1"]),
-        prefix: strings(&[]),
-        alternatives: alternatives(&[("own", &[
+        paths: paths(&[("own", &[
             "definitions wrapper wrapper.R:1:1?",
             "definitions stats stats.R:1:1"
         ],)]),
@@ -682,8 +678,7 @@ fn test_lazy_data() {
         readers(&db, files[0], last(&db, files[0], "filter")),
         Readers {
             goto: strings(&["stats.R:1:1"]),
-            prefix: strings(&[]),
-            alternatives: alternatives(&[("own", &["lazy pkg", "definitions stats stats.R:1:1"],)]),
+            paths: paths(&[("own", &["lazy pkg", "definitions stats stats.R:1:1"],)]),
             uncertain_eager_attach: false,
             packages: strings(&["pkg", "stats"]),
             supplying_package: Some(String::from("stats")),
@@ -725,7 +720,7 @@ fn coverage_row(case: &CoverageCase, certain: bool) -> CoverageRow {
     };
     let files = workspace_scripts(&mut db, &[("main.R", &source)]);
     let readers = readers(&db, files[0], last(&db, files[0], "filter"));
-    let [(_, suppliers)] = <[_; 1]>::try_from(readers.alternatives).unwrap();
+    let [(_, suppliers)] = <[_; 1]>::try_from(readers.paths).unwrap();
     CoverageRow {
         kind: case.kind,
         certain,
@@ -750,7 +745,7 @@ fn unindexed_base_row() -> CoverageRow {
     install_library(&mut db, &[("base", "", None, ""), STATS]);
     let file = workspace_package(&mut db, "", "library(stats)\ng <- function() filter\n");
     let readers = readers(&db, file, last(&db, file, "filter"));
-    let [(_, suppliers)] = <[_; 1]>::try_from(readers.alternatives).unwrap();
+    let [(_, suppliers)] = <[_; 1]>::try_from(readers.paths).unwrap();
     CoverageRow {
         kind: "unindexed base",
         certain: true,
@@ -776,7 +771,7 @@ fn conditional_write_row() -> CoverageRow {
     let main = "library(q)\nif (flag) filter <- 1\nsource(\"helper.R\")\n";
     let files = workspace_scripts(&mut db, &[("main.R", main), ("helper.R", "filter\n")]);
     let readers = readers(&db, files[1], last(&db, files[1], "filter"));
-    let [(own, own_suppliers), (_, suppliers)] = <[_; 2]>::try_from(readers.alternatives).unwrap();
+    let [(own, own_suppliers), (_, suppliers)] = <[_; 2]>::try_from(readers.paths).unwrap();
     assert_eq!((own.as_str(), own_suppliers), ("own", Vec::<String>::new()));
     CoverageRow {
         kind: "conditional write",
@@ -961,8 +956,7 @@ fn test_top_level_read_under_a_pinned_source_call() {
     );
     assert_eq!(readers, Readers {
         goto: strings(&["stats.R:1:1", "main.R:1:1"]),
-        prefix: strings(&[]),
-        alternatives: alternatives(&[
+        paths: paths(&[
             ("own", &["definitions stats stats.R:1:1"]),
             ("main.R", &["definitions main.R:1:1"])
         ]),
@@ -981,8 +975,7 @@ fn test_top_level_read_under_a_function_body_source_call() {
     );
     assert_eq!(readers, Readers {
         goto: strings(&["stats.R:1:1", "main.R:2:1"]),
-        prefix: strings(&[]),
-        alternatives: alternatives(&[
+        paths: paths(&[
             ("own", &["definitions stats stats.R:1:1"]),
             ("main.R", &[
                 "definitions main.R:2:1?",
@@ -1004,8 +997,7 @@ fn test_function_body_read_under_a_pinned_source_call() {
     );
     assert_eq!(readers, Readers {
         goto: strings(&["stats.R:1:1", "main.R:3:1"]),
-        prefix: strings(&[]),
-        alternatives: alternatives(&[
+        paths: paths(&[
             ("own", &["definitions stats stats.R:1:1"]),
             ("main.R", &["definitions main.R:3:1"])
         ]),
@@ -1024,8 +1016,7 @@ fn test_function_body_read_under_a_function_body_source_call() {
     );
     assert_eq!(readers, Readers {
         goto: strings(&["stats.R:1:1", "main.R:2:1"]),
-        prefix: strings(&[]),
-        alternatives: alternatives(&[
+        paths: paths(&[
             ("own", &["definitions stats stats.R:1:1"]),
             ("main.R", &["definitions main.R:2:1"])
         ]),
@@ -1043,8 +1034,7 @@ fn test_gap_behind_a_winner() {
     let file = workspace_package(&mut db, "import(q)\n", source);
     assert_eq!(readers(&db, file, last(&db, file, "f()")), Readers {
         goto: strings(&["q.R:1:1"]),
-        prefix: strings(&[]),
-        alternatives: alternatives(&[("own", &["definitions q q.R:1:1"])]),
+        paths: paths(&[("own", &["definitions q q.R:1:1"])]),
         uncertain_eager_attach: false,
         packages: strings(&["q"]),
         supplying_package: Some(String::from("q")),
@@ -1053,8 +1043,7 @@ fn test_gap_behind_a_winner() {
     let file = workspace_package(&mut db, "", source);
     assert_eq!(readers(&db, file, last(&db, file, "f()")), Readers {
         goto: strings(&[]),
-        prefix: strings(&[]),
-        alternatives: alternatives(&[("own", &[])]),
+        paths: paths(&[("own", &[])]),
         uncertain_eager_attach: true,
         packages: strings(&["wrapper"]),
         supplying_package: None,
@@ -1070,8 +1059,10 @@ fn test_nested_conditional_binding_over_a_definite_outer_binding() {
     );
     assert_eq!(readers, Readers {
         goto: strings(&["main.R:4:15", "main.R:2:3"]),
-        prefix: strings(&["main.R:4:15", "main.R:2:3"]),
-        alternatives: alternatives(&[]),
+        paths: paths(&[("own", &[
+            "definitions main.R:4:15?",
+            "definitions main.R:2:3"
+        ],)]),
         uncertain_eager_attach: false,
         packages: strings(&[]),
         supplying_package: None,
@@ -1099,11 +1090,19 @@ fn test_sourced_read_under_two_calls_with_distinct_writes() {
     let (_, helper) = two_calls_fixture(&mut db);
     assert_eq!(readers(&db, helper, last(&db, helper, "filter")), Readers {
         goto: strings(&["helper.R:1:11", "stats.R:1:1", "main.R:1:1", "main.R:4:1"]),
-        prefix: strings(&["helper.R:1:11"]),
-        alternatives: alternatives(&[
-            ("own", &["definitions stats stats.R:1:1"]),
-            ("main.R", &["definitions main.R:1:1"]),
-            ("main.R", &["definitions main.R:4:1"])
+        paths: paths(&[
+            ("own", &[
+                "definitions helper.R:1:11?",
+                "definitions stats stats.R:1:1"
+            ],),
+            ("main.R", &[
+                "definitions helper.R:1:11?",
+                "definitions main.R:1:1"
+            ],),
+            ("main.R", &[
+                "definitions helper.R:1:11?",
+                "definitions main.R:4:1"
+            ],)
         ]),
         uncertain_eager_attach: false,
         packages: strings(&["stats"]),
@@ -1120,16 +1119,14 @@ fn test_reads_before_and_after_the_second_source_call() {
     let after = TextSize::from(source.find("filter\nfilter <- 3").unwrap() as u32);
     assert_eq!(readers(&db, main, before), Readers {
         goto: strings(&["main.R:1:1", "helper.R:1:11"]),
-        prefix: strings(&["main.R:1:1", "helper.R:1:11"]),
-        alternatives: alternatives(&[]),
+        paths: paths(&[("own", &["definitions main.R:1:1,helper.R:1:11"])]),
         uncertain_eager_attach: false,
         packages: strings(&[]),
         supplying_package: None,
     });
     assert_eq!(readers(&db, main, after), Readers {
         goto: strings(&["main.R:4:1", "helper.R:1:11"]),
-        prefix: strings(&["main.R:4:1", "helper.R:1:11"]),
-        alternatives: alternatives(&[]),
+        paths: paths(&[("own", &["definitions main.R:4:1,helper.R:1:11"])]),
         uncertain_eager_attach: false,
         packages: strings(&[]),
         supplying_package: None,
@@ -1168,8 +1165,7 @@ fn test_sourcing_contexts_in_two_environments_keep_distinct_tails() {
 
     assert_eq!(readers(&db, leaf, last(&db, leaf, "foo")), Readers {
         goto: strings(&["lib_a.R:1:1", "lib_b.R:1:1"]),
-        prefix: strings(&[]),
-        alternatives: alternatives(&[
+        paths: paths(&[
             ("own", &["definitions base lib_a.R:1:1"]),
             ("helper.R", &["definitions base lib_a.R:1:1"]),
             ("helper.R", &["definitions base lib_b.R:1:1"])
@@ -1197,8 +1193,7 @@ fn test_attached_import_from_a_package_that_is_not_installed() {
     );
     assert_eq!(readers, Readers {
         goto: strings(&[]),
-        prefix: strings(&[]),
-        alternatives: alternatives(&[("own", &["unknown missing"])]),
+        paths: paths(&[("own", &["unknown missing"])]),
         uncertain_eager_attach: false,
         packages: strings(&["wrapper"]),
         supplying_package: Some(String::from("missing")),
@@ -1228,8 +1223,7 @@ fn test_reexport_chain_whose_last_hop_is_not_installed() {
     );
     assert_eq!(readers, Readers {
         goto: strings(&[]),
-        prefix: strings(&[]),
-        alternatives: alternatives(&[("own", &["unknown missing"])]),
+        paths: paths(&[("own", &["unknown missing"])]),
         uncertain_eager_attach: false,
         packages: strings(&["wrapper", "relay"]),
         supplying_package: Some(String::from("missing")),
@@ -1265,8 +1259,7 @@ fn test_reexport_chain_through_a_relay_that_defines_the_name() {
     );
     assert_eq!(readers, Readers {
         goto: strings(&["relay.R:1:1"]),
-        prefix: strings(&[]),
-        alternatives: alternatives(&[("own", &["definitions wrapper>relay relay.R:1:1"])]),
+        paths: paths(&[("own", &["definitions wrapper>relay relay.R:1:1"])]),
         uncertain_eager_attach: false,
         packages: strings(&["wrapper", "relay", "donor"]),
         supplying_package: Some(String::from("relay")),

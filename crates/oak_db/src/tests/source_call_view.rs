@@ -99,10 +99,10 @@ fn test_top_level_read_resolves_to_the_definition_at_the_call() {
         panic!("`x` is a name");
     };
     let sourcing: Vec<(Vec<String>, bool)> = report
-        .alternatives
+        .paths
         .iter()
-        .filter(|alternative| alternative.sourcing_file == Some(main))
-        .flat_map(|alternative| &alternative.suppliers)
+        .filter(|path| path.sourcing_file == Some(main))
+        .flat_map(|path| &path.suppliers)
         .map(|supplier| match &supplier.evidence {
             SupplierEvidence::Definitions { definitions, .. } => (
                 definitions
