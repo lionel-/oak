@@ -445,6 +445,35 @@ fn test_rename_from_either_declaration_renames_both_sourcing_files() {
     assert_eq!(pairs(&refs), vec![(b, range(0, 1)), (helpers, range(0, 1))]);
 }
 
+#[test]
+fn test_rename_from_either_arm_renames_both_arms_through_a_sourcing_script_use() {
+    // The script's `x` after `source("helpers.R")` reads either arm's
+    // binding, so that use links the arms like a bare use in helpers.R.
+    let mut db = OakDatabase::new();
+    // "if (c) x <- 1 else x <- 2\n"
+    //  0      7           19
+    let helpers = upsert(&mut db, "helpers.R", "if (c) x <- 1 else x <- 2\n");
+    let script = upsert(&mut db, "script.R", "source(\"helpers.R\")\nx\n");
+    place_in_workspace_scripts(&mut db, vec![helpers, script]);
+    let use_start = "source(\"helpers.R\")\n".len() as u32;
+
+    for cursor in [7, 19] {
+        let edits = rename(&db, helpers, offset(cursor), "y").unwrap();
+        assert_eq!(edit_pairs(&edits), vec![
+            (helpers, range(7, 8)),
+            (helpers, range(19, 20)),
+            (script, range(use_start, use_start + 1)),
+        ]);
+    }
+
+    let edits = rename(&db, script, offset(use_start), "y").unwrap();
+    assert_eq!(edit_pairs(&edits), vec![
+        (script, range(use_start, use_start + 1)),
+        (helpers, range(7, 8)),
+        (helpers, range(19, 20)),
+    ]);
+}
+
 // --- rename: cross-file workspace package ---
 
 #[test]
@@ -495,6 +524,38 @@ fn test_rename_from_either_arm_renames_both_arms_through_a_qualified_use() {
     // References keep matching uses that may read the cursor's binding.
     let refs = find_references(&db, p, offset(7), true);
     assert_eq!(pairs(&refs), vec![(p, range(7, 8)), (user, range(3, 4))]);
+}
+
+#[test]
+fn test_rename_from_either_arm_renames_both_arms_through_a_sibling_file_use() {
+    // A function body in b.R reads `x` as a free variable, which reaches
+    // either arm's binding in a.R through package collation, so that use
+    // links the arms like a bare use after the `if`.
+    let mut db = OakDatabase::new();
+    // "if (c) x <- 1 else x <- 2\n"
+    //  0      7           19
+    let files = build_workspace_package(&mut db, &[
+        ("a.R", "if (c) x <- 1 else x <- 2\n"),
+        ("b.R", "f <- function() x\n"),
+    ]);
+    let (a, b) = (files[0], files[1]);
+    let use_start = "f <- function() ".len() as u32;
+
+    for cursor in [7, 19] {
+        let edits = rename(&db, a, offset(cursor), "y").unwrap();
+        assert_eq!(edit_pairs(&edits), vec![
+            (a, range(7, 8)),
+            (a, range(19, 20)),
+            (b, range(use_start, use_start + 1)),
+        ]);
+    }
+
+    let edits = rename(&db, b, offset(use_start), "y").unwrap();
+    assert_eq!(edit_pairs(&edits), vec![
+        (b, range(use_start, use_start + 1)),
+        (a, range(7, 8)),
+        (a, range(19, 20)),
+    ]);
 }
 
 #[test]
