@@ -80,6 +80,7 @@ pub(crate) enum Query {
     AttachedPackages(FileId),
     AttachedPackagesAnywhere(FileId),
     InheritedLayers(FileId, CollationView),
+    SourcingEdges(FileId),
     CrossFileLayers(FileId, CollationView),
     PackageResolve(PackageId, String, NamespaceVisibility),
 }
@@ -182,6 +183,7 @@ impl Query {
             Query::AttachedPackages(file) |
             Query::AttachedPackagesAnywhere(file) |
             Query::InheritedLayers(file, _) |
+            Query::SourcingEdges(file) |
             Query::CrossFileLayers(file, _) => Some(file),
             Query::AllPackageDependencies |
             Query::PackageFetchDemand |
@@ -211,6 +213,7 @@ impl Query {
             Query::AttachedPackages(file) |
             Query::AttachedPackagesAnywhere(file) |
             Query::InheritedLayers(file, _) |
+            Query::SourcingEdges(file) |
             Query::CrossFileLayers(file, _) => Some(*file),
             Query::AllPackageDependencies |
             Query::PackageFetchDemand |
@@ -273,6 +276,7 @@ impl Query {
             Query::InheritedLayers(file, view) => {
                 format!("inherited_layers[{}] {view:?}", file.0)
             },
+            Query::SourcingEdges(file) => format!("sourcing_edges[{}]", file.0),
             Query::CrossFileLayers(file, view) => {
                 format!("cross_file_layers[{}] {view:?}", file.0)
             },

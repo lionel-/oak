@@ -119,6 +119,7 @@ file_imports.rs: fn File::inherited_layers(self, db: &dyn Db, view: CollationVie
 file_imports.rs: fn File::loader_fallback(self, db: &dyn Db) -> Vec<ImportLayer> [returns(ref)]
 file_imports/source_call_view.rs: fn File::binding_at_source_call(self, db: &'db dyn Db, rank: SourceRank, name: Name<'db>) -> Option<BindingAtSourceCall<'db>> [returns(ref)]
 file_imports/source_call_view.rs: fn File::listing_at_source_calls(self, db: &'db dyn Db, ranks: Vec<SourceRank>) -> Vec<ListedName<'db>> [returns(ref)]
+file_imports/sourcing_edges.rs: fn File::sourcing_edges(self, db: &dyn Db) -> SourcingEdges [returns(ref)]
 file_outline.rs: fn File::outline(self, db: &dyn Db) -> Vec<OutlineSymbol> [returns(ref)]
 file_resolve.rs: fn File::resolve(self, db: &'db dyn Db, name: Name<'db>) -> Vec<Definition<'db>> [returns(clone)]
 file_resolve.rs: fn File::resolve_export(self, db: &'db dyn Db, name: Name<'db>) -> Vec<Definition<'db>> [returns(clone)]

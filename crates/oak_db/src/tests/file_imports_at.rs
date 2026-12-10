@@ -354,8 +354,9 @@ fn test_testthat_top_level_library_narrows_by_offset() {
 
 #[test]
 fn test_edit_above_a_source_call_backdates_the_eager_inherited_view() {
-    // An offset-only edit leaves `mid.R`'s inherited layers equal, so Salsa
-    // backdates them without re-resolving `leaf.R`.
+    // An offset-only edit in `main.R` reruns its `sourcing_edges()`, which
+    // holds no offsets and backdates, so `mid.R`'s inherited layers don't
+    // rerun and `leaf.R` isn't re-resolved.
     let mut db = TestDb::new();
     let root = workspace_root(&db, "w");
     let main = make_file(&mut db, "w/main.R", "a_val <- 1\nsource(\"mid.R\")\n");
@@ -366,7 +367,8 @@ fn test_edit_above_a_source_call_backdates_the_eager_inherited_view() {
 
     let at_use = TextSize::from(7);
     let before = layer_keys(&db, &leaf.imports_at(&db, at_use));
-    let executions = db.executions("File::inherited_layers");
+    let inherited = db.executions("File::inherited_layers");
+    let edges = db.executions("File::sourcing_edges");
 
     main.set_source_text_override(&mut db).to(Some(
         "# a comment\na_val <- 1\nsource(\"mid.R\")\n".to_string(),
@@ -374,7 +376,8 @@ fn test_edit_above_a_source_call_backdates_the_eager_inherited_view() {
 
     assert_eq!(layer_keys(&db, &leaf.imports_at(&db, at_use)), before);
 
-    assert_eq!(db.executions("File::inherited_layers"), executions + 1);
+    assert_eq!(db.executions("File::sourcing_edges"), edges + 1);
+    assert_eq!(db.executions("File::inherited_layers"), inherited);
 }
 
 /// Creates a `tests/testthat/` fixture with three support files and one test.

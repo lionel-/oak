@@ -1,6 +1,5 @@
 //! A sourcing file seen from the file it sources, as of its `source()` calls.
 
-use biome_rowan::TextSize;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::SourceRank;
 
@@ -26,7 +25,8 @@ use crate::Name;
 /// separately for each name at each call. Completions read
 /// [`File::listing_at_source_calls()`], tracked once for the whole view.
 ///
-/// Built only by [`build_inherited_layers()`](super::build_inherited_layers).
+/// Built only by `PinnedCalls::call_view()`, for
+/// [`build_inherited_layers()`](super::build_inherited_layers).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceCallView {
     file: File,
@@ -35,14 +35,14 @@ pub struct SourceCallView {
 }
 
 impl SourceCallView {
-    /// Returns `None` if `offsets` is empty or any offset is not a load-time
-    /// `source()` call in `file`.
-    pub(super) fn at_calls(db: &dyn Db, file: File, offsets: &[TextSize]) -> Option<Self> {
-        let index = file.semantic_index(db);
-        let mut ranks = offsets
-            .iter()
-            .map(|&offset| index.source_rank(offset))
-            .collect::<Option<Vec<_>>>()?;
+    /// The view at the calls `ranks` in `file`. Returns `None` if `ranks` is
+    /// empty or any call has no rank: the index records a rank for every
+    /// load-time `source()` call, so a missing one means the call isn't one.
+    pub(super) fn at_calls(
+        file: File,
+        ranks: impl IntoIterator<Item = Option<SourceRank>>,
+    ) -> Option<Self> {
+        let mut ranks = ranks.into_iter().collect::<Option<Vec<_>>>()?;
         if ranks.is_empty() {
             return None;
         }

@@ -1550,11 +1550,11 @@ fn test_shadowed_source_call_still_contributes_an_edge() {
 
 #[test]
 fn test_body_edit_in_a_sourcing_file_does_not_invalidate_imports() {
-    // Inheritance reads the sourcing file's `own_attaches()`, hence its `no_eq`
-    // `semantic_index`, so `inherited_layers` re-executes on any keystroke in
-    // `main.R`. The firewall is one level up: an edit that changes no attach and
-    // no source edge returns a value-equal `Vec`, so `helpers.R`'s `imports`
-    // backdates and everything downstream of it stays green.
+    // Inheritance reads the sourcing file's index only through
+    // `sourcing_edges()`, which re-executes on any keystroke in `main.R`. An
+    // edit that changes no attach and no `source()` call gives an equal value,
+    // so `helpers.R`'s `inherited_layers` doesn't re-execute and everything
+    // downstream of it stays green.
     let mut db = TestDb::new();
     install_packages(&mut db, &["dplyr"]);
     let root = workspace_root(&db, "w");
@@ -1592,10 +1592,150 @@ fn test_body_edit_in_a_sourcing_file_does_not_invalidate_imports() {
     ));
 
     assert_eq!(shape(&db, helpers.imports(&db)), before);
-    // `helpers.R`'s re-executed and backdated. `main.R`'s didn't: it reads only
-    // `sourced_by(main)`, which the edit left alone.
-    assert_eq!(db.executions("File::inherited_layers"), 3);
+    // Neither re-executed: `helpers.R`'s reads `main.R` through its backdated
+    // `sourcing_edges()`, and `main.R`'s reads only `sourced_by(main)`, which
+    // the edit left alone.
+    assert_eq!(db.executions("File::sourcing_edges"), 2);
+    assert_eq!(db.executions("File::inherited_layers"), 2);
     assert_eq!(db.executions("File::imports"), 1);
+}
+
+/// Scripts at `files` (path, text) in one workspace root, in order.
+fn sourcing_workspace(db: &mut TestDb, files: &[(&str, &str)]) -> Vec<File> {
+    let root = workspace_root(db, "w");
+    let files: Vec<File> = files
+        .iter()
+        .map(|(path, text)| {
+            File::new(
+                db,
+                file_path(path),
+                FileRevision::zero(),
+                Some(text.to_string()),
+                None,
+            )
+        })
+        .collect();
+    root.set_scripts(db).to(files.clone());
+    db.workspace_roots().set_roots(db).to(vec![root]);
+    files
+}
+
+#[test]
+fn test_edit_above_a_source_call_keeps_the_deferred_inherited_view() {
+    // The deferred view reads the sourcing file's end-of-file state, which a
+    // comment above the call leaves alone: `sourcing_edges()` reruns and
+    // backdates, so `helpers.R`'s inherited layers don't rerun.
+    let mut db = TestDb::new();
+    install_packages(&mut db, &["dplyr"]);
+    let files = sourcing_workspace(&mut db, &[
+        ("w/main.R", "library(dplyr)\nsource(\"helpers.R\")\n"),
+        ("w/helpers.R", "y <- 2\n"),
+    ]);
+    let (main, helpers) = (files[0], files[1]);
+
+    let before = shape(&db, helpers.imports(&db));
+    assert_eq!(before, vec![
+        "File(main.R)".to_string(),
+        "Package(dplyr)".to_string(),
+    ]);
+    let edges = db.executions("File::sourcing_edges");
+    let inherited = db.executions("File::inherited_layers");
+
+    main.set_source_text_override(&mut db).to(Some(
+        "# a comment\nlibrary(dplyr)\nsource(\"helpers.R\")\n".to_string(),
+    ));
+
+    assert_eq!(shape(&db, helpers.imports(&db)), before);
+    assert_eq!(db.executions("File::sourcing_edges"), edges + 1);
+    assert_eq!(db.executions("File::inherited_layers"), inherited);
+    assert_eq!(db.executions("File::imports"), 1);
+}
+
+#[test]
+fn test_attach_moved_across_a_source_call_changes_the_eager_inherited_view() {
+    // The attach moves from after the call to before it, so the call now sees
+    // it: the edge changes, and `helper.R`'s inherited layers rerun with it.
+    let mut db = TestDb::new();
+    install_packages(&mut db, &["dplyr"]);
+    let files = sourcing_workspace(&mut db, &[
+        ("w/main.R", "source(\"helper.R\")\nlibrary(dplyr)\n"),
+        ("w/helper.R", "y <- 2\n"),
+    ]);
+    let (main, helper) = (files[0], files[1]);
+
+    let at_top = TextSize::from(0);
+    assert_eq!(shape(&db, &helper.imports_at(&db, at_top)), vec![
+        "File(main.R)".to_string()
+    ]);
+    let inherited = db.executions("File::inherited_layers");
+
+    main.set_source_text_override(&mut db)
+        .to(Some("library(dplyr)\nsource(\"helper.R\")\n".to_string()));
+
+    assert_eq!(shape(&db, &helper.imports_at(&db, at_top)), vec![
+        "File(main.R)".to_string(),
+        "Package(dplyr)".to_string(),
+    ]);
+    assert_eq!(db.executions("File::inherited_layers"), inherited + 1);
+}
+
+#[test]
+fn test_edge_edit_for_one_target_reruns_the_other_targets_inherited_layers() {
+    // `sourcing_edges()` is one value per sourcing file. Moving the attach
+    // across `a.R`'s call changes it, so the inherited layers of both targets
+    // rerun. In the deferred view both still see `dplyr` at end of file, so
+    // both come out equal and backdate: neither target's `imports()` reruns.
+    let mut db = TestDb::new();
+    install_packages(&mut db, &["dplyr"]);
+    let files = sourcing_workspace(&mut db, &[
+        (
+            "w/main.R",
+            "source(\"a.R\")\nlibrary(dplyr)\nsource(\"b.R\")\n",
+        ),
+        ("w/a.R", "x <- 1\n"),
+        ("w/b.R", "y <- 2\n"),
+    ]);
+    let (main, a, b) = (files[0], files[1], files[2]);
+
+    let before = (shape(&db, a.imports(&db)), shape(&db, b.imports(&db)));
+    let inherited = db.executions("File::inherited_layers");
+    let imports = db.executions("File::imports");
+
+    main.set_source_text_override(&mut db).to(Some(
+        "library(dplyr)\nsource(\"a.R\")\nsource(\"b.R\")\n".to_string(),
+    ));
+
+    let after = (shape(&db, a.imports(&db)), shape(&db, b.imports(&db)));
+    assert_eq!(after, before);
+    assert_eq!(db.executions("File::inherited_layers"), inherited + 2);
+    assert_eq!(db.executions("File::imports"), imports);
+}
+
+#[test]
+fn test_second_lazy_source_call_keeps_the_inherited_view() {
+    // The edge records only whether some lazy call sources a target, so a
+    // second lazy call of `helper.R` leaves `sourcing_edges()` equal: it
+    // reruns and backdates, and `helper.R`'s inherited layers don't rerun.
+    let mut db = TestDb::new();
+    let files = sourcing_workspace(&mut db, &[
+        ("w/main.R", "f <- function() source(\"helper.R\")\n"),
+        ("w/helper.R", "y <- 2\n"),
+    ]);
+    let (main, helper) = (files[0], files[1]);
+
+    let at_top = TextSize::from(0);
+    let before = shape(&db, &helper.imports_at(&db, at_top));
+    assert_eq!(before, vec!["File(main.R)".to_string()]);
+    let edges = db.executions("File::sourcing_edges");
+    let inherited = db.executions("File::inherited_layers");
+
+    main.set_source_text_override(&mut db).to(Some(
+        "f <- function() source(\"helper.R\")\ng <- function() source(\"helper.R\")\n".to_string(),
+    ));
+
+    assert_eq!(shape(&db, &helper.imports_at(&db, at_top)), before);
+    assert_eq!(db.executions("File::sourcing_edges"), edges + 1);
+    assert_eq!(db.executions("File::inherited_layers"), inherited);
 }
 
 // --- `SourceTarget::Dir` invalidation ---

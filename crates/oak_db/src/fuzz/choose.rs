@@ -275,6 +275,7 @@ pub(super) fn observed_file(query: &Query) -> Option<FileId> {
         Query::AttachedPackagesAnywhere(file) => Some(*file),
         Query::SourcedBy(_) |
         Query::InheritedLayers(..) |
+        Query::SourcingEdges(_) |
         Query::CrossFileLayers(..) |
         Query::AllPackageDependencies |
         Query::PackageFetchDemand |
@@ -310,12 +311,14 @@ pub(super) fn random_query(rng: &mut impl Choose, shape: &Shape) -> Query {
     }
 }
 
-/// Enter each file-keyed `cycle_result` query directly, plus a direct
-/// `Package::resolve()` entry when the workspace models any package.
+/// Enter each file-keyed `cycle_result` query directly, plus
+/// `File::sourcing_edges()`, which `inherited_layers()` reads below its
+/// handler, and a direct `Package::resolve()` entry when the workspace models
+/// any package.
 fn cycle_entry(rng: &mut impl Choose, shape: &Shape) -> Query {
     let file = random_file(rng, shape.files);
     let view = random_view(rng);
-    let options = if shape.packages > 0 { 9 } else { 8 };
+    let options = if shape.packages > 0 { 10 } else { 9 };
     match rng.index(options) {
         0 => Query::SemanticIndex(file),
         1 => Query::Exports(file),
@@ -325,6 +328,7 @@ fn cycle_entry(rng: &mut impl Choose, shape: &Shape) -> Query {
         5 => Query::CrossFileLayers(file, view),
         6 => Query::ExportWrites(file),
         7 => Query::ExportValues(file),
+        8 => Query::SourcingEdges(file),
         _ => random_package_resolve(rng, shape),
     }
 }

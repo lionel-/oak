@@ -1,0 +1,354 @@
+//! What a file's `source()` calls give the files they source.
+
+use std::slice;
+
+use biome_rowan::TextSize;
+use oak_semantic::semantic_index::SourceRank;
+use rustc_hash::FxHashMap;
+
+use super::attach_calls;
+use super::AttachView;
+use super::CollationView;
+use super::OwnAttaches;
+use super::SourceCallView;
+use crate::Db;
+use crate::File;
+
+/// What `file`'s `source()` calls give the files they source, in either
+/// collation view, read through [`File::sourcing_edge_to()`].
+///
+/// Holds no offsets: call ranks, file identities, attach names and relative
+/// order only. An edit that keeps these, such as a comment above a call or a
+/// change inside a function body that attaches nothing, leaves the value
+/// equal, so the inherited layers built from it don't rerun. The bindings at
+/// each call are not here: they stay behind [`File::binding_at_source_call()`]
+/// and [`File::listing_at_source_calls()`].
+#[derive(Debug, PartialEq, Eq, salsa::SalsaValue)]
+pub(crate) struct SourcingEdges {
+    file: File,
+    /// The file's `library()` and `require()` names in runtime order.
+    /// Names rather than packages, so that an attach that doesn't resolve
+    /// still counts in the walks that lower them.
+    attaches: Vec<AttachOccurrence>,
+    /// The attaches [`AttachView::Eof`] sees.
+    at_end_of_file: AttachSet,
+    /// Each eager `source()` call with a resolved workspace target, in call
+    /// order. Lazy calls are only a flag in [`TargetCalls`].
+    calls: Vec<SourceCall>,
+    /// For each target, the calls that source it. Read by key only, so the
+    /// map's iteration order reaches no result.
+    by_target: FxHashMap<File, TargetCalls>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct AttachOccurrence {
+    name: String,
+    in_body: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct AttachIndex(usize);
+
+/// Ascending, so iterating gives runtime order.
+#[derive(Debug, PartialEq, Eq)]
+struct AttachSet(Vec<AttachIndex>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CallIndex(usize);
+
+/// An eager call: one outside every lazy scope, which runs while the file
+/// loads. "Eager" is about the scope the call sits in, in the sense of
+/// `SemanticIndex::scope_is_eager()`. It is not the collation view, which
+/// [`CollationView::Eager`] names on another axis. A call in a lazy scope,
+/// such as a function body, may run at any time or never.
+#[derive(Debug, PartialEq, Eq)]
+struct SourceCall {
+    /// `None` when the index recorded no rank for the call, which lowers to
+    /// the whole file (see [`SourceCallView::at_calls()`]).
+    rank: Option<SourceRank>,
+    /// The attaches visible at the call.
+    sees: AttachSet,
+    /// The call's resolved workspace targets in load order: one for
+    /// `source()`, the directory's files for `sourceDir()`.
+    targets: Vec<File>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PinnedEntry {
+    call: CallIndex,
+    /// The target's first position in the call's `targets`.
+    position: usize,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TargetCalls {
+    /// Eager calls only, in call order, one entry per call.
+    eager: Vec<PinnedEntry>,
+    /// A lazy call sources the target.
+    lazy: bool,
+}
+
+#[salsa::tracked]
+impl File {
+    /// See [`SourcingEdges`].
+    ///
+    /// Reads only this file's semantic index and [`File::source_sites()`].
+    /// No cycle handler: its only caller is
+    /// [`build_inherited_layers()`](super::build_inherited_layers), and
+    /// building a semantic index never reads inherited layers, so evaluation
+    /// can't return to this query while it is active.
+    #[salsa::tracked(returns(ref))]
+    pub(crate) fn sourcing_edges(self, db: &dyn Db) -> SourcingEdges {
+        let index = self.semantic_index(db);
+
+        // `attach_calls()` yields the latest call first.
+        let mut occurrences: Vec<_> = attach_calls(index).collect();
+        occurrences.reverse();
+        let attach_set = |view: AttachView| {
+            let indices = occurrences
+                .iter()
+                .enumerate()
+                .filter(|(_, (call, _, region))| view.sees(index, call, region))
+                .map(|(position, _)| AttachIndex(position))
+                .collect();
+            AttachSet(indices)
+        };
+        let at_end_of_file = attach_set(AttachView::Eof);
+
+        let mut calls: Vec<SourceCall> = Vec::new();
+        let mut by_target: FxHashMap<File, TargetCalls> = FxHashMap::default();
+        // The sites of one call share its offset and are consecutive. The
+        // current call is `None` when it is lazy.
+        let mut current: Option<(TextSize, Option<CallIndex>)> = None;
+        for site in self.source_sites(db) {
+            let Some(target) = site.target() else {
+                continue;
+            };
+            let offset = site.offset();
+            let call_index = match current {
+                Some((call_offset, call_index)) if call_offset == offset => call_index,
+                _ => {
+                    let call_index = match index.scope_is_eager(site.scope()) {
+                        true => {
+                            calls.push(SourceCall {
+                                rank: index.source_rank(offset),
+                                sees: attach_set(AttachView::Eager(offset)),
+                                targets: Vec::new(),
+                            });
+                            Some(CallIndex(calls.len() - 1))
+                        },
+                        false => None,
+                    };
+                    current = Some((offset, call_index));
+                    call_index
+                },
+            };
+
+            let entry = by_target.entry(target).or_default();
+            let Some(call_index) = call_index else {
+                entry.lazy = true;
+                continue;
+            };
+            let call = &mut calls[call_index.0];
+            let position = call.targets.len();
+            call.targets.push(target);
+            // Only the target's first position in the call's group counts.
+            if entry.eager.last().map(|pinned| pinned.call) != Some(call_index) {
+                entry.eager.push(PinnedEntry {
+                    call: call_index,
+                    position,
+                });
+            }
+        }
+
+        let attaches = occurrences
+            .iter()
+            .map(|(call, package, _)| AttachOccurrence {
+                name: (*package).clone(),
+                in_body: !index.scope_is_eager(call.scope()),
+            })
+            .collect();
+
+        SourcingEdges {
+            file: self,
+            attaches,
+            at_end_of_file,
+            calls,
+            by_target,
+        }
+    }
+}
+
+impl File {
+    /// What `self` gives `target`, which it sources, in `view`. A target
+    /// `self` doesn't source gets an edge with no calls, which lowers to the
+    /// whole file.
+    pub(crate) fn sourcing_edge_to<'db>(
+        self,
+        db: &'db dyn Db,
+        target: File,
+        view: CollationView,
+    ) -> SourcingEdge<'db> {
+        let edges = self.sourcing_edges(db);
+        SourcingEdge {
+            edges,
+            view,
+            calls: edges.by_target.get(&target),
+        }
+    }
+}
+
+/// What one file gives one target it sources, in one collation view.
+pub(crate) struct SourcingEdge<'a> {
+    edges: &'a SourcingEdges,
+    view: CollationView,
+    calls: Option<&'a TargetCalls>,
+}
+
+impl<'a> SourcingEdge<'a> {
+    /// Every eager call of the target together. `None` in the deferred view,
+    /// which reads the end-of-file state, or when no eager call sources the
+    /// target.
+    pub(crate) fn all_pinned(&self) -> Option<PinnedCalls<'a>> {
+        let entries = self.eager_entries();
+        if entries.is_empty() {
+            return None;
+        }
+        Some(PinnedCalls {
+            edges: self.edges,
+            entries,
+        })
+    }
+
+    /// Each eager call of the target alone, in call order. Empty in the
+    /// deferred view.
+    pub(crate) fn each_pinned(&self) -> impl Iterator<Item = PinnedCalls<'a>> + use<'a> {
+        let edges = self.edges;
+        self.eager_entries().iter().map(move |entry| PinnedCalls {
+            edges,
+            entries: slice::from_ref(entry),
+        })
+    }
+
+    /// Whether a call in a lazy scope sources the target. Always false in the
+    /// deferred view.
+    pub(crate) fn has_lazy_call(&self) -> bool {
+        self.view == CollationView::Eager && self.calls.is_some_and(|calls| calls.lazy)
+    }
+
+    /// The contribution that no pinned call stands for: the whole file in
+    /// the eager view, the end-of-file state in the deferred view.
+    pub(crate) fn unpinned(&self) -> Unpinned<'a> {
+        match self.view {
+            CollationView::Eager => Unpinned::WholeFile(self.edges),
+            CollationView::Deferred => Unpinned::EndOfFile(self.edges),
+        }
+    }
+
+    fn eager_entries(&self) -> &'a [PinnedEntry] {
+        match (self.view, self.calls) {
+            (CollationView::Eager, Some(calls)) => &calls.eager,
+            _ => &[],
+        }
+    }
+}
+
+/// A non-empty set of one target's eager calls on one edge. Its earlier
+/// targets, call view and attaches are all for the same set.
+pub(crate) struct PinnedCalls<'a> {
+    edges: &'a SourcingEdges,
+    entries: &'a [PinnedEntry],
+}
+
+impl<'a> PinnedCalls<'a> {
+    /// The files these calls load before the target, in reverse load order:
+    /// the latest call first, and within a call's group (`sourceDir()`) the
+    /// targets ahead of this one, nearest first, each file once.
+    pub(crate) fn loaded_before(&self) -> Vec<File> {
+        let mut loaded = Vec::new();
+        for entry in self.entries.iter().rev() {
+            let targets = &self.edges.call(entry.call).targets;
+            for &target in targets[..entry.position].iter().rev() {
+                if !loaded.contains(&target) {
+                    loaded.push(target);
+                }
+            }
+        }
+        loaded
+    }
+
+    /// The file's bindings at these calls. `None` when a call has no rank.
+    pub(crate) fn call_view(&self) -> Option<SourceCallView> {
+        let ranks = self
+            .entries
+            .iter()
+            .map(|entry| self.edges.call(entry.call).rank);
+        SourceCallView::at_calls(self.edges.file, ranks)
+    }
+
+    /// The file's attaches visible at any of these calls.
+    pub(crate) fn attaches(&self) -> OwnAttaches<'a> {
+        let mut indices: Vec<AttachIndex> = self
+            .entries
+            .iter()
+            .flat_map(|entry| self.edges.call(entry.call).sees.0.as_slice())
+            .copied()
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        self.edges.own_attaches(indices)
+    }
+}
+
+/// The contribution of a sourcing file that no pinned call stands for.
+pub(crate) enum Unpinned<'a> {
+    /// The whole file, for the eager view of a target sourced from a lazy
+    /// scope or from no recorded eager call. A lazy call may run after any
+    /// attach and before any definition.
+    WholeFile(&'a SourcingEdges),
+    /// The file's end-of-file state, for the deferred view.
+    EndOfFile(&'a SourcingEdges),
+}
+
+impl<'a> Unpinned<'a> {
+    /// Every attach for the whole file ([`AttachView::Anywhere`]), the
+    /// unconditional eager ones at end of file ([`AttachView::Eof`]).
+    pub(crate) fn attaches(&self) -> OwnAttaches<'a> {
+        match *self {
+            Unpinned::WholeFile(edges) => {
+                edges.own_attaches((0..edges.attaches.len()).map(AttachIndex))
+            },
+            Unpinned::EndOfFile(edges) => {
+                edges.own_attaches(edges.at_end_of_file.0.iter().copied())
+            },
+        }
+    }
+
+    /// Whether the contribution's layers offer candidates without masking:
+    /// true for the whole file, which a lazy call may see before any of its
+    /// definitions.
+    pub(crate) fn is_possible(&self) -> bool {
+        matches!(self, Unpinned::WholeFile(_))
+    }
+}
+
+impl SourcingEdges {
+    fn call(&self, call: CallIndex) -> &SourceCall {
+        &self.calls[call.0]
+    }
+
+    /// The attaches at `indices`, which ascend, as the names
+    /// [`OwnAttaches`] walks.
+    fn own_attaches(&self, indices: impl IntoIterator<Item = AttachIndex>) -> OwnAttaches<'_> {
+        let mut top_level = Vec::new();
+        let mut in_bodies = Vec::new();
+        for AttachIndex(index) in indices {
+            let occurrence = &self.attaches[index];
+            match occurrence.in_body {
+                false => top_level.push(occurrence.name.as_str()),
+                true => in_bodies.push(occurrence.name.as_str()),
+            }
+        }
+        OwnAttaches::new(self.file, top_level, in_bodies)
+    }
+}

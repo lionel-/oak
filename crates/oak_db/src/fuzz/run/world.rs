@@ -351,6 +351,9 @@ impl World {
             Query::InheritedLayers(id, view) => {
                 let _ = self.file(*id).inherited_layers(db, *view);
             },
+            Query::SourcingEdges(id) => {
+                let _ = self.file(*id).sourcing_edges(db);
+            },
             Query::CrossFileLayers(id, view) => {
                 let _ = self.file(*id).cross_file_layers(db, *view);
             },

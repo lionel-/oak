@@ -33,9 +33,12 @@ use crate::Package;
 use crate::SourceDb;
 
 mod source_call_view;
+mod sourcing_edges;
 mod unknown_names;
 
 pub use source_call_view::SourceCallView;
+use sourcing_edges::PinnedCalls;
+use sourcing_edges::Unpinned;
 
 /// A layer in a file's import chain.
 ///
@@ -492,7 +495,7 @@ impl SearchPathTail {
 
 /// Which of a file's own `library()` attaches a caller sees.
 #[derive(Clone, Copy)]
-enum AttachView<'a> {
+enum AttachView {
     /// Every attach in the file.
     ///
     /// Over-approximates on two axes. An attach in a function body counts even
@@ -526,11 +529,13 @@ enum AttachView<'a> {
     /// Conditional attaches remain limited to their arm, and child or sibling
     /// bodies do not reach `scope_id`.
     Lazy { offset: TextSize, scope_id: ScopeId },
-    /// Attaches in eager scopes that are visible at any of `offsets`.
+    /// Attaches in eager scopes that are visible at `offset`: a cursor in an
+    /// eager scope, or one load-time `source()` call.
     ///
-    /// Attaches in lazy bodies and after every offset are excluded. Multiple
-    /// offsets represent distinct `source()` sites, which may have different
-    /// attach views.
+    /// Attaches in lazy bodies and after the offset are excluded. A file
+    /// sourced from several calls sees the union of each call's attaches
+    /// ([`PinnedCalls::attaches()`]), since the calls may have different
+    /// attach views:
     ///
     /// ```r
     /// library(pkga)
@@ -554,12 +559,12 @@ enum AttachView<'a> {
     /// }
     /// ```
     ///
-    /// `init.R` runs twice, represented by an offset for each `source()`
-    /// call. It sees `pkga` in both cases but only the second run sees `pkgb`.
-    Eager(&'a [TextSize]),
+    /// `init.R` runs twice, once at each `source()` call. It sees `pkga` in
+    /// both cases but only the second run sees `pkgb`.
+    Eager(TextSize),
 }
 
-impl AttachView<'_> {
+impl AttachView {
     fn sees(&self, index: &SemanticIndex, call: &SemanticCall, region: &AttachRegion) -> bool {
         match *self {
             AttachView::Anywhere => true,
@@ -584,9 +589,8 @@ impl AttachView<'_> {
                         region.contains(call, offset)
                 },
             },
-            AttachView::Eager(offsets) => {
-                index.scope_is_eager(call.scope()) &&
-                    offsets.iter().any(|&offset| region.contains(call, offset))
+            AttachView::Eager(offset) => {
+                index.scope_is_eager(call.scope()) && region.contains(call, offset)
             },
         }
     }
@@ -750,12 +754,12 @@ pub enum CollationView {
 /// attaches that have run. Keeping them together ensures offset-based and
 /// offset-independent lookups use the same visibility rules.
 #[derive(Clone, Copy)]
-struct ImportView<'a> {
+struct ImportView {
     collation: CollationView,
-    attaches: AttachView<'a>,
+    attaches: AttachView,
 }
 
-impl<'a> ImportView<'a> {
+impl ImportView {
     /// Visibility after the file finishes: every collation sibling and its
     /// unconditional top-level attaches.
     const DEFERRED: Self = Self {
@@ -766,23 +770,23 @@ impl<'a> ImportView<'a> {
     /// Eager scopes see preceding collation files and attaches that have run.
     /// Lazy scopes see the complete collation and attaches visible from their
     /// containing scope. The scope comes from [`File::cursor_scope()`].
-    fn at(db: &dyn Db, file: File, offset: &'a TextSize) -> Self {
+    fn at(db: &dyn Db, file: File, offset: TextSize) -> Self {
         let index = file.semantic_index(db);
-        Self::in_scope(index, file.cursor_scope(db, *offset), offset)
+        Self::in_scope(index, file.cursor_scope(db, offset), offset)
     }
 
     /// The view at `offset` in `scope`, for a caller that already knows the
     /// scope, such as a use site.
-    fn in_scope(index: &SemanticIndex, scope: ScopeId, offset: &'a TextSize) -> Self {
+    fn in_scope(index: &SemanticIndex, scope: ScopeId, offset: TextSize) -> Self {
         match index.scope_is_eager(scope) {
             true => Self {
                 collation: CollationView::Eager,
-                attaches: AttachView::Eager(slice::from_ref(offset)),
+                attaches: AttachView::Eager(offset),
             },
             false => Self {
                 collation: CollationView::Deferred,
                 attaches: AttachView::Lazy {
-                    offset: *offset,
+                    offset,
                     scope_id: scope,
                 },
             },
@@ -820,7 +824,7 @@ impl<'db> ContextLookupsAt<'db> {
     /// own and sourcing contexts kept apart.
     pub(crate) fn at(&mut self, db: &'db dyn Db, offset: TextSize) -> &ContextLookups {
         let file = self.file;
-        let view = ImportView::at(db, file, &offset);
+        let view = ImportView::at(db, file, offset);
         let own = file.own_attaches(db, view.attaches);
         let key = (view.collation, own.top_level.clone(), own.in_bodies.clone());
         self.entries
@@ -896,7 +900,7 @@ impl File {
     /// cached layers. A sourced file gets the flattened view described in
     /// [`File::imports()`], with one walk of its own attaches.
     pub fn imports_at(self, db: &dyn Db, offset: TextSize) -> Vec<ImportLayer> {
-        self.imports_in(db, ImportView::at(db, self, &offset), DirectLayers::Merged)
+        self.imports_in(db, ImportView::at(db, self, offset), DirectLayers::Merged)
     }
 
     /// Return the layers [`File::visible_names_at()`] lists and the insertion
@@ -913,7 +917,7 @@ impl File {
         db: &dyn Db,
         offset: TextSize,
     ) -> (Vec<ImportLayer>, usize) {
-        let view = ImportView::at(db, self, &offset);
+        let view = ImportView::at(db, self, offset);
         // `imports_in()` starts with the environment files minus this one, in
         // lookup order, whether or not other files source this one.
         let own_position = self
@@ -930,12 +934,7 @@ impl File {
 
     /// The own context when no file sources this one, otherwise the own and
     /// sourcing contexts flattened into one lookup order.
-    fn imports_in(
-        self,
-        db: &dyn Db,
-        view: ImportView<'_>,
-        direct: DirectLayers,
-    ) -> Vec<ImportLayer> {
+    fn imports_in(self, db: &dyn Db, view: ImportView, direct: DirectLayers) -> Vec<ImportLayer> {
         let own = self.own_attaches(db, view.attaches);
         let context = self.cross_file_layers(db, view.collation);
         let sites = self.inherited_layers(db, view.collation);
@@ -1021,7 +1020,7 @@ impl File {
         loader: bool,
         sourcing: bool,
     ) -> Vec<(Option<File>, Vec<LookupLayer>)> {
-        let view = ImportView::at(db, self, &offset);
+        let view = ImportView::at(db, self, offset);
         self.lookup_alternatives_in(db, offset, view, loader, sourcing)
     }
 
@@ -1038,7 +1037,7 @@ impl File {
         loader: bool,
         sourcing: bool,
     ) -> Vec<(Option<File>, Vec<LookupLayer>)> {
-        let view = ImportView::in_scope(self.semantic_index(db), scope, &offset);
+        let view = ImportView::in_scope(self.semantic_index(db), scope, offset);
         self.lookup_alternatives_in(db, offset, view, loader, sourcing)
     }
 
@@ -1048,7 +1047,7 @@ impl File {
         self,
         db: &dyn Db,
         offset: TextSize,
-        view: ImportView<'_>,
+        view: ImportView,
         loader: bool,
         sourcing: bool,
     ) -> Vec<(Option<File>, Vec<LookupLayer>)> {
@@ -1248,7 +1247,7 @@ impl File {
     /// The `library()` and `require()` calls visible to `view`, in call
     /// order, split by whether the call sits in a lazy scope. Reads the
     /// file's own semantic index.
-    fn own_attaches<'db>(self, db: &'db dyn Db, view: AttachView<'_>) -> OwnAttaches<'db> {
+    fn own_attaches<'db>(self, db: &'db dyn Db, view: AttachView) -> OwnAttaches<'db> {
         let index = self.semantic_index(db);
         let mut top_level = Vec::new();
         let mut in_bodies = Vec::new();
@@ -1370,80 +1369,62 @@ fn build_inherited_layers(
     source_site: File,
     view: CollationView,
 ) -> InheritedLayers {
-    // Eager offsets of the calls that source `file`, and whether a call in a
-    // lazy body does.
-    let mut offsets = Vec::new();
-    let mut lazy = false;
-    if view == CollationView::Eager {
-        let index = source_site.semantic_index(db);
-        for site in source_site.source_sites(db) {
-            if site.target() != Some(file) {
-                continue;
-            }
-            if !index.scope_is_eager(site.scope()) {
-                lazy = true;
-            } else if offsets.last() != Some(&site.offset()) {
-                offsets.push(site.offset());
-            }
-        }
-    }
-    let pinned_enclosing = |positions: &[TextSize]| {
-        let mut enclosing: Vec<ImportLayer> = loaded_before(db, source_site, file, positions)
+    let edge = source_site.sourcing_edge_to(db, file, view);
+    let lazy = edge.has_lazy_call();
+    let all_pinned = edge.all_pinned();
+    let pinned_enclosing = |calls: &PinnedCalls| {
+        let mut enclosing: Vec<ImportLayer> = calls
+            .loaded_before()
             .into_iter()
             .map(ImportLayer::File)
             .collect();
-        enclosing.push(match SourceCallView::at_calls(db, source_site, positions) {
+        enclosing.push(match calls.call_view() {
             Some(view) => ImportLayer::SourcingFile(view),
             None => ImportLayer::File(source_site),
         });
         enclosing
     };
-    let direct = |positions: Option<&[TextSize]>| {
-        let (enclosing, attach_view) = match positions {
-            Some(positions) => (pinned_enclosing(positions), AttachView::Eager(positions)),
-            None => {
-                let attach_view = match view {
-                    // A call without a known position may run after any
-                    // attach.
-                    CollationView::Eager => AttachView::Anywhere,
-                    // Deferred lookup assumes `source_site`'s end-of-file
-                    // state, whose certain attaches are its unconditional
-                    // top-level ones.
-                    CollationView::Deferred => AttachView::Eof,
-                };
-                (vec![ImportLayer::File(source_site)], attach_view)
-            },
-        };
-        let band = source_site
-            .own_attaches(db, attach_view)
-            .walk_after_tail(db);
+    let lower = |enclosing: Vec<ImportLayer>, own: OwnAttaches, possible: bool| {
+        let band = own.walk_after_tail(db);
         let complete = band.is_complete();
         let layers = SourceCallLayers {
             enclosing,
             attaches: band.layers,
-            possible: positions.is_none() && view == CollationView::Eager,
+            possible,
         };
         (layers, complete)
     };
-    let (merged, mut complete) =
-        direct((!lazy && !offsets.is_empty()).then_some(offsets.as_slice()));
+    let pinned = |calls: &PinnedCalls| lower(pinned_enclosing(calls), calls.attaches(), false);
+    let unpinned = |contribution: Unpinned| {
+        let enclosing = vec![ImportLayer::File(source_site)];
+        lower(
+            enclosing,
+            contribution.attaches(),
+            contribution.is_possible(),
+        )
+    };
+    let (merged, mut complete) = match &all_pinned {
+        Some(calls) if !lazy => pinned(calls),
+        _ => unpinned(edge.unpinned()),
+    };
     // A lone pinned call has the same layers and certainty as the flat view.
     // Lookup reads each call alternative's layers, so its walk counts too.
+    let each_pinned: Vec<PinnedCalls> = edge.each_pinned().collect();
     let mut calls = Vec::new();
-    if offsets.len() > 1 || lazy {
-        for offset in &offsets {
-            let (call, call_complete) = direct(Some(std::slice::from_ref(offset)));
+    if each_pinned.len() > 1 || lazy {
+        for call in &each_pinned {
+            let (call, call_complete) = pinned(call);
             complete &= call_complete;
             calls.push(call);
         }
     }
-    if view == CollationView::Eager && (lazy || offsets.is_empty()) {
+    if view == CollationView::Eager && (lazy || all_pinned.is_none()) {
         calls.push(merged.clone());
     }
     // With a function-body call, `merged` holds only the whole file, while
     // lookup also walks each eager call's layers.
-    let listed_direct = (lazy && !offsets.is_empty()).then(|| {
-        let mut listed = pinned_enclosing(&offsets);
+    let listed_direct = all_pinned.as_ref().filter(|_| lazy).map(|all_pinned| {
+        let mut listed = pinned_enclosing(all_pinned);
         for layer in &merged.enclosing {
             if !listed.contains(layer) {
                 listed.push(layer.clone());
@@ -1490,36 +1471,6 @@ fn build_inherited_layers(
         shared_enclosing,
         shared_attaches,
     }
-}
-
-/// Files loaded before `file` by the calls at `offsets`, in reverse load
-/// order.
-///
-/// One Source effect can expand to several targets (`sourceDir()`), which share
-/// the call's offset. Only the targets ahead of `file` in its own group have run
-/// by the time `file` does.
-fn loaded_before(db: &dyn Db, source_file: File, file: File, offsets: &[TextSize]) -> Vec<File> {
-    let sites = source_file.source_sites(db);
-    let mut loaded = Vec::new();
-
-    // Descending, so the latest call's targets rank first.
-    for &offset in offsets.iter().rev() {
-        let targets: Vec<File> = sites
-            .iter()
-            .filter(|site| site.offset() == offset)
-            .filter_map(|site| site.target())
-            .collect();
-        let Some(own) = targets.iter().position(|target| *target == file) else {
-            continue;
-        };
-
-        for &target in targets[..own].iter().rev() {
-            if !loaded.contains(&target) {
-                loaded.push(target);
-            }
-        }
-    }
-    loaded
 }
 
 /// The file's `library()` and `require()` calls in lookup priority order
