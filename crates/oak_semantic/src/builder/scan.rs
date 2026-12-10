@@ -23,6 +23,7 @@ use biome_rowan::WalkEvent;
 use oak_core::syntax_ext::strip_parentheses;
 use oak_core::syntax_ext::AnyRStatementExt;
 use oak_core::syntax_ext::RBinaryExpressionExt;
+use oak_core::syntax_ext::RCallExt;
 use oak_core::syntax_ext::RIdentifierExt;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
@@ -44,7 +45,6 @@ use super::effects::AssignOutcome;
 use super::effects::CallEffects;
 use super::effects::EffectSelection;
 use super::effects::EvaluatedExpr;
-use super::first_argument;
 use super::for_variable_name;
 use super::frame_writes;
 use super::insert_call_writes;
@@ -295,7 +295,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // records no definition for it. Invalidate the target's value
                 // without treating it as definitely bound.
                 if assignment_call_operator(call).is_some() {
-                    self.invalidate_target(first_argument(call).as_ref());
+                    self.invalidate_target(call.argument_value(0).as_ref());
                 }
             },
 

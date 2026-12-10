@@ -6,9 +6,9 @@ use biome_rowan::AstNode;
 use biome_rowan::AstSeparatedList;
 use biome_rowan::TextRange;
 use oak_core::syntax_ext::strip_parentheses;
+use oak_core::syntax_ext::RCallExt;
 
 use super::call_head;
-use super::first_argument;
 use super::function_head;
 use super::is_string_literal;
 use super::scan::is_sole_argument;
@@ -249,7 +249,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         {
             return None;
         }
-        let expr = first_argument(&call)?;
+        let expr = call.argument_value(0)?;
         Some((call, expr))
     }
 

@@ -47,7 +47,6 @@ use aether_syntax::RStringValue;
 use aether_syntax::RSyntaxKind;
 use attaches::FlowAttaches;
 use biome_rowan::AstNode;
-use biome_rowan::AstSeparatedList;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use biome_rowan::TokenText;
@@ -60,6 +59,7 @@ use oak_core::string::decode_string;
 use oak_core::syntax_ext::assignment_target_root;
 use oak_core::syntax_ext::strip_parentheses;
 use oak_core::syntax_ext::RBinaryExpressionExt;
+use oak_core::syntax_ext::RCallExt;
 use oak_core::syntax_ext::RIdentifierExt;
 use oak_index_vec::Idx;
 use oak_index_vec::IndexVec;
@@ -675,7 +675,7 @@ fn insert_call_super_targets(targets: &mut NameSet, call: &RCall) {
         CallHead::Undecodable => targets.mark_incomplete(),
         CallHead::Dynamic => {},
         _ if head.assignment_operator() == Some(AssignmentOperator::Super) => {
-            insert_target_root(targets, first_argument(call).as_ref());
+            insert_target_root(targets, call.argument_value(0).as_ref());
         },
         CallHead::Bare(function) => {
             for handlers in lookup_any(function) {
@@ -760,7 +760,7 @@ fn insert_operator_writes(writes: &mut NameSet, bin: &RBinaryExpression) {
 fn insert_call_writes(writes: &mut NameSet, call: &RCall) {
     let head = call_head(call);
     if head.assignment_operator().is_some() {
-        insert_target_root(writes, first_argument(call).as_ref());
+        insert_target_root(writes, call.argument_value(0).as_ref());
         return;
     }
     let mut handler_write = |handlers: &FunctionHandlers| {
@@ -823,12 +823,6 @@ impl AssignmentOperator {
             _ => None,
         }
     }
-}
-
-/// The value of a call's first argument, which a replacement function or a
-/// direct call to an assignment operator treats as its target.
-fn first_argument(call: &RCall) -> Option<AnyRExpression> {
-    call.arguments().ok()?.items().iter().next()?.ok()?.value()
 }
 
 /// Whether `expr` is a string literal, possibly in parentheses.
