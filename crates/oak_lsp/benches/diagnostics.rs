@@ -1,4 +1,4 @@
-//! Diagnostics latency over a real package corpus.
+//! Diagnostics latency over a package corpus and generated workspaces.
 //!
 //! Run `just bench` for unretained measurements or `just bench-compare` with
 //! Criterion baseline arguments for comparisons. All cases use the optimised
@@ -59,6 +59,18 @@
 //! checking their effects in the unknown-names gate. In the cold cases it
 //! also includes indexing them. Neither pair is comparable with `fact.*`,
 //! whose script and workspace differ.
+//!
+//! The `g*` controls diagnose one script in a generated `source()` graph.
+//! `.cold` times the first pass after scanning and opening the target; `.warm`
+//! repeats the pass in the same revision. Both use package facts, not session
+//! scopes. Each gap measures the extra graph elements with the same lookup
+//! workload (fan-out also adds `source()` statements to the target):
+//!
+//! - `gin50.*` vs `gin3.*`: 47 more scripts attach packages and source the target.
+//! - `grep50.*` vs `grep3.*`: 47 more calls from one script, with writes between calls.
+//! - `gdep20.*` vs `gdep3.*`: 17 more sourcing ancestors in a chain.
+//! - `glat4.*` vs `glat2.*`: two more three-file levels, all-to-all between levels.
+//! - `gout50.*` vs `gout3.*`: the target sources 47 more scripts before using their names.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -104,6 +116,8 @@ use walkdir::WalkDir;
 mod burst_replay;
 #[path = "support/corpus.rs"]
 mod corpus;
+#[path = "support/source_graph.rs"]
+mod source_graph;
 
 /// Representative diagnostics target with nested functions and tidy-eval that
 /// clone `DiagnosticContext`.
@@ -226,7 +240,10 @@ fn main() {
     let fixtures = Fixtures::new();
 
     if std::env::args().any(|arg| arg == "--populate") {
-        if let Err(err) = fixtures.populate() {
+        if let Err(err) = fixtures
+            .populate()
+            .and_then(|()| source_graph::populate(&fixtures))
+        {
             eprintln!("Failed to populate bench fixtures: {err:?}");
             std::process::exit(1);
         }
@@ -296,6 +313,7 @@ fn main() {
     bench_helper_warm(&mut group, &fixtures, &cache, &helper, LaterHelpers::Many);
     bench_helper_cold(&mut group, &fixtures, &cache, &helper, LaterHelpers::Few);
     bench_helper_warm(&mut group, &fixtures, &cache, &helper, LaterHelpers::Few);
+    source_graph::bench(&mut group, &fixtures, &cache);
     group.finish();
 
     let mut group = criterion.benchmark_group("diagnostics");
@@ -807,7 +825,7 @@ fn script_setup(
     source: &str,
     check: NameCheck,
 ) -> (LspHarness, FilePath) {
-    match build_script_world(fixtures, cache, source, check) {
+    match build_script_world(fixtures, cache, fixtures.script_workspace(), source, check) {
         Ok(world) => world,
         Err(err) => panic!("Failed to build the script bench world: {err:?}"),
     }
@@ -816,6 +834,7 @@ fn script_setup(
 fn build_script_world(
     fixtures: &Fixtures,
     cache: &SourceCache,
+    workspace: PathBuf,
     source: &str,
     check: NameCheck,
 ) -> anyhow::Result<(LspHarness, FilePath)> {
@@ -829,15 +848,15 @@ fn build_script_world(
             .ok_or_else(|| missing_fixture(&format!("default library entry for {name}")))?;
         package.set_export_names(&mut db, Some(names.clone()));
     }
-    scan_workspace(&mut db, fixtures.script_workspace());
+    scan_workspace(&mut db, workspace.clone());
 
     let mut world = LspHarness::new(db);
-    world.set_workspace_folders(vec![fixtures.absolute_dir(fixtures.script_workspace())]);
+    let target = fixtures.file_path(workspace.join(SCRIPT));
+    world.set_workspace_folders(vec![fixtures.absolute_dir(workspace)]);
     if let NameCheck::Session = check {
         world.set_session_scopes(session_scopes().clone());
     }
 
-    let target = fixtures.file_path(fixtures.script_workspace().join(SCRIPT));
     world.prepare_document(&target, source.to_string())?;
 
     Ok((world, target))
