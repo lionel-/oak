@@ -27,7 +27,7 @@ use crate::Root;
 
 /// A package named `name` with its `DESCRIPTION` under `dir`, an empty
 /// `NAMESPACE` unless `namespace` is given, and no files.
-fn package(db: &TestDb, dir: &str, name: &str, namespace: &str) -> Package {
+pub(super) fn package(db: &TestDb, dir: &str, name: &str, namespace: &str) -> Package {
     let namespace = match Namespace::parse(namespace) {
         Ok(namespace) => namespace,
         Err(err) => panic!("Invalid NAMESPACE: {err:?}"),
@@ -55,7 +55,7 @@ fn library(db: &mut TestDb, path: &str, names: &[&str]) -> (Root, Vec<Package>) 
     (root, packages)
 }
 
-fn script(db: &TestDb, path: &str, contents: &str) -> File {
+pub(super) fn script(db: &TestDb, path: &str, contents: &str) -> File {
     File::new(
         db,
         file_path(path),
@@ -65,7 +65,7 @@ fn script(db: &TestDb, path: &str, contents: &str) -> File {
     )
 }
 
-fn resolved(db: &TestDb, dir: &str, roots: Vec<Root>) -> Environment {
+pub(super) fn resolved(db: &TestDb, dir: &str, roots: Vec<Root>) -> Environment {
     Environment::new(
         db,
         Some(file_path(dir)),
@@ -77,7 +77,7 @@ fn resolved(db: &TestDb, dir: &str, roots: Vec<Root>) -> Environment {
 
 /// Mirror `oak_scan`'s merge order in the fixture. Keep the first occurrence
 /// of each library across the workspace environments, then the default.
-fn set_environments(db: &mut TestDb, workspace: Vec<Environment>, default: Vec<Root>) {
+pub(super) fn set_environments(db: &mut TestDb, workspace: Vec<Environment>, default: Vec<Root>) {
     db.default_environment()
         .set_status(db)
         .to(EnvironmentStatus::Resolved(default));
@@ -98,7 +98,7 @@ fn set_environments(db: &mut TestDb, workspace: Vec<Environment>, default: Vec<R
     db.library_roots().set_roots(db).to(merged);
 }
 
-fn workspace(db: &mut TestDb, scripts: Vec<File>, dirs: &[&str]) -> Root {
+pub(super) fn workspace(db: &mut TestDb, scripts: Vec<File>, dirs: &[&str]) -> Root {
     let root = workspace_root(&*db, "proj");
     root.set_scripts(db).to(scripts);
     root.set_environment_dirs(db)

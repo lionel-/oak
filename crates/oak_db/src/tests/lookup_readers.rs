@@ -1,0 +1,787 @@
+//! Goto ([`File::resolve_at()`]) and the supplier report
+//! ([`File::suppliers_at()`]) asserted side by side for the same use.
+
+use biome_rowan::TextSize;
+use oak_package_metadata::namespace::Namespace;
+use salsa::Setter;
+
+use crate::test_path::file_path;
+use crate::tests::environment_packages::package;
+use crate::tests::environment_packages::resolved;
+use crate::tests::environment_packages::script;
+use crate::tests::environment_packages::set_environments;
+use crate::tests::environment_packages::workspace;
+use crate::tests::test_db::library_root;
+use crate::tests::test_db::set_library_roots;
+use crate::tests::test_db::workspace_root;
+use crate::tests::test_db::TestDb;
+use crate::DbInputs;
+use crate::Definition;
+use crate::File;
+use crate::FileRevision;
+use crate::Package;
+use crate::PackageFiles;
+use crate::Supplier;
+use crate::SupplierEvidence;
+
+/// A library package: name, `NAMESPACE` text, source of its single `R/` file
+/// (`None` for a package without fetched sources) and `Depends` field.
+pub(super) type Library<'a> = (&'a str, &'a str, Option<&'a str>, &'a str);
+
+pub(super) const STATS: Library = (
+    "stats",
+    "export(filter)\n",
+    Some("filter <- function(x) x\n"),
+    "",
+);
+
+/// What goto and the report give at one use. Definitions are named as
+/// [`positions()`] gives them, suppliers as [`describe()`] gives them, and
+/// alternatives by their sourcing file (`own` for the file's own context).
+#[derive(Debug, PartialEq, Eq)]
+struct Readers {
+    goto: Vec<String>,
+    prefix: Vec<String>,
+    alternatives: Vec<(String, Vec<String>)>,
+    uncertain_eager_attach: bool,
+    packages: Vec<String>,
+    supplying_package: Option<String>,
+}
+
+fn readers(db: &TestDb, file: File, offset: TextSize) -> Readers {
+    let report = file.suppliers_at(db, offset).unwrap();
+    Readers {
+        goto: positions(db, &file.resolve_at(db, offset)),
+        prefix: positions(db, &report.prefix),
+        alternatives: report
+            .alternatives
+            .iter()
+            .map(|alternative| {
+                let context = match alternative.sourcing_file {
+                    Some(file) => file_name(db, file),
+                    None => String::from("own"),
+                };
+                (context, describe(db, &alternative.suppliers))
+            })
+            .collect(),
+        uncertain_eager_attach: report.uncertain_eager_attach,
+        packages: report
+            .packages
+            .iter()
+            .map(|package| package.name(db).clone())
+            .collect(),
+        supplying_package: report.supplying_package(db).map(String::from),
+    }
+}
+
+fn file_name(db: &TestDb, file: File) -> String {
+    file.path(db).file_name().unwrap().to_string()
+}
+
+/// Each definition as `file:line:column` of its name, 1-based.
+fn positions(db: &TestDb, definitions: &[Definition]) -> Vec<String> {
+    definitions
+        .iter()
+        .map(|definition| {
+            let file = definition.file(db);
+            let offset = usize::from(definition.name_range(db).unwrap().start());
+            let before = &file.source_text(db)[..offset];
+            let line = before.matches('\n').count() + 1;
+            let column = offset - before.rfind('\n').map_or(0, |newline| newline + 1) + 1;
+            format!("{}:{line}:{column}", file_name(db, file))
+        })
+        .collect()
+}
+
+/// Each supplier by kind, then route or definitions, with a trailing `?`
+/// when it is not definite. Package definitions show their route, then the
+/// definitions.
+fn describe(db: &TestDb, suppliers: &[Supplier]) -> Vec<String> {
+    let package_name = |package: &Package| package.name(db).clone();
+    let route = |route: &[Package]| route.iter().map(package_name).collect::<Vec<_>>().join(">");
+    suppliers
+        .iter()
+        .map(|supplier| {
+            let line = match &supplier.evidence {
+                SupplierEvidence::Definitions {
+                    definitions,
+                    route: path,
+                } if path.is_empty() => {
+                    format!("definitions {}", positions(db, definitions).join(","))
+                },
+                SupplierEvidence::Definitions {
+                    definitions,
+                    route: path,
+                } => format!(
+                    "definitions {} {}",
+                    route(path),
+                    positions(db, definitions).join(",")
+                ),
+                SupplierEvidence::ExplicitExport { route: path } => {
+                    format!("export {}", route(path))
+                },
+                SupplierEvidence::LazyData { package } => format!("lazy {}", package_name(package)),
+                SupplierEvidence::PatternBlocker { package } => {
+                    format!("pattern {}", package_name(package))
+                },
+                SupplierEvidence::PossibleExport { package } => {
+                    format!("possible {}", package_name(package))
+                },
+                SupplierEvidence::UnknownPackage { name } => format!("unknown {name}"),
+                SupplierEvidence::Unindexed { package } => {
+                    format!("unindexed {}", package_name(package))
+                },
+            };
+            match supplier.definite {
+                true => line,
+                false => format!("{line}?"),
+            }
+        })
+        .collect()
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| item.to_string()).collect()
+}
+
+fn alternatives(items: &[(&str, &[&str])]) -> Vec<(String, Vec<String>)> {
+    items
+        .iter()
+        .map(|(context, suppliers)| (context.to_string(), strings(suppliers)))
+        .collect()
+}
+
+/// Replace the library roots with one root per package, each with a minimal
+/// `DESCRIPTION`.
+pub(super) fn install_library(db: &mut TestDb, libraries: &[Library]) -> Vec<Package> {
+    let mut roots = Vec::new();
+    let mut packages = Vec::new();
+    for &(name, namespace, source, depends) in libraries {
+        let description_path = file_path(&format!("libs/{name}/DESCRIPTION"));
+        db.insert_file(
+            description_path.as_path().unwrap().to_path_buf(),
+            format!("Package: {name}\nVersion: 1.0.0\nDepends: {depends}\n"),
+        );
+        let package = Package::new(
+            &*db,
+            description_path,
+            name.to_string(),
+            FileRevision::zero(),
+            FileRevision::zero(),
+            None,
+            Some(Namespace::parse(namespace).unwrap()),
+            PackageFiles::default(),
+            Vec::new(),
+        );
+        let files: Vec<File> = source
+            .map(|text| {
+                File::new(
+                    &*db,
+                    file_path(&format!("libs/{name}/R/{name}.R")),
+                    FileRevision::zero(),
+                    Some(text.to_string()),
+                    Some(package),
+                )
+            })
+            .into_iter()
+            .collect();
+        package.set_source_files(db, files);
+        let root = library_root(&*db, &format!("libs/{name}"));
+        root.set_packages(db).to(vec![package]);
+        roots.push(root);
+        packages.push(package);
+    }
+    set_library_roots(db, roots);
+    packages
+}
+
+/// Register these scripts under the workspace root `w`, replacing the
+/// workspace roots.
+pub(super) fn workspace_scripts(db: &mut TestDb, scripts: &[(&str, &str)]) -> Vec<File> {
+    let root = workspace_root(db, "w");
+    let files: Vec<File> = scripts
+        .iter()
+        .map(|(path, contents)| {
+            File::new(
+                &*db,
+                file_path(&format!("w/{path}")),
+                FileRevision::zero(),
+                Some(contents.to_string()),
+                None,
+            )
+        })
+        .collect();
+    root.set_scripts(db).to(files.clone());
+    db.workspace_roots().set_roots(db).to(vec![root]);
+    files
+}
+
+/// A workspace package `mypkg` with this `NAMESPACE` and one `R/` file.
+fn workspace_package(db: &mut TestDb, namespace: &str, source: &str) -> File {
+    let package = Package::new(
+        &*db,
+        file_path("w/mypkg/DESCRIPTION"),
+        String::from("mypkg"),
+        FileRevision::zero(),
+        FileRevision::zero(),
+        None,
+        Some(Namespace::parse(namespace).unwrap()),
+        PackageFiles::default(),
+        Vec::new(),
+    );
+    let file = File::new(
+        &*db,
+        file_path("w/mypkg/R/g.R"),
+        FileRevision::zero(),
+        Some(source.to_string()),
+        Some(package),
+    );
+    package.set_source_files(db, vec![file]);
+    let root = workspace_root(db, "w/mypkg");
+    root.set_packages(db).to(vec![package]);
+    db.workspace_roots().set_roots(db).to(vec![root]);
+    file
+}
+
+/// The offset of the last occurrence of `needle` in `file`.
+fn last(db: &TestDb, file: File, needle: &str) -> TextSize {
+    TextSize::from(file.source_text(db).rfind(needle).unwrap() as u32)
+}
+
+fn script_readers(libraries: &[Library], source: &str, needle: &str) -> Readers {
+    let mut db = TestDb::new();
+    install_library(&mut db, libraries);
+    let files = workspace_scripts(&mut db, &[("main.R", source)]);
+    readers(&db, files[0], last(&db, files[0], needle))
+}
+
+fn sourced_readers(main: &str, helper: &str, needle: &str) -> Readers {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[STATS]);
+    let files = workspace_scripts(&mut db, &[("main.R", main), ("helper.R", helper)]);
+    readers(&db, files[1], last(&db, files[1], needle))
+}
+
+#[test]
+fn test_top_level_scope_with_a_local_write_and_a_resolved_forward() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[STATS]);
+    let files = workspace_scripts(&mut db, &[
+        (
+            "main.R",
+            "if (cond) filter <- 1 else source(\"helper.R\")\nfilter\n",
+        ),
+        ("helper.R", "filter <- 2\n"),
+    ]);
+    assert_eq!(
+        readers(&db, files[0], last(&db, files[0], "filter")),
+        Readers {
+            goto: strings(&["main.R:1:11", "helper.R:1:1"]),
+            prefix: strings(&["main.R:1:11", "helper.R:1:1"]),
+            alternatives: alternatives(&[]),
+            uncertain_eager_attach: false,
+            packages: strings(&[]),
+            supplying_package: None,
+        }
+    );
+}
+
+#[test]
+fn test_top_level_scope_with_a_local_write_and_an_unresolved_source() {
+    let readers = script_readers(
+        &[STATS],
+        "if (cond) filter <- 1 else source(\"missing.R\")\nfilter\n",
+        "filter",
+    );
+    assert_eq!(readers, Readers {
+        goto: strings(&["main.R:1:11", "stats.R:1:1"]),
+        prefix: strings(&["main.R:1:11"]),
+        alternatives: alternatives(&[("own", &["definitions stats stats.R:1:1"])]),
+        uncertain_eager_attach: false,
+        packages: strings(&["stats"]),
+        supplying_package: None,
+    });
+}
+
+#[test]
+fn test_function_scope_with_a_local_write_and_a_resolved_forward() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[STATS]);
+    let files = workspace_scripts(&mut db, &[
+        (
+            "main.R",
+            "f <- function() {\n  if (cond) filter <- 1 else source(\"helper.R\")\n  filter\n}\n",
+        ),
+        ("helper.R", "filter <- 2\n"),
+    ]);
+    assert_eq!(
+        readers(&db, files[0], last(&db, files[0], "filter")),
+        Readers {
+            goto: strings(&["main.R:2:13", "helper.R:1:1"]),
+            prefix: strings(&["main.R:2:13", "helper.R:1:1"]),
+            alternatives: alternatives(&[]),
+            uncertain_eager_attach: false,
+            packages: strings(&[]),
+            supplying_package: None,
+        }
+    );
+}
+
+#[test]
+fn test_function_scope_with_a_local_write_and_an_unresolved_source() {
+    let readers = script_readers(
+        &[STATS],
+        "f <- function() {\n  if (cond) filter <- 1 else source(\"missing.R\")\n  filter\n}\n",
+        "filter",
+    );
+    assert_eq!(readers, Readers {
+        goto: strings(&["main.R:2:13", "stats.R:1:1"]),
+        prefix: strings(&["main.R:2:13"]),
+        alternatives: alternatives(&[("own", &["definitions stats stats.R:1:1"])]),
+        uncertain_eager_attach: false,
+        packages: strings(&["stats"]),
+        supplying_package: None,
+    });
+}
+
+#[test]
+fn test_lexical_winner() {
+    let readers = script_readers(
+        &[STATS],
+        "f <- function() {\n  filter <- 1\n  filter\n}\n",
+        "filter",
+    );
+    assert_eq!(readers, Readers {
+        goto: strings(&["main.R:2:3"]),
+        prefix: strings(&["main.R:2:3"]),
+        alternatives: alternatives(&[]),
+        uncertain_eager_attach: false,
+        packages: strings(&[]),
+        supplying_package: None,
+    });
+}
+
+#[test]
+fn test_shiny_loader_sibling_and_sourcing_call_bind_the_name() {
+    let mut db = TestDb::new();
+    let files = workspace_scripts(&mut db, &[
+        ("app.R", "source(\"R/a.R\")\nf()\nshinyApp(ui, server)\n"),
+        ("R/a.R", "x <- 1L\nf <- function() x\n"),
+        ("R/b.R", "x <- \"b\"\n"),
+    ]);
+    assert_eq!(readers(&db, files[1], last(&db, files[1], "x")), Readers {
+        goto: strings(&["b.R:1:1"]),
+        prefix: strings(&["b.R:1:1"]),
+        alternatives: alternatives(&[]),
+        uncertain_eager_attach: false,
+        packages: strings(&[]),
+        supplying_package: None,
+    });
+}
+
+#[test]
+fn test_possible_attach_with_a_definition() {
+    let readers = script_readers(
+        &[
+            (
+                "pkga",
+                "export(filter)\n",
+                Some("filter <- function() 1\n"),
+                "",
+            ),
+            STATS,
+        ],
+        "if (flag) library(pkga)\nfilter()\n",
+        "filter",
+    );
+    assert_eq!(readers, Readers {
+        goto: strings(&["pkga.R:1:1", "stats.R:1:1"]),
+        prefix: strings(&[]),
+        alternatives: alternatives(&[("own", &[
+            "definitions pkga pkga.R:1:1?",
+            "definitions stats stats.R:1:1"
+        ],)]),
+        uncertain_eager_attach: true,
+        packages: strings(&["pkga", "stats"]),
+        supplying_package: None,
+    });
+}
+
+pub(super) const P: Library = ("p", "export(f)\n", Some("f <- function() 1\n"), "");
+pub(super) const Q: Library = ("q", "export(f)\n", Some("f <- function() 2\n"), "");
+const WRAPPER: Library = ("wrapper", "", Some(""), "unindexed");
+
+#[test]
+fn test_reached_gap_without_a_supplier() {
+    let readers = script_readers(
+        &[WRAPPER],
+        "if (flag) library(wrapper)\nmystery()\n",
+        "mystery",
+    );
+    assert_eq!(readers, Readers {
+        goto: strings(&[]),
+        prefix: strings(&[]),
+        alternatives: alternatives(&[("own", &[])]),
+        uncertain_eager_attach: true,
+        packages: strings(&["wrapper"]),
+        supplying_package: None,
+    });
+}
+
+#[test]
+fn test_reached_gap_in_front_of_a_supplier() {
+    let readers = script_readers(
+        &[P, Q, WRAPPER],
+        "library(q)\nif (flag) library(wrapper)\nf()\n",
+        "f()",
+    );
+    assert_eq!(readers, Readers {
+        goto: strings(&["q.R:1:1"]),
+        prefix: strings(&[]),
+        alternatives: alternatives(&[("own", &["definitions q q.R:1:1"])]),
+        uncertain_eager_attach: true,
+        packages: strings(&["wrapper", "q"]),
+        supplying_package: None,
+    });
+}
+
+#[test]
+fn test_gap_before_an_attach_leaves_it_possible() {
+    let readers = script_readers(
+        &[P, Q, WRAPPER],
+        "if (flag) library(wrapper)\nlibrary(q)\nf()\n",
+        "f()",
+    );
+    assert_eq!(readers, Readers {
+        goto: strings(&["q.R:1:1"]),
+        prefix: strings(&[]),
+        alternatives: alternatives(&[("own", &["definitions q q.R:1:1?"])]),
+        uncertain_eager_attach: true,
+        packages: strings(&["q", "wrapper"]),
+        supplying_package: None,
+    });
+}
+
+#[test]
+fn test_explicit_export_without_sources() {
+    let readers = script_readers(
+        &[("dplyr", "export(filter)\n", None, ""), STATS],
+        "library(dplyr)\nfilter\n",
+        "filter",
+    );
+    assert_eq!(readers, Readers {
+        goto: strings(&["stats.R:1:1"]),
+        prefix: strings(&[]),
+        alternatives: alternatives(&[("own", &["export dplyr"])]),
+        uncertain_eager_attach: false,
+        packages: strings(&["dplyr"]),
+        supplying_package: Some(String::from("dplyr")),
+    });
+}
+
+#[test]
+fn test_import_from_a_package_that_is_not_installed() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[("base", "", Some("f <- function() 1\n"), "")]);
+    let file = workspace_package(&mut db, "importFrom(missing, f)\n", "g <- function() f()\n");
+    assert_eq!(readers(&db, file, last(&db, file, "f()")), Readers {
+        goto: strings(&["base.R:1:1"]),
+        prefix: strings(&[]),
+        alternatives: alternatives(&[("own", &["unknown missing"])]),
+        uncertain_eager_attach: false,
+        packages: strings(&[]),
+        supplying_package: Some(String::from("missing")),
+    });
+}
+
+#[test]
+fn test_pattern_export() {
+    let readers = script_readers(
+        &[("pat", "exportPattern(\"^[a-z]\")\n", None, ""), STATS],
+        "library(pat)\nfilter\n",
+        "filter",
+    );
+    assert_eq!(readers, Readers {
+        goto: strings(&["stats.R:1:1"]),
+        prefix: strings(&[]),
+        alternatives: alternatives(&[("own", &["pattern pat"])]),
+        uncertain_eager_attach: false,
+        packages: strings(&["pat"]),
+        supplying_package: Some(String::from("base")),
+    });
+}
+
+#[test]
+fn test_conditional_export() {
+    let readers = script_readers(
+        &[
+            (
+                "cond",
+                "if (unix) export(filter)\n",
+                Some("filter <- function(x) x\n"),
+                "",
+            ),
+            STATS,
+        ],
+        "library(cond)\nfilter\n",
+        "filter",
+    );
+    assert_eq!(readers, Readers {
+        goto: strings(&["stats.R:1:1"]),
+        prefix: strings(&[]),
+        alternatives: alternatives(&[("own", &[
+            "possible cond?",
+            "definitions stats stats.R:1:1"
+        ],)]),
+        uncertain_eager_attach: false,
+        packages: strings(&["cond", "stats"]),
+        supplying_package: Some(String::from("stats")),
+    });
+}
+
+#[test]
+fn test_lazy_data() {
+    let mut db = TestDb::new();
+    let packages = install_library(&mut db, &[("pkg", "", Some(""), ""), STATS]);
+    packages[0].set_lazy_data(&mut db, vec![String::from("filter")]);
+    let files = workspace_scripts(&mut db, &[("main.R", "library(pkg)\nfilter\n")]);
+    assert_eq!(
+        readers(&db, files[0], last(&db, files[0], "filter")),
+        Readers {
+            goto: strings(&["stats.R:1:1"]),
+            prefix: strings(&[]),
+            alternatives: alternatives(&[("own", &["lazy pkg", "definitions stats stats.R:1:1"],)]),
+            uncertain_eager_attach: false,
+            packages: strings(&["pkg", "stats"]),
+            supplying_package: Some(String::from("stats")),
+        }
+    );
+}
+
+#[test]
+fn test_top_level_read_under_a_pinned_source_call() {
+    let readers = sourced_readers(
+        "filter <- 1\nsource(\"helper.R\")\nfilter <- 2\n",
+        "filter\n",
+        "filter",
+    );
+    assert_eq!(readers, Readers {
+        goto: strings(&["stats.R:1:1", "main.R:1:1"]),
+        prefix: strings(&[]),
+        alternatives: alternatives(&[
+            ("own", &["definitions stats stats.R:1:1"]),
+            ("main.R", &["definitions main.R:1:1"])
+        ]),
+        uncertain_eager_attach: false,
+        packages: strings(&["stats"]),
+        supplying_package: None,
+    });
+}
+
+#[test]
+fn test_top_level_read_under_a_function_body_source_call() {
+    let readers = sourced_readers(
+        "load <- function() source(\"helper.R\")\nfilter <- 1\nload()\n",
+        "filter\n",
+        "filter",
+    );
+    assert_eq!(readers, Readers {
+        goto: strings(&["stats.R:1:1", "main.R:2:1"]),
+        prefix: strings(&[]),
+        alternatives: alternatives(&[
+            ("own", &["definitions stats stats.R:1:1"]),
+            ("main.R", &[
+                "definitions main.R:2:1?",
+                "definitions stats stats.R:1:1"
+            ])
+        ]),
+        uncertain_eager_attach: false,
+        packages: strings(&["stats"]),
+        supplying_package: None,
+    });
+}
+
+#[test]
+fn test_function_body_read_under_a_pinned_source_call() {
+    let readers = sourced_readers(
+        "filter <- 1\nsource(\"helper.R\")\nfilter <- 2\n",
+        "g <- function() filter\n",
+        "filter",
+    );
+    assert_eq!(readers, Readers {
+        goto: strings(&["stats.R:1:1", "main.R:3:1"]),
+        prefix: strings(&[]),
+        alternatives: alternatives(&[
+            ("own", &["definitions stats stats.R:1:1"]),
+            ("main.R", &["definitions main.R:3:1"])
+        ]),
+        uncertain_eager_attach: false,
+        packages: strings(&["stats"]),
+        supplying_package: None,
+    });
+}
+
+#[test]
+fn test_function_body_read_under_a_function_body_source_call() {
+    let readers = sourced_readers(
+        "load <- function() source(\"helper.R\")\nfilter <- 1\nload()\n",
+        "g <- function() filter\n",
+        "filter",
+    );
+    assert_eq!(readers, Readers {
+        goto: strings(&["stats.R:1:1", "main.R:2:1"]),
+        prefix: strings(&[]),
+        alternatives: alternatives(&[
+            ("own", &["definitions stats stats.R:1:1"]),
+            ("main.R", &["definitions main.R:2:1"])
+        ]),
+        uncertain_eager_attach: false,
+        packages: strings(&["stats"]),
+        supplying_package: None,
+    });
+}
+
+#[test]
+fn test_gap_behind_a_winner() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[P, Q, WRAPPER]);
+    let source = "if (flag) library(wrapper)\nf()\n";
+    let file = workspace_package(&mut db, "import(q)\n", source);
+    assert_eq!(readers(&db, file, last(&db, file, "f()")), Readers {
+        goto: strings(&["q.R:1:1"]),
+        prefix: strings(&[]),
+        alternatives: alternatives(&[("own", &["definitions q q.R:1:1"])]),
+        uncertain_eager_attach: false,
+        packages: strings(&["q"]),
+        supplying_package: Some(String::from("q")),
+    });
+
+    let file = workspace_package(&mut db, "", source);
+    assert_eq!(readers(&db, file, last(&db, file, "f()")), Readers {
+        goto: strings(&[]),
+        prefix: strings(&[]),
+        alternatives: alternatives(&[("own", &[])]),
+        uncertain_eager_attach: true,
+        packages: strings(&["wrapper"]),
+        supplying_package: None,
+    });
+}
+
+#[test]
+fn test_nested_conditional_binding_over_a_definite_outer_binding() {
+    let readers = script_readers(
+        &[STATS],
+        "f <- function() {\n  filter <- 1\n  g <- function() {\n    if (cond) filter <- 2\n    filter\n  }\n}\n",
+        "filter",
+    );
+    assert_eq!(readers, Readers {
+        goto: strings(&["main.R:4:15", "main.R:2:3"]),
+        prefix: strings(&["main.R:4:15", "main.R:2:3"]),
+        alternatives: alternatives(&[]),
+        uncertain_eager_attach: false,
+        packages: strings(&[]),
+        supplying_package: None,
+    });
+}
+
+/// `main.R` writes `filter` before each of its two `source("helper.R")` calls
+/// and after the last one, and reads it after each call. `helper.R` writes it
+/// conditionally, then reads it.
+fn two_calls_fixture(db: &mut TestDb) -> (File, File) {
+    install_library(db, &[STATS]);
+    let files = workspace_scripts(db, &[
+        (
+            "main.R",
+            "filter <- 1\nsource(\"helper.R\")\nfilter\nfilter <- 2\nsource(\"helper.R\")\nfilter\nfilter <- 3\n",
+        ),
+        ("helper.R", "if (cond) filter <- 4\nfilter\n"),
+    ]);
+    (files[0], files[1])
+}
+
+#[test]
+fn test_sourced_read_under_two_calls_with_distinct_writes() {
+    let mut db = TestDb::new();
+    let (_, helper) = two_calls_fixture(&mut db);
+    assert_eq!(readers(&db, helper, last(&db, helper, "filter")), Readers {
+        goto: strings(&["helper.R:1:11", "stats.R:1:1", "main.R:1:1", "main.R:4:1"]),
+        prefix: strings(&["helper.R:1:11"]),
+        alternatives: alternatives(&[
+            ("own", &["definitions stats stats.R:1:1"]),
+            ("main.R", &["definitions main.R:1:1"]),
+            ("main.R", &["definitions main.R:4:1"])
+        ]),
+        uncertain_eager_attach: false,
+        packages: strings(&["stats"]),
+        supplying_package: None,
+    });
+}
+
+#[test]
+fn test_reads_before_and_after_the_second_source_call() {
+    let mut db = TestDb::new();
+    let (main, _) = two_calls_fixture(&mut db);
+    let source = main.source_text(&db);
+    let before = TextSize::from(source.find("filter\nfilter <- 2").unwrap() as u32);
+    let after = TextSize::from(source.find("filter\nfilter <- 3").unwrap() as u32);
+    assert_eq!(readers(&db, main, before), Readers {
+        goto: strings(&["main.R:1:1", "helper.R:1:11"]),
+        prefix: strings(&["main.R:1:1", "helper.R:1:11"]),
+        alternatives: alternatives(&[]),
+        uncertain_eager_attach: false,
+        packages: strings(&[]),
+        supplying_package: None,
+    });
+    assert_eq!(readers(&db, main, after), Readers {
+        goto: strings(&["main.R:4:1", "helper.R:1:11"]),
+        prefix: strings(&["main.R:4:1", "helper.R:1:11"]),
+        alternatives: alternatives(&[]),
+        uncertain_eager_attach: false,
+        packages: strings(&[]),
+        supplying_package: None,
+    });
+}
+
+/// `helper.R` is sourced from `proj/main.R` and from `proj/sub/main.R`, which
+/// run in different environments, and sources `leaf.R` in turn. Each
+/// environment's library has its own `base`, defining `foo()` in `lib_a.R`
+/// and `lib_b.R`.
+#[test]
+fn test_sourcing_contexts_in_two_environments_keep_distinct_tails() {
+    let mut db = TestDb::new();
+    let helper = script(&db, "proj/shared/helper.R", "source('shared/leaf.R')\n");
+    let leaf = script(&db, "proj/shared/leaf.R", "foo()\n");
+    let top = script(&db, "proj/main.R", "source('shared/helper.R')\n");
+    let nested = script(&db, "proj/sub/main.R", "source('../shared/helper.R')\n");
+    workspace(&mut db, vec![helper, leaf, top, nested], &["proj/sub"]);
+    let mut roots = Vec::new();
+    for dir in ["lib_a", "lib_b"] {
+        let base = package(&db, dir, "base", "export(foo)");
+        let file = script(
+            &db,
+            &format!("{dir}/base/R/{dir}.R"),
+            "foo <- function() 1\n",
+        );
+        file.set_package(&mut db).to(Some(base));
+        base.set_source_files(&mut db, vec![file]);
+        let root = library_root(&db, dir);
+        root.set_packages(&mut db).to(vec![base]);
+        roots.push(root);
+    }
+    let root_environment = resolved(&db, "proj", vec![roots[0]]);
+    let sub_environment = resolved(&db, "proj/sub", vec![roots[1]]);
+    set_environments(&mut db, vec![root_environment, sub_environment], Vec::new());
+
+    assert_eq!(readers(&db, leaf, last(&db, leaf, "foo")), Readers {
+        goto: strings(&["lib_a.R:1:1", "lib_b.R:1:1"]),
+        prefix: strings(&[]),
+        alternatives: alternatives(&[
+            ("own", &["definitions base lib_a.R:1:1"]),
+            ("helper.R", &["definitions base lib_a.R:1:1"]),
+            ("helper.R", &["definitions base lib_b.R:1:1"])
+        ]),
+        uncertain_eager_attach: false,
+        packages: strings(&["base", "base"]),
+        supplying_package: Some(String::from("base")),
+    });
+}
