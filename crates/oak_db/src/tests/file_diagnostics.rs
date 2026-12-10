@@ -548,6 +548,15 @@ fn test_diagnostic_inherited_shadow_after_a_conditional_binding() {
 }
 
 #[test]
+fn test_diagnostic_no_inherited_shadow_for_a_string_callee_at_top_level() {
+    // The string callee has no indexed use. Even at top level, the
+    // end-of-file binding suppresses the inherited-shadow diagnostic.
+    insta::assert_snapshot!(inherited_source_binding_diagnostics(
+        "\"source\"(\"donor.R\")\nsource <- identity\n"
+    ));
+}
+
+#[test]
 fn test_diagnostic_no_inherited_shadow_for_a_string_callee_in_a_function_body() {
     // The callee is a string, so no use of `source` is indexed at the call's
     // start. The function body still reads the end-of-file binding.

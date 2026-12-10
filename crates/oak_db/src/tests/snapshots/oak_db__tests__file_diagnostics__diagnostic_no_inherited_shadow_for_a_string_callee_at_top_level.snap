@@ -1,0 +1,6 @@
+---
+source: crates/oak_db/src/tests/file_diagnostics.rs
+expression: "inherited_source_binding_diagnostics(\"\\\"source\\\"(\\\"donor.R\\\")\\nsource <- identity\\n\")"
+---
+w/h.R
+(no diagnostics)
