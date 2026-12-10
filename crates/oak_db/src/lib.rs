@@ -32,6 +32,7 @@ mod imports;
 mod inputs;
 mod library_readiness;
 mod load_context;
+mod lookup_counts;
 mod name;
 mod package;
 mod package_layout;
@@ -112,6 +113,16 @@ pub use inputs::WorkspaceEnvironments;
 pub use inputs::WorkspaceRoots;
 pub use library_readiness::libraries_pending;
 pub use library_readiness::LibraryReadiness;
+#[cfg(feature = "testing")]
+pub use lookup_counts::count_lookup_work;
+#[cfg(any(test, feature = "testing"))]
+pub use lookup_counts::lookup_counts;
+#[cfg(any(test, feature = "testing"))]
+pub use lookup_counts::reset_lookup_counts;
+#[cfg(any(test, feature = "testing"))]
+pub use lookup_counts::LookupCounts;
+#[cfg(feature = "testing")]
+pub use lookup_counts::Work as LookupWork;
 pub use name::Name;
 pub use oak_package_metadata::description::MacroDependencyFields;
 pub use oak_package_metadata::description::Priority;

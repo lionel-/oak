@@ -8,6 +8,7 @@ use crate::definition::trace_replacements_locally;
 use crate::definition::LocalReplacementTrace;
 use crate::definition::OriginOrder;
 use crate::file_bindings::merged_kind;
+use crate::lookup_counts::count_work;
 use crate::BindingKind;
 use crate::Db;
 use crate::Definition;
@@ -47,6 +48,7 @@ impl SourceCallView {
         }
         ranks.sort_unstable();
         ranks.dedup();
+        count_work!(SourceCallView);
         Some(Self { file, ranks })
     }
 
@@ -62,6 +64,7 @@ impl SourceCallView {
         let mut bound_somewhere = false;
         let mut bound_everywhere = true;
         for &rank in &self.ranks {
+            count_work!(SourceCallBinding);
             let Some(at_call) = self.file.binding_at_source_call(db, rank, name) else {
                 bound_everywhere = false;
                 continue;

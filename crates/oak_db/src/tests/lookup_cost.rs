@@ -1,0 +1,642 @@
+//! The work goto ([`File::resolve_at()`]) and the supplier report
+//! ([`File::suppliers_at()`]) do per query, cold on a fresh database and warm
+//! on repeated queries.
+
+use biome_rowan::TextSize;
+use oak_package_metadata::namespace::Namespace;
+use salsa::Setter;
+
+use crate::lookup_counts;
+use crate::reset_lookup_counts;
+use crate::test_path::file_path;
+use crate::tests::lookup_readers::install_library;
+use crate::tests::lookup_readers::workspace_scripts;
+use crate::tests::lookup_readers::Library;
+use crate::tests::lookup_readers::P;
+use crate::tests::lookup_readers::Q;
+use crate::tests::lookup_readers::STATS;
+use crate::tests::test_db::workspace_root;
+use crate::tests::test_db::TestDb;
+use crate::DbInputs;
+use crate::File;
+use crate::FileRevision;
+use crate::LookupCounts;
+use crate::Package;
+use crate::PackageFiles;
+
+/// The work of one query: the untracked lookup work from [`LookupCounts`] and
+/// the executions of tracked queries that lookup reads.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Cost {
+    work: LookupCounts,
+    cross_file_layers: usize,
+    inherited_layers: usize,
+    binding_at_source_call: usize,
+    resolve_export: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Reader {
+    Goto,
+    Report,
+}
+
+/// Goto's and the report's costs for the reads of `fixture`, in order, each
+/// reader on its own fresh database.
+fn reader_costs(fixture: fn(&mut TestDb) -> (File, Vec<TextSize>)) -> (Vec<Cost>, Vec<Cost>) {
+    let mut db = TestDb::new();
+    let (file, reads) = fixture(&mut db);
+    let goto = costs(&db, file, Reader::Goto, &reads);
+    let mut db = TestDb::new();
+    let (file, reads) = fixture(&mut db);
+    let report = costs(&db, file, Reader::Report, &reads);
+    (goto, report)
+}
+
+/// The cost of each query at `offsets`, in order, on one database.
+fn costs(db: &TestDb, file: File, reader: Reader, offsets: &[TextSize]) -> Vec<Cost> {
+    offsets
+        .iter()
+        .map(|&offset| {
+            let before = Executions::read(db);
+            reset_lookup_counts();
+            match reader {
+                Reader::Goto => {
+                    file.resolve_at(db, offset);
+                },
+                Reader::Report => {
+                    file.suppliers_at(db, offset).unwrap();
+                },
+            }
+            let work = lookup_counts();
+            let after = Executions::read(db);
+            Cost {
+                work,
+                cross_file_layers: after.cross_file_layers - before.cross_file_layers,
+                inherited_layers: after.inherited_layers - before.inherited_layers,
+                binding_at_source_call: after.binding_at_source_call -
+                    before.binding_at_source_call,
+                resolve_export: after.resolve_export - before.resolve_export,
+            }
+        })
+        .collect()
+}
+
+struct Executions {
+    cross_file_layers: usize,
+    inherited_layers: usize,
+    binding_at_source_call: usize,
+    resolve_export: usize,
+}
+
+impl Executions {
+    fn read(db: &TestDb) -> Self {
+        Self {
+            cross_file_layers: db.executions("cross_file_layers"),
+            inherited_layers: db.executions("inherited_layers"),
+            binding_at_source_call: db.executions("binding_at_source_call"),
+            resolve_export: db.executions("resolve_export"),
+        }
+    }
+}
+
+/// `relay` re-exports `f` from `p`, which defines it, and `h` from `q`, which
+/// doesn't export it.
+const RELAY: Library = (
+    "relay",
+    "export(f)\nexport(h)\nimportFrom(p, f)\nimportFrom(q, h)\n",
+    None,
+    "",
+);
+
+/// Install `stats`, `p`, `q` and `relay`, each with a minimal `DESCRIPTION`.
+fn install(db: &mut TestDb) {
+    install_library(db, &[STATS, P, Q, RELAY]);
+}
+
+/// A workspace package `mypkg` with a minimal `DESCRIPTION`, an empty
+/// `NAMESPACE` and these `R/` files in collation order.
+fn workspace_package(db: &mut TestDb, sources: &[(&str, &str)]) -> Vec<File> {
+    let description = file_path("w/mypkg/DESCRIPTION");
+    db.insert_file(
+        description.as_path().unwrap().to_path_buf(),
+        String::from("Package: mypkg\nVersion: 1.0.0\n"),
+    );
+    let package = Package::new(
+        &*db,
+        description,
+        String::from("mypkg"),
+        FileRevision::zero(),
+        FileRevision::zero(),
+        None,
+        Some(Namespace::default()),
+        PackageFiles::default(),
+        Vec::new(),
+    );
+    let files: Vec<File> = sources
+        .iter()
+        .map(|(path, source)| {
+            File::new(
+                &*db,
+                file_path(&format!("w/mypkg/R/{path}")),
+                FileRevision::zero(),
+                Some(source.to_string()),
+                Some(package),
+            )
+        })
+        .collect();
+    package.set_source_files(db, files.clone());
+    let root = workspace_root(db, "w/mypkg");
+    root.set_packages(db).to(vec![package]);
+    db.workspace_roots().set_roots(db).to(vec![root]);
+    files
+}
+
+/// The offsets of every occurrence of `needle` in `file`.
+fn offsets(db: &TestDb, file: File, needle: &str) -> Vec<TextSize> {
+    file.source_text(db)
+        .match_indices(needle)
+        .map(|(offset, _)| TextSize::from(offset as u32))
+        .collect()
+}
+
+/// `helper.R`, sourced by two files that attach packages first, reads
+/// `filter` twice in a function body that binds it.
+fn lexical_fixture(db: &mut TestDb) -> (File, Vec<TextSize>) {
+    install(db);
+    let files = workspace_scripts(db, &[
+        ("main.R", "library(p)\nsource(\"helper.R\")\n"),
+        ("other.R", "library(relay)\nsource(\"helper.R\")\n"),
+        (
+            "helper.R",
+            "library(q)\nf <- function() {\n  filter <- 1\n  filter\n}\n",
+        ),
+    ]);
+    let helper = files[2];
+    let read = *offsets(db, helper, "filter").last().unwrap();
+    (helper, vec![read, read])
+}
+
+#[test]
+fn test_definite_lexical_use() {
+    assert_eq!(
+        reader_costs(lexical_fixture),
+        (
+            vec![
+                Cost {
+                    work: LookupCounts {
+                        step_evaluations: 1,
+                        tail_expansions: 1,
+                        ..LookupCounts::default()
+                    },
+                    cross_file_layers: 1,
+                    ..Cost::default()
+                },
+                Cost {
+                    work: LookupCounts {
+                        step_evaluations: 1,
+                        ..LookupCounts::default()
+                    },
+                    ..Cost::default()
+                },
+            ],
+            vec![
+                Cost {
+                    work: LookupCounts {
+                        step_evaluations: 1,
+                        tail_expansions: 1,
+                        ..LookupCounts::default()
+                    },
+                    cross_file_layers: 1,
+                    ..Cost::default()
+                },
+                Cost {
+                    work: LookupCounts {
+                        step_evaluations: 1,
+                        ..LookupCounts::default()
+                    },
+                    ..Cost::default()
+                },
+            ]
+        )
+    );
+}
+
+/// A function body nested in another reads `filter`, which it binds
+/// conditionally and the outer body binds definitely.
+fn nested_lexical_fixture(db: &mut TestDb) -> (File, Vec<TextSize>) {
+    install(db);
+    let files = workspace_scripts(db, &[(
+        "main.R",
+        "f <- function() {\n  filter <- 1\n  g <- function() {\n    if (cond) filter <- 2\n    filter\n  }\n}\n",
+    )]);
+    let read = *offsets(db, files[0], "filter").last().unwrap();
+    (files[0], vec![read, read])
+}
+
+#[test]
+fn test_nested_conditional_lexical_use() {
+    let cost = || Cost {
+        work: LookupCounts {
+            step_evaluations: 2,
+            ..LookupCounts::default()
+        },
+        ..Cost::default()
+    };
+    assert_eq!(
+        reader_costs(nested_lexical_fixture),
+        (vec![cost(), cost()], vec![cost(), cost()])
+    );
+}
+
+/// `a.R` reads `x` three times from function bodies, which see the end of
+/// the collation, where the later sibling `b.R` binds it.
+fn sibling_fixture(db: &mut TestDb) -> (File, Vec<TextSize>) {
+    install(db);
+    let files = workspace_package(db, &[
+        (
+            "a.R",
+            "f <- function() x\ng <- function() x\nh <- function() x\n",
+        ),
+        ("b.R", "x <- 1\n"),
+    ]);
+    let mut reads = offsets(db, files[0], "x\n");
+    reads.insert(1, reads[0]);
+    (files[0], reads)
+}
+
+#[test]
+fn test_repeated_end_of_file_sibling_reads() {
+    let work = LookupCounts {
+        step_evaluations: 2,
+        alternative_builds: 1,
+        visible_layer_resolutions: 1,
+        file_layer_bindings: 1,
+        ..LookupCounts::default()
+    };
+    let cold = || Cost {
+        work,
+        cross_file_layers: 1,
+        inherited_layers: 1,
+        resolve_export: 1,
+        ..Cost::default()
+    };
+    let warm = || Cost {
+        work,
+        ..Cost::default()
+    };
+    assert_eq!(
+        reader_costs(sibling_fixture),
+        (vec![cold(), warm(), warm(), warm()], vec![
+            cold(),
+            warm(),
+            warm(),
+            warm()
+        ])
+    );
+}
+
+/// `main.R` attaches `relay`, then reads `f`, which `relay` re-exports from
+/// `p`, and `h`, which `relay` re-exports from `q` without a definition.
+fn routed_fixture(db: &mut TestDb) -> (File, Vec<TextSize>) {
+    install(db);
+    let files = workspace_scripts(db, &[("main.R", "library(relay)\nf()\nh()\n")]);
+    let main = files[0];
+    let f = offsets(db, main, "f()")[0];
+    let h = offsets(db, main, "h()")[0];
+    (main, vec![f, f, h, h])
+}
+
+#[test]
+fn test_routed_package_hit_and_miss() {
+    assert_eq!(
+        reader_costs(routed_fixture),
+        (
+            vec![
+                Cost {
+                    work: LookupCounts {
+                        step_evaluations: 2,
+                        alternative_builds: 1,
+                        alternative_chains: 1,
+                        tail_expansions: 2,
+                        visible_layer_resolutions: 1,
+                        ..LookupCounts::default()
+                    },
+                    cross_file_layers: 1,
+                    inherited_layers: 1,
+                    resolve_export: 1,
+                    ..Cost::default()
+                },
+                Cost {
+                    work: LookupCounts {
+                        step_evaluations: 2,
+                        alternative_builds: 1,
+                        alternative_chains: 1,
+                        tail_expansions: 1,
+                        visible_layer_resolutions: 1,
+                        ..LookupCounts::default()
+                    },
+                    ..Cost::default()
+                },
+                Cost {
+                    work: LookupCounts {
+                        step_evaluations: 3,
+                        alternative_builds: 1,
+                        alternative_chains: 1,
+                        tail_expansions: 1,
+                        visible_layer_resolutions: 2,
+                        ..LookupCounts::default()
+                    },
+                    ..Cost::default()
+                },
+                Cost {
+                    work: LookupCounts {
+                        step_evaluations: 3,
+                        alternative_builds: 1,
+                        alternative_chains: 1,
+                        tail_expansions: 1,
+                        visible_layer_resolutions: 2,
+                        ..LookupCounts::default()
+                    },
+                    ..Cost::default()
+                },
+            ],
+            vec![
+                Cost {
+                    work: LookupCounts {
+                        step_evaluations: 2,
+                        alternative_builds: 1,
+                        alternative_chains: 1,
+                        tail_expansions: 2,
+                        layer_suppliers: 1,
+                        package_consultations: 1,
+                        reexport_chains: 2,
+                        reexport_hops: 2,
+                        defining_routes: 1,
+                        ..LookupCounts::default()
+                    },
+                    cross_file_layers: 1,
+                    inherited_layers: 1,
+                    resolve_export: 1,
+                    ..Cost::default()
+                },
+                Cost {
+                    work: LookupCounts {
+                        step_evaluations: 2,
+                        alternative_builds: 1,
+                        alternative_chains: 1,
+                        tail_expansions: 1,
+                        layer_suppliers: 1,
+                        package_consultations: 1,
+                        reexport_chains: 2,
+                        reexport_hops: 2,
+                        defining_routes: 1,
+                        ..LookupCounts::default()
+                    },
+                    ..Cost::default()
+                },
+                Cost {
+                    work: LookupCounts {
+                        step_evaluations: 2,
+                        alternative_builds: 1,
+                        alternative_chains: 1,
+                        tail_expansions: 1,
+                        layer_suppliers: 1,
+                        package_consultations: 1,
+                        reexport_chains: 2,
+                        reexport_hops: 2,
+                        ..LookupCounts::default()
+                    },
+                    ..Cost::default()
+                },
+                Cost {
+                    work: LookupCounts {
+                        step_evaluations: 2,
+                        alternative_builds: 1,
+                        alternative_chains: 1,
+                        tail_expansions: 1,
+                        layer_suppliers: 1,
+                        package_consultations: 1,
+                        reexport_chains: 2,
+                        reexport_hops: 2,
+                        ..LookupCounts::default()
+                    },
+                    ..Cost::default()
+                },
+            ]
+        )
+    );
+}
+
+/// `helper.R` is sourced twice by `main.R`, between two attaches, and once by
+/// `other.R`, so its sourcing contexts have three calls. It reads `f`, which
+/// it doesn't bind, `y`, which it binds conditionally, and `x`, which its own
+/// top level binds.
+fn sourced_fixture(db: &mut TestDb) -> (File, [TextSize; 3]) {
+    install(db);
+    let files = workspace_scripts(db, &[
+        (
+            "main.R",
+            "library(p)\nsource(\"helper.R\")\nlibrary(q)\nsource(\"helper.R\")\n",
+        ),
+        ("other.R", "y <- 2\nsource(\"helper.R\")\n"),
+        ("helper.R", "if (cond) y <- 1\nf()\ny\nx <- 1\nx\n"),
+    ]);
+    let helper = files[2];
+    let f = offsets(db, helper, "f()")[0];
+    let y = *offsets(db, helper, "y\n").last().unwrap();
+    let x = *offsets(db, helper, "x\n").last().unwrap();
+    (helper, [f, y, x])
+}
+
+fn sourced_unbound_read(db: &mut TestDb) -> (File, Vec<TextSize>) {
+    let (file, reads) = sourced_fixture(db);
+    (file, vec![reads[0], reads[0]])
+}
+
+fn sourced_conditional_read(db: &mut TestDb) -> (File, Vec<TextSize>) {
+    let (file, reads) = sourced_fixture(db);
+    (file, vec![reads[1], reads[1]])
+}
+
+fn sourced_own_read(db: &mut TestDb) -> (File, Vec<TextSize>) {
+    let (file, reads) = sourced_fixture(db);
+    (file, vec![reads[2], reads[2]])
+}
+
+#[test]
+fn test_sourced_file_unbound_read() {
+    assert_eq!(
+        reader_costs(sourced_unbound_read),
+        (
+            vec![
+                Cost {
+                    work: LookupCounts {
+                        step_evaluations: 8,
+                        alternative_builds: 1,
+                        alternative_chains: 4,
+                        tail_expansions: 9,
+                        source_call_views: 4,
+                        source_call_bindings: 3,
+                        visible_layer_resolutions: 7,
+                        file_layer_bindings: 3,
+                        ..LookupCounts::default()
+                    },
+                    cross_file_layers: 3,
+                    inherited_layers: 3,
+                    binding_at_source_call: 3,
+                    resolve_export: 2,
+                },
+                Cost {
+                    work: LookupCounts {
+                        step_evaluations: 8,
+                        alternative_builds: 1,
+                        alternative_chains: 4,
+                        tail_expansions: 4,
+                        source_call_bindings: 3,
+                        visible_layer_resolutions: 7,
+                        file_layer_bindings: 3,
+                        ..LookupCounts::default()
+                    },
+                    ..Cost::default()
+                },
+            ],
+            vec![
+                Cost {
+                    work: LookupCounts {
+                        step_evaluations: 8,
+                        alternative_builds: 1,
+                        alternative_chains: 4,
+                        tail_expansions: 9,
+                        source_call_views: 4,
+                        source_call_bindings: 3,
+                        file_layer_bindings: 3,
+                        layer_suppliers: 7,
+                        package_consultations: 7,
+                        reexport_chains: 8,
+                        defining_routes: 2,
+                        ..LookupCounts::default()
+                    },
+                    cross_file_layers: 3,
+                    inherited_layers: 3,
+                    binding_at_source_call: 3,
+                    resolve_export: 2,
+                },
+                Cost {
+                    work: LookupCounts {
+                        step_evaluations: 8,
+                        alternative_builds: 1,
+                        alternative_chains: 4,
+                        tail_expansions: 4,
+                        source_call_bindings: 3,
+                        file_layer_bindings: 3,
+                        layer_suppliers: 7,
+                        package_consultations: 7,
+                        reexport_chains: 8,
+                        defining_routes: 2,
+                        ..LookupCounts::default()
+                    },
+                    ..Cost::default()
+                },
+            ]
+        )
+    );
+}
+
+#[test]
+fn test_sourced_file_conditionally_bound_read() {
+    assert_eq!(
+        reader_costs(sourced_conditional_read),
+        (
+            vec![
+                Cost {
+                    work: LookupCounts {
+                        step_evaluations: 10,
+                        alternative_builds: 1,
+                        alternative_chains: 4,
+                        tail_expansions: 9,
+                        source_call_views: 4,
+                        source_call_bindings: 3,
+                        visible_layer_resolutions: 9,
+                        file_layer_bindings: 3,
+                        ..LookupCounts::default()
+                    },
+                    cross_file_layers: 3,
+                    inherited_layers: 3,
+                    binding_at_source_call: 3,
+                    resolve_export: 1,
+                },
+                Cost {
+                    work: LookupCounts {
+                        step_evaluations: 10,
+                        alternative_builds: 1,
+                        alternative_chains: 4,
+                        tail_expansions: 4,
+                        source_call_bindings: 3,
+                        visible_layer_resolutions: 9,
+                        file_layer_bindings: 3,
+                        ..LookupCounts::default()
+                    },
+                    ..Cost::default()
+                },
+            ],
+            vec![
+                Cost {
+                    work: LookupCounts {
+                        step_evaluations: 10,
+                        alternative_builds: 1,
+                        alternative_chains: 4,
+                        tail_expansions: 9,
+                        source_call_views: 4,
+                        source_call_bindings: 3,
+                        file_layer_bindings: 3,
+                        layer_suppliers: 9,
+                        package_consultations: 9,
+                        reexport_chains: 12,
+                        ..LookupCounts::default()
+                    },
+                    cross_file_layers: 3,
+                    inherited_layers: 3,
+                    binding_at_source_call: 3,
+                    resolve_export: 1,
+                },
+                Cost {
+                    work: LookupCounts {
+                        step_evaluations: 10,
+                        alternative_builds: 1,
+                        alternative_chains: 4,
+                        tail_expansions: 4,
+                        source_call_bindings: 3,
+                        file_layer_bindings: 3,
+                        layer_suppliers: 9,
+                        package_consultations: 9,
+                        reexport_chains: 12,
+                        ..LookupCounts::default()
+                    },
+                    ..Cost::default()
+                },
+            ]
+        )
+    );
+}
+
+#[test]
+fn test_sourced_file_read_bound_by_its_own_top_level() {
+    let work = LookupCounts {
+        step_evaluations: 1,
+        ..LookupCounts::default()
+    };
+    let cold = || Cost {
+        work,
+        cross_file_layers: 1,
+        ..Cost::default()
+    };
+    let warm = || Cost {
+        work,
+        ..Cost::default()
+    };
+    assert_eq!(
+        reader_costs(sourced_own_read),
+        (vec![cold(), warm()], vec![cold(), warm()])
+    );
+}

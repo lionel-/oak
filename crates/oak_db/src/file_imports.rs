@@ -20,6 +20,7 @@ use crate::load_context::EnvironmentChain;
 use crate::load_context::LoadContext;
 use crate::load_context::LoadKind;
 use crate::load_context::SearchPathTail;
+use crate::lookup_counts::count_work;
 use crate::recovery::record;
 use crate::recovery::Recovery;
 use crate::search::attach_closure;
@@ -479,6 +480,7 @@ impl<'a> OwnAttaches<'a> {
 
 impl SearchPathTail {
     fn layers(self, db: &dyn SourceDb) -> Vec<ImportLayer> {
+        count_work!(TailExpansion);
         match self {
             SearchPathTail::Base(environment) => base_layer(db, environment).into_iter().collect(),
             SearchPathTail::Default(environment) => default_search_path_layers(db, environment),
@@ -1048,6 +1050,7 @@ impl File {
         loader: bool,
         sourcing: bool,
     ) -> Vec<(Option<File>, Vec<LookupLayer>)> {
+        count_work!(AlternativeBuild);
         let own = OnceCell::new();
         let own = || own.get_or_init(|| self.own_attaches(db, view.attaches));
         let events = self.eager_lookup_events(db, offset, &view);
@@ -1101,6 +1104,7 @@ impl File {
                 }
             }
         }
+        count_work!(AlternativeChain, alternatives.len());
         alternatives
     }
 

@@ -12,6 +12,7 @@ use oak_semantic::UseId;
 use crate::file_imports::CollationView;
 use crate::file_imports::LookupLayer;
 use crate::imports::attached_package_may_bind;
+use crate::lookup_counts::count_work;
 use crate::use_lookup::EnvironmentSource;
 use crate::use_lookup::UseLookup;
 use crate::Db;
@@ -356,8 +357,11 @@ impl<'db> File {
         };
         let name = use_lookup.name();
         for (_, layers) in use_lookup.alternatives(!environment_bound, !own_bound) {
-            let visible = layers.into_iter().filter_map(LookupLayer::into_visible);
-            for (layer, certain) in visible {
+            for position in layers {
+                count_work!(StepEvaluation);
+                let Some((layer, certain)) = position.into_visible() else {
+                    continue;
+                };
                 if resolve_visible_layer(db, &layer, certain, name, &mut lookup) {
                     break;
                 }
@@ -550,6 +554,7 @@ fn lookup_prefix<'db>(
 ) -> Prefix<'db> {
     let file = use_lookup.file();
     for (scope, bindings) in use_lookup.lexical() {
+        count_work!(StepEvaluation);
         lookup
             .definitions
             .extend(resolve_bindings(db, file, scope, bindings));
@@ -566,6 +571,7 @@ fn lookup_prefix<'db>(
     let name = use_lookup.name();
     let mut environment_bound = false;
     for source in use_lookup.environment() {
+        count_work!(StepEvaluation);
         let bound = match source {
             EnvironmentSource::OwnTopLevel(bindings) => {
                 lookup.extend(resolve_bindings(db, file, ScopeId::from(0), bindings));
@@ -713,6 +719,7 @@ fn resolve_visible_layer<'db>(
     name: Name<'db>,
     lookup: &mut Lookup<'db>,
 ) -> bool {
+    count_work!(VisibleLayerResolution);
     let (definitions, stops) = match file_layer_binding(db, layer, name) {
         Some(binding) => (binding.definitions, certain && binding.definite),
         None => (resolve_import_layer(db, layer, name), certain),
@@ -747,6 +754,7 @@ fn file_layer_binding<'db>(
 ) -> Option<FileLayerBinding<'db>> {
     match layer {
         ImportLayer::File(file) => {
+            count_work!(FileLayerBinding);
             let definitions = file.resolve_export(db, name);
             // `export_is_bound()` is memoized per name, so it is read only for
             // a layer callers don't skip.
@@ -757,6 +765,7 @@ fn file_layer_binding<'db>(
             })
         },
         ImportLayer::SourcingFile(view) => {
+            count_work!(FileLayerBinding);
             let binding = view.binding(db, name);
             let definite = binding.is_definite();
             Some(FileLayerBinding {
@@ -795,6 +804,7 @@ fn report_layers<'db>(
 ) -> Vec<Supplier<'db>> {
     let mut suppliers = Vec::new();
     for position in layers {
+        count_work!(StepEvaluation);
         let (layer, certain, possible_attach) = match position {
             LookupLayer::Import { layer, certain } => (layer, certain, None),
             LookupLayer::PossibleAttach(package) => {
@@ -834,6 +844,7 @@ fn layer_supplier<'db>(
     layer: &ImportLayer,
     name: Name<'db>,
 ) -> Option<Supplier<'db>> {
+    count_work!(LayerSupplier);
     if let Some(binding) = file_layer_binding(db, layer, name) {
         if binding.definitions.is_empty() {
             return None;
@@ -958,6 +969,7 @@ pub(crate) fn defining_route(
     mut route: Vec<Package>,
     definitions: &[Definition<'_>],
 ) -> Vec<Package> {
+    count_work!(DefiningRoute);
     let defines = |package: &Package| {
         definitions
             .iter()
@@ -989,6 +1001,7 @@ impl<'db> Lookup<'db> {
 /// Record the installed package `layer` resolves `name` through, plus its
 /// full re-export chain. Pending sources can change where resolution stops.
 fn consult_packages(db: &dyn Db, layer: &ImportLayer, name: Name, packages: &mut Vec<Package>) {
+    count_work!(PackageConsultation);
     let Some(package) = layer_package(db, layer, name) else {
         return;
     };

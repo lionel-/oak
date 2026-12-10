@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::lookup_counts::count_work;
 use crate::BindingKind;
 use crate::Bindings;
 use crate::Db;
@@ -197,6 +198,7 @@ impl Package {
         name: &str,
         visibility: NamespaceVisibility,
     ) -> Vec<Package> {
+        count_work!(ReexportChain);
         let mut chain = vec![self];
         if visibility == NamespaceVisibility::Internal {
             return chain;
@@ -212,6 +214,7 @@ impl Package {
             if chain.contains(&next) {
                 break;
             }
+            count_work!(ReexportHop);
             chain.push(next);
             current = next;
         }

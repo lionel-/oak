@@ -12,6 +12,9 @@ rust-version.workspace = true
 
 [features]
 fuzz = ["dep:anyhow", "dep:mutatis", "dep:rand", "dep:serde", "dep:serde_json", "oak_semantic/serde", "oak_semantic/testing"]
+# Counts of lookup work, read by tests (`LookupCounts`), and
+# `count_lookup_work()` for other crates' test builds.
+testing = []
 
 [lints]
 workspace = true
