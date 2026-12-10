@@ -59,6 +59,13 @@ enum Known<'a> {
     /// Writes of a scope or layer, `bound` when they bind the name on every
     /// path through it. A scope's writes count whether or not each resolves
     /// to a definition; a layer's count only when one does.
+    ///
+    /// The resolver can't produce a definite scope with no resolved write:
+    /// writes other than imports always resolve, and `source()` imports come
+    /// from the target's `exports()`, which [`File::resolve_export()`] also
+    /// reads. The rule still counts such writes because an unresolved write
+    /// binds the name in R, and the value reader treats it as an unknown
+    /// value.
     Writes { bound: bool },
     /// A layer where no definition resolves, with what its package says, if
     /// it binds the name to one.
@@ -711,5 +718,29 @@ impl File {
             ));
         };
         Some(CursorLookup::Use(self.use_lookup(db, scope, use_id)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Coverage;
+    use super::Known;
+    use super::StopRule;
+
+    /// Writes that bind the name on every path cover it under both rules,
+    /// whether or not any resolves to a definition, once the step is
+    /// certainly in front of the use.
+    #[test]
+    fn test_bound_writes_without_candidates_cover_the_name_when_certain() {
+        for rule in [StopRule::Coverage, StopRule::Definitions] {
+            assert_eq!(
+                Coverage::of(rule, true, Known::Writes { bound: true }),
+                Coverage::Definite
+            );
+            assert_eq!(
+                Coverage::of(rule, false, Known::Writes { bound: true }),
+                Coverage::Possible
+            );
+        }
     }
 }
