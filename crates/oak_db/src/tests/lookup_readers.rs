@@ -372,9 +372,12 @@ fn test_shiny_loader_sibling_and_sourcing_call_bind_the_name() {
         ("R/b.R", "x <- \"b\"\n"),
     ]);
     assert_eq!(readers(&db, files[1], last(&db, files[1], "x")), Readers {
-        goto: strings(&["b.R:1:1"]),
-        prefix: strings(&["b.R:1:1"]),
-        alternatives: alternatives(&[]),
+        goto: strings(&["b.R:1:1", "a.R:1:1"]),
+        prefix: strings(&[]),
+        alternatives: alternatives(&[
+            ("own", &["definitions b.R:1:1"]),
+            ("app.R", &["definitions a.R:1:1"])
+        ]),
         uncertain_eager_attach: false,
         packages: strings(&[]),
         supplying_package: None,

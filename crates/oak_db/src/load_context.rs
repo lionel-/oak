@@ -11,6 +11,7 @@ use camino::Utf8Path;
 use crate::db::notebook_by_cell;
 use crate::directory::collation_basename_key;
 use crate::file_imports::CollationView;
+use crate::lookup_counts::count_work;
 use crate::search::DEFAULT_SEARCH_PATH_PACKAGES;
 use crate::Environment;
 use crate::File;
@@ -93,11 +94,24 @@ pub(crate) fn loader(db: &dyn SourceDb, file: File) -> Option<LoaderInfo> {
     load_context(db, file, CollationView::Deferred).loader
 }
 
+/// The kind of `file`'s loader, which doesn't depend on the collation view.
+/// Reads only paths and source text, so it is safe to call while a semantic
+/// index is being built.
+///
+/// Tracked because name lookup reads it on warm queries through
+/// `File::can_be_sourced()`, and an untracked read would
+/// rebuild every loader environment, copying the package collation and
+/// sorting testthat support files, to learn the kind.
+#[salsa::tracked(returns(copy))]
+pub(crate) fn load_kind(db: &dyn SourceDb, file: File) -> LoadKind {
+    load_context(db, file, CollationView::Deferred).kind
+}
+
 /// Resolver context selected by the loader.
 ///
 /// Separate from [`SearchPathKind`] because testthat uses the package
 /// namespace with the default session search path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, salsa::SalsaValue)]
 pub(crate) enum LoadKind {
     /// Use the package's `NAMESPACE` imports and add its `Depends` to the
     /// search path.
@@ -193,6 +207,7 @@ impl SearchPathTail {
 /// precedes package loading, and package ownership precedes directory
 /// conventions.
 pub(crate) fn load_context(db: &dyn SourceDb, file: File, view: CollationView) -> LoadContext {
+    count_work!(LoadContext);
     if let Some(context) = notebook_load_context(db, file, view) {
         return context;
     }

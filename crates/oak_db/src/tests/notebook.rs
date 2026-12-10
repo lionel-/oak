@@ -13,7 +13,7 @@ use crate::FileRevision;
 use crate::Name;
 use crate::Notebook;
 
-fn open_notebook(db: &mut TestDb, sources: &[&str]) -> (Notebook, Vec<File>) {
+pub(super) fn open_notebook(db: &mut TestDb, sources: &[&str]) -> (Notebook, Vec<File>) {
     add_notebook(db, "nb", sources)
 }
 

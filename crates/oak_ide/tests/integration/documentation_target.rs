@@ -15,10 +15,12 @@ use oak_ide::callee_help;
 use oak_ide::documentation_target;
 use oak_ide::goto_definition;
 use oak_ide::namespace_documentation_target;
+use oak_ide::static_signature_help;
 use oak_ide::visible_name_documentation;
 use oak_ide::BindingOwner;
 use oak_ide::DocumentationLookup;
 use oak_ide::DocumentingPackage;
+use oak_ide::SignatureParameter;
 use oak_ide::VisibleNameDocumentation;
 use oak_package_metadata::namespace::Namespace;
 use oak_package_metadata::tests::temp_palmerpenguin;
@@ -1428,5 +1430,38 @@ fn test_workspace_definition_beside_import_from_of_the_same_name() {
     assert_eq!(
         callee_formals(&db, files[1], "f"),
         Some(vec![String::from("own")])
+    );
+}
+
+/// A Shiny app autoloads `R/a.R` and then `R/b.R`, which binds `f`
+/// conditionally, and `main.R` sources `R/a.R`. `base` is unindexed. At
+/// `f()` in `a.R`, the own path holds `b.R`'s `f` and then unindexed `base`,
+/// and the sourcing path holds unindexed `base` only.
+#[test]
+#[ignore = "open decision: whether a conditional loader sibling's `f` in front of unindexed \
+            `base` on the own path keeps its formals, which `bare_resolution()` withholds \
+            when one alternative holds both"]
+fn test_shiny_conditional_sibling_in_front_of_unindexed_base() {
+    let mut db = OakDatabase::new();
+    install_base_without_sources(&mut db);
+    let app = upsert(&mut db, "app.R", "shinyApp(ui, server)\n");
+    let a = upsert(&mut db, "R/a.R", "g <- function() f()\n");
+    let b = upsert(&mut db, "R/b.R", "if (flag) f <- function(x) NULL\n");
+    let main = upsert(&mut db, "main.R", "source(\"R/a.R\")\n");
+    place_in_workspace_scripts(&mut db, vec![app, a, b, main]);
+
+    let callee = last_unqualified_offset(&db, a, "f(");
+    let report = a.suppliers_at(&db, callee).unwrap();
+    assert_eq!(report.supplying_package(&db), None);
+    assert!(report.has_evidence());
+    assert_eq!(target(&db, a, "f"), None);
+    assert_eq!(callee_formals(&db, a, "f"), Some(vec!["x".to_owned()]));
+    let help = static_signature_help(&db, a, callee + TextSize::from(2)).unwrap();
+    assert_eq!(
+        help.parameters,
+        Some(vec![SignatureParameter {
+            name: String::from("x"),
+            label: String::from("x"),
+        }])
     );
 }

@@ -64,6 +64,7 @@ mod counting {
         ReexportChain,
         ReexportHop,
         DefiningRoute,
+        LoadContext,
     }
 
     /// Work counted on this thread since the last [`reset_lookup_counts()`].
@@ -125,6 +126,10 @@ mod counting {
         /// Calls to `defining_route()`, which trims a re-export chain to the
         /// package holding a resolved definition.
         pub defining_routes: usize,
+        /// Calls to `load_context()`, which rebuilds a file's loader
+        /// environments, from any caller. Tracked queries that call it, such
+        /// as `File::cross_file_layers()`, add to it only when they execute.
+        pub load_contexts: usize,
     }
 
     thread_local! {
@@ -146,6 +151,7 @@ mod counting {
                 Work::ReexportChain => &mut current.reexport_chains,
                 Work::ReexportHop => &mut current.reexport_hops,
                 Work::DefiningRoute => &mut current.defining_routes,
+                Work::LoadContext => &mut current.load_contexts,
             };
             *field += amount;
             counts.set(current);

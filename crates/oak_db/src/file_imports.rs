@@ -15,6 +15,7 @@ use rustc_hash::FxHashSet;
 
 use crate::directory::files_in_directory;
 use crate::load_context::load_context;
+use crate::load_context::load_kind;
 use crate::load_context::search_path_kind;
 use crate::load_context::EnvironmentChain;
 use crate::load_context::LoadContext;
@@ -1180,7 +1181,7 @@ impl File {
     /// itself inherits. That recursion is what makes inheritance transitive
     /// across a `main.R -> setup.R -> helpers.R` chain.
     ///
-    /// Empty for a file with an explicit load order.
+    /// Empty for a file that can't be sourced ([`File::can_be_sourced()`]).
     ///
     /// Defensive fallback. A `sourced_by()` edge is created only after the
     /// resolver reads `exports(target)`, so a `source()` cycle re-enters
@@ -1190,7 +1191,7 @@ impl File {
     #[salsa::tracked(returns(ref), cycle_result =
     inherited_layers_cycle_result)]
     pub(crate) fn inherited_layers(self, db: &dyn Db, view: CollationView) -> Vec<InheritedLayers> {
-        if load_context(db, self, view).kind.fixes_load_order() {
+        if !self.can_be_sourced(db) {
             return Vec::new();
         }
 
@@ -1198,6 +1199,26 @@ impl File {
             .iter()
             .map(|&sourcing_file| build_inherited_layers(db, self, sourcing_file, view))
             .collect()
+    }
+
+    /// The files that give this file a sourcing context, one per entry
+    /// [`File::inherited_layers()`] would have in either view, read without
+    /// building any entry's calls, views or tails.
+    pub(crate) fn sourcing_context_files(self, db: &dyn Db) -> &[File] {
+        if !self.can_be_sourced(db) {
+            return &[];
+        }
+        self.sourced_by(db)
+    }
+
+    /// Whether a `source()` call can give this file a sourcing context, in
+    /// either view. A loader that fixes the load order excludes one. A
+    /// virtual file, such as a notebook cell, is never a `source()` target,
+    /// since targets are file paths, so its sourcing files aren't read: a
+    /// cold [`File::sourced_by()`] reads the `source()` targets of every
+    /// workspace file.
+    fn can_be_sourced(self, db: &dyn Db) -> bool {
+        self.path(db).is_file() && !load_kind(db, self).fixes_load_order()
     }
 
     /// The file's own context and each sourcing context, both as seen by a

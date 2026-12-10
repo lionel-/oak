@@ -103,8 +103,9 @@ impl<'db> UseLookup<'db> {
     /// scope definitely binds the name or no file-scope snapshot exists.
     /// The bindings can be empty or may be unbound on some paths.
     ///
-    /// A definite binding here excludes sourcing contexts, even if a later
-    /// sibling stops [`Self::environment()`] before this file is reached.
+    /// A definite binding here ends every sourcing path at this file's own
+    /// top level, even if a later sibling stops [`Self::environment()`]
+    /// before this file is reached.
     pub(crate) fn top_level(&self) -> Option<&'db Bindings> {
         self.index
             .reaching_bindings(self.scope, self.use_id)
@@ -148,6 +149,12 @@ impl<'db> UseLookup<'db> {
         let offset = self.index.uses(self.scope)[self.use_id].range().start();
         self.file
             .lookup_alternatives_in_scope(self.db, self.scope, offset, own_fallback, sourcing)
+    }
+
+    /// The files that give the use a sourcing context, without building any
+    /// context's calls, views or tails.
+    pub(crate) fn sourcing_context_files(&self) -> &'db [File] {
+        self.file.sourcing_context_files(self.db)
     }
 
     fn collation_view(&self) -> CollationView {

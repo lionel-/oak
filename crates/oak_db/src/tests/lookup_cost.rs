@@ -16,6 +16,7 @@ use crate::tests::lookup_readers::Library;
 use crate::tests::lookup_readers::P;
 use crate::tests::lookup_readers::Q;
 use crate::tests::lookup_readers::STATS;
+use crate::tests::notebook::open_notebook;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
 use crate::DbInputs;
@@ -81,7 +82,13 @@ fn costs(db: &TestDb, file: File, reader: Reader, offsets: &[TextSize]) -> Vec<C
                     file.suppliers_at(db, offset).unwrap();
                 },
             }
-            let work = lookup_counts();
+            // `load_contexts` counts the loader environments that tracked
+            // queries rebuild cold, which these expectations don't pin.
+            // `test_warm_package_read_shadowed_by_a_later_sibling()` reads it.
+            let work = LookupCounts {
+                load_contexts: 0,
+                ..lookup_counts()
+            };
             let after = Executions::read(db);
             Cost {
                 work,
@@ -306,6 +313,35 @@ fn test_repeated_end_of_file_sibling_reads() {
             warm()
         ])
     );
+}
+
+/// `a.R` binds `x` at its top level and reads it from a function body, which
+/// sees the end of the collation, where the later sibling `b.R` shadows it.
+fn shadowed_own_fixture(db: &mut TestDb) -> (File, Vec<TextSize>) {
+    install(db);
+    let files = workspace_package(db, &[
+        ("a.R", "x <- 1\nf <- function() x\n"),
+        ("b.R", "x <- 2\n"),
+        ("c.R", "y <- 1\n"),
+    ]);
+    let read = *offsets(db, files[0], "x\n").last().unwrap();
+    (files[0], vec![read, read])
+}
+
+#[test]
+fn test_warm_package_read_shadowed_by_a_later_sibling() {
+    // The own path ends at `b.R` before `a.R`'s top level, so the walk asks
+    // whether a sourcing path applies. The package fixes the load order, and
+    // a warm query learns that without rebuilding `a.R`'s loader
+    // environments.
+    for reader in [Reader::Goto, Reader::Report, Reader::Navigation] {
+        let mut db = TestDb::new();
+        let (file, reads) = shadowed_own_fixture(&mut db);
+        // `costs()` resets the counts before each query, so they hold the
+        // warm query's work afterwards.
+        costs(&db, file, reader, &reads);
+        assert_eq!(lookup_counts().load_contexts, 0);
+    }
 }
 
 /// `main.R` attaches `relay`, then reads `f`, which `relay` re-exports from
@@ -686,4 +722,131 @@ fn test_navigation_through_top_level_replacements() {
     assert_eq!(navigation_costs(top_level_replacement_fixture), vec![
         cold, warm
     ]);
+}
+
+/// A Shiny app whose `app.R` sources `R/a.R`, which the app also autoloads
+/// before `R/b.R`. A function body in `a.R` reads `x` twice. `b.R` binds `x`,
+/// and `a.R` binds it with `a_x`.
+fn shiny_fixture(db: &mut TestDb, a_x: &str) -> (File, Vec<TextSize>) {
+    let files = workspace_scripts(db, &[
+        ("app.R", "source(\"R/a.R\")\nf()\nshinyApp(ui, server)\n"),
+        ("R/a.R", &format!("{a_x}\nf <- function() x\n")),
+        ("R/b.R", "x <- \"b\"\n"),
+    ]);
+    let read = *offsets(db, files[1], "x\n").last().unwrap();
+    (files[1], vec![read, read])
+}
+
+fn shiny_definite_fixture(db: &mut TestDb) -> (File, Vec<TextSize>) {
+    shiny_fixture(db, "x <- 1L")
+}
+
+fn shiny_possible_fixture(db: &mut TestDb) -> (File, Vec<TextSize>) {
+    shiny_fixture(db, "if (c) x <- 1L")
+}
+
+#[test]
+fn test_shiny_sourcing_path_that_ends_at_the_own_top_level() {
+    // The loader path ends at `b.R` before `a.R`'s top level, so the
+    // sourcing path's start at that top level is one more step. The
+    // sourcing files come from `File::sourced_by()`, which cold indexes
+    // `app.R` (its `cross_file_layers()` and tail). The path ends at the top
+    // level, so no chain is built.
+    let cold = Cost {
+        work: LookupCounts {
+            step_evaluations: 3,
+            tail_expansions: 1,
+            file_layer_bindings: 1,
+            ..LookupCounts::default()
+        },
+        cross_file_layers: 2,
+        resolve_export: 1,
+        ..Cost::default()
+    };
+    let warm = Cost {
+        work: LookupCounts {
+            step_evaluations: 3,
+            file_layer_bindings: 1,
+            ..LookupCounts::default()
+        },
+        ..Cost::default()
+    };
+    let expected = vec![cold, warm];
+    let (goto, report) = reader_costs(shiny_definite_fixture);
+    assert_eq!(goto, expected);
+    assert_eq!(report, expected);
+    assert_eq!(navigation_costs(shiny_definite_fixture), expected);
+}
+
+#[test]
+fn test_shiny_sourcing_path_past_a_possible_own_top_level() {
+    // As above, but `a.R` binds `x` conditionally, so the sourcing path
+    // continues into `app.R`'s chain after the extra step.
+    let cold = Cost {
+        work: LookupCounts {
+            step_evaluations: 5,
+            alternative_builds: 1,
+            alternative_chains: 1,
+            tail_expansions: 2,
+            file_layer_bindings: 3,
+            ..LookupCounts::default()
+        },
+        cross_file_layers: 3,
+        inherited_layers: 2,
+        resolve_export: 2,
+        ..Cost::default()
+    };
+    let warm = Cost {
+        work: LookupCounts {
+            step_evaluations: 5,
+            alternative_builds: 1,
+            alternative_chains: 1,
+            tail_expansions: 1,
+            file_layer_bindings: 3,
+            ..LookupCounts::default()
+        },
+        ..Cost::default()
+    };
+    let expected = vec![cold, warm];
+    let (goto, report) = reader_costs(shiny_possible_fixture);
+    assert_eq!(goto, expected);
+    assert_eq!(report, expected);
+    assert_eq!(navigation_costs(shiny_possible_fixture), expected);
+}
+
+#[test]
+fn test_notebook_read_that_a_later_cell_ends() {
+    // The first cell reads `x` in a function body, which sees the later
+    // cell's write: one step for the body and one for the later cell. A cell
+    // can't be a `source()` target, so the walk doesn't read the workspace's
+    // sourcing files, which would index the unrelated `other.R` cold.
+    let cold = || Cost {
+        work: LookupCounts {
+            step_evaluations: 2,
+            file_layer_bindings: 1,
+            ..LookupCounts::default()
+        },
+        cross_file_layers: 1,
+        resolve_export: 1,
+        ..Cost::default()
+    };
+    let warm = || Cost {
+        work: LookupCounts {
+            step_evaluations: 2,
+            file_layer_bindings: 1,
+            ..LookupCounts::default()
+        },
+        ..Cost::default()
+    };
+    for reader in [Reader::Goto, Reader::Report, Reader::Navigation] {
+        let mut db = TestDb::new();
+        let other = workspace_scripts(&mut db, &[("other.R", "y <- 1\n")])[0];
+        let (_, cells) = open_notebook(&mut db, &["x <- 1\nf <- function() x\n", "x <- 2\n"]);
+        let read = *offsets(&db, cells[0], "x\n").last().unwrap();
+        assert_eq!(costs(&db, cells[0], reader, &[read, read]), vec![
+            cold(),
+            warm()
+        ]);
+        assert_eq!(db.executions_for("semantic_index", other), 0);
+    }
 }

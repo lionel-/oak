@@ -32,15 +32,30 @@ use crate::Package;
 /// What can supply a bare name at a position, from [`File::suppliers_at()`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupplierReport<'db> {
-    /// Definitions searched before every alternative, in lookup order.
-    /// Function-local bindings and parameters come first. File-scope
-    /// definitions follow the loader environments' lookup order, with this
-    /// file at its load position.
+    /// Definitions every alternative searches first, in lookup order.
+    /// Function-local bindings and parameters come first, then this file's
+    /// own top level when it comes first in the loader environments. The
+    /// rest of the loader environments follows, in their lookup order with
+    /// this file at its load position, when no sourcing alternative is
+    /// walked: no file sources this one, or this file's own top level,
+    /// reached after a loader sibling, binds the name on every path.
     pub prefix: Vec<Definition<'db>>,
-    /// The file's own fallback context, unless the loader environments
-    /// definitely bind the name, then the inherited sourcing alternatives unless
-    /// the file itself definitely binds the name. The contexts match those
-    /// walked by [`File::resolve_at()`].
+    /// The file's own context, then one alternative per sourcing context.
+    /// The contexts match those walked by [`File::resolve_at()`].
+    ///
+    /// When a sourcing alternative is walked, the loader environments'
+    /// steps outside the prefix start the own context, and this file's own
+    /// top level, unless the prefix holds it, starts each sourcing context.
+    /// The loader environments' other files aren't steps of a sourcing
+    /// context, though the same file can be one of its layers in another
+    /// role, as a file the sourcing file sources.
+    ///
+    /// The own context is present unless the prefix definitely binds the
+    /// name, or the loader environments do and no sourcing alternative is
+    /// walked. Sourcing contexts are present when this file's own top level
+    /// doesn't bind the name on every path. When it does but a loader
+    /// sibling ended the own context before it, each sourcing file gives one
+    /// alternative holding only that top level.
     pub alternatives: Vec<SupplierAlternative<'db>>,
     /// A local eager attach could change this lookup. This includes missing
     /// package metadata; it is not proof of a competing supplier.
@@ -271,10 +286,14 @@ impl<'db> File {
     /// a definitely-bound layer ends lookup in that context. Unlike
     /// [`File::resolve_at()`], a layer without definitions never ends lookup,
     /// even when its package exports the name explicitly
-    /// ([`StopRule::Definitions`]). Files that source this one supply
-    /// alternative contexts, whose results are unioned: two files sourcing the
-    /// same target do not mask each other, and contexts converging on one
-    /// binding (a shared sourced file, a search-path package) dedupe.
+    /// ([`StopRule::Definitions`]). Also unlike [`File::resolve_at()`], a
+    /// loader sibling that definitely binds the name before this file's load
+    /// position hides this file's own exports on the sourcing alternatives
+    /// too (`SourcingStart::OwnPathOnly` in the lookup walk). Files that
+    /// source this one supply alternative contexts, whose results are
+    /// unioned: two files sourcing the same target do not mask each other,
+    /// and contexts converging on one binding (a shared sourced file, a
+    /// search-path package) dedupe.
     ///
     /// Each returned `Definition` is keyed by `(file, scope, name)`, so
     /// downstream queries that only depend on identity stay cached across
@@ -614,7 +633,7 @@ impl<'db> Lookup<'db> {
 /// The supplier report's projection of a use's [`LookupWalk`]. The steps
 /// shared by every path give the prefix's definitions, as goto collects them.
 /// Each path gives one alternative, which stays empty when no step on it has
-/// evidence. A walk that ends in the prefix gives no alternative.
+/// evidence. A walk that ends in the shared steps gives no alternative.
 struct SupplierProjection<'db> {
     db: &'db dyn Db,
     name: Name<'db>,

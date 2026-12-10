@@ -65,9 +65,11 @@ fn test_case_folded_collation_tie_locates_self_exactly() {
 
 #[test]
 fn test_deferred_successor_hit_still_unions_inherited_contexts() {
-    // Both `b.R` and `main.R` contribute because `a.R` binds `x` only
-    // conditionally. `b.R` wins in the Shiny environment, while `main.R`'s
-    // assignment after `source()` wins in the alternative sourcing environment.
+    // `b.R` wins in the Shiny environment. The sourcing path starts at
+    // `a.R`'s own top level, whose conditional `x` contributes, then
+    // `main.R`'s assignment after `source()` wins there. The end-of-file
+    // `resolve()` doesn't start the sourcing path at `a.R`'s top level when
+    // `b.R` ends the Shiny environment first, so it lacks `a.R`'s `x`.
     let mut db = TestDb::new();
     let (_, files) = script_workspace(&mut db, &[
         ("ws/app.R", "shinyApp(ui, server)\n"),
@@ -81,10 +83,11 @@ fn test_deferred_successor_hit_still_unions_inherited_contexts() {
 
     let defs = a.resolve_at(&db, last_offset(&db, a, "x"));
 
-    assert_eq!(defs.len(), 2);
+    assert_eq!(defs.len(), 3);
     assert_eq!(defs[0].file(&db), b);
-    assert_eq!(defs[1].file(&db), main);
-    assert_eq!(a.resolve(&db, Name::new(&db, "x")), defs);
+    assert_eq!(defs[1].file(&db), a);
+    assert_eq!(defs[2].file(&db), main);
+    assert_eq!(a.resolve(&db, Name::new(&db, "x")), vec![defs[0], defs[2]]);
 }
 
 #[test]
@@ -109,6 +112,8 @@ fn test_conditional_successors_keep_parent_and_inherited_candidates() {
 fn test_deferred_successor_and_inherited_converge_and_dedupe() {
     // The successor and the inherited context both reach `shared.R`'s `x`
     // through different forwards. The converging definition is reported once.
+    // The sourcing path also starts at `a.R`'s own top level, whose
+    // conditional `x` follows.
     let mut db = TestDb::new();
     let (_, files) = script_workspace(&mut db, &[
         ("ws/app.R", "shinyApp(ui, server)\n"),
@@ -122,8 +127,9 @@ fn test_deferred_successor_and_inherited_converge_and_dedupe() {
 
     let defs = a.resolve_at(&db, last_offset(&db, a, "x"));
 
-    assert_eq!(defs.len(), 1);
+    assert_eq!(defs.len(), 2);
     assert_eq!(defs[0].file(&db), shared);
+    assert_eq!(defs[1].file(&db), a);
 }
 
 #[test]
@@ -643,9 +649,11 @@ fn test_forward_source_into_collation_predecessor_does_not_cycle() {
 }
 
 /// An autoloaded `R/` file that `app.R` also sources. A lazy use sees the
-/// sibling `R/b.R` in the loader environment and, since `R/a.R` doesn't bind
-/// the name itself, also the sourcing context, where `app.R` binds it before
-/// the `source()` call.
+/// sibling `R/b.R` on its own path, through the loader environment, and,
+/// since `R/a.R` doesn't bind the name itself, also the sourcing context,
+/// where `app.R` binds it before the `source()` call. The sibling isn't on
+/// the sourcing path, so the report lists it in the own alternative rather
+/// than the shared prefix.
 #[test]
 fn test_sourced_shiny_r_file_sees_sibling_and_sourcing_file() {
     let mut db = TestDb::new();
@@ -666,17 +674,29 @@ fn test_sourced_shiny_r_file_sees_sibling_and_sourcing_file() {
     let offset = last_offset(&db, file, "x");
     assert_eq!(file.resolve_at(&db, offset), vec![sibling_x[0], app_x[0]]);
     assert_eq!(file.suppliers_at(&db, offset).unwrap(), SupplierReport {
-        prefix: sibling_x,
-        alternatives: vec![SupplierAlternative {
-            sourcing_file: Some(app),
-            suppliers: vec![Supplier {
-                evidence: SupplierEvidence::Definitions {
-                    definitions: app_x,
-                    route: Vec::new(),
-                },
-                definite: true,
-            }],
-        }],
+        prefix: Vec::new(),
+        alternatives: vec![
+            SupplierAlternative {
+                sourcing_file: None,
+                suppliers: vec![Supplier {
+                    evidence: SupplierEvidence::Definitions {
+                        definitions: sibling_x,
+                        route: Vec::new(),
+                    },
+                    definite: true,
+                }],
+            },
+            SupplierAlternative {
+                sourcing_file: Some(app),
+                suppliers: vec![Supplier {
+                    evidence: SupplierEvidence::Definitions {
+                        definitions: app_x,
+                        route: Vec::new(),
+                    },
+                    definite: true,
+                }],
+            },
+        ],
         uncertain_eager_attach: false,
         packages: Vec::new(),
     });
