@@ -319,8 +319,9 @@ impl<'db> File {
     ///
     /// Returns every binding that could reach the use, so a name defined on
     /// both arms of an `if`/`else` yields two. A cursor on a binding's own name
-    /// resolves to that binding. Empty means nothing reachable binds the name
-    /// here.
+    /// resolves to that binding. Empty means no binding with a definition
+    /// reaches the use: nothing binds the name, or the binding R finds has no
+    /// definition, like a package export whose sources aren't available.
     ///
     /// Definitions come in lookup order, inner scopes and earlier layers
     /// first. Within one scope they come as the use-def map holds them, in
@@ -646,9 +647,11 @@ fn resolve_environments<'db>(
 }
 
 /// Resolve `name` against a single import layer, returning every definition it
-/// reaches there (empty means the layer doesn't bind it, so the caller falls
-/// through to the next layer). Shared by [`File::resolve`] and
-/// [`File::resolve_at`].
+/// reaches there. Shared by [`File::resolve`] and [`File::resolve_at`], which
+/// each decide whether lookup continues past the layer. An empty result means
+/// the layer has no definition, not that it doesn't bind the name: an
+/// explicit export without sources or an `importFrom()` of a package that
+/// isn't installed binds it, and goto stops there.
 ///
 /// `File` siblings are chased through their exports only, not their full
 /// `resolve`: recursing would walk the sibling's own imports, which include
@@ -717,9 +720,38 @@ fn resolve_import_layers<'db>(
 ) -> bool {
     layers
         .iter()
-        .any(|layer| resolve_visible_layer(db, layer, true, name, lookup))
+        .any(|layer| resolve_lazy_layer(db, layer, name, lookup))
 }
 
+/// Resolve `name` in one layer for the tracked [`File::resolve()`]. Returns
+/// whether lookup stops there. Unlike goto's [`resolve_visible_layer()`], a
+/// layer that resolves no definition never stops lookup, even when its
+/// package exports the name explicitly.
+fn resolve_lazy_layer<'db>(
+    db: &'db dyn Db,
+    layer: &ImportLayer,
+    name: Name<'db>,
+    lookup: &mut Lookup<'db>,
+) -> bool {
+    count_work!(VisibleLayerResolution);
+    let (definitions, definite) = layer_definitions(db, layer, name);
+    if definitions.is_empty() {
+        return false;
+    }
+    lookup.extend(definitions);
+    definite
+}
+
+/// Resolve `name` in one layer for goto. Returns whether the layer covers the
+/// name definitely, so lookup stops there: the layer is `certain` to be in
+/// front of the use, and the report's evidence for it would stop the walk
+/// ([`Supplier::stops()`]).
+///
+/// A package layer can cover the name without a definition: an explicit or
+/// listed export whose sources aren't available, or an `importFrom()` of a
+/// package that isn't installed. R finds the binding there, so goto offers
+/// no deeper definition. Goto decides this from the export metadata
+/// ([`undefined_layer_covers()`]) and builds no routes.
 fn resolve_visible_layer<'db>(
     db: &'db dyn Db,
     layer: &ImportLayer,
@@ -728,15 +760,26 @@ fn resolve_visible_layer<'db>(
     lookup: &mut Lookup<'db>,
 ) -> bool {
     count_work!(VisibleLayerResolution);
-    let (definitions, stops) = match file_layer_binding(db, layer, name) {
-        Some(binding) => (binding.definitions, certain && binding.definite),
-        None => (resolve_import_layer(db, layer, name), certain),
-    };
+    let (definitions, definite) = layer_definitions(db, layer, name);
     if definitions.is_empty() {
-        return false;
+        return certain && undefined_layer_covers(db, layer, name);
     }
     lookup.extend(definitions);
-    stops
+    certain && definite
+}
+
+/// `name`'s definitions in `layer`, and whether they bind it on every path
+/// through the layer, regardless of the layer's certainty. Package
+/// definitions always do.
+fn layer_definitions<'db>(
+    db: &'db dyn Db,
+    layer: &ImportLayer,
+    name: Name<'db>,
+) -> (Vec<Definition<'db>>, bool) {
+    match file_layer_binding(db, layer, name) {
+        Some(binding) => (binding.definitions, binding.definite),
+        None => (resolve_import_layer(db, layer, name), true),
+    }
 }
 
 /// What a file layer binds a name to, from [`file_layer_binding()`].
@@ -869,8 +912,8 @@ fn layer_supplier<'db>(
     match layer {
         // Answered by `file_layer_binding()`.
         ImportLayer::File(_) | ImportLayer::SourcingFile(_) => None,
-        ImportLayer::Import(package) => package_supplier(db, *package, name, false),
-        ImportLayer::Package(package) => package_supplier(db, *package, name, true),
+        ImportLayer::Import(package) => package_supplier(db, *package, name, ExportAccess::Import),
+        ImportLayer::Package(package) => package_supplier(db, *package, name, ExportAccess::Attach),
         ImportLayer::From(importer) => {
             let source = importer.imported_from(db).get(name.text(db).as_str())?;
             let Some(package) = importer.dependency(db, source) else {
@@ -881,22 +924,117 @@ fn layer_supplier<'db>(
                     definite: true,
                 });
             };
-            let supplier = package_supplier(db, package, name, false)?;
-            match supplier.evidence {
-                // R refuses to install the importer unless `package` exports
-                // the name, so the import binds it even though `package`'s
-                // metadata alone can't confirm the export.
-                SupplierEvidence::PatternExport { .. } | SupplierEvidence::Unindexed { .. } => {
-                    Some(Supplier {
-                        evidence: SupplierEvidence::Exported {
-                            route: vec![package],
-                        },
-                        definite: true,
-                    })
-                },
-                _ => Some(supplier),
+            package_supplier(db, package, name, ExportAccess::ImportFrom)
+        },
+    }
+}
+
+/// Whether a layer that resolves no definition of `name` still covers it
+/// definitely, as [`layer_supplier()`]'s evidence would, but from the export
+/// metadata alone ([`ExportClaim::covers()`]), without routes. False for
+/// file layers.
+fn undefined_layer_covers(db: &dyn Db, layer: &ImportLayer, name: Name) -> bool {
+    let text = name.text(db).as_str();
+    let covers = |package: Package, access: ExportAccess| {
+        export_claim(db, package, text, access).is_some_and(ExportClaim::covers)
+    };
+    match layer {
+        ImportLayer::File(_) | ImportLayer::SourcingFile(_) => false,
+        ImportLayer::Import(package) => covers(*package, ExportAccess::Import),
+        ImportLayer::Package(package) => covers(*package, ExportAccess::Attach),
+        ImportLayer::From(importer) => {
+            let Some(source) = importer.imported_from(db).get(text) else {
+                return false;
+            };
+            match importer.dependency(db, source) {
+                Some(package) => covers(package, ExportAccess::ImportFrom),
+                // Reported as `SupplierEvidence::UnknownPackage`, which covers
+                // the name.
+                None => true,
             }
         },
+    }
+}
+
+/// How a package layer reaches the package whose exports it searches.
+#[derive(Clone, Copy)]
+enum ExportAccess {
+    /// A bulk `import()`, which doesn't bring in lazy data.
+    Import,
+    /// An attach, which also finds lazy datasets.
+    Attach,
+    /// An `importFrom()` of the name. R refuses to install the importer
+    /// unless the package exports the name, so the import binds it even when
+    /// the package's metadata alone can't confirm the export.
+    ImportFrom,
+}
+
+/// What a package's export metadata says about a name when no definition
+/// resolves, from [`export_claim()`].
+#[derive(Clone, Copy)]
+enum ExportClaim {
+    /// [`ExportStatus::Explicit`], which can re-export an import.
+    Explicit,
+    /// [`ExportStatus::Listed`].
+    Listed,
+    /// An `importFrom()` of a pattern export or of unindexed `base`.
+    Imported,
+    Pattern,
+    Unindexed,
+    Conditional,
+    LazyData,
+}
+
+impl ExportClaim {
+    /// Whether the claim covers the name definitely when its layer is
+    /// certainly in front of the use. This agrees with [`Supplier::stops()`]
+    /// on the evidence [`package_supplier()`] builds from the claim: an
+    /// explicit export becomes [`SupplierEvidence::Exported`] or, when its
+    /// route ends at a package that isn't installed,
+    /// [`SupplierEvidence::UnknownPackage`], which both cover the name.
+    fn covers(self) -> bool {
+        matches!(
+            self,
+            ExportClaim::Explicit | ExportClaim::Listed | ExportClaim::Imported
+        )
+    }
+}
+
+/// Classify `package`'s export metadata for `name`, read through `access`.
+/// `None` when the metadata gives no evidence about `name`.
+fn export_claim(
+    db: &dyn Db,
+    package: Package,
+    name: &str,
+    access: ExportAccess,
+) -> Option<ExportClaim> {
+    let exports_known = package.exports_known(db);
+    let is_lazy_data = || {
+        matches!(access, ExportAccess::Attach) &&
+            package
+                .lazy_data(db)
+                .binary_search_by(|lazy| lazy.as_str().cmp(name))
+                .is_ok()
+    };
+    // When the export list is known, it settles both presence and absence.
+    let is_possible_export = || {
+        package.export_names(db).is_none() &&
+            package.namespace(db).possible_exports.contains_str(name)
+    };
+    let claim = match package.export_status(db, name) {
+        ExportStatus::Explicit => ExportClaim::Explicit,
+        ExportStatus::Listed => ExportClaim::Listed,
+        ExportStatus::Pattern if !exports_known => ExportClaim::Pattern,
+        ExportStatus::Unrestricted if !exports_known => ExportClaim::Unindexed,
+        _ if is_possible_export() => ExportClaim::Conditional,
+        _ if is_lazy_data() => ExportClaim::LazyData,
+        _ => return None,
+    };
+    match (access, claim) {
+        (ExportAccess::ImportFrom, ExportClaim::Pattern | ExportClaim::Unindexed) => {
+            Some(ExportClaim::Imported)
+        },
+        _ => Some(claim),
     }
 }
 
@@ -907,7 +1045,7 @@ fn package_supplier<'db>(
     db: &'db dyn Db,
     package: Package,
     name: Name<'db>,
-    admits_lazy_data: bool,
+    access: ExportAccess,
 ) -> Option<Supplier<'db>> {
     let text = name.text(db).as_str();
     let route = package.reexport_chain(db, text, NamespaceVisibility::Exported);
@@ -921,30 +1059,19 @@ fn package_supplier<'db>(
         });
     }
 
-    let exports_known = package.exports_known(db);
-    let is_lazy_data = || {
-        admits_lazy_data &&
-            package
-                .lazy_data(db)
-                .binary_search_by(|lazy| lazy.as_str().cmp(text))
-                .is_ok()
-    };
-    // When the export list is known, it settles both presence and absence.
-    let is_possible_export = || {
-        package.export_names(db).is_none() &&
-            package.namespace(db).possible_exports.contains_str(text)
-    };
-    let evidence = match package.export_status(db, text) {
-        ExportStatus::Explicit => match unknown_import_source(db, &route, text) {
+    let evidence = match export_claim(db, package, text, access)? {
+        ExportClaim::Explicit => match unknown_import_source(db, &route, text) {
             Some(name) => SupplierEvidence::UnknownPackage { name },
             None => SupplierEvidence::Exported { route },
         },
-        ExportStatus::Listed => SupplierEvidence::Exported { route },
-        ExportStatus::Pattern if !exports_known => SupplierEvidence::PatternExport { package },
-        ExportStatus::Unrestricted if !exports_known => SupplierEvidence::Unindexed { package },
-        _ if is_possible_export() => SupplierEvidence::ConditionalExport { package },
-        _ if is_lazy_data() => SupplierEvidence::LazyData { package },
-        _ => return None,
+        ExportClaim::Listed => SupplierEvidence::Exported { route },
+        ExportClaim::Imported => SupplierEvidence::Exported {
+            route: vec![package],
+        },
+        ExportClaim::Pattern => SupplierEvidence::PatternExport { package },
+        ExportClaim::Unindexed => SupplierEvidence::Unindexed { package },
+        ExportClaim::Conditional => SupplierEvidence::ConditionalExport { package },
+        ExportClaim::LazyData => SupplierEvidence::LazyData { package },
     };
     let definite = !matches!(
         evidence,

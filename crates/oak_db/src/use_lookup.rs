@@ -23,12 +23,14 @@ use crate::Name;
 ///    per context the file runs in, the file's own fallback and then each
 ///    sourcing context. The consumer unions results across these chains.
 ///
-/// Within alternatives, goto stops on definitions from a certain layer,
-/// except that an [`ImportLayer::File`](crate::ImportLayer::File) or
-/// [`ImportLayer::SourcingFile`](crate::ImportLayer::SourcingFile) layer must
-/// also definitely bind the name. The supplier report requires definite
-/// evidence, which can include exports without definitions, and continues
-/// past lazy data.
+/// Within alternatives, goto and the supplier report stop at the same layer:
+/// the first that is certainly in front of the use and covers the name
+/// definitely. An [`ImportLayer::File`](crate::ImportLayer::File) or
+/// [`ImportLayer::SourcingFile`](crate::ImportLayer::SourcingFile) layer
+/// covers it when it binds the name on every path. A package layer covers it
+/// with definitions, an explicit or listed export, or an `importFrom()` of a
+/// package that isn't installed. Pattern and conditional exports, an
+/// unindexed `base`, a possible attach and lazy data never stop lookup.
 pub(crate) struct UseLookup<'db> {
     db: &'db dyn Db,
     file: File,

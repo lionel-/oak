@@ -160,8 +160,8 @@ const FILTER_SOURCE: &str = "filter <- function(x) x\n";
 
 #[test]
 fn test_attached_export_without_sources_stops_the_walk() {
-    // Although definition lookup reaches `stats::filter()`, dplyr's explicit
-    // export takes precedence in the supplier report.
+    // dplyr's explicit export hides `stats::filter()` although it has no
+    // definition.
     let mut db = TestDb::new();
     let packages = install_library(&mut db, &[
         ("dplyr", "export(filter)\n", None),
@@ -311,6 +311,8 @@ fn test_import_from_unknown_package_is_an_unknown_supplier() {
     assert_eq!(own_alternative(&db, &report), vec!["unknown missing"]);
     // The import names the supplier although `missing` is not installed.
     assert_eq!(report.supplying_package(&db), Some("missing"));
+    // The import binds `f`, so goto stops there instead of reaching `base`.
+    assert_eq!(files[0].resolve_at(&db, offset), Vec::new());
 }
 
 #[test]

@@ -340,22 +340,22 @@ fn test_routed_package_hit_and_miss() {
                 },
                 Cost {
                     work: LookupCounts {
-                        step_evaluations: 3,
+                        step_evaluations: 2,
                         alternative_builds: 1,
                         alternative_chains: 1,
                         tail_expansions: 1,
-                        visible_layer_resolutions: 2,
+                        visible_layer_resolutions: 1,
                         ..LookupCounts::default()
                     },
                     ..Cost::default()
                 },
                 Cost {
                     work: LookupCounts {
-                        step_evaluations: 3,
+                        step_evaluations: 2,
                         alternative_builds: 1,
                         alternative_chains: 1,
                         tail_expansions: 1,
-                        visible_layer_resolutions: 2,
+                        visible_layer_resolutions: 1,
                         ..LookupCounts::default()
                     },
                     ..Cost::default()

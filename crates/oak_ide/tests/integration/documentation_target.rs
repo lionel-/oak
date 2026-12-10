@@ -694,15 +694,16 @@ fn callee_formals(db: &OakDatabase, file: File, callee: &str) -> Option<Vec<Stri
 
 #[test]
 fn test_attached_package_without_sources_supplies_masked_name() {
-    // `stats` has sources and `dplyr` doesn't, so resolution reaches
-    // `stats::filter()`, but R calls `dplyr::filter()`.
+    // `stats` has sources and `dplyr` doesn't. R calls `dplyr::filter()`, so
+    // goto stops at `dplyr`'s export without a definition rather than reach
+    // `stats::filter()`.
     let (db, file) = masking_fixture(false);
     let stats = package(&db, "stats");
     let dplyr = package(&db, "dplyr");
     let installed_dplyr = Some(vec![DocumentingPackage::Installed(dplyr)]);
 
     let lookup_filter = lookup(&db, file, "filter");
-    assert_eq!(definition_count(&db, file, "filter"), 1);
+    assert_eq!(definition_count(&db, file, "filter"), 0);
     assert_eq!(
         lookup_filter
             .page_target()
@@ -997,7 +998,7 @@ fn test_pattern_package_without_sources_declines() {
 #[test]
 fn test_broad_pattern_package_with_known_names() {
     // Known names tell whether `pattern` exports `filter`, so its broad
-    // pattern no longer leaves the binding unknown.
+    // pattern doesn't leave the binding unknown.
     let mut db = OakDatabase::new();
     install_library_package(
         &mut db,

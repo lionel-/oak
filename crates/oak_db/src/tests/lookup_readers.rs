@@ -19,6 +19,7 @@ use crate::DbInputs;
 use crate::Definition;
 use crate::File;
 use crate::FileRevision;
+use crate::Name;
 use crate::Package;
 use crate::PackageFiles;
 use crate::Supplier;
@@ -470,7 +471,7 @@ fn test_explicit_export_without_sources() {
         "filter",
     );
     assert_eq!(readers, Readers {
-        goto: strings(&["stats.R:1:1"]),
+        goto: strings(&[]),
         prefix: strings(&[]),
         alternatives: alternatives(&[("own", &["export dplyr"])]),
         uncertain_eager_attach: false,
@@ -485,7 +486,7 @@ fn test_import_from_a_package_that_is_not_installed() {
     install_library(&mut db, &[("base", "", Some("f <- function() 1\n"), "")]);
     let file = workspace_package(&mut db, "importFrom(missing, f)\n", "g <- function() f()\n");
     assert_eq!(readers(&db, file, last(&db, file, "f()")), Readers {
-        goto: strings(&["base.R:1:1"]),
+        goto: strings(&[]),
         prefix: strings(&[]),
         alternatives: alternatives(&[("own", &["unknown missing"])]),
         uncertain_eager_attach: false,
@@ -555,6 +556,243 @@ fn test_lazy_data() {
             packages: strings(&["pkg", "stats"]),
             supplying_package: Some(String::from("stats")),
         }
+    );
+}
+
+/// One evidence kind of an attached package in front of `stats`.
+struct CoverageCase {
+    kind: &'static str,
+    front: Library<'static>,
+    export_names: Option<&'static [&'static str]>,
+    lazy_data: &'static [&'static str],
+}
+
+/// What goto and the report give for `filter` behind `case`'s package,
+/// attached unconditionally when `certain` and conditionally otherwise.
+fn coverage_row(case: &CoverageCase, certain: bool) -> CoverageRow {
+    let mut db = TestDb::new();
+    let packages = install_library(&mut db, &[case.front, STATS]);
+    let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+    packages[0].set_export_names(&mut db, case.export_names.map(names));
+    packages[0].set_lazy_data(&mut db, names(case.lazy_data));
+    let attach = format!("library({})\n", case.front.0);
+    let source = match certain {
+        true => format!("{attach}filter\n"),
+        false => format!("if (flag) {attach}filter\n"),
+    };
+    let files = workspace_scripts(&mut db, &[("main.R", &source)]);
+    let readers = readers(&db, files[0], last(&db, files[0], "filter"));
+    let [(_, suppliers)] = <[_; 1]>::try_from(readers.alternatives).unwrap();
+    CoverageRow {
+        kind: case.kind,
+        certain,
+        goto: readers.goto,
+        suppliers,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CoverageRow {
+    kind: &'static str,
+    certain: bool,
+    goto: Vec<String>,
+    suppliers: Vec<String>,
+}
+
+/// What goto and the report give for `filter` in package code, behind an
+/// unindexed `base`: the base namespace comes before the package's attaches,
+/// so `base` is certainly in front of the attached `stats`.
+fn unindexed_base_row() -> CoverageRow {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[("base", "", None, ""), STATS]);
+    let file = workspace_package(&mut db, "", "library(stats)\ng <- function() filter\n");
+    let readers = readers(&db, file, last(&db, file, "filter"));
+    let [(_, suppliers)] = <[_; 1]>::try_from(readers.alternatives).unwrap();
+    CoverageRow {
+        kind: "unindexed base",
+        certain: true,
+        goto: readers.goto,
+        suppliers,
+    }
+}
+
+/// What goto and the report give for `filter` in `helper.R`, behind the
+/// pinned sourcing file that writes it on one path only before
+/// `source("helper.R")`. Only the sourcing file attaches `q`, and `stats`
+/// isn't installed, so `q`'s definition is reachable only past the
+/// conditional write. The suppliers are those of the sourcing file's
+/// alternative.
+fn conditional_write_row() -> CoverageRow {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[(
+        "q",
+        "export(filter)\n",
+        Some("filter <- function(x) x\n"),
+        "",
+    )]);
+    let main = "library(q)\nif (flag) filter <- 1\nsource(\"helper.R\")\n";
+    let files = workspace_scripts(&mut db, &[("main.R", main), ("helper.R", "filter\n")]);
+    let readers = readers(&db, files[1], last(&db, files[1], "filter"));
+    let [(own, own_suppliers), (_, suppliers)] = <[_; 2]>::try_from(readers.alternatives).unwrap();
+    assert_eq!((own.as_str(), own_suppliers), ("own", Vec::<String>::new()));
+    CoverageRow {
+        kind: "conditional write",
+        certain: true,
+        goto: readers.goto,
+        suppliers,
+    }
+}
+
+fn row(kind: &'static str, certain: bool, goto: &[&str], suppliers: &[&str]) -> CoverageRow {
+    CoverageRow {
+        kind,
+        certain,
+        goto: strings(goto),
+        suppliers: strings(suppliers),
+    }
+}
+
+/// A layer certainly in front of the use covers the name definitely when it
+/// writes it on every path, exports the name explicitly or lists it, or
+/// imports it from a package that isn't installed. Goto and the report stop
+/// there. Every other layer, and any layer that isn't certainly in front,
+/// keeps `stats` behind it, including a sourcing file that writes the name on
+/// some paths only and an unindexed `base`.
+#[test]
+fn test_coverage_rule() {
+    const FILTER: Option<&str> = Some("filter <- function(x) x\n");
+    let cases = [
+        CoverageCase {
+            kind: "definitions",
+            front: ("front", "export(filter)\n", FILTER, ""),
+            export_names: None,
+            lazy_data: &[],
+        },
+        CoverageCase {
+            kind: "explicit export",
+            front: ("front", "export(filter)\n", None, ""),
+            export_names: None,
+            lazy_data: &[],
+        },
+        CoverageCase {
+            kind: "listed export",
+            front: ("front", "", None, ""),
+            export_names: Some(&["filter"]),
+            lazy_data: &[],
+        },
+        CoverageCase {
+            kind: "unknown package",
+            front: (
+                "front",
+                "export(filter)\nimportFrom(missing, filter)\n",
+                None,
+                "",
+            ),
+            export_names: None,
+            lazy_data: &[],
+        },
+        CoverageCase {
+            kind: "pattern export",
+            front: ("front", "exportPattern(\"^f\")\n", None, ""),
+            export_names: None,
+            lazy_data: &[],
+        },
+        CoverageCase {
+            kind: "conditional export",
+            front: ("front", "if (unix) export(filter)\n", FILTER, ""),
+            export_names: None,
+            lazy_data: &[],
+        },
+        CoverageCase {
+            kind: "lazy data",
+            front: ("front", "", Some(""), ""),
+            export_names: None,
+            lazy_data: &["filter"],
+        },
+    ];
+    let rows: Vec<CoverageRow> = cases
+        .iter()
+        .flat_map(|case| [coverage_row(case, true), coverage_row(case, false)])
+        .chain([unindexed_base_row(), conditional_write_row()])
+        .collect();
+
+    let stats = "definitions stats stats.R:1:1";
+    assert_eq!(rows, vec![
+        row("definitions", true, &["front.R:1:1"], &[
+            "definitions front front.R:1:1"
+        ]),
+        row("definitions", false, &["front.R:1:1", "stats.R:1:1"], &[
+            "definitions front front.R:1:1?",
+            stats
+        ]),
+        row("explicit export", true, &[], &["export front"]),
+        row("explicit export", false, &["stats.R:1:1"], &[
+            "export front?",
+            stats
+        ]),
+        row("listed export", true, &[], &["export front"]),
+        row("listed export", false, &["stats.R:1:1"], &[
+            "export front?",
+            stats
+        ]),
+        row("unknown package", true, &[], &["unknown missing"]),
+        row("unknown package", false, &["stats.R:1:1"], &[
+            "unknown missing?",
+            stats
+        ]),
+        row("pattern export", true, &["stats.R:1:1"], &[
+            "pattern front",
+            stats
+        ]),
+        row("pattern export", false, &["stats.R:1:1"], &[
+            "pattern front?",
+            stats
+        ]),
+        row("conditional export", true, &["stats.R:1:1"], &[
+            "possible front?",
+            stats
+        ]),
+        row("conditional export", false, &["stats.R:1:1"], &[
+            "possible front?",
+            stats
+        ]),
+        row("lazy data", true, &["stats.R:1:1"], &["lazy front", stats]),
+        row("lazy data", false, &["stats.R:1:1"], &[
+            "lazy front?",
+            stats
+        ]),
+        row("unindexed base", true, &["stats.R:1:1"], &[
+            "unindexed base?",
+            stats
+        ]),
+        row("conditional write", true, &["main.R:2:11", "q.R:1:1"], &[
+            "definitions main.R:2:11?",
+            "definitions q q.R:1:1"
+        ]),
+    ]);
+}
+
+/// The tracked [`File::resolve()`] keeps a stop rule of its own: a layer
+/// without definitions never stops lookup, so it reaches the deeper
+/// definitions that goto doesn't.
+#[test]
+fn test_lazy_resolve_continues_past_layers_without_definitions() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[("dplyr", "export(filter)\n", None, ""), STATS]);
+    let files = workspace_scripts(&mut db, &[("main.R", "library(dplyr)\n")]);
+    let filter = Name::new(&db, "filter");
+    assert_eq!(
+        positions(&db, &files[0].resolve(&db, filter)),
+        strings(&["stats.R:1:1"])
+    );
+
+    let mut db = TestDb::new();
+    install_library(&mut db, &[("base", "", Some("f <- function() 1\n"), "")]);
+    let file = workspace_package(&mut db, "importFrom(missing, f)\n", "g <- 1\n");
+    let f = Name::new(&db, "f");
+    assert_eq!(
+        positions(&db, &file.resolve(&db, f)),
+        strings(&["base.R:1:1"])
     );
 }
 

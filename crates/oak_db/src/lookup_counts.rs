@@ -118,8 +118,8 @@ mod counting {
         /// `File::binding_at_source_call()`, one per call of the view,
         /// counted whether or not Salsa answers from memo.
         pub source_call_bindings: usize,
-        /// Calls to `resolve_visible_layer()`, goto's evaluation of one layer.
-        /// The tracked `File::resolve()` also calls it.
+        /// Calls to `resolve_visible_layer()`, goto's evaluation of one layer,
+        /// and to `resolve_lazy_layer()`, the tracked `File::resolve()`'s.
         pub visible_layer_resolutions: usize,
         /// File layers read by `file_layer_binding()`: a sibling's end-of-file
         /// exports or a sourcing file's bindings at its calls. Package layers,
