@@ -30,16 +30,16 @@ use crate::PackageFiles;
 /// The work of one query: the untracked lookup work from [`LookupCounts`] and
 /// the executions of tracked queries that lookup reads.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Cost {
-    work: LookupCounts,
-    cross_file_layers: usize,
-    inherited_layers: usize,
-    binding_at_source_call: usize,
-    resolve_export: usize,
+pub(super) struct Cost {
+    pub(super) work: LookupCounts,
+    pub(super) cross_file_layers: usize,
+    pub(super) inherited_layers: usize,
+    pub(super) binding_at_source_call: usize,
+    pub(super) resolve_export: usize,
 }
 
 #[derive(Clone, Copy)]
-enum Reader {
+pub(super) enum Reader {
     Goto,
     Navigation,
     Report,
@@ -70,37 +70,38 @@ fn costs(db: &TestDb, file: File, reader: Reader, offsets: &[TextSize]) -> Vec<C
     offsets
         .iter()
         .map(|&offset| {
-            let before = Executions::read(db);
-            reset_lookup_counts();
-            match reader {
-                Reader::Goto => {
-                    file.resolve_at(db, offset);
-                },
-                Reader::Navigation => {
-                    navigation_targets(db, file.resolve_at(db, offset));
-                },
-                Reader::Report => {
-                    file.suppliers_at(db, offset).unwrap();
-                },
-            }
+            let mut cost = measure(db, file, reader, offset);
             // `load_contexts` counts the loader environments that tracked
             // queries rebuild cold, which these expectations don't pin.
             // `test_warm_package_read_shadowed_by_a_later_sibling()` reads it.
-            let work = LookupCounts {
-                load_contexts: 0,
-                ..lookup_counts()
-            };
-            let after = Executions::read(db);
-            Cost {
-                work,
-                cross_file_layers: after.cross_file_layers - before.cross_file_layers,
-                inherited_layers: after.inherited_layers - before.inherited_layers,
-                binding_at_source_call: after.binding_at_source_call -
-                    before.binding_at_source_call,
-                resolve_export: after.resolve_export - before.resolve_export,
-            }
+            cost.work.load_contexts = 0;
+            cost
         })
         .collect()
+}
+
+pub(super) fn measure(db: &TestDb, file: File, reader: Reader, offset: TextSize) -> Cost {
+    let before = Executions::read(db);
+    reset_lookup_counts();
+    match reader {
+        Reader::Goto => {
+            file.resolve_at(db, offset);
+        },
+        Reader::Navigation => {
+            navigation_targets(db, file.resolve_at(db, offset));
+        },
+        Reader::Report => {
+            file.suppliers_at(db, offset).unwrap();
+        },
+    }
+    let after = Executions::read(db);
+    Cost {
+        work: lookup_counts(),
+        cross_file_layers: after.cross_file_layers - before.cross_file_layers,
+        inherited_layers: after.inherited_layers - before.inherited_layers,
+        binding_at_source_call: after.binding_at_source_call - before.binding_at_source_call,
+        resolve_export: after.resolve_export - before.resolve_export,
+    }
 }
 
 struct Executions {

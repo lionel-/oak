@@ -27,6 +27,7 @@ mod inputs;
 mod library_readiness;
 mod lookup_cost;
 mod lookup_readers;
+mod lookup_scaling;
 mod notebook;
 mod package_depends;
 mod package_rd;
