@@ -20,7 +20,6 @@ use oak_ide::visible_name_documentation;
 use oak_ide::BindingOwner;
 use oak_ide::DocumentationLookup;
 use oak_ide::DocumentingPackage;
-use oak_ide::SignatureParameter;
 use oak_ide::VisibleNameDocumentation;
 use oak_package_metadata::namespace::Namespace;
 use oak_package_metadata::tests::temp_palmerpenguin;
@@ -1437,10 +1436,11 @@ fn test_workspace_definition_beside_import_from_of_the_same_name() {
 /// conditionally, and `main.R` sources `R/a.R`. `base` is unindexed. At
 /// `f()` in `a.R`, the own path holds `b.R`'s `f` and then unindexed `base`,
 /// and the sourcing path holds unindexed `base` only.
+///
+/// No signature is offered. When `flag` is false, the call on the own path
+/// reaches unindexed `base`, which may define an `f` with other formals, so
+/// `b.R`'s `(x)` can't be offered as the callee's formals.
 #[test]
-#[ignore = "open decision: whether a conditional loader sibling's `f` in front of unindexed \
-            `base` on the own path keeps its formals, which `bare_resolution()` withholds \
-            when one alternative holds both"]
 fn test_shiny_conditional_sibling_in_front_of_unindexed_base() {
     let mut db = OakDatabase::new();
     install_base_without_sources(&mut db);
@@ -1455,13 +1455,7 @@ fn test_shiny_conditional_sibling_in_front_of_unindexed_base() {
     assert_eq!(report.supplying_package(&db), None);
     assert!(report.has_evidence());
     assert_eq!(target(&db, a, "f"), None);
-    assert_eq!(callee_formals(&db, a, "f"), Some(vec!["x".to_owned()]));
+    assert_eq!(callee_formals(&db, a, "f"), None);
     let help = static_signature_help(&db, a, callee + TextSize::from(2)).unwrap();
-    assert_eq!(
-        help.parameters,
-        Some(vec![SignatureParameter {
-            name: String::from("x"),
-            label: String::from("x"),
-        }])
-    );
+    assert_eq!(help.parameters, None);
 }
