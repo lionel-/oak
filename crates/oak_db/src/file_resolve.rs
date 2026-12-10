@@ -27,7 +27,6 @@ use crate::Db;
 use crate::Definition;
 use crate::ExportEntry;
 use crate::File;
-use crate::ImportLayer;
 use crate::Name;
 use crate::NamespaceVisibility;
 use crate::Package;
@@ -583,50 +582,6 @@ impl<'db> File {
                 },
             }
         }
-    }
-}
-
-/// Resolve `name` against a single import layer, returning every definition it
-/// reaches there. An empty result means the layer has no definition, not that
-/// it doesn't bind the name: an explicit export without sources or an
-/// `importFrom()` of a package that isn't installed binds it.
-///
-/// `File` siblings are chased through their exports only, not their full
-/// `resolve`: recursing would walk the sibling's own imports, which include
-/// *this* file, and salsa would cycle on any unbound name. Exports-only is also
-/// what R's namespace semantics asks for, a package's namespace is the merged
-/// exports of its collation files.
-pub(crate) fn resolve_import_layer<'db>(
-    db: &'db dyn Db,
-    layer: &ImportLayer,
-    name: Name<'db>,
-) -> Vec<Definition<'db>> {
-    // Reduce the layer to the package it binds `name` to, then resolve against
-    // that package's exports. A `File` sibling is the exception, resolved
-    // through its own exports chain.
-    match layer {
-        ImportLayer::File(file) => file.resolve_export(db, name),
-        ImportLayer::SourcingFile(view) => view.binding(db, name).definitions,
-        // Lazy data has no definition to resolve to, so import and attach
-        // layers both resolve exports only.
-        ImportLayer::Import(_) | ImportLayer::Package(_) | ImportLayer::From(_) => {
-            match layer_package(db, layer, name) {
-                Some(package) => package.resolve(db, name, NamespaceVisibility::Exported),
-                None => Vec::new(),
-            }
-        },
-    }
-}
-
-/// The package a NAMESPACE import, attach or search-path layer binds `name`
-/// to. `None` for file layers, and for an `importFrom()` layer that doesn't
-/// import `name` or imports it from a package absent from the importer's
-/// environment.
-fn layer_package(db: &dyn Db, layer: &ImportLayer, name: Name) -> Option<Package> {
-    match layer {
-        ImportLayer::File(_) | ImportLayer::SourcingFile(_) => None,
-        ImportLayer::Import(package) | ImportLayer::Package(package) => Some(*package),
-        ImportLayer::From(importer) => importer.import_source(db, name.text(db).as_str()),
     }
 }
 

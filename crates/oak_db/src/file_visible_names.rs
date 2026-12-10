@@ -241,10 +241,9 @@ impl<'db> VisibleNamesBuilder<'db> {
         }
     }
 
-    /// Add the names `layer` binds, following [`resolve_import_layer()`] for
-    /// how each kind of layer is read.
-    ///
-    /// [`resolve_import_layer()`]: crate::file_resolve::resolve_import_layer
+    /// Add the names `layer` binds: a sibling file's exports, the bindings at
+    /// a sourcing layer's calls, a package's exports (with its lazy data when
+    /// attached), and an `importFrom()` layer's imports.
     fn add_layer(&mut self, file: File, layer: &ImportLayer) {
         let db = self.db;
         match layer {
@@ -266,9 +265,8 @@ impl<'db> VisibleNamesBuilder<'db> {
                     importer.imported_from(db).iter().collect();
                 imports.sort_unstable();
                 for (name, source) in imports {
-                    // As in `resolve_import_layer()`, an import from a package
-                    // absent from the importer's environment has no binding to
-                    // list. It still binds the name in R, ahead of later
+                    // An import from a package absent from the importer's
+                    // environment has no binding to list. It still binds the name in R, ahead of later
                     // package exports.
                     let Some(package) = importer.dependency(db, source) else {
                         self.unknown_imports.insert(name.as_str());
