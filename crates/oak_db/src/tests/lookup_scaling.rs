@@ -164,18 +164,22 @@ fn test_chain() {
     }
 }
 
-/// Superlinear in depth, including warm: `build_inherited_layers()` copies
-/// each parent's enclosing layers, so a shared ancestor occurs once per path
-/// to the leaf. Merged parents' bindings are possible rather than definite;
-/// even a hit in every root does not stop the walk. Salsa computes a binding
-/// once per edge cold, but the walk reads it once per occurrence on both runs.
-/// At fixed depth the edge count itself is quadratic in width: each pair of
-/// adjacent wide levels contributes `width * width` cold call views, binding
-/// query executions and loader context builds.
+/// Linear in depth past two levels, including warm, with `width^3` visits per
+/// added level: `build_inherited_layers()` lifts each layer once per file, so
+/// a shared ancestor's layers occur once in each parent's chain rather than
+/// once per path to the leaf, giving `width + width^2 + (depth - 2) * width^3`
+/// visits. The two levels nearest the leaf are reached through different
+/// calls, so their layers stay distinct. Merged parents' bindings are
+/// possible rather than definite; even a hit in every root does not stop the
+/// walk. Salsa computes a binding once per edge cold, but the walk reads it
+/// once per occurrence on both runs. At fixed depth the edge count itself is
+/// quadratic in width: each pair of adjacent wide levels contributes
+/// `width * width` cold call views, binding query executions and loader
+/// context builds.
 #[test]
 fn test_lattice() {
     for root_binding in ["", "f <- 1\n"] {
-        for (width, visits) in [(2, [6, 14, 30]), (3, [12, 39, 120])] {
+        for (width, visits) in [(2, [6, 14, 22]), (3, [12, 39, 66])] {
             for (depth, visits) in [2, 3, 4].into_iter().zip(visits) {
                 let scripts = lattice_files(width, depth, root_binding);
                 let files = width * depth + 1;

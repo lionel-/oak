@@ -29,7 +29,7 @@ use crate::Name;
 ///
 /// Built only by `PinnedCalls::call_view()`, for
 /// [`build_inherited_layers()`](super::build_inherited_layers).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SourceCallView {
     file: File,
     // Sorted, deduplicated and non-empty.

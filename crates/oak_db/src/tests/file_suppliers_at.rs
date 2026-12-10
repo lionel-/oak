@@ -1057,6 +1057,30 @@ fn test_definition_above_a_fan_in_is_possible() {
     assert_eq!(leaf.resolve_at(&db, TextSize::from(0)).len(), 2);
 }
 
+#[test]
+fn test_layer_reached_through_two_grandparents_is_reported_once() {
+    // `parent.R` runs under `a.R` or `b.R`, and both run under the same call
+    // of `shared.R` in `root.R`, so `root.R`'s layer arrives through each.
+    // The second copy offers the same `f` and can't end the path where the
+    // first didn't, so it is lifted once, in front of `b.R`'s own `f`.
+    let mut db = TestDb::new();
+    let (_, files) = workspace_scripts(&mut db, &[
+        ("w/root.R", "f <- function(x) x\nsource(\"shared.R\")\n"),
+        ("w/shared.R", "source(\"a.R\")\nsource(\"b.R\")\n"),
+        ("w/a.R", "source(\"parent.R\")\n"),
+        ("w/b.R", "f <- function(y) y\nsource(\"parent.R\")\n"),
+        ("w/parent.R", "source(\"leaf.R\")\n"),
+        ("w/leaf.R", "f()\n"),
+    ]);
+    let (parent, leaf) = (files[4], files[5]);
+
+    assert_eq!(path_through(&db, leaf, "f()\n", parent), vec![
+        "definitions root.R?",
+        "definitions b.R?",
+    ]);
+    assert_eq!(leaf.resolve_at(&db, TextSize::from(0)).len(), 2);
+}
+
 /// When the binding before `source()` is conditional, go-to-definition and
 /// supplier reporting also include the attached package in the same alternative.
 #[test]

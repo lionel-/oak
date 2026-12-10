@@ -44,7 +44,7 @@ use sourcing_edges::Unpinned;
 ///
 /// Carries salsa entity ids (`File`, `Package`) end-to-end. No URL or
 /// package-name strings cross out of `oak_db` for resolution.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ImportLayer {
     /// A file whose top level has fully run by the time this layer is read: a
     /// loader environment member, or a sourcing file seen from a lazy context.
@@ -589,6 +589,9 @@ pub(crate) struct InheritedLayers {
     /// from the files that source `file`, each with whether it is certainly
     /// in front of the use. See [`build_inherited_layers()`] for which lifted
     /// layers are possible.
+    ///
+    /// After `shared_enclosing`, a layer appears again only if the later
+    /// occurrence is certain and no earlier one is ([`LiftedLayers::push()`]).
     enclosing: Vec<InheritedLayer>,
     /// Inherited, loader and load-environment attaches in lookup order.
     /// Complete only when every walk behind it is: the walks over `file`'s
@@ -1486,7 +1489,10 @@ fn build_inherited_layers(
     let shared_attaches = attaches.layers.len();
     let own_cross = source_site.cross_file_layers(db, view);
     let grandparents = source_site.inherited_layers(db, view);
-    enclosing.extend(own_cross.definition_layers().map(certain(true)));
+    let mut lifted_layers = LiftedLayers::default();
+    for layer in own_cross.definition_layers() {
+        lifted_layers.push(&mut enclosing, certain(true)(layer));
+    }
 
     // With several sourcing contexts above `source_site`, each context's
     // definitions bind only on its own runs, so none of them can end the
@@ -1497,12 +1503,13 @@ fn build_inherited_layers(
     // `supplying_package()` pass over a package one context attaches and
     // name a deeper one, which is wrong on that context's runs.
     let merged_contexts = grandparents.len() > 1;
-    enclosing.extend(grandparents.iter().flat_map(|site| {
-        site.enclosing.iter().map(move |inherited| InheritedLayer {
+    for inherited in grandparents.iter().flat_map(|site| &site.enclosing) {
+        let lifted = InheritedLayer {
             layer: inherited.layer.clone(),
             certain: inherited.certain && !merged_contexts,
-        })
-    }));
+        };
+        lifted_layers.push(&mut enclosing, lifted);
+    }
 
     for site in grandparents {
         attaches.append(site.attaches.clone());
@@ -1527,6 +1534,37 @@ fn build_inherited_layers(
         listed_direct,
         shared_enclosing,
         shared_attaches,
+    }
+}
+
+/// The layers lifted into a sourced file's enclosing layers so far, each with
+/// whether some occurrence of it is certain.
+///
+/// The direct parent's own contribution, which the call alternatives replace,
+/// is never pushed here, so a lifted layer is compared with the lifted part
+/// only. Equality is `ImportLayer`'s: a sourcing file at two different calls
+/// is two layers.
+#[derive(Default)]
+struct LiftedLayers {
+    certain: FxHashMap<ImportLayer, bool>,
+}
+
+impl LiftedLayers {
+    /// Appends `lifted` to `enclosing` unless an equal layer was already
+    /// lifted. A copy offers the same candidates as the earlier occurrence
+    /// and can't end the path where that occurrence didn't, so in a lattice
+    /// of sourcing files a shared ancestor's layers are walked once rather
+    /// than once per path to it. The exception is a certain copy after
+    /// possible ones only: it ends the path where they don't.
+    fn push(&mut self, enclosing: &mut Vec<InheritedLayer>, lifted: InheritedLayer) {
+        match self.certain.get_mut(&lifted.layer) {
+            None => {
+                self.certain.insert(lifted.layer.clone(), lifted.certain);
+            },
+            Some(certain) if lifted.certain && !*certain => *certain = true,
+            Some(_) => return,
+        }
+        enclosing.push(lifted);
     }
 }
 
