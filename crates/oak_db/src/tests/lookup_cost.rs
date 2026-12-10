@@ -1,12 +1,13 @@
-//! The work goto ([`File::resolve_at()`]) and the supplier report
-//! ([`File::suppliers_at()`]) do per query, cold on a fresh database and warm
-//! on repeated queries.
+//! The work goto ([`File::resolve_at()`]), navigation ([`navigation_targets()`]
+//! over goto's definitions) and the supplier report ([`File::suppliers_at()`])
+//! do per query, cold on a fresh database and warm on repeated queries.
 
 use biome_rowan::TextSize;
 use oak_package_metadata::namespace::Namespace;
 use salsa::Setter;
 
 use crate::lookup_counts;
+use crate::navigation_targets;
 use crate::reset_lookup_counts;
 use crate::test_path::file_path;
 use crate::tests::lookup_readers::install_library;
@@ -38,6 +39,7 @@ struct Cost {
 #[derive(Clone, Copy)]
 enum Reader {
     Goto,
+    Navigation,
     Report,
 }
 
@@ -53,6 +55,14 @@ fn reader_costs(fixture: fn(&mut TestDb) -> (File, Vec<TextSize>)) -> (Vec<Cost>
     (goto, report)
 }
 
+/// Navigation's costs for the reads of `fixture`, in order, on a fresh
+/// database.
+fn navigation_costs(fixture: fn(&mut TestDb) -> (File, Vec<TextSize>)) -> Vec<Cost> {
+    let mut db = TestDb::new();
+    let (file, reads) = fixture(&mut db);
+    costs(&db, file, Reader::Navigation, &reads)
+}
+
 /// The cost of each query at `offsets`, in order, on one database.
 fn costs(db: &TestDb, file: File, reader: Reader, offsets: &[TextSize]) -> Vec<Cost> {
     offsets
@@ -63,6 +73,9 @@ fn costs(db: &TestDb, file: File, reader: Reader, offsets: &[TextSize]) -> Vec<C
             match reader {
                 Reader::Goto => {
                     file.resolve_at(db, offset);
+                },
+                Reader::Navigation => {
+                    navigation_targets(db, file.resolve_at(db, offset));
                 },
                 Reader::Report => {
                     file.suppliers_at(db, offset).unwrap();
@@ -614,4 +627,63 @@ fn test_sourced_file_read_bound_by_its_own_top_level() {
         reader_costs(sourced_own_read),
         (vec![cold(), warm()], vec![cold(), warm()])
     );
+}
+
+/// A function body reads `x` after two replacement writes, so navigation
+/// follows `x$b` to `x$a` and `x$a` to `x <- list()`, resolving each root
+/// use through `File::resolve_use()`.
+fn function_replacement_fixture(db: &mut TestDb) -> (File, Vec<TextSize>) {
+    install(db);
+    let files = workspace_scripts(db, &[(
+        "main.R",
+        "f <- function() {\n  x <- list()\n  x$a <- 1\n  x$b <- 2\n  x\n}\n",
+    )]);
+    let read = *offsets(db, files[0], "x\n").last().unwrap();
+    (files[0], vec![read, read])
+}
+
+#[test]
+fn test_navigation_through_function_replacements() {
+    // One lexical step for goto's read and one for each root use.
+    let cost = || Cost {
+        work: LookupCounts {
+            step_evaluations: 3,
+            ..LookupCounts::default()
+        },
+        ..Cost::default()
+    };
+    assert_eq!(navigation_costs(function_replacement_fixture), vec![
+        cost(),
+        cost()
+    ]);
+}
+
+/// As [`function_replacement_fixture()`], at the top level of the script.
+fn top_level_replacement_fixture(db: &mut TestDb) -> (File, Vec<TextSize>) {
+    install(db);
+    let files = workspace_scripts(db, &[("main.R", "x <- list()\nx$a <- 1\nx$b <- 2\nx\n")]);
+    let read = *offsets(db, files[0], "x\n").last().unwrap();
+    (files[0], vec![read, read])
+}
+
+#[test]
+fn test_navigation_through_top_level_replacements() {
+    // One step of the file's own top level for goto's read and for each root
+    // use.
+    let work = LookupCounts {
+        step_evaluations: 3,
+        ..LookupCounts::default()
+    };
+    let cold = Cost {
+        work,
+        cross_file_layers: 1,
+        ..Cost::default()
+    };
+    let warm = Cost {
+        work,
+        ..Cost::default()
+    };
+    assert_eq!(navigation_costs(top_level_replacement_fixture), vec![
+        cold, warm
+    ]);
 }

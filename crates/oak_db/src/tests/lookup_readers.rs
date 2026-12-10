@@ -5,6 +5,7 @@ use biome_rowan::TextSize;
 use oak_package_metadata::namespace::Namespace;
 use salsa::Setter;
 
+use crate::navigation_targets;
 use crate::test_path::file_path;
 use crate::tests::environment_packages::package;
 use crate::tests::environment_packages::resolved;
@@ -1054,4 +1055,148 @@ fn test_sourcing_contexts_in_two_environments_keep_distinct_tails() {
         packages: strings(&["base", "base"]),
         supplying_package: Some(String::from("base")),
     });
+}
+
+#[test]
+fn test_attached_import_from_a_package_that_is_not_installed() {
+    let readers = script_readers(
+        &[
+            (
+                "wrapper",
+                "export(filter)\nimportFrom(missing, filter)\n",
+                None,
+                "",
+            ),
+            STATS,
+        ],
+        "library(wrapper)\nfilter\n",
+        "filter",
+    );
+    assert_eq!(readers, Readers {
+        goto: strings(&[]),
+        prefix: strings(&[]),
+        alternatives: alternatives(&[("own", &["unknown missing"])]),
+        uncertain_eager_attach: false,
+        packages: strings(&["wrapper"]),
+        supplying_package: Some(String::from("missing")),
+    });
+}
+
+#[test]
+fn test_reexport_chain_whose_last_hop_is_not_installed() {
+    let readers = script_readers(
+        &[
+            (
+                "wrapper",
+                "export(filter)\nimportFrom(relay, filter)\n",
+                None,
+                "",
+            ),
+            (
+                "relay",
+                "export(filter)\nimportFrom(missing, filter)\n",
+                None,
+                "",
+            ),
+            STATS,
+        ],
+        "library(wrapper)\nfilter\n",
+        "filter",
+    );
+    assert_eq!(readers, Readers {
+        goto: strings(&[]),
+        prefix: strings(&[]),
+        alternatives: alternatives(&[("own", &["unknown missing"])]),
+        uncertain_eager_attach: false,
+        packages: strings(&["wrapper", "relay"]),
+        supplying_package: Some(String::from("missing")),
+    });
+}
+
+#[test]
+fn test_reexport_chain_through_a_relay_that_defines_the_name() {
+    let readers = script_readers(
+        &[
+            (
+                "wrapper",
+                "export(filter)\nimportFrom(relay, filter)\n",
+                None,
+                "",
+            ),
+            (
+                "relay",
+                "export(filter)\nimportFrom(donor, filter)\n",
+                Some("filter <- function() 1\n"),
+                "",
+            ),
+            (
+                "donor",
+                "export(filter)\n",
+                Some("filter <- function() 2\n"),
+                "",
+            ),
+            STATS,
+        ],
+        "library(wrapper)\nfilter\n",
+        "filter",
+    );
+    assert_eq!(readers, Readers {
+        goto: strings(&["relay.R:1:1"]),
+        prefix: strings(&[]),
+        alternatives: alternatives(&[("own", &["definitions wrapper>relay relay.R:1:1"])]),
+        uncertain_eager_attach: false,
+        packages: strings(&["wrapper", "relay", "donor"]),
+        supplying_package: Some(String::from("relay")),
+    });
+}
+
+/// Goto's raw definitions at `offset` and their navigation targets, the
+/// replacement writes and the origins, named as [`positions()`] names them.
+fn navigation(db: &TestDb, file: File, offset: TextSize) -> [Vec<String>; 3] {
+    let definitions = file.resolve_at(db, offset);
+    let targets = navigation_targets(db, definitions.clone());
+    [
+        positions(db, &definitions),
+        positions(db, &targets.replacements),
+        positions(db, &targets.origins),
+    ]
+}
+
+/// The root of `x[i]` reads `x <- 1` and, through the loop's back edge, the
+/// write itself.
+#[test]
+fn test_navigation_through_a_replacement_that_reaches_itself_in_a_loop() {
+    let mut db = TestDb::new();
+    let files = workspace_scripts(&mut db, &[(
+        "main.R",
+        "f <- function() {\n  x <- 1\n  for (i in 1:2) x[i] <- i\n  x\n}\n",
+    )]);
+    let offset = last(&db, files[0], "x");
+    assert_eq!(navigation(&db, files[0], offset), [
+        strings(&["main.R:2:3", "main.R:3:18"]),
+        strings(&["main.R:3:18"]),
+        strings(&["main.R:2:3"]),
+    ]);
+}
+
+/// At the second `source()` call, the root of `x$a` reads the write made by
+/// the first.
+#[test]
+fn test_navigation_through_a_replacement_that_reaches_itself_across_files() {
+    let mut db = TestDb::new();
+    let files = workspace_scripts(&mut db, &[
+        ("main.R", "x <- 1\nfor (i in 1:2) source(\"helper.R\")\nx\n"),
+        ("helper.R", "x$a <- 2\n"),
+    ]);
+    let offset = last(&db, files[0], "x");
+    assert_eq!(navigation(&db, files[0], offset), [
+        strings(&["main.R:1:1", "helper.R:1:1"]),
+        strings(&["helper.R:1:1"]),
+        strings(&["main.R:1:1"]),
+    ]);
+    assert_eq!(navigation(&db, files[1], TextSize::from(0)), [
+        strings(&["main.R:1:1", "helper.R:1:1"]),
+        strings(&["helper.R:1:1"]),
+        strings(&["main.R:1:1"]),
+    ]);
 }
