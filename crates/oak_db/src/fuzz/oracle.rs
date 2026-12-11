@@ -14,5 +14,7 @@
 
 pub(crate) mod campaign;
 pub(crate) mod compare;
+#[cfg(test)]
+mod handlers;
 pub(crate) mod observe;
 mod reduce;

@@ -7,6 +7,7 @@
 //! descendant counts separately because seed coverage cannot show whether
 //! mutations reach comparisons.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -26,6 +27,7 @@ use crate::fuzz::scenario::Scenario;
 use crate::fuzz::seed_corpus;
 use crate::fuzz::Runner;
 use crate::fuzz::ScenarioMutator;
+use crate::recovery;
 
 /// The result of one scenario comparison. Reporting stays separate so callers can inspect findings without panicking.
 #[derive(Debug)]
@@ -45,6 +47,8 @@ pub(crate) struct Summary {
     pub(crate) descendant_scenarios: usize,
     pub(crate) exhausted: usize,
     pub(crate) elapsed: Duration,
+    pub(crate) seed_firings: Firings,
+    pub(crate) descendant_firings: Firings,
 }
 
 impl Summary {
@@ -52,14 +56,55 @@ impl Summary {
         format!(
             "scenarios {} seeds + {} descendants ({} mutations exhausted) in {:?}\n\
              seeds:       {}\n\
-             descendants: {}",
+             descendants: {}\n\
+             seed firings:       {}\n\
+             descendant firings: {}",
             self.scenarios,
             self.descendant_scenarios,
             self.exhausted,
             self.elapsed,
             render_counts(&self.seeds),
             render_counts(&self.descendants),
+            self.seed_firings.render(),
+            self.descendant_firings.render(),
         )
+    }
+}
+
+/// Cycle-handler firings per handler, historical and reference together.
+/// Handlers are named as in `recovery::fired()` entries, the text before the
+/// key's parenthesis: `semantic_index` or `Package::resolve`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Firings(BTreeMap<String, usize>);
+
+impl Firings {
+    /// Adds the firings of the scenario that ran last, which are all of
+    /// `recovery::fired()` because each run resets the log first.
+    fn add_last_scenario(&mut self) {
+        for entry in recovery::fired() {
+            let handler = match entry.split_once('(') {
+                Some((handler, _)) => handler,
+                None => entry.as_str(),
+            };
+            *self.0.entry(handler.to_string()).or_default() += 1;
+        }
+    }
+
+    pub(crate) fn count(&self, handler: &str) -> usize {
+        self.0.get(handler).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn handlers(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(String::as_str)
+    }
+
+    pub(crate) fn render(&self) -> String {
+        let handlers: Vec<String> = self
+            .0
+            .iter()
+            .map(|(handler, count)| format!("{handler} {count}"))
+            .collect();
+        handlers.join(", ")
     }
 }
 
@@ -102,6 +147,7 @@ fn run_corpus(mut corpus: Vec<Scenario>, seed: u64, mutations: usize) -> Summary
     for scenario in &corpus {
         let outcome = compare(&runner, scenario, Fresh);
         summary.seeds.add(&report(&runner, scenario, outcome));
+        summary.seed_firings.add_last_scenario();
         summary.scenarios += 1;
     }
 
@@ -120,6 +166,7 @@ fn run_corpus(mut corpus: Vec<Scenario>, seed: u64, mutations: usize) -> Summary
         summary
             .descendants
             .add(&report(&runner, &corpus[entry], outcome));
+        summary.descendant_firings.add_last_scenario();
         summary.descendant_scenarios += 1;
     }
 
@@ -301,6 +348,8 @@ mod tests {
 
     use super::*;
     use crate::fuzz::oracle::compare::EmptyReference;
+    use crate::fuzz::oracle::handlers::Gaps;
+    use crate::fuzz::oracle::handlers::Handlers;
     use crate::fuzz::oracle::observe::Observation;
     use crate::fuzz::panics::catch_quietly;
     use crate::fuzz::run::Checkpoint;
@@ -313,7 +362,8 @@ mod tests {
     /// recovery-free seeds fail the test instead when mutation stops
     /// comparing some query on their descendants. The floor is one
     /// comparison because counts move with every mutator change, while the
-    /// failure being caught is a query dropping to zero.
+    /// failure being caught is a query dropping to zero. Every reachable
+    /// cycle handler must fire on generated descendants, with the same floor.
     #[test]
     fn test_campaign_compares_seeds_and_descendants() {
         let summary = run(0, 1000);
@@ -322,6 +372,10 @@ mod tests {
         assert!(summary.seeds.compared_total() > 0);
         assert!(summary.descendants.compared_total() > 0);
         assert!(summary.descendants.compared_after_edit > 0);
+        assert_eq!(
+            Handlers::load().gaps(&summary.descendant_firings),
+            Gaps::default()
+        );
 
         let recovery_free = run_recovery_free(0, 200);
         eprintln!("recovery-free:\n{}", recovery_free.render());
@@ -330,6 +384,20 @@ mod tests {
         assert_eq!(recovery_free.seeds.skipped_reference, 0);
         assert_eq!(uncompared(&recovery_free.seeds), Vec::<&str>::new());
         assert_eq!(uncompared(&recovery_free.descendants), Vec::<&str>::new());
+    }
+
+    /// Every seed corpus pairs its re-export cycle and its loader cycle with
+    /// a matching cold entry, so each fires every reachable handler on its
+    /// own, before any mutation.
+    #[test]
+    fn test_every_seed_corpus_fires_every_reachable_cycle_handler() {
+        let handlers = Handlers::load();
+        let gaps: Vec<(u64, Gaps)> = (0..20)
+            .map(|seed| (seed, handlers.gaps(&run(seed, 0).seed_firings)))
+            .filter(|(_, gaps)| *gaps != Gaps::default())
+            .collect();
+
+        assert_eq!(gaps, Vec::new());
     }
 
     fn uncompared(counts: &Counts) -> Vec<&'static str> {

@@ -144,7 +144,7 @@ fn struct_key(recovery: &Recovery<'_>) -> Option<String> {
 /// The Salsa debug name of each handler's query: the tracked function's name,
 /// qualified by its type for a method.
 #[cfg(test)]
-fn ingredient(recovery: &Recovery<'_>) -> &'static str {
+pub(crate) fn ingredient(recovery: &Recovery<'_>) -> &'static str {
     match recovery {
         Recovery::SemanticIndex(_) => "File::semantic_index_",
         Recovery::Exports(_) => "File::exports_",
@@ -185,7 +185,7 @@ pub(crate) fn fired() -> Vec<String> {
 }
 
 #[cfg(any(test, feature = "fuzz"))]
-fn render(db: &dyn Db, recovery: Recovery<'_>) -> String {
+pub(crate) fn render(db: &dyn Db, recovery: Recovery<'_>) -> String {
     match recovery {
         Recovery::SemanticIndex(file) => format!("semantic_index({})", path_name(file.path(db))),
         Recovery::Exports(file) => format!("exports({})", path_name(file.path(db))),
