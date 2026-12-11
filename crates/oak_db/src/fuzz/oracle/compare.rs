@@ -19,6 +19,7 @@ use salsa::plumbing::current_revision;
 use salsa::EventKind;
 use salsa::Revision;
 
+use crate::fuzz::oracle::cycles::model_cyclic;
 use crate::fuzz::oracle::observe::observe;
 use crate::fuzz::oracle::observe::Observation;
 use crate::fuzz::run::Answer;
@@ -50,6 +51,13 @@ pub(crate) struct Counts {
     pub(crate) compared_after_edit: usize,
     /// Comparisons after an earlier historical recovery, in a revision that reads no remaining fallback.
     pub(crate) resumed: usize,
+    /// Resumed comparisons whose spec models a cycle (see
+    /// `cycles::model_cyclic()`) at the latest historical firing and none
+    /// now: an edit broke the cycle that recovered.
+    pub(crate) resumed_after_break: usize,
+    /// Resumed comparisons whose spec still models a cycle, outside the
+    /// queried closure since no fallback is read.
+    pub(crate) resumed_model_cyclic: usize,
     pub(crate) skipped_historical: usize,
     pub(crate) skipped_reference: usize,
 }
@@ -92,6 +100,8 @@ impl Counts {
             export_values,
             compared_after_edit: _,
             resumed: _,
+            resumed_after_break: _,
+            resumed_model_cyclic: _,
             skipped_historical: _,
             skipped_reference: _,
         } = self;
@@ -120,6 +130,8 @@ impl Counts {
         self.export_values.add(&other.export_values);
         self.compared_after_edit += other.compared_after_edit;
         self.resumed += other.resumed;
+        self.resumed_after_break += other.resumed_after_break;
+        self.resumed_model_cyclic += other.resumed_model_cyclic;
         self.skipped_historical += other.skipped_historical;
         self.skipped_reference += other.skipped_reference;
     }
@@ -271,6 +283,14 @@ pub(crate) struct Compare<'scenario, R: Reference> {
     fallbacks: Fallbacks,
     /// Whether any historical recovery fired, even if its keys executed again since.
     historical_recovered: bool,
+    /// Whether `spec` modeled a cycle (see `cycles::model_cyclic()`) when the
+    /// latest historical firing was accounted.
+    cyclic_at_firing: bool,
+    /// The historical database's spec, which `entering()` updates before each
+    /// edit applies. Firings from an unobserved query surface at the next
+    /// `entering()` or `answered()`, so tracking the spec here classifies them
+    /// against the state they ran in rather than a later edit's.
+    spec: WorkspaceSpec,
     edited: bool,
     checkpoint: Checkpoint,
     counts: Counts,
@@ -286,6 +306,8 @@ impl<'scenario, R: Reference> Compare<'scenario, R> {
             touches: Arc::default(),
             fallbacks: Fallbacks::default(),
             historical_recovered: false,
+            cyclic_at_firing: false,
+            spec: scenario.initial.clone(),
             edited: false,
             checkpoint: Checkpoint::ColdEntry,
             counts: Counts::default(),
@@ -315,13 +337,15 @@ impl<'scenario, R: Reference> Compare<'scenario, R> {
         }
 
         let fired = recovery::fired().len();
-        if fired > self.accounted {
-            self.historical_recovered = true;
-            for site in recovery::sites(self.accounted..fired) {
-                self.fallbacks.recovered(site);
-            }
-            self.accounted = fired;
+        if fired <= self.accounted {
+            return;
         }
+        self.historical_recovered = true;
+        self.cyclic_at_firing = model_cyclic(&self.spec);
+        for site in recovery::sites(self.accounted..fired) {
+            self.fallbacks.recovered(site);
+        }
+        self.accounted = fired;
     }
 }
 
@@ -452,13 +476,25 @@ impl<R: Reference> Observe for Compare<'_, R> {
         self.checkpoint = checkpoint;
 
         // Edits run after `entering()` and never call `answered()`, so their next observed checkpoint is the first post-edit comparison.
-        if let Checkpoint::Op(index) = checkpoint {
-            if matches!(
-                self.scenario.ops.get(index),
-                Some(Op::Edit(_) | Op::Facts(_) | Op::Depends(_))
-            ) {
-                self.edited = true;
-            }
+        let Checkpoint::Op(index) = checkpoint else {
+            return;
+        };
+        let Some(op) = self.scenario.ops.get(index) else {
+            return;
+        };
+        if matches!(op, Op::Query(_)) {
+            return;
+        }
+        self.edited = true;
+
+        // Account firings of earlier unobserved queries before the edit
+        // changes the spec they ran in.
+        self.account_historical();
+        match op {
+            Op::Edit(edit) => self.spec.file_mut(edit.file).program = edit.program.clone(),
+            Op::Facts(edit) => self.spec.facts.apply(edit),
+            Op::Depends(edit) => edit.apply(&mut self.spec.depends),
+            Op::Query(_) => {},
         }
     }
 
@@ -501,6 +537,11 @@ impl<R: Reference> Observe for Compare<'_, R> {
         }
         if self.historical_recovered {
             self.counts.resumed += 1;
+            if model_cyclic(&self.spec) {
+                self.counts.resumed_model_cyclic += 1;
+            } else if self.cyclic_at_firing {
+                self.counts.resumed_after_break += 1;
+            }
         }
 
         if historical == reference {

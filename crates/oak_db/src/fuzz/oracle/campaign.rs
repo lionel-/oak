@@ -155,12 +155,14 @@ pub(crate) fn render_counts(counts: &Counts) -> String {
         .map(|(name, variant)| format!("{name} {}/{}", variant.compared, variant.reached))
         .collect();
     format!(
-        "reached {} ({}), compared {} (after edit {}, resumed {}), skipped {} historical + {} reference",
+        "reached {} ({}), compared {} (after edit {}, resumed {}: {} after a cycle break, {} with a cycle left), skipped {} historical + {} reference",
         counts.reached_total(),
         variants.join(", "),
         counts.compared_total(),
         counts.compared_after_edit,
         counts.resumed,
+        counts.resumed_after_break,
+        counts.resumed_model_cyclic,
         counts.skipped_historical,
         counts.skipped_reference,
     )
@@ -430,6 +432,9 @@ mod tests {
         assert_eq!(summary.seeds.skipped_reference, 0);
         assert_eq!(summary.descendants.skipped_reference, 0);
         assert_eq!(summary.keyless_firings, Firings::default());
+        // Comparing again after a cycle is broken is what the resume rule in
+        // `Fallbacks` exists for. A drop to zero means it skips them all.
+        assert!(summary.descendants.resumed_after_break > 0);
         assert_eq!(uncompared(&summary.descendants), Vec::<&str>::new());
         assert_eq!(
             Handlers::load().gaps(&summary.descendant_firings),
@@ -443,6 +448,7 @@ mod tests {
         assert_eq!(recovery_free.seeds.skipped_reference, 0);
         assert_eq!(recovery_free.descendants.skipped_reference, 0);
         assert_eq!(recovery_free.keyless_firings, Firings::default());
+        assert!(recovery_free.descendants.resumed_after_break > 0);
         assert_eq!(uncompared(&recovery_free.seeds), Vec::<&str>::new());
         assert_eq!(uncompared(&recovery_free.descendants), Vec::<&str>::new());
     }

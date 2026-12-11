@@ -266,6 +266,8 @@ fn test_comparisons_resume_once_a_broken_cycle_executes_again() {
     assert_eq!(observer.counts().skipped_historical, 2);
     assert_eq!(observer.counts().compared_total(), 1);
     assert_eq!(observer.counts().resumed, 1);
+    assert_eq!(observer.counts().resumed_after_break, 1);
+    assert_eq!(observer.counts().resumed_model_cyclic, 0);
     assert!(observer.finding().is_none());
 }
 
