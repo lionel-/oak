@@ -27,6 +27,8 @@ use crate::fuzz::choose::name_vocabulary;
 use crate::fuzz::choose::Choose;
 use crate::fuzz::generate::UNINSTALLED;
 use crate::fuzz::scenario::Scenario;
+use crate::fuzz::source_graph::source_file_target;
+use crate::fuzz::source_graph::SourceGraph;
 use crate::fuzz::targets::SourceCandidates;
 use crate::fuzz::traversal::block_at;
 use crate::fuzz::traversal::block_at_mut;
@@ -94,6 +96,72 @@ pub(super) fn redirect_source_edge(rng: &mut impl Choose, scenario: &mut Scenari
         return;
     };
     *path = target;
+}
+
+/// Adds a `source()` call that closes a cycle along an existing path of the
+/// initial workspace's `source()` graph, so mutation reaches recovery on
+/// purpose rather than through a random target.
+pub(super) fn close_cycle(rng: &mut impl Choose, scenario: &mut Scenario) {
+    let Some((sourcing, target)) = pick(rng, closable_cycles(scenario)) else {
+        return;
+    };
+    let path = scenario.initial.files[target].path.clone();
+    let slot = Slot {
+        program: sourcing,
+        path: vec![],
+    };
+    let stmt = source_with(&path, SourceProvider::File, random_invocation(rng));
+    insert_at(rng, scenario, &slot, stmt);
+}
+
+/// Back-edges `(sourcing, target)` over the initial files whose program has
+/// room for another statement. Initial files come first in [`programs()`], so
+/// a file's index addresses its program.
+///
+/// Empty for a graph that already has a cycle, mirroring [`break_cycle()`]:
+/// closing more cycles there would let mutated corpus entries accumulate
+/// cycles, and every cycle recovery costs the oracle comparisons.
+pub(super) fn closable_cycles(scenario: &Scenario) -> Vec<(usize, usize)> {
+    let graph = SourceGraph::of_spec(&scenario.initial);
+    if graph.is_cyclic() {
+        return Vec::new();
+    }
+    let programs = programs(scenario);
+    graph
+        .back_edges()
+        .into_iter()
+        .filter(|&(sourcing, _)| has_room(programs[sourcing]))
+        .collect()
+}
+
+/// Removes a top-level `source()` call of an initial file whose edge lies on
+/// a cycle, so a cyclic descendant can become acyclic again.
+pub(super) fn break_cycle(rng: &mut impl Choose, scenario: &mut Scenario) {
+    let slots = cycle_edge_slots(scenario);
+    remove_slot(rng, scenario, slots);
+}
+
+pub(super) fn cycle_edge_slots(scenario: &Scenario) -> Vec<Slot> {
+    let initial = &scenario.initial;
+    let graph = SourceGraph::of_spec(initial);
+    let mut slots = slots_where(scenario, is_source);
+    slots.retain(|slot| {
+        let Some(file) = initial.files.get(slot.program) else {
+            return false;
+        };
+        let [index] = slot.path.as_slice() else {
+            return false;
+        };
+        let Some(path) = source_file_target(&file.program.statements[*index]) else {
+            return false;
+        };
+        initial
+            .files
+            .iter()
+            .position(|target| target.owner == file.owner && target.path == path)
+            .is_some_and(|target| graph.closes_cycle(slot.program, target))
+    });
+    slots
 }
 
 pub(super) fn swap_provider(rng: &mut impl Choose, scenario: &mut Scenario) {

@@ -1,7 +1,9 @@
 //! Builds fixed `source()`-graph motifs for mutation to grow from.
 //!
-//! These are source cycles, not Salsa query cycles. Mutation may redirect or
-//! delete any edge, including one that makes a motif cyclic.
+//! Most motifs are acyclic, so the fresh-database oracle can compare their
+//! checkpoints; each seed adds one cyclic motif. Cyclic motifs are source
+//! cycles, not Salsa query cycles. Mutation may redirect or delete any edge,
+//! including one that makes a motif cyclic.
 //!
 //! Package re-export layers live in `packages`; draft assembly and edit-history
 //! generation stay together here to preserve their random draw order.
@@ -10,7 +12,6 @@ mod packages;
 
 use std::collections::BTreeMap;
 
-use oak_semantic::effects::fuzz::EffectRecipe;
 use oak_semantic::fuzz::Expr;
 use oak_semantic::fuzz::Program;
 use oak_semantic::fuzz::Stmt;
@@ -46,6 +47,9 @@ use crate::fuzz::scenario::Op;
 use crate::fuzz::scenario::Query;
 use crate::fuzz::scenario::Scenario;
 use crate::fuzz::scenario::Site;
+use crate::fuzz::source_graph::load_order;
+use crate::fuzz::source_graph::source_file_target;
+use crate::fuzz::source_graph::SourceGraph;
 use crate::fuzz::spec::FileId;
 use crate::fuzz::spec::FileSpec;
 use crate::fuzz::spec::Owner;
@@ -61,6 +65,10 @@ const OBSERVE_EDIT_ODDS: f64 = 0.7;
 /// Probability that a [`Draft::history()`] round attempts a `Depends:` edit
 /// instead of toggling a `source()` edge.
 const DEPENDS_EDIT_ODDS: f64 = 0.3;
+
+/// Probability that a [`Draft::history()`] round edits a `source()` edge with
+/// [`Draft::cycle_edit()`] rather than [`Draft::toggle_edge()`].
+const CYCLE_EDIT_ODDS: f64 = 0.3;
 
 /// Upper bound on the [`random_depends_edit()`] draws that seed a draft's
 /// initial `Depends:` fields.
@@ -89,7 +97,7 @@ pub(crate) fn seed_corpus(seed: u64) -> Vec<Scenario> {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut scenarios = Vec::new();
 
-    for (index, motif) in MOTIFS.into_iter().enumerate() {
+    for (index, motif) in motifs(seed).into_iter().enumerate() {
         let layer = package_layer(seed, index);
         let mut draft = Draft::new(
             motif,
@@ -150,12 +158,24 @@ pub(crate) fn seed_corpus(seed: u64) -> Vec<Scenario> {
 
 /// Shape of the `source()` graph. `Overlapping` has two cycles through file 0,
 /// so dropping one edge can leave the other intact.
-#[derive(Clone, Copy, Debug)]
+///
+/// Acyclic motifs give only the shape: `Draft::new()` points each of their
+/// edges from the file [`load_order()`] places later to the one it places
+/// earlier, so a loader cannot add a cycle. Cyclic motifs keep the listed
+/// directions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Motif {
     /// No edges.
     Isolated,
     /// `0 -> 1 -> ... -> n-1`, acyclic.
     Chain,
+    /// `0 -> 1`, `0 -> 2`, `1 -> 3`, `2 -> 3`: file 3 is reached along two
+    /// paths, acyclic.
+    Diamond,
+    /// `0 -> k` for every other file `k`, acyclic.
+    Fan,
+    /// `0 -> 1` twice, so file 1 is sourced at two positions of one file.
+    DoubleSource,
     /// `0 -> 0`.
     SelfLoop,
     /// `0 -> 1 -> 0`.
@@ -168,15 +188,41 @@ enum Motif {
     Tail,
 }
 
-const MOTIFS: [Motif; 7] = [
+const ACYCLIC_MOTIFS: [Motif; 5] = [
     Motif::Isolated,
     Motif::Chain,
+    Motif::Diamond,
+    Motif::Fan,
+    Motif::DoubleSource,
+];
+
+const CYCLIC_MOTIFS: [Motif; 5] = [
     Motif::SelfLoop,
     Motif::Mutual,
     Motif::Ring,
     Motif::Overlapping,
     Motif::Tail,
 ];
+
+/// Position of the cyclic motif among a seed's motifs. `package_layer()` pairs
+/// it with `PackageLayer::Cycle`.
+pub(super) const CYCLIC_POSITION: usize = 2;
+
+pub(super) const MOTIFS_PER_SEED: usize = ACYCLIC_MOTIFS.len() + 1;
+
+/// Every acyclic motif plus one cyclic motif at [`CYCLIC_POSITION`], rotated
+/// by seed. One cyclic scenario group per seed keeps cycle recovery covered
+/// while leaving most checkpoints comparable, since a recovery stops the
+/// oracle from comparing later checkpoints of its scenario.
+fn motifs(seed: u64) -> [Motif; MOTIFS_PER_SEED] {
+    let cyclic = CYCLIC_MOTIFS[(seed % CYCLIC_MOTIFS.len() as u64) as usize];
+    let mut motifs = [cyclic; MOTIFS_PER_SEED];
+    let acyclic_positions = (0..MOTIFS_PER_SEED).filter(|&position| position != CYCLIC_POSITION);
+    for (position, motif) in acyclic_positions.zip(ACYCLIC_MOTIFS) {
+        motifs[position] = motif;
+    }
+    motifs
+}
 
 /// Rotates convention-driven layouts by motif position so every seed corpus
 /// covers each one without tying it to a particular source graph.
@@ -282,8 +328,20 @@ impl Motif {
     fn min_files(self) -> usize {
         match self {
             Motif::Isolated | Motif::SelfLoop => 1,
-            Motif::Chain | Motif::Mutual => 2,
-            Motif::Ring | Motif::Overlapping | Motif::Tail => 3,
+            Motif::Chain | Motif::DoubleSource | Motif::Mutual => 2,
+            Motif::Fan | Motif::Ring | Motif::Overlapping | Motif::Tail => 3,
+            Motif::Diamond => 4,
+        }
+    }
+
+    fn is_cyclic(self) -> bool {
+        match self {
+            Motif::Isolated | Motif::Chain | Motif::Diamond | Motif::Fan | Motif::DoubleSource => {
+                false
+            },
+            Motif::SelfLoop | Motif::Mutual | Motif::Ring | Motif::Overlapping | Motif::Tail => {
+                true
+            },
         }
     }
 
@@ -291,6 +349,9 @@ impl Motif {
         match self {
             Motif::Isolated => vec![],
             Motif::Chain => (0..files - 1).map(|index| (index, index + 1)).collect(),
+            Motif::Diamond => vec![(0, 1), (0, 2), (1, 3), (2, 3)],
+            Motif::Fan => (1..files).map(|index| (0, index)).collect(),
+            Motif::DoubleSource => vec![(0, 1), (0, 1)],
             Motif::SelfLoop => vec![(0, 0)],
             Motif::Mutual => vec![(0, 1), (1, 0)],
             Motif::Ring => vec![(0, 1), (1, 2), (2, 0)],
@@ -315,6 +376,9 @@ struct Draft {
     /// Packages explicitly attached by the drafted files. History edits
     /// preserve these attach calls, so the list remains valid throughout.
     attached: Vec<String>,
+    /// Drawn from an acyclic motif, so [`Draft::toggle_edge()`] must not close
+    /// a cycle. Only [`Draft::cycle_edit()`] closes one on purpose.
+    acyclic: bool,
 }
 
 struct FileDraft {
@@ -393,7 +457,19 @@ impl Draft {
             .map(|index| FileParts::new(layout_path(layout, owner, shape, testthat, index)))
             .collect();
 
+        // A loader that runs `target` after `sourcing` makes `target` depend
+        // on `sourcing`, so an acyclic motif's edge must point the other way.
+        let placed: Vec<(Owner, &str)> = parts
+            .iter()
+            .map(|part| (owner, part.path.as_str()))
+            .collect();
+        let order = load_order(&placed);
         for (sourcing, target) in edges {
+            let (sourcing, target) = if motif.is_cyclic() || order[sourcing] > order[target] {
+                (sourcing, target)
+            } else {
+                (target, sourcing)
+            };
             parts[sourcing].sources.push(Edge {
                 target: FileId(target),
                 qualified: rng.random_bool(0.3),
@@ -482,6 +558,7 @@ impl Draft {
                 .iter()
                 .flat_map(|part| part.attaches.clone())
                 .collect(),
+            acyclic: !motif.is_cyclic(),
         };
         for _ in 0..rng.random_range(0..=INITIAL_DEPENDS_EDITS) {
             draft.edit_depends(rng);
@@ -544,7 +621,14 @@ impl Draft {
                     ops.push(query_after_depends_edit(rng, &shape));
                 },
                 None => {
-                    let edit = self.toggle_edge(rng);
+                    let cycle_edit = rng
+                        .random_bool(CYCLE_EDIT_ODDS)
+                        .then(|| self.cycle_edit(rng))
+                        .flatten();
+                    let edit = match cycle_edit {
+                        Some(edit) => edit,
+                        None => self.toggle_edge(rng),
+                    };
                     let edited = edit.file();
                     ops.push(edit);
                     ops.push(self.query_after_edit(rng, &shape, edited));
@@ -578,15 +662,27 @@ impl Draft {
         Op::Query(observing_query(rng, shape, edited))
     }
 
+    /// Removes a `source()` edge or adds a missing one. In an acyclic draft the
+    /// target excludes files whose new edge would close a cycle, falling back
+    /// to [`Draft::touch()`] when no target remains, as for a single file.
     fn toggle_edge(&mut self, rng: &mut StdRng) -> Op {
-        let sourcing = FileId(rng.random_range(0..self.files.len()));
-        let target_path = self.files[rng.random_range(0..self.files.len())]
-            .path
-            .clone();
-        let statements = &mut self.files[sourcing.0].program.statements;
-        let existing = statements.iter().position(|stmt| {
-            matches!(stmt, Stmt::Effect { recipe: EffectRecipe::Source { path, .. }, .. } if *path == target_path)
-        });
+        let files = self.files.len();
+        let sourcing = rng.random_range(0..files);
+        let graph = self.graph();
+        let targets: Vec<usize> = (0..files)
+            .filter(|&target| {
+                !self.acyclic ||
+                    self.edge_position(sourcing, target).is_some() ||
+                    !graph.closes_cycle(sourcing, target)
+            })
+            .collect();
+        let Some(&target) = pick_option(rng, &targets) else {
+            return self.touch(rng);
+        };
+
+        let existing = self.edge_position(sourcing, target);
+        let target_path = self.files[target].path.clone();
+        let statements = &mut self.files[sourcing].program.statements;
         match existing {
             Some(position) => {
                 statements.remove(position);
@@ -596,7 +692,63 @@ impl Draft {
                 statements.insert(index, source(&target_path));
             },
         }
-        self.edit(sourcing)
+        self.edit(FileId(sourcing))
+    }
+
+    /// Closes a cycle along an existing path when the draft has none, or
+    /// removes an edge on a cycle when it has one, so a history can lose its
+    /// cycle and later checkpoints compare again. `None` when the graph offers
+    /// neither, as for an edgeless draft.
+    fn cycle_edit(&mut self, rng: &mut StdRng) -> Option<Op> {
+        let graph = self.graph();
+        if graph.is_cyclic() {
+            let mut on_cycle = Vec::new();
+            for (file, draft) in self.files.iter().enumerate() {
+                for (position, stmt) in draft.program.statements.iter().enumerate() {
+                    let Some(target) = self.file_named(source_file_target(stmt)) else {
+                        continue;
+                    };
+                    if graph.closes_cycle(file, target) {
+                        on_cycle.push((file, position));
+                    }
+                }
+            }
+            let &(file, position) = pick_option(rng, &on_cycle)?;
+            self.files[file].program.statements.remove(position);
+            return Some(self.edit(FileId(file)));
+        }
+
+        let &(sourcing, target) = pick_option(rng, &graph.back_edges())?;
+        let target_path = self.files[target].path.clone();
+        let statements = &mut self.files[sourcing].program.statements;
+        let index = leading_calls_end(statements);
+        statements.insert(index, source(&target_path));
+        Some(self.edit(FileId(sourcing)))
+    }
+
+    fn graph(&self) -> SourceGraph {
+        let files: Vec<(Owner, &str, &Program)> = self
+            .files
+            .iter()
+            .map(|file| (self.owner, file.path.as_str(), &file.program))
+            .collect();
+        SourceGraph::new(&files)
+    }
+
+    /// Position of the first top-level statement in `sourcing` that sources
+    /// `target`.
+    fn edge_position(&self, sourcing: usize, target: usize) -> Option<usize> {
+        let target_path = self.files[target].path.as_str();
+        self.files[sourcing]
+            .program
+            .statements
+            .iter()
+            .position(|stmt| source_file_target(stmt) == Some(target_path))
+    }
+
+    fn file_named(&self, path: Option<&str>) -> Option<usize> {
+        let path = path?;
+        self.files.iter().position(|file| file.path == path)
     }
 
     fn edit_depends(&mut self, rng: &mut StdRng) -> Option<Op> {
@@ -826,19 +978,21 @@ mod tests {
 
     #[test]
     fn test_seed_corpus_observes_source_motifs() {
-        for motif in MOTIFS {
+        for motif in ACYCLIC_MOTIFS.into_iter().chain(CYCLIC_MOTIFS) {
             for files in motif.min_files()..=MAX_FILES {
                 let edges = motif.edges(files);
                 if !matches!(motif, Motif::Isolated) {
                     assert!(edges.iter().any(|&(from, _)| from == 0));
                 }
+                let graph = SourceGraph::from_edges(files, &edges);
+                assert_eq!(graph.is_cyclic(), motif.is_cyclic());
             }
         }
 
         for seed in 0..6 {
             let corpus = seed_corpus(seed);
             let mut start = 0;
-            for index in 0..MOTIFS.len() {
+            for index in 0..MOTIFS_PER_SEED {
                 let scenario = &corpus[start + 2];
                 let programs: Vec<&Program> = scenario
                     .initial
@@ -850,9 +1004,97 @@ mod tests {
                     observed_file(&scenario.cold_entry, &programs),
                     Some(FileId(0))
                 );
+                assert_eq!(
+                    SourceGraph::of_spec(&scenario.initial).is_cyclic(),
+                    index == CYCLIC_POSITION
+                );
                 start += 4 + usize::from(package_layer(seed, index) != PackageLayer::Bare);
             }
             assert_eq!(start, corpus.len());
+        }
+    }
+
+    /// Cycle recovery coverage rests on the per-seed rotation, so every seed
+    /// must keep a cyclic `source()` graph, a re-export cycle, and a cold
+    /// entry into that cycle.
+    #[test]
+    fn test_every_seed_has_a_cyclic_source_scenario_and_a_reexport_cycle() {
+        for seed in 0..50 {
+            let corpus = seed_corpus(seed);
+            assert!(corpus
+                .iter()
+                .any(|scenario| SourceGraph::of_spec(&scenario.initial).is_cyclic()));
+            assert!(corpus.iter().any(|scenario| {
+                let packages = &scenario.initial.packages;
+                let Query::PackageResolve(entry, ..) = &scenario.cold_entry else {
+                    return false;
+                };
+                let entered = &packages[entry.0];
+                entered.reexports.iter().any(|reexport| {
+                    packages.iter().any(|other| {
+                        other.name == reexport.from &&
+                            other.reexports.iter().any(|back| back.from == entered.name)
+                    })
+                })
+            }));
+        }
+        let cyclic: Vec<Motif> = (0..CYCLIC_MOTIFS.len() as u64)
+            .map(|seed| motifs(seed)[CYCLIC_POSITION])
+            .collect();
+        assert_eq!(cyclic, CYCLIC_MOTIFS.to_vec());
+    }
+
+    #[test]
+    fn test_toggle_edge_never_closes_a_cycle_in_an_acyclic_draft() {
+        for seed in 0..20 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            for (index, motif) in motifs(seed).into_iter().enumerate() {
+                if motif.is_cyclic() {
+                    continue;
+                }
+                let layer = package_layer(seed, index);
+                let mut draft = Draft::new(
+                    motif,
+                    layer,
+                    file_layout(seed, index, layer),
+                    shiny_shape(seed, index),
+                    testthat_shape(seed, index),
+                    &mut rng,
+                );
+                assert!(!draft.graph().is_cyclic());
+                for _ in 0..50 {
+                    draft.toggle_edge(&mut rng);
+                    assert!(!draft.graph().is_cyclic());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_cycle_edit_closes_a_cycle_then_breaks_it() {
+        let mut rng = StdRng::seed_from_u64(0);
+        for seed in 0..20 {
+            let layer = package_layer(seed, 1);
+            let mut draft = Draft::new(
+                Motif::Chain,
+                layer,
+                file_layout(seed, 1, layer),
+                shiny_shape(seed, 1),
+                testthat_shape(seed, 1),
+                &mut rng,
+            );
+            assert!(draft.cycle_edit(&mut rng).is_some());
+            assert!(draft.graph().is_cyclic());
+
+            // A closed cycle can run along several paths, and each break
+            // removes one edge, so it takes as many breaks as edge-disjoint
+            // paths.
+            let mut breaks = 0;
+            while draft.graph().is_cyclic() {
+                assert!(draft.cycle_edit(&mut rng).is_some());
+                breaks += 1;
+                assert!(breaks <= MAX_FILES * MAX_FILES);
+            }
         }
     }
 

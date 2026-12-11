@@ -27,6 +27,10 @@ use self::history::alterable_ops;
 use self::history::different_query;
 use self::history::insert_op;
 use self::program::add_source_edge;
+use self::program::break_cycle;
+use self::program::closable_cycles;
+use self::program::close_cycle;
+use self::program::cycle_edge_slots;
 use self::program::flip_invocation;
 use self::program::insert_statement;
 use self::program::insertable_block_slots;
@@ -107,6 +111,10 @@ enum Step {
     AddSourceEdge,
     RedirectSourceEdge,
     RemoveSourceEdge,
+    /// Adds a back-edge on an existing `source()` path.
+    CloseCycle,
+    /// Removes a `source()` edge that lies on a cycle.
+    BreakCycle,
     SwapProvider,
     FlipInvocation,
     InsertStatement,
@@ -140,10 +148,12 @@ enum Step {
 // list changes seeded mutation sequences. The order keeps related mutations
 // adjacent rather than encoding priority. Each applicable step is registered
 // once, so all applicable steps have equal weight.
-const STEPS: [Step; 30] = [
+const STEPS: [Step; 32] = [
     Step::AddSourceEdge,
     Step::RedirectSourceEdge,
     Step::RemoveSourceEdge,
+    Step::CloseCycle,
+    Step::BreakCycle,
     Step::SwapProvider,
     Step::FlipInvocation,
     Step::InsertStatement,
@@ -180,6 +190,7 @@ impl Step {
         matches!(
             self,
             Step::RemoveSourceEdge |
+                Step::BreakCycle |
                 Step::RemoveStatement |
                 Step::UnnestStatement |
                 Step::RemoveFile |
@@ -205,6 +216,8 @@ impl Step {
             Step::RedirectSourceEdge | Step::RemoveSourceEdge | Step::SwapProvider => {
                 !slots_where(scenario, is_source).is_empty()
             },
+            Step::CloseCycle => !closable_cycles(scenario).is_empty(),
+            Step::BreakCycle => !cycle_edge_slots(scenario).is_empty(),
             Step::FlipInvocation => !slots_where(scenario, is_flippable).is_empty(),
             Step::RemoveStatement => !slots_where(scenario, |_| true).is_empty(),
             Step::ReorderStatements => !reorderable_block_slots(scenario).is_empty(),
@@ -247,6 +260,8 @@ impl Step {
             Step::AddSourceEdge => add_source_edge(rng, scenario),
             Step::RedirectSourceEdge => redirect_source_edge(rng, scenario),
             Step::RemoveSourceEdge => remove_slot(rng, scenario, slots_where(scenario, is_source)),
+            Step::CloseCycle => close_cycle(rng, scenario),
+            Step::BreakCycle => break_cycle(rng, scenario),
             Step::SwapProvider => swap_provider(rng, scenario),
             Step::FlipInvocation => flip_invocation(rng, scenario),
             Step::InsertStatement => insert_statement(rng, scenario),

@@ -80,8 +80,8 @@ pub(crate) fn render_counts(counts: &Counts) -> String {
     )
 }
 
-/// Runs the campaign over the generated seed corpus for `seed`, whose
-/// scenarios all contain a cycle.
+/// Runs the campaign over the generated seed corpus for `seed`, where one
+/// scenario group per seed starts with source and re-export cycles.
 pub(crate) fn run(seed: u64, mutations: usize) -> Summary {
     run_corpus(seed_corpus(seed), seed, mutations)
 }
@@ -306,8 +306,9 @@ mod tests {
 
     /// Mutation makes exact counts unstable. Print coverage so a reached-but-uncompared variant exposes recovery, not scheduling, as the limit.
     ///
-    /// The generated seeds all contain a cycle, so recovery can leave a query
-    /// uncompared on every descendant without failing anything. The
+    /// Generated seeds and their histories close cycles on purpose, so
+    /// recovery can leave a query uncompared on every descendant without
+    /// failing anything. The
     /// recovery-free seeds fail the test instead when mutation stops
     /// comparing some query on their descendants. The floor is one
     /// comparison because counts move with every mutator change, while the

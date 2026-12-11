@@ -53,6 +53,7 @@ use crate::fuzz::scenario::Op;
 use crate::fuzz::scenario::Query;
 use crate::fuzz::scenario::Scenario;
 use crate::fuzz::seed_corpus;
+use crate::fuzz::source_graph::SourceGraph;
 use crate::fuzz::spec::FactsEdit;
 use crate::fuzz::spec::FileId;
 use crate::fuzz::spec::FileSpec;
@@ -259,6 +260,25 @@ fn test_source_edge_steps_add_and_remove_an_edge() {
 
     Step::RemoveSourceEdge.apply(&mut rng, &mut scenario);
     assert_eq!(slots_where(&scenario, is_source).len(), edges);
+}
+
+#[test]
+fn test_cycle_steps_close_and_break_a_cycle() {
+    let mut rng = StdRng::seed_from_u64(0);
+    let mut scenario = corpus::scenario("acyclic_pair_closes_then_reopens");
+    assert!(!SourceGraph::of_spec(&scenario.initial).is_cyclic());
+    assert!(!Step::BreakCycle.applies(&scenario));
+
+    assert!(Step::CloseCycle.applies(&scenario));
+    Step::CloseCycle.apply(&mut rng, &mut scenario);
+    assert!(SourceGraph::of_spec(&scenario.initial).is_cyclic());
+    assert!(scenario.validate().is_ok());
+    assert!(!Step::CloseCycle.applies(&scenario));
+
+    assert!(Step::BreakCycle.applies(&scenario));
+    Step::BreakCycle.apply(&mut rng, &mut scenario);
+    assert!(!SourceGraph::of_spec(&scenario.initial).is_cyclic());
+    assert!(scenario.validate().is_ok());
 }
 
 /// Check that repeated mutations keep initial and replacement programs

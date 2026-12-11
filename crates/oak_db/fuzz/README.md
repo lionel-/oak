@@ -6,7 +6,7 @@ This crate is a nested workspace, so nothing outside `cargo +nightly fuzz` build
 
 ## What it checks
 
-Each scenario must finish without panicking or hanging. The semantic campaign also compares selected answers from the edited database with those from a fresh one until either execution recovers from a cycle. It compares definition lists and visible names, including binding order, blockers, and pending package work, as well as supplier reports, variable lookups, and each file's resolved uses of a name. Every generated seed contains a cycle, so the campaign also mutates a few acyclic edited scenarios and fails if any compared query goes uncompared on their descendants. Focused regression tests still check expected semantics.
+Each scenario must finish without panicking or hanging. The semantic campaign also compares selected answers from the edited database with those from a fresh one until either execution recovers from a cycle. It compares definition lists and visible names, including binding order, blockers, and pending package work, as well as supplier reports, variable lookups, and each file's resolved uses of a name. Most generated seed scenarios start acyclic, but each seed corpus keeps one group with source and re-export cycles, and histories and mutations close and break cycles on purpose. Recovery can therefore leave a query uncompared, so the campaign also mutates a few recovery-free scenarios and fails if any compared query goes uncompared on their descendants. Focused regression tests still check expected semantics.
 
 Scenarios cover source cycles, package re-export cycles, and consumer paths into both. Recovery logs identify which handlers ran, but not which query was Salsa's repeated key, which depends on query entry order.
 

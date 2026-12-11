@@ -39,9 +39,14 @@
 //! attach or a package's own `importFrom`, across acyclic chains, mutual
 //! re-export cycles, and effect-name shadowing through `package_binding()`.
 //!
-//! Each seed corpus contains a re-export cycle with a matching cold entry.
-//! `seed_corpus()` assigns package layers by motif position so unrelated changes
-//! to random draws cannot remove that coverage.
+//! Most seed motifs are acyclic so the fresh-database oracle can compare their
+//! checkpoints. Each seed corpus has exactly one cyclic source motif, rotated
+//! across seeds so every cyclic shape is covered within five seeds, and pairs
+//! it with the re-export cycle and its matching cold entry. `seed_corpus()`
+//! assigns motifs and package layers by position so unrelated changes to random
+//! draws cannot remove that coverage. Generated histories and mutations also
+//! close a cycle along an existing `source()` path or break one on purpose,
+//! while random edge toggles in an acyclic draft never close one.
 //!
 //! Package-owned `R/*.R` files form the loadable collation, while its remaining
 //! files are standalone scripts. A motif-position layout rotation ensures every
@@ -94,6 +99,7 @@ pub(crate) mod oracle;
 mod panics;
 mod run;
 mod scenario;
+mod source_graph;
 mod spec;
 mod targets;
 mod traversal;
