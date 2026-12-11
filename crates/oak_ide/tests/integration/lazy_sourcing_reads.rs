@@ -276,6 +276,84 @@ fn test_package_on_the_caller_search_path() {
     );
 }
 
+/// `a.R` and `b.R` source each other at their top level, then both bind the
+/// names that their function bodies read.
+const MUTUAL_A: &str =
+    "source(\"b.R\")\nx <- 1L\nf <- function(a) NULL\ng <- function() x\nh <- function() f\n";
+const MUTUAL_B: &str =
+    "source(\"a.R\")\nx <- \"b\"\nf <- function(b) NULL\ng <- function() x\nh <- function() f\n";
+
+/// The readers in `a.R` and in `b.R`, in a fresh database whose first query
+/// is in the file at `entry`.
+fn mutual_readers(entry: usize) -> Vec<Readers> {
+    let mut db = OakDatabase::new();
+    let files: Vec<File> = [("a.R", MUTUAL_A), ("b.R", MUTUAL_B)]
+        .iter()
+        .map(|(name, contents)| upsert(&mut db, name, contents))
+        .collect();
+    place_in_workspace_scripts(&mut db, files.clone());
+    let first = readers_at(&db, files[entry]);
+    let second = readers_at(&db, files[1 - entry]);
+    if entry == 0 {
+        vec![first, second]
+    } else {
+        vec![second, first]
+    }
+}
+
+/// Index recovery erases both `source()` edges of the cycle (see
+/// `test_mutual_sourcing_devolves_to_standalone_scripts` in `oak_db`), so
+/// each file reads only its own top level. [`File::resolve()`] finds nothing:
+/// the cycle's `exports()` fallback is empty, yet the file's own exports bind
+/// `x` on every path, which ends the walk.
+fn mutual_expected() -> Vec<Readers> {
+    vec![
+        Readers {
+            goto: strings(&["a.R:2"]),
+            paths: strings(&["own: a.R:2 (definite)"]),
+            help: (Some(strings(&["a"])), String::from("UserCode")),
+            ty: Some(String::from("1L")),
+            end_of_file: Vec::new(),
+        },
+        Readers {
+            goto: strings(&["b.R:2"]),
+            paths: strings(&["own: b.R:2 (definite)"]),
+            help: (Some(strings(&["b"])), String::from("UserCode")),
+            ty: Some(String::from("\"b\"")),
+            end_of_file: Vec::new(),
+        },
+    ]
+}
+
+#[test]
+fn test_mutual_sourcing_lazy_reads_entered_from_a() {
+    assert_eq!(mutual_readers(0), mutual_expected());
+}
+
+#[test]
+fn test_mutual_sourcing_lazy_reads_entered_from_b() {
+    assert_eq!(mutual_readers(1), mutual_expected());
+}
+
+/// `top.R` sources `main.R`, which sources `defs.R` and then rebinds the
+/// names. Unlike a cycle, both edges survive index recovery, yet the read in
+/// `defs.R` stops at its own binding today.
+#[test]
+fn test_forwarding_caller_rebinding_after_the_call_today() {
+    let main = format!("source(\"defs.R\")\n{AFTER}");
+    assert_eq!(
+        readers(
+            &[
+                ("defs.R", DEFS),
+                ("main.R", &main),
+                ("top.R", "source(\"main.R\")\n"),
+            ],
+            0
+        ),
+        own_definition()
+    );
+}
+
 /// What each reader answers, with definitions written `<file>:<line>`.
 #[derive(Debug, PartialEq, Eq)]
 struct Readers {
