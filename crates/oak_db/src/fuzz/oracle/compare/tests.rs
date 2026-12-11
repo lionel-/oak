@@ -12,6 +12,8 @@ use oak_semantic::value::Value;
 
 use super::*;
 use crate::fuzz::build::binding;
+use crate::fuzz::build::function_def;
+use crate::fuzz::build::library;
 use crate::fuzz::build::reader;
 use crate::fuzz::build::source;
 use crate::fuzz::corpus;
@@ -30,8 +32,13 @@ use crate::fuzz::seed_corpus;
 use crate::fuzz::spec::FileId;
 use crate::fuzz::spec::FileSpec;
 use crate::fuzz::spec::Owner;
+use crate::fuzz::spec::PackageId;
+use crate::fuzz::spec::PackageKind;
+use crate::fuzz::spec::PackageSpec;
+use crate::fuzz::spec::Reexport;
 use crate::fuzz::Runner;
 use crate::BindingKind;
+use crate::NamespaceVisibility;
 
 fn script(path: &str, statements: Vec<Stmt>) -> FileSpec {
     FileSpec {
@@ -317,6 +324,134 @@ fn test_comparisons_resume_once_a_broken_cycle_executes_again() {
     assert_eq!(observer.counts().resumed_after_break, 1);
     assert_eq!(observer.counts().resumed_model_cyclic, 0);
     assert!(observer.finding().is_none());
+}
+
+/// `R/a.R` sources the later collation member `R/b.R`, whose
+/// `cross_file_layers()` reads `R/a.R` through the collation loader, a cycle
+/// without a `source()` cycle, as `Motif::LoaderCycle` builds. Dropping the
+/// `source()` call breaks it, and the lookup in `R/b.R` compares again.
+#[test]
+fn test_comparisons_resume_once_a_loader_cycle_breaks() {
+    let initial = WorkspaceSpec {
+        installed: vec!["base".to_string(), "pkga".to_string()],
+        packages: vec![package_spec("mypkg", PackageKind::Workspace, &[], &[])],
+        files: vec![
+            member("R/a.R", vec![
+                library("pkga"),
+                source("R/b.R"),
+                binding("val_0"),
+            ]),
+            member("R/b.R", vec![
+                library("pkga"),
+                binding("val_1"),
+                reader(&["val_0"]),
+            ]),
+        ],
+        facts: Default::default(),
+        depends: Default::default(),
+    };
+    let ops = vec![
+        Op::Query(lazy_lookup(1, "val_0")),
+        edit(0, vec![library("pkga"), binding("val_0")]),
+        Op::Query(lazy_lookup(1, "val_0")),
+    ];
+    let scenario = Scenario::cold(initial, lazy_lookup(1, "val_0"), ops);
+
+    let observer = run(&scenario, Fresh);
+
+    assert!(recovery::fired()
+        .iter()
+        .any(|entry| entry.starts_with("cross_file_layers(")));
+    assert_eq!(observer.counts().lazy_lookup.reached, 3);
+    assert_eq!(observer.counts().compared_cold_entry_recovery, 1);
+    assert_eq!(observer.counts().skipped_historical, 1);
+    assert_eq!(observer.counts().compared_total(), 1);
+    assert_eq!(observer.counts().resumed, 1);
+    assert_eq!(observer.counts().resumed_after_break, 1);
+    assert_eq!(observer.counts().resumed_model_cyclic, 0);
+    assert!(observer.finding().is_none());
+}
+
+/// `mypkg` and `lib0` re-export `exp_a` from each other, so
+/// `Package::resolve()` re-enters its key. No op edits package metadata, so a
+/// history breaks a re-export cycle by giving `mypkg` its own definition,
+/// which stops resolution before it follows the re-export. The fallback of
+/// `lib0` stays memoized but unread, and the comparison resumes.
+///
+/// The re-export edges remain, so `model_cyclic()` still models a cycle and
+/// counts the comparison under `resumed_model_cyclic` rather than
+/// `resumed_after_break`.
+#[test]
+fn test_comparisons_resume_once_a_local_definition_breaks_a_reexport_cycle() {
+    let initial = WorkspaceSpec {
+        installed: vec!["base".to_string()],
+        packages: vec![
+            package_spec("mypkg", PackageKind::Workspace, &["exp_a"], &[(
+                "exp_a", "lib0",
+            )]),
+            package_spec("lib0", PackageKind::Library, &["exp_a"], &[(
+                "exp_a", "mypkg",
+            )]),
+        ],
+        files: vec![member("R/a.R", vec![binding("val_0")])],
+        facts: Default::default(),
+        depends: Default::default(),
+    };
+    let resolve = Query::PackageResolve(
+        PackageId(0),
+        "exp_a".to_string(),
+        NamespaceVisibility::Exported,
+    );
+    let ops = vec![
+        Op::Query(resolve.clone()),
+        edit(0, vec![binding("val_0"), function_def("exp_a", vec![])]),
+        Op::Query(resolve.clone()),
+    ];
+    let scenario = Scenario::cold(initial, resolve, ops);
+
+    let observer = run(&scenario, Fresh);
+
+    assert!(recovery::fired()
+        .iter()
+        .any(|entry| entry.starts_with("Package::resolve(")));
+    assert_eq!(observer.counts().package_resolve.reached, 3);
+    assert_eq!(observer.counts().compared_cold_entry_recovery, 1);
+    assert_eq!(observer.counts().skipped_historical, 1);
+    assert_eq!(observer.counts().compared_total(), 1);
+    assert_eq!(observer.counts().resumed, 1);
+    assert_eq!(observer.counts().resumed_after_break, 0);
+    assert_eq!(observer.counts().resumed_model_cyclic, 1);
+    assert!(observer.finding().is_none());
+}
+
+fn member(path: &str, statements: Vec<Stmt>) -> FileSpec {
+    FileSpec {
+        owner: Owner::Package(PackageId(0)),
+        path: path.to_string(),
+        program: Program { statements },
+    }
+}
+
+fn package_spec(
+    name: &str,
+    kind: PackageKind,
+    exports: &[&str],
+    reexports: &[(&str, &str)],
+) -> PackageSpec {
+    PackageSpec {
+        name: name.to_string(),
+        kind,
+        exports: exports.iter().map(|export| export.to_string()).collect(),
+        reexports: reexports
+            .iter()
+            .map(|(name, from)| Reexport {
+                name: name.to_string(),
+                from: from.to_string(),
+            })
+            .collect(),
+        collate: None,
+        export_patterns: Vec::new(),
+    }
 }
 
 /// Editing a file outside the cycle leaves the fallbacks memoized: Salsa
