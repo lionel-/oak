@@ -16,6 +16,20 @@ pub(super) fn function_def(name: &str, body: Vec<Stmt>) -> Stmt {
     Stmt::bind(name, Expr::function(body))
 }
 
+/// Binds `lazy_reads` to a function whose body uses each of `names`, giving
+/// [`Query::LazyLookup`] a lazy use of each name to look up from. The binding
+/// name differs from the generator's deferred `read` function so a file can
+/// hold both without rebinding either.
+///
+/// [`Query::LazyLookup`]: crate::fuzz::scenario::Query::LazyLookup
+pub(super) fn reader<S: AsRef<str>>(names: &[S]) -> Stmt {
+    let uses = names
+        .iter()
+        .map(|name| Stmt::use_of(name.as_ref()))
+        .collect();
+    function_def("lazy_reads", uses)
+}
+
 /// Builds a marker call without an effect. `is_shiny_entry_file()` recognizes
 /// its name in the source, so `app.R` can be classified without modeling
 /// `shiny::shinyApp()`.

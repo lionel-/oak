@@ -1,5 +1,7 @@
 //! Mutates edit histories and selects replacement queries.
 
+use oak_semantic::fuzz::Program;
+
 use super::initial_depends_edit;
 use super::pick;
 use crate::fuzz::budgets::MAX_DEPENDS;
@@ -107,14 +109,25 @@ pub(super) fn insert_op(rng: &mut impl Choose, scenario: &mut Scenario) {
 /// may still analyze a pending file. Recomputing from the current history repairs
 /// pairings removed or retargeted by later mutations.
 pub(super) fn pending_replacements(scenario: &Scenario, until: usize) -> Vec<FileId> {
-    pending_with(&scenario.ops[..until], None)
+    pending_with(scenario, until, None)
 }
 
 /// Simulates one query retarget so [`settleable_queries()`] can reject changes
-/// that do not reduce the final pending set.
-fn pending_with(ops: &[Op], observer: Option<(usize, FileId)>) -> Vec<FileId> {
+/// that do not reduce the final pending set. Tracks each file's latest program
+/// because [`observed_file()`] reads it to decide whether a lookup observes.
+fn pending_with(
+    scenario: &Scenario,
+    until: usize,
+    observer: Option<(usize, FileId)>,
+) -> Vec<FileId> {
+    let mut programs: Vec<&Program> = scenario
+        .initial
+        .files
+        .iter()
+        .map(|file| &file.program)
+        .collect();
     let mut pending: Vec<FileId> = Vec::new();
-    for (index, op) in ops.iter().enumerate() {
+    for (index, op) in scenario.ops[..until].iter().enumerate() {
         let substituted = match observer {
             Some((at, file)) if at == index => Some(file),
             _ => None,
@@ -125,13 +138,16 @@ fn pending_with(ops: &[Op], observer: Option<(usize, FileId)>) -> Vec<FileId> {
         }
         match op {
             Op::Edit(edit) => {
+                if let Some(program) = programs.get_mut(edit.file.0) {
+                    *program = &edit.program;
+                }
                 if !pending.contains(&edit.file) {
                     pending.push(edit.file);
                 }
             },
             Op::Facts(_) | Op::Depends(_) => {},
             Op::Query(query) => {
-                if let Some(observed) = observed_file(query) {
+                if let Some(observed) = observed_file(query, &programs) {
                     pending.retain(|candidate| *candidate != observed);
                 }
             },
@@ -217,7 +233,8 @@ pub(super) fn settleable_queries(scenario: &Scenario) -> Vec<(usize, FileId)> {
             continue;
         }
         for &file in &pending {
-            if pending_with(&scenario.ops, Some((index, file))).len() < pending.len() {
+            if pending_with(scenario, scenario.ops.len(), Some((index, file))).len() < pending.len()
+            {
                 settleable.push((index, file));
             }
         }

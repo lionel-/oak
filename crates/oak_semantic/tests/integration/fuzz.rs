@@ -317,6 +317,44 @@ fn test_last_identifier_is_not_inside_the_source_target_string() {
     assert_eq!(&rendered.text[offset..offset + "source".len()], "source");
 }
 
+/// Only a top-level function whose body binds nothing reads lazily at the
+/// file's end. A nested function and a body with a binding don't qualify.
+#[test]
+fn test_lazy_uses_are_bare_reads_in_a_binding_free_top_level_body() {
+    let rendered = program(vec![
+        Stmt::bind(
+            "read",
+            Expr::function(vec![Stmt::use_of("val_0"), Stmt::use_of("val_1")]),
+        ),
+        Stmt::bind(
+            "local_read",
+            Expr::function(vec![
+                Stmt::bind("val_2", Expr::Num(1)),
+                Stmt::use_of("val_2"),
+            ]),
+        ),
+        Stmt::bind(
+            "outer",
+            Expr::function(vec![Stmt::Expr(Expr::function(vec![Stmt::use_of(
+                "val_3",
+            )]))]),
+        ),
+        Stmt::use_of("val_4"),
+    ])
+    .render();
+
+    let names: Vec<&str> = rendered
+        .lazy_uses
+        .iter()
+        .map(|lazy_use| lazy_use.name.as_str())
+        .collect();
+    assert_eq!(names, ["val_0", "val_1"]);
+    for lazy_use in &rendered.lazy_uses {
+        let end = lazy_use.offset + lazy_use.name.len();
+        assert_eq!(&rendered.text[lazy_use.offset..end], lazy_use.name);
+    }
+}
+
 // --- Backticked shadow binding ---
 
 #[test]

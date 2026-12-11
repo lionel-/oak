@@ -88,6 +88,12 @@ impl Mutate<Scenario> for ScenarioMutator {
             }
             mutations.mutation(|context| {
                 step.apply(context.rng(), scenario);
+                // A shrink that removed a reader would get it back here and
+                // make no progress. A lookup left without a use runs nothing,
+                // and `observed_file()` does not count it as an observer.
+                if !shrink {
+                    scenario.supply_lazy_uses();
+                }
                 Ok(())
             })?;
         }

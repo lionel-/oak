@@ -64,11 +64,11 @@ impl Summary {
 
 pub(crate) fn render_counts(counts: &Counts) -> String {
     format!(
-        "reached {} (resolve {}/{}, resolve_at {}/{}, package_resolve {}/{}, visible_names_at {}/{}), \
+        "reached {} (lazy_lookup {}/{}, resolve_at {}/{}, package_resolve {}/{}, visible_names_at {}/{}), \
          compared {} (after edit {}), skipped {} historical + {} reference",
         counts.reached_total(),
-        counts.resolve.compared,
-        counts.resolve.reached,
+        counts.lazy_lookup.compared,
+        counts.lazy_lookup.reached,
         counts.resolve_at.compared,
         counts.resolve_at.reached,
         counts.package_resolve.compared,
@@ -325,8 +325,8 @@ mod tests {
         assert_eq!(summary.files, 4);
         assert_eq!(summary.checked, 2);
         assert_eq!(summary.rejected, 2);
-        assert_eq!(summary.counts.resolve.reached, 12);
-        assert_eq!(summary.counts.resolve.compared, 12);
+        assert_eq!(summary.counts.lazy_lookup.reached, 12);
+        assert_eq!(summary.counts.lazy_lookup.compared, 12);
         assert_eq!(summary.counts.compared_after_edit, 8);
         assert_eq!(summary.counts.resolve_at.reached, 0);
         assert_eq!(summary.counts.package_resolve.reached, 0);

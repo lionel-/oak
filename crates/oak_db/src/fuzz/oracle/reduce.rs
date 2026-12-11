@@ -136,7 +136,7 @@ struct Signature {
 /// different file changes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Target {
-    Resolve {
+    LazyLookup {
         path: String,
         name: String,
     },
@@ -158,7 +158,7 @@ enum Target {
 impl Signature {
     fn of(finding: &Mismatch, spec: &WorkspaceSpec) -> Signature {
         let target = match &finding.query {
-            Query::Resolve(file, name) => Target::Resolve {
+            Query::LazyLookup(file, name) => Target::LazyLookup {
                 path: spec.absolute_path(*file),
                 name: name.clone(),
             },
@@ -277,7 +277,7 @@ mod tests {
         let absent = Observation::Definitions(vec![]);
         Mismatch {
             checkpoint: Checkpoint::ColdEntry,
-            query: Query::Resolve(FileId(file), name.to_string()),
+            query: Query::LazyLookup(FileId(file), name.to_string()),
             historical: if historical_present {
                 present.clone()
             } else {

@@ -51,22 +51,22 @@ fn test_scenario_rename_and_undo_across_files() {
 
     world.apply(&scenario.ops[0], &mut Unobserved);
 
-    assert_eq!(world.file_resolve(FileId(1), "val_0"), ["w/a.R"]);
-    assert_eq!(world.file_resolve(FileId(1), "val_3"), NO_TARGETS);
+    assert_eq!(world.lazy_lookup(FileId(1), "val_0"), ["w/a.R"]);
+    assert_eq!(world.lazy_lookup(FileId(1), "val_3"), NO_TARGETS);
 
     world.apply(&scenario.ops[1], &mut Unobserved);
     world.apply(&scenario.ops[2], &mut Unobserved);
     world.apply(&scenario.ops[3], &mut Unobserved);
 
-    assert_eq!(world.file_resolve(FileId(1), "val_0"), NO_TARGETS);
-    assert_eq!(world.file_resolve(FileId(1), "val_3"), ["w/a.R"]);
+    assert_eq!(world.lazy_lookup(FileId(1), "val_0"), NO_TARGETS);
+    assert_eq!(world.lazy_lookup(FileId(1), "val_3"), ["w/a.R"]);
 
     world.apply(&scenario.ops[4], &mut Unobserved);
     world.apply(&scenario.ops[5], &mut Unobserved);
     world.apply(&scenario.ops[6], &mut Unobserved);
 
-    assert_eq!(world.file_resolve(FileId(1), "val_0"), ["w/a.R"]);
-    assert_eq!(world.file_resolve(FileId(1), "val_3"), NO_TARGETS);
+    assert_eq!(world.lazy_lookup(FileId(1), "val_0"), ["w/a.R"]);
+    assert_eq!(world.lazy_lookup(FileId(1), "val_3"), NO_TARGETS);
 }
 
 #[test]
@@ -262,12 +262,12 @@ fn test_scenario_recursive_source_dir_resolves_package_scripts() {
 
     assert_eq!(world.source_targets(FileId(0)), ["p/mypkg/inst/sub/c.R"]);
 
-    assert_eq!(world.file_resolve(FileId(1), "val_a"), ["p/mypkg/R/a.R"]);
+    assert_eq!(world.lazy_lookup(FileId(1), "val_a"), ["p/mypkg/R/a.R"]);
 
-    assert_eq!(world.file_resolve(FileId(3), "val_a"), NO_DEFINITIONS);
-    assert_eq!(world.file_resolve(FileId(3), "val_b"), NO_DEFINITIONS);
+    assert_eq!(world.lazy_lookup(FileId(3), "val_a"), NO_DEFINITIONS);
+    assert_eq!(world.lazy_lookup(FileId(3), "val_b"), NO_DEFINITIONS);
 
-    assert_eq!(world.file_resolve(FileId(2), "val_a"), ["p/mypkg/R/a.R"]);
+    assert_eq!(world.lazy_lookup(FileId(2), "val_a"), ["p/mypkg/R/a.R"]);
 }
 
 // == Project layouts ==
@@ -279,12 +279,12 @@ fn test_scenario_testthat_test_sees_helpers_and_package() {
     let scenario = corpus::scenario("testthat_test_sees_helpers_and_package");
     let world = start(&scenario);
 
-    assert_eq!(world.file_resolve(FileId(2), "helper_fn"), [
+    assert_eq!(world.lazy_lookup(FileId(2), "helper_fn"), [
         "p/mypkg/tests/testthat/helper-b.R"
     ]);
-    assert_eq!(world.file_resolve(FileId(2), "pkg_fn"), ["p/mypkg/R/a.R"]);
+    assert_eq!(world.lazy_lookup(FileId(2), "pkg_fn"), ["p/mypkg/R/a.R"]);
 
-    assert_eq!(world.file_resolve(FileId(1), "val_c"), NO_DEFINITIONS);
+    assert_eq!(world.lazy_lookup(FileId(1), "val_c"), NO_DEFINITIONS);
 }
 
 /// Helper edits reach test files through testthat's support collation, not the
@@ -294,17 +294,17 @@ fn test_scenario_testthat_helper_edit_changes_the_test_view() {
     let scenario = corpus::scenario("testthat_helper_edit_changes_the_test_view");
     let mut world = start(&scenario);
 
-    assert_eq!(world.file_resolve(FileId(2), "helper_fn"), [
+    assert_eq!(world.lazy_lookup(FileId(2), "helper_fn"), [
         "p/mypkg/tests/testthat/helper-b.R"
     ]);
 
     world.apply(&scenario.ops[0], &mut Unobserved);
 
-    assert_eq!(world.file_resolve(FileId(2), "helper_fn"), NO_DEFINITIONS);
-    assert_eq!(world.file_resolve(FileId(2), "helper_val"), [
+    assert_eq!(world.lazy_lookup(FileId(2), "helper_fn"), NO_DEFINITIONS);
+    assert_eq!(world.lazy_lookup(FileId(2), "helper_val"), [
         "p/mypkg/tests/testthat/helper-b.R"
     ]);
-    assert_eq!(world.file_resolve(FileId(2), "pkg_fn"), ["p/mypkg/R/a.R"]);
+    assert_eq!(world.lazy_lookup(FileId(2), "pkg_fn"), ["p/mypkg/R/a.R"]);
 }
 
 #[test]
@@ -312,8 +312,8 @@ fn test_scenario_shiny_entry_sees_global_and_r_files() {
     let scenario = corpus::scenario("shiny_entry_sees_global_and_r_files");
     let world = start(&scenario);
 
-    assert_eq!(world.file_resolve(FileId(0), "global_fn"), ["w/global.R"]);
-    assert_eq!(world.file_resolve(FileId(0), "r_fn"), ["w/R/a.R"]);
+    assert_eq!(world.lazy_lookup(FileId(0), "global_fn"), ["w/global.R"]);
+    assert_eq!(world.lazy_lookup(FileId(0), "r_fn"), ["w/R/a.R"]);
 }
 
 #[test]
@@ -321,16 +321,16 @@ fn test_scenario_shiny_marker_removed_stops_autoload() {
     let scenario = corpus::scenario("shiny_marker_removed_stops_autoload");
     let mut world = start(&scenario);
 
-    assert_eq!(world.file_resolve(FileId(0), "r_fn"), ["w/R/a.R"]);
-    assert_eq!(world.file_resolve(FileId(2), "global_fn"), ["w/global.R"]);
+    assert_eq!(world.lazy_lookup(FileId(0), "r_fn"), ["w/R/a.R"]);
+    assert_eq!(world.lazy_lookup(FileId(2), "global_fn"), ["w/global.R"]);
 
     world.apply(&scenario.ops[0], &mut Unobserved);
 
-    assert_eq!(world.file_resolve(FileId(0), "r_fn"), NO_DEFINITIONS);
-    assert_eq!(world.file_resolve(FileId(0), "global_fn"), NO_DEFINITIONS);
+    assert_eq!(world.lazy_lookup(FileId(0), "r_fn"), NO_DEFINITIONS);
+    assert_eq!(world.lazy_lookup(FileId(0), "global_fn"), NO_DEFINITIONS);
     // Resolving `R/a.R` verifies that changing `app.R` invalidates its
     // sibling's autoload context.
-    assert_eq!(world.file_resolve(FileId(2), "global_fn"), NO_DEFINITIONS);
+    assert_eq!(world.lazy_lookup(FileId(2), "global_fn"), NO_DEFINITIONS);
 }
 
 /// `_disable_autoload.R` is presence-driven. It unclassifies `R/` siblings
@@ -340,12 +340,12 @@ fn test_scenario_shiny_disabled_autoload_drops_the_r_sibling() {
     let scenario = corpus::scenario("shiny_disabled_autoload_drops_the_r_sibling");
     let world = start(&scenario);
 
-    assert_eq!(world.file_resolve(FileId(0), "global_fn"), ["w/global.R"]);
-    assert_eq!(world.file_resolve(FileId(0), "r_fn"), NO_DEFINITIONS);
+    assert_eq!(world.lazy_lookup(FileId(0), "global_fn"), ["w/global.R"]);
+    assert_eq!(world.lazy_lookup(FileId(0), "r_fn"), NO_DEFINITIONS);
 
     // Resolving `R/a.R` verifies that disabling autoload also removes its
     // `global.R` support.
-    assert_eq!(world.file_resolve(FileId(3), "global_fn"), NO_DEFINITIONS);
+    assert_eq!(world.lazy_lookup(FileId(3), "global_fn"), NO_DEFINITIONS);
 }
 
 /// `R/app.R` must join the outer app because a self-rooted entry would look
@@ -355,9 +355,9 @@ fn test_scenario_shiny_nested_app_file_joins_the_enclosing_app() {
     let scenario = corpus::scenario("shiny_nested_app_file_joins_the_enclosing_app");
     let world = start(&scenario);
 
-    assert_eq!(world.file_resolve(FileId(2), "global_fn"), ["w/global.R"]);
+    assert_eq!(world.lazy_lookup(FileId(2), "global_fn"), ["w/global.R"]);
 
-    assert_eq!(world.file_resolve(FileId(0), "nested_fn"), ["w/R/app.R"]);
+    assert_eq!(world.lazy_lookup(FileId(0), "nested_fn"), ["w/R/app.R"]);
 }
 
 #[test]
@@ -365,7 +365,7 @@ fn test_scenario_testthat_setup_outranks_helper() {
     let scenario = corpus::scenario("testthat_setup_outranks_helper");
     let world = start(&scenario);
 
-    assert_eq!(world.file_resolve(FileId(3), "shared_fn"), [
+    assert_eq!(world.lazy_lookup(FileId(3), "shared_fn"), [
         "p/mypkg/tests/testthat/setup-c.R"
     ]);
 }
@@ -375,7 +375,7 @@ fn test_scenario_testthat_teardown_is_excluded_from_support() {
     let scenario = corpus::scenario("testthat_teardown_is_excluded_from_support");
     let world = start(&scenario);
 
-    assert_eq!(world.file_resolve(FileId(2), "teardown_fn"), NO_DEFINITIONS);
+    assert_eq!(world.lazy_lookup(FileId(2), "teardown_fn"), NO_DEFINITIONS);
 }
 
 #[test]
@@ -383,7 +383,7 @@ fn test_scenario_testthat_nested_file_is_not_a_testthat_file() {
     let scenario = corpus::scenario("testthat_nested_file_is_not_a_testthat_file");
     let world = start(&scenario);
 
-    assert_eq!(world.file_resolve(FileId(2), "nested_fn"), NO_DEFINITIONS);
+    assert_eq!(world.lazy_lookup(FileId(2), "nested_fn"), NO_DEFINITIONS);
 }
 
 #[test]
@@ -391,7 +391,7 @@ fn test_scenario_package_r_file_excluded_from_collate_is_a_script() {
     let scenario = corpus::scenario("package_r_file_excluded_from_collate_is_a_script");
     let world = start(&scenario);
 
-    assert_eq!(world.file_resolve(FileId(1), "kept_fn"), NO_DEFINITIONS);
+    assert_eq!(world.lazy_lookup(FileId(1), "kept_fn"), NO_DEFINITIONS);
     assert_eq!(
         world.package_collation(PackageId(0)),
         Some(vec!["a.R".to_string()])
@@ -526,7 +526,7 @@ fn test_scenario_attached_package_consumer_resolves_a_reexport() {
     let world = start(&scenario);
     let fired = recovery::fired();
 
-    assert_eq!(world.file_resolve(FileId(1), "exp_a"), ["p/pkgw/R/a.R"]);
+    assert_eq!(world.lazy_lookup(FileId(1), "exp_a"), ["p/pkgw/R/a.R"]);
     assert!(fired.is_empty());
 }
 
@@ -538,21 +538,21 @@ fn test_scenario_depends_edit_attaches_and_detaches() {
     let scenario = corpus::scenario("depends_edit_attaches_and_detaches");
     let mut world = start(&scenario);
 
-    assert_eq!(world.file_resolve(FileId(1), "exp_a"), NO_DEFINITIONS);
+    assert_eq!(world.lazy_lookup(FileId(1), "exp_a"), NO_DEFINITIONS);
 
     world.apply(&scenario.ops[0], &mut Unobserved);
-    assert_eq!(world.file_resolve(FileId(1), "exp_a"), ["p/pkgw/R/a.R"]);
+    assert_eq!(world.lazy_lookup(FileId(1), "exp_a"), ["p/pkgw/R/a.R"]);
 
     world.apply(&scenario.ops[2], &mut Unobserved);
-    assert_eq!(world.file_resolve(FileId(1), "exp_a"), NO_DEFINITIONS);
+    assert_eq!(world.lazy_lookup(FileId(1), "exp_a"), NO_DEFINITIONS);
 
     let runner = Runner::open();
     let mut observer = Compare::new(&scenario, Fresh);
     assert_eq!(runner.check_observed(&scenario, &mut observer), Ok(()));
     assert_eq!(observer.finding(), None);
     let counts = observer.counts();
-    assert_eq!(counts.resolve.reached, 3);
-    assert_eq!(counts.resolve.compared, 3);
+    assert_eq!(counts.lazy_lookup.reached, 3);
+    assert_eq!(counts.lazy_lookup.compared, 3);
     assert_eq!(counts.compared_after_edit, 2);
 }
 
@@ -565,7 +565,7 @@ fn test_scenario_attached_package_consumer_degrades_on_a_reexport_cycle() {
     fired.sort();
     fired.dedup();
 
-    assert_eq!(world.file_resolve(FileId(0), "exp_a"), NO_TARGETS);
+    assert_eq!(world.lazy_lookup(FileId(0), "exp_a"), NO_TARGETS);
     assert_eq!(fired, [
         "Package::resolve(lib0, exp_a, Exported)",
         "Package::resolve(lib1, exp_a, Exported)"
@@ -581,7 +581,7 @@ fn test_scenario_namespace_import_layer_consumer_resolves_a_reexport() {
     let world = start(&scenario);
     let fired = recovery::fired();
 
-    assert_eq!(world.file_resolve(FileId(0), "exp_a"), ["p/pkgd/R/a.R"]);
+    assert_eq!(world.lazy_lookup(FileId(0), "exp_a"), ["p/pkgd/R/a.R"]);
     assert!(fired.is_empty());
 }
 

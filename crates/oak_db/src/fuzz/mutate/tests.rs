@@ -463,6 +463,27 @@ fn test_pending_replacements_require_a_later_direct_observer() {
     assert_eq!(pending_replacements(&scenario, 6), [FileId(0)]);
 }
 
+/// A lookup runs nothing without a lazy use of its name in the replacement,
+/// so it settles the replacement only once `supply_lazy_uses()` adds one.
+#[test]
+fn test_a_lazy_lookup_observes_only_with_a_lazy_use() -> anyhow::Result<()> {
+    let mut scenario = corpus::scenario("acyclic_pair_closes_then_reopens");
+    scenario.ops = vec![
+        edit_of(&scenario, FileId(0)),
+        Op::Query(Query::LazyLookup(FileId(0), "val_b".to_string())),
+    ];
+
+    assert_eq!(pending_replacements(&scenario, 2), [FileId(0)]);
+
+    scenario.supply_lazy_uses();
+
+    assert!(pending_replacements(&scenario, 2).is_empty());
+    let supplied = scenario.to_json()?;
+    scenario.supply_lazy_uses();
+    assert_eq!(scenario.to_json()?, supplied);
+    Ok(())
+}
+
 /// An inserted direct observer can repair a replacement left pending anywhere
 /// earlier in the history.
 #[test]

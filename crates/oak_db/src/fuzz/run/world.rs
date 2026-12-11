@@ -293,8 +293,13 @@ impl World {
                 let answer = Answer::Definitions(&definitions);
                 return observer.answered(db, &self.spec, query, answer);
             },
-            Query::Resolve(id, name) => {
-                let definitions = self.file(*id).resolve(db, Name::new(db, name.as_str()));
+            Query::LazyLookup(id, name) => {
+                // The use comes from the spec's text, which the fresh reference
+                // shares, so the reference finds the same use or skips too.
+                let Some(offset) = self.lazy_use(*id, name) else {
+                    return Observed::proceed(None);
+                };
+                let definitions = self.file(*id).resolve_at(db, offset);
                 let answer = Answer::Definitions(&definitions);
                 return observer.answered(db, &self.spec, query, answer);
             },
@@ -477,6 +482,14 @@ impl World {
         TextSize::from(position as u32)
     }
 
+    /// Offset of the first [`LazyUse`] of `name` in the file's current text.
+    ///
+    /// [`LazyUse`]: oak_semantic::fuzz::LazyUse
+    fn lazy_use(&self, id: FileId, name: &str) -> Option<TextSize> {
+        let offset = self.spec.file(id).program.render().lazy_use(name)?;
+        Some(TextSize::from(offset as u32))
+    }
+
     /// Render import layers in lookup order, highest priority first. The
     /// layers reveal the file's load context even when source-cycle recovery
     /// leaves resolution incomplete.
@@ -591,10 +604,15 @@ impl World {
             .collect()
     }
 
+    /// Paths of the definitions [`Query::LazyLookup`] finds. Panics when the
+    /// file has no lazy use of `name`, since the scenario must supply one.
     #[cfg(test)]
-    pub(crate) fn file_resolve(&self, id: FileId, name: &str) -> Vec<String> {
+    pub(crate) fn lazy_lookup(&self, id: FileId, name: &str) -> Vec<String> {
+        let Some(offset) = self.lazy_use(id, name) else {
+            panic!("file {} has no lazy use of {name:?}", id.0);
+        };
         self.file(id)
-            .resolve(&self.db, Name::new(&self.db, name))
+            .resolve_at(&self.db, offset)
             .iter()
             .map(|definition| path_name(definition.file(&self.db).path(&self.db)))
             .collect()

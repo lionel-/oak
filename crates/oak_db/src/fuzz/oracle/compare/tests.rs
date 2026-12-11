@@ -7,6 +7,7 @@ use oak_semantic::fuzz::Stmt;
 
 use super::*;
 use crate::fuzz::build::binding;
+use crate::fuzz::build::reader;
 use crate::fuzz::build::source;
 use crate::fuzz::corpus;
 use crate::fuzz::oracle::observe::KindTag;
@@ -40,20 +41,32 @@ fn workspace(files: Vec<FileSpec>) -> WorkspaceSpec {
 fn acyclic_pair() -> WorkspaceSpec {
     workspace(vec![
         script("a.R", vec![binding("val_0")]),
-        script("b.R", vec![source("a.R"), binding("val_1")]),
+        script("b.R", vec![
+            source("a.R"),
+            binding("val_1"),
+            reader(&["val_0", "val_2", "absent"]),
+        ]),
     ])
 }
 
 /// A source cycle that makes resolution re-enter its own key.
 fn mutual_pair() -> WorkspaceSpec {
     workspace(vec![
-        script("a.R", vec![source("b.R"), binding("val_0")]),
-        script("b.R", vec![source("a.R"), binding("val_1")]),
+        script("a.R", vec![
+            source("b.R"),
+            binding("val_0"),
+            reader(&["val_0", "val_1"]),
+        ]),
+        script("b.R", vec![
+            source("a.R"),
+            binding("val_1"),
+            reader(&["val_0"]),
+        ]),
     ])
 }
 
-fn resolve(file: usize, name: &str) -> Query {
-    Query::Resolve(FileId(file), name.to_string())
+fn lazy_lookup(file: usize, name: &str) -> Query {
+    Query::LazyLookup(FileId(file), name.to_string())
 }
 
 fn edit(file: usize, statements: Vec<Stmt>) -> Op {
@@ -104,11 +117,11 @@ impl Reference for CyclicReference {
 
 #[test]
 fn test_compares_a_resolution_cold_entry() {
-    let scenario = Scenario::cold(acyclic_pair(), resolve(1, "val_0"), vec![]);
+    let scenario = Scenario::cold(acyclic_pair(), lazy_lookup(1, "val_0"), vec![]);
 
     let observer = run(&scenario, Fresh);
 
-    assert_eq!(observer.counts().resolve.reached, 1);
+    assert_eq!(observer.counts().lazy_lookup.reached, 1);
     assert_eq!(observer.counts().compared_total(), 1);
     assert_eq!(observer.counts().skipped_historical, 0);
     assert_eq!(observer.counts().skipped_reference, 0);
@@ -119,13 +132,24 @@ fn test_compares_a_resolution_cold_entry() {
 /// Empty resolution results are compared rather than skipped.
 #[test]
 fn test_compares_empty_results() {
-    let ops = vec![Op::Query(resolve(1, "absent"))];
-    let scenario = Scenario::cold(acyclic_pair(), resolve(1, "absent"), ops);
+    let ops = vec![Op::Query(lazy_lookup(1, "absent"))];
+    let scenario = Scenario::cold(acyclic_pair(), lazy_lookup(1, "absent"), ops);
 
     let observer = run(&scenario, Fresh);
 
-    assert_eq!(observer.counts().resolve.reached, 2);
+    assert_eq!(observer.counts().lazy_lookup.reached, 2);
     assert_eq!(observer.counts().compared_total(), 2);
+    assert!(observer.finding().is_none());
+}
+
+/// `a.R` has no lazy use of `val_0`, so the lookup has no offset to run at.
+#[test]
+fn test_a_lookup_without_a_lazy_use_reaches_no_checkpoint() {
+    let scenario = Scenario::cold(acyclic_pair(), lazy_lookup(0, "val_0"), vec![]);
+
+    let observer = run(&scenario, Fresh);
+
+    assert_eq!(observer.counts().reached_total(), 0);
     assert!(observer.finding().is_none());
 }
 
@@ -133,9 +157,9 @@ fn test_compares_empty_results() {
 fn test_counts_a_comparison_after_an_edit() {
     let ops = vec![
         edit(0, vec![binding("val_2")]),
-        Op::Query(resolve(1, "val_2")),
+        Op::Query(lazy_lookup(1, "val_2")),
     ];
-    let scenario = Scenario::cold(acyclic_pair(), resolve(1, "val_0"), ops);
+    let scenario = Scenario::cold(acyclic_pair(), lazy_lookup(1, "val_0"), ops);
 
     let observer = run(&scenario, Fresh);
 
@@ -146,25 +170,25 @@ fn test_counts_a_comparison_after_an_edit() {
 /// Recovery in a non-resolution cold entry is attributed at the next resolution checkpoint.
 #[test]
 fn test_recovery_in_another_query_skips_a_later_comparison() {
-    let ops = vec![Op::Query(resolve(0, "val_0"))];
+    let ops = vec![Op::Query(lazy_lookup(0, "val_0"))];
     let scenario = Scenario::cold(mutual_pair(), Query::Diagnostics(FileId(0)), ops);
 
     let observer = run(&scenario, Fresh);
 
     assert!(observer.historical_recovered());
-    assert_eq!(observer.counts().resolve.reached, 1);
+    assert_eq!(observer.counts().lazy_lookup.reached, 1);
     assert_eq!(observer.counts().compared_total(), 0);
     assert_eq!(observer.counts().skipped_historical, 1);
 }
 
 #[test]
 fn test_recovery_during_the_query_skips_its_own_comparison() {
-    let scenario = Scenario::cold(mutual_pair(), resolve(0, "val_1"), vec![]);
+    let scenario = Scenario::cold(mutual_pair(), lazy_lookup(0, "val_1"), vec![]);
 
     let observer = run(&scenario, Fresh);
 
     assert!(observer.historical_recovered());
-    assert_eq!(observer.counts().resolve.reached, 1);
+    assert_eq!(observer.counts().lazy_lookup.reached, 1);
     assert_eq!(observer.counts().compared_total(), 0);
     assert_eq!(observer.counts().skipped_historical, 1);
 }
@@ -172,12 +196,12 @@ fn test_recovery_during_the_query_skips_its_own_comparison() {
 /// Reference recovery disables later comparisons without running another reference.
 #[test]
 fn test_reference_recovery_skips_every_later_comparison() {
-    let ops = vec![Op::Query(resolve(1, "val_0"))];
-    let scenario = Scenario::cold(acyclic_pair(), resolve(1, "val_0"), ops);
+    let ops = vec![Op::Query(lazy_lookup(1, "val_0"))];
+    let scenario = Scenario::cold(acyclic_pair(), lazy_lookup(1, "val_0"), ops);
 
     let observer = run(&scenario, RecoveringReference::default());
 
-    assert_eq!(observer.counts().resolve.reached, 2);
+    assert_eq!(observer.counts().lazy_lookup.reached, 2);
     assert_eq!(observer.counts().compared_total(), 0);
     assert_eq!(observer.counts().skipped_reference, 2);
     assert_eq!(observer.reference.executions, 1);
@@ -190,7 +214,7 @@ fn test_recovery_in_the_last_operation_is_attributed() {
         edit(0, vec![source("b.R"), binding("val_0")]),
         Op::Query(Query::Diagnostics(FileId(0))),
     ];
-    let scenario = Scenario::cold(acyclic_pair(), resolve(1, "val_0"), ops);
+    let scenario = Scenario::cold(acyclic_pair(), lazy_lookup(1, "val_0"), ops);
 
     let observer = run(&scenario, Fresh);
 
@@ -206,7 +230,7 @@ fn test_the_rename_fixture_compares_every_checkpoint_without_recovery() {
 
     let observer = run(&scenario, Fresh);
 
-    assert_eq!(observer.counts().resolve.reached, 6);
+    assert_eq!(observer.counts().lazy_lookup.reached, 6);
     assert_eq!(observer.counts().compared_total(), 6);
     assert_eq!(observer.counts().compared_after_edit, 4);
     assert_eq!(observer.counts().skipped_historical, 0);
@@ -221,7 +245,7 @@ fn test_reference_firings_are_not_charged_to_history() {
     let runner = Runner::open();
 
     // Only the reference recovers.
-    let reference_only = Scenario::cold(acyclic_pair(), resolve(1, "val_0"), vec![]);
+    let reference_only = Scenario::cold(acyclic_pair(), lazy_lookup(1, "val_0"), vec![]);
     let mut observer = Compare::new(&reference_only, CyclicReference);
     assert_eq!(
         runner.check_observed(&reference_only, &mut observer),
@@ -238,7 +262,7 @@ fn test_reference_firings_are_not_charged_to_history() {
         edit(0, vec![source("b.R"), binding("val_0")]),
         Op::Query(Query::Diagnostics(FileId(0))),
     ];
-    let scenario = Scenario::cold(acyclic_pair(), resolve(1, "val_0"), ops);
+    let scenario = Scenario::cold(acyclic_pair(), lazy_lookup(1, "val_0"), ops);
     let mut observer = Compare::new(&scenario, CyclicReference);
     assert_eq!(runner.check_observed(&scenario, &mut observer), Ok(()));
 
@@ -250,10 +274,10 @@ fn test_reference_firings_are_not_charged_to_history() {
 #[test]
 fn test_a_mismatch_stops_the_scenario() {
     let ops = vec![
-        edit(0, vec![source("b.R"), binding("val_0")]),
-        Op::Query(resolve(0, "val_1")),
+        edit(0, vec![source("b.R"), binding("val_0"), reader(&["val_1"])]),
+        Op::Query(lazy_lookup(0, "val_1")),
     ];
-    let scenario = Scenario::cold(acyclic_pair(), resolve(1, "val_0"), ops);
+    let scenario = Scenario::cold(acyclic_pair(), lazy_lookup(1, "val_0"), ops);
 
     let observer = run(&scenario, EmptyReference);
 
@@ -262,7 +286,7 @@ fn test_a_mismatch_stops_the_scenario() {
         None => panic!("expected a mismatch"),
     };
     assert_eq!(finding.checkpoint, Checkpoint::ColdEntry);
-    assert_eq!(finding.query, resolve(1, "val_0"));
+    assert_eq!(finding.query, lazy_lookup(1, "val_0"));
     let Observation::Definitions(definitions) = &finding.historical else {
         panic!("expected definitions");
     };
@@ -271,7 +295,7 @@ fn test_a_mismatch_stops_the_scenario() {
     assert_eq!(finding.reference, Observation::Definitions(vec![]));
 
     // The count confirms the cycle-closing edit did not run.
-    assert_eq!(observer.counts().resolve.reached, 1);
+    assert_eq!(observer.counts().lazy_lookup.reached, 1);
     assert!(!observer.historical_recovered());
 }
 

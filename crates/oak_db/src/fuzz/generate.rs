@@ -133,13 +133,15 @@ pub(crate) fn seed_corpus(seed: u64) -> Vec<Scenario> {
         entries.extend(draft.package_entry.clone());
 
         for cold_entry in entries {
-            scenarios.push(Scenario {
+            let mut scenario = Scenario {
                 seed,
                 variant: scenarios.len(),
                 initial: initial.clone(),
                 cold_entry,
                 ops: ops.clone(),
-            });
+            };
+            scenario.supply_lazy_uses();
+            scenarios.push(scenario);
         }
     }
 
@@ -837,8 +839,15 @@ mod tests {
             let corpus = seed_corpus(seed);
             let mut start = 0;
             for index in 0..MOTIFS.len() {
+                let scenario = &corpus[start + 2];
+                let programs: Vec<&Program> = scenario
+                    .initial
+                    .files
+                    .iter()
+                    .map(|file| &file.program)
+                    .collect();
                 assert_eq!(
-                    observed_file(&corpus[start + 2].cold_entry),
+                    observed_file(&scenario.cold_entry, &programs),
                     Some(FileId(0))
                 );
                 start += 4 + usize::from(package_layer(seed, index) != PackageLayer::Bare);

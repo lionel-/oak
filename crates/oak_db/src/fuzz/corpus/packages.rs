@@ -11,6 +11,7 @@ use super::scripts_with;
 use crate::fuzz::build::binding;
 use crate::fuzz::build::function_def;
 use crate::fuzz::build::library;
+use crate::fuzz::build::reader;
 use crate::fuzz::build::source;
 use crate::fuzz::scenario::Op;
 use crate::fuzz::scenario::Query;
@@ -163,7 +164,7 @@ fn chain_entry(name: &str) -> Query {
 }
 
 /// A script attaches `lib0`, which re-exports `exp_a` from the workspace
-/// package `pkgw`. `File::resolve()` reaches `Package::resolve()` through the
+/// package `pkgw`. The lazy lookup reaches `Package::resolve()` through the
 /// attach's `ImportLayer::Package`, not through a direct `PackageResolve` entry.
 pub(super) fn attached_package_consumer_resolves_a_reexport() -> Scenario {
     let initial = WorkspaceSpec {
@@ -181,7 +182,7 @@ pub(super) fn attached_package_consumer_resolves_a_reexport() -> Scenario {
             )]);
             files.extend(file_specs(Owner::Script, vec![(
                 "a.R",
-                program(vec![library("lib0")]),
+                program(vec![library("lib0"), reader(&["exp_a"])]),
             )]));
             files
         },
@@ -190,7 +191,7 @@ pub(super) fn attached_package_consumer_resolves_a_reexport() -> Scenario {
     };
     Scenario::cold(
         initial,
-        Query::Resolve(FileId(1), "exp_a".to_string()),
+        Query::LazyLookup(FileId(1), "exp_a".to_string()),
         vec![],
     )
 }
@@ -212,25 +213,25 @@ pub(super) fn depends_edit_attaches_and_detaches() -> Scenario {
             )]);
             files.extend(file_specs(Owner::Script, vec![(
                 "a.R",
-                program(vec![library("lib0")]),
+                program(vec![library("lib0"), reader(&["exp_a"])]),
             )]));
             files
         },
         facts: Default::default(),
         depends: BTreeMap::from([("lib0".to_string(), Vec::new())]),
     };
-    let resolve = Query::Resolve(FileId(1), "exp_a".to_string());
-    Scenario::cold(initial, resolve.clone(), vec![
+    let lookup = Query::LazyLookup(FileId(1), "exp_a".to_string());
+    Scenario::cold(initial, lookup.clone(), vec![
         Op::Depends(DependsEdit {
             package: "lib0".to_string(),
             depends: Some(vec!["pkgw".to_string()]),
         }),
-        query(resolve.clone()),
+        query(lookup.clone()),
         Op::Depends(DependsEdit {
             package: "lib0".to_string(),
             depends: None,
         }),
-        query(resolve),
+        query(lookup),
     ])
 }
 
@@ -247,13 +248,16 @@ pub(super) fn attached_package_consumer_degrades_on_a_reexport_cycle() -> Scenar
                 "exp_a", "lib0",
             )]),
         ],
-        files: file_specs(Owner::Script, vec![("a.R", program(vec![library("lib0")]))]),
+        files: file_specs(Owner::Script, vec![(
+            "a.R",
+            program(vec![library("lib0"), reader(&["exp_a"])]),
+        )]),
         facts: Default::default(),
         depends: Default::default(),
     };
     Scenario::cold(
         initial,
-        Query::Resolve(FileId(0), "exp_a".to_string()),
+        Query::LazyLookup(FileId(0), "exp_a".to_string()),
         vec![],
     )
 }
@@ -272,7 +276,7 @@ pub(super) fn namespace_import_layer_consumer_resolves_a_reexport() -> Scenario 
         files: {
             let mut files = file_specs(Owner::Package(PackageId(0)), vec![(
                 "R/a.R",
-                program(vec![binding("val_c")]),
+                program(vec![binding("val_c"), reader(&["exp_a"])]),
             )]);
             files.extend(file_specs(Owner::Package(PackageId(1)), vec![(
                 "R/a.R",
@@ -285,7 +289,7 @@ pub(super) fn namespace_import_layer_consumer_resolves_a_reexport() -> Scenario 
     };
     Scenario::cold(
         initial,
-        Query::Resolve(FileId(0), "exp_a".to_string()),
+        Query::LazyLookup(FileId(0), "exp_a".to_string()),
         vec![],
     )
 }

@@ -23,8 +23,8 @@ use crate::VisibleBinding;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Observation {
-    /// Preserve order and duplicates: `File::resolve()` places R's chosen
-    /// binding last.
+    /// Preserve order and duplicates: `File::resolve_at()` returns definitions
+    /// in lookup order, then source order within a scope.
     Definitions(Vec<Resolved>),
     VisibleNames {
         entries: Vec<ObservedName>,

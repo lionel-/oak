@@ -9,16 +9,21 @@ mod validate;
 mod tests;
 
 use std::fmt::Write;
+use std::iter::once;
 
 use anyhow::Context;
 use oak_semantic::fuzz::Program;
 
 use crate::file_imports::CollationView;
+use crate::fuzz::budgets::MAX_STATEMENTS;
+use crate::fuzz::budgets::MAX_TEXT;
+use crate::fuzz::build::reader;
 use crate::fuzz::spec::DependsEdit;
 use crate::fuzz::spec::FactsEdit;
 use crate::fuzz::spec::FileId;
 use crate::fuzz::spec::PackageId;
 use crate::fuzz::spec::WorkspaceSpec;
+use crate::fuzz::traversal::count_statements;
 use crate::NamespaceVisibility;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -61,7 +66,12 @@ pub(crate) enum Query {
     Imports(FileId),
     ImportsAt(FileId, Site),
     ResolveAt(FileId, Site),
-    Resolve(FileId, String),
+    /// `File::resolve_at()` at the file's first [`LazyUse`] of the name, which
+    /// sees the file's end-of-file bindings. The use must already be in the
+    /// file's text: without one, the query runs nothing and answers nothing.
+    ///
+    /// [`LazyUse`]: oak_semantic::fuzz::LazyUse
+    LazyLookup(FileId, String),
     UsedPackages(FileId),
     SourcedBy(FileId),
     VisibleNamesAt(FileId, Site),
@@ -135,6 +145,79 @@ impl Scenario {
         scenario.validate()?;
         Ok(scenario)
     }
+
+    /// Gives each file a lazy use of every name a [`Query::LazyLookup`] asks
+    /// it for, in its initial program and in each of its replacements, so the
+    /// lookups find a use whenever they run. Queries never write to the world,
+    /// so the use must be in the text before the scenario starts. Seed
+    /// generation and non-shrinking mutation call this before a scenario runs.
+    ///
+    /// A program that lacks some of its names gets one reader of the missing
+    /// names, inserted first. The reader holds no call, so the file's
+    /// [`Site`]s keep pointing at the program's own statements, except
+    /// [`Site::LastIdentifier`] in a program without identifiers of its own.
+    /// This draws nothing random, and a scenario that already has every use
+    /// is left unchanged.
+    ///
+    /// A program the reader would take past [`MAX_STATEMENTS`] or
+    /// [`MAX_TEXT`] keeps its text, and its lookups run nothing.
+    pub(super) fn supply_lazy_uses(&mut self) {
+        let mut lookups: Vec<(FileId, String)> = Vec::new();
+        let queries = once(&self.cold_entry).chain(self.ops.iter().filter_map(|op| match op {
+            Op::Query(query) => Some(query),
+            _ => None,
+        }));
+        for query in queries {
+            let Query::LazyLookup(file, name) = query else {
+                continue;
+            };
+            let lookup = (*file, name.clone());
+            if !lookups.contains(&lookup) {
+                lookups.push(lookup);
+            }
+        }
+
+        let ids: Vec<FileId> = self.initial.ids().collect();
+        for file in ids {
+            let names: Vec<&str> = lookups
+                .iter()
+                .filter(|(lookup_file, _)| *lookup_file == file)
+                .map(|(_, name)| name.as_str())
+                .collect();
+            if names.is_empty() {
+                continue;
+            }
+            supply_program(&mut self.initial.file_mut(file).program, &names);
+            for op in &mut self.ops {
+                let Op::Edit(edit) = op else {
+                    continue;
+                };
+                if edit.file == file {
+                    supply_program(&mut edit.program, &names);
+                }
+            }
+        }
+    }
+}
+
+fn supply_program(program: &mut Program, names: &[&str]) {
+    let rendered = program.render();
+    let missing: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| rendered.lazy_use(name).is_none())
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let mut supplied = program.clone();
+    supplied.statements.insert(0, reader(&missing));
+    if count_statements(&supplied.statements) > MAX_STATEMENTS ||
+        supplied.render().text.len() > MAX_TEXT
+    {
+        return;
+    }
+    *program = supplied;
 }
 
 impl Op {
@@ -172,7 +255,7 @@ impl Query {
             Query::Imports(file) |
             Query::ImportsAt(file, _) |
             Query::ResolveAt(file, _) |
-            Query::Resolve(file, _) |
+            Query::LazyLookup(file, _) |
             Query::UsedPackages(file) |
             Query::SourcedBy(file) |
             Query::VisibleNamesAt(file, _) |
@@ -202,7 +285,7 @@ impl Query {
             Query::Imports(file) |
             Query::ImportsAt(file, _) |
             Query::ResolveAt(file, _) |
-            Query::Resolve(file, _) |
+            Query::LazyLookup(file, _) |
             Query::UsedPackages(file) |
             Query::SourcedBy(file) |
             Query::VisibleNamesAt(file, _) |
@@ -248,7 +331,7 @@ impl Query {
             Query::Imports(file) => format!("imports[{}]", file.0),
             Query::ImportsAt(file, site) => format!("imports_at[{}] {site:?}", file.0),
             Query::ResolveAt(file, site) => format!("resolve_at[{}] {site:?}", file.0),
-            Query::Resolve(file, name) => format!("resolve[{}] {name}", file.0),
+            Query::LazyLookup(file, name) => format!("lazy_lookup[{}] {name}", file.0),
             Query::UsedPackages(file) => format!("used_packages[{}]", file.0),
             Query::SourcedBy(file) => format!("sourced_by[{}]", file.0),
             Query::VisibleNamesAt(file, site) => format!("visible_names_at[{}] {site:?}", file.0),

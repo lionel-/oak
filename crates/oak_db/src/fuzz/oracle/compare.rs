@@ -25,7 +25,7 @@ use crate::Db;
 /// Observed checkpoint outcomes from a campaign run. Comparisons and skips are disjoint and account for every reached checkpoint.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Counts {
-    pub(crate) resolve: Variant,
+    pub(crate) lazy_lookup: Variant,
     pub(crate) resolve_at: Variant,
     pub(crate) package_resolve: Variant,
     pub(crate) visible_names_at: Variant,
@@ -44,21 +44,21 @@ pub(crate) struct Variant {
 
 impl Counts {
     pub(crate) fn reached_total(&self) -> usize {
-        self.resolve.reached +
+        self.lazy_lookup.reached +
             self.resolve_at.reached +
             self.package_resolve.reached +
             self.visible_names_at.reached
     }
 
     pub(crate) fn compared_total(&self) -> usize {
-        self.resolve.compared +
+        self.lazy_lookup.compared +
             self.resolve_at.compared +
             self.package_resolve.compared +
             self.visible_names_at.compared
     }
 
     pub(crate) fn add(&mut self, other: &Counts) {
-        self.resolve.add(&other.resolve);
+        self.lazy_lookup.add(&other.lazy_lookup);
         self.resolve_at.add(&other.resolve_at);
         self.package_resolve.add(&other.package_resolve);
         self.visible_names_at.add(&other.visible_names_at);
@@ -69,7 +69,7 @@ impl Counts {
 
     fn variant(&mut self, query: &Query) -> Option<&mut Variant> {
         match query {
-            Query::Resolve(..) => Some(&mut self.resolve),
+            Query::LazyLookup(..) => Some(&mut self.lazy_lookup),
             Query::ResolveAt(..) => Some(&mut self.resolve_at),
             Query::PackageResolve(..) => Some(&mut self.package_resolve),
             Query::VisibleNamesAt(..) => Some(&mut self.visible_names_at),

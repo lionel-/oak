@@ -8,6 +8,7 @@ use super::scripts;
 use crate::fuzz::build::binding;
 use crate::fuzz::build::call;
 use crate::fuzz::build::function_def;
+use crate::fuzz::build::reader;
 use crate::fuzz::scenario::Query;
 use crate::fuzz::scenario::Scenario;
 use crate::fuzz::spec::FileId;
@@ -18,22 +19,28 @@ pub(super) fn testthat_test_sees_helpers_and_package() -> Scenario {
         ("R/a.R", program(vec![function_def("pkg_fn", vec![])])),
         (
             "tests/testthat/helper-b.R",
-            program(vec![function_def("helper_fn", vec![])]),
+            program(vec![function_def("helper_fn", vec![]), reader(&["val_c"])]),
         ),
-        ("tests/testthat/test-c.R", program(vec![binding("val_c")])),
+        (
+            "tests/testthat/test-c.R",
+            program(vec![
+                binding("val_c"),
+                reader(&["helper_fn", "helper_val", "pkg_fn"]),
+            ]),
+        ),
     ]);
     Scenario::cold(initial, Query::Diagnostics(FileId(2)), vec![])
 }
 
 /// Helper edits update a test file's view without changing the package collation.
 ///
-/// The runner discards edit results, so the trailing `Query::Resolve` forces
+/// The runner discards edit results, so the trailing `Query::LazyLookup` forces
 /// recomputation of the test file's view.
 pub(super) fn testthat_helper_edit_changes_the_test_view() -> Scenario {
     let scenario = testthat_test_sees_helpers_and_package();
     let ops = vec![
         replace(FileId(1), program(vec![binding("helper_val")])),
-        query(Query::Resolve(FileId(2), "helper_val".to_string())),
+        query(Query::LazyLookup(FileId(2), "helper_val".to_string())),
     ];
     Scenario::cold(scenario.initial, Query::Diagnostics(FileId(2)), ops)
 }
@@ -41,22 +48,31 @@ pub(super) fn testthat_helper_edit_changes_the_test_view() -> Scenario {
 /// `shiny::loadSupport()` loads `global.R` and `R/` autoload siblings for a Shiny entry file.
 pub(super) fn shiny_entry_sees_global_and_r_files() -> Scenario {
     let initial = scripts(vec![
-        ("app.R", program(vec![call("shinyApp")])),
+        (
+            "app.R",
+            program(vec![call("shinyApp"), reader(&["global_fn", "r_fn"])]),
+        ),
         ("global.R", program(vec![function_def("global_fn", vec![])])),
-        ("R/a.R", program(vec![function_def("r_fn", vec![])])),
+        (
+            "R/a.R",
+            program(vec![function_def("r_fn", vec![]), reader(&["global_fn"])]),
+        ),
     ]);
     Scenario::cold(initial, Query::Diagnostics(FileId(0)), vec![])
 }
 
 /// Removing `app.R`'s marker makes it and its `R/` siblings standalone, so neither uses `global.R`.
 ///
-/// The runner discards edit results, so `Query::Resolve` recomputes both views.
+/// The runner discards edit results, so `Query::LazyLookup` recomputes both views.
 pub(super) fn shiny_marker_removed_stops_autoload() -> Scenario {
     let scenario = shiny_entry_sees_global_and_r_files();
     let ops = vec![
-        replace(FileId(0), program(vec![binding("not_an_app")])),
-        query(Query::Resolve(FileId(0), "r_fn".to_string())),
-        query(Query::Resolve(FileId(2), "global_fn".to_string())),
+        replace(
+            FileId(0),
+            program(vec![binding("not_an_app"), reader(&["global_fn", "r_fn"])]),
+        ),
+        query(Query::LazyLookup(FileId(0), "r_fn".to_string())),
+        query(Query::LazyLookup(FileId(2), "global_fn".to_string())),
     ];
     Scenario::cold(scenario.initial, Query::Diagnostics(FileId(0)), ops)
 }
@@ -65,10 +81,16 @@ pub(super) fn shiny_marker_removed_stops_autoload() -> Scenario {
 /// without affecting `app.R` or its view of `global.R`.
 pub(super) fn shiny_disabled_autoload_drops_the_r_sibling() -> Scenario {
     let initial = scripts(vec![
-        ("app.R", program(vec![call("shinyApp")])),
+        (
+            "app.R",
+            program(vec![call("shinyApp"), reader(&["global_fn", "r_fn"])]),
+        ),
         ("global.R", program(vec![function_def("global_fn", vec![])])),
         ("R/_disable_autoload.R", program(vec![binding("marker")])),
-        ("R/a.R", program(vec![function_def("r_fn", vec![])])),
+        (
+            "R/a.R",
+            program(vec![function_def("r_fn", vec![]), reader(&["global_fn"])]),
+        ),
     ]);
     Scenario::cold(initial, Query::Diagnostics(FileId(0)), vec![])
 }
@@ -77,11 +99,18 @@ pub(super) fn shiny_disabled_autoload_drops_the_r_sibling() -> Scenario {
 /// remains an autoload member despite its `shinyApp()` marker.
 pub(super) fn shiny_nested_app_file_joins_the_enclosing_app() -> Scenario {
     let initial = scripts(vec![
-        ("app.R", program(vec![call("shinyApp")])),
+        (
+            "app.R",
+            program(vec![call("shinyApp"), reader(&["nested_fn"])]),
+        ),
         ("global.R", program(vec![function_def("global_fn", vec![])])),
         (
             "R/app.R",
-            program(vec![call("shinyApp"), function_def("nested_fn", vec![])]),
+            program(vec![
+                call("shinyApp"),
+                function_def("nested_fn", vec![]),
+                reader(&["global_fn"]),
+            ]),
         ),
     ]);
     Scenario::cold(initial, Query::Diagnostics(FileId(2)), vec![])
@@ -100,7 +129,10 @@ pub(super) fn testthat_setup_outranks_helper() -> Scenario {
             "tests/testthat/setup-c.R",
             program(vec![function_def("shared_fn", vec![])]),
         ),
-        ("tests/testthat/test-d.R", program(vec![binding("val_d")])),
+        (
+            "tests/testthat/test-d.R",
+            program(vec![binding("val_d"), reader(&["shared_fn"])]),
+        ),
     ]);
     Scenario::cold(initial, Query::Diagnostics(FileId(3)), vec![])
 }
@@ -113,7 +145,10 @@ pub(super) fn testthat_teardown_is_excluded_from_support() -> Scenario {
             "tests/testthat/teardown-b.R",
             program(vec![function_def("teardown_fn", vec![])]),
         ),
-        ("tests/testthat/test-c.R", program(vec![binding("val_c")])),
+        (
+            "tests/testthat/test-c.R",
+            program(vec![binding("val_c"), reader(&["teardown_fn"])]),
+        ),
     ]);
     Scenario::cold(initial, Query::Diagnostics(FileId(2)), vec![])
 }
@@ -127,7 +162,10 @@ pub(super) fn testthat_nested_file_is_not_a_testthat_file() -> Scenario {
             "tests/testthat/sub/helper-b.R",
             program(vec![function_def("nested_fn", vec![])]),
         ),
-        ("tests/testthat/test-c.R", program(vec![binding("val_c")])),
+        (
+            "tests/testthat/test-c.R",
+            program(vec![binding("val_c"), reader(&["nested_fn"])]),
+        ),
     ]);
     Scenario::cold(initial, Query::Diagnostics(FileId(2)), vec![])
 }
@@ -137,7 +175,13 @@ pub(super) fn testthat_nested_file_is_not_a_testthat_file() -> Scenario {
 pub(super) fn package_r_file_excluded_from_collate_is_a_script() -> Scenario {
     let mut initial = package("mypkg", &["base"], vec![
         ("R/a.R", program(vec![function_def("kept_fn", vec![])])),
-        ("R/b.R", program(vec![function_def("excluded_fn", vec![])])),
+        (
+            "R/b.R",
+            program(vec![
+                function_def("excluded_fn", vec![]),
+                reader(&["kept_fn"]),
+            ]),
+        ),
     ]);
     initial.packages[0].collate = Some(vec!["a.R".to_string()]);
     Scenario::cold(initial, Query::Diagnostics(FileId(1)), vec![])

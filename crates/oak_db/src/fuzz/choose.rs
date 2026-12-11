@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use oak_semantic::fuzz::Program;
 use rand::rngs::StdRng;
 use rand::RngExt;
 use regex::RegexSet;
@@ -258,13 +259,20 @@ pub(super) fn cold_entries(rng: &mut impl Choose, shape: &Shape, observed: FileI
 /// directly. `None` does not mean the query cannot analyze it indirectly.
 /// For example, `sourced_by()` reports importers, while load-context queries can
 /// name a file without reading its program.
-pub(super) fn observed_file(query: &Query) -> Option<FileId> {
+///
+/// `programs` holds each file's program where the query runs, indexed by
+/// [`FileId`]. A [`Query::LazyLookup`] observes its file only when that
+/// program has a lazy use of the name, since without one it runs nothing.
+pub(super) fn observed_file(query: &Query, programs: &[&Program]) -> Option<FileId> {
     match query {
+        Query::LazyLookup(file, name) => {
+            let program = programs.get(file.0)?;
+            program.render().lazy_use(name).map(|_| *file)
+        },
         Query::Diagnostics(file) |
         Query::Imports(file) |
         Query::ImportsAt(file, _) |
         Query::ResolveAt(file, _) |
-        Query::Resolve(file, _) |
         Query::UsedPackages(file) |
         Query::VisibleNamesAt(file, _) |
         Query::SemanticIndex(file) |
@@ -288,14 +296,15 @@ pub(super) fn observed_file(query: &Query) -> Option<FileId> {
     }
 }
 
-/// Selects a direct observer of `file`, as recognized by [`observed_file()`].
+/// Selects a direct observer of `file`, as recognized by [`observed_file()`]
+/// once `Scenario::supply_lazy_uses()` gives a [`Query::LazyLookup`] its use.
 pub(super) fn observing_query(rng: &mut impl Choose, shape: &Shape, file: FileId) -> Query {
     match rng.index(9) {
         0 => Query::Diagnostics(file),
         1 => Query::Imports(file),
         2 => Query::ImportsAt(file, random_site(rng)),
         3 => Query::ResolveAt(file, random_site(rng)),
-        4 => Query::Resolve(file, random_name(rng, shape)),
+        4 => Query::LazyLookup(file, random_name(rng, shape)),
         5 => Query::UsedPackages(file),
         6 => Query::SemanticIndex(file),
         7 => Query::VisibleNamesAt(file, random_site(rng)),
@@ -367,7 +376,7 @@ fn production_entry(rng: &mut impl Choose, shape: &Shape) -> Query {
         1 => Query::Imports(file),
         2 => Query::ImportsAt(file, random_site(rng)),
         3 => Query::ResolveAt(file, random_site(rng)),
-        4 => Query::Resolve(file, random_name(rng, shape)),
+        4 => Query::LazyLookup(file, random_name(rng, shape)),
         5 => Query::UsedPackages(file),
         6 => Query::SourcedBy(file),
         7 => Query::VisibleNamesAt(file, random_site(rng)),

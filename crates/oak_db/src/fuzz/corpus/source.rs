@@ -17,6 +17,7 @@ use crate::fuzz::build::function_def;
 use crate::fuzz::build::library;
 use crate::fuzz::build::quote_hole;
 use crate::fuzz::build::quoted;
+use crate::fuzz::build::reader;
 use crate::fuzz::build::shadow;
 use crate::fuzz::build::source;
 use crate::fuzz::build::source_with;
@@ -43,18 +44,25 @@ pub(super) fn acyclic_pair_closes_then_reopens() -> Scenario {
 pub(super) fn rename_and_undo_across_files() -> Scenario {
     let initial = scripts(vec![
         ("a.R", program(vec![binding("val_0")])),
-        ("b.R", program(vec![source("a.R")])),
+        (
+            "b.R",
+            program(vec![source("a.R"), reader(&["val_0", "val_3"])]),
+        ),
     ]);
     let ops = vec![
-        query(Query::Resolve(FileId(1), "val_3".to_string())),
+        query(Query::LazyLookup(FileId(1), "val_3".to_string())),
         replace(FileId(0), program(vec![binding("val_3")])),
-        query(Query::Resolve(FileId(1), "val_0".to_string())),
-        query(Query::Resolve(FileId(1), "val_3".to_string())),
+        query(Query::LazyLookup(FileId(1), "val_0".to_string())),
+        query(Query::LazyLookup(FileId(1), "val_3".to_string())),
         replace(FileId(0), program(vec![binding("val_0")])),
-        query(Query::Resolve(FileId(1), "val_0".to_string())),
-        query(Query::Resolve(FileId(1), "val_3".to_string())),
+        query(Query::LazyLookup(FileId(1), "val_0".to_string())),
+        query(Query::LazyLookup(FileId(1), "val_3".to_string())),
     ];
-    Scenario::cold(initial, Query::Resolve(FileId(1), "val_0".to_string()), ops)
+    Scenario::cold(
+        initial,
+        Query::LazyLookup(FileId(1), "val_0".to_string()),
+        ops,
+    )
 }
 
 pub(super) fn mutual_pair_opens_then_closes_again() -> Scenario {
@@ -172,9 +180,15 @@ pub(super) fn recursive_source_dir_in_package() -> Scenario {
                 binding("val_a"),
             ]),
         ),
-        ("R/b.R", program(vec![binding("val_b")])),
-        ("inst/sub/c.R", program(vec![binding("val_c")])),
-        ("data-raw/prep.R", program(vec![binding("val_prep")])),
+        ("R/b.R", program(vec![binding("val_b"), reader(&["val_a"])])),
+        (
+            "inst/sub/c.R",
+            program(vec![binding("val_c"), reader(&["val_a"])]),
+        ),
+        (
+            "data-raw/prep.R",
+            program(vec![binding("val_prep"), reader(&["val_a", "val_b"])]),
+        ),
     ]);
     Scenario::cold(initial, Query::Diagnostics(FileId(0)), vec![])
 }

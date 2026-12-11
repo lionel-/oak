@@ -90,14 +90,38 @@ pub struct Rendered {
     pub first_call: Option<usize>,
     /// Byte offset of the last identifier. Never points inside a string literal.
     pub last_identifier: Option<usize>,
+    /// Uses that read the file's state when a function is called rather than
+    /// while the file loads, in source order. See [`LazyUse`].
+    pub lazy_uses: Vec<LazyUse>,
     pub text: String,
+}
+
+/// A bare identifier statement directly in the body of a function bound at
+/// top level, when every statement of that body is an expression. Such a body
+/// binds no local that could shadow the name, and its function runs only when
+/// called, so a lookup at the use sees the file's end-of-file bindings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LazyUse {
+    pub name: String,
+    /// Byte offset of the identifier, including a backtick that quotes it.
+    pub offset: usize,
+}
+
+impl Rendered {
+    /// Offset of the first [`LazyUse`] of `name`.
+    pub fn lazy_use(&self, name: &str) -> Option<usize> {
+        self.lazy_uses
+            .iter()
+            .find(|lazy_use| lazy_use.name == name)
+            .map(|lazy_use| lazy_use.offset)
+    }
 }
 
 impl Program {
     pub fn render(&self) -> Rendered {
         let mut renderer = Renderer::default();
         for stmt in &self.statements {
-            renderer.line(stmt);
+            renderer.top_level(stmt);
         }
         renderer.finish()
     }
@@ -155,6 +179,7 @@ pub(crate) struct Renderer {
     depth: usize,
     first_call: Option<usize>,
     last_identifier: Option<usize>,
+    lazy_uses: Vec<LazyUse>,
 }
 
 impl Renderer {
@@ -163,6 +188,7 @@ impl Renderer {
             text: self.out,
             first_call: self.first_call,
             last_identifier: self.last_identifier,
+            lazy_uses: self.lazy_uses,
         }
     }
 
@@ -198,10 +224,42 @@ impl Renderer {
         self.push_identifier(&format!("`{escaped}`"));
     }
 
-    fn line(&mut self, stmt: &Stmt) {
-        self.indent();
-        self.inline(stmt);
+    /// Renders like [`Self::line()`], recording the uses in a function body
+    /// that qualify as [`LazyUse`]s.
+    fn top_level(&mut self, stmt: &Stmt) {
+        let Stmt::Bind {
+            name,
+            value: Expr::Function { body },
+        } = stmt
+        else {
+            return self.line(stmt, false);
+        };
+        if !body.iter().all(|stmt| matches!(stmt, Stmt::Expr(_))) {
+            return self.line(stmt, false);
+        }
+        self.push_name(name);
+        self.out.push_str(" <- function(...) ");
+        self.block_with(body, true);
         self.out.push('\n');
+    }
+
+    /// With `lazy`, records `stmt` as a [`LazyUse`] if it is a bare identifier.
+    fn line(&mut self, stmt: &Stmt, lazy: bool) {
+        self.indent();
+        self.body_stmt(stmt, lazy);
+        self.out.push('\n');
+    }
+
+    fn body_stmt(&mut self, stmt: &Stmt, lazy: bool) {
+        if lazy {
+            if let Stmt::Expr(Expr::Ident(name)) = stmt {
+                self.lazy_uses.push(LazyUse {
+                    name: name.clone(),
+                    offset: self.out.len(),
+                });
+            }
+        }
+        self.inline(stmt);
     }
 
     fn inline(&mut self, stmt: &Stmt) {
@@ -240,14 +298,20 @@ impl Renderer {
     /// Renders an empty block as `NULL`, a single statement inline, and longer
     /// blocks with braces. This matches R function and non-standard-evaluation bodies.
     pub(crate) fn block(&mut self, block: &Block) {
+        self.block_with(block, false);
+    }
+
+    /// Renders like [`Self::block()`]. With `lazy`, records the block's bare
+    /// identifier statements as [`LazyUse`]s.
+    fn block_with(&mut self, block: &Block, lazy: bool) {
         match block.as_slice() {
             [] => self.out.push_str("NULL"),
-            [only] => self.inline(only),
+            [only] => self.body_stmt(only, lazy),
             stmts => {
                 self.out.push_str("{\n");
                 self.depth += 1;
                 for stmt in stmts {
-                    self.line(stmt);
+                    self.line(stmt, lazy);
                 }
                 self.depth -= 1;
                 self.indent();
