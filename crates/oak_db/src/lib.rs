@@ -49,6 +49,7 @@ mod scope;
 mod scope_queries;
 mod search;
 mod storage;
+mod stubs;
 #[cfg(any(test, feature = "fuzz"))]
 mod test_path;
 mod use_lookup;
@@ -155,6 +156,10 @@ pub use package_roxygen::RoxygenTag;
 pub use scope::Scope;
 pub use search::implied_attach_names;
 pub use storage::OakDatabase;
+pub use stubs::stub_declarations;
+pub use stubs::stub_declared_names;
+pub use stubs::stub_file;
+pub use stubs::StubFiles;
 pub use use_lookup::UseLookup;
 #[cfg(feature = "testing")]
 pub use value_walk::walk_labels;

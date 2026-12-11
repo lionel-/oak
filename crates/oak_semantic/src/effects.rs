@@ -465,6 +465,13 @@ pub trait EffectHandler: std::fmt::Debug + Sync {
     fn supplied_env_arguments(&self, _arguments: &MatchedArguments) -> Vec<TextRange> {
         Vec::new()
     }
+
+    /// The annotation behind a source handler, for tests that compare the
+    /// table with the bundled stubs.
+    #[cfg(test)]
+    fn source_annotation(&self) -> Option<&SourceAnnotation> {
+        None
+    }
 }
 
 /// Where an effect is invoked. Most effects are only ever calls but an Assign
@@ -495,6 +502,19 @@ pub trait AssignHandler: std::fmt::Debug + Sync {
     /// See [`EffectHandler::supplied_env_arguments()`].
     fn supplied_env_arguments(&self, _arguments: &MatchedArguments) -> Vec<TextRange> {
         Vec::new()
+    }
+
+    /// The annotation behind an assign handler, for tests that compare the
+    /// table with the bundled stubs.
+    #[cfg(test)]
+    fn assign_annotation(&self) -> Option<&AssignAnnotation> {
+        None
+    }
+
+    /// The binding operator behind an assign handler, for the same tests.
+    #[cfg(test)]
+    fn binding_operator(&self) -> Option<&BindingOperatorHandler> {
+        None
     }
 
     /// Literal target of a call whose argument placement is known, without
@@ -885,6 +905,11 @@ impl EffectHandler for SourceAnnotation {
     fn depends_on_placement(&self) -> bool {
         true
     }
+
+    #[cfg(test)]
+    fn source_annotation(&self) -> Option<&SourceAnnotation> {
+        Some(self)
+    }
 }
 
 /// Declares how an assign function (`assign()`, `delayedAssign()`) names the
@@ -997,6 +1022,11 @@ impl AssignHandler for AssignAnnotation {
             None => EnclosingWrite::Unknown,
         }
     }
+
+    #[cfg(test)]
+    fn assign_annotation(&self) -> Option<&AssignAnnotation> {
+        Some(self)
+    }
 }
 
 /// The decoded value of a string literal.
@@ -1030,6 +1060,11 @@ impl AssignHandler for BindingOperatorHandler {
             value_expr: Some(AstPtr::new(&right)),
             target: self.target,
         }])
+    }
+
+    #[cfg(test)]
+    fn binding_operator(&self) -> Option<&BindingOperatorHandler> {
+        Some(self)
     }
 }
 

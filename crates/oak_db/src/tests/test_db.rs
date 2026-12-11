@@ -4,10 +4,12 @@
 //! event recorder for query execution counts. Missing fixture files never fall
 //! through to the host filesystem.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::PoisonError;
 
 use aether_path::FilePath;
 use camino::Utf8Path;
@@ -35,6 +37,7 @@ use crate::PackageJobs;
 use crate::Root;
 use crate::RootKind;
 use crate::SourceDb;
+use crate::StubFiles;
 use crate::WorkspaceEnvironments;
 use crate::WorkspaceRoots;
 
@@ -54,6 +57,7 @@ pub(super) struct TestDb {
     package_jobs: Arc<OnceLock<PackageJobs>>,
     identity_map: Arc<IdentityMap>,
     open_notebooks: Arc<OnceLock<OpenNotebooks>>,
+    stub_files: Arc<OnceLock<StubFiles>>,
     editor_buffers: EditorBuffers,
 }
 
@@ -78,6 +82,7 @@ impl TestDb {
             package_jobs: Arc::new(OnceLock::new()),
             identity_map: Arc::default(),
             open_notebooks: Arc::new(OnceLock::new()),
+            stub_files: Arc::new(OnceLock::new()),
             editor_buffers: EditorBuffers::default(),
         }
     }
@@ -112,6 +117,26 @@ impl TestDb {
                 return false;
             };
             query.strip_suffix('_').unwrap_or(query) == name
+        })
+    }
+
+    /// The names of every query that executed, as [`TestDb::executions_of()`]
+    /// spells them.
+    pub(super) fn executed_queries(&self) -> BTreeSet<String> {
+        salsa::attach(self, || {
+            self.events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .filter_map(|event| match &event.kind {
+                    salsa::EventKind::WillExecute { database_key } => {
+                        let key = format!("{database_key:?}");
+                        let query = key.split_once('(').map_or(key.as_str(), |(query, _)| query);
+                        Some(query.strip_suffix('_').unwrap_or(query).to_string())
+                    },
+                    _ => None,
+                })
+                .collect()
         })
     }
 
@@ -197,6 +222,10 @@ impl DbInputs for TestDb {
         *self
             .open_notebooks
             .get_or_init(|| OpenNotebooks::empty(self))
+    }
+
+    fn stub_files(&self) -> StubFiles {
+        *self.stub_files.get_or_init(|| StubFiles::bundled(self))
     }
 
     fn editor_buffers_mut(&mut self) -> &mut EditorBuffers {

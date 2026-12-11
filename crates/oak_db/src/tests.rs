@@ -42,6 +42,7 @@ mod sidecar_fact;
 mod source_call_caching;
 mod source_call_view;
 mod source_firewall;
+mod stubs;
 pub(crate) mod test_db;
 mod tidy;
 mod workspace;

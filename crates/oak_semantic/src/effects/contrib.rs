@@ -6,6 +6,8 @@ mod rlang;
 mod s7;
 mod shiny;
 mod targets;
+#[cfg(test)]
+mod tests;
 mod testthat;
 mod withr;
 

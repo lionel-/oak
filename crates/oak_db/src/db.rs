@@ -23,6 +23,7 @@ use crate::Package;
 use crate::PackageFiles;
 use crate::PackageJobs;
 use crate::Root;
+use crate::StubFiles;
 use crate::WorkspaceEnvironments;
 use crate::WorkspaceRoots;
 
@@ -71,6 +72,9 @@ pub trait DbInputs: salsa::Database {
 
     /// Notebooks open in the editor, with their cells in document order.
     fn open_notebooks(&self) -> OpenNotebooks;
+
+    /// Oak's bundled stubs as files. See [`StubFiles`].
+    fn stub_files(&self) -> StubFiles;
 
     /// Write-side buffer registry, excluded from Salsa queries. See [`EditorBuffers`].
     fn editor_buffers_mut(&mut self) -> &mut EditorBuffers;

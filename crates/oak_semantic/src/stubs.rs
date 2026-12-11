@@ -1,0 +1,172 @@
+//! Oak's stubs: R files, one per package, that declare what the package's
+//! functions do. Each top-level statement binds a function with its complete
+//! signature and a `declare(oak(...))` body:
+//!
+//! ```r
+//! local <- function(expr, envir = new.env()) {
+//!   declare(oak(expr = EvalQ(.(envir))))
+//! }
+//! ```
+//!
+//! The text is embedded in the binary, and [`text()`] is the only access to
+//! it. [`parse_stub()`] reads a stub's parse tree into declarations by
+//! function name, with no database, so a host can memoize it per file and
+//! tests can call it directly.
+
+use std::collections::BTreeMap;
+
+use aether_syntax::AnyRExpression;
+use aether_syntax::RBinaryExpression;
+use aether_syntax::RFunctionDefinition;
+use aether_syntax::RRoot;
+use aether_syntax::RSyntaxKind;
+use biome_rowan::AstNode;
+use biome_rowan::AstNodeList;
+use biome_rowan::TextRange;
+use oak_core::syntax_ext::AnyRStatementExt;
+use oak_core::syntax_ext::RIdentifierExt;
+
+use crate::declaration::parse_declaration;
+use crate::declaration::Declaration;
+
+#[cfg(test)]
+mod tests;
+
+/// Each package with a stub and its stub's text, by package name.
+const STUBS: &[(&str, &str)] = &[
+    ("base", include_str!("effects/contrib/base.ty.R")),
+    ("magrittr", include_str!("effects/contrib/magrittr.ty.R")),
+    ("rlang", include_str!("effects/contrib/rlang.ty.R")),
+    ("S7", include_str!("effects/contrib/S7.ty.R")),
+    ("shiny", include_str!("effects/contrib/shiny.ty.R")),
+    ("targets", include_str!("effects/contrib/targets.ty.R")),
+    ("testthat", include_str!("effects/contrib/testthat.ty.R")),
+    ("withr", include_str!("effects/contrib/withr.ty.R")),
+];
+
+/// The packages that have a stub.
+pub fn packages() -> impl Iterator<Item = &'static str> {
+    STUBS.iter().map(|(package, _)| *package)
+}
+
+/// The text of `package`'s stub, if Oak has one. The package doesn't need to
+/// be installed.
+pub fn text(package: &str) -> Option<&'static str> {
+    STUBS
+        .iter()
+        .find(|(name, _)| *name == package)
+        .map(|(_, text)| *text)
+}
+
+/// The declarations of a stub, by function name, and the problems found
+/// while reading it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedStub {
+    declarations: BTreeMap<String, Declaration>,
+    diagnostics: Vec<StubDiagnostic>,
+}
+
+/// A problem in a stub, at a range of the stub file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StubDiagnostic {
+    pub range: TextRange,
+    pub message: String,
+}
+
+impl ParsedStub {
+    /// The declaration of the function `name`.
+    pub fn declaration(&self, name: &str) -> Option<&Declaration> {
+        self.declarations.get(name)
+    }
+
+    /// Every declaration, ordered by function name.
+    pub fn declarations(&self) -> impl Iterator<Item = (&str, &Declaration)> {
+        self.declarations
+            .iter()
+            .map(|(name, declaration)| (name.as_str(), declaration))
+    }
+
+    pub fn diagnostics(&self) -> &[StubDiagnostic] {
+        &self.diagnostics
+    }
+}
+
+/// Read every `name <- function(...) { declare(oak(...)) }` statement of a
+/// stub. A statement of another shape, a function without a declaration and
+/// a second binding of a name are diagnostics and are left out. A
+/// declaration's own diagnostics are reported and its accepted entries kept,
+/// as [`parse_declaration()`] does.
+pub fn parse_stub(root: &RRoot) -> ParsedStub {
+    let mut declarations = BTreeMap::new();
+    let mut diagnostics = Vec::new();
+
+    for statement in root.statements().iter() {
+        let range = statement.syntax().text_trimmed_range();
+        let Some((name, function)) = statement
+            .expression()
+            .and_then(|expr| function_binding(&expr))
+        else {
+            diagnostics.push(StubDiagnostic {
+                range,
+                message: String::from(
+                    "A stub statement binds a name to a function literal, as in `f <- function(x) { declare(oak(...)) }`.",
+                ),
+            });
+            continue;
+        };
+        if declarations.contains_key(&name) {
+            diagnostics.push(StubDiagnostic {
+                range,
+                message: format!("`{name}` is bound more than once."),
+            });
+            continue;
+        }
+        let Some(parsed) = parse_declaration(&function) else {
+            diagnostics.push(StubDiagnostic {
+                range,
+                message: format!(
+                    "`{name}` has no `declare(oak(...))` as the first statement of its body."
+                ),
+            });
+            continue;
+        };
+        diagnostics.extend(
+            parsed
+                .diagnostics
+                .into_iter()
+                .map(|diagnostic| StubDiagnostic {
+                    range: diagnostic.range,
+                    message: format!("In `{name}`: {}", diagnostic.message),
+                }),
+        );
+        declarations.insert(name, parsed.declaration);
+    }
+
+    ParsedStub {
+        declarations,
+        diagnostics,
+    }
+}
+
+/// The name and function literal of `name <- function(...) ...`.
+fn function_binding(expr: &AnyRExpression) -> Option<(String, RFunctionDefinition)> {
+    let AnyRExpression::RBinaryExpression(binary) = expr else {
+        return None;
+    };
+    if !is_left_assignment(binary) {
+        return None;
+    }
+    let AnyRExpression::RIdentifier(identifier) = binary.left().ok()? else {
+        return None;
+    };
+    let AnyRExpression::RFunctionDefinition(function) = binary.right().ok()? else {
+        return None;
+    };
+    Some((identifier.name_text(), function))
+}
+
+fn is_left_assignment(binary: &RBinaryExpression) -> bool {
+    binary
+        .operator()
+        .is_ok_and(|operator| operator.kind() == RSyntaxKind::ASSIGN)
+}

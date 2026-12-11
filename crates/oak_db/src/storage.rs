@@ -16,6 +16,7 @@ use crate::OpenNotebooks;
 use crate::OrphanRoot;
 use crate::PackageJobs;
 use crate::SourceDb;
+use crate::StubFiles;
 use crate::WorkspaceEnvironments;
 use crate::WorkspaceRoots;
 
@@ -35,6 +36,7 @@ pub struct OakDatabase {
     package_jobs: Arc<OnceLock<PackageJobs>>,
     identity_map: Arc<IdentityMap>,
     open_notebooks: Arc<OnceLock<OpenNotebooks>>,
+    stub_files: Arc<OnceLock<StubFiles>>,
     editor_buffers: EditorBuffers,
     // Clone counter that represents how many background readers have cloned the database
     holds: Arc<()>,
@@ -81,6 +83,7 @@ impl OakDatabase {
             package_jobs: Arc::default(),
             identity_map: Arc::default(),
             open_notebooks: Arc::default(),
+            stub_files: Arc::default(),
             editor_buffers: EditorBuffers::default(),
             holds: Arc::default(),
         }
@@ -107,6 +110,7 @@ impl OakDatabase {
             package_jobs: Arc::clone(&self.package_jobs),
             identity_map: Arc::clone(&self.identity_map),
             open_notebooks: Arc::clone(&self.open_notebooks),
+            stub_files: Arc::clone(&self.stub_files),
             // Snapshots never write, so they don't need the open set.
             editor_buffers: EditorBuffers::default(),
             holds: Arc::clone(&self.holds),
@@ -184,6 +188,10 @@ impl DbInputs for OakDatabase {
         *self
             .open_notebooks
             .get_or_init(|| OpenNotebooks::empty(self))
+    }
+
+    fn stub_files(&self) -> StubFiles {
+        *self.stub_files.get_or_init(|| StubFiles::bundled(self))
     }
 
     fn editor_buffers_mut(&mut self) -> &mut EditorBuffers {
