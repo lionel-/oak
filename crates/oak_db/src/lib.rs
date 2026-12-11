@@ -17,9 +17,10 @@ mod file_revision;
 mod file_sections;
 mod file_source_site;
 mod file_visible_names;
-// Non-test fuzz builds use only `Runner::open()`, `execute_json()`, and
-// `mutate_json()`, while unit tests exercise the rest of the model. Test builds
-// omit this allowance, so they still report items unused by either path.
+// Non-test fuzz builds use only `Runner::open()`, `execute_json()`,
+// `mutate_json()` and the `probe` facade, while unit tests exercise the rest of
+// the model. Test builds omit this allowance, so they still report items unused
+// by either path.
 #[cfg(feature = "fuzz")]
 #[cfg_attr(not(test), allow(dead_code))]
 #[allow(

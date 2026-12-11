@@ -25,10 +25,10 @@
 //! cold entry into the nine queries with `cycle_result` handlers, including
 //! `Package::resolve()`.
 //!
-//! Two feature readers are not covered. `File::callee_domains()`, behind
-//! argument value completions, has no `Query` variant. The type inference
-//! readers in `oak_types` cannot be fuzzed from here, since `oak_types`
-//! depends on `oak_db`.
+//! `File::callee_domains()`, behind argument value completions, has no
+//! `Query` variant and is not covered. The type inference readers in
+//! `oak_types` cannot be `Query` variants, since `oak_types` depends on `oak_db`.
+//! `oak_types` probes them itself at every checkpoint through [`probe`].
 //!
 //! Mutation reaches every `EffectRecipe` variant, both invocation forms, and
 //! all three `SourceProvider` variants, including an effect escaped through a
@@ -102,15 +102,14 @@ mod artifact;
 mod budgets;
 mod build;
 mod choose;
-#[cfg(test)]
 pub(crate) mod corpus;
 mod driver;
 mod generate;
 mod limits;
 mod mutate;
-#[cfg(test)]
 pub(crate) mod oracle;
 mod panics;
+pub mod probe;
 mod run;
 mod scenario;
 mod source_graph;

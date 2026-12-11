@@ -8,6 +8,7 @@
 //!
 //! Attribute reference recovery from log boundaries captured immediately around its execution. Any other recovery-log growth belongs to the historical database.
 
+#[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
@@ -348,13 +349,7 @@ impl Observe for Record {
 pub(crate) struct Compare<'scenario, R: Reference> {
     scenario: &'scenario Scenario,
     reference: R,
-    /// Log entries already attributed to one side or the other.
-    accounted: usize,
-    /// Each `WillExecute` and `DidValidateMemoizedValue` event of the
-    /// historical database, appended by [`Compare::event_callback()`] and
-    /// drained into `fallbacks`.
-    touches: Arc<Mutex<Vec<Touch>>>,
-    fallbacks: Fallbacks,
+    ledger: Ledger,
     /// Whether any historical recovery fired, even if its keys executed again since.
     historical_recovered: bool,
     /// Whether `spec` modeled a cycle (see `cycles::model_cyclic()`) when the
@@ -380,9 +375,7 @@ impl<'scenario, R: Reference> Compare<'scenario, R> {
         Compare {
             scenario,
             reference,
-            accounted: 0,
-            touches: Arc::default(),
-            fallbacks: Fallbacks::default(),
+            ledger: Ledger::default(),
             historical_recovered: false,
             cyclic_at_firing: false,
             spec: scenario.initial.clone(),
@@ -428,9 +421,36 @@ impl<'scenario, R: Reference> Compare<'scenario, R> {
         self.historical_recovered
     }
 
+    fn account_historical(&mut self) {
+        if self.ledger.account_historical() {
+            self.historical_recovered = true;
+            self.cyclic_at_firing = model_cyclic(&self.spec);
+        }
+    }
+}
+
+/// Attributes the process-global recovery log and the historical database's
+/// memo touches, and decides from them whether a checkpoint may read a cycle
+/// fallback (see [`Fallbacks`]).
+///
+/// [`Compare`] and the [`crate::fuzz::probe`] facade each keep one per
+/// scenario, so readers in other crates skip and resume by the same rule.
+#[derive(Default)]
+pub(crate) struct Ledger {
+    /// Log entries already attributed to one side or the other.
+    accounted: usize,
+    /// Each `WillExecute` and `DidValidateMemoizedValue` event of the
+    /// historical database, appended by the callback of
+    /// [`Ledger::event_callback()`] and drained into `fallbacks`.
+    touches: Arc<Mutex<Vec<Touch>>>,
+    fallbacks: Fallbacks,
+}
+
+impl Ledger {
     /// Attributes recovery-log growth since the last boundary to the historical
     /// execution, and records the historical memo touches since the last call.
-    fn account_historical(&mut self) {
+    /// Returns whether any firing was attributed.
+    pub(crate) fn account_historical(&mut self) -> bool {
         let touches = mem::take(&mut *self.touches.lock().unwrap_or_else(PoisonError::into_inner));
         for touch in touches {
             self.fallbacks.touched(touch);
@@ -438,15 +458,63 @@ impl<'scenario, R: Reference> Compare<'scenario, R> {
 
         let fired = recovery::fired().len();
         if fired <= self.accounted {
-            return;
+            return false;
         }
-        self.historical_recovered = true;
-        self.cyclic_at_firing = model_cyclic(&self.spec);
         for site in recovery::sites(self.accounted..fired) {
             self.fallbacks.recovered(site);
         }
         self.accounted = fired;
+        true
     }
+
+    /// Attributes the log entries of `interval` to a reference execution.
+    pub(crate) fn account_reference(&mut self, interval: &Range<usize>) {
+        self.accounted = self.accounted.max(interval.end);
+    }
+
+    /// Log entries attributed so far.
+    pub(crate) fn accounted(&self) -> usize {
+        self.accounted
+    }
+
+    /// Whether a historical checkpoint in revision `now` may have read a
+    /// fallback. Account the checkpoint's work first.
+    pub(crate) fn reads_fallback(&self, now: Revision) -> bool {
+        self.fallbacks.read_in(now)
+    }
+
+    /// Records the historical database's memo touches, then passes each event
+    /// on to `then`. Install it on that database only.
+    pub(crate) fn event_callback(&self, then: Option<EventCallback>) -> EventCallback {
+        let touches = Arc::clone(&self.touches);
+        Box::new(move |event| {
+            record_touch(&touches, &event);
+            if let Some(then) = &then {
+                then(event);
+            }
+        })
+    }
+}
+
+fn record_touch(touches: &Mutex<Vec<Touch>>, event: &salsa::Event) {
+    let (database_key, executed) = match event.kind {
+        EventKind::WillExecute { database_key } => (database_key, true),
+        EventKind::DidValidateMemoizedValue { database_key } => (database_key, false),
+        _ => return,
+    };
+    // Salsa attaches the database while it runs a query, which `Debug` needs
+    // to name the key like `recovery::Site` does.
+    let Some(touch) = salsa::with_attached_database(|db| Touch {
+        key: format!("{database_key:?}"),
+        revision: current_revision(db),
+        executed,
+    }) else {
+        panic!("harness bug: Salsa reported a memo touch without an attached database");
+    };
+    touches
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(touch);
 }
 
 /// Historical keys whose memo may hold a cycle fallback, and whether the
@@ -549,27 +617,7 @@ impl<R: Reference> Observe for Compare<'_, R> {
     }
 
     fn event_callback(&mut self) -> Option<EventCallback> {
-        let touches = Arc::clone(&self.touches);
-        Some(Box::new(move |event| {
-            let (database_key, executed) = match event.kind {
-                EventKind::WillExecute { database_key } => (database_key, true),
-                EventKind::DidValidateMemoizedValue { database_key } => (database_key, false),
-                _ => return,
-            };
-            // Salsa attaches the database while it runs a query, which
-            // `Debug` needs to name the key like `recovery::Site` does.
-            let Some(touch) = salsa::with_attached_database(|db| Touch {
-                key: format!("{database_key:?}"),
-                revision: current_revision(db),
-                executed,
-            }) else {
-                panic!("harness bug: Salsa reported a memo touch without an attached database");
-            };
-            touches
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(touch);
-        }))
+        Some(self.ledger.event_callback(None))
     }
 
     fn entering(&mut self, checkpoint: Checkpoint) {
@@ -637,7 +685,7 @@ impl<R: Reference> Observe for Compare<'_, R> {
         if self.checkpoint == Checkpoint::ColdEntry {
             return self.compare_cold_entry(spec, query, historical);
         }
-        if self.fallbacks.read_in(current_revision(db)) {
+        if self.ledger.reads_fallback(current_revision(db)) {
             self.counts.skipped_historical += 1;
             return Observed::proceed(None);
         }
@@ -671,7 +719,7 @@ impl<R: Reference> Compare<'_, R> {
     ) -> Observed {
         // `run()` resets the log before the cold entry, which is the first
         // query, so every entry accounted so far is the cold entry's.
-        let historical_end = self.accounted;
+        let historical_end = self.ledger.accounted();
         let (reference, interval) = self.observe_reference(spec, query);
         if !self.historical_recovered && interval.is_none() {
             return self.conclude(query, historical, reference, interval);
@@ -681,7 +729,7 @@ impl<R: Reference> Compare<'_, R> {
         let historical_fired = fired[..historical_end].to_vec();
         let reference_fired = match &interval {
             Some(interval) => {
-                self.accounted = self.accounted.max(interval.end);
+                self.ledger.account_reference(interval);
                 fired[interval.clone()].to_vec()
             },
             None => Vec::new(),
@@ -713,7 +761,7 @@ impl<R: Reference> Compare<'_, R> {
         interval: Option<Range<usize>>,
     ) -> Observed {
         if let Some(interval) = interval {
-            self.accounted = self.accounted.max(interval.end);
+            self.ledger.account_reference(&interval);
             self.counts.skipped_reference += 1;
             return Observed::proceed(Some(interval));
         }

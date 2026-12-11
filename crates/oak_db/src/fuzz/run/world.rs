@@ -12,7 +12,6 @@ use rustc_hash::FxHasher;
 use salsa::Setter;
 
 use super::Answer;
-#[cfg(test)]
 use super::EventCallback;
 use super::Observe;
 use super::Observed;
@@ -72,7 +71,6 @@ impl World {
 
     /// Like [`World::materialize()`], passing every Salsa event of the
     /// database to `callback`.
-    #[cfg(test)]
     pub(crate) fn materialize_with_events(spec: &WorkspaceSpec, callback: EventCallback) -> Self {
         Self::materialize_into(spec, |reader| {
             OakDatabase::with_file_reader_and_event_callback(reader, callback)
@@ -512,7 +510,16 @@ impl World {
         }
     }
 
-    fn file(&self, id: FileId) -> File {
+    pub(crate) fn db(&self) -> &OakDatabase {
+        &self.db
+    }
+
+    /// The workspace the database holds, including every edit applied so far.
+    pub(crate) fn spec(&self) -> &WorkspaceSpec {
+        &self.spec
+    }
+
+    pub(crate) fn file(&self, id: FileId) -> File {
         self.files[id.0]
     }
 
@@ -520,7 +527,7 @@ impl World {
         self.packages[id.0]
     }
 
-    fn offset(&self, id: FileId, site: Site) -> TextSize {
+    pub(crate) fn offset(&self, id: FileId, site: Site) -> TextSize {
         let rendered = self.spec.file(id).program.render();
         let position = match site {
             Site::FirstCall => rendered.first_call.unwrap_or(0),

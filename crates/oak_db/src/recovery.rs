@@ -8,18 +8,17 @@
 //! The log is process-global so calls from Salsa worker threads are recorded.
 //! Nextest runs each test in its own process, so tests do not share this log.
 //!
-//! Test and fuzz builds record firings. Other builds compile `record()` as a
-//! no-op. Test builds also record each firing's Salsa key and revision, see
-//! `sites()`.
+//! Test and fuzz builds record firings, with each firing's Salsa key and
+//! revision (see `sites()`). Other builds compile `record()` as a no-op.
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzz"))]
 use std::ops::Range;
 #[cfg(any(test, feature = "fuzz"))]
 use std::sync::Mutex;
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzz"))]
 use std::sync::PoisonError;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzz"))]
 use salsa::plumbing::AsId;
 
 use crate::file_imports::CollationView;
@@ -52,11 +51,11 @@ static FIRED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Parallel to `FIRED`: the Salsa key and revision of each firing, which the
 /// semantic oracle matches against Salsa events.
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzz"))]
 static SITES: Mutex<Vec<Site>> = Mutex::new(Vec::new());
 
 /// The recovered query's Salsa key and the revision the handler ran in.
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzz"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Site {
     /// Reads like `DatabaseKeyIndex`'s `Debug` output with a database
@@ -74,7 +73,6 @@ pub(crate) struct Site {
 
 #[cfg(any(test, feature = "fuzz"))]
 pub(crate) fn record(db: &dyn Db, recovery: Recovery<'_>) {
-    #[cfg(test)]
     SITES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -101,7 +99,7 @@ pub(crate) fn record(db: &dyn Db, recovery: Recovery<'_>) {
 /// `salsa::Backtrace`'s `Display` output is the only public view of the
 /// stack. Its frame lines read `   0: File::semantic_index_(Id(400))`,
 /// innermost first, between indented `at` and `cycle heads:` lines.
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzz"))]
 fn site(db: &dyn Db, recovery: &Recovery<'_>) -> Site {
     let ingredient = ingredient(recovery);
     let stack_key = salsa::Backtrace::capture().and_then(|backtrace| {
@@ -124,7 +122,7 @@ fn site(db: &dyn Db, recovery: &Recovery<'_>) -> Site {
 
 /// The key of a query keyed by one `File`, formatted like
 /// `DatabaseKeyIndex`'s `Debug` output, or `None` for an interned key.
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzz"))]
 fn struct_key(recovery: &Recovery<'_>) -> Option<String> {
     let file = match recovery {
         Recovery::SemanticIndex(file) |
@@ -143,7 +141,7 @@ fn struct_key(recovery: &Recovery<'_>) -> Option<String> {
 
 /// The Salsa debug name of each handler's query: the tracked function's name,
 /// qualified by its type for a method.
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzz"))]
 pub(crate) fn ingredient(recovery: &Recovery<'_>) -> &'static str {
     match recovery {
         Recovery::SemanticIndex(_) => "File::semantic_index_",
@@ -167,13 +165,12 @@ pub(crate) fn record(_db: &dyn Db, _recovery: Recovery<'_>) {}
 /// would look like recovery from this probe.
 #[cfg(any(test, feature = "fuzz"))]
 pub(crate) fn reset() {
-    #[cfg(test)]
     SITES.lock().unwrap_or_else(PoisonError::into_inner).clear();
     FIRED.lock().unwrap().clear();
 }
 
 /// Keys and revisions of the firings at `range` of [`fired()`].
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzz"))]
 pub(crate) fn sites(range: Range<usize>) -> Vec<Site> {
     SITES.lock().unwrap_or_else(PoisonError::into_inner)[range].to_vec()
 }

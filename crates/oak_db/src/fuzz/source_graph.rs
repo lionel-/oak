@@ -63,7 +63,6 @@ impl SourceGraph {
         SourceGraph { successors }
     }
 
-    #[cfg(test)]
     pub(super) fn from_edges(files: usize, edges: &[(usize, usize)]) -> SourceGraph {
         let mut successors = vec![Vec::new(); files];
         for &(from, to) in edges {

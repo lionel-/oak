@@ -66,26 +66,24 @@ pub(crate) trait Observe {
 
     /// Receives every Salsa event of the historical database, which is
     /// created with this callback before the cold entry runs.
-    #[cfg(test)]
     fn event_callback(&mut self) -> Option<EventCallback> {
         None
     }
 }
 
 /// See [`Observe::event_callback()`].
-#[cfg(test)]
-pub(crate) type EventCallback = Box<dyn Fn(salsa::Event) + Send + Sync>;
+pub type EventCallback = Box<dyn Fn(salsa::Event) + Send + Sync>;
 
 /// Scenario position used in artifacts and mismatch reports.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Checkpoint {
+pub enum Checkpoint {
     #[default]
     ColdEntry,
     Op(usize),
 }
 
 impl Checkpoint {
-    pub(crate) fn render(&self) -> String {
+    pub fn render(&self) -> String {
         match self {
             Checkpoint::ColdEntry => "cold entry".to_string(),
             Checkpoint::Op(index) => format!("op {index}"),
@@ -175,6 +173,10 @@ impl Runner {
         run(scenario, &self.artifact, true, &mut Unobserved)
     }
 
+    pub(crate) fn artifact(&self) -> &Artifact {
+        &self.artifact
+    }
+
     /// Path of the artifact naming the scenario and operation in flight.
     pub(crate) fn artifact_path(&self) -> &Path {
         self.artifact.path()
@@ -232,17 +234,11 @@ fn execute(scenario: &Scenario, report: &Report<'_>, observer: &mut dyn Observe)
     }
 }
 
-#[cfg(test)]
 fn historical_world(scenario: &Scenario, observer: &mut dyn Observe) -> World {
     match observer.event_callback() {
         Some(callback) => World::materialize_with_events(&scenario.initial, callback),
         None => World::materialize(&scenario.initial),
     }
-}
-
-#[cfg(not(test))]
-fn historical_world(scenario: &Scenario, _observer: &mut dyn Observe) -> World {
-    World::materialize(&scenario.initial)
 }
 
 fn traced() -> bool {
