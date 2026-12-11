@@ -7,6 +7,7 @@ use oak_semantic::effects::TargetAccess;
 use oak_semantic::fuzz::Expr;
 use oak_semantic::fuzz::Invocation;
 use oak_semantic::fuzz::Program;
+use oak_semantic::fuzz::Replacement;
 use oak_semantic::fuzz::Stmt;
 use rand::rngs::StdRng;
 use rand::SeedableRng;
@@ -791,6 +792,32 @@ fn test_rename_selects_every_kind_of_occurrence() {
         )]),
         // An `exp_*` name is excluded from its own replacement draw.
         (vec![binding("exp_0")], 0, vec![binding("exp_1")]),
+        // A `c()` argument is a use. The `c` callee is not renamed.
+        (
+            vec![Stmt::bind("val_0", c(vec![Expr::Num(1), ident("val_1")]))],
+            1,
+            vec![Stmt::bind("val_0", c(vec![Expr::Num(1), ident("exp_1")]))],
+        ),
+        // A replacement write rebinds its target.
+        (
+            vec![Stmt::Replace {
+                target: "val_0".to_string(),
+                form: Replacement::Names,
+                value: Expr::Str("a".to_string()),
+            }],
+            0,
+            vec![Stmt::Replace {
+                target: "exp_0".to_string(),
+                form: Replacement::Names,
+                value: Expr::Str("a".to_string()),
+            }],
+        ),
+        // An `if` is one slot that owns its condition and branches.
+        (
+            vec![branches(ident("val_2"), "val_0", ident("val_1"))],
+            3,
+            vec![branches(ident("val_2"), "val_0", ident("val_0"))],
+        ),
     ];
 
     for (statements, choice, expected) in cases {
@@ -806,6 +833,48 @@ fn test_rename_selects_every_kind_of_occurrence() {
         );
         assert!(scenario.validate().is_ok());
     }
+}
+
+fn ident(name: &str) -> Expr {
+    Expr::Ident(name.to_string())
+}
+
+fn c(args: Vec<Expr>) -> Expr {
+    Expr::Apply {
+        name: "c".to_string(),
+        args,
+    }
+}
+
+/// `if (condition) name <- "a" else name <- otherwise`.
+fn branches(condition: Expr, name: &str, otherwise: Expr) -> Stmt {
+    Stmt::If {
+        condition,
+        then: vec![Stmt::bind(name, Expr::Str("a".to_string()))],
+        otherwise: vec![Stmt::bind(name, otherwise)],
+    }
+}
+
+/// An `if` holds only flat statements, so no block hides inside it, and a
+/// call argument holds no block.
+#[test]
+fn test_validation_rejects_blocks_that_slots_cannot_address() {
+    let nested_if = Stmt::If {
+        condition: Expr::Logical(None),
+        then: vec![function_def("val_0", vec![])],
+        otherwise: vec![],
+    };
+    let effect_in_branch = Stmt::If {
+        condition: Expr::Logical(None),
+        then: vec![],
+        otherwise: vec![source("a.R")],
+    };
+    let function_argument = Stmt::bind("val_0", c(vec![Expr::function(vec![])]));
+    for stmt in [nested_if, effect_in_branch, function_argument] {
+        assert!(scenario_with(vec![stmt]).validate().is_err());
+    }
+    let flat = branches(ident("val_2"), "val_0", c(vec![Expr::Null]));
+    assert!(scenario_with(vec![flat]).validate().is_ok());
 }
 
 #[test]

@@ -234,17 +234,29 @@ pub(super) fn rebase_after_removal(path: &mut [usize], removed: &[usize]) {
     }
 }
 
+/// The one nested block a statement owns, which slots address.
+///
+/// An `if` is a leaf here: [`Scenario::validate()`] holds its branches to
+/// [`is_flat_statement()`]s, so no slot needs to address inside them. The
+/// branches still count towards [`height()`].
 pub(super) fn child_block(stmt: &Stmt) -> Option<&Block> {
     match stmt {
         Stmt::Bind { value, .. } | Stmt::Expr(value) => expr_block(value),
         Stmt::Effect { recipe, .. } => recipe_block(recipe),
+        Stmt::Replace { .. } | Stmt::If { .. } => None,
     }
 }
 
 fn expr_block(expr: &Expr) -> Option<&Block> {
     match expr {
         Expr::Function { body } | Expr::Hole(body) => Some(body),
-        Expr::Num(_) | Expr::Null | Expr::Ident(_) | Expr::Call { .. } => None,
+        Expr::Num(_) |
+        Expr::Null |
+        Expr::Ident(_) |
+        Expr::Str(_) |
+        Expr::Logical(_) |
+        Expr::Apply { .. } |
+        Expr::Call { .. } => None,
     }
 }
 
@@ -265,13 +277,20 @@ fn child_block_mut(stmt: &mut Stmt) -> Option<&mut Block> {
     match stmt {
         Stmt::Bind { value, .. } | Stmt::Expr(value) => expr_block_mut(value),
         Stmt::Effect { recipe, .. } => recipe_block_mut(recipe),
+        Stmt::Replace { .. } | Stmt::If { .. } => None,
     }
 }
 
 fn expr_block_mut(expr: &mut Expr) -> Option<&mut Block> {
     match expr {
         Expr::Function { body } | Expr::Hole(body) => Some(body),
-        Expr::Num(_) | Expr::Null | Expr::Ident(_) | Expr::Call { .. } => None,
+        Expr::Num(_) |
+        Expr::Null |
+        Expr::Ident(_) |
+        Expr::Str(_) |
+        Expr::Logical(_) |
+        Expr::Apply { .. } |
+        Expr::Call { .. } => None,
     }
 }
 
@@ -290,17 +309,88 @@ fn recipe_block_mut(recipe: &mut EffectRecipe) -> Option<&mut Block> {
 
 /// Count occupied statement levels. Empty bodies add no depth.
 pub(super) fn height(stmt: &Stmt) -> usize {
+    if let Stmt::If {
+        then, otherwise, ..
+    } = stmt
+    {
+        return if then.is_empty() && otherwise.is_empty() {
+            1
+        } else {
+            2
+        };
+    }
     match child_block(stmt) {
         Some(body) => 1 + body.iter().map(height).max().unwrap_or(0),
         None => 1,
     }
 }
 
+/// Counts an `if` as one statement, like any other leaf: its branches hold
+/// only flat statements, whose size the rendered-text limit bounds.
 pub(super) fn count_statements(block: &Block) -> usize {
     block
         .iter()
         .map(|stmt| 1 + child_block(stmt).map_or(0, count_statements))
         .sum()
+}
+
+/// A statement without a nested block or effect, the only kind an `if`
+/// branch may hold.
+pub(super) fn is_flat_statement(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Bind { value, .. } | Stmt::Expr(value) | Stmt::Replace { value, .. } => {
+            is_flat_expr(value)
+        },
+        Stmt::Effect { .. } | Stmt::If { .. } => false,
+    }
+}
+
+/// An expression without a nested block.
+pub(super) fn is_flat_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Num(_) |
+        Expr::Null |
+        Expr::Ident(_) |
+        Expr::Str(_) |
+        Expr::Logical(_) |
+        Expr::Call { .. } => true,
+        Expr::Apply { args, .. } => args.iter().all(is_flat_expr),
+        Expr::Function { .. } | Expr::Hole(_) => false,
+    }
+}
+
+/// Whether every block in `stmt` is one slots can address: an expression
+/// holds a block only as its whole value, an `if` holds flat branches, and
+/// call arguments hold none.
+pub(super) fn is_addressable(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Bind { value, .. } | Stmt::Expr(value) => is_block_or_flat(value),
+        Stmt::Replace { value, .. } => is_flat_expr(value),
+        Stmt::Effect { recipe, .. } => match recipe {
+            EffectRecipe::Assign { value, .. } | EffectRecipe::Rebind { value, .. } => {
+                is_block_or_flat(value)
+            },
+            EffectRecipe::Source { .. } |
+            EffectRecipe::Attach { .. } |
+            EffectRecipe::Eval { .. } |
+            EffectRecipe::Quote { .. } |
+            EffectRecipe::QuoteHoles { .. } |
+            EffectRecipe::Substitute { .. } => true,
+        },
+        Stmt::If {
+            condition,
+            then,
+            otherwise,
+        } => {
+            is_flat_expr(condition) &&
+                then.iter().all(is_flat_statement) &&
+                otherwise.iter().all(is_flat_statement)
+        },
+    }
+}
+
+fn is_block_or_flat(expr: &Expr) -> bool {
+    matches!(expr, Expr::Function { .. } | Expr::Hole(_)) || is_flat_expr(expr)
 }
 
 #[cfg(test)]

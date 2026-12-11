@@ -13,6 +13,7 @@ use oak_semantic::effects::TargetAccess;
 use oak_semantic::fuzz::Expr;
 use oak_semantic::fuzz::Invocation;
 use oak_semantic::fuzz::Program;
+use oak_semantic::fuzz::Replacement;
 use oak_semantic::fuzz::Stmt;
 use oak_semantic::semantic_index::AmbiguityReason;
 use oak_semantic::semantic_index::DefinitionKind;
@@ -23,6 +24,7 @@ use oak_semantic::semantic_index::SemanticCallKind;
 use oak_semantic::semantic_index::SemanticDiagnostic;
 use oak_semantic::semantic_index::SymbolFlags;
 use oak_semantic::semantic_index::UseId;
+use oak_semantic::value::Value;
 
 use crate::common::build_with;
 use crate::common::index_with_attached;
@@ -315,6 +317,173 @@ fn test_last_identifier_is_not_inside_the_source_target_string() {
     .render();
     let offset = rendered.last_identifier.unwrap();
     assert_eq!(&rendered.text[offset..offset + "source".len()], "source");
+}
+
+fn c(args: Vec<Expr>) -> Expr {
+    Expr::Apply {
+        name: "c".to_string(),
+        args,
+    }
+}
+
+fn value_forms() -> Program {
+    program(vec![
+        Stmt::bind(
+            "val_0",
+            c(vec![
+                Expr::Num(1),
+                Expr::Str("say \"hi\" \\ val_9".to_string()),
+                Expr::Logical(None),
+            ]),
+        ),
+        Stmt::Replace {
+            target: "val_0".to_string(),
+            form: Replacement::Index,
+            value: Expr::Logical(Some(true)),
+        },
+        Stmt::Replace {
+            target: "val_0".to_string(),
+            form: Replacement::Names,
+            value: Expr::Null,
+        },
+        Stmt::If {
+            condition: Expr::Ident("val_2".to_string()),
+            then: vec![Stmt::bind("val_1", Expr::Str("a".to_string()))],
+            otherwise: vec![
+                Stmt::bind("val_1", Expr::Logical(Some(false))),
+                Stmt::use_of("val_0"),
+            ],
+        },
+        Stmt::bind("val_3", c(vec![Expr::Ident("val_1".to_string())])),
+        Stmt::Expr(Expr::Str("val_4".to_string())),
+    ])
+}
+
+#[test]
+fn test_render_value_forms() {
+    let rendered = value_forms().render();
+    assert_eq!(
+        rendered.text,
+        "val_0 <- c(1, \"say \\\"hi\\\" \\\\ val_9\", NA)\n\
+         val_0[1] <- TRUE\n\
+         names(val_0) <- NULL\n\
+         if (val_2) val_1 <- \"a\" else {\n  val_1 <- FALSE\n  val_0\n}\n\
+         val_3 <- c(val_1)\n\
+         \"val_4\"\n"
+    );
+}
+
+/// Identifiers in strings are text, so `last_identifier` stops at the last
+/// real one, `val_1` in `c(val_1)`.
+#[test]
+fn test_last_identifier_is_not_inside_a_string_constant() {
+    let rendered = value_forms().render();
+    let offset = rendered.last_identifier.unwrap();
+    let expected = rendered.text.find("c(val_1)").unwrap() + "c(".len();
+    assert_eq!(offset, expected);
+}
+
+/// The value scan decodes the escaped string, keeps a value both `if`
+/// branches agree on, and reads constants through identifiers. Replacement
+/// writes and `c()` calls leave no exported value: `c()` resolves through
+/// the imports, which a sourcing file may resolve differently.
+#[test]
+fn test_value_forms_reach_the_value_scan() {
+    let index = index_with_base(&value_forms().render().text);
+    let values = index.export_values();
+    assert_eq!(values.get("val_0"), None);
+    assert_eq!(values.get("val_1"), None);
+    assert_eq!(values.get("val_3"), None);
+
+    let index = index_with_base(
+        &program(vec![
+            Stmt::bind(
+                "val_0",
+                c(vec![Expr::Num(1), Expr::Str("say \"hi\" \\".to_string())]),
+            ),
+            Stmt::bind("val_1", Expr::Str("say \"hi\" \\".to_string())),
+            Stmt::If {
+                condition: Expr::Logical(None),
+                then: vec![Stmt::bind("val_2", Expr::Logical(Some(true)))],
+                otherwise: vec![Stmt::bind("val_2", Expr::Logical(Some(true)))],
+            },
+            Stmt::If {
+                condition: Expr::Logical(None),
+                then: vec![Stmt::bind("val_3", Expr::Num(1))],
+                otherwise: vec![Stmt::bind("val_3", Expr::Num(2))],
+            },
+            Stmt::bind("val_4", Expr::Ident("val_1".to_string())),
+        ])
+        .render()
+        .text,
+    );
+    let mut values: Vec<(&String, &Value)> = index.export_values().iter().collect();
+    values.sort_by_key(|(name, _)| *name);
+    let string = || Value::Character(vec![Some("say \"hi\" \\".to_string())]);
+    assert_eq!(values, [
+        (&"val_1".to_string(), &string()),
+        (&"val_2".to_string(), &Value::Logical(vec![Some(true)])),
+        (&"val_4".to_string(), &string()),
+    ]);
+}
+
+#[test]
+fn test_callees_recurse_into_value_forms() {
+    let source = || {
+        effect_stmt(
+            EffectRecipe::Source {
+                path: "b.R".to_string(),
+                provider: SourceProvider::File,
+            },
+            Invocation::Bare,
+        )
+    };
+    let callees = program(vec![
+        Stmt::If {
+            condition: Expr::Logical(Some(true)),
+            then: vec![source()],
+            otherwise: vec![source()],
+        },
+        Stmt::bind("val_0", c(vec![Expr::function(vec![source()])])),
+        Stmt::Replace {
+            target: "val_0".to_string(),
+            form: Replacement::Index,
+            value: Expr::function(vec![source()]),
+        },
+    ])
+    .callees();
+    let names: Vec<&str> = callees.iter().map(|callee| callee.name).collect();
+    assert_eq!(names, ["source", "source", "source", "source"]);
+}
+
+/// A `c()` statement binds nothing, so a body of such statements still reads
+/// lazily, while an `if` statement makes the body ineligible.
+#[test]
+fn test_lazy_uses_with_value_forms() {
+    let rendered = program(vec![
+        Stmt::bind(
+            "read",
+            Expr::function(vec![
+                Stmt::Expr(c(vec![Expr::Ident("val_1".to_string())])),
+                Stmt::use_of("val_0"),
+            ]),
+        ),
+        Stmt::bind(
+            "branchy",
+            Expr::function(vec![
+                Stmt::If {
+                    condition: Expr::Logical(None),
+                    then: vec![],
+                    otherwise: vec![],
+                },
+                Stmt::use_of("val_2"),
+            ]),
+        ),
+    ])
+    .render();
+    assert!(rendered.lazy_use("val_0").is_some());
+    assert_eq!(rendered.lazy_use("val_1"), None);
+    assert_eq!(rendered.lazy_use("val_2"), None);
 }
 
 /// Only a top-level function whose body binds nothing reads lazily at the

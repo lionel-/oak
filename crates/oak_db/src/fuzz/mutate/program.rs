@@ -17,13 +17,14 @@ use crate::fuzz::budgets::MAX_DEPTH;
 use crate::fuzz::budgets::MAX_FILES;
 use crate::fuzz::budgets::MAX_STATEMENTS;
 use crate::fuzz::budgets::MAX_TEXT;
-use crate::fuzz::build::binding;
 use crate::fuzz::build::function_def;
 use crate::fuzz::build::library;
 use crate::fuzz::build::shadow;
 use crate::fuzz::build::source_with;
 use crate::fuzz::choose::binding_name;
 use crate::fuzz::choose::name_vocabulary;
+use crate::fuzz::choose::random_value;
+use crate::fuzz::choose::value_statement;
 use crate::fuzz::choose::Choose;
 use crate::fuzz::generate::UNINSTALLED;
 use crate::fuzz::scenario::Scenario;
@@ -224,8 +225,9 @@ fn palette_statement(
     room: usize,
 ) -> Stmt {
     let name = binding_name(rng.index(MAX_FILES));
-    match rng.index(11) {
-        0 => binding(&name),
+    match rng.index(12) {
+        0 => Stmt::bind(&name, random_value(rng)),
+        11 => value_statement(rng, &name, room),
         1 => function_def(&name, vec![]),
         2 => Stmt::use_of(&name),
         3 => library(&attachable(rng, scenario)),
@@ -240,7 +242,7 @@ fn palette_statement(
         5 => Stmt::effect(
             EffectRecipe::Assign {
                 name,
-                value: Expr::Num(1),
+                value: random_value(rng),
             },
             random_invocation(rng),
         ),
@@ -339,28 +341,33 @@ pub(super) fn renameable_slots(scenario: &Scenario) -> Vec<Slot> {
     slots_where(scenario, has_identifier)
 }
 
-/// Keeps slot eligibility in lockstep with [`identifiers_mut()`].
+/// Shares [`identifiers_mut()`], so slot eligibility stays in lockstep.
 fn has_identifier(stmt: &Stmt) -> bool {
-    match stmt {
-        Stmt::Bind { .. } => true,
-        Stmt::Expr(value) => used_identifier(value).is_some(),
-        Stmt::Effect { recipe, .. } => matches!(
-            recipe,
-            EffectRecipe::Assign { .. } | EffectRecipe::Rebind { .. }
-        ),
-    }
+    !identifiers_mut(&mut stmt.clone()).is_empty()
 }
 
-/// Returns the identifiers owned by a statement, excluding nested blocks because [`slots_where()`] addresses them separately.
+/// Returns the identifiers owned by a statement, excluding nested blocks because [`slots_where()`] addresses them separately. An `if` is a leaf for slots, so its branches' identifiers count as its own.
 ///
-/// `source()` paths and `library()` package names identify files and packages rather than bindings.
+/// `source()` paths and `library()` package names identify files and packages rather than bindings. A `c()` callee is kept so the value scan can fold the call.
 fn identifiers_mut(stmt: &mut Stmt) -> Vec<&mut String> {
     match stmt {
-        Stmt::Bind { name, value } => definition_with_use(name, value),
-        Stmt::Expr(value) => used_identifier_mut(value).into_iter().collect(),
+        Stmt::Bind { name, value } => definition_with_uses(name, value),
+        Stmt::Expr(value) => used_identifiers_mut(value),
+        Stmt::Replace { target, value, .. } => definition_with_uses(target, value),
+        Stmt::If {
+            condition,
+            then,
+            otherwise,
+        } => {
+            let mut occurrences = used_identifiers_mut(condition);
+            for branch in then.iter_mut().chain(otherwise.iter_mut()) {
+                occurrences.extend(identifiers_mut(branch));
+            }
+            occurrences
+        },
         Stmt::Effect { recipe, .. } => match recipe {
-            EffectRecipe::Assign { name, value } => definition_with_use(name, value),
-            EffectRecipe::Rebind { name, value, .. } => definition_with_use(name, value),
+            EffectRecipe::Assign { name, value } => definition_with_uses(name, value),
+            EffectRecipe::Rebind { name, value, .. } => definition_with_uses(name, value),
             EffectRecipe::Source { .. } |
             EffectRecipe::Attach { .. } |
             EffectRecipe::Eval { .. } |
@@ -371,26 +378,25 @@ fn identifiers_mut(stmt: &mut Stmt) -> Vec<&mut String> {
     }
 }
 
-fn definition_with_use<'stmt>(
+fn definition_with_uses<'stmt>(
     name: &'stmt mut String,
     value: &'stmt mut Expr,
 ) -> Vec<&'stmt mut String> {
     let mut occurrences = vec![name];
-    occurrences.extend(used_identifier_mut(value));
+    occurrences.extend(used_identifiers_mut(value));
     occurrences
 }
 
-fn used_identifier(expr: &Expr) -> Option<&String> {
+fn used_identifiers_mut(expr: &mut Expr) -> Vec<&mut String> {
     match expr {
-        Expr::Ident(name) | Expr::Call { name } => Some(name),
-        Expr::Num(_) | Expr::Null | Expr::Function { .. } | Expr::Hole(_) => None,
-    }
-}
-
-fn used_identifier_mut(expr: &mut Expr) -> Option<&mut String> {
-    match expr {
-        Expr::Ident(name) | Expr::Call { name } => Some(name),
-        Expr::Num(_) | Expr::Null | Expr::Function { .. } | Expr::Hole(_) => None,
+        Expr::Ident(name) | Expr::Call { name } => vec![name],
+        Expr::Apply { args, .. } => args.iter_mut().flat_map(used_identifiers_mut).collect(),
+        Expr::Num(_) |
+        Expr::Null |
+        Expr::Str(_) |
+        Expr::Logical(_) |
+        Expr::Function { .. } |
+        Expr::Hole(_) => Vec::new(),
     }
 }
 
@@ -569,8 +575,10 @@ fn has_room(program: &Program) -> bool {
     count_statements(&program.statements) < MAX_STATEMENTS && program.render().text.len() < MAX_TEXT
 }
 
+/// A statement without a block that is one level high, so it fits any open
+/// block. An `if` with branches has no child block but is two levels high.
 fn is_bodyless(stmt: &Stmt) -> bool {
-    child_block(stmt).is_none()
+    child_block(stmt).is_none() && height(stmt) == 1
 }
 
 pub(super) fn is_source(stmt: &Stmt) -> bool {

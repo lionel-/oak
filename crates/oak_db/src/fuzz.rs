@@ -48,6 +48,14 @@
 //! close a cycle along an existing `source()` path or break one on purpose,
 //! while random edge toggles in an acyclic draft never close one.
 //!
+//! Generated bindings draw from a value palette: numbers, strings, logicals
+//! with `NA`, `NULL`, `c()` folds, and reads of other generated bindings,
+//! which can flow constants across `source()` edges. Files also rebind names
+//! through `x[1] <-`, `names(x) <-`, and `if` statements whose two branches
+//! bind the same name. The value scan folds only `c()`, so the palette has no
+//! other call. An `if` is a leaf for mutation slots: its branches hold only
+//! statements without blocks or effects.
+//!
 //! Package-owned `R/*.R` files form the loadable collation, while its remaining
 //! files are standalone scripts. A motif-position layout rotation ensures every
 //! seed corpus contains a `tests/testthat/` workspace whose test files testthat

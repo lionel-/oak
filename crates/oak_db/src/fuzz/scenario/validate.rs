@@ -17,6 +17,8 @@ use crate::fuzz::spec::PackageId;
 use crate::fuzz::spec::PackageKind;
 use crate::fuzz::spec::PackageSpec;
 use crate::fuzz::spec::WorkspaceSpec;
+use crate::fuzz::traversal::is_addressable;
+use crate::fuzz::traversal::slots_where;
 use crate::PackagePlacement;
 
 impl Scenario {
@@ -30,6 +32,14 @@ impl Scenario {
         }
 
         crate::fuzz::limits::within_bounds(self)?;
+
+        if let Some(slot) = slots_where(self, |stmt| !is_addressable(stmt)).first() {
+            return Err(anyhow!(
+                "program {} holds a block that mutation cannot address at {:?}",
+                slot.program,
+                slot.path
+            ));
+        }
 
         validate_file_id(self.cold_entry.file(), file_count, "cold_entry")?;
         for (index, op) in self.ops.iter().enumerate() {

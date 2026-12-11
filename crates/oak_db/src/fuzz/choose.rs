@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 
+use oak_semantic::fuzz::Expr;
 use oak_semantic::fuzz::Program;
+use oak_semantic::fuzz::Replacement;
+use oak_semantic::fuzz::Stmt;
 use rand::rngs::StdRng;
 use rand::RngExt;
 use regex::RegexSet;
@@ -53,6 +56,96 @@ impl Choose for mutatis::Rng {
 
 pub(super) fn binding_name(index: usize) -> String {
     format!("val_{index}")
+}
+
+// == Value palette ==
+
+const NUMBERS: [i32; 3] = [0, 1, 2];
+
+/// Includes the empty string and both characters the renderer escapes.
+const STRINGS: [&str; 4] = ["a", "b", "", "say \"hi\" \\ bye"];
+
+const LOGICALS: [Option<bool>; 3] = [Some(true), Some(false), None];
+
+/// The value scan folds `c()` and no other call, so it is the palette's only
+/// callee.
+const FOLD: &str = "c";
+
+/// A constant or a `c()` fold of constants, reading no binding.
+pub(super) fn random_constant(rng: &mut impl Choose) -> Expr {
+    if !rng.odds(30) {
+        return random_scalar(rng);
+    }
+    let args = (0..rng.index(4)).map(|_| random_scalar(rng)).collect();
+    Expr::Apply {
+        name: FOLD.to_string(),
+        args,
+    }
+}
+
+/// Like [`random_constant()`], but can also read a generated binding,
+/// directly or as a `c()` argument, so a value can flow from another file's
+/// exports.
+pub(super) fn random_value(rng: &mut impl Choose) -> Expr {
+    if rng.odds(15) {
+        return random_read(rng);
+    }
+    if !rng.odds(20) {
+        return random_constant(rng);
+    }
+    let args = (0..1 + rng.index(3))
+        .map(|_| {
+            if rng.odds(50) {
+                random_read(rng)
+            } else {
+                random_scalar(rng)
+            }
+        })
+        .collect();
+    Expr::Apply {
+        name: FOLD.to_string(),
+        args,
+    }
+}
+
+fn random_scalar(rng: &mut impl Choose) -> Expr {
+    match rng.index(4) {
+        0 => Expr::Num(NUMBERS[rng.index(NUMBERS.len())]),
+        1 => Expr::Str(STRINGS[rng.index(STRINGS.len())].to_string()),
+        2 => Expr::Logical(LOGICALS[rng.index(LOGICALS.len())]),
+        _ => Expr::Null,
+    }
+}
+
+fn random_read(rng: &mut impl Choose) -> Expr {
+    Expr::Ident(binding_name(rng.index(MAX_FILES)))
+}
+
+/// A statement that gives `name` a value: a binding, a replacement write, or,
+/// when `room` allows the extra level, an `if` binding it in both branches.
+/// Branches bind constants, so both often agree and the join keeps a value.
+pub(super) fn value_statement(rng: &mut impl Choose, name: &str, room: usize) -> Stmt {
+    match rng.index(4) {
+        0 => Stmt::Replace {
+            target: name.to_string(),
+            form: if rng.odds(50) {
+                Replacement::Index
+            } else {
+                Replacement::Names
+            },
+            value: random_constant(rng),
+        },
+        1 if room >= 2 => Stmt::If {
+            condition: if rng.odds(50) {
+                Expr::Logical(LOGICALS[rng.index(LOGICALS.len())])
+            } else {
+                random_read(rng)
+            },
+            then: vec![Stmt::bind(name, random_constant(rng))],
+            otherwise: vec![Stmt::bind(name, random_constant(rng))],
+        },
+        _ => Stmt::bind(name, random_value(rng)),
+    }
 }
 
 pub(super) const EXPORT_NAMES: usize = 3;
@@ -304,7 +397,7 @@ pub(super) fn observed_file(query: &Query, programs: &[&Program]) -> Option<File
 /// once `Scenario::supply_lazy_uses()` gives a [`Query::LazyLookup`] or
 /// [`Query::LazySuppliers`] its use.
 pub(super) fn observing_query(rng: &mut impl Choose, shape: &Shape, file: FileId) -> Query {
-    match rng.index(13) {
+    match rng.index(14) {
         0 => Query::Diagnostics(file),
         1 => Query::Imports(file),
         2 => Query::ImportsAt(file, random_site(rng)),
@@ -317,6 +410,7 @@ pub(super) fn observing_query(rng: &mut impl Choose, shape: &Shape, file: FileId
         9 => Query::LazySuppliers(file, random_name(rng, shape)),
         10 => Query::VariableAt(file, random_site(rng)),
         11 => Query::ResolvedUsesOf(file, random_name(rng, shape)),
+        12 => Query::ExportValues(file),
         _ => Query::Exports(file),
     }
 }

@@ -25,9 +25,9 @@ use self::packages::package_layer;
 use self::packages::reexport_layer;
 use self::packages::PackageLayer;
 use self::packages::WORKSPACE_PACKAGE;
+use crate::fuzz::budgets::MAX_DEPTH;
 use crate::fuzz::budgets::MAX_FILES;
 use crate::fuzz::budgets::MAX_OPS;
-use crate::fuzz::build::binding;
 use crate::fuzz::build::call;
 use crate::fuzz::build::function_def;
 use crate::fuzz::build::library;
@@ -40,6 +40,8 @@ use crate::fuzz::choose::facts_outcome;
 use crate::fuzz::choose::observing_query;
 use crate::fuzz::choose::random_depends_edit;
 use crate::fuzz::choose::random_query;
+use crate::fuzz::choose::random_value;
+use crate::fuzz::choose::value_statement;
 use crate::fuzz::choose::Shape;
 use crate::fuzz::choose::EXPORT_PATTERNS;
 use crate::fuzz::scenario::Edit;
@@ -69,6 +71,10 @@ const DEPENDS_EDIT_ODDS: f64 = 0.3;
 /// Probability that a [`Draft::history()`] round edits a `source()` edge with
 /// [`Draft::cycle_edit()`] rather than [`Draft::toggle_edge()`].
 const CYCLE_EDIT_ODDS: f64 = 0.3;
+
+/// Probability that a drafted file follows its binding with a
+/// [`value_statement()`] for the same name.
+const VALUE_STATEMENT_ODDS: f64 = 0.5;
 
 /// Upper bound on the [`random_depends_edit()`] draws that seed a draft's
 /// initial `Depends:` fields.
@@ -403,6 +409,11 @@ struct FileParts {
     /// Stores the entry marker so shadow reselection can rebuild the `FileDraft`
     /// through `to_draft()` without dropping it.
     shiny_entry_marker: Option<&'static str>,
+    /// The value of the file's own `val_<index>` binding, drawn once so
+    /// `to_draft()` rebuilds the same program.
+    value: Expr,
+    /// A replacement write or `if` that gives the binding another value.
+    revalue: Option<Stmt>,
 }
 
 impl Draft {
@@ -499,12 +510,16 @@ impl Draft {
             .cloned()
             .chain(packages.iter().map(|package| package.name.clone()))
             .collect();
-        for part in &mut parts {
+        for (index, part) in parts.iter_mut().enumerate() {
             if rng.random_bool(0.5) {
                 part.attaches.push(attachable(rng, &attachable_names));
             }
             if rng.random_bool(0.4) {
                 part.deferred = Some(binding_name(rng.random_range(0..count)));
+            }
+            part.value = random_value(rng);
+            if rng.random_bool(VALUE_STATEMENT_ODDS) {
+                part.revalue = Some(value_statement(rng, &binding_name(index), MAX_DEPTH));
             }
         }
 
@@ -782,17 +797,13 @@ impl Draft {
     /// Changes a binding without changing source edges or attached packages.
     fn touch(&mut self, rng: &mut StdRng) -> Op {
         let file = FileId(rng.random_range(0..self.files.len()));
+        let prefix = format!("touch_{}_", file.0);
         let statements = &mut self.files[file.0].program.statements;
         let next = statements
             .iter()
-            .filter(|stmt| {
-                matches!(stmt, Stmt::Bind {
-                    value: Expr::Num(_),
-                    ..
-                })
-            })
+            .filter(|stmt| matches!(stmt, Stmt::Bind { name, .. } if name.starts_with(&prefix)))
             .count();
-        let touch = binding(&format!("touch_{}_{next}", file.0));
+        let touch = Stmt::bind(&format!("{prefix}{next}"), random_value(rng));
         match statements.iter().position(|stmt| {
             matches!(stmt, Stmt::Bind {
                 value: Expr::Function { .. },
@@ -841,6 +852,8 @@ impl FileParts {
             deferred: None,
             local_export: None,
             shiny_entry_marker: None,
+            value: Expr::Num(1),
+            revalue: None,
         }
     }
 
@@ -861,7 +874,8 @@ impl FileParts {
                 source(target)
             });
         }
-        statements.push(binding(&binding_name(index)));
+        statements.push(Stmt::bind(&binding_name(index), self.value.clone()));
+        statements.extend(self.revalue.clone());
         if let Some(name) = &self.local_export {
             statements.push(function_def(name, vec![]));
         }
@@ -975,6 +989,7 @@ fn pick_option<'items, T>(rng: &mut StdRng, items: &'items [T]) -> Option<&'item
 mod tests {
     use super::*;
     use crate::fuzz::choose::observed_file;
+    use crate::fuzz::traversal::programs;
 
     #[test]
     fn test_seed_corpus_observes_source_motifs() {
@@ -1113,5 +1128,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every value form reaches the seed corpus of the campaign's seeds.
+    #[test]
+    fn test_seed_corpora_hold_every_value_form() {
+        let mut forms: Vec<&str> = Vec::new();
+        for seed in 0..6 {
+            for scenario in seed_corpus(seed) {
+                for program in programs(&scenario) {
+                    let text = program.render().text;
+                    for (form, marker) in [
+                        ("string", "\""),
+                        ("logical", "TRUE"),
+                        ("NA", "NA"),
+                        ("c()", "c("),
+                        ("index", "[1] <-"),
+                        ("names", "names("),
+                        ("if", "if ("),
+                    ] {
+                        if text.contains(marker) && !forms.contains(&form) {
+                            forms.push(form);
+                        }
+                    }
+                }
+            }
+        }
+        forms.sort();
+        assert_eq!(forms, [
+            "NA", "c()", "if", "index", "logical", "names", "string"
+        ]);
     }
 }

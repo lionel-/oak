@@ -32,6 +32,19 @@ pub enum Stmt {
         recipe: EffectRecipe,
         invocation: Invocation,
     },
+    /// A replacement write such as `target[1] <- value`, which rebinds
+    /// `target` through a replacement function.
+    Replace {
+        target: String,
+        form: Replacement,
+        value: Expr,
+    },
+    /// An `if` with both branches, joining the bindings each branch makes.
+    If {
+        condition: Expr,
+        then: Block,
+        otherwise: Block,
+    },
 }
 
 impl Stmt {
@@ -51,12 +64,31 @@ impl Stmt {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Replacement {
+    /// `target[1] <- value`
+    Index,
+    /// `names(target) <- value`
+    Names,
+}
+
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Expr {
     Num(i32),
     Null,
     Ident(String),
+    /// A double-quoted string literal. The renderer escapes backslashes and
+    /// double quotes.
+    Str(String),
+    /// `TRUE`, `FALSE`, or `NA` for `None`.
+    Logical(Option<bool>),
+    /// A call with positional arguments, such as `c(1, "a")`.
+    Apply {
+        name: String,
+        args: Vec<Expr>,
+    },
 
     Function {
         body: Block,
@@ -142,10 +174,21 @@ fn collect_block_callees(block: &Block, callees: &mut Vec<Callee>) {
 
 fn collect_stmt_callees(stmt: &Stmt, callees: &mut Vec<Callee>) {
     match stmt {
-        Stmt::Bind { value, .. } | Stmt::Expr(value) => collect_expr_callees(value, callees),
+        Stmt::Bind { value, .. } | Stmt::Expr(value) | Stmt::Replace { value, .. } => {
+            collect_expr_callees(value, callees)
+        },
         Stmt::Effect { recipe, .. } => {
             callees.push(callee(recipe));
             collect_effect_body_callees(recipe, callees);
+        },
+        Stmt::If {
+            condition,
+            then,
+            otherwise,
+        } => {
+            collect_expr_callees(condition, callees);
+            collect_block_callees(then, callees);
+            collect_block_callees(otherwise, callees);
         },
     }
 }
@@ -166,7 +209,17 @@ fn collect_effect_body_callees(recipe: &EffectRecipe, callees: &mut Vec<Callee>)
 fn collect_expr_callees(expr: &Expr, callees: &mut Vec<Callee>) {
     match expr {
         Expr::Function { body } | Expr::Hole(body) => collect_block_callees(body, callees),
-        Expr::Num(_) | Expr::Null | Expr::Ident(_) | Expr::Call { .. } => {},
+        Expr::Apply { args, .. } => {
+            for arg in args {
+                collect_expr_callees(arg, callees);
+            }
+        },
+        Expr::Num(_) |
+        Expr::Null |
+        Expr::Ident(_) |
+        Expr::Str(_) |
+        Expr::Logical(_) |
+        Expr::Call { .. } => {},
     }
 }
 
@@ -271,6 +324,38 @@ impl Renderer {
             },
             Stmt::Expr(expr) => self.expr(expr),
             Stmt::Effect { recipe, invocation } => render_effect(self, recipe, *invocation),
+            Stmt::Replace {
+                target,
+                form: Replacement::Index,
+                value,
+            } => {
+                self.push_name(target);
+                self.out.push_str("[1] <- ");
+                self.expr(value);
+            },
+            Stmt::Replace {
+                target,
+                form: Replacement::Names,
+                value,
+            } => {
+                self.push_name("names");
+                self.out.push('(');
+                self.push_name(target);
+                self.out.push_str(") <- ");
+                self.expr(value);
+            },
+            Stmt::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                self.out.push_str("if (");
+                self.expr(condition);
+                self.out.push_str(") ");
+                self.block(then);
+                self.out.push_str(" else ");
+                self.block(otherwise);
+            },
         }
     }
 
@@ -279,6 +364,28 @@ impl Renderer {
             Expr::Num(n) => self.out.push_str(&n.to_string()),
             Expr::Null => self.out.push_str("NULL"),
             Expr::Ident(name) => self.push_name(name),
+            // Escapes go through `push_str()`, so `last_identifier` never
+            // points into the literal.
+            Expr::Str(text) => {
+                let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+                self.out.push('"');
+                self.out.push_str(&escaped);
+                self.out.push('"');
+            },
+            Expr::Logical(Some(true)) => self.out.push_str("TRUE"),
+            Expr::Logical(Some(false)) => self.out.push_str("FALSE"),
+            Expr::Logical(None) => self.out.push_str("NA"),
+            Expr::Apply { name, args } => {
+                self.push_name(name);
+                self.out.push('(');
+                for (index, arg) in args.iter().enumerate() {
+                    if index > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.expr(arg);
+                }
+                self.out.push(')');
+            },
             Expr::Function { body } => {
                 self.out.push_str("function(...) ");
                 self.block(body);
