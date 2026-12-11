@@ -391,7 +391,9 @@ impl World {
                 let _ = self.file(*id).export_writes(db);
             },
             Query::ExportValues(id) => {
-                let _ = self.file(*id).export_values(db);
+                let values = self.file(*id).export_values(db);
+                let answer = Answer::Values(values);
+                return observer.answered(db, &self.spec, query, answer);
             },
             Query::AttachedPackages(id) => {
                 let _ = self.file(*id).attached_packages(db);

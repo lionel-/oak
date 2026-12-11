@@ -78,7 +78,8 @@
 //! facts. Histories can record ingestion or failure and toggle whether facts may
 //! be computed. The fresh-database oracle compares `visible_names_at()` as well
 //! as definition lists, including lookup order, blocking, and `incomplete`, and
-//! compares supplier reports, variable lookups, and resolved uses.
+//! compares supplier reports, variable lookups, resolved uses, and
+//! `File::export_values()`.
 //!
 //! Scenarios give installed, library, and workspace packages `Depends:` fields
 //! to exercise dependency attachment through chains, cycles, and uninstalled

@@ -16,6 +16,8 @@ use std::ops::Range;
 use std::path::Path;
 
 use biome_rowan::TextRange;
+use oak_semantic::value::Value;
+use rustc_hash::FxHashMap;
 
 pub(crate) use self::world::World;
 use crate::fuzz::artifact::Artifact;
@@ -41,6 +43,7 @@ pub(crate) enum Answer<'db> {
     Suppliers(Option<&'db SupplierReport<'db>>),
     Variable(Option<&'db (Name<'db>, TextRange, Vec<Definition<'db>>)>),
     ResolvedUses(&'db [ResolvedUse<'db>]),
+    Values(&'db FxHashMap<String, Value>),
 }
 
 /// Observes answers after their scheduled query runs on the historical database.

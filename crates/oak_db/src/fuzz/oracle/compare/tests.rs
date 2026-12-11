@@ -7,6 +7,8 @@ use std::path::Path;
 use biome_rowan::TextRange;
 use oak_semantic::fuzz::Program;
 use oak_semantic::fuzz::Stmt;
+use oak_semantic::value::Double;
+use oak_semantic::value::Value;
 
 use super::*;
 use crate::fuzz::build::binding;
@@ -754,4 +756,48 @@ fn test_compares_the_variable_and_its_uses_after_an_edit() {
         })),
         use_of_val_0(vec![]),
     ]);
+}
+
+/// `b.R` re-exports the constant it sources from `a.R` and reads it into
+/// `val_1`. A value change in `a.R` flows through both, branches that
+/// disagree drop `val_2`, and a `names()` write on `a.R`'s binding drops
+/// every value that reads it.
+#[test]
+fn test_compares_export_values_across_value_edits() {
+    let scenario = corpus::scenario("script_values_follow_a_constant_across_files");
+
+    let observer = run(&scenario, RecordingFresh::default());
+
+    assert!(observer.finding().is_none());
+    assert_eq!(observer.counts().export_values, Variant {
+        reached: 7,
+        compared: 7
+    });
+    let one = || Value::Double(vec![Some(Double::new(1.0))]);
+    let say = || Value::Character(vec![Some("say".to_string())]);
+    let a = || Value::Character(vec![Some("a".to_string())]);
+    let observed: Vec<&Observation> = observer
+        .reference
+        .0
+        .iter()
+        .filter(|observation| matches!(observation, Observation::Values(_)))
+        .collect();
+    assert_eq!(observed, [
+        &values(vec![("val_0", one()), ("val_1", one()), ("val_2", a())]),
+        &values(vec![("val_0", one())]),
+        &values(vec![("val_0", say()), ("val_1", say()), ("val_2", a())]),
+        &values(vec![("val_0", say()), ("val_1", say())]),
+        &values(vec![]),
+        &values(vec![]),
+        &values(vec![("val_0", one()), ("val_1", one())]),
+    ]);
+}
+
+fn values(entries: Vec<(&str, Value)>) -> Observation {
+    Observation::Values(
+        entries
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .collect(),
+    )
 }

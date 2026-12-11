@@ -25,6 +25,7 @@ use self::layouts::testthat_teardown_is_excluded_from_support;
 use self::layouts::testthat_test_sees_helpers_and_package;
 use self::lookups::package_lookups_follow_a_reexport_rename;
 use self::lookups::script_lookups_follow_a_rename_along_a_chain;
+use self::lookups::script_values_follow_a_constant_across_files;
 use self::packages::acyclic_reexport_chain_resolves_to_the_definition;
 use self::packages::attached_package_consumer_degrades_on_a_reexport_cycle;
 use self::packages::attached_package_consumer_resolves_a_reexport;
@@ -233,6 +234,10 @@ pub(crate) fn cases() -> Vec<Case> {
             name: "package_lookups_follow_a_reexport_rename",
             scenario: package_lookups_follow_a_reexport_rename(),
         },
+        Case {
+            name: "script_values_follow_a_constant_across_files",
+            scenario: script_values_follow_a_constant_across_files(),
+        },
     ]
 }
 
@@ -243,6 +248,7 @@ pub(crate) fn recovery_free() -> Vec<Scenario> {
     vec![
         script_lookups_follow_a_rename_along_a_chain(),
         package_lookups_follow_a_reexport_rename(),
+        script_values_follow_a_constant_across_files(),
     ]
 }
 

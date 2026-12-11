@@ -1,10 +1,13 @@
-//! Edited scenarios that call every feature-facing lookup without a cycle.
+//! Edited scenarios that call every feature-facing lookup and
+//! `File::export_values()` without a cycle.
 //!
 //! The comparison campaign skips every checkpoint after the first cycle
 //! recovery, and every generated seed contains a source cycle. These seeds
 //! have neither a source cycle nor a re-export cycle, so their checkpoints and
 //! those of their acyclic descendants are compared.
 
+use oak_semantic::fuzz::Expr;
+use oak_semantic::fuzz::Replacement;
 use oak_semantic::fuzz::Stmt;
 
 use super::file_specs;
@@ -124,6 +127,60 @@ pub(super) fn package_lookups_follow_a_reexport_rename() -> Scenario {
     let mut scenario = Scenario::cold(initial, chain_entry("exp_a"), ops);
     scenario.supply_lazy_uses();
     scenario
+}
+
+/// `b.R` sources `a.R` and binds `val_1` to `a.R`'s `val_0`, `val_2` in both
+/// branches of an `if`, and `val_3` to a `c()` fold. The edits change
+/// `a.R`'s constant without renaming it, make the branches disagree, write
+/// through `names()`, and restore `a.R`, so `export_values()` on both files
+/// changes while every name stays put.
+pub(super) fn script_values_follow_a_constant_across_files() -> Scenario {
+    let constant = |value: Expr| program(vec![Stmt::bind("val_0", value)]);
+    let sourcing = |otherwise: Expr| {
+        program(vec![
+            source("a.R"),
+            Stmt::bind("val_1", Expr::Ident("val_0".to_string())),
+            Stmt::If {
+                condition: Expr::Logical(None),
+                then: vec![Stmt::bind("val_2", Expr::Str("a".to_string()))],
+                otherwise: vec![Stmt::bind("val_2", otherwise)],
+            },
+            Stmt::bind("val_3", Expr::Apply {
+                name: "c".to_string(),
+                args: vec![Expr::Ident("val_0".to_string()), Expr::Num(2)],
+            }),
+            Stmt::use_of("val_1"),
+        ])
+    };
+    let initial = scripts(vec![
+        ("a.R", constant(Expr::Num(1))),
+        ("b.R", sourcing(Expr::Str("a".to_string()))),
+    ]);
+    let ops = vec![
+        query(Query::ExportValues(FileId(0))),
+        replace(FileId(0), constant(Expr::Str("say".to_string()))),
+        query(Query::ExportValues(FileId(1))),
+        query(Query::ResolveAt(FileId(1), Site::LastIdentifier)),
+        replace(FileId(1), sourcing(Expr::Logical(Some(true)))),
+        query(Query::ExportValues(FileId(1))),
+        replace(
+            FileId(0),
+            program(vec![
+                Stmt::bind("val_0", Expr::Logical(None)),
+                Stmt::Replace {
+                    target: "val_0".to_string(),
+                    form: Replacement::Names,
+                    value: Expr::Null,
+                },
+            ]),
+        ),
+        query(Query::ExportValues(FileId(0))),
+        query(Query::ExportValues(FileId(1))),
+        replace(FileId(0), constant(Expr::Num(1))),
+        query(Query::ExportValues(FileId(1))),
+        query(Query::VariableAt(FileId(1), Site::LastIdentifier)),
+    ];
+    Scenario::cold(initial, Query::ExportValues(FileId(1)), ops)
 }
 
 fn chain_entry(name: &str) -> Query {

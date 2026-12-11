@@ -45,6 +45,7 @@ pub(crate) struct Counts {
     pub(crate) lazy_suppliers: Variant,
     pub(crate) variable_at: Variant,
     pub(crate) resolved_uses_of: Variant,
+    pub(crate) export_values: Variant,
     /// Comparisons after an edit, where incremental evaluation can differ from a fresh database.
     pub(crate) compared_after_edit: usize,
     /// Comparisons after an earlier historical recovery, in a revision that reads no remaining fallback.
@@ -78,7 +79,7 @@ impl Counts {
     /// Every counter's counts, named. The destructuring lists every field
     /// without `..`, so a new counter field fails to compile until it is listed
     /// here, which puts it under the campaign's coverage assertion.
-    pub(crate) fn variants(&self) -> [(&'static str, Variant); 8] {
+    pub(crate) fn variants(&self) -> [(&'static str, Variant); 9] {
         let Counts {
             lazy_lookup,
             resolve_at,
@@ -88,6 +89,7 @@ impl Counts {
             lazy_suppliers,
             variable_at,
             resolved_uses_of,
+            export_values,
             compared_after_edit: _,
             resumed: _,
             skipped_historical: _,
@@ -102,6 +104,7 @@ impl Counts {
             ("lazy_suppliers", *lazy_suppliers),
             ("variable_at", *variable_at),
             ("resolved_uses_of", *resolved_uses_of),
+            ("export_values", *export_values),
         ]
     }
 
@@ -114,6 +117,7 @@ impl Counts {
         self.lazy_suppliers.add(&other.lazy_suppliers);
         self.variable_at.add(&other.variable_at);
         self.resolved_uses_of.add(&other.resolved_uses_of);
+        self.export_values.add(&other.export_values);
         self.compared_after_edit += other.compared_after_edit;
         self.resumed += other.resumed;
         self.skipped_historical += other.skipped_historical;
@@ -135,6 +139,7 @@ impl Counts {
             Query::LazySuppliers(..) => Some(&mut self.lazy_suppliers),
             Query::VariableAt(..) => Some(&mut self.variable_at),
             Query::ResolvedUsesOf(..) => Some(&mut self.resolved_uses_of),
+            Query::ExportValues(..) => Some(&mut self.export_values),
             Query::Diagnostics(..) |
             Query::Imports(..) |
             Query::ImportsAt(..) |
@@ -150,7 +155,6 @@ impl Counts {
             Query::SemanticIndex(..) |
             Query::Exports(..) |
             Query::ExportWrites(..) |
-            Query::ExportValues(..) |
             Query::AttachedPackages(..) |
             Query::AttachedPackagesAnywhere(..) |
             Query::InheritedLayers(..) |

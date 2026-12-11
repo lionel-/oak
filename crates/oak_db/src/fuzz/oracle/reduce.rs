@@ -169,6 +169,9 @@ enum Target {
         name: String,
         visibility: NamespaceVisibility,
     },
+    ExportValues {
+        path: String,
+    },
 }
 
 impl Signature {
@@ -207,6 +210,9 @@ impl Signature {
                 name: name.clone(),
                 visibility: *visibility,
             },
+            Query::ExportValues(file) => Target::ExportValues {
+                path: spec.absolute_path(*file),
+            },
             other => panic!("harness bug: {other:?} is not an observed query"),
         };
         Signature {
@@ -235,6 +241,10 @@ enum Difference {
     UseSites,
     /// The uses sit at the same ranges but resolve differently.
     UseResolution,
+    /// The two maps export different names.
+    ValueNames,
+    /// The maps export the same names with different values.
+    ValueContents,
 }
 
 impl Difference {
@@ -288,6 +298,13 @@ impl Difference {
                     Difference::UseResolution
                 }
             },
+            (Observation::Values(historical), Observation::Values(reference)) => {
+                if historical.keys().ne(reference.keys()) {
+                    Difference::ValueNames
+                } else {
+                    Difference::ValueContents
+                }
+            },
             _ => panic!("harness bug: reference and historical answer kinds differ"),
         }
     }
@@ -303,6 +320,7 @@ impl Difference {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::ops::Range;
 
     use oak_semantic::fuzz::Program;
@@ -520,6 +538,41 @@ mod tests {
         );
         assert!(!reduction.shrink_panics.is_empty());
     }
+
+    /// Simulates a stale reference that exports no values.
+    struct NoValues;
+
+    impl Reference for NoValues {
+        fn observe(
+            &mut self,
+            spec: &WorkspaceSpec,
+            query: &Query,
+        ) -> (Observation, Option<Range<usize>>) {
+            match query {
+                Query::ExportValues(_) => (Observation::Values(BTreeMap::new()), None),
+                _ => Fresh.observe(spec, query),
+            }
+        }
+    }
+
+    #[test]
+    fn test_reduce_preserves_an_export_values_mismatch() {
+        let scenario = corpus::scenario("script_values_follow_a_constant_across_files");
+        let ops_before = scenario.ops.len();
+        let reduction = reduce_with(&Runner::open(), scenario, 0, 100, || NoValues);
+
+        assert_eq!(
+            Signature::of(&reduction.finding, &reduction.scenario.initial),
+            Signature {
+                target: Target::ExportValues {
+                    path: "w/b.R".to_string(),
+                },
+                difference: Difference::ValueNames,
+            }
+        );
+        assert!(reduction.scenario.ops.len() < ops_before);
+    }
+
     /// Introduce a settlement mismatch only after reading facts with names.
     struct StaleSettlement;
 

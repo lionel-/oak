@@ -9,10 +9,13 @@
 //! test. Use the `AstPtr` stored by `DefinitionKind` instead, accepting the
 //! binding node range, including trivia, rather than the name-token range.
 
+use std::collections::BTreeMap;
+
 use biome_rowan::AstNode;
 use biome_rowan::AstPtr;
 use biome_rowan::TextRange;
 use oak_semantic::semantic_index::DefinitionKind;
+use oak_semantic::value::Value;
 
 use crate::fuzz::run::Answer;
 use crate::test_path::path_name;
@@ -39,6 +42,8 @@ pub(crate) enum Observation {
     Variable(Option<ObservedVariable>),
     /// In the order of `File::uses_of()`.
     ResolvedUses(Vec<ObservedUse>),
+    /// Sorted by name, since `File::export_values()` is a hash map.
+    Values(BTreeMap<String, Value>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -207,6 +212,12 @@ pub(crate) fn observe<'db>(db: &'db dyn Db, answer: Answer<'db>) -> Observation 
                         .replacement
                         .map(|replacement| resolved(db, replacement)),
                 })
+                .collect(),
+        ),
+        Answer::Values(values) => Observation::Values(
+            values
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
                 .collect(),
         ),
     }
