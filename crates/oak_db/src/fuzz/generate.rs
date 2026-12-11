@@ -1,7 +1,8 @@
 //! Builds fixed `source()`-graph motifs for mutation to grow from.
 //!
-//! Most motifs are acyclic, so the fresh-database oracle can compare their
-//! checkpoints; each seed adds one cyclic motif and one loader cycle. Cyclic
+//! Each seed drafts every acyclic motif, whose checkpoints the fresh-database
+//! oracle compares, plus four cyclic motifs and one loader cycle, whose
+//! histories usually break their cycle so later checkpoints compare again. Cyclic
 //! motifs are source cycles, closed by `source()` edges alone or with a
 //! collation loader, not Salsa query cycles. Mutation may redirect or delete
 //! any edge, including one that makes a motif cyclic.
@@ -11,6 +12,7 @@
 
 mod packages;
 
+use std::array;
 use std::collections::BTreeMap;
 
 use oak_semantic::fuzz::Expr;
@@ -75,6 +77,12 @@ const DEPENDS_EDIT_ODDS: f64 = 0.3;
 /// Probability that a [`Draft::history()`] round edits a `source()` edge with
 /// [`Draft::cycle_edit()`] rather than [`Draft::toggle_edge()`].
 const CYCLE_EDIT_ODDS: f64 = 0.3;
+
+/// Probability that a [`Draft::history()`] round on a cyclic draft breaks the
+/// cycle with [`Draft::cycle_edit()`] before drawing any other edit. Comparisons
+/// resume once a cycle breaks, so the oracle compares the readers of a former
+/// cycle only in histories that break it.
+const BREAK_CYCLE_ODDS: f64 = 0.8;
 
 /// Probability that a drafted file follows its binding with a
 /// [`value_statement()`] for the same name.
@@ -237,7 +245,7 @@ enum Motif {
     /// gives `R/b.R` its predecessor's attaches, so `cross_file_layers()` of
     /// `R/b.R` reads `R/a.R`, whose index reads `R/b.R`'s exports. No other
     /// motif is sure to close a cycle through `cross_file_layers()`: the
-    /// cyclic motif can be loose scripts, a Shiny app or a self-loop.
+    /// cyclic motifs can be loose scripts, Shiny apps or self-loops.
     /// [`seed_corpus()`] drafts it after [`motifs()`] in every seed.
     LoaderCycle,
 }
@@ -258,24 +266,38 @@ const CYCLIC_MOTIFS: [Motif; 5] = [
     Motif::Tail,
 ];
 
-/// Position of the cyclic motif among a seed's motifs. `package_layer()` pairs
-/// it with `PackageLayer::Cycle`.
-pub(super) const CYCLIC_POSITION: usize = 2;
+const CYCLIC_PER_SEED: usize = 4;
 
-pub(super) const MOTIFS_PER_SEED: usize = ACYCLIC_MOTIFS.len() + 1;
+/// Positions of the cyclic motifs among a seed's motifs, interleaved with the
+/// acyclic ones.
+const CYCLIC_POSITIONS: [usize; CYCLIC_PER_SEED] = [2, 4, 6, 8];
 
-/// Every acyclic motif plus one cyclic motif at [`CYCLIC_POSITION`], rotated
-/// by seed. One cyclic scenario group per seed keeps cycle recovery covered
-/// while leaving most checkpoints comparable, since the oracle skips every
-/// checkpoint that may read a cycle fallback.
+/// Cyclic motif positions that `package_layer()` pairs with
+/// `PackageLayer::Cycle`.
+pub(super) const CYCLE_LAYER_POSITIONS: [usize; 2] = [CYCLIC_POSITIONS[0], CYCLIC_POSITIONS[2]];
+
+pub(super) const MOTIFS_PER_SEED: usize = ACYCLIC_MOTIFS.len() + CYCLIC_PER_SEED;
+
+/// Every acyclic motif plus [`CYCLIC_PER_SEED`] consecutive cyclic motifs at
+/// [`CYCLIC_POSITIONS`], rotated by seed so every cyclic motif takes every
+/// position. With the loader cycle, about half of a seed's scenarios start
+/// cyclic, and [`Draft::history()`] usually breaks their cycle, so the oracle
+/// sees both recovery and comparisons resuming after a break.
 fn motifs(seed: u64) -> [Motif; MOTIFS_PER_SEED] {
-    let cyclic = CYCLIC_MOTIFS[(seed % CYCLIC_MOTIFS.len() as u64) as usize];
-    let mut motifs = [cyclic; MOTIFS_PER_SEED];
-    let acyclic_positions = (0..MOTIFS_PER_SEED).filter(|&position| position != CYCLIC_POSITION);
-    for (position, motif) in acyclic_positions.zip(ACYCLIC_MOTIFS) {
-        motifs[position] = motif;
-    }
-    motifs
+    let first = (seed % CYCLIC_MOTIFS.len() as u64) as usize;
+    let mut cyclic = (first..).map(|index| CYCLIC_MOTIFS[index % CYCLIC_MOTIFS.len()]);
+    let mut acyclic = ACYCLIC_MOTIFS.into_iter();
+    array::from_fn(|position| {
+        let next = if CYCLIC_POSITIONS.contains(&position) {
+            cyclic.next()
+        } else {
+            acyclic.next()
+        };
+        match next {
+            Some(motif) => motif,
+            None => panic!("harness bug: no motif left for position {position}"),
+        }
+    })
 }
 
 /// Rotates convention-driven layouts by motif position so every seed corpus
@@ -705,8 +727,8 @@ impl Draft {
                 ops.push(edit);
                 ops.push(Op::Query(random_query(rng, &shape)));
             }
-            let depends = rng
-                .random_bool(DEPENDS_EDIT_ODDS)
+            let breaking = self.graph().is_cyclic() && rng.random_bool(BREAK_CYCLE_ODDS);
+            let depends = (!breaking && rng.random_bool(DEPENDS_EDIT_ODDS))
                 .then(|| self.edit_depends(rng))
                 .flatten();
             match depends {
@@ -715,8 +737,7 @@ impl Draft {
                     ops.push(query_after_depends_edit(rng, &shape));
                 },
                 None => {
-                    let cycle_edit = rng
-                        .random_bool(CYCLE_EDIT_ODDS)
+                    let cycle_edit = (breaking || rng.random_bool(CYCLE_EDIT_ODDS))
                         .then(|| self.cycle_edit(rng))
                         .flatten();
                     let edit = match cycle_edit {
@@ -1126,7 +1147,7 @@ mod tests {
                 );
                 assert_eq!(
                     SourceGraph::of_spec(&scenario.initial).is_cyclic(),
-                    index == CYCLIC_POSITION || loader_cycle
+                    CYCLIC_POSITIONS.contains(&index) || loader_cycle
                 );
                 start += 4 +
                     usize::from(package_layer(seed, index) != PackageLayer::Bare) +
@@ -1160,10 +1181,13 @@ mod tests {
                 })
             }));
         }
-        let cyclic: Vec<Motif> = (0..CYCLIC_MOTIFS.len() as u64)
-            .map(|seed| motifs(seed)[CYCLIC_POSITION])
-            .collect();
-        assert_eq!(cyclic, CYCLIC_MOTIFS.to_vec());
+        for position in CYCLIC_POSITIONS {
+            let mut cyclic: Vec<Motif> = (0..CYCLIC_MOTIFS.len() as u64)
+                .map(|seed| motifs(seed)[position])
+                .collect();
+            cyclic.sort_by_key(|motif| *motif as usize);
+            assert_eq!(cyclic, CYCLIC_MOTIFS.to_vec());
+        }
     }
 
     #[test]

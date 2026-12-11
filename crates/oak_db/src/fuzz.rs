@@ -39,14 +39,16 @@
 //! attach or a package's own `importFrom`, across acyclic chains, mutual
 //! re-export cycles, and effect-name shadowing through `package_binding()`.
 //!
-//! Most seed motifs are acyclic so the fresh-database oracle can compare their
-//! checkpoints. Each seed corpus has exactly one cyclic source motif, rotated
-//! across seeds so every cyclic shape is covered within five seeds, and pairs
-//! it with the re-export cycle and its matching cold entry. `seed_corpus()`
-//! assigns motifs and package layers by position so unrelated changes to random
-//! draws cannot remove that coverage. Generated histories and mutations also
-//! close a cycle along an existing `source()` path or break one on purpose,
-//! while random edge toggles in an acyclic draft never close one.
+//! About half of each seed corpus starts cyclic: four cyclic source motifs,
+//! rotated across seeds so every cyclic shape takes every position within five
+//! seeds, two of them paired with the re-export cycle and its matching cold
+//! entry, plus a loader cycle. The acyclic motifs give the fresh-database
+//! oracle checkpoints to compare, and histories usually break an initial
+//! source cycle, so later checkpoints compare again. `seed_corpus()` assigns
+//! motifs and package layers by position so unrelated changes to random draws
+//! cannot remove that coverage. Generated histories and mutations also close a
+//! cycle along an existing `source()` path or break one on purpose, while
+//! random edge toggles in an acyclic draft never close one.
 //!
 //! Generated bindings draw from a value palette: numbers, strings, logicals
 //! with `NA`, `NULL`, `c()` folds, and reads of other generated bindings,

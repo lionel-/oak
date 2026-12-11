@@ -178,8 +178,8 @@ pub(crate) fn render_counts(counts: &Counts) -> String {
     )
 }
 
-/// Runs the campaign over the generated seed corpus for `seed`, where one
-/// scenario group per seed starts with source and re-export cycles.
+/// Runs the campaign over the generated seed corpus for `seed`, where about
+/// half of the scenarios start with source, loader or re-export cycles.
 pub(crate) fn run(seed: u64, mutations: usize) -> Summary {
     run_corpus(seed_corpus(seed), seed, mutations)
 }

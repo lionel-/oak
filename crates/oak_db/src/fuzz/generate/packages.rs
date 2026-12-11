@@ -4,7 +4,7 @@ use rand::rngs::StdRng;
 use rand::RngExt;
 
 use super::FileParts;
-use super::CYCLIC_POSITION;
+use super::CYCLE_LAYER_POSITIONS;
 use crate::fuzz::choose::export_name;
 use crate::fuzz::scenario::Query;
 use crate::fuzz::spec::is_collation_member;
@@ -23,9 +23,9 @@ pub(super) const WORKSPACE_PACKAGE: &str = "mypkg";
 const REEXPORT_LIBS: [&str; 2] = ["lib0", "lib1"];
 
 /// Whether a draft models re-export packages, and how its chain ends. Assigned
-/// by motif position: `Cycle` goes with the seed's cyclic motif, and the other
-/// layers rotate over the acyclic motifs with a seed-dependent offset, so every
-/// seed corpus contains each layer.
+/// by motif position: `Cycle` goes with two of the seed's cyclic motifs, and the
+/// other layers rotate over the remaining motifs with a seed-dependent offset,
+/// so every seed corpus contains each layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PackageLayer {
     /// No re-export layer. Any workspace package has an empty namespace.
@@ -46,17 +46,17 @@ const ACYCLIC_LAYERS: [PackageLayer; 3] =
     [PackageLayer::Bare, PackageLayer::Chain, PackageLayer::Local];
 
 /// A re-export cycle recovers on every resolution that enters it, so it shares
-/// the seed's cyclic source motif rather than making an acyclic motif's
-/// checkpoints uncomparable.
+/// a cyclic source motif rather than making an acyclic motif's checkpoints
+/// uncomparable.
 pub(super) fn package_layer(seed: u64, motif: usize) -> PackageLayer {
-    if motif == CYCLIC_POSITION {
+    if CYCLE_LAYER_POSITIONS.contains(&motif) {
         return PackageLayer::Cycle;
     }
-    let rank = if motif > CYCLIC_POSITION {
-        motif - 1
-    } else {
-        motif
-    };
+    let rank = motif -
+        CYCLE_LAYER_POSITIONS
+            .iter()
+            .filter(|&&position| position < motif)
+            .count();
     let offset = (seed % ACYCLIC_LAYERS.len() as u64) as usize;
     ACYCLIC_LAYERS[(rank + offset) % ACYCLIC_LAYERS.len()]
 }
@@ -219,15 +219,15 @@ mod tests {
             let cycles: Vec<usize> = (0..MOTIFS_PER_SEED)
                 .filter(|&motif| actual[motif] == PackageLayer::Cycle)
                 .collect();
-            assert_eq!(cycles, vec![CYCLIC_POSITION]);
+            assert_eq!(cycles, CYCLE_LAYER_POSITIONS.to_vec());
             for layer in ACYCLIC_LAYERS {
                 assert!(actual.contains(&layer));
             }
             assert_eq!(package_layer(seed, 0), ACYCLIC_LAYERS[(seed % 3) as usize]);
         }
 
-        // Each acyclic position takes every acyclic layer across three seeds.
-        for motif in (0..MOTIFS_PER_SEED).filter(|&motif| motif != CYCLIC_POSITION) {
+        // Each other position takes every acyclic layer across three seeds.
+        for motif in (0..MOTIFS_PER_SEED).filter(|motif| !CYCLE_LAYER_POSITIONS.contains(motif)) {
             let mut actual: Vec<_> = (0..3).map(|seed| package_layer(seed, motif)).collect();
             actual.sort_by_key(|layer| *layer as usize);
             assert_eq!(actual, ACYCLIC_LAYERS.to_vec());
