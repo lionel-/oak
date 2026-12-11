@@ -159,6 +159,93 @@ fn test_root_path_index_invalidates_per_root() {
 }
 
 #[test]
+fn test_root_by_package_invalidates_on_root_changes_only() {
+    let mut db = TestDb::new();
+
+    let lib = library_root(&db, "lib");
+    let other = library_root(&db, "other");
+    let pkg = Package::new(
+        &db,
+        file_path("lib/pkg/DESCRIPTION"),
+        "pkg".to_string(),
+        FileRevision::zero(),
+        FileRevision::zero(),
+        None,
+        None,
+        PackageFiles::default(),
+        Vec::new(),
+    );
+    let file = File::new(
+        &db,
+        file_path("lib/pkg/R/a.R"),
+        FileRevision::zero(),
+        Some("x <- 1\n".to_string()),
+        Some(pkg),
+    );
+    pkg.set_source_files(&mut db, vec![file]);
+    let unrelated = Package::new(
+        &db,
+        file_path("other/unrelated/DESCRIPTION"),
+        "unrelated".to_string(),
+        FileRevision::zero(),
+        FileRevision::zero(),
+        None,
+        None,
+        PackageFiles::default(),
+        Vec::new(),
+    );
+    lib.set_packages(&mut db).to(vec![pkg]);
+    set_library_roots(&mut db, vec![lib, other]);
+
+    assert_eq!(db.root_by_package(pkg), Some(lib));
+    pkg.environment(&db);
+    assert_eq!(db.executions("root_by_package_query"), 1);
+    assert_eq!(db.executions("Package::environment"), 1);
+
+    // A text edit touches no root input, so the answer is reused as is.
+    file.set_source_text_override(&mut db)
+        .to(Some("x <- 2\n".to_string()));
+    assert_eq!(db.root_by_package(pkg), Some(lib));
+    assert_eq!(db.executions("root_by_package_query"), 1);
+
+    // Another root's package list changes. The query reruns, finds the same
+    // owner and backdates, so `Package::environment()` doesn't rerun.
+    other.set_packages(&mut db).to(vec![unrelated]);
+    assert_eq!(db.root_by_package(pkg), Some(lib));
+    pkg.environment(&db);
+    assert_eq!(db.executions("root_by_package_query"), 2);
+    assert_eq!(db.executions("Package::environment"), 1);
+
+    // Adding a root that doesn't list `pkg` reruns the query with the same
+    // owner.
+    let extra = library_root(&db, "extra");
+    set_library_roots(&mut db, vec![lib, other, extra]);
+    assert_eq!(db.root_by_package(pkg), Some(lib));
+    pkg.environment(&db);
+    assert_eq!(db.executions("root_by_package_query"), 3);
+    assert_eq!(db.executions("Package::environment"), 1);
+
+    // A nested root listing `pkg` takes over as the deeper root.
+    let nested = library_root(&db, "lib/pkg");
+    nested.set_packages(&mut db).to(vec![pkg]);
+    set_library_roots(&mut db, vec![lib, other, extra, nested]);
+    assert_eq!(db.root_by_package(pkg), Some(nested));
+    pkg.environment(&db);
+    assert_eq!(db.executions("root_by_package_query"), 4);
+    assert_eq!(db.executions("Package::environment"), 2);
+
+    // Removing the nested root hands `pkg` back to `lib`.
+    set_library_roots(&mut db, vec![lib, other, extra]);
+    assert_eq!(db.root_by_package(pkg), Some(lib));
+    assert_eq!(db.executions("root_by_package_query"), 5);
+
+    // Dropping `pkg` from its root's package list leaves it unowned.
+    lib.set_packages(&mut db).to(vec![]);
+    assert_eq!(db.root_by_package(pkg), None);
+    assert_eq!(db.executions("root_by_package_query"), 6);
+}
+
+#[test]
 fn test_all_used_files_excludes_unrelated_library_files() {
     let mut db = TestDb::new();
 

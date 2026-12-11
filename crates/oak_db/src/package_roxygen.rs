@@ -41,9 +41,9 @@ impl Package {
     /// `description_revision()` is the zero sentinel, the query reruns on
     /// each database revision, as `Package::description()` does.
     ///
-    /// Reads inputs and [`SourceDb::root_by_package()`], whose dependencies
-    /// are also inputs. No dependency can call this query recursively, so it
-    /// needs no cycle handler.
+    /// Reads inputs and [`SourceDb::root_by_package()`], a tracked query that
+    /// reads only inputs, the live roots and each root's tracked depth. No dependency can call
+    /// this query recursively, so it needs no cycle handler.
     #[salsa::tracked(returns(deref))]
     pub fn roxygen_tags(self, db: &dyn SourceDb) -> Vec<RoxygenTag> {
         report_untracked_if_zero(db, self.description_revision(db));

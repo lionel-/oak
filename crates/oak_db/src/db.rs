@@ -325,6 +325,9 @@ pub trait SourceDb: DbInputs {
     /// into `sub-pkg` every time). The overlap is steady state, not
     /// transient, so this query resolves it by picking the longest-path
     /// root. `root_by_file` applies the same rule at the file level.
+    ///
+    /// Salsa caches the answer per package, so a change that leaves the owning
+    /// root unchanged does not invalidate callers through this lookup.
     fn root_by_package(&self, pkg: Package) -> Option<Root>;
 
     /// All live roots: workspace folders first, then the merged library paths
@@ -521,6 +524,13 @@ pub(crate) fn file_by_path_query(db: &dyn SourceDb, path: &FilePath) -> Option<F
 
 /// Implementation of [`SourceDb::root_by_package`]. Walks all live roots looking for
 /// `pkg` in their `packages` vec, picking the longest-path root on ties.
+///
+/// Tracked per package so callers depend on the answer rather than on every
+/// live root's `packages` list: an edit that leaves `pkg`'s owner unchanged
+/// backdates this query and doesn't rerun its dependents. Reads only inputs,
+/// [`SourceDb::live_roots()`] and [`root_depth()`], which read only inputs, so
+/// it cannot call itself recursively and needs no cycle handler.
+#[salsa::tracked(returns(copy))]
 pub(crate) fn root_by_package_query(db: &dyn SourceDb, pkg: Package) -> Option<Root> {
     let mut best: Option<(Root, usize)> = None;
     for &root in db.live_roots() {
