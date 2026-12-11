@@ -14,15 +14,21 @@
 //!
 //! # Coverage
 //!
-//! `Query` has 23 entry points, selected from tracked queries in the Salsa
+//! `Query` has 29 variants, selected from tracked queries in the Salsa
 //! inventory and untracked position-specific methods.
 //! It includes production roots such as `diagnostics()`, `imports()`,
-//! `imports_at()`, `resolve_at()` at a cursor and at a lazy use,
-//! `used_packages()`,
+//! `imports_at()`, `resolve_at()` and `suppliers_at()` at a cursor and at a
+//! lazy use, `resolve_variable_at()` and `resolved_uses_of()` for rename and
+//! find references, `used_packages()`,
 //! `sourced_by()`, and the completion sources `visible_names_at()` and
 //! `Package::names()`, all five workspace aggregates, and
 //! cold entry into the nine queries with `cycle_result` handlers, including
 //! `Package::resolve()`.
+//!
+//! Two feature readers are not covered. `File::callee_domains()`, behind
+//! argument value completions, has no `Query` variant. The type inference
+//! readers in `oak_types` cannot be fuzzed from here, since `oak_types`
+//! depends on `oak_db`.
 //!
 //! Mutation reaches every `EffectRecipe` variant, both invocation forms, and
 //! all three `SourceProvider` variants, including an effect escaped through a
@@ -55,7 +61,8 @@
 //! Library packages can declare `exportPattern()` and receive host export-name
 //! facts. Histories can record ingestion or failure and toggle whether facts may
 //! be computed. The fresh-database oracle compares `visible_names_at()` as well
-//! as definition lists, including lookup order, blocking, and `incomplete`.
+//! as definition lists, including lookup order, blocking, and `incomplete`, and
+//! compares supplier reports, variable lookups, and resolved uses.
 //!
 //! Scenarios give installed, library, and workspace packages `Depends:` fields
 //! to exercise dependency attachment through chains, cycles, and uninstalled
@@ -101,6 +108,8 @@ pub(crate) use mutate::ScenarioMutator;
 // whole scenarios so extra queries cannot warm the database before the cold entry.
 #[cfg(test)]
 pub(crate) use run::start;
+#[cfg(test)]
+pub(crate) use run::Answer;
 pub use run::Runner;
 #[cfg(test)]
 pub(crate) use run::Unobserved;

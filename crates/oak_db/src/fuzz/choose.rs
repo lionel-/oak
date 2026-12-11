@@ -261,11 +261,12 @@ pub(super) fn cold_entries(rng: &mut impl Choose, shape: &Shape, observed: FileI
 /// name a file without reading its program.
 ///
 /// `programs` holds each file's program where the query runs, indexed by
-/// [`FileId`]. A [`Query::LazyLookup`] observes its file only when that
-/// program has a lazy use of the name, since without one it runs nothing.
+/// [`FileId`]. A [`Query::LazyLookup`] or [`Query::LazySuppliers`] observes
+/// its file only when that program has a lazy use of the name, since without
+/// one it runs nothing.
 pub(super) fn observed_file(query: &Query, programs: &[&Program]) -> Option<FileId> {
     match query {
-        Query::LazyLookup(file, name) => {
+        Query::LazyLookup(file, name) | Query::LazySuppliers(file, name) => {
             let program = programs.get(file.0)?;
             program.render().lazy_use(name).map(|_| *file)
         },
@@ -273,6 +274,9 @@ pub(super) fn observed_file(query: &Query, programs: &[&Program]) -> Option<File
         Query::Imports(file) |
         Query::ImportsAt(file, _) |
         Query::ResolveAt(file, _) |
+        Query::SuppliersAt(file, _) |
+        Query::VariableAt(file, _) |
+        Query::ResolvedUsesOf(file, _) |
         Query::UsedPackages(file) |
         Query::VisibleNamesAt(file, _) |
         Query::SemanticIndex(file) |
@@ -297,9 +301,10 @@ pub(super) fn observed_file(query: &Query, programs: &[&Program]) -> Option<File
 }
 
 /// Selects a direct observer of `file`, as recognized by [`observed_file()`]
-/// once `Scenario::supply_lazy_uses()` gives a [`Query::LazyLookup`] its use.
+/// once `Scenario::supply_lazy_uses()` gives a [`Query::LazyLookup`] or
+/// [`Query::LazySuppliers`] its use.
 pub(super) fn observing_query(rng: &mut impl Choose, shape: &Shape, file: FileId) -> Query {
-    match rng.index(9) {
+    match rng.index(13) {
         0 => Query::Diagnostics(file),
         1 => Query::Imports(file),
         2 => Query::ImportsAt(file, random_site(rng)),
@@ -308,6 +313,10 @@ pub(super) fn observing_query(rng: &mut impl Choose, shape: &Shape, file: FileId
         5 => Query::UsedPackages(file),
         6 => Query::SemanticIndex(file),
         7 => Query::VisibleNamesAt(file, random_site(rng)),
+        8 => Query::SuppliersAt(file, random_site(rng)),
+        9 => Query::LazySuppliers(file, random_name(rng, shape)),
+        10 => Query::VariableAt(file, random_site(rng)),
+        11 => Query::ResolvedUsesOf(file, random_name(rng, shape)),
         _ => Query::Exports(file),
     }
 }
@@ -370,7 +379,7 @@ fn aggregate_entry(rng: &mut impl Choose) -> Query {
 
 fn production_entry(rng: &mut impl Choose, shape: &Shape) -> Query {
     let file = random_file(rng, shape.files);
-    let options = if shape.packages > 0 { 9 } else { 8 };
+    let options = if shape.packages > 0 { 13 } else { 12 };
     match rng.index(options) {
         0 => Query::Diagnostics(file),
         1 => Query::Imports(file),
@@ -380,6 +389,10 @@ fn production_entry(rng: &mut impl Choose, shape: &Shape) -> Query {
         5 => Query::UsedPackages(file),
         6 => Query::SourcedBy(file),
         7 => Query::VisibleNamesAt(file, random_site(rng)),
+        8 => Query::SuppliersAt(file, random_site(rng)),
+        9 => Query::LazySuppliers(file, random_name(rng, shape)),
+        10 => Query::VariableAt(file, random_site(rng)),
+        11 => Query::ResolvedUsesOf(file, random_name(rng, shape)),
         _ => Query::PackageNames(PackageId(rng.index(shape.packages)), random_visibility(rng)),
     }
 }

@@ -29,6 +29,10 @@ pub(crate) struct Counts {
     pub(crate) resolve_at: Variant,
     pub(crate) package_resolve: Variant,
     pub(crate) visible_names_at: Variant,
+    pub(crate) suppliers_at: Variant,
+    pub(crate) lazy_suppliers: Variant,
+    pub(crate) variable_at: Variant,
+    pub(crate) resolved_uses_of: Variant,
     /// Comparisons after an edit, where incremental evaluation can differ from a fresh database.
     pub(crate) compared_after_edit: usize,
     pub(crate) skipped_historical: usize,
@@ -44,17 +48,24 @@ pub(crate) struct Variant {
 
 impl Counts {
     pub(crate) fn reached_total(&self) -> usize {
-        self.lazy_lookup.reached +
-            self.resolve_at.reached +
-            self.package_resolve.reached +
-            self.visible_names_at.reached
+        self.variants().iter().map(|variant| variant.reached).sum()
     }
 
     pub(crate) fn compared_total(&self) -> usize {
-        self.lazy_lookup.compared +
-            self.resolve_at.compared +
-            self.package_resolve.compared +
-            self.visible_names_at.compared
+        self.variants().iter().map(|variant| variant.compared).sum()
+    }
+
+    fn variants(&self) -> [&Variant; 8] {
+        [
+            &self.lazy_lookup,
+            &self.resolve_at,
+            &self.package_resolve,
+            &self.visible_names_at,
+            &self.suppliers_at,
+            &self.lazy_suppliers,
+            &self.variable_at,
+            &self.resolved_uses_of,
+        ]
     }
 
     pub(crate) fn add(&mut self, other: &Counts) {
@@ -62,6 +73,10 @@ impl Counts {
         self.resolve_at.add(&other.resolve_at);
         self.package_resolve.add(&other.package_resolve);
         self.visible_names_at.add(&other.visible_names_at);
+        self.suppliers_at.add(&other.suppliers_at);
+        self.lazy_suppliers.add(&other.lazy_suppliers);
+        self.variable_at.add(&other.variable_at);
+        self.resolved_uses_of.add(&other.resolved_uses_of);
         self.compared_after_edit += other.compared_after_edit;
         self.skipped_historical += other.skipped_historical;
         self.skipped_reference += other.skipped_reference;
@@ -73,6 +88,10 @@ impl Counts {
             Query::ResolveAt(..) => Some(&mut self.resolve_at),
             Query::PackageResolve(..) => Some(&mut self.package_resolve),
             Query::VisibleNamesAt(..) => Some(&mut self.visible_names_at),
+            Query::SuppliersAt(..) => Some(&mut self.suppliers_at),
+            Query::LazySuppliers(..) => Some(&mut self.lazy_suppliers),
+            Query::VariableAt(..) => Some(&mut self.variable_at),
+            Query::ResolvedUsesOf(..) => Some(&mut self.resolved_uses_of),
             // Other variants do not call `Observe::answered()`.
             _ => None,
         }

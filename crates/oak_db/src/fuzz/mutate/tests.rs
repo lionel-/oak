@@ -484,6 +484,22 @@ fn test_a_lazy_lookup_observes_only_with_a_lazy_use() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Supplier reports at a lazy use get their use the same way lookups do.
+#[test]
+fn test_lazy_suppliers_observe_only_with_a_lazy_use() {
+    let mut scenario = corpus::scenario("acyclic_pair_closes_then_reopens");
+    scenario.ops = vec![
+        edit_of(&scenario, FileId(0)),
+        Op::Query(Query::LazySuppliers(FileId(0), "val_b".to_string())),
+    ];
+
+    assert_eq!(pending_replacements(&scenario, 2), [FileId(0)]);
+
+    scenario.supply_lazy_uses();
+
+    assert!(pending_replacements(&scenario, 2).is_empty());
+}
+
 /// An inserted direct observer can repair a replacement left pending anywhere
 /// earlier in the history.
 #[test]

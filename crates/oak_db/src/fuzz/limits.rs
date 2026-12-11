@@ -241,7 +241,9 @@ fn sited_query_names(scenario: &Scenario) -> Vec<(String, &str)> {
 
 fn query_name(query: &Query) -> Option<&str> {
     match query {
-        Query::LazyLookup(_, name) => Some(name.as_str()),
+        Query::LazyLookup(_, name) |
+        Query::LazySuppliers(_, name) |
+        Query::ResolvedUsesOf(_, name) => Some(name.as_str()),
         Query::PackageResolve(_, name, _) => Some(name.as_str()),
         _ => None,
     }

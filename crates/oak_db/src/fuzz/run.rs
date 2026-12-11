@@ -15,6 +15,8 @@ use std::ops::ControlFlow;
 use std::ops::Range;
 use std::path::Path;
 
+use biome_rowan::TextRange;
+
 pub(crate) use self::world::World;
 use crate::fuzz::artifact::Artifact;
 use crate::fuzz::panics::catch_quietly;
@@ -28,11 +30,17 @@ use crate::fuzz::spec::WorkspaceSpec;
 use crate::recovery;
 use crate::Db;
 use crate::Definition;
+use crate::Name;
+use crate::ResolvedUse;
+use crate::SupplierReport;
 use crate::VisibleNames;
 
 pub(crate) enum Answer<'db> {
     Definitions(&'db [Definition<'db>]),
     VisibleNames(&'db VisibleNames<'db>),
+    Suppliers(Option<&'db SupplierReport<'db>>),
+    Variable(Option<&'db (Name<'db>, TextRange, Vec<Definition<'db>>)>),
+    ResolvedUses(&'db [ResolvedUse<'db>]),
 }
 
 /// Observes answers after their scheduled query runs on the historical database.

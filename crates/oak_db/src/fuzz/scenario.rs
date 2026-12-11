@@ -72,6 +72,17 @@ pub(crate) enum Query {
     ///
     /// [`LazyUse`]: oak_semantic::fuzz::LazyUse
     LazyLookup(FileId, String),
+    /// `File::suppliers_at()`, the supplier report behind help, the
+    /// unknown-names diagnostic, and callee resolution in type inference.
+    SuppliersAt(FileId, Site),
+    /// `File::suppliers_at()` at the use [`Query::LazyLookup`] runs at, with
+    /// the same requirement that the use already be in the file's text.
+    LazySuppliers(FileId, String),
+    /// `File::resolve_variable_at()`, the lookup behind rename and find
+    /// references.
+    VariableAt(FileId, Site),
+    /// `File::resolved_uses_of()`, the per-file pass of find references.
+    ResolvedUsesOf(FileId, String),
     UsedPackages(FileId),
     SourcedBy(FileId),
     VisibleNamesAt(FileId, Site),
@@ -146,8 +157,8 @@ impl Scenario {
         Ok(scenario)
     }
 
-    /// Gives each file a lazy use of every name a [`Query::LazyLookup`] asks
-    /// it for, in its initial program and in each of its replacements, so the
+    /// Gives each file a lazy use of every name a [`Query::LazyLookup`] or
+    /// [`Query::LazySuppliers`] asks it for, in its initial program and in each of its replacements, so the
     /// lookups find a use whenever they run. Queries never write to the world,
     /// so the use must be in the text before the scenario starts. Seed
     /// generation and non-shrinking mutation call this before a scenario runs.
@@ -168,7 +179,7 @@ impl Scenario {
             _ => None,
         }));
         for query in queries {
-            let Query::LazyLookup(file, name) = query else {
+            let (Query::LazyLookup(file, name) | Query::LazySuppliers(file, name)) = query else {
                 continue;
             };
             let lookup = (*file, name.clone());
@@ -256,6 +267,10 @@ impl Query {
             Query::ImportsAt(file, _) |
             Query::ResolveAt(file, _) |
             Query::LazyLookup(file, _) |
+            Query::SuppliersAt(file, _) |
+            Query::LazySuppliers(file, _) |
+            Query::VariableAt(file, _) |
+            Query::ResolvedUsesOf(file, _) |
             Query::UsedPackages(file) |
             Query::SourcedBy(file) |
             Query::VisibleNamesAt(file, _) |
@@ -286,6 +301,10 @@ impl Query {
             Query::ImportsAt(file, _) |
             Query::ResolveAt(file, _) |
             Query::LazyLookup(file, _) |
+            Query::SuppliersAt(file, _) |
+            Query::LazySuppliers(file, _) |
+            Query::VariableAt(file, _) |
+            Query::ResolvedUsesOf(file, _) |
             Query::UsedPackages(file) |
             Query::SourcedBy(file) |
             Query::VisibleNamesAt(file, _) |
@@ -332,6 +351,10 @@ impl Query {
             Query::ImportsAt(file, site) => format!("imports_at[{}] {site:?}", file.0),
             Query::ResolveAt(file, site) => format!("resolve_at[{}] {site:?}", file.0),
             Query::LazyLookup(file, name) => format!("lazy_lookup[{}] {name}", file.0),
+            Query::SuppliersAt(file, site) => format!("suppliers_at[{}] {site:?}", file.0),
+            Query::LazySuppliers(file, name) => format!("lazy_suppliers[{}] {name}", file.0),
+            Query::VariableAt(file, site) => format!("variable_at[{}] {site:?}", file.0),
+            Query::ResolvedUsesOf(file, name) => format!("resolved_uses_of[{}] {name}", file.0),
             Query::UsedPackages(file) => format!("used_packages[{}]", file.0),
             Query::SourcedBy(file) => format!("sourced_by[{}]", file.0),
             Query::VisibleNamesAt(file, site) => format!("visible_names_at[{}] {site:?}", file.0),

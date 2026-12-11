@@ -64,7 +64,8 @@ impl Summary {
 
 pub(crate) fn render_counts(counts: &Counts) -> String {
     format!(
-        "reached {} (lazy_lookup {}/{}, resolve_at {}/{}, package_resolve {}/{}, visible_names_at {}/{}), \
+        "reached {} (lazy_lookup {}/{}, resolve_at {}/{}, package_resolve {}/{}, visible_names_at {}/{}, \
+         suppliers_at {}/{}, lazy_suppliers {}/{}, variable_at {}/{}, resolved_uses_of {}/{}), \
          compared {} (after edit {}), skipped {} historical + {} reference",
         counts.reached_total(),
         counts.lazy_lookup.compared,
@@ -75,6 +76,14 @@ pub(crate) fn render_counts(counts: &Counts) -> String {
         counts.package_resolve.reached,
         counts.visible_names_at.compared,
         counts.visible_names_at.reached,
+        counts.suppliers_at.compared,
+        counts.suppliers_at.reached,
+        counts.lazy_suppliers.compared,
+        counts.lazy_suppliers.reached,
+        counts.variable_at.compared,
+        counts.variable_at.reached,
+        counts.resolved_uses_of.compared,
+        counts.resolved_uses_of.reached,
         counts.compared_total(),
         counts.compared_after_edit,
         counts.skipped_historical,

@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use biome_rowan::TextRange;
 use oak_semantic::fuzz::Program;
 use oak_semantic::fuzz::Stmt;
 
@@ -12,7 +13,15 @@ use crate::fuzz::build::source;
 use crate::fuzz::corpus;
 use crate::fuzz::oracle::observe::KindTag;
 use crate::fuzz::oracle::observe::ObservedBinding;
+use crate::fuzz::oracle::observe::ObservedEvidence;
+use crate::fuzz::oracle::observe::ObservedPath;
+use crate::fuzz::oracle::observe::ObservedReport;
+use crate::fuzz::oracle::observe::ObservedSupplier;
+use crate::fuzz::oracle::observe::ObservedUse;
+use crate::fuzz::oracle::observe::ObservedVariable;
+use crate::fuzz::oracle::observe::Resolved;
 use crate::fuzz::scenario::Edit;
+use crate::fuzz::scenario::Site;
 use crate::fuzz::spec::FileId;
 use crate::fuzz::spec::FileSpec;
 use crate::fuzz::spec::Owner;
@@ -67,6 +76,24 @@ fn mutual_pair() -> WorkspaceSpec {
 
 fn lazy_lookup(file: usize, name: &str) -> Query {
     Query::LazyLookup(FileId(file), name.to_string())
+}
+
+fn lazy_suppliers(file: usize, name: &str) -> Query {
+    Query::LazySuppliers(FileId(file), name.to_string())
+}
+
+fn resolved_uses_of(file: usize, name: &str) -> Query {
+    Query::ResolvedUsesOf(FileId(file), name.to_string())
+}
+
+fn resolved(path: &str, name: &str, range: Range<u32>) -> Resolved {
+    Resolved {
+        path: path.to_string(),
+        name: name.to_string(),
+        kind: KindTag::Assignment,
+        range: TextRange::new(range.start.into(), range.end.into()),
+        forward: None,
+    }
 }
 
 fn edit(file: usize, statements: Vec<Stmt>) -> Op {
@@ -385,4 +412,129 @@ fn test_replayed_export_facts_change_settlement_and_visible_bindings() -> anyhow
         }
     }
     Ok(())
+}
+
+/// The `source()` import of `val_0` ends `b.R`'s own path with the sourced
+/// file's definition.
+#[test]
+fn test_compares_lazy_suppliers_through_a_sourced_file() {
+    let scenario = Scenario::cold(acyclic_pair(), lazy_suppliers(1, "val_0"), vec![]);
+
+    let observer = run(&scenario, RecordingFresh::default());
+
+    assert!(observer.finding().is_none());
+    assert_eq!(observer.counts().lazy_suppliers, Variant {
+        reached: 1,
+        compared: 1
+    });
+    let supplier = ObservedSupplier {
+        evidence: ObservedEvidence::Definitions {
+            definitions: vec![resolved("w/a.R", "val_0", 0..10)],
+            route: vec![],
+        },
+        definite: true,
+    };
+    assert_eq!(observer.reference.0, [Observation::Suppliers(Some(
+        ObservedReport {
+            paths: vec![ObservedPath {
+                sourcing_file: None,
+                suppliers: vec![supplier],
+            }],
+            uncertain_eager_attach: false,
+            packages: vec![],
+        }
+    ))]);
+}
+
+#[test]
+fn test_lazy_suppliers_without_a_lazy_use_reach_no_checkpoint() {
+    let scenario = Scenario::cold(acyclic_pair(), lazy_suppliers(0, "val_0"), vec![]);
+
+    let observer = run(&scenario, Fresh);
+
+    assert_eq!(observer.counts().reached_total(), 0);
+    assert!(observer.finding().is_none());
+}
+
+/// `absent` has no definition, so the only evidence is `base`, whose exports
+/// the workspace leaves unknown. At the end of the file, no name is under the
+/// cursor.
+#[test]
+fn test_compares_supplier_evidence_without_a_definition() {
+    let ops = vec![Op::Query(Query::SuppliersAt(FileId(1), Site::Eof))];
+    let scenario = Scenario::cold(
+        acyclic_pair(),
+        Query::SuppliersAt(FileId(1), Site::LastIdentifier),
+        ops,
+    );
+
+    let observer = run(&scenario, RecordingFresh::default());
+
+    assert!(observer.finding().is_none());
+    assert_eq!(observer.counts().suppliers_at, Variant {
+        reached: 2,
+        compared: 2
+    });
+    let base = "libs/base/DESCRIPTION".to_string();
+    let supplier = ObservedSupplier {
+        evidence: ObservedEvidence::Unindexed {
+            package: base.clone(),
+        },
+        definite: false,
+    };
+    assert_eq!(observer.reference.0, [
+        Observation::Suppliers(Some(ObservedReport {
+            paths: vec![ObservedPath {
+                sourcing_file: None,
+                suppliers: vec![supplier],
+            }],
+            uncertain_eager_attach: false,
+            packages: vec![base],
+        })),
+        Observation::Suppliers(None),
+    ]);
+}
+
+/// Renaming the sourced definition leaves the use of `val_0` in `b.R`
+/// unresolved, in both the variable lookup and the per-file uses.
+#[test]
+fn test_compares_the_variable_and_its_uses_after_an_edit() {
+    let ops = vec![
+        Op::Query(resolved_uses_of(1, "val_0")),
+        edit(0, vec![binding("val_2")]),
+        Op::Query(Query::VariableAt(FileId(1), Site::LastIdentifier)),
+        Op::Query(resolved_uses_of(1, "val_0")),
+    ];
+    let scenario = Scenario::cold(acyclic_pair(), Query::VariableAt(FileId(1), Site::Eof), ops);
+
+    let observer = run(&scenario, RecordingFresh::default());
+
+    assert!(observer.finding().is_none());
+    let counts = observer.counts();
+    assert_eq!(counts.variable_at, Variant {
+        reached: 2,
+        compared: 2
+    });
+    assert_eq!(counts.resolved_uses_of, Variant {
+        reached: 2,
+        compared: 2
+    });
+    assert_eq!(counts.compared_after_edit, 2);
+    let use_of_val_0 = |definitions| {
+        Observation::ResolvedUses(vec![ObservedUse {
+            range: TextRange::new(57.into(), 62.into()),
+            definitions,
+            replacement: None,
+        }])
+    };
+    assert_eq!(observer.reference.0, [
+        Observation::Variable(None),
+        use_of_val_0(vec![resolved("w/a.R", "val_0", 0..10)]),
+        Observation::Variable(Some(ObservedVariable {
+            name: "absent".to_string(),
+            range: TextRange::new(73.into(), 79.into()),
+            definitions: vec![],
+        })),
+        use_of_val_0(vec![]),
+    ]);
 }

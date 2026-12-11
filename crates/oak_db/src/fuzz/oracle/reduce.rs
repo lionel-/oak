@@ -148,6 +148,22 @@ enum Target {
         path: String,
         site: Site,
     },
+    SuppliersAt {
+        path: String,
+        site: Site,
+    },
+    LazySuppliers {
+        path: String,
+        name: String,
+    },
+    VariableAt {
+        path: String,
+        site: Site,
+    },
+    ResolvedUsesOf {
+        path: String,
+        name: String,
+    },
     PackageResolve {
         package: String,
         name: String,
@@ -169,6 +185,22 @@ impl Signature {
             Query::VisibleNamesAt(file, site) => Target::VisibleNamesAt {
                 path: spec.absolute_path(*file),
                 site: *site,
+            },
+            Query::SuppliersAt(file, site) => Target::SuppliersAt {
+                path: spec.absolute_path(*file),
+                site: *site,
+            },
+            Query::LazySuppliers(file, name) => Target::LazySuppliers {
+                path: spec.absolute_path(*file),
+                name: name.clone(),
+            },
+            Query::VariableAt(file, site) => Target::VariableAt {
+                path: spec.absolute_path(*file),
+                site: *site,
+            },
+            Query::ResolvedUsesOf(file, name) => Target::ResolvedUsesOf {
+                path: spec.absolute_path(*file),
+                name: name.clone(),
             },
             Query::PackageResolve(package, name, visibility) => Target::PackageResolve {
                 package: spec.packages[package.0].name.clone(),
@@ -194,17 +226,22 @@ enum Difference {
     VisibleNamesSettlement,
     VisibleNamesBindings,
     VisibleNamesBlocking,
+    /// Both reports exist and their lookup paths differ.
+    SupplierPaths,
+    /// Both reports have the same paths but differ in their eager-attach
+    /// uncertainty or consulted packages.
+    SupplierPackages,
+    /// The two answers hold uses at different ranges.
+    UseSites,
+    /// The uses sit at the same ranges but resolve differently.
+    UseResolution,
 }
 
 impl Difference {
     fn of(historical: &Observation, reference: &Observation) -> Difference {
         match (historical, reference) {
             (Observation::Definitions(historical), Observation::Definitions(reference)) => {
-                match (historical.is_empty(), reference.is_empty()) {
-                    (false, true) => Difference::HistoricalOnly,
-                    (true, false) => Difference::ReferenceOnly,
-                    _ => Difference::BothPresent,
-                }
+                Difference::of_presence(!historical.is_empty(), !reference.is_empty())
             },
             (
                 Observation::VisibleNames {
@@ -228,7 +265,38 @@ impl Difference {
                     Difference::VisibleNamesBlocking
                 }
             },
+            (Observation::Suppliers(historical), Observation::Suppliers(reference)) => {
+                match (historical, reference) {
+                    (Some(historical), Some(reference)) if historical.paths != reference.paths => {
+                        Difference::SupplierPaths
+                    },
+                    (Some(_), Some(_)) => Difference::SupplierPackages,
+                    _ => Difference::of_presence(historical.is_some(), reference.is_some()),
+                }
+            },
+            (Observation::Variable(historical), Observation::Variable(reference)) => {
+                Difference::of_presence(historical.is_some(), reference.is_some())
+            },
+            (Observation::ResolvedUses(historical), Observation::ResolvedUses(reference)) => {
+                if historical
+                    .iter()
+                    .map(|resolved_use| resolved_use.range)
+                    .ne(reference.iter().map(|resolved_use| resolved_use.range))
+                {
+                    Difference::UseSites
+                } else {
+                    Difference::UseResolution
+                }
+            },
             _ => panic!("harness bug: reference and historical answer kinds differ"),
+        }
+    }
+
+    fn of_presence(historical: bool, reference: bool) -> Difference {
+        match (historical, reference) {
+            (true, false) => Difference::HistoricalOnly,
+            (false, true) => Difference::ReferenceOnly,
+            _ => Difference::BothPresent,
         }
     }
 }

@@ -303,6 +303,34 @@ impl World {
                 let answer = Answer::Definitions(&definitions);
                 return observer.answered(db, &self.spec, query, answer);
             },
+            Query::SuppliersAt(id, site) => {
+                let report = self.file(*id).suppliers_at(db, self.offset(*id, *site));
+                let answer = Answer::Suppliers(report.as_ref());
+                return observer.answered(db, &self.spec, query, answer);
+            },
+            Query::LazySuppliers(id, name) => {
+                // Skips exactly when `Query::LazyLookup` would, for the same reason.
+                let Some(offset) = self.lazy_use(*id, name) else {
+                    return Observed::proceed(None);
+                };
+                let report = self.file(*id).suppliers_at(db, offset);
+                let answer = Answer::Suppliers(report.as_ref());
+                return observer.answered(db, &self.spec, query, answer);
+            },
+            Query::VariableAt(id, site) => {
+                let variable = self
+                    .file(*id)
+                    .resolve_variable_at(db, self.offset(*id, *site));
+                let answer = Answer::Variable(variable.as_ref());
+                return observer.answered(db, &self.spec, query, answer);
+            },
+            Query::ResolvedUsesOf(id, name) => {
+                let uses = self
+                    .file(*id)
+                    .resolved_uses_of(db, Name::new(db, name.as_str()));
+                let answer = Answer::ResolvedUses(&uses);
+                return observer.answered(db, &self.spec, query, answer);
+            },
             Query::UsedPackages(id) => {
                 let _ = self.file(*id).used_packages(db);
             },

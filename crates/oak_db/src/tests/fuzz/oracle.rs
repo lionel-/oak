@@ -3,11 +3,14 @@
 //! Losing a distinction would make the incremental and fresh results compare
 //! equal while they describe different bindings.
 
+use biome_rowan::TextSize;
 use salsa::Setter;
 
+use crate::fuzz::oracle::observe::observe;
 use crate::fuzz::oracle::observe::observe_definitions;
 use crate::fuzz::oracle::observe::KindTag;
 use crate::fuzz::oracle::observe::Resolved;
+use crate::fuzz::Answer;
 use crate::test_path::file_path;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
@@ -140,4 +143,27 @@ fn test_projection_executes_no_query() {
     // increments.
     let _ = files[0].diagnostics(&db);
     assert!(db.executions("") > executions);
+}
+
+/// The supplier, variable, and uses projections also run no query, including
+/// the projection of a replacement root.
+#[test]
+fn test_feature_projections_execute_no_query() {
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[("w/a.R", "x <- 1\nx$a <- 2\nx\n")]);
+    let offset = TextSize::from(16);
+
+    let report = files[0].suppliers_at(&db, offset);
+    let variable = files[0].resolve_variable_at(&db, offset);
+    let uses = files[0].resolved_uses_of(&db, Name::new(&db, "x"));
+    assert!(uses
+        .iter()
+        .any(|resolved_use| resolved_use.replacement.is_some()));
+    let executions = db.executions("");
+
+    let _ = observe(&db, Answer::Suppliers(report.as_ref()));
+    let _ = observe(&db, Answer::Variable(variable.as_ref()));
+    let _ = observe(&db, Answer::ResolvedUses(&uses));
+
+    assert_eq!(db.executions(""), executions);
 }

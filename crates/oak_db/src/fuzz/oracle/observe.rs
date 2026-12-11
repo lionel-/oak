@@ -19,6 +19,9 @@ use crate::test_path::path_name;
 use crate::BindingKind;
 use crate::Db;
 use crate::Definition;
+use crate::Package;
+use crate::SupplierEvidence;
+use crate::SupplierReport;
 use crate::VisibleBinding;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +33,75 @@ pub(crate) enum Observation {
         entries: Vec<ObservedName>,
         incomplete: bool,
     },
+    /// `None` when the offset is not on a name.
+    Suppliers(Option<ObservedReport>),
+    /// `None` when the offset is not on a variable.
+    Variable(Option<ObservedVariable>),
+    /// In the order of `File::uses_of()`.
+    ResolvedUses(Vec<ObservedUse>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ObservedReport {
+    pub(crate) paths: Vec<ObservedPath>,
+    pub(crate) uncertain_eager_attach: bool,
+    /// Description paths of the consulted packages, in first-encounter order.
+    pub(crate) packages: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ObservedPath {
+    /// `None` for the file's own context.
+    pub(crate) sourcing_file: Option<String>,
+    pub(crate) suppliers: Vec<ObservedSupplier>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ObservedSupplier {
+    pub(crate) evidence: ObservedEvidence,
+    pub(crate) definite: bool,
+}
+
+/// A [`SupplierEvidence`] with each package replaced by its description path,
+/// which tells two installs of the same name apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ObservedEvidence {
+    Definitions {
+        definitions: Vec<Resolved>,
+        route: Vec<String>,
+    },
+    Exported {
+        route: Vec<String>,
+    },
+    LazyData {
+        package: String,
+    },
+    PatternExport {
+        package: String,
+    },
+    ConditionalExport {
+        package: String,
+    },
+    UnknownPackage {
+        name: String,
+    },
+    Unindexed {
+        package: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ObservedVariable {
+    pub(crate) name: String,
+    pub(crate) range: TextRange,
+    pub(crate) definitions: Vec<Resolved>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ObservedUse {
+    pub(crate) range: TextRange,
+    pub(crate) definitions: Vec<Resolved>,
+    pub(crate) replacement: Option<Resolved>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,11 +175,9 @@ pub(crate) fn observe<'db>(db: &'db dyn Db, answer: Answer<'db>) -> Observation 
                                     kind,
                                 }
                             },
-                            // The path distinguishes two installs of the same name
-                            // without querying either package's metadata.
                             VisibleBinding::PackageExport { package, kind } => {
                                 ObservedBinding::PackageExport {
-                                    description_path: path_name(package.description_path(db)),
+                                    description_path: package_path(db, package),
                                     kind,
                                 }
                             },
@@ -118,7 +188,96 @@ pub(crate) fn observe<'db>(db: &'db dyn Db, answer: Answer<'db>) -> Observation 
                 .collect(),
             incomplete: names.incomplete,
         },
+        Answer::Suppliers(report) => {
+            Observation::Suppliers(report.map(|report| observe_report(db, report)))
+        },
+        Answer::Variable(variable) => {
+            Observation::Variable(variable.map(|(name, range, definitions)| ObservedVariable {
+                name: name.text(db).to_string(),
+                range: *range,
+                definitions: observe_definitions(db, definitions),
+            }))
+        },
+        Answer::ResolvedUses(uses) => Observation::ResolvedUses(
+            uses.iter()
+                .map(|resolved_use| ObservedUse {
+                    range: resolved_use.range,
+                    definitions: observe_definitions(db, &resolved_use.definitions),
+                    replacement: resolved_use
+                        .replacement
+                        .map(|replacement| resolved(db, replacement)),
+                })
+                .collect(),
+        ),
     }
+}
+
+fn observe_report<'db>(db: &'db dyn Db, report: &SupplierReport<'db>) -> ObservedReport {
+    ObservedReport {
+        paths: report
+            .paths
+            .iter()
+            .map(|path| ObservedPath {
+                sourcing_file: path.sourcing_file.map(|file| path_name(file.path(db))),
+                suppliers: path
+                    .suppliers
+                    .iter()
+                    .map(|supplier| ObservedSupplier {
+                        evidence: observe_evidence(db, &supplier.evidence),
+                        definite: supplier.definite,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        uncertain_eager_attach: report.uncertain_eager_attach,
+        packages: report
+            .packages
+            .iter()
+            .map(|package| package_path(db, *package))
+            .collect(),
+    }
+}
+
+fn observe_evidence<'db>(db: &'db dyn Db, evidence: &SupplierEvidence<'db>) -> ObservedEvidence {
+    let route = |route: &[Package]| -> Vec<String> {
+        route
+            .iter()
+            .map(|package| package_path(db, *package))
+            .collect()
+    };
+    match evidence {
+        SupplierEvidence::Definitions {
+            definitions,
+            route: packages,
+        } => ObservedEvidence::Definitions {
+            definitions: observe_definitions(db, definitions),
+            route: route(packages),
+        },
+        SupplierEvidence::Exported { route: packages } => ObservedEvidence::Exported {
+            route: route(packages),
+        },
+        SupplierEvidence::LazyData { package } => ObservedEvidence::LazyData {
+            package: package_path(db, *package),
+        },
+        SupplierEvidence::PatternExport { package } => ObservedEvidence::PatternExport {
+            package: package_path(db, *package),
+        },
+        SupplierEvidence::ConditionalExport { package } => ObservedEvidence::ConditionalExport {
+            package: package_path(db, *package),
+        },
+        SupplierEvidence::UnknownPackage { name } => {
+            ObservedEvidence::UnknownPackage { name: name.clone() }
+        },
+        SupplierEvidence::Unindexed { package } => ObservedEvidence::Unindexed {
+            package: package_path(db, *package),
+        },
+    }
+}
+
+/// The path distinguishes two installs of the same name without querying
+/// either package's metadata.
+fn package_path(db: &dyn Db, package: Package) -> String {
+    path_name(package.description_path(db))
 }
 
 pub(crate) fn observe_definitions<'db>(
