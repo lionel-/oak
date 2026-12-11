@@ -145,6 +145,11 @@ fn test_own_binding_on_some_paths_reaches_the_caller() {
     );
 }
 
+/// Known limit: with the default `local = FALSE`, `source()` evaluates
+/// `defs.R` in the global environment wherever the call sits, so at run time
+/// the read sees `main.R`'s later write. Only calls at a file's top level
+/// make it a top-level caller, so the answer stays `defs.R`'s own
+/// definition.
 #[test]
 fn test_function_body_source_call_is_not_a_caller() {
     let main = format!("load <- function() source(\"defs.R\")\nload()\n{AFTER}");
@@ -154,6 +159,10 @@ fn test_function_body_source_call_is_not_a_caller() {
     );
 }
 
+/// With `local = TRUE`, the call writes `load()`'s frame, so `main.R`'s
+/// top-level `x` is another variable. A call in a function body is not a
+/// top-level caller, so the answer stays `defs.R`'s own definition, which
+/// keeps that variable out.
 #[test]
 fn test_function_body_local_source_call_is_not_a_caller() {
     let main = format!("load <- function() source(\"defs.R\", local = TRUE)\nload()\n{AFTER}");
@@ -163,6 +172,11 @@ fn test_function_body_local_source_call_is_not_a_caller() {
     );
 }
 
+/// Known limit: a `source()` call in a top-level `local()` block evaluates
+/// `defs.R` in the global environment at load time, so at run time the read
+/// sees `main.R`'s later write. The block gives the call its own scope, so
+/// `main.R` is not a top-level caller and the answer stays `defs.R`'s own
+/// definition.
 #[test]
 fn test_top_level_local_block_source_call_is_not_a_caller() {
     let main = format!("local({{\n  source(\"defs.R\")\n}})\n{AFTER}");
@@ -442,6 +456,68 @@ fn test_mutual_sourcing_lazy_reads_entered_from_b() {
     assert_eq!(mutual_readers(1), mutual_expected());
 }
 
+/// `defs.R`'s lazy read of `x` goes through `main.R`'s end-of-file binding,
+/// `x <- y`, whose `y` is `defs.R`'s import: `y <- 2L` or `f()`'s `<<-`, whose
+/// value is that same read.
+const RHS_DEFS: &str = "x <- 1L\ny <- 2L\nf <- function() y <<- x\nh <- function() f\n";
+const RHS_MAIN: &str = "source(\"defs.R\")\nx <- y\n";
+
+/// The readers in `defs.R` of `scripts`, in a fresh database whose first
+/// query is the `entry` reader.
+fn entered_readers(scripts: &[(&str, &str)], entry: Entry) -> Readers {
+    let mut db = OakDatabase::new();
+    let files: Vec<File> = scripts
+        .iter()
+        .map(|(name, contents)| upsert(&mut db, name, contents))
+        .collect();
+    place_in_workspace_scripts(&mut db, files.clone());
+    if let Entry::CallerRhs = entry {
+        let main = files[1];
+        SemanticModel::new(&db, main).type_at(last_offset(&db, main, "y\n"));
+    }
+    readers_entered_by(&db, files[0], entry)
+}
+
+const ENTRIES: [Entry; 4] = [Entry::Goto, Entry::Type, Entry::EndOfFile, Entry::CallerRhs];
+
+/// The type is the cycle's fixed point: `x` is `1L` or `main.R`'s `y`, which
+/// is `2L` or `x`. Every reader gives the same answers whichever meets the
+/// cold database.
+#[test]
+fn test_caller_binding_whose_right_hand_side_reads_back_into_the_sourced_file() {
+    let scripts = [("defs.R", RHS_DEFS), ("main.R", RHS_MAIN)];
+    for entry in ENTRIES {
+        assert_eq!(entered_readers(&scripts, entry), Readers {
+            goto: strings(&["defs.R:1", "main.R:2"]),
+            paths: strings(&[
+                "own: defs.R:1 (definite)",
+                "from main.R: main.R:2 (definite)"
+            ]),
+            help: (Some(Vec::new()), String::from("UserCode")),
+            ty: Some(String::from("1L | 2L")),
+            end_of_file: strings(&["defs.R:1", "main.R:2"]),
+        });
+    }
+}
+
+/// With `defs.R` also sourcing `main.R`, index recovery erases both edges of
+/// the cycle, as in [`mutual_expected()`], so `defs.R` reads only its own
+/// top level.
+#[test]
+fn test_mutual_sourcing_with_a_right_hand_side_that_reads_back() {
+    let defs = format!("source(\"main.R\")\n{RHS_DEFS}");
+    let scripts = [("defs.R", defs.as_str()), ("main.R", RHS_MAIN)];
+    for entry in ENTRIES {
+        assert_eq!(entered_readers(&scripts, entry), Readers {
+            goto: strings(&["defs.R:2"]),
+            paths: strings(&["own: defs.R:2 (definite)"]),
+            help: (Some(Vec::new()), String::from("UserCode")),
+            ty: Some(String::from("1L")),
+            end_of_file: Vec::new(),
+        });
+    }
+}
+
 /// `top.R` sources `main.R`, which sources `defs.R` and then rebinds the
 /// names. Unlike a cycle, both edges survive index recovery, and `main.R`'s
 /// later write ends the path from `main.R`.
@@ -468,71 +544,6 @@ fn test_forwarding_caller_rebinding_after_the_call() {
             end_of_file: strings(&["defs.R:1", "main.R:2"]),
         }
     );
-}
-
-/// On every path the report gives, only the last step is a definite binding,
-/// whichever of `defs.R`'s caller and own top level comes last. Help takes
-/// each path's last definite binding as the path's answer.
-#[test]
-fn test_only_the_last_step_of_each_path_is_definite() {
-    let after = format!("source(\"defs.R\")\n{AFTER}");
-    let shiny_after = format!("source(\"R/a.R\")\n{AFTER}");
-    let rows: Vec<(Vec<(&str, &str)>, usize)> = vec![
-        (vec![("defs.R", DEFS), ("main.R", &after)], 0),
-        (
-            vec![("defs.R", DEFS), ("main.R", "source(\"defs.R\")\n")],
-            0,
-        ),
-        (
-            vec![("defs.R", DEFS), ("main.R", "if (c) source(\"defs.R\")\n")],
-            0,
-        ),
-        (
-            vec![
-                ("defs.R", DEFS),
-                (
-                    "main.R",
-                    "if (c) source(\"defs.R\")\nif (d) x <- \"after\"\n",
-                ),
-            ],
-            0,
-        ),
-        (
-            vec![
-                ("defs.R", DEFS),
-                ("main.R", CONDITIONAL_CALLER),
-                ("top.R", GRANDPARENT),
-            ],
-            0,
-        ),
-        (
-            vec![
-                ("app.R", "shinyApp(ui, server)\n"),
-                ("R/a.R", DEFS),
-                ("R/b.R", "x <- \"sibling\"\n"),
-                ("main.R", &shiny_after),
-            ],
-            1,
-        ),
-    ];
-    for (scripts, reader) in rows {
-        let mut db = OakDatabase::new();
-        let files: Vec<File> = scripts
-            .iter()
-            .map(|(name, contents)| upsert(&mut db, name, contents))
-            .collect();
-        place_in_workspace_scripts(&mut db, files.clone());
-        let file = files[reader];
-        let report = file
-            .suppliers_at(&db, last_offset(&db, file, "x\n"))
-            .unwrap();
-        for path in report.paths {
-            let Some((_, front)) = path.suppliers.split_last() else {
-                continue;
-            };
-            assert!(!front.iter().any(|supplier| supplier.definite));
-        }
-    }
 }
 
 /// What each reader answers, with definitions written `<file>:<line>`.
@@ -582,7 +593,34 @@ fn readers_in(db: &mut OakDatabase, scripts: &[(&str, &str)], reader: usize) -> 
     readers_at(db, files[reader])
 }
 
+/// The reader that runs first in [`readers_entered_by()`].
+#[derive(Clone, Copy)]
+enum Entry {
+    Goto,
+    Type,
+    EndOfFile,
+    /// The type of the last read of `y` in the second script, `main.R`'s
+    /// right-hand side, so that inference starts in the caller
+    /// ([`entered_readers()`] only).
+    CallerRhs,
+}
+
 fn readers_at(db: &OakDatabase, file: File) -> Readers {
+    readers_entered_by(db, file, Entry::Goto)
+}
+
+/// [`readers_at()`] after running the `entry` reader first, so that it is
+/// the one that meets a cold database.
+fn readers_entered_by(db: &OakDatabase, file: File, entry: Entry) -> Readers {
+    match entry {
+        Entry::Goto | Entry::CallerRhs => {},
+        Entry::Type => {
+            type_at(db, file);
+        },
+        Entry::EndOfFile => {
+            end_of_file(db, file);
+        },
+    }
     let x = last_offset(db, file, "x\n");
     let goto = goto_definition(db, file, x)
         .iter()
@@ -630,21 +668,28 @@ fn readers_at(db: &OakDatabase, file: File) -> Readers {
             .collect()
     });
     let owner = format!("{:?}", help.documentation.owner());
-    let ty = SemanticModel::new(db, file)
-        .type_at(x)
-        .map(|ty| ty.display(db).to_string());
-    let end_of_file = file
-        .resolve(db, Name::new(db, "x"))
-        .iter()
-        .map(|definition| definition_location(db, *definition))
-        .collect();
     Readers {
         goto,
         paths,
         help: (formals, owner),
-        ty,
-        end_of_file,
+        ty: type_at(db, file),
+        end_of_file: end_of_file(db, file),
     }
+}
+
+/// The type at the last read of `x`.
+fn type_at(db: &OakDatabase, file: File) -> Option<String> {
+    SemanticModel::new(db, file)
+        .type_at(last_offset(db, file, "x\n"))
+        .map(|ty| ty.display(db).to_string())
+}
+
+/// [`File::resolve()`] for `x`.
+fn end_of_file(db: &OakDatabase, file: File) -> Vec<String> {
+    file.resolve(db, Name::new(db, "x"))
+        .iter()
+        .map(|definition| definition_location(db, *definition))
+        .collect()
 }
 
 fn last_offset(db: &OakDatabase, file: File, needle: &str) -> TextSize {

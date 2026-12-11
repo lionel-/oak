@@ -28,6 +28,7 @@ mod library_readiness;
 mod lookup_cost;
 mod lookup_readers;
 mod lookup_scaling;
+mod lookup_walk;
 mod notebook;
 mod package_depends;
 mod package_rd;
