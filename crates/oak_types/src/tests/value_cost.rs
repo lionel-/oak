@@ -659,6 +659,42 @@ fn test_sourced_file_read_bound_by_its_own_top_level() {
     ]);
 }
 
+/// `helper.R`, which `main.R` sources, binds `x` at its top level and reads
+/// it in a function body. The read ends at that top level.
+#[test]
+fn test_sourced_file_lazy_read_bound_by_its_own_top_level() {
+    let mut cost = CostDb::new();
+    let files = workspace_scripts(&mut cost, &[
+        ("main.R", "source(\"helper.R\")\n"),
+        ("helper.R", "x <- 1L\ng <- function() x\n"),
+    ]);
+    let helper = files[1];
+    let read = *offsets(&cost.db, helper, "x\n").last().unwrap();
+    let reads = [0, 1].map(|_| cost.measured_read(helper, read));
+    let work = LookupCounts {
+        step_evaluations: 2,
+        ..LookupCounts::default()
+    };
+    assert_eq!(reads, [
+        (
+            Cost {
+                work,
+                cross_file_layers: 1,
+                infer_definition_types: 1,
+                ..Cost::default()
+            },
+            String::from("1L")
+        ),
+        (
+            Cost {
+                work,
+                ..Cost::default()
+            },
+            String::from("1L")
+        ),
+    ]);
+}
+
 /// A function in `main.R` sources `helper.R`, so `helper.R`'s top-level read
 /// of `f` runs while that call runs and reads `main.R` as an uncertain file
 /// layer.

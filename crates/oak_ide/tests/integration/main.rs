@@ -11,6 +11,7 @@ mod file_path_completions;
 mod find_references;
 mod goto_definition;
 mod help_topic_range;
+mod lazy_sourcing_reads;
 mod namespace_completions;
 mod rename;
 mod replacement;

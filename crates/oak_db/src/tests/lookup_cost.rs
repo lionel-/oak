@@ -1012,3 +1012,228 @@ fn namespace(text: &str) -> Namespace {
         Err(err) => panic!("Invalid NAMESPACE: {err:?}"),
     }
 }
+
+#[test]
+fn test_sourced_file_lazy_read_bound_by_its_own_top_level() {
+    let work = LookupCounts {
+        step_evaluations: 2,
+        ..LookupCounts::default()
+    };
+    let cold = || Cost {
+        work,
+        cross_file_layers: 1,
+        ..Cost::default()
+    };
+    let warm = || Cost {
+        work,
+        ..Cost::default()
+    };
+    assert_eq!(
+        reader_costs(sourced_lazy_own_read),
+        (vec![cold(), warm()], vec![cold(), warm()])
+    );
+}
+
+/// `helper.R`, which `main.R` sources, binds `x` at its top level and reads
+/// it in a function body.
+fn sourced_lazy_own_read(db: &mut TestDb) -> (File, Vec<TextSize>) {
+    let files = workspace_scripts(db, &[
+        ("main.R", "source(\"helper.R\")\n"),
+        ("helper.R", "x <- 1\ng <- function() x\n"),
+    ]);
+    let read = *offsets(db, files[1], "x\n").last().unwrap();
+    (files[1], vec![read, read])
+}
+
+/// A script that binds `x` at its top level, reads it in a function body and
+/// reads `y`, which nothing binds, in another.
+const GATE_SCRIPT: &str = "x <- 1\ng <- function() x\nh <- function() y\n";
+
+/// Ten scripts `s0.R` to `s9.R`, each [`GATE_SCRIPT`], that source nothing.
+fn gate_workspace(db: &mut TestDb) -> Vec<File> {
+    let names: Vec<String> = (0..10).map(|index| format!("s{index}.R")).collect();
+    let scripts: Vec<(&str, &str)> = names
+        .iter()
+        .map(|name| (name.as_str(), GATE_SCRIPT))
+        .collect();
+    workspace_scripts(db, &scripts)
+}
+
+/// Goto's work for the read of `x` in a function body of `s0.R`, which binds
+/// `x` at its top level, in [`gate_workspace()`]: cold, warm, after an edit
+/// that only moves the read's offset, after an edit to another script, after
+/// `s1.R` starts sourcing `s0.R`, after an edit that only moves that call's
+/// offset, and after `s1.R` stops sourcing `s0.R`.
+#[test]
+fn test_lazy_read_bound_by_its_own_top_level_across_workspace_edits() {
+    let mut db = TestDb::new();
+    let files = gate_workspace(&mut db);
+    let reader = files[0];
+    let edit = |db: &mut TestDb, file: File, text: &str| {
+        file.set_source_text_override(db)
+            .to(Some(String::from(text)));
+        gate_cost(db, reader, "x\n")
+    };
+    let cold = gate_cost(&db, reader, "x\n");
+    let warm = gate_cost(&db, reader, "x\n");
+    let offset_edit = edit(&mut db, reader, &format!("\n{GATE_SCRIPT}"));
+    let unrelated_edit = edit(&mut db, files[5], &format!("{GATE_SCRIPT}z <- 1\n"));
+    let caller_added = edit(&mut db, files[1], "source(\"s0.R\")\n");
+    let caller_offset_edit = edit(&mut db, files[1], "\nsource(\"s0.R\")\n");
+    let caller_removed = edit(&mut db, files[1], GATE_SCRIPT);
+
+    let work = LookupCounts {
+        step_evaluations: 2,
+        ..LookupCounts::default()
+    };
+    let reindexed = GateCost {
+        work,
+        semantic_index: 1,
+        ..GateCost::default()
+    };
+    let unchanged = GateCost {
+        work,
+        ..GateCost::default()
+    };
+    assert_eq!(
+        [
+            cold,
+            warm,
+            offset_edit,
+            unrelated_edit,
+            caller_added,
+            caller_offset_edit,
+            caller_removed
+        ],
+        [
+            GateCost {
+                work: LookupCounts {
+                    load_contexts: 1,
+                    ..work
+                },
+                ..reindexed
+            },
+            unchanged,
+            reindexed,
+            unchanged,
+            unchanged,
+            unchanged,
+            unchanged,
+        ]
+    );
+}
+
+/// The control for the bound read above: the read of `y`, which `s0.R`
+/// doesn't bind, walks the sourcing contexts, so a cold read indexes every
+/// script to build the reverse map of `source()` targets.
+#[test]
+fn test_unbound_lazy_read_in_an_unsourced_workspace() {
+    let mut db = TestDb::new();
+    let files = gate_workspace(&mut db);
+    let work = LookupCounts {
+        step_evaluations: 1,
+        alternative_builds: 1,
+        alternative_chains: 1,
+        tail_expansions: 1,
+        ..LookupCounts::default()
+    };
+    assert_eq!(
+        [
+            gate_cost(&db, files[0], "y\n"),
+            gate_cost(&db, files[0], "y\n")
+        ],
+        [
+            GateCost {
+                work: LookupCounts {
+                    load_contexts: 2,
+                    ..work
+                },
+                semantic_index: 10,
+                sourcing_files_by_target: 1,
+                ..GateCost::default()
+            },
+            GateCost {
+                work,
+                ..GateCost::default()
+            },
+        ]
+    );
+}
+
+/// A package file can't be sourced, so its bound lazy read reads no reverse
+/// map, though the workspace holds scripts.
+#[test]
+fn test_package_file_lazy_read_reads_no_reverse_map() {
+    let mut db = TestDb::new();
+    gate_workspace(&mut db);
+    let package = gate_package(&mut db);
+    let work = LookupCounts {
+        step_evaluations: 2,
+        ..LookupCounts::default()
+    };
+    assert_eq!(
+        [
+            gate_cost(&db, package, "x\n"),
+            gate_cost(&db, package, "x\n")
+        ],
+        [
+            GateCost {
+                work: LookupCounts {
+                    load_contexts: 1,
+                    ..work
+                },
+                semantic_index: 1,
+                ..GateCost::default()
+            },
+            GateCost {
+                work,
+                ..GateCost::default()
+            },
+        ]
+    );
+}
+
+/// A workspace package `mypkg` whose one file is [`GATE_SCRIPT`], added beside
+/// the workspace's scripts. Returns the package file.
+fn gate_package(db: &mut TestDb) -> File {
+    let scripts_root = db.workspace_roots().roots(db)[0];
+    let files = workspace_package(db, &[("a.R", GATE_SCRIPT)]);
+    let package_root = db.workspace_roots().roots(db)[0];
+    db.workspace_roots()
+        .set_roots(db)
+        .to(vec![scripts_root, package_root]);
+    files[0]
+}
+
+/// The work of one goto query and the executions of the semantic index and
+/// of both reverse maps of `source()` targets.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct GateCost {
+    work: LookupCounts,
+    semantic_index: usize,
+    sourcing_files_by_target: usize,
+    top_level_sourcing_files_by_target: usize,
+}
+
+/// The cost of goto at the last occurrence of `needle` in `file`.
+fn gate_cost(db: &TestDb, file: File, needle: &str) -> GateCost {
+    let executions = |db: &TestDb| {
+        (
+            db.executions_of("File::semantic_index"),
+            db.executions_of("sourcing_files_by_target"),
+            db.executions_of("top_level_sourcing_files_by_target"),
+        )
+    };
+    let before = executions(db);
+    reset_lookup_counts();
+    let offset = *offsets(db, file, needle).last().unwrap();
+    file.resolve_at(db, offset);
+    let work = lookup_counts();
+    let after = executions(db);
+    GateCost {
+        work,
+        semantic_index: after.0 - before.0,
+        sourcing_files_by_target: after.1 - before.1,
+        top_level_sourcing_files_by_target: after.2 - before.2,
+    }
+}
