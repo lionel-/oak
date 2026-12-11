@@ -57,8 +57,13 @@ fn test_types_agree_with_a_fresh_database() {
     let queries = FixpointQueries::load();
     let mut probe = TypeProbe::new(&queries);
 
-    for (_, scenario) in probe::named_scenarios() {
+    let mut fixtures = Vec::new();
+    for (name, scenario) in probe::named_scenarios() {
+        let before = probe.coverage();
         check(&runner, &mut probe, &scenario);
+        if FIXPOINT_FIXTURES.contains(&name) {
+            fixtures.push((name, probe.coverage().since(&before)));
+        }
     }
     let mut seed_gaps = Vec::new();
     for seed in SEEDS {
@@ -83,6 +88,17 @@ fn test_types_agree_with_a_fresh_database() {
 
     let summary = probe.summary();
     eprintln!("{}", summary.render());
+    for (name, coverage) in &fixtures {
+        eprintln!("{name}: {coverage:?}");
+    }
+    assert_eq!(
+        fixtures.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        FIXPOINT_FIXTURES
+    );
+    for (name, coverage) in fixtures {
+        let covered = coverage.during > 0 && coverage.after > 0 && !coverage.finalized.is_empty();
+        assert_eq!((name, covered), (name, true));
+    }
     assert_eq!(queries.gaps(&summary.historical.finalized), Gaps::default());
     for (seed, gaps) in seed_gaps {
         assert_eq!((seed, gaps), (seed, Gaps::default()));
@@ -90,10 +106,24 @@ fn test_types_agree_with_a_fresh_database() {
     assert!(summary.agreed_during_cycle > 0);
     assert!(summary.agreed_after_cycle > 0);
     assert!(summary.agreed_without_cycle > 0);
+    assert_eq!(summary.agreed_by_fresh_offset[0], 0);
+    assert!(summary.agreed_by_fresh_offset[1] > 0);
+    assert!(summary.agreed_by_fresh_offset[2] > 0);
     // An `oak_db` recovery on the fresh side alone means the edited database
     // missed a cycle that a fresh one sees, which signals a stale dependency.
     assert_eq!(summary.skipped_fresh, 0);
 }
+
+/// The named corpus cases of `oak_db`'s `corpus/fixpoints.rs`, in corpus
+/// order. Each must compare at least one checkpoint during its fixpoint cycle
+/// and one after an edit breaks it, and converge a cycle on the historical
+/// side, so a fixture that stops reaching its cycle fails even when the other
+/// scenarios keep the campaign's totals up.
+const FIXPOINT_FIXTURES: [&str; 3] = [
+    "source_call_value_reaches_itself",
+    "loop_definition_reaches_itself",
+    "shiny_sibling_reads_reach_each_other",
+];
 
 /// Panics with the scenario on a divergence or a panic.
 fn check(runner: &Runner, probe: &mut TypeProbe, scenario: &Scenario) {
@@ -295,6 +325,9 @@ struct Summary {
     /// longer has the earlier cycle there.
     agreed_after_cycle: usize,
     agreed_without_cycle: usize,
+    /// Compared checkpoints by [`TypeProbe::fresh_offset()`], which is never
+    /// 0.
+    agreed_by_fresh_offset: [usize; GROUPS],
     skipped_historical: usize,
     skipped_fresh: usize,
     historical: Fixpoints,
@@ -306,12 +339,14 @@ impl Summary {
         let compared =
             self.agreed_during_cycle + self.agreed_after_cycle + self.agreed_without_cycle;
         let mut out = format!(
-            "scenarios: {}, checkpoints: {}, compared: {compared} (during a fixpoint cycle {}, after one {}, without {}), skipped: historical fallback {}, fresh recovery {}\n",
+            "scenarios: {}, checkpoints: {}, compared: {compared} (during a fixpoint cycle {}, after one {}, without {}; fresh order one group later {}, two groups later {}), skipped: historical fallback {}, fresh recovery {}\n",
             self.scenarios,
             self.checkpoints,
             self.agreed_during_cycle,
             self.agreed_after_cycle,
             self.agreed_without_cycle,
+            self.agreed_by_fresh_offset[1],
+            self.agreed_by_fresh_offset[2],
             self.skipped_historical,
             self.skipped_fresh,
         );
@@ -322,6 +357,26 @@ impl Summary {
             ));
         }
         out
+    }
+}
+
+/// The comparisons and historical fixpoint cycles of the campaign so far.
+#[derive(Debug)]
+struct Coverage {
+    during: usize,
+    after: usize,
+    /// Historical fixpoint cycles by head.
+    finalized: BTreeMap<String, usize>,
+}
+
+impl Coverage {
+    /// The coverage gained since `before`.
+    fn since(&self, before: &Coverage) -> Coverage {
+        Coverage {
+            during: self.during - before.during,
+            after: self.after - before.after,
+            finalized: difference(&self.finalized, &before.finalized),
+        }
     }
 }
 
@@ -373,6 +428,17 @@ impl TypeProbe {
         &self.summary
     }
 
+    /// Call between scenarios only: the historical flush restarts the count
+    /// that [`Probe::concluded()`] compares against within a scenario.
+    fn coverage(&mut self) -> Coverage {
+        let summary = self.summary();
+        Coverage {
+            during: summary.agreed_during_cycle,
+            after: summary.agreed_after_cycle,
+            finalized: summary.historical.finalized.clone(),
+        }
+    }
+
     /// Adds the cycles counted since `side`'s last flush to the summary, and
     /// starts counting afresh. Returns the cycles converged since that flush.
     fn flush(&mut self, side: Side) -> usize {
@@ -394,8 +460,25 @@ impl TypeProbe {
     /// well as with their checkpoints: consecutive scenarios with the same
     /// initial workspace, as a seed corpus drafts them, enter it from every
     /// group at their cold entry.
-    fn first_group(&self) -> usize {
-        (self.summary.scenarios + self.scenario_checkpoints) % GROUPS
+    ///
+    /// The fresh database starts [`TypeProbe::fresh_offset()`] groups later,
+    /// so every comparison pits two entry orders against each other. A
+    /// converged fixpoint must not depend on which query headed its cycle,
+    /// and comparing in one order would leave that to the historical side's
+    /// memoized answers, which may have converged from another entry at an
+    /// earlier checkpoint.
+    fn first_group(&self, side: Side) -> usize {
+        let offset = match side {
+            Side::Historical => 0,
+            Side::Fresh => self.fresh_offset(),
+        };
+        (self.summary.scenarios + self.scenario_checkpoints + offset) % GROUPS
+    }
+
+    /// 1 or 2, alternating with the scenarios, so both other entry orders are
+    /// compared against the historical one.
+    fn fresh_offset(&self) -> usize {
+        1 + self.summary.scenarios % 2
     }
 }
 
@@ -425,13 +508,14 @@ impl Probe for TypeProbe {
         }))
     }
 
-    fn probe(&mut self, _side: Side, db: &dyn Db, world: &WorldView<'_>) -> Vec<String> {
+    fn probe(&mut self, side: Side, db: &dyn Db, world: &WorldView<'_>) -> Vec<String> {
         let files = world.files();
         let names = world.names();
 
+        let first_group = self.first_group(side);
         let mut groups: [Vec<String>; GROUPS] = Default::default();
         for offset in 0..GROUPS {
-            let group = (self.first_group() + offset) % GROUPS;
+            let group = (first_group + offset) % GROUPS;
             groups[group] = match group {
                 0 => types(db, &files),
                 1 => end_of_file_places(db, &files, &names),
@@ -459,6 +543,7 @@ impl Probe for TypeProbe {
 
         match verdict {
             Verdict::Agreed => {
+                self.summary.agreed_by_fresh_offset[self.fresh_offset()] += 1;
                 let bucket = if during {
                     &mut self.summary.agreed_during_cycle
                 } else if after {
