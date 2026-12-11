@@ -1,17 +1,29 @@
 //! Compares each scheduled observed result with a freshly materialized database.
 //!
-//! Compare only the prefix before either execution recovers. Salsa memoizes a cycle fallback, so later checkpoints can reuse it without another recovery handler firing. The first recovery therefore disables comparison for the rest of the scenario, while panic and hang checks continue.
+//! Skip a checkpoint while the historical database may still hold a cycle fallback, or when the reference recovers. Salsa memoizes a cycle fallback, so later checkpoints can reuse it without another recovery handler firing. [`Fallbacks`] tracks which historical keys may hold one until each executes again, and comparisons resume in a revision that reads none of them. Panic and hang checks continue throughout.
+//!
+//! The reference database is materialized afresh for every checkpoint, so it never reuses a fallback from an earlier one. Its recovery only means that this checkpoint's workspace has a cycle in the queried closure, and skips only this checkpoint.
 //!
 //! Attribute reference recovery from log boundaries captured immediately around its execution. Any other recovery-log growth belongs to the historical database.
 
 mod tests;
 
+use std::collections::HashMap;
+use std::mem;
 use std::ops::Range;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
+
+use salsa::plumbing::current_revision;
+use salsa::EventKind;
+use salsa::Revision;
 
 use crate::fuzz::oracle::observe::observe;
 use crate::fuzz::oracle::observe::Observation;
 use crate::fuzz::run::Answer;
 use crate::fuzz::run::Checkpoint;
+use crate::fuzz::run::EventCallback;
 use crate::fuzz::run::Observe;
 use crate::fuzz::run::Observed;
 use crate::fuzz::run::World;
@@ -35,6 +47,8 @@ pub(crate) struct Counts {
     pub(crate) resolved_uses_of: Variant,
     /// Comparisons after an edit, where incremental evaluation can differ from a fresh database.
     pub(crate) compared_after_edit: usize,
+    /// Comparisons after an earlier historical recovery, in a revision that reads no remaining fallback.
+    pub(crate) resumed: usize,
     pub(crate) skipped_historical: usize,
     pub(crate) skipped_reference: usize,
 }
@@ -75,6 +89,7 @@ impl Counts {
             variable_at,
             resolved_uses_of,
             compared_after_edit: _,
+            resumed: _,
             skipped_historical: _,
             skipped_reference: _,
         } = self;
@@ -100,6 +115,7 @@ impl Counts {
         self.variable_at.add(&other.variable_at);
         self.resolved_uses_of.add(&other.resolved_uses_of);
         self.compared_after_edit += other.compared_after_edit;
+        self.resumed += other.resumed;
         self.skipped_historical += other.skipped_historical;
         self.skipped_reference += other.skipped_reference;
     }
@@ -244,8 +260,13 @@ pub(crate) struct Compare<'scenario, R: Reference> {
     reference: R,
     /// Log entries already attributed to one side or the other.
     accounted: usize,
+    /// Each `WillExecute` and `DidValidateMemoizedValue` event of the
+    /// historical database, appended by [`Compare::event_callback()`] and
+    /// drained into `fallbacks`.
+    touches: Arc<Mutex<Vec<Touch>>>,
+    fallbacks: Fallbacks,
+    /// Whether any historical recovery fired, even if its keys executed again since.
     historical_recovered: bool,
-    reference_recovered: bool,
     edited: bool,
     checkpoint: Checkpoint,
     counts: Counts,
@@ -258,8 +279,9 @@ impl<'scenario, R: Reference> Compare<'scenario, R> {
             scenario,
             reference,
             accounted: 0,
+            touches: Arc::default(),
+            fallbacks: Fallbacks::default(),
             historical_recovered: false,
-            reference_recovered: false,
             edited: false,
             checkpoint: Checkpoint::ColdEntry,
             counts: Counts::default(),
@@ -280,13 +302,115 @@ impl<'scenario, R: Reference> Compare<'scenario, R> {
         self.historical_recovered
     }
 
-    /// Attributes recovery-log growth since the last boundary to the historical execution.
+    /// Attributes recovery-log growth since the last boundary to the historical
+    /// execution, and records the historical memo touches since the last call.
     fn account_historical(&mut self) {
+        let touches = mem::take(&mut *self.touches.lock().unwrap_or_else(PoisonError::into_inner));
+        for touch in touches {
+            self.fallbacks.touched(touch);
+        }
+
         let fired = recovery::fired().len();
         if fired > self.accounted {
             self.historical_recovered = true;
+            for site in recovery::sites(self.accounted..fired) {
+                self.fallbacks.recovered(site);
+            }
             self.accounted = fired;
         }
+    }
+}
+
+/// Historical keys whose memo may hold a cycle fallback, and whether the
+/// current revision reads one.
+///
+/// A handler's fallback becomes its key's memo, and Salsa reuses that memo in
+/// later revisions whenever the key's inputs are unchanged, without firing
+/// the handler again. The fallback leaves the database only when the key
+/// executes again. So every key whose handler fired is kept with the latest
+/// revision it fired in, and its fallback counts as gone once Salsa reports
+/// `WillExecute` for it in a strictly later revision.
+///
+/// The later revision is what makes an execution a fresh one. While a cycle
+/// head iterates, Salsa re-executes the participants in the same revision,
+/// and each ends with the fallback again. An execution in a later revision
+/// that runs into a cycle fires the handler during that execution, so the key
+/// is recorded again in that revision and stays.
+///
+/// A fallback that is still memoized only matters to a checkpoint that reads
+/// it. In the revision it fired in, any read may reuse it without an event,
+/// so every checkpoint of that revision skips. In a later revision, Salsa must
+/// verify the memo before any read returns it, and every path that verifies a
+/// memo reports `DidValidateMemoizedValue`. This holds for readers too: a
+/// memo without a handler that read the fallback earlier records the key as a
+/// dependency, so verifying or re-executing that reader verifies the key in
+/// this revision as well. A checkpoint therefore skips only while some kept
+/// key was validated in the current revision without having executed since
+/// it fired.
+///
+/// Verification can skip a dependency only when Salsa verifies the reader
+/// shallowly, which needs no input of the reader's durability to have changed
+/// since its last verification. Every input of this database has the default
+/// low durability and every revision changes one, so shallow verification
+/// never succeeds across revisions here. `test_no_input_sets_a_durability`
+/// fails if code in this crate sets a durability.
+///
+/// A firing without a key, see [`recovery::Site`], never clears: every later
+/// checkpoint of the scenario counts as `skipped_historical`, without a
+/// failure. That happens for a key with interned arguments that Salsa holds
+/// for verification, which has no stack frame to name it. Other keys are
+/// parsed from Salsa's backtrace text, or rebuilt from their file for a
+/// verified key, so a change to that text would quietly stop most
+/// comparisons after recovery.
+/// `test_recovery_site_parses_the_salsa_backtrace_of_a_source_cycle` fails
+/// in that case, and `test_every_seed_corpus_firing_names_its_key` fails if
+/// the seed corpora reach a keyless firing.
+#[derive(Default)]
+struct Fallbacks {
+    recovered: HashMap<Option<String>, Revision>,
+    executed: HashMap<String, Revision>,
+    validated: HashMap<String, Revision>,
+}
+
+/// A historical memo that Salsa executed or validated, named like
+/// [`recovery::Site`] names its key.
+struct Touch {
+    key: String,
+    revision: Revision,
+    executed: bool,
+}
+
+impl Fallbacks {
+    fn recovered(&mut self, site: recovery::Site) {
+        let latest = self.recovered.entry(site.key).or_insert(site.revision);
+        *latest = (*latest).max(site.revision);
+    }
+
+    fn touched(&mut self, touch: Touch) {
+        let touches = if touch.executed {
+            &mut self.executed
+        } else {
+            &mut self.validated
+        };
+        let latest = touches.entry(touch.key).or_insert(touch.revision);
+        *latest = (*latest).max(touch.revision);
+    }
+
+    /// Whether a checkpoint in revision `now` may have read a fallback.
+    fn read_in(&self, now: Revision) -> bool {
+        self.recovered.iter().any(|(key, &recovered)| {
+            let Some(key) = key else {
+                return true;
+            };
+            if self
+                .executed
+                .get(key)
+                .is_some_and(|&executed| executed > recovered)
+            {
+                return false;
+            }
+            now == recovered || self.validated.get(key) == Some(&now)
+        })
     }
 }
 
@@ -294,6 +418,30 @@ impl<R: Reference> Observe for Compare<'_, R> {
     /// Attribute recovery after the last observed checkpoint, which no later `answered()` call can observe.
     fn finished(&mut self) {
         self.account_historical();
+    }
+
+    fn event_callback(&mut self) -> Option<EventCallback> {
+        let touches = Arc::clone(&self.touches);
+        Some(Box::new(move |event| {
+            let (database_key, executed) = match event.kind {
+                EventKind::WillExecute { database_key } => (database_key, true),
+                EventKind::DidValidateMemoizedValue { database_key } => (database_key, false),
+                _ => return,
+            };
+            // Salsa attaches the database while it runs a query, which
+            // `Debug` needs to name the key like `recovery::Site` does.
+            let Some(touch) = salsa::with_attached_database(|db| Touch {
+                key: format!("{database_key:?}"),
+                revision: current_revision(db),
+                executed,
+            }) else {
+                panic!("harness bug: Salsa reported a memo touch without an attached database");
+            };
+            touches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(touch);
+        }))
     }
 
     fn entering(&mut self, checkpoint: Checkpoint) {
@@ -329,19 +477,14 @@ impl<R: Reference> Observe for Compare<'_, R> {
         let historical = observe(db, answer);
 
         self.account_historical();
-        if self.historical_recovered {
+        if self.fallbacks.read_in(current_revision(db)) {
             self.counts.skipped_historical += 1;
-            return Observed::proceed(None);
-        }
-        if self.reference_recovered {
-            self.counts.skipped_reference += 1;
             return Observed::proceed(None);
         }
 
         let (reference, interval) = self.reference.observe(spec, query);
         if let Some(interval) = interval {
-            self.reference_recovered = true;
-            self.accounted = interval.end;
+            self.accounted = self.accounted.max(interval.end);
             self.counts.skipped_reference += 1;
             return Observed::proceed(Some(interval));
         }
@@ -351,6 +494,9 @@ impl<R: Reference> Observe for Compare<'_, R> {
         }
         if self.edited {
             self.counts.compared_after_edit += 1;
+        }
+        if self.historical_recovered {
+            self.counts.resumed += 1;
         }
 
         if historical == reference {

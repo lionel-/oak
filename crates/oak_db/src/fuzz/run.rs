@@ -60,7 +60,18 @@ pub(crate) trait Observe {
 
     /// Announces completion after exhausting operations or stopping at a finding. Recovery after the last observed query reaches the observer only here.
     fn finished(&mut self) {}
+
+    /// Receives every Salsa event of the historical database, which is
+    /// created with this callback before the cold entry runs.
+    #[cfg(test)]
+    fn event_callback(&mut self) -> Option<EventCallback> {
+        None
+    }
 }
+
+/// See [`Observe::event_callback()`].
+#[cfg(test)]
+pub(crate) type EventCallback = Box<dyn Fn(salsa::Event) + Send + Sync>;
 
 /// Scenario position used in artifacts and mismatch reports.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -193,7 +204,7 @@ fn run(scenario: &Scenario, artifact: &Artifact, trace: bool, observer: &mut dyn
 
 /// Returns before [`Observe::finished()`] so completion handling runs for every exit.
 fn execute(scenario: &Scenario, report: &Report<'_>, observer: &mut dyn Observe) {
-    let mut world = World::materialize(&scenario.initial);
+    let mut world = historical_world(scenario, observer);
     report.entering(
         &Checkpoint::ColdEntry.render(),
         &scenario.cold_entry.render(),
@@ -216,6 +227,19 @@ fn execute(scenario: &Scenario, report: &Report<'_>, observer: &mut dyn Observe)
             return;
         }
     }
+}
+
+#[cfg(test)]
+fn historical_world(scenario: &Scenario, observer: &mut dyn Observe) -> World {
+    match observer.event_callback() {
+        Some(callback) => World::materialize_with_events(&scenario.initial, callback),
+        None => World::materialize(&scenario.initial),
+    }
+}
+
+#[cfg(not(test))]
+fn historical_world(scenario: &Scenario, _observer: &mut dyn Observe) -> World {
+    World::materialize(&scenario.initial)
 }
 
 fn traced() -> bool {

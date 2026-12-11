@@ -70,11 +70,12 @@ pub(crate) fn render_counts(counts: &Counts) -> String {
         .map(|(name, variant)| format!("{name} {}/{}", variant.compared, variant.reached))
         .collect();
     format!(
-        "reached {} ({}), compared {} (after edit {}), skipped {} historical + {} reference",
+        "reached {} ({}), compared {} (after edit {}, resumed {}), skipped {} historical + {} reference",
         counts.reached_total(),
         variants.join(", "),
         counts.compared_total(),
         counts.compared_after_edit,
+        counts.resumed,
         counts.skipped_historical,
         counts.skipped_reference,
     )

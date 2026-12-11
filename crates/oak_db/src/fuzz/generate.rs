@@ -212,8 +212,8 @@ pub(super) const MOTIFS_PER_SEED: usize = ACYCLIC_MOTIFS.len() + 1;
 
 /// Every acyclic motif plus one cyclic motif at [`CYCLIC_POSITION`], rotated
 /// by seed. One cyclic scenario group per seed keeps cycle recovery covered
-/// while leaving most checkpoints comparable, since a recovery stops the
-/// oracle from comparing later checkpoints of its scenario.
+/// while leaving most checkpoints comparable, since the oracle skips every
+/// checkpoint that may read a cycle fallback.
 fn motifs(seed: u64) -> [Motif; MOTIFS_PER_SEED] {
     let cyclic = CYCLIC_MOTIFS[(seed % CYCLIC_MOTIFS.len() as u64) as usize];
     let mut motifs = [cyclic; MOTIFS_PER_SEED];

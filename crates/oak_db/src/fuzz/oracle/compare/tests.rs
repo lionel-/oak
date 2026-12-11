@@ -1,6 +1,8 @@
 //! Tests comparison boundaries around recovery.
 
+use std::fs;
 use std::ops::Range;
+use std::path::Path;
 
 use biome_rowan::TextRange;
 use oak_semantic::fuzz::Program;
@@ -22,6 +24,7 @@ use crate::fuzz::oracle::observe::ObservedVariable;
 use crate::fuzz::oracle::observe::Resolved;
 use crate::fuzz::scenario::Edit;
 use crate::fuzz::scenario::Site;
+use crate::fuzz::seed_corpus;
 use crate::fuzz::spec::FileId;
 use crate::fuzz::spec::FileSpec;
 use crate::fuzz::spec::Owner;
@@ -112,7 +115,8 @@ fn run<R: Reference>(scenario: &Scenario, reference: R) -> Compare<'_, R> {
     observer
 }
 
-/// Simulates recovery on its first execution without depending on Salsa cache state.
+/// Simulates recovery on its first execution without depending on Salsa cache
+/// state, then answers like [`Fresh`].
 #[derive(Default)]
 struct RecoveringReference {
     executions: usize,
@@ -121,11 +125,14 @@ struct RecoveringReference {
 impl Reference for RecoveringReference {
     fn observe(
         &mut self,
-        _spec: &WorkspaceSpec,
-        _query: &Query,
+        spec: &WorkspaceSpec,
+        query: &Query,
     ) -> (Observation, Option<Range<usize>>) {
         self.executions += 1;
-        (Observation::Definitions(vec![]), Some(0..1))
+        if self.executions > 1 {
+            return Fresh.observe(spec, query);
+        }
+        (Observation::Definitions(vec![]), Some(0..0))
     }
 }
 
@@ -220,18 +227,228 @@ fn test_recovery_during_the_query_skips_its_own_comparison() {
     assert_eq!(observer.counts().skipped_historical, 1);
 }
 
-/// Reference recovery disables later comparisons without running another reference.
+/// Every checkpoint materializes a new reference database, which cannot reuse
+/// an earlier checkpoint's fallback, so reference recovery skips only its own
+/// checkpoint.
 #[test]
-fn test_reference_recovery_skips_every_later_comparison() {
+fn test_reference_recovery_skips_only_its_own_checkpoint() {
     let ops = vec![Op::Query(lazy_lookup(1, "val_0"))];
     let scenario = Scenario::cold(acyclic_pair(), lazy_lookup(1, "val_0"), ops);
 
     let observer = run(&scenario, RecoveringReference::default());
 
     assert_eq!(observer.counts().lazy_lookup.reached, 2);
+    assert_eq!(observer.counts().compared_total(), 1);
+    assert_eq!(observer.counts().skipped_reference, 1);
+    assert_eq!(observer.counts().resumed, 0);
+    assert_eq!(observer.reference.executions, 2);
+    assert!(observer.finding().is_none());
+}
+
+/// Once an edit breaks the cycle, the query executes the recovered keys it
+/// reads again. The other recovered keys, such as the exports of `a.R`, keep
+/// their fallback but go unread in that revision, so comparisons resume.
+#[test]
+fn test_comparisons_resume_once_a_broken_cycle_executes_again() {
+    let ops = vec![
+        Op::Query(lazy_lookup(0, "val_1")),
+        edit(1, vec![binding("val_1"), reader(&["val_0"])]),
+        Op::Query(lazy_lookup(0, "val_1")),
+    ];
+    let scenario = Scenario::cold(mutual_pair(), lazy_lookup(0, "val_1"), ops);
+
+    let observer = run(&scenario, Fresh);
+
+    assert!(observer.historical_recovered());
+    assert_eq!(observer.counts().lazy_lookup.reached, 3);
+    assert_eq!(observer.counts().skipped_historical, 2);
+    assert_eq!(observer.counts().compared_total(), 1);
+    assert_eq!(observer.counts().resumed, 1);
+    assert!(observer.finding().is_none());
+}
+
+/// Editing a file outside the cycle leaves the fallbacks memoized: Salsa
+/// validates and reuses them in the new revision without firing a handler, so
+/// comparisons stay skipped.
+#[test]
+fn test_a_memoized_fallback_keeps_comparisons_skipped() {
+    let mut workspace = mutual_pair();
+    workspace
+        .files
+        .push(script("c.R", vec![binding("val_2"), reader(&["val_2"])]));
+    let ops = vec![
+        edit(2, vec![
+            binding("val_2"),
+            binding("val_3"),
+            reader(&["val_2"]),
+        ]),
+        Op::Query(lazy_lookup(0, "val_1")),
+        Op::Query(lazy_lookup(2, "val_2")),
+    ];
+    let scenario = Scenario::cold(workspace, lazy_lookup(0, "val_1"), ops);
+
+    let observer = run(&scenario, Fresh);
+
+    assert_eq!(observer.counts().lazy_lookup.reached, 3);
+    assert_eq!(observer.counts().skipped_historical, 3);
     assert_eq!(observer.counts().compared_total(), 0);
-    assert_eq!(observer.counts().skipped_reference, 2);
-    assert_eq!(observer.reference.executions, 1);
+}
+
+/// An edit that keeps the cycle makes its keys execute in a later revision,
+/// but those executions recover again in that revision, so the keys stay.
+#[test]
+fn test_executing_into_the_cycle_again_keeps_comparisons_skipped() {
+    let ops = vec![
+        edit(1, vec![
+            source("a.R"),
+            binding("val_1"),
+            binding("val_2"),
+            reader(&["val_0"]),
+        ]),
+        Op::Query(lazy_lookup(0, "val_1")),
+    ];
+    let scenario = Scenario::cold(mutual_pair(), lazy_lookup(0, "val_1"), ops);
+
+    let observer = run(&scenario, Fresh);
+
+    assert_eq!(observer.counts().lazy_lookup.reached, 2);
+    assert_eq!(observer.counts().skipped_historical, 2);
+    assert_eq!(observer.counts().compared_total(), 0);
+}
+
+/// Every firing in the generated seed corpora names its Salsa key, so
+/// `Fallbacks` can clear it. A firing without one would keep comparisons
+/// skipped for the rest of its scenario.
+#[test]
+fn test_every_seed_corpus_firing_names_its_key() {
+    let runner = Runner::open();
+    for seed in 0..6 {
+        for scenario in seed_corpus(seed) {
+            assert_eq!(runner.check(&scenario), Ok(()));
+            let fired = recovery::fired().len();
+            let unnamed: Vec<recovery::Site> = recovery::sites(0..fired)
+                .into_iter()
+                .filter(|site| site.key.is_none())
+                .collect();
+            assert!(
+                unnamed.is_empty(),
+                "`recovery::site()` found no key for these firings, which keeps the rest of the scenario's comparisons skipped: {unnamed:?}"
+            );
+        }
+    }
+}
+
+/// `recovery::site()` parses each firing's key out of `salsa::Backtrace`'s
+/// text. A Salsa upgrade that changes that text makes every key `None`, which
+/// `Fallbacks` never clears, so comparisons would stay skipped without any
+/// failure. This test is the alarm for that.
+#[test]
+fn test_recovery_site_parses_the_salsa_backtrace_of_a_source_cycle() {
+    let scenario = Scenario::cold(mutual_pair(), lazy_lookup(0, "val_1"), vec![]);
+
+    run(&scenario, Fresh);
+
+    let sites = recovery::sites(0..recovery::fired().len());
+    assert!(
+        sites.iter().any(|site| site.from_stack &&
+            site.key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("File::semantic_index_(Id("))),
+        "`recovery::site()` found no `File::semantic_index_` key in the Salsa backtrace of a source cycle. If the backtrace format changed, update the parser in `recovery::site()`: keyless firings keep fuzz comparisons skipped. Sites: {sites:?}"
+    );
+}
+
+/// Querying `export_values(a.R)` after the edit verifies its old memo, which
+/// executes the new cycle `a.R -> b.R -> a.R`. The cycle reaches
+/// `export_values(a.R)` while Salsa holds it for that verification, which
+/// pushes no frame on the active query stack, so its handler fires without
+/// its key in `salsa::Backtrace`.
+#[test]
+fn test_recovery_site_names_a_key_held_for_verification() {
+    let initial = workspace(vec![
+        script("a.R", vec![binding("val_0")]),
+        script("b.R", vec![source("a.R"), binding("val_1")]),
+    ]);
+    let ops = vec![
+        edit(0, vec![source("b.R"), binding("val_0")]),
+        Op::Query(Query::ExportValues(FileId(0))),
+    ];
+    let scenario = Scenario::cold(initial, Query::ExportValues(FileId(0)), ops);
+    let runner = Runner::open();
+
+    assert_eq!(runner.check(&scenario), Ok(()));
+
+    let sites = recovery::sites(0..recovery::fired().len());
+    let unnamed: Vec<&recovery::Site> = sites.iter().filter(|site| site.key.is_none()).collect();
+    assert_eq!(unnamed, Vec::<&recovery::Site>::new());
+    // The later cycle-head execution names the same key from the stack, so
+    // the rebuilt key matches the text Salsa events carry.
+    let rebuilt: Vec<&str> = sites
+        .iter()
+        .filter(|site| !site.from_stack)
+        .filter_map(|site| site.key.as_deref())
+        .collect();
+    assert_eq!(rebuilt.len(), 1);
+    assert!(rebuilt[0].starts_with("File::export_values_("));
+    assert!(sites
+        .iter()
+        .any(|site| site.from_stack && site.key.as_deref() == Some(rebuilt[0])));
+}
+
+/// The resume rule in the `Fallbacks` doc relies on every cross-revision read
+/// of a memo emitting `DidValidateMemoizedValue`. Salsa skips that event when
+/// it verifies a reader shallowly, which a non-LOW input durability allows, so
+/// no production code in this crate may set one.
+#[test]
+fn test_no_input_sets_a_durability() {
+    let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut offenders = Vec::new();
+    collect_durability_writes(&source_dir, &mut offenders);
+    assert!(
+        offenders.is_empty(),
+        "These lines set a Salsa durability. The fuzz oracle resumes comparisons after cycle recovery only because every cross-revision read of a memo emits `DidValidateMemoizedValue`, and shallow verification under a non-LOW durability skips that event, which would let a comparison read a memoized cycle fallback unnoticed. See the `Fallbacks` doc in `fuzz/oracle/compare.rs` before relaxing this test: {offenders:#?}"
+    );
+}
+
+/// Skips test files and `tests` directories, whose databases never run the
+/// fuzz oracle.
+fn collect_durability_writes(dir: &Path, offenders: &mut Vec<String>) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => panic!("Can't read {}: {err:?}", dir.display()),
+    };
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(err) => panic!("Can't read an entry of {}: {err:?}", dir.display()),
+        };
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if path.is_dir() {
+            if name != "tests" {
+                collect_durability_writes(&path, offenders);
+            }
+            continue;
+        }
+        if name == "tests.rs" || !name.ends_with(".rs") {
+            continue;
+        }
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => panic!("Can't read {}: {err:?}", path.display()),
+        };
+        for (index, line) in text.lines().enumerate() {
+            let code = line.trim_start();
+            if code.starts_with("//") {
+                continue;
+            }
+            let non_low = code.contains("Durability::") && !code.contains("Durability::LOW");
+            if non_low || code.contains("durability(") {
+                offenders.push(format!("{}:{}: {code}", path.display(), index + 1));
+            }
+        }
+    }
 }
 
 /// `finished()` must attribute recovery after the last resolution checkpoint.

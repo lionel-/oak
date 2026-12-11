@@ -55,6 +55,19 @@ impl OakDatabase {
         }
     }
 
+    /// Like [`OakDatabase::with_file_reader()`], passing every Salsa event to
+    /// `callback`, so the fuzz oracle can see which queries re-execute.
+    #[cfg(test)]
+    pub(crate) fn with_file_reader_and_event_callback(
+        reader: impl FileReader + 'static,
+        callback: impl Fn(salsa::Event) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            storage: salsa::Storage::new(Some(Box::new(callback))),
+            ..Self::with_file_reader(reader)
+        }
+    }
+
     /// Construct a database whose queries read from the supplied reader.
     pub(crate) fn with_file_reader(reader: impl FileReader + 'static) -> Self {
         Self {

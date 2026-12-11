@@ -12,6 +12,8 @@ use rustc_hash::FxHasher;
 use salsa::Setter;
 
 use super::Answer;
+#[cfg(test)]
+use super::EventCallback;
 use super::Observe;
 use super::Observed;
 use crate::classify_in_package;
@@ -65,6 +67,22 @@ pub(crate) struct World {
 impl World {
     /// Do not evaluate semantic queries here. `cold_entry` must be Salsa's first query.
     pub(crate) fn materialize(spec: &WorkspaceSpec) -> Self {
+        Self::materialize_into(spec, OakDatabase::with_file_reader)
+    }
+
+    /// Like [`World::materialize()`], passing every Salsa event of the
+    /// database to `callback`.
+    #[cfg(test)]
+    pub(crate) fn materialize_with_events(spec: &WorkspaceSpec, callback: EventCallback) -> Self {
+        Self::materialize_into(spec, |reader| {
+            OakDatabase::with_file_reader_and_event_callback(reader, callback)
+        })
+    }
+
+    fn materialize_into(
+        spec: &WorkspaceSpec,
+        database: impl FnOnce(MapFileReader) -> OakDatabase,
+    ) -> Self {
         // `DESCRIPTION` lacks NAMESPACE's override path, so serve it through
         // the reader to run `Package` metadata queries through the production parser.
         let description_texts: FxHashMap<Utf8PathBuf, String> = spec
@@ -83,7 +101,7 @@ impl World {
             })
             .collect();
         let descriptions = MapFileReader::new(description_texts);
-        let mut db = OakDatabase::with_file_reader(descriptions.clone());
+        let mut db = database(descriptions.clone());
 
         let installed: Vec<Package> = spec
             .installed
