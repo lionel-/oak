@@ -422,17 +422,16 @@ fn test_caught_exit_from_a_definition_keeps_the_previous_value() {
     );
 }
 
+/// A lazy body reads the binding at call time, after `main.R`, which shares
+/// `defs.R`'s top-level environment through its `source()` call, rebinds it.
 #[test]
-#[ignore = "a lazy body reads the binding at call time, after another file sharing the environment rebinds it"]
 fn test_lazy_read_after_a_rebinding_in_a_sourcing_file() {
     let mut db = OakDatabase::new();
-    let defs = upsert(&mut db, "defs.R", "x <- 1\nf <- function() x\n");
-    upsert(
-        &mut db,
-        "main.R",
-        "source(\"defs.R\")\nx <- \"after\"\nf()\n",
-    );
-    assert_ne!(type_at(&db, defs, "x\n"), shown("1"));
+    let files = workspace_scripts(&mut db, &[
+        ("defs.R", "x <- 1\nf <- function() x\n"),
+        ("main.R", "source(\"defs.R\")\nx <- \"after\"\nf()\n"),
+    ]);
+    assert_eq!(type_at(&db, files[0], "x\n"), shown("1 | \"after\""));
 }
 
 #[test]

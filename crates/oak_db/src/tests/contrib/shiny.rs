@@ -702,11 +702,11 @@ fn test_sourced_shiny_r_file_sees_sibling_and_sourcing_file() {
 
 /// `app.R` sources `R/a.R`, whose own top level binds `x` on every path
 /// behind the sibling `R/b.R`'s conditional `x`. The own path ends at that
-/// top level, so the walk leaves out `app.R`'s sourcing path, which past the
-/// lexical scope would hold only the same top level. The report has one
-/// path, in lookup order.
+/// top level. `app.R` sources `a.R` at its top level, so its path holds the
+/// lexical scope and `app.R`'s end-of-file `x`, the import from the call,
+/// which resolves to `a.R`'s own `x` and ends the path.
 #[test]
-fn test_definite_own_top_level_behind_a_possible_sibling_leaves_out_the_sourcing_path() {
+fn test_definite_own_top_level_behind_a_possible_sibling_reads_the_caller_end_of_file() {
     let mut db = TestDb::new();
     let (_, files) = script_workspace(&mut db, &[
         ("ws/app.R", "source(\"R/a.R\")\nshinyApp(ui, server)\n"),
@@ -716,7 +716,7 @@ fn test_definite_own_top_level_behind_a_possible_sibling_leaves_out_the_sourcing
         ),
         ("ws/R/b.R", "if (flag) x <- 3\n"),
     ]);
-    let (file, sibling) = (files[1], files[2]);
+    let (app, file, sibling) = (files[0], files[1], files[2]);
     let definition = |file: File, needle: &str| {
         let offset = TextSize::from(file.source_text(&db).find(needle).unwrap() as u32);
         let definitions = file.resolve_at(&db, offset);
@@ -746,12 +746,15 @@ fn test_definite_own_top_level_behind_a_possible_sibling_leaves_out_the_sourcing
             SupplierPath {
                 sourcing_file: None,
                 suppliers: vec![
-                    supplier(local_x, false),
+                    supplier(local_x.clone(), false),
                     supplier(sibling_x, false),
-                    supplier(top_x, true),
+                    supplier(top_x.clone(), true),
                 ],
             },
-            Vec::new(),
+            vec![SupplierPath {
+                sourcing_file: Some(app),
+                suppliers: vec![supplier(local_x, false), supplier(top_x, true)],
+            }],
         ),
         uncertain_eager_attach: false,
         packages: Vec::new(),
@@ -761,8 +764,9 @@ fn test_definite_own_top_level_behind_a_possible_sibling_leaves_out_the_sourcing
 
 /// `app.R` sources `R/a.R`, which the app also autoloads before `R/b.R`.
 /// Both bind `x` definitely. The end-of-file read of `a.R` gets `b.R`'s `x`
-/// on the loader path, and `a.R`'s own `x` on the sourcing path, which
-/// starts at `a.R`'s exports even though `b.R` hides them on the loader path.
+/// on the loader path, and `a.R`'s own `x` on the sourcing path, though
+/// `b.R` hides it on the loader path: the path starts with `app.R`'s
+/// end-of-file `x`, the import from the call, which forwards to `a.R`'s.
 #[test]
 fn test_end_of_file_sourcing_path_keeps_a_definite_own_binding_behind_a_sibling() {
     let mut db = TestDb::new();

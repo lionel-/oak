@@ -42,19 +42,25 @@ pub struct SupplierReport<'db> {
     /// Every path starts with the use's non-file scopes. The own context
     /// then walks the loader environments, in their lookup order with this
     /// file's own top level at its load position, then its fallback layers.
-    /// Each sourcing context walks this file's own top level, then its
-    /// layers. The loader environments' other files aren't steps of a
-    /// sourcing context, though the same file can be one of its layers in
-    /// another role, as a file the sourcing file sources.
+    /// When this file's own top level may leave the name unbound, each
+    /// sourcing context walks that top level, then its layers. The loader
+    /// environments' other files aren't steps of a sourcing context, though
+    /// the same file can be one of its layers in another role, as a file the
+    /// sourcing file sources.
     ///
-    /// Only the own context is present when a non-file scope binds the name
-    /// on every path, or when the own context reaches this file's own top
-    /// level and it binds the name on every path: a sourcing context would
-    /// hold only steps the own context ends with. When a loader sibling ended
-    /// the own context before that top level and the top level binds the
-    /// name on every path, each sourcing file gives one path holding the
-    /// non-file scopes and that top level. When the top level may leave the
-    /// name unbound, each sourcing context continues into its layers.
+    /// When that top level binds the name on every path and the use is
+    /// lazy, each file that sources this one at its top level gives one path:
+    /// the non-file scopes, that file's end-of-file binding, then this file's
+    /// own top level unless that binding binds the name on every path. The
+    /// caller's binding comes first because the two top levels are one
+    /// environment and the binding is its later state. Apart from those
+    /// paths, only the own context is present when a non-file scope binds
+    /// the name on every path, or when the own context reaches this file's
+    /// own top level and it binds the name on every path: a sourcing context
+    /// would hold only steps the own context ends with. When a loader sibling
+    /// ended the own context before that top level and the top level binds
+    /// the name on every path, each other sourcing file gives one path
+    /// holding the non-file scopes and that top level.
     pub paths: SupplierPaths<'db>,
     /// A local eager attach could change this lookup. This includes missing
     /// package metadata; it is not proof of a competing supplier.
@@ -356,12 +362,19 @@ impl<'db> File {
     /// ([`StopRule::Definitions`]). This file's own exports are not a layer:
     /// they end lookup when the name is bound on every path, even with no
     /// definitions, as in a `source()` cycle, whose `exports()` fallback is
-    /// empty. Files that source this one supply
-    /// alternative contexts, each starting at this file's own exports even
-    /// when a loader sibling hides them in step 1. Their results are unioned:
-    /// two files sourcing the same target do not mask each other, and
-    /// contexts converging on one binding (a shared sourced file, a
-    /// search-path package) dedupe.
+    /// empty. Files that source this one supply alternative contexts, which
+    /// read this file's own exports even when a loader sibling hides them in
+    /// step 1, unless an earlier step of the context ends it. When those
+    /// exports may leave the name unbound, a context
+    /// starts at them and goes on into step 3's layers. When they bind the
+    /// name on every path, step 3 builds no layers: each file that sources
+    /// this one at its top level gives a context that starts with that
+    /// file's end-of-file exports, the later state of the environment the
+    /// two files share, then this file's own exports unless the caller's
+    /// bind the name on every path. Their results are unioned: two files
+    /// sourcing the same target do not mask each other, and contexts
+    /// converging on one binding (a shared sourced file, a search-path
+    /// package) dedupe.
     ///
     /// Each returned `Definition` is keyed by `(file, scope, name)`, so
     /// downstream queries that only depend on identity stay cached across

@@ -23,8 +23,9 @@ use crate::Name;
 /// 2. [`UseLookup::environment()`] places this file's top-level bindings at
 ///    its load position among the loader's other files.
 /// 3. [`UseLookup::alternatives()`] supplies one chain of [`LookupLayer`]s
-///    per context the file runs in, the file's own fallback and then each
-///    sourcing context. Readers union results across these chains.
+///    per context the walk asks for: the file's own fallback, and each
+///    sourcing context when this file's own top level may leave the name
+///    unbound. Readers union results across the walk's paths.
 ///
 /// Within alternatives, the walk stops goto, the supplier report and the
 /// value reader ([`UseLookup::walk_values()`]) at the same layer: the first
@@ -102,8 +103,10 @@ impl<'db> UseLookup<'db> {
     /// The bindings can be empty or may be unbound on some paths.
     ///
     /// A definite binding here ends every sourcing path at this file's own
-    /// top level, even if a later sibling stops [`Self::environment()`]
-    /// before this file is reached.
+    /// top level at the latest, even if a later sibling stops
+    /// [`Self::environment()`] before this file is reached. A lazy use's path
+    /// from a top-level caller can end earlier, at the caller's end-of-file
+    /// binding.
     pub(crate) fn top_level(&self) -> Option<&'db Bindings> {
         *self.top_level.get_or_init(|| {
             self.index

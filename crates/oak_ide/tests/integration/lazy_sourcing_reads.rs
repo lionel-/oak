@@ -1,14 +1,15 @@
 //! A lazy read in a sourced script, `defs.R`, whose callers write the same
-//! names at their top level. Each test pins what every reader answers today
-//! for the read of `x` in a function body of `defs.R`: goto, the supplier
+//! names at their top level. Each test pins what every reader answers for
+//! the read of `x` in a function body of `defs.R`: goto, the supplier
 //! report's paths, the type, and the end-of-file reader [`File::resolve()`].
 //! Help reads `f`, a function, in another function body, since help on a
 //! non-function never has formals.
 //!
 //! R runs a sourced script in its caller's environment, so a later write in
-//! the caller is what the lazy read sees at run time. Today the walk ends at
-//! `defs.R`'s own binding. The tests whose names end in `_today` pin answers
-//! that miss a caller's write the read can see at run time.
+//! the caller is what the lazy read sees at run time. When `defs.R`'s own
+//! top level binds the name on every path, each file that sources it at its
+//! top level gives a path that starts with that caller's end-of-file binding
+//! and, unless that binding ends it, goes on to `defs.R`'s own top level.
 
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
@@ -31,43 +32,73 @@ const DEFS: &str = "x <- 1L\nf <- function(own) NULL\ng <- function() x\nh <- fu
 /// A caller's top-level writes of both names.
 const AFTER: &str = "x <- \"after\"\nf <- function(after) NULL\n";
 
+/// `main.R`'s later write is its end-of-file binding, which ends the path
+/// from `main.R` before `defs.R`'s own top level.
 #[test]
-fn test_caller_rebinding_after_the_call_today() {
+fn test_caller_rebinding_after_the_call() {
     let main = format!("source(\"defs.R\")\n{AFTER}");
     assert_eq!(
         readers(&[("defs.R", DEFS), ("main.R", &main)], 0),
-        own_definition()
+        Readers {
+            goto: strings(&["defs.R:1", "main.R:2"]),
+            paths: strings(&[
+                "own: defs.R:1 (definite)",
+                "from main.R: main.R:2 (definite)"
+            ]),
+            help: (None, String::from("UserCode")),
+            ty: Some(String::from("1L | \"after\"")),
+            end_of_file: strings(&["defs.R:1", "main.R:2"]),
+        }
     );
 }
 
+/// At `main.R`'s end of file `x` is the import from the call or the
+/// conditional write, which together bind it on every path.
 #[test]
-fn test_caller_conditional_rebinding_after_the_call_today() {
+fn test_caller_conditional_rebinding_after_the_call() {
     let main = "source(\"defs.R\")\nif (k) {\n  x <- \"after\"\n  f <- function(after) NULL\n}\n";
-    assert_eq!(
-        readers(&[("defs.R", DEFS), ("main.R", main)], 0),
-        own_definition()
-    );
+    assert_eq!(readers(&[("defs.R", DEFS), ("main.R", main)], 0), Readers {
+        goto: strings(&["defs.R:1", "main.R:3"]),
+        paths: strings(&[
+            "own: defs.R:1 (definite)",
+            "from main.R: defs.R:1 main.R:3 (definite)",
+        ]),
+        help: (None, String::from("UserCode")),
+        ty: Some(String::from("1L | \"after\"")),
+        end_of_file: strings(&["defs.R:1", "main.R:3"]),
+    });
 }
 
+/// The call's import shadows `main.R`'s earlier write, so the path from
+/// `main.R` resolves to `defs.R`'s own definition.
 #[test]
 fn test_caller_writing_only_before_the_call() {
     let main = "x <- \"before\"\nf <- function(before) NULL\nsource(\"defs.R\")\n";
-    assert_eq!(
-        readers(&[("defs.R", DEFS), ("main.R", main)], 0),
-        own_definition()
-    );
+    assert_eq!(readers(&[("defs.R", DEFS), ("main.R", main)], 0), Readers {
+        paths: strings(&[
+            "own: defs.R:1 (definite)",
+            "from main.R: defs.R:1 (definite)"
+        ]),
+        ..own_definition()
+    });
 }
 
 #[test]
 fn test_caller_never_writing_the_name() {
     assert_eq!(
         readers(&[("defs.R", DEFS), ("main.R", "source(\"defs.R\")\n")], 0),
-        own_definition()
+        Readers {
+            paths: strings(&[
+                "own: defs.R:1 (definite)",
+                "from main.R: defs.R:1 (definite)"
+            ]),
+            ..own_definition()
+        }
     );
 }
 
 #[test]
-fn test_two_top_level_callers_one_rebinding_today() {
+fn test_two_top_level_callers_one_rebinding() {
     let main = format!("source(\"defs.R\")\n{AFTER}");
     assert_eq!(
         readers(
@@ -78,7 +109,17 @@ fn test_two_top_level_callers_one_rebinding_today() {
             ],
             0
         ),
-        own_definition()
+        Readers {
+            goto: strings(&["defs.R:1", "main.R:2"]),
+            paths: strings(&[
+                "own: defs.R:1 (definite)",
+                "from main.R: main.R:2 (definite)",
+                "from other.R: defs.R:1 (definite)",
+            ]),
+            help: (None, String::from("UserCode")),
+            ty: Some(String::from("1L | \"after\"")),
+            end_of_file: strings(&["defs.R:1", "main.R:2"]),
+        }
     );
 }
 
@@ -131,40 +172,57 @@ fn test_top_level_local_block_source_call_is_not_a_caller() {
     );
 }
 
-/// Known limit: under the rule, the write in the other branch would be a
-/// candidate, though no run that sources `defs.R` executes it.
+/// Known limit: the write in the other branch is a candidate, though no run
+/// that sources `defs.R` executes it.
 #[test]
-fn test_branch_around_the_call_writing_the_name_today() {
+fn test_branch_around_the_call_writing_the_name() {
     let main =
         "if (flag) source(\"defs.R\") else {\n  x <- \"other\"\n  f <- function(other) NULL\n}\n";
-    assert_eq!(
-        readers(&[("defs.R", DEFS), ("main.R", main)], 0),
-        own_definition()
-    );
+    assert_eq!(readers(&[("defs.R", DEFS), ("main.R", main)], 0), Readers {
+        goto: strings(&["defs.R:1", "main.R:2"]),
+        paths: strings(&[
+            "own: defs.R:1 (definite)",
+            "from main.R: defs.R:1 main.R:2 (definite)",
+        ]),
+        help: (None, String::from("UserCode")),
+        ty: Some(String::from("1L | \"other\"")),
+        end_of_file: strings(&["defs.R:1", "main.R:2"]),
+    });
 }
 
 /// `main.R` sources `defs.R` under a condition and never writes the names,
 /// so at its end of file `x` is bound only on the runs that sourced
-/// `defs.R`.
+/// `defs.R`. The path from `main.R` goes on to `defs.R`'s own top level,
+/// which ends it.
 #[test]
-fn test_conditional_caller_never_writing_the_name_today() {
+fn test_conditional_caller_never_writing_the_name() {
     let main = "if (c) source(\"defs.R\")\n";
-    assert_eq!(
-        readers(&[("defs.R", DEFS), ("main.R", main)], 0),
-        own_definition()
-    );
+    assert_eq!(readers(&[("defs.R", DEFS), ("main.R", main)], 0), Readers {
+        paths: strings(&[
+            "own: defs.R:1 (definite)",
+            "from main.R: defs.R:1 (possible), defs.R:1 (definite)",
+        ]),
+        ..own_definition()
+    });
 }
 
 /// `main.R` sources `defs.R` under a condition, then rebinds the names
-/// under another.
+/// under another. Help answers from `defs.R`'s own definition: it takes each
+/// path's last definite binding and drops the possible one in front of it.
 #[test]
-fn test_conditional_caller_with_a_conditional_rebinding_today() {
+fn test_conditional_caller_with_a_conditional_rebinding() {
     let main =
         "if (c) source(\"defs.R\")\nif (d) {\n  x <- \"after\"\n  f <- function(after) NULL\n}\n";
-    assert_eq!(
-        readers(&[("defs.R", DEFS), ("main.R", main)], 0),
-        own_definition()
-    );
+    assert_eq!(readers(&[("defs.R", DEFS), ("main.R", main)], 0), Readers {
+        goto: strings(&["defs.R:1", "main.R:3"]),
+        paths: strings(&[
+            "own: defs.R:1 (definite)",
+            "from main.R: defs.R:1 main.R:3 (possible), defs.R:1 (definite)",
+        ]),
+        help: (Some(strings(&["own"])), String::from("UserCode")),
+        ty: Some(String::from("1L | \"after\"")),
+        end_of_file: strings(&["defs.R:1", "main.R:3"]),
+    });
 }
 
 /// Known limit: only direct callers are read, so `top.R`'s writes after it
@@ -181,29 +239,38 @@ fn test_rebinding_two_levels_up() {
             ],
             0
         ),
-        own_definition()
+        Readers {
+            paths: strings(&[
+                "own: defs.R:1 (definite)",
+                "from main.R: defs.R:1 (definite)"
+            ]),
+            ..own_definition()
+        }
     );
 }
 
 /// A top-level read runs while the caller's `source()` call runs, before
-/// the caller's later writes.
+/// the caller's later writes. [`File::resolve()`] reads the end of
+/// `defs.R`, after which the caller's later write runs.
 #[test]
 fn test_eager_read_at_the_top_level_of_the_sourced_file() {
     let defs = "x <- 1L\nf <- function(own) NULL\nx\nf\n";
     let main = format!("source(\"defs.R\")\n{AFTER}");
     assert_eq!(
         readers(&[("defs.R", defs), ("main.R", &main)], 0),
-        own_definition()
+        Readers {
+            end_of_file: strings(&["defs.R:1", "main.R:2"]),
+            ..own_definition()
+        }
     );
 }
 
 /// In a Shiny app, the later loader sibling `R/b.R` ends the own path. The
-/// sourcing path from `main.R` holds only `R/a.R`'s own top level, which
-/// ends it, so `main.R`'s later writes are not read. `R/b.R`'s `f` has
-/// `R/a.R`'s formals, so help agrees on them and only `main.R`'s `f` would
-/// make it withhold them.
+/// path from `main.R` starts with `main.R`'s later writes, which end it
+/// before `R/a.R`'s own top level. `R/b.R`'s `f` has `R/a.R`'s formals, and
+/// `main.R`'s `f` makes help withhold them.
 #[test]
-fn test_shiny_sourcing_path_after_a_loader_sibling_hit_today() {
+fn test_shiny_sourcing_path_after_a_loader_sibling_hit() {
     let main = format!("source(\"R/a.R\")\n{AFTER}");
     let sibling = "x <- \"sibling\"\nf <- function(own) NULL\n";
     assert_eq!(
@@ -217,11 +284,11 @@ fn test_shiny_sourcing_path_after_a_loader_sibling_hit_today() {
             1
         ),
         Readers {
-            goto: strings(&["b.R:1", "a.R:1"]),
-            paths: strings(&["own: b.R:1 (definite)", "from main.R: a.R:1 (definite)"]),
-            help: (Some(strings(&["own"])), String::from("UserCode")),
-            ty: Some(String::from("\"sibling\" | 1L")),
-            end_of_file: strings(&["b.R:1", "a.R:1"]),
+            goto: strings(&["b.R:1", "main.R:2"]),
+            paths: strings(&["own: b.R:1 (definite)", "from main.R: main.R:2 (definite)"]),
+            help: (None, String::from("UserCode")),
+            ty: Some(String::from("\"sibling\" | \"after\"")),
+            end_of_file: strings(&["b.R:1", "main.R:2"]),
         }
     );
 }
@@ -263,11 +330,11 @@ fn test_conditional_own_and_caller_bindings_reach_the_grandparent() {
 }
 
 /// `defs.R` binds the names on every path and `main.R` rebinds them
-/// conditionally after its call. Nothing past `defs.R`'s own top level is
-/// read today. Under the rule, the path from `main.R` would end after
-/// `main.R`, before `top.R`.
+/// conditionally after its call. At `main.R`'s end of file the import and
+/// the conditional write bind `x` on every path, so the path from `main.R`
+/// ends there, before `top.R`.
 #[test]
-fn test_definite_own_binding_with_a_conditional_caller_today() {
+fn test_definite_own_binding_with_a_conditional_caller() {
     assert_eq!(
         readers(
             &[
@@ -277,12 +344,22 @@ fn test_definite_own_binding_with_a_conditional_caller_today() {
             ],
             0
         ),
-        own_definition()
+        Readers {
+            goto: strings(&["defs.R:1", "main.R:3"]),
+            paths: strings(&[
+                "own: defs.R:1 (definite)",
+                "from main.R: defs.R:1 main.R:3 (definite)",
+            ]),
+            help: (None, String::from("UserCode")),
+            ty: Some(String::from("1L | \"caller\"")),
+            end_of_file: strings(&["defs.R:1", "main.R:3"]),
+        }
     );
 }
 
 /// `main.R` attaches `pkg`, which exports both names, before it sources
-/// `defs.R`, whose own top level binds them.
+/// `defs.R`, whose own top level binds them. The path from `main.R` ends at
+/// its end-of-file binding, the import, so `pkg` is not offered.
 #[test]
 fn test_package_on_the_caller_search_path() {
     let mut db = OakDatabase::new();
@@ -296,7 +373,13 @@ fn test_package_on_the_caller_search_path() {
     let main = "library(pkg)\nsource(\"defs.R\")\n";
     assert_eq!(
         readers_in(&mut db, &[("defs.R", DEFS), ("main.R", main)], 0),
-        own_definition()
+        Readers {
+            paths: strings(&[
+                "own: defs.R:1 (definite)",
+                "from main.R: defs.R:1 (definite)"
+            ]),
+            ..own_definition()
+        }
     );
 }
 
@@ -360,10 +443,10 @@ fn test_mutual_sourcing_lazy_reads_entered_from_b() {
 }
 
 /// `top.R` sources `main.R`, which sources `defs.R` and then rebinds the
-/// names. Unlike a cycle, both edges survive index recovery, yet the read in
-/// `defs.R` stops at its own binding today.
+/// names. Unlike a cycle, both edges survive index recovery, and `main.R`'s
+/// later write ends the path from `main.R`.
 #[test]
-fn test_forwarding_caller_rebinding_after_the_call_today() {
+fn test_forwarding_caller_rebinding_after_the_call() {
     let main = format!("source(\"defs.R\")\n{AFTER}");
     assert_eq!(
         readers(
@@ -374,8 +457,82 @@ fn test_forwarding_caller_rebinding_after_the_call_today() {
             ],
             0
         ),
-        own_definition()
+        Readers {
+            goto: strings(&["defs.R:1", "main.R:2"]),
+            paths: strings(&[
+                "own: defs.R:1 (definite)",
+                "from main.R: main.R:2 (definite)"
+            ]),
+            help: (None, String::from("UserCode")),
+            ty: Some(String::from("1L | \"after\"")),
+            end_of_file: strings(&["defs.R:1", "main.R:2"]),
+        }
     );
+}
+
+/// On every path the report gives, only the last step is a definite binding,
+/// whichever of `defs.R`'s caller and own top level comes last. Help takes
+/// each path's last definite binding as the path's answer.
+#[test]
+fn test_only_the_last_step_of_each_path_is_definite() {
+    let after = format!("source(\"defs.R\")\n{AFTER}");
+    let shiny_after = format!("source(\"R/a.R\")\n{AFTER}");
+    let rows: Vec<(Vec<(&str, &str)>, usize)> = vec![
+        (vec![("defs.R", DEFS), ("main.R", &after)], 0),
+        (
+            vec![("defs.R", DEFS), ("main.R", "source(\"defs.R\")\n")],
+            0,
+        ),
+        (
+            vec![("defs.R", DEFS), ("main.R", "if (c) source(\"defs.R\")\n")],
+            0,
+        ),
+        (
+            vec![
+                ("defs.R", DEFS),
+                (
+                    "main.R",
+                    "if (c) source(\"defs.R\")\nif (d) x <- \"after\"\n",
+                ),
+            ],
+            0,
+        ),
+        (
+            vec![
+                ("defs.R", DEFS),
+                ("main.R", CONDITIONAL_CALLER),
+                ("top.R", GRANDPARENT),
+            ],
+            0,
+        ),
+        (
+            vec![
+                ("app.R", "shinyApp(ui, server)\n"),
+                ("R/a.R", DEFS),
+                ("R/b.R", "x <- \"sibling\"\n"),
+                ("main.R", &shiny_after),
+            ],
+            1,
+        ),
+    ];
+    for (scripts, reader) in rows {
+        let mut db = OakDatabase::new();
+        let files: Vec<File> = scripts
+            .iter()
+            .map(|(name, contents)| upsert(&mut db, name, contents))
+            .collect();
+        place_in_workspace_scripts(&mut db, files.clone());
+        let file = files[reader];
+        let report = file
+            .suppliers_at(&db, last_offset(&db, file, "x\n"))
+            .unwrap();
+        for path in report.paths {
+            let Some((_, front)) = path.suppliers.split_last() else {
+                continue;
+            };
+            assert!(!front.iter().any(|supplier| supplier.definite));
+        }
+    }
 }
 
 /// What each reader answers, with definitions written `<file>:<line>`.

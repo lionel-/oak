@@ -1257,6 +1257,17 @@ impl File {
         self.sourced_by(db)
     }
 
+    /// The files that source this file at their top level
+    /// ([`File::sourced_by_at_top_level()`]), when a `source()` call can give
+    /// this file a sourcing context. A file that can't be sourced, such as a
+    /// package file, reads neither reverse map.
+    pub(crate) fn top_level_sourcing_context_files(self, db: &dyn Db) -> &[File] {
+        if !self.can_be_sourced(db) {
+            return &[];
+        }
+        self.sourced_by_at_top_level(db)
+    }
+
     /// Whether a `source()` call can give this file a sourcing context, in
     /// either view. A loader that fixes the load order excludes one. A
     /// virtual file, such as a notebook cell, is never a `source()` target,

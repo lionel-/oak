@@ -59,7 +59,8 @@ struct PathFold<'db> {
     /// The use's non-file scopes, folded. They start every path.
     lexical: Place<'db>,
     /// What this file's own top level contributes, once a path has read it.
-    /// The walk hands the same step to each path that starts with it.
+    /// The walk hands the same step to each path that holds it, wherever on
+    /// the path it comes.
     top_level: Option<Place<'db>>,
     /// The path being folded, once one has begun.
     path: Option<Place<'db>>,

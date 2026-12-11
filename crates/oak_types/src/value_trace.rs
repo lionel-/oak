@@ -35,7 +35,8 @@ struct Trace {
 /// contributes (`undefined`, `possible` or `definite`). The start of each
 /// path is recorded as `own chain` or `chain from <sourcing file>`, and a
 /// reached attach gap as `attach gap: possible`. A step the walk hands to
-/// several paths, such as this file's own top level, is listed on each.
+/// several paths, such as this file's own top level, is listed on each path
+/// that reaches it, wherever on the path it comes.
 /// Steps the fold doesn't read, behind a step whose contribution is
 /// definite, are not listed.
 ///

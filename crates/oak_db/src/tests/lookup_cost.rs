@@ -756,27 +756,28 @@ fn shiny_possible_fixture(db: &mut TestDb) -> (File, Vec<TextSize>) {
 }
 
 #[test]
-fn test_shiny_sourcing_path_that_ends_at_the_own_top_level() {
-    // The loader path ends at `b.R` before `a.R`'s top level, so the
-    // sourcing path's start at that top level is one more step. The
-    // sourcing files come from `File::sourced_by()`, which cold indexes
-    // `app.R` (its `cross_file_layers()` and tail). The path ends at the top
-    // level, so no chain is built.
+fn test_shiny_sourcing_path_that_ends_at_the_caller_end_of_file() {
+    // The loader path ends at `b.R` before `a.R`'s top level, which is one
+    // more step. The sourcing files come from `File::sourced_by()`, which
+    // cold indexes `app.R` (its `cross_file_layers()` and tail). `app.R`
+    // sources `a.R` at its top level, so its path starts with `app.R`'s
+    // end-of-file `x`, one more step and file layer binding, which ends it.
+    // No chain is built.
     let cold = Cost {
         work: LookupCounts {
-            step_evaluations: 3,
+            step_evaluations: 4,
             tail_expansions: 1,
-            file_layer_bindings: 1,
+            file_layer_bindings: 2,
             ..LookupCounts::default()
         },
         cross_file_layers: 2,
-        resolve_export: 1,
+        resolve_export: 2,
         ..Cost::default()
     };
     let warm = Cost {
         work: LookupCounts {
-            step_evaluations: 3,
-            file_layer_bindings: 1,
+            step_evaluations: 4,
+            file_layer_bindings: 2,
             ..LookupCounts::default()
         },
         ..Cost::default()
@@ -1013,15 +1014,25 @@ fn namespace(text: &str) -> Namespace {
     }
 }
 
+/// The own path ends at `helper.R`'s top level. The path from `main.R` reads
+/// `main.R`'s end-of-file `x`, the import from the call, which ends it: one
+/// more step and file layer binding. Cold, reading it indexes `main.R`,
+/// whose `source()` call resolves through `main.R`'s layers and search-path
+/// tail.
 #[test]
 fn test_sourced_file_lazy_read_bound_by_its_own_top_level() {
     let work = LookupCounts {
-        step_evaluations: 2,
+        step_evaluations: 3,
+        file_layer_bindings: 1,
         ..LookupCounts::default()
     };
     let cold = || Cost {
-        work,
-        cross_file_layers: 1,
+        work: LookupCounts {
+            tail_expansions: 1,
+            ..work
+        },
+        cross_file_layers: 2,
+        resolve_export: 1,
         ..Cost::default()
     };
     let warm = || Cost {
@@ -1064,35 +1075,64 @@ fn gate_workspace(db: &mut TestDb) -> Vec<File> {
 /// that only moves the read's offset, after an edit to another script, after
 /// `s1.R` starts sourcing `s0.R`, after an edit that only moves that call's
 /// offset, and after `s1.R` stops sourcing `s0.R`.
+///
+/// The read reads the files that source `s0.R` at their top level, so a cold
+/// read indexes every script to build that reverse map, and after any
+/// workspace edit the edited script is indexed again to revalidate it. While
+/// `s1.R` sources `s0.R`, the path from `s1.R` adds one step and one file
+/// layer binding, `s1.R`'s end-of-file `x`, which ends it. Indexing `s1.R`
+/// expands its search-path tail, through which its `source()` call resolves.
 #[test]
 fn test_lazy_read_bound_by_its_own_top_level_across_workspace_edits() {
     let work = LookupCounts {
         step_evaluations: 2,
         ..LookupCounts::default()
     };
+    let sourced = LookupCounts {
+        step_evaluations: 3,
+        tail_expansions: 1,
+        file_layer_bindings: 1,
+        ..work
+    };
     let reindexed = GateCost {
         work,
         semantic_index: 1,
         ..GateCost::default()
     };
-    let unchanged = GateCost {
-        work,
-        ..GateCost::default()
-    };
     assert_eq!(gate_sequence("x\n"), [
         GateCost {
             work: LookupCounts {
-                load_contexts: 1,
+                load_contexts: 2,
                 ..work
             },
+            semantic_index: 10,
+            top_level_sourcing_files_by_target: 1,
+            ..GateCost::default()
+        },
+        GateCost {
+            work,
+            ..GateCost::default()
+        },
+        reindexed,
+        reindexed,
+        GateCost {
+            work: LookupCounts {
+                load_contexts: 1,
+                ..sourced
+            },
+            semantic_index: 1,
+            top_level_sourcing_files_by_target: 1,
+            ..GateCost::default()
+        },
+        GateCost {
+            work: sourced,
+            semantic_index: 1,
+            ..GateCost::default()
+        },
+        GateCost {
+            top_level_sourcing_files_by_target: 1,
             ..reindexed
         },
-        unchanged,
-        reindexed,
-        unchanged,
-        unchanged,
-        unchanged,
-        unchanged,
     ]);
 }
 
@@ -1230,25 +1270,25 @@ fn test_unbound_lazy_read_in_an_unsourced_workspace() {
 }
 
 /// A package file can't be sourced, so its bound lazy read reads no reverse
-/// map, though the workspace holds scripts.
+/// map, though the workspace holds scripts. Learning that reads the file's
+/// load kind, one more load context cold. The unbound read of `y` in the same
+/// file is the control.
 #[test]
 fn test_package_file_lazy_read_reads_no_reverse_map() {
-    let mut db = TestDb::new();
-    gate_workspace(&mut db);
-    let package = gate_package(&mut db);
-    let work = LookupCounts {
-        step_evaluations: 2,
-        ..LookupCounts::default()
-    };
-    assert_eq!(
+    let cold_and_warm = |needle: &str| {
+        let mut db = TestDb::new();
+        gate_workspace(&mut db);
+        let package = gate_package(&mut db);
         [
-            gate_cost(&db, package, "x\n"),
-            gate_cost(&db, package, "x\n")
-        ],
+            gate_cost(&db, package, needle),
+            gate_cost(&db, package, needle),
+        ]
+    };
+    let expected = |work: LookupCounts| {
         [
             GateCost {
                 work: LookupCounts {
-                    load_contexts: 1,
+                    load_contexts: 2,
                     ..work
                 },
                 semantic_index: 1,
@@ -1259,7 +1299,47 @@ fn test_package_file_lazy_read_reads_no_reverse_map() {
                 ..GateCost::default()
             },
         ]
+    };
+    // The bound read's cold second load context comes from the
+    // `can_be_sourced()` guard that the unbound read already pays.
+    assert_eq!(
+        cold_and_warm("x\n"),
+        expected(LookupCounts {
+            step_evaluations: 2,
+            ..LookupCounts::default()
+        })
     );
+    assert_eq!(
+        cold_and_warm("y\n"),
+        expected(LookupCounts {
+            step_evaluations: 1,
+            alternative_builds: 1,
+            alternative_chains: 1,
+            tail_expansions: 1,
+            ..LookupCounts::default()
+        })
+    );
+}
+
+/// An eager read runs while its file's `source()` calls run, before their
+/// callers' later writes, so it reads neither reverse map, though `main.R`
+/// sources `defs.R` at its top level and then rebinds `x`.
+#[test]
+fn test_eager_read_reads_no_top_level_callers() {
+    let mut db = TestDb::new();
+    let files = workspace_scripts(&mut db, &[
+        ("defs.R", "x <- 1\nx\n"),
+        ("main.R", "source(\"defs.R\")\nx <- \"after\"\n"),
+    ]);
+    assert_eq!(gate_cost(&db, files[0], "x\n"), GateCost {
+        work: LookupCounts {
+            step_evaluations: 1,
+            load_contexts: 1,
+            ..LookupCounts::default()
+        },
+        semantic_index: 1,
+        ..GateCost::default()
+    });
 }
 
 /// A workspace package `mypkg` whose one file is [`GATE_SCRIPT`], added beside

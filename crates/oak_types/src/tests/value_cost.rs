@@ -660,7 +660,11 @@ fn test_sourced_file_read_bound_by_its_own_top_level() {
 }
 
 /// `helper.R`, which `main.R` sources, binds `x` at its top level and reads
-/// it in a function body. The read ends at that top level.
+/// it in a function body. The own path ends at that top level. The path
+/// from `main.R` reads `main.R`'s end-of-file `x`, the import from the call,
+/// which ends it: one more step, file layer binding and end-of-file read.
+/// Cold, reading it indexes `main.R`, whose `source()` call resolves through
+/// `main.R`'s layers and search-path tail.
 #[test]
 fn test_sourced_file_lazy_read_bound_by_its_own_top_level() {
     let mut cost = CostDb::new();
@@ -672,14 +676,21 @@ fn test_sourced_file_lazy_read_bound_by_its_own_top_level() {
     let read = *offsets(&cost.db, helper, "x\n").last().unwrap();
     let reads = [0, 1].map(|_| cost.measured_read(helper, read));
     let work = LookupCounts {
-        step_evaluations: 2,
+        step_evaluations: 3,
+        file_layer_bindings: 1,
+        end_of_file_reads: 1,
         ..LookupCounts::default()
     };
     assert_eq!(reads, [
         (
             Cost {
-                work,
-                cross_file_layers: 1,
+                work: LookupCounts {
+                    tail_expansions: 1,
+                    ..work
+                },
+                cross_file_layers: 2,
+                resolve_export: 1,
+                end_of_file_place: 1,
                 infer_definition_types: 1,
                 ..Cost::default()
             },

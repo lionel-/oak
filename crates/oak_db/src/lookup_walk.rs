@@ -146,9 +146,13 @@ pub(crate) enum Segment {
     Lexical,
     /// A step of one path, after [`Visit::path()`] begins it: the file's own
     /// context, which walks the loader environment and then its fallback
-    /// chain, or one sourcing context, which walks this file's own top level
-    /// and then its chain. A step that more than one path walks, such as
-    /// this file's own top level, is visited once on each.
+    /// chain, or one sourcing context. A sourcing context walks this file's
+    /// own top level and then its chain. When that top level binds the name
+    /// on every path, a lazy read or the end-of-file entry walks, for a file
+    /// that sources this one at its top level, that file's end-of-file
+    /// binding and then this file's own top level ([`LookupWalk`]). A step
+    /// that more than one path walks, such as this file's own top level, is
+    /// visited once on each.
     Alternative,
 }
 
@@ -214,7 +218,7 @@ impl<'db> Step<'db> {
 
     /// This step with candidates that its clones resolve at most once
     /// between them, for the own top level step the walk hands to every
-    /// path that starts with it.
+    /// path that holds it.
     fn shared(mut self) -> Self {
         self.shared.get_or_insert_with(Rc::default);
         self
@@ -332,9 +336,10 @@ pub(crate) trait Visit<'db> {
 
     /// A path after the lexical scopes begins: the file's own context, with
     /// `sourcing_file` `None`, or the context of a file that sources this
-    /// one. The end-of-file walk doesn't identify the sourcing file and gives
-    /// `None` for every path. A walk that ends in the lexical scopes begins
-    /// no path.
+    /// one. The end-of-file walk gives `None` for a sourcing path that goes
+    /// on into a chain of [`File::imports_by_sourcing_file()`], which doesn't
+    /// identify the sourcing file. A walk that ends in the lexical scopes
+    /// begins no path.
     fn path(&mut self, _sourcing_file: Option<File>) {}
 
     /// The path reached an attach gap ([`LookupLayer::UnknownAttaches`]):
@@ -362,18 +367,38 @@ struct Chains {
 /// path. Then the paths fork, and each is visited whole after
 /// [`Visit::path()`]. The file's own path walks the loader environment, with
 /// this file's own top level at its load position, then its fallback chain.
-/// Each sourcing path walks this file's own top level, then its sourcing
-/// context's chain. The lexical scopes and this file's own top level are
-/// evaluated once; each sourcing path visits a copy of the own top level's
-/// step. Layers of the chains are evaluated on each chain that reaches them.
+/// When this file's own top level may leave the name unbound, each sourcing
+/// path walks that top level, then its sourcing context's chain. The
+/// lexical scopes and this file's own top level are evaluated once; each
+/// path that reaches the own top level visits a copy of its step. Layers of
+/// the chains are evaluated on each chain that reaches them.
 ///
-/// The sourcing paths are not visited when this file's own top level binds
-/// the name on every path and the own path reaches it, first in the loader
-/// environment or after loader siblings. After the lexical scopes, each
-/// would hold only that top level, which is the step that ends the own path,
-/// and the steps in front of it there are loader siblings. So every path
-/// left out is a suffix of the own path, past the lexical scopes, with the
-/// same last step. A reader may rely on this only when a suffix contributes
+/// When this file's own top level binds the name on every path, a lazy read
+/// or the end-of-file entry in a file that can be sourced
+/// ([`File::can_be_sourced()`]: a loader that fixes the load order gives no
+/// sourcing context) gives one path per file that sources this one at its
+/// top level ([`File::sourced_by_at_top_level()`]): that file's
+/// end-of-file binding of the name, then this file's own top level, each
+/// with its own coverage and ended by the ordinary stop. The caller comes
+/// first because the two top levels are one environment: the caller's
+/// end-of-file binding is the later state of that environment, and it
+/// already includes this file's writes through the import the `source()`
+/// call injects. When that binding doesn't bind the name, as under
+/// `source()` cycle recovery, the path holds the own top level alone. Such a
+/// path builds no chain, `source()` call view or search-path tail. An eager
+/// read runs while the `source()` call runs, before the caller's later
+/// writes, and reads no top-level callers.
+///
+/// The other sourcing paths are not visited when this file's own top level
+/// binds the name on every path and the own path reaches it, first in the
+/// loader environment or after loader siblings. In a file that can be
+/// sourced, these are every sourcing path of an eager read, and the path of
+/// any file whose `source()` calls of this file are all outside its top
+/// level (in a function body, a `local()` block, ...). After the lexical
+/// scopes, each would hold only that top level, which is the step that ends
+/// the own path, and the steps in front of it there are loader siblings. So
+/// every path left out is a suffix of the own path, past the lexical scopes,
+/// with the same last step. A reader may rely on this only when a suffix contributes
 /// nothing the full path doesn't already contribute: a union of candidates
 /// across paths, a verdict taken from each path's last definite binding, or
 /// a join of path values where a path's value contains its suffix's. Leaving
@@ -393,8 +418,12 @@ enum Entry<'db> {
     /// A read that sees the end-of-file state of `file`, with no lexical
     /// scopes. The file contributes its end-of-file exports to the loader
     /// environment. The file's own context is its loader fallback
-    /// ([`File::loader_fallback()`]) and the sourcing contexts come from
-    /// [`File::imports_by_sourcing_file()`], every layer certainly in front.
+    /// ([`File::loader_fallback()`]). When the file's own top level may leave
+    /// the name unbound, the sourcing contexts come from
+    /// [`File::imports_by_sourcing_file()`], every layer certainly in front;
+    /// when it binds the name on every path, each top-level caller's context
+    /// is that caller's end-of-file binding, then this file's own exports
+    /// ([`LookupWalk`]).
     EndOfFile { file: File, name: Name<'db> },
 }
 
@@ -483,16 +512,20 @@ impl<'db> LookupWalk<'db> {
     /// that covers the name definitely.
     ///
     /// The sourcing chains are built after the own path's environment, whose
-    /// own top level tells whether they are walked. A sourcing path that ends
-    /// at this file's own top level builds no chain. When the own path ended
-    /// at a loader sibling before reaching that top level, the sourcing files
-    /// are read from [`File::sourced_by()`] first, and the top level is
+    /// own top level tells whether they are walked. When it binds the name on
+    /// every path, no chain is built: a lazy read or the end-of-file entry
+    /// gives each top-level caller a path that starts with the caller's
+    /// end-of-file binding ([`Self::caller_first_path()`]). When the own path
+    /// ended at a loader sibling before reaching that top level, the sourcing
+    /// files are read from [`File::sourced_by()`] first, and the top level is
     /// evaluated only if a file sources this one. If it binds the name on
-    /// every path, each sourcing file gives one path holding it.
+    /// every path, each sourcing file that isn't a top-level caller of a
+    /// lazy read gives one path holding it.
     fn fork<V: Visit<'db>>(&self, visit: &mut V) {
         visit.path(None);
         let mut environment_bound = false;
-        // This file's own top level, which starts each sourcing path.
+        // This file's own top level, which the walk hands to the sourcing
+        // paths.
         let mut own_top_level = None;
         for position in self.environment_positions() {
             let own = position.is_own_top_level();
@@ -501,16 +534,14 @@ impl<'db> LookupWalk<'db> {
                 step = step.map(Step::shared);
                 own_top_level = step.clone();
             }
-            let definite = covers(&step);
-            emit(step, Segment::Alternative, visit);
-            if definite {
+            if emit_covers(step, Segment::Alternative, visit) {
                 environment_bound = true;
                 break;
             }
         }
 
         let own_bound = self.own_bound();
-        let mut ended = Vec::new();
+        let mut ended: &[File] = &[];
         let own_skipped = environment_bound && own_top_level.is_none();
         if own_skipped {
             if let Some((step, files)) = self.skipped_own_top_level::<V>() {
@@ -520,6 +551,10 @@ impl<'db> LookupWalk<'db> {
                 own_top_level = step;
             }
         }
+        let callers = match covers(&own_top_level) {
+            true => self.top_level_callers(),
+            false => &[],
+        };
 
         let own_fallback = !environment_bound;
         let sourcing = !own_bound;
@@ -539,9 +574,69 @@ impl<'db> LookupWalk<'db> {
             }
             self.path(layers.into_iter(), sourcing_read, visit);
         }
-        for sourcing_file in ended {
-            visit.path(sourcing_file);
+        for &sourcing_file in ended {
+            if callers.contains(&sourcing_file) {
+                continue;
+            }
+            visit.path(Some(sourcing_file));
             emit(own_top_level.clone(), Segment::Alternative, visit);
+        }
+        for &caller in callers {
+            self.caller_first_path(caller, &own_top_level, visit);
+        }
+    }
+
+    /// The path from `caller`, a file that sources this one at its top level,
+    /// when this file's own top level binds the name on every path: the
+    /// caller's state of the shared top-level environment at the read
+    /// ([`Self::caller_state()`]), then `own_top_level`. Each step has its own
+    /// coverage and the ordinary stop ends the path, so a caller step that
+    /// binds the name on every path ends it. A caller step that doesn't bind
+    /// the name, as under `source()` cycle recovery, is left out.
+    fn caller_first_path<V: Visit<'db>>(
+        &self,
+        caller: File,
+        own_top_level: &Option<Step<'db>>,
+        visit: &mut V,
+    ) {
+        visit.path(Some(caller));
+        let step = self.evaluate_counted(
+            Segment::Alternative,
+            self.caller_state(caller),
+            V::READ_CLAIMS,
+        );
+        let step = step.filter(|step| step.binds);
+        if step.is_some() && emit_covers(step, Segment::Alternative, visit) {
+            return;
+        }
+        emit(own_top_level.clone(), Segment::Alternative, visit);
+    }
+
+    /// Where a lazy read or the end-of-file entry reads `caller`'s state of
+    /// the top-level environment it shares with this file: `caller`'s end of
+    /// file, an export read through [`File::export_binding()`], never a
+    /// lookup in `caller`'s context. The binding there already includes this
+    /// file's writes, through the import the `source()` call injects. This
+    /// is the one place that picks the point at which that state is read.
+    fn caller_state(&self, caller: File) -> Position<'db> {
+        Position::Layer {
+            layer: LookupLayer::Import {
+                layer: ImportLayer::File(caller),
+                certain: true,
+            },
+            read: FileRead::EndOfFile,
+        }
+    }
+
+    /// The files that source this one at their top level, whose end-of-file
+    /// state a lazy read or the end-of-file entry sees. Empty for an eager
+    /// use, which runs while the `source()` call runs and so before the
+    /// caller's later writes, without reading a reverse map.
+    fn top_level_callers(&self) -> &'db [File] {
+        match &self.entry {
+            Entry::Use(lookup) if lookup.is_eager() => &[],
+            Entry::Use(lookup) => lookup.file().top_level_sourcing_context_files(self.db),
+            Entry::EndOfFile { file, .. } => file.top_level_sourcing_context_files(self.db),
         }
     }
 
@@ -571,13 +666,11 @@ impl<'db> LookupWalk<'db> {
         }
     }
 
-    /// This file's own top level as the sourcing paths start with it after
-    /// the own path ended at a loader sibling before reaching it, with the
-    /// files that source this one. `None` when no file does, or when there
-    /// is no own top level to visit.
-    fn skipped_own_top_level<V: Visit<'db>>(
-        &self,
-    ) -> Option<(Option<Step<'db>>, Vec<Option<File>>)> {
+    /// This file's own top level, for the sourcing paths, after the own path
+    /// ended at a loader sibling before reaching it, with the files that
+    /// source this one. `None` when no file does, or when there is no own top
+    /// level to visit.
+    fn skipped_own_top_level<V: Visit<'db>>(&self) -> Option<(Option<Step<'db>>, &'db [File])> {
         let position = self.own_position()?;
         let files = self.sourcing_files();
         if files.is_empty() {
@@ -653,9 +746,7 @@ impl<'db> LookupWalk<'db> {
         visit: &mut V,
     ) -> bool {
         let step = self.evaluate_counted(segment, position, V::READ_CLAIMS);
-        let definite = covers(&step);
-        emit(step, segment, visit);
-        definite
+        emit_covers(step, segment, visit)
     }
 
     fn evaluate_counted(
@@ -888,23 +979,11 @@ impl<'db> LookupWalk<'db> {
     }
 
     /// The sourcing files of the paths that end at this file's own top
-    /// level, read without building their chains. The end-of-file walk
-    /// doesn't identify the sourcing file and gives one `None` for all.
-    fn sourcing_files(&self) -> Vec<Option<File>> {
+    /// level, read without building their chains.
+    fn sourcing_files(&self) -> &'db [File] {
         match &self.entry {
-            Entry::Use(lookup) => lookup
-                .sourcing_context_files()
-                .iter()
-                .copied()
-                .map(Some)
-                .collect(),
-            Entry::EndOfFile { file, .. } => {
-                let files = file.sourcing_context_files(self.db);
-                match files.is_empty() {
-                    true => Vec::new(),
-                    false => vec![None],
-                }
-            },
+            Entry::Use(lookup) => lookup.sourcing_context_files(),
+            Entry::EndOfFile { file, .. } => file.sourcing_context_files(self.db),
         }
     }
 
@@ -937,6 +1016,18 @@ impl<'db> LookupWalk<'db> {
 fn covers(step: &Option<Step>) -> bool {
     step.as_ref()
         .is_some_and(|step| step.coverage == Coverage::Definite)
+}
+
+/// Visit `step` in `segment`, or a gap for `None`, and return whether it
+/// covers the name definitely, which ends its path.
+fn emit_covers<'db>(
+    step: Option<Step<'db>>,
+    segment: Segment,
+    visit: &mut impl Visit<'db>,
+) -> bool {
+    let definite = covers(&step);
+    emit(step, segment, visit);
+    definite
 }
 
 /// Visit `step` in `segment`, or a gap for `None`.
