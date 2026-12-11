@@ -35,8 +35,10 @@ use crate::fuzz::build::qualified_source;
 use crate::fuzz::build::shadow;
 use crate::fuzz::build::source;
 use crate::fuzz::choose::binding_name;
+use crate::fuzz::choose::change_value;
 use crate::fuzz::choose::cold_entries;
 use crate::fuzz::choose::facts_outcome;
+use crate::fuzz::choose::has_constant;
 use crate::fuzz::choose::observing_query;
 use crate::fuzz::choose::random_depends_edit;
 use crate::fuzz::choose::random_query;
@@ -75,6 +77,11 @@ const CYCLE_EDIT_ODDS: f64 = 0.3;
 /// Probability that a drafted file follows its binding with a
 /// [`value_statement()`] for the same name.
 const VALUE_STATEMENT_ODDS: f64 = 0.5;
+
+/// Probability that a [`Draft::history()`] round's unobserved edit rewrites a
+/// constant with [`Draft::change_value()`] rather than adding a binding with
+/// [`Draft::touch()`].
+const CHANGE_VALUE_ODDS: f64 = 0.5;
 
 /// Upper bound on the [`random_depends_edit()`] draws that seed a draft's
 /// initial `Depends:` fields.
@@ -622,8 +629,15 @@ impl Draft {
             ops.push(Op::Query(random_query(rng, &shape)));
             if rng.random_bool(0.3) {
                 // Keep consecutive, unobserved replacements reachable.
-                let touch = self.touch(rng);
-                ops.push(touch);
+                let change = rng
+                    .random_bool(CHANGE_VALUE_ODDS)
+                    .then(|| self.change_value(rng))
+                    .flatten();
+                let edit = match change {
+                    Some(edit) => edit,
+                    None => self.touch(rng),
+                };
+                ops.push(edit);
                 ops.push(Op::Query(random_query(rng, &shape)));
             }
             let depends = rng
@@ -792,6 +806,29 @@ impl Draft {
             None => statements.push(call("shinyApp")),
         }
         self.edit(file)
+    }
+
+    /// Rewrites one top-level constant without changing any name, so name
+    /// queries over the edited file can cut off early while value queries
+    /// change. `None` when no file holds a constant.
+    fn change_value(&mut self, rng: &mut StdRng) -> Option<Op> {
+        let candidates: Vec<(usize, usize)> = self
+            .files
+            .iter()
+            .enumerate()
+            .flat_map(|(file, draft)| {
+                draft
+                    .program
+                    .statements
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, stmt)| has_constant(stmt))
+                    .map(move |(position, _)| (file, position))
+            })
+            .collect();
+        let &(file, position) = pick_option(rng, &candidates)?;
+        change_value(rng, &mut self.files[file].program.statements[position]);
+        Some(self.edit(FileId(file)))
     }
 
     /// Changes a binding without changing source edges or attached packages.
@@ -1130,10 +1167,12 @@ mod tests {
         }
     }
 
-    /// Every value form reaches the seed corpus of the campaign's seeds.
+    /// Every value form reaches the seed corpus of the campaign's seeds, and
+    /// some history rewrites a value without renaming anything.
     #[test]
     fn test_seed_corpora_hold_every_value_form() {
         let mut forms: Vec<&str> = Vec::new();
+        let mut value_edits = 0;
         for seed in 0..6 {
             for scenario in seed_corpus(seed) {
                 for program in programs(&scenario) {
@@ -1152,11 +1191,29 @@ mod tests {
                         }
                     }
                 }
+                let mut previous: Vec<String> = scenario
+                    .initial
+                    .files
+                    .iter()
+                    .map(|file| file.program.render().text)
+                    .collect();
+                for op in &scenario.ops {
+                    let Op::Edit(edit) = op else {
+                        continue;
+                    };
+                    let text = edit.program.render().text;
+                    let before = &previous[edit.file.0];
+                    if text != *before && text.lines().count() == before.lines().count() {
+                        value_edits += 1;
+                    }
+                    previous[edit.file.0] = text;
+                }
             }
         }
         forms.sort();
         assert_eq!(forms, [
             "NA", "c()", "if", "index", "logical", "names", "string"
         ]);
+        assert!(value_edits > 0);
     }
 }

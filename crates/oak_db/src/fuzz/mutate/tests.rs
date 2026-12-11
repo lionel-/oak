@@ -15,6 +15,7 @@ use rand::SeedableRng;
 use super::history::different_query;
 use super::history::pending_replacements;
 use super::history::settleable_queries;
+use super::program::change_value_at;
 use super::program::is_source;
 use super::program::nest_statement;
 use super::program::redirect_source_edge;
@@ -853,6 +854,57 @@ fn branches(condition: Expr, name: &str, otherwise: Expr) -> Stmt {
         then: vec![Stmt::bind(name, Expr::Str("a".to_string()))],
         otherwise: vec![Stmt::bind(name, otherwise)],
     }
+}
+
+/// [`FixedChoice`] draws a slot and a constant in it, then a scalar of the
+/// palette at the same index. A replacement that would render like the
+/// original is wrapped in `c()`.
+#[test]
+fn test_change_value_rewrites_a_constant_and_keeps_names() {
+    let cases: Vec<(Vec<Stmt>, usize, Vec<Stmt>)> = vec![
+        (
+            vec![Stmt::bind("val_0", Expr::Num(1)), Stmt::use_of("val_0")],
+            0,
+            vec![Stmt::bind("val_0", Expr::Num(0)), Stmt::use_of("val_0")],
+        ),
+        (vec![Stmt::bind("val_0", Expr::Num(0))], 0, vec![
+            Stmt::bind("val_0", c(vec![Expr::Num(0), Expr::Num(1)])),
+        ]),
+        // A read is not a constant, so only the `then` branch's string is.
+        (
+            vec![branches(ident("val_2"), "val_0", ident("val_1"))],
+            1,
+            vec![Stmt::If {
+                condition: ident("val_2"),
+                then: vec![Stmt::bind("val_0", Expr::Str("b".to_string()))],
+                otherwise: vec![Stmt::bind("val_0", ident("val_1"))],
+            }],
+        ),
+    ];
+
+    for (statements, choice, expected) in cases {
+        let mut scenario = scenario_with(statements);
+        assert!(Step::ChangeValue.applies(&scenario));
+        change_value_at(&mut FixedChoice(choice), &mut scenario);
+        assert_eq!(
+            scenario.initial.files[0].program.render().text,
+            Program {
+                statements: expected
+            }
+            .render()
+            .text
+        );
+        assert!(scenario.validate().is_ok());
+    }
+}
+
+#[test]
+fn test_change_value_is_not_offered_without_a_constant() {
+    let scenario = scenario_with(vec![
+        Stmt::bind("val_0", ident("val_1")),
+        function_def("val_1", vec![]),
+    ]);
+    assert!(!Step::ChangeValue.applies(&scenario));
 }
 
 /// An `if` holds only flat statements, so no block hides inside it, and a

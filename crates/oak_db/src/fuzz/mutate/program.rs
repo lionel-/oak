@@ -22,6 +22,8 @@ use crate::fuzz::build::library;
 use crate::fuzz::build::shadow;
 use crate::fuzz::build::source_with;
 use crate::fuzz::choose::binding_name;
+use crate::fuzz::choose::change_value;
+use crate::fuzz::choose::has_constant;
 use crate::fuzz::choose::name_vocabulary;
 use crate::fuzz::choose::random_value;
 use crate::fuzz::choose::value_statement;
@@ -398,6 +400,24 @@ fn used_identifiers_mut(expr: &mut Expr) -> Vec<&mut String> {
         Expr::Function { .. } |
         Expr::Hole(_) => Vec::new(),
     }
+}
+
+/// Rewrites one constant without touching any name, so the semantic index
+/// changes only in values and name queries can cut off early.
+pub(super) fn change_value_at(rng: &mut impl Choose, scenario: &mut Scenario) {
+    let Some(slot) = pick(rng, value_slots(scenario)) else {
+        return;
+    };
+    let Some(stmt) = statement_mut(scenario, &slot) else {
+        panic!("invalid value slot: {slot:?}");
+    };
+    if !change_value(rng, stmt) {
+        panic!("value candidate holds no constant: {slot:?}");
+    }
+}
+
+pub(super) fn value_slots(scenario: &Scenario) -> Vec<Slot> {
+    slots_where(scenario, has_constant)
 }
 
 pub(super) fn reorder_statements(rng: &mut impl Choose, scenario: &mut Scenario) {

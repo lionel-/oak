@@ -28,6 +28,7 @@ use self::history::different_query;
 use self::history::insert_op;
 use self::program::add_source_edge;
 use self::program::break_cycle;
+use self::program::change_value_at;
 use self::program::closable_cycles;
 use self::program::close_cycle;
 use self::program::cycle_edge_slots;
@@ -48,6 +49,7 @@ use self::program::shadow_callee;
 use self::program::shadowable_slots;
 use self::program::swap_provider;
 use self::program::unnest_statement;
+use self::program::value_slots;
 use self::workspace::add_export;
 use self::workspace::add_file;
 use self::workspace::add_package;
@@ -122,6 +124,8 @@ enum Step {
     ReorderStatements,
     ShadowCallee,
     RenameIdentifier,
+    /// Rewrites a constant without touching any name.
+    ChangeValue,
     NestStatement,
     UnnestStatement,
     AddFile,
@@ -148,7 +152,7 @@ enum Step {
 // list changes seeded mutation sequences. The order keeps related mutations
 // adjacent rather than encoding priority. Each applicable step is registered
 // once, so all applicable steps have equal weight.
-const STEPS: [Step; 32] = [
+const STEPS: [Step; 33] = [
     Step::AddSourceEdge,
     Step::RedirectSourceEdge,
     Step::RemoveSourceEdge,
@@ -161,6 +165,7 @@ const STEPS: [Step; 32] = [
     Step::ReorderStatements,
     Step::ShadowCallee,
     Step::RenameIdentifier,
+    Step::ChangeValue,
     Step::NestStatement,
     Step::UnnestStatement,
     Step::AddFile,
@@ -213,6 +218,7 @@ impl Step {
             },
             Step::ShadowCallee => !shadowable_slots(scenario).is_empty(),
             Step::RenameIdentifier => !renameable_slots(scenario).is_empty(),
+            Step::ChangeValue => !value_slots(scenario).is_empty(),
             Step::RedirectSourceEdge | Step::RemoveSourceEdge | Step::SwapProvider => {
                 !slots_where(scenario, is_source).is_empty()
             },
@@ -269,6 +275,7 @@ impl Step {
             Step::ReorderStatements => reorder_statements(rng, scenario),
             Step::ShadowCallee => shadow_callee(rng, scenario),
             Step::RenameIdentifier => rename_identifier(rng, scenario),
+            Step::ChangeValue => change_value_at(rng, scenario),
             Step::NestStatement => nest_statement(rng, scenario),
             Step::UnnestStatement => unnest_statement(rng, scenario),
             Step::AddFile => add_file(rng, scenario),

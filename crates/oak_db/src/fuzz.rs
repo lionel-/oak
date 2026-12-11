@@ -55,6 +55,9 @@
 //! bind the same name. The value scan folds only `c()`, so the palette has no
 //! other call. An `if` is a leaf for mutation slots: its branches hold only
 //! statements without blocks or effects.
+//! Histories and a mutation step also rewrite one constant without touching
+//! any name, so value queries change while queries over names can cut off
+//! early.
 //!
 //! Package-owned `R/*.R` files form the loadable collation, while its remaining
 //! files are standalone scripts. A motif-position layout rotation ensures every

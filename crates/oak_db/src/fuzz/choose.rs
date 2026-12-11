@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use oak_semantic::effects::fuzz::EffectRecipe;
 use oak_semantic::fuzz::Expr;
 use oak_semantic::fuzz::Program;
 use oak_semantic::fuzz::Replacement;
@@ -71,7 +72,8 @@ const LOGICALS: [Option<bool>; 3] = [Some(true), Some(false), None];
 /// callee.
 const FOLD: &str = "c";
 
-/// A constant or a `c()` fold of constants, reading no binding.
+/// A constant or a `c()` fold of constants. Never reads a binding, so
+/// swapping one for another changes values without changing names.
 pub(super) fn random_constant(rng: &mut impl Choose) -> Expr {
     if !rng.odds(30) {
         return random_scalar(rng);
@@ -146,6 +148,82 @@ pub(super) fn value_statement(rng: &mut impl Choose, name: &str, room: usize) ->
         },
         _ => Stmt::bind(name, random_value(rng)),
     }
+}
+
+/// Replaces one constant of `stmt`, see [`constants_mut()`], with a different
+/// one. Returns `false` when `stmt` holds none.
+pub(super) fn change_value(rng: &mut impl Choose, stmt: &mut Stmt) -> bool {
+    let mut constants = constants_mut(stmt);
+    if constants.is_empty() {
+        return false;
+    }
+    let constant = constants.swap_remove(rng.index(constants.len()));
+    let mut replacement = random_constant(rng);
+    if render_expr(&replacement) == render_expr(constant) {
+        // Wrapping renders longer than the original, so it always differs.
+        replacement = Expr::Apply {
+            name: FOLD.to_string(),
+            args: vec![replacement, Expr::Num(1)],
+        };
+    }
+    *constant = replacement;
+    true
+}
+
+pub(super) fn has_constant(stmt: &Stmt) -> bool {
+    !constants_mut(&mut stmt.clone()).is_empty()
+}
+
+/// The value expressions of `stmt` that [`is_constant()`], excluding nested
+/// blocks, which slots address separately. An `if` contributes its condition
+/// and its branches' values.
+fn constants_mut(stmt: &mut Stmt) -> Vec<&mut Expr> {
+    let values: Vec<&mut Expr> = match stmt {
+        Stmt::Bind { value, .. } | Stmt::Expr(value) | Stmt::Replace { value, .. } => vec![value],
+        Stmt::Effect { recipe, .. } => match recipe {
+            EffectRecipe::Assign { value, .. } | EffectRecipe::Rebind { value, .. } => {
+                vec![value]
+            },
+            EffectRecipe::Source { .. } |
+            EffectRecipe::Attach { .. } |
+            EffectRecipe::Eval { .. } |
+            EffectRecipe::Quote { .. } |
+            EffectRecipe::QuoteHoles { .. } |
+            EffectRecipe::Substitute { .. } => vec![],
+        },
+        Stmt::If {
+            condition,
+            then,
+            otherwise,
+        } => {
+            let mut values = vec![condition];
+            for branch in then.iter_mut().chain(otherwise.iter_mut()) {
+                values.extend(constants_mut(branch));
+            }
+            values
+        },
+    };
+    values
+        .into_iter()
+        .filter(|value| is_constant(value))
+        .collect()
+}
+
+/// A literal or a `c()` fold of constants, reading no binding.
+fn is_constant(expr: &Expr) -> bool {
+    match expr {
+        Expr::Num(_) | Expr::Null | Expr::Str(_) | Expr::Logical(_) => true,
+        Expr::Apply { name, args } => name == FOLD && args.iter().all(is_constant),
+        Expr::Ident(_) | Expr::Function { .. } | Expr::Call { .. } | Expr::Hole(_) => false,
+    }
+}
+
+fn render_expr(expr: &Expr) -> String {
+    Program {
+        statements: vec![Stmt::Expr(expr.clone())],
+    }
+    .render()
+    .text
 }
 
 pub(super) const EXPORT_NAMES: usize = 3;
