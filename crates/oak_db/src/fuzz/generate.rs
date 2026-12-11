@@ -144,7 +144,16 @@ pub(crate) fn seed_corpus(seed: u64) -> Vec<Scenario> {
         if rng.random_bool(0.3) {
             initial.facts.may_be_computed = true;
         }
-        let mut ops = draft.history(&mut rng, usize::from(facts.is_some()) * 3);
+        // Files rarely look up the re-exported name, so the cold entry would
+        // be a re-export cycle's only reader. Every scenario of the group
+        // ends by reading the cycle too, in the history's last revision, and
+        // keeps that reader through mutations that replace its cold entry.
+        let cycle_reader = match layer {
+            PackageLayer::Cycle => draft.package_entry.clone(),
+            PackageLayer::Bare | PackageLayer::Chain | PackageLayer::Local => None,
+        };
+        let reserved = usize::from(facts.is_some()) * 3 + usize::from(cycle_reader.is_some());
+        let mut ops = draft.history(&mut rng, reserved);
         if let Some(facts) = facts {
             let visible = Query::VisibleNamesAt(FileId(0), Site::Eof);
             ops.extend([
@@ -153,6 +162,7 @@ pub(crate) fn seed_corpus(seed: u64) -> Vec<Scenario> {
                 Op::Query(visible),
             ]);
         }
+        ops.extend(cycle_reader.map(Op::Query));
 
         // File 0 participates in every non-isolated motif; additional files
         // can be disconnected. Demand its index before any history edits.
@@ -655,7 +665,9 @@ impl Draft {
         }
     }
 
-    fn history(&mut self, rng: &mut StdRng, reserved_facts: usize) -> Vec<Op> {
+    /// Leaves room within `MAX_OPS` for the `appended` ops the caller adds
+    /// after the history.
+    fn history(&mut self, rng: &mut StdRng, appended: usize) -> Vec<Op> {
         let mut ops = Vec::new();
         // Edits change programs, never the file or package lists the queries
         // draw from, so one shape serves the whole history.
@@ -670,7 +682,7 @@ impl Draft {
             0
         };
         for _ in 0..rng.random_range(1..=3) {
-            if ops.len() + MAX_ROUND_OPS + reserved + reserved_facts > MAX_OPS {
+            if ops.len() + MAX_ROUND_OPS + reserved + appended > MAX_OPS {
                 break;
             }
 
