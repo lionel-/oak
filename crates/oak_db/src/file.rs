@@ -249,9 +249,13 @@ impl File {
     /// or an `if` arm still counts as a dependency. For unconditional attaches
     /// in eager scopes, use [`Self::attached_packages()`].
     ///
-    /// Defensive fallback. [`Self::semantic_index`] and [`Self::cross_file_layers`]
-    /// do not read this query, so it cannot currently be Salsa's repeated key.
-    /// If a future dependency re-enters it,
+    /// Defensive fallback. No query that can be part of a cycle reads this one:
+    /// [`Self::semantic_index`] and [`Self::cross_file_layers`] don't, and its
+    /// own readers, `used_packages()` and `all_workspace_file_dependencies()`,
+    /// only feed workspace dependency discovery outside anything
+    /// `semantic_index()` reaches. The fuzz campaign's cycle handler floor lists
+    /// this handler as unreachable and fails if it fires
+    /// (`fuzz::oracle::handlers`). If a dependency re-enters it,
     /// [`attached_packages_anywhere_cycle_result`] returns no packages rather
     /// than panicking.
     #[salsa::tracked(returns(ref), cycle_result = attached_packages_anywhere_cycle_result)]
