@@ -14,6 +14,7 @@ use super::CollationView;
 use super::FileLoadLayers;
 use super::ImportLayer;
 use super::InheritedLayers;
+use super::LayerPackage;
 use crate::imports::attach_may_bind;
 use crate::load_context::load_context;
 use crate::load_context::search_path_kind;
@@ -146,19 +147,12 @@ impl Gate<'_, '_> {
     }
 
     fn layer(&mut self, layer: &ImportLayer) {
-        let db = self.db;
-        match layer {
-            ImportLayer::File(_) | ImportLayer::SourcingFile(_) => {},
-            ImportLayer::Import(package) => self.package(*package, false),
-            ImportLayer::Package(package) => self.package(*package, true),
-            ImportLayer::From(importer) => {
-                for source in importer.imported_from(db).values() {
-                    match importer.dependency(db, source) {
-                        Some(package) => self.package(package, false),
-                        None => self.complete = false,
-                    }
-                }
-            },
+        for layer_package in layer.packages(self.db) {
+            match layer_package {
+                LayerPackage::Imported(package) => self.package(package, false),
+                LayerPackage::Attached(package) => self.package(package, true),
+                LayerPackage::Unresolved => self.complete = false,
+            }
         }
     }
 

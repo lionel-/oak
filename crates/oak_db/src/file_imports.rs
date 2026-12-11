@@ -70,6 +70,40 @@ pub enum ImportLayer {
     Package(Package),
 }
 
+impl ImportLayer {
+    /// The packages whose names this layer exposes: the package of an
+    /// `import()` or search-path layer, and each source of an `importFrom()`
+    /// layer, once per imported name. File layers expose none.
+    pub fn packages(&self, db: &dyn SourceDb) -> Vec<LayerPackage> {
+        match self {
+            ImportLayer::File(_) | ImportLayer::SourcingFile(_) => Vec::new(),
+            ImportLayer::Import(package) => vec![LayerPackage::Imported(*package)],
+            ImportLayer::Package(package) => vec![LayerPackage::Attached(*package)],
+            ImportLayer::From(importer) => importer
+                .imported_from(db)
+                .values()
+                .map(|source| match importer.dependency(db, source) {
+                    Some(package) => LayerPackage::Imported(package),
+                    None => LayerPackage::Unresolved,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// A package an [`ImportLayer`] exposes names from, from
+/// [`ImportLayer::packages()`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerPackage {
+    /// Exports only: an `import()` package or an `importFrom()` source.
+    Imported(Package),
+    /// Exports and lazy data: a search-path package.
+    Attached(Package),
+    /// An `importFrom()` source that the importing package's environment
+    /// doesn't resolve.
+    Unresolved,
+}
+
 /// A layer of a position-specific lookup, walked in order until a definite
 /// binding stops it.
 ///

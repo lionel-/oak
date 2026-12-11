@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 use oak_db::Db;
 use oak_db::File;
-use oak_db::ImportLayer;
+use oak_db::LayerPackage;
 use oak_db::NamespaceVisibility;
 use oak_db::Package;
 
@@ -57,22 +57,12 @@ pub(crate) fn warm_package_names(state: &WorldState, pool: &AnalysisPool) {
 /// The packages whose names `File::visible_names_at()` lists from `file`'s
 /// import layers, including the sources of NAMESPACE `importFrom()` entries.
 fn visible_packages(db: &dyn Db, file: File) -> Vec<Package> {
-    let mut packages = Vec::new();
-    for layer in file.imports(db) {
-        match layer {
-            ImportLayer::Import(package) | ImportLayer::Package(package) => {
-                packages.push(*package);
-            },
-            ImportLayer::From(importer) => {
-                let sources = importer.imported_from(db);
-                packages.extend(
-                    sources
-                        .values()
-                        .filter_map(|source| importer.dependency(db, source)),
-                );
-            },
-            ImportLayer::File(_) | ImportLayer::SourcingFile(_) => {},
-        }
-    }
-    packages
+    file.imports(db)
+        .iter()
+        .flat_map(|layer| layer.packages(db))
+        .filter_map(|layer_package| match layer_package {
+            LayerPackage::Imported(package) | LayerPackage::Attached(package) => Some(package),
+            LayerPackage::Unresolved => None,
+        })
+        .collect()
 }
