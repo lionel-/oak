@@ -301,6 +301,36 @@ impl Observe for Collect {
     }
 }
 
+/// What one historical execution of a scenario observed, for comparing two
+/// executions of the same scenario.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Recording {
+    /// Every compared query's answer, in execution order.
+    pub(crate) observations: Vec<Observation>,
+    /// The historical database's recovery-log entries, without the
+    /// reference's.
+    pub(crate) fired: Vec<String>,
+}
+
+/// Records a historical execution without a reference.
+#[derive(Default)]
+pub(crate) struct Record {
+    pub(crate) observations: Vec<Observation>,
+}
+
+impl Observe for Record {
+    fn answered(
+        &mut self,
+        db: &dyn Db,
+        _spec: &WorkspaceSpec,
+        _query: &Query,
+        answer: Answer<'_>,
+    ) -> Observed {
+        self.observations.push(observe(db, answer));
+        Observed::proceed(None)
+    }
+}
+
 pub(crate) struct Compare<'scenario, R: Reference> {
     scenario: &'scenario Scenario,
     reference: R,
@@ -325,6 +355,10 @@ pub(crate) struct Compare<'scenario, R: Reference> {
     checkpoint: Checkpoint,
     counts: Counts,
     finding: Option<Mismatch>,
+    /// Every historical answer, in execution order, compared or skipped.
+    observations: Vec<Observation>,
+    /// The recovery-log intervals of reference executions.
+    reference_intervals: Vec<Range<usize>>,
 }
 
 impl<'scenario, R: Reference> Compare<'scenario, R> {
@@ -342,6 +376,28 @@ impl<'scenario, R: Reference> Compare<'scenario, R> {
             checkpoint: Checkpoint::ColdEntry,
             counts: Counts::default(),
             finding: None,
+            observations: Vec::new(),
+            reference_intervals: Vec::new(),
+        }
+    }
+
+    /// The historical execution's observations and firings. Read it before
+    /// another run resets the recovery log.
+    pub(crate) fn recording(&self) -> Recording {
+        let fired = recovery::fired()
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                !self
+                    .reference_intervals
+                    .iter()
+                    .any(|interval| interval.contains(index))
+            })
+            .map(|(_, entry)| entry)
+            .collect();
+        Recording {
+            observations: self.observations.clone(),
+            fired,
         }
     }
 
@@ -545,6 +601,7 @@ impl<R: Reference> Observe for Compare<'_, R> {
 
         // Capture the historical result before reference work can affect recovery state.
         let historical = observe(db, answer);
+        self.observations.push(historical.clone());
 
         self.account_historical();
         if self.checkpoint == Checkpoint::ColdEntry {
@@ -555,12 +612,24 @@ impl<R: Reference> Observe for Compare<'_, R> {
             return Observed::proceed(None);
         }
 
-        let (reference, interval) = self.reference.observe(spec, query);
+        let (reference, interval) = self.observe_reference(spec, query);
         self.conclude(query, historical, reference, interval)
     }
 }
 
 impl<R: Reference> Compare<'_, R> {
+    fn observe_reference(
+        &mut self,
+        spec: &WorkspaceSpec,
+        query: &Query,
+    ) -> (Observation, Option<Range<usize>>) {
+        let (reference, interval) = self.reference.observe(spec, query);
+        if let Some(interval) = &interval {
+            self.reference_intervals.push(interval.clone());
+        }
+        (reference, interval)
+    }
+
     /// At the cold entry, both databases are cold, hold the same spec, and run
     /// the same first query, so they do identical work. Their answers and
     /// their recovery-log entries must then match even when a cycle recovers.
@@ -573,7 +642,7 @@ impl<R: Reference> Compare<'_, R> {
         // `run()` resets the log before the cold entry, which is the first
         // query, so every entry accounted so far is the cold entry's.
         let historical_end = self.accounted;
-        let (reference, interval) = self.reference.observe(spec, query);
+        let (reference, interval) = self.observe_reference(spec, query);
         if !self.historical_recovered && interval.is_none() {
             return self.conclude(query, historical, reference, interval);
         }

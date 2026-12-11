@@ -3,6 +3,7 @@
 //! Mismatches and caught panics save the scenario as JSON for `just
 //! fuzz-replay-semantic` before failing. Aborts and hangs never reach
 //! reporting, so they rely on the text artifact written before each operation.
+//! Each scenario then runs again to check that its execution is deterministic.
 //! The campaign neither shrinks failures nor maintains its own corpus. Report
 //! descendant counts separately because seed coverage cannot show whether
 //! mutations reach comparisons.
@@ -21,6 +22,8 @@ use crate::fuzz::oracle::compare::Compare;
 use crate::fuzz::oracle::compare::Counts;
 use crate::fuzz::oracle::compare::Fresh;
 use crate::fuzz::oracle::compare::Mismatch;
+use crate::fuzz::oracle::compare::Record;
+use crate::fuzz::oracle::compare::Recording;
 use crate::fuzz::oracle::compare::Reference;
 use crate::fuzz::oracle::reduce;
 use crate::fuzz::scenario::Scenario;
@@ -53,12 +56,15 @@ pub(crate) struct Summary {
     /// together. `Fallbacks` never clears such a firing, so each one skips
     /// every later comparison of its scenario without a failure.
     pub(crate) keyless_firings: Firings,
+    /// Scenarios, seeds and descendants, run twice to the same observations
+    /// and firings.
+    pub(crate) deterministic: usize,
 }
 
 impl Summary {
     pub(crate) fn render(&self) -> String {
         format!(
-            "scenarios {} seeds + {} descendants ({} mutations exhausted) in {:?}\n\
+            "scenarios {} seeds + {} descendants ({} mutations exhausted, {} replayed deterministically) in {:?}\n\
              seeds:       {}\n\
              descendants: {}\n\
              seed firings:       {}\n\
@@ -67,6 +73,7 @@ impl Summary {
             self.scenarios,
             self.descendant_scenarios,
             self.exhausted,
+            self.deterministic,
             self.elapsed,
             render_counts(&self.seeds),
             render_counts(&self.descendants),
@@ -86,6 +93,7 @@ impl Summary {
         self.seed_firings.add(&other.seed_firings);
         self.descendant_firings.add(&other.descendant_firings);
         self.keyless_firings.add(&other.keyless_firings);
+        self.deterministic += other.deterministic;
     }
 }
 
@@ -188,10 +196,13 @@ fn run_corpus(mut corpus: Vec<Scenario>, seed: u64, mutations: usize) -> Summary
     let mut summary = Summary::default();
 
     for scenario in &corpus {
-        let outcome = compare(&runner, scenario, Fresh);
+        let (outcome, recording) = compare_recorded(&runner, scenario, Fresh);
         summary.seeds.add(&report(&runner, scenario, outcome));
+        // Count before the replay resets the recovery log.
         summary.seed_firings.add_last_scenario();
         summary.keyless_firings.add_last_scenario_keyless();
+        check_deterministic(&runner, scenario, &recording);
+        summary.deterministic += 1;
         summary.scenarios += 1;
     }
 
@@ -206,17 +217,67 @@ fn run_corpus(mut corpus: Vec<Scenario>, seed: u64, mutations: usize) -> Summary
             continue;
         }
 
-        let outcome = compare(&runner, &corpus[entry], Fresh);
+        let (outcome, recording) = compare_recorded(&runner, &corpus[entry], Fresh);
         summary
             .descendants
             .add(&report(&runner, &corpus[entry], outcome));
         summary.descendant_firings.add_last_scenario();
         summary.keyless_firings.add_last_scenario_keyless();
+        check_deterministic(&runner, &corpus[entry], &recording);
+        summary.deterministic += 1;
         summary.descendant_scenarios += 1;
     }
 
     summary.elapsed = started.elapsed();
     summary
+}
+
+/// Runs `scenario` again in a fresh historical database, with the same query
+/// order, and panics unless every observation and firing repeats `recording`.
+/// Recovery legitimately depends on which key a query order repeats, so only
+/// the same order must agree. This catches nondeterminism from hash order or
+/// threads, not wrong answers.
+fn check_deterministic(runner: &Runner, scenario: &Scenario, recording: &Recording) {
+    let mut record = Record::default();
+    let outcome = runner.check_observed(scenario, &mut record);
+    if let Err(panic) = outcome {
+        panic!(
+            "panicked when replayed, not when first run\n{panic}\n{}",
+            save_replay_input(runner, scenario)
+        );
+    }
+    let replayed = Recording {
+        observations: record.observations,
+        fired: recovery::fired(),
+    };
+    if replayed == *recording {
+        return;
+    }
+
+    let divergence = match recording
+        .observations
+        .iter()
+        .zip(&replayed.observations)
+        .position(|(first, second)| first != second)
+    {
+        Some(index) => format!(
+            "observation {index}\n  first run: {:?}\n  replay:    {:?}",
+            recording.observations[index], replayed.observations[index]
+        ),
+        None => format!(
+            "observations {} and {}, firings\n  first run: {:?}\n  replay:    {:?}",
+            recording.observations.len(),
+            replayed.observations.len(),
+            recording.fired,
+            replayed.fired
+        ),
+    };
+    panic!(
+        "nondeterministic replay\n{}\n{divergence}\n{}{}",
+        scenario.header(),
+        scenario.render(),
+        save_replay_input(runner, scenario),
+    );
 }
 
 #[derive(Debug, Default)]
@@ -336,16 +397,28 @@ pub(crate) fn reduce_and_report(scenario: Scenario, seed: u64, shrink_iters: usi
 
 /// Return a mismatch before a later panic because the mismatch stops the comparison.
 pub(super) fn compare<R: Reference>(runner: &Runner, scenario: &Scenario, reference: R) -> Outcome {
+    let (outcome, _) = compare_recorded(runner, scenario, reference);
+    outcome
+}
+
+/// Like [`compare()`], also returning what the historical execution observed.
+fn compare_recorded<R: Reference>(
+    runner: &Runner,
+    scenario: &Scenario,
+    reference: R,
+) -> (Outcome, Recording) {
     let mut observer = Compare::new(scenario, reference);
     let outcome = runner.check_observed(scenario, &mut observer);
+    let recording = observer.recording();
 
     if let Some(finding) = observer.finding() {
-        return Outcome::Mismatch(finding.clone());
+        return (Outcome::Mismatch(finding.clone()), recording);
     }
-    match outcome {
+    let outcome = match outcome {
         Ok(()) => Outcome::Clean(observer.counts().clone()),
         Err(panic) => Outcome::Panicked(panic),
-    }
+    };
+    (outcome, recording)
 }
 
 /// Panics for a mismatch or execution panic after saving the scenario as replayable JSON.
@@ -390,6 +463,7 @@ fn shell_quote(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use std::ops::Range;
+    use std::panic::AssertUnwindSafe;
 
     use stdext::result::ResultExt;
 
@@ -467,6 +541,34 @@ mod tests {
             .collect();
 
         assert_eq!(gaps, Vec::new());
+    }
+
+    /// A replay that observes something else than the first run is reported,
+    /// and an identical one is not.
+    #[test]
+    fn test_a_replay_that_differs_from_the_first_run_is_reported() {
+        let scenario = corpus::scenario("rename_and_undo_across_files");
+        let runner = Runner::open();
+        let (outcome, mut recording) = compare_recorded(&runner, &scenario, Fresh);
+        assert!(matches!(outcome, Outcome::Clean(_)));
+
+        check_deterministic(&runner, &scenario, &recording);
+
+        recording.fired.push("semantic_index(a.R)".to_string());
+        // Not `catch_quietly()`, which the replay's own `catch_quietly()`
+        // disarms on return.
+        let reported = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            check_deterministic(&runner, &scenario, &recording)
+        }));
+        let message = match reported {
+            Err(payload) => match payload.downcast::<String>() {
+                Ok(message) => *message,
+                Err(_) => panic!("expected a formatted panic message"),
+            },
+            Ok(()) => panic!("expected the divergence to be reported"),
+        };
+        assert!(message.contains("nondeterministic replay"));
+        assert!(message.contains("just fuzz-replay-semantic"));
     }
 
     fn uncompared(counts: &Counts) -> Vec<&'static str> {
