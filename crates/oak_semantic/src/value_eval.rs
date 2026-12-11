@@ -503,7 +503,7 @@ fn number_literal(value: &AnyRExpression) -> Option<Value> {
 /// absolute value are exactly representable as doubles. Multiplication for
 /// non-negative scales, or division for negative scales, gives one correctly
 /// rounded result that Rust's parser also produces.
-fn parse_decimal(text: &str) -> Option<f64> {
+pub(crate) fn parse_decimal(text: &str) -> Option<f64> {
     let (mantissa, exponent) = match text.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
         None => (text, 0),

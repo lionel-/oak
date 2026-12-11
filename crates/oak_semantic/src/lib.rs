@@ -1,4 +1,5 @@
 pub mod builder;
+pub mod declaration;
 pub mod effects;
 #[cfg(feature = "testing")]
 pub mod fuzz;

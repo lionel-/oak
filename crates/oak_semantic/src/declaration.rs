@@ -1,0 +1,252 @@
+//! What a function declares about itself: the operators of Oak's closed
+//! vocabulary, applied to its formals.
+//!
+//! A declaration is written as the first statement of a function body:
+//!
+//! ```r
+//! source <- function(file, local = FALSE, echo = verbose, ...) {
+//!   declare(oak(Source(.(file), envir = if (.(local)) .(parent.frame()) else .(globalenv()))))
+//! }
+//! ```
+//!
+//! Inside `oak()`, a named entry is about a formal (`expr = EvalQ(.(envir))`,
+//! `n = Integer`, `expr = Quote + Character`), and an unnamed entry is about
+//! the call (`Attach(...)`, `Returns(Never)`). A `.()` hole marks R code that
+//! reads the arguments; everything else is vocabulary. A word outside the core
+//! vocabulary is written with its package (`rlang::EvalTidy`).
+//!
+//! [`parse_declaration()`] reads a declaration from a function literal, and
+//! [`Declaration`]'s `Display` writes it back as a function literal. The IR
+//! holds no syntax and no database ids, so it compares equal across edits that
+//! keep the declaration and can be written to a stub and read back.
+
+mod parse;
+mod print;
+#[cfg(test)]
+mod tests;
+
+pub use parse::parse_declaration;
+pub use parse::DeclarationDiagnostic;
+pub use parse::ParsedDeclaration;
+
+use crate::effects::SourceTarget;
+use crate::effects::TargetAccess;
+use crate::semantic_index::EvalTiming;
+pub use crate::signature::EnvOperation;
+use crate::signature::Formal;
+use crate::signature::Signature;
+
+/// A function's declaration: its signature and the entries of its
+/// `declare(oak(...))`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Declaration {
+    /// The complete signature of the function literal. Its defaults are
+    /// read in the callee's frame, so `envir = parent.frame()` is the call
+    /// site.
+    signature: Signature,
+    /// Named entries, one per formal at most, in source order.
+    arguments: Vec<ArgumentEntry>,
+    /// Unnamed entries in source order.
+    effects: Vec<EffectEntry>,
+}
+
+/// A formal of the declaration's signature, by position. Only the parser
+/// creates one, from a name the signature lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FormalRef(usize);
+
+/// A named entry, `formal = Evaluation + Type`. At least one of the two
+/// parts is present.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ArgumentEntry {
+    formal: FormalRef,
+    evaluation: Option<Evaluation>,
+    ty: Option<TypeExpr>,
+}
+
+/// How the callee evaluates an argument.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Evaluation {
+    /// `Quote`: captured unevaluated.
+    Quote,
+    /// `EvalQ(envir, eager = TRUE)`: captured, then evaluated in `envir`, at
+    /// the call or, with `eager = FALSE`, at an unknown later time.
+    EvalQ { envir: Operand, timing: EvalTiming },
+    /// `Bquote`: captured, except for its `.()` holes, as `bquote()` does.
+    Bquote,
+    /// `Substitute`: captured, with the symbols the frame binds replaced, as
+    /// `substitute()` does.
+    Substitute,
+    /// A package's word, which Oak stores without interpreting.
+    Qualified(QualifiedWord),
+}
+
+/// An unnamed entry: what the call does or returns.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum EffectEntry {
+    /// `Attach(package)`: attaches the package `package` names.
+    Attach { package: Operand },
+    /// `Source(path, envir, target = "file", recursive = FALSE)`: runs the
+    /// files `path` names in `envir`. `target` is `"file"`, `"dir"` or
+    /// `"file_or_dir"`; `recursive` applies to directories. A default path is
+    /// the default of the formal `path` reads.
+    Source {
+        path: Operand,
+        envir: Operand,
+        target: SourceTarget,
+    },
+    /// `Assign(name, value, envir, value_envir, inherits)`: binds the name
+    /// `name` holds to `value` in `envir`. `value_envir` is where the value
+    /// is evaluated, when that isn't the caller; `inherits` makes the call
+    /// bind in the nearest enclosing frame that binds the name.
+    Assign {
+        name: Operand,
+        value: Operand,
+        envir: Operand,
+        value_envir: Option<Operand>,
+        inherits: Option<Operand>,
+    },
+    /// `BindingOperator(read = FALSE)`: a binary operator that binds the
+    /// name on its left to the value on its right, reading the name first
+    /// when `read = TRUE` (`x %<>% f()`).
+    BindingOperator { access: TargetAccess },
+    /// `Eval(expr, envir)`: evaluates the value of `expr` in `envir`.
+    Eval { expr: Operand, envir: Operand },
+    /// `PackageName(package)`: `package` names a package, for completions.
+    PackageName { package: Operand },
+    /// `Combine`: the value is `c()`'s combination of the arguments.
+    Combine,
+    /// `Returns(type)`: the type of the value the call returns.
+    Returns(Operand),
+    /// A package's word, which Oak stores without interpreting.
+    Qualified(QualifiedWord),
+}
+
+/// An operand of a word: a hole, a choice between operands, or a type.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Operand {
+    Hole(Hole),
+    /// `if (.(condition)) then else otherwise`, on the value of a formal.
+    If {
+        condition: FormalRef,
+        then: Box<Operand>,
+        otherwise: Box<Operand>,
+    },
+    /// A type word. Only in a type position, such as `Returns()`.
+    Type(TypeExpr),
+}
+
+/// The R code inside `.()`, from the bounded set Oak interprets. Read in the
+/// callee's frame.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Hole {
+    /// `.(x)`: the value of the formal `x`.
+    Force(FormalRef),
+    /// `.(substitute(x))`: the expression supplied for `x`, unevaluated.
+    Substitute(FormalRef),
+    /// `.(parent.frame())` and the other environment operations.
+    Environment(EnvOperation),
+}
+
+/// A type word. Only `Never` and the atomic names are core words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TypeExpr {
+    Never,
+    Atomic(AtomicKind),
+}
+
+/// The storage kind of an atomic vector, R's `typeof()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AtomicKind {
+    Raw,
+    Logical,
+    Integer,
+    Double,
+    Complex,
+    Character,
+}
+
+/// A word written with its package, `pkg::Word(...)`, with its arguments
+/// read as operands.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct QualifiedWord {
+    pub package: String,
+    pub name: String,
+    pub arguments: Vec<WordArgument>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WordArgument {
+    pub name: Option<String>,
+    pub value: Operand,
+}
+
+impl Declaration {
+    pub fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    pub fn formal(&self, formal: FormalRef) -> &Formal {
+        match self.signature.formals().get(formal.0) {
+            Some(found) => found,
+            None => panic!("`FormalRef` {} out of range for its declaration", formal.0),
+        }
+    }
+
+    pub fn arguments(&self) -> &[ArgumentEntry] {
+        &self.arguments
+    }
+
+    /// The named entry for `formal`, if any.
+    pub fn argument(&self, formal: FormalRef) -> Option<&ArgumentEntry> {
+        self.arguments.iter().find(|entry| entry.formal == formal)
+    }
+
+    pub fn effects(&self) -> &[EffectEntry] {
+        &self.effects
+    }
+}
+
+impl FormalRef {
+    /// The formal's position in the declaration's signature.
+    pub fn index(self) -> usize {
+        self.0
+    }
+}
+
+impl ArgumentEntry {
+    pub fn formal(&self) -> FormalRef {
+        self.formal
+    }
+
+    pub fn evaluation(&self) -> Option<&Evaluation> {
+        self.evaluation.as_ref()
+    }
+
+    pub fn ty(&self) -> Option<TypeExpr> {
+        self.ty
+    }
+}
+
+impl AtomicKind {
+    pub const ALL: [AtomicKind; 6] = [
+        AtomicKind::Raw,
+        AtomicKind::Logical,
+        AtomicKind::Integer,
+        AtomicKind::Double,
+        AtomicKind::Complex,
+        AtomicKind::Character,
+    ];
+
+    /// The word for this kind in a declaration.
+    pub fn word(self) -> &'static str {
+        match self {
+            AtomicKind::Raw => "Raw",
+            AtomicKind::Logical => "Logical",
+            AtomicKind::Integer => "Integer",
+            AtomicKind::Double => "Double",
+            AtomicKind::Complex => "Complex",
+            AtomicKind::Character => "Character",
+        }
+    }
+}

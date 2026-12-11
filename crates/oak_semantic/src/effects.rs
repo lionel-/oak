@@ -563,7 +563,7 @@ pub trait ScopeContext {
 }
 
 /// Whether an assign effect reads its target before writing it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TargetAccess {
     /// Writes the target without reading it, as in `x <- value`.
@@ -791,7 +791,7 @@ pub struct SourcePath {
 }
 
 /// What a source function's path argument points at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SourceTarget {
     /// A single file, as base `source()` takes.
     File,

@@ -49,10 +49,30 @@ pub struct Formal {
 /// A formal's default, when it has one.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FormalDefault {
-    /// A default whose value Oak doesn't interpret, such as `parent.frame()`.
+    /// A default whose value Oak doesn't interpret, such as
+    /// `getOption("verbose")`.
     Uninterpreted,
     /// A literal default, such as the `FALSE` of `local = FALSE`.
     Value(Value),
+    /// An environment operation, such as the `parent.frame()` of
+    /// `envir = parent.frame()`. Read in the callee's frame.
+    Environment(EnvOperation),
+}
+
+/// An environment operation as written, before the frame it is read in
+/// gives it a meaning: `parent.frame()` in a formal's default is the call
+/// site, while written at the call it is the caller's caller.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum EnvOperation {
+    /// `parent.frame()`, or `parent.frame(1)`.
+    ParentFrame,
+    /// `globalenv()`.
+    GlobalEnv,
+    /// `environment()`: the frame the operation is read in.
+    Environment,
+    /// `new.env(parent = parent)`. `new.env()` has the parent
+    /// `environment()`.
+    NewEnv { parent: Box<EnvOperation> },
 }
 
 impl Signature {
@@ -87,7 +107,8 @@ impl Signature {
     }
 
     /// The complete signature of a function literal. A default is
-    /// interpreted only when it is a literal. A parameter whose name doesn't
+    /// interpreted only when it is a literal or an environment operation
+    /// ([`env_operation()`]). A parameter whose name doesn't
     /// parse is left out, as is the default of `function(x = )`, which R
     /// rejects but which appears while the user types.
     pub fn from_function(function: &RFunctionDefinition) -> Self {
@@ -170,9 +191,14 @@ impl Formal {
         let default = parameter
             .default()
             .and_then(|default| default.value().ok())
-            .map(|value| match literal_value(&value).filter(within_budget) {
-                Some(value) => FormalDefault::Value(value),
-                None => FormalDefault::Uninterpreted,
+            .map(|value| {
+                if let Some(literal) = literal_value(&value).filter(within_budget) {
+                    return FormalDefault::Value(literal);
+                }
+                match env_operation(&value) {
+                    Some(operation) => FormalDefault::Environment(operation),
+                    None => FormalDefault::Uninterpreted,
+                }
             });
         Some(Self::new(name, default))
     }
@@ -187,6 +213,58 @@ impl Formal {
 
     pub fn is_dots(&self) -> bool {
         self.name == "..."
+    }
+}
+
+/// Recognize an environment operation: `parent.frame()` (or
+/// `parent.frame(1)`), `globalenv()`, `environment()`, and `new.env()` with
+/// an optional `parent` that is itself an environment operation. Any other
+/// argument means a frame Oak doesn't interpret.
+pub(crate) fn env_operation(expr: &AnyRExpression) -> Option<EnvOperation> {
+    let AnyRExpression::RCall(call) = expr else {
+        return None;
+    };
+    let Ok(AnyRExpression::RIdentifier(function)) = call.function() else {
+        return None;
+    };
+    let arguments = call
+        .arguments()
+        .ok()?
+        .items()
+        .iter()
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    match (function.name_text().as_str(), arguments.as_slice()) {
+        ("parent.frame", []) => Some(EnvOperation::ParentFrame),
+        ("parent.frame", [generation]) if is_first_generation(generation) => {
+            Some(EnvOperation::ParentFrame)
+        },
+        ("globalenv", []) => Some(EnvOperation::GlobalEnv),
+        ("environment", []) => Some(EnvOperation::Environment),
+        ("new.env", []) => Some(EnvOperation::NewEnv {
+            parent: Box::new(EnvOperation::Environment),
+        }),
+        ("new.env", [parent]) if argument_name(parent).as_deref() == Some("parent") => {
+            let parent = env_operation(&parent.value()?)?;
+            Some(EnvOperation::NewEnv {
+                parent: Box::new(parent),
+            })
+        },
+        _ => None,
+    }
+}
+
+/// `1` as the `n` of `parent.frame(n)`, the default.
+fn is_first_generation(argument: &RArgument) -> bool {
+    if argument.name_clause().is_some() && argument_name(argument).as_deref() != Some("n") {
+        return false;
+    }
+    match argument.value().and_then(|value| literal_value(&value)) {
+        Some(Value::Integer(elements)) => elements.as_slice() == [Some(1)],
+        Some(Value::Double(elements)) => {
+            matches!(elements.as_slice(), [Some(element)] if element.get() == 1.0)
+        },
+        _ => false,
     }
 }
 
@@ -635,6 +713,7 @@ mod tests {
     use super::ArgumentMatch::Duplicate;
     use super::ArgumentMatch::Unknown;
     use super::ArgumentMatch::Unused;
+    use super::EnvOperation;
     use super::Formal;
     use super::FormalDefault;
     use super::MatchKind;
@@ -1095,7 +1174,10 @@ mod tests {
                 String::from("local"),
                 Some(FormalDefault::Value(Value::Logical(vec![Some(false)])))
             ),
-            Formal::new(String::from("env"), Some(FormalDefault::Uninterpreted)),
+            Formal::new(
+                String::from("env"),
+                Some(FormalDefault::Environment(EnvOperation::ParentFrame))
+            ),
             Formal::new(
                 String::from("s"),
                 Some(FormalDefault::Value(Value::Character(vec![Some(

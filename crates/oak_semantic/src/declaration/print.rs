@@ -1,0 +1,416 @@
+use std::fmt;
+
+use oak_core::identifier::is_valid_symbol;
+
+use crate::declaration::ArgumentEntry;
+use crate::declaration::Declaration;
+use crate::declaration::EffectEntry;
+use crate::declaration::EnvOperation;
+use crate::declaration::Evaluation;
+use crate::declaration::FormalRef;
+use crate::declaration::Hole;
+use crate::declaration::Operand;
+use crate::declaration::QualifiedWord;
+use crate::declaration::TypeExpr;
+use crate::effects::DirWalk;
+use crate::effects::SourceTarget;
+use crate::effects::TargetAccess;
+use crate::semantic_index::EvalTiming;
+use crate::signature::FormalDefault;
+use crate::value::Value;
+use crate::value_eval::parse_decimal;
+
+/// A default the IR doesn't interpret has no text in it, so it is written as
+/// this call, which reads back as an uninterpreted default.
+const UNINTERPRETED_DEFAULT: &str = "uninterpreted()";
+
+/// Writes the declaration as a function literal that
+/// [`parse_declaration()`](super::parse_declaration()) reads back to an equal
+/// declaration. Entries take a canonical form: named entries first, optional
+/// arguments at their defaults left out.
+impl fmt::Display for Declaration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("function(")?;
+        for (index, formal) in self.signature.formals().iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            f.write_str(&formal_symbol(formal.name()))?;
+            match formal.default() {
+                None => {},
+                Some(FormalDefault::Value(value)) => write!(f, " = {}", DisplayValue(value))?,
+                Some(FormalDefault::Environment(operation)) => {
+                    write!(f, " = {}", DisplayEnv(operation))?
+                },
+                Some(FormalDefault::Uninterpreted) => write!(f, " = {UNINTERPRETED_DEFAULT}")?,
+            }
+        }
+        f.write_str(") declare(oak(")?;
+
+        let mut first = true;
+        for entry in &self.arguments {
+            separate(f, &mut first)?;
+            self.write_argument(f, entry)?;
+        }
+        for effect in &self.effects {
+            separate(f, &mut first)?;
+            self.write_effect(f, effect)?;
+        }
+        f.write_str("))")
+    }
+}
+
+fn separate(f: &mut fmt::Formatter<'_>, first: &mut bool) -> fmt::Result {
+    if !*first {
+        f.write_str(", ")?;
+    }
+    *first = false;
+    Ok(())
+}
+
+impl Declaration {
+    fn write_argument(&self, f: &mut fmt::Formatter<'_>, entry: &ArgumentEntry) -> fmt::Result {
+        write!(f, "{} = ", self.formal_text(entry.formal))?;
+        if let Some(evaluation) = &entry.evaluation {
+            self.write_evaluation(f, evaluation)?;
+            if entry.ty.is_some() {
+                f.write_str(" + ")?;
+            }
+        }
+        if let Some(ty) = entry.ty {
+            write_type(f, ty)?;
+        }
+        Ok(())
+    }
+
+    fn write_evaluation(&self, f: &mut fmt::Formatter<'_>, evaluation: &Evaluation) -> fmt::Result {
+        match evaluation {
+            Evaluation::Quote => f.write_str("Quote"),
+            Evaluation::EvalQ { envir, timing } => {
+                f.write_str("EvalQ(")?;
+                self.write_operand(f, envir)?;
+                if *timing == EvalTiming::Lazy {
+                    f.write_str(", eager = FALSE")?;
+                }
+                f.write_str(")")
+            },
+            Evaluation::Bquote => f.write_str("Bquote"),
+            Evaluation::Substitute => f.write_str("Substitute"),
+            Evaluation::Qualified(word) => self.write_qualified(f, word),
+        }
+    }
+
+    fn write_effect(&self, f: &mut fmt::Formatter<'_>, effect: &EffectEntry) -> fmt::Result {
+        match effect {
+            EffectEntry::Attach { package } => {
+                f.write_str("Attach(")?;
+                self.write_operand(f, package)?;
+                f.write_str(")")
+            },
+            EffectEntry::Source {
+                path,
+                envir,
+                target,
+            } => {
+                f.write_str("Source(")?;
+                self.write_operand(f, path)?;
+                f.write_str(", envir = ")?;
+                self.write_operand(f, envir)?;
+                let (target, walk) = match target {
+                    SourceTarget::File => (None, DirWalk::Shallow),
+                    SourceTarget::Dir(walk) => (Some("dir"), *walk),
+                    SourceTarget::FileOrDir(walk) => (Some("file_or_dir"), *walk),
+                };
+                if let Some(target) = target {
+                    write!(f, ", target = \"{target}\"")?;
+                }
+                if walk == DirWalk::Recursive {
+                    f.write_str(", recursive = TRUE")?;
+                }
+                f.write_str(")")
+            },
+            EffectEntry::Assign {
+                name,
+                value,
+                envir,
+                value_envir,
+                inherits,
+            } => {
+                f.write_str("Assign(")?;
+                self.write_operand(f, name)?;
+                f.write_str(", ")?;
+                self.write_operand(f, value)?;
+                f.write_str(", envir = ")?;
+                self.write_operand(f, envir)?;
+                if let Some(value_envir) = value_envir {
+                    f.write_str(", value_envir = ")?;
+                    self.write_operand(f, value_envir)?;
+                }
+                if let Some(inherits) = inherits {
+                    f.write_str(", inherits = ")?;
+                    self.write_operand(f, inherits)?;
+                }
+                f.write_str(")")
+            },
+            EffectEntry::BindingOperator { access } => match access {
+                TargetAccess::Write => f.write_str("BindingOperator"),
+                TargetAccess::ReadWrite => f.write_str("BindingOperator(read = TRUE)"),
+            },
+            EffectEntry::Eval { expr, envir } => {
+                f.write_str("Eval(")?;
+                self.write_operand(f, expr)?;
+                f.write_str(", envir = ")?;
+                self.write_operand(f, envir)?;
+                f.write_str(")")
+            },
+            EffectEntry::PackageName { package } => {
+                f.write_str("PackageName(")?;
+                self.write_operand(f, package)?;
+                f.write_str(")")
+            },
+            EffectEntry::Combine => f.write_str("Combine"),
+            EffectEntry::Returns(ty) => {
+                f.write_str("Returns(")?;
+                self.write_operand(f, ty)?;
+                f.write_str(")")
+            },
+            EffectEntry::Qualified(word) => self.write_qualified(f, word),
+        }
+    }
+
+    fn write_operand(&self, f: &mut fmt::Formatter<'_>, operand: &Operand) -> fmt::Result {
+        match operand {
+            Operand::Hole(hole) => self.write_hole(f, hole),
+            Operand::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                write!(f, "if (.({})) ", self.formal_text(*condition))?;
+                // Without parentheses, an `if` in the `then` branch would take
+                // the `else` that follows.
+                if matches!(**then, Operand::If { .. }) {
+                    f.write_str("(")?;
+                    self.write_operand(f, then)?;
+                    f.write_str(")")?;
+                } else {
+                    self.write_operand(f, then)?;
+                }
+                f.write_str(" else ")?;
+                self.write_operand(f, otherwise)
+            },
+            Operand::Type(ty) => write_type(f, *ty),
+        }
+    }
+
+    fn write_hole(&self, f: &mut fmt::Formatter<'_>, hole: &Hole) -> fmt::Result {
+        match hole {
+            Hole::Force(formal) => write!(f, ".({})", self.formal_text(*formal)),
+            Hole::Substitute(formal) => write!(f, ".(substitute({}))", self.formal_text(*formal)),
+            Hole::Environment(operation) => write!(f, ".({})", DisplayEnv(operation)),
+        }
+    }
+
+    fn write_qualified(&self, f: &mut fmt::Formatter<'_>, word: &QualifiedWord) -> fmt::Result {
+        write!(
+            f,
+            "{}::{}",
+            vocabulary_name(&word.package),
+            vocabulary_name(&word.name)
+        )?;
+        if word.arguments.is_empty() {
+            return Ok(());
+        }
+        f.write_str("(")?;
+        for (index, argument) in word.arguments.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            if let Some(name) = &argument.name {
+                write!(f, "{} = ", vocabulary_name(name))?;
+            }
+            self.write_operand(f, &argument.value)?;
+        }
+        f.write_str(")")
+    }
+
+    fn formal_text(&self, formal: FormalRef) -> String {
+        formal_symbol(self.formal(formal).name())
+    }
+}
+
+/// A formal's name as an identifier. Oak reads backticked names without
+/// decoding their escapes, so the name goes between backticks as it is:
+/// escaping its backslashes would change the name read back.
+fn formal_symbol(name: &str) -> String {
+    match is_valid_symbol(name) {
+        true => name.to_string(),
+        false => format!("`{name}`"),
+    }
+}
+
+/// A package, word or argument name, which the parser decodes when it is
+/// written as a string. A name that isn't a valid symbol is written as a
+/// string literal, which reads back to the same name whatever characters it
+/// holds.
+fn vocabulary_name(name: &str) -> String {
+    match is_valid_symbol(name) {
+        true => name.to_string(),
+        false => string_literal(name),
+    }
+}
+
+fn write_type(f: &mut fmt::Formatter<'_>, ty: TypeExpr) -> fmt::Result {
+    match ty {
+        TypeExpr::Never => f.write_str("Never"),
+        TypeExpr::Atomic(kind) => f.write_str(kind.word()),
+    }
+}
+
+struct DisplayEnv<'a>(&'a EnvOperation);
+
+impl fmt::Display for DisplayEnv<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            EnvOperation::ParentFrame => f.write_str("parent.frame()"),
+            EnvOperation::GlobalEnv => f.write_str("globalenv()"),
+            EnvOperation::Environment => f.write_str("environment()"),
+            EnvOperation::NewEnv { parent } => match **parent {
+                EnvOperation::Environment => f.write_str("new.env()"),
+                _ => write!(f, "new.env(parent = {})", DisplayEnv(parent)),
+            },
+        }
+    }
+}
+
+/// An R literal for a formal's default. The parser interprets only
+/// length-one literals and `NULL`; other lengths are written with `c()` and
+/// read back as uninterpreted.
+struct DisplayValue<'a>(&'a Value);
+
+impl fmt::Display for DisplayValue<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let elements: Vec<String> = match self.0 {
+            Value::Null => return f.write_str("NULL"),
+            Value::Logical(elements) => elements
+                .iter()
+                .map(|element| match element {
+                    Some(true) => String::from("TRUE"),
+                    Some(false) => String::from("FALSE"),
+                    None => String::from("NA"),
+                })
+                .collect(),
+            Value::Integer(elements) => elements
+                .iter()
+                .map(|element| match element {
+                    Some(number) => format!("{number}L"),
+                    None => String::from("NA_integer_"),
+                })
+                .collect(),
+            Value::Double(elements) => elements
+                .iter()
+                .map(|element| match element {
+                    None => String::from("NA_real_"),
+                    Some(number) => {
+                        let number = number.get();
+                        if number.is_nan() {
+                            String::from("NaN")
+                        } else if number.is_infinite() {
+                            String::from(if number > 0.0 { "Inf" } else { "-Inf" })
+                        } else {
+                            double_literal(number)
+                        }
+                    },
+                })
+                .collect(),
+            Value::Character(elements) => elements
+                .iter()
+                .map(|element| match element {
+                    Some(text) => string_literal(text),
+                    None => String::from("NA_character_"),
+                })
+                .collect(),
+        };
+        match elements.as_slice() {
+            [only] => f.write_str(only),
+            _ => write!(f, "c({})", elements.join(", ")),
+        }
+    }
+}
+
+/// A decimal literal that `literal_value()` reads back as exactly `number`,
+/// a finite double.
+///
+/// `parse_decimal()` accepts at most 15 significant digits with a scale
+/// between -22 and 22, so Rust's shortest form doesn't always qualify: the
+/// `10e22` of a default prints as `1e23`, whose scale is 23. Every double
+/// `literal_value()` produces came from such a literal, so writing it with
+/// that literal's digit count gives back its digits and scale. Trying digit
+/// counts from 1 to 15 finds the shortest form that reads back. Trailing
+/// zeros lower the scale into range (`10e22`) and count as digits.
+fn double_literal(number: f64) -> String {
+    let sign = if number.is_sign_negative() { "-" } else { "" };
+    let magnitude = number.abs();
+    for precision in 0_usize..15 {
+        let scientific = format!("{magnitude:.precision$e}");
+        let Some((mantissa, exponent)) = scientific.split_once('e') else {
+            continue;
+        };
+        let (Ok(exponent), Ok(fraction_digits)) =
+            (exponent.parse::<i64>(), i64::try_from(precision))
+        else {
+            continue;
+        };
+        let mut digits = mantissa.replace('.', "");
+        let mut scale = exponent - fraction_digits;
+        if scale > 22 {
+            let padding = usize::try_from(scale - 22).unwrap_or(usize::MAX).min(16);
+            digits.push_str(&"0".repeat(padding));
+            scale = 22;
+        }
+        let text = decimal_text(&digits, scale);
+        if parse_decimal(&text).is_some_and(|parsed| parsed.to_bits() == magnitude.to_bits()) {
+            return format!("{sign}{text}");
+        }
+    }
+    format!("{sign}{magnitude:?}")
+}
+
+/// `digits` times ten to the power `scale`, as plain decimal text when that
+/// is short, else in exponent form.
+fn decimal_text(digits: &str, scale: i64) -> String {
+    let len = i64::try_from(digits.len()).unwrap_or(i64::MAX);
+    if (0..=3).contains(&scale) {
+        let zeros = usize::try_from(scale).unwrap_or(0);
+        return format!("{digits}{}", "0".repeat(zeros));
+    }
+    if scale < 0 && -scale < len {
+        let point = usize::try_from(len + scale).unwrap_or(0);
+        return format!("{}.{}", &digits[..point], &digits[point..]);
+    }
+    if scale < 0 && -scale - len <= 3 {
+        let zeros = usize::try_from(-scale - len).unwrap_or(0);
+        return format!("0.{}{digits}", "0".repeat(zeros));
+    }
+    format!("{digits}e{scale}")
+}
+
+/// A double-quoted R string literal whose value is `text`.
+fn string_literal(text: &str) -> String {
+    let mut literal = String::from("\"");
+    for character in text.chars() {
+        match character {
+            '\\' => literal.push_str("\\\\"),
+            '"' => literal.push_str("\\\""),
+            '\n' => literal.push_str("\\n"),
+            '\r' => literal.push_str("\\r"),
+            '\t' => literal.push_str("\\t"),
+            control if control.is_control() => {
+                literal.push_str(&format!("\\u{{{:x}}}", u32::from(control)));
+            },
+            other => literal.push(other),
+        }
+    }
+    literal.push('"');
+    literal
+}

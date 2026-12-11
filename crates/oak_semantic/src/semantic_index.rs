@@ -752,7 +752,7 @@ pub enum EvalEnv {
 
 /// Whether an NSE scope evaluates eagerly (at the call site) or lazily
 /// (at an unknown later time).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EvalTiming {
     /// Expression that runs at the call site. Free variables resolve against
