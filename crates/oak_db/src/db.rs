@@ -578,6 +578,11 @@ pub(crate) fn root_by_file(db: &dyn SourceDb, file: File) -> Option<Root> {
 /// letter), which would silently collapse all depths to zero and degrade
 /// the tiebreaker into "first found wins". Depth is a structural property
 /// of the URL hierarchy, so the URL itself is the right source.
+///
+/// Tracked so lookups that compare nested roots don't build a `Url` on every
+/// call: Salsa reuses the depth until the root's `path` changes. Reads only
+/// that input, so it cannot call itself recursively and needs no cycle handler.
+#[salsa::tracked(returns(copy))]
 fn root_depth(db: &dyn SourceDb, root: Root) -> usize {
     root.path(db)
         .to_url()
