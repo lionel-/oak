@@ -95,8 +95,15 @@
 //! to exercise dependency attachment through chains, cycles, and uninstalled
 //! names. Histories edit these lists and can create or remove an installed or
 //! library package's `DESCRIPTION`, changing its content-derived description
-//! revision. Library-owned sources, `import()` bulk imports, file renaming,
-//! edits to `Collate:` and `NAMESPACE`, and other revision changes are excluded.
+//! revision.
+//!
+//! Histories of a re-export cycle draft, and a mutation step on any scenario,
+//! remove a package's re-export of a name through the package's `NAMESPACE`
+//! input. That breaks a re-export cycle in the metadata itself, so the
+//! oracle compares the former cycle's reader after the edited database drops
+//! its `Package::resolve()` fallback. Library-owned sources, `import()` bulk
+//! imports, file renaming, edits to `Collate:`, other `NAMESPACE` edits, and
+//! other revision changes are excluded.
 //!
 //! Only `Query` variants are cold entries. Layout queries such as
 //! `collation_siblings()`, `source_dir_scripts()`, and `shiny_autoload()` accept

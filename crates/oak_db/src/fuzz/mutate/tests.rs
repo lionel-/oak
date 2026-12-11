@@ -64,6 +64,7 @@ use crate::fuzz::spec::Owner;
 use crate::fuzz::spec::PackageId;
 use crate::fuzz::spec::PackageKind;
 use crate::fuzz::spec::PackageSpec;
+use crate::fuzz::spec::ReexportRemoval;
 use crate::fuzz::spec::WorkspaceSpec;
 use crate::fuzz::targets::SourceCandidates;
 use crate::fuzz::traversal::count_statements;
@@ -1023,6 +1024,51 @@ fn test_rename_reaches_a_replacement_program() {
         .render()
         .text
     );
+}
+
+/// The step removes an initial re-export edge partway through the history and
+/// resolves the removed name in its package right after.
+#[test]
+fn test_reexport_removal_is_inserted_with_its_reader() -> anyhow::Result<()> {
+    let mut scenario = corpus::scenario("mutual_reexport_has_no_terminal_definition");
+    assert!(Step::RemoveReexportInHistory.applies(&scenario));
+    Step::RemoveReexportInHistory.apply(&mut PreferObserver, &mut scenario);
+    scenario.validate()?;
+
+    let ops: Vec<String> = scenario.ops.iter().map(Op::render).collect();
+    assert_eq!(ops, [
+        "remove reexport [p0] exp_a",
+        "package_resolve[p0] exp_a Exported"
+    ]);
+    Ok(())
+}
+
+/// Removing a package drops its re-export removals and renumbers the others,
+/// so each still names its own package's edge.
+#[test]
+fn test_removing_a_package_repairs_reexport_removals() -> anyhow::Result<()> {
+    let mut scenario = corpus::scenario("mutual_reexport_has_no_terminal_definition");
+    for package in [PackageId(0), PackageId(1)] {
+        scenario.ops.push(Op::RemoveReexport(ReexportRemoval {
+            package,
+            name: "exp_a".to_string(),
+        }));
+    }
+    remove_package(&mut FixedChoice(0), &mut scenario);
+    scenario.validate()?;
+
+    let packages: Vec<&str> = scenario
+        .initial
+        .packages
+        .iter()
+        .map(|package| package.name.as_str())
+        .collect();
+    assert_eq!(packages, ["lib1"]);
+    assert!(matches!(
+        scenario.ops.as_slice(),
+        [Op::RemoveReexport(removal)] if removal.package == PackageId(0)
+    ));
+    Ok(())
 }
 
 #[test]

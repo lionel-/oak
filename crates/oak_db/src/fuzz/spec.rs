@@ -151,6 +151,31 @@ impl DependsEdit {
     }
 }
 
+/// Removes one package's re-export of a name, its `importFrom(from, name)`
+/// directive. Validation allows a package one re-export per name, so the
+/// package and the name identify the edge. A package without that re-export
+/// is left unchanged, so mutations of the initial edges never invalidate a
+/// history that removes one.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ReexportRemoval {
+    pub(crate) package: PackageId,
+    pub(crate) name: String,
+}
+
+impl ReexportRemoval {
+    pub(super) fn apply(&self, packages: &mut [PackageSpec]) {
+        if let Some(package) = packages.get_mut(self.package.0) {
+            package
+                .reexports
+                .retain(|reexport| reexport.name != self.name);
+        }
+    }
+
+    pub(super) fn render(&self) -> String {
+        format!("remove reexport [p{}] {}", self.package.0, self.name)
+    }
+}
+
 /// Packages eligible for a [`WorkspaceSpec::depends`] entry. Excludes `base`,
 /// whose `DESCRIPTION` has no `Depends:` field.
 pub(super) fn depends_owners<'a>(

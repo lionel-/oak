@@ -70,6 +70,11 @@ pub(super) fn within_bounds(scenario: &Scenario) -> anyhow::Result<()> {
                 let depends = edit.depends.as_deref().unwrap_or_default();
                 within_depends_bounds(&edit.package, depends, &format!("op {index}"))?;
             },
+            Op::RemoveReexport(removal) => {
+                let context = format!("op {index} reexport removal name");
+                within_name_bounds(&removal.name, &context)?;
+                within_identifier_charset(&removal.name, &context)?;
+            },
             _ => {},
         }
     }

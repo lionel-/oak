@@ -25,6 +25,7 @@ use crate::fuzz::spec::Owner;
 use crate::fuzz::spec::PackageFacts;
 use crate::fuzz::spec::PackageId;
 use crate::fuzz::spec::PackageKind;
+use crate::fuzz::spec::PackageSpec;
 use crate::fuzz::spec::WorkspaceSpec;
 use crate::fuzz::spec::LIBRARY_ROOT;
 use crate::fuzz::spec::SCRIPT_ROOT;
@@ -119,20 +120,10 @@ impl World {
             })
             .collect();
 
-        // Parse the modeled directives with the production parser and supply an
-        // override to avoid disk reads at synthetic paths. Validation has already
-        // checked this text, so a parse failure here is a harness error.
         let packages: Vec<Package> = spec
             .packages
             .iter()
             .map(|package_spec| {
-                let namespace = match Namespace::parse(&package_spec.namespace_text()) {
-                    Ok(namespace) => namespace,
-                    Err(err) => panic!(
-                        "harness bug: generated NAMESPACE for {:?} failed to parse: {err:?}",
-                        package_spec.name
-                    ),
-                };
                 Package::new(
                     &db,
                     file_path(&spec.description_path(&package_spec.name)),
@@ -140,7 +131,7 @@ impl World {
                     description_revision(spec.description_text(&package_spec.name).as_deref()),
                     FileRevision::zero(),
                     None,
-                    Some(namespace),
+                    Some(parse_namespace(package_spec)),
                     PackageFiles::default(),
                     Vec::new(),
                 )
@@ -286,6 +277,14 @@ impl World {
             Op::Depends(edit) => {
                 edit.apply(&mut self.spec.depends);
                 self.write_description(&edit.package);
+            },
+            Op::RemoveReexport(removal) => {
+                removal.apply(&mut self.spec.packages);
+                let id = removal.package;
+                let namespace = parse_namespace(&self.spec.packages[id.0]);
+                self.packages[id.0]
+                    .set_namespace_override(&mut self.db)
+                    .to(Some(namespace));
             },
         }
         Observed::proceed(None)
@@ -671,6 +670,21 @@ impl World {
             .iter()
             .map(|definition| path_name(definition.file(&self.db).path(&self.db)))
             .collect()
+    }
+}
+
+/// Parses the modeled directives with the production parser, for the
+/// `NAMESPACE` override that keeps the database off disk at synthetic paths.
+/// Validation has already checked this text, and removing a re-export leaves
+/// a subset of the checked directives, so a parse failure here is a harness
+/// error.
+fn parse_namespace(package_spec: &PackageSpec) -> Namespace {
+    match Namespace::parse(&package_spec.namespace_text()) {
+        Ok(namespace) => namespace,
+        Err(err) => panic!(
+            "harness bug: generated NAMESPACE for {:?} failed to parse: {err:?}",
+            package_spec.name
+        ),
     }
 }
 

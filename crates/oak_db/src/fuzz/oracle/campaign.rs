@@ -163,13 +163,14 @@ pub(crate) fn render_counts(counts: &Counts) -> String {
         .map(|(name, variant)| format!("{name} {}/{}", variant.compared, variant.reached))
         .collect();
     format!(
-        "reached {} ({}), compared {} (after edit {}, resumed {}: {} after a cycle break, {} with a cycle left), cold entry under recovery {}, library cycle resolutions {}, skipped {} historical + {} reference",
+        "reached {} ({}), compared {} (after edit {}, resumed {}: {} after a cycle break ({} of a re-export cycle), {} with a cycle left), cold entry under recovery {}, library cycle resolutions {}, skipped {} historical + {} reference",
         counts.reached_total(),
         variants.join(", "),
         counts.compared_total(),
         counts.compared_after_edit,
         counts.resumed,
         counts.resumed_after_break,
+        counts.resumed_after_reexport_break,
         counts.resumed_model_cyclic,
         counts.compared_cold_entry_recovery,
         counts.checked_library_cycle,
@@ -511,6 +512,11 @@ mod tests {
         // Comparing again after a cycle is broken is what the resume rule in
         // `Fallbacks` exists for. A drop to zero means it skips them all.
         assert!(summary.descendants.resumed_after_break > 0);
+        // Only a removed re-export edge breaks a re-export cycle, so this
+        // floor fails when histories stop removing them or the edited
+        // database keeps reading a `Package::resolve()` fallback after one.
+        assert!(summary.seeds.resumed_after_reexport_break > 0);
+        assert!(summary.descendants.resumed_after_reexport_break > 0);
         assert!(summary.descendants.compared_cold_entry_recovery > 0);
         assert!(summary.seeds.checked_library_cycle > 0);
         assert!(summary.descendants.checked_library_cycle > 0);

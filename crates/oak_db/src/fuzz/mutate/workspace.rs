@@ -333,6 +333,7 @@ pub(super) fn remove_package(rng: &mut impl Choose, scenario: &mut Scenario) {
     scenario.ops.retain(|op| match op {
         Op::Facts(edit) => edit.package() != Some(package.name.as_str()),
         Op::Depends(edit) => edit.package != package.name,
+        Op::RemoveReexport(removal) => removal.package.0 != removed,
         Op::Query(_) | Op::Edit(_) => true,
     });
     repair_package_ids(rng, scenario, removed);
@@ -373,7 +374,9 @@ fn remove_owned_files(scenario: &mut Scenario, package: usize) {
 }
 
 /// Retarget queries to surviving packages. If none remain, replace package
-/// queries with queries supported by the remaining workspace.
+/// queries with queries supported by the remaining workspace. Re-export
+/// removals of the removed package are already gone, so the others keep
+/// naming their own package.
 fn repair_package_ids(rng: &mut impl Choose, scenario: &mut Scenario, removed: usize) {
     let count = scenario.initial.packages.len();
     if count == 0 {
@@ -395,10 +398,8 @@ fn repair_package_ids(rng: &mut impl Choose, scenario: &mut Scenario, removed: u
         rebase_package(id, removed, count);
     }
     for op in &mut scenario.ops {
-        if let Op::Query(query) = op {
-            if let Some(id) = query.package_mut() {
-                rebase_package(id, removed, count);
-            }
+        if let Some(id) = op.package_mut() {
+            rebase_package(id, removed, count);
         }
     }
     for file in &mut scenario.initial.files {

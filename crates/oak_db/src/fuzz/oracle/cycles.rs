@@ -83,9 +83,10 @@ pub(super) fn resolves_on_library_cycle(
     cyclic(&edges)
 }
 
-/// Re-exports of different names never continue each other's chain, so each
-/// name gets its own graph.
-fn reexport_cyclic(spec: &WorkspaceSpec) -> bool {
+/// Whether a `(package, name)` re-export chain revisits a package. Re-exports
+/// of different names never continue each other's chain, so each name gets
+/// its own graph.
+pub(super) fn reexport_cyclic(spec: &WorkspaceSpec) -> bool {
     let mut names: Vec<&str> = spec
         .packages
         .iter()

@@ -22,8 +22,13 @@ use crate::fuzz::spec::FileId;
 use crate::fuzz::spec::Owner;
 use crate::fuzz::spec::PackageId;
 use crate::fuzz::spec::Reexport;
+use crate::fuzz::spec::ReexportRemoval;
 use crate::fuzz::spec::WorkspaceSpec;
+use crate::fuzz::start;
 use crate::fuzz::ScenarioMutator;
+use crate::fuzz::Unobserved;
+use crate::fuzz::World;
+use crate::recovery;
 use crate::NamespaceVisibility;
 
 #[test]
@@ -238,6 +243,94 @@ fn test_out_of_range_package_id_is_rejected() {
     assert_eq!(
         error.to_string(),
         "cold_entry references package 5 but the workspace has 2 packages"
+    );
+}
+
+#[test]
+fn test_reexport_removal_round_trips() {
+    let mut scenario = corpus::scenario("mutual_reexport_has_no_terminal_definition");
+    scenario.ops.push(Op::RemoveReexport(ReexportRemoval {
+        package: PackageId(1),
+        name: "exp_a".to_string(),
+    }));
+
+    let json = scenario.to_json().unwrap();
+    let restored = Scenario::from_json(json.as_bytes()).unwrap();
+    assert_eq!(restored.to_json().unwrap(), json);
+    assert_eq!(restored.render(), scenario.render());
+    assert!(restored
+        .render()
+        .contains("op 0: remove reexport [p1] exp_a"));
+}
+
+/// Removing `lib1`'s re-export reaches the edited database through `lib1`'s
+/// `NAMESPACE` input, and a fresh database materializes the same metadata
+/// from the edited spec. Resolution re-executes without recovering, since the
+/// chain now dead-ends at `lib1`.
+#[test]
+fn test_replayed_reexport_removal_breaks_the_mutual_cycle() {
+    let mut scenario = corpus::scenario("mutual_reexport_has_no_terminal_definition");
+    let removal = Op::RemoveReexport(ReexportRemoval {
+        package: PackageId(1),
+        name: "exp_a".to_string(),
+    });
+    scenario.ops.push(removal.clone());
+    let mut world = start(&scenario);
+    assert!(!recovery::fired().is_empty());
+
+    world.apply(&removal, &mut Unobserved);
+    let before = recovery::fired().len();
+
+    assert_eq!(
+        world.package_resolve(PackageId(0), "exp_a", NamespaceVisibility::Exported),
+        Vec::<String>::new()
+    );
+    assert_eq!(recovery::fired().len(), before);
+    assert_eq!(world.package_imported_from(PackageId(1)), []);
+    assert_eq!(world.package_imported_from(PackageId(0)), [(
+        "exp_a".to_string(),
+        "lib1".to_string()
+    )]);
+
+    let fresh = World::materialize(world.spec());
+    assert_eq!(fresh.package_imported_from(PackageId(1)), []);
+    assert_eq!(
+        fresh.package_resolve(PackageId(0), "exp_a", NamespaceVisibility::Exported),
+        Vec::<String>::new()
+    );
+    assert_eq!(recovery::fired().len(), before);
+}
+
+/// The removal of an edge the package doesn't have changes nothing, so
+/// mutations of the initial edges keep a history valid. Its package and name
+/// are still checked.
+#[test]
+fn test_reexport_removal_targets_are_validated() {
+    let mut scenario = corpus::scenario("mutual_reexport_has_no_terminal_definition");
+    scenario.ops.push(Op::RemoveReexport(ReexportRemoval {
+        package: PackageId(0),
+        name: "exp_b".to_string(),
+    }));
+    assert!(scenario.validate().is_ok());
+
+    scenario.ops[0] = Op::RemoveReexport(ReexportRemoval {
+        package: PackageId(2),
+        name: "exp_a".to_string(),
+    });
+    let error = scenario.validate().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "op 0 references package 2 but the workspace has 2 packages"
+    );
+
+    scenario.ops[0] = Op::RemoveReexport(ReexportRemoval {
+        package: PackageId(0),
+        name: "if else".to_string(),
+    });
+    let error = scenario.validate().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "op 0 reexport removal name \"if else\" is not a valid identifier"
     );
 }
 

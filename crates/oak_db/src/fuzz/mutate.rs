@@ -26,6 +26,7 @@ use self::history::alter_op;
 use self::history::alterable_ops;
 use self::history::different_query;
 use self::history::insert_op;
+use self::history::insert_reexport_removal;
 use self::program::add_source_edge;
 use self::program::break_cycle;
 use self::program::change_value_at;
@@ -137,6 +138,9 @@ enum Step {
     AddReexportEdge,
     RedirectReexportEdge,
     RemoveReexportEdge,
+    /// Inserts an operation that removes an initial re-export edge partway
+    /// through the history.
+    RemoveReexportInHistory,
     AddExport,
     RemoveExport,
     AddPackage,
@@ -152,7 +156,7 @@ enum Step {
 // list changes seeded mutation sequences. The order keeps related mutations
 // adjacent rather than encoding priority. Each applicable step is registered
 // once, so all applicable steps have equal weight.
-const STEPS: [Step; 33] = [
+const STEPS: [Step; 34] = [
     Step::AddSourceEdge,
     Step::RedirectSourceEdge,
     Step::RemoveSourceEdge,
@@ -177,6 +181,7 @@ const STEPS: [Step; 33] = [
     Step::AddReexportEdge,
     Step::RedirectReexportEdge,
     Step::RemoveReexportEdge,
+    Step::RemoveReexportInHistory,
     Step::AddExport,
     Step::RemoveExport,
     Step::AddPackage,
@@ -241,6 +246,9 @@ impl Step {
             Step::RedirectReexportEdge | Step::RemoveReexportEdge => {
                 !reexport_slots(scenario).is_empty()
             },
+            Step::RemoveReexportInHistory => {
+                scenario.ops.len() < MAX_OPS && !reexport_slots(scenario).is_empty()
+            },
             Step::AddExport => !packages_with_export_room(scenario).is_empty(),
             Step::RemoveExport => !packages_with_exports(scenario).is_empty(),
             Step::AddPackage => {
@@ -293,6 +301,7 @@ impl Step {
             Step::AddReexportEdge => add_reexport_edge(rng, scenario),
             Step::RedirectReexportEdge => redirect_reexport_edge(rng, scenario),
             Step::RemoveReexportEdge => remove_reexport_edge(rng, scenario),
+            Step::RemoveReexportInHistory => insert_reexport_removal(rng, scenario),
             Step::AddExport => add_export(rng, scenario),
             Step::RemoveExport => remove_export(rng, scenario),
             Step::AddPackage => add_package(rng, scenario),

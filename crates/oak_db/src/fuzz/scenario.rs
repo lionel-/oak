@@ -22,6 +22,7 @@ use crate::fuzz::spec::DependsEdit;
 use crate::fuzz::spec::FactsEdit;
 use crate::fuzz::spec::FileId;
 use crate::fuzz::spec::PackageId;
+use crate::fuzz::spec::ReexportRemoval;
 use crate::fuzz::spec::WorkspaceSpec;
 use crate::fuzz::traversal::count_statements;
 use crate::NamespaceVisibility;
@@ -49,6 +50,9 @@ pub(crate) enum Op {
     /// Applied to [`WorkspaceSpec::depends`] too, so fresh and incremental
     /// databases use the same dependency lists.
     Depends(DependsEdit),
+    /// Applied to [`WorkspaceSpec::packages`] too, so a fresh database
+    /// materializes the `NAMESPACE` the incremental one received.
+    RemoveReexport(ReexportRemoval),
 }
 
 /// Use the same source override as `upsert_editor()` so edits do not bump the
@@ -237,7 +241,7 @@ impl Op {
         match self {
             Op::Query(query) => query.file_mut(),
             Op::Edit(edit) => Some(&mut edit.file),
-            Op::Facts(_) | Op::Depends(_) => None,
+            Op::Facts(_) | Op::Depends(_) | Op::RemoveReexport(_) => None,
         }
     }
 
@@ -245,7 +249,25 @@ impl Op {
         match self {
             Op::Query(query) => query.file(),
             Op::Edit(edit) => Some(edit.file),
-            Op::Facts(_) | Op::Depends(_) => None,
+            Op::Facts(_) | Op::Depends(_) | Op::RemoveReexport(_) => None,
+        }
+    }
+
+    /// The package an operation names by [`PackageId`], so package removal
+    /// can renumber it and validation can check it.
+    pub(super) fn package(&self) -> Option<PackageId> {
+        match self {
+            Op::Query(query) => query.package(),
+            Op::RemoveReexport(removal) => Some(removal.package),
+            Op::Edit(_) | Op::Facts(_) | Op::Depends(_) => None,
+        }
+    }
+
+    pub(super) fn package_mut(&mut self) -> Option<&mut PackageId> {
+        match self {
+            Op::Query(query) => query.package_mut(),
+            Op::RemoveReexport(removal) => Some(&mut removal.package),
+            Op::Edit(_) | Op::Facts(_) | Op::Depends(_) => None,
         }
     }
 
@@ -255,6 +277,7 @@ impl Op {
             Op::Edit(edit) => format!("edit [{}] -> {:?}", edit.file.0, edit.program.render().text),
             Op::Facts(edit) => edit.render(),
             Op::Depends(edit) => edit.render(),
+            Op::RemoveReexport(removal) => removal.render(),
         }
     }
 }

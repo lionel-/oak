@@ -36,6 +36,7 @@ use crate::fuzz::spec::PackageId;
 use crate::fuzz::spec::PackageKind;
 use crate::fuzz::spec::PackageSpec;
 use crate::fuzz::spec::Reexport;
+use crate::fuzz::spec::ReexportRemoval;
 use crate::fuzz::Runner;
 use crate::BindingKind;
 use crate::NamespaceVisibility;
@@ -373,30 +374,15 @@ fn test_comparisons_resume_once_a_loader_cycle_breaks() {
 }
 
 /// `mypkg` and `lib0` re-export `exp_a` from each other, so
-/// `Package::resolve()` re-enters its key. No op edits package metadata, so a
-/// history breaks a re-export cycle by giving `mypkg` its own definition,
-/// which stops resolution before it follows the re-export. The fallback of
-/// `lib0` stays memoized but unread, and the comparison resumes.
+/// `Package::resolve()` re-enters its key. Giving `mypkg` its own definition
+/// stops resolution before it follows the re-export. The fallback of `lib0`
+/// stays memoized but unread, and the comparison resumes.
 ///
 /// The re-export edges remain, so `model_cyclic()` still models a cycle and
 /// counts the comparison under `resumed_model_cyclic` rather than
 /// `resumed_after_break`.
 #[test]
 fn test_comparisons_resume_once_a_local_definition_breaks_a_reexport_cycle() {
-    let initial = WorkspaceSpec {
-        installed: vec!["base".to_string()],
-        packages: vec![
-            package_spec("mypkg", PackageKind::Workspace, &["exp_a"], &[(
-                "exp_a", "lib0",
-            )]),
-            package_spec("lib0", PackageKind::Library, &["exp_a"], &[(
-                "exp_a", "mypkg",
-            )]),
-        ],
-        files: vec![member("R/a.R", vec![binding("val_0")])],
-        facts: Default::default(),
-        depends: Default::default(),
-    };
     let resolve = Query::PackageResolve(
         PackageId(0),
         "exp_a".to_string(),
@@ -407,7 +393,7 @@ fn test_comparisons_resume_once_a_local_definition_breaks_a_reexport_cycle() {
         edit(0, vec![binding("val_0"), function_def("exp_a", vec![])]),
         Op::Query(resolve.clone()),
     ];
-    let scenario = Scenario::cold(initial, resolve, ops);
+    let scenario = Scenario::cold(reexport_cycle_pair(), resolve, ops);
 
     let observer = run(&scenario, Fresh);
 
@@ -420,8 +406,69 @@ fn test_comparisons_resume_once_a_local_definition_breaks_a_reexport_cycle() {
     assert_eq!(observer.counts().compared_total(), 1);
     assert_eq!(observer.counts().resumed, 1);
     assert_eq!(observer.counts().resumed_after_break, 0);
+    assert_eq!(observer.counts().resumed_after_reexport_break, 0);
     assert_eq!(observer.counts().resumed_model_cyclic, 1);
     assert!(observer.finding().is_none());
+}
+
+/// Removing the library `lib0`'s re-export breaks the cycle in the package
+/// metadata itself. The edited database must re-execute `lib0`'s resolution,
+/// whose `NAMESPACE` changed, rather than keep its memoized fallback, and
+/// `mypkg`'s chain now dead-ends at `lib0`, which binds nothing.
+///
+/// No cycle is left in the model, so the comparison counts as resumed after a
+/// re-export cycle broke.
+#[test]
+fn test_comparisons_resume_once_a_removed_reexport_breaks_a_reexport_cycle() {
+    let resolve = Query::PackageResolve(
+        PackageId(0),
+        "exp_a".to_string(),
+        NamespaceVisibility::Exported,
+    );
+    let ops = vec![
+        Op::Query(resolve.clone()),
+        Op::RemoveReexport(ReexportRemoval {
+            package: PackageId(1),
+            name: "exp_a".to_string(),
+        }),
+        Op::Query(resolve.clone()),
+    ];
+    let scenario = Scenario::cold(reexport_cycle_pair(), resolve, ops);
+
+    let observer = run(&scenario, Fresh);
+
+    assert!(recovery::fired()
+        .iter()
+        .any(|entry| entry.starts_with("Package::resolve(")));
+    assert_eq!(observer.counts().package_resolve.reached, 3);
+    assert_eq!(observer.counts().compared_cold_entry_recovery, 1);
+    assert_eq!(observer.counts().skipped_historical, 1);
+    assert_eq!(observer.counts().compared_total(), 1);
+    assert_eq!(observer.counts().compared_after_edit, 1);
+    assert_eq!(observer.counts().resumed, 1);
+    assert_eq!(observer.counts().resumed_after_break, 1);
+    assert_eq!(observer.counts().resumed_after_reexport_break, 1);
+    assert_eq!(observer.counts().resumed_model_cyclic, 0);
+    assert!(observer.finding().is_none());
+}
+
+/// `mypkg` and `lib0` re-export `exp_a` from each other, and `mypkg`'s one
+/// file binds something else.
+fn reexport_cycle_pair() -> WorkspaceSpec {
+    WorkspaceSpec {
+        installed: vec!["base".to_string()],
+        packages: vec![
+            package_spec("mypkg", PackageKind::Workspace, &["exp_a"], &[(
+                "exp_a", "lib0",
+            )]),
+            package_spec("lib0", PackageKind::Library, &["exp_a"], &[(
+                "exp_a", "mypkg",
+            )]),
+        ],
+        files: vec![member("R/a.R", vec![binding("val_0")])],
+        facts: Default::default(),
+        depends: Default::default(),
+    }
 }
 
 fn member(path: &str, statements: Vec<Stmt>) -> FileSpec {

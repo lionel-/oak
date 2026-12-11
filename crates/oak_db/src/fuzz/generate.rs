@@ -24,6 +24,7 @@ use rand::rngs::StdRng;
 use rand::RngExt;
 use rand::SeedableRng;
 
+use self::packages::cycle_break;
 use self::packages::empty_package;
 use self::packages::package_entry;
 use self::packages::package_layer;
@@ -85,6 +86,12 @@ const CYCLE_EDIT_ODDS: f64 = 0.3;
 /// resume once a cycle breaks, so the oracle compares the readers of a former
 /// cycle only in histories that break it.
 const BREAK_CYCLE_ODDS: f64 = 0.8;
+
+/// Probability that a re-export cycle draft's history removes an edge of the
+/// cycle before its last read, see [`packages::cycle_break()`]. Only such a
+/// removal breaks the cycle in the model (see `cycles::model_cyclic()`); a
+/// local definition only stops a resolution before it follows the edges.
+const BREAK_REEXPORT_CYCLE_ODDS: f64 = 0.5;
 
 /// Probability that a drafted file follows its binding with a
 /// [`value_statement()`] for the same name.
@@ -177,7 +184,18 @@ pub(crate) fn seed_corpus(seed: u64) -> Vec<Scenario> {
             PackageLayer::Cycle => draft.package_entry.clone(),
             PackageLayer::Bare | PackageLayer::Chain | PackageLayer::Local => None,
         };
-        let reserved = usize::from(facts.is_some()) * 3 + usize::from(cycle_reader.is_some());
+        // Some histories then remove an edge of the cycle, between two reads
+        // of it, so the edited database must drop the `Package::resolve()`
+        // fallback that the first read memoizes.
+        let cycle_break = match cycle_reader {
+            Some(_) if rng.random_bool(BREAK_REEXPORT_CYCLE_ODDS) => {
+                Some(cycle_break(&mut rng, draft.owner))
+            },
+            _ => None,
+        };
+        let reserved = usize::from(facts.is_some()) * 3 +
+            usize::from(cycle_reader.is_some()) +
+            usize::from(cycle_break.is_some()) * 2;
         let mut ops = draft.history(&mut rng, reserved);
         if let Some(facts) = facts {
             let visible = Query::VisibleNamesAt(FileId(0), Site::Eof);
@@ -186,6 +204,9 @@ pub(crate) fn seed_corpus(seed: u64) -> Vec<Scenario> {
                 Op::Facts(facts),
                 Op::Query(visible),
             ]);
+        }
+        if let (Some(reader), Some(removal)) = (&cycle_reader, cycle_break) {
+            ops.extend([Op::Query(reader.clone()), Op::RemoveReexport(removal)]);
         }
         ops.extend(cycle_reader.map(Op::Query));
 
@@ -1276,6 +1297,60 @@ mod tests {
             cyclic.sort_by_key(|motif| *motif as usize);
             assert_eq!(cyclic, CYCLIC_MOTIFS.to_vec());
         }
+    }
+
+    /// A history that removes a re-export edge removes one of the cycle its
+    /// cold entry's group reads, between two reads of the cycle, as its last
+    /// operations. Some seed corpora hold such a history.
+    #[test]
+    fn test_reexport_cycle_histories_remove_an_edge_between_two_reads() {
+        let mut removals = 0;
+        for seed in 0..10 {
+            for scenario in seed_corpus(seed) {
+                let Some(position) = scenario
+                    .ops
+                    .iter()
+                    .position(|op| matches!(op, Op::RemoveReexport(_)))
+                else {
+                    continue;
+                };
+                removals += 1;
+                let [Op::Query(before), Op::RemoveReexport(removal), Op::Query(after)] =
+                    &scenario.ops[position - 1..]
+                else {
+                    panic!("unexpected history:\n{}", scenario.render());
+                };
+                let Query::PackageResolve(entry, name, _) = before else {
+                    panic!("unexpected reader:\n{}", scenario.render());
+                };
+                assert_eq!(before, after);
+                assert_eq!(&removal.name, name);
+                let packages = &scenario.initial.packages;
+                let removed = &packages[removal.package.0];
+                let Some(reexport) = removed
+                    .reexports
+                    .iter()
+                    .find(|reexport| reexport.name == *name)
+                else {
+                    panic!("the removed edge is absent:\n{}", scenario.render());
+                };
+                // The edge goes from one cycle library to the other, which
+                // re-exports the name back, and the reader enters at one of
+                // them.
+                let Some(other) = packages
+                    .iter()
+                    .position(|package| package.name == reexport.from)
+                else {
+                    panic!("the removed edge dangles:\n{}", scenario.render());
+                };
+                assert!(packages[other]
+                    .reexports
+                    .iter()
+                    .any(|back| back.name == *name && back.from == removed.name));
+                assert!([removal.package.0, other].contains(&entry.0));
+            }
+        }
+        assert!(removals > 0);
     }
 
     #[test]

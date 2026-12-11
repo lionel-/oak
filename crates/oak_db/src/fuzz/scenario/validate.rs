@@ -49,9 +49,7 @@ impl Scenario {
         let package_count = self.initial.packages.len();
         validate_package_id(self.cold_entry.package(), package_count, "cold_entry")?;
         for (index, op) in self.ops.iter().enumerate() {
-            if let Op::Query(query) = op {
-                validate_package_id(query.package(), package_count, &format!("op {index}"))?;
-            }
+            validate_package_id(op.package(), package_count, &format!("op {index}"))?;
         }
 
         for file in &self.initial.files {

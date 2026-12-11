@@ -23,6 +23,7 @@ use salsa::EventKind;
 use salsa::Revision;
 
 use crate::fuzz::oracle::cycles::model_cyclic;
+use crate::fuzz::oracle::cycles::reexport_cyclic;
 use crate::fuzz::oracle::cycles::resolves_on_library_cycle;
 use crate::fuzz::oracle::observe::observe;
 use crate::fuzz::oracle::observe::Observation;
@@ -59,6 +60,11 @@ pub(crate) struct Counts {
     /// `cycles::model_cyclic()`) at the latest historical firing and none
     /// now: an edit broke the cycle that recovered.
     pub(crate) resumed_after_break: usize,
+    /// The part of `resumed_after_break` whose spec models a re-export cycle
+    /// (see `cycles::reexport_cyclic()`) at the latest historical firing,
+    /// apart from source and loader cycles, which edits to programs break.
+    /// Only removing a re-export edge breaks a re-export cycle in the model.
+    pub(crate) resumed_after_reexport_break: usize,
     /// Resumed comparisons whose spec still models a cycle, outside the
     /// queried closure since no fallback is read.
     pub(crate) resumed_model_cyclic: usize,
@@ -112,6 +118,7 @@ impl Counts {
             compared_after_edit: _,
             resumed: _,
             resumed_after_break: _,
+            resumed_after_reexport_break: _,
             resumed_model_cyclic: _,
             compared_cold_entry_recovery: _,
             checked_library_cycle: _,
@@ -144,6 +151,7 @@ impl Counts {
         self.compared_after_edit += other.compared_after_edit;
         self.resumed += other.resumed;
         self.resumed_after_break += other.resumed_after_break;
+        self.resumed_after_reexport_break += other.resumed_after_reexport_break;
         self.resumed_model_cyclic += other.resumed_model_cyclic;
         self.compared_cold_entry_recovery += other.compared_cold_entry_recovery;
         self.checked_library_cycle += other.checked_library_cycle;
@@ -355,6 +363,10 @@ pub(crate) struct Compare<'scenario, R: Reference> {
     /// Whether `spec` modeled a cycle (see `cycles::model_cyclic()`) when the
     /// latest historical firing was accounted.
     cyclic_at_firing: bool,
+    /// Whether `spec` modeled a re-export cycle (see
+    /// `cycles::reexport_cyclic()`) when the latest historical firing was
+    /// accounted.
+    reexport_cyclic_at_firing: bool,
     /// The historical database's spec, which `entering()` updates before each
     /// edit applies. Firings from an unobserved query surface at the next
     /// `entering()` or `answered()`, so tracking the spec here classifies them
@@ -378,6 +390,7 @@ impl<'scenario, R: Reference> Compare<'scenario, R> {
             ledger: Ledger::default(),
             historical_recovered: false,
             cyclic_at_firing: false,
+            reexport_cyclic_at_firing: false,
             spec: scenario.initial.clone(),
             edited: false,
             checkpoint: Checkpoint::ColdEntry,
@@ -425,6 +438,7 @@ impl<'scenario, R: Reference> Compare<'scenario, R> {
         if self.ledger.account_historical() {
             self.historical_recovered = true;
             self.cyclic_at_firing = model_cyclic(&self.spec);
+            self.reexport_cyclic_at_firing = reexport_cyclic(&self.spec);
         }
     }
 }
@@ -642,6 +656,7 @@ impl<R: Reference> Observe for Compare<'_, R> {
             Op::Edit(edit) => self.spec.file_mut(edit.file).program = edit.program.clone(),
             Op::Facts(edit) => self.spec.facts.apply(edit),
             Op::Depends(edit) => edit.apply(&mut self.spec.depends),
+            Op::RemoveReexport(removal) => removal.apply(&mut self.spec.packages),
             Op::Query(_) => {},
         }
     }
@@ -778,6 +793,9 @@ impl<R: Reference> Compare<'_, R> {
                 self.counts.resumed_model_cyclic += 1;
             } else if self.cyclic_at_firing {
                 self.counts.resumed_after_break += 1;
+                if self.reexport_cyclic_at_firing {
+                    self.counts.resumed_after_reexport_break += 1;
+                }
             }
         }
 

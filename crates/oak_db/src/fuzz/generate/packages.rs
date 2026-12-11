@@ -13,6 +13,7 @@ use crate::fuzz::spec::PackageId;
 use crate::fuzz::spec::PackageKind;
 use crate::fuzz::spec::PackageSpec;
 use crate::fuzz::spec::Reexport;
+use crate::fuzz::spec::ReexportRemoval;
 use crate::NamespaceVisibility;
 
 /// Name of the draft's single workspace package, when `owner` is
@@ -61,21 +62,36 @@ pub(super) fn package_layer(seed: u64, motif: usize) -> PackageLayer {
     ACYCLIC_LAYERS[(rank + offset) % ACYCLIC_LAYERS.len()]
 }
 
-/// The chain always starts at `lib0`, which sits after the workspace package
-/// when the draft has one.
+/// The chain always starts at `lib0`.
 pub(super) fn package_entry(layer: PackageLayer, owner: Owner) -> Option<Query> {
     if layer == PackageLayer::Bare {
         return None;
     }
-    let lib0 = match owner {
-        Owner::Package(_) => 1,
-        Owner::Script => 0,
-    };
     Some(Query::PackageResolve(
-        PackageId(lib0),
+        lib0(owner),
         export_name(0),
         NamespaceVisibility::Exported,
     ))
+}
+
+/// Removes the re-export of `lib0` or of `lib1`, either of which breaks a
+/// `PackageLayer::Cycle` cycle and leaves a chain that dead-ends at the other
+/// library, which exports the name but binds nothing.
+pub(super) fn cycle_break(rng: &mut StdRng, owner: Owner) -> ReexportRemoval {
+    let offset = rng.random_range(0..REEXPORT_LIBS.len());
+    ReexportRemoval {
+        package: PackageId(lib0(owner).0 + offset),
+        name: export_name(0),
+    }
+}
+
+/// `lib0` sits after the workspace package when the draft has one, and
+/// `lib1` right after `lib0`.
+fn lib0(owner: Owner) -> PackageId {
+    match owner {
+        Owner::Package(_) => PackageId(1),
+        Owner::Script => PackageId(0),
+    }
 }
 
 pub(super) fn empty_package(name: &str) -> PackageSpec {

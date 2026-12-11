@@ -4,6 +4,7 @@ use oak_semantic::fuzz::Program;
 
 use super::initial_depends_edit;
 use super::pick;
+use super::workspace::reexport_slots;
 use crate::fuzz::budgets::MAX_DEPENDS;
 use crate::fuzz::budgets::MAX_OPS;
 use crate::fuzz::choose::observed_file;
@@ -21,6 +22,9 @@ use crate::fuzz::scenario::Site;
 use crate::fuzz::spec::DependsEdit;
 use crate::fuzz::spec::FactsEdit;
 use crate::fuzz::spec::FileId;
+use crate::fuzz::spec::PackageId;
+use crate::fuzz::spec::ReexportRemoval;
+use crate::NamespaceVisibility;
 
 // == Sampling choices ==
 
@@ -104,6 +108,43 @@ pub(super) fn insert_op(rng: &mut impl Choose, scenario: &mut Scenario) {
     }
 }
 
+/// Inserts the removal of an initial re-export edge, usually followed by a
+/// resolution of the removed name in the edge's package: the reader of every
+/// chain and cycle through the edge, which reads its key again in the new
+/// revision.
+pub(super) fn insert_reexport_removal(rng: &mut impl Choose, scenario: &mut Scenario) {
+    if scenario.ops.len() >= MAX_OPS {
+        return;
+    }
+    let Some(removal) = pick(rng, reexport_removals(scenario)) else {
+        return;
+    };
+    let resolve = Query::PackageResolve(
+        removal.package,
+        removal.name.clone(),
+        NamespaceVisibility::Exported,
+    );
+    let index = rng.index(scenario.ops.len() + 1);
+    scenario.ops.insert(index, Op::RemoveReexport(removal));
+    if scenario.ops.len() < MAX_OPS && rng.odds(OBSERVE_EDIT_PERCENT) {
+        scenario.ops.insert(index + 1, Op::Query(resolve));
+    }
+}
+
+/// One removal per initial re-export edge. An edge that mutation removes from
+/// the initial workspace later leaves its removal a no-op.
+fn reexport_removals(scenario: &Scenario) -> Vec<ReexportRemoval> {
+    reexport_slots(scenario)
+        .into_iter()
+        .map(|(package, reexport)| ReexportRemoval {
+            package: PackageId(package),
+            name: scenario.initial.packages[package].reexports[reexport]
+                .name
+                .clone(),
+        })
+        .collect()
+}
+
 /// Returns files whose latest replacement in `ops[..until]` has no later direct
 /// observer recognized by [`observed_file()`]. Aggregate and indirect queries
 /// may still analyze a pending file. Recomputing from the current history repairs
@@ -145,7 +186,7 @@ fn pending_with(
                     pending.push(edit.file);
                 }
             },
-            Op::Facts(_) | Op::Depends(_) => {},
+            Op::Facts(_) | Op::Depends(_) | Op::RemoveReexport(_) => {},
             Op::Query(query) => {
                 if let Some(observed) = observed_file(query, &programs) {
                     pending.retain(|candidate| *candidate != observed);
@@ -178,6 +219,7 @@ pub(super) fn alter_op(rng: &mut impl Choose, scenario: &mut Scenario) {
     let Some(index) = pick(rng, alterable_ops(scenario)) else {
         return;
     };
+    let removals = reexport_removals(scenario);
     match &mut scenario.ops[index] {
         Op::Query(query) => *query = different_query(rng, &shape, query),
         Op::Facts(edit) => {
@@ -213,6 +255,16 @@ pub(super) fn alter_op(rng: &mut impl Choose, scenario: &mut Scenario) {
                 return;
             };
             edit.file = FileId(file);
+        },
+        Op::RemoveReexport(removal) => {
+            let others: Vec<ReexportRemoval> = removals
+                .into_iter()
+                .filter(|other| other != removal)
+                .collect();
+            let Some(other) = pick(rng, others) else {
+                return;
+            };
+            *removal = other;
         },
     }
 }
@@ -258,9 +310,10 @@ fn toggle_uninstalled_depend(edit: &mut DependsEdit) {
 }
 
 /// Operations that have another value to take. A lone file leaves an `Edit`
-/// nowhere to retarget.
+/// nowhere to retarget, and a re-export removal needs another initial edge.
 pub(super) fn alterable_ops(scenario: &Scenario) -> Vec<usize> {
     let files = scenario.initial.files.len();
+    let removals = reexport_removals(scenario);
     scenario
         .ops
         .iter()
@@ -268,6 +321,7 @@ pub(super) fn alterable_ops(scenario: &Scenario) -> Vec<usize> {
         .filter(|(_, op)| match op {
             Op::Query(_) | Op::Facts(_) | Op::Depends(_) => true,
             Op::Edit(_) => files > 1,
+            Op::RemoveReexport(removal) => removals.iter().any(|other| other != removal),
         })
         .map(|(index, _)| index)
         .collect()
