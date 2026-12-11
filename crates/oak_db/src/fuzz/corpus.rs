@@ -1,10 +1,12 @@
 //! Named scenarios with a concrete workspace and edit history.
 //!
 //! This module registers cases and provides their shared constructors. Source
-//! and attachment cases live in `source`, re-export cases in `packages`, and
-//! convention-driven project layouts in `layouts`.
+//! and attachment cases live in `source`, re-export cases in `packages`,
+//! convention-driven project layouts in `layouts`, and the cycle-free cases
+//! that call every feature-facing lookup in `lookups`.
 
 mod layouts;
+mod lookups;
 mod packages;
 mod source;
 
@@ -21,6 +23,8 @@ use self::layouts::testthat_nested_file_is_not_a_testthat_file;
 use self::layouts::testthat_setup_outranks_helper;
 use self::layouts::testthat_teardown_is_excluded_from_support;
 use self::layouts::testthat_test_sees_helpers_and_package;
+use self::lookups::package_lookups_follow_a_reexport_rename;
+use self::lookups::script_lookups_follow_a_rename_along_a_chain;
 use self::packages::acyclic_reexport_chain_resolves_to_the_definition;
 use self::packages::attached_package_consumer_degrades_on_a_reexport_cycle;
 use self::packages::attached_package_consumer_resolves_a_reexport;
@@ -221,6 +225,24 @@ pub(crate) fn cases() -> Vec<Case> {
             name: "depends_edit_attaches_and_detaches",
             scenario: depends_edit_attaches_and_detaches(),
         },
+        Case {
+            name: "script_lookups_follow_a_rename_along_a_chain",
+            scenario: script_lookups_follow_a_rename_along_a_chain(),
+        },
+        Case {
+            name: "package_lookups_follow_a_reexport_rename",
+            scenario: package_lookups_follow_a_reexport_rename(),
+        },
+    ]
+}
+
+/// Edited scenarios without a source or re-export cycle that together call
+/// every query the comparison campaign compares, so the campaign can mutate
+/// them into descendants whose comparisons recovery does not skip.
+pub(crate) fn recovery_free() -> Vec<Scenario> {
+    vec![
+        script_lookups_follow_a_rename_along_a_chain(),
+        package_lookups_follow_a_reexport_rename(),
     ]
 }
 

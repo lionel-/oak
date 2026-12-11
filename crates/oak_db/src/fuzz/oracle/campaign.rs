@@ -15,6 +15,7 @@ use std::time::Instant;
 use anyhow::Context;
 use mutatis::Session;
 
+use crate::fuzz::corpus;
 use crate::fuzz::oracle::compare::Compare;
 use crate::fuzz::oracle::compare::Counts;
 use crate::fuzz::oracle::compare::Fresh;
@@ -63,27 +64,15 @@ impl Summary {
 }
 
 pub(crate) fn render_counts(counts: &Counts) -> String {
+    let variants: Vec<String> = counts
+        .variants()
+        .iter()
+        .map(|(name, variant)| format!("{name} {}/{}", variant.compared, variant.reached))
+        .collect();
     format!(
-        "reached {} (lazy_lookup {}/{}, resolve_at {}/{}, package_resolve {}/{}, visible_names_at {}/{}, \
-         suppliers_at {}/{}, lazy_suppliers {}/{}, variable_at {}/{}, resolved_uses_of {}/{}), \
-         compared {} (after edit {}), skipped {} historical + {} reference",
+        "reached {} ({}), compared {} (after edit {}), skipped {} historical + {} reference",
         counts.reached_total(),
-        counts.lazy_lookup.compared,
-        counts.lazy_lookup.reached,
-        counts.resolve_at.compared,
-        counts.resolve_at.reached,
-        counts.package_resolve.compared,
-        counts.package_resolve.reached,
-        counts.visible_names_at.compared,
-        counts.visible_names_at.reached,
-        counts.suppliers_at.compared,
-        counts.suppliers_at.reached,
-        counts.lazy_suppliers.compared,
-        counts.lazy_suppliers.reached,
-        counts.variable_at.compared,
-        counts.variable_at.reached,
-        counts.resolved_uses_of.compared,
-        counts.resolved_uses_of.reached,
+        variants.join(", "),
         counts.compared_total(),
         counts.compared_after_edit,
         counts.skipped_historical,
@@ -91,11 +80,22 @@ pub(crate) fn render_counts(counts: &Counts) -> String {
     )
 }
 
-/// Compares every seed, then mutates entries round-robin so one seed cannot consume the budget. Mutations update corpus entries in place.
+/// Runs the campaign over the generated seed corpus for `seed`, whose
+/// scenarios all contain a cycle.
 pub(crate) fn run(seed: u64, mutations: usize) -> Summary {
+    run_corpus(seed_corpus(seed), seed, mutations)
+}
+
+/// Runs the campaign over [`corpus::recovery_free()`], whose seeds compare
+/// every checkpoint, so descendants that stay acyclic compare theirs too.
+pub(crate) fn run_recovery_free(seed: u64, mutations: usize) -> Summary {
+    run_corpus(corpus::recovery_free(), seed, mutations)
+}
+
+/// Compares every seed, then mutates entries round-robin so one seed cannot consume the budget. Mutations update corpus entries in place.
+fn run_corpus(mut corpus: Vec<Scenario>, seed: u64, mutations: usize) -> Summary {
     let runner = Runner::open();
     let started = Instant::now();
-    let mut corpus = seed_corpus(seed);
     let mut summary = Summary::default();
 
     for scenario in &corpus {
@@ -299,13 +299,19 @@ mod tests {
     use stdext::result::ResultExt;
 
     use super::*;
-    use crate::fuzz::corpus;
     use crate::fuzz::oracle::compare::EmptyReference;
     use crate::fuzz::oracle::observe::Observation;
     use crate::fuzz::panics::catch_quietly;
     use crate::fuzz::run::Checkpoint;
 
     /// Mutation makes exact counts unstable. Print coverage so a reached-but-uncompared variant exposes recovery, not scheduling, as the limit.
+    ///
+    /// The generated seeds all contain a cycle, so recovery can leave a query
+    /// uncompared on every descendant without failing anything. The
+    /// recovery-free seeds fail the test instead when mutation stops
+    /// comparing some query on their descendants. The floor is one
+    /// comparison because counts move with every mutator change, while the
+    /// failure being caught is a query dropping to zero.
     #[test]
     fn test_campaign_compares_seeds_and_descendants() {
         let summary = run(0, 1000);
@@ -314,6 +320,23 @@ mod tests {
         assert!(summary.seeds.compared_total() > 0);
         assert!(summary.descendants.compared_total() > 0);
         assert!(summary.descendants.compared_after_edit > 0);
+
+        let recovery_free = run_recovery_free(0, 200);
+        eprintln!("recovery-free:\n{}", recovery_free.render());
+
+        assert_eq!(recovery_free.seeds.skipped_historical, 0);
+        assert_eq!(recovery_free.seeds.skipped_reference, 0);
+        assert_eq!(uncompared(&recovery_free.seeds), Vec::<&str>::new());
+        assert_eq!(uncompared(&recovery_free.descendants), Vec::<&str>::new());
+    }
+
+    fn uncompared(counts: &Counts) -> Vec<&'static str> {
+        counts
+            .variants()
+            .into_iter()
+            .filter(|(_, variant)| variant.compared == 0)
+            .map(|(name, _)| name)
+            .collect()
     }
 
     #[test]

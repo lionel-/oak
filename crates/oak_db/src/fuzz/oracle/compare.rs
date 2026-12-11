@@ -48,23 +48,45 @@ pub(crate) struct Variant {
 
 impl Counts {
     pub(crate) fn reached_total(&self) -> usize {
-        self.variants().iter().map(|variant| variant.reached).sum()
+        self.variants()
+            .iter()
+            .map(|(_, variant)| variant.reached)
+            .sum()
     }
 
     pub(crate) fn compared_total(&self) -> usize {
-        self.variants().iter().map(|variant| variant.compared).sum()
+        self.variants()
+            .iter()
+            .map(|(_, variant)| variant.compared)
+            .sum()
     }
 
-    fn variants(&self) -> [&Variant; 8] {
+    /// Every counter's counts, named. The destructuring lists every field
+    /// without `..`, so a new counter field fails to compile until it is listed
+    /// here, which puts it under the campaign's coverage assertion.
+    pub(crate) fn variants(&self) -> [(&'static str, Variant); 8] {
+        let Counts {
+            lazy_lookup,
+            resolve_at,
+            package_resolve,
+            visible_names_at,
+            suppliers_at,
+            lazy_suppliers,
+            variable_at,
+            resolved_uses_of,
+            compared_after_edit: _,
+            skipped_historical: _,
+            skipped_reference: _,
+        } = self;
         [
-            &self.lazy_lookup,
-            &self.resolve_at,
-            &self.package_resolve,
-            &self.visible_names_at,
-            &self.suppliers_at,
-            &self.lazy_suppliers,
-            &self.variable_at,
-            &self.resolved_uses_of,
+            ("lazy_lookup", *lazy_lookup),
+            ("resolve_at", *resolve_at),
+            ("package_resolve", *package_resolve),
+            ("visible_names_at", *visible_names_at),
+            ("suppliers_at", *suppliers_at),
+            ("lazy_suppliers", *lazy_suppliers),
+            ("variable_at", *variable_at),
+            ("resolved_uses_of", *resolved_uses_of),
         ]
     }
 
@@ -82,6 +104,11 @@ impl Counts {
         self.skipped_reference += other.skipped_reference;
     }
 
+    /// The counter of a compared query, or `None` for a query that never calls
+    /// `Observe::answered()`. The match has no wildcard, so a new `Query`
+    /// variant must be classified here, and `Compare::answered()` panics on a
+    /// query classified `None`. Nothing stops a new variant from sharing an
+    /// existing counter, which would hide it from the coverage assertion.
     fn variant(&mut self, query: &Query) -> Option<&mut Variant> {
         match query {
             Query::LazyLookup(..) => Some(&mut self.lazy_lookup),
@@ -92,8 +119,27 @@ impl Counts {
             Query::LazySuppliers(..) => Some(&mut self.lazy_suppliers),
             Query::VariableAt(..) => Some(&mut self.variable_at),
             Query::ResolvedUsesOf(..) => Some(&mut self.resolved_uses_of),
-            // Other variants do not call `Observe::answered()`.
-            _ => None,
+            Query::Diagnostics(..) |
+            Query::Imports(..) |
+            Query::ImportsAt(..) |
+            Query::UsedPackages(..) |
+            Query::SourcedBy(..) |
+            Query::PackageNames(..) |
+            Query::AllPackageDependencies |
+            Query::PackageFetchDemand |
+            Query::AllWorkspaceFileDependencies |
+            Query::AllWorkspaceLoaderDependencies |
+            Query::AllWorkspacePackageDependencies |
+            Query::DefaultSearchPathPackages |
+            Query::SemanticIndex(..) |
+            Query::Exports(..) |
+            Query::ExportWrites(..) |
+            Query::ExportValues(..) |
+            Query::AttachedPackages(..) |
+            Query::AttachedPackagesAnywhere(..) |
+            Query::InheritedLayers(..) |
+            Query::SourcingEdges(..) |
+            Query::CrossFileLayers(..) => None,
         }
     }
 }
@@ -271,9 +317,13 @@ impl<R: Reference> Observe for Compare<'_, R> {
         query: &Query,
         answer: Answer<'_>,
     ) -> Observed {
-        if let Some(variant) = self.counts.variant(query) {
-            variant.reached += 1;
-        }
+        let Some(variant) = self.counts.variant(query) else {
+            panic!(
+                "harness bug: {} reached a comparison without a counter",
+                query.render()
+            );
+        };
+        variant.reached += 1;
 
         // Capture the historical result before reference work can affect recovery state.
         let historical = observe(db, answer);
