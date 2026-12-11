@@ -4,6 +4,7 @@
 //! memoizes the cycle result and a warm database might not invoke a handler
 //! again.
 
+use camino::Utf8PathBuf;
 use oak_package_metadata::namespace::Import;
 use oak_package_metadata::namespace::Namespace;
 use salsa::Setter;
@@ -12,6 +13,7 @@ use stdext::SortedVec;
 use crate::file_imports::CollationView;
 use crate::recovery;
 use crate::test_path::file_path;
+use crate::test_path::path_name;
 use crate::tests::file_imports::install_packages;
 use crate::tests::test_db::library_root;
 use crate::tests::test_db::make_package;
@@ -23,6 +25,8 @@ use crate::File;
 use crate::FileRevision;
 use crate::Name;
 use crate::NamespaceVisibility;
+use crate::Package;
+use crate::PackageFiles;
 
 /// Sorted so the assertion doesn't pin salsa's traversal order. Deduplicated
 /// because salsa re-runs cycle participants to fixpoint, making a handler's
@@ -214,6 +218,98 @@ fn test_package_resolve_fires_on_mutual_reexport() {
         "Package::resolve(a, foo, Exported)",
         "Package::resolve(b, foo, Exported)",
     ]);
+}
+
+#[test]
+fn test_namespace_revision_bump_breaks_memoized_reexport_cycle() {
+    // Scanners leave `namespace_override` unset and report a `NAMESPACE` edit
+    // by bumping `namespace_revision`, which `read_namespace()` reads before
+    // reading the file. This drives that path: the cycle's fallback memoizes,
+    // then `b` stops re-exporting `a::foo` and re-exports `c::foo` instead.
+    // The post-break answer differs from the empty fallback, so a memo that
+    // survived the bump would fail the comparison rather than match it.
+    let (mut db, [a, b, _c]) = reexport_ring("export(foo)\nimportFrom(a, foo)\n");
+
+    recovery::reset();
+    assert!(resolve_foo(&db, a).is_empty());
+    assert_fired(&[
+        "Package::resolve(a, foo, Exported)",
+        "Package::resolve(b, foo, Exported)",
+    ]);
+
+    // The file read is untracked. Only the revision bump tells Salsa that
+    // `read_namespace(b)` is stale, as a scanner's would after a disk edit.
+    let broken = "export(foo)\nimportFrom(c, foo)\n";
+    db.insert_file(namespace_file("b"), broken.to_string());
+    b.set_namespace_revision(&mut db).to(FileRevision::from(2));
+
+    recovery::reset();
+    let resolved = resolve_foo(&db, a);
+    assert_fired(&[]);
+
+    let (fresh_db, [fresh_a, _, _]) = reexport_ring(broken);
+    assert_eq!(resolved, resolve_foo(&fresh_db, fresh_a));
+    assert_eq!(resolved, ["ws/c/R/c.R: foo"]);
+}
+
+/// Packages `a` and `b` re-export `foo` from each other, with `b`'s
+/// `NAMESPACE` given by `b_namespace`. `c` defines and exports `foo`.
+fn reexport_ring(b_namespace: &str) -> (TestDb, [Package; 3]) {
+    let mut db = TestDb::new();
+    let a = disk_package(&mut db, "a", "export(foo)\nimportFrom(b, foo)\n", "");
+    let b = disk_package(&mut db, "b", b_namespace, "");
+    let c = disk_package(&mut db, "c", "export(foo)\n", "foo <- function() 1\n");
+    let root = workspace_root(&db, "ws");
+    root.set_packages(&mut db).to(vec![a, b, c]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+    (db, [a, b, c])
+}
+
+/// Unlike `make_package()`, reads `NAMESPACE` from the database's files under
+/// a nonzero `namespace_revision`, the way scanned packages do.
+fn disk_package(db: &mut TestDb, name: &str, namespace: &str, source: &str) -> Package {
+    db.insert_file(namespace_file(name), namespace.to_string());
+    let pkg = Package::new(
+        &*db,
+        file_path(&format!("ws/{name}/DESCRIPTION")),
+        name.to_string(),
+        FileRevision::zero(),
+        FileRevision::from(1),
+        None,
+        None,
+        PackageFiles::default(),
+        Vec::new(),
+    );
+    let file = File::new(
+        &*db,
+        file_path(&format!("ws/{name}/R/{name}.R")),
+        FileRevision::zero(),
+        Some(source.to_string()),
+        Some(pkg),
+    );
+    pkg.set_source_files(db, vec![file]);
+    pkg
+}
+
+fn namespace_file(name: &str) -> Utf8PathBuf {
+    file_path(&format!("ws/{name}/NAMESPACE"))
+        .as_path()
+        .unwrap()
+        .to_path_buf()
+}
+
+/// `pkg::foo`'s definitions, rendered as `path: name`.
+fn resolve_foo(db: &TestDb, pkg: Package) -> Vec<String> {
+    pkg.resolve(db, Name::new(db, "foo"), NamespaceVisibility::Exported)
+        .iter()
+        .map(|definition| {
+            format!(
+                "{}: {}",
+                path_name(definition.file(db).path(db)),
+                definition.name(db).text(db).as_str()
+            )
+        })
+        .collect()
 }
 
 // == `inherited_layers()` recovery does not run for source cycles ==
