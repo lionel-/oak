@@ -1228,7 +1228,9 @@ fn test_source_cycle_keeps_shiny_autoload_visible() {
 
     assert_eq!(a.sourced_by(&db), &Vec::<File>::new());
 
-    assert!(a.imports_by_sourcing_file(&db).is_empty());
+    assert!(a
+        .sourcing_alternatives_at(&db, TextSize::from(0))
+        .is_empty());
     assert_eq!(shape(&db, a.imports(&db)), vec![
         "File(c.R)".to_string(),
         "File(b.R)".to_string(),

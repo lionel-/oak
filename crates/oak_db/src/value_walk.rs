@@ -6,7 +6,6 @@ use crate::lookup_walk::Coverage;
 use crate::lookup_walk::LookupWalk;
 use crate::lookup_walk::Step;
 use crate::lookup_walk::StepSource;
-use crate::lookup_walk::StopRule;
 use crate::lookup_walk::Visit;
 use crate::use_lookup::UseLookup;
 use crate::Db;
@@ -62,7 +61,7 @@ impl<'db> UseLookup<'db> {
             name: self.name(),
             visit,
         };
-        LookupWalk::at_use(self, StopRule::Coverage).run(&mut projection);
+        LookupWalk::at_use(self).run(&mut projection);
     }
 }
 
@@ -132,7 +131,6 @@ mod testing {
     use crate::lookup_walk::LookupWalk;
     use crate::lookup_walk::Segment;
     use crate::lookup_walk::Step;
-    use crate::lookup_walk::StopRule;
     use crate::lookup_walk::Visit;
     use crate::Db;
     use crate::File;
@@ -248,7 +246,7 @@ mod testing {
         let lookup = file.use_lookup(db, scope, use_id);
         let name = lookup.name();
         let mut labels = Vec::new();
-        let walk = LookupWalk::at_use(lookup, StopRule::Coverage);
+        let walk = LookupWalk::at_use(lookup);
         match reader {
             WalkReader::Goto => walk.run(&mut Recording {
                 db,

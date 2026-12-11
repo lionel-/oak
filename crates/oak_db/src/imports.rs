@@ -342,14 +342,14 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
 }
 
 impl<'db> SalsaImportsResolver<'db> {
-    /// Walks the same load-time layer chain as `File::resolve`, but maps each
-    /// layer to an NSE effect instead of a definition.
+    /// Walks the same load-time layer chain as name lookup at a use, but maps
+    /// each layer to an NSE effect instead of a definition.
     ///
     /// Always the eager (predecessors-only) view, even for a lazy callee. A
     /// top-level callee only sees names loaded before it, so eager is exact
     /// there. A lazy callee (a function body) runs after the whole package
-    /// has loaded, so R would resolve it against every sibling, and
-    /// `File::resolve` does use the lazy view for that case. We can't here.
+    /// has loaded, so R would resolve it against every sibling, and lookup
+    /// at a lazy use does use the lazy view for that case. We can't here.
     /// This runs while the file's own index is being built, and the lazy
     /// view would read a collation successor's `exports`, whose own build
     /// reads back into this file and cycles (salsa recovers with empty

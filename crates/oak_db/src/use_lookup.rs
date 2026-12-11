@@ -29,8 +29,7 @@ use crate::Name;
 ///
 /// Within alternatives, the walk stops goto, the supplier report and the
 /// value reader ([`UseLookup::walk_values()`]) at the same layer: the first
-/// that is certainly in front of the use and covers the name definitely
-/// ([`StopRule::Coverage`](crate::lookup_walk::StopRule::Coverage)). A
+/// that is certainly in front of the use and covers the name definitely. A
 /// possible attach and an attach gap never stop lookup.
 pub struct UseLookup<'db> {
     db: &'db dyn Db,

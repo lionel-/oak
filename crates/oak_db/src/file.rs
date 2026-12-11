@@ -176,8 +176,9 @@ impl File {
     ///
     /// This is a coarse query that invalidates downstream on every edit
     /// (`AstPtr` ranges inside `Definition`s shift). External consumers should
-    /// go through the narrow queries: `exports()`, `imports()`, `resolve()`,
-    /// `attached_packages()` to shield themselves from edit changes.
+    /// go through the narrow queries: `exports()`, `imports()`,
+    /// `resolve_export()`, `attached_packages()` to shield themselves from
+    /// edit changes.
     ///
     /// Cross-file symbol resolution (`source()` injection, NSE resolution)
     /// is driven by [`SalsaImportsResolver`].

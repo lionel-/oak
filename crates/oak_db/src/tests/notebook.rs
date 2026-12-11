@@ -122,8 +122,6 @@ fn test_notebook_loader_fallback_excludes_cells_and_narrows_own_attaches() {
         "Package(dplyr)",
         "Package(base)"
     ]);
-    assert_eq!(cell.loader_fallback(&db), &after);
-    assert!(cell.imports_by_sourcing_file(&db).is_empty());
     assert!(cell
         .sourcing_alternatives_at(&db, last_offset(&db, cell, "after"))
         .is_empty());

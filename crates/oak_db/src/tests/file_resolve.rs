@@ -220,25 +220,6 @@ fn test_resolve_if_else_in_sourced_file_offers_both() {
     assert_eq!(hits, vec![(helpers, 10), (helpers, 23)]);
 }
 
-#[test]
-fn test_resolve_in_cyclic_source_returns_none_without_panicking() {
-    let mut db = TestDb::new();
-    let files = setup_workspace(&mut db, &[
-        ("w/a.R", "source(\"b.R\")\na_local <- 1\n"),
-        ("w/b.R", "source(\"a.R\")\nb_local <- 2\n"),
-    ]);
-    let a = files[0];
-    let b = files[1];
-
-    // a.R sources b.R; b.R sources a.R. Both sides' `exports` cycle
-    // to empty via `cycle_result`, so `resolve` returns `None` for
-    // names that would otherwise be found in those exports. The
-    // point of the test is that resolution terminates cleanly rather
-    // than panicking.
-    assert!(a.resolve(&db, name(&db, "a_local")).is_empty());
-    assert!(b.resolve(&db, name(&db, "b_local")).is_empty());
-}
-
 /// Extract the source slice at `range` from `source`.
 fn slice(source: &str, range: biome_rowan::TextRange) -> &str {
     &source[usize::from(range.start())..usize::from(range.end())]

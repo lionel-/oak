@@ -11,7 +11,6 @@ use biome_rowan::TextSize;
 use oak_semantic::use_def_map::Bindings;
 use oak_semantic::ScopeId;
 
-use crate::file_imports::CollationView;
 use crate::file_imports::LookupLayer;
 use crate::lookup_counts::count_work;
 use crate::use_lookup::EnvironmentSource;
@@ -28,28 +27,6 @@ use crate::NamespaceVisibility;
 use crate::Package;
 use crate::SourceCallView;
 use crate::SourceDb;
-
-/// Which layers definitely cover the name, so that their path ends there.
-/// Scopes, and this file's own top level, cover the name definitely when
-/// they bind it on every path, under either rule. [`Coverage::of()`] states
-/// the rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StopRule {
-    /// A layer covers the name definitely when its definitions bind the name
-    /// on every path through it, or, when it has no definition, when its
-    /// package says it binds the name: an explicit or listed export, or an
-    /// `importFrom()` of a package that isn't installed. Pattern and
-    /// conditional exports, an unindexed `base` and lazy data are possible
-    /// bindings.
-    Coverage,
-    /// A layer covers the name definitely only when it has definitions that
-    /// bind the name on every path through it. A layer without definitions
-    /// never ends lookup. Export metadata is read only through
-    /// [`Package::resolve()`] and the tracked conditional export check
-    /// [`is_possible_export()`], so a tracked caller depends on answers about
-    /// the one name, not on the export claims of packages it walks past.
-    Definitions,
-}
 
 /// How a [`Step`] covers the name at the use, with the step's certainty of
 /// being in front of the use already applied.
@@ -75,15 +52,11 @@ enum Known<'a> {
     /// At a use, the resolver can't produce a definite scope with no resolved
     /// write: writes other than imports always resolve, and `source()`
     /// imports come from the target's `exports()`, which
-    /// [`File::resolve_export()`] also reads. At the end of a file in a
-    /// `source()` cycle it can: `exports()` falls back to empty while
-    /// [`File::export_is_bound()`] still reads the bindings from the semantic
-    /// index, so the own exports step covers the name with no candidates
-    /// (`test_cycle_participant_loses_end_of_file_resolution_through_exports`).
-    /// The rule counts such writes because an unresolved write binds the name
-    /// in R, and the value reader treats it as an unknown value. A file layer
-    /// reads the same file through [`File::export_binding()`], which counts
-    /// no write there.
+    /// [`File::resolve_export()`] also reads. The rule still counts such
+    /// writes because an unresolved write binds the name in R, and the value
+    /// reader treats it as an unknown value. A file layer reads a file
+    /// through [`File::export_binding()`], which counts no write where no
+    /// definition resolves.
     Writes { bound: bool },
     /// A layer with no write that can cover the name: a file layer where no
     /// definition resolves, or a package layer without exported definitions,
@@ -99,8 +72,8 @@ impl Coverage {
     /// The coverage rule: one place for every step and reader.
     ///
     /// Writes cover the name when they bind it on every path. A layer
-    /// without writes covers it only under [`StopRule::Coverage`], from its
-    /// package's metadata, whatever navigation candidates the step gives: an
+    /// without writes covers it from its package's metadata, whatever
+    /// navigation candidates the step gives: an
     /// explicit or listed export, an `importFrom()` of a
     /// pattern export or of an unindexed `base` (R refuses to install the
     /// importer unless the source exports the name), or an `importFrom()` of
@@ -109,11 +82,10 @@ impl Coverage {
     /// bindings, and so is a package whose metadata the walk didn't read. A
     /// step that isn't certainly in front of the use never covers the name
     /// definitely.
-    fn of(rule: StopRule, certain: bool, known: Known) -> Self {
+    fn of(certain: bool, known: Known) -> Self {
         let covers = match known {
             Known::Writes { bound } => bound,
             Known::NoWrites(None) => false,
-            Known::NoWrites(Some(_)) if rule == StopRule::Definitions => false,
             Known::NoWrites(Some(package)) => match (&package.supplier, package.claim) {
                 (PackageSupplier::Missing(_), _) => true,
                 (PackageSupplier::Package(_), None) => false,
@@ -148,9 +120,9 @@ pub(crate) enum Segment {
     /// context, which walks the loader environment and then its fallback
     /// chain, or one sourcing context. A sourcing context walks this file's
     /// own top level and then its chain. When that top level binds the name
-    /// on every path, a lazy read or the end-of-file entry walks, for a file
-    /// that sources this one at its top level, that file's end-of-file
-    /// binding and then this file's own top level ([`LookupWalk`]). A step
+    /// on every path, a lazy read walks, for a file that sources this one at
+    /// its top level, that file's end-of-file binding and then this file's
+    /// own top level ([`LookupWalk`]). A step
     /// that more than one path walks, such as this file's own top level, is
     /// visited once on each.
     Alternative,
@@ -241,7 +213,7 @@ pub enum StepSource<'db> {
     },
     /// `file`'s bindings after its top level has run: a loader sibling, a
     /// file layer of the file's own path, a file layer of a sourcing path
-    /// read by a lazy use, or this file's own end-of-file exports.
+    /// read by a lazy use, or a top-level caller's end-of-file binding.
     EndOfFile(File),
     /// A file layer of a sourcing path read by an eager use. The use runs
     /// while a `source()` call of its file runs, so `file`'s end-of-file
@@ -336,10 +308,7 @@ pub(crate) trait Visit<'db> {
 
     /// A path after the lexical scopes begins: the file's own context, with
     /// `sourcing_file` `None`, or the context of a file that sources this
-    /// one. The end-of-file walk gives `None` for a sourcing path that goes
-    /// on into a chain of [`File::imports_by_sourcing_file()`], which doesn't
-    /// identify the sourcing file. A walk that ends in the lexical scopes
-    /// begins no path.
+    /// one. A walk that ends in the lexical scopes begins no path.
     fn path(&mut self, _sourcing_file: Option<File>) {}
 
     /// The path reached an attach gap ([`LookupLayer::UnknownAttaches`]):
@@ -356,7 +325,7 @@ struct Chains {
     /// The file's own fallback context.
     own: Option<Vec<LookupLayer>>,
     /// One chain per sourcing context, with the sourcing file that gives it.
-    sourcing: Vec<(Option<File>, Vec<LookupLayer>)>,
+    sourcing: Vec<(File, Vec<LookupLayer>)>,
 }
 
 /// Lookup of one name, as a sequence of [`Step`]s per path. On each path,
@@ -374,7 +343,7 @@ struct Chains {
 /// the chains are evaluated on each chain that reaches them.
 ///
 /// When this file's own top level binds the name on every path, a lazy read
-/// or the end-of-file entry in a file that can be sourced
+/// in a file that can be sourced
 /// ([`File::can_be_sourced()`]: a loader that fixes the load order gives no
 /// sourcing context) gives one path per file that sources this one at its
 /// top level ([`File::sourced_by_at_top_level()`]): that file's
@@ -407,24 +376,9 @@ struct Chains {
 /// paths, must not take it from the walk's paths.
 pub(crate) struct LookupWalk<'db> {
     db: &'db dyn Db,
-    entry: Entry<'db>,
-    rule: StopRule,
-}
-
-enum Entry<'db> {
-    /// A use, whose lexical scopes, environment and alternatives come from
-    /// [`UseLookup`].
-    Use(UseLookup<'db>),
-    /// A read that sees the end-of-file state of `file`, with no lexical
-    /// scopes. The file contributes its end-of-file exports to the loader
-    /// environment. The file's own context is its loader fallback
-    /// ([`File::loader_fallback()`]). When the file's own top level may leave
-    /// the name unbound, the sourcing contexts come from
-    /// [`File::imports_by_sourcing_file()`], every layer certainly in front;
-    /// when it binds the name on every path, each top-level caller's context
-    /// is that caller's end-of-file binding, then this file's own exports
-    /// ([`LookupWalk`]).
-    EndOfFile { file: File, name: Name<'db> },
+    /// The use, whose lexical scopes, environment and alternatives the walk
+    /// visits.
+    lookup: UseLookup<'db>,
 }
 
 /// What a step is evaluated from.
@@ -435,8 +389,6 @@ enum Position<'db> {
         scope: ScopeId,
         bindings: &'db Bindings,
     },
-    /// This file's end-of-file exports.
-    OwnExports,
     /// A layer, with how a file layer's writes describe the value.
     Layer { layer: LookupLayer, read: FileRead },
 }
@@ -456,31 +408,17 @@ enum FileRead {
 
 impl Position<'_> {
     /// Whether an environment position is this file's own top level, the
-    /// only environment position read from bindings or own exports.
+    /// only environment position read from bindings.
     fn is_own_top_level(&self) -> bool {
-        matches!(self, Position::Bindings { .. } | Position::OwnExports)
+        matches!(self, Position::Bindings { .. })
     }
 }
 
 impl<'db> LookupWalk<'db> {
-    pub(crate) fn at_use(lookup: UseLookup<'db>, rule: StopRule) -> Self {
+    pub(crate) fn at_use(lookup: UseLookup<'db>) -> Self {
         Self {
             db: lookup.db(),
-            entry: Entry::Use(lookup),
-            rule,
-        }
-    }
-
-    pub(crate) fn at_end_of_file(
-        db: &'db dyn Db,
-        file: File,
-        name: Name<'db>,
-        rule: StopRule,
-    ) -> Self {
-        Self {
-            db,
-            entry: Entry::EndOfFile { file, name },
-            rule,
+            lookup,
         }
     }
 
@@ -496,10 +434,7 @@ impl<'db> LookupWalk<'db> {
     /// Visit the use's non-file scopes, innermost first, and return whether
     /// one covers the name definitely.
     fn lexical(&self, visit: &mut impl Visit<'db>) -> bool {
-        let Entry::Use(lookup) = &self.entry else {
-            return false;
-        };
-        for (scope, bindings) in lookup.lexical() {
+        for (scope, bindings) in self.lookup.lexical() {
             let position = Position::Bindings { scope, bindings };
             if self.visit_step(Segment::Lexical, position, visit) {
                 return true;
@@ -513,8 +448,7 @@ impl<'db> LookupWalk<'db> {
     ///
     /// The sourcing chains are built after the own path's environment, whose
     /// own top level tells whether they are walked. When it binds the name on
-    /// every path, no chain is built: a lazy read or the end-of-file entry
-    /// gives each top-level caller a path that starts with the caller's
+    /// every path, no chain is built: a lazy read gives each top-level caller a path that starts with the caller's
     /// end-of-file binding ([`Self::caller_first_path()`]). When the own path
     /// ended at a loader sibling before reaching that top level, the sourcing
     /// files are read from [`File::sourced_by()`] first, and the top level is
@@ -568,7 +502,7 @@ impl<'db> LookupWalk<'db> {
         }
         let sourcing_read = self.sourcing_read();
         for (sourcing_file, layers) in chains.sourcing {
-            visit.path(sourcing_file);
+            visit.path(Some(sourcing_file));
             if let Some(step) = &own_top_level {
                 emit(Some(step.clone()), Segment::Alternative, visit);
             }
@@ -612,9 +546,8 @@ impl<'db> LookupWalk<'db> {
         emit(own_top_level.clone(), Segment::Alternative, visit);
     }
 
-    /// Where a lazy read or the end-of-file entry reads `caller`'s state of
-    /// the top-level environment it shares with this file: `caller`'s end of
-    /// file, an export read through [`File::export_binding()`], never a
+    /// Where a lazy read reads `caller`'s state of the top-level environment
+    /// it shares with this file: `caller`'s end of file, an export read through [`File::export_binding()`], never a
     /// lookup in `caller`'s context. The binding there already includes this
     /// file's writes, through the import the `source()` call injects. This
     /// is the one place that picks the point at which that state is read.
@@ -629,41 +562,27 @@ impl<'db> LookupWalk<'db> {
     }
 
     /// The files that source this one at their top level, whose end-of-file
-    /// state a lazy read or the end-of-file entry sees. Empty for an eager
-    /// use, which runs while the `source()` call runs and so before the
-    /// caller's later writes, without reading a reverse map.
+    /// state a lazy read sees. Empty for an eager use, which runs while the
+    /// `source()` call runs and so before the caller's later writes, without
+    /// reading a reverse map.
     fn top_level_callers(&self) -> &'db [File] {
-        match &self.entry {
-            Entry::Use(lookup) if lookup.is_eager() => &[],
-            Entry::Use(lookup) => lookup.file().top_level_sourcing_context_files(self.db),
-            Entry::EndOfFile { file, .. } => file.top_level_sourcing_context_files(self.db),
+        if self.lookup.is_eager() {
+            return &[];
         }
+        self.lookup.file().top_level_sourcing_context_files(self.db)
     }
 
     /// The loader environment's positions in lookup order, with this file's
     /// own top level at its load position. Lazy, so that a step that covers
     /// the name definitely early in a long collation stops the iteration.
-    fn environment_positions(&self) -> Box<dyn Iterator<Item = Position<'db>> + 'db> {
-        match &self.entry {
-            Entry::Use(lookup) => Box::new(lookup.environment().map(|source| match source {
-                EnvironmentSource::OwnTopLevel(bindings) => Position::Bindings {
-                    scope: ScopeId::from(0),
-                    bindings,
-                },
-                EnvironmentSource::Sibling(member) => sibling(member),
-            })),
-            Entry::EndOfFile { file, .. } => {
-                let file = *file;
-                let layers = file.cross_file_layers(self.db, CollationView::Deferred);
-                Box::new(layers.environments.lookup_files().map(move |member| {
-                    if member == file {
-                        Position::OwnExports
-                    } else {
-                        sibling(member)
-                    }
-                }))
+    fn environment_positions(&self) -> impl Iterator<Item = Position<'db>> + '_ {
+        self.lookup.environment().map(|source| match source {
+            EnvironmentSource::OwnTopLevel(bindings) => Position::Bindings {
+                scope: ScopeId::from(0),
+                bindings,
             },
-        }
+            EnvironmentSource::Sibling(member) => sibling(member),
+        })
     }
 
     /// This file's own top level, for the sourcing paths, after the own path
@@ -672,7 +591,7 @@ impl<'db> LookupWalk<'db> {
     /// level to visit.
     fn skipped_own_top_level<V: Visit<'db>>(&self) -> Option<(Option<Step<'db>>, &'db [File])> {
         let position = self.own_position()?;
-        let files = self.sourcing_files();
+        let files = self.lookup.sourcing_context_files();
         if files.is_empty() {
             return None;
         }
@@ -683,34 +602,14 @@ impl<'db> LookupWalk<'db> {
     /// The fallback chain of the file's own context when `own_fallback`, and
     /// the chain of each sourcing context when `sourcing`, built together.
     fn chains(&self, own_fallback: bool, sourcing: bool) -> Chains {
-        match &self.entry {
-            Entry::Use(lookup) => {
-                let mut chains = Chains::default();
-                for (sourcing_file, layers) in lookup.alternatives(own_fallback, sourcing) {
-                    match sourcing_file {
-                        None => chains.own = Some(layers),
-                        Some(_) => chains.sourcing.push((sourcing_file, layers)),
-                    }
-                }
-                chains
-            },
-            Entry::EndOfFile { file, .. } => {
-                let file = *file;
-                let certain = |layers: &[ImportLayer]| -> Vec<LookupLayer> {
-                    layers.iter().map(LookupLayer::certain).collect()
-                };
-                let own = own_fallback.then(|| certain(file.loader_fallback(self.db)));
-                let sourcing = match sourcing {
-                    true => file
-                        .imports_by_sourcing_file(self.db)
-                        .iter()
-                        .map(|layers| (None, certain(layers)))
-                        .collect(),
-                    false => Vec::new(),
-                };
-                Chains { own, sourcing }
-            },
+        let mut chains = Chains::default();
+        for (sourcing_file, layers) in self.lookup.alternatives(own_fallback, sourcing) {
+            match sourcing_file {
+                None => chains.own = Some(layers),
+                Some(sourcing_file) => chains.sourcing.push((sourcing_file, layers)),
+            }
         }
+        chains
     }
 
     fn path(
@@ -728,12 +627,11 @@ impl<'db> LookupWalk<'db> {
 
     /// How the file layers of a sourcing path describe the value. An eager
     /// use runs while the `source()` call runs, so a sourcing file's
-    /// end-of-file writes can postdate it. The end-of-file walk reads every
-    /// file at its end.
+    /// end-of-file writes can postdate it.
     fn sourcing_read(&self) -> FileRead {
-        match &self.entry {
-            Entry::Use(lookup) if lookup.is_eager() => FileRead::Eager,
-            Entry::Use(_) | Entry::EndOfFile { .. } => FileRead::EndOfFile,
+        match self.lookup.is_eager() {
+            true => FileRead::Eager,
+            false => FileRead::EndOfFile,
         }
     }
 
@@ -767,36 +665,20 @@ impl<'db> LookupWalk<'db> {
         position: Position<'db>,
         read_claims: bool,
     ) -> Option<Step<'db>> {
-        let file = self.file();
-        let (source, bound, binds) = match position {
-            Position::Bindings { scope, bindings } => {
-                let bound = !bindings.may_be_unbound();
-                (
-                    StepSource::Bindings {
-                        file,
-                        scope,
-                        bindings,
-                    },
-                    bound,
-                    bound || !bindings.definitions().is_empty(),
-                )
-            },
-            // Bound from the semantic index whether or not a definition
-            // resolves, unlike a file layer (see `Known::Writes`).
-            Position::OwnExports => {
-                let name = self.name();
-                let bound = file.export_is_bound(self.db, name);
-                (
-                    StepSource::EndOfFile(file),
-                    bound,
-                    bound || file.export_binding(self.db, name).binds,
-                )
-            },
+        let (scope, bindings) = match position {
+            Position::Bindings { scope, bindings } => (scope, bindings),
             Position::Layer { layer, read } => {
                 return self.evaluate_layer(segment, layer, read, read_claims);
             },
         };
-        let coverage = Coverage::of(self.rule, true, Known::Writes { bound });
+        let bound = !bindings.may_be_unbound();
+        let binds = bound || !bindings.definitions().is_empty();
+        let source = StepSource::Bindings {
+            file: self.lookup.file(),
+            scope,
+            bindings,
+        };
+        let coverage = Coverage::of(true, Known::Writes { bound });
         Some(self.new_step(segment, source, coverage, binds))
     }
 
@@ -812,7 +694,7 @@ impl<'db> LookupWalk<'db> {
     ) -> Step<'db> {
         Step {
             segment,
-            name: self.name(),
+            name: self.lookup.name(),
             coverage,
             binds,
             certain: true,
@@ -825,7 +707,7 @@ impl<'db> LookupWalk<'db> {
         }
     }
 
-    /// A layer's step under [`Self::rule`], or `None` for an attach gap
+    /// A layer's step, or `None` for an attach gap
     /// ([`LookupLayer::UnknownAttaches`]). Exported package definitions bind
     /// the name on every path; a conditional export's own definitions may
     /// not. A file layer's definitions bind it when the file binds the name
@@ -852,7 +734,7 @@ impl<'db> LookupWalk<'db> {
             LookupLayer::UnknownAttaches => return None,
         };
         let db = self.db;
-        let name = self.name();
+        let name = self.lookup.name();
         let step = |source, coverage, binds, package| {
             Some(Step {
                 certain,
@@ -892,7 +774,7 @@ impl<'db> LookupWalk<'db> {
             ImportLayer::From(importer) => {
                 let Some(source) = importer.imported_from(db).get(name.text(db).as_str()) else {
                     // The layer doesn't import the name.
-                    let coverage = Coverage::of(self.rule, certain, Known::NoWrites(None));
+                    let coverage = Coverage::of(certain, Known::NoWrites(None));
                     return step(no_package_candidates(), coverage, false, None);
                 };
                 let supplier = match importer.dependency(db, source) {
@@ -915,8 +797,7 @@ impl<'db> LookupWalk<'db> {
                     // Any other step reads only whether the export is
                     // conditional, which tells whether the package's own
                     // definitions are candidates.
-                    let reads_claim = self.rule == StopRule::Coverage && (certain || read_claims);
-                    let claim = match reads_claim {
+                    let claim = match certain || read_claims {
                         true => export_claim(db, package, name, access),
                         false => is_possible_export(db, package, name)
                             .then_some(ExportClaim::Conditional),
@@ -946,7 +827,7 @@ impl<'db> LookupWalk<'db> {
         } else {
             Known::NoWrites(Some(&package))
         };
-        let coverage = Coverage::of(self.rule, certain, known);
+        let coverage = Coverage::of(certain, known);
         step(source, coverage, binds, Some(package))
     }
 
@@ -965,49 +846,20 @@ impl<'db> LookupWalk<'db> {
             true => Known::Writes { bound },
             false => Known::NoWrites(None),
         };
-        Coverage::of(self.rule, certain, known)
+        Coverage::of(certain, known)
     }
 
     fn own_position(&self) -> Option<Position<'db>> {
-        match &self.entry {
-            Entry::Use(lookup) => lookup.top_level().map(|bindings| Position::Bindings {
-                scope: ScopeId::from(0),
-                bindings,
-            }),
-            Entry::EndOfFile { .. } => Some(Position::OwnExports),
-        }
-    }
-
-    /// The sourcing files of the paths that end at this file's own top
-    /// level, read without building their chains.
-    fn sourcing_files(&self) -> &'db [File] {
-        match &self.entry {
-            Entry::Use(lookup) => lookup.sourcing_context_files(),
-            Entry::EndOfFile { file, .. } => file.sourcing_context_files(self.db),
-        }
+        self.lookup.top_level().map(|bindings| Position::Bindings {
+            scope: ScopeId::from(0),
+            bindings,
+        })
     }
 
     fn own_bound(&self) -> bool {
-        match &self.entry {
-            Entry::Use(lookup) => lookup
-                .top_level()
-                .is_some_and(|bindings| !bindings.may_be_unbound()),
-            Entry::EndOfFile { file, name } => file.export_is_bound(self.db, *name),
-        }
-    }
-
-    fn file(&self) -> File {
-        match &self.entry {
-            Entry::Use(lookup) => lookup.file(),
-            Entry::EndOfFile { file, .. } => *file,
-        }
-    }
-
-    fn name(&self) -> Name<'db> {
-        match &self.entry {
-            Entry::Use(lookup) => lookup.name(),
-            Entry::EndOfFile { name, .. } => *name,
-        }
+        self.lookup
+            .top_level()
+            .is_some_and(|bindings| !bindings.may_be_unbound())
     }
 }
 
@@ -1135,11 +987,11 @@ fn export_claim<'db>(
 /// `package`'s export list is unknown. A known export list settles both
 /// presence and absence.
 ///
-/// Tracked so [`File::resolve()`] depends on this answer rather than on
-/// [`Package::export_names()`] and [`Package::namespace()`] as a whole. Every
-/// package step that misses the name asks this, so a direct read would
-/// re-execute the resolution after any edit to the package's exports, even
-/// one that leaves `name` unexported. The `bool` compares equal across such
+/// Tracked so a tracked reader of the walk depends on this answer rather than
+/// on [`Package::export_names()`] and [`Package::namespace()`] as a whole.
+/// Every package step that misses the name and doesn't read its full export
+/// claim asks this, so a direct read would re-execute the reader after any
+/// edit to the package's exports, even one that leaves `name` unexported. The `bool` compares equal across such
 /// edits, so Salsa backdates it. Reads only package inputs and `SourceDb`
 /// queries over them, so it cannot take part in a cycle.
 #[salsa::tracked(returns(copy))]
@@ -1184,22 +1036,19 @@ impl File {
 mod tests {
     use super::Coverage;
     use super::Known;
-    use super::StopRule;
 
-    /// Writes that bind the name on every path cover it under both rules,
-    /// whether or not any resolves to a definition, once the step is
-    /// certainly in front of the use.
+    /// Writes that bind the name on every path cover it whether or not any
+    /// resolves to a definition, once the step is certainly in front of the
+    /// use.
     #[test]
     fn test_bound_writes_without_candidates_cover_the_name_when_certain() {
-        for rule in [StopRule::Coverage, StopRule::Definitions] {
-            assert_eq!(
-                Coverage::of(rule, true, Known::Writes { bound: true }),
-                Coverage::Definite
-            );
-            assert_eq!(
-                Coverage::of(rule, false, Known::Writes { bound: true }),
-                Coverage::Possible
-            );
-        }
+        assert_eq!(
+            Coverage::of(true, Known::Writes { bound: true }),
+            Coverage::Definite
+        );
+        assert_eq!(
+            Coverage::of(false, Known::Writes { bound: true }),
+            Coverage::Possible
+        );
     }
 }

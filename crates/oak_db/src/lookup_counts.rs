@@ -102,8 +102,7 @@ mod counting {
         /// chain the walk reaches, including attach gaps
         /// (`LookupLayer::UnknownAttaches`) and possible attaches. The lookup
         /// walk counts them for every reader: goto
-        /// ([`File::resolve_at()`](crate::File::resolve_at)), the tracked
-        /// [`File::resolve()`](crate::File::resolve), the report
+        /// ([`File::resolve_at()`](crate::File::resolve_at)), the report
         /// ([`File::suppliers_at()`](crate::File::suppliers_at)) and the
         /// value reader
         /// ([`UseLookup::walk_values()`](crate::UseLookup::walk_values)).

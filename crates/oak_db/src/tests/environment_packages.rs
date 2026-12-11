@@ -303,10 +303,12 @@ fn test_inherited_search_path_tail_expands_in_each_sourcing_files_environment() 
     set_environments(&mut db, vec![root_environment, sub_environment], Vec::new());
     assert_eq!(helper.sourced_by(&db), &vec![top, nested]);
 
-    let tails: Vec<Option<&ImportLayer>> = helper
-        .imports_by_sourcing_file(&db)
+    // The sourcing alternatives a lazy use in the helper walks.
+    let offset = append_lazy_use(&mut db, helper, "foo");
+    let alternatives = helper.sourcing_alternatives_at(&db, offset);
+    let tails: Vec<Option<&ImportLayer>> = alternatives
         .iter()
-        .map(|layers| layers.last())
+        .map(|(_, layers)| layers.last().map(|(layer, _)| layer))
         .collect();
     assert_eq!(tails, vec![
         Some(&ImportLayer::Package(packages_a[0])),

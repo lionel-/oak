@@ -61,7 +61,7 @@ impl<'db> Definition<'db> {
     /// Source range of the bound name (the `x` in `x <- 1`, the `"x"` in
     /// `"x" <- 1`, the root `x` in `names(x)[2] <- v`, etc.). Returns `None`
     /// for `Import` kinds, which don't have a name token at the binding site
-    /// (consumers follow the chain via [`File::resolve()`]).
+    /// (consumers follow the chain via [`File::resolve_definition()`]).
     pub fn name_range(self, db: &'db dyn crate::Db) -> Option<TextRange> {
         let parse = self.file(db).parse(db);
         let root = parse.tree().syntax().clone();
@@ -129,10 +129,10 @@ pub(crate) struct LocalReplacementTrace<'db> {
 ///
 /// Raw lookup never calls this projection. Replacement traversal resolves
 /// each root through `File::resolve_use()`, and the lookup walk, tracked
-/// queries such as [`File::resolve()`] and `binding_at_source_call()`, and
-/// rename's closure over uses all read the raw definitions. A raw answer
-/// keeps each replacement write as a definition of its own, which a chain of
-/// writes needs to link each write to the next.
+/// queries such as `binding_at_source_call()`, and rename's closure over
+/// uses all read the raw definitions. A raw answer keeps each replacement
+/// write as a definition of its own, which a chain of writes needs to link
+/// each write to the next.
 ///
 /// [`Package::resolve()`]: crate::Package::resolve
 pub fn navigation_targets<'db>(

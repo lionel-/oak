@@ -672,12 +672,10 @@ impl InheritedLayers {
     /// walks that don't stop at a binding, such as the unknown-names check.
     /// Lookup reads [`Self::alternatives()`], which keeps the certainty.
     ///
-    /// [`Self::lookup_orders()`] reads these for the two readers that stop at
-    /// a binding but treat every layer as certain on purpose: the end-of-file
-    /// reader ([`File::imports_by_sourcing_file()`]), whose value carries no
-    /// certainty, and the inherited-shadow diagnostics, which resolve callees
-    /// through [`File::context_lookups()`]. A possible layer there can end
-    /// the path.
+    /// [`Self::lookup_orders()`] reads these for the inherited-shadow
+    /// diagnostics, which stop at a binding but treat every layer as certain
+    /// on purpose: they resolve callees through [`File::context_lookups()`],
+    /// where a possible layer can end the path.
     pub(crate) fn enclosing_layers(&self) -> impl Iterator<Item = &ImportLayer> + '_ {
         self.enclosing.iter().map(|inherited| &inherited.layer)
     }
@@ -991,18 +989,6 @@ impl File {
         context.flattened_lookup_order(db, sites, &own, direct)
     }
 
-    /// Namespace imports, own attaches, loader attaches, and the search-path
-    /// tail, without environment file contributions or sourcing alternatives.
-    ///
-    /// Tracked so the `no_eq` semantic index read by `own_attaches()` cannot
-    /// invalidate `resolve()` when the resulting fallback layers are unchanged.
-    #[salsa::tracked(returns(ref))]
-    pub(crate) fn loader_fallback(self, db: &dyn Db) -> Vec<ImportLayer> {
-        let own = self.own_attaches(db, AttachView::Eof);
-        self.cross_file_layers(db, CollationView::Deferred)
-            .loader_lookup_order(db, &own)
-    }
-
     #[cfg(test)]
     pub(crate) fn loader_fallback_at(self, db: &dyn Db, offset: TextSize) -> Vec<ImportLayer> {
         self.lookup_alternatives_at(db, offset, true, false)
@@ -1010,30 +996,6 @@ impl File {
             .flat_map(|(_, layers)| layers)
             .filter_map(LookupLayer::into_visible)
             .map(|(layer, _)| layer)
-            .collect()
-    }
-
-    /// One lookup-ordered alternative per file that sources this file (see
-    /// [`File::inherited_layers`]) and per search-path tail it runs under
-    /// ([`InheritedLayers::tails()`]), excluding the loader's own environment.
-    ///
-    /// The alternatives are resolved independently, not as a priority order.
-    /// Symbols resolve in each and are returned as a union of results.
-    ///
-    /// Tracked query, firewall between `resolve()` and the `no_eq`
-    /// `semantic_index()` read by `own_attaches()`. Equal alternative lists
-    /// prevent semantic-index edits from invalidating `resolve()`.
-    #[salsa::tracked(returns(ref))]
-    pub(crate) fn imports_by_sourcing_file(self, db: &dyn Db) -> Vec<Vec<ImportLayer>> {
-        let view = ImportView::DEFERRED;
-        let sites = self.inherited_layers(db, view.collation);
-        if sites.is_empty() {
-            return Vec::new();
-        }
-        let own = self.own_attaches(db, view.attaches);
-        sites
-            .iter()
-            .flat_map(|site| site.lookup_orders(db, &own))
             .collect()
     }
 

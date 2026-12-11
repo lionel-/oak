@@ -3,8 +3,8 @@ use compact_str::CompactString;
 /// Interned identifier.
 ///
 /// Lets tracked queries cache symbols or packages by name cheaply.
-/// Used by [`crate::File::resolve()`] and [`crate::Package::resolve()`] so
-/// repeated calls for the same name hit the salsa cache.
+/// Used by [`crate::File::resolve_export()`] and [`crate::Package::resolve()`]
+/// so repeated calls for the same name hit the salsa cache.
 ///
 /// The text is stored as `CompactString` so short identifiers stay inline
 /// (up to 24 bytes on 64-bit, 12 on 32-bit). R symbols and package names

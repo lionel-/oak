@@ -20,7 +20,6 @@ use crate::lookup_walk::LookupWalk;
 use crate::lookup_walk::PackageSupplier;
 use crate::lookup_walk::Segment;
 use crate::lookup_walk::Step;
-use crate::lookup_walk::StopRule;
 use crate::lookup_walk::Visit;
 use crate::use_lookup::UseLookup;
 use crate::Db;
@@ -331,73 +330,6 @@ pub enum SupplierEvidence<'db> {
 
 #[salsa::tracked]
 impl<'db> File {
-    /// Resolve `name` against this file's lazy / end-of-file state.
-    ///
-    /// "Lazy" because this is the binding view a *function body* would see
-    /// when it actually runs: by then the file has executed end-to-end, all
-    /// `library()` calls have attached, and `source()` chains have been
-    /// followed. We can't do full call-site analysis, so we over-approximate
-    /// to the EOF state of the file.
-    ///
-    /// Lookup order:
-    /// 1. Loader environments, child before parent, with each environment's
-    ///    files in reverse load order. This file contributes its `exports()`
-    ///    at its load position, including `source()`-forwarded entries.
-    ///    Cycles in `source()` resolve to empty exports via `exports`'s `cycle_result`.
-    /// 2. **`loader_fallback()`**: namespace imports, visible attaches, and the
-    ///    search-path tail when the loader environments do not definitely bind
-    ///    the name.
-    /// 3. **`imports_by_sourcing_file()` walk**: one alternative per file that
-    ///    sources it, each checked in priority order and the results unioned
-    ///    across contexts. `File` siblings are checked via their
-    ///    exports chain only (not their full `resolve`), to avoid the cycle
-    ///    that recursing would create. `Package` and `From` layers call
-    ///    [`Package::resolve`] with `Exported` visibility, and with
-    ///    `Internal` visibility for a conditional export.
-    ///
-    /// Conditional bindings retain candidates from lower-priority layers;
-    /// a definitely-bound layer ends lookup in that context. Unlike
-    /// [`File::resolve_at()`], a layer without definitions never ends lookup,
-    /// even when its package exports the name explicitly
-    /// ([`StopRule::Definitions`]). This file's own exports are not a layer:
-    /// they end lookup when the name is bound on every path, even with no
-    /// definitions, as in a `source()` cycle, whose `exports()` fallback is
-    /// empty. Files that source this one supply alternative contexts, which
-    /// read this file's own exports even when a loader sibling hides them in
-    /// step 1, unless an earlier step of the context ends it. When those
-    /// exports may leave the name unbound, a context
-    /// starts at them and goes on into step 3's layers. When they bind the
-    /// name on every path, step 3 builds no layers: each file that sources
-    /// this one at its top level gives a context that starts with that
-    /// file's end-of-file exports, the later state of the environment the
-    /// two files share, then this file's own exports unless the caller's
-    /// bind the name on every path. Their results are unioned: two files
-    /// sourcing the same target do not mask each other, and contexts
-    /// converging on one binding (a shared sourced file, a search-path
-    /// package) dedupe.
-    ///
-    /// Each returned `Definition` is keyed by `(file, scope, name)`, so
-    /// downstream queries that only depend on identity stay cached across
-    /// edits that shift the binding's source position. Consumers that need
-    /// a position or the bound expression read `def.kind(db)` and project
-    /// per-variant.
-    ///
-    /// Uses end-of-file visibility: every collation sibling and only
-    /// unconditional top-level attaches are visible, including `library()`
-    /// calls after the query's source position. [`File::resolve_at`] applies
-    /// position-specific visibility.
-    #[salsa::tracked(returns(clone))]
-    pub fn resolve(self, db: &'db dyn Db, name: Name<'db>) -> Vec<Definition<'db>> {
-        // The end-of-file walk depends on `cross_file_layers()` and sibling
-        // `exports()` projections, not the `no_eq` semantic index, so
-        // position-only edits can backdate this query. Unlike the supplier
-        // report, it records no packages, which would read each walked
-        // package's `importFrom()` chain and root.
-        let mut lookup = Lookup::new(db);
-        LookupWalk::at_end_of_file(db, self, name, StopRule::Definitions).run(&mut lookup);
-        lookup.definitions
-    }
-
     /// Resolve the name at `offset` to its definition(s).
     ///
     /// Returns every binding that could reach the use, so a name defined on
@@ -476,7 +408,7 @@ impl<'db> File {
         };
 
         let mut projection = SupplierProjection::new(db, use_lookup.name());
-        LookupWalk::at_use(use_lookup, StopRule::Coverage).run(&mut projection);
+        LookupWalk::at_use(use_lookup).run(&mut projection);
         Some(projection.into_report())
     }
 
@@ -667,7 +599,7 @@ pub(crate) fn defining_route(
 /// step, in lookup order.
 fn resolve_lookup(use_lookup: UseLookup<'_>) -> Vec<Definition<'_>> {
     let mut lookup = Lookup::new(use_lookup.db());
-    LookupWalk::at_use(use_lookup, StopRule::Coverage).run(&mut lookup);
+    LookupWalk::at_use(use_lookup).run(&mut lookup);
     lookup.definitions
 }
 

@@ -6,14 +6,12 @@ use crate::lookup_walk::CursorLookup;
 use crate::lookup_walk::LookupWalk;
 use crate::lookup_walk::Segment;
 use crate::lookup_walk::Step;
-use crate::lookup_walk::StopRule;
 use crate::lookup_walk::Visit;
 use crate::tests::lookup_readers::workspace_scripts;
 use crate::tests::test_db::TestDb;
 use crate::Db;
 use crate::Definition;
 use crate::File;
-use crate::Name;
 
 /// `defs.R`: top-level `x`, read lazily by `g()`.
 const DEFS: &str = "x <- 1L\ng <- function() x\n";
@@ -22,11 +20,10 @@ const DEFS: &str = "x <- 1L\ng <- function() x\n";
 /// paths [`walk_paths()`] gives.
 type Row<'a> = (&'a [(&'a str, &'a str)], usize, &'a [&'a str]);
 
-/// Under both rules, from the lazy read of `x` in `g()` and from the
-/// end-of-file entry, each path that the sourced file's caller begins ends at
-/// a definite step, and only its last step is definite, whichever of the
-/// caller's end-of-file binding and the sourced file's own top level comes
-/// last.
+/// From the lazy read of `x` in `g()`, each path that the sourced file's
+/// caller begins ends at a definite step, and only its last step is definite,
+/// whichever of the caller's end-of-file binding and the sourced file's own
+/// top level comes last.
 #[test]
 fn test_only_the_last_step_of_each_path_is_definite() {
     let after = "source(\"defs.R\")\nx <- \"after\"\n";
@@ -88,23 +85,17 @@ fn test_only_the_last_step_of_each_path_is_definite() {
         let mut db = TestDb::new();
         let files = workspace_scripts(&mut db, scripts);
         let file = files[reader];
-        for rule in [StopRule::Coverage, StopRule::Definitions] {
-            let lazy = walk_paths(&db, lazy_read_walk(&db, file, rule));
-            let end_of_file = LookupWalk::at_end_of_file(&db, file, Name::new(&db, "x"), rule);
-            let end_of_file = walk_paths(&db, end_of_file);
-            assert_eq!(lazy, expected);
-            assert_eq!(end_of_file, expected);
-        }
+        assert_eq!(walk_paths(&db, lazy_read_walk(&db, file)), expected);
     }
 }
 
 /// The walk from the last read of `x` in `file`.
-fn lazy_read_walk(db: &TestDb, file: File, rule: StopRule) -> LookupWalk<'_> {
+fn lazy_read_walk(db: &TestDb, file: File) -> LookupWalk<'_> {
     let offset = file.source_text(db).rfind("x\n").unwrap();
     let Some(CursorLookup::Use(lookup)) = file.cursor_lookup(db, (offset as u32).into()) else {
         panic!("No use of `x` in {}", file_name(db, file));
     };
-    LookupWalk::at_use(lookup, rule)
+    LookupWalk::at_use(lookup)
 }
 
 /// Each path the walk visits as `<sourcing file or own>: <steps>`, each step
