@@ -1066,22 +1066,6 @@ fn gate_workspace(db: &mut TestDb) -> Vec<File> {
 /// offset, and after `s1.R` stops sourcing `s0.R`.
 #[test]
 fn test_lazy_read_bound_by_its_own_top_level_across_workspace_edits() {
-    let mut db = TestDb::new();
-    let files = gate_workspace(&mut db);
-    let reader = files[0];
-    let edit = |db: &mut TestDb, file: File, text: &str| {
-        file.set_source_text_override(db)
-            .to(Some(String::from(text)));
-        gate_cost(db, reader, "x\n")
-    };
-    let cold = gate_cost(&db, reader, "x\n");
-    let warm = gate_cost(&db, reader, "x\n");
-    let offset_edit = edit(&mut db, reader, &format!("\n{GATE_SCRIPT}"));
-    let unrelated_edit = edit(&mut db, files[5], &format!("{GATE_SCRIPT}z <- 1\n"));
-    let caller_added = edit(&mut db, files[1], "source(\"s0.R\")\n");
-    let caller_offset_edit = edit(&mut db, files[1], "\nsource(\"s0.R\")\n");
-    let caller_removed = edit(&mut db, files[1], GATE_SCRIPT);
-
     let work = LookupCounts {
         step_evaluations: 2,
         ..LookupCounts::default()
@@ -1095,32 +1079,117 @@ fn test_lazy_read_bound_by_its_own_top_level_across_workspace_edits() {
         work,
         ..GateCost::default()
     };
-    assert_eq!(
-        [
-            cold,
-            warm,
-            offset_edit,
-            unrelated_edit,
-            caller_added,
-            caller_offset_edit,
-            caller_removed
-        ],
-        [
-            GateCost {
-                work: LookupCounts {
-                    load_contexts: 1,
-                    ..work
-                },
-                ..reindexed
+    assert_eq!(gate_sequence("x\n"), [
+        GateCost {
+            work: LookupCounts {
+                load_contexts: 1,
+                ..work
             },
-            unchanged,
-            reindexed,
-            unchanged,
-            unchanged,
-            unchanged,
-            unchanged,
-        ]
-    );
+            ..reindexed
+        },
+        unchanged,
+        reindexed,
+        unchanged,
+        unchanged,
+        unchanged,
+        unchanged,
+    ]);
+}
+
+/// The control for the bound read above, through the same edits: the read
+/// of `y` in another function body of `s0.R`, which nothing binds.
+#[test]
+fn test_unbound_lazy_read_across_workspace_edits() {
+    let work = LookupCounts {
+        step_evaluations: 1,
+        alternative_builds: 1,
+        alternative_chains: 1,
+        tail_expansions: 1,
+        ..LookupCounts::default()
+    };
+    // With `s1.R` as a caller, the read also walks `s1.R`'s sourcing path:
+    // `s1.R`'s file layer, then its chain.
+    let sourced = LookupCounts {
+        step_evaluations: 2,
+        alternative_chains: 2,
+        tail_expansions: 3,
+        file_layer_bindings: 1,
+        ..work
+    };
+    let reindexed = GateCost {
+        work,
+        semantic_index: 1,
+        ..GateCost::default()
+    };
+    assert_eq!(gate_sequence("y\n"), [
+        GateCost {
+            work: LookupCounts {
+                load_contexts: 2,
+                ..work
+            },
+            semantic_index: 10,
+            sourcing_files_by_target: 1,
+            ..GateCost::default()
+        },
+        GateCost {
+            work,
+            ..GateCost::default()
+        },
+        reindexed,
+        reindexed,
+        GateCost {
+            work: LookupCounts {
+                load_contexts: 5,
+                ..sourced
+            },
+            semantic_index: 1,
+            sourcing_files_by_target: 1,
+            ..GateCost::default()
+        },
+        GateCost {
+            work: LookupCounts {
+                load_contexts: 1,
+                ..sourced
+            },
+            semantic_index: 1,
+            ..GateCost::default()
+        },
+        GateCost {
+            sourcing_files_by_target: 1,
+            ..reindexed
+        },
+    ]);
+}
+
+/// Goto's work for the last read matching `needle` in `s0.R` of
+/// [`gate_workspace()`], measured in a fresh database through the sequence
+/// that [`test_lazy_read_bound_by_its_own_top_level_across_workspace_edits()`]
+/// describes.
+fn gate_sequence(needle: &str) -> [GateCost; 7] {
+    let mut db = TestDb::new();
+    let files = gate_workspace(&mut db);
+    let reader = files[0];
+    let edit = |db: &mut TestDb, file: File, text: &str| {
+        file.set_source_text_override(db)
+            .to(Some(String::from(text)));
+        gate_cost(db, reader, needle)
+    };
+    let cold = gate_cost(&db, reader, needle);
+    let warm = gate_cost(&db, reader, needle);
+    let offset_edit = edit(&mut db, reader, &format!("\n{GATE_SCRIPT}"));
+    let unrelated_edit = edit(&mut db, files[5], &format!("{GATE_SCRIPT}z <- 1\n"));
+    let caller_added = edit(&mut db, files[1], "source(\"s0.R\")\n");
+    let caller_offset_edit = edit(&mut db, files[1], "\nsource(\"s0.R\")\n");
+    let caller_removed = edit(&mut db, files[1], GATE_SCRIPT);
+    [
+        cold,
+        warm,
+        offset_edit,
+        unrelated_edit,
+        caller_added,
+        caller_offset_edit,
+        caller_removed,
+    ]
 }
 
 /// The control for the bound read above: the read of `y`, which `s0.R`

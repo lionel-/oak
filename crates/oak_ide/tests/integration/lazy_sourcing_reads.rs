@@ -143,6 +143,30 @@ fn test_branch_around_the_call_writing_the_name_today() {
     );
 }
 
+/// `main.R` sources `defs.R` under a condition and never writes the names,
+/// so at its end of file `x` is bound only on the runs that sourced
+/// `defs.R`.
+#[test]
+fn test_conditional_caller_never_writing_the_name_today() {
+    let main = "if (c) source(\"defs.R\")\n";
+    assert_eq!(
+        readers(&[("defs.R", DEFS), ("main.R", main)], 0),
+        own_definition()
+    );
+}
+
+/// `main.R` sources `defs.R` under a condition, then rebinds the names
+/// under another.
+#[test]
+fn test_conditional_caller_with_a_conditional_rebinding_today() {
+    let main =
+        "if (c) source(\"defs.R\")\nif (d) {\n  x <- \"after\"\n  f <- function(after) NULL\n}\n";
+    assert_eq!(
+        readers(&[("defs.R", DEFS), ("main.R", main)], 0),
+        own_definition()
+    );
+}
+
 /// Known limit: only direct callers are read, so `top.R`'s writes after it
 /// sources `main.R` stay out of reach.
 #[test]
