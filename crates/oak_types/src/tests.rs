@@ -1,6 +1,7 @@
 mod display;
 mod events;
 mod fixtures;
+mod fuzz;
 mod scopes;
 mod tidy;
 mod types;

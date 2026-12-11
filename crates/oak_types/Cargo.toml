@@ -29,7 +29,7 @@ salsa.workspace = true
 [dev-dependencies]
 aether_path.workspace = true
 insta.workspace = true
-oak_db = { workspace = true, features = ["testing"] }
+oak_db = { workspace = true, features = ["fuzz", "testing"] }
 oak_package_metadata.workspace = true
 oak_scan.workspace = true
 oak_tidy.workspace = true
