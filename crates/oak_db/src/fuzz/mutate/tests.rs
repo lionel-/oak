@@ -842,6 +842,7 @@ fn ident(name: &str) -> Expr {
 
 fn c(args: Vec<Expr>) -> Expr {
     Expr::Apply {
+        package: None,
         name: "c".to_string(),
         args,
     }

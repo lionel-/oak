@@ -130,10 +130,11 @@ pub(super) fn package_lookups_follow_a_reexport_rename() -> Scenario {
 }
 
 /// `b.R` sources `a.R` and binds `val_1` to `a.R`'s `val_0`, `val_2` in both
-/// branches of an `if`, and `val_3` to a `c()` fold. The edits change
-/// `a.R`'s constant without renaming it, make the branches disagree, write
-/// through `names()`, and restore `a.R`, so `export_values()` on both files
-/// changes while every name stays put.
+/// branches of an `if`, `val_3` to a `c()` fold, and `val_4` to a `base::c()`
+/// fold, whose value survives because it needs no lookup of `c`. The edits
+/// change `a.R`'s constant without renaming it, make the branches disagree,
+/// write through `names()`, and restore `a.R`, so `export_values()` on both
+/// files changes while every name stays put.
 pub(super) fn script_values_follow_a_constant_across_files() -> Scenario {
     let constant = |value: Expr| program(vec![Stmt::bind("val_0", value)]);
     let sourcing = |otherwise: Expr| {
@@ -146,6 +147,12 @@ pub(super) fn script_values_follow_a_constant_across_files() -> Scenario {
                 otherwise: vec![Stmt::bind("val_2", otherwise)],
             },
             Stmt::bind("val_3", Expr::Apply {
+                package: None,
+                name: "c".to_string(),
+                args: vec![Expr::Ident("val_0".to_string()), Expr::Num(2)],
+            }),
+            Stmt::bind("val_4", Expr::Apply {
+                package: Some("base".to_string()),
                 name: "c".to_string(),
                 args: vec![Expr::Ident("val_0".to_string()), Expr::Num(2)],
             }),

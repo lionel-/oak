@@ -84,8 +84,14 @@ pub enum Expr {
     Str(String),
     /// `TRUE`, `FALSE`, or `NA` for `None`.
     Logical(Option<bool>),
-    /// A call with positional arguments, such as `c(1, "a")`.
+    /// A call with positional arguments, such as `c(1, "a")`, or
+    /// `base::c(1, "a")` with a `package`.
     Apply {
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        package: Option<String>,
         name: String,
         args: Vec<Expr>,
     },
@@ -375,7 +381,15 @@ impl Renderer {
             Expr::Logical(Some(true)) => self.out.push_str("TRUE"),
             Expr::Logical(Some(false)) => self.out.push_str("FALSE"),
             Expr::Logical(None) => self.out.push_str("NA"),
-            Expr::Apply { name, args } => {
+            Expr::Apply {
+                package,
+                name,
+                args,
+            } => {
+                if let Some(package) = package {
+                    self.push_name(package);
+                    self.out.push_str("::");
+                }
                 self.push_name(name);
                 self.out.push('(');
                 for (index, arg) in args.iter().enumerate() {

@@ -24,6 +24,7 @@ use oak_semantic::semantic_index::SemanticCallKind;
 use oak_semantic::semantic_index::SemanticDiagnostic;
 use oak_semantic::semantic_index::SymbolFlags;
 use oak_semantic::semantic_index::UseId;
+use oak_semantic::value::Double;
 use oak_semantic::value::Value;
 
 use crate::common::build_with;
@@ -321,6 +322,7 @@ fn test_last_identifier_is_not_inside_the_source_target_string() {
 
 fn c(args: Vec<Expr>) -> Expr {
     Expr::Apply {
+        package: None,
         name: "c".to_string(),
         args,
     }
@@ -425,6 +427,28 @@ fn test_value_forms_reach_the_value_scan() {
         (&"val_2".to_string(), &Value::Logical(vec![Some(true)])),
         (&"val_4".to_string(), &string()),
     ]);
+}
+
+/// `base::c()` renders qualified, with `last_identifier` on `c`. Unlike a bare
+/// `c()`, it needs no lookup through the imports, so its value reaches the
+/// value scan.
+#[test]
+fn test_qualified_fold_renders_and_reaches_the_value_scan() {
+    let rendered = program(vec![Stmt::bind("val_0", Expr::Apply {
+        package: Some("base".to_string()),
+        name: "c".to_string(),
+        args: vec![Expr::Num(1), Expr::Logical(None)],
+    })])
+    .render();
+    assert_eq!(rendered.text, "val_0 <- base::c(1, NA)\n");
+    assert_eq!(rendered.last_identifier, rendered.text.find("c(1"));
+
+    let index = index_with_base(&rendered.text);
+    let values: Vec<(&String, &Value)> = index.export_values().iter().collect();
+    assert_eq!(values, [(
+        &"val_0".to_string(),
+        &Value::Double(vec![Some(Double::new(1.0)), None])
+    )]);
 }
 
 #[test]

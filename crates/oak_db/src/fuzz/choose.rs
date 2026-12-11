@@ -72,6 +72,13 @@ const LOGICALS: [Option<bool>; 3] = [Some(true), Some(false), None];
 /// callee.
 const FOLD: &str = "c";
 
+/// Qualifies some folds as `base::c()`. A bare `c()` resolves through the
+/// file's imports, so `File::export_values()` drops its value, while the
+/// qualified call needs no lookup and keeps it.
+const FOLD_PACKAGE: &str = "base";
+
+const QUALIFIED_FOLD_PERCENT: u32 = 40;
+
 /// A constant or a `c()` fold of constants. Never reads a binding, so
 /// swapping one for another changes values without changing names.
 pub(super) fn random_constant(rng: &mut impl Choose) -> Expr {
@@ -79,10 +86,7 @@ pub(super) fn random_constant(rng: &mut impl Choose) -> Expr {
         return random_scalar(rng);
     }
     let args = (0..rng.index(4)).map(|_| random_scalar(rng)).collect();
-    Expr::Apply {
-        name: FOLD.to_string(),
-        args,
-    }
+    random_fold(rng, args)
 }
 
 /// Like [`random_constant()`], but can also read a generated binding,
@@ -104,7 +108,14 @@ pub(super) fn random_value(rng: &mut impl Choose) -> Expr {
             }
         })
         .collect();
+    random_fold(rng, args)
+}
+
+fn random_fold(rng: &mut impl Choose, args: Vec<Expr>) -> Expr {
     Expr::Apply {
+        package: rng
+            .odds(QUALIFIED_FOLD_PERCENT)
+            .then(|| FOLD_PACKAGE.to_string()),
         name: FOLD.to_string(),
         args,
     }
@@ -162,6 +173,7 @@ pub(super) fn change_value(rng: &mut impl Choose, stmt: &mut Stmt) -> bool {
     if render_expr(&replacement) == render_expr(constant) {
         // Wrapping renders longer than the original, so it always differs.
         replacement = Expr::Apply {
+            package: None,
             name: FOLD.to_string(),
             args: vec![replacement, Expr::Num(1)],
         };
@@ -213,7 +225,17 @@ fn constants_mut(stmt: &mut Stmt) -> Vec<&mut Expr> {
 fn is_constant(expr: &Expr) -> bool {
     match expr {
         Expr::Num(_) | Expr::Null | Expr::Str(_) | Expr::Logical(_) => true,
-        Expr::Apply { name, args } => name == FOLD && args.iter().all(is_constant),
+        Expr::Apply {
+            package,
+            name,
+            args,
+        } => {
+            name == FOLD &&
+                package
+                    .as_ref()
+                    .is_none_or(|package| package == FOLD_PACKAGE) &&
+                args.iter().all(is_constant)
+        },
         Expr::Ident(_) | Expr::Function { .. } | Expr::Call { .. } | Expr::Hole(_) => false,
     }
 }
