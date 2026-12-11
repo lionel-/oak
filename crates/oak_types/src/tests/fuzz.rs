@@ -5,15 +5,17 @@
 //! The answers are display strings, so the two databases' Salsa ids never
 //! enter the comparison. `oak_db::fuzz::probe` skips a checkpoint by the
 //! semantic oracle's rule when an `oak_db` cycle fallback may be read. The
-//! cycles of this crate's three fixpoint queries (`infer_definition_types()`,
+//! cycles of this crate's fixpoint queries (`infer_definition_types()`,
 //! `end_of_file_place()` and `source_call_place()`) skip nothing: a converged
 //! fixpoint must depend only on the workspace, not on what the database
 //! memoized before, so checkpoints are compared during those cycles too.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::mem;
 use std::ops::ControlFlow;
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
@@ -22,6 +24,7 @@ use std::sync::PoisonError;
 use oak_db::fuzz::probe;
 use oak_db::fuzz::probe::Checkpoint;
 use oak_db::fuzz::probe::EventCallback;
+use oak_db::fuzz::probe::FileView;
 use oak_db::fuzz::probe::Mutator;
 use oak_db::fuzz::probe::Probe;
 use oak_db::fuzz::probe::Scenario;
@@ -44,21 +47,30 @@ const SEEDS: Range<u64> = 0..4;
 
 const MUTATIONS_PER_SEED: usize = 40;
 
-/// Prints the comparisons by fixpoint cycle state and the cycles converged
-/// per fixpoint query.
+/// Every fixpoint query not in [`UNREACHABLE`] must converge a cycle on the
+/// historical side, in the campaign and in every seed corpus. Prints the
+/// comparisons by fixpoint cycle state and the cycles converged per fixpoint
+/// query.
 #[test]
 fn test_types_agree_with_a_fresh_database() {
     let runner = Runner::open();
-    let mut probe = TypeProbe::default();
+    let queries = FixpointQueries::load();
+    let mut probe = TypeProbe::new(&queries);
 
     for (_, scenario) in probe::named_scenarios() {
         check(&runner, &mut probe, &scenario);
     }
+    let mut seed_gaps = Vec::new();
     for seed in SEEDS {
         let mut corpus = probe::seed_corpus(seed);
+        let before = probe.summary().historical.finalized.clone();
         for scenario in &corpus {
             check(&runner, &mut probe, scenario);
         }
+        let converged = difference(&probe.summary().historical.finalized, &before);
+        eprintln!("seed {seed} corpus, historical fixpoint cycles by head: {converged:?}");
+        seed_gaps.push((seed, queries.gaps(&converged)));
+
         let mut mutator = Mutator::new(seed);
         for round in 0..MUTATIONS_PER_SEED {
             let entry = round % corpus.len();
@@ -71,6 +83,12 @@ fn test_types_agree_with_a_fresh_database() {
 
     let summary = probe.summary();
     eprintln!("{}", summary.render());
+    assert_eq!(queries.gaps(&summary.historical.finalized), Gaps::default());
+    for (seed, gaps) in seed_gaps {
+        assert_eq!((seed, gaps), (seed, Gaps::default()));
+    }
+    assert!(summary.agreed_during_cycle > 0);
+    assert!(summary.agreed_after_cycle > 0);
     assert!(summary.agreed_without_cycle > 0);
     // An `oak_db` recovery on the fresh side alone means the edited database
     // missed a cycle that a fresh one sees, which signals a stale dependency.
@@ -94,20 +112,116 @@ fn check(runner: &Runner, probe: &mut TypeProbe, scenario: &Scenario) {
     }
 }
 
-#[derive(Default)]
+/// The counts of `after` beyond those of `before`, per query.
+fn difference(
+    after: &BTreeMap<String, usize>,
+    before: &BTreeMap<String, usize>,
+) -> BTreeMap<String, usize> {
+    after
+        .iter()
+        .map(|(query, count)| {
+            let earlier = before.get(query).copied().unwrap_or(0);
+            (query.clone(), count - earlier)
+        })
+        .filter(|(_, count)| *count > 0)
+        .collect()
+}
+
+/// Fixpoint queries the fuzz world cannot converge, with the reason. A listed
+/// query that converges fails the campaign, so its entry must go once some
+/// scenario reaches it.
+const UNREACHABLE: [(&str, &str); 0] = [];
+
+/// This crate's fixpoint queries: those of the cycle recovery section of
+/// `oak_tidy::salsa_inventory()`, which lists every query with a `cycle_fn`
+/// in this crate's source, so a fixpoint query added later is required too.
+struct FixpointQueries {
+    /// Salsa debug names, such as `infer_definition_types`.
+    queries: Arc<BTreeSet<String>>,
+    /// [`UNREACHABLE`]'s queries.
+    unreachable: BTreeSet<&'static str>,
+}
+
+/// What separates the converged queries from the required set. Empty exactly
+/// when every reachable query converged and no unreachable one did.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Gaps {
+    unconverged: Vec<String>,
+    converged_unreachable: Vec<String>,
+}
+
+impl FixpointQueries {
+    fn load() -> FixpointQueries {
+        let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let queries = cycle_recovery_queries(&oak_tidy::salsa_inventory(&source_dir));
+        let unreachable = UNREACHABLE.iter().map(|(query, _)| *query).collect();
+        FixpointQueries::new(queries, unreachable)
+    }
+
+    fn new(queries: BTreeSet<String>, unreachable: BTreeSet<&'static str>) -> FixpointQueries {
+        for query in &unreachable {
+            if !queries.contains(*query) {
+                panic!("the unreachable list names {query}, which isn't a fixpoint query");
+            }
+        }
+        FixpointQueries {
+            queries: Arc::new(queries),
+            unreachable,
+        }
+    }
+
+    fn gaps(&self, converged: &BTreeMap<String, usize>) -> Gaps {
+        let mut gaps = Gaps::default();
+        for query in self.queries.iter() {
+            let unreachable = self.unreachable.contains(query.as_str());
+            let fired = converged.get(query).is_some_and(|count| *count > 0);
+            match (unreachable, fired) {
+                (false, false) => gaps.unconverged.push(query.clone()),
+                (true, true) => gaps.converged_unreachable.push(query.clone()),
+                (false, true) | (true, false) => {},
+            }
+        }
+        gaps
+    }
+}
+
+/// The queries of the `== cycle recovery ==` section, whose lines read
+/// `infer.rs: infer_definition_types -> cycle_fn = ..., cycle_initial = ...`.
+fn cycle_recovery_queries(inventory: &str) -> BTreeSet<String> {
+    let Some((_, section)) = inventory.split_once("== cycle recovery ==\n") else {
+        panic!("the inventory has no cycle recovery section:\n{inventory}");
+    };
+    section
+        .lines()
+        .take_while(|line| !line.starts_with("== "))
+        .map(|line| {
+            let query = line
+                .split_once(": ")
+                .and_then(|(_, entry)| entry.split_once(" -> "))
+                .map(|(query, _)| query);
+            match query {
+                Some(query) => query.to_string(),
+                None => panic!("unexpected cycle recovery line: {line}"),
+            }
+        })
+        .collect()
+}
+
 struct TypeProbe {
+    queries: Arc<BTreeSet<String>>,
     historical: Arc<Mutex<Fixpoints>>,
     fresh: Arc<Mutex<Fixpoints>>,
+    /// Cycles the scenario's historical database converged before the current
+    /// checkpoint's probe.
+    historical_before: usize,
+    /// Whether either side converged a cycle at an earlier checkpoint of the
+    /// scenario.
+    cycle_earlier: bool,
+    /// The checkpoints of the scenario concluded so far.
+    scenario_checkpoints: usize,
     summary: Summary,
     finding: Option<Finding>,
 }
-
-/// The Salsa debug names of this crate's fixpoint queries.
-const FIXPOINT_QUERIES: [&str; 3] = [
-    "infer_definition_types",
-    "end_of_file_place",
-    "source_call_place",
-];
 
 /// Cycles Salsa reports for one database, by the query of the cycle head:
 /// `DidFinalizeCycle` once per converged cycle, and `WillIterateCycle` once
@@ -128,7 +242,7 @@ impl Fixpoints {
         self.finalized.values().sum()
     }
 
-    fn record(&mut self, event: &salsa::Event) {
+    fn record(&mut self, queries: &BTreeSet<String>, event: &salsa::Event) {
         let (database_key, finalized) = match event.kind {
             EventKind::DidFinalizeCycle { database_key, .. } => (database_key, true),
             EventKind::WillIterateCycle { database_key, .. } => (database_key, false),
@@ -141,7 +255,7 @@ impl Fixpoints {
             Some((query, _)) => query.to_string(),
             None => key,
         };
-        let counts = match (FIXPOINT_QUERIES.contains(&query.as_str()), finalized) {
+        let counts = match (queries.contains(&query), finalized) {
             (true, true) => &mut self.finalized,
             (true, false) => &mut self.iterations,
             (false, true) => &mut self.oak_db_finalized,
@@ -172,12 +286,13 @@ impl Fixpoints {
 struct Summary {
     scenarios: usize,
     checkpoints: usize,
-    /// Compared checkpoints whose fresh probe converged a fixpoint cycle,
-    /// which a fresh database does exactly when the checkpoint's workspace
-    /// has one in the probed closure.
+    /// Compared checkpoints whose probe converged a fixpoint cycle on either
+    /// side.
     agreed_during_cycle: usize,
-    /// Compared checkpoints without a cycle in the fresh probe, after the
-    /// historical database converged one earlier in the scenario.
+    /// Compared checkpoints without a converged cycle on either side, after
+    /// an earlier checkpoint of the scenario converged one. The fresh probe
+    /// converges every cycle among the answers it reads, so the workspace no
+    /// longer has the earlier cycle there.
     agreed_after_cycle: usize,
     agreed_without_cycle: usize,
     skipped_historical: usize,
@@ -239,71 +354,91 @@ impl Finding {
 }
 
 impl TypeProbe {
+    fn new(queries: &FixpointQueries) -> TypeProbe {
+        TypeProbe {
+            queries: Arc::clone(&queries.queries),
+            historical: Arc::default(),
+            fresh: Arc::default(),
+            historical_before: 0,
+            cycle_earlier: false,
+            scenario_checkpoints: 0,
+            summary: Summary::default(),
+            finding: None,
+        }
+    }
+
     fn summary(&mut self) -> &Summary {
         self.flush(Side::Historical);
         self.flush(Side::Fresh);
         &self.summary
     }
 
-    /// Adds the cycles counted since `side`'s last database was created to the
-    /// summary, and starts counting afresh for the next one.
-    fn flush(&mut self, side: Side) -> Arc<Mutex<Fixpoints>> {
+    /// Adds the cycles counted since `side`'s last flush to the summary, and
+    /// starts counting afresh. Returns the cycles converged since that flush.
+    fn flush(&mut self, side: Side) -> usize {
         let (current, total) = match side {
             Side::Historical => (&self.historical, &mut self.summary.historical),
             Side::Fresh => (&self.fresh, &mut self.summary.fresh),
         };
-        total.add(mem::take(&mut *lock(current)));
-        Arc::clone(current)
+        let counted = mem::take(&mut *lock(current));
+        let converged = counted.total();
+        total.add(counted);
+        converged
+    }
+
+    /// Which group of answers [`Probe::probe()`] reads first. Salsa reports a
+    /// cycle under the query entered first, its head, so a fixed order would
+    /// leave some fixpoint queries never the head of a cycle they share with
+    /// another. A historical database memoizes a cycle at the first
+    /// checkpoint that reads it, so the order rotates with the scenarios as
+    /// well as with their checkpoints: consecutive scenarios with the same
+    /// initial workspace, as a seed corpus drafts them, enter it from every
+    /// group at their cold entry.
+    fn first_group(&self) -> usize {
+        (self.summary.scenarios + self.scenario_checkpoints) % GROUPS
     }
 }
+
+/// The groups of answers [`Probe::probe()`] gives, in this order: types at
+/// sites and lazy uses, end-of-file places, and places at `source()` calls.
+const GROUPS: usize = 3;
 
 impl Probe for TypeProbe {
     type Answer = Vec<String>;
 
-    /// Counting restarts with each database, so the historical count covers
-    /// the scenario so far and the fresh count covers the checkpoint.
+    /// The historical database is created at the start of a scenario, and a
+    /// fresh one at each checkpoint it probes.
     fn event_callback(&mut self, side: Side) -> Option<EventCallback> {
-        let fixpoints = self.flush(side);
-        Some(Box::new(move |event| lock(&fixpoints).record(&event)))
+        let fixpoints = match side {
+            Side::Historical => {
+                self.flush(Side::Historical);
+                self.historical_before = 0;
+                self.cycle_earlier = false;
+                self.scenario_checkpoints = 0;
+                Arc::clone(&self.historical)
+            },
+            Side::Fresh => Arc::clone(&self.fresh),
+        };
+        let queries = Arc::clone(&self.queries);
+        Some(Box::new(move |event| {
+            lock(&fixpoints).record(&queries, &event)
+        }))
     }
 
     fn probe(&mut self, _side: Side, db: &dyn Db, world: &WorldView<'_>) -> Vec<String> {
         let files = world.files();
         let names = world.names();
 
-        let mut answers = Vec::new();
-        for file in &files {
-            let path = file.path();
-            let model = SemanticModel::new(db, file.file());
-            for (site, offset) in file.sites().into_iter().enumerate() {
-                let ty = model.type_at(offset).map(|ty| ty.display(db).to_string());
-                answers.push(format!("{path} site {site} at {offset:?}: {ty:?}"));
-            }
-            for (name, offset) in file.lazy_uses() {
-                let ty = model.type_at(offset).map(|ty| ty.display(db).to_string());
-                answers.push(format!("{path} lazy {name} at {offset:?}: {ty:?}"));
-            }
-
-            // A rank past the last call answers `Undefined` on both sides.
-            let ranks = file.source_rank_bound();
-            for name in &names {
-                let interned = Name::new(db, name.as_str());
-                let place = end_of_file_place(db, file.file(), interned);
-                answers.push(format!(
-                    "{path} end of file {name}: {}",
-                    render_place(db, place)
-                ));
-                for rank in 0..ranks {
-                    let place =
-                        source_call_place(db, file.file(), SourceRank::from(rank), interned);
-                    answers.push(format!(
-                        "{path} source call {rank} {name}: {}",
-                        render_place(db, place)
-                    ));
-                }
-            }
+        let mut groups: [Vec<String>; GROUPS] = Default::default();
+        for offset in 0..GROUPS {
+            let group = (self.first_group() + offset) % GROUPS;
+            groups[group] = match group {
+                0 => types(db, &files),
+                1 => end_of_file_places(db, &files, &names),
+                _ => source_call_places(db, &files, &names),
+            };
         }
-        answers
+        groups.concat()
     }
 
     fn concluded(
@@ -312,15 +447,26 @@ impl Probe for TypeProbe {
         verdict: Verdict<Vec<String>>,
     ) -> ControlFlow<()> {
         self.summary.checkpoints += 1;
+        self.scenario_checkpoints += 1;
+        let historical = lock(&self.historical).total();
+        let converged_historical = historical > self.historical_before;
+        self.historical_before = historical;
+        // A skipped checkpoint probes no fresh database, so this is zero then.
+        let converged_fresh = self.flush(Side::Fresh) > 0;
+        let during = converged_historical || converged_fresh;
+        let after = !during && self.cycle_earlier;
+        self.cycle_earlier |= during;
+
         match verdict {
             Verdict::Agreed => {
-                if lock(&self.fresh).total() > 0 {
-                    self.summary.agreed_during_cycle += 1;
-                } else if lock(&self.historical).total() > 0 {
-                    self.summary.agreed_after_cycle += 1;
+                let bucket = if during {
+                    &mut self.summary.agreed_during_cycle
+                } else if after {
+                    &mut self.summary.agreed_after_cycle
                 } else {
-                    self.summary.agreed_without_cycle += 1;
-                }
+                    &mut self.summary.agreed_without_cycle
+                };
+                *bucket += 1;
                 ControlFlow::Continue(())
             },
             Verdict::SkippedHistorical => {
@@ -343,6 +489,75 @@ impl Probe for TypeProbe {
     }
 }
 
+/// The type at each query site and lazy use of every file.
+fn types(db: &dyn Db, files: &[FileView<'_>]) -> Vec<String> {
+    let mut answers = Vec::new();
+    for file in files {
+        let path = file.path();
+        let model = SemanticModel::new(db, file.file());
+        for (site, offset) in file.sites().into_iter().enumerate() {
+            let ty = model.type_at(offset).map(|ty| ty.display(db).to_string());
+            answers.push(format!("{path} site {site} at {offset:?}: {ty:?}"));
+        }
+        for (name, offset) in file.lazy_uses() {
+            let ty = model.type_at(offset).map(|ty| ty.display(db).to_string());
+            answers.push(format!("{path} lazy {name} at {offset:?}: {ty:?}"));
+        }
+    }
+    answers
+}
+
+/// The end-of-file place of every name in every file, reading the files last
+/// first. A Shiny app's loader runs `global.R` and the `R/` files, which
+/// follow the entry file in a scenario's order, before it, so this order can
+/// enter a cycle through a loader at the end-of-file place of a file the
+/// loader runs first.
+fn end_of_file_places(
+    db: &dyn Db,
+    files: &[FileView<'_>],
+    names: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut answers = Vec::new();
+    for file in files.iter().rev() {
+        let path = file.path();
+        for name in names {
+            let place = end_of_file_place(db, file.file(), Name::new(db, name.as_str()));
+            answers.push(format!(
+                "{path} end of file {name}: {}",
+                render_place(db, place)
+            ));
+        }
+    }
+    answers
+}
+
+fn source_call_places(
+    db: &dyn Db,
+    files: &[FileView<'_>],
+    names: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut answers = Vec::new();
+    for file in files {
+        let path = file.path();
+        // A rank past the last call answers `Undefined` on both sides.
+        for rank in 0..file.source_rank_bound() {
+            for name in names {
+                let place = source_call_place(
+                    db,
+                    file.file(),
+                    SourceRank::from(rank),
+                    Name::new(db, name.as_str()),
+                );
+                answers.push(format!(
+                    "{path} source call {rank} {name}: {}",
+                    render_place(db, place)
+                ));
+            }
+        }
+    }
+    answers
+}
+
 fn render_place(db: &dyn Db, place: Place<'_>) -> String {
     match place {
         Place::Undefined => "undefined".to_string(),
@@ -358,4 +573,37 @@ fn render_place(db: &dyn Db, place: Place<'_>) -> String {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[test]
+fn test_fixpoint_queries_are_the_inventory_cycle_recovery_queries() {
+    let queries = FixpointQueries::load();
+    let expected = [
+        "end_of_file_place",
+        "infer_definition_types",
+        "source_call_place",
+    ];
+    assert_eq!(
+        queries
+            .queries
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+/// A reachable query that never converges and an unreachable one that does
+/// are both gaps.
+#[test]
+fn test_gaps_report_unconverged_and_converged_unreachable_queries() {
+    let queries = ["a", "b", "c"].map(String::from).into_iter().collect();
+    let queries = FixpointQueries::new(queries, BTreeSet::from(["c"]));
+    let converged = BTreeMap::from([(String::from("a"), 1), (String::from("c"), 2)]);
+    assert_eq!(queries.gaps(&converged), Gaps {
+        unconverged: vec![String::from("b")],
+        converged_unreachable: vec![String::from("c")],
+    });
+    let converged = BTreeMap::from([(String::from("a"), 1), (String::from("b"), 1)]);
+    assert_eq!(queries.gaps(&converged), Gaps::default());
 }
