@@ -4,6 +4,8 @@
 //!
 //! The reference database is materialized afresh for every checkpoint, so it never reuses a fallback from an earlier one. Its recovery only means that this checkpoint's workspace has a cycle in the queried closure, and skips only this checkpoint.
 //!
+//! The cold entry is the exception to both skips. Both databases are cold there and run the same first query on the same spec, so even under recovery their answers and their recovery-log entries must match.
+//!
 //! Attribute reference recovery from log boundaries captured immediately around its execution. Any other recovery-log growth belongs to the historical database.
 
 mod tests;
@@ -35,7 +37,7 @@ use crate::fuzz::spec::WorkspaceSpec;
 use crate::recovery;
 use crate::Db;
 
-/// Observed checkpoint outcomes from a campaign run. Comparisons and skips are disjoint and account for every reached checkpoint.
+/// Observed checkpoint outcomes from a campaign run. Comparisons, cold-entry comparisons under recovery, and skips are disjoint and account for every reached checkpoint.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Counts {
     pub(crate) lazy_lookup: Variant,
@@ -58,6 +60,9 @@ pub(crate) struct Counts {
     /// Resumed comparisons whose spec still models a cycle, outside the
     /// queried closure since no fallback is read.
     pub(crate) resumed_model_cyclic: usize,
+    /// Cold entries where either side recovered, compared on answers and
+    /// recovery-log entries. Not counted in any `Variant::compared`.
+    pub(crate) compared_cold_entry_recovery: usize,
     pub(crate) skipped_historical: usize,
     pub(crate) skipped_reference: usize,
 }
@@ -102,6 +107,7 @@ impl Counts {
             resumed: _,
             resumed_after_break: _,
             resumed_model_cyclic: _,
+            compared_cold_entry_recovery: _,
             skipped_historical: _,
             skipped_reference: _,
         } = self;
@@ -132,6 +138,7 @@ impl Counts {
         self.resumed += other.resumed;
         self.resumed_after_break += other.resumed_after_break;
         self.resumed_model_cyclic += other.resumed_model_cyclic;
+        self.compared_cold_entry_recovery += other.compared_cold_entry_recovery;
         self.skipped_historical += other.skipped_historical;
         self.skipped_reference += other.skipped_reference;
     }
@@ -190,12 +197,35 @@ pub(crate) struct Mismatch {
     pub(crate) query: Query,
     pub(crate) historical: Observation,
     pub(crate) reference: Observation,
+    pub(crate) standard: Standard,
+}
+
+/// What the historical answer was held to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Standard {
+    /// The reference's answer, with neither side reading a cycle fallback.
+    Fresh,
+    /// The reference's answer and recovery-log entries, at a cold entry
+    /// where either side recovered.
+    ColdEntryRecovery {
+        historical_fired: Vec<String>,
+        reference_fired: Vec<String>,
+    },
 }
 
 impl Mismatch {
     pub(crate) fn render(&self) -> String {
+        let fired = match &self.standard {
+            Standard::Fresh => String::new(),
+            Standard::ColdEntryRecovery {
+                historical_fired,
+                reference_fired,
+            } => format!(
+                "\n  historical fired: {historical_fired:?}\n  reference fired:  {reference_fired:?}"
+            ),
+        };
         format!(
-            "{} at {}\n  historical: {:?}\n  reference:  {:?}",
+            "{} at {}\n  historical: {:?}\n  reference:  {:?}{fired}",
             self.query.render(),
             self.checkpoint.render(),
             self.historical,
@@ -517,12 +547,72 @@ impl<R: Reference> Observe for Compare<'_, R> {
         let historical = observe(db, answer);
 
         self.account_historical();
+        if self.checkpoint == Checkpoint::ColdEntry {
+            return self.compare_cold_entry(spec, query, historical);
+        }
         if self.fallbacks.read_in(current_revision(db)) {
             self.counts.skipped_historical += 1;
             return Observed::proceed(None);
         }
 
         let (reference, interval) = self.reference.observe(spec, query);
+        self.conclude(query, historical, reference, interval)
+    }
+}
+
+impl<R: Reference> Compare<'_, R> {
+    /// At the cold entry, both databases are cold, hold the same spec, and run
+    /// the same first query, so they do identical work. Their answers and
+    /// their recovery-log entries must then match even when a cycle recovers.
+    fn compare_cold_entry(
+        &mut self,
+        spec: &WorkspaceSpec,
+        query: &Query,
+        historical: Observation,
+    ) -> Observed {
+        // `run()` resets the log before the cold entry, which is the first
+        // query, so every entry accounted so far is the cold entry's.
+        let historical_end = self.accounted;
+        let (reference, interval) = self.reference.observe(spec, query);
+        if !self.historical_recovered && interval.is_none() {
+            return self.conclude(query, historical, reference, interval);
+        }
+
+        let fired = recovery::fired();
+        let historical_fired = fired[..historical_end].to_vec();
+        let reference_fired = match &interval {
+            Some(interval) => {
+                self.accounted = self.accounted.max(interval.end);
+                fired[interval.clone()].to_vec()
+            },
+            None => Vec::new(),
+        };
+        self.counts.compared_cold_entry_recovery += 1;
+
+        if historical == reference && historical_fired == reference_fired {
+            return Observed::proceed(interval);
+        }
+        self.finding = Some(Mismatch {
+            checkpoint: self.checkpoint,
+            query: query.clone(),
+            historical,
+            reference,
+            standard: Standard::ColdEntryRecovery {
+                historical_fired,
+                reference_fired,
+            },
+        });
+        Observed::stop(interval)
+    }
+
+    /// Compares `historical` with `reference` unless the reference recovered.
+    fn conclude(
+        &mut self,
+        query: &Query,
+        historical: Observation,
+        reference: Observation,
+        interval: Option<Range<usize>>,
+    ) -> Observed {
         if let Some(interval) = interval {
             self.accounted = self.accounted.max(interval.end);
             self.counts.skipped_reference += 1;
@@ -553,6 +643,7 @@ impl<R: Reference> Observe for Compare<'_, R> {
             query: query.clone(),
             historical,
             reference,
+            standard: Standard::Fresh,
         });
         Observed::stop(None)
     }

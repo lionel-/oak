@@ -7,7 +7,9 @@
 //! fallback, and when the fresh database recovers from a cycle, because either
 //! answer can then differ from the current one without a fault. It resumes
 //! comparing once no fallback that the edited database still holds is read in
-//! the current revision. Panics and hangs are detected throughout.
+//! the current revision. The cold entry is compared even under recovery,
+//! since both databases do identical work there. Panics and hangs are detected
+//! throughout.
 //!
 //! Agreement does not prove correctness, because both databases can return the
 //! same wrong answer. Named fixtures validate expected values directly.

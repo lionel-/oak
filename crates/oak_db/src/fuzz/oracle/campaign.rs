@@ -155,7 +155,7 @@ pub(crate) fn render_counts(counts: &Counts) -> String {
         .map(|(name, variant)| format!("{name} {}/{}", variant.compared, variant.reached))
         .collect();
     format!(
-        "reached {} ({}), compared {} (after edit {}, resumed {}: {} after a cycle break, {} with a cycle left), skipped {} historical + {} reference",
+        "reached {} ({}), compared {} (after edit {}, resumed {}: {} after a cycle break, {} with a cycle left), cold entry under recovery {}, skipped {} historical + {} reference",
         counts.reached_total(),
         variants.join(", "),
         counts.compared_total(),
@@ -163,6 +163,7 @@ pub(crate) fn render_counts(counts: &Counts) -> String {
         counts.resumed,
         counts.resumed_after_break,
         counts.resumed_model_cyclic,
+        counts.compared_cold_entry_recovery,
         counts.skipped_historical,
         counts.skipped_reference,
     )
@@ -435,6 +436,7 @@ mod tests {
         // Comparing again after a cycle is broken is what the resume rule in
         // `Fallbacks` exists for. A drop to zero means it skips them all.
         assert!(summary.descendants.resumed_after_break > 0);
+        assert!(summary.descendants.compared_cold_entry_recovery > 0);
         assert_eq!(uncompared(&summary.descendants), Vec::<&str>::new());
         assert_eq!(
             Handlers::load().gaps(&summary.descendant_firings),

@@ -219,7 +219,8 @@ fn test_recovery_in_another_query_skips_a_later_comparison() {
 
 #[test]
 fn test_recovery_during_the_query_skips_its_own_comparison() {
-    let scenario = Scenario::cold(mutual_pair(), lazy_lookup(0, "val_1"), vec![]);
+    let ops = vec![Op::Query(lazy_lookup(0, "val_1"))];
+    let scenario = Scenario::cold(mutual_pair(), Query::Diagnostics(FileId(1)), ops);
 
     let observer = run(&scenario, Fresh);
 
@@ -229,13 +230,59 @@ fn test_recovery_during_the_query_skips_its_own_comparison() {
     assert_eq!(observer.counts().skipped_historical, 1);
 }
 
+/// Both databases do identical work at the cold entry, so it compares under
+/// recovery, on answers and recovery-log entries.
+#[test]
+fn test_the_cold_entry_compares_under_recovery() {
+    let scenario = Scenario::cold(mutual_pair(), lazy_lookup(0, "val_1"), vec![]);
+
+    let observer = run(&scenario, Fresh);
+
+    assert!(observer.historical_recovered());
+    assert_eq!(observer.counts().lazy_lookup.reached, 1);
+    assert_eq!(observer.counts().compared_cold_entry_recovery, 1);
+    assert_eq!(observer.counts().compared_total(), 0);
+    assert_eq!(observer.counts().skipped_historical, 0);
+    assert_eq!(observer.counts().skipped_reference, 0);
+    assert!(observer.finding().is_none());
+}
+
+/// A reference that recovers where the historical database did not is a
+/// finding at the cold entry, even with equal answers.
+#[test]
+fn test_cold_entry_recovery_on_one_side_is_a_finding() {
+    let scenario = Scenario::cold(acyclic_pair(), lazy_lookup(1, "val_0"), vec![]);
+    let runner = Runner::open();
+    let mut observer = Compare::new(&scenario, CyclicReference);
+
+    assert_eq!(runner.check_observed(&scenario, &mut observer), Ok(()));
+
+    let Some(finding) = observer.finding() else {
+        panic!("expected a finding");
+    };
+    let Standard::ColdEntryRecovery {
+        historical_fired,
+        reference_fired,
+    } = &finding.standard
+    else {
+        panic!("expected a cold entry finding, got {:?}", finding.standard);
+    };
+    assert_eq!(historical_fired, &Vec::<String>::new());
+    assert!(!reference_fired.is_empty());
+}
+
 /// Every checkpoint materializes a new reference database, which cannot reuse
 /// an earlier checkpoint's fallback, so reference recovery skips only its own
 /// checkpoint.
 #[test]
 fn test_reference_recovery_skips_only_its_own_checkpoint() {
-    let ops = vec![Op::Query(lazy_lookup(1, "val_0"))];
-    let scenario = Scenario::cold(acyclic_pair(), lazy_lookup(1, "val_0"), ops);
+    let ops = vec![
+        Op::Query(lazy_lookup(1, "val_0")),
+        Op::Query(lazy_lookup(1, "val_0")),
+    ];
+    // A cold entry without a comparison, since the cold entry compares even
+    // under recovery.
+    let scenario = Scenario::cold(acyclic_pair(), Query::Diagnostics(FileId(1)), ops);
 
     let observer = run(&scenario, RecoveringReference::default());
 
@@ -263,7 +310,8 @@ fn test_comparisons_resume_once_a_broken_cycle_executes_again() {
 
     assert!(observer.historical_recovered());
     assert_eq!(observer.counts().lazy_lookup.reached, 3);
-    assert_eq!(observer.counts().skipped_historical, 2);
+    assert_eq!(observer.counts().compared_cold_entry_recovery, 1);
+    assert_eq!(observer.counts().skipped_historical, 1);
     assert_eq!(observer.counts().compared_total(), 1);
     assert_eq!(observer.counts().resumed, 1);
     assert_eq!(observer.counts().resumed_after_break, 1);
@@ -294,7 +342,8 @@ fn test_a_memoized_fallback_keeps_comparisons_skipped() {
     let observer = run(&scenario, Fresh);
 
     assert_eq!(observer.counts().lazy_lookup.reached, 3);
-    assert_eq!(observer.counts().skipped_historical, 3);
+    assert_eq!(observer.counts().compared_cold_entry_recovery, 1);
+    assert_eq!(observer.counts().skipped_historical, 2);
     assert_eq!(observer.counts().compared_total(), 0);
 }
 
@@ -316,7 +365,8 @@ fn test_executing_into_the_cycle_again_keeps_comparisons_skipped() {
     let observer = run(&scenario, Fresh);
 
     assert_eq!(observer.counts().lazy_lookup.reached, 2);
-    assert_eq!(observer.counts().skipped_historical, 2);
+    assert_eq!(observer.counts().compared_cold_entry_recovery, 1);
+    assert_eq!(observer.counts().skipped_historical, 1);
     assert_eq!(observer.counts().compared_total(), 0);
 }
 
@@ -492,8 +542,10 @@ fn test_the_rename_fixture_compares_every_checkpoint_without_recovery() {
 fn test_reference_firings_are_not_charged_to_history() {
     let runner = Runner::open();
 
-    // Only the reference recovers.
-    let reference_only = Scenario::cold(acyclic_pair(), lazy_lookup(1, "val_0"), vec![]);
+    // Only the reference recovers. The cold entries are not compared queries,
+    // since a one-sided recovery there is a finding.
+    let ops = vec![Op::Query(lazy_lookup(1, "val_0"))];
+    let reference_only = Scenario::cold(acyclic_pair(), Query::Diagnostics(FileId(1)), ops);
     let mut observer = Compare::new(&reference_only, CyclicReference);
     assert_eq!(
         runner.check_observed(&reference_only, &mut observer),
@@ -507,10 +559,11 @@ fn test_reference_firings_are_not_charged_to_history() {
 
     // Historical recovery must register after existing reference entries.
     let ops = vec![
+        Op::Query(lazy_lookup(1, "val_0")),
         edit(0, vec![source("b.R"), binding("val_0")]),
         Op::Query(Query::Diagnostics(FileId(0))),
     ];
-    let scenario = Scenario::cold(acyclic_pair(), lazy_lookup(1, "val_0"), ops);
+    let scenario = Scenario::cold(acyclic_pair(), Query::Diagnostics(FileId(1)), ops);
     let mut observer = Compare::new(&scenario, CyclicReference);
     assert_eq!(runner.check_observed(&scenario, &mut observer), Ok(()));
 

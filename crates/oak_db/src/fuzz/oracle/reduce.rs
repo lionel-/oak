@@ -16,6 +16,7 @@ use super::campaign::Outcome;
 use crate::fuzz::oracle::compare::Fresh;
 use crate::fuzz::oracle::compare::Mismatch;
 use crate::fuzz::oracle::compare::Reference;
+use crate::fuzz::oracle::compare::Standard;
 use crate::fuzz::oracle::observe::Observation;
 use crate::fuzz::run::Runner;
 use crate::fuzz::scenario::Query;
@@ -125,7 +126,31 @@ fn matching_mismatch(
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Signature {
     target: Target,
+    standard: StandardClass,
     difference: Difference,
+}
+
+/// The [`Standard`] the historical answer failed, without the recovery-log
+/// entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StandardClass {
+    Fresh,
+    /// The recovery-log entries agree, so the answers differ.
+    ColdEntryAnswers,
+    ColdEntryFirings,
+}
+
+impl StandardClass {
+    fn of(standard: &Standard) -> StandardClass {
+        match standard {
+            Standard::Fresh => StandardClass::Fresh,
+            Standard::ColdEntryRecovery {
+                historical_fired,
+                reference_fired,
+            } if historical_fired == reference_fired => StandardClass::ColdEntryAnswers,
+            Standard::ColdEntryRecovery { .. } => StandardClass::ColdEntryFirings,
+        }
+    }
 }
 
 /// The query's logical identity, resolved against the scenario that produced
@@ -217,6 +242,7 @@ impl Signature {
         };
         Signature {
             target,
+            standard: StandardClass::of(&finding.standard),
             difference: Difference::of(&finding.historical, &finding.reference),
         }
     }
@@ -370,6 +396,7 @@ mod tests {
                 absent.clone()
             },
             reference: if historical_present { absent } else { present },
+            standard: Standard::Fresh,
         }
     }
 
@@ -567,6 +594,7 @@ mod tests {
                 target: Target::ExportValues {
                     path: "w/b.R".to_string(),
                 },
+                standard: StandardClass::Fresh,
                 difference: Difference::ValueNames,
             }
         );
@@ -610,6 +638,7 @@ mod tests {
                     path: "w/a.R".to_string(),
                     site: Site::Eof
                 },
+                standard: StandardClass::Fresh,
                 difference: Difference::VisibleNamesSettlement,
             }
         );
