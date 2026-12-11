@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use oak_semantic::effects::fuzz::EffectRecipe;
 use oak_semantic::fuzz::Expr;
+use oak_semantic::fuzz::LoopForm;
 use oak_semantic::fuzz::Program;
 use oak_semantic::fuzz::Replacement;
 use oak_semantic::fuzz::Stmt;
@@ -135,10 +136,12 @@ fn random_read(rng: &mut impl Choose) -> Expr {
 }
 
 /// A statement that gives `name` a value: a binding, a replacement write, or,
-/// when `room` allows the extra level, an `if` binding it in both branches.
-/// Branches bind constants, so both often agree and the join keeps a value.
+/// when `room` allows the extra level, an `if` binding it in both branches or
+/// a loop rebinding it. Branches bind constants, so both often agree and the
+/// join keeps a value. A loop folds `name`'s previous value into the new one,
+/// so the definition reads itself and its type is a fixpoint.
 pub(super) fn value_statement(rng: &mut impl Choose, name: &str, room: usize) -> Stmt {
-    match rng.index(4) {
+    match rng.index(5) {
         0 => Stmt::Replace {
             target: name.to_string(),
             form: if rng.odds(50) {
@@ -149,15 +152,33 @@ pub(super) fn value_statement(rng: &mut impl Choose, name: &str, room: usize) ->
             value: random_constant(rng),
         },
         1 if room >= 2 => Stmt::If {
-            condition: if rng.odds(50) {
-                Expr::Logical(LOGICALS[rng.index(LOGICALS.len())])
-            } else {
-                random_read(rng)
-            },
+            condition: random_condition(rng),
             then: vec![Stmt::bind(name, random_constant(rng))],
             otherwise: vec![Stmt::bind(name, random_constant(rng))],
         },
+        2 if room >= 2 => {
+            let form = if rng.odds(50) {
+                LoopForm::For
+            } else {
+                LoopForm::While {
+                    condition: random_condition(rng),
+                }
+            };
+            let args = vec![Expr::Ident(name.to_string()), random_scalar(rng)];
+            Stmt::Loop {
+                form,
+                body: vec![Stmt::bind(name, random_fold(rng, args))],
+            }
+        },
         _ => Stmt::bind(name, random_value(rng)),
+    }
+}
+
+fn random_condition(rng: &mut impl Choose) -> Expr {
+    if rng.odds(50) {
+        Expr::Logical(LOGICALS[rng.index(LOGICALS.len())])
+    } else {
+        random_read(rng)
     }
 }
 
@@ -188,7 +209,7 @@ pub(super) fn has_constant(stmt: &Stmt) -> bool {
 
 /// The value expressions of `stmt` that [`is_constant()`], excluding nested
 /// blocks, which slots address separately. An `if` contributes its condition
-/// and its branches' values.
+/// and its branches' values, a loop its condition and its body's values.
 fn constants_mut(stmt: &mut Stmt) -> Vec<&mut Expr> {
     let values: Vec<&mut Expr> = match stmt {
         Stmt::Bind { value, .. } | Stmt::Expr(value) | Stmt::Replace { value, .. } => vec![value],
@@ -211,6 +232,16 @@ fn constants_mut(stmt: &mut Stmt) -> Vec<&mut Expr> {
             let mut values = vec![condition];
             for branch in then.iter_mut().chain(otherwise.iter_mut()) {
                 values.extend(constants_mut(branch));
+            }
+            values
+        },
+        Stmt::Loop { form, body } => {
+            let mut values = match form {
+                LoopForm::For => Vec::new(),
+                LoopForm::While { condition } => vec![condition],
+            };
+            for stmt in body {
+                values.extend(constants_mut(stmt));
             }
             values
         },

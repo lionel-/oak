@@ -45,7 +45,26 @@ pub enum Stmt {
         then: Block,
         otherwise: Block,
     },
+    /// A loop whose body runs any number of times, none included, so a
+    /// binding in the body can read the value the previous iteration bound.
+    Loop {
+        form: LoopForm,
+        body: Block,
+    },
 }
+
+/// The header of a [`Stmt::Loop`].
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum LoopForm {
+    /// `for (i in 1:3)`, binding [`LOOP_VARIABLE`].
+    For,
+    /// `while (condition)`.
+    While { condition: Expr },
+}
+
+/// The variable a [`LoopForm::For`] binds. No generated binding has this name.
+pub const LOOP_VARIABLE: &str = "i";
 
 impl Stmt {
     pub fn bind(name: &str, value: Expr) -> Stmt {
@@ -195,6 +214,12 @@ fn collect_stmt_callees(stmt: &Stmt, callees: &mut Vec<Callee>) {
             collect_expr_callees(condition, callees);
             collect_block_callees(then, callees);
             collect_block_callees(otherwise, callees);
+        },
+        Stmt::Loop { form, body } => {
+            if let LoopForm::While { condition } = form {
+                collect_expr_callees(condition, callees);
+            }
+            collect_block_callees(body, callees);
         },
     }
 }
@@ -361,6 +386,21 @@ impl Renderer {
                 self.block(then);
                 self.out.push_str(" else ");
                 self.block(otherwise);
+            },
+            Stmt::Loop { form, body } => {
+                match form {
+                    LoopForm::For => {
+                        self.out.push_str("for (");
+                        self.push_identifier(LOOP_VARIABLE);
+                        self.out.push_str(" in 1:3) ");
+                    },
+                    LoopForm::While { condition } => {
+                        self.out.push_str("while (");
+                        self.expr(condition);
+                        self.out.push_str(") ");
+                    },
+                }
+                self.block(body);
             },
         }
     }

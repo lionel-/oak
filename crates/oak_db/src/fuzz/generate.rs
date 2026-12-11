@@ -2,7 +2,9 @@
 //!
 //! Each seed drafts every acyclic motif, whose checkpoints the fresh-database
 //! oracle compares, plus four cyclic motifs and one loader cycle, whose
-//! histories usually break their cycle so later checkpoints compare again. Cyclic
+//! histories usually break their cycle so later checkpoints compare again,
+//! and one value cycle, whose bindings read each other across a Shiny app
+//! without a `source()` cycle. Cyclic
 //! motifs are source cycles, closed by `source()` edges alone or with a
 //! collation loader, not Salsa query cycles. Mutation may redirect or delete
 //! any edge, including one that makes a motif cyclic.
@@ -120,19 +122,34 @@ pub(crate) fn seed_corpus(seed: u64) -> Vec<Scenario> {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut scenarios = Vec::new();
 
-    let drafted = motifs(seed).into_iter().chain([Motif::LoaderCycle]);
+    let drafted = motifs(seed)
+        .into_iter()
+        .chain([Motif::LoaderCycle, Motif::ValueCycle]);
     for (index, motif) in drafted.enumerate() {
-        let layer = package_layer(seed, index);
-        // Only a package collation has the loader that closes the cycle.
-        let layout = match motif {
-            Motif::LoaderCycle => FileLayout::Plain,
-            _ => file_layout(seed, index, layer),
+        // Only a package collation has the loader that closes a loader cycle,
+        // and only a Shiny app's loader reads the sourced file of a value
+        // cycle at its end. The value cycle takes no re-export layer, which
+        // the other drafts cover.
+        let (layer, layout, shape) = match motif {
+            Motif::LoaderCycle => {
+                let layer = package_layer(seed, index);
+                (layer, FileLayout::Plain, shiny_shape(seed, index))
+            },
+            Motif::ValueCycle => (PackageLayer::Bare, FileLayout::Shiny, ShinyShape::AppEntry),
+            _ => {
+                let layer = package_layer(seed, index);
+                (
+                    layer,
+                    file_layout(seed, index, layer),
+                    shiny_shape(seed, index),
+                )
+            },
         };
         let mut draft = Draft::new(
             motif,
             layer,
             layout,
-            shiny_shape(seed, index),
+            shape,
             testthat_shape(seed, index),
             &mut rng,
             value_rng(seed, index),
@@ -229,6 +246,8 @@ enum Motif {
     /// `0 -> k` for every other file `k`, acyclic.
     Fan,
     /// `0 -> 1` twice, so file 1 is sourced at two positions of one file.
+    /// The sourcing file binds its value between the two calls, and the two
+    /// files' bindings read each other, see [`close_value_cycle()`].
     DoubleSource,
     /// `0 -> 0`.
     SelfLoop,
@@ -248,6 +267,16 @@ enum Motif {
     /// cyclic motifs can be loose scripts, Shiny apps or self-loops.
     /// [`seed_corpus()`] drafts it after [`motifs()`] in every seed.
     LoaderCycle,
+    /// `0 -> 2` in a Shiny app, where `app.R` binds its value to the `R/`
+    /// file's binding before sourcing it, and the `R/` file binds its value
+    /// to `app.R`'s. The Shiny loader runs the `R/` file before `app.R`, so
+    /// the source graph is acyclic, but the two bindings read each other: a
+    /// fixpoint cycle of the type layer, see [`close_value_cycle()`].
+    /// `global.R` would not do: the type layer reads a file the loader runs
+    /// before `app.R` in the context of `app.R`'s `source()` call only for
+    /// `R/` files.
+    /// [`seed_corpus()`] drafts it after [`Motif::LoaderCycle`] in every seed.
+    ValueCycle,
 }
 
 const ACYCLIC_MOTIFS: [Motif; 5] = [
@@ -405,7 +434,7 @@ impl Motif {
         match self {
             Motif::Isolated | Motif::SelfLoop => 1,
             Motif::Chain | Motif::DoubleSource | Motif::Mutual | Motif::LoaderCycle => 2,
-            Motif::Fan | Motif::Ring | Motif::Overlapping | Motif::Tail => 3,
+            Motif::Fan | Motif::Ring | Motif::Overlapping | Motif::Tail | Motif::ValueCycle => 3,
             Motif::Diamond => 4,
         }
     }
@@ -414,9 +443,12 @@ impl Motif {
     /// through a loader. A cyclic motif keeps its listed edge directions.
     fn is_cyclic(self) -> bool {
         match self {
-            Motif::Isolated | Motif::Chain | Motif::Diamond | Motif::Fan | Motif::DoubleSource => {
-                false
-            },
+            Motif::Isolated |
+            Motif::Chain |
+            Motif::Diamond |
+            Motif::Fan |
+            Motif::DoubleSource |
+            Motif::ValueCycle => false,
             Motif::SelfLoop |
             Motif::Mutual |
             Motif::Ring |
@@ -439,6 +471,7 @@ impl Motif {
             Motif::Overlapping => vec![(0, 1), (1, 0), (0, 2), (2, 0)],
             Motif::Tail => vec![(0, 1), (1, 0), (2, 1)],
             Motif::LoaderCycle => vec![(0, 1)],
+            Motif::ValueCycle => vec![(0, 2)],
         }
     }
 }
@@ -493,8 +526,11 @@ struct FileParts {
     /// The value of the file's own `val_<index>` binding, drawn once so
     /// `to_draft()` rebuilds the same program.
     value: Expr,
-    /// A replacement write or `if` that gives the binding another value.
+    /// A replacement write, `if` or loop that gives the binding another value.
     revalue: Option<Stmt>,
+    /// How many of the file's `source()` calls precede its binding, all of
+    /// them when `None`.
+    sources_before_binding: Option<usize>,
 }
 
 impl Draft {
@@ -608,6 +644,21 @@ impl Draft {
                     MAX_DEPTH,
                 ));
             }
+        }
+
+        match motif {
+            Motif::DoubleSource => close_value_cycle(&mut parts, 1),
+            Motif::ValueCycle => close_value_cycle(&mut parts, 0),
+            Motif::Isolated |
+            Motif::Chain |
+            Motif::Diamond |
+            Motif::Fan |
+            Motif::SelfLoop |
+            Motif::Mutual |
+            Motif::Ring |
+            Motif::Overlapping |
+            Motif::Tail |
+            Motif::LoaderCycle => {},
         }
 
         // `Expr::Call` is absent from `callees()`, so shadow selection cannot
@@ -949,6 +1000,32 @@ impl Draft {
     }
 }
 
+/// Makes the binding of the file that the draft's one `source()` edge
+/// targets read itself through the sourcing file, as a cycle of values rather
+/// than of `source()` calls. The sourcing file binds its value to the sourced
+/// file's binding after `sources_before` of its calls, and the sourced file
+/// binds its value to the sourcing file's binding, which it reads at the
+/// calls that follow. The sourcing file's read reaches the sourced file's
+/// binding through an earlier call ([`Motif::DoubleSource`], 1) or through a
+/// loader that runs the sourced file first ([`Motif::ValueCycle`], 0). The
+/// type layer converges such a cycle as a fixpoint of
+/// `infer_definition_types()`, `source_call_place()` and, through a loader,
+/// `end_of_file_place()`.
+///
+/// Both files drop their value statements, which could rebind a name to a
+/// constant after its binding and so cut the cycle.
+fn close_value_cycle(parts: &mut [FileParts], sources_before: usize) {
+    let Some(sourcing) = parts.iter().position(|part| !part.sources.is_empty()) else {
+        panic!("harness bug: a value cycle draft has no `source()` edge");
+    };
+    let target = parts[sourcing].sources[0].target.0;
+    parts[sourcing].value = Expr::Ident(binding_name(target));
+    parts[sourcing].revalue = None;
+    parts[sourcing].sources_before_binding = Some(sources_before);
+    parts[target].value = Expr::Ident(binding_name(sourcing));
+    parts[target].revalue = None;
+}
+
 /// An edit can affect files through attach calls, sourced files, or package
 /// dependencies. Sampling files avoids duplicating dependency resolution,
 /// but does not guarantee that the query observes the edit.
@@ -979,6 +1056,7 @@ impl FileParts {
             shiny_entry_marker: None,
             value: Expr::Num(1),
             revalue: None,
+            sources_before_binding: None,
         }
     }
 
@@ -991,16 +1069,25 @@ impl FileParts {
         for package in &self.attaches {
             statements.push(library(package));
         }
-        for edge in &self.sources {
-            let target = &paths[edge.target.0];
-            statements.push(if edge.qualified {
-                qualified_source(target)
-            } else {
-                source(target)
-            });
-        }
+        let split = self
+            .sources_before_binding
+            .map_or(self.sources.len(), |count| count.min(self.sources.len()));
+        let sources: Vec<Stmt> = self
+            .sources
+            .iter()
+            .map(|edge| {
+                let target = &paths[edge.target.0];
+                if edge.qualified {
+                    qualified_source(target)
+                } else {
+                    source(target)
+                }
+            })
+            .collect();
+        statements.extend(sources[..split].iter().cloned());
         statements.push(Stmt::bind(&binding_name(index), self.value.clone()));
         statements.extend(self.revalue.clone());
+        statements.extend(sources[split..].iter().cloned());
         if let Some(name) = &self.local_export {
             statements.push(function_def(name, vec![]));
         }
@@ -1132,8 +1219,9 @@ mod tests {
         for seed in 0..6 {
             let corpus = seed_corpus(seed);
             let mut start = 0;
-            for index in 0..=MOTIFS_PER_SEED {
+            for index in 0..=MOTIFS_PER_SEED + 1 {
                 let loader_cycle = index == MOTIFS_PER_SEED;
+                let value_cycle = index == MOTIFS_PER_SEED + 1;
                 let scenario = &corpus[start + 2];
                 let programs: Vec<&Program> = scenario
                     .initial
@@ -1150,7 +1238,7 @@ mod tests {
                     CYCLIC_POSITIONS.contains(&index) || loader_cycle
                 );
                 start += 4 +
-                    usize::from(package_layer(seed, index) != PackageLayer::Bare) +
+                    usize::from(!value_cycle && package_layer(seed, index) != PackageLayer::Bare) +
                     usize::from(loader_cycle);
             }
             assert_eq!(start, corpus.len());
@@ -1263,6 +1351,27 @@ mod tests {
         }
     }
 
+    /// Every seed corpus ends with the value cycle's scenarios, whose `app.R`
+    /// reads the `R/` file's binding before sourcing it and whose `R/` file
+    /// reads `app.R`'s.
+    #[test]
+    fn test_every_seed_ends_with_a_value_cycle() {
+        for seed in 0..20 {
+            let corpus = seed_corpus(seed);
+            let Some(last) = corpus.last() else {
+                panic!("seed {seed} has an empty corpus");
+            };
+            let text = |index: usize| last.initial.files[index].program.render().text;
+            assert_eq!(last.initial.files[0].path, "app.R");
+            assert_eq!(last.initial.files[2].path, "R/c.R");
+            let binding = text(0).find("val_0 <- val_2\n");
+            let call = text(0).find("source(\"R/c.R\")\n");
+            assert!(binding.is_some_and(|binding| call.is_some_and(|call| binding < call)));
+            assert!(text(2).contains("val_2 <- val_0\n"));
+            assert!(!SourceGraph::of_spec(&last.initial).is_cyclic());
+        }
+    }
+
     /// Every value form reaches the seed corpus of the campaign's seeds, and
     /// some history rewrites a value without renaming anything.
     #[test]
@@ -1281,6 +1390,8 @@ mod tests {
                         ("index", "[1] <-"),
                         ("names", "names("),
                         ("if", "if ("),
+                        ("for", "for ("),
+                        ("while", "while ("),
                     ] {
                         if text.contains(marker) && !forms.contains(&form) {
                             forms.push(form);
@@ -1308,7 +1419,7 @@ mod tests {
         }
         forms.sort();
         assert_eq!(forms, [
-            "NA", "c()", "if", "index", "logical", "names", "string"
+            "NA", "c()", "for", "if", "index", "logical", "names", "string", "while"
         ]);
         assert!(value_edits > 0);
     }

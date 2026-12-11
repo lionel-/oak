@@ -12,6 +12,7 @@ use oak_semantic::effects::SourceTarget;
 use oak_semantic::effects::TargetAccess;
 use oak_semantic::fuzz::Expr;
 use oak_semantic::fuzz::Invocation;
+use oak_semantic::fuzz::LoopForm;
 use oak_semantic::fuzz::Program;
 use oak_semantic::fuzz::Replacement;
 use oak_semantic::fuzz::Stmt;
@@ -373,6 +374,60 @@ fn test_render_value_forms() {
          val_3 <- c(val_1)\n\
          \"val_4\"\n"
     );
+}
+
+/// A `for` loop renders its fixed variable and range, a `while` loop its
+/// condition, and each body like an `if` branch. The loop variable counts as
+/// an identifier, and effects in a body are callees.
+#[test]
+fn test_render_loops() {
+    let grow = || {
+        Stmt::bind(
+            "val_0",
+            c(vec![Expr::Ident("val_0".to_string()), Expr::Num(1)]),
+        )
+    };
+    let rendered = program(vec![
+        Stmt::Loop {
+            form: LoopForm::For,
+            body: vec![grow()],
+        },
+        Stmt::Loop {
+            form: LoopForm::While {
+                condition: Expr::Ident("val_1".to_string()),
+            },
+            body: vec![grow(), Stmt::use_of("val_2")],
+        },
+        Stmt::Loop {
+            form: LoopForm::For,
+            body: vec![],
+        },
+    ])
+    .render();
+    assert_eq!(
+        rendered.text,
+        "for (i in 1:3) val_0 <- c(val_0, 1)\n\
+         while (val_1) {\n  val_0 <- c(val_0, 1)\n  val_2\n}\n\
+         for (i in 1:3) NULL\n"
+    );
+    let last = rendered.text.rfind("i in").unwrap();
+    assert_eq!(rendered.last_identifier, Some(last));
+
+    let callees = program(vec![Stmt::Loop {
+        form: LoopForm::While {
+            condition: Expr::Logical(None),
+        },
+        body: vec![effect_stmt(
+            EffectRecipe::Source {
+                path: "b.R".to_string(),
+                provider: SourceProvider::File,
+            },
+            Invocation::Bare,
+        )],
+    }])
+    .callees();
+    let names: Vec<&str> = callees.iter().map(|callee| callee.name).collect();
+    assert_eq!(names, ["source"]);
 }
 
 /// Identifiers in strings are text, so `last_identifier` stops at the last

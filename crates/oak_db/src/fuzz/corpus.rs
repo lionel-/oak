@@ -2,9 +2,11 @@
 //!
 //! This module registers cases and provides their shared constructors. Source
 //! and attachment cases live in `source`, re-export cases in `packages`,
-//! convention-driven project layouts in `layouts`, and the cycle-free cases
-//! that call every feature-facing lookup in `lookups`.
+//! convention-driven project layouts in `layouts`, the cycle-free cases
+//! that call every feature-facing lookup in `lookups`, and the cases whose
+//! type answers reach an `oak_types` fixpoint cycle in `fixpoints`.
 
+mod fixpoints;
 mod layouts;
 mod lookups;
 mod packages;
@@ -13,6 +15,9 @@ mod source;
 use oak_semantic::fuzz::Program;
 use oak_semantic::fuzz::Stmt;
 
+use self::fixpoints::loop_definition_reaches_itself;
+use self::fixpoints::shiny_sibling_reads_reach_each_other;
+use self::fixpoints::source_call_value_reaches_itself;
 use self::layouts::package_r_file_excluded_from_collate_is_a_script;
 use self::layouts::shiny_disabled_autoload_drops_the_r_sibling;
 use self::layouts::shiny_entry_sees_global_and_r_files;
@@ -237,6 +242,18 @@ pub(crate) fn cases() -> Vec<Case> {
         Case {
             name: "script_values_follow_a_constant_across_files",
             scenario: script_values_follow_a_constant_across_files(),
+        },
+        Case {
+            name: "source_call_value_reaches_itself",
+            scenario: source_call_value_reaches_itself(),
+        },
+        Case {
+            name: "loop_definition_reaches_itself",
+            scenario: loop_definition_reaches_itself(),
+        },
+        Case {
+            name: "shiny_sibling_reads_reach_each_other",
+            scenario: shiny_sibling_reads_reach_each_other(),
         },
     ]
 }

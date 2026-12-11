@@ -3,6 +3,7 @@
 use oak_semantic::effects::fuzz::EffectRecipe;
 use oak_semantic::fuzz::Block;
 use oak_semantic::fuzz::Expr;
+use oak_semantic::fuzz::LoopForm;
 use oak_semantic::fuzz::Program;
 use oak_semantic::fuzz::Stmt;
 
@@ -236,14 +237,14 @@ pub(super) fn rebase_after_removal(path: &mut [usize], removed: &[usize]) {
 
 /// The one nested block a statement owns, which slots address.
 ///
-/// An `if` is a leaf here: [`Scenario::validate()`] holds its branches to
-/// [`is_flat_statement()`]s, so no slot needs to address inside them. The
-/// branches still count towards [`height()`].
+/// An `if` or a loop is a leaf here: [`Scenario::validate()`] holds its
+/// branches or body to [`is_flat_statement()`]s, so no slot needs to address
+/// inside them. They still count towards [`height()`].
 pub(super) fn child_block(stmt: &Stmt) -> Option<&Block> {
     match stmt {
         Stmt::Bind { value, .. } | Stmt::Expr(value) => expr_block(value),
         Stmt::Effect { recipe, .. } => recipe_block(recipe),
-        Stmt::Replace { .. } | Stmt::If { .. } => None,
+        Stmt::Replace { .. } | Stmt::If { .. } | Stmt::Loop { .. } => None,
     }
 }
 
@@ -277,7 +278,7 @@ fn child_block_mut(stmt: &mut Stmt) -> Option<&mut Block> {
     match stmt {
         Stmt::Bind { value, .. } | Stmt::Expr(value) => expr_block_mut(value),
         Stmt::Effect { recipe, .. } => recipe_block_mut(recipe),
-        Stmt::Replace { .. } | Stmt::If { .. } => None,
+        Stmt::Replace { .. } | Stmt::If { .. } | Stmt::Loop { .. } => None,
     }
 }
 
@@ -319,14 +320,17 @@ pub(super) fn height(stmt: &Stmt) -> usize {
             2
         };
     }
+    if let Stmt::Loop { body, .. } = stmt {
+        return if body.is_empty() { 1 } else { 2 };
+    }
     match child_block(stmt) {
         Some(body) => 1 + body.iter().map(height).max().unwrap_or(0),
         None => 1,
     }
 }
 
-/// Counts an `if` as one statement, like any other leaf: its branches hold
-/// only flat statements, whose size the rendered-text limit bounds.
+/// Counts an `if` or a loop as one statement, like any other leaf: its
+/// branches or body hold only flat statements, whose size the rendered-text limit bounds.
 pub(super) fn count_statements(block: &Block) -> usize {
     block
         .iter()
@@ -335,13 +339,13 @@ pub(super) fn count_statements(block: &Block) -> usize {
 }
 
 /// A statement without a nested block or effect, the only kind an `if`
-/// branch may hold.
+/// branch or a loop body may hold.
 pub(super) fn is_flat_statement(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Bind { value, .. } | Stmt::Expr(value) | Stmt::Replace { value, .. } => {
             is_flat_expr(value)
         },
-        Stmt::Effect { .. } | Stmt::If { .. } => false,
+        Stmt::Effect { .. } | Stmt::If { .. } | Stmt::Loop { .. } => false,
     }
 }
 
@@ -360,8 +364,8 @@ pub(super) fn is_flat_expr(expr: &Expr) -> bool {
 }
 
 /// Whether every block in `stmt` is one slots can address: an expression
-/// holds a block only as its whole value, an `if` holds flat branches, and
-/// call arguments hold none.
+/// holds a block only as its whole value, an `if` holds flat branches, a loop
+/// a flat body, and call arguments and conditions hold none.
 pub(super) fn is_addressable(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Bind { value, .. } | Stmt::Expr(value) => is_block_or_flat(value),
@@ -385,6 +389,13 @@ pub(super) fn is_addressable(stmt: &Stmt) -> bool {
             is_flat_expr(condition) &&
                 then.iter().all(is_flat_statement) &&
                 otherwise.iter().all(is_flat_statement)
+        },
+        Stmt::Loop { form, body } => {
+            let condition = match form {
+                LoopForm::For => true,
+                LoopForm::While { condition } => is_flat_expr(condition),
+            };
+            condition && body.iter().all(is_flat_statement)
         },
     }
 }

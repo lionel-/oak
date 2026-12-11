@@ -6,6 +6,7 @@ use oak_semantic::effects::fuzz::SourceProvider;
 use oak_semantic::effects::TargetAccess;
 use oak_semantic::fuzz::Expr;
 use oak_semantic::fuzz::Invocation;
+use oak_semantic::fuzz::LoopForm;
 use oak_semantic::fuzz::Program;
 use oak_semantic::fuzz::Replacement;
 use oak_semantic::fuzz::Stmt;
@@ -908,8 +909,8 @@ fn test_change_value_is_not_offered_without_a_constant() {
     assert!(!Step::ChangeValue.applies(&scenario));
 }
 
-/// An `if` holds only flat statements, so no block hides inside it, and a
-/// call argument holds no block.
+/// An `if` or a loop holds only flat statements, so no block hides inside
+/// it, and a call argument holds no block.
 #[test]
 fn test_validation_rejects_blocks_that_slots_cannot_address() {
     let nested_if = Stmt::If {
@@ -923,11 +924,68 @@ fn test_validation_rejects_blocks_that_slots_cannot_address() {
         otherwise: vec![source("a.R")],
     };
     let function_argument = Stmt::bind("val_0", c(vec![Expr::function(vec![])]));
-    for stmt in [nested_if, effect_in_branch, function_argument] {
+    let effect_in_loop = Stmt::Loop {
+        form: LoopForm::For,
+        body: vec![source("a.R")],
+    };
+    let loop_in_loop = Stmt::Loop {
+        form: LoopForm::While {
+            condition: Expr::Logical(None),
+        },
+        body: vec![Stmt::Loop {
+            form: LoopForm::For,
+            body: vec![],
+        }],
+    };
+    for stmt in [
+        nested_if,
+        effect_in_branch,
+        function_argument,
+        effect_in_loop,
+        loop_in_loop,
+    ] {
         assert!(scenario_with(vec![stmt]).validate().is_err());
     }
     let flat = branches(ident("val_2"), "val_0", c(vec![Expr::Null]));
     assert!(scenario_with(vec![flat]).validate().is_ok());
+    let flat_loop = growing_loop(ident("val_2"));
+    assert!(scenario_with(vec![flat_loop]).validate().is_ok());
+}
+
+/// `while (condition) val_0 <- c(val_0, 1)`.
+fn growing_loop(condition: Expr) -> Stmt {
+    Stmt::Loop {
+        form: LoopForm::While { condition },
+        body: vec![Stmt::bind("val_0", c(vec![ident("val_0"), Expr::Num(1)]))],
+    }
+}
+
+/// A loop is a leaf for slots, so its condition and body are its own
+/// identifiers and constants, and the `for` variable is neither.
+#[test]
+fn test_loop_identifiers_and_constants_are_its_own() {
+    let mut scenario = scenario_with(vec![growing_loop(ident("val_2"))]);
+    assert_eq!(renameable_slots(&scenario).len(), 1);
+    rename_identifier(&mut FixedChoice(1), &mut scenario);
+    assert_eq!(
+        scenario.initial.files[0].program.render().text,
+        "while (val_2) exp_1 <- c(val_0, 1)\n"
+    );
+
+    let mut scenario = scenario_with(vec![growing_loop(Expr::Logical(None))]);
+    change_value_at(&mut FixedChoice(0), &mut scenario);
+    assert_eq!(
+        scenario.initial.files[0].program.render().text,
+        "while (0) val_0 <- c(val_0, 1)\n"
+    );
+
+    let for_loop = Stmt::Loop {
+        form: LoopForm::For,
+        body: vec![Stmt::use_of("val_0")],
+    };
+    let scenario = scenario_with(vec![for_loop]);
+    assert_eq!(renameable_slots(&scenario).len(), 1);
+    assert!(!Step::ChangeValue.applies(&scenario));
 }
 
 #[test]

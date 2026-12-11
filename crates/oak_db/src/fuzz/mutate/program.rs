@@ -7,6 +7,7 @@ use oak_semantic::effects::fuzz::SourceProvider;
 use oak_semantic::effects::TargetAccess;
 use oak_semantic::fuzz::Expr;
 use oak_semantic::fuzz::Invocation;
+use oak_semantic::fuzz::LoopForm;
 use oak_semantic::fuzz::Program;
 use oak_semantic::fuzz::Stmt;
 use oak_semantic::semantic_index::EvalEnv;
@@ -348,7 +349,7 @@ fn has_identifier(stmt: &Stmt) -> bool {
     !identifiers_mut(&mut stmt.clone()).is_empty()
 }
 
-/// Returns the identifiers owned by a statement, excluding nested blocks because [`slots_where()`] addresses them separately. An `if` is a leaf for slots, so its branches' identifiers count as its own.
+/// Returns the identifiers owned by a statement, excluding nested blocks because [`slots_where()`] addresses them separately. An `if` or a loop is a leaf for slots, so its branches' or body's identifiers count as its own. A `for` loop's variable is fixed, see [`oak_semantic::fuzz::LOOP_VARIABLE`].
 ///
 /// `source()` paths and `library()` package names identify files and packages rather than bindings. A `c()` callee is kept so the value scan can fold the call.
 fn identifiers_mut(stmt: &mut Stmt) -> Vec<&mut String> {
@@ -364,6 +365,16 @@ fn identifiers_mut(stmt: &mut Stmt) -> Vec<&mut String> {
             let mut occurrences = used_identifiers_mut(condition);
             for branch in then.iter_mut().chain(otherwise.iter_mut()) {
                 occurrences.extend(identifiers_mut(branch));
+            }
+            occurrences
+        },
+        Stmt::Loop { form, body } => {
+            let mut occurrences = match form {
+                LoopForm::For => Vec::new(),
+                LoopForm::While { condition } => used_identifiers_mut(condition),
+            };
+            for stmt in body {
+                occurrences.extend(identifiers_mut(stmt));
             }
             occurrences
         },

@@ -53,10 +53,18 @@
 //! Generated bindings draw from a value palette: numbers, strings, logicals
 //! with `NA`, `NULL`, `c()` folds, and reads of other generated bindings,
 //! which can flow constants across `source()` edges. Files also rebind names
-//! through `x[1] <-`, `names(x) <-`, and `if` statements whose two branches
-//! bind the same name. The value scan folds only `c()`, so the palette has no
-//! other call. An `if` is a leaf for mutation slots: its branches hold only
-//! statements without blocks or effects.
+//! through `x[1] <-`, `names(x) <-`, `if` statements whose two branches
+//! bind the same name, and `for` and `while` loops that fold a name's
+//! previous value into it. The value scan folds only `c()`, so the palette has
+//! no other call. An `if` or a loop is a leaf for mutation slots: its branches
+//! or body hold only statements without blocks or effects.
+//!
+//! A loop's binding reads itself, which `oak_types` infers as a fixpoint.
+//! Two shapes make bindings of two files read each other without a `source()`
+//! cycle, so no `oak_db` cycle handler fires: the double-source motif binds
+//! the sourcing file's value between its two calls, and a value cycle drafted
+//! in every seed binds a Shiny `app.R`'s value before it sources an `R/` file
+//! that the loader also runs first. Named cases pin both shapes.
 //! Histories and a mutation step also rewrite one constant without touching
 //! any name, so value queries change while queries over names can cut off
 //! early.

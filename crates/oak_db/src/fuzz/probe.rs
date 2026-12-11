@@ -27,8 +27,10 @@ use mutatis::Session;
 use oak_semantic::effects::fuzz::EffectRecipe;
 use oak_semantic::fuzz::Block;
 use oak_semantic::fuzz::Expr;
+use oak_semantic::fuzz::LoopForm;
 use oak_semantic::fuzz::Program;
 use oak_semantic::fuzz::Stmt;
+use oak_semantic::fuzz::LOOP_VARIABLE;
 use salsa::plumbing::current_revision;
 
 use crate::fuzz::artifact::Artifact;
@@ -332,6 +334,15 @@ fn stmt_names(stmt: &Stmt, names: &mut BTreeSet<String>) {
             expr_names(condition, names);
             block_names(then, names);
             block_names(otherwise, names);
+        },
+        Stmt::Loop { form, body } => {
+            match form {
+                LoopForm::For => {
+                    names.insert(LOOP_VARIABLE.to_string());
+                },
+                LoopForm::While { condition } => expr_names(condition, names),
+            }
+            block_names(body, names);
         },
     }
 }
