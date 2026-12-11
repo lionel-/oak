@@ -1,9 +1,10 @@
 //! Builds fixed `source()`-graph motifs for mutation to grow from.
 //!
 //! Most motifs are acyclic, so the fresh-database oracle can compare their
-//! checkpoints; each seed adds one cyclic motif. Cyclic motifs are source
-//! cycles, not Salsa query cycles. Mutation may redirect or delete any edge,
-//! including one that makes a motif cyclic.
+//! checkpoints; each seed adds one cyclic motif and one loader cycle. Cyclic
+//! motifs are source cycles, closed by `source()` edges alone or with a
+//! collation loader, not Salsa query cycles. Mutation may redirect or delete
+//! any edge, including one that makes a motif cyclic.
 //!
 //! Package re-export layers live in `packages`; draft assembly and edit-history
 //! generation stay together here to preserve their random draw order.
@@ -25,6 +26,7 @@ use self::packages::package_layer;
 use self::packages::reexport_layer;
 use self::packages::PackageLayer;
 use self::packages::WORKSPACE_PACKAGE;
+use crate::file_imports::CollationView;
 use crate::fuzz::budgets::MAX_DEPTH;
 use crate::fuzz::budgets::MAX_FILES;
 use crate::fuzz::budgets::MAX_OPS;
@@ -110,12 +112,18 @@ pub(crate) fn seed_corpus(seed: u64) -> Vec<Scenario> {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut scenarios = Vec::new();
 
-    for (index, motif) in motifs(seed).into_iter().enumerate() {
+    let drafted = motifs(seed).into_iter().chain([Motif::LoaderCycle]);
+    for (index, motif) in drafted.enumerate() {
         let layer = package_layer(seed, index);
+        // Only a package collation has the loader that closes the cycle.
+        let layout = match motif {
+            Motif::LoaderCycle => FileLayout::Plain,
+            _ => file_layout(seed, index, layer),
+        };
         let mut draft = Draft::new(
             motif,
             layer,
-            file_layout(seed, index, layer),
+            layout,
             shiny_shape(seed, index),
             testthat_shape(seed, index),
             &mut rng,
@@ -153,6 +161,13 @@ pub(crate) fn seed_corpus(seed: u64) -> Vec<Scenario> {
         // Pair the chain with a matching entry so package recovery coverage
         // does not depend on random query selection.
         entries.extend(draft.package_entry.clone());
+
+        // Enter at the sourced member, the key a loader cycle repeats, so
+        // `cross_file_layers()` recovery does not depend on random query
+        // selection either.
+        if motif == Motif::LoaderCycle {
+            entries.push(Query::CrossFileLayers(FileId(1), CollationView::Eager));
+        }
 
         for cold_entry in entries {
             let mut scenario = Scenario {
@@ -207,6 +222,14 @@ enum Motif {
     Overlapping,
     /// `0 <-> 1` with `2 -> 1` hanging off it.
     Tail,
+    /// `0 -> 1` in a package collation, where `R/a.R` sources the later
+    /// member `R/b.R`. The source graph is acyclic, but the collation loader
+    /// gives `R/b.R` its predecessor's attaches, so `cross_file_layers()` of
+    /// `R/b.R` reads `R/a.R`, whose index reads `R/b.R`'s exports. No other
+    /// motif is sure to close a cycle through `cross_file_layers()`: the
+    /// cyclic motif can be loose scripts, a Shiny app or a self-loop.
+    /// [`seed_corpus()`] drafts it after [`motifs()`] in every seed.
+    LoaderCycle,
 }
 
 const ACYCLIC_MOTIFS: [Motif; 5] = [
@@ -349,20 +372,25 @@ impl Motif {
     fn min_files(self) -> usize {
         match self {
             Motif::Isolated | Motif::SelfLoop => 1,
-            Motif::Chain | Motif::DoubleSource | Motif::Mutual => 2,
+            Motif::Chain | Motif::DoubleSource | Motif::Mutual | Motif::LoaderCycle => 2,
             Motif::Fan | Motif::Ring | Motif::Overlapping | Motif::Tail => 3,
             Motif::Diamond => 4,
         }
     }
 
+    /// Whether the motif closes a cycle, through `source()` edges alone or
+    /// through a loader. A cyclic motif keeps its listed edge directions.
     fn is_cyclic(self) -> bool {
         match self {
             Motif::Isolated | Motif::Chain | Motif::Diamond | Motif::Fan | Motif::DoubleSource => {
                 false
             },
-            Motif::SelfLoop | Motif::Mutual | Motif::Ring | Motif::Overlapping | Motif::Tail => {
-                true
-            },
+            Motif::SelfLoop |
+            Motif::Mutual |
+            Motif::Ring |
+            Motif::Overlapping |
+            Motif::Tail |
+            Motif::LoaderCycle => true,
         }
     }
 
@@ -378,6 +406,7 @@ impl Motif {
             Motif::Ring => vec![(0, 1), (1, 2), (2, 0)],
             Motif::Overlapping => vec![(0, 1), (1, 0), (0, 2), (2, 0)],
             Motif::Tail => vec![(0, 1), (1, 0), (2, 1)],
+            Motif::LoaderCycle => vec![(0, 1)],
         }
     }
 }
@@ -466,6 +495,7 @@ impl Draft {
             }
         } else if layer == PackageLayer::Local ||
             layout == FileLayout::Testthat ||
+            motif == Motif::LoaderCycle ||
             rng.random_bool(0.5)
         {
             Owner::Package(PackageId(0))
@@ -1069,7 +1099,8 @@ mod tests {
         for seed in 0..6 {
             let corpus = seed_corpus(seed);
             let mut start = 0;
-            for index in 0..MOTIFS_PER_SEED {
+            for index in 0..=MOTIFS_PER_SEED {
+                let loader_cycle = index == MOTIFS_PER_SEED;
                 let scenario = &corpus[start + 2];
                 let programs: Vec<&Program> = scenario
                     .initial
@@ -1083,9 +1114,11 @@ mod tests {
                 );
                 assert_eq!(
                     SourceGraph::of_spec(&scenario.initial).is_cyclic(),
-                    index == CYCLIC_POSITION
+                    index == CYCLIC_POSITION || loader_cycle
                 );
-                start += 4 + usize::from(package_layer(seed, index) != PackageLayer::Bare);
+                start += 4 +
+                    usize::from(package_layer(seed, index) != PackageLayer::Bare) +
+                    usize::from(loader_cycle);
             }
             assert_eq!(start, corpus.len());
         }
