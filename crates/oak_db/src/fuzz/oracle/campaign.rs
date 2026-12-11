@@ -69,6 +69,17 @@ impl Summary {
             self.descendant_firings.render(),
         )
     }
+
+    pub(crate) fn add(&mut self, other: &Summary) {
+        self.scenarios += other.scenarios;
+        self.seeds.add(&other.seeds);
+        self.descendants.add(&other.descendants);
+        self.descendant_scenarios += other.descendant_scenarios;
+        self.exhausted += other.exhausted;
+        self.elapsed += other.elapsed;
+        self.seed_firings.add(&other.seed_firings);
+        self.descendant_firings.add(&other.descendant_firings);
+    }
 }
 
 /// Cycle-handler firings per handler, historical and reference together.
@@ -87,6 +98,12 @@ impl Firings {
                 None => entry.as_str(),
             };
             *self.0.entry(handler.to_string()).or_default() += 1;
+        }
+    }
+
+    pub(crate) fn add(&mut self, other: &Firings) {
+        for (handler, count) in &other.0 {
+            *self.0.entry(handler.clone()).or_default() += count;
         }
     }
 
@@ -344,6 +361,8 @@ fn shell_quote(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
     use stdext::result::ResultExt;
 
     use super::*;
@@ -354,24 +373,34 @@ mod tests {
     use crate::fuzz::panics::catch_quietly;
     use crate::fuzz::run::Checkpoint;
 
+    const CAMPAIGN_SEEDS: Range<u64> = 0..5;
+
+    const MUTATIONS_PER_SEED: usize = 200;
+
     /// Mutation makes exact counts unstable. Print coverage so a reached-but-uncompared variant exposes recovery, not scheduling, as the limit.
     ///
-    /// Generated seeds and their histories close cycles on purpose, so
-    /// recovery can leave a query uncompared on every descendant without
-    /// failing anything. The
-    /// recovery-free seeds fail the test instead when mutation stops
-    /// comparing some query on their descendants. The floor is one
-    /// comparison because counts move with every mutator change, while the
-    /// failure being caught is a query dropping to zero. Every reachable
-    /// cycle handler must fire on generated descendants, with the same floor.
+    /// Per-variant counts follow one seed's mutation walk chaotically, and a
+    /// single walk can leave a variant in the tens. Several seeds with fewer
+    /// mutations each make the sums steady enough to assert a floor of one
+    /// comparison per variant and one firing per reachable cycle handler on
+    /// generated descendants. The floor is one because counts move with every
+    /// mutator change, while the failure being caught is a drop to zero.
+    ///
+    /// The recovery-free seeds compare every checkpoint, so they also fail
+    /// the test when mutation stops comparing some query on their descendants.
     #[test]
     fn test_campaign_compares_seeds_and_descendants() {
-        let summary = run(0, 1000);
-        eprintln!("{}", summary.render());
+        let mut summary = Summary::default();
+        for seed in CAMPAIGN_SEEDS {
+            let seed_summary = run(seed, MUTATIONS_PER_SEED);
+            eprintln!("seed {seed}:\n{}", seed_summary.render());
+            summary.add(&seed_summary);
+        }
+        eprintln!("all seeds:\n{}", summary.render());
 
         assert!(summary.seeds.compared_total() > 0);
-        assert!(summary.descendants.compared_total() > 0);
         assert!(summary.descendants.compared_after_edit > 0);
+        assert_eq!(uncompared(&summary.descendants), Vec::<&str>::new());
         assert_eq!(
             Handlers::load().gaps(&summary.descendant_firings),
             Gaps::default()
