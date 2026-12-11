@@ -49,6 +49,10 @@ pub(crate) struct Summary {
     pub(crate) elapsed: Duration,
     pub(crate) seed_firings: Firings,
     pub(crate) descendant_firings: Firings,
+    /// Firings whose `recovery::Site` has no key, seeds and descendants
+    /// together. `Fallbacks` never clears such a firing, so each one skips
+    /// every later comparison of its scenario without a failure.
+    pub(crate) keyless_firings: Firings,
 }
 
 impl Summary {
@@ -58,7 +62,8 @@ impl Summary {
              seeds:       {}\n\
              descendants: {}\n\
              seed firings:       {}\n\
-             descendant firings: {}",
+             descendant firings: {}\n\
+             keyless firings:    {}",
             self.scenarios,
             self.descendant_scenarios,
             self.exhausted,
@@ -67,6 +72,7 @@ impl Summary {
             render_counts(&self.descendants),
             self.seed_firings.render(),
             self.descendant_firings.render(),
+            self.keyless_firings.render(),
         )
     }
 
@@ -79,6 +85,7 @@ impl Summary {
         self.elapsed += other.elapsed;
         self.seed_firings.add(&other.seed_firings);
         self.descendant_firings.add(&other.descendant_firings);
+        self.keyless_firings.add(&other.keyless_firings);
     }
 }
 
@@ -93,12 +100,28 @@ impl Firings {
     /// `recovery::fired()` because each run resets the log first.
     fn add_last_scenario(&mut self) {
         for entry in recovery::fired() {
-            let handler = match entry.split_once('(') {
-                Some((handler, _)) => handler,
-                None => entry.as_str(),
-            };
-            *self.0.entry(handler.to_string()).or_default() += 1;
+            self.record(&entry);
         }
+    }
+
+    /// Like [`Firings::add_last_scenario()`], counting only the firings whose
+    /// `recovery::Site` has no key.
+    fn add_last_scenario_keyless(&mut self) {
+        let fired = recovery::fired();
+        let sites = recovery::sites(0..fired.len());
+        for (entry, site) in fired.iter().zip(sites) {
+            if site.key.is_none() {
+                self.record(entry);
+            }
+        }
+    }
+
+    fn record(&mut self, entry: &str) {
+        let handler = match entry.split_once('(') {
+            Some((handler, _)) => handler,
+            None => entry,
+        };
+        *self.0.entry(handler.to_string()).or_default() += 1;
     }
 
     pub(crate) fn add(&mut self, other: &Firings) {
@@ -165,6 +188,7 @@ fn run_corpus(mut corpus: Vec<Scenario>, seed: u64, mutations: usize) -> Summary
         let outcome = compare(&runner, scenario, Fresh);
         summary.seeds.add(&report(&runner, scenario, outcome));
         summary.seed_firings.add_last_scenario();
+        summary.keyless_firings.add_last_scenario_keyless();
         summary.scenarios += 1;
     }
 
@@ -184,6 +208,7 @@ fn run_corpus(mut corpus: Vec<Scenario>, seed: u64, mutations: usize) -> Summary
             .descendants
             .add(&report(&runner, &corpus[entry], outcome));
         summary.descendant_firings.add_last_scenario();
+        summary.keyless_firings.add_last_scenario_keyless();
         summary.descendant_scenarios += 1;
     }
 
@@ -400,6 +425,11 @@ mod tests {
 
         assert!(summary.seeds.compared_total() > 0);
         assert!(summary.descendants.compared_after_edit > 0);
+        // A recovery only on the fresh side means the edited database missed
+        // a cycle that a fresh one sees, which signals a stale dependency.
+        assert_eq!(summary.seeds.skipped_reference, 0);
+        assert_eq!(summary.descendants.skipped_reference, 0);
+        assert_eq!(summary.keyless_firings, Firings::default());
         assert_eq!(uncompared(&summary.descendants), Vec::<&str>::new());
         assert_eq!(
             Handlers::load().gaps(&summary.descendant_firings),
@@ -411,6 +441,8 @@ mod tests {
 
         assert_eq!(recovery_free.seeds.skipped_historical, 0);
         assert_eq!(recovery_free.seeds.skipped_reference, 0);
+        assert_eq!(recovery_free.descendants.skipped_reference, 0);
+        assert_eq!(recovery_free.keyless_firings, Firings::default());
         assert_eq!(uncompared(&recovery_free.seeds), Vec::<&str>::new());
         assert_eq!(uncompared(&recovery_free.descendants), Vec::<&str>::new());
     }
