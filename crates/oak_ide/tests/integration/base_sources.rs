@@ -3,7 +3,7 @@
 //! `Package::resolve()` has no `NAMESPACE` to gate a base-priority package
 //! (see `crates/oak_db/src/package_resolve.rs`), so resolving any bare name
 //! against one sweeps every file in it and semantically indexes each one.
-//! `File::resolve()` walks the default search path in priority order
+//! Name lookup walks the default search path in priority order
 //! (`stats, graphics, grDevices, utils, datasets, methods, base`, see
 //! `crates/oak_db/src/search.rs`) and stops at the first package that binds
 //! the name, but only after that package's full sweep completes. `bquote`

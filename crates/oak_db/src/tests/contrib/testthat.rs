@@ -6,12 +6,12 @@ use salsa::Setter;
 use crate::test_path::file_path;
 use crate::tests::file_imports::install_packages;
 use crate::tests::file_imports::shape;
+use crate::tests::lazy_use::append_lazy_use;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
 use crate::DbInputs;
 use crate::File;
 use crate::FileRevision;
-use crate::Name;
 use crate::Package;
 use crate::PackageFiles;
 
@@ -63,15 +63,13 @@ fn test_testthat_environment_chain_separates_tests_support_and_namespace() {
     root.set_packages(&mut db).to(vec![pkg]);
     db.workspace_roots().set_roots(&mut db).to(vec![root]);
 
-    let name = Name::new(&db, "x");
     let helper = files[1];
-    let deferred = helper.resolve(&db, name);
+    let lazy_offset = TextSize::from(sources[1].1.rfind('x').unwrap() as u32);
+    let deferred = helper.resolve_at(&db, lazy_offset);
     assert_eq!(
         deferred.iter().map(|def| def.file(&db)).collect::<Vec<_>>(),
         vec![files[2], helper, files[0]]
     );
-    let lazy_offset = TextSize::from(sources[1].1.rfind('x').unwrap() as u32);
-    assert_eq!(helper.resolve_at(&db, lazy_offset), deferred);
 
     let eager_offset = TextSize::from((sources[1].1.find("\nx\n").unwrap() + 1) as u32);
     let eager = helper.resolve_at(&db, eager_offset);
@@ -80,13 +78,15 @@ fn test_testthat_environment_chain_separates_tests_support_and_namespace() {
         vec![helper, files[0]]
     );
 
-    let test = files[3].resolve(&db, name);
+    let test_offset = TextSize::from(sources[3].1.rfind('x').unwrap() as u32);
+    let test = files[3].resolve_at(&db, test_offset);
     assert_eq!(
         test.iter().map(|def| def.file(&db)).collect::<Vec<_>>(),
         vec![files[3]]
     );
     for file in [files[0], files[1], files[4]] {
-        assert!(file.resolve(&db, Name::new(&db, "test_only")).is_empty());
+        let offset = append_lazy_use(&mut db, file, "test_only");
+        assert!(file.resolve_at(&db, offset).is_empty());
     }
 }
 
@@ -257,14 +257,16 @@ fn test_nested_fixture_helper_is_not_a_testthat_file() {
     db.workspace_roots().set_roots(&mut db).to(vec![workspace]);
 
     let test = files[2];
-    let resolved_files = |name: &str| -> Vec<File> {
-        test.resolve(&db, Name::new(&db, name))
+    let use_a = append_lazy_use(&mut db, test, "a");
+    let use_b = append_lazy_use(&mut db, test, "b");
+    let resolved_files = |offset: TextSize| -> Vec<File> {
+        test.resolve_at(&db, offset)
             .iter()
             .map(|definition| definition.file(&db))
             .collect()
     };
-    assert_eq!(resolved_files("a"), vec![files[0]]);
-    assert_eq!(resolved_files("b"), Vec::<File>::new());
+    assert_eq!(resolved_files(use_a), vec![files[0]]);
+    assert_eq!(resolved_files(use_b), Vec::<File>::new());
 
     assert_eq!(shape(&db, files[1].imports(&db)), vec![
         "Package(base)".to_string()

@@ -10,6 +10,7 @@ use crate::load_context::load_context;
 use crate::load_context::LoadKind;
 use crate::package_fetch_demand;
 use crate::test_path::file_path;
+use crate::tests::lazy_use::append_lazy_use;
 use crate::tests::test_db::library_root;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
@@ -20,7 +21,6 @@ use crate::EnvironmentStatus;
 use crate::File;
 use crate::FileRevision;
 use crate::ImportLayer;
-use crate::Name;
 use crate::Package;
 use crate::PackageFiles;
 use crate::Root;
@@ -348,8 +348,9 @@ fn test_transitively_sourced_file_keeps_each_launchers_search_path_tail() {
     set_environments(&mut db, vec![root_environment, sub_environment], Vec::new());
     assert_eq!(leaf.sourced_by(&db), &vec![helper]);
 
+    let offset = append_lazy_use(&mut db, leaf, "foo");
     let definitions: Vec<File> = leaf
-        .resolve(&db, Name::new(&db, "foo"))
+        .resolve_at(&db, offset)
         .iter()
         .map(|definition| definition.file(&db))
         .collect();
@@ -485,8 +486,8 @@ fn test_testthat_helper_repeating_an_earlier_helpers_attach_keeps_the_nested_lib
     // place. Resolving `helper-a.R`'s attach in the package environment
     // instead would put the outer copy, which lacks `f_nested()`, in its
     // place.
-    let (db, helpers, nested_file) = nested_library_helpers(["library(p)\n", "library(p)\n"]);
-    assert_eq!(resolved_files(&db, helpers[1], "f_nested"), vec![
+    let (mut db, helpers, nested_file) = nested_library_helpers(["library(p)\n", "library(p)\n"]);
+    assert_eq!(resolved_files(&mut db, helpers[1], "f_nested"), vec![
         nested_file
     ]);
 }
@@ -495,8 +496,8 @@ fn test_testthat_helper_repeating_an_earlier_helpers_attach_keeps_the_nested_lib
 fn test_testthat_helpers_later_attach_resolves_in_its_own_environment() {
     // `helper-a.R`'s deferred lookup rewalks `helper-b.R`'s `library(p)` in
     // `helper-b.R`'s environment, the tests library.
-    let (db, helpers, nested_file) = nested_library_helpers(["", "library(p)\n"]);
-    assert_eq!(resolved_files(&db, helpers[0], "f_nested"), vec![
+    let (mut db, helpers, nested_file) = nested_library_helpers(["", "library(p)\n"]);
+    assert_eq!(resolved_files(&mut db, helpers[0], "f_nested"), vec![
         nested_file
     ]);
 }
@@ -540,8 +541,10 @@ fn nested_library_helpers(sources: [&str; 2]) -> (TestDb, Vec<File>, File) {
     (db, helpers, nested_file)
 }
 
-fn resolved_files(db: &TestDb, file: File, name: &str) -> Vec<File> {
-    file.resolve(db, Name::new(db, name))
+/// The files defining what a lazy use of `name` in `file` resolves to.
+fn resolved_files(db: &mut TestDb, file: File, name: &str) -> Vec<File> {
+    let offset = append_lazy_use(db, file, name);
+    file.resolve_at(db, offset)
         .iter()
         .map(|definition| definition.file(db))
         .collect()

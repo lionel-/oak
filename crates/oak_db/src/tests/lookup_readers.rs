@@ -12,6 +12,7 @@ use crate::tests::environment_packages::resolved;
 use crate::tests::environment_packages::script;
 use crate::tests::environment_packages::set_environments;
 use crate::tests::environment_packages::workspace;
+use crate::tests::lazy_use::append_lazy_use;
 use crate::tests::test_db::library_root;
 use crate::tests::test_db::set_library_roots;
 use crate::tests::test_db::workspace_root;
@@ -20,7 +21,6 @@ use crate::DbInputs;
 use crate::Definition;
 use crate::File;
 use crate::FileRevision;
-use crate::Name;
 use crate::Package;
 use crate::PackageFiles;
 use crate::Supplier;
@@ -577,7 +577,7 @@ fn test_conditional_export() {
 
 /// A conditional `export()` of a name that an unconditional directive or the
 /// known export list also exports adds nothing: `front` binds `filter`
-/// definitely, for goto, the report and the tracked `File::resolve()`.
+/// definitely, for goto and the report.
 #[test]
 fn test_conditional_export_overlapping_another_export_is_definite() {
     for (namespace, export_names) in [
@@ -609,10 +609,6 @@ fn test_conditional_export_overlapping_another_export_is_definite() {
                 packages: strings(&["front"]),
                 supplying_package: Some(String::from("front")),
             }
-        );
-        assert_eq!(
-            positions(&db, &files[0].resolve(&db, Name::new(&db, "filter"))),
-            strings(&["front.R:1:1"])
         );
     }
 }
@@ -908,42 +904,41 @@ fn test_coverage_rule() {
     ]);
 }
 
-/// The tracked [`File::resolve()`] offers a conditional export's own
-/// definition as it offers a conditional write in a file layer: a candidate
-/// that doesn't end lookup, so `stats` follows.
+/// A lazy use is offered a conditional export's own definition as it is
+/// offered a conditional write in a file layer: a candidate that doesn't end
+/// lookup, so `stats` follows.
 #[test]
 fn test_lazy_resolve_offers_a_conditional_export_and_continues() {
     let mut db = TestDb::new();
     install_library(&mut db, &[CONDITIONAL_EXPORT.front, STATS]);
     let files = workspace_scripts(&mut db, &[("main.R", "library(front)\n")]);
-    let filter = Name::new(&db, "filter");
+    let offset = append_lazy_use(&mut db, files[0], "filter");
     assert_eq!(
-        positions(&db, &files[0].resolve(&db, filter)),
+        positions(&db, &files[0].resolve_at(&db, offset)),
         strings(&["front.R:1:1", "stats.R:1:1"])
     );
 }
 
-/// The tracked [`File::resolve()`] keeps a stop rule of its own: a layer
-/// without definitions never stops lookup, so it reaches the deeper
-/// definitions that goto doesn't.
+/// A lazy use stops at a layer that covers the name without definitions, as
+/// an eager use does, so it doesn't reach the deeper definitions.
 #[test]
-fn test_lazy_resolve_continues_past_layers_without_definitions() {
+fn test_lazy_use_stops_at_layers_without_definitions() {
     let mut db = TestDb::new();
     install_library(&mut db, &[("dplyr", "export(filter)\n", None, ""), STATS]);
     let files = workspace_scripts(&mut db, &[("main.R", "library(dplyr)\n")]);
-    let filter = Name::new(&db, "filter");
+    let offset = append_lazy_use(&mut db, files[0], "filter");
     assert_eq!(
-        positions(&db, &files[0].resolve(&db, filter)),
-        strings(&["stats.R:1:1"])
+        positions(&db, &files[0].resolve_at(&db, offset)),
+        Vec::<String>::new()
     );
 
     let mut db = TestDb::new();
     install_library(&mut db, &[("base", "", Some("f <- function() 1\n"), "")]);
     let file = workspace_package(&mut db, "importFrom(missing, f)\n", "g <- 1\n");
-    let f = Name::new(&db, "f");
+    let offset = append_lazy_use(&mut db, file, "f");
     assert_eq!(
-        positions(&db, &file.resolve(&db, f)),
-        strings(&["base.R:1:1"])
+        positions(&db, &file.resolve_at(&db, offset)),
+        Vec::<String>::new()
     );
 }
 

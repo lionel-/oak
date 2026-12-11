@@ -36,7 +36,7 @@ fn setup_workspace(db: &mut TestDb, scripts: &[(&str, &str)]) -> Vec<File> {
 }
 
 fn observation(db: &TestDb, file: File, text: &str) -> Vec<Resolved> {
-    let definitions = file.resolve(db, Name::new(db, text));
+    let definitions = file.resolve_export(db, Name::new(db, text));
     observe_definitions(db, &definitions)
 }
 
@@ -129,7 +129,7 @@ fn test_projection_executes_no_query() {
     let mut db = TestDb::new();
     let files = setup_workspace(&mut db, &[("w/a.R", "x <- 1\n")]);
 
-    let definitions = files[0].resolve(&db, Name::new(&db, "x"));
+    let definitions = files[0].resolve_export(&db, Name::new(&db, "x"));
     let executions = db.executions("");
 
     let _ = observe_definitions(&db, &definitions);

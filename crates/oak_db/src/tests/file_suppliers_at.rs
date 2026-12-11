@@ -850,11 +850,6 @@ fn test_two_grandparents_definitions_are_possible() {
     assert_eq!(leaf.resolve_at(&db, TextSize::from(0)).len(), 3);
     let report = leaf.suppliers_at(&db, TextSize::from(0)).unwrap();
     assert_eq!(report.supplying_package(&db), None);
-
-    // Known limit: the end-of-file reader (`imports_by_sourcing_file()`)
-    // carries no certainty, so `File::resolve()` still stops at the first
-    // grandparent's definition.
-    assert_eq!(leaf.resolve(&db, Name::new(&db, "f")).len(), 1);
 }
 
 #[test]

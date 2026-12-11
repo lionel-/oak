@@ -6,7 +6,7 @@
 //! Local definitions survive the `semantic_index()` fallback, which rebuilds
 //! with `NoopImportsResolver`. The separate `exports()` fallback returns empty.
 //! In these fixtures, `resolve_at()` therefore finds the tested local binding
-//! and use, while end-of-file `resolve()` misses the same name through exports.
+//! and use.
 //! These assertions do not cover cursor resolution of imported names.
 //!
 //! [`tests::recovery`]: crate::tests::recovery
@@ -26,7 +26,6 @@ use crate::DbInputs;
 use crate::DiagnosticKind;
 use crate::File;
 use crate::FileRevision;
-use crate::Name;
 
 struct Probe {
     db: TestDb,
@@ -138,8 +137,8 @@ const ENTRIES: [Entry; 7] = [
 ];
 
 /// Compares export names and diagnostic kinds, not export payloads or diagnostic
-/// spans. Offset-based queries, `resolve()`, `used_packages()`, package resolution,
-/// and recovery firing sets are excluded.
+/// spans. Offset-based queries, `used_packages()`, package resolution, and
+/// recovery firing sets are excluded.
 #[derive(Clone, Copy, Debug)]
 enum Observable {
     Exports,
@@ -196,11 +195,6 @@ impl Probe {
             .iter()
             .map(|package| package.text(&self.db).to_string())
             .collect()
-    }
-
-    /// End-of-file resolution, which consults the exports chain first.
-    fn resolve(&self, file: File, name: &str) -> usize {
-        file.resolve(&self.db, Name::new(&self.db, name)).len()
     }
 
     /// Cursor resolution at the byte offset of `needle`'s last occurrence.
@@ -349,17 +343,6 @@ fn test_cycle_participant_still_resolves_its_own_binding_at_the_cursor() {
 
     let control = mutual_pair_no_cycle();
     assert_eq!(control.resolve_at(control.files[0], PAIR_A, "a_local"), 1);
-}
-
-#[test]
-fn test_cycle_participant_loses_end_of_file_resolution_through_exports() {
-    // The empty `exports()` fallback hides this local name from `resolve()`,
-    // even though it remains in the semantic index.
-    let cycling = mutual_pair();
-    assert_eq!(cycling.resolve(cycling.files[0], "a_local"), 0);
-
-    let control = mutual_pair_no_cycle();
-    assert_eq!(control.resolve(control.files[0], "a_local"), 1);
 }
 
 #[test]

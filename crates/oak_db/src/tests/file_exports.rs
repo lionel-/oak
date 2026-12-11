@@ -286,7 +286,7 @@ fn test_source_chain_forwards_through_two_files() {
 
     // top forwards `deep` through mid -> leaf. The forwarding entry on
     // top points to `mid` (the direct source target). Chasing the
-    // chain via `File::resolve` lands on `leaf` (Local).
+    // chain through resolution lands on `leaf` (Local).
     let map = entries(&db, top);
     assert_eq!(
         map.get("deep"),

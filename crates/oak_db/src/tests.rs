@@ -24,6 +24,7 @@ mod fuzz;
 mod identifier;
 mod identity;
 mod inputs;
+mod lazy_use;
 mod library_readiness;
 mod lookup_cost;
 mod lookup_readers;

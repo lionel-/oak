@@ -4,12 +4,12 @@ use salsa::Setter;
 use crate::test_path::file_path;
 use crate::tests::file_imports::install_packages;
 use crate::tests::file_imports::shape;
+use crate::tests::lazy_use::append_lazy_use;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
 use crate::DbInputs;
 use crate::File;
 use crate::FileRevision;
-use crate::Name;
 use crate::Package;
 use crate::PackageFiles;
 use crate::Supplier;
@@ -86,7 +86,6 @@ fn test_deferred_successor_hit_still_unions_inherited_contexts() {
     assert_eq!(defs[0].file(&db), b);
     assert_eq!(defs[1].file(&db), a);
     assert_eq!(defs[2].file(&db), main);
-    assert_eq!(a.resolve(&db, Name::new(&db, "x")), defs);
 }
 
 #[test]
@@ -104,7 +103,6 @@ fn test_conditional_successors_keep_parent_and_inherited_candidates() {
     let resolved_files: Vec<File> = defs.iter().map(|def| def.file(&db)).collect();
 
     assert_eq!(resolved_files, vec![files[3], a, files[1], files[4]]);
-    assert_eq!(a.resolve(&db, Name::new(&db, "x")), defs);
 }
 
 #[test]
@@ -129,7 +127,6 @@ fn test_deferred_successor_and_inherited_converge_and_dedupe() {
     assert_eq!(defs.len(), 2);
     assert_eq!(defs[0].file(&db), shared);
     assert_eq!(defs[1].file(&db), a);
-    assert_eq!(a.resolve(&db, Name::new(&db, "x")), defs);
 }
 
 #[test]
@@ -153,7 +150,6 @@ fn test_shiny_environment_chain_keeps_entry_bindings_out_of_parents() {
         defs.iter().map(|def| def.file(&db)).collect::<Vec<_>>(),
         vec![entry, files[3], files[2], files[1]]
     );
-    assert_eq!(entry.resolve(&db, Name::new(&db, "x")), defs);
     for parent in [files[1], files[2]] {
         assert!(parent
             .resolve_at(&db, last_offset(&db, parent, "entry_only"))
@@ -763,7 +759,7 @@ fn test_definite_own_top_level_behind_a_possible_sibling_reads_the_caller_end_of
 }
 
 /// `app.R` sources `R/a.R`, which the app also autoloads before `R/b.R`.
-/// Both bind `x` definitely. The end-of-file read of `a.R` gets `b.R`'s `x`
+/// Both bind `x` definitely. A lazy use in `a.R` gets `b.R`'s `x`
 /// on the loader path, and `a.R`'s own `x` on the sourcing path, though
 /// `b.R` hides it on the loader path: the path starts with `app.R`'s
 /// end-of-file `x`, the import from the call, which forwards to `a.R`'s.
@@ -776,7 +772,8 @@ fn test_end_of_file_sourcing_path_keeps_a_definite_own_binding_behind_a_sibling(
         ("ws/R/b.R", "x <- \"b\"\n"),
     ]);
     let (a, b) = (files[1], files[2]);
+    let offset = append_lazy_use(&mut db, a, "x");
     let a_x = a.resolve_at(&db, TextSize::from(0));
     let b_x = b.resolve_at(&db, TextSize::from(0));
-    assert_eq!(a.resolve(&db, Name::new(&db, "x")), [b_x, a_x].concat());
+    assert_eq!(a.resolve_at(&db, offset), [b_x, a_x].concat());
 }

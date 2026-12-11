@@ -23,7 +23,6 @@ use crate::DbInputs;
 use crate::File;
 use crate::FileRevision;
 use crate::LookupCounts;
-use crate::Name;
 use crate::Package;
 use crate::PackageFiles;
 
@@ -915,103 +914,6 @@ fn test_conditional_export_with_sources() {
             warm(report(1))
         ])
     );
-}
-
-/// Executions of [`File::resolve()`] and of the conditional export check for
-/// `filter` in a script that attaches `front` in front of `stats`, cold and
-/// after each edit to `front`'s export metadata that leaves `filter`
-/// unexported. `front` misses `filter`, so the walk asks whether a
-/// conditional directive exports it. The check re-executes after each edit
-/// and backdates, so the resolution doesn't.
-#[test]
-fn test_unrelated_export_edits_keep_end_of_file_resolution() {
-    let mut db = TestDb::new();
-    let packages = install_library(&mut db, &[
-        ("front", "export(unrelated)\n", Some("unrelated <- 1\n"), ""),
-        STATS,
-    ]);
-    let front = packages[0];
-    let files = workspace_scripts(&mut db, &[("main.R", "library(front)\nfilter\n")]);
-    let main = files[0];
-    let resolve = |db: &TestDb| {
-        let before = (
-            db.executions("File::resolve_("),
-            db.executions("is_possible_export"),
-        );
-        main.resolve(db, Name::new(db, "filter"));
-        (
-            db.executions("File::resolve_(") - before.0,
-            db.executions("is_possible_export") - before.1,
-        )
-    };
-    let cold = resolve(&db);
-
-    front
-        .set_namespace_override(&mut db)
-        .to(Some(namespace("export(other)\n")));
-    let namespace_edit = resolve(&db);
-
-    front.set_export_names(&mut db, Some(vec![String::from("unrelated")]));
-    resolve(&db);
-    front.set_export_names(&mut db, Some(vec![String::from("other")]));
-    let export_names_edit = resolve(&db);
-
-    assert_eq!(
-        (cold, namespace_edit, export_names_edit),
-        ((1, 1), (0, 1), (0, 1))
-    );
-}
-
-/// The cached [`File::resolve()`] follows each edit that changes whether
-/// `front`, which defines `filter`, exports it, on one database: backdating
-/// keeps the answer only while the conditional export check's answer holds.
-#[test]
-fn test_export_edits_that_change_a_conditional_export_update_end_of_file_resolution() {
-    let mut db = TestDb::new();
-    let packages = install_library(&mut db, &[
-        ("front", "", Some("filter <- function(x) x\n"), ""),
-        STATS,
-    ]);
-    let front = packages[0];
-    let files = workspace_scripts(&mut db, &[("main.R", "library(front)\nfilter\n")]);
-    let main = files[0];
-    let resolve = |db: &TestDb| -> Vec<String> {
-        main.resolve(db, Name::new(db, "filter"))
-            .iter()
-            .map(|definition| {
-                definition
-                    .file(db)
-                    .path(db)
-                    .file_name()
-                    .unwrap()
-                    .to_string()
-            })
-            .collect()
-    };
-    let initial = resolve(&db);
-
-    front
-        .set_namespace_override(&mut db)
-        .to(Some(namespace("if (unix) export(filter)\n")));
-    let conditional = resolve(&db);
-
-    front.set_export_names(&mut db, Some(Vec::new()));
-    let known_without = resolve(&db);
-
-    front.set_export_names(&mut db, Some(vec![String::from("filter")]));
-    let known_with = resolve(&db);
-
-    assert_eq!(initial, ["stats.R"]);
-    assert_eq!(conditional, ["front.R", "stats.R"]);
-    assert_eq!(known_without, ["stats.R"]);
-    assert_eq!(known_with, ["front.R"]);
-}
-
-fn namespace(text: &str) -> Namespace {
-    match Namespace::parse(text) {
-        Ok(namespace) => namespace,
-        Err(err) => panic!("Invalid NAMESPACE: {err:?}"),
-    }
 }
 
 /// The own path ends at `helper.R`'s top level. The path from `main.R` reads

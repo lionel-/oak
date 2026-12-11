@@ -7,10 +7,11 @@ use crate::test_path::file_path;
 use crate::tests::file_imports::install_packages;
 use crate::tests::file_imports::shape;
 use crate::tests::test_db::TestDb;
+use crate::Db;
 use crate::DbInputs;
+use crate::Definition;
 use crate::File;
 use crate::FileRevision;
-use crate::Name;
 use crate::Notebook;
 
 pub(super) fn open_notebook(db: &mut TestDb, sources: &[&str]) -> (Notebook, Vec<File>) {
@@ -126,24 +127,6 @@ fn test_notebook_loader_fallback_excludes_cells_and_narrows_own_attaches() {
     assert!(cell
         .sourcing_alternatives_at(&db, last_offset(&db, cell, "after"))
         .is_empty());
-}
-
-#[test]
-fn test_notebook_loader_fallback_backdates_resolution_after_position_edit() {
-    let mut db = TestDb::new();
-    install_packages(&mut db, &["base", "dplyr"]);
-    let (_, cells) = open_notebook(&mut db, &["library(dplyr)\nf <- function() missing\n"]);
-    let cell = cells[0];
-    assert!(cell.resolve(&db, Name::new(&db, "missing")).is_empty());
-    let fallback_runs = db.executions("loader_fallback");
-    let resolve_runs = db.executions("resolve_(");
-
-    cell.set_source_text_override(&mut db).to(Some(
-        "\n\nlibrary(dplyr)\nf <- function() missing\n".to_string(),
-    ));
-    assert!(cell.resolve(&db, Name::new(&db, "missing")).is_empty());
-    assert_eq!(db.executions("loader_fallback"), fallback_runs + 1);
-    assert_eq!(db.executions("resolve_("), resolve_runs);
 }
 
 #[test]
@@ -284,6 +267,26 @@ fn test_notebook_successor_boundness_edit_updates_resolution() {
     assert_notebook_x_resolution(&db, cells[0], &[cells[1], cells[0]]);
 }
 
+fn assert_notebook_x_resolution(db: &TestDb, cell: File, expected: &[File]) {
+    let defs = cell.resolve_at(db, last_offset(db, cell, "x"));
+    let files: Vec<File> = defs.iter().map(|def| def.file(db)).collect();
+    assert_eq!(files, expected);
+}
+
+/// Tracked wrapper around the untracked [`File::resolve_at()`], so that its
+/// executions show whether the facts a lookup reads were backdated.
+#[salsa::tracked(returns(clone))]
+fn lazy_resolve<'db>(db: &'db dyn Db, file: File, offset: TextSize) -> Vec<Definition<'db>> {
+    file.resolve_at(db, offset)
+}
+
+fn lazy_resolve_files(db: &TestDb, cell: File) -> Vec<File> {
+    lazy_resolve(db, cell, last_offset(db, cell, "x"))
+        .iter()
+        .map(|def| def.file(db))
+        .collect()
+}
+
 #[test]
 fn test_notebook_conditional_successor_edit_backdates_resolution() {
     let mut db = TestDb::new();
@@ -291,21 +294,28 @@ fn test_notebook_conditional_successor_edit_backdates_resolution() {
         "x <- 1\nf <- function() x\n",
         "if (flag) x <- 2\n",
     ]);
-    assert_notebook_x_resolution(&db, cells[0], &[cells[1], cells[0]]);
+    assert_eq!(lazy_resolve_files(&db, cells[0]), [cells[1], cells[0]]);
 
     cells[1]
         .set_source_text_override(&mut db)
         .to(Some("\n\nif (flag) x <- 2\n".to_string()));
-    assert_notebook_x_resolution(&db, cells[0], &[cells[1], cells[0]]);
-    assert_eq!(db.executions("resolve_("), 1);
+    assert_eq!(lazy_resolve_files(&db, cells[0]), [cells[1], cells[0]]);
+    assert_eq!(db.executions_of("lazy_resolve"), 1);
 }
 
-fn assert_notebook_x_resolution(db: &TestDb, cell: File, expected: &[File]) {
-    let at_use = cell.resolve_at(db, last_offset(db, cell, "x"));
-    let at_eof = cell.resolve(db, Name::new(db, "x"));
-    assert_eq!(at_use, at_eof);
-    let files: Vec<File> = at_use.iter().map(|def| def.file(db)).collect();
-    assert_eq!(files, expected);
+#[test]
+fn test_notebook_successor_edit_backdates_resolution() {
+    // A position-only edit preserves `Definition` identity, so the lookup
+    // should stay cached even though the successor's source text changes.
+    let mut db = TestDb::new();
+    let (_, cells) = open_notebook(&mut db, &["f <- function() x\n", "x <- 1\n"]);
+    assert_eq!(lazy_resolve_files(&db, cells[0]), [cells[1]]);
+
+    cells[1]
+        .set_source_text_override(&mut db)
+        .to(Some("\n\nx <- 1\n".to_string()));
+    assert_eq!(lazy_resolve_files(&db, cells[0]), [cells[1]]);
+    assert_eq!(db.executions_of("lazy_resolve"), 1);
 }
 
 #[test]
@@ -401,45 +411,6 @@ fn test_notebook_reorder_updates_deferred_shadowing() {
     let defs = cells[0].resolve_at(&db, last_offset(&db, cells[0], "x"));
     assert_eq!(defs.len(), 1);
     assert_eq!(defs[0].file(&db), cells[0]);
-}
-
-#[test]
-fn test_notebook_reorder_updates_tracked_resolve() {
-    let mut db = TestDb::new();
-    let (notebook, cells) = open_notebook(&mut db, &["x <- 0\n", "x <- 1\n"]);
-
-    let defs = cells[0].resolve(&db, Name::new(&db, "x"));
-    assert_eq!(defs.len(), 1);
-    assert_eq!(defs[0].file(&db), cells[1]);
-
-    // The sibling list is unchanged. The cell's changed position in the
-    // environment sequence must invalidate `resolve()` so its own binding wins.
-    notebook.set_cells(&mut db).to(vec![cells[1], cells[0]]);
-    let defs = cells[0].resolve(&db, Name::new(&db, "x"));
-    assert_eq!(defs.len(), 1);
-    assert_eq!(defs[0].file(&db), cells[0]);
-}
-
-#[test]
-fn test_notebook_successor_edit_backdates_tracked_resolve() {
-    // A position-only edit preserves `Definition` identity, so `resolve()`
-    // should stay cached even though the successor's source text changes.
-    let mut db = TestDb::new();
-    let (_, cells) = open_notebook(&mut db, &["f <- function() x\n", "x <- 1\n"]);
-
-    let defs = cells[0].resolve(&db, Name::new(&db, "x"));
-    assert_eq!(defs.len(), 1);
-    assert_eq!(defs[0].file(&db), cells[1]);
-
-    cells[1]
-        .set_source_text_override(&mut db)
-        .to(Some("\n\nx <- 1\n".to_string()));
-
-    let defs = cells[0].resolve(&db, Name::new(&db, "x"));
-    assert_eq!(defs.len(), 1);
-    assert_eq!(defs[0].file(&db), cells[1]);
-    // Match `resolve_(` to exclude executions of `resolve_export()`.
-    assert_eq!(db.executions("resolve_("), 1);
 }
 
 #[test]

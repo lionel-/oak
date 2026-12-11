@@ -1,7 +1,7 @@
 //! A lazy read in a sourced script, `defs.R`, whose callers write the same
 //! names at their top level. Each test pins what every reader answers for
 //! the read of `x` in a function body of `defs.R`: goto, the supplier
-//! report's paths, the type, and the end-of-file reader [`File::resolve()`].
+//! report's paths and the type.
 //! Help reads `f`, a function, in another function body, since help on a
 //! non-function never has formals.
 //!
@@ -15,7 +15,6 @@ use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_db::Definition;
 use oak_db::File;
-use oak_db::Name;
 use oak_db::OakDatabase;
 use oak_db::SupplierEvidence;
 use oak_ide::callee_help;
@@ -47,7 +46,6 @@ fn test_caller_rebinding_after_the_call() {
             ]),
             help: (None, String::from("UserCode")),
             ty: Some(String::from("1L | \"after\"")),
-            end_of_file: strings(&["defs.R:1", "main.R:2"]),
         }
     );
 }
@@ -65,7 +63,6 @@ fn test_caller_conditional_rebinding_after_the_call() {
         ]),
         help: (None, String::from("UserCode")),
         ty: Some(String::from("1L | \"after\"")),
-        end_of_file: strings(&["defs.R:1", "main.R:3"]),
     });
 }
 
@@ -118,7 +115,6 @@ fn test_two_top_level_callers_one_rebinding() {
             ]),
             help: (None, String::from("UserCode")),
             ty: Some(String::from("1L | \"after\"")),
-            end_of_file: strings(&["defs.R:1", "main.R:2"]),
         }
     );
 }
@@ -140,7 +136,6 @@ fn test_own_binding_on_some_paths_reaches_the_caller() {
             ]),
             help: (None, String::from("UserCode")),
             ty: Some(String::from("1L | \"after\"")),
-            end_of_file: strings(&["defs.R:2", "main.R:2"]),
         }
     );
 }
@@ -200,7 +195,6 @@ fn test_branch_around_the_call_writing_the_name() {
         ]),
         help: (None, String::from("UserCode")),
         ty: Some(String::from("1L | \"other\"")),
-        end_of_file: strings(&["defs.R:1", "main.R:2"]),
     });
 }
 
@@ -235,7 +229,6 @@ fn test_conditional_caller_with_a_conditional_rebinding() {
         ]),
         help: (Some(strings(&["own"])), String::from("UserCode")),
         ty: Some(String::from("1L | \"after\"")),
-        end_of_file: strings(&["defs.R:1", "main.R:3"]),
     });
 }
 
@@ -264,18 +257,14 @@ fn test_rebinding_two_levels_up() {
 }
 
 /// A top-level read runs while the caller's `source()` call runs, before
-/// the caller's later writes. [`File::resolve()`] reads the end of
-/// `defs.R`, after which the caller's later write runs.
+/// the caller's later writes.
 #[test]
 fn test_eager_read_at_the_top_level_of_the_sourced_file() {
     let defs = "x <- 1L\nf <- function(own) NULL\nx\nf\n";
     let main = format!("source(\"defs.R\")\n{AFTER}");
     assert_eq!(
         readers(&[("defs.R", defs), ("main.R", &main)], 0),
-        Readers {
-            end_of_file: strings(&["defs.R:1", "main.R:2"]),
-            ..own_definition()
-        }
+        Readers { ..own_definition() }
     );
 }
 
@@ -302,7 +291,6 @@ fn test_shiny_sourcing_path_after_a_loader_sibling_hit() {
             paths: strings(&["own: b.R:1 (definite)", "from main.R: main.R:2 (definite)"]),
             help: (None, String::from("UserCode")),
             ty: Some(String::from("\"sibling\" | \"after\"")),
-            end_of_file: strings(&["b.R:1", "main.R:2"]),
         }
     );
 }
@@ -338,7 +326,6 @@ fn test_conditional_own_and_caller_bindings_reach_the_grandparent() {
             ]),
             help: (None, String::from("UserCode")),
             ty: Some(String::from("1L | \"caller\" | \"top\"")),
-            end_of_file: strings(&["defs.R:2", "main.R:3", "top.R:2"]),
         }
     );
 }
@@ -366,7 +353,6 @@ fn test_definite_own_binding_with_a_conditional_caller() {
             ]),
             help: (None, String::from("UserCode")),
             ty: Some(String::from("1L | \"caller\"")),
-            end_of_file: strings(&["defs.R:1", "main.R:3"]),
         }
     );
 }
@@ -424,9 +410,7 @@ fn mutual_readers(entry: usize) -> Vec<Readers> {
 
 /// Index recovery erases both `source()` edges of the cycle (see
 /// `test_mutual_sourcing_devolves_to_standalone_scripts` in `oak_db`), so
-/// each file reads only its own top level. [`File::resolve()`] finds nothing:
-/// the cycle's `exports()` fallback is empty, yet the file's own exports bind
-/// `x` on every path, which ends the walk.
+/// each file reads only its own top level.
 fn mutual_expected() -> Vec<Readers> {
     vec![
         Readers {
@@ -434,14 +418,12 @@ fn mutual_expected() -> Vec<Readers> {
             paths: strings(&["own: a.R:2 (definite)"]),
             help: (Some(strings(&["a"])), String::from("UserCode")),
             ty: Some(String::from("1L")),
-            end_of_file: Vec::new(),
         },
         Readers {
             goto: strings(&["b.R:2"]),
             paths: strings(&["own: b.R:2 (definite)"]),
             help: (Some(strings(&["b"])), String::from("UserCode")),
             ty: Some(String::from("\"b\"")),
-            end_of_file: Vec::new(),
         },
     ]
 }
@@ -478,7 +460,7 @@ fn entered_readers(scripts: &[(&str, &str)], entry: Entry) -> Readers {
     readers_entered_by(&db, files[0], entry)
 }
 
-const ENTRIES: [Entry; 4] = [Entry::Goto, Entry::Type, Entry::EndOfFile, Entry::CallerRhs];
+const ENTRIES: [Entry; 3] = [Entry::Goto, Entry::Type, Entry::CallerRhs];
 
 /// The type is the cycle's fixed point: `x` is `1L` or `main.R`'s `y`, which
 /// is `2L` or `x`. Every reader gives the same answers whichever meets the
@@ -495,7 +477,6 @@ fn test_caller_binding_whose_right_hand_side_reads_back_into_the_sourced_file() 
             ]),
             help: (Some(Vec::new()), String::from("UserCode")),
             ty: Some(String::from("1L | 2L")),
-            end_of_file: strings(&["defs.R:1", "main.R:2"]),
         });
     }
 }
@@ -513,7 +494,6 @@ fn test_mutual_sourcing_with_a_right_hand_side_that_reads_back() {
             paths: strings(&["own: defs.R:2 (definite)"]),
             help: (Some(Vec::new()), String::from("UserCode")),
             ty: Some(String::from("1L")),
-            end_of_file: Vec::new(),
         });
     }
 }
@@ -541,7 +521,6 @@ fn test_forwarding_caller_rebinding_after_the_call() {
             ]),
             help: (None, String::from("UserCode")),
             ty: Some(String::from("1L | \"after\"")),
-            end_of_file: strings(&["defs.R:1", "main.R:2"]),
         }
     );
 }
@@ -559,8 +538,6 @@ struct Readers {
     help: (Option<Vec<String>>, String),
     /// The type at the last read of `x`.
     ty: Option<String>,
-    /// [`File::resolve()`] for `x` at the end of the file.
-    end_of_file: Vec<String>,
 }
 
 /// The answer when every reader stops at `defs.R`'s own definitions.
@@ -570,7 +547,6 @@ fn own_definition() -> Readers {
         paths: strings(&["own: defs.R:1 (definite)"]),
         help: (Some(strings(&["own"])), String::from("UserCode")),
         ty: Some(String::from("1L")),
-        end_of_file: strings(&["defs.R:1"]),
     }
 }
 
@@ -598,7 +574,6 @@ fn readers_in(db: &mut OakDatabase, scripts: &[(&str, &str)], reader: usize) -> 
 enum Entry {
     Goto,
     Type,
-    EndOfFile,
     /// The type of the last read of `y` in the second script, `main.R`'s
     /// right-hand side, so that inference starts in the caller
     /// ([`entered_readers()`] only).
@@ -616,9 +591,6 @@ fn readers_entered_by(db: &OakDatabase, file: File, entry: Entry) -> Readers {
         Entry::Goto | Entry::CallerRhs => {},
         Entry::Type => {
             type_at(db, file);
-        },
-        Entry::EndOfFile => {
-            end_of_file(db, file);
         },
     }
     let x = last_offset(db, file, "x\n");
@@ -673,7 +645,6 @@ fn readers_entered_by(db: &OakDatabase, file: File, entry: Entry) -> Readers {
         paths,
         help: (formals, owner),
         ty: type_at(db, file),
-        end_of_file: end_of_file(db, file),
     }
 }
 
@@ -682,14 +653,6 @@ fn type_at(db: &OakDatabase, file: File) -> Option<String> {
     SemanticModel::new(db, file)
         .type_at(last_offset(db, file, "x\n"))
         .map(|ty| ty.display(db).to_string())
-}
-
-/// [`File::resolve()`] for `x`.
-fn end_of_file(db: &OakDatabase, file: File) -> Vec<String> {
-    file.resolve(db, Name::new(db, "x"))
-        .iter()
-        .map(|definition| definition_location(db, *definition))
-        .collect()
 }
 
 fn last_offset(db: &OakDatabase, file: File, needle: &str) -> TextSize {

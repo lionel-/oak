@@ -430,7 +430,6 @@ fn test_conditional_successor_source_keeps_own_package_binding() {
     let defs = own.resolve_at(&db, offset);
     let files: Vec<File> = defs.iter().map(|def| def.file(&db)).collect();
     assert_eq!(files, vec![target, own]);
-    assert_eq!(own.resolve(&db, Name::new(&db, "x")), defs);
 }
 
 #[test]
