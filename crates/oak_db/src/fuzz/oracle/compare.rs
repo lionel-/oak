@@ -22,6 +22,7 @@ use salsa::EventKind;
 use salsa::Revision;
 
 use crate::fuzz::oracle::cycles::model_cyclic;
+use crate::fuzz::oracle::cycles::resolves_on_library_cycle;
 use crate::fuzz::oracle::observe::observe;
 use crate::fuzz::oracle::observe::Observation;
 use crate::fuzz::run::Answer;
@@ -63,6 +64,10 @@ pub(crate) struct Counts {
     /// Cold entries where either side recovered, compared on answers and
     /// recovery-log entries. Not counted in any `Variant::compared`.
     pub(crate) compared_cold_entry_recovery: usize,
+    /// `PackageResolve` answers held to no definitions, on top of their
+    /// comparison or skip, because the query lands on a library re-export
+    /// cycle.
+    pub(crate) checked_library_cycle: usize,
     pub(crate) skipped_historical: usize,
     pub(crate) skipped_reference: usize,
 }
@@ -108,6 +113,7 @@ impl Counts {
             resumed_after_break: _,
             resumed_model_cyclic: _,
             compared_cold_entry_recovery: _,
+            checked_library_cycle: _,
             skipped_historical: _,
             skipped_reference: _,
         } = self;
@@ -139,6 +145,7 @@ impl Counts {
         self.resumed_after_break += other.resumed_after_break;
         self.resumed_model_cyclic += other.resumed_model_cyclic;
         self.compared_cold_entry_recovery += other.compared_cold_entry_recovery;
+        self.checked_library_cycle += other.checked_library_cycle;
         self.skipped_historical += other.skipped_historical;
         self.skipped_reference += other.skipped_reference;
     }
@@ -211,12 +218,19 @@ pub(crate) enum Standard {
         historical_fired: Vec<String>,
         reference_fired: Vec<String>,
     },
+    /// No definitions, with or without recovery, since the query lands on a
+    /// re-export cycle among libraries (see
+    /// `cycles::resolves_on_library_cycle()`). `reference` holds that answer.
+    LibraryCycle,
 }
 
 impl Mismatch {
     pub(crate) fn render(&self) -> String {
         let fired = match &self.standard {
             Standard::Fresh => String::new(),
+            Standard::LibraryCycle => {
+                "\n  the reference is the answer a library re-export cycle implies".to_string()
+            },
             Standard::ColdEntryRecovery {
                 historical_fired,
                 reference_fired,
@@ -604,6 +618,22 @@ impl<R: Reference> Observe for Compare<'_, R> {
         self.observations.push(historical.clone());
 
         self.account_historical();
+        if let Query::PackageResolve(package, name, _) = query {
+            if resolves_on_library_cycle(&self.spec, *package, name) {
+                self.counts.checked_library_cycle += 1;
+                let expected = Observation::Definitions(Vec::new());
+                if historical != expected {
+                    self.finding = Some(Mismatch {
+                        checkpoint: self.checkpoint,
+                        query: query.clone(),
+                        historical,
+                        reference: expected,
+                        standard: Standard::LibraryCycle,
+                    });
+                    return Observed::stop(None);
+                }
+            }
+        }
         if self.checkpoint == Checkpoint::ColdEntry {
             return self.compare_cold_entry(spec, query, historical);
         }

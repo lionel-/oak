@@ -1,11 +1,15 @@
 //! Cycles in a workspace spec's model, judged from the spec alone.
 //!
-//! The model over-approximates some cycles and misses others: loader order
-//! adds edges that a query's closure may not traverse, and directory and
-//! nested sources are left out (see [`SourceGraph`]). Callers use it to
-//! classify comparisons, not to predict recovery.
+//! [`model_cyclic()`] over-approximates some cycles and misses others: loader
+//! order adds edges that a query's closure may not traverse, and directory and
+//! nested sources are left out (see [`SourceGraph`]). It classifies
+//! comparisons and predicts no recovery. [`resolves_on_library_cycle()`]
+//! covers one narrow shape whose answer is known exactly.
 
 use crate::fuzz::source_graph::SourceGraph;
+use crate::fuzz::spec::PackageId;
+use crate::fuzz::spec::PackageKind;
+use crate::fuzz::spec::PackageSpec;
 use crate::fuzz::spec::WorkspaceSpec;
 
 /// Whether the spec models a cycle: a `source()` or loader-order cycle among
@@ -13,6 +17,70 @@ use crate::fuzz::spec::WorkspaceSpec;
 /// a `Depends:` cycle.
 pub(super) fn model_cyclic(spec: &WorkspaceSpec) -> bool {
     SourceGraph::of_spec(spec).is_cyclic() || reexport_cyclic(spec) || depends_cyclic(spec)
+}
+
+/// Whether resolving `name` in `package` lands on a re-export cycle among
+/// library packages, so `Package::resolve()` must answer no definitions,
+/// recovery or not. That holds when every package reachable from `package`
+/// through re-exports of `name` is a modeled `Library`, which owns no files
+/// and so binds nothing, and those re-exports form a cycle. The generator's
+/// `PackageLayer::Cycle` builds this shape, and mutation can keep or break it.
+///
+/// A re-export source that names no package, a workspace package, or a name
+/// that several packages share makes the answer depend on more than the
+/// cycle, so it disqualifies the query.
+pub(super) fn resolves_on_library_cycle(
+    spec: &WorkspaceSpec,
+    package: PackageId,
+    name: &str,
+) -> bool {
+    let library = |package: &str| -> bool {
+        let mut matches = spec
+            .packages
+            .iter()
+            .filter(|candidate| candidate.name == package);
+        let is_library =
+            matches!(matches.next(), Some(found) if found.kind == PackageKind::Library);
+        is_library &&
+            matches.next().is_none() &&
+            !spec.installed.iter().any(|installed| installed == package)
+    };
+
+    let Some(start) = spec.packages.get(package.0) else {
+        return false;
+    };
+    if !library(&start.name) {
+        return false;
+    }
+
+    let mut edges: Vec<(&str, &str)> = Vec::new();
+    let mut seen: Vec<&str> = vec![start.name.as_str()];
+    let mut stack: Vec<&PackageSpec> = vec![start];
+    while let Some(current) = stack.pop() {
+        for reexport in current
+            .reexports
+            .iter()
+            .filter(|reexport| reexport.name == name)
+        {
+            if !library(&reexport.from) {
+                return false;
+            }
+            edges.push((current.name.as_str(), reexport.from.as_str()));
+            if seen.contains(&reexport.from.as_str()) {
+                continue;
+            }
+            seen.push(reexport.from.as_str());
+            let Some(source) = spec
+                .packages
+                .iter()
+                .find(|candidate| candidate.name == reexport.from)
+            else {
+                return false;
+            };
+            stack.push(source);
+        }
+    }
+    cyclic(&edges)
 }
 
 /// Re-exports of different names never continue each other's chain, so each
@@ -76,6 +144,76 @@ fn cyclic(edges: &[(&str, &str)]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fuzz::spec::Reexport;
+
+    fn package(name: &str, kind: PackageKind, reexports: &[(&str, &str)]) -> PackageSpec {
+        PackageSpec {
+            name: name.to_string(),
+            kind,
+            exports: vec!["exp_0".to_string()],
+            reexports: reexports
+                .iter()
+                .map(|(name, from)| Reexport {
+                    name: name.to_string(),
+                    from: from.to_string(),
+                })
+                .collect(),
+            collate: None,
+            export_patterns: Vec::new(),
+        }
+    }
+
+    fn packages(packages: Vec<PackageSpec>) -> WorkspaceSpec {
+        WorkspaceSpec {
+            installed: vec!["base".to_string()],
+            packages,
+            files: Vec::new(),
+            facts: Default::default(),
+            depends: Default::default(),
+        }
+    }
+
+    #[test]
+    fn test_a_library_reexport_cycle_qualifies_from_either_side() {
+        let spec = packages(vec![
+            package("lib0", PackageKind::Library, &[("exp_0", "lib1")]),
+            package("lib1", PackageKind::Library, &[("exp_0", "lib0")]),
+        ]);
+
+        assert!(resolves_on_library_cycle(&spec, PackageId(0), "exp_0"));
+        assert!(resolves_on_library_cycle(&spec, PackageId(1), "exp_0"));
+        assert!(!resolves_on_library_cycle(&spec, PackageId(0), "exp_1"));
+        assert!(model_cyclic(&spec));
+    }
+
+    #[test]
+    fn test_a_chain_or_a_workspace_package_disqualifies() {
+        let chain = packages(vec![
+            package("lib0", PackageKind::Library, &[("exp_0", "lib1")]),
+            package("lib1", PackageKind::Library, &[]),
+        ]);
+        assert!(!resolves_on_library_cycle(&chain, PackageId(0), "exp_0"));
+        assert!(!model_cyclic(&chain));
+
+        let through_workspace = packages(vec![
+            package("mypkg", PackageKind::Workspace, &[("exp_0", "lib0")]),
+            package("lib0", PackageKind::Library, &[("exp_0", "mypkg")]),
+        ]);
+        assert!(!resolves_on_library_cycle(
+            &through_workspace,
+            PackageId(1),
+            "exp_0"
+        ));
+
+        let dangling = packages(vec![
+            package("lib0", PackageKind::Library, &[("exp_0", "lib1")]),
+            package("lib1", PackageKind::Library, &[
+                ("exp_0", "lib0"),
+                ("exp_0", "gone"),
+            ]),
+        ]);
+        assert!(!resolves_on_library_cycle(&dangling, PackageId(0), "exp_0"));
+    }
 
     #[test]
     fn test_cyclic_names() {

@@ -138,6 +138,7 @@ enum StandardClass {
     /// The recovery-log entries agree, so the answers differ.
     ColdEntryAnswers,
     ColdEntryFirings,
+    LibraryCycle,
 }
 
 impl StandardClass {
@@ -149,6 +150,7 @@ impl StandardClass {
                 reference_fired,
             } if historical_fired == reference_fired => StandardClass::ColdEntryAnswers,
             Standard::ColdEntryRecovery { .. } => StandardClass::ColdEntryFirings,
+            Standard::LibraryCycle => StandardClass::LibraryCycle,
         }
     }
 }

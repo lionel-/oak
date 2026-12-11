@@ -163,7 +163,7 @@ pub(crate) fn render_counts(counts: &Counts) -> String {
         .map(|(name, variant)| format!("{name} {}/{}", variant.compared, variant.reached))
         .collect();
     format!(
-        "reached {} ({}), compared {} (after edit {}, resumed {}: {} after a cycle break, {} with a cycle left), cold entry under recovery {}, skipped {} historical + {} reference",
+        "reached {} ({}), compared {} (after edit {}, resumed {}: {} after a cycle break, {} with a cycle left), cold entry under recovery {}, library cycle resolutions {}, skipped {} historical + {} reference",
         counts.reached_total(),
         variants.join(", "),
         counts.compared_total(),
@@ -172,6 +172,7 @@ pub(crate) fn render_counts(counts: &Counts) -> String {
         counts.resumed_after_break,
         counts.resumed_model_cyclic,
         counts.compared_cold_entry_recovery,
+        counts.checked_library_cycle,
         counts.skipped_historical,
         counts.skipped_reference,
     )
@@ -511,6 +512,8 @@ mod tests {
         // `Fallbacks` exists for. A drop to zero means it skips them all.
         assert!(summary.descendants.resumed_after_break > 0);
         assert!(summary.descendants.compared_cold_entry_recovery > 0);
+        assert!(summary.seeds.checked_library_cycle > 0);
+        assert!(summary.descendants.checked_library_cycle > 0);
         assert_eq!(uncompared(&summary.descendants), Vec::<&str>::new());
         assert_eq!(
             Handlers::load().gaps(&summary.descendant_firings),
