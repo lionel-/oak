@@ -119,6 +119,7 @@ pub(crate) fn seed_corpus(seed: u64) -> Vec<Scenario> {
             shiny_shape(seed, index),
             testthat_shape(seed, index),
             &mut rng,
+            value_rng(seed, index),
         );
         let mut initial = draft.spec();
         let facts_target = draft
@@ -167,6 +168,13 @@ pub(crate) fn seed_corpus(seed: u64) -> Vec<Scenario> {
     }
 
     scenarios
+}
+
+/// Seeds the stream that draws a draft's constants and value statements, see
+/// [`Draft::values`]. Shifting the draft position into the high half keeps the
+/// seed distinct from every campaign seed below `2^32` and from other drafts'.
+fn value_rng(seed: u64, draft: usize) -> StdRng {
+    StdRng::seed_from_u64(seed ^ ((draft as u64 + 1) << 32))
 }
 
 /// Shape of the `source()` graph. `Overlapping` has two cycles through file 0,
@@ -392,6 +400,11 @@ struct Draft {
     /// Drawn from an acyclic motif, so [`Draft::toggle_edge()`] must not close
     /// a cycle. Only [`Draft::cycle_edit()`] closes one on purpose.
     acyclic: bool,
+    /// Draws every constant, value statement and value change, apart from the
+    /// stream that schedules files, edges, edits and queries. The palette's
+    /// draws vary in number with the values drawn, so sharing one stream would
+    /// let a palette change reschedule every later query.
+    values: StdRng,
 }
 
 struct FileDraft {
@@ -431,6 +444,7 @@ impl Draft {
         shape: ShinyShape,
         testthat: TestthatShape,
         rng: &mut StdRng,
+        mut values: StdRng,
     ) -> Self {
         let drawn = rng.random_range(motif.min_files()..=MAX_FILES);
         let count = match layout {
@@ -524,9 +538,13 @@ impl Draft {
             if rng.random_bool(0.4) {
                 part.deferred = Some(binding_name(rng.random_range(0..count)));
             }
-            part.value = random_value(rng);
-            if rng.random_bool(VALUE_STATEMENT_ODDS) {
-                part.revalue = Some(value_statement(rng, &binding_name(index), MAX_DEPTH));
+            part.value = random_value(&mut values);
+            if values.random_bool(VALUE_STATEMENT_ODDS) {
+                part.revalue = Some(value_statement(
+                    &mut values,
+                    &binding_name(index),
+                    MAX_DEPTH,
+                ));
             }
         }
 
@@ -581,6 +599,7 @@ impl Draft {
                 .flat_map(|part| part.attaches.clone())
                 .collect(),
             acyclic: !motif.is_cyclic(),
+            values,
         };
         for _ in 0..rng.random_range(0..=INITIAL_DEPENDS_EDITS) {
             draft.edit_depends(rng);
@@ -628,14 +647,18 @@ impl Draft {
             // Preserve unrelated entry points instead of making every query follow an edit.
             ops.push(Op::Query(random_query(rng, &shape)));
             if rng.random_bool(0.3) {
-                // Keep consecutive, unobserved replacements reachable.
-                let change = rng
+                // Keep consecutive, unobserved replacements reachable. The
+                // touched file is drawn even when the value stream picks a
+                // value change, so that choice leaves `rng` where it was.
+                let touched = FileId(rng.random_range(0..self.files.len()));
+                let change = self
+                    .values
                     .random_bool(CHANGE_VALUE_ODDS)
-                    .then(|| self.change_value(rng))
+                    .then(|| self.change_value())
                     .flatten();
                 let edit = match change {
                     Some(edit) => edit,
-                    None => self.touch(rng),
+                    None => self.touch(touched),
                 };
                 ops.push(edit);
                 ops.push(Op::Query(random_query(rng, &shape)));
@@ -706,7 +729,7 @@ impl Draft {
             })
             .collect();
         let Some(&target) = pick_option(rng, &targets) else {
-            return self.touch(rng);
+            return self.touch(FileId(rng.random_range(0..files)));
         };
 
         let existing = self.edge_position(sourcing, target);
@@ -811,7 +834,7 @@ impl Draft {
     /// Rewrites one top-level constant without changing any name, so name
     /// queries over the edited file can cut off early while value queries
     /// change. `None` when no file holds a constant.
-    fn change_value(&mut self, rng: &mut StdRng) -> Option<Op> {
+    fn change_value(&mut self) -> Option<Op> {
         let candidates: Vec<(usize, usize)> = self
             .files
             .iter()
@@ -826,21 +849,23 @@ impl Draft {
                     .map(move |(position, _)| (file, position))
             })
             .collect();
-        let &(file, position) = pick_option(rng, &candidates)?;
-        change_value(rng, &mut self.files[file].program.statements[position]);
+        let &(file, position) = pick_option(&mut self.values, &candidates)?;
+        change_value(
+            &mut self.values,
+            &mut self.files[file].program.statements[position],
+        );
         Some(self.edit(FileId(file)))
     }
 
     /// Changes a binding without changing source edges or attached packages.
-    fn touch(&mut self, rng: &mut StdRng) -> Op {
-        let file = FileId(rng.random_range(0..self.files.len()));
+    fn touch(&mut self, file: FileId) -> Op {
         let prefix = format!("touch_{}_", file.0);
         let statements = &mut self.files[file.0].program.statements;
         let next = statements
             .iter()
             .filter(|stmt| matches!(stmt, Stmt::Bind { name, .. } if name.starts_with(&prefix)))
             .count();
-        let touch = Stmt::bind(&format!("{prefix}{next}"), random_value(rng));
+        let touch = Stmt::bind(&format!("{prefix}{next}"), random_value(&mut self.values));
         match statements.iter().position(|stmt| {
             matches!(stmt, Stmt::Bind {
                 value: Expr::Function { .. },
@@ -1112,6 +1137,7 @@ mod tests {
                     shiny_shape(seed, index),
                     testthat_shape(seed, index),
                     &mut rng,
+                    value_rng(seed, index),
                 );
                 assert!(!draft.graph().is_cyclic());
                 for _ in 0..50 {
@@ -1134,6 +1160,7 @@ mod tests {
                 shiny_shape(seed, 1),
                 testthat_shape(seed, 1),
                 &mut rng,
+                value_rng(seed, 1),
             );
             assert!(draft.cycle_edit(&mut rng).is_some());
             assert!(draft.graph().is_cyclic());
