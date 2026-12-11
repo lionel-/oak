@@ -7,13 +7,12 @@ use biome_rowan::WalkEvent;
 use oak_core::syntax_ext::RIdentifierExt;
 
 use crate::effects::inert_argument_effects;
-use crate::effects::BoundArguments;
 use crate::effects::CallContext;
 use crate::effects::EffectHandler;
-use crate::effects::Formals;
 use crate::effects::QuoteHole;
 use crate::effects::ResolvedArgumentEffect;
 use crate::effects::ResolvedArgumentEffects;
+use crate::signature::MatchedArguments;
 
 /// Handler for `bquote()`. It quotes its `expr` argument like `quote()`, but a
 /// `.(X)` inside escapes back to evaluation, so `X` is a live sub-expression.
@@ -26,15 +25,18 @@ use crate::effects::ResolvedArgumentEffects;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BquoteHandler;
 
-const FORMALS: Formals = &["expr", "where", "splice"];
-
 impl EffectHandler for BquoteHandler {
     type Output = ResolvedArgumentEffects;
 
-    fn resolve(&self, call: &RCall, ctx: &mut CallContext<'_>) -> Option<ResolvedArgumentEffects> {
-        let Some(bound) = BoundArguments::new(call, FORMALS) else {
+    fn resolve(
+        &self,
+        call: &RCall,
+        bound: &MatchedArguments,
+        ctx: &mut CallContext<'_>,
+    ) -> Option<ResolvedArgumentEffects> {
+        if bound.is_rejected() {
             return Some(inert_argument_effects(call));
-        };
+        }
 
         // `..()` only splices under `splice = TRUE`. A flag that isn't a
         // static logical may be `TRUE`, so its `..()` holes count as
@@ -61,15 +63,12 @@ impl EffectHandler for BquoteHandler {
         )
     }
 
-    fn placement_formals(&self) -> Option<Formals> {
-        Some(FORMALS)
+    fn depends_on_placement(&self) -> bool {
+        true
     }
 
-    fn supplied_env_arguments(&self, call: &RCall) -> Vec<TextRange> {
-        let Some(bound) = BoundArguments::new(call, FORMALS) else {
-            return Vec::new();
-        };
-        if bound.get("where").is_none() {
+    fn supplied_env_arguments(&self, bound: &MatchedArguments) -> Vec<TextRange> {
+        if bound.is_rejected() || bound.get("where").is_none() {
             return Vec::new();
         }
         bound

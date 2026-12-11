@@ -1,9 +1,8 @@
 use aether_syntax::RCall;
 
-use crate::effects::BoundArguments;
 use crate::effects::CallContext;
-use crate::effects::Formals;
 use crate::effects::ValueHandler;
+use crate::signature::MatchedArguments;
 use crate::value::Value;
 use crate::value_eval::ValueBudget;
 
@@ -18,9 +17,15 @@ use crate::value_eval::ValueBudget;
 pub(crate) struct CHandler;
 
 impl ValueHandler for CHandler {
-    fn evaluate(&self, call: &RCall, ctx: &mut CallContext<'_>) -> Option<Value> {
-        let formals: Formals = &["...", "recursive", "use.names"];
-        let bound = BoundArguments::new(call, formals)?;
+    fn evaluate(
+        &self,
+        _call: &RCall,
+        bound: &MatchedArguments,
+        ctx: &mut CallContext<'_>,
+    ) -> Option<Value> {
+        if bound.is_rejected() {
+            return None;
+        }
 
         let mut elements = Vec::new();
         let mut budget = ValueBudget::default();

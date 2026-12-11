@@ -3,13 +3,12 @@ use aether_syntax::AnyRValue;
 use aether_syntax::RCall;
 use biome_rowan::AstSeparatedList;
 
-use crate::effects::argument_name;
 use crate::effects::resolve_quoted_symbol_or_string;
 use crate::effects::AttachTarget;
-use crate::effects::BoundArguments;
 use crate::effects::CallContext;
 use crate::effects::EffectHandler;
-use crate::effects::Formals;
+use crate::signature::argument_name;
+use crate::signature::MatchedArguments;
 
 /// Handler for `library()` and `require()`. Names the attached package from the
 /// first argument, read as quoted (the symbol or string as written, so
@@ -17,20 +16,21 @@ use crate::effects::Formals;
 /// argument to standard eval (a value to resolve, `library(pkg, character.only =
 /// TRUE)`), matching R. That flag is specific to these callees, so it lives in
 /// this handler rather than the shared attach vocabulary.
-///
-/// `formals` lists the full formals of the function served. `library()` and
-/// `require()` order them differently, so the `NULL` in `require(pkg, NULL)`
-/// binds `lib.loc` rather than `library()`'s `help`.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct LibraryHandler {
-    pub(crate) formals: Formals,
-}
+pub(crate) struct LibraryHandler;
 
 impl EffectHandler for LibraryHandler {
     type Output = AttachTarget;
 
-    fn resolve(&self, call: &RCall, ctx: &mut CallContext<'_>) -> Option<AttachTarget> {
-        let bound = BoundArguments::new(call, self.formals)?;
+    fn resolve(
+        &self,
+        call: &RCall,
+        bound: &MatchedArguments,
+        ctx: &mut CallContext<'_>,
+    ) -> Option<AttachTarget> {
+        if bound.is_rejected() {
+            return None;
+        }
 
         let abbreviated = |formal: &str| {
             call.arguments().is_ok_and(|args| {

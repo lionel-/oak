@@ -4,7 +4,8 @@ use biome_rowan::AstNode;
 use oak_core::syntax_ext::AnyRSelectorExt;
 use oak_core::syntax_ext::RIdentifierExt;
 use oak_semantic::effects;
-use oak_semantic::effects::ArgumentDomains;
+use oak_semantic::effects::CalleeDomains;
+use oak_semantic::signature::match_arguments;
 use rustc_hash::FxHashSet;
 
 use crate::file_resolve::defining_route;
@@ -36,10 +37,11 @@ impl File {
                     continue;
                 }
             }
-            let Some(domains) = self.callee_domains(db, &call) else {
+            let Some(callee) = self.callee_domains(db, &call) else {
                 continue;
             };
-            names.extend(domains.package_hints(&call));
+            let matched = match_arguments(callee.signature, &call);
+            names.extend(callee.domains.package_hints(&call, &matched));
         }
         names.sort_unstable();
         names.dedup();
@@ -52,7 +54,7 @@ impl File {
     /// tree. Fetch demand uses this lookup, which may read semantic indexes
     /// and package definitions. Neither those queries nor this lookup may
     /// check pending sources: that would call back into fetch demand.
-    pub fn callee_domains(self, db: &dyn Db, call: &RCall) -> Option<&'static ArgumentDomains> {
+    pub fn callee_domains(self, db: &dyn Db, call: &RCall) -> Option<CalleeDomains> {
         match call.function().ok()? {
             AnyRExpression::RIdentifier(identifier) => {
                 let name = identifier.name_text();

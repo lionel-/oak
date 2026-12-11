@@ -1,9 +1,7 @@
 use std::sync::LazyLock;
 
-use aether_syntax::AnyRArgumentName;
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRValue;
-use aether_syntax::RArgument;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
 use biome_rowan::AstNode;
@@ -20,6 +18,9 @@ use rustc_hash::FxHashMap;
 use crate::semantic_index::AmbiguityReason;
 use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
+use crate::signature::prefix_signature;
+use crate::signature::MatchedArguments;
+use crate::signature::Signature;
 #[cfg(feature = "testing")]
 use crate::value::Value;
 
@@ -31,6 +32,7 @@ mod domain;
 
 pub use domain::ArgumentDomain;
 pub use domain::ArgumentDomains;
+pub use domain::CalleeDomains;
 pub use domain::Domain;
 
 pub use crate::value_eval::CallContext;
@@ -107,6 +109,11 @@ pub struct AssignBinding {
 /// `requireNamespace()` has argument domains only.
 #[derive(Debug, Clone, Copy)]
 pub struct FunctionHandlers {
+    /// The formals every handler below reads arguments through. Callers
+    /// match a call to it with
+    /// [`match_arguments()`](crate::signature::match_arguments()) and hand
+    /// the result to the handlers.
+    pub signature: &'static Signature,
     /// The sole formal whose syntax is returned unchanged (not merely quoted).
     pub returns_quoted_arg: Option<&'static str>,
     pub effects: EffectsHandlers,
@@ -115,8 +122,9 @@ pub struct FunctionHandlers {
 }
 
 impl FunctionHandlers {
-    pub const fn with_effects(effects: EffectsHandlers) -> Self {
+    pub const fn with_effects(signature: &'static Signature, effects: EffectsHandlers) -> Self {
         Self {
+            signature,
             returns_quoted_arg: None,
             effects,
             value: None,
@@ -124,8 +132,12 @@ impl FunctionHandlers {
         }
     }
 
-    pub const fn with_value(value: &'static dyn ValueHandler) -> Self {
+    pub const fn with_value(
+        signature: &'static Signature,
+        value: &'static dyn ValueHandler,
+    ) -> Self {
         Self {
+            signature,
             returns_quoted_arg: None,
             effects: EffectsHandlers::EMPTY,
             value: Some(value),
@@ -133,8 +145,12 @@ impl FunctionHandlers {
         }
     }
 
-    pub const fn with_domains(domains: &'static ArgumentDomains) -> Self {
+    pub const fn with_domains(
+        signature: &'static Signature,
+        domains: &'static ArgumentDomains,
+    ) -> Self {
         Self {
+            signature,
             returns_quoted_arg: None,
             effects: EffectsHandlers::EMPTY,
             value: None,
@@ -327,8 +343,12 @@ pub fn lookup(package: &str, function: &str) -> Option<&'static FunctionHandlers
 
 /// Look up the argument domains of a `(package, function)` pair, including
 /// entries that [`lookup()`] excludes.
-pub fn lookup_domains(package: &str, function: &str) -> Option<&'static ArgumentDomains> {
-    lookup_entry(package, function)?.domains
+pub fn lookup_domains(package: &str, function: &str) -> Option<CalleeDomains> {
+    let handlers = lookup_entry(package, function)?;
+    Some(CalleeDomains {
+        signature: handlers.signature,
+        domains: handlers.domains?,
+    })
 }
 
 /// Whether any package declares argument domains for `function`.
@@ -380,16 +400,16 @@ pub fn annotates(name: &str) -> bool {
 /// leaves `source()`'s `local` at its default, so the scripts run in the
 /// global environment.
 pub fn source_dir_idiom(name: &str) -> Option<&'static FunctionHandlers> {
-    static SOURCE_DIR: FunctionHandlers = FunctionHandlers::with_effects(EffectsHandlers {
-        source: Some(&SourceAnnotation {
-            formals: &["path", "trace"],
-            path: "path",
-            target: SourceTarget::Dir(DirWalk::Shallow),
-            default_path: None,
-            env: EnvSelector::Fixed(SelectedEnv::Global),
-        }),
-        ..EffectsHandlers::EMPTY
-    });
+    static SOURCE_DIR: FunctionHandlers =
+        FunctionHandlers::with_effects(prefix_signature!("path", "trace"), EffectsHandlers {
+            source: Some(&SourceAnnotation {
+                path: "path",
+                target: SourceTarget::Dir(DirWalk::Shallow),
+                default_path: None,
+                env: EnvSelector::Fixed(SelectedEnv::Global),
+            }),
+            ..EffectsHandlers::EMPTY
+        });
 
     (name == "sourceDir").then_some(&SOURCE_DIR)
 }
@@ -404,23 +424,31 @@ pub trait EffectHandler: std::fmt::Debug + Sync {
     type Output;
 
     /// Resolve this effect for `call`, or `None` when the call isn't in a shape
-    /// this handler recognizes.
+    /// this handler recognizes. `arguments` matches the call's arguments to
+    /// the callee's [`FunctionHandlers::signature`].
     ///
     /// `ctx` provides semantic resolution, e.g. resolve an argument to a
     /// statically known string or boolean.
-    fn resolve(&self, call: &RCall, ctx: &mut CallContext<'_>) -> Option<Self::Output>;
+    fn resolve(
+        &self,
+        call: &RCall,
+        arguments: &MatchedArguments,
+        ctx: &mut CallContext<'_>,
+    ) -> Option<Self::Output>;
 
-    /// The formals used to place evaluated bodies, source paths or assigned
-    /// names. Return `None` if the effect does not depend on argument placement.
+    /// Whether the effect places evaluated bodies, source paths or assigned
+    /// names through the matched arguments.
     ///
-    /// The scan matches exact names and written positions. R also matches
-    /// partial names and inserts a native pipe's left-hand side as the first
-    /// argument. When placement may differ, the builder disables value reads
-    /// and writes in arguments and drops source and assign effects. This
-    /// prevents a partial name such as `with(d, ex = body)` from making
-    /// `body` read the caller's tracked values instead of the data mask.
-    fn placement_formals(&self) -> Option<Formals> {
-        None
+    /// The matcher can't place every argument: an incomplete signature
+    /// leaves names that match no listed formal exactly unplaced
+    /// ([`MatchedArguments::has_unplaced_name()`]), and R inserts a native
+    /// pipe's left-hand side as the first argument. When placement may
+    /// differ, the builder disables value reads and writes in arguments and
+    /// drops source and assign effects. This prevents a partial name such as
+    /// `with(d, ex = body)` from making `body` read the caller's tracked
+    /// values instead of the data mask.
+    fn depends_on_placement(&self) -> bool {
+        false
     }
 
     /// A declaration whose argument treatment is independent of the scan's
@@ -430,10 +458,11 @@ pub trait EffectHandler: std::fmt::Debug + Sync {
         None
     }
 
-    /// The ranges of argument values that `call` evaluates in an environment
-    /// it supplies rather than the caller's frame, such as `expr` in
-    /// `bquote(.(x), where = e)`. Reads inside them can't see tracked values.
-    fn supplied_env_arguments(&self, _call: &RCall) -> Vec<TextRange> {
+    /// The ranges of argument values that the call evaluates in an
+    /// environment it supplies rather than the caller's frame, such as
+    /// `expr` in `bquote(.(x), where = e)`. Reads inside them can't see
+    /// tracked values.
+    fn supplied_env_arguments(&self, _arguments: &MatchedArguments) -> Vec<TextRange> {
         Vec::new()
     }
 }
@@ -442,7 +471,8 @@ pub trait EffectHandler: std::fmt::Debug + Sync {
 /// effect can also be a binding operator (`x %<>% f`). [`AssignHandler`] takes
 /// this to disambiguate rather than a bare call.
 pub enum EffectSite<'a> {
-    Call(&'a RCall),
+    /// A call, with its arguments matched to the callee's signature.
+    Call(&'a RCall, &'a MatchedArguments<'a>),
     Operator(&'a RBinaryExpression),
 }
 
@@ -456,19 +486,20 @@ pub enum EffectSite<'a> {
 pub trait AssignHandler: std::fmt::Debug + Sync {
     fn resolve(&self, site: EffectSite, ctx: &mut CallContext<'_>) -> Option<Vec<AssignBinding>>;
 
-    /// See [`EffectHandler::placement_formals()`]. Applies to call sites only.
-    fn placement_formals(&self) -> Option<Formals> {
-        None
+    /// See [`EffectHandler::depends_on_placement()`]. Applies to call sites
+    /// only.
+    fn depends_on_placement(&self) -> bool {
+        false
     }
 
     /// See [`EffectHandler::supplied_env_arguments()`].
-    fn supplied_env_arguments(&self, _call: &RCall) -> Vec<TextRange> {
+    fn supplied_env_arguments(&self, _arguments: &MatchedArguments) -> Vec<TextRange> {
         Vec::new()
     }
 
     /// Literal target of a call whose argument placement is known, without
     /// evaluating names in the caller. `None` means the target is unknown.
-    fn literal_target(&self, _call: &RCall) -> Option<String> {
+    fn literal_target(&self, _arguments: &MatchedArguments) -> Option<String> {
         None
     }
 
@@ -476,7 +507,7 @@ pub trait AssignHandler: std::fmt::Debug + Sync {
     /// current one, as `assign("p", v, inherits = TRUE)` does when an
     /// enclosing frame binds `p`. Read from the call's syntax alone, without
     /// static evaluation, so it can be asked before any scan.
-    fn enclosing_write(&self, _call: &RCall) -> EnclosingWrite {
+    fn enclosing_write(&self, _call: &RCall, _arguments: &MatchedArguments) -> EnclosingWrite {
         EnclosingWrite::None
     }
 }
@@ -542,201 +573,10 @@ pub enum TargetAccess {
     ReadWrite,
 }
 
-/// Include formals in signature order through every argument the handler reads,
-/// including earlier slots so unnamed arguments bind correctly. A `"..."` slot
-/// ends positional matching. Remaining unnamed arguments belong to `...`, and
-/// later formals match only by exact name, as in R.
-pub type Formals = &'static [&'static str];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MatchKind {
-    ExactName,
-    Positional,
-}
-
-#[derive(Clone, Copy)]
-struct FormalMatch {
-    index: usize,
-    kind: MatchKind,
-}
-
-/// A call's arguments indexed by the formals they match.
-pub struct BoundArguments {
-    formals: Formals,
-    /// One entry per call argument, in call order.
-    bound: Vec<BoundEntry>,
-}
-
-struct BoundEntry {
-    matched: Option<FormalMatch>,
-    is_named: bool,
-    value: Option<AnyRExpression>,
-}
-
-/// A matched call argument, including whether it was supplied with a name.
-#[derive(Debug, Clone, Copy)]
-pub struct BoundArgument<'a> {
-    /// The declared formal the argument matched, or `None` for an argument
-    /// that belongs to `...` or matched nothing.
-    pub formal: Option<&'a str>,
-    /// Whether the argument has a name clause (`a = ` in `c(a = 1)`), whatever
-    /// the name's spelling (`` `a` ``, `"a"`, `...`, `NULL`). Unlike `formal`,
-    /// this distinguishes named from unnamed `...` elements.
-    pub is_named: bool,
-    /// The argument's value, or `None` for an empty argument (`f(x = )`).
-    pub value: Option<&'a AnyRExpression>,
-}
-
-impl BoundArguments {
-    /// Returns `None` if multiple named arguments match the same declared formal
-    /// or the call has no argument list. R rejects duplicate matches.
-    pub fn new(call: &RCall, formals: Formals) -> Option<Self> {
-        let matched = match_arguments(call, formals)?;
-        let items = call.arguments().ok()?.items();
-        let bound = matched
-            .into_iter()
-            .zip(items.iter())
-            .map(|(matched, item)| {
-                let arg = item.ok();
-                BoundEntry {
-                    matched,
-                    is_named: arg.as_ref().is_some_and(|arg| arg.name_clause().is_some()),
-                    value: arg.and_then(|arg| arg.value()),
-                }
-            })
-            .collect();
-        Some(Self { formals, bound })
-    }
-
-    /// The expression bound to `formal`. Returns `None` when the call uses the
-    /// default or the handler did not declare the formal.
-    pub fn get(&self, formal: &str) -> Option<&AnyRExpression> {
-        self.get_with_kind(formal).map(|(value, _)| value)
-    }
-
-    /// The expression and how it matched, if an expression was supplied.
-    fn get_with_kind(&self, formal: &str) -> Option<(&AnyRExpression, MatchKind)> {
-        let formal_idx = self.formals.iter().position(|name| *name == formal)?;
-        let entry = self.bound.iter().find(|entry| {
-            entry
-                .matched
-                .is_some_and(|matched| matched.index == formal_idx)
-        })?;
-        Some((entry.value.as_ref()?, entry.matched.as_ref()?.kind))
-    }
-
-    /// Returns each call argument in call order.
-    pub fn arguments(&self) -> impl Iterator<Item = BoundArgument<'_>> + '_ {
-        self.bound.iter().map(|entry| BoundArgument {
-            formal: entry.matched.map(|matched| self.formals[matched.index]),
-            is_named: entry.is_named,
-            value: entry.value.as_ref(),
-        })
-    }
-
-    pub fn len(&self) -> usize {
-        self.bound.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.bound.is_empty()
-    }
-}
-
-/// Exact named matches take priority over positional matches. Unnamed arguments
-/// fill remaining slots in signature order, stopping at `"..."`.
-///
-/// Each result entry is a formal match or `None` for an unmatched argument,
-/// including arguments belonging to `...`. Unmatched names may repeat.
-/// The entire result is `None` if multiple named arguments match the same
-/// declared formal or the call has no argument list.
-fn match_arguments(call: &RCall, formals: Formals) -> Option<Vec<Option<FormalMatch>>> {
-    let items = call.arguments().ok()?.items();
-
-    let arg_count = items.iter().count();
-    let mut matched: Vec<Option<FormalMatch>> = vec![None; arg_count];
-    let mut consumed = vec![false; formals.len()];
-
-    for (i, item) in items.iter().enumerate() {
-        let Ok(arg) = item else { continue };
-        let Some(formal_idx) = match_named(&arg, formals) else {
-            continue;
-        };
-        // TODO: Diagnose duplicate formal matches, which R rejects. Handlers
-        // have no diagnostic channel, and `Formals` may omit unread formals,
-        // so a general lint needs the resolved callee's full signature.
-        if consumed[formal_idx] {
-            return None;
-        }
-        consumed[formal_idx] = true;
-        matched[i] = Some(FormalMatch {
-            index: formal_idx,
-            kind: MatchKind::ExactName,
-        });
-    }
-
-    // Unnamed arguments cannot have a named match, so `matched[i]` needs no check.
-    let positional = formals
-        .iter()
-        .position(|formal| *formal == "...")
-        .unwrap_or(formals.len());
-    let mut next_slot = 0usize;
-    for (i, item) in items.iter().enumerate() {
-        let Ok(arg) = item else { continue };
-        if arg.name_clause().is_some() {
-            continue;
-        }
-        while next_slot < positional && consumed[next_slot] {
-            next_slot += 1;
-        }
-        let Some(formal_idx) = (next_slot < positional).then_some(next_slot) else {
-            continue;
-        };
-        consumed[formal_idx] = true;
-        matched[i] = Some(FormalMatch {
-            index: formal_idx,
-            kind: MatchKind::Positional,
-        });
-        next_slot += 1;
-    }
-
-    Some(matched)
-}
-
-/// Only exact names match. Partial argument matching is not supported.
-///
-/// TODO: Decide whether to support partial matching or rely on linting it.
-fn match_named(arg: &RArgument, formals: Formals) -> Option<usize> {
-    let name = argument_name(arg)?;
-    formals
-        .iter()
-        .position(|formal| *formal != "..." && *formal == name.as_str())
-}
-
-fn argument_name(arg: &RArgument) -> Option<String> {
-    match arg.name_clause()?.name().ok()? {
-        AnyRArgumentName::RIdentifier(ident) => Some(ident.name_text()),
-        AnyRArgumentName::RStringValue(s) => Some(s.inner_string_text().ok()?.to_string()),
-        _ => None,
-    }
-}
-
-/// Whether some named argument of `call` matches none of `formals` exactly.
-/// R may still match it partially (`with(d, ex = body)` supplies `expr`), so
-/// the placement [`BoundArguments`] computes is incomplete. A name
-/// [`argument_name()`] can't read counts as unmatched.
-pub(crate) fn has_inexact_name(call: &RCall, formals: Formals) -> bool {
-    let Ok(args) = call.arguments() else {
-        return false;
-    };
-    args.items()
-        .iter()
-        .flatten()
-        .any(|arg| arg.name_clause().is_some() && match_named(&arg, formals).is_none())
-}
-
 /// Whether `call` forwards `...`. R places the arguments it holds by names
-/// and positions the scan can't see, so the placement [`BoundArguments`]
-/// computes is incomplete.
+/// and positions the scan can't see, so the placement
+/// [`match_arguments()`](crate::signature::match_arguments()) computes is
+/// incomplete.
 pub(crate) fn forwards_dots(call: &RCall) -> bool {
     let Ok(args) = call.arguments() else {
         return false;
@@ -776,7 +616,6 @@ pub enum QuoteHole {
 /// default [`EffectHandler`] for it by matching the declaration to a call.
 #[derive(Debug, Clone, Copy)]
 pub struct ArgumentsAnnotation {
-    pub formals: Formals,
     pub arguments: &'static [Argument],
 }
 
@@ -822,12 +661,17 @@ impl ArgumentsAnnotation {
 impl EffectHandler for ArgumentsAnnotation {
     type Output = ResolvedArgumentEffects;
 
-    fn resolve(&self, call: &RCall, _ctx: &mut CallContext<'_>) -> Option<ResolvedArgumentEffects> {
-        let Some(bound) = BoundArguments::new(call, self.formals) else {
+    fn resolve(
+        &self,
+        call: &RCall,
+        arguments: &MatchedArguments,
+        _ctx: &mut CallContext<'_>,
+    ) -> Option<ResolvedArgumentEffects> {
+        if arguments.is_rejected() {
             return Some(inert_argument_effects(call));
-        };
+        }
         Some(
-            bound
+            arguments
                 .arguments()
                 .map(|argument| self.effect(argument.formal?).map(ArgumentEffect::resolve))
                 .collect(),
@@ -841,18 +685,17 @@ impl EffectHandler for ArgumentsAnnotation {
     /// Only eager bodies run before the call returns, in a frame the scan
     /// tracks. A lazy body (`on.exit()`, `reactive()`) inherits no values
     /// either way.
-    fn placement_formals(&self) -> Option<Formals> {
-        let has_eager_body = self.arguments.iter().any(|argument| {
+    fn depends_on_placement(&self) -> bool {
+        self.arguments.iter().any(|argument| {
             matches!(argument.effect, ArgumentEffect::EvalQ {
                 timing: EvalTiming::Eager,
                 ..
             })
-        });
-        has_eager_body.then_some(self.formals)
+        })
     }
 }
 
-/// Effects for a call whose arguments [`BoundArguments::new()`] can't match.
+/// Effects for a call that R rejects ([`MatchedArguments::is_rejected()`]).
 /// R rejects such a call before evaluating any argument, so every argument
 /// stays inert. Treating them as plain arguments instead would scan bindings
 /// that never happen, such as the `c <- identity` in
@@ -905,7 +748,6 @@ pub enum EnvSelector {
 /// Unlike `EvalQ`, this does not capture the argument's syntax.
 #[derive(Debug, Clone, Copy)]
 pub struct EvalAnnotation {
-    pub formals: Formals,
     pub expr: &'static str,
     pub env: EnvSelector,
 }
@@ -914,7 +756,7 @@ impl EnvSelector {
     /// A default applies only to an omitted argument, not an unknown value.
     pub(crate) fn resolve(
         self,
-        bound: &BoundArguments,
+        bound: &MatchedArguments,
         ctx: &mut CallContext<'_>,
     ) -> Result<SelectedEnv, String> {
         match self {
@@ -973,7 +815,6 @@ pub enum DirWalk {
 /// as the default [`EffectHandler`] for it by pulling that path out of a call.
 #[derive(Debug, Clone, Copy)]
 pub struct SourceAnnotation {
-    pub formals: Formals,
     pub path: &'static str,
     /// Whether that argument names a file or a directory.
     pub target: SourceTarget,
@@ -986,7 +827,12 @@ pub struct SourceAnnotation {
 impl EffectHandler for SourceAnnotation {
     type Output = SourceEffect;
 
-    fn resolve(&self, call: &RCall, ctx: &mut CallContext<'_>) -> Option<SourceEffect> {
+    fn resolve(
+        &self,
+        call: &RCall,
+        bound: &MatchedArguments,
+        ctx: &mut CallContext<'_>,
+    ) -> Option<SourceEffect> {
         let unresolved = |reason: &str| {
             log::trace!(
                 "Source call at {:?} unresolved: {reason}",
@@ -994,11 +840,11 @@ impl EffectHandler for SourceAnnotation {
             );
             None
         };
-        let Some(bound) = BoundArguments::new(call, self.formals) else {
+        if bound.is_rejected() {
             return unresolved("arguments do not match the source signature");
-        };
+        }
 
-        let env = match self.env.resolve(&bound, ctx) {
+        let env = match self.env.resolve(bound, ctx) {
             Ok(env) => env,
             Err(reason) => return unresolved(&reason),
         };
@@ -1036,8 +882,8 @@ impl EffectHandler for SourceAnnotation {
         Some(SourceEffect { paths, env })
     }
 
-    fn placement_formals(&self) -> Option<Formals> {
-        Some(self.formals)
+    fn depends_on_placement(&self) -> bool {
+        true
     }
 }
 
@@ -1046,18 +892,17 @@ impl EffectHandler for SourceAnnotation {
 /// pulling that name out of a call.
 #[derive(Debug, Clone, Copy)]
 pub struct AssignAnnotation {
-    pub formals: Formals,
     /// Formal holding the bound name.
     pub name: &'static str,
     /// Formal holding the bound value.
     pub value: &'static str,
     /// Formals that select where the binding lands. `delayedAssign()` takes two
     /// environments and only `assign.env` is one of these.
-    pub target_env: Formals,
+    pub target_env: &'static [&'static str],
     /// Formals that select where the value is evaluated, `eval.env` for
     /// `delayedAssign()`. When one is supplied, the value can't read tracked
     /// values.
-    pub value_env: Formals,
+    pub value_env: &'static [&'static str],
     /// Formal that makes the call bind in the nearest enclosing frame that
     /// already binds the name, `inherits` for `assign()`.
     pub inherits: Option<&'static str>,
@@ -1065,10 +910,12 @@ pub struct AssignAnnotation {
 
 impl AssignHandler for AssignAnnotation {
     fn resolve(&self, site: EffectSite, ctx: &mut CallContext<'_>) -> Option<Vec<AssignBinding>> {
-        let EffectSite::Call(call) = site else {
+        let EffectSite::Call(_, bound) = site else {
             return None;
         };
-        let bound = BoundArguments::new(call, self.formals)?;
+        if bound.is_rejected() {
+            return None;
+        }
 
         // An explicit target environment binds outside the current scope, which
         // we don't currently support.
@@ -1091,14 +938,14 @@ impl AssignHandler for AssignAnnotation {
         }])
     }
 
-    fn placement_formals(&self) -> Option<Formals> {
-        Some(self.formals)
+    fn depends_on_placement(&self) -> bool {
+        true
     }
 
-    fn supplied_env_arguments(&self, call: &RCall) -> Vec<TextRange> {
-        let Some(bound) = BoundArguments::new(call, self.formals) else {
+    fn supplied_env_arguments(&self, bound: &MatchedArguments) -> Vec<TextRange> {
+        if bound.is_rejected() {
             return Vec::new();
-        };
+        }
         if !self
             .value_env
             .iter()
@@ -1113,22 +960,25 @@ impl AssignHandler for AssignAnnotation {
             .collect()
     }
 
-    fn literal_target(&self, call: &RCall) -> Option<String> {
-        literal_string(BoundArguments::new(call, self.formals)?.get(self.name)?)
+    fn literal_target(&self, bound: &MatchedArguments) -> Option<String> {
+        if bound.is_rejected() {
+            return None;
+        }
+        literal_string(bound.get(self.name)?)
     }
 
     /// Anything but an absent or literal `FALSE` `inherits` may search
     /// enclosing frames. The name must be a literal string, decoded, since
     /// no binding is tracked yet to read a value from.
-    fn enclosing_write(&self, call: &RCall) -> EnclosingWrite {
+    fn enclosing_write(&self, call: &RCall, bound: &MatchedArguments) -> EnclosingWrite {
         let Some(inherits) = self.inherits else {
             return EnclosingWrite::None;
         };
         // R rejects the call before assigning anything.
-        let Some(bound) = BoundArguments::new(call, self.formals) else {
+        if bound.is_rejected() {
             return EnclosingWrite::None;
-        };
-        if has_inexact_name(call, self.formals) || forwards_dots(call) {
+        }
+        if bound.has_unplaced_name() || forwards_dots(call) {
             return EnclosingWrite::Unknown;
         }
         let searches = bound
@@ -1191,65 +1041,5 @@ pub fn resolve_quoted_symbol_or_string(value: &AnyRExpression) -> Option<String>
             Some(s.inner_string_text().ok()?.to_string())
         },
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use aether_parser::parse;
-    use aether_parser::RParserOptions;
-    use aether_syntax::RCall;
-    use biome_rowan::AstNode;
-
-    use super::BoundArguments;
-    use super::MatchKind;
-
-    fn call(source: &str) -> RCall {
-        let parsed = parse(source, RParserOptions::default());
-        assert!(!parsed.has_errors());
-        parsed
-            .tree()
-            .syntax()
-            .descendants()
-            .find_map(RCall::cast)
-            .unwrap()
-    }
-
-    #[test]
-    fn bound_arguments_preserve_match_kind_and_existing_views() {
-        let call = call("f(second = 2, 1, unused = 3, tail = 4, ... = 5)");
-        let bound = BoundArguments::new(&call, &["first", "second", "...", "tail"]).unwrap();
-        assert_eq!(
-            bound.get_with_kind("first").unwrap().1,
-            MatchKind::Positional
-        );
-        assert_eq!(
-            bound.get_with_kind("second").unwrap().1,
-            MatchKind::ExactName
-        );
-        assert_eq!(bound.get_with_kind("tail").unwrap().1, MatchKind::ExactName);
-        assert!(bound.get("...").is_none());
-        assert!(bound.get("missing").is_none());
-        assert_eq!(bound.len(), 5);
-        assert_eq!(
-            bound
-                .arguments()
-                .map(|argument| argument.formal)
-                .collect::<Vec<_>>(),
-            vec![Some("second"), Some("first"), None, Some("tail"), None]
-        );
-    }
-
-    #[test]
-    fn bound_arguments_keep_missing_and_duplicate_behavior() {
-        let missing = call("f(first = , 2)");
-        let bound = BoundArguments::new(&missing, &["first", "second"]).unwrap();
-        assert!(bound.get_with_kind("first").is_none());
-        assert_eq!(
-            bound.get_with_kind("second").unwrap().1,
-            MatchKind::Positional
-        );
-        let duplicate = call("f(first = 1, first = 2)");
-        assert!(BoundArguments::new(&duplicate, &["first"]).is_none());
     }
 }

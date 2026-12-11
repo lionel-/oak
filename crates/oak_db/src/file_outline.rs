@@ -126,8 +126,9 @@ struct AssignSite {
 /// that creates them, and the set of their value nodes.
 ///
 /// A call site's value is always a direct argument of that call, as matched
-/// by `BoundArguments` in the assign handler. So when `Collector::argument()`
-/// meets a value in the set, it is the value of the call being walked.
+/// by `match_arguments()` for the assign handler. So when
+/// `Collector::argument()` meets a value in the set, it is the value of the
+/// call being walked.
 fn assign_sites(
     index: &SemanticIndex,
 ) -> (

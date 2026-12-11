@@ -18,6 +18,8 @@ use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::SemanticCallKind;
 use oak_semantic::semantic_index::SemanticIndex;
+use oak_semantic::signature::MatchedArguments;
+use oak_semantic::signature::Signature;
 use oak_semantic::ImportsResolver;
 use oak_semantic::NoopImportsResolver;
 
@@ -82,6 +84,9 @@ pub(crate) fn only_assign_def(index: &SemanticIndex) -> Option<&DefinitionKind> 
     first
 }
 
+/// The signature of the test handlers below, which read no arguments.
+pub(crate) static NO_FORMALS: Signature = Signature::prefix(&[]);
+
 /// A source handler that resolves one call to a fixed collation of files,
 /// standing in for a collation-style callee. Attached to the `source` name
 /// (which passes the `annotates()` front gate) by a resolver under test.
@@ -93,7 +98,12 @@ pub(crate) static COLLATION_HANDLER: CollationHandler = CollationHandler;
 impl EffectHandler for CollationHandler {
     type Output = SourceEffect;
 
-    fn resolve(&self, _call: &RCall, _ctx: &mut CallContext<'_>) -> Option<SourceEffect> {
+    fn resolve(
+        &self,
+        _call: &RCall,
+        _arguments: &MatchedArguments,
+        _ctx: &mut CallContext<'_>,
+    ) -> Option<SourceEffect> {
         Some(SourceEffect {
             paths: vec![
                 SourcePath {
@@ -119,7 +129,7 @@ pub(crate) static MULTI_ASSIGN_HANDLER: MultiAssignHandler = MultiAssignHandler;
 
 impl AssignHandler for MultiAssignHandler {
     fn resolve(&self, site: EffectSite, _ctx: &mut CallContext<'_>) -> Option<Vec<AssignBinding>> {
-        let EffectSite::Call(call) = site else {
+        let EffectSite::Call(call, _) = site else {
             return None;
         };
         // Point every binding's handles at the first argument. This test only

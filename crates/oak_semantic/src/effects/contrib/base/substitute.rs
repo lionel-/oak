@@ -8,13 +8,12 @@ use biome_rowan::WalkEvent;
 use oak_core::syntax_ext::RIdentifierExt;
 
 use crate::effects::inert_argument_effects;
-use crate::effects::BoundArguments;
 use crate::effects::CallContext;
 use crate::effects::EffectHandler;
-use crate::effects::Formals;
 use crate::effects::QuoteHole;
 use crate::effects::ResolvedArgumentEffect;
 use crate::effects::ResolvedArgumentEffects;
+use crate::signature::MatchedArguments;
 
 /// Handler for `substitute()`. It quotes `expr` like `quote()`, but replaces
 /// each symbol bound in its environment (the current frame by default) with what
@@ -27,11 +26,15 @@ pub(crate) struct SubstituteHandler;
 impl EffectHandler for SubstituteHandler {
     type Output = ResolvedArgumentEffects;
 
-    fn resolve(&self, call: &RCall, ctx: &mut CallContext<'_>) -> Option<ResolvedArgumentEffects> {
-        let formals: Formals = &["expr", "env"];
-        let Some(bound) = BoundArguments::new(call, formals) else {
+    fn resolve(
+        &self,
+        call: &RCall,
+        bound: &MatchedArguments,
+        ctx: &mut CallContext<'_>,
+    ) -> Option<ResolvedArgumentEffects> {
+        if bound.is_rejected() {
             return Some(inert_argument_effects(call));
-        };
+        }
         let expr_pos = bound
             .arguments()
             .position(|argument| argument.formal == Some("expr"))?;

@@ -12,9 +12,11 @@ use oak_core::syntax_ext::last_token_before;
 use oak_core::syntax_ext::RCallExt;
 use oak_db::Db;
 use oak_db::File;
-use oak_semantic::effects::BoundArguments;
+use oak_semantic::effects::CalleeDomains;
 use oak_semantic::effects::Domain;
-use oak_semantic::effects::Formals;
+use oak_semantic::signature::match_arguments;
+use oak_semantic::signature::Formal;
+use oak_semantic::signature::MatchedArguments;
 
 use crate::call_site;
 use crate::enclosing_call;
@@ -58,11 +60,11 @@ pub enum ValueSyntax {
 ///   its re-export chain ([`oak_db::Package::reexport_chain()`]), unless a
 ///   definition earlier on that chain stops lookup.
 /// - [`CallSite::active_formal()`](crate::CallSite::active_formal()) matches
-///   the argument against the registry's full formal parameter list. A call
+///   the argument against the formals of the registry's signature. A call
 ///   with an argument named other than exactly one of those formals gets no
 ///   candidates. R matches such a name by partial name or to `...` before
-///   binding positional arguments, which `active_formal()` does not model, so
-///   the cursor's argument could bind another formal.
+///   binding positional arguments, and the registry's signature is marked
+///   incomplete, so the cursor's argument could bind another formal.
 /// - A call on the right of `|>` or `%>%` gets no candidates, because the pipe
 ///   inserts its left side as the first argument.
 /// - The cursor must be at an empty value, within a bare name, or inside a
@@ -88,20 +90,21 @@ pub fn argument_values(db: &dyn Db, file: File, offset: TextSize) -> Option<Argu
         return None;
     }
 
-    let domains = file.callee_domains(db, &call)?;
+    let CalleeDomains { signature, domains } = file.callee_domains(db, &call)?;
+    let formals: Vec<&str> = signature.formals().iter().map(Formal::name).collect();
     let names_are_exact = site
         .arguments
         .iter()
         .filter_map(|argument| argument.name.as_deref())
-        .all(|name| domains.formals.contains(&name));
+        .all(|name| formals.contains(&name));
     if !names_are_exact {
         return None;
     }
-    let formal = domains.formals.get(site.active_formal(domains.formals)?)?;
+    let formal = formals.get(site.active_formal(signature)?)?;
     let argument = domains.get(formal)?;
     let evaluated = argument
         .disabled_by
-        .is_some_and(|flag| !flag_is_false(&call, domains.formals, flag));
+        .is_some_and(|flag| !flag_is_false(&match_arguments(signature, &call), flag));
     if !accepts(argument.domain, syntax, evaluated) {
         return None;
     }
@@ -158,10 +161,10 @@ fn in_string(string: &RStringValue, offset: TextSize) -> bool {
 
 /// Whether `flag` is missing or the literal `FALSE`, read with the attach
 /// handler's argument binding. A duplicate match counts as set.
-fn flag_is_false(call: &RCall, formals: Formals, flag: &str) -> bool {
-    let Some(bound) = BoundArguments::new(call, formals) else {
+fn flag_is_false(bound: &MatchedArguments, flag: &str) -> bool {
+    if bound.is_rejected() {
         return false;
-    };
+    }
     match bound.get(flag) {
         Some(value) => matches!(value, AnyRExpression::RFalseExpression(_)),
         None => true,

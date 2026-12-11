@@ -18,6 +18,8 @@ use crate::effects::CalleeResolution;
 use crate::effects::FunctionHandlers;
 use crate::effects::ScopeContext;
 use crate::semantic_index::AmbiguityReason;
+use crate::signature::match_arguments;
+use crate::signature::MatchedArguments;
 use crate::value::Double;
 use crate::value::Value;
 
@@ -26,8 +28,14 @@ use crate::value::Value;
 /// Implementations must be `Sync` because the registry shares them through
 /// statics.
 pub trait ValueHandler: std::fmt::Debug + Sync {
-    /// Evaluate `call`, or `None` when its value is not statically known.
-    fn evaluate(&self, call: &RCall, ctx: &mut CallContext<'_>) -> Option<Value>;
+    /// Evaluate `call`, whose arguments `arguments` matches to the callee's
+    /// signature, or `None` when its value is not statically known.
+    fn evaluate(
+        &self,
+        call: &RCall,
+        arguments: &MatchedArguments,
+        ctx: &mut CallContext<'_>,
+    ) -> Option<Value>;
 }
 
 /// A callee that static evaluation resolved through the imports resolver
@@ -289,17 +297,6 @@ impl CallContext<'_> {
     /// as its exact value.
     pub fn resolve_static_value(&mut self, value: &AnyRExpression) -> Option<Value> {
         let value = match value {
-            AnyRExpression::AnyRValue(AnyRValue::RStringValue(s)) => {
-                Value::Character(vec![Some(string_literal_text(s)?)])
-            },
-            AnyRExpression::RTrueExpression(_) => Value::Logical(vec![Some(true)]),
-            AnyRExpression::RFalseExpression(_) => Value::Logical(vec![Some(false)]),
-            AnyRExpression::RNullExpression(_) => Value::Null,
-            AnyRExpression::RNaExpression(na) => na_literal(na)?,
-            AnyRExpression::RUnaryExpression(unary) => negated_number_literal(unary)?,
-            AnyRExpression::AnyRValue(AnyRValue::RIntegerValue(_) | AnyRValue::RDoubleValue(_)) |
-            AnyRExpression::RInfExpression(_) |
-            AnyRExpression::RNanExpression(_) => number_literal(value)?,
             AnyRExpression::RIdentifier(ident) => {
                 let value = self.read_binding(&ident.name_text())?;
                 #[cfg(feature = "testing")]
@@ -313,9 +310,12 @@ impl CallContext<'_> {
                 if resolution.is_uncertain(FunctionHandlers::has_value) {
                     return None;
                 }
-                resolution.handlers?.value?.evaluate(call, self)?
+                let handlers = resolution.handlers?;
+                let value = handlers.value?;
+                let arguments = match_arguments(handlers.signature, call);
+                value.evaluate(call, &arguments, self)?
             },
-            _ => return None,
+            _ => literal_value(value)?,
         };
         within_budget(&value).then_some(value)
     }
@@ -400,6 +400,27 @@ impl ValueBudget {
         }
         self.elements <= MAX_VALUE_ELEMENTS && self.bytes <= MAX_VALUE_BYTES
     }
+}
+
+/// The value of a literal: a string, `TRUE`, `FALSE`, `NULL`, a typed `NA`,
+/// or a decimal number, possibly negated. Reads no binding, so `-1` assumes
+/// base R's `-`.
+pub(crate) fn literal_value(value: &AnyRExpression) -> Option<Value> {
+    let value = match value {
+        AnyRExpression::AnyRValue(AnyRValue::RStringValue(s)) => {
+            Value::Character(vec![Some(string_literal_text(s)?)])
+        },
+        AnyRExpression::RTrueExpression(_) => Value::Logical(vec![Some(true)]),
+        AnyRExpression::RFalseExpression(_) => Value::Logical(vec![Some(false)]),
+        AnyRExpression::RNullExpression(_) => Value::Null,
+        AnyRExpression::RNaExpression(na) => na_literal(na)?,
+        AnyRExpression::RUnaryExpression(unary) => negated_number_literal(unary)?,
+        AnyRExpression::AnyRValue(AnyRValue::RIntegerValue(_) | AnyRValue::RDoubleValue(_)) |
+        AnyRExpression::RInfExpression(_) |
+        AnyRExpression::RNanExpression(_) => number_literal(value)?,
+        _ => return None,
+    };
+    Some(value)
 }
 
 /// Decode R string escapes. Return `None` for rejected escapes (`"\q"`)

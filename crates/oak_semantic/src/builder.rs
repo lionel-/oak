@@ -104,6 +104,7 @@ use crate::semantic_index::SymbolId;
 use crate::semantic_index::SymbolTableBuilder;
 use crate::semantic_index::Use;
 use crate::semantic_index::UseId;
+use crate::signature::match_arguments;
 use crate::use_def_map::Bindings;
 use crate::use_def_map::UseDefMapBuilder;
 use crate::value::Value;
@@ -697,7 +698,8 @@ fn insert_enclosing_write(targets: &mut NameSet, handlers: &FunctionHandlers, ca
     let Some(assign) = handlers.effects.assign else {
         return;
     };
-    match assign.enclosing_write(call) {
+    let matched = match_arguments(handlers.signature, call);
+    match assign.enclosing_write(call, &matched) {
         EnclosingWrite::None => {},
         EnclosingWrite::Name(name) => targets.insert(&name),
         EnclosingWrite::Unknown => targets.mark_incomplete(),
@@ -763,8 +765,9 @@ fn insert_call_writes(writes: &mut NameSet, call: &RCall) {
         if handlers.effects.source.is_some() || handlers.effects.eval.is_some() {
             writes.mark_incomplete();
         } else if let Some(assign) = handlers.effects.assign {
-            match (!is_misplaced(call, &handlers.effects))
-                .then(|| assign.literal_target(call))
+            let matched = match_arguments(handlers.signature, call);
+            match (!is_misplaced(call, &handlers.effects, &matched))
+                .then(|| assign.literal_target(&matched))
                 .flatten()
             {
                 Some(name) => writes.insert(&name),

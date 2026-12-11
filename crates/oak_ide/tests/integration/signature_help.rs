@@ -6,6 +6,7 @@ use oak_ide::CalleeTopic;
 use oak_ide::SignatureLabel;
 use oak_ide::SignatureParameter;
 use oak_ide::StaticSignatureHelp;
+use oak_semantic::signature::Signature;
 
 use crate::support::default_package;
 use crate::support::install_library_package;
@@ -36,6 +37,10 @@ fn names(help: &StaticSignatureHelp) -> Vec<&str> {
         .iter()
         .map(|parameter| parameter.name.as_str())
         .collect()
+}
+
+fn signature(help: &StaticSignatureHelp) -> Signature {
+    Signature::from_names(names(help))
 }
 
 fn parameter(name: &str, label: &str) -> SignatureParameter {
@@ -122,7 +127,7 @@ fn test_active_parameter() {
 
         assert_eq!(static_label(&help).text, "ark_sig(a, b, c, d)");
         assert_eq!(
-            (code.as_str(), help.call.active_formal(&names(&help))),
+            (code.as_str(), help.call.active_formal(&signature(&help))),
             (code.as_str(), expected)
         );
     }
@@ -132,7 +137,11 @@ fn test_active_parameter() {
 fn test_active_parameter_of_supplied_parameters() {
     let help = signature_help_at_cursor("g(1, y = 2, <|>)").unwrap();
     assert_eq!(help.parameters, None);
-    assert_eq!(help.call.active_formal(&["x", "y", "z"]), Some(2));
+    assert_eq!(
+        help.call
+            .active_formal(&Signature::from_names(["x", "y", "z"])),
+        Some(2)
+    );
 }
 
 #[test]
@@ -284,7 +293,7 @@ fn test_enclosing_call() {
 fn test_cursor_before_argument_name_is_in_that_argument() {
     let code = "ark_sig <- function(a, b, c, d) NULL\nark_sig(<|>b = 1)";
     let help = signature_help_at_cursor(code).unwrap();
-    assert_eq!(help.call.active_formal(&names(&help)), Some(1));
+    assert_eq!(help.call.active_formal(&signature(&help)), Some(1));
 }
 
 #[test]

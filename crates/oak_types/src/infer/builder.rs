@@ -21,7 +21,6 @@ use oak_db::Definition;
 use oak_db::File;
 use oak_db::Scope;
 use oak_semantic::effects;
-use oak_semantic::effects::BoundArguments;
 use oak_semantic::effects::CallContext;
 use oak_semantic::effects::CalleeOrigin;
 use oak_semantic::effects::CalleeResolution;
@@ -35,6 +34,8 @@ use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::ScopeKind;
 use oak_semantic::semantic_index::UseId;
+use oak_semantic::signature::match_arguments;
+use oak_semantic::signature::Signature;
 use oak_semantic::value::Value;
 use oak_semantic::value_eval::Lookups;
 use oak_semantic::value_eval::StaticValue;
@@ -433,7 +434,10 @@ impl<'db> InferenceBuilder<'db> {
 
         match KnownFunction::new(&package, &name) {
             Some(KnownFunction::C) => {
-                let combined = self.infer_c(call);
+                let combined = match handlers {
+                    Some(handlers) => self.infer_c(call, handlers.signature),
+                    None => Type::Unknown,
+                };
                 match value {
                     Some(value) => Type::literal(self.db, value),
                     None => combined,
@@ -450,9 +454,10 @@ impl<'db> InferenceBuilder<'db> {
     /// Infers the argument values of `call`, except those that `handlers`'
     /// argument effects quote. Those record only their escaping holes.
     fn infer_arguments(&mut self, call: &RCall, handlers: Option<&FunctionHandlers>) {
-        let effects = handlers
-            .and_then(|handlers| handlers.effects.arguments)
-            .and_then(|handler| self.resolve_argument_effects(call, handler));
+        let effects = handlers.and_then(|handlers| {
+            let handler = handlers.effects.arguments?;
+            self.resolve_argument_effects(call, handlers.signature, handler)
+        });
         let Some(effects) = effects else {
             for argument in call_argument_values(call) {
                 self.infer_expression(&argument);
@@ -484,6 +489,7 @@ impl<'db> InferenceBuilder<'db> {
     fn resolve_argument_effects(
         &self,
         call: &RCall,
+        signature: &Signature,
         handler: &dyn EffectHandler<Output = ResolvedArgumentEffects>,
     ) -> Option<ResolvedArgumentEffects> {
         let mut context = LazyScopeContext {
@@ -492,7 +498,8 @@ impl<'db> InferenceBuilder<'db> {
             is_global: self.scope.scope_id(self.db) == ScopeId::from(0),
             values: FxHashMap::default(),
         };
-        handler.resolve(call, &mut CallContext::new(&mut context))
+        let arguments = match_arguments(signature, call);
+        handler.resolve(call, &arguments, &mut CallContext::new(&mut context))
     }
 
     /// Infers `c()` from argument storage, length and NA facts. The result
@@ -501,24 +508,25 @@ impl<'db> InferenceBuilder<'db> {
     /// there is one, but this rule still runs to record coercion events,
     /// unless it returns `Unknown` before reaching them.
     ///
-    /// Arguments are matched as `CHandler` matches them in `oak_semantic`.
-    /// The `recursive` and `use.names` options must be `TRUE` or `FALSE`,
-    /// which change nothing for unnamed atomic elements. A named element is
-    /// unsupported because it sets names. An argument with several storage
-    /// kinds is also `Unknown`, since it would require separate result types
-    /// for the alternatives. So is a call whose storage depends on which
-    /// arguments are `NULL`, as in `c(y, 1L)` with `y` either `"a"` or
-    /// `NULL` (see [`certain_storage()`]).
+    /// Arguments are matched to `signature`, the one `CHandler` reads in
+    /// `oak_semantic`. The `recursive` and `use.names` options must be
+    /// `TRUE` or `FALSE`, which change nothing for unnamed atomic elements.
+    /// A named element is unsupported because it sets names. An argument
+    /// with several storage kinds is also `Unknown`, since it would require
+    /// separate result types for the alternatives. So is a call whose
+    /// storage depends on which arguments are `NULL`, as in `c(y, 1L)` with
+    /// `y` either `"a"` or `NULL` (see [`certain_storage()`]).
     ///
     /// For an argument with an `Unknown` union member, this rule computes on
     /// the known alternatives and adds `Unknown` to the result for the unknown
     /// alternative. For example, with `y` typed as `"a" | Unknown`,
     /// `c(y, "b")` is `character[2] | Unknown`. A bare `Unknown` argument
     /// has no known alternatives to compute on.
-    fn infer_c(&mut self, call: &RCall) -> Type<'db> {
-        let Some(bound) = BoundArguments::new(call, &["...", "recursive", "use.names"]) else {
+    fn infer_c(&mut self, call: &RCall, signature: &Signature) -> Type<'db> {
+        let bound = match_arguments(signature, call);
+        if bound.is_rejected() {
             return Type::Unknown;
-        };
+        }
 
         let mut vectors = Vec::new();
         let mut has_unknown_member = false;

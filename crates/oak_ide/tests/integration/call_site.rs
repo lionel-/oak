@@ -1,6 +1,8 @@
 use oak_ide::ArgumentPosition;
 use oak_ide::CallSite;
 use oak_ide::CalleeTopic;
+use oak_semantic::signature::Formal;
+use oak_semantic::signature::Signature;
 
 use crate::support::argument;
 use crate::support::call_site_at_cursor;
@@ -150,8 +152,8 @@ fn test_outside_parentheses() {
 }
 
 fn active_formal(code: &str) -> Option<usize> {
-    let formals = ["a", "b", "c", "d"];
-    call_site_at_cursor(code).unwrap().active_formal(&formals)
+    let signature = Signature::from_names(["a", "b", "c", "d"]);
+    call_site_at_cursor(code).unwrap().active_formal(&signature)
 }
 
 #[test]
@@ -170,6 +172,35 @@ fn test_active_formal() {
 
     // An unknown name falls back to positional matching.
     assert_eq!(active_formal("f(zzz = <|>)"), Some(0));
+
+    // An empty named argument leaves its formal to a positional argument.
+    assert_eq!(active_formal("f(a = , <|>)"), Some(0));
+    assert_eq!(active_formal("f(b = , 1, <|>)"), Some(1));
+
+    // Names are read as R matches them.
+    assert_eq!(active_formal(r#"f("\x63" = <|>)"#), Some(2));
+    assert_eq!(active_formal("f(`d` = 1, <|>)"), Some(0));
+}
+
+#[test]
+fn test_active_formal_reads_names_as_r_does() {
+    let signature = Signature::from_names(["NULL", "x"]);
+    let site = call_site_at_cursor("f(1, NULL = <|>)").unwrap();
+    assert_eq!(site.active_formal(&signature), Some(0));
+}
+
+/// An incomplete signature matches exact names and positions only, and
+/// leaves to unlisted formals what it can't place.
+#[test]
+fn test_active_formal_with_incomplete_signature() {
+    static FORMALS: [Formal; 2] = [Formal::name_only("ab"), Formal::name_only("c")];
+    static SIGNATURE: Signature = Signature::prefix(&FORMALS);
+    let active_formal = |code: &str| call_site_at_cursor(code).unwrap().active_formal(&SIGNATURE);
+
+    assert_eq!(active_formal("f(1, <|>)"), Some(1));
+    assert_eq!(active_formal("f(1, 2, <|>)"), None);
+    assert_eq!(active_formal("f(a = <|>)"), None);
+    assert_eq!(active_formal("f(ab = , <|>)"), Some(1));
 }
 
 fn topic(name: &str, written_package: Option<&str>) -> Option<CalleeTopic> {

@@ -8,23 +8,30 @@ use oak_core::string::decode_string;
 use oak_core::syntax_ext::RCallExt;
 use oak_core::syntax_ext::RIdentifierExt;
 
-use crate::effects::argument_name;
-use crate::effects::BoundArguments;
-use crate::effects::Formals;
-use crate::effects::MatchKind;
+use crate::signature::argument_name;
+use crate::signature::MatchKind;
+use crate::signature::MatchedArguments;
+use crate::signature::Signature;
 
 /// Value categories accepted by selected function arguments, used for
 /// completion candidates and package fetch hints. Domains describe accepted
 /// inputs, not effects or computed results, and don't drive semantic analysis.
-/// The `formals` of `library()` and `require()` are shared with the attach
-/// handler, which binds arguments with them.
+/// Arguments are matched to the formals through the function's signature
+/// ([`CalleeDomains`]), which `library()` and `require()` share with their
+/// attach handler.
 #[derive(Debug, Clone, Copy)]
 pub struct ArgumentDomains {
-    /// All formal parameter names in declaration order. Argument matching needs
-    /// the full list to skip parameters supplied by name when binding positional
-    /// arguments.
-    pub formals: Formals,
     pub arguments: &'static [ArgumentDomain],
+}
+
+/// A function's argument domains with the signature its arguments are
+/// matched through. The signature lists every formal in declaration order,
+/// since matching needs the full list to skip formals supplied by name when
+/// binding positional arguments.
+#[derive(Debug, Clone, Copy)]
+pub struct CalleeDomains {
+    pub signature: &'static Signature,
+    pub domains: &'static ArgumentDomains,
 }
 
 #[derive(Debug)]
@@ -57,9 +64,9 @@ impl ArgumentDomains {
             .find(|argument| argument.name == formal)
     }
 
-    /// Literal package names in this call. Do not evaluate expressions or
-    /// look up variable bindings.
-    pub fn package_hints(&self, call: &RCall) -> Vec<String> {
+    /// Literal package names in this call, whose arguments `bound` matches.
+    /// Do not evaluate expressions or look up variable bindings.
+    pub fn package_hints(&self, call: &RCall, bound: &MatchedArguments) -> Vec<String> {
         if call.is_piped() {
             return Vec::new();
         }
@@ -67,12 +74,12 @@ impl ArgumentDomains {
             return Vec::new();
         };
         let args = args.items();
-        let Some(exact_strings_only) = self.exact_strings_only(&args) else {
+        let Some(exact_strings_only) = exact_strings_only(bound.signature(), &args) else {
             return Vec::new();
         };
-        let Some(bound) = BoundArguments::new(call, self.formals) else {
+        if bound.is_rejected() {
             return Vec::new();
-        };
+        }
 
         self.arguments
             .iter()
@@ -83,13 +90,13 @@ impl ArgumentDomains {
                     AnyRExpression::AnyRValue(AnyRValue::RStringValue(string)) => {
                         // Partial matching and forwarding cannot replace an
                         // exact named binding in a successful call.
-                        if exact_strings_only && kind != MatchKind::ExactName {
+                        if exact_strings_only && kind != MatchKind::Exact {
                             return None;
                         }
                         decode_string(&string.syntax().text_trimmed().to_string())
                     },
                     AnyRExpression::RIdentifier(identifier)
-                        if !exact_strings_only && argument.accepts_name(&bound) =>
+                        if !exact_strings_only && argument.accepts_name(bound) =>
                     {
                         Some(identifier.name_text())
                     },
@@ -98,40 +105,41 @@ impl ArgumentDomains {
             })
             .collect()
     }
+}
 
-    /// Whether to skip positional and bare-name hints because the exact binder
-    /// cannot account for all arguments. `None` means the syntax is malformed.
-    fn exact_strings_only(&self, args: &RArgumentList) -> Option<bool> {
-        let dots = self.formals.iter().position(|formal| *formal == "...");
-        let mut exact_only = false;
-        for item in args.iter() {
-            let argument = item.ok()?;
-            if matches!(argument.value(), Some(AnyRExpression::RDots(_))) {
+/// Whether to skip positional and bare-name hints because the exact binder
+/// cannot account for all arguments. `None` means the syntax is malformed.
+fn exact_strings_only(signature: &Signature, args: &RArgumentList) -> Option<bool> {
+    let formals = signature.formals();
+    let dots = signature.dots();
+    let mut exact_only = false;
+    for item in args.iter() {
+        let argument = item.ok()?;
+        if matches!(argument.value(), Some(AnyRExpression::RDots(_))) {
+            exact_only = true;
+        }
+        if argument.name_clause().is_some() {
+            let name = argument_name(&argument)?;
+            // The binder does not decode escaped argument names.
+            if name == "..." ||
+                name.contains('\\') ||
+                (signature.position(&name).is_none() &&
+                    dots.is_none_or(|dots| {
+                        formals[..dots]
+                            .iter()
+                            .any(|formal| formal.name().starts_with(&name))
+                    }))
+            {
                 exact_only = true;
             }
-            if argument.name_clause().is_some() {
-                let name = argument_name(&argument)?;
-                // The binder does not decode escaped argument names.
-                if name == "..." ||
-                    name.contains('\\') ||
-                    (!self.formals.contains(&name.as_str()) &&
-                        dots.is_none_or(|dots| {
-                            self.formals[..dots]
-                                .iter()
-                                .any(|formal| formal.starts_with(&name))
-                        }))
-                {
-                    exact_only = true;
-                }
-            }
         }
-        Some(exact_only)
     }
+    Some(exact_only)
 }
 
 impl ArgumentDomain {
     /// Whether a bare name is a literal value rather than a variable.
-    fn accepts_name(&self, bound: &BoundArguments) -> bool {
+    fn accepts_name(&self, bound: &MatchedArguments) -> bool {
         let Domain::Package { quoted } = self.domain;
         quoted &&
             self.disabled_by

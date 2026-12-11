@@ -4,7 +4,6 @@
 //! use the same [CallSite] and match its active argument to a callee's
 //! formals with [CallSite::active_formal()].
 
-use aether_syntax::AnyRArgumentName;
 use aether_syntax::AnyRExpression;
 use aether_syntax::RArgument;
 use aether_syntax::RCall;
@@ -20,7 +19,11 @@ use oak_core::syntax_ext::delimiters_contain;
 use oak_core::syntax_ext::is_name_token;
 use oak_core::syntax_ext::last_token_before;
 use oak_core::syntax_ext::touches;
-use oak_core::syntax_ext::RIdentifierExt;
+use oak_semantic::signature::match_supplied;
+use oak_semantic::signature::supplied_name;
+use oak_semantic::signature::ArgumentMatch;
+use oak_semantic::signature::Signature;
+use oak_semantic::signature::SuppliedArgument;
 
 use crate::help_topic::expression_topic;
 use crate::CalleeTopic;
@@ -69,53 +72,60 @@ impl CallSite {
         first.value.as_deref()
     }
 
-    /// Approximates R's argument matching to find the active formal's index.
+    /// The index of the formal the active argument matches, with R's
+    /// argument matching ([`match_supplied()`]) against the callee's
+    /// `signature`. Arguments after the cursor take part too: a name
+    /// supplied there reserves its formal.
     ///
-    /// An active argument supplied by a name among `formals` matches that
-    /// formal. Otherwise the arguments without a name before the active one
-    /// fill the formals in order, skipping those supplied by name anywhere in
-    /// the call, and the active argument takes the next one. Partial name
-    /// matching and the formals after `...`, which only match by name, are
-    /// not modelled. `None` when the positional arguments use up the formals.
-    pub fn active_formal(&self, formals: &[impl AsRef<str>]) -> Option<usize> {
-        let active_name = self
-            .active_argument()
-            .and_then(|argument| argument.name.as_deref());
-        if let Some(name) = active_name {
-            if let Some(index) = formals.iter().position(|formal| formal.as_ref() == name) {
-                return Some(index);
-            }
-        }
-
-        let mut positional = self.arguments[..self.active.min(self.arguments.len())]
+    /// An argument that goes to `...` matches the `...` formal. While the
+    /// user is typing, the active argument may carry a name that no formal
+    /// takes or that abbreviates several, which R would reject. It then
+    /// matches as if it had no name. `None` when the positional arguments
+    /// use up the formals, and for an argument an incomplete signature
+    /// can't place.
+    pub fn active_formal(&self, signature: &Signature) -> Option<usize> {
+        let mut supplied: Vec<SuppliedArgument> = self
+            .arguments
             .iter()
-            .filter(|argument| argument.name.is_none())
-            .count();
-
-        for (index, formal) in formals.iter().enumerate() {
-            let supplied_by_name = self
-                .arguments
-                .iter()
-                .any(|argument| argument.name.as_deref() == Some(formal.as_ref()));
-            if supplied_by_name {
-                continue;
-            }
-            if positional > 0 {
-                positional -= 1;
-                continue;
-            }
-            return Some(index);
+            .map(|argument| match &argument.name {
+                Some(name) => SuppliedArgument::Named {
+                    name,
+                    empty: argument.value.is_none(),
+                },
+                None => SuppliedArgument::Positional,
+            })
+            .collect();
+        // In `f(1, |)` the list has no argument after the comma yet.
+        let active = self.active.min(supplied.len());
+        if active == supplied.len() {
+            supplied.push(SuppliedArgument::Positional);
         }
 
-        None
+        let matched = match match_supplied(signature, &supplied).arguments()[active] {
+            ArgumentMatch::AmbiguousPartial | ArgumentMatch::Unused
+                if supplied[active] != SuppliedArgument::Positional =>
+            {
+                supplied[active] = SuppliedArgument::Positional;
+                match_supplied(signature, &supplied).arguments()[active]
+            },
+            matched => matched,
+        };
+
+        match matched {
+            ArgumentMatch::Formal { index, .. } | ArgumentMatch::Duplicate { index } => Some(index),
+            ArgumentMatch::Dots => signature.dots(),
+            ArgumentMatch::AmbiguousPartial | ArgumentMatch::Unused | ArgumentMatch::Unknown => {
+                None
+            },
+        }
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CallArgument {
-    /// The name in `name = value`, without backquotes or quotes, as `a` in
-    /// ``f(`a` = 1)`` or `f("a" = 1)`, so that it compares equal to the name
-    /// of a formal.
+    /// The name in `name = value` as R matches it against formals
+    /// ([`supplied_name()`]): `a` in ``f(`a` = 1)``, `f("a" = 1)` or
+    /// `f("\x61" = 1)`.
     pub name: Option<String>,
     /// Source text of the value.
     pub value: Option<String>,
@@ -195,33 +205,13 @@ fn call_argument(argument: &RArgument) -> CallArgument {
     let name = argument
         .name_clause()
         .and_then(|clause| clause.name().ok())
-        .map(|name| argument_name(&name));
+        .map(|name| supplied_name(&name));
     let value = argument.value().map(|value| expression_text(&value));
 
     CallArgument {
         name,
         value,
         range: argument.syntax().text_trimmed_range(),
-    }
-}
-
-/// Uses the same name normalization as `oak_semantic` so argument names
-/// compare equal to formals. Backquotes and quotes are removed, as for `a`
-/// in ``f(`a` = 1)`` or `f("a" = 1)`. Other argument-name kinds retain
-/// their source text.
-fn argument_name(name: &AnyRArgumentName) -> String {
-    let unquoted = match name {
-        AnyRArgumentName::RIdentifier(identifier) => Some(identifier.name_text()),
-        AnyRArgumentName::RStringValue(string) => {
-            string.inner_string_text().ok().map(|text| text.to_string())
-        },
-        AnyRArgumentName::RDotDotI(_) |
-        AnyRArgumentName::RDots(_) |
-        AnyRArgumentName::RNullExpression(_) => None,
-    };
-    match unquoted {
-        Some(name) => name,
-        None => name.syntax().text_trimmed().to_string(),
     }
 }
 

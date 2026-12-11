@@ -5,6 +5,7 @@ pub mod fuzz;
 pub mod name_set;
 pub mod resolver;
 pub mod semantic_index;
+pub mod signature;
 pub mod use_def_map;
 pub mod value;
 pub mod value_eval;

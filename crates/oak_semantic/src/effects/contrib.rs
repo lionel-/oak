@@ -30,19 +30,21 @@ macro_rules! nse {
     ($func:literal, [$($formal:literal),+ $(,)?], $(($name:literal, $scope:expr, $timing:expr)),+ $(,)?) => {
         $crate::effects::contrib::Entry {
             function: $func,
-            handlers: $crate::effects::FunctionHandlers::with_effects($crate::effects::EffectsHandlers {
-                arguments: Some(&$crate::effects::ArgumentsAnnotation {
-                    formals: &[$($formal),+],
-                    arguments: &[$($crate::effects::Argument {
-                        name: $name,
-                        effect: $crate::effects::ArgumentEffect::EvalQ {
-                            env: $scope,
-                            timing: $timing,
-                        },
-                    }),+],
-                }),
-                ..$crate::effects::EffectsHandlers::EMPTY
-            }),
+            handlers: $crate::effects::FunctionHandlers::with_effects(
+                $crate::signature::prefix_signature!($($formal),+),
+                $crate::effects::EffectsHandlers {
+                    arguments: Some(&$crate::effects::ArgumentsAnnotation {
+                        arguments: &[$($crate::effects::Argument {
+                            name: $name,
+                            effect: $crate::effects::ArgumentEffect::EvalQ {
+                                env: $scope,
+                                timing: $timing,
+                            },
+                        }),+],
+                    }),
+                    ..$crate::effects::EffectsHandlers::EMPTY
+                },
+            ),
         }
     };
 }
@@ -56,9 +58,9 @@ macro_rules! returns_quoted_arg {
             handlers: $crate::effects::FunctionHandlers {
                 returns_quoted_arg: Some($formal),
                 ..$crate::effects::FunctionHandlers::with_effects(
+                    $crate::signature::prefix_signature!($formal),
                     $crate::effects::EffectsHandlers {
                         arguments: Some(&$crate::effects::ArgumentsAnnotation {
-                            formals: &[$formal],
                             arguments: &[$crate::effects::Argument {
                                 name: $formal,
                                 effect: $crate::effects::ArgumentEffect::Quote,
@@ -101,16 +103,18 @@ macro_rules! source {
     ) => {
         $crate::effects::contrib::Entry {
             function: $func,
-            handlers: $crate::effects::FunctionHandlers::with_effects($crate::effects::EffectsHandlers {
-                source: Some(&$crate::effects::SourceAnnotation {
-                    formals: &[$($formal),+],
-                    path: $path,
-                    target: $target,
-                    default_path: $default,
-                    env: $env,
-                }),
-                ..$crate::effects::EffectsHandlers::EMPTY
-            }),
+            handlers: $crate::effects::FunctionHandlers::with_effects(
+                $crate::signature::prefix_signature!($($formal),+),
+                $crate::effects::EffectsHandlers {
+                    source: Some(&$crate::effects::SourceAnnotation {
+                        path: $path,
+                        target: $target,
+                        default_path: $default,
+                        env: $env,
+                    }),
+                    ..$crate::effects::EffectsHandlers::EMPTY
+                },
+            ),
         }
     };
 }
@@ -133,17 +137,19 @@ macro_rules! assign {
     ) => {
         $crate::effects::contrib::Entry {
             function: $func,
-            handlers: $crate::effects::FunctionHandlers::with_effects($crate::effects::EffectsHandlers {
-                assign: Some(&$crate::effects::AssignAnnotation {
-                    formals: &[$($formal),+],
-                    name: $name,
-                    value: $value,
-                    target_env: &[$($target_env),*],
-                    value_env: &[$($value_env),*],
-                    inherits: $inherits,
-                }),
-                ..$crate::effects::EffectsHandlers::EMPTY
-            }),
+            handlers: $crate::effects::FunctionHandlers::with_effects(
+                $crate::signature::prefix_signature!($($formal),+),
+                $crate::effects::EffectsHandlers {
+                    assign: Some(&$crate::effects::AssignAnnotation {
+                        name: $name,
+                        value: $value,
+                        target_env: &[$($target_env),*],
+                        value_env: &[$($value_env),*],
+                        inherits: $inherits,
+                    }),
+                    ..$crate::effects::EffectsHandlers::EMPTY
+                },
+            ),
         }
     };
 }
@@ -158,6 +164,7 @@ macro_rules! assign_op {
         $crate::effects::contrib::Entry {
             function: $func,
             handlers: $crate::effects::FunctionHandlers::with_effects(
+                $crate::signature::prefix_signature!(),
                 $crate::effects::EffectsHandlers {
                     assign: Some(&$crate::effects::BindingOperatorHandler { target: $target }),
                     ..$crate::effects::EffectsHandlers::EMPTY

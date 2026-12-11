@@ -62,6 +62,7 @@ use oak_ide::DocumentationLookup;
 use oak_ide::SignatureParameter;
 use oak_ide::StaticHover;
 use oak_ide::StaticSignatureHelp;
+use oak_semantic::signature::Signature;
 use tower_lsp_server::ls_types::Documentation;
 use tower_lsp_server::ls_types::Hover;
 use tower_lsp_server::ls_types::HoverContents;
@@ -350,15 +351,17 @@ pub fn handle_signature_help(
         },
     };
 
-    let names: Vec<&str> = parameters
-        .iter()
-        .map(|parameter| parameter.name.as_str())
-        .collect();
+    // The parameters come from the callee's definition or from the host, and
+    // either way list every formal.
+    let signature =
+        Signature::from_names(parameters.iter().map(|parameter| parameter.name.as_str()));
 
     // The frontend still highlights the first parameter when the active
     // parameter is `None`, so an index past the last parameter stands for "no
     // parameter matches".
-    let active = call.active_formal(&names).unwrap_or(names.len() + 1);
+    let active = call
+        .active_formal(&signature)
+        .unwrap_or(parameters.len() + 1);
     let active = u32::try_from(active).ok();
 
     let label = oak_ide::signature_label(

@@ -1,5 +1,4 @@
 use aether_syntax::AnyRExpression;
-use aether_syntax::AnyRParameterName;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RParameter;
 use aether_syntax::RSyntaxNode;
@@ -9,11 +8,11 @@ use biome_rowan::Direction;
 use biome_rowan::TextRange;
 use oak_core::syntax_ext::assignment_target_root;
 use oak_core::syntax_ext::RBinaryExpressionExt;
-use oak_core::syntax_ext::RIdentifierExt;
 use oak_semantic::semantic_index::DefinitionId;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::ScopedUseId;
+use oak_semantic::signature::Formal as SignatureFormal;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
@@ -292,7 +291,9 @@ fn local_root_definitions<'db>(db: &'db dyn Db, file: File, root: ScopedUseId) -
     local
 }
 
-/// A function parameter as written in its definition.
+/// A function parameter as written in its definition, for display. Its name
+/// and the parameters it skips are those of the formal the matcher reads
+/// ([`oak_semantic::signature::Formal::from_parameter()`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Formal {
     /// The parameter name without backticks, `...` for dots.
@@ -306,12 +307,9 @@ pub struct Formal {
 }
 
 fn formal(parameter: &RParameter) -> Option<Formal> {
-    let name = match parameter.name().ok()? {
-        AnyRParameterName::RIdentifier(identifier) => identifier.name_text(),
-        AnyRParameterName::RDots(dots) => dots.syntax().text_trimmed().to_string(),
-        AnyRParameterName::RDotDotI(dot_dot_i) => dot_dot_i.syntax().text_trimmed().to_string(),
-        AnyRParameterName::RBogusParameterName(_) => return None,
-    };
+    let name = SignatureFormal::from_parameter(parameter)?
+        .name()
+        .to_string();
 
     // While the user is typing `function(x = )`, keep the parameter even
     // though its default is missing and R would reject the definition.

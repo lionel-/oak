@@ -43,7 +43,7 @@
 //!     drops that method and keeps its children.
 //!
 //!   The selection range of an effect-based binding is checked against its
-//!   name argument, matched by `oak_semantic`'s `BoundArguments` against
+//!   name argument, matched by `oak_semantic`'s `match_arguments()` against
 //!   formals listed here, or its left
 //!   operand, since the name may be resolved (`nm <- "x"; assign(nm, 1)`
 //!   binds `x`).
@@ -101,8 +101,9 @@ use oak_core::identifier::sym_quote_invalid;
 use oak_core::syntax_ext::RIdentifierExt;
 use oak_db::File;
 use oak_db::OutlineSymbolKind;
-use oak_semantic::effects::BoundArguments;
-use oak_semantic::effects::Formals;
+use oak_semantic::signature::match_arguments;
+use oak_semantic::signature::Formal;
+use oak_semantic::signature::Signature;
 use tower_lsp_server::ls_types::DocumentSymbol;
 use tower_lsp_server::ls_types::DocumentSymbolParams;
 use tower_lsp_server::ls_types::DocumentSymbolResponse;
@@ -829,15 +830,17 @@ impl Outline {
             let Some(call) = RCall::cast_ref(&node) else {
                 continue;
             };
-            let Some(formals) = assign_formals(&call) else {
+            let Some(signature) = assign_signature(&call) else {
                 non_sites.push(range);
                 continue;
             };
             // `None` when named arguments match the same formal twice. R
             // rejects the call and `oak_semantic` records no binding, so the
             // expected name is never read.
-            let bound = BoundArguments::new(&call, formals);
-            let (name_formal, value_formal) = (formals[0], formals[1]);
+            let bound =
+                Some(match_arguments(signature, &call)).filter(|bound| !bound.is_rejected());
+            let (name_formal, value_formal) =
+                (signature.formals()[0].name(), signature.formals()[1].name());
 
             extensions.calls.push(self.to_range(range));
             let name = bound
@@ -989,19 +992,33 @@ impl Extensions {
 const BINDING_OPERATORS: &[&str] = &["%<>%", "%<~%", ":="];
 
 /// The formals of `assign()`, from base R.
-const ASSIGN_FORMALS: &[&str] = &["x", "value", "pos", "envir", "inherits", "immediate"];
+static ASSIGN_FORMALS: [Formal; 6] = [
+    Formal::name_only("x"),
+    Formal::name_only("value"),
+    Formal::name_only("pos"),
+    Formal::name_only("envir"),
+    Formal::name_only("inherits"),
+    Formal::name_only("immediate"),
+];
+static ASSIGN_SIGNATURE: Signature = Signature::prefix(&ASSIGN_FORMALS);
 
 /// The formals of `delayedAssign()`, from base R.
-const DELAYED_ASSIGN_FORMALS: &[&str] = &["x", "value", "eval.env", "assign.env"];
+static DELAYED_ASSIGN_FORMALS: [Formal; 4] = [
+    Formal::name_only("x"),
+    Formal::name_only("value"),
+    Formal::name_only("eval.env"),
+    Formal::name_only("assign.env"),
+];
+static DELAYED_ASSIGN_SIGNATURE: Signature = Signature::prefix(&DELAYED_ASSIGN_FORMALS);
 
-/// The formals of the function `call` calls, if it is an assign function of
-/// `oak_semantic`'s effect registry. Each list starts with the name and value
+/// The signature of the function `call` calls, if it is an assign function of
+/// `oak_semantic`'s effect registry. Each starts with the name and value
 /// formals.
-fn assign_formals(call: &RCall) -> Option<Formals> {
+fn assign_signature(call: &RCall) -> Option<&'static Signature> {
     let callee = call.function().ok()?;
     match callee_name(callee)?.as_str() {
-        "assign" => Some(ASSIGN_FORMALS),
-        "delayedAssign" => Some(DELAYED_ASSIGN_FORMALS),
+        "assign" => Some(&ASSIGN_SIGNATURE),
+        "delayedAssign" => Some(&DELAYED_ASSIGN_SIGNATURE),
         _ => None,
     }
 }

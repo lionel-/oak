@@ -19,7 +19,6 @@ use crate::effects;
 use crate::effects::ArgumentEffect;
 use crate::effects::AssignBinding;
 use crate::effects::AttachTarget;
-use crate::effects::BoundArguments;
 use crate::effects::CallContext;
 use crate::effects::CalleeImport;
 use crate::effects::CalleeOrigin;
@@ -28,7 +27,6 @@ use crate::effects::EffectSite;
 use crate::effects::Effects;
 use crate::effects::EffectsHandlers;
 use crate::effects::EvalAnnotation;
-use crate::effects::Formals;
 use crate::effects::FunctionHandlers;
 use crate::effects::SelectedEnv;
 use crate::resolver::ImportsResolver;
@@ -36,6 +34,8 @@ use crate::semantic_index::AmbiguityReason;
 use crate::semantic_index::CalleeDependency;
 use crate::semantic_index::CalleeUsage;
 use crate::semantic_index::SemanticDiagnostic;
+use crate::signature::match_arguments;
+use crate::signature::MatchedArguments;
 
 /// What the scan needs from a call's effect handlers.
 #[derive(Default)]
@@ -101,32 +101,34 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         } else {
             EffectSelection::Unfixed
         };
-        let Some(handlers) = resolution.handlers.map(|handlers| handlers.effects) else {
+        let Some(function) = resolution.handlers else {
             return CallEffects {
                 unknown_write: self.may_write_unknown_names(call, &resolution),
                 selection,
                 ..CallEffects::default()
             };
         };
+        let handlers = function.effects;
+        let matched = match_arguments(function.signature, call);
 
         // When R may place the arguments differently than the scan, a placed
         // source path or assigned name may be the wrong one, so these effects
         // are dropped and the call counts as an unknown write. The argument
         // effects are kept for the walk's scopes, but the scan withholds
         // values in every argument.
-        let misplaced = is_misplaced(call, &handlers);
+        let misplaced = is_misplaced(call, &handlers, &matched);
 
         let mut bindings = ScanBindings { builder: self };
         let mut ctx = CallContext::new(&mut bindings);
 
         let arguments = handlers
             .arguments
-            .and_then(|handler| handler.resolve(call, &mut ctx));
+            .and_then(|handler| handler.resolve(call, &matched, &mut ctx));
         let attach = handlers.attach.and_then(|handler| {
             if is_attach_misplaced(call) {
                 Some(AttachTarget::Dynamic(None))
             } else {
-                handler.resolve(call, &mut ctx)
+                handler.resolve(call, &matched, &mut ctx)
             }
         });
         let mut callee_imports = ctx.into_callee_imports();
@@ -137,7 +139,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let source = handlers
             .source
             .filter(|_| !misplaced)
-            .and_then(|handler| handler.resolve(call, &mut ctx));
+            .and_then(|handler| handler.resolve(call, &matched, &mut ctx));
         let dynamic_source = handlers.source.is_some() && source.is_none();
         if misplaced && handlers.source.is_some() {
             log::trace!(
@@ -148,17 +150,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let assign = handlers
             .assign
             .filter(|_| !misplaced)
-            .and_then(|handler| handler.resolve(EffectSite::Call(call), &mut ctx));
+            .and_then(|handler| handler.resolve(EffectSite::Call(call, &matched), &mut ctx));
         let target_imports = ctx.into_callee_imports();
         let target_lookups = !target_imports.is_empty();
         callee_imports.extend(target_imports);
 
         let mut supplied_env_arguments = Vec::new();
         if let Some(handler) = handlers.arguments {
-            supplied_env_arguments.extend(handler.supplied_env_arguments(call));
+            supplied_env_arguments.extend(handler.supplied_env_arguments(&matched));
         }
         if let Some(handler) = handlers.assign {
-            supplied_env_arguments.extend(handler.supplied_env_arguments(call));
+            supplied_env_arguments.extend(handler.supplied_env_arguments(&matched));
         }
 
         self.record_callee_imports(callee_imports);
@@ -186,9 +188,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let evaluated_expr = if misplaced {
             None
         } else {
-            handlers
-                .eval
-                .and_then(|eval| self.resolve_evaluated_expr(call, eval, uncertain_callee))
+            handlers.eval.and_then(|eval| {
+                self.resolve_evaluated_expr(call, eval, &matched, uncertain_callee)
+            })
         };
         CallEffects {
             dynamic_source,
@@ -212,13 +214,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         &mut self,
         call: &RCall,
         eval: EvalAnnotation,
+        bound: &MatchedArguments,
         uncertain_callee: bool,
     ) -> Option<EvaluatedExpr> {
-        let bound = BoundArguments::new(call, eval.formals)?;
+        if bound.is_rejected() {
+            return None;
+        }
         let (quoted, expr) = self.directly_returned_expr(bound.get(eval.expr)?.clone())?;
         let mut bindings = ScanBindings { builder: self };
         let mut ctx = CallContext::new(&mut bindings);
-        let env = eval.env.resolve(&bound, &mut ctx).ok();
+        let env = eval.env.resolve(bound, &mut ctx).ok();
         let imports = ctx.into_callee_imports();
         self.record_callee_imports(imports);
         // Only the single-argument form can replace ordinary argument scanning:
@@ -422,17 +427,20 @@ fn argument_treatment(
     call: &RCall,
     handlers: Option<FunctionHandlers>,
 ) -> Option<Vec<(usize, ArgumentEffect)>> {
-    let Some(handler) = handlers.and_then(|handlers| handlers.effects.arguments) else {
+    let Some(handlers) = handlers else {
+        return Some(Vec::new());
+    };
+    let Some(handler) = handlers.effects.arguments else {
         return Some(Vec::new());
     };
     let declaration = handler.argument_declaration()?;
-    if is_native_pipe_rhs(call) ||
-        effects::forwards_dots(call) ||
-        effects::has_inexact_name(call, declaration.formals)
-    {
+    let bound = match_arguments(handlers.signature, call);
+    if is_native_pipe_rhs(call) || effects::forwards_dots(call) || bound.has_unplaced_name() {
         return None;
     }
-    let bound = BoundArguments::new(call, declaration.formals)?;
+    if bound.is_rejected() {
+        return None;
+    }
     Some(
         bound
             .arguments()
@@ -545,40 +553,35 @@ pub(super) fn writes_names(handlers: &FunctionHandlers) -> bool {
     handlers.effects.source.is_some() || handlers.effects.assign.is_some()
 }
 
-/// Whether R may place `call`'s arguments differently than the scan does, for
-/// a handler whose effect depends on placement (see
-/// [`EffectHandler::placement_formals()`]). The scan doesn't implement partial
-/// matching, pipe splicing or the arguments a forwarded `...` holds, so each
-/// one makes the placement uncertain: `with(d, ex = body)` supplies `expr`,
-/// `d |> with(body)` is `with(d, body)`, and `assign("b.R", ...)` writes `p`
-/// when `...` holds `x = "p"`.
+/// Whether R may place `call`'s arguments differently than `matched` does,
+/// for a handler whose effect depends on placement (see
+/// [`EffectHandler::depends_on_placement()`]). Unplaced names, pipe splicing
+/// and the arguments a forwarded `...` holds each make the placement
+/// uncertain: `with(d, ex = body)` supplies `expr`, `d |> with(body)` is
+/// `with(d, body)`, and `assign("b.R", ...)` writes `p` when `...` holds
+/// `x = "p"`.
 ///
-/// [`EffectHandler::placement_formals()`]: crate::effects::EffectHandler::placement_formals
-pub(super) fn is_misplaced(call: &RCall, handlers: &EffectsHandlers) -> bool {
-    let placement_formals: Vec<Formals> = [
-        handlers.eval.map(|eval| eval.formals),
+/// [`EffectHandler::depends_on_placement()`]: crate::effects::EffectHandler::depends_on_placement
+pub(super) fn is_misplaced(
+    call: &RCall,
+    handlers: &EffectsHandlers,
+    matched: &MatchedArguments,
+) -> bool {
+    let depends_on_placement = handlers.eval.is_some() ||
         handlers
             .arguments
-            .and_then(|handler| handler.placement_formals()),
+            .is_some_and(|handler| handler.depends_on_placement()) ||
         handlers
             .source
-            .and_then(|handler| handler.placement_formals()),
+            .is_some_and(|handler| handler.depends_on_placement()) ||
         handlers
             .assign
-            .and_then(|handler| handler.placement_formals()),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+            .is_some_and(|handler| handler.depends_on_placement());
 
-    if placement_formals.is_empty() {
+    if !depends_on_placement {
         return false;
     }
-    is_native_pipe_rhs(call) ||
-        effects::forwards_dots(call) ||
-        placement_formals
-            .iter()
-            .any(|formals| effects::has_inexact_name(call, formals))
+    is_native_pipe_rhs(call) || effects::forwards_dots(call) || matched.has_unplaced_name()
 }
 
 /// Whether R may place an attach call's arguments differently than its

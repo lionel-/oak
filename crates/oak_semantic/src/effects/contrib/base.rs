@@ -25,6 +25,8 @@ use crate::semantic_index::EvalEnv::Current;
 use crate::semantic_index::EvalEnv::Nested;
 use crate::semantic_index::EvalTiming::Eager;
 use crate::semantic_index::EvalTiming::Lazy;
+use crate::signature::prefix_signature;
+use crate::signature::Signature;
 
 pub(crate) static ENTRIES: &[Entry] = &[
     // base NSE
@@ -45,51 +47,72 @@ pub(crate) static ENTRIES: &[Entry] = &[
     returns_quoted_arg!("quote", "expr"),
     Entry {
         function: "eval",
-        handlers: FunctionHandlers::with_effects(EffectsHandlers {
-            eval: Some(EvalAnnotation {
-                formals: &["expr", "envir", "enclos"],
-                expr: "expr",
-                env: EnvSelector::FromArg {
-                    formal: "envir",
-                    default: SelectedEnv::Caller,
-                },
-            }),
-            ..EffectsHandlers::EMPTY
-        }),
+        handlers: FunctionHandlers::with_effects(
+            prefix_signature!("expr", "envir", "enclos"),
+            EffectsHandlers {
+                eval: Some(EvalAnnotation {
+                    expr: "expr",
+                    env: EnvSelector::FromArg {
+                        formal: "envir",
+                        default: SelectedEnv::Caller,
+                    },
+                }),
+                ..EffectsHandlers::EMPTY
+            },
+        ),
     },
     // `bquote` quotes `expr` too, but its `.()` holes escape to evaluation, so
     // it needs a handler rather than a static per-argument effect.
     Entry {
         function: "bquote",
-        handlers: FunctionHandlers::with_effects(EffectsHandlers {
-            arguments: Some(&BquoteHandler),
-            ..EffectsHandlers::EMPTY
-        }),
+        handlers: FunctionHandlers::with_effects(
+            prefix_signature!("expr", "where", "splice"),
+            EffectsHandlers {
+                arguments: Some(&BquoteHandler),
+                ..EffectsHandlers::EMPTY
+            },
+        ),
     },
     // `substitute` quotes `expr` too, but replaces the symbols its environment
     // binds, so it needs a handler that queries the scope rather than a static
     // per-argument effect.
     Entry {
         function: "substitute",
-        handlers: FunctionHandlers::with_effects(EffectsHandlers {
-            arguments: Some(&SubstituteHandler),
-            ..EffectsHandlers::EMPTY
-        }),
+        handlers: FunctionHandlers::with_effects(
+            prefix_signature!("expr", "env"),
+            EffectsHandlers {
+                arguments: Some(&SubstituteHandler),
+                ..EffectsHandlers::EMPTY
+            },
+        ),
     },
     // base attach. `library`/`require` share `LibraryHandler` (below).
-    attach_entry("library", &LIBRARY_HANDLER, &LIBRARY_DOMAINS),
-    attach_entry("require", &REQUIRE_HANDLER, &REQUIRE_DOMAINS),
+    attach_entry("library", LIBRARY_SIGNATURE),
+    attach_entry("require", REQUIRE_SIGNATURE),
     Entry {
         function: "requireNamespace",
-        handlers: FunctionHandlers::with_domains(&REQUIRE_NAMESPACE_DOMAINS),
+        handlers: FunctionHandlers::with_domains(
+            prefix_signature!("package", "...", "quietly"),
+            &LOADED_PACKAGE_DOMAINS,
+        ),
     },
     Entry {
         function: "loadNamespace",
-        handlers: FunctionHandlers::with_domains(&LOAD_NAMESPACE_DOMAINS),
+        handlers: FunctionHandlers::with_domains(
+            prefix_signature!(
+                "package",
+                "lib.loc",
+                "keep.source",
+                "partial",
+                "versionCheck",
+                "keep.parse.data",
+            ),
+            &LOADED_PACKAGE_DOMAINS,
+        ),
     },
     // base source. The full signature lets a call that names an option
     // (`source(p, echo = TRUE)`) pass the exact-name placement check (see
-    // `EffectHandler::placement_formals()`).
+    // `EffectHandler::depends_on_placement()`).
     source!(
         "source",
         [
@@ -140,99 +163,76 @@ pub(crate) static ENTRIES: &[Entry] = &[
     ),
     Entry {
         function: "c",
-        handlers: FunctionHandlers::with_value(&CHandler),
+        handlers: FunctionHandlers::with_value(
+            prefix_signature!("...", "recursive", "use.names"),
+            &CHandler,
+        ),
     },
 ];
 
 /// Build the attach [`Entry`] for a base function served by [`LibraryHandler`].
-const fn attach_entry(
-    function: &'static str,
-    handler: &'static LibraryHandler,
-    domains: &'static ArgumentDomains,
-) -> Entry {
+/// The attach handler and the argument domains read arguments through the
+/// same `signature`.
+const fn attach_entry(function: &'static str, signature: &'static Signature) -> Entry {
     Entry {
         function,
         handlers: FunctionHandlers {
-            domains: Some(domains),
-            ..FunctionHandlers::with_effects(EffectsHandlers {
-                attach: Some(handler),
+            domains: Some(&ATTACHED_PACKAGE_DOMAINS),
+            ..FunctionHandlers::with_effects(signature, EffectsHandlers {
+                attach: Some(&LibraryHandler),
                 ..EffectsHandlers::EMPTY
             })
         },
     }
 }
 
-static LIBRARY_HANDLER: LibraryHandler = LibraryHandler {
-    formals: LIBRARY_DOMAINS.formals,
-};
+/// `library()` and `require()` order their formals differently, so the
+/// `NULL` in `require(pkg, NULL)` binds `lib.loc` rather than `library()`'s
+/// `help`.
+static LIBRARY_SIGNATURE: &Signature = prefix_signature!(
+    "package",
+    "help",
+    "pos",
+    "lib.loc",
+    "character.only",
+    "logical.return",
+    "warn.conflicts",
+    "quietly",
+    "verbose",
+    "mask.ok",
+    "exclude",
+    "include.only",
+    "attach.required",
+);
 
-static REQUIRE_HANDLER: LibraryHandler = LibraryHandler {
-    formals: REQUIRE_DOMAINS.formals,
-};
+static REQUIRE_SIGNATURE: &Signature = prefix_signature!(
+    "package",
+    "lib.loc",
+    "quietly",
+    "warn.conflicts",
+    "character.only",
+    "mask.ok",
+    "exclude",
+    "include.only",
+    "attach.required",
+);
 
 /// `character.only = TRUE` makes `package` an evaluated expression rather
 /// than an unevaluated package name.
-const ATTACHED_PACKAGE: &[ArgumentDomain] = &[ArgumentDomain {
-    name: "package",
-    domain: Domain::Package { quoted: true },
-    disabled_by: Some("character.only"),
-}];
-
-static LIBRARY_DOMAINS: ArgumentDomains = ArgumentDomains {
-    formals: &[
-        "package",
-        "help",
-        "pos",
-        "lib.loc",
-        "character.only",
-        "logical.return",
-        "warn.conflicts",
-        "quietly",
-        "verbose",
-        "mask.ok",
-        "exclude",
-        "include.only",
-        "attach.required",
-    ],
-    arguments: ATTACHED_PACKAGE,
-};
-
-static REQUIRE_DOMAINS: ArgumentDomains = ArgumentDomains {
-    formals: &[
-        "package",
-        "lib.loc",
-        "quietly",
-        "warn.conflicts",
-        "character.only",
-        "mask.ok",
-        "exclude",
-        "include.only",
-        "attach.required",
-    ],
-    arguments: ATTACHED_PACKAGE,
+static ATTACHED_PACKAGE_DOMAINS: ArgumentDomains = ArgumentDomains {
+    arguments: &[ArgumentDomain {
+        name: "package",
+        domain: Domain::Package { quoted: true },
+        disabled_by: Some("character.only"),
+    }],
 };
 
 /// Namespace loaders evaluate `package`, so a bare name refers to a variable
 /// rather than naming the package.
-const LOADED_PACKAGE: &[ArgumentDomain] = &[ArgumentDomain {
-    name: "package",
-    domain: Domain::Package { quoted: false },
-    disabled_by: None,
-}];
-
-static REQUIRE_NAMESPACE_DOMAINS: ArgumentDomains = ArgumentDomains {
-    formals: &["package", "...", "quietly"],
-    arguments: LOADED_PACKAGE,
-};
-
-static LOAD_NAMESPACE_DOMAINS: ArgumentDomains = ArgumentDomains {
-    formals: &[
-        "package",
-        "lib.loc",
-        "keep.source",
-        "partial",
-        "versionCheck",
-        "keep.parse.data",
-    ],
-    arguments: LOADED_PACKAGE,
+static LOADED_PACKAGE_DOMAINS: ArgumentDomains = ArgumentDomains {
+    arguments: &[ArgumentDomain {
+        name: "package",
+        domain: Domain::Package { quoted: false },
+        disabled_by: None,
+    }],
 };

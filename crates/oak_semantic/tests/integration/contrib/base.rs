@@ -39,6 +39,8 @@ use oak_semantic::semantic_index::SemanticDiagnostic;
 use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::semantic_index::SymbolFlags;
 use oak_semantic::semantic_index::UseId;
+use oak_semantic::signature::Formal;
+use oak_semantic::signature::Signature;
 use oak_semantic::value::Double;
 use oak_semantic::value::Value;
 use oak_semantic::EffectsHandlers;
@@ -56,6 +58,7 @@ use crate::common::only_assign_def;
 use crate::common::semantic_call_kinds;
 use crate::common::COLLATION_HANDLER;
 use crate::common::MULTI_ASSIGN_HANDLER;
+use crate::common::NO_FORMALS;
 use crate::resolvers::source_report;
 use crate::resolvers::TestImportsResolver;
 
@@ -148,10 +151,13 @@ impl ImportsResolver for MultiFileResolver {
 
     fn resolve_effects(&mut self, name: &str, _: &[String]) -> Option<FunctionHandlers> {
         if name == "source" {
-            return Some(FunctionHandlers::with_effects(EffectsHandlers {
-                source: Some(&COLLATION_HANDLER),
-                ..EffectsHandlers::EMPTY
-            }));
+            return Some(FunctionHandlers::with_effects(
+                &NO_FORMALS,
+                EffectsHandlers {
+                    source: Some(&COLLATION_HANDLER),
+                    ..EffectsHandlers::EMPTY
+                },
+            ));
         }
         effects::lookup("base", name).copied()
     }
@@ -160,8 +166,12 @@ impl ImportsResolver for MultiFileResolver {
 /// Provides a `source()` annotation whose `file` path formal is second.
 struct PositionResolver;
 
+static SOURCE_PATH_SECOND_FORMALS: [Formal; 2] =
+    [Formal::name_only("ignored"), Formal::name_only("file")];
+
+static SOURCE_PATH_SECOND_SIGNATURE: Signature = Signature::prefix(&SOURCE_PATH_SECOND_FORMALS);
+
 static SOURCE_PATH_SECOND: SourceAnnotation = SourceAnnotation {
-    formals: &["ignored", "file"],
     path: "file",
     target: SourceTarget::File,
     default_path: None,
@@ -175,10 +185,13 @@ impl ImportsResolver for PositionResolver {
 
     fn resolve_effects(&mut self, name: &str, _: &[String]) -> Option<FunctionHandlers> {
         if name == "source" {
-            return Some(FunctionHandlers::with_effects(EffectsHandlers {
-                source: Some(&SOURCE_PATH_SECOND),
-                ..EffectsHandlers::EMPTY
-            }));
+            return Some(FunctionHandlers::with_effects(
+                &SOURCE_PATH_SECOND_SIGNATURE,
+                EffectsHandlers {
+                    source: Some(&SOURCE_PATH_SECOND),
+                    ..EffectsHandlers::EMPTY
+                },
+            ));
         }
         None
     }
@@ -193,10 +206,13 @@ impl ImportsResolver for MultiAssignResolver {
 
     fn resolve_effects(&mut self, name: &str, _: &[String]) -> Option<FunctionHandlers> {
         if name == "assign" {
-            return Some(FunctionHandlers::with_effects(EffectsHandlers {
-                assign: Some(&MULTI_ASSIGN_HANDLER),
-                ..EffectsHandlers::EMPTY
-            }));
+            return Some(FunctionHandlers::with_effects(
+                &NO_FORMALS,
+                EffectsHandlers {
+                    assign: Some(&MULTI_ASSIGN_HANDLER),
+                    ..EffectsHandlers::EMPTY
+                },
+            ));
         }
         None
     }
@@ -3330,7 +3346,10 @@ impl ImportsResolver for ConditionalValueResolver {
     fn resolve_effects(&mut self, name: &str, attached: &[String]) -> Option<FunctionHandlers> {
         if name == "c" {
             return match attached.last().map(String::as_str) {
-                Some("testthat") => Some(FunctionHandlers::with_effects(EffectsHandlers::EMPTY)),
+                Some("testthat") => Some(FunctionHandlers::with_effects(
+                    &NO_FORMALS,
+                    EffectsHandlers::EMPTY,
+                )),
                 Some("shiny") => effects::lookup("base", "c").copied(),
                 _ => None,
             };
