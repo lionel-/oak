@@ -452,6 +452,38 @@ fn test_comparisons_resume_once_a_removed_reexport_breaks_a_reexport_cycle() {
     assert!(observer.finding().is_none());
 }
 
+/// A source cycle recovers while an unrelated re-export cycle exists, and
+/// both break before the next query. Package resolution never recovered, so
+/// the resumption is the source cycle's break and not a re-export break.
+#[test]
+fn test_a_source_break_beside_a_reexport_cycle_is_not_a_reexport_resumption() {
+    let mut initial = reexport_cycle_pair();
+    initial.files.extend(mutual_pair().files);
+    let ops = vec![
+        Op::Query(lazy_lookup(1, "val_1")),
+        Op::RemoveReexport(ReexportRemoval {
+            package: PackageId(1),
+            name: "exp_a".to_string(),
+        }),
+        edit(2, vec![binding("val_1"), reader(&["val_0"])]),
+        Op::Query(lazy_lookup(1, "val_1")),
+    ];
+    let scenario = Scenario::cold(initial, lazy_lookup(1, "val_1"), ops);
+
+    let observer = run(&scenario, Fresh);
+
+    assert!(!recovery::fired()
+        .iter()
+        .any(|entry| entry.starts_with("Package::resolve(")));
+    assert_eq!(observer.counts().lazy_lookup.reached, 3);
+    assert_eq!(observer.counts().compared_cold_entry_recovery, 1);
+    assert_eq!(observer.counts().skipped_historical, 1);
+    assert_eq!(observer.counts().resumed, 1);
+    assert_eq!(observer.counts().resumed_after_break, 1);
+    assert_eq!(observer.counts().resumed_after_reexport_break, 0);
+    assert!(observer.finding().is_none());
+}
+
 /// `mypkg` and `lib0` re-export `exp_a` from each other, and `mypkg`'s one
 /// file binds something else.
 fn reexport_cycle_pair() -> WorkspaceSpec {

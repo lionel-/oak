@@ -12,6 +12,7 @@
 mod tests;
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::mem;
 use std::ops::Range;
 use std::sync::Arc;
@@ -64,6 +65,9 @@ pub(crate) struct Counts {
     /// (see `cycles::reexport_cyclic()`) at the latest historical firing,
     /// apart from source and loader cycles, which edits to programs break.
     /// Only removing a re-export edge breaks a re-export cycle in the model.
+    /// Counted only once a `Package::resolve()` fallback that made an earlier
+    /// checkpoint skip has executed again, so package resolution recovered
+    /// rather than a source or loader cycle beside the re-export cycle.
     pub(crate) resumed_after_reexport_break: usize,
     /// Resumed comparisons whose spec still models a cycle, outside the
     /// queried closure since no fallback is read.
@@ -354,6 +358,10 @@ impl Observe for Record {
     }
 }
 
+/// How a `Package::resolve()` key starts in [`recovery::Site::key`]: the
+/// handler's ingredient name, see `recovery::ingredient()`.
+const PACKAGE_RESOLVE_KEY: &str = "Package::resolve_(";
+
 pub(crate) struct Compare<'scenario, R: Reference> {
     scenario: &'scenario Scenario,
     reference: R,
@@ -367,6 +375,11 @@ pub(crate) struct Compare<'scenario, R: Reference> {
     /// `cycles::reexport_cyclic()`) when the latest historical firing was
     /// accounted.
     reexport_cyclic_at_firing: bool,
+    /// `Package::resolve()` keys whose kept fallback made a historical
+    /// checkpoint skip. A re-export break counts as resumed only once one of
+    /// them cleared, so a resumption that a source or loader cycle's break
+    /// produced while an unrelated re-export cycle existed does not count.
+    blocking_resolves: HashSet<String>,
     /// The historical database's spec, which `entering()` updates before each
     /// edit applies. Firings from an unobserved query surface at the next
     /// `entering()` or `answered()`, so tracking the spec here classifies them
@@ -391,6 +404,7 @@ impl<'scenario, R: Reference> Compare<'scenario, R> {
             historical_recovered: false,
             cyclic_at_firing: false,
             reexport_cyclic_at_firing: false,
+            blocking_resolves: HashSet::new(),
             spec: scenario.initial.clone(),
             edited: false,
             checkpoint: Checkpoint::ColdEntry,
@@ -495,6 +509,22 @@ impl Ledger {
     /// fallback. Account the checkpoint's work first.
     pub(crate) fn reads_fallback(&self, now: Revision) -> bool {
         self.fallbacks.read_in(now)
+    }
+
+    /// The named keys whose fallback a historical checkpoint in revision
+    /// `now` may have read, see [`Ledger::reads_fallback()`].
+    fn blocking_keys(&self, now: Revision) -> Vec<String> {
+        self.fallbacks
+            .blocking(now)
+            .flatten()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Whether the historical fallback memoized for `key` was replaced by a
+    /// later execution.
+    fn cleared(&self, key: &str) -> bool {
+        self.fallbacks.cleared(key)
     }
 
     /// Records the historical database's memo touches, then passes each event
@@ -608,19 +638,38 @@ impl Fallbacks {
 
     /// Whether a checkpoint in revision `now` may have read a fallback.
     fn read_in(&self, now: Revision) -> bool {
-        self.recovered.iter().any(|(key, &recovered)| {
-            let Some(key) = key else {
-                return true;
-            };
-            if self
-                .executed
-                .get(key)
-                .is_some_and(|&executed| executed > recovered)
-            {
-                return false;
-            }
-            now == recovered || self.validated.get(key) == Some(&now)
-        })
+        self.blocking(now).next().is_some()
+    }
+
+    /// Kept keys whose fallback a checkpoint in revision `now` may have read,
+    /// with `None` for a keyless firing.
+    fn blocking(&self, now: Revision) -> impl Iterator<Item = Option<&str>> {
+        self.recovered
+            .iter()
+            .filter(move |(key, &recovered)| {
+                let Some(key) = key else {
+                    return true;
+                };
+                if self.executed_since(key, recovered) {
+                    return false;
+                }
+                now == recovered || self.validated.get(key) == Some(&now)
+            })
+            .map(|(key, _)| key.as_deref())
+    }
+
+    /// Whether `key` fired and executed again in a later revision than its
+    /// latest firing, which replaced its fallback memo.
+    fn cleared(&self, key: &str) -> bool {
+        self.recovered
+            .get(&Some(key.to_string()))
+            .is_some_and(|&recovered| self.executed_since(key, recovered))
+    }
+
+    fn executed_since(&self, key: &str, recovered: Revision) -> bool {
+        self.executed
+            .get(key)
+            .is_some_and(|&executed| executed > recovered)
     }
 }
 
@@ -700,8 +749,15 @@ impl<R: Reference> Observe for Compare<'_, R> {
         if self.checkpoint == Checkpoint::ColdEntry {
             return self.compare_cold_entry(spec, query, historical);
         }
-        if self.ledger.reads_fallback(current_revision(db)) {
+        let now = current_revision(db);
+        if self.ledger.reads_fallback(now) {
             self.counts.skipped_historical += 1;
+            let resolves = self
+                .ledger
+                .blocking_keys(now)
+                .into_iter()
+                .filter(|key| key.starts_with(PACKAGE_RESOLVE_KEY));
+            self.blocking_resolves.extend(resolves);
             return Observed::proceed(None);
         }
 
@@ -793,7 +849,11 @@ impl<R: Reference> Compare<'_, R> {
                 self.counts.resumed_model_cyclic += 1;
             } else if self.cyclic_at_firing {
                 self.counts.resumed_after_break += 1;
-                if self.reexport_cyclic_at_firing {
+                let resolve_cleared = self
+                    .blocking_resolves
+                    .iter()
+                    .any(|key| self.ledger.cleared(key));
+                if self.reexport_cyclic_at_firing && resolve_cleared {
                     self.counts.resumed_after_reexport_break += 1;
                 }
             }
