@@ -11,7 +11,6 @@
 //! memoized before, so checkpoints are compared during those cycles too.
 
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::mem;
 use std::ops::ControlFlow;
 use std::ops::Range;
@@ -32,10 +31,6 @@ use oak_db::fuzz::probe::WorldView;
 use oak_db::fuzz::Runner;
 use oak_db::Db;
 use oak_db::Name;
-use oak_semantic::effects::fuzz::EffectRecipe;
-use oak_semantic::fuzz::Block;
-use oak_semantic::fuzz::Expr;
-use oak_semantic::fuzz::Stmt;
 use oak_semantic::semantic_index::SourceRank;
 use salsa::EventKind;
 
@@ -274,10 +269,7 @@ impl Probe for TypeProbe {
 
     fn probe(&mut self, _side: Side, db: &dyn Db, world: &WorldView<'_>) -> Vec<String> {
         let files = world.files();
-        let names: BTreeSet<String> = files
-            .iter()
-            .flat_map(|file| names_in(&file.program().statements))
-            .collect();
+        let names = world.names();
 
         let mut answers = Vec::new();
         for file in &files {
@@ -292,10 +284,8 @@ impl Probe for TypeProbe {
                 answers.push(format!("{path} lazy {name} at {offset:?}: {ty:?}"));
             }
 
-            // An upper bound on the file's load-time `source()` calls, since
-            // every provider's name contains `source`. A rank past the last
-            // call answers `Undefined` on both sides.
-            let ranks = file.program().render().text.matches("source").count() as u32;
+            // A rank past the last call answers `Undefined` on both sides.
+            let ranks = file.source_rank_bound();
             for name in &names {
                 let interned = Name::new(db, name.as_str());
                 let place = end_of_file_place(db, file.file(), interned);
@@ -363,62 +353,6 @@ fn render_place(db: &dyn Db, place: Place<'_>) -> String {
             };
             format!("{definedness} {}", ty.display(db))
         },
-    }
-}
-
-/// Every name a block binds or reads, including in nested bodies.
-fn names_in(block: &Block) -> Vec<String> {
-    let mut names = Vec::new();
-    for stmt in block {
-        stmt_names(stmt, &mut names);
-    }
-    names
-}
-
-fn stmt_names(stmt: &Stmt, names: &mut Vec<String>) {
-    match stmt {
-        Stmt::Bind { name, value } => {
-            names.push(name.clone());
-            expr_names(value, names);
-        },
-        Stmt::Expr(expr) => expr_names(expr, names),
-        Stmt::Effect { recipe, .. } => match recipe {
-            EffectRecipe::Assign { name, value } | EffectRecipe::Rebind { name, value, .. } => {
-                names.push(name.clone());
-                expr_names(value, names);
-            },
-            EffectRecipe::Eval { body, .. } |
-            EffectRecipe::Quote { body } |
-            EffectRecipe::QuoteHoles { body } |
-            EffectRecipe::Substitute { body } => names.extend(names_in(body)),
-            EffectRecipe::Source { .. } | EffectRecipe::Attach { .. } => {},
-        },
-        Stmt::Replace { target, value, .. } => {
-            names.push(target.clone());
-            expr_names(value, names);
-        },
-        Stmt::If {
-            condition,
-            then,
-            otherwise,
-        } => {
-            expr_names(condition, names);
-            names.extend(names_in(then));
-            names.extend(names_in(otherwise));
-        },
-    }
-}
-
-fn expr_names(expr: &Expr, names: &mut Vec<String>) {
-    match expr {
-        Expr::Ident(name) => names.push(name.clone()),
-        Expr::Apply { args, .. } => {
-            for arg in args {
-                expr_names(arg, names);
-            }
-        },
-        Expr::Function { body } | Expr::Hole(body) => names.extend(names_in(body)),
-        Expr::Num(_) | Expr::Null | Expr::Str(_) | Expr::Logical(_) | Expr::Call { .. } => {},
     }
 }
 

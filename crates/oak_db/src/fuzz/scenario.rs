@@ -146,11 +146,11 @@ impl Scenario {
     }
 
     /// Keep corpus entries and saved failures searchable as text.
-    pub fn to_json(&self) -> anyhow::Result<String> {
+    pub(crate) fn to_json(&self) -> anyhow::Result<String> {
         serde_json::to_string(self).context("failed to serialize scenario to JSON")
     }
 
-    pub fn from_json(bytes: &[u8]) -> anyhow::Result<Scenario> {
+    pub(crate) fn from_json(bytes: &[u8]) -> anyhow::Result<Scenario> {
         let scenario: Scenario =
             serde_json::from_slice(bytes).context("failed to parse scenario JSON")?;
         scenario.validate()?;

@@ -19,11 +19,16 @@
 //! the historical database between operations. Keep these runs apart from the
 //! semantic oracle's, whose cold entry must be Salsa's first query.
 
+use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use biome_rowan::TextSize;
 use mutatis::Session;
+use oak_semantic::effects::fuzz::EffectRecipe;
+use oak_semantic::fuzz::Block;
+use oak_semantic::fuzz::Expr;
 use oak_semantic::fuzz::Program;
+use oak_semantic::fuzz::Stmt;
 use salsa::plumbing::current_revision;
 
 use crate::fuzz::artifact::Artifact;
@@ -231,6 +236,17 @@ impl<'world> WorldView<'world> {
             })
             .collect()
     }
+
+    /// Every name a file of the workspace binds or reads, including in nested
+    /// bodies.
+    pub fn names(&self) -> BTreeSet<String> {
+        let spec = self.world.spec();
+        let mut names = BTreeSet::new();
+        for id in spec.ids() {
+            block_names(&spec.file(id).program.statements, &mut names);
+        }
+        names
+    }
 }
 
 /// One file of a probed database.
@@ -251,9 +267,11 @@ impl FileView<'_> {
         &self.path
     }
 
-    /// The program the file's current text renders.
-    pub fn program(&self) -> &Program {
-        self.program
+    /// An upper bound on the file's load-time `source()` calls, counting
+    /// every occurrence of `source` in its text, since every provider's name
+    /// contains it. A rank past the last call has no call.
+    pub fn source_rank_bound(&self) -> u32 {
+        self.program.render().text.matches("source").count() as u32
     }
 
     /// The offsets of the scenario's query sites, in order: the first
@@ -274,5 +292,61 @@ impl FileView<'_> {
             .into_iter()
             .map(|lazy_use| (lazy_use.name, TextSize::from(lazy_use.offset as u32)))
             .collect()
+    }
+}
+
+fn block_names(block: &Block, names: &mut BTreeSet<String>) {
+    for stmt in block {
+        stmt_names(stmt, names);
+    }
+}
+
+fn stmt_names(stmt: &Stmt, names: &mut BTreeSet<String>) {
+    match stmt {
+        Stmt::Bind { name, value } |
+        Stmt::Replace {
+            target: name,
+            value,
+            ..
+        } => {
+            names.insert(name.clone());
+            expr_names(value, names);
+        },
+        Stmt::Expr(expr) => expr_names(expr, names),
+        Stmt::Effect { recipe, .. } => match recipe {
+            EffectRecipe::Assign { name, value } | EffectRecipe::Rebind { name, value, .. } => {
+                names.insert(name.clone());
+                expr_names(value, names);
+            },
+            EffectRecipe::Eval { body, .. } |
+            EffectRecipe::Quote { body } |
+            EffectRecipe::QuoteHoles { body } |
+            EffectRecipe::Substitute { body } => block_names(body, names),
+            EffectRecipe::Source { .. } | EffectRecipe::Attach { .. } => {},
+        },
+        Stmt::If {
+            condition,
+            then,
+            otherwise,
+        } => {
+            expr_names(condition, names);
+            block_names(then, names);
+            block_names(otherwise, names);
+        },
+    }
+}
+
+fn expr_names(expr: &Expr, names: &mut BTreeSet<String>) {
+    match expr {
+        Expr::Ident(name) => {
+            names.insert(name.clone());
+        },
+        Expr::Apply { args, .. } => {
+            for arg in args {
+                expr_names(arg, names);
+            }
+        },
+        Expr::Function { body } | Expr::Hole(body) => block_names(body, names),
+        Expr::Num(_) | Expr::Null | Expr::Str(_) | Expr::Logical(_) | Expr::Call { .. } => {},
     }
 }
