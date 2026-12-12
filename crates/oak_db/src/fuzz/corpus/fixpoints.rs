@@ -103,6 +103,18 @@ pub(super) fn source_call_value_reaches_itself() -> Scenario {
 /// reads `val_x` as of `app.R`'s `source("R/a.R")`, which is `app.R`'s
 /// `val_x` again.
 pub(super) fn shiny_sibling_reads_reach_each_other() -> Scenario {
+    shiny_support_reads_reach_each_other("R/a.R")
+}
+
+/// [`shiny_sibling_reads_reach_each_other()`] with `global.R`, which the Shiny
+/// loader also runs before `app.R`, in place of the `R/` sibling.
+pub(super) fn shiny_global_reads_reach_each_other() -> Scenario {
+    shiny_support_reads_reach_each_other("global.R")
+}
+
+/// `app.R` binds `val_x` from `support`'s `val_y` and then sources `support`,
+/// whose `val_y` reads `val_x` back as of that call.
+fn shiny_support_reads_reach_each_other(support: &str) -> Scenario {
     let app = |constant: &str, otherwise: Expr| {
         program(vec![
             Stmt::If {
@@ -110,14 +122,14 @@ pub(super) fn shiny_sibling_reads_reach_each_other() -> Scenario {
                 then: vec![Stmt::bind("val_x", Expr::Str(constant.to_string()))],
                 otherwise: vec![Stmt::bind("val_x", otherwise)],
             },
-            source("R/a.R"),
+            source(support),
             call("shinyApp"),
         ])
     };
     let initial = scripts(vec![
         ("app.R", app("a", fold("val_y", "a"))),
         (
-            "R/a.R",
+            support,
             program(vec![Stmt::If {
                 condition: read("val_k"),
                 then: vec![Stmt::bind("val_y", Expr::Str("b".to_string()))],

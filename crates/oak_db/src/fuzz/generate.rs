@@ -293,9 +293,6 @@ enum Motif {
     /// to `app.R`'s. The Shiny loader runs the `R/` file before `app.R`, so
     /// the source graph is acyclic, but the two bindings read each other: a
     /// fixpoint cycle of the type layer, see [`close_value_cycle()`].
-    /// `global.R` would not do: the type layer reads a file the loader runs
-    /// before `app.R` in the context of `app.R`'s `source()` call only for
-    /// `R/` files.
     /// [`seed_corpus()`] drafts it after [`Motif::LoaderCycle`] in every seed.
     ValueCycle,
 }

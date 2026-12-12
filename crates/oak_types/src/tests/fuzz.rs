@@ -119,10 +119,11 @@ fn test_types_agree_with_a_fresh_database() {
 /// and one after an edit breaks it, and converge a cycle on the historical
 /// side, so a fixture that stops reaching its cycle fails even when the other
 /// scenarios keep the campaign's totals up.
-const FIXPOINT_FIXTURES: [&str; 3] = [
+const FIXPOINT_FIXTURES: [&str; 4] = [
     "source_call_value_reaches_itself",
     "loop_definition_reaches_itself",
     "shiny_sibling_reads_reach_each_other",
+    "shiny_global_reads_reach_each_other",
 ];
 
 /// Panics with the scenario on a divergence or a panic.

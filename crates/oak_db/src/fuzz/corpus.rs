@@ -16,6 +16,7 @@ use oak_semantic::fuzz::Program;
 use oak_semantic::fuzz::Stmt;
 
 use self::fixpoints::loop_definition_reaches_itself;
+use self::fixpoints::shiny_global_reads_reach_each_other;
 use self::fixpoints::shiny_sibling_reads_reach_each_other;
 use self::fixpoints::source_call_value_reaches_itself;
 use self::layouts::package_r_file_excluded_from_collate_is_a_script;
@@ -254,6 +255,10 @@ pub(crate) fn cases() -> Vec<Case> {
         Case {
             name: "shiny_sibling_reads_reach_each_other",
             scenario: shiny_sibling_reads_reach_each_other(),
+        },
+        Case {
+            name: "shiny_global_reads_reach_each_other",
+            scenario: shiny_global_reads_reach_each_other(),
         },
     ]
 }
