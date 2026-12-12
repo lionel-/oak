@@ -3,6 +3,10 @@
 #
 # Signatures generated from R version 4.5.2 (2025-10-31) and targets 1.12.0 by
 # `scripts/stub-signatures.R`.
+#
+# Checked against every release from targets 0.12.0 to 1.12.1. `tar_source()`
+# exists from targets 0.13.1 and gained `change_directory`, its last formal, in
+# targets 1.0.0. The formals the declaration reads are the same in all of them.
 
 # `files` names scripts or directories, and directories are listed with
 # `list.files(recursive = TRUE)`.

@@ -3,6 +3,9 @@
 #
 # Signatures generated from R version 4.5.2 (2025-10-31) and rlang 1.3.0.9000 by
 # `scripts/stub-signatures.R`.
+#
+# Checked against every release from rlang 1.0.2 to 1.3.0: the signatures are
+# the same in all of them.
 
 `%<~%` <- function(lhs, rhs) {
     declare(oak(BindingOperator))

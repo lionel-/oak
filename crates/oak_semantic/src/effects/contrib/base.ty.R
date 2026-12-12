@@ -4,6 +4,10 @@
 # Signatures generated from R version 4.5.2 (2025-10-31) and base 4.5.2 by
 # `scripts/stub-signatures.R`, except `c()`. `args(c)` reports only `...`, so
 # its signature is written by hand from `?c`.
+#
+# Checked against every release from R 4.2.0 to 4.6.2. The formals the
+# declarations read have the same names, positions and defaults in all of them.
+# `source()` gained `catch.aborts` in R 4.4.0, after the formals read here.
 
 evalq <- function(
     expr,

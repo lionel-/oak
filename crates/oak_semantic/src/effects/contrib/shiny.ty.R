@@ -4,6 +4,9 @@
 # Signatures generated from R version 4.5.2 (2025-10-31) and shiny 1.14.0 by
 # `scripts/stub-signatures.R`.
 #
+# Checked against every release from shiny 1.7.1 to 1.16.0: the signatures are
+# the same in all of them.
+#
 # Each function captures its expression and runs it later, each time it
 # reacts, in a new frame whose parent is the caller.
 
