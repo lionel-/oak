@@ -65,18 +65,37 @@ pub struct ArgumentEntry {
 }
 
 /// How the callee evaluates an argument.
+///
+/// An operand the declaration omits is `None` rather than its default, so
+/// the printer writes back what the declaration wrote. Each variant's
+/// documentation gives the meaning of an omitted operand. An omitted
+/// environment operand is read through [`Operand::environment_or_caller()`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Evaluation {
     /// `Quote`: captured unevaluated.
     Quote,
-    /// `EvalQ(envir, eager = TRUE)`: captured, then evaluated in `envir`, at
-    /// the call or, with `eager = FALSE`, at an unknown later time.
-    EvalQ { envir: Operand, timing: EvalTiming },
-    /// `Bquote`: captured, except for its `.()` holes, as `bquote()` does.
-    Bquote,
-    /// `Substitute`: captured, with the symbols the frame binds replaced, as
-    /// `substitute()` does.
-    Substitute,
+    /// `EvalQ(envir, enclos =, eager = TRUE)`: captured, then evaluated in
+    /// `envir`, at the call or, with `eager = FALSE`, at an unknown later
+    /// time. `enclos` has the meaning it has in `eval()`: where lookups
+    /// continue when `envir` is a list, data frame or pairlist rather than an
+    /// environment. An omitted `envir` or `enclos` is the caller's frame, as
+    /// in `evalq(expr)`.
+    EvalQ {
+        envir: Option<Operand>,
+        enclos: Option<Operand>,
+        timing: EvalTiming,
+    },
+    /// `Bquote(where =, splice =)`: captured, except for its `.()` holes, as
+    /// `bquote()` does. The holes are evaluated in `where`, the caller's frame
+    /// when omitted, and `..()` holes splice when `splice` is true, false
+    /// when omitted.
+    Bquote {
+        where_env: Option<Operand>,
+        splice: Option<Operand>,
+    },
+    /// `Substitute(env =)`: captured, with the symbols `env` binds replaced,
+    /// as `substitute()` does. An omitted `env` is the caller's frame.
+    Substitute { env: Option<Operand> },
     /// A package's word, which Oak stores without interpreting.
     Qualified(QualifiedWord),
 }
@@ -110,12 +129,29 @@ pub enum EffectEntry {
     /// name on its left to the value on its right, reading the name first
     /// when `read = TRUE` (`x %<>% f()`).
     BindingOperator { access: TargetAccess },
-    /// `Eval(expr, envir)`: evaluates the value of `expr` in `envir`.
-    Eval { expr: Operand, envir: Operand },
+    /// `Eval(expr, envir =, enclos =)`: evaluates the value of `expr` in
+    /// `envir`, with `envir` and `enclos` read as in
+    /// [`Evaluation::EvalQ`]. An omitted `envir` or `enclos` is the caller's
+    /// frame.
+    Eval {
+        expr: Operand,
+        envir: Option<Operand>,
+        enclos: Option<Operand>,
+    },
     /// `PackageName(package)`: `package` names a package, for completions.
     PackageName { package: Operand },
-    /// `Combine`: the value is `c()`'s combination of the arguments.
-    Combine,
+    /// `Combine(..., recursive =, use.names =)`: the value is `c()`'s
+    /// combination of the elements of the function's `...`, with `c()`'s
+    /// options. The dots are written bare, because a hole holds the value of
+    /// one formal and the dots are not one value. `dots` is the function's
+    /// `...` formal, `None` when the word omits it, which combines no
+    /// elements. An omitted `recursive` is false and an omitted `use.names`
+    /// is true.
+    Combine {
+        dots: Option<FormalRef>,
+        recursive: Option<Operand>,
+        use_names: Option<Operand>,
+    },
     /// `Returns(type)`: the type of the value the call returns.
     Returns(Operand),
     /// A package's word, which Oak stores without interpreting.
@@ -126,14 +162,26 @@ pub enum EffectEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Operand {
     Hole(Hole),
-    /// `if (.(condition)) then else otherwise`, on the value of a formal.
+    /// `if (.(condition)) then else otherwise`.
     If {
-        condition: FormalRef,
+        condition: Condition,
         then: Box<Operand>,
         otherwise: Box<Operand>,
     },
     /// A type word. Only in a type position, such as `Returns()`.
     Type(TypeExpr),
+}
+
+/// The hole in the condition of an `if` operand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Condition {
+    /// `.(x)`: the value of the formal `x`.
+    Force(FormalRef),
+    /// `.(missing(x))`: whether the call omits `x`. Unlike `.(x)`, it reads
+    /// no default, so it states what an omitted formal means when its
+    /// default is uninterpretable, absent, or evaluated in another frame
+    /// than the callee's.
+    Missing(FormalRef),
 }
 
 /// The R code inside `.()`, from the bounded set Oak interprets. Read in the
@@ -204,6 +252,20 @@ impl Declaration {
 
     pub fn effects(&self) -> &[EffectEntry] {
         &self.effects
+    }
+}
+
+/// `.(parent.frame())`, read in the callee's frame: the caller's frame.
+static CALLER_FRAME: Operand = Operand::Hole(Hole::Environment(EnvOperation::ParentFrame));
+
+impl Operand {
+    /// The operand an environment operand of a core word stands for:
+    /// `operand` when the declaration writes one, else `.(parent.frame())`,
+    /// the caller's frame. Every environment operand of the core words has
+    /// that default: `envir` and `enclos` of `EvalQ` and `Eval`, `where` of
+    /// `Bquote` and `env` of `Substitute`.
+    pub fn environment_or_caller(operand: Option<&Operand>) -> &Operand {
+        operand.unwrap_or(&CALLER_FRAME)
     }
 }
 

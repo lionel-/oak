@@ -3,8 +3,8 @@
 //! signature and a `declare(oak(...))` body:
 //!
 //! ```r
-//! local <- function(expr, envir = new.env()) {
-//!   declare(oak(expr = EvalQ(.(envir))))
+//! with <- function(data, expr, ...) {
+//!   declare(oak(expr = EvalQ(.(data), enclos = .(parent.frame()))))
 //! }
 //! ```
 //!

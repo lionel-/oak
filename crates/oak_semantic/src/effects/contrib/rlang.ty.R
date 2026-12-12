@@ -15,8 +15,3 @@
 on_load <- function(expr, env = parent.frame(), ns = topenv(env)) {
     declare(oak(expr = EvalQ(.(env), eager = FALSE)))
 }
-
-# `expr` runs in `envir` when that frame exits.
-defer <- function(expr, envir = parent.frame(), priority = c("first", "last")) {
-    declare(oak(expr = EvalQ(.(envir), eager = FALSE)))
-}

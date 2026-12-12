@@ -21,6 +21,7 @@ use oak_core::syntax_ext::RIdentifierExt;
 
 use crate::declaration::ArgumentEntry;
 use crate::declaration::AtomicKind;
+use crate::declaration::Condition;
 use crate::declaration::Declaration;
 use crate::declaration::EffectEntry;
 use crate::declaration::Evaluation;
@@ -37,6 +38,7 @@ use crate::semantic_index::EvalTiming;
 use crate::signature::env_operation;
 use crate::signature::match_arguments;
 use crate::signature::supplied_name;
+use crate::signature::ArgumentMatch;
 use crate::signature::Formal;
 use crate::signature::Signature;
 use crate::value::Value;
@@ -60,6 +62,7 @@ pub struct DeclarationDiagnostic {
 }
 
 const EVALUATION_WORDS: &[&str] = &["Quote", "EvalQ", "Bquote", "Substitute"];
+const COMBINE_PARAMETERS: &[&str] = &["...", "recursive", "use.names"];
 const EFFECT_WORDS: &[&str] = &[
     "Attach",
     "Source",
@@ -76,8 +79,13 @@ const EXPECTED_EVALUATION: &str =
 const EXPECTED_TYPE: &str = "A type is `Never` or an atomic type name such as `Character`.";
 const EXPECTED_EFFECT: &str = "An unnamed entry takes `Attach()`, `Source()`, `Assign()`, `BindingOperator`, `Eval()`, `PackageName()`, `Combine` or `Returns()`.";
 const EXPECTED_HOLE_CONTENT: &str = "A `.()` hole holds a formal, `substitute()` of a formal, or one of `parent.frame()`, `globalenv()`, `environment()` and `new.env()`.";
-const EXPECTED_CONDITION: &str =
-    "The condition of an `if` operand is a `.()` hole holding a formal, as in `if (.(local))`.";
+const EXPECTED_CONDITION: &str = "The condition of an `if` operand is a `.()` hole holding a formal or `missing()` of a formal, as in `if (.(local))` or `if (.(missing(envir)))`.";
+const EXPECTED_MISSING: &str = "`missing()` in a hole takes one formal, as in `.(missing(envir))`.";
+const MISSING_OUTSIDE_CONDITION: &str =
+    "`.(missing())` is only an `if` condition, as in `if (.(missing(envir))) .(parent.frame()) else .(envir)`.";
+const DOTS_IN_HOLE: &str = "A `.()` hole holds the value of one formal, and the dots are not one value. Write a bare `...` where a word takes the dots, as in `Combine(...)`.";
+const DOTS_AS_OPERAND: &str =
+    "The dots are not one value. Only a word that takes the dots, such as `Combine(...)`, accepts a bare `...`.";
 
 /// Read the declaration of `function`: the `oak()` entry of a `declare()`
 /// call (or `~declare()`) that is the first statement of its body. `None`
@@ -162,10 +170,19 @@ struct Parser {
     effects: Vec<EffectEntry>,
     /// The kinds held once that an accepted entry already has.
     held: Vec<HeldOnce>,
-    /// The `.(x)` holes of accepted entries, with their ranges.
-    forced: Vec<(FormalRef, TextRange)>,
-    /// The `.(x)` holes of the entry being read, kept only if it is accepted.
-    entry_forced: Vec<(FormalRef, TextRange)>,
+    /// The formals that accepted entries force, with where and how.
+    forced: Vec<(FormalRef, TextRange, Forcing)>,
+    /// The formals the entry being read forces, kept only if it is accepted.
+    entry_forced: Vec<(FormalRef, TextRange, Forcing)>,
+}
+
+/// How an entry forces a formal, for the contradiction diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Forcing {
+    /// A `.(x)` hole.
+    Hole,
+    /// `Combine(...)`, which forces the dots.
+    CombinedDots,
 }
 
 /// An entry kind that the effect backend holds once per function, so a
@@ -256,7 +273,7 @@ impl Parser {
 
         if matches!(
             evaluation,
-            Some(Evaluation::Bquote | Evaluation::Substitute)
+            Some(Evaluation::Bquote { .. } | Evaluation::Substitute { .. })
         ) && !self.hold(HeldOnce::ArgumentHandler, range)
         {
             return;
@@ -289,27 +306,41 @@ impl Parser {
                     Some(Evaluation::Quote)
                 },
                 "Bquote" => {
-                    self.word_arguments(&name, range, call.as_ref(), &[], &[])?;
-                    Some(Evaluation::Bquote)
+                    let arguments =
+                        self.word_arguments(&name, range, call.as_ref(), &["where", "splice"], &[
+                        ])?;
+                    let where_env = self.optional_operand(arguments[0].as_ref())?;
+                    let splice = self.optional_operand(arguments[1].as_ref())?;
+                    Some(Evaluation::Bquote { where_env, splice })
                 },
                 "Substitute" => {
-                    self.word_arguments(&name, range, call.as_ref(), &[], &[])?;
-                    Some(Evaluation::Substitute)
+                    let arguments =
+                        self.word_arguments(&name, range, call.as_ref(), &["env"], &[])?;
+                    let env = self.optional_operand(arguments[0].as_ref())?;
+                    Some(Evaluation::Substitute { env })
                 },
                 "EvalQ" => {
-                    let arguments =
-                        self.word_arguments(&name, range, call.as_ref(), &["envir", "eager"], &[
-                            "envir",
-                        ])?;
-                    let envir = self.operand(arguments[0].as_ref()?, Slot::Value)?;
-                    let timing = match &arguments[1] {
+                    let arguments = self.word_arguments(
+                        &name,
+                        range,
+                        call.as_ref(),
+                        &["envir", "enclos", "eager"],
+                        &[],
+                    )?;
+                    let envir = self.optional_operand(arguments[0].as_ref())?;
+                    let enclos = self.optional_operand(arguments[1].as_ref())?;
+                    let timing = match &arguments[2] {
                         None => EvalTiming::Eager,
                         Some(eager) => match self.logical(eager, "eager")? {
                             true => EvalTiming::Eager,
                             false => EvalTiming::Lazy,
                         },
                     };
-                    Some(Evaluation::EvalQ { envir, timing })
+                    Some(Evaluation::EvalQ {
+                        envir,
+                        enclos,
+                        timing,
+                    })
                 },
                 _ => {
                     self.word_error(&name, range, EXPECTED_EVALUATION);
@@ -430,11 +461,18 @@ impl Parser {
                 Some(EffectEntry::BindingOperator { access })
             },
             "Eval" => {
-                let arguments = self
-                    .word_arguments(&name, range, call, &["expr", "envir"], &["expr", "envir"])?;
+                let arguments =
+                    self.word_arguments(&name, range, call, &["expr", "envir", "enclos"], &[
+                        "expr",
+                    ])?;
                 let expr = self.operand(arguments[0].as_ref()?, Slot::Value)?;
-                let envir = self.operand(arguments[1].as_ref()?, Slot::Value)?;
-                Some(EffectEntry::Eval { expr, envir })
+                let envir = self.optional_operand(arguments[1].as_ref())?;
+                let enclos = self.optional_operand(arguments[2].as_ref())?;
+                Some(EffectEntry::Eval {
+                    expr,
+                    envir,
+                    enclos,
+                })
             },
             "PackageName" => {
                 let arguments =
@@ -442,10 +480,7 @@ impl Parser {
                 let package = self.operand(arguments[0].as_ref()?, Slot::Value)?;
                 Some(EffectEntry::PackageName { package })
             },
-            "Combine" => {
-                self.word_arguments(&name, range, call, &[], &[])?;
-                Some(EffectEntry::Combine)
-            },
+            "Combine" => self.combine(range, call),
             "Returns" => {
                 let arguments = self.word_arguments(&name, range, call, &["type"], &["type"])?;
                 let ty = self.operand(arguments[0].as_ref()?, Slot::Type)?;
@@ -518,6 +553,70 @@ impl Parser {
             envir,
             target,
         })
+    }
+
+    /// `Combine(..., recursive =, use.names =)`.
+    fn combine(&mut self, range: TextRange, call: Option<&RCall>) -> Option<EffectEntry> {
+        let arguments = self.word_arguments("Combine", range, call, COMBINE_PARAMETERS, &[])?;
+        let recursive = self.optional_operand(arguments[1].as_ref())?;
+        let use_names = self.optional_operand(arguments[2].as_ref())?;
+        let dots = match call {
+            None => None,
+            Some(call) => self.combined_dots(call)?,
+        };
+        Some(EffectEntry::Combine {
+            dots,
+            recursive,
+            use_names,
+        })
+    }
+
+    /// The function's `...` formal, when the arguments `call` passes to
+    /// `Combine()`'s own `...` are one bare `...`. `Some(None)` when it
+    /// passes none.
+    fn combined_dots(&mut self, call: &RCall) -> Option<Option<FormalRef>> {
+        let signature = Signature::from_names(COMBINE_PARAMETERS.iter().copied());
+        let matched = match_arguments(&signature, call);
+        let mut dots = None;
+        for (argument, kind) in matched.arguments().zip(matched.matches()) {
+            if *kind != ArgumentMatch::Dots {
+                continue;
+            }
+            let Some(value) = argument.value else {
+                self.error(
+                    call.syntax().text_trimmed_range(),
+                    "An argument of a word needs a value.",
+                );
+                return None;
+            };
+            let value_range = value.syntax().text_trimmed_range();
+            if argument.is_named || !matches!(value, AnyRExpression::RDots(_)) {
+                let message = match is_dots_hole(value) {
+                    true => DOTS_IN_HOLE,
+                    false => {
+                        "`Combine` takes the function's dots as a bare `...`, as in `Combine(...)`."
+                    },
+                };
+                self.error(value_range, message);
+                return None;
+            }
+            if dots.is_some() {
+                self.error(value_range, "`Combine` takes `...` once.");
+                return None;
+            }
+            let Some(formal) = self.formal_ref("...") else {
+                self.error(value_range, "`...` is not a formal of this function.");
+                return None;
+            };
+            dots = Some(formal);
+        }
+        // `c(...)` evaluates every element of the dots.
+        if let Some(formal) = dots {
+            let range = call.syntax().text_trimmed_range();
+            self.entry_forced
+                .push((formal, range, Forcing::CombinedDots));
+        }
+        Some(dots)
     }
 
     /// A package's word, with its arguments read as operands. Oak doesn't
@@ -604,12 +703,16 @@ impl Parser {
     }
 
     fn operand(&mut self, expr: &AnyRExpression, slot: Slot) -> Option<Operand> {
-        let expr = strip_parentheses(expr.clone());
+        let expr = self.unwrap_operand(expr)?;
         if let AnyRExpression::RIfStatement(statement) = &expr {
             return self.if_operand(statement, slot);
         }
         if let Some(call) = hole_call(&expr) {
             return self.hole(&call).map(Operand::Hole);
+        }
+        if let AnyRExpression::RDots(dots) = &expr {
+            self.error(dots.syntax().text_trimmed_range(), DOTS_AS_OPERAND);
+            return None;
         }
         match slot {
             Slot::Type => self.type_word(&expr).map(Operand::Type),
@@ -623,18 +726,32 @@ impl Parser {
         }
     }
 
-    /// `if (.(formal)) then else otherwise`.
+    /// `expr` without the parentheses and braces around it. Air formats a
+    /// multi-line `if` operand with braced branches, so a brace holding one
+    /// expression reads as that expression, as R evaluates it.
+    fn unwrap_operand(&mut self, expr: &AnyRExpression) -> Option<AnyRExpression> {
+        let mut expr = strip_parentheses(expr.clone());
+        while let AnyRExpression::RBracedStatements(braced) = &expr {
+            let mut statements = braced
+                .statements()
+                .iter()
+                .filter_map(|statement| statement.expression());
+            let (Some(only), None) = (statements.next(), statements.next()) else {
+                self.error(
+                    braced.syntax().text_trimmed_range(),
+                    "A braced operand holds exactly one expression.",
+                );
+                return None;
+            };
+            expr = strip_parentheses(only);
+        }
+        Some(expr)
+    }
+
+    /// `if (.(formal)) then else otherwise` or
+    /// `if (.(missing(formal))) then else otherwise`.
     fn if_operand(&mut self, statement: &RIfStatement, slot: Slot) -> Option<Operand> {
-        let condition = strip_parentheses(statement.condition().ok()?);
-        let condition_range = condition.syntax().text_trimmed_range();
-        let Some(call) = hole_call(&condition) else {
-            self.error(condition_range, EXPECTED_CONDITION);
-            return None;
-        };
-        let Hole::Force(condition) = self.hole(&call)? else {
-            self.error(condition_range, EXPECTED_CONDITION);
-            return None;
-        };
+        let condition = self.condition(&strip_parentheses(statement.condition().ok()?))?;
 
         let then = self.operand(&statement.consequence().ok()?, slot)?;
         let Some(else_clause) = statement.else_clause() else {
@@ -652,6 +769,39 @@ impl Parser {
         })
     }
 
+    /// The condition of an `if` operand: `.(formal)` or `.(missing(formal))`.
+    fn condition(&mut self, condition: &AnyRExpression) -> Option<Condition> {
+        let range = condition.syntax().text_trimmed_range();
+        let Some(call) = hole_call(condition) else {
+            self.error(range, EXPECTED_CONDITION);
+            return None;
+        };
+        if let Some(missing) = missing_call(&call) {
+            return self.missing(&missing, range).map(Condition::Missing);
+        }
+        let Hole::Force(formal) = self.hole(&call)? else {
+            self.error(range, EXPECTED_CONDITION);
+            return None;
+        };
+        Some(Condition::Force(formal))
+    }
+
+    /// The formal of `missing(formal)`, written in the hole at `range`. It
+    /// doesn't force the formal, so it isn't recorded as a forcing hole.
+    /// `missing(...)` is accepted, as R accepts it. A parenthesized argument
+    /// is not, as R rejects `missing((x))`.
+    fn missing(&mut self, call: &RCall, range: TextRange) -> Option<FormalRef> {
+        let name = match only_unnamed_argument(call) {
+            Some(AnyRExpression::RIdentifier(identifier)) => identifier.name_text(),
+            Some(AnyRExpression::RDots(_)) => String::from("..."),
+            _ => {
+                self.error(range, EXPECTED_MISSING);
+                return None;
+            },
+        };
+        self.formal_in_hole(&name, range)
+    }
+
     /// The content of a `.()` hole call.
     fn hole(&mut self, call: &RCall) -> Option<Hole> {
         let range = call.syntax().text_trimmed_range();
@@ -661,9 +811,17 @@ impl Parser {
         };
         let content = strip_parentheses(content);
         match &content {
+            AnyRExpression::RDots(_) => {
+                self.error(range, DOTS_IN_HOLE);
+                None
+            },
+            AnyRExpression::RCall(inner) if is_call_to(inner, "missing") => {
+                self.error(range, MISSING_OUTSIDE_CONDITION);
+                None
+            },
             AnyRExpression::RIdentifier(identifier) => {
-                let formal = self.formal_in_hole(&identifier.name_text(), range)?;
-                self.entry_forced.push((formal, range));
+                let formal = self.value_formal_in_hole(&identifier.name_text(), range)?;
+                self.entry_forced.push((formal, range, Forcing::Hole));
                 Some(Hole::Force(formal))
             },
             AnyRExpression::RCall(inner) if is_call_to(inner, "substitute") => {
@@ -675,7 +833,7 @@ impl Parser {
                     );
                     return None;
                 };
-                let formal = self.formal_in_hole(&identifier.name_text(), range)?;
+                let formal = self.value_formal_in_hole(&identifier.name_text(), range)?;
                 Some(Hole::Substitute(formal))
             },
             _ => match env_operation(&content) {
@@ -694,6 +852,17 @@ impl Parser {
             self.error(range, format!("`{name}` is not a formal of this function."));
         }
         formal
+    }
+
+    /// A formal whose value a hole reads. The dots are rejected by the
+    /// formal they resolve to, so a backticked `` `...` `` is rejected too.
+    fn value_formal_in_hole(&mut self, name: &str, range: TextRange) -> Option<FormalRef> {
+        let formal = self.formal_in_hole(name, range)?;
+        if self.signature.dots() == Some(formal.0) {
+            self.error(range, DOTS_IN_HOLE);
+            return None;
+        }
+        Some(formal)
     }
 
     fn head(&mut self, expr: &AnyRExpression) -> Head {
@@ -783,11 +952,12 @@ impl Parser {
         self.forced.append(&mut self.entry_forced);
     }
 
-    /// A `.(x)` hole forces `x`, which contradicts an entry that captures
-    /// `x`. The two can be written in either order.
+    /// A `.(x)` hole forces `x`, and `Combine(...)` forces the dots, which
+    /// contradicts an entry that captures them. The two can be written in
+    /// either order.
     fn check_forced_captures(&mut self) {
         let mut diagnostics = Vec::new();
-        for (formal, range) in &self.forced {
+        for (formal, range, forcing) in &self.forced {
             let Some(entry) = self.arguments.iter().find(|entry| entry.formal == *formal) else {
                 continue;
             };
@@ -796,8 +966,8 @@ impl Parser {
                 Some(
                     Evaluation::Quote |
                         Evaluation::EvalQ { .. } |
-                        Evaluation::Bquote |
-                        Evaluation::Substitute
+                        Evaluation::Bquote { .. } |
+                        Evaluation::Substitute { .. }
                 )
             );
             if !captures {
@@ -806,10 +976,13 @@ impl Parser {
             let Some(name) = self.signature.formals().get(formal.0).map(Formal::name) else {
                 continue;
             };
-            let written = sym_quote_invalid(name);
+            let written = match forcing {
+                Forcing::Hole => format!(".({})", sym_quote_invalid(name)),
+                Forcing::CombinedDots => String::from("Combine(...)"),
+            };
             diagnostics.push(DeclarationDiagnostic {
                 range: *range,
-                message: format!("`.({written})` forces `{name}`, which its entry captures."),
+                message: format!("`{written}` forces `{name}`, which its entry captures."),
             });
         }
         self.diagnostics.append(&mut diagnostics);
@@ -861,7 +1034,7 @@ fn held_once(effect: &EffectEntry) -> Option<HeldOnce> {
         EffectEntry::Assign { .. } | EffectEntry::BindingOperator { .. } => {
             Some(HeldOnce::Assignment)
         },
-        EffectEntry::Combine => Some(HeldOnce::Combine),
+        EffectEntry::Combine { .. } => Some(HeldOnce::Combine),
         EffectEntry::Returns(_) => Some(HeldOnce::Returns),
         EffectEntry::PackageName { .. } | EffectEntry::Qualified(_) => None,
     }
@@ -873,6 +1046,21 @@ fn hole_call(expr: &AnyRExpression) -> Option<RCall> {
         return None;
     };
     is_call_to(call, ".").then(|| call.clone())
+}
+
+/// The `missing()` call when a hole holds one.
+fn missing_call(hole: &RCall) -> Option<RCall> {
+    match strip_parentheses(only_unnamed_argument(hole)?) {
+        AnyRExpression::RCall(inner) if is_call_to(&inner, "missing") => Some(inner),
+        _ => None,
+    }
+}
+
+/// Whether `expr` is `.(...)`.
+fn is_dots_hole(expr: &AnyRExpression) -> bool {
+    hole_call(expr)
+        .and_then(|call| only_unnamed_argument(&call))
+        .is_some_and(|content| matches!(strip_parentheses(content), AnyRExpression::RDots(_)))
 }
 
 fn is_call_to(call: &RCall, name: &str) -> bool {

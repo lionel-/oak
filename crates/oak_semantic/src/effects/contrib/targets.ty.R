@@ -9,7 +9,8 @@
 # targets 1.0.0. The formals the declaration reads are the same in all of them.
 
 # `files` names scripts or directories, and directories are listed with
-# `list.files(recursive = TRUE)`.
+# `list.files(recursive = TRUE)`. The default `envir` is uninterpretable. Under
+# the default targets configuration it is the global environment.
 tar_source <- function(
     files = "R",
     envir = targets::tar_option_get("envir"),
@@ -17,7 +18,7 @@ tar_source <- function(
 ) {
     declare(oak(Source(
         .(files),
-        envir = .(envir),
+        envir = if (.(missing(envir))) .(globalenv()) else .(envir),
         target = "file_or_dir",
         recursive = TRUE
     )))

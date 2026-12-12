@@ -217,7 +217,7 @@ pub fn is_reserved(name: &str) -> bool {
 
 /// `..1`, `..2`, ..., the variadic positional accessors. Listed in
 /// `?Reserved` as "..1, ..2 etc.".
-fn is_dot_dot_n(name: &str) -> bool {
+pub fn is_dot_dot_n(name: &str) -> bool {
     let Some(rest) = name.strip_prefix("..") else {
         return false;
     };

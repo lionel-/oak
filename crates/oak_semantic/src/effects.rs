@@ -46,9 +46,8 @@ pub mod fuzz;
 
 /// Registry entries keyed by function name so they can be queried by `lookup()`
 /// (package plus function) and `annotates()` (function only) probe on. Entries
-/// for a name carried by several packages (e.g. `defer()` in both withr and
-/// rlang) are kept in registry order, so `lookup` breaks a tie the same way a
-/// scan of `REGISTRY` would.
+/// for a name carried by several packages are kept in registry order, so
+/// `lookup` breaks a tie the same way a scan of `REGISTRY` would.
 static INDEX: LazyLock<FxHashMap<&'static str, Vec<(&'static str, &'static FunctionHandlers)>>> =
     LazyLock::new(|| {
         let mut index: FxHashMap<&'static str, Vec<(&'static str, &'static FunctionHandlers)>> =

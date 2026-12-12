@@ -18,32 +18,47 @@ evalq <- function(
         baseenv()
     }
 ) {
-    declare(oak(expr = EvalQ(.(envir))))
+    declare(oak(
+        expr = EvalQ(
+            .(envir),
+            enclos = if (.(missing(enclos))) .(parent.frame()) else .(enclos)
+        )
+    ))
 }
 
 # `expr` runs in the frame that calls `on.exit()`, when that frame exits.
 on.exit <- function(expr = NULL, add = FALSE, after = TRUE) {
-    declare(oak(expr = EvalQ(.(parent.frame()), eager = FALSE)))
+    declare(oak(expr = EvalQ(eager = FALSE)))
 }
 
+# R evaluates the default `new.env()` in the caller, so its parent is the
+# caller's frame.
 local <- function(expr, envir = new.env()) {
-    declare(oak(expr = EvalQ(.(envir))))
+    declare(oak(
+        expr = EvalQ(
+            if (.(missing(envir))) {
+                .(new.env(parent = parent.frame()))
+            } else {
+                .(envir)
+            }
+        )
+    ))
 }
 
 with <- function(data, expr, ...) {
-    declare(oak(expr = EvalQ(.(data))))
+    declare(oak(expr = EvalQ(.(data), enclos = .(parent.frame()))))
 }
 
 with.default <- function(data, expr, ...) {
-    declare(oak(expr = EvalQ(.(data))))
+    declare(oak(expr = EvalQ(.(data), enclos = .(parent.frame()))))
 }
 
 within <- function(data, expr, ...) {
-    declare(oak(expr = EvalQ(.(data))))
+    declare(oak(expr = EvalQ(.(data), enclos = .(parent.frame()))))
 }
 
 within.data.frame <- function(data, expr, ...) {
-    declare(oak(expr = EvalQ(.(data))))
+    declare(oak(expr = EvalQ(.(data), enclos = .(parent.frame()))))
 }
 
 quote <- function(expr) {
@@ -59,15 +74,24 @@ eval <- function(
         baseenv()
     }
 ) {
-    declare(oak(Eval(.(expr), envir = .(envir))))
+    declare(oak(Eval(
+        .(expr),
+        envir = .(envir),
+        enclos = if (.(missing(enclos))) .(parent.frame()) else .(enclos)
+    )))
 }
 
 bquote <- function(expr, where = parent.frame(), splice = FALSE) {
-    declare(oak(expr = Bquote))
+    declare(oak(expr = Bquote(where = .(where), splice = .(splice))))
 }
 
+# `env` has no default. R reads a missing `env` as the caller's frame.
 substitute <- function(expr, env) {
-    declare(oak(expr = Substitute))
+    declare(oak(
+        expr = Substitute(
+            env = if (.(missing(env))) .(parent.frame()) else .(env)
+        )
+    ))
 }
 
 library <- function(
@@ -152,6 +176,9 @@ source <- function(
     )))
 }
 
+# The default `envir = as.environment(pos)` is uninterpretable. With `pos`
+# omitted too, it is the frame `assign()` is called from. With `pos` alone,
+# `.(envir)` reads that default, an environment Oak can't identify.
 assign <- function(
     x,
     value,
@@ -163,7 +190,11 @@ assign <- function(
     declare(oak(Assign(
         .(x),
         .(value),
-        envir = .(envir),
+        envir = if (.(missing(envir))) {
+            if (.(missing(pos))) .(parent.frame()) else .(envir)
+        } else {
+            .(envir)
+        },
         inherits = .(inherits)
     )))
 }
@@ -183,7 +214,11 @@ delayedAssign <- function(
 }
 
 c <- function(..., recursive = FALSE, use.names = TRUE) {
-    declare(oak(Combine))
+    declare(oak(Combine(
+        ...,
+        recursive = .(recursive),
+        use.names = .(use.names)
+    )))
 }
 
 stop <- function(..., call. = TRUE, domain = NULL) {

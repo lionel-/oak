@@ -1,8 +1,10 @@
 use std::fmt;
 
+use oak_core::identifier::is_dot_dot_n;
 use oak_core::identifier::is_valid_symbol;
 
 use crate::declaration::ArgumentEntry;
+use crate::declaration::Condition;
 use crate::declaration::Declaration;
 use crate::declaration::EffectEntry;
 use crate::declaration::EnvOperation;
@@ -86,18 +88,63 @@ impl Declaration {
     fn write_evaluation(&self, f: &mut fmt::Formatter<'_>, evaluation: &Evaluation) -> fmt::Result {
         match evaluation {
             Evaluation::Quote => f.write_str("Quote"),
-            Evaluation::EvalQ { envir, timing } => {
-                f.write_str("EvalQ(")?;
-                self.write_operand(f, envir)?;
-                if *timing == EvalTiming::Lazy {
-                    f.write_str(", eager = FALSE")?;
-                }
-                f.write_str(")")
+            Evaluation::EvalQ {
+                envir,
+                enclos,
+                timing,
+            } => {
+                let eager = (*timing == EvalTiming::Lazy).then_some("eager = FALSE");
+                self.write_word(f, "EvalQ", &[
+                    WordPart::Operand(None, envir.as_ref()),
+                    WordPart::Operand(Some("enclos"), enclos.as_ref()),
+                    WordPart::Text(eager),
+                ])
             },
-            Evaluation::Bquote => f.write_str("Bquote"),
-            Evaluation::Substitute => f.write_str("Substitute"),
+            Evaluation::Bquote { where_env, splice } => self.write_word(f, "Bquote", &[
+                WordPart::Operand(Some("where"), where_env.as_ref()),
+                WordPart::Operand(Some("splice"), splice.as_ref()),
+            ]),
+            Evaluation::Substitute { env } => {
+                self.write_word(f, "Substitute", &[WordPart::Operand(
+                    Some("env"),
+                    env.as_ref(),
+                )])
+            },
             Evaluation::Qualified(word) => self.write_qualified(f, word),
         }
+    }
+
+    /// Writes a core word with the parts that are present, bare when none
+    /// is.
+    fn write_word(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        word: &str,
+        parts: &[WordPart<'_>],
+    ) -> fmt::Result {
+        f.write_str(word)?;
+        let mut first = true;
+        for part in parts {
+            if !part.is_present() {
+                continue;
+            }
+            f.write_str(if first { "(" } else { ", " })?;
+            first = false;
+            match part {
+                WordPart::Operand(name, Some(operand)) => {
+                    if let Some(name) = name {
+                        write!(f, "{name} = ")?;
+                    }
+                    self.write_operand(f, operand)?;
+                },
+                WordPart::Text(Some(text)) => f.write_str(text)?,
+                WordPart::Operand(_, None) | WordPart::Text(None) => {},
+            }
+        }
+        if !first {
+            f.write_str(")")?;
+        }
+        Ok(())
     }
 
     fn write_effect(&self, f: &mut fmt::Formatter<'_>, effect: &EffectEntry) -> fmt::Result {
@@ -156,19 +203,29 @@ impl Declaration {
                 TargetAccess::Write => f.write_str("BindingOperator"),
                 TargetAccess::ReadWrite => f.write_str("BindingOperator(read = TRUE)"),
             },
-            EffectEntry::Eval { expr, envir } => {
-                f.write_str("Eval(")?;
-                self.write_operand(f, expr)?;
-                f.write_str(", envir = ")?;
-                self.write_operand(f, envir)?;
-                f.write_str(")")
-            },
+            EffectEntry::Eval {
+                expr,
+                envir,
+                enclos,
+            } => self.write_word(f, "Eval", &[
+                WordPart::Operand(None, Some(expr)),
+                WordPart::Operand(Some("envir"), envir.as_ref()),
+                WordPart::Operand(Some("enclos"), enclos.as_ref()),
+            ]),
             EffectEntry::PackageName { package } => {
                 f.write_str("PackageName(")?;
                 self.write_operand(f, package)?;
                 f.write_str(")")
             },
-            EffectEntry::Combine => f.write_str("Combine"),
+            EffectEntry::Combine {
+                dots,
+                recursive,
+                use_names,
+            } => self.write_word(f, "Combine", &[
+                WordPart::Text(dots.map(|_| "...")),
+                WordPart::Operand(Some("recursive"), recursive.as_ref()),
+                WordPart::Operand(Some("use.names"), use_names.as_ref()),
+            ]),
             EffectEntry::Returns(ty) => {
                 f.write_str("Returns(")?;
                 self.write_operand(f, ty)?;
@@ -186,7 +243,14 @@ impl Declaration {
                 then,
                 otherwise,
             } => {
-                write!(f, "if (.({})) ", self.formal_text(*condition))?;
+                match condition {
+                    Condition::Force(formal) => {
+                        write!(f, "if (.({})) ", self.formal_text(*formal))?
+                    },
+                    Condition::Missing(formal) => {
+                        write!(f, "if (.(missing({}))) ", self.formal_text(*formal))?
+                    },
+                }
                 // Without parentheses, an `if` in the `then` branch would take
                 // the `else` that follows.
                 if matches!(**then, Operand::If { .. }) {
@@ -239,11 +303,33 @@ impl Declaration {
     }
 }
 
+/// A part of a core word's call, which [`Declaration::write_word()`] leaves
+/// out when its value is `None`.
+enum WordPart<'a> {
+    /// An operand, positional when the name is `None`.
+    Operand(Option<&'static str>, Option<&'a Operand>),
+    /// Text written as is, such as `eager = FALSE` or a bare `...`.
+    Text(Option<&'static str>),
+}
+
+impl WordPart<'_> {
+    fn is_present(&self) -> bool {
+        match self {
+            WordPart::Operand(_, value) => value.is_some(),
+            WordPart::Text(text) => text.is_some(),
+        }
+    }
+}
+
 /// A formal's name as an identifier. Oak reads backticked names without
 /// decoding their escapes, so the name goes between backticks as it is:
 /// escaping its backslashes would change the name read back.
+///
+/// A bare `..1` parses as a dots accessor rather than an identifier, which a
+/// hole or `missing()` doesn't take, so a formal with that name is
+/// backticked.
 fn formal_symbol(name: &str) -> String {
-    match is_valid_symbol(name) {
+    match is_valid_symbol(name) && !is_dot_dot_n(name) {
         true => name.to_string(),
         false => format!("`{name}`"),
     }

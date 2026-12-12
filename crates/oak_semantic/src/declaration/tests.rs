@@ -75,7 +75,15 @@ fn environment(operation: EnvOperation) -> Operand {
 
 fn if_operand(condition: usize, then: Operand, otherwise: Operand) -> Operand {
     Operand::If {
-        condition: FormalRef(condition),
+        condition: Condition::Force(FormalRef(condition)),
+        then: Box::new(then),
+        otherwise: Box::new(otherwise),
+    }
+}
+
+fn if_missing(formal: usize, then: Operand, otherwise: Operand) -> Operand {
+    Operand::If {
+        condition: Condition::Missing(FormalRef(formal)),
         then: Box::new(then),
         otherwise: Box::new(otherwise),
     }
@@ -90,7 +98,11 @@ fn argument(index: usize, evaluation: Option<Evaluation>, ty: Option<TypeExpr>) 
 }
 
 fn eval_q(envir: Operand, timing: EvalTiming) -> Option<Evaluation> {
-    Some(Evaluation::EvalQ { envir, timing })
+    Some(Evaluation::EvalQ {
+        envir: Some(envir),
+        enclos: None,
+        timing,
+    })
 }
 
 fn new_env(parent: EnvOperation) -> EnvOperation {
@@ -278,23 +290,86 @@ fn test_quote_with_argument_is_invalid() {
 }
 
 #[test]
-fn test_bare_eval_q_is_invalid() {
-    assert_eq!(messages("function(x) declare(oak(x = EvalQ))"), vec![
-        String::from("`EvalQ` needs an argument for `envir`.")
-    ]);
+fn test_eval_q_operands_may_be_omitted() {
+    let declaration = parse_clean("function(x) declare(oak(x = EvalQ))");
+    assert_eq!(declaration.arguments(), &[argument(
+        0,
+        Some(Evaluation::EvalQ {
+            envir: None,
+            enclos: None,
+            timing: EvalTiming::Eager,
+        }),
+        None
+    )]);
+    assert_eq!(
+        declaration,
+        parse_clean("function(x) declare(oak(x = EvalQ()))")
+    );
+
+    let declaration = parse_clean("function(x) declare(oak(x = EvalQ(eager = FALSE)))");
+    assert_eq!(declaration.arguments(), &[argument(
+        0,
+        Some(Evaluation::EvalQ {
+            envir: None,
+            enclos: None,
+            timing: EvalTiming::Lazy,
+        }),
+        None
+    )]);
 }
 
 #[test]
-fn test_eval_q_without_envir_is_invalid() {
-    let parsed = parse_source("function(x) declare(oak(x = EvalQ(eager = FALSE)))");
-    assert_eq!(parsed.declaration.arguments(), &[]);
+fn test_eval_q_enclos() {
+    let declaration = parse_clean(
+        "function(data, expr) declare(oak(expr = EvalQ(.(data), enclos = .(parent.frame()))))",
+    );
+    assert_eq!(declaration.arguments(), &[argument(
+        1,
+        Some(Evaluation::EvalQ {
+            envir: Some(force(0)),
+            enclos: Some(environment(EnvOperation::ParentFrame)),
+            timing: EvalTiming::Eager,
+        }),
+        None
+    )]);
+
+    // Word arguments go through R's matcher, so a partial name is accepted.
     assert_eq!(
-        parsed
-            .diagnostics
-            .into_iter()
-            .map(|diagnostic| diagnostic.message)
-            .collect::<Vec<_>>(),
-        vec![String::from("`EvalQ` needs an argument for `envir`.")]
+        parse_clean(
+            "function(data, expr) declare(oak(expr = EvalQ(enc = .(parent.frame()), .(data))))"
+        ),
+        declaration
+    );
+
+    let declaration = parse_clean(
+        "function(expr, enclos) declare(oak(expr = EvalQ(enclos = .(enclos), eager = FALSE)))",
+    );
+    assert_eq!(declaration.arguments(), &[argument(
+        0,
+        Some(Evaluation::EvalQ {
+            envir: None,
+            enclos: Some(force(1)),
+            timing: EvalTiming::Lazy,
+        }),
+        None
+    )]);
+}
+
+#[test]
+fn test_eval_q_duplicate_operand_is_invalid() {
+    assert_eq!(
+        messages(
+            "function(x, e) declare(oak(x = EvalQ(enclos = .(e), enclos = .(parent.frame()))))"
+        ),
+        vec![String::from(
+            "The arguments don't match `EvalQ(envir, enclos, eager)`."
+        )]
+    );
+    assert_eq!(
+        messages("function(x, e) declare(oak(x = EvalQ(.(e), parent = .(e))))"),
+        vec![String::from(
+            "The arguments don't match `EvalQ(envir, enclos, eager)`."
+        )]
     );
 }
 
@@ -326,11 +401,19 @@ fn test_eval_q_reads_formal() {
 #[test]
 fn test_evalq_stub() {
     let declaration = parse_clean(
-        "function(expr, envir = parent.frame(), enclos) declare(oak(expr = EvalQ(.(envir))))",
+        "function(expr, envir = parent.frame(), enclos) declare(oak(expr = EvalQ(.(envir), enclos = if (.(missing(enclos))) .(parent.frame()) else .(enclos))))",
     );
     assert_eq!(declaration.arguments(), &[argument(
         0,
-        eval_q(force(1), EvalTiming::Eager),
+        Some(Evaluation::EvalQ {
+            envir: Some(force(1)),
+            enclos: Some(if_missing(
+                2,
+                environment(EnvOperation::ParentFrame),
+                force(2)
+            )),
+            timing: EvalTiming::Eager,
+        }),
         None
     )]);
     assert_eq!(
@@ -342,11 +425,15 @@ fn test_evalq_stub() {
 
 #[test]
 fn test_local_stub() {
-    let declaration =
-        parse_clean("function(expr, envir = new.env()) declare(oak(expr = EvalQ(.(envir))))");
+    let declaration = parse_clean(
+        "function(expr, envir = new.env()) declare(oak(expr = EvalQ(if (.(missing(envir))) .(new.env(parent = parent.frame())) else .(envir))))",
+    );
     assert_eq!(declaration.arguments(), &[argument(
         0,
-        eval_q(force(1), EvalTiming::Eager),
+        eval_q(
+            if_missing(1, environment(new_env(EnvOperation::ParentFrame)), force(1)),
+            EvalTiming::Eager
+        ),
         None
     )]);
     assert_eq!(
@@ -810,7 +897,7 @@ fn test_if_without_else_is_invalid() {
 #[test]
 fn test_if_condition_must_force_a_formal() {
     let expected = vec![String::from(
-        "The condition of an `if` operand is a `.()` hole holding a formal, as in `if (.(local))`.",
+        "The condition of an `if` operand is a `.()` hole holding a formal or `missing()` of a formal, as in `if (.(local))` or `if (.(missing(envir)))`.",
     )];
     assert_eq!(
         messages("function(a, b) declare(oak(Attach(if (a) .(a) else .(b))))"),
@@ -830,6 +917,256 @@ fn test_nested_if_operand() {
     assert_eq!(declaration.effects(), &[EffectEntry::Attach {
         package: if_operand(0, if_operand(1, force(2), substitute(2)), substitute(2)),
     }]);
+}
+
+// `missing()` conditions
+
+#[test]
+fn test_missing_condition() {
+    let declaration = parse_clean(
+        "function(file, envir = getOption(\"e\")) declare(oak(Source(.(file), envir = if (.(missing(envir))) .(globalenv()) else .(envir))))",
+    );
+    assert_eq!(declaration.effects(), &[EffectEntry::Source {
+        path: force(0),
+        envir: if_missing(1, environment(EnvOperation::GlobalEnv), force(1)),
+        target: SourceTarget::File,
+    }]);
+}
+
+#[test]
+fn test_missing_condition_reads_formals_without_default() {
+    let declaration = parse_clean(
+        "function(expr, env) declare(oak(expr = Substitute(env = if (.((missing(env)))) .(parent.frame()) else .(env))))",
+    );
+    assert_eq!(declaration.arguments(), &[argument(
+        0,
+        Some(Evaluation::Substitute {
+            env: Some(if_missing(
+                1,
+                environment(EnvOperation::ParentFrame),
+                force(1)
+            )),
+        }),
+        None
+    )]);
+}
+
+#[test]
+fn test_nested_missing_conditions() {
+    let declaration = parse_clean(
+        "function(x, value, pos = -1, envir = as.environment(pos)) declare(oak(Assign(.(x), .(value), envir = if (.(missing(envir))) { if (.(missing(pos))) .(parent.frame()) else .(envir) } else { .(envir) })))",
+    );
+    assert_eq!(declaration.effects(), &[EffectEntry::Assign {
+        name: force(0),
+        value: force(1),
+        envir: if_missing(
+            3,
+            if_missing(2, environment(EnvOperation::ParentFrame), force(3)),
+            force(3)
+        ),
+        value_envir: None,
+        inherits: None,
+    }]);
+
+    // Braces and parentheses around a branch read the same.
+    assert_eq!(
+        parse_clean(
+            "function(x, value, pos = -1, envir = as.environment(pos)) declare(oak(Assign(.(x), .(value), envir = if (.(missing(envir))) (if (.(missing(pos))) .(parent.frame()) else .(envir)) else .(envir))))",
+        ),
+        declaration
+    );
+}
+
+#[test]
+fn test_missing_condition_mixes_with_value_condition() {
+    let declaration = parse_clean(
+        "function(file, local = FALSE, envir) declare(oak(Source(.(file), envir = if (.(local)) (if (.(missing(envir))) .(parent.frame()) else .(envir)) else .(globalenv()))))",
+    );
+    assert_eq!(declaration.effects(), &[EffectEntry::Source {
+        path: force(0),
+        envir: if_operand(
+            1,
+            if_missing(2, environment(EnvOperation::ParentFrame), force(2)),
+            environment(EnvOperation::GlobalEnv)
+        ),
+        target: SourceTarget::File,
+    }]);
+}
+
+#[test]
+fn test_missing_of_dots() {
+    let declaration = parse_clean(
+        "function(...) declare(oak(Returns(if (.(missing(...))) Never else Character)))",
+    );
+    assert_eq!(declaration.effects(), &[EffectEntry::Returns(if_missing(
+        0,
+        Operand::Type(TypeExpr::Never),
+        Operand::Type(TypeExpr::Atomic(AtomicKind::Character))
+    ))]);
+
+    assert_eq!(
+        messages("function(x) declare(oak(Returns(if (.(missing(...))) Never else Character)))"),
+        vec![String::from("`...` is not a formal of this function.")]
+    );
+}
+
+#[test]
+fn test_missing_does_not_force_its_formal() {
+    parse_clean(
+        "function(expr, env) declare(oak(expr = Quote, Returns(if (.(missing(expr))) Never else .(substitute(expr)))))",
+    );
+}
+
+#[test]
+fn test_malformed_missing_conditions() {
+    let expected = vec![String::from(
+        "`missing()` in a hole takes one formal, as in `.(missing(envir))`.",
+    )];
+    for source in [
+        "function(e) declare(oak(Attach(if (.(missing())) .(e) else .(e))))",
+        "function(e, f) declare(oak(Attach(if (.(missing(e, f))) .(e) else .(e))))",
+        "function(e) declare(oak(Attach(if (.(missing(x = e))) .(e) else .(e))))",
+        "function(e) declare(oak(Attach(if (.(missing(\"e\"))) .(e) else .(e))))",
+        "function(e) declare(oak(Attach(if (.(missing(e + 1))) .(e) else .(e))))",
+    ] {
+        assert_eq!(messages(source), expected);
+    }
+
+    let source = "function(e) declare(oak(Attach(if (.(missing(z))) .(e) else .(e))))";
+    let parsed = parse_source(source);
+    assert_eq!(parsed.declaration.effects(), &[]);
+    assert_eq!(parsed.diagnostics, vec![DeclarationDiagnostic {
+        range: range_of(source, ".(missing(z))"),
+        message: String::from("`z` is not a formal of this function."),
+    }]);
+}
+
+#[test]
+fn test_missing_outside_a_condition_is_invalid() {
+    let source = "function(e) declare(oak(Attach(.(missing(e)))))";
+    let parsed = parse_source(source);
+    assert_eq!(parsed.declaration.effects(), &[]);
+    assert_eq!(parsed.diagnostics, vec![DeclarationDiagnostic {
+        range: range_of(source, ".(missing(e))"),
+        message: String::from(
+            "`.(missing())` is only an `if` condition, as in `if (.(missing(envir))) .(parent.frame()) else .(envir)`."
+        ),
+    }]);
+}
+
+#[test]
+fn test_missing_without_hole_is_invalid() {
+    assert_eq!(
+        messages("function(e) declare(oak(Attach(if (missing(e)) .(e) else .(e))))"),
+        vec![String::from(
+            "The condition of an `if` operand is a `.()` hole holding a formal or `missing()` of a formal, as in `if (.(local))` or `if (.(missing(envir)))`."
+        )]
+    );
+}
+
+#[test]
+fn test_braced_operand_with_several_expressions_is_invalid() {
+    assert_eq!(
+        messages("function(e) declare(oak(Attach(if (.(e)) { .(e); .(e) } else .(e))))"),
+        vec![String::from(
+            "A braced operand holds exactly one expression."
+        )]
+    );
+    assert_eq!(messages("function(e) declare(oak(Attach({})))"), vec![
+        String::from("A braced operand holds exactly one expression.")
+    ]);
+}
+
+// Dots
+
+#[test]
+fn test_dots_in_a_hole_is_invalid() {
+    let source = "function(...) declare(oak(Returns(.(...))))";
+    let parsed = parse_source(source);
+    assert_eq!(parsed.declaration.effects(), &[]);
+    assert_eq!(parsed.diagnostics, vec![DeclarationDiagnostic {
+        range: range_of(source, ".(...)"),
+        message: String::from(
+            "A `.()` hole holds the value of one formal, and the dots are not one value. Write a bare `...` where a word takes the dots, as in `Combine(...)`."
+        ),
+    }]);
+}
+
+#[test]
+fn test_backticked_dots_in_a_hole_is_invalid() {
+    let expected = vec![String::from(
+        "A `.()` hole holds the value of one formal, and the dots are not one value. Write a bare `...` where a word takes the dots, as in `Combine(...)`.",
+    )];
+    assert_eq!(
+        messages("function(...) declare(oak(Returns(.(`...`))))"),
+        expected
+    );
+    assert_eq!(
+        messages("function(...) declare(oak(Returns(.(substitute(`...`)))))"),
+        expected
+    );
+    // `missing(...)` is valid R, so the backticked spelling reads the same.
+    assert_eq!(
+        parse_clean(
+            "function(...) declare(oak(Returns(if (.(missing(`...`))) Never else Character)))"
+        ),
+        parse_clean(
+            "function(...) declare(oak(Returns(if (.(missing(...))) Never else Character)))"
+        )
+    );
+}
+
+#[test]
+fn test_dot_dot_n_formal_round_trips() {
+    let source = "function(`..1`, x) declare(oak(x = Quote, Returns(if (.(missing(`..1`))) .(`..1`) else .(substitute(`..1`)))))";
+    let declaration = parse_clean(source);
+    assert_eq!(declaration.effects(), &[EffectEntry::Returns(if_missing(
+        0,
+        force(0),
+        substitute(0)
+    ))]);
+    assert_eq!(declaration.to_string(), source);
+    assert_round_trip(source);
+}
+
+#[test]
+fn test_parenthesized_missing_argument_is_invalid() {
+    assert_eq!(
+        messages("function(x) declare(oak(Returns(if (.(missing((x)))) Never else Character)))"),
+        vec![String::from(
+            "`missing()` in a hole takes one formal, as in `.(missing(envir))`."
+        )]
+    );
+    // Parentheses around the call itself are read through, as for
+    // `substitute()`.
+    parse_clean("function(x) declare(oak(Returns(if (.((missing(x)))) Never else Character)))");
+}
+
+#[test]
+fn test_contradiction_between_captured_dots_and_combine() {
+    let source = "function(...) declare(oak(... = Quote, Combine(...)))";
+    let parsed = parse_source(source);
+    assert_eq!(parsed.diagnostics, vec![DeclarationDiagnostic {
+        range: range_of(source, "Combine(...)"),
+        message: String::from("`Combine(...)` forces `...`, which its entry captures."),
+    }]);
+    assert_eq!(
+        messages("function(...) declare(oak(Combine(...), ... = EvalQ))"),
+        vec![String::from(
+            "`Combine(...)` forces `...`, which its entry captures."
+        )]
+    );
+    parse_clean("function(...) declare(oak(... = Character, Combine(...)))");
+}
+
+#[test]
+fn test_bare_dots_outside_combine_is_invalid() {
+    assert_eq!(
+        messages("function(...) declare(oak(Attach(...)))"),
+        vec![String::from(
+            "The dots are not one value. Only a word that takes the dots, such as `Combine(...)`, accepts a bare `...`."
+        )]
+    );
 }
 
 #[test]
@@ -1021,12 +1358,32 @@ fn test_inventory_quote() {
 #[test]
 fn test_inventory_eval() {
     let eval = parse_clean(
-        "function(expr, envir = parent.frame(), enclos = if (is.list(envir) || is.pairlist(envir)) parent.frame() else baseenv()) declare(oak(Eval(.(expr), envir = .(envir))))",
+        "function(expr, envir = parent.frame(), enclos = if (is.list(envir) || is.pairlist(envir)) parent.frame() else baseenv()) declare(oak(Eval(.(expr), envir = .(envir), enclos = if (.(missing(enclos))) .(parent.frame()) else .(enclos))))",
     );
     assert_eq!(eval.effects(), &[EffectEntry::Eval {
         expr: force(0),
-        envir: force(1),
+        envir: Some(force(1)),
+        enclos: Some(if_missing(
+            2,
+            environment(EnvOperation::ParentFrame),
+            force(2)
+        )),
     }]);
+}
+
+#[test]
+fn test_eval_operands() {
+    let eval = parse_clean("function(expr) declare(oak(Eval(.(expr))))");
+    assert_eq!(eval.effects(), &[EffectEntry::Eval {
+        expr: force(0),
+        envir: None,
+        enclos: None,
+    }]);
+
+    assert_eq!(
+        messages("function(e) declare(oak(Eval(envir = .(e))))"),
+        vec![String::from("`Eval` needs an argument for `expr`.")]
+    );
 }
 
 #[test]
@@ -1136,23 +1493,188 @@ fn test_inventory_never_returns() {
 #[test]
 fn test_inventory_bquote_substitute_combine() {
     let bquote = parse_clean(
-        "function(expr, where = parent.frame(), splice = FALSE) declare(oak(expr = Bquote))",
+        "function(expr, where = parent.frame(), splice = FALSE) declare(oak(expr = Bquote(where = .(where), splice = .(splice))))",
     );
     assert_eq!(bquote.arguments(), &[argument(
         0,
-        Some(Evaluation::Bquote),
+        Some(Evaluation::Bquote {
+            where_env: Some(force(1)),
+            splice: Some(force(2)),
+        }),
         None
     )]);
 
-    let substitute = parse_clean("function(expr, env) declare(oak(expr = Substitute))");
+    let substitute = parse_clean(
+        "function(expr, env) declare(oak(expr = Substitute(env = if (.(missing(env))) .(parent.frame()) else .(env))))",
+    );
     assert_eq!(substitute.arguments(), &[argument(
         0,
-        Some(Evaluation::Substitute),
+        Some(Evaluation::Substitute {
+            env: Some(if_missing(
+                1,
+                environment(EnvOperation::ParentFrame),
+                force(1)
+            )),
+        }),
         None
     )]);
 
-    let c = parse_clean("function(..., recursive = FALSE, use.names = TRUE) declare(oak(Combine))");
-    assert_eq!(c.effects(), &[EffectEntry::Combine]);
+    let c = parse_clean(
+        "function(..., recursive = FALSE, use.names = TRUE) declare(oak(Combine(..., recursive = .(recursive), use.names = .(use.names))))",
+    );
+    assert_eq!(c.effects(), &[EffectEntry::Combine {
+        dots: Some(formal(0)),
+        recursive: Some(force(1)),
+        use_names: Some(force(2)),
+    }]);
+}
+
+#[test]
+fn test_bquote_and_substitute_operands_may_be_omitted() {
+    let declaration = parse_clean("function(x) declare(oak(x = Bquote))");
+    assert_eq!(declaration.arguments(), &[argument(
+        0,
+        Some(Evaluation::Bquote {
+            where_env: None,
+            splice: None,
+        }),
+        None
+    )]);
+    assert_eq!(
+        declaration,
+        parse_clean("function(x) declare(oak(x = Bquote()))")
+    );
+
+    let declaration = parse_clean("function(x, s) declare(oak(x = Bquote(spl = .(s))))");
+    assert_eq!(declaration.arguments(), &[argument(
+        0,
+        Some(Evaluation::Bquote {
+            where_env: None,
+            splice: Some(force(1)),
+        }),
+        None
+    )]);
+
+    let declaration = parse_clean("function(x, e) declare(oak(x = Substitute(.(e))))");
+    assert_eq!(declaration.arguments(), &[argument(
+        0,
+        Some(Evaluation::Substitute {
+            env: Some(force(1)),
+        }),
+        None
+    )]);
+    assert_eq!(
+        parse_clean("function(x) declare(oak(x = Substitute))"),
+        parse_clean("function(x) declare(oak(x = Substitute()))")
+    );
+}
+
+#[test]
+fn test_bquote_and_substitute_invalid_operands() {
+    assert_eq!(
+        messages("function(x, w) declare(oak(x = Bquote(where = .(w), env = .(w))))"),
+        vec![String::from(
+            "The arguments don't match `Bquote(where, splice)`."
+        )]
+    );
+    assert_eq!(
+        messages("function(x, w) declare(oak(x = Bquote(where = .(w), where = .(w))))"),
+        vec![String::from(
+            "The arguments don't match `Bquote(where, splice)`."
+        )]
+    );
+    assert_eq!(
+        messages("function(x) declare(oak(x = Bquote(splice = TRUE)))"),
+        vec![String::from(
+            "Expected a `.()` hole, or an `if` whose condition is a hole."
+        )]
+    );
+    assert_eq!(
+        messages("function(x, e) declare(oak(x = Substitute(env = .(e), .(e))))"),
+        vec![String::from("The arguments don't match `Substitute(env)`.")]
+    );
+    assert_eq!(
+        messages("function(x, w) declare(oak(x = Bquote(where = .(z))))"),
+        vec![String::from("`z` is not a formal of this function.")]
+    );
+}
+
+#[test]
+fn test_bquote_operand_forcing_its_captured_formal_is_a_contradiction() {
+    assert_eq!(
+        messages("function(x) declare(oak(x = Bquote(where = .(x))))"),
+        vec![String::from("`.(x)` forces `x`, which its entry captures.")]
+    );
+}
+
+#[test]
+fn test_combine_operands() {
+    let declaration = parse_clean("function(...) declare(oak(Combine(...)))");
+    assert_eq!(declaration.effects(), &[EffectEntry::Combine {
+        dots: Some(formal(0)),
+        recursive: None,
+        use_names: None,
+    }]);
+
+    // The options follow the dots, so only their exact names match, as in
+    // `c()`.
+    let declaration = parse_clean("function(r, ...) declare(oak(Combine(recursive = .(r), ...)))");
+    assert_eq!(declaration.effects(), &[EffectEntry::Combine {
+        dots: Some(formal(1)),
+        recursive: Some(force(0)),
+        use_names: None,
+    }]);
+
+    let declaration = parse_clean("function(x) declare(oak(Combine))");
+    assert_eq!(declaration.effects(), &[EffectEntry::Combine {
+        dots: None,
+        recursive: None,
+        use_names: None,
+    }]);
+}
+
+#[test]
+fn test_combine_invalid_dots() {
+    let source = "function(...) declare(oak(Combine(.(...))))";
+    let parsed = parse_source(source);
+    assert_eq!(parsed.declaration.effects(), &[]);
+    assert_eq!(parsed.diagnostics, vec![DeclarationDiagnostic {
+        range: range_of(source, ".(...)"),
+        message: String::from(
+            "A `.()` hole holds the value of one formal, and the dots are not one value. Write a bare `...` where a word takes the dots, as in `Combine(...)`."
+        ),
+    }]);
+
+    let source = "function(x, ...) declare(oak(Combine(.(x))))";
+    let parsed = parse_source(source);
+    assert_eq!(parsed.diagnostics, vec![DeclarationDiagnostic {
+        range: range_of(source, ".(x)"),
+        message: String::from(
+            "`Combine` takes the function's dots as a bare `...`, as in `Combine(...)`."
+        ),
+    }]);
+
+    assert_eq!(
+        messages("function(...) declare(oak(Combine(..., ...)))"),
+        vec![String::from("`Combine` takes `...` once.")]
+    );
+    assert_eq!(
+        messages("function(...) declare(oak(Combine(x = ...)))"),
+        vec![String::from(
+            "`Combine` takes the function's dots as a bare `...`, as in `Combine(...)`."
+        )]
+    );
+    assert_eq!(messages("function(x) declare(oak(Combine(...)))"), vec![
+        String::from("`...` is not a formal of this function.")
+    ]);
+    // A partial name doesn't reach an option after the dots, so the argument
+    // goes to the dots.
+    assert_eq!(
+        messages("function(r, ...) declare(oak(Combine(..., rec = .(r))))"),
+        vec![String::from(
+            "`Combine` takes the function's dots as a bare `...`, as in `Combine(...)`."
+        )]
+    );
 }
 
 // Printing
@@ -1165,6 +1687,31 @@ fn test_print_source_stub() {
     assert_eq!(
         declaration.to_string(),
         "function(file, local = FALSE, echo = uninterpreted()) declare(oak(Source(.(file), envir = if (.(local)) .(parent.frame()) else .(globalenv()))))"
+    );
+}
+
+#[test]
+fn test_print_omitted_operands_and_missing_conditions() {
+    let declaration = parse_clean(
+        "function(x, value, pos = -1, envir = as.environment(pos)) declare(oak(Assign(.(x), .(value), envir = if (.(missing(envir))) { if (.(missing(pos))) .(parent.frame()) else .(envir) } else { .(envir) })))",
+    );
+    assert_eq!(
+        declaration.to_string(),
+        "function(x, value, pos = -1, envir = uninterpreted()) declare(oak(Assign(.(x), .(value), envir = if (.(missing(envir))) (if (.(missing(pos))) .(parent.frame()) else .(envir)) else .(envir))))"
+    );
+
+    let declaration = parse_clean(
+        "function(x, e, ...) declare(oak(x = EvalQ(eager = FALSE, enclos = .(e)), Combine(use.names = .(e), ...)))",
+    );
+    assert_eq!(
+        declaration.to_string(),
+        "function(x, e, ...) declare(oak(x = EvalQ(enclos = .(e), eager = FALSE), Combine(..., use.names = .(e))))"
+    );
+
+    let declaration = parse_clean("function(x) declare(oak(x = EvalQ(), Combine()))");
+    assert_eq!(
+        declaration.to_string(),
+        "function(x) declare(oak(x = EvalQ, Combine))"
     );
 }
 
@@ -1199,6 +1746,25 @@ fn test_round_trip_every_construct() {
         "function(x) declare(oak(Returns(.(x))))",
         "function(x, flag) declare(oak(Returns(if (.(flag)) Character else Never)))",
         "function(a, b, x) declare(oak(Attach(if (.(a)) (if (.(b)) .(x) else .(substitute(x))) else if (.(b)) .(x) else .(substitute(x)))))",
+        // Omitted and supplied operands, `missing()` conditions and dots
+        "function(x) declare(oak(x = EvalQ))",
+        "function(x) declare(oak(x = EvalQ(eager = FALSE)))",
+        "function(x, e) declare(oak(x = EvalQ(enclos = .(e), eager = FALSE)))",
+        "function(x, e = parent.frame(), enclos) declare(oak(x = EvalQ(.(e), enclos = if (.(missing(enclos))) .(parent.frame()) else .(enclos))))",
+        "function(expr, envir = new.env()) declare(oak(expr = EvalQ(if (.(missing(envir))) .(new.env(parent = parent.frame())) else .(envir))))",
+        "function(expr, where = parent.frame(), splice = FALSE) declare(oak(expr = Bquote(where = .(where), splice = .(splice))))",
+        "function(x, e, f) declare(oak(x = EvalQ(if (.(missing(e))) .(parent.frame()) else .(e), enclos = if (.(missing(f))) .(globalenv()) else .(f), eager = FALSE)))",
+        "function(x, s) declare(oak(x = Bquote(splice = .(s))))",
+        "function(expr, env) declare(oak(expr = Substitute(env = if (.(missing(env))) .(parent.frame()) else .(env))))",
+        "function(..., recursive = FALSE, use.names = TRUE) declare(oak(Combine(..., recursive = .(recursive), use.names = .(use.names))))",
+        "function(r, ...) declare(oak(Combine(recursive = .(r))))",
+        "function(...) declare(oak(Combine(...)))",
+        "function(expr) declare(oak(Eval(.(expr))))",
+        "function(expr, envir, enclos) declare(oak(Eval(.(expr), envir = .(envir), enclos = if (.(missing(enclos))) .(parent.frame()) else .(enclos))))",
+        "function(x, value, pos = -1, envir = as.environment(pos)) declare(oak(Assign(.(x), .(value), envir = if (.(missing(envir))) { if (.(missing(pos))) .(parent.frame()) else .(envir) } else { .(envir) })))",
+        "function(x, value, pos = -1, envir) declare(oak(Assign(.(x), .(value), envir = if (.(missing(envir))) .(parent.frame()) else if (.(missing(pos))) .(envir) else .(globalenv()))))",
+        "function(...) declare(oak(Returns(if (.(missing(...))) Never else Character)))",
+        "function(`my env`) declare(oak(Returns(if (.(missing(`my env`))) Never else Character)))",
         // Package words
         "function(data, expr) declare(oak(expr = rlang::EvalTidy(.(data)), dplyr::Mutate(.data = .(data), Character), pkg::Effect))",
         // Defaults of every literal kind

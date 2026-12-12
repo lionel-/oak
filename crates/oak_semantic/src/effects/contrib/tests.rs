@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use aether_parser::parse;
 use aether_parser::RParserOptions;
 
+use crate::declaration::Condition;
 use crate::declaration::Declaration;
 use crate::declaration::EffectEntry;
 use crate::declaration::EnvOperation;
@@ -34,24 +35,6 @@ const STUB_ONLY: &[(&str, &str)] = &[
     ("base", "stop"),
 ];
 
-/// Entries whose handler reads an omitted environment formal in a way no
-/// hole can state. Their stubs hold the closest declaration the grammar
-/// allows. `test_omitted_environment_gaps()` checks that each listed stub
-/// still has the gap and that no other stub has one.
-const OMITTED_ENVIRONMENT_GAPS: &[(&str, &str)] = &[
-    // `envir` defaults to `as.environment(pos)`, which no hole reads. The
-    // handler drops the binding when `pos` or `envir` is supplied and binds
-    // in the caller otherwise.
-    ("base", "assign"),
-    // `envir` defaults to `targets::tar_option_get("envir")`, which no hole
-    // reads. The handler takes an omitted `envir` as the global environment.
-    ("targets", "tar_source"),
-    // `env` has no default, and R reads a missing `env` as the current frame.
-    // `Substitute` takes no operand that could say so. The handler reads
-    // `env` by name.
-    ("base", "substitute"),
-];
-
 /// The vocabulary words a table entry or a declaration applies, with the
 /// formals and modes the table records for each. Environments are compared
 /// by `test_stub_environments_match_the_table()`.
@@ -59,8 +42,18 @@ const OMITTED_ENVIRONMENT_GAPS: &[(&str, &str)] = &[
 enum Word {
     Quote(String),
     EvalQ(String),
-    Bquote(String),
-    Substitute(String),
+    /// The captured formal, and the `where` and `splice` operands in the
+    /// form [`option_shape()`] writes them.
+    Bquote {
+        expr: String,
+        where_env: Option<String>,
+        splice: Option<String>,
+    },
+    /// The captured formal and the formals the `env` operand reads.
+    Substitute {
+        expr: String,
+        env: Vec<String>,
+    },
     ReturnsQuotedArgument(String),
     ReturnsNever,
     /// The package argument, in the form [`package_shape()`] writes it.
@@ -80,7 +73,35 @@ enum Word {
         read: bool,
     },
     Eval,
-    Combine,
+    /// Whether the word combines the function's `...`, and the `recursive`
+    /// and `use.names` operands in the form [`option_shape()`] writes them.
+    Combine {
+        dots: bool,
+        recursive: Option<String>,
+        use_names: Option<String>,
+    },
+}
+
+/// Formals without a default that a call may omit, which the shortest call
+/// of [`shortest_call()`] leaves out.
+const OMITTABLE_WITHOUT_DEFAULT: &[(&str, &str, &str)] = &[
+    // R reads a missing `env` as the caller's frame.
+    ("base", "substitute", "env"),
+];
+
+/// What an environment operand gives at a call that supplies a given set of
+/// formals, each with a value Oak doesn't identify.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CallEnv {
+    Caller,
+    Global,
+    /// A new frame whose parent is the caller's frame.
+    NewUnderCaller,
+    /// The value supplied for the formal.
+    Supplied(String),
+    /// An environment the comparison doesn't model, such as an
+    /// uninterpreted default.
+    Unknown,
 }
 
 #[test]
@@ -154,7 +175,9 @@ fn test_table_formals_are_a_prefix_of_the_stub_signature() {
 }
 
 /// Where the table states an environment as data, the stub's operand gives
-/// the same one when the call omits the environment formal.
+/// the same one at the calls the table models: the shortest call, and, where
+/// the table reads environment formals, calls that supply each combination
+/// of them.
 #[test]
 fn test_stub_environments_match_the_table() {
     for (package, function, handlers) in table_entries() {
@@ -162,31 +185,73 @@ fn test_stub_environments_match_the_table() {
         let Some(declaration) = stub.declaration(function) else {
             panic!("no stub for `{package}::{function}`");
         };
+        let minimal = shortest_call(package, function, declaration);
 
-        if let Some(annotation) = handlers
-            .effects
-            .arguments
-            .and_then(|handler| handler.argument_declaration())
-        {
-            for argument in annotation.arguments {
-                let ArgumentEffect::EvalQ { env, timing } = argument.effect else {
-                    continue;
-                };
-                let declared = declaration.arguments().iter().find_map(|entry| {
-                    if declaration.formal(entry.formal()).name() != argument.name {
-                        return None;
+        if let Some(handler) = handlers.effects.arguments {
+            match handler.argument_declaration() {
+                Some(annotation) => {
+                    for argument in annotation.arguments {
+                        let ArgumentEffect::EvalQ { env, timing } = argument.effect else {
+                            continue;
+                        };
+                        let declared = declaration.arguments().iter().find_map(|entry| {
+                            if declaration.formal(entry.formal()).name() != argument.name {
+                                return None;
+                            }
+                            match entry.evaluation() {
+                                Some(Evaluation::EvalQ {
+                                    envir,
+                                    enclos,
+                                    timing,
+                                }) => Some((
+                                    eval_scope(
+                                        declaration,
+                                        envir.as_ref(),
+                                        enclos.as_ref(),
+                                        &minimal,
+                                    ),
+                                    *timing,
+                                )),
+                                _ => None,
+                            }
+                        });
+                        assert_eq!(
+                            (package, function, declared),
+                            (package, function, Some((Some(env), timing)))
+                        );
                     }
-                    match entry.evaluation() {
-                        Some(Evaluation::EvalQ { envir, timing }) => {
-                            Some((eval_env(declaration, envir), *timing))
-                        },
-                        _ => None,
-                    }
-                });
-                assert_eq!(
-                    (package, function, declared),
-                    (package, function, Some((Some(env), timing)))
-                );
+                },
+                // `bquote()` and `substitute()` read their environment
+                // formal by name: the caller's frame when the call omits it,
+                // and the supplied value otherwise.
+                None => {
+                    let declared =
+                        declaration
+                            .arguments()
+                            .iter()
+                            .find_map(|entry| match entry.evaluation() {
+                                Some(Evaluation::Bquote { where_env, .. }) => {
+                                    Some(("where", where_env.as_ref()))
+                                },
+                                Some(Evaluation::Substitute { env }) => Some(("env", env.as_ref())),
+                                _ => None,
+                            });
+                    let Some((formal, operand)) = declared else {
+                        panic!("no `Bquote` or `Substitute` in `{package}::{function}`");
+                    };
+                    let selector = EnvSelector::FromArg {
+                        formal,
+                        default: SelectedEnv::Caller,
+                    };
+                    assert_eq!(
+                        (
+                            package,
+                            function,
+                            matches_selector(declaration, operand, selector, &minimal)
+                        ),
+                        (package, function, true)
+                    );
+                },
             }
         }
 
@@ -195,7 +260,7 @@ fn test_stub_environments_match_the_table() {
                 .effects()
                 .iter()
                 .find_map(|effect| match effect {
-                    EffectEntry::Eval { expr, envir } => {
+                    EffectEntry::Eval { expr, envir, .. } => {
                         Some((forced_formal(declaration, expr), envir))
                     },
                     _ => None,
@@ -204,10 +269,13 @@ fn test_stub_environments_match_the_table() {
                 panic!("no `Eval()` in the stub of `{package}::{function}`");
             };
             assert_eq!(expr, Some(eval.expr));
-            assert!(matches_selector(declaration, envir, eval.env, false));
+            assert!(matches_selector(
+                declaration,
+                envir.as_ref(),
+                eval.env,
+                &minimal
+            ));
         }
-
-        let gap = OMITTED_ENVIRONMENT_GAPS.contains(&(package, function));
 
         if let Some(annotation) = handlers
             .effects
@@ -228,7 +296,7 @@ fn test_stub_environments_match_the_table() {
                 (
                     package,
                     function,
-                    matches_selector(declaration, envir, annotation.env, gap)
+                    matches_selector(declaration, Some(envir), annotation.env, &minimal)
                 ),
                 (package, function, true)
             );
@@ -251,21 +319,38 @@ fn test_stub_environments_match_the_table() {
             let Some((envir, value_envir)) = declared else {
                 panic!("no `Assign()` in the stub of `{package}::{function}`");
             };
-            let envir = formal_name(declaration, envir);
+
+            // The handler binds in the caller when the call omits every
+            // target formal, and drops the binding when it supplies any.
+            let mut target_env: Vec<String> = annotation
+                .target_env
+                .iter()
+                .map(|formal| formal.to_string())
+                .collect();
+            target_env.sort();
+            assert_eq!(
+                (package, function, operand_formals(declaration, envir)),
+                (package, function, target_env)
+            );
+            for targets in combinations(annotation.target_env) {
+                let supplied = with_supplied(&minimal, &targets);
+                let env = call_env(declaration, envir, &supplied);
+                let binds_in_caller = env == CallEnv::Caller;
+                let expected = targets.is_empty();
+                assert_eq!(
+                    (package, function, targets.clone(), binds_in_caller),
+                    (package, function, targets, expected)
+                );
+                assert!(matches!(
+                    env,
+                    CallEnv::Caller | CallEnv::Supplied(_) | CallEnv::Unknown
+                ));
+            }
+
             let value_envir: Vec<String> = value_envir
                 .iter()
                 .map(|value_envir| formal_name(declaration, value_envir))
                 .collect();
-            // With a gap, the table reads more environment formals than the
-            // stub can name (`assign()`'s `pos`).
-            if gap {
-                assert!(annotation.target_env.contains(&envir.as_str()));
-            } else {
-                assert_eq!(
-                    (package, function, vec![envir.as_str()]),
-                    (package, function, annotation.target_env.to_vec())
-                );
-            }
             assert_eq!(
                 (package, function, value_envir),
                 (
@@ -290,24 +375,63 @@ fn test_stub_environments_match_the_table() {
     }
 }
 
+/// The table doesn't model `enclos`. In every stub, `enclos` is the caller's
+/// frame when the call omits the function's own `enclos`, as R's default is
+/// for a list `envir`, and the supplied value otherwise, whether or not the
+/// call supplies `envir` (`evalq(x, list(), e)`).
 #[test]
-fn test_omitted_environment_gaps() {
-    let mut gaps = Vec::new();
+fn test_stub_enclos_is_the_caller_unless_supplied() {
+    let mut checked = Vec::new();
     for (package, stub) in parsed_stubs() {
         for (function, declaration) in stub.declarations() {
-            if has_omitted_environment_gap(declaration) {
-                gaps.push((package, function.to_string()));
+            let minimal = shortest_call(package, function, declaration);
+            let evaluation_enclos = declaration
+                .arguments()
+                .iter()
+                .filter_map(|entry| match entry.evaluation() {
+                    Some(Evaluation::EvalQ { enclos, .. }) => Some(enclos),
+                    _ => None,
+                });
+            let effect_enclos = declaration
+                .effects()
+                .iter()
+                .filter_map(|effect| match effect {
+                    EffectEntry::Eval { enclos, .. } => Some(enclos),
+                    _ => None,
+                });
+            for enclos in evaluation_enclos.chain(effect_enclos) {
+                assert_eq!(
+                    (
+                        package,
+                        function,
+                        operand_env(declaration, enclos.as_ref(), &minimal)
+                    ),
+                    (package, function, CallEnv::Caller)
+                );
+                if declaration.signature().position("enclos").is_none() {
+                    continue;
+                }
+                for formals in combinations(&["envir", "enclos"]) {
+                    let supplied = with_supplied(&minimal, &formals);
+                    let expected = match formals.contains(&"enclos") {
+                        true => CallEnv::Supplied(String::from("enclos")),
+                        false => CallEnv::Caller,
+                    };
+                    assert_eq!(
+                        (
+                            package,
+                            function,
+                            formals.clone(),
+                            operand_env(declaration, enclos.as_ref(), &supplied)
+                        ),
+                        (package, function, formals, expected)
+                    );
+                }
+                checked.push(function.to_string());
             }
         }
     }
-    gaps.sort();
-
-    let mut expected: Vec<(&str, String)> = OMITTED_ENVIRONMENT_GAPS
-        .iter()
-        .map(|(package, function)| (*package, function.to_string()))
-        .collect();
-    expected.sort();
-    assert_eq!(gaps, expected);
+    assert_eq!(checked, vec![String::from("eval"), String::from("evalq")]);
 }
 
 fn table_entries() -> impl Iterator<Item = (&'static str, &'static str, &'static FunctionHandlers)>
@@ -338,6 +462,7 @@ fn parsed_stub(package: &str) -> ParsedStub {
 }
 
 fn table_words(handlers: &FunctionHandlers) -> BTreeSet<Word> {
+    let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
     let mut words = BTreeSet::new();
     if let Some(formal) = handlers.returns_quoted_arg {
         words.insert(Word::ReturnsQuotedArgument(formal.to_string()));
@@ -356,11 +481,20 @@ fn table_words(handlers: &FunctionHandlers) -> BTreeSet<Word> {
                     });
                 }
             },
-            // The custom argument handlers read `expr`.
+            // The custom argument handlers read these formals by name.
+            // `BquoteHandler` takes an omitted `splice` as `FALSE` and an
+            // omitted `where` as the caller's frame.
             None => {
                 words.insert(match handler_type(&format!("{handler:?}")) {
-                    "BquoteHandler" => Word::Bquote(String::from("expr")),
-                    "SubstituteHandler" => Word::Substitute(String::from("expr")),
+                    "BquoteHandler" => Word::Bquote {
+                        expr: String::from("expr"),
+                        where_env: Some(String::from("where = parent.frame()")),
+                        splice: Some(String::from("splice = FALSE")),
+                    },
+                    "SubstituteHandler" => Word::Substitute {
+                        expr: String::from("expr"),
+                        env: names(&["env"]),
+                    },
                     other => panic!("unexpected argument handler `{other}`"),
                 });
             },
@@ -405,7 +539,13 @@ fn table_words(handlers: &FunctionHandlers) -> BTreeSet<Word> {
     }
     if let Some(handler) = handlers.value {
         match handler_type(&format!("{handler:?}")) {
-            "CHandler" => words.insert(Word::Combine),
+            // `CHandler` combines the arguments that go to `...` and reads
+            // the options by name, at `c()`'s defaults when omitted.
+            "CHandler" => words.insert(Word::Combine {
+                dots: true,
+                recursive: Some(String::from("recursive = FALSE")),
+                use_names: Some(String::from("use.names = TRUE")),
+            }),
             other => panic!("unexpected value handler `{other}`"),
         };
     }
@@ -430,14 +570,25 @@ fn domain_shape(argument: &ArgumentDomain) -> String {
 }
 
 fn declared_words(declaration: &Declaration) -> BTreeSet<Word> {
+    let formals = |operand: &Option<Operand>| match operand {
+        Some(operand) => operand_formals(declaration, operand),
+        None => Vec::new(),
+    };
     let mut words = BTreeSet::new();
     for entry in declaration.arguments() {
         let name = declaration.formal(entry.formal()).name().to_string();
         match entry.evaluation() {
             Some(Evaluation::Quote) => words.insert(Word::Quote(name)),
             Some(Evaluation::EvalQ { .. }) => words.insert(Word::EvalQ(name)),
-            Some(Evaluation::Bquote) => words.insert(Word::Bquote(name)),
-            Some(Evaluation::Substitute) => words.insert(Word::Substitute(name)),
+            Some(Evaluation::Bquote { where_env, splice }) => words.insert(Word::Bquote {
+                expr: name,
+                where_env: option_shape(declaration, where_env.as_ref()),
+                splice: option_shape(declaration, splice.as_ref()),
+            }),
+            Some(Evaluation::Substitute { env }) => words.insert(Word::Substitute {
+                expr: name,
+                env: formals(env),
+            }),
             Some(Evaluation::Qualified(word)) => panic!("unexpected word `{word:?}`"),
             None => false,
         };
@@ -478,7 +629,15 @@ fn declared_words(declaration: &Declaration) -> BTreeSet<Word> {
                 read: *access == TargetAccess::ReadWrite,
             },
             EffectEntry::Eval { .. } => Word::Eval,
-            EffectEntry::Combine => Word::Combine,
+            EffectEntry::Combine {
+                dots,
+                recursive,
+                use_names,
+            } => Word::Combine {
+                dots: dots.is_some(),
+                recursive: option_shape(declaration, recursive.as_ref()),
+                use_names: option_shape(declaration, use_names.as_ref()),
+            },
             EffectEntry::PackageName { package } => {
                 Word::PackageName(package_shape(declaration, package))
             },
@@ -508,6 +667,38 @@ fn formal_name(declaration: &Declaration, operand: &Operand) -> String {
         .to_string()
 }
 
+/// The names of the formals an operand reads, in its holes and in its
+/// conditions, sorted and without repeats.
+fn operand_formals(declaration: &Declaration, operand: &Operand) -> Vec<String> {
+    let mut formals = BTreeSet::new();
+    collect_operand_formals(declaration, operand, &mut formals);
+    formals.into_iter().collect()
+}
+
+fn collect_operand_formals(
+    declaration: &Declaration,
+    operand: &Operand,
+    formals: &mut BTreeSet<String>,
+) {
+    let mut insert = |formal: FormalRef| {
+        formals.insert(declaration.formal(formal).name().to_string());
+    };
+    match operand {
+        Operand::Hole(Hole::Force(formal) | Hole::Substitute(formal)) => insert(*formal),
+        Operand::Hole(Hole::Environment(_)) | Operand::Type(_) => {},
+        Operand::If {
+            condition,
+            then,
+            otherwise,
+        } => {
+            let (Condition::Force(formal) | Condition::Missing(formal)) = condition;
+            insert(*formal);
+            collect_operand_formals(declaration, then, formals);
+            collect_operand_formals(declaration, otherwise, formals);
+        },
+    }
+}
+
 /// The table's description of a package argument, in the form
 /// [`domain_shape()`] writes it.
 fn package_shape(declaration: &Declaration, operand: &Operand) -> String {
@@ -516,7 +707,7 @@ fn package_shape(declaration: &Declaration, operand: &Operand) -> String {
         Operand::Hole(Hole::Force(formal)) => name(*formal),
         Operand::Hole(Hole::Substitute(formal)) => format!("quoted {}", name(*formal)),
         Operand::If {
-            condition,
+            condition: Condition::Force(condition),
             then,
             otherwise,
         } => match (then.as_ref(), otherwise.as_ref()) {
@@ -544,27 +735,150 @@ fn handler_type(debug: &str) -> &str {
         .unwrap_or(debug)
 }
 
-/// The scope an `EvalQ()` environment gives the scan when the call omits the
-/// environment formal: the caller's frame, or a new frame whose parent is the
-/// caller. A data argument without a default (`with(data, expr)`) is a mask
-/// over the caller, so a new frame.
-fn eval_env(declaration: &Declaration, envir: &Operand) -> Option<EvalEnv> {
-    match envir {
+/// An option operand as `formal = default`, when it forces a formal whose
+/// default is a logical scalar or `parent.frame()`. Any other operand, such
+/// as `.(substitute(splice))`, is written as its IR, which matches no table
+/// word.
+fn option_shape(declaration: &Declaration, operand: Option<&Operand>) -> Option<String> {
+    let operand = operand?;
+    let Operand::Hole(Hole::Force(formal)) = operand else {
+        return Some(format!("{operand:?}"));
+    };
+    let formal = declaration.formal(*formal);
+    let default = match formal.default() {
+        Some(FormalDefault::Value(value)) => match value.as_scalar_logical() {
+            Some(true) => String::from("TRUE"),
+            Some(false) => String::from("FALSE"),
+            None => format!("{value:?}"),
+        },
+        Some(FormalDefault::Environment(EnvOperation::ParentFrame)) => {
+            String::from("parent.frame()")
+        },
+        other => format!("{other:?}"),
+    };
+    Some(format!("{} = {default}", formal.name()))
+}
+
+/// The formals the shortest call to the function supplies: those without a
+/// default, except the ones [`OMITTABLE_WITHOUT_DEFAULT`] lists. Read from
+/// the signature alone, so the `missing()` conditions under test don't
+/// choose their own inputs.
+fn shortest_call(package: &str, function: &str, declaration: &Declaration) -> BTreeSet<String> {
+    declaration
+        .signature()
+        .formals()
+        .iter()
+        .filter(|formal| {
+            formal.default().is_none() &&
+                !formal.is_dots() &&
+                !OMITTABLE_WITHOUT_DEFAULT.contains(&(package, function, formal.name()))
+        })
+        .map(|formal| formal.name().to_string())
+        .collect()
+}
+
+/// Every subset of `formals`, the empty one first.
+fn combinations<'f>(formals: &[&'f str]) -> Vec<Vec<&'f str>> {
+    let mut subsets = vec![Vec::new()];
+    for formal in formals {
+        let with_formal: Vec<Vec<&str>> = subsets
+            .iter()
+            .map(|subset| {
+                let mut subset = subset.clone();
+                subset.push(*formal);
+                subset
+            })
+            .collect();
+        subsets.extend(with_formal);
+    }
+    subsets
+}
+
+fn with_supplied(supplied: &BTreeSet<String>, formals: &[&str]) -> BTreeSet<String> {
+    let mut supplied = supplied.clone();
+    supplied.extend(formals.iter().map(|formal| formal.to_string()));
+    supplied
+}
+
+/// What `operand` gives at a call that supplies the formals in `supplied`.
+/// A condition on an omitted formal's value reads its default.
+fn call_env(declaration: &Declaration, operand: &Operand, supplied: &BTreeSet<String>) -> CallEnv {
+    let name = |formal: FormalRef| declaration.formal(formal).name();
+    match operand {
+        Operand::If {
+            condition,
+            then,
+            otherwise,
+        } => {
+            let holds = match condition {
+                Condition::Missing(formal) => Some(!supplied.contains(name(*formal))),
+                Condition::Force(formal) if supplied.contains(name(*formal)) => None,
+                Condition::Force(formal) => match declaration.formal(*formal).default() {
+                    Some(FormalDefault::Value(value)) => value.as_scalar_logical(),
+                    _ => None,
+                },
+            };
+            match holds {
+                Some(true) => call_env(declaration, then, supplied),
+                Some(false) => call_env(declaration, otherwise, supplied),
+                None => CallEnv::Unknown,
+            }
+        },
         Operand::Hole(Hole::Environment(operation)) => operation_env(operation),
+        Operand::Hole(Hole::Force(formal)) if supplied.contains(name(*formal)) => {
+            CallEnv::Supplied(name(*formal).to_string())
+        },
         Operand::Hole(Hole::Force(formal)) => match declaration.formal(*formal).default() {
             Some(FormalDefault::Environment(operation)) => operation_env(operation),
-            None => Some(EvalEnv::Nested),
-            Some(_) => None,
+            _ => CallEnv::Unknown,
         },
-        _ => None,
+        Operand::Hole(Hole::Substitute(_)) | Operand::Type(_) => CallEnv::Unknown,
     }
 }
 
-fn operation_env(operation: &EnvOperation) -> Option<EvalEnv> {
+/// An environment operation read in the callee's frame.
+fn operation_env(operation: &EnvOperation) -> CallEnv {
     match operation {
-        EnvOperation::ParentFrame => Some(EvalEnv::Current),
-        EnvOperation::NewEnv { .. } => Some(EvalEnv::Nested),
-        EnvOperation::GlobalEnv | EnvOperation::Environment => None,
+        EnvOperation::ParentFrame => CallEnv::Caller,
+        EnvOperation::GlobalEnv => CallEnv::Global,
+        EnvOperation::NewEnv { parent } if **parent == EnvOperation::ParentFrame => {
+            CallEnv::NewUnderCaller
+        },
+        EnvOperation::Environment | EnvOperation::NewEnv { .. } => CallEnv::Unknown,
+    }
+}
+
+/// What an environment operand of a core word gives, omitted or not.
+fn operand_env(
+    declaration: &Declaration,
+    operand: Option<&Operand>,
+    supplied: &BTreeSet<String>,
+) -> CallEnv {
+    call_env(
+        declaration,
+        Operand::environment_or_caller(operand),
+        supplied,
+    )
+}
+
+/// The table's scope that an `EvalQ()` corresponds to at a call that
+/// supplies the formals in `supplied`. The table models `with(data, expr)`
+/// as a nested scope under the caller, so a supplied `envir` corresponds to
+/// that scope when `enclos` is the caller.
+fn eval_scope(
+    declaration: &Declaration,
+    envir: Option<&Operand>,
+    enclos: Option<&Operand>,
+    supplied: &BTreeSet<String>,
+) -> Option<EvalEnv> {
+    match operand_env(declaration, envir, supplied) {
+        CallEnv::Caller => Some(EvalEnv::Current),
+        CallEnv::NewUnderCaller => Some(EvalEnv::Nested),
+        CallEnv::Supplied(_) => match operand_env(declaration, enclos, supplied) {
+            CallEnv::Caller => Some(EvalEnv::Nested),
+            _ => None,
+        },
+        CallEnv::Global | CallEnv::Unknown => None,
     }
 }
 
@@ -575,21 +889,20 @@ fn forced_formal<'d>(declaration: &'d Declaration, operand: &Operand) -> Option<
     }
 }
 
-/// Whether `envir` reads the formals `selector` reads and selects what it
-/// does when the call omits them. With `gap`, the stub can't state the
-/// environment of an omitted `FromArg` formal, so only the formal is
-/// compared.
+/// Whether `envir` selects what `selector` does: at the minimal call, and,
+/// for a `FromArg` selector, at a call that supplies its formal.
 fn matches_selector(
     declaration: &Declaration,
-    envir: &Operand,
+    envir: Option<&Operand>,
     selector: EnvSelector,
-    gap: bool,
+    minimal: &BTreeSet<String>,
 ) -> bool {
     match selector {
-        EnvSelector::Fixed(env) => selected_env(declaration, envir) == Some(env),
+        EnvSelector::Fixed(env) => operand_env(declaration, envir, minimal) == selected_env(env),
         EnvSelector::FromArg { formal, default } => {
-            forced_formal(declaration, envir) == Some(formal) &&
-                (gap || selected_env(declaration, envir) == Some(default))
+            operand_env(declaration, envir, minimal) == selected_env(default) &&
+                operand_env(declaration, envir, &with_supplied(minimal, &[formal])) ==
+                    CallEnv::Supplied(formal.to_string())
         },
         EnvSelector::If {
             condition,
@@ -597,68 +910,28 @@ fn matches_selector(
             then_env,
             else_env,
         } => match envir {
-            Operand::If {
-                condition: declared,
+            Some(Operand::If {
+                condition: Condition::Force(declared),
                 then,
                 otherwise,
-            } => {
+            }) => {
                 let declared_default = match declaration.formal(*declared).default() {
                     Some(FormalDefault::Value(value)) => value.as_scalar_logical(),
                     _ => None,
                 };
                 declaration.formal(*declared).name() == condition &&
                     declared_default == Some(default) &&
-                    selected_env(declaration, then) == Some(then_env) &&
-                    selected_env(declaration, otherwise) == Some(else_env)
+                    call_env(declaration, then, minimal) == selected_env(then_env) &&
+                    call_env(declaration, otherwise, minimal) == selected_env(else_env)
             },
             _ => false,
         },
     }
 }
 
-fn selected_env(declaration: &Declaration, envir: &Operand) -> Option<SelectedEnv> {
-    let operation = match envir {
-        Operand::Hole(Hole::Environment(operation)) => operation,
-        Operand::Hole(Hole::Force(formal)) => match declaration.formal(*formal).default() {
-            Some(FormalDefault::Environment(operation)) => operation,
-            _ => return None,
-        },
-        _ => return None,
-    };
-    match operation {
-        EnvOperation::ParentFrame => Some(SelectedEnv::Caller),
-        EnvOperation::GlobalEnv => Some(SelectedEnv::Global),
-        EnvOperation::Environment | EnvOperation::NewEnv { .. } => None,
+fn selected_env(env: SelectedEnv) -> CallEnv {
+    match env {
+        SelectedEnv::Caller => CallEnv::Caller,
+        SelectedEnv::Global => CallEnv::Global,
     }
-}
-
-/// Whether the declaration reads an environment the hole set can't state
-/// when the call omits it: an environment operand that forces a formal whose
-/// default no hole interprets, or a `Substitute` entry, whose environment
-/// formal has no operand.
-fn has_omitted_environment_gap(declaration: &Declaration) -> bool {
-    let uninterpreted = |operand: &Operand| match operand {
-        Operand::Hole(Hole::Force(formal)) => matches!(
-            declaration.formal(*formal).default(),
-            Some(FormalDefault::Uninterpreted)
-        ),
-        _ => false,
-    };
-
-    let in_arguments = declaration
-        .arguments()
-        .iter()
-        .any(|entry| match entry.evaluation() {
-            Some(Evaluation::EvalQ { envir, .. }) => uninterpreted(envir),
-            Some(Evaluation::Substitute) => true,
-            _ => false,
-        });
-    let in_effects = declaration.effects().iter().any(|effect| match effect {
-        EffectEntry::Source { envir, .. } | EffectEntry::Eval { envir, .. } => uninterpreted(envir),
-        EffectEntry::Assign {
-            envir, value_envir, ..
-        } => uninterpreted(envir) || value_envir.as_ref().is_some_and(uninterpreted),
-        _ => false,
-    });
-    in_arguments || in_effects
 }
