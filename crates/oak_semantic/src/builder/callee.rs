@@ -70,7 +70,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         package: &str,
         function: &str,
     ) -> Option<Arc<Declaration>> {
-        if !effects::annotates(function) {
+        if !self.resolver.declarations().annotates(function) {
             return None;
         }
 
@@ -88,7 +88,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
         // Bail early if it is known that no package annotates this name
         // with effects. This speeds up the common case of no known annotations.
-        if !effects::annotates(sym) {
+        if !self.resolver.declarations().annotates(sym) {
             return CalleeResolution::settled(CalleeOrigin::Import, None);
         }
 

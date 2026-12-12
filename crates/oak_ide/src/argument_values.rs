@@ -1,5 +1,5 @@
 //! Completion candidates from a function's registered argument domains
-//! ([`oak_semantic::effects::ArgumentDomains`]).
+//! ([`oak_semantic::effects::CalleeDomains`]).
 
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRValue;

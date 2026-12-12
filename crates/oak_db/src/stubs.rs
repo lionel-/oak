@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use aether_path::FilePath;
 use aether_path::VirtualUri;
+use oak_semantic::effects::DeclarationTable;
 use oak_semantic::stubs::parse_stub;
 use oak_semantic::stubs::ParsedStub;
 use url::Url;
@@ -78,6 +79,45 @@ pub fn stub_file(db: &dyn SourceDb, package: &str) -> Option<File> {
 #[salsa::tracked(returns(ref))]
 pub fn stub_declarations(db: &dyn SourceDb, file: File) -> ParsedStub {
     parse_stub(&file.parse(db).tree())
+}
+
+/// The declarations of every stub by function name, which the builder's
+/// resolver hands to the scan (see
+/// [`ImportsResolver::declarations()`](oak_semantic::ImportsResolver::declarations))
+/// and which consumers outside the scan ask for a resolved callee's
+/// declaration.
+///
+/// Tracked so the table is built once per revision: the scan asks it at
+/// every call. Reads only the stub files, through [`stub_declarations()`],
+/// so like that query it is safe to call while an index is being built.
+///
+/// Every reader depends on the whole table, and so on every stub file: each
+/// `File::semantic_index()` (through `SalsaImportsResolver` and the cycle
+/// fallback), `package_layer_binds()`, `File::callee_domains()`, the
+/// inherited-shadow diagnostics and type inference. This costs nothing
+/// because [`StubFiles`] is created once and its files are never set. If a
+/// declaration source could change, as a stub file whose text is edited or a
+/// package's own declarations, a change to one declaration would rerun all
+/// of these. Keeping them narrow would take two keyed queries in place of
+/// this one:
+///
+/// - The declaration of a package's function, keyed by package and name,
+///   read from [`stub_file()`] and [`stub_declarations()`] of that package
+///   alone. `DeclarationTable::lookup()` and `lookup_domains()` callers,
+///   such as `package_declaration()` and `effect_in_layers()`, would use it.
+/// - The declarations of a name in every package, keyed by name, backdated
+///   when they are equal. The scan's spelling-only questions (`annotates()`,
+///   `lookup_any()`) would use it, so `ImportsResolver::declarations()` would
+///   answer per name rather than hand out one table that
+///   `SalsaImportsResolver` fetches once per build.
+#[salsa::tracked(returns(ref))]
+pub fn stub_declaration_table(db: &dyn SourceDb) -> DeclarationTable {
+    let files = db.stub_files().files(db);
+    DeclarationTable::new(
+        files
+            .iter()
+            .map(|(package, file)| (package.as_str(), stub_declarations(db, *file))),
+    )
 }
 
 /// The names of the functions every stub declares. Parses each stub once.

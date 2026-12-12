@@ -1284,7 +1284,7 @@ fn test_mutual_sourcing_devolves_to_standalone_scripts() {
 #[test]
 fn test_qualified_mutual_sourcing_records_sites_but_no_edges() {
     // `base::source()` stays recognized under `NoopImportsResolver`, whose
-    // `resolve_qualified_effects` defaults to `effects::lookup`, so unlike the
+    // `resolve_qualified_effects` reads the stub declarations, so unlike the
     // bare-call pair above both sites survive in the forward projection. They
     // resolve to nothing, though: `resolve_source` reads the target's
     // `exports`, which is the empty cycle fallback. No target means no reverse

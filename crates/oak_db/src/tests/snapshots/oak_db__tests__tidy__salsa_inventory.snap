@@ -165,6 +165,7 @@ scope.rs: fn File::scopes(self, db: &'db dyn Db) -> Vec<Scope<'db>> [returns(der
 scope_queries.rs: fn Scope<'db>::symbol_table(self, db: &'db dyn Db) -> Arc<SymbolTable> [returns(deref)]
 scope_queries.rs: fn Scope<'db>::use_def_map(self, db: &'db dyn Db) -> Arc<UseDefMap> [returns(deref)]
 scope_queries.rs: fn Scope<'db>::use_sites(self, db: &'db dyn Db) -> Arc<IndexVec<UseId, Use>> [returns(deref)]
+stubs.rs: fn stub_declaration_table(db: &dyn SourceDb) -> DeclarationTable [returns(ref)]
 stubs.rs: fn stub_declarations(db: &dyn SourceDb, file: File) -> ParsedStub [returns(ref)]
 stubs.rs: fn stub_declared_names(db: &dyn SourceDb) -> BTreeSet<String> [returns(ref)]
 workspace.rs: fn all_package_dependencies(db: &dyn Db) -> Vec<Package> [returns(ref)]

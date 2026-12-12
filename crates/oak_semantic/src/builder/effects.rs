@@ -14,7 +14,6 @@ use super::scan::ScanBindings;
 use super::CallHead;
 use super::SemanticIndexBuilder;
 use crate::declaration::Declaration;
-use crate::effects;
 use crate::effects::ArgumentTreatment;
 use crate::effects::AssignBinding;
 use crate::effects::AttachTarget;
@@ -23,6 +22,7 @@ use crate::effects::CallMatch;
 use crate::effects::CalleeImport;
 use crate::effects::CalleeOrigin;
 use crate::effects::CalleeResolution;
+use crate::effects::DeclarationTable;
 use crate::effects::Effects;
 use crate::resolver::ImportsResolver;
 use crate::semantic_index::AmbiguityReason;
@@ -275,10 +275,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
         match (head, resolution.origin) {
             (CallHead::Bare(name), CalleeOrigin::Import) => {
-                eager_attach_may_write(name, resolution)
+                eager_attach_may_write(name, resolution, self.resolver.declarations())
             },
             (CallHead::Bare(name), CalleeOrigin::Local) => {
-                effects::annotates(name) &&
+                self.resolver.declarations().annotates(name) &&
                     self.resolve_attached_effects(name)
                         .is_some_and(|declaration| declaration.writes_names())
             },
@@ -425,9 +425,13 @@ fn argument_treatment(
 }
 
 /// Without a complete witness, a possible writer still invalidates values.
-fn eager_attach_may_write(name: &str, resolution: &CalleeResolution) -> bool {
+fn eager_attach_may_write(
+    name: &str,
+    resolution: &CalleeResolution,
+    declarations: &DeclarationTable,
+) -> bool {
     resolution.eager_alternatives().is_some() &&
-        effects::lookup_any(name).any(Declaration::writes_names)
+        declarations.lookup_any(name).any(Declaration::writes_names)
 }
 
 /// Whether a `BindingOperator` declaration identifies a binding operator's
@@ -462,7 +466,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let op_text = op.text_trimmed();
 
         // Bail early if this operator is not known to have effects annotations
-        if !effects::annotates(op_text) {
+        if !self.resolver.declarations().annotates(op_text) {
             return None;
         }
 
@@ -474,7 +478,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // `if (k) library(magrittr)` before `p %<>% f()`.
         let Some(declaration) = resolution.declaration.as_ref() else {
             return (resolution.ambiguity(writes_names).is_some() ||
-                eager_attach_may_write(op_text, &resolution))
+                eager_attach_may_write(op_text, &resolution, self.resolver.declarations()))
             .then_some(AssignOutcome::MaybeTarget);
         };
 

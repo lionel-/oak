@@ -14,3 +14,12 @@ slow-timeout = { period = "60s", terminate-after = 1 }
 # Each fuzz block runs thousands of scenarios, not one query.
 filter = 'package(oak_db) & test(/^tests::fuzz::test_block_/)'
 slow-timeout = { period = "60s", terminate-after = 3 }
+
+[[profile.ci.overrides]]
+# These tests compare every seed scenario, and the campaign also its
+# descendants, against a database materialized afresh for each compared
+# checkpoint. Each such database parses the bundled stub files, which takes
+# about 5 ms in a debug build, so the tests take one to two minutes in
+# parallel with the rest of the suite.
+filter = 'package(oak_db) & test(/^fuzz::oracle::campaign::tests::(test_campaign_compares_seeds_and_descendants|test_every_seed_corpus_fires_every_reachable_cycle_handler)$/)'
+slow-timeout = { period = "60s", terminate-after = 3 }

@@ -2,7 +2,6 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use biome_rowan::TextSize;
-use oak_semantic::effects;
 use oak_semantic::semantic_index::CalleeUsage;
 use oak_semantic::Declaration;
 use rustc_hash::FxHashSet;
@@ -14,6 +13,7 @@ use crate::file_imports::ContextLookupsAt;
 use crate::file_imports::ImportLayer;
 use crate::imports::resolve_effect;
 use crate::imports::ResolvedEffect;
+use crate::stub_declaration_table;
 use crate::Db;
 use crate::File;
 use crate::Name;
@@ -45,6 +45,7 @@ pub(crate) fn inherited_shadow_diagnostics(db: &dyn Db, file: File) -> Vec<Diagn
         return Vec::new();
     }
 
+    let declarations = stub_declaration_table(db);
     let mut lookups_at = ContextLookupsAt::new(file);
     let mut reported = FxHashSet::default();
     let mut diagnostics = Vec::new();
@@ -61,7 +62,7 @@ pub(crate) fn inherited_shadow_diagnostics(db: &dyn Db, file: File) -> Vec<Diagn
 
         // No stub declares this name, so no context can resolve it to a
         // declaration.
-        if !effects::annotates(dependency.name()) {
+        if !declarations.annotates(dependency.name()) {
             continue;
         }
 

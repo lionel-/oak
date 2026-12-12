@@ -6,7 +6,7 @@ use aether_path::FilePath;
 use camino::Utf8Component;
 use camino::Utf8Path;
 use camino::Utf8PathBuf;
-use oak_semantic::effects;
+use oak_semantic::effects::DeclarationTable;
 use oak_semantic::effects::DirWalk;
 use oak_semantic::resolver::AttachLookup;
 use oak_semantic::semantic_index::PathCoverage;
@@ -27,6 +27,7 @@ use crate::recovery::Recovery;
 use crate::resolver_db::ResolverDb;
 use crate::search::attach_closure;
 use crate::search::attach_closure_with_sites;
+use crate::stub_declaration_table;
 use crate::Db;
 use crate::ExportStatus;
 use crate::File;
@@ -65,6 +66,9 @@ pub(crate) struct SalsaImportsResolver<'db> {
     /// The file currently being indexed.
     file: File,
     cache: EffectsCache,
+    /// Fetched once per build, because the scan asks for declarations at
+    /// every call.
+    declarations: &'db DeclarationTable,
 }
 
 impl<'db> SalsaImportsResolver<'db> {
@@ -73,6 +77,7 @@ impl<'db> SalsaImportsResolver<'db> {
             db: ResolverDb::new(db),
             file,
             cache: EffectsCache::default(),
+            declarations: stub_declaration_table(db),
         }
     }
 
@@ -303,7 +308,7 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
                 if !matches!(
                     origin.export_status(db, name),
                     ExportStatus::Explicit | ExportStatus::Listed
-                ) || effects::lookup(source, name).is_none()
+                ) || self.declarations.lookup(source, name).is_none()
                 {
                     return AttachLookup::Incomplete;
                 }
@@ -339,6 +344,10 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
     fn package_exists(&mut self, package: &str) -> bool {
         let source_db = self.db.as_source_db();
         self.file.package_by_name(source_db, package).is_some()
+    }
+
+    fn declarations(&self) -> &DeclarationTable {
+        self.declarations
     }
 }
 
@@ -528,7 +537,7 @@ fn effect_in_layers<L: Borrow<ImportLayer>>(
     name: &str,
     sourcing_binds: impl Fn(&SourceCallView) -> bool,
 ) -> ResolvedEffect<L> {
-    let mut fallback = effects::lookup("base", name);
+    let mut fallback = stub_declaration_table(db.as_source_db()).lookup("base", name);
     for item in layers {
         let layer = item.borrow();
         let binding = match layer {
@@ -645,7 +654,8 @@ fn package_declaration(
     package: Package,
     name: &str,
 ) -> Option<Arc<Declaration>> {
-    if let Some(declaration) = effects::lookup(package.name(db), name) {
+    let declarations = stub_declaration_table(db);
+    if let Some(declaration) = declarations.lookup(package.name(db), name) {
         return Some(declaration);
     }
     // Only an explicit re-export forwards a declaration from an imported name.
@@ -653,7 +663,7 @@ fn package_declaration(
         return None;
     }
     let source = package.imported_from(db).get(name)?;
-    effects::lookup(source, name)
+    declarations.lookup(source, name)
 }
 
 /// Resolve `path` (the literal `source("path")` argument) against the anchor

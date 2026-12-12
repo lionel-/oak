@@ -156,6 +156,7 @@ pub use package_roxygen::RoxygenTag;
 pub use scope::Scope;
 pub use search::implied_attach_names;
 pub use storage::OakDatabase;
+pub use stubs::stub_declaration_table;
 pub use stubs::stub_declarations;
 pub use stubs::stub_declared_names;
 pub use stubs::stub_file;

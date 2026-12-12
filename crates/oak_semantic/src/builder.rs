@@ -76,10 +76,9 @@ use scan::ScanOrder;
 use smallvec::SmallVec;
 
 use crate::declaration::Declaration;
-use crate::effects::lookup;
-use crate::effects::lookup_any;
 use crate::effects::source_dir_idiom;
 use crate::effects::CallMatch;
+use crate::effects::DeclarationTable;
 use crate::effects::EnclosingWrite;
 use crate::effects::ResolvedArgumentEffect;
 use crate::name_set::NameSet;
@@ -132,7 +131,7 @@ pub fn build_index(root: &RRoot, resolver: impl ImportsResolver) -> SemanticInde
     let range = root.syntax().text_trimmed_range();
 
     let mut builder = SemanticIndexBuilder::new(range, resolver);
-    builder.scan.super_targets = super_targets::collect(root);
+    builder.scan.super_targets = super_targets::collect(root, builder.resolver.declarations());
     builder.scan_file(&root.statements());
     builder.walk_statement_list(&root.statements());
     builder.finish()
@@ -672,7 +671,7 @@ fn evaluates_first_argument_here(
 /// Add the names `call` may bind in an enclosing frame to `targets`. A
 /// bare callee counts the assign declarations of every package that
 /// declares its name, since this prepass runs before any callee is resolved.
-fn insert_call_super_targets(targets: &mut NameSet, call: &RCall) {
+fn insert_call_super_targets(targets: &mut NameSet, call: &RCall, declarations: &DeclarationTable) {
     let head = call_head(call);
     match &head {
         CallHead::Undecodable => targets.mark_incomplete(),
@@ -681,12 +680,12 @@ fn insert_call_super_targets(targets: &mut NameSet, call: &RCall) {
             insert_target_root(targets, call.argument_value(0).as_ref());
         },
         CallHead::Bare(function) => {
-            for declaration in lookup_any(function) {
+            for declaration in declarations.lookup_any(function) {
                 insert_enclosing_write(targets, declaration, call);
             }
         },
         CallHead::Qualified { package, function } => {
-            if let Some(declaration) = lookup(package, function) {
+            if let Some(declaration) = declarations.lookup(package, function) {
                 insert_enclosing_write(targets, &declaration, call);
             }
         },
@@ -717,7 +716,7 @@ fn insert_enclosing_write(targets: &mut NameSet, declaration: &Declaration, call
 /// `%<>%`), loop variables and literal targets of annotated writers. A
 /// write without a known target covers every name.
 /// Function bodies run in frames of their own and are skipped.
-fn frame_writes(expr: &AnyRExpression) -> NameSet {
+fn frame_writes(expr: &AnyRExpression, declarations: &DeclarationTable) -> NameSet {
     let mut writes = NameSet::default();
     let mut preorder = expr.syntax().preorder();
     while let Some(event) = preorder.next() {
@@ -732,15 +731,19 @@ fn frame_writes(expr: &AnyRExpression) -> NameSet {
                 None => writes.mark_incomplete(),
             }
         } else if let Some(bin) = RBinaryExpression::cast_ref(&node) {
-            insert_operator_writes(&mut writes, &bin);
+            insert_operator_writes(&mut writes, &bin, declarations);
         } else if let Some(call) = RCall::cast_ref(&node) {
-            insert_call_writes(&mut writes, &call);
+            insert_call_writes(&mut writes, &call, declarations);
         }
     }
     writes
 }
 
-fn insert_operator_writes(writes: &mut NameSet, bin: &RBinaryExpression) {
+fn insert_operator_writes(
+    writes: &mut NameSet,
+    bin: &RBinaryExpression,
+    declarations: &DeclarationTable,
+) {
     if bin.is_assignment() {
         let target = if bin.is_right_assignment() {
             bin.right()
@@ -754,13 +757,15 @@ fn insert_operator_writes(writes: &mut NameSet, bin: &RBinaryExpression) {
         return;
     };
     let binds = matches!(op.kind(), RSyntaxKind::SPECIAL | RSyntaxKind::WALRUS) &&
-        lookup_any(op.text_trimmed()).any(Declaration::has_assign);
+        declarations
+            .lookup_any(op.text_trimmed())
+            .any(Declaration::has_assign);
     if binds {
         insert_target_root(writes, bin.left().ok().as_ref());
     }
 }
 
-fn insert_call_writes(writes: &mut NameSet, call: &RCall) {
+fn insert_call_writes(writes: &mut NameSet, call: &RCall, declarations: &DeclarationTable) {
     let head = call_head(call);
     if head.assignment_operator().is_some() {
         insert_target_root(writes, call.argument_value(0).as_ref());
@@ -778,13 +783,13 @@ fn insert_call_writes(writes: &mut NameSet, call: &RCall) {
     };
     match &head {
         CallHead::Bare(name) => {
-            lookup_any(name).for_each(&mut declared_write);
+            declarations.lookup_any(name).for_each(&mut declared_write);
             if let Some(idiom) = source_dir_idiom(name) {
                 declared_write(&idiom);
             }
         },
         CallHead::Qualified { package, function } => {
-            if let Some(declaration) = lookup(package, function) {
+            if let Some(declaration) = declarations.lookup(package, function) {
                 declared_write(&declaration);
             }
         },
@@ -792,10 +797,10 @@ fn insert_call_writes(writes: &mut NameSet, call: &RCall) {
         CallHead::Dynamic => {},
     }
     if writer_argument(call, |head| match head {
-        CallHead::Bare(name) => lookup_any(&name).any(writes_names),
-        CallHead::Qualified { package, function } => {
-            lookup(&package, &function).is_some_and(|declaration| writes_names(&declaration))
-        },
+        CallHead::Bare(name) => declarations.lookup_any(&name).any(writes_names),
+        CallHead::Qualified { package, function } => declarations
+            .lookup(&package, &function)
+            .is_some_and(|declaration| writes_names(&declaration)),
         CallHead::Undecodable => true,
         CallHead::Dynamic => false,
     }) {

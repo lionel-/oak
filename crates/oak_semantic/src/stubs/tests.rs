@@ -111,6 +111,44 @@ fn test_function_without_declaration_is_a_diagnostic() {
     );
 }
 
+/// R before 4.4 has no `declare()`, so a stub may write its declarations as
+/// `~declare(oak(...))`, braced or not and after other `declare()` entries.
+#[test]
+fn test_tilde_declarations_read_as_declare() {
+    let plain = parse_text(
+        "f <- function(x) declare(oak(x = Quote))\ng <- function(x) {\n  declare(other(x), oak(x = Quote))\n  x\n}\n",
+    );
+    let tilde = parse_text(
+        "f <- function(x) ~declare(oak(x = Quote))\ng <- function(x) {\n  ~declare(other(x), oak(x = Quote))\n  x\n}\n",
+    );
+    assert_eq!(tilde.diagnostics(), &[]);
+    assert_eq!(names(&tilde), vec!["f", "g"]);
+    assert_eq!(tilde, plain);
+}
+
+/// Every bundled stub declares the same functions when written with
+/// `~declare()`.
+#[test]
+fn test_bundled_stubs_read_the_same_with_tilde_declare() {
+    for package in packages() {
+        let stub = bundled_stub(package);
+        let tilde = parse_text(&tilde_text(package));
+        assert_eq!(tilde.diagnostics(), &[]);
+        assert_eq!(tilde.declarations, stub.declarations);
+    }
+}
+
+/// `package`'s stub text with each `declare(oak(...))` written as
+/// `~declare(oak(...))`.
+fn tilde_text(package: &str) -> String {
+    let Some(text) = text(package) else {
+        panic!("no text for `{package}`");
+    };
+    let tilde = text.replace("declare(oak(", "~declare(oak(");
+    assert_ne!(tilde, text);
+    tilde
+}
+
 #[test]
 fn test_declaration_diagnostics_name_their_function() {
     let stub = parse_text("f <- function(x) declare(oak(x = Quote, Mutate(.(x))))");

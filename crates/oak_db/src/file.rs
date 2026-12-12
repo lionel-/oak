@@ -24,6 +24,7 @@ use crate::imports::SalsaImportsResolver;
 use crate::parse::OakParse;
 use crate::recovery::record;
 use crate::recovery::Recovery;
+use crate::stub_declaration_table;
 use crate::Db;
 use crate::Environment;
 use crate::FileRevision;
@@ -568,8 +569,8 @@ fn semantic_index_fallback(db: &dyn SourceDb, file: File) -> SemanticIndex {
         file.path(db),
     );
     let parsed = file.parse(db);
-    oak_semantic::build_index(&parsed.tree(), oak_semantic::NoopImportsResolver)
-        .recovered_from_source_cycle()
+    let resolver = oak_semantic::NoopImportsResolver::new(stub_declaration_table(db));
+    oak_semantic::build_index(&parsed.tree(), resolver).recovered_from_source_cycle()
 }
 
 #[cfg(feature = "testing")]

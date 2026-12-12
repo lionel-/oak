@@ -20,6 +20,7 @@ use crate::semantic_index::AmbiguityReason;
 use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
 use crate::stubs;
+use crate::stubs::ParsedStub;
 #[cfg(feature = "testing")]
 use crate::value::Value;
 
@@ -44,37 +45,112 @@ pub use crate::value_eval::StaticValue;
 #[cfg(feature = "testing")]
 pub mod fuzz;
 
-/// The declarations of the bundled stubs ([`stubs`]) by function name, each
-/// with its package. Entries for a name declared by several packages are in
-/// stub order, so `lookup_any()` and `annotates()` see every package's
-/// declaration. Parsed once, on first use.
-static DECLARATIONS: LazyLock<FxHashMap<String, PackageDeclarations>> = LazyLock::new(|| {
-    let mut index: FxHashMap<String, PackageDeclarations> = FxHashMap::default();
-    for package in stubs::packages() {
-        let Some(text) = stubs::text(package) else {
-            continue;
-        };
-        let parsed = parse(text, RParserOptions::default());
-        let stub = stubs::parse_stub(&parsed.tree());
-        for diagnostic in stub.diagnostics() {
-            log::error!(
-                "Stub of `{package}` at {:?}: {}",
-                diagnostic.range,
-                diagnostic.message
-            );
-        }
-        for (function, declaration) in stub.declarations() {
-            index
-                .entry(function.to_string())
-                .or_default()
-                .push((package, Arc::new(declaration.clone())));
-        }
-    }
-    index
-});
+/// The declarations of a set of stubs by function name, each with its
+/// package. Entries for a name declared by several packages are in the order
+/// the stubs were given, so `lookup_any()` and `annotates()` see every
+/// package's declaration.
+///
+/// The builder reaches a table through [`ImportsResolver::declarations()`],
+/// and the scan asks it at every call, so lookups are a hash probe and hand
+/// out shared [`Arc`] handles of the stubs' own declarations.
+///
+/// [`ImportsResolver::declarations()`]: crate::ImportsResolver::declarations
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DeclarationTable {
+    by_name: FxHashMap<String, Vec<PackageDeclaration>>,
+}
 
-/// The declarations of one function name, each with its package.
-type PackageDeclarations = Vec<(&'static str, Arc<Declaration>)>;
+/// A declaration with the package whose stub declares it.
+#[derive(Debug, PartialEq, Eq)]
+struct PackageDeclaration {
+    package: String,
+    declaration: Arc<Declaration>,
+}
+
+impl DeclarationTable {
+    /// Index the declarations of `stubs`, given as `(package, stub)` pairs.
+    /// A stub's diagnostics are logged as errors: the stubs Oak reads are
+    /// expected to parse cleanly.
+    pub fn new<'a>(stubs: impl IntoIterator<Item = (&'a str, &'a ParsedStub)>) -> Self {
+        let mut by_name: FxHashMap<String, Vec<PackageDeclaration>> = FxHashMap::default();
+        for (package, stub) in stubs {
+            for diagnostic in stub.diagnostics() {
+                log::error!(
+                    "Stub of `{package}` at {:?}: {}",
+                    diagnostic.range,
+                    diagnostic.message
+                );
+            }
+            for (function, declaration) in stub.declarations() {
+                by_name
+                    .entry(function.to_string())
+                    .or_default()
+                    .push(PackageDeclaration {
+                        package: package.to_string(),
+                        declaration: Arc::clone(declaration),
+                    });
+            }
+        }
+        Self { by_name }
+    }
+
+    /// Look up the declaration of a `(package, function)` pair for semantic
+    /// analysis.
+    ///
+    /// Declarations the scan consumes nothing from
+    /// ([`Declaration::is_semantic()`]) are excluded. Semantic consumers
+    /// treat a declaration as evidence that the package binds the function,
+    /// and argument domains alone say nothing about semantics. Use
+    /// [`Self::lookup_domains()`] for argument domains.
+    pub fn lookup(&self, package: &str, function: &str) -> Option<Arc<Declaration>> {
+        self.lookup_entry(package, function)
+            .filter(|declaration| declaration.is_semantic())
+            .cloned()
+    }
+
+    /// Look up the argument domains of a `(package, function)` pair,
+    /// including declarations that [`Self::lookup()`] excludes.
+    pub fn lookup_domains(&self, package: &str, function: &str) -> Option<CalleeDomains> {
+        CalleeDomains::new(Arc::clone(self.lookup_entry(package, function)?))
+    }
+
+    /// Whether any package declares argument domains for `function`.
+    pub fn has_domains(&self, function: &str) -> bool {
+        self.named(function)
+            .iter()
+            .any(|entry| entry.declaration.has_domains())
+    }
+
+    /// The semantic declarations of every package for `function`, for a
+    /// consumer that can't tell which package a bare name reaches.
+    pub(crate) fn lookup_any(&self, function: &str) -> impl Iterator<Item = &Declaration> {
+        self.named(function)
+            .iter()
+            .map(|entry| &*entry.declaration)
+            .filter(|declaration| declaration.is_semantic())
+    }
+
+    /// Whether any package declares something the scan consumes for `name`
+    /// ([`Declaration::is_semantic()`]). A `false` result skips package
+    /// lookup during semantic callee resolution, so domain-only declarations
+    /// do not trigger semantic resolution or inherited-shadow diagnostics.
+    pub fn annotates(&self, name: &str) -> bool {
+        self.named(name)
+            .iter()
+            .any(|entry| entry.declaration.is_semantic())
+    }
+
+    fn lookup_entry(&self, package: &str, function: &str) -> Option<&Arc<Declaration>> {
+        self.named(function)
+            .iter()
+            .find(|entry| entry.package == package)
+            .map(|entry| &entry.declaration)
+    }
+
+    fn named(&self, function: &str) -> &[PackageDeclaration] {
+        self.by_name.get(function).map_or(&[], Vec::as_slice)
+    }
+}
 
 /// Effects of a call, resolved against the call site.
 #[derive(Debug, Clone, Default)]
@@ -251,65 +327,6 @@ impl CalleeResolution {
     }
 }
 
-/// Look up the declaration of a `(package, function)` pair for semantic
-/// analysis.
-///
-/// Declarations the scan consumes nothing from ([`Declaration::is_semantic()`])
-/// are excluded. Semantic consumers treat a declaration as evidence that the
-/// package binds the function, and argument domains alone say nothing about
-/// semantics. Use [`lookup_domains()`] for argument domains.
-pub fn lookup(package: &str, function: &str) -> Option<Arc<Declaration>> {
-    lookup_entry(package, function)
-        .filter(|declaration| declaration.is_semantic())
-        .cloned()
-}
-
-/// Look up the argument domains of a `(package, function)` pair, including
-/// declarations that [`lookup()`] excludes.
-pub fn lookup_domains(package: &str, function: &str) -> Option<CalleeDomains> {
-    CalleeDomains::new(Arc::clone(lookup_entry(package, function)?))
-}
-
-/// Whether any package declares argument domains for `function`.
-pub fn has_domains(function: &str) -> bool {
-    DECLARATIONS.get(function).is_some_and(|entries| {
-        entries
-            .iter()
-            .any(|(_, declaration)| declaration.has_domains())
-    })
-}
-
-/// The semantic declarations of every package for `function`, for a
-/// consumer that can't tell which package a bare name reaches.
-pub(crate) fn lookup_any(function: &str) -> impl Iterator<Item = &'static Declaration> {
-    DECLARATIONS
-        .get(function)
-        .into_iter()
-        .flatten()
-        .map(|(_, declaration)| &**declaration)
-        .filter(|declaration| declaration.is_semantic())
-}
-
-fn lookup_entry(package: &str, function: &str) -> Option<&'static Arc<Declaration>> {
-    DECLARATIONS
-        .get(function)?
-        .iter()
-        .find(|(entry_package, _)| *entry_package == package)
-        .map(|(_, declaration)| declaration)
-}
-
-/// Whether any package declares something the scan consumes for `name`
-/// ([`Declaration::is_semantic()`]). A `false` result skips package lookup
-/// during semantic callee resolution, so domain-only declarations do not
-/// trigger semantic resolution or inherited-shadow diagnostics.
-pub fn annotates(name: &str) -> bool {
-    DECLARATIONS.get(name).is_some_and(|entries| {
-        entries
-            .iter()
-            .any(|(_, declaration)| declaration.is_semantic())
-    })
-}
-
 /// HACK: This matches a `sourceDir()` call syntactically. See `?source` for the
 /// definition of `sourceDir()` that people copy around:
 /// https://github.com/search?q=sourceDir+language%3AR&type=code
@@ -336,7 +353,7 @@ sourceDir <- function(path, trace = TRUE) {
     static DECLARATION: LazyLock<Option<Arc<Declaration>>> = LazyLock::new(|| {
         let parsed = parse(SOURCE_DIR, RParserOptions::default());
         let stub = stubs::parse_stub(&parsed.tree());
-        let declaration = stub.declaration("sourceDir")?.clone();
+        let declaration = Declaration::clone(stub.declaration("sourceDir")?);
         Some(Arc::new(declaration.with_signature_prefix()))
     });
 

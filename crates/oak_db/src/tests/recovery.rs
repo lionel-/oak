@@ -56,7 +56,7 @@ fn assert_inherited_layers_did_not_fire() {
 
 /// Register loose scripts under a fresh workspace root, returned in the order
 /// they are declared.
-fn scripts(db: &mut TestDb, root_path: &str, sources: &[(&str, &str)]) -> Vec<File> {
+pub(super) fn scripts(db: &mut TestDb, root_path: &str, sources: &[(&str, &str)]) -> Vec<File> {
     let root = workspace_root(&*db, root_path);
     let files: Vec<File> = sources
         .iter()

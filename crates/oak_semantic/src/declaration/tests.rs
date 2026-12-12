@@ -153,6 +153,49 @@ fn test_tilde_declare_is_found() {
     )]);
 }
 
+/// R before 4.4 has no `declare()`, so a declaration may be written as the
+/// formula `~declare(...)`. It is read wherever `declare(...)` is, with the
+/// same result.
+#[test]
+fn test_tilde_declare_is_found_where_declare_is() {
+    for (plain, tilde) in [
+        (
+            "function(x) { declare(oak(x = Quote)) }",
+            "function(x) { ~declare(oak(x = Quote)) }",
+        ),
+        (
+            "function(x) {\n  # comment\n  declare(oak(x = Quote))\n  x\n}",
+            "function(x) {\n  # comment\n  ~declare(oak(x = Quote))\n  x\n}",
+        ),
+        (
+            "function(x) declare(other(x), oak(x = Quote))",
+            "function(x) ~declare(other(x), oak(x = Quote))",
+        ),
+        (
+            "function(data, expr, ...) declare(oak(expr = EvalQ(.(data), enclos = .(parent.frame()))))",
+            "function(data, expr, ...) ~declare(oak(expr = EvalQ(.(data), enclos = .(parent.frame()))))",
+        ),
+    ] {
+        assert_eq!(parse_clean(tilde), parse_clean(plain));
+    }
+}
+
+#[test]
+fn test_tilde_declare_not_first_returns_none() {
+    assert_eq!(
+        parse_declaration(&function("function(x) { x; ~declare(oak(x = Quote)) }")),
+        None
+    );
+}
+
+#[test]
+fn test_tilde_declare_reports_the_diagnostics_of_declare() {
+    let plain = messages("function(x) declare(oak(x = Quote, Mutate(.(x))))");
+    let tilde = messages("function(x) ~declare(oak(x = Quote, Mutate(.(x))))");
+    assert_eq!(tilde.len(), 1);
+    assert_eq!(tilde, plain);
+}
+
 #[test]
 fn test_comment_before_declare_is_still_found() {
     let declaration = parse_clean("function(x) {\n  # comment\n  declare(oak(x = Quote))\n}");

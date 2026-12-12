@@ -25,6 +25,7 @@ use oak_semantic::semantic_index::SemanticCallKind;
 use oak_semantic::semantic_index::SemanticDiagnostic;
 use oak_semantic::semantic_index::SymbolFlags;
 use oak_semantic::semantic_index::UseId;
+use oak_semantic::stubs::bundled_declarations;
 use oak_semantic::value::Double;
 use oak_semantic::value::Value;
 
@@ -831,7 +832,7 @@ fn test_callee_matches_registry_for_every_representative() {
         assert_eq!(target.form, form);
 
         let resolves = match package {
-            Some(package) => effects::lookup(package, name).is_some(),
+            Some(package) => bundled_declarations().lookup(package, name).is_some(),
             None => effects::source_dir_idiom(name).is_some(),
         };
         assert!(resolves);

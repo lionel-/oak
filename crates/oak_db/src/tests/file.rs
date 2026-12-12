@@ -4,6 +4,7 @@ use aether_path::FilePath;
 use biome_rowan::TextSize;
 use salsa::Setter;
 
+use crate::stub_declaration_table;
 use crate::test_path::file_path;
 use crate::tests::test_db::TestDb;
 use crate::File;
@@ -99,7 +100,7 @@ fn test_semantic_index_is_cached_across_calls() {
 
     let _ = file.semantic_index(&db);
     let _ = file.semantic_index(&db);
-    assert_eq!(db.executions("parse"), 1);
+    assert_eq!(db.executions_for("parse", file), 1);
     assert_eq!(db.executions("semantic_index"), 1);
 }
 
@@ -109,14 +110,14 @@ fn test_changing_contents_reparses() {
     let file = new_file(&mut db, "a.R", "x <- 1\n");
 
     let _ = file.semantic_index(&db);
-    assert_eq!(db.executions("parse"), 1);
+    assert_eq!(db.executions_for("parse", file), 1);
     assert_eq!(db.executions("semantic_index"), 1);
 
     file.set_source_text_override(&mut db)
         .to(Some("x <- 2\n".to_string()));
     let _ = file.semantic_index(&db);
 
-    assert_eq!(db.executions("parse"), 2);
+    assert_eq!(db.executions_for("parse", file), 2);
     assert_eq!(db.executions("semantic_index"), 2);
 }
 
@@ -136,7 +137,8 @@ fn test_semantic_index_matches_oak_semantic() {
     let via_salsa = file.semantic_index(&db);
 
     let parse = aether_parser::parse(source, aether_parser::RParserOptions::default());
-    let direct = oak_semantic::build_index(&parse.tree(), oak_semantic::NoopImportsResolver);
+    let resolver = oak_semantic::NoopImportsResolver::new(stub_declaration_table(&db));
+    let direct = oak_semantic::build_index(&parse.tree(), resolver);
 
     assert_eq!(via_salsa, &direct);
 }
@@ -172,7 +174,7 @@ fn test_semantic_index_backdates_on_equivalent_content_set() {
     let file = new_file(&mut db, "a.R", "x <- 1\n");
 
     let _ = file.semantic_index(&db);
-    assert_eq!(db.executions("parse"), 1);
+    assert_eq!(db.executions_for("parse", file), 1);
     assert_eq!(db.executions("semantic_index"), 1);
 
     // Setting `source_text_override` to an equal string: salsa sees the input
@@ -184,7 +186,7 @@ fn test_semantic_index_backdates_on_equivalent_content_set() {
         .to(Some("x <- 1\n".to_string()));
     let _ = file.semantic_index(&db);
 
-    assert_eq!(db.executions("parse"), 1);
+    assert_eq!(db.executions_for("parse", file), 1);
     assert_eq!(db.executions("semantic_index"), 1);
 }
 
@@ -196,7 +198,8 @@ fn test_editing_one_file_does_not_invalidate_another() {
 
     let _ = file_a.semantic_index(&db);
     let _ = file_b.semantic_index(&db);
-    assert_eq!(db.executions("parse"), 2);
+    assert_eq!(db.executions_for("parse", file_a), 1);
+    assert_eq!(db.executions_for("parse", file_b), 1);
     assert_eq!(db.executions("semantic_index"), 2);
 
     // Mutate `file_b` to an unrelated value. `file_a`'s queries depend
@@ -206,12 +209,14 @@ fn test_editing_one_file_does_not_invalidate_another() {
         .to(Some("y <- 99\n".to_string()));
     let _ = file_a.semantic_index(&db);
 
-    assert_eq!(db.executions("parse"), 2);
+    assert_eq!(db.executions_for("parse", file_a), 1);
+    assert_eq!(db.executions_for("parse", file_b), 1);
     assert_eq!(db.executions("semantic_index"), 2);
 
     // Re-querying `file_b` does re-run its pipeline.
     let _ = file_b.semantic_index(&db);
-    assert_eq!(db.executions("parse"), 3);
+    assert_eq!(db.executions_for("parse", file_a), 1);
+    assert_eq!(db.executions_for("parse", file_b), 2);
     assert_eq!(db.executions("semantic_index"), 3);
 }
 
@@ -231,6 +236,7 @@ fn test_distinct_files_each_get_their_own_cache_entry() {
     // carry the file URL anymore). Salsa still keys cache entries on the
     // `File` entity, so both queries actually ran.
     assert_eq!(*idx_a, *idx_b);
-    assert_eq!(db.executions("parse"), 2);
+    assert_eq!(db.executions_for("parse", file_a), 1);
+    assert_eq!(db.executions_for("parse", file_b), 1);
     assert_eq!(db.executions("semantic_index"), 2);
 }

@@ -653,7 +653,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.scan_evaluated_in_caller(call, &quoted, &expr, argument);
                 return;
             },
-            Some(EvaluatedExpr::Possible(expr)) => Some(frame_writes(&expr)),
+            Some(EvaluatedExpr::Possible(expr)) => {
+                Some(frame_writes(&expr, self.resolver.declarations()))
+            },
             None => None,
         };
 
@@ -768,7 +770,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             // Arguments were already scanned with their evaluation rules.
             // In particular, a write inside base::quote() did not run.
             let mut writes = NameSet::default();
-            insert_call_writes(&mut writes, call);
+            insert_call_writes(&mut writes, call, self.resolver.declarations());
             if let Some(name) = &possible_write {
                 writes.insert(name);
             }
@@ -1681,7 +1683,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if self.scan.cursor.dead {
             return;
         }
-        let mut writes = frame_writes(value);
+        let mut writes = frame_writes(value, self.resolver.declarations());
         if writes.names().any(names_unknown_binding) {
             writes.mark_incomplete();
         }
@@ -1700,7 +1702,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if self.scan.cursor.dead {
             return;
         }
-        for name in frame_writes(value).names() {
+        for name in frame_writes(value, self.resolver.declarations()).names() {
             self.record_binding_site(name.to_string(), EffectSite::Unconfirmed);
         }
     }

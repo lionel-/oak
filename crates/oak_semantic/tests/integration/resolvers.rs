@@ -4,10 +4,11 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use oak_semantic::effects;
+use oak_semantic::effects::DeclarationTable;
 use oak_semantic::effects::DirWalk;
 use oak_semantic::resolver::AttachLookup;
 use oak_semantic::semantic_index::PathCoverage;
+use oak_semantic::stubs::bundled_declarations;
 use oak_semantic::value::Value;
 use oak_semantic::Declaration;
 use oak_semantic::ExportWrites;
@@ -144,7 +145,11 @@ impl ImportsResolver for TestImportsResolver {
             .iter()
             .rev()
             .chain(self.always_attached.iter())
-            .find_map(|pkg| effects::lookup(pkg, name))
+            .find_map(|pkg| bundled_declarations().lookup(pkg, name))
+    }
+
+    fn declarations(&self) -> &DeclarationTable {
+        bundled_declarations()
     }
 
     fn attach_lookup(
@@ -161,7 +166,7 @@ impl ImportsResolver for TestImportsResolver {
         match first {
             Some((site, package)) if changed.contains(&site) => AttachLookup::Supplier {
                 site,
-                declaration: effects::lookup(package, name),
+                declaration: bundled_declarations().lookup(package, name),
             },
             _ => AttachLookup::NotSupplier,
         }
@@ -171,7 +176,7 @@ impl ImportsResolver for TestImportsResolver {
         self.exports
             .get(package)
             .is_some_and(|names| names.iter().any(|export| export == name)) ||
-            effects::lookup(package, name).is_some()
+            bundled_declarations().lookup(package, name).is_some()
     }
 
     fn binding_package(&mut self, name: &str, attached: &[String]) -> Option<String> {
@@ -226,10 +231,14 @@ impl ImportsResolver for MissingPackageResolver {
     }
 
     fn resolve_effects(&mut self, name: &str, _: &[String]) -> Option<Arc<Declaration>> {
-        effects::lookup("base", name)
+        bundled_declarations().lookup("base", name)
     }
 
     fn package_exists(&mut self, _package: &str) -> bool {
         false
+    }
+
+    fn declarations(&self) -> &DeclarationTable {
+        bundled_declarations()
     }
 }

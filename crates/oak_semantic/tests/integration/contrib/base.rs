@@ -10,11 +10,11 @@ use biome_rowan::AstNodeList;
 use oak_core::syntax_ext::AnyRStatementExt;
 use oak_core::syntax_ext::RIdentifierExt;
 use oak_semantic::build_index;
-use oak_semantic::effects;
 use oak_semantic::effects::CallContext;
 use oak_semantic::effects::CalleeImport;
 use oak_semantic::effects::CalleeOrigin;
 use oak_semantic::effects::CalleeResolution;
+use oak_semantic::effects::DeclarationTable;
 use oak_semantic::effects::DirWalk;
 use oak_semantic::effects::Lookups;
 use oak_semantic::effects::ScopeContext;
@@ -36,6 +36,7 @@ use oak_semantic::semantic_index::SemanticDiagnostic;
 use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::semantic_index::SymbolFlags;
 use oak_semantic::semantic_index::UseId;
+use oak_semantic::stubs::bundled_declarations;
 use oak_semantic::value::Double;
 use oak_semantic::value::Value;
 use oak_semantic::Declaration;
@@ -95,7 +96,11 @@ impl ImportsResolver for ConstResolver {
     fn resolve_effects(&mut self, name: &str, _: &[String]) -> Option<Arc<Declaration>> {
         // `source()` recognition runs on the resolve path, so a source-only
         // resolver still has to resolve base effects for `source` to be seen.
-        effects::lookup("base", name)
+        bundled_declarations().lookup("base", name)
+    }
+
+    fn declarations(&self) -> &DeclarationTable {
+        bundled_declarations()
     }
 }
 
@@ -108,7 +113,11 @@ impl ImportsResolver for MapResolver {
     }
 
     fn resolve_effects(&mut self, name: &str, _: &[String]) -> Option<Arc<Declaration>> {
-        effects::lookup("base", name)
+        bundled_declarations().lookup("base", name)
+    }
+
+    fn declarations(&self) -> &DeclarationTable {
+        bundled_declarations()
     }
 }
 
@@ -127,6 +136,10 @@ impl ImportsResolver for DirResolver {
         // `sourceDir()` leaves `list.files()` at its `recursive = FALSE` default.
         assert_eq!(walk, DirWalk::Shallow);
         self.files.clone()
+    }
+
+    fn declarations(&self) -> &DeclarationTable {
+        bundled_declarations()
     }
 }
 
@@ -149,7 +162,11 @@ impl ImportsResolver for MultiFileResolver {
                 }"#,
             ));
         }
-        effects::lookup("base", name)
+        bundled_declarations().lookup("base", name)
+    }
+
+    fn declarations(&self) -> &DeclarationTable {
+        bundled_declarations()
     }
 }
 
@@ -168,6 +185,10 @@ impl ImportsResolver for PositionResolver {
             ));
         }
         None
+    }
+
+    fn declarations(&self) -> &DeclarationTable {
+        bundled_declarations()
     }
 }
 
@@ -3345,11 +3366,15 @@ impl ImportsResolver for ConditionalValueResolver {
         if name == "c" {
             return match attached.last().map(String::as_str) {
                 Some("testthat") => Some(test_declaration("c <- function(...) declare(oak())")),
-                Some("shiny") => effects::lookup("base", "c"),
+                Some("shiny") => bundled_declarations().lookup("base", "c"),
                 _ => None,
             };
         }
-        effects::lookup("base", name)
+        bundled_declarations().lookup("base", name)
+    }
+
+    fn declarations(&self) -> &DeclarationTable {
+        bundled_declarations()
     }
 }
 
@@ -3405,7 +3430,9 @@ impl ScopeContext for BaseOnlyScope {
 
     fn resolve_callee(&mut self, call: &RCall) -> CalleeResolution {
         let declaration = match call.function() {
-            Ok(AnyRExpression::RIdentifier(ident)) => effects::lookup("base", &ident.name_text()),
+            Ok(AnyRExpression::RIdentifier(ident)) => {
+                bundled_declarations().lookup("base", &ident.name_text())
+            },
             _ => None,
         };
         CalleeResolution::settled(CalleeOrigin::Import, declaration)
@@ -5573,7 +5600,7 @@ local({
     x <- 1
 })
 ",
-        NoopImportsResolver,
+        NoopImportsResolver::new(bundled_declarations()),
     );
     let file = ScopeId::from(0);
 
@@ -5587,16 +5614,16 @@ local({
 #[test]
 fn test_nse_noop_resolver_namespaced_local_pushes_scope() {
     // `pkg::fn` resolves through the resolver's default `resolve_qualified_effects`,
-    // which reads the static registry. `::` names the package, so there's no
-    // shadowing and no cross-file context needed, hence `base::local` is
-    // recognized as NSE even under Noop.
+    // which reads the resolver's declarations. `::` names the package, so
+    // there's no shadowing and no cross-file context needed, hence
+    // `base::local` is recognized as NSE even under Noop.
     let index = build_with(
         "\
 base::local({
     x <- 1
 })
 ",
-        NoopImportsResolver,
+        NoopImportsResolver::new(bundled_declarations()),
     );
     let local_scope = ScopeId::from(1);
 
@@ -7180,9 +7207,11 @@ fn test_parameter_shadows_body_callee() {
 #[test]
 fn test_domain_only_entries_are_hidden_from_semantic_lookup() {
     for function in ["requireNamespace", "loadNamespace"] {
-        assert!(effects::lookup("base", function).is_none());
-        assert!(effects::lookup_domains("base", function).is_some());
-        assert!(!effects::annotates(function));
+        assert!(bundled_declarations().lookup("base", function).is_none());
+        assert!(bundled_declarations()
+            .lookup_domains("base", function)
+            .is_some());
+        assert!(!bundled_declarations().annotates(function));
     }
 }
 

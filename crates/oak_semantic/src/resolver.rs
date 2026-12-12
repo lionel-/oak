@@ -5,7 +5,7 @@ use rustc_hash::FxHashMap;
 use url::Url;
 
 use crate::declaration::Declaration;
-use crate::effects;
+use crate::effects::DeclarationTable;
 use crate::effects::DirWalk;
 use crate::name_set::NameSet;
 use crate::semantic_index::PathCoverage;
@@ -129,6 +129,8 @@ pub enum AttachLookup {
 ///   path.
 /// - [`package_exists`](ImportsResolver::package_exists) tells whether a
 ///   `library()`/`require()` target resolves to an installed package.
+/// - [`declarations()`](ImportsResolver::declarations) gives the table of
+///   package declarations the builder consults by function name.
 pub trait ImportsResolver {
     /// Resolve a `source("path")` call to the target file's exported names
     /// and transitive `library()` attachments. The path is the decoded
@@ -160,8 +162,31 @@ pub trait ImportsResolver {
     /// Resolve a namespace-qualified callee `pkg::fn` (or equivalently with
     /// `:::`) to its declaration.
     fn resolve_qualified_effects(&mut self, package: &str, name: &str) -> Option<Arc<Declaration>> {
-        effects::lookup(package, name)
+        self.declarations().lookup(package, name)
     }
+
+    /// The declarations of every package the host knows, by function name.
+    /// Besides answering a callee's lookup, the table serves the builder's
+    /// questions that only have a spelling to go on: the prepasses that run
+    /// before any callee is resolved, and the gates that skip lookup for
+    /// names no package declares.
+    ///
+    /// The table must contain every declaration that
+    /// [`resolve_effects()`](ImportsResolver::resolve_effects) and
+    /// [`resolve_qualified_effects()`](ImportsResolver::resolve_qualified_effects)
+    /// can return, under the callee name it is returned for. The builder
+    /// relies on this in two ways:
+    ///
+    /// - It calls those methods only for a name that
+    ///   [`DeclarationTable::annotates()`] reports. A declaration the resolver
+    ///   returns for a name absent from the table is never asked for.
+    /// - The write prepasses read the table by spelling before any callee is
+    ///   resolved, to collect the names calls may bind in an enclosing frame
+    ///   and the names an expression may bind in its own frame. When the table
+    ///   declares a name but not the writer the resolver returns for it, the
+    ///   builder applies that writer's effects at the call, but the prepasses
+    ///   miss its writes.
+    fn declarations(&self) -> &DeclarationTable;
 
     /// The package supplying the first cross-file binding of `name` on the
     /// search path. For a name imported through NAMESPACE `importFrom`, this
@@ -203,20 +228,34 @@ pub trait ImportsResolver {
     }
 }
 
-/// Resolver that returns nothing. The builder skips all cross-file
-/// injection, which is the desired behavior when callers don't have or
-/// don't want cross-file context.
-pub struct NoopImportsResolver;
+/// Resolver with no imports. The builder skips all cross-file injection,
+/// which is the desired behavior when callers don't have or don't want
+/// cross-file context. Qualified callees and the builder's spelling-only
+/// questions still read `declarations`.
+pub struct NoopImportsResolver<'a> {
+    declarations: &'a DeclarationTable,
+}
 
-impl ImportsResolver for NoopImportsResolver {
+impl<'a> NoopImportsResolver<'a> {
+    pub fn new(declarations: &'a DeclarationTable) -> Self {
+        Self { declarations }
+    }
+}
+
+impl ImportsResolver for NoopImportsResolver<'_> {
     fn resolve_source(&mut self, _path: &str) -> Option<SourceResolution> {
         None
+    }
+
+    fn declarations(&self) -> &DeclarationTable {
+        self.declarations
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stubs::bundled_declarations;
 
     #[test]
     fn test_noop_imports_resolver_returns_none() {
@@ -226,7 +265,7 @@ mod tests {
         // (see `tests/builder.rs`), but the contract itself is named
         // here so a change to the trait method's signature can't
         // silently break it.
-        let mut resolver = NoopImportsResolver;
+        let mut resolver = NoopImportsResolver::new(bundled_declarations());
         assert!(resolver.resolve_source("").is_none());
         assert!(resolver.resolve_source("relative.R").is_none());
         assert!(resolver.resolve_source("/abs/path.R").is_none());
@@ -237,7 +276,7 @@ mod tests {
     fn test_noop_imports_resolver_has_no_binding_package() {
         // Without export data, no `<<-` target is reported as locked, even for
         // base names.
-        let mut resolver = NoopImportsResolver;
+        let mut resolver = NoopImportsResolver::new(bundled_declarations());
         assert!(resolver.binding_package("local", &[]).is_none());
         assert!(resolver
             .binding_package("runApp", &["shiny".to_string()])

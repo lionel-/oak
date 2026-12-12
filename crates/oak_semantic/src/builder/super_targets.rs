@@ -21,10 +21,17 @@ use super::control::Snapshot;
 use super::insert_call_super_targets;
 use super::insert_target_root;
 use super::is_super_assignment;
+use crate::effects::DeclarationTable;
 use crate::name_set::NameSet;
 
-pub(super) fn collect(root: &RRoot) -> NameSet {
-    let mut collector = Collector::default();
+/// No callee is resolved yet, so a bare callee counts the declarations of
+/// every package in `declarations` that declares its name.
+pub(super) fn collect(root: &RRoot, declarations: &DeclarationTable) -> NameSet {
+    let mut collector = Collector {
+        cursor: Cursor::default(),
+        targets: NameSet::default(),
+        declarations,
+    };
     for stmt in root.statements().iter() {
         if let Some(expr) = stmt.expression() {
             collector.visit(&expr);
@@ -33,17 +40,17 @@ pub(super) fn collect(root: &RRoot) -> NameSet {
     collector.targets
 }
 
-#[derive(Default)]
-struct Collector {
+struct Collector<'a> {
     cursor: Cursor<()>,
     targets: NameSet,
+    declarations: &'a DeclarationTable,
 }
 
 impl Snapshot for () {
     fn join(&mut self, (): ()) {}
 }
 
-impl LoopVisitor<()> for Collector {
+impl LoopVisitor<()> for Collector<'_> {
     type State = ();
     type Mark = ();
 
@@ -121,14 +128,14 @@ impl LoopVisitor<()> for Collector {
             },
             RCall(call) => {
                 self.possible_children(expr.syntax());
-                insert_call_super_targets(&mut self.targets, call);
+                insert_call_super_targets(&mut self.targets, call, self.declarations);
             },
             _ => self.possible_children(expr.syntax()),
         }
     }
 }
 
-impl Collector {
+impl Collector<'_> {
     // Without a handler, visiting one argument (or a formal's default) must
     // not make later arguments or the call's continuation unreachable.
     fn possible_children(&mut self, node: &RSyntaxNode) {

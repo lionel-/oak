@@ -5,12 +5,16 @@ use oak_semantic::semantic_index::DefinitionId;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::semantic_index::UseId;
+use oak_semantic::stubs::bundled_declarations;
 use oak_semantic::NoopImportsResolver;
 use stdext::assert_not;
 
 fn index(source: &str) -> SemanticIndex {
     let parsed = parse(source, RParserOptions::default());
-    build_index(&parsed.tree(), NoopImportsResolver)
+    build_index(
+        &parsed.tree(),
+        NoopImportsResolver::new(bundled_declarations()),
+    )
 }
 
 // --- Straight-line code ---

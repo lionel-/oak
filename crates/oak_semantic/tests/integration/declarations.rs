@@ -2,7 +2,12 @@
 //! explicit environment arguments, and arguments matched to the complete
 //! signature as R matches them.
 
+use std::sync::Arc;
+
+use aether_parser::parse;
+use aether_parser::RParserOptions;
 use biome_rowan::TextSize;
+use oak_semantic::effects::DeclarationTable;
 use oak_semantic::semantic_index::AmbiguityReason;
 use oak_semantic::semantic_index::AttachRegion;
 use oak_semantic::semantic_index::EvalEnv;
@@ -13,6 +18,13 @@ use oak_semantic::semantic_index::SemanticCallKind;
 use oak_semantic::semantic_index::SemanticDiagnostic;
 use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::semantic_index::SymbolFlags;
+use oak_semantic::stubs;
+use oak_semantic::stubs::bundled_declarations;
+use oak_semantic::stubs::parse_stub;
+use oak_semantic::stubs::ParsedStub;
+use oak_semantic::Declaration;
+use oak_semantic::ImportsResolver;
+use oak_semantic::SourceResolution;
 
 use crate::common::build_with;
 use crate::common::index_with_base;
@@ -420,6 +432,77 @@ fn test_package_readings_decode_escapes_alike() {
         package: "grid".into(),
         region: AttachRegion::Unconditional,
     }]);
+}
+
+/// R before 4.4 has no `declare()`, so a stub may write its declarations as
+/// `~declare(oak(...))`. A file indexed against the bundled stubs rewritten
+/// that way gets the same index.
+#[test]
+fn test_tilde_stubs_produce_the_same_effects() {
+    let stubs: Vec<(&str, ParsedStub)> = stubs::packages()
+        .map(|package| (package, tilde_stub(package)))
+        .collect();
+    let tilde = DeclarationTable::new(stubs.iter().map(|(package, stub)| (*package, stub)));
+    assert_eq!(&tilde, bundled_declarations());
+
+    let code = "\
+library(magrittr)
+local({ x <- 1 })
+assign(\"y\", 2)
+z %<>% sort()
+f <- function() w <<- 1
+withr::defer(v <- 1)
+quote(u <- 1)
+evalq(t <- 1, new.env())
+";
+    let index = build_with(code, TableResolver(&tilde));
+    assert_eq!(nse_scopes(&index), [
+        NESTED_EAGER,
+        CURRENT_LAZY,
+        NESTED_EAGER
+    ]);
+    assert_eq!(
+        index,
+        build_with(code, TableResolver(bundled_declarations()))
+    );
+}
+
+/// `package`'s bundled stub with each `declare(oak(...))` written as
+/// `~declare(oak(...))`.
+fn tilde_stub(package: &str) -> ParsedStub {
+    let Some(text) = stubs::text(package) else {
+        panic!("no stub for `{package}`");
+    };
+    let tilde = text.replace("declare(oak(", "~declare(oak(");
+    assert_ne!(tilde, text);
+    let parsed = parse(&tilde, RParserOptions::default());
+    assert!(!parsed.has_errors());
+    let stub = parse_stub(&parsed.tree());
+    assert_eq!(stub.diagnostics(), &[]);
+    stub
+}
+
+/// Resolves a bare callee against the attached packages, then base, in a
+/// given table.
+struct TableResolver<'a>(&'a DeclarationTable);
+
+impl ImportsResolver for TableResolver<'_> {
+    fn resolve_source(&mut self, _path: &str) -> Option<SourceResolution> {
+        None
+    }
+
+    fn resolve_effects(&mut self, name: &str, attached: &[String]) -> Option<Arc<Declaration>> {
+        attached
+            .iter()
+            .rev()
+            .map(String::as_str)
+            .chain(["base"])
+            .find_map(|package| self.0.lookup(package, name))
+    }
+
+    fn declarations(&self) -> &DeclarationTable {
+        self.0
+    }
 }
 
 /// The lines of the definitions that reach the use at the last occurrence of

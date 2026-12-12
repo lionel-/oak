@@ -3,12 +3,12 @@ use aether_syntax::RCall;
 use biome_rowan::AstNode;
 use oak_core::syntax_ext::AnyRSelectorExt;
 use oak_core::syntax_ext::RIdentifierExt;
-use oak_semantic::effects;
 use oak_semantic::effects::CalleeDomains;
 use oak_semantic::signature::match_arguments;
 use rustc_hash::FxHashSet;
 
 use crate::file_resolve::defining_route;
+use crate::stub_declaration_table;
 use crate::Db;
 use crate::File;
 use crate::Name;
@@ -55,25 +55,26 @@ impl File {
     /// and package definitions. Neither those queries nor this lookup may
     /// check pending sources: that would call back into fetch demand.
     pub fn callee_domains(self, db: &dyn Db, call: &RCall) -> Option<CalleeDomains> {
+        let declarations = stub_declaration_table(db);
         match call.function().ok()? {
             AnyRExpression::RIdentifier(identifier) => {
                 let name = identifier.name_text();
-                if !effects::has_domains(&name) {
+                if !declarations.has_domains(&name) {
                     return None;
                 }
                 let start = identifier.syntax().text_trimmed_range().start();
                 let report = self.suppliers_at(db, start)?;
-                effects::lookup_domains(report.supplying_package(db)?, &name)
+                declarations.lookup_domains(report.supplying_package(db)?, &name)
             },
             AnyRExpression::RNamespaceExpression(namespace) => {
                 let name = namespace.right().ok()?.identifier_text()?;
-                if !effects::has_domains(&name) {
+                if !declarations.has_domains(&name) {
                     return None;
                 }
                 let qualifier = namespace.left().ok()?.identifier_text()?;
                 // A qualified stub declaration applies even if the package is
                 // absent. Otherwise, look for a declaration on its re-export chain.
-                if let Some(domains) = effects::lookup_domains(&qualifier, &name) {
+                if let Some(domains) = declarations.lookup_domains(&qualifier, &name) {
                     return Some(domains);
                 }
                 let visibility = match namespace.operator().ok()?.text_trimmed() {
@@ -91,7 +92,7 @@ impl File {
                 defining_route(db, route, &definitions)
                     .into_iter()
                     .skip(1)
-                    .find_map(|package| effects::lookup_domains(package.name(db), &name))
+                    .find_map(|package| declarations.lookup_domains(package.name(db), &name))
             },
             _ => None,
         }

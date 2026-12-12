@@ -8,6 +8,8 @@
 //! A matching signature preserves only query identity and difference class. It
 //! does not prove that candidates share a root cause.
 
+use std::time::Duration;
+
 use mutatis::check::Check;
 use mutatis::check::CheckError;
 
@@ -36,6 +38,10 @@ pub(super) struct Reduction {
 }
 
 /// Reduces a scenario that already mismatches under [`Fresh`].
+///
+/// Shrinking stops after `shrink_iters` candidates or when the mutator is
+/// exhausted, never on elapsed time, so a seed reduces to the same scenario
+/// on a loaded machine as on an idle one.
 ///
 /// Panics if the input does not mismatch, if the input itself panics, or if
 /// the reduced scenario's mismatch has a different signature.
@@ -70,6 +76,10 @@ fn reduce_with<R: Reference>(
     let outcome = Check::new()
         .iters(0)
         .max_shrink_iters(shrink_iters)
+        // `Check`'s default shrink budget is wall-clock time. The number of
+        // candidates it reaches would then depend on machine load, and with
+        // it which reference each candidate gets from `reference()`.
+        .max_shrink_duration(Duration::MAX)
         .seed(seed)
         .run_with(ScenarioMutator, [scenario], |candidate| {
             let outcome = compare(runner, candidate, reference());

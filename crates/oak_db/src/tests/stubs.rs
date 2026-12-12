@@ -1,15 +1,24 @@
 use std::collections::BTreeSet;
 
 use aether_path::FilePath;
+use oak_semantic::semantic_index::EvalEnv;
+use oak_semantic::semantic_index::EvalTiming;
+use oak_semantic::semantic_index::ScopeId;
+use oak_semantic::semantic_index::ScopeKind;
+use oak_semantic::semantic_index::SemanticDiagnostic;
 use salsa::Database;
 use salsa::Durability;
+use salsa::Setter;
 
 use crate::stub_declarations;
 use crate::stub_declared_names;
 use crate::stub_file;
 use crate::test_path::file_path;
+use crate::tests::file_imports::install_packages;
+use crate::tests::recovery::scripts;
 use crate::tests::test_db::TestDb;
 use crate::DbInputs;
+use crate::File;
 use crate::FileRevision;
 use crate::Package;
 use crate::PackageFiles;
@@ -152,6 +161,132 @@ fn test_stub_queries_survive_a_new_revision() {
         db.executions_of("stub_declarations"),
         oak_semantic::stubs::packages().count()
     );
+}
+
+/// A file's index takes its declarations from the stub files: the scan's
+/// table is built from `stub_declarations()` once, and neither an edit to
+/// another file nor to the file itself rebuilds it.
+#[test]
+fn test_semantic_index_reads_declarations_from_the_stub_files() {
+    let mut db = TestDb::new();
+    let file_a = new_file(&db, "a.R", "local({\n  x <- 1\n})\n");
+    let file_b = new_file(&db, "b.R", "y <- 2\n");
+
+    let index = file_a.semantic_index(&db);
+    assert_eq!(
+        index.scope(ScopeId::from(1)).kind(),
+        ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Eager)
+    );
+    assert_eq!(db.executions_of("stub_declaration_table"), 1);
+    assert_eq!(
+        db.executions_of("stub_declarations"),
+        oak_semantic::stubs::packages().count()
+    );
+
+    file_b
+        .set_source_text_override(&mut db)
+        .to(Some(String::from("y <- 99\n")));
+    file_a.semantic_index(&db);
+    file_b.semantic_index(&db);
+    assert_eq!(db.executions_of("File::semantic_index"), 2);
+
+    file_a
+        .set_source_text_override(&mut db)
+        .to(Some(String::from("local({\n  x <- 2\n})\n")));
+    file_a.semantic_index(&db);
+    assert_eq!(db.executions_of("File::semantic_index"), 3);
+
+    assert_eq!(db.executions_of("stub_declaration_table"), 1);
+    assert_eq!(
+        db.executions_of("stub_declarations"),
+        oak_semantic::stubs::packages().count()
+    );
+}
+
+/// The index follows the stub files' text, in both directions: declaring a
+/// function in a stub gives its calls their effect, and removing the
+/// declaration takes it away.
+#[test]
+fn test_semantic_index_follows_a_stub_declaration() {
+    let mut db = TestDb::new();
+    let file = new_file(&db, "a.R", "nested({\n  x <- 1\n})\n");
+    assert_eq!(scope_kinds(&db, file), [ScopeKind::File]);
+
+    let original = declare_nested_in_base(&mut db);
+    assert_eq!(scope_kinds(&db, file), [ScopeKind::File, NESTED_EAGER]);
+
+    restore_base(&mut db, original);
+    assert_eq!(scope_kinds(&db, file), [ScopeKind::File]);
+}
+
+/// The index rebuilt to break a `source()` cycle reads the same stub files.
+/// It resolves no bare callee, so the call is qualified.
+#[test]
+fn test_source_cycle_recovery_follows_a_stub_declaration() {
+    let mut db = TestDb::new();
+    install_packages(&mut db, &["base"]);
+    let files = scripts(&mut db, "w", &[
+        ("w/a.R", "source(\"b.R\")\nbase::nested({\n  x <- 1\n})\n"),
+        ("w/b.R", "source(\"a.R\")\n"),
+    ]);
+    let file = files[0];
+    assert!(file
+        .semantic_index(&db)
+        .diagnostics()
+        .contains(&SemanticDiagnostic::SourceCycle));
+    assert_eq!(scope_kinds(&db, file), [ScopeKind::File]);
+
+    let original = declare_nested_in_base(&mut db);
+    assert!(file
+        .semantic_index(&db)
+        .diagnostics()
+        .contains(&SemanticDiagnostic::SourceCycle));
+    assert_eq!(scope_kinds(&db, file), [ScopeKind::File, NESTED_EAGER]);
+
+    restore_base(&mut db, original);
+    assert_eq!(scope_kinds(&db, file), [ScopeKind::File]);
+}
+
+const NESTED_EAGER: ScopeKind = ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Eager);
+
+/// Append a declaration of `nested()`, which no bundled stub declares, to
+/// base's stub file. Returns the stub's original text.
+fn declare_nested_in_base(db: &mut TestDb) -> String {
+    let Some(base) = stub_file(&*db, "base") else {
+        panic!("no stub file for `base`");
+    };
+    let original = base.source_text(&*db).clone();
+    assert!(!original.contains("nested <-"));
+    let declared = format!(
+        "{original}\nnested <- function(code) {{\n    declare(oak(code = EvalQ(.(new.env(parent = parent.frame())))))\n}}\n"
+    );
+    base.set_source_text_override(db).to(Some(declared));
+    original
+}
+
+fn restore_base(db: &mut TestDb, original: String) {
+    let Some(base) = stub_file(&*db, "base") else {
+        panic!("no stub file for `base`");
+    };
+    base.set_source_text_override(db).to(Some(original));
+}
+
+fn scope_kinds(db: &TestDb, file: File) -> Vec<ScopeKind> {
+    let index = file.semantic_index(db);
+    index
+        .scope_ids()
+        .map(|scope| index.scope(scope).kind())
+        .collect()
+}
+
+fn new_file(db: &TestDb, name: &str, contents: &str) -> File {
+    File::new(
+        db,
+        file_path(name),
+        FileRevision::zero(),
+        Some(contents.to_string()),
+        None,
+    )
 }
 
 /// Shipped stubs don't count as stored primitive stubs, so the sidecar is

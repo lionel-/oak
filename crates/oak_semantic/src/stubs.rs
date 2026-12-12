@@ -12,9 +12,22 @@
 //! it. [`parse_stub()`] reads a stub's parse tree into declarations by
 //! function name, with no database, so a host can memoize it per file and
 //! tests can call it directly.
+//!
+//! The scan reads declarations only through its resolver's
+//! [`DeclarationTable`](crate::effects::DeclarationTable). A host builds that table from stub files it parses
+//! itself. `bundled_declarations()`, available with the `testing` feature,
+//! parses the embedded text directly for tests that index files without a
+//! host.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+#[cfg(feature = "testing")]
+use std::sync::LazyLock;
 
+#[cfg(feature = "testing")]
+use aether_parser::parse;
+#[cfg(feature = "testing")]
+use aether_parser::RParserOptions;
 use aether_syntax::AnyRExpression;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RFunctionDefinition;
@@ -28,6 +41,8 @@ use oak_core::syntax_ext::RIdentifierExt;
 
 use crate::declaration::parse_declaration;
 use crate::declaration::Declaration;
+#[cfg(feature = "testing")]
+use crate::effects::DeclarationTable;
 
 #[cfg(test)]
 mod tests;
@@ -58,11 +73,29 @@ pub fn text(package: &str) -> Option<&'static str> {
         .map(|(_, text)| *text)
 }
 
+/// The declarations of every bundled stub, parsed from the embedded text
+/// once per process. Production hosts build their table from their own
+/// parses of the stub files instead.
+#[cfg(feature = "testing")]
+pub fn bundled_declarations() -> &'static DeclarationTable {
+    static BUNDLED: LazyLock<DeclarationTable> = LazyLock::new(|| {
+        let stubs: Vec<(&str, ParsedStub)> = packages()
+            .filter_map(|package| {
+                let text = text(package)?;
+                let parsed = parse(text, RParserOptions::default());
+                Some((package, parse_stub(&parsed.tree())))
+            })
+            .collect();
+        DeclarationTable::new(stubs.iter().map(|(package, stub)| (*package, stub)))
+    });
+    &BUNDLED
+}
+
 /// The declarations of a stub, by function name, and the problems found
 /// while reading it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedStub {
-    declarations: BTreeMap<String, Declaration>,
+    declarations: BTreeMap<String, Arc<Declaration>>,
     diagnostics: Vec<StubDiagnostic>,
 }
 
@@ -75,12 +108,12 @@ pub struct StubDiagnostic {
 
 impl ParsedStub {
     /// The declaration of the function `name`.
-    pub fn declaration(&self, name: &str) -> Option<&Declaration> {
+    pub fn declaration(&self, name: &str) -> Option<&Arc<Declaration>> {
         self.declarations.get(name)
     }
 
     /// Every declaration, ordered by function name.
-    pub fn declarations(&self) -> impl Iterator<Item = (&str, &Declaration)> {
+    pub fn declarations(&self) -> impl Iterator<Item = (&str, &Arc<Declaration>)> {
         self.declarations
             .iter()
             .map(|(name, declaration)| (name.as_str(), declaration))
@@ -139,7 +172,7 @@ pub fn parse_stub(root: &RRoot) -> ParsedStub {
                     message: format!("In `{name}`: {}", diagnostic.message),
                 }),
         );
-        declarations.insert(name, parsed.declaration);
+        declarations.insert(name, Arc::new(parsed.declaration));
     }
 
     ParsedStub {

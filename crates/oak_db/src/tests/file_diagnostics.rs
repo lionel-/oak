@@ -72,7 +72,7 @@ test_that(1)
 }
 
 /// A diagnostic witness needs a concrete export and a complete Depends walk,
-/// not just shiny's static registry entry.
+/// not just shiny's stub declaration.
 fn install_shiny_for_attach_witness(db: &mut TestDb) {
     install_packages(db, &["shiny"]);
     let package = db

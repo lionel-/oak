@@ -7,6 +7,7 @@ use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::SemanticCallKind;
 use oak_semantic::semantic_index::SemanticIndex;
+use oak_semantic::stubs::bundled_declarations;
 use oak_semantic::stubs::parse_stub;
 use oak_semantic::Declaration;
 use oak_semantic::ImportsResolver;
@@ -15,14 +16,17 @@ use oak_semantic::NoopImportsResolver;
 use crate::resolvers::TestImportsResolver;
 
 pub(crate) fn index(source: &str) -> SemanticIndex {
-    build_with(source, NoopImportsResolver)
+    build_with(source, NoopImportsResolver::new(bundled_declarations()))
 }
 
 /// Require syntax errors and index the source, as for an incomplete editor buffer.
 pub(crate) fn index_with_errors(source: &str) -> SemanticIndex {
     let parsed = parse(source, RParserOptions::default());
     assert!(parsed.has_errors());
-    build_index(&parsed.tree(), NoopImportsResolver)
+    build_index(
+        &parsed.tree(),
+        NoopImportsResolver::new(bundled_declarations()),
+    )
 }
 
 /// Build with base attached. Attach recognition (`library()`/`require()`) runs
@@ -85,5 +89,5 @@ pub(crate) fn test_declaration(text: &str) -> Arc<Declaration> {
         panic!("no declaration in {text}");
     };
     assert!(declarations.next().is_none());
-    Arc::new(declaration.clone())
+    Arc::clone(declaration)
 }

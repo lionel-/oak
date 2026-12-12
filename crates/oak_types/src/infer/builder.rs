@@ -16,16 +16,17 @@ use oak_core::syntax_ext::AnyRStatementExt;
 use oak_core::syntax_ext::RBinaryExpressionExt;
 use oak_core::syntax_ext::RCallExt;
 use oak_core::syntax_ext::RIdentifierExt;
+use oak_db::stub_declaration_table;
 use oak_db::Db;
 use oak_db::Definition;
 use oak_db::File;
 use oak_db::Scope;
-use oak_semantic::effects;
 use oak_semantic::effects::ArgumentEffect;
 use oak_semantic::effects::CallContext;
 use oak_semantic::effects::CallMatch;
 use oak_semantic::effects::CalleeOrigin;
 use oak_semantic::effects::CalleeResolution;
+use oak_semantic::effects::DeclarationTable;
 use oak_semantic::effects::Placement;
 use oak_semantic::effects::QuoteHole;
 use oak_semantic::effects::ResolvedArgumentEffect;
@@ -63,6 +64,8 @@ use crate::Type;
 pub(super) struct InferenceBuilder<'db> {
     db: &'db dyn Db,
     file: File,
+    /// Fetched once, because each inferred call may consult it.
+    declarations: &'db DeclarationTable,
     scope: Scope<'db>,
     expressions: FxHashMap<ExpressionKey, Type<'db>>,
     events: Vec<Event>,
@@ -147,6 +150,7 @@ impl<'db> InferenceBuilder<'db> {
         Self {
             db,
             file,
+            declarations: stub_declaration_table(db),
             scope,
             expressions: FxHashMap::default(),
             events: Vec::new(),
@@ -417,10 +421,10 @@ impl<'db> InferenceBuilder<'db> {
             return Type::Unknown;
         }
 
-        let callee = callee_function(self.db, self.file, call);
+        let callee = callee_function(self.db, self.file, self.declarations, call);
         let declaration = callee
             .as_ref()
-            .and_then(|(package, name)| effects::lookup(package, name));
+            .and_then(|(package, name)| self.declarations.lookup(package, name));
         self.infer_arguments(call, declaration.as_deref());
 
         let Some((package, name)) = callee else {
@@ -499,6 +503,7 @@ impl<'db> InferenceBuilder<'db> {
         let mut context = LazyScopeContext {
             db: self.db,
             file: self.file,
+            declarations: self.declarations,
             is_global: self.scope.scope_id(self.db) == ScopeId::from(0),
             values: FxHashMap::default(),
         };
@@ -639,6 +644,7 @@ impl<'db> InferenceBuilder<'db> {
         let mut context = LazyScopeContext {
             db: self.db,
             file: self.file,
+            declarations: self.declarations,
             is_global: self.scope.scope_id(self.db) == ScopeId::from(0),
             values: self.static_values(expression),
         };
@@ -702,6 +708,7 @@ impl<'db> InferenceBuilder<'db> {
 struct LazyScopeContext<'db> {
     db: &'db dyn Db,
     file: File,
+    declarations: &'db DeclarationTable,
     is_global: bool,
     values: FxHashMap<String, StaticValue>,
 }
@@ -725,8 +732,8 @@ impl ScopeContext for LazyScopeContext<'_> {
             Ok(AnyRExpression::RNamespaceExpression(_)) => CalleeOrigin::Qualified,
             _ => CalleeOrigin::Dynamic,
         };
-        let declaration = callee_function(self.db, self.file, call)
-            .and_then(|(package, name)| effects::lookup(&package, &name));
+        let declaration = callee_function(self.db, self.file, self.declarations, call)
+            .and_then(|(package, name)| self.declarations.lookup(&package, &name));
         CalleeResolution::settled(origin, declaration)
     }
 
@@ -761,11 +768,16 @@ impl KnownFunction {
 /// index. Returns `None` when a file binding supplies the name or package
 /// suppliers disagree. Qualified names use the written package and function
 /// without checking whether they exist.
-fn callee_function(db: &dyn Db, file: File, call: &RCall) -> Option<(String, String)> {
+fn callee_function(
+    db: &dyn Db,
+    file: File,
+    declarations: &DeclarationTable,
+    call: &RCall,
+) -> Option<(String, String)> {
     match call.function().ok()? {
         AnyRExpression::RIdentifier(identifier) => {
             let name = identifier.name_text();
-            if !effects::annotates(&name) && !KnownFunction::has_name(&name) {
+            if !declarations.annotates(&name) && !KnownFunction::has_name(&name) {
                 return None;
             }
             let start = identifier.syntax().text_trimmed_range().start();
