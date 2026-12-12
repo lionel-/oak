@@ -1,11 +1,12 @@
 use std::ops::Range;
+use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use url::Url;
 
+use crate::declaration::Declaration;
 use crate::effects;
 use crate::effects::DirWalk;
-use crate::effects::FunctionHandlers;
 use crate::name_set::NameSet;
 use crate::semantic_index::PathCoverage;
 use crate::value::Value;
@@ -86,13 +87,14 @@ impl ExportWrites {
 }
 
 /// What one attach site contributes to lookup on a realizable path.
-/// Only a known winning supplier is evidence for a diagnostic. Its handlers
-/// may be absent: an unannotated export uses ordinary argument evaluation.
+/// Only a known winning supplier is evidence for a diagnostic. Its
+/// declaration may be absent: an undeclared export uses ordinary argument
+/// evaluation.
 #[derive(Debug)]
 pub enum AttachLookup {
     Supplier {
         site: usize,
-        handlers: Option<FunctionHandlers>,
+        declaration: Option<Arc<Declaration>>,
     },
     NotSupplier,
     Incomplete,
@@ -117,11 +119,11 @@ pub enum AttachLookup {
 ///   query, "enumerate every name this `source("path")` brings in," used
 ///   to inject `DefinitionKind::Import` entries at each source() offset.
 /// - [`resolve_effects`](ImportsResolver::resolve_effects) resolves a bare
-///   callee against imports, e.g. the search path, and returns its known
-///   handlers (effects and static evaluation).
+///   callee against imports, e.g. the search path, and returns its
+///   declaration (effects and static evaluation).
 /// - [`resolve_qualified_effects`](ImportsResolver::resolve_qualified_effects)
-///   resolves the handlers of a `pkg::fn` or `pkg:::fn` callee against a named
-///   package.
+///   resolves the declaration of a `pkg::fn` or `pkg:::fn` callee against a
+///   named package.
 /// - [`binding_package()`](ImportsResolver::binding_package) names the
 ///   package supplying the first cross-file binding of a name on the search
 ///   path.
@@ -146,19 +148,19 @@ pub trait ImportsResolver {
         Vec::new()
     }
 
-    /// Resolve a bare callee `name` to its handlers. `attached` lists packages
-    /// in attach order, not lookup priority order. The builder supplies it
-    /// because querying the file's semantic index while building that same
-    /// index would create a cycle.
-    fn resolve_effects(&mut self, name: &str, attached: &[String]) -> Option<FunctionHandlers> {
+    /// Resolve a bare callee `name` to its declaration. `attached` lists
+    /// packages in attach order, not lookup priority order. The builder
+    /// supplies it because querying the file's semantic index while building
+    /// that same index would create a cycle.
+    fn resolve_effects(&mut self, name: &str, attached: &[String]) -> Option<Arc<Declaration>> {
         let _ = (name, attached);
         None
     }
 
     /// Resolve a namespace-qualified callee `pkg::fn` (or equivalently with
-    /// `:::`) to its handlers.
-    fn resolve_qualified_effects(&mut self, package: &str, name: &str) -> Option<FunctionHandlers> {
-        effects::lookup(package, name).copied()
+    /// `:::`) to its declaration.
+    fn resolve_qualified_effects(&mut self, package: &str, name: &str) -> Option<Arc<Declaration>> {
+        effects::lookup(package, name)
     }
 
     /// The package supplying the first cross-file binding of `name` on the

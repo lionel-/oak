@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::sync::Arc;
 
 use aether_parser::parse;
 use aether_parser::RParserOptions;
@@ -15,12 +16,8 @@ use oak_semantic::effects::CalleeImport;
 use oak_semantic::effects::CalleeOrigin;
 use oak_semantic::effects::CalleeResolution;
 use oak_semantic::effects::DirWalk;
-use oak_semantic::effects::EnvSelector;
 use oak_semantic::effects::Lookups;
 use oak_semantic::effects::ScopeContext;
-use oak_semantic::effects::SelectedEnv;
-use oak_semantic::effects::SourceAnnotation;
-use oak_semantic::effects::SourceTarget;
 use oak_semantic::effects::StaticValue;
 use oak_semantic::name_set::NameSet;
 use oak_semantic::resolver::AttachLookup;
@@ -39,13 +36,10 @@ use oak_semantic::semantic_index::SemanticDiagnostic;
 use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::semantic_index::SymbolFlags;
 use oak_semantic::semantic_index::UseId;
-use oak_semantic::signature::Formal;
-use oak_semantic::signature::Signature;
 use oak_semantic::value::Double;
 use oak_semantic::value::Value;
-use oak_semantic::EffectsHandlers;
+use oak_semantic::Declaration;
 use oak_semantic::ExportWrites;
-use oak_semantic::FunctionHandlers;
 use oak_semantic::ImportsResolver;
 use oak_semantic::NoopImportsResolver;
 use oak_semantic::SourceResolution;
@@ -56,9 +50,7 @@ use crate::common::index_with_base;
 use crate::common::index_with_base_exporting_local;
 use crate::common::only_assign_def;
 use crate::common::semantic_call_kinds;
-use crate::common::COLLATION_HANDLER;
-use crate::common::MULTI_ASSIGN_HANDLER;
-use crate::common::NO_FORMALS;
+use crate::common::test_declaration;
 use crate::resolvers::source_report;
 use crate::resolvers::TestImportsResolver;
 
@@ -100,10 +92,10 @@ impl ImportsResolver for ConstResolver {
         Some(self.0.clone())
     }
 
-    fn resolve_effects(&mut self, name: &str, _: &[String]) -> Option<FunctionHandlers> {
+    fn resolve_effects(&mut self, name: &str, _: &[String]) -> Option<Arc<Declaration>> {
         // `source()` recognition runs on the resolve path, so a source-only
         // resolver still has to resolve base effects for `source` to be seen.
-        effects::lookup("base", name).copied()
+        effects::lookup("base", name)
     }
 }
 
@@ -115,8 +107,8 @@ impl ImportsResolver for MapResolver {
         self.0.get(path).cloned()
     }
 
-    fn resolve_effects(&mut self, name: &str, _: &[String]) -> Option<FunctionHandlers> {
-        effects::lookup("base", name).copied()
+    fn resolve_effects(&mut self, name: &str, _: &[String]) -> Option<Arc<Declaration>> {
+        effects::lookup("base", name)
     }
 }
 
@@ -138,8 +130,8 @@ impl ImportsResolver for DirResolver {
     }
 }
 
-/// Resolves `source` to the multi-file [`CollationHandler`] and maps the
-/// collated paths through `sources`.
+/// Resolves `source` to a function that sources each of several files, as
+/// `targets::tar_source()` does, and maps the paths through `sources`.
 struct MultiFileResolver {
     sources: std::collections::HashMap<String, SourceResolution>,
 }
@@ -149,69 +141,30 @@ impl ImportsResolver for MultiFileResolver {
         self.sources.get(path).cloned()
     }
 
-    fn resolve_effects(&mut self, name: &str, _: &[String]) -> Option<FunctionHandlers> {
+    fn resolve_effects(&mut self, name: &str, _: &[String]) -> Option<Arc<Declaration>> {
         if name == "source" {
-            return Some(FunctionHandlers::with_effects(
-                &NO_FORMALS,
-                EffectsHandlers {
-                    source: Some(&COLLATION_HANDLER),
-                    ..EffectsHandlers::EMPTY
-                },
+            return Some(test_declaration(
+                r#"source <- function(files) {
+                    declare(oak(Source(.(files), envir = .(parent.frame()), target = "file_or_dir")))
+                }"#,
             ));
         }
-        effects::lookup("base", name).copied()
+        effects::lookup("base", name)
     }
 }
 
-/// Provides a `source()` annotation whose `file` path formal is second.
+/// Provides a `source()` declaration whose `file` path formal is second.
 struct PositionResolver;
-
-static SOURCE_PATH_SECOND_FORMALS: [Formal; 2] =
-    [Formal::name_only("ignored"), Formal::name_only("file")];
-
-static SOURCE_PATH_SECOND_SIGNATURE: Signature = Signature::prefix(&SOURCE_PATH_SECOND_FORMALS);
-
-static SOURCE_PATH_SECOND: SourceAnnotation = SourceAnnotation {
-    path: "file",
-    target: SourceTarget::File,
-    default_path: None,
-    env: EnvSelector::Fixed(SelectedEnv::Global),
-};
 
 impl ImportsResolver for PositionResolver {
     fn resolve_source(&mut self, _path: &str) -> Option<SourceResolution> {
         None
     }
 
-    fn resolve_effects(&mut self, name: &str, _: &[String]) -> Option<FunctionHandlers> {
+    fn resolve_effects(&mut self, name: &str, _: &[String]) -> Option<Arc<Declaration>> {
         if name == "source" {
-            return Some(FunctionHandlers::with_effects(
-                &SOURCE_PATH_SECOND_SIGNATURE,
-                EffectsHandlers {
-                    source: Some(&SOURCE_PATH_SECOND),
-                    ..EffectsHandlers::EMPTY
-                },
-            ));
-        }
-        None
-    }
-}
-
-struct MultiAssignResolver;
-
-impl ImportsResolver for MultiAssignResolver {
-    fn resolve_source(&mut self, _path: &str) -> Option<SourceResolution> {
-        None
-    }
-
-    fn resolve_effects(&mut self, name: &str, _: &[String]) -> Option<FunctionHandlers> {
-        if name == "assign" {
-            return Some(FunctionHandlers::with_effects(
-                &NO_FORMALS,
-                EffectsHandlers {
-                    assign: Some(&MULTI_ASSIGN_HANDLER),
-                    ..EffectsHandlers::EMPTY
-                },
+            return Some(test_declaration(
+                "source <- function(ignored, file) declare(oak(Source(.(file), envir = .(globalenv()))))",
             ));
         }
         None
@@ -474,16 +427,17 @@ fn test_substitute_replaces_extraction_member() {
 }
 
 #[test]
-fn test_substitute_explicit_env_quotes_even_environment() {
-    // We bail on any explicit `env`, even `environment()` (which names the frame
-    // we'd otherwise query), until proper env resolution lands. So `x` stays
-    // quoted rather than being reported as a use.
+fn test_substitute_explicit_caller_env_substitutes() {
+    // `environment()` written at the call names the caller's frame, the one
+    // `substitute()` queries by default, so the bound `x` is a use.
     let index = index_with_base("f <- function(x) substitute(x, environment())");
     let fun = ScopeId::from(1);
 
     assert_eq!(
         index.symbols(fun).get("x").unwrap().flags(),
-        SymbolFlags::IS_BOUND.union(SymbolFlags::IS_PARAMETER)
+        SymbolFlags::IS_BOUND
+            .union(SymbolFlags::IS_USED)
+            .union(SymbolFlags::IS_PARAMETER)
     );
 }
 
@@ -1014,18 +968,42 @@ fn test_directive_character_only_with_na() {
     let index = index_with_base("p <- NA_character_\nlibrary(p, character.only = TRUE)");
     assert_eq!(semantic_call_kinds(&index), Vec::<&SemanticCallKind>::new());
 
-    // An unknown `character.only` flag leaves the quoted package name as a
-    // possible attach, with an unknown region.
+    // A `character.only` flag that isn't a known logical may read `dplyr`
+    // as a variable, so the call attaches no known package.
     let index = index_with_base("library(dplyr, character.only = NA)");
-    assert_eq!(semantic_call_kinds(&index), [&SemanticCallKind::Attach {
-        package: "dplyr".into(),
-        region: AttachRegion::Unknown,
-    }]);
+    assert_eq!(semantic_call_kinds(&index), Vec::<&SemanticCallKind>::new());
     let index = index_with_base("library(dplyr, character.only = flag)");
-    assert_eq!(semantic_call_kinds(&index), [&SemanticCallKind::Attach {
-        package: "dplyr".into(),
-        region: AttachRegion::Unknown,
-    }]);
+    assert_eq!(semantic_call_kinds(&index), Vec::<&SemanticCallKind>::new());
+}
+
+#[test]
+fn test_attach_unknown_character_only_flag() {
+    // Either reading of a string literal names the same package.
+    for code in [
+        "library(\"dplyr\", character.only = flag)",
+        "require(\"dplyr\", character.only = flag)",
+    ] {
+        assert_eq!(semantic_call_kinds(&index_with_base(code)), [
+            &SemanticCallKind::Attach {
+                package: "dplyr".into(),
+                region: AttachRegion::Unconditional,
+            }
+        ]);
+    }
+
+    // A symbol names `dplyr` quoted, and the package its value names
+    // evaluated, even when the value is known. The attach is dynamic, which
+    // blocks absence checks.
+    for code in [
+        "library(dplyr, character.only = flag)",
+        "dplyr <- \"grid\"\nlibrary(dplyr, character.only = flag)",
+    ] {
+        let index = index_with_base(code);
+        assert_eq!(semantic_call_kinds(&index), Vec::<&SemanticCallKind>::new());
+        assert!(index.has_dynamic_attach());
+    }
+    let index = index_with_base("library(\"dplyr\", character.only = flag)");
+    assert!(!index.has_dynamic_attach());
 }
 
 #[test]
@@ -1674,13 +1652,20 @@ fn test_value_inexact_argument_names_withhold_values() {
         // R matches `ex` to `expr` and `da` to `data` partially.
         "p <- \"a.R\"\nwith(list(p = \"b.R\"), ex = source(p))\n",
         "p <- \"a.R\"\nwith(da = list(p = \"b.R\"), source(p))\n",
-        // `local()` and `assign()` are unknown writes under a partial name.
-        "p <- \"a.R\"\nlocal(p <- \"b.R\", env = environment())\nsource(p)\n",
-        // A partial `loc` may make the sourced file local, so it is dropped.
-        "source(\"a.R\", loc = TRUE)\n",
     ] {
         assert_eq!(sourced_paths(code), Vec::<String>::new());
     }
+
+    // R matches `env` to `envir` partially, so the block runs in the
+    // caller's frame and sets `p`.
+    assert_eq!(
+        sourced_paths("p <- \"a.R\"\nlocal(p <- \"b.R\", env = environment())\nsource(p)\n"),
+        ["b.R"]
+    );
+
+    // R matches `loc` to `local` partially. At top level, the caller's frame
+    // is the global environment, so the file is sourced there either way.
+    assert_eq!(sourced_paths("source(\"a.R\", loc = TRUE)\n"), ["a.R"]);
 
     // Exact option names keep the call's effects and values.
     assert_eq!(sourced_paths("p <- \"a.R\"\nsource(p, echo = TRUE)\n"), [
@@ -1690,10 +1675,16 @@ fn test_value_inexact_argument_names_withhold_values() {
         sourced_paths("p <- \"a.R\"\nassign(value = \"b.R\", x = \"q\")\nsource(p)\n"),
         ["a.R"]
     );
-    assert_eq!(
-        sourced_paths("p <- \"a.R\"\nassign(\"p\", \"b.R\", env = e)\nsource(p)\n"),
-        ["a.R"]
-    );
+    // R matches `env` to `envir` partially. The environment `e` may be the
+    // caller's frame, so the named target loses its value, as with `envir = e`.
+    for envir in ["env", "envir"] {
+        assert_eq!(
+            sourced_paths(&format!(
+                "p <- \"a.R\"\nassign(\"p\", \"b.R\", {envir} = e)\nsource(p)\n"
+            )),
+            Vec::<String>::new()
+        );
+    }
 }
 
 #[test]
@@ -2495,12 +2486,19 @@ fn test_value_unidentified_environment_invalidates_named_targets() {
         "evalq(p <- \"b.R\", envir = e)",
         "eval(quote(p <- \"b.R\"), e)",
         "base::eval(quote(p <- \"b.R\"), envir = e)",
-        "local(p <- \"b.R\", envir = environment())",
-        // `env` matches `envir` partially in R, which the matcher doesn't do.
+        // `env` matches `envir` partially.
         "local(p <- \"b.R\", env = e)",
     ] {
         let source = format!("p <- \"a.R\"\n{call}\nsource(p)\n");
         assert_eq!(sourced_paths(&source), Vec::<String>::new());
+    }
+    // The caller's frame, written at the call, is identified.
+    for call in [
+        "local(p <- \"b.R\", envir = environment())",
+        "eval(quote(p <- \"b.R\"), environment())",
+    ] {
+        let source = format!("p <- \"a.R\"\n{call}\nsource(p)\n");
+        assert_eq!(sourced_paths(&source), ["b.R"]);
     }
     for call in ["with(d, q <- 1)", "within(d, q <- 1)"] {
         assert_eq!(sourced_paths(&format!("p <- 'a.R'\n{call}\nsource(p)")), [
@@ -3336,25 +3334,22 @@ impl ImportsResolver for ConditionalValueResolver {
         if name == "c" && changed.end == attached.len() && !changed.is_empty() {
             AttachLookup::Supplier {
                 site: changed.end - 1,
-                handlers: self.resolve_effects(name, attached),
+                declaration: self.resolve_effects(name, attached),
             }
         } else {
             AttachLookup::NotSupplier
         }
     }
 
-    fn resolve_effects(&mut self, name: &str, attached: &[String]) -> Option<FunctionHandlers> {
+    fn resolve_effects(&mut self, name: &str, attached: &[String]) -> Option<Arc<Declaration>> {
         if name == "c" {
             return match attached.last().map(String::as_str) {
-                Some("testthat") => Some(FunctionHandlers::with_effects(
-                    &NO_FORMALS,
-                    EffectsHandlers::EMPTY,
-                )),
-                Some("shiny") => effects::lookup("base", "c").copied(),
+                Some("testthat") => Some(test_declaration("c <- function(...) declare(oak())")),
+                Some("shiny") => effects::lookup("base", "c"),
                 _ => None,
             };
         }
-        effects::lookup("base", name).copied()
+        effects::lookup("base", name)
     }
 }
 
@@ -3409,13 +3404,11 @@ impl ScopeContext for BaseOnlyScope {
     }
 
     fn resolve_callee(&mut self, call: &RCall) -> CalleeResolution {
-        let handlers = match call.function() {
-            Ok(AnyRExpression::RIdentifier(ident)) => {
-                effects::lookup("base", &ident.name_text()).copied()
-            },
+        let declaration = match call.function() {
+            Ok(AnyRExpression::RIdentifier(ident)) => effects::lookup("base", &ident.name_text()),
             _ => None,
         };
-        CalleeResolution::settled(CalleeOrigin::Import, handlers)
+        CalleeResolution::settled(CalleeOrigin::Import, declaration)
     }
 
     fn static_value(&self, _name: &str) -> Option<Result<&StaticValue, &Lookups>> {
@@ -4499,9 +4492,9 @@ fn test_source_resolver_local_def_shadowed_by_source() {
 
 #[test]
 fn test_source_resolver_multiple_files_each_emitted_and_injected() {
-    // A source handler can resolve one call to several files (a collation).
-    // Each file becomes its own `Source` semantic call and injects its own
-    // names, in file order, with each file's forwarded packages after it.
+    // A `Source` path can name several files. Each file becomes its own
+    // `Source` semantic call and injects its own names, in file order, with
+    // each file's forwarded packages after it.
     let sources = std::collections::HashMap::from([
         ("a.R".to_string(), SourceResolution {
             url: Url::parse("file:///a.R").unwrap(),
@@ -4518,7 +4511,7 @@ fn test_source_resolver_multiple_files_each_emitted_and_injected() {
             constants: Default::default(),
         }),
     ]);
-    let code = "source(\"collate\")\na_name\nb_name\n";
+    let code = "source(c(\"a.R\", \"b.R\"))\na_name\nb_name\n";
     let index = build_test_index(code, MultiFileResolver { sources });
 
     assert_eq!(semantic_call_kinds(&index), [
@@ -4537,10 +4530,10 @@ fn test_source_resolver_multiple_files_each_emitted_and_injected() {
     ]);
 
     // Both files' names are injected and resolve at their uses.
-    // Uses: source(0), a_name(1), b_name(2)
+    // Uses: source(0), c(1), a_name(2), b_name(3)
     let file = ScopeId::from(0);
     let map = index.use_def_map(file);
-    for use_index in [1, 2] {
+    for use_index in [2, 3] {
         let bindings = map.bindings_at_use(UseId::from(use_index));
         assert_eq!(bindings.definitions().len(), 1);
         let def = &index.definitions(file)[bindings.definitions()[0]];
@@ -4655,30 +4648,6 @@ fn test_source_call_leading_named_arg_still_finds_path() {
     }]);
 }
 
-#[test]
-fn test_assign_resolver_multiple_names_each_defined() {
-    // An assign handler can bind several names from one call. Each becomes its
-    // own definition and resolves at its use.
-    let code = "assign(\"unused\")\na\nb\n";
-    let index = build_test_index(code, MultiAssignResolver);
-    let file = ScopeId::from(0);
-
-    let assign_defs = index
-        .definitions(file)
-        .iter()
-        .filter(|(_, def)| matches!(def.kind(), DefinitionKind::Assign { .. }))
-        .count();
-    assert_eq!(assign_defs, 2);
-
-    // Uses: assign(0), a(1), b(2). Both resolve to an assign-created def.
-    let map = index.use_def_map(file);
-    for use_index in [1, 2] {
-        let bindings = map.bindings_at_use(UseId::from(use_index));
-        assert_eq!(bindings.definitions().len(), 1);
-        let def = &index.definitions(file)[bindings.definitions()[0]];
-        assert!(matches!(def.kind(), DefinitionKind::Assign { .. }));
-    }
-}
 // --- NSE scopes ---
 
 #[test]

@@ -51,7 +51,6 @@ use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use biome_rowan::TokenText;
 use biome_rowan::WalkEvent;
-use effects::is_misplaced;
 use effects::writer_argument;
 use effects::writes_names;
 use effects::EffectSelection;
@@ -76,10 +75,12 @@ use scan::OpenScope;
 use scan::ScanOrder;
 use smallvec::SmallVec;
 
+use crate::declaration::Declaration;
 use crate::effects::lookup;
 use crate::effects::lookup_any;
+use crate::effects::source_dir_idiom;
+use crate::effects::CallMatch;
 use crate::effects::EnclosingWrite;
-use crate::effects::FunctionHandlers;
 use crate::effects::ResolvedArgumentEffect;
 use crate::name_set::NameSet;
 use crate::resolver::ExportWrites;
@@ -104,7 +105,6 @@ use crate::semantic_index::SymbolId;
 use crate::semantic_index::SymbolTableBuilder;
 use crate::semantic_index::Use;
 use crate::semantic_index::UseId;
-use crate::signature::match_arguments;
 use crate::use_def_map::Bindings;
 use crate::use_def_map::UseDefMapBuilder;
 use crate::value::Value;
@@ -149,7 +149,7 @@ struct SemanticIndexBuilder<R: ImportsResolver> {
     // channel for now, no user-facing surface.
     diagnostics: Vec<SemanticDiagnostic>,
     // Both passes contribute: the scan records the callees static evaluation
-    // consulted as soon as their handlers finish, and the walk records the
+    // consulted as soon as their effects resolve, and the walk records the
     // callees of the attach and source calls it emits. Sorted on `finish()`.
     callee_dependencies: Vec<CalleeDependency>,
     // Several effects can read one binding's lookups. Deduplicate their
@@ -294,6 +294,11 @@ struct WalkState {
     lazy_snapshots: FxHashMap<(ScopeId, SymbolId, ScopeId), EnclosingSnapshotId>,
     semantic_calls: Vec<SemanticCall>,
     namespace_accesses: Vec<NamespaceAccess>,
+    // `Nested` scopes of blocks whose environment Oak doesn't identify,
+    // which R may run in the caller's frame. Each definition made in a lazy
+    // one, and each that reaches the end of an eager one, is also a possible
+    // definition of its parent.
+    possibly_caller_scopes: FxHashSet<ScopeId>,
 }
 
 impl<R: ImportsResolver> SemanticIndexBuilder<R> {
@@ -371,6 +376,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 lazy_snapshots: FxHashMap::default(),
                 semantic_calls: Vec::new(),
                 namespace_accesses: Vec::new(),
+                possibly_caller_scopes: FxHashSet::default(),
             },
         }
     }
@@ -664,8 +670,8 @@ fn evaluates_first_argument_here(
 }
 
 /// Add the names `call` may bind in an enclosing frame to `targets`. A
-/// bare callee counts the assign handlers of every package that registers
-/// its name, since this prepass runs before any callee is resolved.
+/// bare callee counts the assign declarations of every package that
+/// declares its name, since this prepass runs before any callee is resolved.
 fn insert_call_super_targets(targets: &mut NameSet, call: &RCall) {
     let head = call_head(call);
     match &head {
@@ -675,13 +681,13 @@ fn insert_call_super_targets(targets: &mut NameSet, call: &RCall) {
             insert_target_root(targets, call.argument_value(0).as_ref());
         },
         CallHead::Bare(function) => {
-            for handlers in lookup_any(function) {
-                insert_enclosing_write(targets, handlers, call);
+            for declaration in lookup_any(function) {
+                insert_enclosing_write(targets, declaration, call);
             }
         },
         CallHead::Qualified { package, function } => {
-            if let Some(handlers) = lookup(package, function) {
-                insert_enclosing_write(targets, handlers, call);
+            if let Some(declaration) = lookup(package, function) {
+                insert_enclosing_write(targets, &declaration, call);
             }
         },
     }
@@ -694,12 +700,11 @@ fn insert_target_root(targets: &mut NameSet, target: Option<&AnyRExpression>) {
     }
 }
 
-fn insert_enclosing_write(targets: &mut NameSet, handlers: &FunctionHandlers, call: &RCall) {
-    let Some(assign) = handlers.effects.assign else {
+fn insert_enclosing_write(targets: &mut NameSet, declaration: &Declaration, call: &RCall) {
+    if !declaration.has_assign() {
         return;
-    };
-    let matched = match_arguments(handlers.signature, call);
-    match assign.enclosing_write(call, &matched) {
+    }
+    match CallMatch::new(declaration, call).enclosing_write() {
         EnclosingWrite::None => {},
         EnclosingWrite::Name(name) => targets.insert(&name),
         EnclosingWrite::Unknown => targets.mark_incomplete(),
@@ -749,7 +754,7 @@ fn insert_operator_writes(writes: &mut NameSet, bin: &RBinaryExpression) {
         return;
     };
     let binds = matches!(op.kind(), RSyntaxKind::SPECIAL | RSyntaxKind::WALRUS) &&
-        lookup_any(op.text_trimmed()).any(|handlers| handlers.effects.assign.is_some());
+        lookup_any(op.text_trimmed()).any(Declaration::has_assign);
     if binds {
         insert_target_root(writes, bin.left().ok().as_ref());
     }
@@ -761,34 +766,35 @@ fn insert_call_writes(writes: &mut NameSet, call: &RCall) {
         insert_target_root(writes, call.argument_value(0).as_ref());
         return;
     }
-    let mut handler_write = |handlers: &FunctionHandlers| {
-        if handlers.effects.source.is_some() || handlers.effects.eval.is_some() {
+    let mut declared_write = |declaration: &Declaration| {
+        if declaration.has_source() || declaration.has_eval() {
             writes.mark_incomplete();
-        } else if let Some(assign) = handlers.effects.assign {
-            let matched = match_arguments(handlers.signature, call);
-            match (!is_misplaced(call, &handlers.effects, &matched))
-                .then(|| assign.literal_target(&matched))
-                .flatten()
-            {
+        } else if declaration.has_assign() {
+            match CallMatch::new(declaration, call).literal_target() {
                 Some(name) => writes.insert(&name),
                 None => writes.mark_incomplete(),
             }
         }
     };
     match &head {
-        CallHead::Bare(name) => lookup_any(name)
-            .chain(crate::effects::source_dir_idiom(name))
-            .for_each(&mut handler_write),
-        CallHead::Qualified { package, function } => lookup(package, function)
-            .into_iter()
-            .for_each(&mut handler_write),
+        CallHead::Bare(name) => {
+            lookup_any(name).for_each(&mut declared_write);
+            if let Some(idiom) = source_dir_idiom(name) {
+                declared_write(&idiom);
+            }
+        },
+        CallHead::Qualified { package, function } => {
+            if let Some(declaration) = lookup(package, function) {
+                declared_write(&declaration);
+            }
+        },
         CallHead::Undecodable => writes.mark_incomplete(),
         CallHead::Dynamic => {},
     }
     if writer_argument(call, |head| match head {
         CallHead::Bare(name) => lookup_any(&name).any(writes_names),
         CallHead::Qualified { package, function } => {
-            lookup(&package, &function).is_some_and(writes_names)
+            lookup(&package, &function).is_some_and(|declaration| writes_names(&declaration))
         },
         CallHead::Undecodable => true,
         CallHead::Dynamic => false,

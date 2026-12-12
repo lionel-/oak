@@ -1675,6 +1675,15 @@ fn test_combine_invalid_dots() {
             "`Combine` takes the function's dots as a bare `...`, as in `Combine(...)`."
         )]
     );
+    // The dots don't excuse an option supplied twice.
+    assert_eq!(
+        messages(
+            "function(..., x, y) declare(oak(Combine(..., recursive = .(x), recursive = .(y))))"
+        ),
+        vec![String::from(
+            "The arguments don't match `Combine(..., recursive, use.names)`."
+        )]
+    );
 }
 
 // Printing

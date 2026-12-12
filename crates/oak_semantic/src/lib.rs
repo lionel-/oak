@@ -13,9 +13,8 @@ pub mod value;
 pub mod value_eval;
 
 pub use builder::build_index;
+pub use declaration::Declaration;
 pub use effects::Effects;
-pub use effects::EffectsHandlers;
-pub use effects::FunctionHandlers;
 pub use effects::ResolvedArgumentEffects;
 pub use resolver::ExportWrites;
 pub use resolver::ImportsResolver;

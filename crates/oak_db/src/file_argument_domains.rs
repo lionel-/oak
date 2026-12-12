@@ -20,8 +20,8 @@ impl File {
     /// These are fetch hints, not attachments or namespace references.
     #[salsa::tracked(returns(ref))]
     pub(crate) fn package_argument_hints(self, db: &dyn Db) -> Vec<String> {
-        // Unlike bare callees, qualified callees can resolve from registry
-        // metadata alone. Require an indexed namespace access so that a
+        // Unlike bare callees, qualified callees can resolve from stub
+        // declarations alone. Require an indexed namespace access so that a
         // qualified call in an inert expression such as `quote()` is skipped.
         let namespaces: FxHashSet<_> = self
             .semantic_index(db)
@@ -40,8 +40,8 @@ impl File {
             let Some(callee) = self.callee_domains(db, &call) else {
                 continue;
             };
-            let matched = match_arguments(callee.signature, &call);
-            names.extend(callee.domains.package_hints(&call, &matched));
+            let matched = match_arguments(callee.signature(), &call);
+            names.extend(callee.package_hints(&call, &matched));
         }
         names.sort_unstable();
         names.dedup();
@@ -71,8 +71,8 @@ impl File {
                     return None;
                 }
                 let qualifier = namespace.left().ok()?.identifier_text()?;
-                // A qualified registry entry applies even if the package is
-                // absent. Otherwise, look for a registry entry on its re-export chain.
+                // A qualified stub declaration applies even if the package is
+                // absent. Otherwise, look for a declaration on its re-export chain.
                 if let Some(domains) = effects::lookup_domains(&qualifier, &name) {
                     return Some(domains);
                 }

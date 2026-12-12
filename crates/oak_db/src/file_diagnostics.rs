@@ -1,10 +1,10 @@
 use std::borrow::Cow;
-use std::ptr;
+use std::sync::Arc;
 
 use biome_rowan::TextSize;
 use oak_semantic::effects;
 use oak_semantic::semantic_index::CalleeUsage;
-use oak_semantic::FunctionHandlers;
+use oak_semantic::Declaration;
 use rustc_hash::FxHashSet;
 
 use crate::diagnostic::Diagnostic;
@@ -36,7 +36,7 @@ use crate::Name;
 /// position (see [`ContextLookupsAt`]), so a top-level call doesn't see
 /// collation files that load after it, while a function body does. A callee
 /// consulted for its value, such as `c()` in `source(c("helpers.R"))`, is
-/// ambiguous when the contexts disagree on its value handler.
+/// ambiguous when the contexts disagree on its value.
 pub(crate) fn inherited_shadow_diagnostics(db: &dyn Db, file: File) -> Vec<Diagnostic> {
     if file
         .inherited_layers(db, CollationView::Deferred)
@@ -59,8 +59,8 @@ pub(crate) fn inherited_shadow_diagnostics(db: &dyn Db, file: File) -> Vec<Diagn
             continue;
         }
 
-        // No package registers handlers for this name, so no context can
-        // resolve it to one.
+        // No stub declares this name, so no context can resolve it to a
+        // declaration.
         if !effects::annotates(dependency.name()) {
             continue;
         }
@@ -81,7 +81,7 @@ pub(crate) fn inherited_shadow_diagnostics(db: &dyn Db, file: File) -> Vec<Diagn
         let clauses = sourcing_context_conflict_clauses(
             db,
             &lookups.sourcing,
-            standalone.handlers,
+            standalone.declaration.as_ref(),
             callee,
             usage,
         );
@@ -136,9 +136,9 @@ fn own_binding_wins_at(db: &dyn Db, file: File, name: Name, offset: TextSize) ->
     !file.resolve_export(db, name).is_empty()
 }
 
-/// Treat entries without a value handler as `None` for value lookups.
-/// Contexts that both lack a value handler agree for static evaluation,
-/// even if their effect handlers differ.
+/// Treat declarations without a value as `None` for value lookups.
+/// Contexts that both lack a value agree for static evaluation, even if
+/// their effects differ.
 fn resolve_usage<'layers>(
     db: &dyn Db,
     layers: &'layers [ImportLayer],
@@ -147,7 +147,9 @@ fn resolve_usage<'layers>(
 ) -> ResolvedEffect<&'layers ImportLayer> {
     let mut resolved = resolve_effect(db, layers, name);
     if let CalleeUsage::Value = usage {
-        resolved.handlers = resolved.handlers.filter(|handlers| handlers.has_value());
+        resolved.declaration = resolved
+            .declaration
+            .filter(|declaration| declaration.has_value());
     }
     resolved
 }
@@ -160,14 +162,14 @@ fn resolve_usage<'layers>(
 fn sourcing_context_conflict_clauses(
     db: &dyn Db,
     contexts: &[(File, Vec<ImportLayer>)],
-    standalone_effect: Option<&'static FunctionHandlers>,
+    standalone_effect: Option<&Arc<Declaration>>,
     callee: &str,
     usage: CalleeUsage,
 ) -> Vec<String> {
     let mut clauses: Vec<String> = Vec::new();
     for (sourcing, layers) in contexts {
         let resolved = resolve_usage(db, layers, callee, usage);
-        if same_effect(resolved.handlers, standalone_effect) {
+        if same_effect(resolved.declaration.as_ref(), standalone_effect) {
             continue;
         }
         let clause = format!(
@@ -201,22 +203,15 @@ fn join_clauses(clauses: &[String]) -> String {
 
 /// Whether two layer chains resolve a bare call to the same effect.
 ///
-/// The effect registry provides one static [`FunctionHandlers`] per
-/// `(package, function)`, so pointer identity is sufficient.
+/// Declarations compare by value: two packages whose stubs declare the same
+/// signature and entries have the same effect at any call.
 ///
-/// TODO(declarations) Add coverage for comparing distinct registry entries
-/// for the same callee when local effect declarations are supported. The
-/// registry has no duplicate callee names across packages, so attach, source,
-/// and nested value lookups cannot exercise that comparison.
-fn same_effect(
-    left: Option<&'static FunctionHandlers>,
-    right: Option<&'static FunctionHandlers>,
-) -> bool {
-    match (left, right) {
-        (Some(left), Some(right)) => ptr::eq(left, right),
-        (None, None) => true,
-        _ => false,
-    }
+/// TODO(declarations) Add coverage for comparing distinct declarations for
+/// the same callee when local effect declarations are supported. The stubs
+/// have no duplicate callee names across packages, so attach, source, and
+/// nested value lookups cannot exercise that comparison.
+fn same_effect(left: Option<&Arc<Declaration>>, right: Option<&Arc<Declaration>>) -> bool {
+    left == right
 }
 
 /// Describes the binding that decided `resolved`, so the message names the

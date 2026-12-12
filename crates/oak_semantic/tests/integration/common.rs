@@ -1,25 +1,14 @@
+use std::sync::Arc;
+
 use aether_parser::parse;
 use aether_parser::RParserOptions;
-use aether_syntax::RCall;
-use biome_rowan::AstSeparatedList;
 use oak_semantic::build_index;
-use oak_semantic::effects::AssignBinding;
-use oak_semantic::effects::AssignHandler;
-use oak_semantic::effects::CallContext;
-use oak_semantic::effects::EffectHandler;
-use oak_semantic::effects::EffectSite;
-use oak_semantic::effects::RangedAstPtr;
-use oak_semantic::effects::SelectedEnv;
-use oak_semantic::effects::SourceEffect;
-use oak_semantic::effects::SourcePath;
-use oak_semantic::effects::SourceTarget;
-use oak_semantic::effects::TargetAccess;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::SemanticCallKind;
 use oak_semantic::semantic_index::SemanticIndex;
-use oak_semantic::signature::MatchedArguments;
-use oak_semantic::signature::Signature;
+use oak_semantic::stubs::parse_stub;
+use oak_semantic::Declaration;
 use oak_semantic::ImportsResolver;
 use oak_semantic::NoopImportsResolver;
 
@@ -84,78 +73,17 @@ pub(crate) fn only_assign_def(index: &SemanticIndex) -> Option<&DefinitionKind> 
     first
 }
 
-/// The signature of the test handlers below, which read no arguments.
-pub(crate) static NO_FORMALS: Signature = Signature::prefix(&[]);
-
-/// A source handler that resolves one call to a fixed collation of files,
-/// standing in for a collation-style callee. Attached to the `source` name
-/// (which passes the `annotates()` front gate) by a resolver under test.
-#[derive(Debug)]
-pub(crate) struct CollationHandler;
-
-pub(crate) static COLLATION_HANDLER: CollationHandler = CollationHandler;
-
-impl EffectHandler for CollationHandler {
-    type Output = SourceEffect;
-
-    fn resolve(
-        &self,
-        _call: &RCall,
-        _arguments: &MatchedArguments,
-        _ctx: &mut CallContext<'_>,
-    ) -> Option<SourceEffect> {
-        Some(SourceEffect {
-            paths: vec![
-                SourcePath {
-                    path: "a.R".into(),
-                    target: SourceTarget::File,
-                },
-                SourcePath {
-                    path: "b.R".into(),
-                    target: SourceTarget::File,
-                },
-            ],
-            env: SelectedEnv::Caller,
-        })
-    }
-}
-
-/// An assign handler that binds a fixed set of names, standing in for a
-/// multi-binding callee. Attached to `assign` by a resolver under test.
-#[derive(Debug)]
-pub(crate) struct MultiAssignHandler;
-
-pub(crate) static MULTI_ASSIGN_HANDLER: MultiAssignHandler = MultiAssignHandler;
-
-impl AssignHandler for MultiAssignHandler {
-    fn resolve(&self, site: EffectSite, _ctx: &mut CallContext<'_>) -> Option<Vec<AssignBinding>> {
-        let EffectSite::Call(call, _) = site else {
-            return None;
-        };
-        // Point every binding's handles at the first argument. This test only
-        // checks that multiple defs are created and resolve, not their ranges.
-        let expr = call
-            .arguments()
-            .ok()?
-            .items()
-            .iter()
-            .next()?
-            .ok()?
-            .value()?;
-        let ptr = RangedAstPtr::new(&expr);
-        Some(vec![
-            AssignBinding {
-                name: "a".into(),
-                name_expr: ptr.clone(),
-                value_expr: None,
-                target: TargetAccess::Write,
-            },
-            AssignBinding {
-                name: "b".into(),
-                name_expr: ptr,
-                value_expr: None,
-                target: TargetAccess::Write,
-            },
-        ])
-    }
+/// The declaration of the one function `text` binds, written as a stub
+/// statement, for resolvers that stand in another callee.
+pub(crate) fn test_declaration(text: &str) -> Arc<Declaration> {
+    let parsed = parse(text, RParserOptions::default());
+    assert!(!parsed.has_errors());
+    let stub = parse_stub(&parsed.tree());
+    assert_eq!(stub.diagnostics(), &[]);
+    let mut declarations = stub.declarations();
+    let Some((_, declaration)) = declarations.next() else {
+        panic!("no declaration in {text}");
+    };
+    assert!(declarations.next().is_none());
+    Arc::new(declaration.clone())
 }

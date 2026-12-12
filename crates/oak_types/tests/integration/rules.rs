@@ -341,8 +341,8 @@ fn test_c_options_are_not_elements() {
         type_in("x <- c(0.5, \"a\", use.names = FALSE)\nx\n", "x\n"),
         shown("character[2]")
     );
-    // `CHandler` accepts either flag value, since neither changes unnamed
-    // atomic elements.
+    // The `Combine` value accepts either flag value, since neither changes
+    // unnamed atomic elements.
     assert_eq!(
         type_in("x <- c(0.5, \"a\", recursive = TRUE)\nx\n", "x\n"),
         shown("character[2]")
@@ -379,6 +379,23 @@ fn test_quoted_arguments_are_not_inferred() {
     assert_eq!(
         type_in("x <- if (k) \"a\" else quote(stop())\nx\n", "x\n"),
         shown("\"a\" | Unknown")
+    );
+}
+
+#[test]
+fn test_arguments_of_a_rejected_call_are_not_inferred() {
+    // R rejects the call before evaluating any argument, whether the
+    // declaration has argument rules or not.
+    for contents in [
+        "base::source(\"a.R\", nonexistent = TRUE)\n",
+        "base::local(\"a.R\", e, nonexistent = TRUE)\n",
+    ] {
+        assert_eq!(type_in(contents, "\"a.R\""), shown("Unknown"));
+    }
+    // `c()` evaluates its arguments before it checks its options.
+    assert_eq!(
+        type_in("c(\"a\", recursive = TRUE, recursive = FALSE)\n", "\"a\""),
+        shown("\"a\"")
     );
 }
 

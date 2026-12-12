@@ -575,6 +575,15 @@ impl UseDefMapBuilder {
         self.first_published.get(symbol).copied().flatten()
     }
 
+    /// The definitions of `symbol` that reach the current point of the
+    /// walk.
+    pub(crate) fn live_definitions(&self, symbol: SymbolId) -> &[DefinitionId] {
+        match self.symbol_states.get(symbol) {
+            Some(bindings) => bindings.definitions(),
+            None => &[],
+        }
+    }
+
     pub(crate) fn record_index_only_definition(&mut self, symbol: SymbolId, def: DefinitionId) {
         self.index_only
             .entry(symbol)
@@ -679,6 +688,9 @@ impl UseDefMapBuilder {
     /// x # Can't see the assignment below
     /// f <- function() x <<- 1
     /// ```
+    ///
+    /// Also used for an assignment in a block that may run in this frame, as
+    /// `evalq(x <- 1, e)` does when `e` is this frame.
     pub(crate) fn record_super_definition(&mut self, symbol_id: SymbolId, def_id: DefinitionId) {
         self.first_published[symbol_id].get_or_insert(def_id);
         self.symbol_states[symbol_id].add_definition(def_id);

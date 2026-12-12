@@ -13,37 +13,26 @@ use oak_core::string::decode_string;
 use oak_core::syntax_ext::RIdentifierExt;
 use rustc_hash::FxHashSet;
 
+use crate::builder::call_head;
+use crate::builder::CallHead;
+use crate::declaration::Declaration;
+use crate::effects::CallMatch;
 use crate::effects::CalleeOrigin;
 use crate::effects::CalleeResolution;
-use crate::effects::FunctionHandlers;
 use crate::effects::ScopeContext;
 use crate::semantic_index::AmbiguityReason;
-use crate::signature::match_arguments;
-use crate::signature::MatchedArguments;
+use crate::signature::read_env_operation;
+use crate::signature::EnvOperation;
+use crate::signature::ENV_OPERATIONS;
 use crate::value::Double;
 use crate::value::Value;
-
-/// Consulted when static evaluation needs a pure call's value, for an effect
-/// argument or for the right-hand side of an assignment.
-/// Implementations must be `Sync` because the registry shares them through
-/// statics.
-pub trait ValueHandler: std::fmt::Debug + Sync {
-    /// Evaluate `call`, whose arguments `arguments` matches to the callee's
-    /// signature, or `None` when its value is not statically known.
-    fn evaluate(
-        &self,
-        call: &RCall,
-        arguments: &MatchedArguments,
-        ctx: &mut CallContext<'_>,
-    ) -> Option<Value>;
-}
 
 /// A callee that static evaluation resolved through the imports resolver
 /// because no local binding was visible at the call site. The resolver's
 /// answer depends on the imports the file sees, which differ between sourcing
 /// contexts, so the evaluated value holds only under the imports used here. A
 /// failed lookup counts too: in another context the name could resolve to a
-/// value handler.
+/// declaration with a value.
 ///
 /// Local callees are decided by the file itself and qualified callees name
 /// their package, so neither depends on imports. Dynamic callees are never
@@ -52,7 +41,7 @@ pub trait ValueHandler: std::fmt::Debug + Sync {
 pub struct CalleeImport {
     pub name: String,
     pub call_range: TextRange,
-    /// Flow uncertainty relevant to the callee's value handler, for the
+    /// Flow uncertainty relevant to the callee's declared value, for the
     /// consumer to report.
     pub ambiguity: Option<AmbiguityReason>,
 }
@@ -240,7 +229,7 @@ impl LookupSet {
     }
 }
 
-/// Gives effect handlers access to scope bindings and static argument values.
+/// Gives declarations access to scope bindings and static argument values.
 pub struct CallContext<'a> {
     scope: &'a mut dyn ScopeContext,
     /// Collected by static evaluation and left to the consumer to report, so
@@ -280,14 +269,14 @@ impl<'a> CallContext<'a> {
 }
 
 impl CallContext<'_> {
-    /// Evaluate supported literals, identifiers and calls with registered
-    /// value handlers. Literals include strings, logicals, `NULL`, non-complex
+    /// Evaluate supported literals, identifiers and calls whose declaration
+    /// has a value (see [`Declaration::has_value()`]). Literals include strings, logicals, `NULL`, non-complex
     /// `NA` constants and decimal numbers within [`parse_decimal()`]'s limits.
     /// Also accept `Inf`, `NaN` and unary `-` directly on a supported number.
     /// Return `None` for unsupported expressions or values outside the folding
     /// budget (see [`within_budget()`]).
     ///
-    /// Value handlers may coerce arguments, as in `c(1L, "a")`, but the result
+    /// A declared value may coerce arguments, as in `c(1L, "a")`, but the result
     /// is not coerced to the type a consumer requires.
     ///
     /// Identifier reads use [`ScopeContext::static_value()`] and record the
@@ -307,13 +296,14 @@ impl CallContext<'_> {
             AnyRExpression::RCall(call) => {
                 let resolution = self.scope.resolve_callee(call);
                 self.record_callee_import(call, &resolution);
-                if resolution.is_uncertain(FunctionHandlers::has_value) {
+                if resolution.is_uncertain(Declaration::has_value) {
                     return None;
                 }
-                let handlers = resolution.handlers?;
-                let value = handlers.value?;
-                let arguments = match_arguments(handlers.signature, call);
-                value.evaluate(call, &arguments, self)?
+                let declaration = resolution.declaration?;
+                if !declaration.has_value() {
+                    return None;
+                }
+                CallMatch::new(&declaration, call).value(self)?
             },
             _ => literal_value(value)?,
         };
@@ -350,13 +340,37 @@ impl CallContext<'_> {
         self.resolve_static_value(value)?.as_scalar_logical()
     }
 
+    /// The environment operation a supplied argument performs, such as
+    /// `environment()`, when every function it calls is base's. A bare name
+    /// must resolve through imports with no binding of the file that may
+    /// shadow it, on some path or in a scope on the lookup chain, before or
+    /// after the call ([`ScopeContext::may_be_rebound()`]), and
+    /// `base::environment()` is base's by its package.
+    pub(crate) fn resolve_env_operation(&mut self, value: &AnyRExpression) -> Option<EnvOperation> {
+        read_env_operation(value, &mut |call| self.base_function(call))
+    }
+
+    fn base_function(&mut self, call: &RCall) -> Option<String> {
+        match call_head(call) {
+            CallHead::Qualified { package, function } if &*package == "base" => {
+                Some(function.to_string())
+            },
+            CallHead::Bare(name) if ENV_OPERATIONS.contains(&&*name) => {
+                let resolution = self.scope.resolve_callee(call);
+                (resolution.origin == CalleeOrigin::Import && !self.scope.may_be_rebound(&name))
+                    .then(|| name.to_string())
+            },
+            _ => None,
+        }
+    }
+
     /// Record `call` if its callee was resolved through imports.
     ///
-    /// Keep only the first ambiguity record per call site. Multiple handlers
-    /// can evaluate the same argument, repeating nested-call lookups and
-    /// otherwise causing duplicate diagnostics. Repeated lookups return the
-    /// same resolution because bindings and attaches do not change while
-    /// handlers for one call run.
+    /// Keep only the first ambiguity record per call site. Several words of
+    /// a declaration can evaluate the same argument, repeating nested-call
+    /// lookups and otherwise causing duplicate diagnostics. Repeated lookups
+    /// return the same resolution because bindings and attaches do not change
+    /// while the words of one call are applied.
     fn record_callee_import(&mut self, call: &RCall, resolution: &CalleeResolution) {
         if resolution.origin != CalleeOrigin::Import {
             return;
@@ -367,7 +381,7 @@ impl CallContext<'_> {
         self.callee_imports.push(CalleeImport {
             name: ident.name_text(),
             call_range: call.syntax().text_trimmed_range(),
-            ambiguity: resolution.ambiguity(FunctionHandlers::has_value),
+            ambiguity: resolution.ambiguity(Declaration::has_value),
         });
     }
 }
@@ -381,7 +395,7 @@ pub(crate) fn within_budget(value: &Value) -> bool {
     ValueBudget::default().add(value)
 }
 
-/// Running totals of [`within_budget()`] over several values. `CHandler`
+/// Running totals of [`within_budget()`] over several values. `Combine`
 /// adds each argument as it collects them, so the arguments it holds exceed
 /// the budget by at most one already-budgeted argument.
 #[derive(Debug, Default)]

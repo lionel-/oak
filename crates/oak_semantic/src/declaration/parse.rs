@@ -674,6 +674,23 @@ impl Parser {
                     self.error(range, format!("The arguments don't match `{usage}`."));
                     return None;
                 }
+                // The matcher reads a bare `...` as forwarded dots, which
+                // take no parameter. In a word that has no `...` of its own,
+                // it is an operand that the dots can't be.
+                let stray_dots =
+                    matched
+                        .arguments()
+                        .zip(matched.matches())
+                        .find_map(|(argument, kind)| match (argument.value, kind) {
+                            (Some(AnyRExpression::RDots(dots)), ArgumentMatch::Unknown) => {
+                                Some(dots.syntax().text_trimmed_range())
+                            },
+                            _ => None,
+                        });
+                if let Some(dots) = stray_dots {
+                    self.error(dots, DOTS_AS_OPERAND);
+                    return None;
+                }
                 parameters
                     .iter()
                     .map(|parameter| matched.get(parameter).cloned())

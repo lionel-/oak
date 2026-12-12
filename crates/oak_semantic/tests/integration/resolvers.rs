@@ -2,22 +2,23 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use oak_semantic::effects;
 use oak_semantic::effects::DirWalk;
 use oak_semantic::resolver::AttachLookup;
 use oak_semantic::semantic_index::PathCoverage;
 use oak_semantic::value::Value;
+use oak_semantic::Declaration;
 use oak_semantic::ExportWrites;
-use oak_semantic::FunctionHandlers;
 use oak_semantic::ImportsResolver;
 use oak_semantic::SourceResolution;
 use url::Url;
 
-/// Test resolver: an explicit search path resolved against the registry.
+/// Test resolver: an explicit search path resolved against the stubs.
 ///
 /// Resolves a bare callee by walking `attached` (LIFO) then its own
-/// always-attached packages, returning the first package's registry annotation
+/// always-attached packages, returning the first package's stub declaration
 /// for the name. Base is a normal entry in the always-attached list, not a
 /// special case. Flat: no re-export chase, that's the salsa resolver's job.
 pub struct TestImportsResolver {
@@ -29,11 +30,11 @@ pub struct TestImportsResolver {
     consultations: Rc<Cell<usize>>,
     /// `source()` paths this resolver knows, mapped to the names they export.
     sources: HashMap<String, SourceResolution>,
-    /// Directory listings keyed by path and walk mode, so a handler that asks
-    /// for the wrong `DirWalk` gets no files rather than a silent match.
+    /// Directory listings keyed by path and walk mode, so a declaration that
+    /// asks for the wrong `DirWalk` gets no files rather than a silent match.
     source_dirs: HashMap<(String, DirWalk), Vec<SourceResolution>>,
-    /// Explicit exports keep locked-binding checks independent of the effects
-    /// registry, which describes call semantics rather than binding existence.
+    /// Explicit exports keep locked-binding checks independent of the stubs,
+    /// which describe call semantics rather than binding existence.
     exports: HashMap<String, Vec<String>>,
 }
 
@@ -137,13 +138,13 @@ impl ImportsResolver for TestImportsResolver {
             .unwrap_or_default()
     }
 
-    fn resolve_effects(&mut self, name: &str, attached: &[String]) -> Option<FunctionHandlers> {
+    fn resolve_effects(&mut self, name: &str, attached: &[String]) -> Option<Arc<Declaration>> {
         self.consultations.set(self.consultations.get() + 1);
         attached
             .iter()
             .rev()
             .chain(self.always_attached.iter())
-            .find_map(|pkg| effects::lookup(pkg, name).copied())
+            .find_map(|pkg| effects::lookup(pkg, name))
     }
 
     fn attach_lookup(
@@ -160,7 +161,7 @@ impl ImportsResolver for TestImportsResolver {
         match first {
             Some((site, package)) if changed.contains(&site) => AttachLookup::Supplier {
                 site,
-                handlers: effects::lookup(package, name).copied(),
+                declaration: effects::lookup(package, name),
             },
             _ => AttachLookup::NotSupplier,
         }
@@ -224,8 +225,8 @@ impl ImportsResolver for MissingPackageResolver {
         None
     }
 
-    fn resolve_effects(&mut self, name: &str, _: &[String]) -> Option<FunctionHandlers> {
-        effects::lookup("base", name).copied()
+    fn resolve_effects(&mut self, name: &str, _: &[String]) -> Option<Arc<Declaration>> {
+        effects::lookup("base", name)
     }
 
     fn package_exists(&mut self, _package: &str) -> bool {

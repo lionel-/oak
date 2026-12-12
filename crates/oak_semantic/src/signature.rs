@@ -98,11 +98,19 @@ impl Signature {
     }
 
     /// A signature listing a prefix of the function's formals, by name.
-    /// Built in statics with [`prefix_signature!`].
+    /// Built in statics with `prefix_signature!` in tests.
     pub const fn prefix(formals: &'static [Formal]) -> Self {
         Self {
             formals: Cow::Borrowed(formals),
             complete: false,
+        }
+    }
+
+    /// These formals as a prefix of the function's.
+    pub(crate) fn into_prefix(self) -> Self {
+        Self {
+            complete: false,
+            ..self
         }
     }
 
@@ -131,6 +139,24 @@ impl Signature {
         self.complete
     }
 
+    /// Whether `call` supplies only unnamed arguments to a function that
+    /// takes any number of them, through `...` or, for an incomplete
+    /// signature, formals it doesn't list. No such argument can be unused, a
+    /// duplicate or an ambiguous partial name, so R accepts the call, and
+    /// [`MatchedArguments::is_rejected()`] is false without a match.
+    pub fn accepts_unnamed(&self, call: &RCall) -> bool {
+        if self.complete && self.dots().is_none() {
+            return false;
+        }
+        let Ok(arguments) = call.arguments() else {
+            return false;
+        };
+        arguments
+            .items()
+            .iter()
+            .all(|item| item.is_ok_and(|item| item.name_clause().is_none()))
+    }
+
     /// The position of `...`, if listed.
     pub fn dots(&self) -> Option<usize> {
         self.formals.iter().position(Formal::is_dots)
@@ -151,6 +177,7 @@ impl Signature {
 ///
 /// The formals go in a `static` of their own because a `const` expression
 /// can't borrow a temporary whose type has a destructor, as `Formal` does.
+#[cfg(test)]
 macro_rules! prefix_signature {
     ($($formal:literal),* $(,)?) => {{
         static FORMALS: [$crate::signature::Formal; <[&str]>::len(&[$($formal),*])] =
@@ -160,7 +187,6 @@ macro_rules! prefix_signature {
         &SIGNATURE
     }};
 }
-pub(crate) use prefix_signature;
 
 impl Formal {
     pub fn new(name: String, default: Option<FormalDefault>) -> Self {
@@ -216,17 +242,33 @@ impl Formal {
     }
 }
 
-/// Recognize an environment operation: `parent.frame()` (or
-/// `parent.frame(1)`), `globalenv()`, `environment()`, and `new.env()` with
-/// an optional `parent` that is itself an environment operation. Any other
-/// argument means a frame Oak doesn't interpret.
+/// Recognize an environment operation written in a declaration or a
+/// function's defaults, where each function is base's by spelling:
+/// `parent.frame()` (or `parent.frame(1)`), `globalenv()`, `environment()`,
+/// and `new.env()` with an optional `parent` that is itself an environment
+/// operation. Any other argument means a frame Oak doesn't interpret.
 pub(crate) fn env_operation(expr: &AnyRExpression) -> Option<EnvOperation> {
+    read_env_operation(expr, &mut |call| match call.function() {
+        Ok(AnyRExpression::RIdentifier(function)) => Some(function.name_text()),
+        _ => None,
+    })
+}
+
+/// The functions an environment operation calls.
+pub(crate) const ENV_OPERATIONS: [&str; 4] =
+    ["parent.frame", "globalenv", "environment", "new.env"];
+
+/// Recognize an environment operation as [`env_operation()`] does, with
+/// `base_function` naming the base function each call runs, or `None` when
+/// it may run another one.
+pub(crate) fn read_env_operation(
+    expr: &AnyRExpression,
+    base_function: &mut dyn FnMut(&RCall) -> Option<String>,
+) -> Option<EnvOperation> {
     let AnyRExpression::RCall(call) = expr else {
         return None;
     };
-    let Ok(AnyRExpression::RIdentifier(function)) = call.function() else {
-        return None;
-    };
+    let function = base_function(call)?;
     let arguments = call
         .arguments()
         .ok()?
@@ -234,7 +276,7 @@ pub(crate) fn env_operation(expr: &AnyRExpression) -> Option<EnvOperation> {
         .iter()
         .collect::<Result<Vec<_>, _>>()
         .ok()?;
-    match (function.name_text().as_str(), arguments.as_slice()) {
+    match (function.as_str(), arguments.as_slice()) {
         ("parent.frame", []) => Some(EnvOperation::ParentFrame),
         ("parent.frame", [generation]) if is_first_generation(generation) => {
             Some(EnvOperation::ParentFrame)
@@ -245,7 +287,7 @@ pub(crate) fn env_operation(expr: &AnyRExpression) -> Option<EnvOperation> {
             parent: Box::new(EnvOperation::Environment),
         }),
         ("new.env", [parent]) if argument_name(parent).as_deref() == Some("parent") => {
-            let parent = env_operation(&parent.value()?)?;
+            let parent = read_env_operation(&parent.value()?, base_function)?;
             Some(EnvOperation::NewEnv {
                 parent: Box::new(parent),
             })
@@ -271,9 +313,7 @@ fn is_first_generation(argument: &RArgument) -> bool {
 /// How a call supplies one argument, as the matcher reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SuppliedArgument<'a> {
-    /// `f(value)`, or an empty argument as in `f(1, )`. A forwarded `...` is
-    /// read as one positional argument, so a consumer that cares what it
-    /// holds checks for it separately.
+    /// `f(value)`, or an empty argument as in `f(1, )`.
     Positional,
     /// `f(name = value)`, or `f(name = )` when `empty`. The name is read by
     /// [`supplied_name()`] for a complete signature.
@@ -283,6 +323,11 @@ pub enum SuppliedArgument<'a> {
     /// An argument the parser couldn't read. It matches nothing and is
     /// never reported as unused.
     Malformed,
+    /// A forwarded `...`, which expands to arguments the matcher can't see,
+    /// possibly none. The other arguments are matched as with its empty
+    /// expansion: it takes no formal by name or position. It goes to the
+    /// signature's `...` if there is one, and is never reported as unused.
+    ForwardedDots,
 }
 
 /// How a call argument matched a [`Signature`].
@@ -324,6 +369,9 @@ pub enum MatchKind {
 pub struct ArgumentMatches {
     arguments: Vec<ArgumentMatch>,
     formals: Vec<Option<usize>>,
+    forwards_dots: bool,
+    /// Two arguments name one formal exactly.
+    duplicates_exact_name: bool,
 }
 
 impl ArgumentMatches {
@@ -338,16 +386,27 @@ impl ArgumentMatches {
         self.formals.get(index).copied().flatten()
     }
 
-    /// Whether R rejects the call before evaluating any argument.
+    /// Whether R rejects the call before evaluating any argument, for every
+    /// expansion of a forwarded `...`.
+    ///
+    /// The match is computed for the empty expansion. An unused argument
+    /// stays unused whatever the dots add: they supply no formal, and the
+    /// formals they take by name only leave fewer for positions. Two exact
+    /// names for one formal are rejected whatever the dots add, too. Partial
+    /// names that are ambiguous or compete for one formal may not be: a name
+    /// in the dots that exactly matches one of the formals they abbreviate
+    /// removes that formal from partial matching, so `f(a = 1, ab = 2, ...)`
+    /// is accepted when the dots hold `abc = 3` and `f` has formals `abc` and
+    /// `...`.
     pub fn is_rejected(&self) -> bool {
-        self.arguments.iter().any(|matched| {
-            matches!(
-                matched,
-                ArgumentMatch::Duplicate { .. } |
-                    ArgumentMatch::AmbiguousPartial |
-                    ArgumentMatch::Unused
-            )
-        })
+        self.duplicates_exact_name ||
+            self.arguments.iter().any(|matched| match matched {
+                ArgumentMatch::Unused => true,
+                ArgumentMatch::Duplicate { .. } | ArgumentMatch::AmbiguousPartial => {
+                    !self.forwards_dots
+                },
+                _ => false,
+            })
     }
 }
 
@@ -374,6 +433,7 @@ pub fn match_supplied(signature: &Signature, supplied: &[SuppliedArgument<'_>]) 
     // Formals whose only argument so far is an empty named one, which the
     // positional pass may still fill.
     let mut refillable = vec![false; formals.len()];
+    let mut duplicates_exact_name = false;
 
     for (argument, supplied) in supplied.iter().enumerate() {
         let SuppliedArgument::Named { name, empty } = supplied else {
@@ -386,7 +446,10 @@ pub fn match_supplied(signature: &Signature, supplied: &[SuppliedArgument<'_>]) 
             continue;
         };
         arguments[argument] = match by_formal[index] {
-            Some(_) => ArgumentMatch::Duplicate { index },
+            Some(_) => {
+                duplicates_exact_name = true;
+                ArgumentMatch::Duplicate { index }
+            },
             None => {
                 by_formal[index] = Some(argument);
                 refillable[index] = complete && *empty;
@@ -453,9 +516,11 @@ pub fn match_supplied(signature: &Signature, supplied: &[SuppliedArgument<'_>]) 
             continue;
         }
         arguments[argument] = match (dots, complete, supplied) {
-            (Some(_), true, _) | (Some(_), false, SuppliedArgument::Positional) => {
+            (Some(_), true, _) |
+            (Some(_), false, SuppliedArgument::Positional | SuppliedArgument::ForwardedDots) => {
                 ArgumentMatch::Dots
             },
+            (None, _, SuppliedArgument::ForwardedDots) => ArgumentMatch::Unknown,
             (None, true, _) => ArgumentMatch::Unused,
             (_, false, _) => ArgumentMatch::Unknown,
         };
@@ -464,6 +529,8 @@ pub fn match_supplied(signature: &Signature, supplied: &[SuppliedArgument<'_>]) 
     ArgumentMatches {
         arguments,
         formals: by_formal,
+        forwards_dots: supplied.contains(&SuppliedArgument::ForwardedDots),
+        duplicates_exact_name,
     }
 }
 
@@ -507,6 +574,8 @@ pub fn match_arguments<'s>(signature: &'s Signature, call: &RCall) -> MatchedArg
             matches: ArgumentMatches {
                 arguments: Vec::new(),
                 formals: vec![None; signature.formals().len()],
+                forwards_dots: false,
+                duplicates_exact_name: false,
             },
             values: Vec::new(),
             malformed: true,
@@ -533,6 +602,11 @@ pub fn match_arguments<'s>(signature: &'s Signature, call: &RCall) -> MatchedArg
         .zip(&names)
         .map(|(item, name)| match (item, name) {
             (None, _) => SuppliedArgument::Malformed,
+            // R expands `...` whatever name it is given, so `junk = ...` may
+            // supply nothing.
+            (Some(item), _) if matches!(item.value(), Some(AnyRExpression::RDots(_))) => {
+                SuppliedArgument::ForwardedDots
+            },
             (Some(_), None) => SuppliedArgument::Positional,
             (Some(item), Some(Some(name))) => SuppliedArgument::Named {
                 name,
@@ -571,6 +645,13 @@ impl<'s> MatchedArguments<'s> {
     /// argument is unused. A call without an argument list counts too.
     pub fn is_rejected(&self) -> bool {
         self.malformed || self.matches.is_rejected()
+    }
+
+    /// Whether the call forwards `...`, whose arguments R places by names
+    /// and positions the match doesn't see. The match is that of its empty
+    /// expansion.
+    pub fn forwards_dots(&self) -> bool {
+        self.matches.forwards_dots
     }
 
     /// The expression bound to `formal`. `None` when the call omits it,
@@ -645,6 +726,25 @@ impl<'s> MatchedArguments<'s> {
                     !has_value
             })
             .map(|(_, formal)| formal)
+    }
+
+    /// Whether the call supplies `formal`, read from its syntax as R's
+    /// `missing()` reads it: an empty argument (`f(x = )`) supplies nothing,
+    /// and `...` is supplied when some argument goes to it. Unlike
+    /// [`Self::missing()`], this answers for every formal, whether or not it
+    /// has a default.
+    ///
+    /// A wrapper that passes along its own missing argument (`g <- function(e)
+    /// f(e)` called as `g()`) supplies the formal here, though R reads it as
+    /// missing.
+    pub fn supplies(&self, formal: &str) -> bool {
+        let Some(index) = self.signature.position(formal) else {
+            return false;
+        };
+        if self.signature.formals[index].is_dots() {
+            return self.matches.arguments.contains(&ArgumentMatch::Dots);
+        }
+        self.get(formal).is_some()
     }
 
     pub fn len(&self) -> usize {
@@ -1030,6 +1130,30 @@ mod tests {
             ("function(x, ...) NULL", "f(..1 = 1)", &[Dots], false, &[
                 "x",
             ]),
+            // Forwarded dots, named or not, may hold an exact name that takes
+            // a formal from partial matching, but can't undo a duplicate
+            // exact name.
+            (
+                "function(abc, ...) NULL",
+                "f(a = 1, ab = 2, ...)",
+                &[partial(0), Duplicate { index: 0 }, Dots],
+                false,
+                &[],
+            ),
+            (
+                "function(abc, ...) NULL",
+                "f(a = 1, ab = 2, junk = ...)",
+                &[partial(0), Duplicate { index: 0 }, Dots],
+                false,
+                &[],
+            ),
+            (
+                "function(abc, ...) NULL",
+                "f(abc = 1, abc = 2, ...)",
+                &[exact(0), Duplicate { index: 0 }, Dots],
+                true,
+                &[],
+            ),
         ];
 
         for (function_source, call_source, expected, rejected, missing) in cases {

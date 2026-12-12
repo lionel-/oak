@@ -12,7 +12,6 @@ use oak_core::syntax_ext::last_token_before;
 use oak_core::syntax_ext::RCallExt;
 use oak_db::Db;
 use oak_db::File;
-use oak_semantic::effects::CalleeDomains;
 use oak_semantic::effects::Domain;
 use oak_semantic::signature::match_arguments;
 use oak_semantic::signature::Formal;
@@ -48,23 +47,23 @@ pub enum ValueSyntax {
 /// List completion candidates for the argument at `offset`, using the
 /// [`Domain`] registered for the callee and formal parameter.
 ///
-/// - A bare callee uses the registry entry of the package that effect
+/// - A bare callee uses the stub declaration of the package that effect
 ///   resolution would pick ([`oak_db::SupplierReport::supplying_package()`]).
 ///   A local binding that shadows `library()` gets no candidates, while a
 ///   package that may export `library()` through `exportPattern()` does not
-///   hide `base`'s entry. Re-exports use the supplying function's registry
-///   entry.
+///   hide `base`'s declaration. Re-exports use the supplying function's
+///   declaration.
 /// - A qualified callee such as `base::library()` uses the named package's
-///   registry entry, as effect resolution does. Without one, a package in the
-///   environment that re-exports the function uses the entry of a package on
-///   its re-export chain ([`oak_db::Package::reexport_chain()`]), unless a
-///   definition earlier on that chain stops lookup.
+///   declaration, as effect resolution does. Without one, a package in the
+///   environment that re-exports the function uses the declaration of a
+///   package on its re-export chain ([`oak_db::Package::reexport_chain()`]),
+///   unless a definition earlier on that chain stops lookup.
 /// - [`CallSite::active_formal()`](crate::CallSite::active_formal()) matches
-///   the argument against the formals of the registry's signature. A call
+///   the argument against the formals of the declaration's signature. A call
 ///   with an argument named other than exactly one of those formals gets no
 ///   candidates. R matches such a name by partial name or to `...` before
-///   binding positional arguments, and the registry's signature is marked
-///   incomplete, so the cursor's argument could bind another formal.
+///   binding positional arguments, so the cursor's argument could bind
+///   another formal.
 /// - A call on the right of `|>` or `%>%` gets no candidates, because the pipe
 ///   inserts its left side as the first argument.
 /// - The cursor must be at an empty value, within a bare name, or inside a
@@ -90,7 +89,8 @@ pub fn argument_values(db: &dyn Db, file: File, offset: TextSize) -> Option<Argu
         return None;
     }
 
-    let CalleeDomains { signature, domains } = file.callee_domains(db, &call)?;
+    let callee = file.callee_domains(db, &call)?;
+    let signature = callee.signature();
     let formals: Vec<&str> = signature.formals().iter().map(Formal::name).collect();
     let names_are_exact = site
         .arguments
@@ -101,7 +101,7 @@ pub fn argument_values(db: &dyn Db, file: File, offset: TextSize) -> Option<Argu
         return None;
     }
     let formal = formals.get(site.active_formal(signature)?)?;
-    let argument = domains.get(formal)?;
+    let argument = callee.get(formal)?;
     let evaluated = argument
         .disabled_by
         .is_some_and(|flag| !flag_is_false(&match_arguments(signature, &call), flag));

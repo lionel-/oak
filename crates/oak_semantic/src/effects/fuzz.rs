@@ -47,9 +47,9 @@ pub enum EffectRecipe {
     },
 }
 
-/// Which source function renders, and so which [`SourceTarget`] the registry
-/// annotation carries. The walk is fixed by the provider rather than chosen
-/// separately, because no registry entry declares `Dir(Recursive)` or
+/// Which source function renders, and so which [`SourceTarget`] its
+/// declaration carries. The walk is fixed by the provider rather than chosen
+/// separately, because no declaration gives `Dir(Recursive)` or
 /// `FileOrDir(Shallow)`.
 ///
 /// [`SourceTarget`]: crate::effects::SourceTarget

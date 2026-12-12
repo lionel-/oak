@@ -6,60 +6,53 @@ use biome_rowan::AstNode;
 use biome_rowan::AstSeparatedList;
 use biome_rowan::TextRange;
 use oak_core::syntax_ext::strip_parentheses;
-use oak_core::syntax_ext::RCallExt;
 
 use super::call_head;
 use super::function_head;
 use super::is_string_literal;
-use super::scan::is_sole_argument;
 use super::scan::ScanBindings;
 use super::CallHead;
 use super::SemanticIndexBuilder;
+use crate::declaration::Declaration;
 use crate::effects;
-use crate::effects::ArgumentEffect;
+use crate::effects::ArgumentTreatment;
 use crate::effects::AssignBinding;
 use crate::effects::AttachTarget;
 use crate::effects::CallContext;
+use crate::effects::CallMatch;
 use crate::effects::CalleeImport;
 use crate::effects::CalleeOrigin;
 use crate::effects::CalleeResolution;
-use crate::effects::EffectSite;
 use crate::effects::Effects;
-use crate::effects::EffectsHandlers;
-use crate::effects::EvalAnnotation;
-use crate::effects::FunctionHandlers;
-use crate::effects::SelectedEnv;
 use crate::resolver::ImportsResolver;
 use crate::semantic_index::AmbiguityReason;
 use crate::semantic_index::CalleeDependency;
 use crate::semantic_index::CalleeUsage;
 use crate::semantic_index::SemanticDiagnostic;
-use crate::signature::match_arguments;
-use crate::signature::MatchedArguments;
 
-/// What the scan needs from a call's effect handlers.
+/// What the scan needs from a call's declaration.
 #[derive(Default)]
 pub(super) struct CallEffects {
     pub(super) effects: Effects,
     pub(super) dynamic_source: bool,
     pub(super) dynamic_attach: bool,
+    /// Packages a dynamic attach may attach (see [`AttachTarget::Dynamic`]).
+    pub(super) attach_candidates: Vec<String>,
     pub(super) evaluated_expr: Option<EvaluatedExpr>,
     /// Some write targets could not be named. See `unknown_write()`.
     pub(super) unknown_write: bool,
+    /// The name an assign effect writes without a binding the scan can
+    /// publish, as for `assign(nm, v, envir = environment(), inherits =
+    /// TRUE)`, where an enclosing frame may hold the binding.
+    pub(super) possible_write: Option<String>,
     pub(super) selection: EffectSelection,
-    /// R may place the arguments differently than the scan (see
-    /// `is_misplaced()`), so no argument reads or establishes values.
-    pub(super) misplaced: bool,
     /// The source paths or assigned names were computed through import
     /// lookups, as in `assign(c("p"), v)`. They hold under this file's
     /// imports, but a sourcing file may resolve those callees differently.
     pub(super) target_lookups: bool,
-    /// Ranges of argument values evaluated in an environment the call
-    /// supplies, which read no values.
-    pub(super) supplied_env_arguments: Vec<TextRange>,
 }
 
-/// How far to trust the selected handler. The strongest restriction from
+/// How far to trust the selected declaration. The strongest restriction from
 /// an enclosing eager actual also applies to the calls indexed inside it.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 // Ordered from least to most restrictive for nesting (`max`).
@@ -76,21 +69,30 @@ pub(super) enum EffectSelection {
 
 /// How the scan should treat the syntax returned by a directly nested call.
 pub(super) enum EvaluatedExpr {
-    InCaller(RCall), // scan the quoted argument in place, including its scope for the walk
-    Possible(AnyRExpression), // invalidate just the names the expression could write
+    /// Scan `expr`, the argument `quoted` returns, in place, including its
+    /// scope for the walk, where `argument`, the call's argument that holds
+    /// `quoted`, is written.
+    InCaller {
+        quoted: RCall,
+        expr: AnyRExpression,
+        argument: TextRange,
+    },
+    /// Invalidate just the names the expression could write.
+    Possible(AnyRExpression),
 }
 
 impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Resolve `call`'s effects, including whether it may write unknown names
-    /// or call a function other than the one the handlers describe.
-    /// A call without effect handlers has empty effects.
+    /// or call a function other than the one the declaration describes.
+    /// A call without a declaration has empty effects.
     pub(super) fn resolve_effects(&mut self, call: &RCall) -> CallEffects {
         let head = call_head(call);
         let resolution = self.resolve_head(&head);
-        if let Some(reason) = call_effect_ambiguity(call, &resolution) {
+        let is_global = self.scan_scope_is_global();
+        if let Some(reason) = call_effect_ambiguity(call, &resolution, is_global) {
             self.record_call_ambiguity(call, reason);
         }
-        let uncertain_callee = resolution.is_uncertain(FunctionHandlers::has_effects);
+        let uncertain_callee = resolution.is_uncertain(Declaration::has_effects);
         let selection = if !uncertain_callee {
             EffectSelection::Settled
         } else if self.in_eager_attach_flow() &&
@@ -101,100 +103,93 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         } else {
             EffectSelection::Unfixed
         };
-        let Some(function) = resolution.handlers else {
+        let Some(declaration) = resolution.declaration else {
             return CallEffects {
                 unknown_write: self.may_write_unknown_names(call, &resolution),
                 selection,
                 ..CallEffects::default()
             };
         };
-        let handlers = function.effects;
-        let matched = match_arguments(function.signature, call);
-
-        // When R may place the arguments differently than the scan, a placed
-        // source path or assigned name may be the wrong one, so these effects
-        // are dropped and the call counts as an unknown write. The argument
-        // effects are kept for the walk's scopes, but the scan withholds
-        // values in every argument.
-        let misplaced = is_misplaced(call, &handlers, &matched);
+        let call_match = CallMatch::new(&declaration, call);
 
         let mut bindings = ScanBindings { builder: self };
         let mut ctx = CallContext::new(&mut bindings);
 
-        let arguments = handlers
-            .arguments
-            .and_then(|handler| handler.resolve(call, &matched, &mut ctx));
-        let attach = handlers.attach.and_then(|handler| {
-            if is_attach_misplaced(call) {
-                Some(AttachTarget::Dynamic(None))
-            } else {
-                handler.resolve(call, &matched, &mut ctx)
-            }
-        });
+        // R rejects the call before forcing any argument, so the call has no
+        // effect and its arguments are never evaluated.
+        let arguments = call_match.argument_effects(&mut ctx);
+        if call_match.is_rejected() {
+            log::trace!(
+                "Call at {:?} has no effect: R rejects its arguments",
+                call.syntax().text_trimmed_range()
+            );
+            return CallEffects {
+                effects: Effects {
+                    arguments,
+                    ..Effects::default()
+                },
+                selection,
+                ..CallEffects::default()
+            };
+        }
+
+        // When R may place the arguments differently than the match, a placed
+        // source path or assigned name may be the wrong one, so these effects
+        // are dropped and the call counts as an unknown write. The argument
+        // effects are kept for the walk's scopes, but every argument counts
+        // as evaluated elsewhere, so none reads or establishes values.
+        let misplaced = call_match.is_misplaced();
+        let attach = call_match.attach(&mut ctx);
+        let in_caller = declaration.has_eval() && call_match.evaluates_in_caller(&mut ctx);
         let mut callee_imports = ctx.into_callee_imports();
 
         // Resolve the write targets in their own context to tell whether
         // they depend on import lookups.
         let mut ctx = CallContext::new(&mut bindings);
-        let source = handlers
-            .source
-            .filter(|_| !misplaced)
-            .and_then(|handler| handler.resolve(call, &matched, &mut ctx));
-        let dynamic_source = handlers.source.is_some() && source.is_none();
-        if misplaced && handlers.source.is_some() {
-            log::trace!(
-                "Source call at {:?} unresolved: argument placement is uncertain",
-                call.syntax().text_trimmed_range()
-            );
-        }
-        let assign = handlers
-            .assign
-            .filter(|_| !misplaced)
-            .and_then(|handler| handler.resolve(EffectSite::Call(call, &matched), &mut ctx));
+        let source = call_match.source(&mut ctx);
+        let dynamic_source = declaration.has_source() && source.is_none();
+        let assign = call_match.assign(&mut ctx);
+        let possible_write = match &assign {
+            None if declaration.has_assign() => call_match.assigned_name(&mut ctx),
+            _ => None,
+        };
         let target_imports = ctx.into_callee_imports();
         let target_lookups = !target_imports.is_empty();
         callee_imports.extend(target_imports);
 
-        let mut supplied_env_arguments = Vec::new();
-        if let Some(handler) = handlers.arguments {
-            supplied_env_arguments.extend(handler.supplied_env_arguments(&matched));
-        }
-        if let Some(handler) = handlers.assign {
-            supplied_env_arguments.extend(handler.supplied_env_arguments(&matched));
-        }
-
         self.record_callee_imports(callee_imports);
 
-        let dynamic_attach = matches!(attach, Some(AttachTarget::Dynamic(_)));
-        let attach = attach.and_then(|target| match target {
-            AttachTarget::Static(name) => Some(name),
-            AttachTarget::Dynamic(fallback) => {
-                log::trace!("Dynamic package attach at {:?}: package name not statically determined (fallback: {:?})", call.syntax().text_trimmed_range(), fallback);
-                fallback
+        let (attach, dynamic_attach, attach_candidates) = match attach {
+            None => (None, false, Vec::new()),
+            Some(AttachTarget::Static(name)) => (Some(name), false, Vec::new()),
+            Some(AttachTarget::Dynamic { candidates }) => {
+                log::trace!(
+                    "Dynamic package attach at {:?}: package name not statically determined (candidates: {candidates:?})",
+                    call.syntax().text_trimmed_range()
+                );
+                (None, true, candidates)
             },
-        });
+        };
 
         // A `source()` whose path is unknown may bind any name. An unplaced
         // assign effect, such as `assign(..., envir = e)`, may also overwrite
-        // any tracked binding. A `source()` with known paths is left to the
-        // scan, which knows whether each path resolved (see `scan_call()`).
+        // any tracked binding, and so may an expression evaluated in an
+        // environment other than the caller's frame. A `source()` with known
+        // paths is left to the scan, which knows whether each path resolved
+        // (see `scan_call()`).
         let unknown_write = misplaced ||
-            handlers
-                .eval
-                .is_some_and(|eval| !is_sole_argument(call, eval.expr)) ||
+            (declaration.has_eval() && !in_caller) ||
             dynamic_source ||
-            (handlers.assign.is_some() && assign.is_none());
+            (declaration.has_assign() && assign.is_none());
 
-        let evaluated_expr = if misplaced {
-            None
-        } else {
-            handlers.eval.and_then(|eval| {
-                self.resolve_evaluated_expr(call, eval, &matched, uncertain_callee)
-            })
-        };
+        let evaluated_expr = call_match
+            .eval_expr()
+            .cloned()
+            .and_then(|expr| self.resolve_evaluated_expr(expr, in_caller && !uncertain_callee));
         CallEffects {
             dynamic_source,
             dynamic_attach,
+            attach_candidates,
             evaluated_expr,
             effects: Effects {
                 arguments,
@@ -203,62 +198,50 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 assign,
             },
             unknown_write,
+            possible_write,
             selection,
-            misplaced,
             target_lookups,
-            supplied_env_arguments,
         }
     }
 
+    /// The expression an `Eval` call evaluates, when `argument`, the call's
+    /// argument for it, is a directly nested call that returns it as syntax
+    /// (`eval(quote(x <- 1))`).
     fn resolve_evaluated_expr(
         &mut self,
-        call: &RCall,
-        eval: EvalAnnotation,
-        bound: &MatchedArguments,
-        uncertain_callee: bool,
+        argument: AnyRExpression,
+        in_caller: bool,
     ) -> Option<EvaluatedExpr> {
-        if bound.is_rejected() {
-            return None;
-        }
-        let (quoted, expr) = self.directly_returned_expr(bound.get(eval.expr)?.clone())?;
-        let mut bindings = ScanBindings { builder: self };
-        let mut ctx = CallContext::new(&mut bindings);
-        let env = eval.env.resolve(bound, &mut ctx).ok();
-        let imports = ctx.into_callee_imports();
-        self.record_callee_imports(imports);
-        // Only the single-argument form can replace ordinary argument scanning:
-        // other arguments may themselves read or write bindings.
-        Some(
-            if !uncertain_callee &&
-                env == Some(SelectedEnv::Caller) &&
-                is_sole_argument(call, eval.expr)
-            {
-                EvaluatedExpr::InCaller(quoted)
-            } else {
-                EvaluatedExpr::Possible(expr)
-            },
-        )
+        let range = argument.syntax().text_trimmed_range();
+        let (quoted, expr) = self.directly_returned_expr(argument)?;
+        Some(if in_caller {
+            EvaluatedExpr::InCaller {
+                quoted,
+                expr,
+                argument: range,
+            }
+        } else {
+            EvaluatedExpr::Possible(expr)
+        })
     }
 
-    /// Follow a direct call that returns its sole argument as unevaluated syntax.
-    /// We do not yet track expression values through variable bindings.
+    /// Follow a direct call that returns an argument as unevaluated syntax,
+    /// as `quote(expr = x <- 1)` does. We do not yet track expression values
+    /// through variable bindings.
     fn directly_returned_expr(&mut self, value: AnyRExpression) -> Option<(RCall, AnyRExpression)> {
         let AnyRExpression::RCall(call) = strip_parentheses(value) else {
             return None;
         };
         let resolution = self.resolve_callee(&call);
-        let formal = resolution.handlers?.returns_quoted_arg?;
-        if resolution.is_uncertain(|h| h.returns_quoted_arg.is_some()) ||
-            is_native_pipe_rhs(&call) ||
-            !is_sole_argument(&call, formal)
-        {
+        let declaration = resolution.declaration.as_ref()?;
+        if resolution.is_uncertain(|declaration| declaration.returns_quoted_formal().is_some()) {
             return None;
         }
-        let expr = call.argument_value(0)?;
+        let expr = CallMatch::new(declaration, &call).returned_expr()?.clone();
         Some((call, expr))
     }
 
-    /// Whether a call without effect handlers may still reach a function that
+    /// Whether a call without a declaration may still reach a function that
     /// binds names the scan can't identify:
     ///
     /// - A dropped attach may supply a function with a source or assign effect.
@@ -282,8 +265,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.passes_writer(call)
     }
 
-    /// Whether a function named `head`, whose `resolution` found no handlers
-    /// that write names, may still be one that does: through a dropped
+    /// Whether a function named `head`, whose `resolution` found no
+    /// declaration that writes names, may still be one that does: through a dropped
     /// attach, a local binding that shadows an annotated writer, or a
     /// spelling the scan can't decode (see `may_write_unknown_names()`).
     fn may_reach_writer(&mut self, head: &CallHead, resolution: &CalleeResolution) -> bool {
@@ -297,14 +280,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             (CallHead::Bare(name), CalleeOrigin::Local) => {
                 effects::annotates(name) &&
                     self.resolve_attached_effects(name)
-                        .is_some_and(|handlers| writes_names(&handlers))
+                        .is_some_and(|declaration| declaration.writes_names())
             },
             (CallHead::Undecodable, _) => true,
             _ => false,
         }
     }
 
-    /// Whether an argument of `call` names a function whose handlers write
+    /// Whether an argument of `call` names a function whose declaration writes
     /// names, as `source` does in `lapply(files, source)` and `"assign"`
     /// in `do.call("assign", args)`. The argument is a name, possibly
     /// qualified or parenthesized, and resolves as a callee at this point
@@ -315,12 +298,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// which look it up. Elsewhere a string is data, as in
     /// `message("source")`.
     ///
-    /// Only asked for a call without handlers: a call whose handlers model
+    /// Only asked for a call without a declaration: a call whose declaration models
     /// its arguments, such as `assign("source", f)`, doesn't call them.
     fn passes_writer(&mut self, call: &RCall) -> bool {
         writer_argument(call, |head| {
             let resolution = self.resolve_head(&head);
-            resolution.handlers.as_ref().is_some_and(writes_names) ||
+            resolution
+                .declaration
+                .as_ref()
+                .is_some_and(|declaration| declaration.writes_names()) ||
                 self.may_reach_writer(&head, &resolution)
         })
     }
@@ -345,7 +331,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
-    /// Report the immediate ambiguity of the callees a handler's static
+    /// Report the immediate ambiguity of the callees a declaration's static
     /// evaluation consulted, and record them as `Value` dependencies for the
     /// post-index inherited-shadow check.
     ///
@@ -392,23 +378,26 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 /// A concrete winning supplier can challenge the scope we indexed, but
 /// only when it treats an argument actually present in this call differently.
 /// Missing non-argument effects retain their existing ambiguity policy.
-fn call_effect_ambiguity(call: &RCall, resolution: &CalleeResolution) -> Option<AmbiguityReason> {
+fn call_effect_ambiguity(
+    call: &RCall,
+    resolution: &CalleeResolution,
+    is_global: bool,
+) -> Option<AmbiguityReason> {
     let Some(alternatives) = resolution.eager_alternatives() else {
-        return resolution.ambiguity(FunctionHandlers::has_effects);
+        return resolution.ambiguity(Declaration::has_effects);
     };
-    let chosen = argument_treatment(call, resolution.handlers);
+    let chosen = argument_treatment(call, resolution.declaration.as_deref(), is_global);
     for alternative in alternatives {
         let changes_arguments = chosen
             .as_ref()
-            .zip(argument_treatment(call, alternative.handlers).as_ref())
+            .zip(argument_treatment(call, alternative.declaration.as_deref(), is_global).as_ref())
             .is_some_and(|(chosen, alternative)| chosen != alternative);
-        let missing_effect = resolution.handlers.is_none() &&
-            alternative.handlers.is_some_and(|handlers| {
-                let effects = handlers.effects;
-                effects.attach.is_some() ||
-                    effects.source.is_some() ||
-                    effects.assign.is_some() ||
-                    effects.eval.is_some()
+        let missing_effect = resolution.declaration.is_none() &&
+            alternative.declaration.as_ref().is_some_and(|declaration| {
+                declaration.has_attach() ||
+                    declaration.has_source() ||
+                    declaration.has_assign() ||
+                    declaration.has_eval()
             });
         if changes_arguments || missing_effect {
             return Some(AmbiguityReason::ConditionalAttach {
@@ -421,48 +410,32 @@ fn call_effect_ambiguity(call: &RCall, resolution: &CalleeResolution) -> Option<
 }
 
 /// Compare declarations after matching the actual arguments. Ignore omitted
-/// arguments and do not replay a dynamic handler against bindings from the
-/// chosen arm: the other arm need not have supplied the same environment.
+/// arguments and do not replay a word that reads bindings against bindings
+/// from the chosen arm: the other arm need not have supplied the same
+/// environment.
 fn argument_treatment(
     call: &RCall,
-    handlers: Option<FunctionHandlers>,
-) -> Option<Vec<(usize, ArgumentEffect)>> {
-    let Some(handlers) = handlers else {
+    declaration: Option<&Declaration>,
+    is_global: bool,
+) -> Option<Vec<(usize, ArgumentTreatment)>> {
+    let Some(declaration) = declaration else {
         return Some(Vec::new());
     };
-    let Some(handler) = handlers.effects.arguments else {
-        return Some(Vec::new());
-    };
-    let declaration = handler.argument_declaration()?;
-    let bound = match_arguments(handlers.signature, call);
-    if is_native_pipe_rhs(call) || effects::forwards_dots(call) || bound.has_unplaced_name() {
-        return None;
-    }
-    if bound.is_rejected() {
-        return None;
-    }
-    Some(
-        bound
-            .arguments()
-            .enumerate()
-            .filter_map(|(index, argument)| {
-                argument.value?;
-                Some((index, declaration.effect(argument.formal?)?))
-            })
-            .collect(),
-    )
+    CallMatch::new(declaration, call).argument_treatment(is_global)
 }
 
 /// Without a complete witness, a possible writer still invalidates values.
 fn eager_attach_may_write(name: &str, resolution: &CalleeResolution) -> bool {
-    resolution.eager_alternatives().is_some() && effects::lookup_any(name).any(writes_names)
+    resolution.eager_alternatives().is_some() &&
+        effects::lookup_any(name).any(Declaration::writes_names)
 }
 
-/// Whether an assign handler could identify a binding operator's writes.
+/// Whether a `BindingOperator` declaration identifies a binding operator's
+/// writes.
 pub(super) enum AssignOutcome {
     /// The bindings the operator creates in the current scope.
     Placed(Vec<AssignBinding>),
-    /// The handler could not place the write, so any tracked value may be
+    /// The left operand is not a symbol or string, so any tracked value may be
     /// overwritten, as with `x$y %<>% f()`.
     Unplaced,
     /// The operator may or may not bind its left operand, because a
@@ -471,8 +444,8 @@ pub(super) enum AssignOutcome {
 }
 
 impl<R: ImportsResolver> SemanticIndexBuilder<R> {
-    /// Resolve a binding operator's definitions. `None` when the operator
-    /// has no assign handler and no function it may reach has one.
+    /// Resolve a binding operator's definitions. `None` when the operator's
+    /// declaration doesn't assign and no function it may reach does.
     pub(super) fn resolve_operator_assign(
         &mut self,
         bin: &RBinaryExpression,
@@ -481,7 +454,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
         // A binding operator is either a `%...%` (`SPECIAL`, e.g. `%<>%`, where
         // the operator text distinguishes it from `%>%`) or the walrus `:=`
-        // (`WALRUS`). Gate on the token kind before consulting the registry so we
+        // (`WALRUS`). Gate on the token kind before consulting the stubs so we
         // skip the resolver for ordinary operators like `+`.
         if !matches!(op.kind(), RSyntaxKind::SPECIAL | RSyntaxKind::WALRUS) {
             return None;
@@ -494,27 +467,22 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
 
         let resolution = self.resolve_symbol(op_text);
-        if let Some(reason) = resolution.ambiguity(FunctionHandlers::has_effects) {
+        if let Some(reason) = resolution.ambiguity(Declaration::has_effects) {
             self.record_ambiguity(op_text, bin.syntax().text_trimmed_range(), reason);
         }
         // A dropped attach may supply a binding operator, as with
         // `if (k) library(magrittr)` before `p %<>% f()`.
-        let Some(handlers) = resolution.handlers.map(|handlers| handlers.effects) else {
+        let Some(declaration) = resolution.declaration.as_ref() else {
             return (resolution.ambiguity(writes_names).is_some() ||
                 eager_attach_may_write(op_text, &resolution))
             .then_some(AssignOutcome::MaybeTarget);
         };
 
-        let assign = handlers.assign?;
+        if !declaration.has_assign() {
+            return None;
+        }
 
-        let mut bindings = ScanBindings { builder: self };
-        let mut ctx = CallContext::new(&mut bindings);
-        let assigned = assign.resolve(EffectSite::Operator(bin), &mut ctx);
-
-        let callee_imports = ctx.into_callee_imports();
-        self.record_callee_imports(callee_imports);
-
-        Some(match assigned {
+        Some(match declaration.assign_operator(bin) {
             Some(bindings) => AssignOutcome::Placed(bindings),
             None => AssignOutcome::Unplaced,
         })
@@ -547,63 +515,7 @@ pub(super) fn writer_argument(call: &RCall, mut is_writer: impl FnMut(CallHead) 
         })
 }
 
-/// Whether `handlers` describe a function that may bind names: through a
-/// source effect, or an assign effect.
-pub(super) fn writes_names(handlers: &FunctionHandlers) -> bool {
-    handlers.effects.source.is_some() || handlers.effects.assign.is_some()
-}
-
-/// Whether R may place `call`'s arguments differently than `matched` does,
-/// for a handler whose effect depends on placement (see
-/// [`EffectHandler::depends_on_placement()`]). Unplaced names, pipe splicing
-/// and the arguments a forwarded `...` holds each make the placement
-/// uncertain: `with(d, ex = body)` supplies `expr`, `d |> with(body)` is
-/// `with(d, body)`, and `assign("b.R", ...)` writes `p` when `...` holds
-/// `x = "p"`.
-///
-/// [`EffectHandler::depends_on_placement()`]: crate::effects::EffectHandler::depends_on_placement
-pub(super) fn is_misplaced(
-    call: &RCall,
-    handlers: &EffectsHandlers,
-    matched: &MatchedArguments,
-) -> bool {
-    let depends_on_placement = handlers.eval.is_some() ||
-        handlers
-            .arguments
-            .is_some_and(|handler| handler.depends_on_placement()) ||
-        handlers
-            .source
-            .is_some_and(|handler| handler.depends_on_placement()) ||
-        handlers
-            .assign
-            .is_some_and(|handler| handler.depends_on_placement());
-
-    if !depends_on_placement {
-        return false;
-    }
-    is_native_pipe_rhs(call) || effects::forwards_dots(call) || matched.has_unplaced_name()
-}
-
-/// Whether R may place an attach call's arguments differently than its
-/// handler does. Unlike `is_misplaced()`, partial names don't count, since
-/// the handler reads them itself, as in `library(pkg, character = TRUE)`.
-/// A pipe's left-hand side or a forwarded `...` may still supply the
-/// package or `character.only`: `"grid" |> library(pkg)` attaches grid.
-fn is_attach_misplaced(call: &RCall) -> bool {
-    is_native_pipe_rhs(call) || effects::forwards_dots(call)
-}
-
-/// Whether `call` is the right-hand side of a native pipe, `lhs |> call`,
-/// which R evaluates with `lhs` spliced in as the first argument.
-fn is_native_pipe_rhs(call: &RCall) -> bool {
-    let Some(parent) = call.syntax().parent().and_then(RBinaryExpression::cast) else {
-        return false;
-    };
-    let Ok(operator) = parent.operator() else {
-        return false;
-    };
-    operator.kind() == RSyntaxKind::PIPE &&
-        parent
-            .right()
-            .is_ok_and(|right| right.syntax() == call.syntax())
+/// Whether `declaration` describes a function that may bind names.
+pub(super) fn writes_names(declaration: &Declaration) -> bool {
+    declaration.writes_names()
 }

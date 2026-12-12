@@ -31,6 +31,7 @@ use smallvec::SmallVec;
 
 use super::assignment_name;
 use super::call_head;
+use super::control::ActualPlacement;
 use super::control::Cursor;
 use super::control::Evaluation;
 use super::control::LoopVisitor;
@@ -727,7 +728,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                             this,
                             Evaluation::evalq(*env, *timing, uncertain, actual.placement),
                             &value,
-                            |this| this.walk_nse_argument(*env, *timing, &value),
+                            |this| this.walk_nse_argument(*env, *timing, actual.placement, &value),
                         );
                     },
                     // Quoted argument: only the unquote holes are live.
@@ -742,18 +743,31 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     /// Walk a single NSE argument body, pushing a scope when appropriate.
-    fn walk_nse_argument(&mut self, env: EvalEnv, timing: EvalTiming, value: &AnyRExpression) {
+    fn walk_nse_argument(
+        &mut self,
+        env: EvalEnv,
+        timing: EvalTiming,
+        placement: ActualPlacement,
+        value: &AnyRExpression,
+    ) {
         match (env, timing) {
             // Calls like `evalq()`
             (EvalEnv::Current, EvalTiming::Eager) => {
                 self.walk_expression(value);
             },
 
-            // Calls like `local()`
+            // Calls like `local()`. A block whose environment Oak doesn't
+            // identify is analyzed in this scope too, but R may run it in
+            // the caller's frame, so each of its definitions that reaches
+            // its end is also a possible definition of the caller (see
+            // `add_possible_caller_exit_definitions()`).
             (EvalEnv::Nested, EvalTiming::Eager) => {
                 let range = value.syntax().text_trimmed_range();
                 let kind = ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Eager);
                 let scope = self.push_scope(kind, range);
+                if placement == ActualPlacement::Unidentified {
+                    self.walk.possibly_caller_scopes.insert(scope);
+                }
 
                 // Install the scanned names the descent recorded for this body,
                 // before collecting so lazy children inside can see them via
@@ -777,6 +791,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 }
 
                 self.walk_expression(value);
+                if placement == ActualPlacement::Unidentified {
+                    self.add_possible_caller_exit_definitions(scope);
+                }
                 self.pop_scope(scope);
             },
 
@@ -792,10 +809,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
             // Calls like `reactive()`. Its own scan unit, scanned here on entry
             // in the child's flow context. Its body can queue `on_load()`s that
-            // own the `reactive()` scope, so drain them before walking.
+            // own the `reactive()` scope, so drain them before walking. As for
+            // `local()`, the definitions of a block whose environment Oak
+            // doesn't identify are possible definitions of the caller.
             (EvalEnv::Nested, EvalTiming::Lazy) => {
                 let kind = ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Lazy);
                 let scope = self.push_scope(kind, value.syntax().text_trimmed_range());
+                if placement == ActualPlacement::Unidentified {
+                    self.walk.possibly_caller_scopes.insert(scope);
+                }
 
                 // Keep track of attach state. We discard any attaches made in
                 // the lazy context upon leaving it.
@@ -867,6 +889,108 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         } else {
             self.walk.use_def_maps[self.current_scope]
                 .record_definition(symbol_id, def_id, coverage);
+            // A lazy block runs at an unknown time, so each of its
+            // definitions is possible in the caller. An eager block's are
+            // recorded when it ends (see
+            // `add_possible_caller_exit_definitions()`).
+            let scope = &self.scopes[self.current_scope];
+            if scope.kind.is_lazy() &&
+                self.walk
+                    .possibly_caller_scopes
+                    .contains(&self.current_scope)
+            {
+                let kind = self.walk.definitions[self.current_scope][def_id]
+                    .kind
+                    .clone();
+                self.add_possible_caller_definition(self.current_scope, name, kind, range, false);
+            }
+        }
+    }
+
+    /// Record the definitions that reach the end of `scope`, an eager block
+    /// whose environment Oak doesn't identify, as possible definitions of
+    /// the frame that calls it (see `add_possible_caller_definition()`). A
+    /// definition the block overwrites can't be the frame's after it: in a
+    /// frame that binds `x <- 1`, `evalq({ x <- 2; x <- 3 }, e)` leaves `x`
+    /// bound to `1` or `3`.
+    fn add_possible_caller_exit_definitions(&mut self, scope: ScopeId) {
+        let use_def_map = &self.walk.use_def_maps[scope];
+        let definitions = &self.walk.definitions[scope];
+        let exits: Vec<(String, DefinitionKind, TextRange)> = self.walk.symbol_tables[scope]
+            .iter()
+            .filter(|(_, symbol)| symbol.flags().contains(SymbolFlags::IS_BOUND))
+            .flat_map(|(symbol_id, symbol)| {
+                use_def_map
+                    .live_definitions(symbol_id)
+                    .iter()
+                    .map(move |&def_id| {
+                        let definition = &definitions[def_id];
+                        (
+                            symbol.name().to_string(),
+                            definition.kind.clone(),
+                            definition.range,
+                        )
+                    })
+            })
+            .collect();
+        for (name, kind, range) in exits {
+            self.add_possible_caller_definition(scope, &name, kind, range, false);
+        }
+    }
+
+    /// Record a definition made in `scope`, a block whose environment Oak
+    /// doesn't identify, as a possible definition of the frame that calls
+    /// it, with the same source location, so that navigation in that frame
+    /// finds it. For an eager block, the frame's earlier definitions stay
+    /// possible too, as for a `<<-` target (see `record_super_definition()`).
+    /// A lazy block runs after the frame's code, and a frame that doesn't own
+    /// its bindings routes the definition to its owner, so either reaches
+    /// only lazy snapshots and final bindings, as in
+    /// `add_definition_to_owner()`. `lazy` carries that timing from an inner
+    /// block that is itself a possible definition site of `scope`.
+    ///
+    /// When the frame is itself such a block, the definition is passed on
+    /// to its caller in turn: at once if the definition can't reach the
+    /// frame's end, which `add_possible_caller_exit_definitions()` reads,
+    /// that is when the frame is lazy or the definition is.
+    fn add_possible_caller_definition(
+        &mut self,
+        scope: ScopeId,
+        name: &str,
+        kind: DefinitionKind,
+        range: TextRange,
+        lazy: bool,
+    ) {
+        let Some(parent) = self.scopes[scope].parent else {
+            return;
+        };
+        let mut owner = parent;
+        while !self.scopes[owner].kind.owns_bindings() {
+            let Some(next) = self.scopes[owner].parent else {
+                return;
+            };
+            owner = next;
+        }
+
+        let symbol_id = self.walk.symbol_tables[owner].intern(name, SymbolFlags::IS_BOUND);
+        let def_id = self.walk.definitions[owner].push(Definition {
+            symbol: symbol_id,
+            kind: kind.clone(),
+            range,
+        });
+        self.walk.use_def_maps[owner].ensure_symbol(symbol_id);
+        let lazy = lazy ||
+            owner != parent ||
+            matches!(self.scopes[scope].kind, ScopeKind::Nse(_, EvalTiming::Lazy));
+        if lazy {
+            self.walk.use_def_maps[owner].record_lazy_definition(symbol_id, def_id);
+        } else {
+            self.walk.use_def_maps[owner].record_super_definition(symbol_id, def_id);
+        }
+
+        let reaches_end = !lazy && !self.scopes[owner].kind.is_lazy();
+        if self.walk.possibly_caller_scopes.contains(&owner) && !reaches_end {
+            self.add_possible_caller_definition(owner, name, kind, range, lazy);
         }
     }
 

@@ -40,9 +40,10 @@ use crate::signature::Signature;
 /// `declare(oak(...))`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Declaration {
-    /// The complete signature of the function literal. Its defaults are
-    /// read in the callee's frame, so `envir = parent.frame()` is the call
-    /// site.
+    /// The complete signature of the function literal, or a prefix of the
+    /// function's formals ([`Self::with_signature_prefix()`]). Its defaults
+    /// are read in the callee's frame, so `envir = parent.frame()` is the
+    /// call site.
     signature: Signature,
     /// Named entries, one per formal at most, in source order.
     arguments: Vec<ArgumentEntry>,
@@ -234,6 +235,15 @@ impl Declaration {
         &self.signature
     }
 
+    /// This declaration for a function whose formals begin with the
+    /// declared ones. An argument the declared formals can't place may then
+    /// match one the declaration doesn't know, so the call is uncertain
+    /// rather than one R rejects.
+    pub(crate) fn with_signature_prefix(mut self) -> Self {
+        self.signature = self.signature.into_prefix();
+        self
+    }
+
     pub fn formal(&self, formal: FormalRef) -> &Formal {
         match self.signature.formals().get(formal.0) {
             Some(found) => found,
@@ -248,6 +258,14 @@ impl Declaration {
     /// The named entry for `formal`, if any.
     pub fn argument(&self, formal: FormalRef) -> Option<&ArgumentEntry> {
         self.arguments.iter().find(|entry| entry.formal == formal)
+    }
+
+    /// How the callee evaluates the formal named `name`, if its entry says.
+    pub fn evaluation_of(&self, name: &str) -> Option<&Evaluation> {
+        self.arguments
+            .iter()
+            .find(|entry| self.formal(entry.formal).name() == name)?
+            .evaluation()
     }
 
     pub fn effects(&self) -> &[EffectEntry] {

@@ -1,6 +1,7 @@
 mod builder;
 mod common;
 mod contrib;
+mod declarations;
 mod diagnostics;
 mod fuzz;
 mod replacement;

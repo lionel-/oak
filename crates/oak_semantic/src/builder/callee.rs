@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use aether_syntax::RCall;
 
@@ -6,12 +7,12 @@ use super::call_head;
 use super::scan::EffectSite;
 use super::CallHead;
 use super::SemanticIndexBuilder;
+use crate::declaration::Declaration;
 use crate::effects;
 use crate::effects::CalleeOrigin;
 use crate::effects::CalleeResolution;
 use crate::effects::CalleeUncertainty;
 use crate::effects::DroppedAttach;
-use crate::effects::FunctionHandlers;
 use crate::resolver::AttachLookup;
 use crate::resolver::ImportsResolver;
 use crate::semantic_index::ScopeId;
@@ -19,12 +20,13 @@ use crate::semantic_index::ScopeId;
 impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Resolve during the scan, not the walk, because bare names depend on
     /// flow-precise bindings and attachments at the call site. Qualified names
-    /// bypass those bindings, and the `sourceDir()` idiom overrides the handlers
-    /// that name lookup finds.
+    /// bypass those bindings, and the `sourceDir()` idiom overrides the
+    /// declaration that name lookup finds.
     ///
     /// Lookup returns uncertainty without emitting diagnostics. Effect handling
     /// and static evaluation each use [`CalleeResolution::ambiguity()`] to
-    /// report only uncertainty relevant to the handlers they need.
+    /// report only uncertainty relevant to the part of the declaration they
+    /// need.
     pub(super) fn resolve_callee(&mut self, call: &RCall) -> CalleeResolution {
         self.resolve_head(&call_head(call))
     }
@@ -42,9 +44,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // Local bindings must not disable the `sourceDir()` idiom,
                 // which is usually defined in the file itself. Keep the lookup
                 // origin, but discard its uncertainty because the idiom's
-                // handlers apply regardless of which binding the name resolves to.
+                // declaration applies regardless of which binding the name
+                // resolves to.
                 match effects::source_dir_idiom(name) {
-                    Some(handlers) => CalleeResolution::settled(resolution.origin, Some(*handlers)),
+                    Some(declaration) => {
+                        CalleeResolution::settled(resolution.origin, Some(declaration))
+                    },
                     None => resolution,
                 }
             },
@@ -64,7 +69,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         &mut self,
         package: &str,
         function: &str,
-    ) -> Option<FunctionHandlers> {
+    ) -> Option<Arc<Declaration>> {
         if !effects::annotates(function) {
             return None;
         }
@@ -88,16 +93,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
 
         // Now check imports since the symbol is locally unbound
-        let handlers = self.resolve_attached_effects(sym);
+        let declaration = self.resolve_attached_effects(sym);
 
         if self.in_eager_attach_flow() {
             let uncertainty = self.eager_attach_uncertainty(sym);
             let masked = uncertainty.is_some();
-            return CalleeResolution::new(CalleeOrigin::Import, handlers, uncertainty)
+            return CalleeResolution::new(CalleeOrigin::Import, declaration, uncertainty)
                 .with_may_be_rebound(masked || self.callee_may_be_rebound(sym));
         }
 
-        let (uncertainty, masked) = match handlers {
+        let (uncertainty, masked) = match declaration {
             Some(_) => {
                 let shadow = self.is_lazily_shadowed(sym);
                 let uncertainty = shadow
@@ -112,7 +117,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             None => (self.conditional_attach_uncertainty(sym), false),
         };
 
-        CalleeResolution::new(CalleeOrigin::Import, handlers, uncertainty)
+        CalleeResolution::new(CalleeOrigin::Import, declaration, uncertainty)
             .with_may_be_rebound(masked || self.callee_may_be_rebound(sym))
     }
 
@@ -138,7 +143,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 } else {
                     start + sites.len()
                 };
-                let AttachLookup::Supplier { site, handlers } =
+                let AttachLookup::Supplier { site, declaration } =
                     self.resolver.attach_lookup(sym, &path, start..end)
                 else {
                     return None;
@@ -159,16 +164,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 Some(DroppedAttach {
                     package: attach.package.clone(),
                     attach_range: attach.range,
-                    handlers,
+                    declaration,
                 })
             })
             .collect();
         Some(CalleeUncertainty::EagerAttach(alternatives))
     }
 
-    /// The handlers of the function `sym` reaches on the scan unit's search
-    /// path, ignoring local bindings.
-    pub(super) fn resolve_attached_effects(&mut self, sym: &str) -> Option<FunctionHandlers> {
+    /// The declaration of the function `sym` reaches on the scan unit's
+    /// search path, ignoring local bindings.
+    pub(super) fn resolve_attached_effects(&mut self, sym: &str) -> Option<Arc<Declaration>> {
         let attached = attach_search_path(
             &self.scan.attached_inherited,
             self.scan.attached_so_far.packages(),
@@ -184,7 +189,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// TODO(nse, inference): Infer effects from local function bodies. Calling
     /// `g()` should apply the attach in `g <- function() library(shiny)`. Mutual
     /// recursion needs a fixed point.
-    fn resolve_local_effects(&self, _name: &str) -> Option<FunctionHandlers> {
+    fn resolve_local_effects(&self, _name: &str) -> Option<Arc<Declaration>> {
         None
     }
 
@@ -263,7 +268,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     /// Probe dropped attaches independently, in reverse attach order, so each
-    /// consumer can report the most recent candidate with the handler it needs.
+    /// consumer can report the most recent candidate with the declaration it
+    /// needs.
     /// This does not reconstruct the runtime search path.
     ///
     /// The probe sees only attaches reachable from the callee's scan. Attaches
@@ -276,13 +282,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .rev()
             .filter_map(|(package, attach_range)| {
                 let attach_range = attach_range.witness()?;
-                let handlers = self
+                let declaration = self
                     .resolver
                     .resolve_effects(sym, std::slice::from_ref(&package))?;
                 Some(DroppedAttach {
                     package,
                     attach_range,
-                    handlers: Some(handlers),
+                    declaration: Some(declaration),
                 })
             })
             .collect();
@@ -290,7 +296,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         (!candidates.is_empty()).then_some(CalleeUncertainty::ConditionalAttach(candidates))
     }
 
-    /// The chosen handlers are not exact if a possible attach (including
+    /// The chosen declaration is not exact if a possible attach (including
     /// its dependencies) could mask the name. No witness is needed to veto.
     fn dropped_attach_binds(&mut self, sym: &str) -> bool {
         self.dropped_attaches()

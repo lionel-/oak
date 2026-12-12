@@ -4,7 +4,6 @@
 
 use std::rc::Rc;
 
-use aether_syntax::AnyRArgumentName;
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRParameterName;
 use aether_syntax::RBinaryExpression;
@@ -52,12 +51,12 @@ use super::is_super_assignment;
 use super::replacement_root;
 use super::CallHead;
 use super::SemanticIndexBuilder;
+use crate::effects::ArgumentEffect;
 use crate::effects::AssignBinding;
 use crate::effects::CalleeResolution;
 use crate::effects::Effects;
 use crate::effects::Lookups;
 use crate::effects::ResolvedArgumentEffect;
-use crate::effects::ResolvedArgumentEffects;
 use crate::effects::ScopeContext;
 use crate::effects::SelectedEnv;
 use crate::effects::SourceEffect;
@@ -639,20 +638,19 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             evaluated_expr,
             dynamic_source,
             dynamic_attach,
+            attach_candidates,
             unknown_write,
+            possible_write,
             selection,
-            misplaced,
             target_lookups,
-            supplied_env_arguments,
         } = self.resolve_effects(call);
         let quoted_writes = match evaluated_expr {
-            Some(EvaluatedExpr::InCaller(quoted)) => {
-                let evalq = vec![Some(ResolvedArgumentEffect::EvalQ {
-                    env: EvalEnv::Current,
-                    timing: EvalTiming::Eager,
-                })];
-                self.scan_call_arguments(&quoted, Some(evalq), EffectSelection::Settled, false, &[
-                ]);
+            Some(EvaluatedExpr::InCaller {
+                quoted,
+                expr,
+                argument,
+            }) => {
+                self.scan_evaluated_in_caller(call, &quoted, &expr, argument);
                 return;
             },
             Some(EvaluatedExpr::Possible(expr)) => Some(frame_writes(&expr)),
@@ -667,13 +665,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if self.in_eager_attach_flow() {
             self.scan.enclosing_selection = effect_selection;
         }
-        self.scan_call_arguments(
-            call,
-            arg_effects,
-            selection,
-            misplaced,
-            &supplied_env_arguments,
-        );
+        self.scan_call_arguments(call, arg_effects, selection);
         self.scan.enclosing_selection = enclosing;
 
         // Keep the assignment-site marker even when the call cannot publish
@@ -700,6 +692,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.scan.has_dynamic_attach |= dynamic_attach;
         if dynamic_attach && attach.is_none() {
             self.scan.attached_so_far.invalidate_order();
+            // Not attached, but each candidate may supply a later callee:
+            // `library(magrittr, character.only = flag)` may make a later
+            // `%<>%` rebind its target.
+            let call_range = call.syntax().text_trimmed_range();
+            for package in attach_candidates {
+                self.record_attach(&package, call_range, None);
+            }
         }
 
         // Relative to paths reaching this call; structural joins account for
@@ -762,13 +761,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
 
         // A failed handler may still have identifiable targets (for example,
-        // a literal assign target in an explicit environment). Treat these as
-        // possible writes, without guessing which other names changed.
+        // a literal assign target in an explicit environment, or a name
+        // static evaluation found). Treat these as possible writes, without
+        // guessing which other names changed.
         if unknown_write {
             // Arguments were already scanned with their evaluation rules.
             // In particular, a write inside base::quote() did not run.
             let mut writes = NameSet::default();
             insert_call_writes(&mut writes, call);
+            if let Some(name) = &possible_write {
+                writes.insert(name);
+            }
             self.invalidate_writes(&writes);
         }
         if unknown_write || unresolved_source {
@@ -783,16 +786,69 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
+    /// Scan an `Eval` call whose expression, `expr`, is returned as syntax by
+    /// `quoted`, the call's `argument`, and evaluated in the caller's frame,
+    /// as in `eval(quote(x <- 1), environment())`. `quoted` is recorded as a
+    /// block that runs in the current frame, so the walk indexes `expr`
+    /// there.
+    ///
+    /// R evaluates the call's other arguments, such as `envir`, before the
+    /// expression. The scan and the walk read the arguments in written
+    /// order, which gives the same result because the frame is identified
+    /// only when no other argument has an effect (see
+    /// `CallMatch::evaluates_in_caller()`).
+    fn scan_evaluated_in_caller(
+        &mut self,
+        call: &RCall,
+        quoted: &RCall,
+        expr: &AnyRExpression,
+        argument: TextRange,
+    ) {
+        let Ok(args) = call.arguments() else { return };
+        for value in args.items().iter().flatten().filter_map(|arg| arg.value()) {
+            if value.syntax().text_trimmed_range() == argument {
+                self.scan_quoted_block_in_caller(quoted, expr);
+            } else {
+                self.scan_ordinary_argument(&value);
+            }
+        }
+    }
+
+    fn scan_quoted_block_in_caller(&mut self, quoted: &RCall, expr: &AnyRExpression) {
+        let Ok(quoted_args) = quoted.arguments() else {
+            return;
+        };
+        let block = expr.syntax().text_trimmed_range();
+        let arguments = quoted_args
+            .items()
+            .iter()
+            .map(|item| {
+                let is_block = item
+                    .ok()
+                    .and_then(|arg| arg.value())
+                    .is_some_and(|value| value.syntax().text_trimmed_range() == block);
+                ArgumentEffect {
+                    effect: is_block.then_some(ResolvedArgumentEffect::EvalQ {
+                        env: EvalEnv::Current,
+                        timing: EvalTiming::Eager,
+                    }),
+                    elsewhere: false,
+                }
+            })
+            .collect();
+        self.scan_call_arguments(quoted, Some(arguments), EffectSelection::Settled);
+    }
+
     /// Scan eager arguments now. Defer `Current + Lazy` bodies (`on_load()`)
     /// until this scan unit's drain, when the owner's bindings are complete.
     /// Defer `Nested + Lazy` bodies (`reactive()`) to the walk, where each child
     /// has its own flow context for effect resolution.
     ///
     /// Ordinary arguments can read values but cannot establish them. An
-    /// eager body (`local()`, `evalq()`) may establish values only when
-    /// `is_sole_expr_argument()` identifies its frame, subject to the
-    /// enclosing evaluation order. Arguments evaluated in an environment the
-    /// call supplies (`supplied_env_arguments`) read no values.
+    /// eager body (`local()`, `evalq()`) may establish values when the call's
+    /// match identifies its frame, subject to the enclosing evaluation order.
+    /// Arguments evaluated elsewhere (see [`ArgumentEffect::elsewhere`]) read
+    /// no values.
     ///
     /// If the callee is uncertain, its argument annotations may not apply.
     /// Treat eager bodies as ordinary arguments. Quoted or deferred bodies
@@ -800,19 +856,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     fn scan_call_arguments(
         &mut self,
         call: &RCall,
-        arg_effects: Option<ResolvedArgumentEffects>,
+        arguments: Option<Vec<ArgumentEffect>>,
         selection: EffectSelection,
-        misplaced: bool,
-        supplied_env_arguments: &[TextRange],
     ) {
-        if let Some(effects) = &arg_effects {
-            self.record_conditional_shadow_ambiguity(call, effects);
+        if let Some(arguments) = &arguments {
+            self.record_conditional_shadow_ambiguity(call, arguments);
         }
         let Ok(args) = call.arguments() else { return };
         let items = args.items();
         let uncertain_callee = selection != EffectSelection::Settled;
         let disputed = selection == EffectSelection::Disputed;
-        if arg_effects.is_none() && !misplaced && !disputed && supplied_env_arguments.is_empty() {
+        if arguments.is_none() && !disputed {
             for arg in items.iter().flatten() {
                 if let Some(value) = arg.value() {
                     self.scan_ordinary_argument(&value);
@@ -820,13 +874,27 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             }
             return;
         }
-        let sole = is_sole_expr_argument(call);
-        let mut effects = arg_effects.unwrap_or_default().into_iter();
+        let mut arguments = arguments.unwrap_or_default().into_iter();
         let mut actuals = Vec::new();
         for item in items.iter() {
-            let effect = effects.next().flatten();
+            let ArgumentEffect { effect, elsewhere } = arguments.next().unwrap_or_default();
             let value = item.ok().and_then(|arg| arg.value());
-            let unplaced_body = !sole &&
+            // A lazy body in an environment Oak doesn't identify is analyzed
+            // in a nested scope, but R may run it later in the caller's frame,
+            // as `withr::defer(x <- 1, envir = e)` does when `e` is that frame.
+            let unplaced_lazy_body = elsewhere &&
+                matches!(
+                    effect,
+                    Some(ResolvedArgumentEffect::EvalQ {
+                        timing: EvalTiming::Lazy,
+                        ..
+                    })
+                );
+            // Lookups in an eager body that runs in an environment Oak doesn't
+            // identify start in that environment, which may bind any function
+            // to a name the body calls, so the body may write names Oak can't
+            // identify.
+            let unplaced_eager_body = elsewhere &&
                 matches!(
                     effect,
                     Some(ResolvedArgumentEffect::EvalQ {
@@ -834,12 +902,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         ..
                     })
                 );
-            let other_frame = unplaced_body ||
-                misplaced ||
-                value.as_ref().is_some_and(|value| {
-                    supplied_env_arguments.contains(&value.syntax().text_trimmed_range())
-                });
-            let placement = if other_frame {
+            let placement = if elsewhere {
                 ActualPlacement::Unidentified
             } else if disputed {
                 ActualPlacement::Disputed
@@ -849,12 +912,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             let actual = Actual { effect, placement };
             if let Some(value) = value {
                 LoopVisitor::<Scan>::in_actual(self, placement, &value, |this| {
-                    if other_frame {
+                    if elsewhere {
                         this.without_lookup_point(|this| {
                             this.scan_argument(&value, &actual, uncertain_callee)
                         });
-                        if unplaced_body {
+                        if unplaced_eager_body {
                             this.unknown_write();
+                        }
+                        if unplaced_lazy_body {
+                            this.veto_argument_writes(&value);
+                            this.record_unplaced_lazy_bindings(&value);
                         }
                     } else {
                         this.scan_argument(&value, &actual, uncertain_callee);
@@ -996,6 +1063,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     );
 
                     if let Some(scope) = self.scan.open_scopes.pop() {
+                        // A block whose environment Oak doesn't identify may
+                        // run in the caller's frame, so each name it binds is
+                        // a possible binding of the caller, with its site as
+                        // evidence for ambiguity diagnostics.
+                        if actual.placement == ActualPlacement::Unidentified {
+                            for (name, site) in scope.bindings.sites() {
+                                self.record_binding_site(name.clone(), site);
+                            }
+                        }
                         self.scan
                             .body_scans
                             .insert(range, BodyScan::Scanned(scope.bindings));
@@ -1064,19 +1140,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// The bindings of `on_load()` or `on.exit()` are not visible yet because
     /// their bodies are scanned after this call. That lazy-timed shadow is left
     /// to the lazy-shadow diagnostic.
-    fn record_conditional_shadow_ambiguity(
-        &mut self,
-        call: &RCall,
-        arg_effects: &ResolvedArgumentEffects,
-    ) {
+    fn record_conditional_shadow_ambiguity(&mut self, call: &RCall, arguments: &[ArgumentEffect]) {
         if self.scan.cursor.dead {
             return;
         }
-        let creates_scope = arg_effects.iter().flatten().any(|effect| {
+        let creates_scope = arguments.iter().any(|argument| {
             matches!(
-                effect,
-                ResolvedArgumentEffect::EvalQ { env, timing }
-                    if !matches!((*env, *timing), (EvalEnv::Current, EvalTiming::Eager))
+                argument.effect,
+                Some(ResolvedArgumentEffect::EvalQ { env, timing })
+                    if !matches!((env, timing), (EvalEnv::Current, EvalTiming::Eager))
             )
         });
         if !creates_scope {
@@ -1453,7 +1525,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         .and_then(EffectSite::witness)
     }
 
-    fn scan_scope_is_global(&self) -> bool {
+    pub(super) fn scan_scope_is_global(&self) -> bool {
         match self.scan_scope() {
             ScanScope::Open(_) => false,
             ScanScope::Arena(scope) => matches!(self.scopes[scope].kind, ScopeKind::File),
@@ -1617,6 +1689,22 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.scan.bound_so_far.veto_names(writes);
     }
 
+    /// Record the names `value` may bind, a lazy block whose environment Oak
+    /// doesn't identify, as possible bindings of the current frame. The walk
+    /// publishes the block's definitions to that frame when it reaches the
+    /// block (see `add_possible_caller_definition()`), after the closures
+    /// the frame defines before the block. Such a closure watches a name
+    /// only when the frame binds it anywhere (`scope_binds_anywhere()`), so
+    /// the scan records the names from the block's syntax.
+    fn record_unplaced_lazy_bindings(&mut self, value: &AnyRExpression) {
+        if self.scan.cursor.dead {
+            return;
+        }
+        for name in frame_writes(value).names() {
+            self.record_binding_site(name.to_string(), EffectSite::Unconfirmed);
+        }
+    }
+
     /// Pass the write of `name` up and veto it if required. The caller
     /// updates its boundness.
     fn note_write(&mut self, name: &str) {
@@ -1667,6 +1755,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             state.has_unordered_hooks() ||
             self.scan.super_targets.has_named_target(sym)
     }
+
+    /// Whether a scope on the lookup chain of the scanned code binds `name`
+    /// anywhere in the file. A function runs when it is called, which may
+    /// follow a binding that its enclosing scope makes after defining it, so
+    /// the flow state at the definition doesn't rule that binding out. The
+    /// scanned unit's own scope counts the bindings scanned so far, and its
+    /// flow state already covers those.
+    fn lookup_chain_binds(&self, name: &str) -> bool {
+        self.ancestor_scope_ids(self.current_scope)
+            .any(|scope| self.scope_binds_anywhere(scope, name))
+    }
 }
 
 /// Escaped names retain their source spelling in the scan. For example,
@@ -1675,34 +1774,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 /// it is an unknown write.
 fn names_unknown_binding(name: &str) -> bool {
     name.contains('\\')
-}
-
-/// Recognize a single expression argument, unnamed or named `expr`, whose
-/// frame is known for `local()`, `evalq()` and `eval()`. Extra arguments,
-/// partially matched names and forwarded `...` may select another
-/// environment, so a failed argument match must not imply the default frame.
-pub(super) fn is_sole_expr_argument(call: &RCall) -> bool {
-    is_sole_argument(call, "expr")
-}
-
-pub(super) fn is_sole_argument(call: &RCall, formal: &str) -> bool {
-    let Ok(args) = call.arguments() else {
-        return false;
-    };
-    let mut items = args.items().iter();
-    let (Some(Ok(arg)), None) = (items.next(), items.next()) else {
-        return false;
-    };
-    if matches!(
-        arg.value(),
-        None | Some(AnyRExpression::RDots(_)) | Some(AnyRExpression::RDotDotI(_))
-    ) {
-        return false;
-    }
-    let Some(clause) = arg.name_clause() else {
-        return true;
-    };
-    matches!(clause.name(), Ok(AnyRArgumentName::RIdentifier(ident)) if ident.name_text() == formal)
 }
 
 /// What the scan resolved a single call to, for the walk to reuse. A call can
@@ -1784,6 +1855,10 @@ impl<R: ImportsResolver> ScopeContext for ScanBindings<'_, R> {
 
     fn resolve_callee(&mut self, call: &RCall) -> CalleeResolution {
         self.builder.resolve_callee(call)
+    }
+
+    fn may_be_rebound(&self, name: &str) -> bool {
+        self.builder.callee_may_be_rebound(name) || self.builder.lookup_chain_binds(name)
     }
 
     fn static_value(&self, name: &str) -> Option<Result<&StaticValue, &Lookups>> {
@@ -2314,6 +2389,10 @@ impl BindingSites {
 
     pub(super) fn site(&self, name: &str) -> Option<EffectSite> {
         self.by_name.get(name).copied()
+    }
+
+    fn sites(&self) -> impl Iterator<Item = (&String, EffectSite)> {
+        self.by_name.iter().map(|(name, site)| (name, *site))
     }
 
     fn add(&mut self, name: String, site: EffectSite) {

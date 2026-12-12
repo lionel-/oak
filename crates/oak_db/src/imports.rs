@@ -1,5 +1,6 @@
 use std::borrow::Borrow;
 use std::ops::Range;
+use std::sync::Arc;
 
 use aether_path::FilePath;
 use camino::Utf8Component;
@@ -9,7 +10,7 @@ use oak_semantic::effects;
 use oak_semantic::effects::DirWalk;
 use oak_semantic::resolver::AttachLookup;
 use oak_semantic::semantic_index::PathCoverage;
-use oak_semantic::FunctionHandlers;
+use oak_semantic::Declaration;
 use oak_semantic::ImportsResolver;
 use oak_semantic::SourceResolution;
 use rustc_hash::FxHashMap;
@@ -143,15 +144,15 @@ pub(crate) fn source_dir_scripts(
 /// build.
 #[derive(Default)]
 struct EffectsCache {
-    entries: FxHashMap<Vec<String>, FxHashMap<String, Option<FunctionHandlers>>>,
+    entries: FxHashMap<Vec<String>, FxHashMap<String, Option<Arc<Declaration>>>>,
 }
 
 impl EffectsCache {
-    fn get(&self, name: &str, attached: &[String]) -> Option<Option<FunctionHandlers>> {
-        self.entries.get(attached)?.get(name).copied()
+    fn get(&self, name: &str, attached: &[String]) -> Option<Option<Arc<Declaration>>> {
+        self.entries.get(attached)?.get(name).cloned()
     }
 
-    fn insert(&mut self, name: &str, attached: &[String], effects: Option<FunctionHandlers>) {
+    fn insert(&mut self, name: &str, attached: &[String], effects: Option<Arc<Declaration>>) {
         self.entries
             .entry(attached.to_vec())
             .or_default()
@@ -189,12 +190,12 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
             .collect()
     }
 
-    fn resolve_effects(&mut self, name: &str, attached: &[String]) -> Option<FunctionHandlers> {
+    fn resolve_effects(&mut self, name: &str, attached: &[String]) -> Option<Arc<Declaration>> {
         if let Some(effects) = self.cache.get(name, attached) {
             return effects;
         }
         let effects = self.resolve_effects_uncached(name, attached);
-        self.cache.insert(name, attached, effects);
+        self.cache.insert(name, attached, effects.clone());
         effects
     }
 
@@ -272,7 +273,7 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
             if !attached_package_may_bind(db, package, name) {
                 continue;
             }
-            // Registry fallback, export patterns and lazy data are useful for
+            // Stub fallback, export patterns and lazy data are useful for
             // indexing or vetoing exactness but do not establish this supplier.
             let Ok(Some(ns)) = package.read_namespace(db) else {
                 return AttachLookup::Incomplete;
@@ -309,7 +310,7 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
             }
             return AttachLookup::Supplier {
                 site,
-                handlers: package_handlers(db, package, name).copied(),
+                declaration: package_declaration(db, package, name),
             };
         }
         AttachLookup::NotSupplier
@@ -366,7 +367,7 @@ impl<'db> SalsaImportsResolver<'db> {
         &self,
         name: &str,
         attached: &[String],
-    ) -> Option<FunctionHandlers> {
+    ) -> Option<Arc<Declaration>> {
         let layers = self.db.cross_file_layers(self.file, CollationView::Eager);
         let source_db = self.db.as_source_db();
 
@@ -384,16 +385,15 @@ impl<'db> SalsaImportsResolver<'db> {
             name,
             sourcing_binds,
         )
-        .handlers
-        .copied()
+        .declaration
     }
 
-    /// Check base's source bindings for locks even when they have no registry
-    /// handlers. `layer_binding()` recognizes only registry names in base,
+    /// Check base's source bindings for locks even when they have no
+    /// declaration. `layer_binding()` recognizes only stubbed names in base,
     /// which has no `NAMESPACE`, unless base's export names are known. This
     /// fallback runs only when no layer binds `name`. In package code base
     /// precedes attached packages, so with base's export names unknown, a
-    /// non-registry base binding does not stop the lookup, and an attached
+    /// base binding without a stub does not stop the lookup, and an attached
     /// package's export of the same name is found instead.
     ///
     /// Skip this check for base's own files. `base_binds()` reads their exports,
@@ -509,15 +509,15 @@ pub(crate) fn resolve_effect<'layers>(
 /// The effect a bare call resolves to, with the layer that decided it, so
 /// that a description of the resolution names what decided it.
 pub(crate) struct ResolvedEffect<L> {
-    pub handlers: Option<&'static FunctionHandlers>,
+    pub declaration: Option<Arc<Declaration>>,
     /// The first layer that binds the name. `None` when no layer does and
     /// lookup falls through to base's builtins.
     pub layer: Option<L>,
 }
 
-/// Base is always on R's search path. Fall back to its registry when its
+/// Base is always on R's search path. Fall back to its stub when its
 /// install hasn't been scanned. Once present, its layer decides which
-/// handlers are visible using the same export facts as other packages.
+/// declarations are visible using the same export facts as other packages.
 ///
 /// `sourcing_binds` checks bindings at a sourcing layer's calls. The callback
 /// keeps per-call semantic-index reads outside [`ResolverDb`], which restricts
@@ -535,9 +535,9 @@ fn effect_in_layers<L: Borrow<ImportLayer>>(
             ImportLayer::SourcingFile(view) => sourcing_binds(view).then_some(LayerBinding::File),
             _ => layer_binding(db, layer, name),
         };
-        let handlers = match binding {
+        let declaration = match binding {
             Some(LayerBinding::File) => None,
-            Some(LayerBinding::Package { handlers, .. }) => handlers,
+            Some(LayerBinding::Package { declaration, .. }) => declaration,
             None => {
                 if let ImportLayer::Package(package) = layer {
                     if package.name(db.as_source_db()) == "base" {
@@ -548,12 +548,12 @@ fn effect_in_layers<L: Borrow<ImportLayer>>(
             },
         };
         return ResolvedEffect {
-            handlers,
+            declaration,
             layer: Some(item),
         };
     }
     ResolvedEffect {
-        handlers: fallback,
+        declaration: fallback,
         layer: None,
     }
 }
@@ -561,10 +561,10 @@ fn effect_in_layers<L: Borrow<ImportLayer>>(
 enum LayerBinding<'db> {
     File,
     /// For `importFrom`, `package` identifies the source package rather than
-    /// the importer. `handlers` preserves registry identity for comparison.
+    /// the importer.
     Package {
         package: &'db str,
-        handlers: Option<&'static FunctionHandlers>,
+        declaration: Option<Arc<Declaration>>,
     },
 }
 
@@ -592,19 +592,19 @@ fn layer_binding<'db>(
             }
             Some(LayerBinding::Package {
                 package: package.name(source_db),
-                handlers: package_handlers(source_db, *package, name),
+                declaration: package_declaration(source_db, *package, name),
             })
         },
         // `importFrom` shadows deeper search-path bindings even when the source
-        // package is unavailable or has no registered handlers for `name`.
+        // package is unavailable or has no declaration for `name`.
         ImportLayer::From(importer) => {
             let source = importer.imported_from(source_db).get(name)?;
-            let handlers = importer
+            let declaration = importer
                 .dependency(source_db, source)
-                .and_then(|package| package_handlers(source_db, package, name));
+                .and_then(|package| package_declaration(source_db, package, name));
             Some(LayerBinding::Package {
                 package: source,
-                handlers,
+                declaration,
             })
         },
     }
@@ -631,24 +631,24 @@ fn package_layer_binds<'db>(db: &'db dyn SourceDb, package: Package, name: Name<
     }
     // A pattern alone cannot establish a binding here. Consulting the
     // package's file bindings would re-enter semantic indexing.
-    package_handlers(db, package, name).is_some() ||
+    package_declaration(db, package, name).is_some() ||
         matches!(status, ExportStatus::Explicit | ExportStatus::Listed)
 }
 
 /// Follow re-exports one `importFrom` hop because a re-exported function's
-/// handlers are registered under its source package, not the re-exporter.
+/// declaration is stubbed under its source package, not the re-exporter.
 ///
-/// A registry entry implies a binding, so a `Some` here binds `name` even
+/// A stub declaration implies a binding, so a `Some` here binds `name` even
 /// when export data is missing.
-fn package_handlers(
+fn package_declaration(
     db: &dyn SourceDb,
     package: Package,
     name: &str,
-) -> Option<&'static FunctionHandlers> {
-    if let Some(handlers) = effects::lookup(package.name(db), name) {
-        return Some(handlers);
+) -> Option<Arc<Declaration>> {
+    if let Some(declaration) = effects::lookup(package.name(db), name) {
+        return Some(declaration);
     }
-    // Only an explicit re-export forwards handlers from an imported name.
+    // Only an explicit re-export forwards a declaration from an imported name.
     if !package.namespace(db).exports.contains_str(name) {
         return None;
     }
