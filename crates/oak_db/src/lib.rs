@@ -95,6 +95,7 @@ pub use file_resolve::SupplierEvidence;
 pub use file_resolve::SupplierPath;
 pub use file_resolve::SupplierPaths;
 pub use file_resolve::SupplierReport;
+pub use file_resolve::SupplyingPackage;
 pub use file_revision::FileRevision;
 pub use file_sections::CommentSection;
 pub use file_source_site::SourceSite;
@@ -134,6 +135,7 @@ pub use lookup_counts::LookupCounts;
 #[cfg(feature = "testing")]
 pub use lookup_counts::Work as LookupWork;
 pub use lookup_walk::PackageSource;
+pub use lookup_walk::Segment;
 pub use lookup_walk::StepSource;
 pub use name::Name;
 pub use oak_package_metadata::description::MacroDependencyFields;

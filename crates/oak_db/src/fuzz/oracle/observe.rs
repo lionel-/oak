@@ -71,6 +71,7 @@ pub(crate) struct ObservedSupplier {
 /// which tells two installs of the same name apart.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ObservedEvidence {
+    UnidentifiedEnvironment,
     Definitions {
         definitions: Vec<Resolved>,
         route: Vec<String>,
@@ -257,6 +258,7 @@ fn observe_evidence<'db>(db: &'db dyn Db, evidence: &SupplierEvidence<'db>) -> O
             .collect()
     };
     match evidence {
+        SupplierEvidence::UnidentifiedEnvironment => ObservedEvidence::UnidentifiedEnvironment,
         SupplierEvidence::Definitions {
             definitions,
             route: packages,

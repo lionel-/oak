@@ -220,11 +220,15 @@ fn bare_resolution<'db>(db: &'db dyn Db, report: SupplierReport<'db>) -> NameRes
 fn path_candidates<'a, 'db>(
     suppliers: impl Iterator<Item = &'a Supplier<'db>>,
 ) -> Vec<&'a SupplierEvidence<'db>> {
+    // An unidentified environment may shadow any candidate but has no
+    // documentation or formals of its own to offer instead.
     let suppliers: Vec<&Supplier> = suppliers
         .filter(|supplier| {
             !matches!(
                 supplier.evidence,
-                SupplierEvidence::LazyData { .. } | SupplierEvidence::ConditionalExport { .. }
+                SupplierEvidence::UnidentifiedEnvironment |
+                    SupplierEvidence::LazyData { .. } |
+                    SupplierEvidence::ConditionalExport { .. }
             )
         })
         .collect();
@@ -289,6 +293,7 @@ fn documenting_packages(
             SupplierEvidence::LazyData { package } | SupplierEvidence::Unindexed { package } => {
                 suppliers.push(*package);
             },
+            SupplierEvidence::UnidentifiedEnvironment |
             SupplierEvidence::PatternExport { .. } |
             SupplierEvidence::UnknownPackage { .. } |
             SupplierEvidence::ConditionalExport { .. } => {

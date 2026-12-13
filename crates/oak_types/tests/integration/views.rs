@@ -4,6 +4,7 @@
 use biome_rowan::TextSize;
 use oak_db::File;
 use oak_db::OakDatabase;
+use oak_db::Segment;
 use oak_db::StepSource;
 use oak_db::UseLookup;
 use oak_db::ValueStep;
@@ -67,8 +68,8 @@ impl<'db> ValueVisit<'db> for Views<'_> {
         self.lines.push(line);
     }
 
-    fn gap(&mut self) {
-        self.lines.push(String::from("attach gap"));
+    fn gap(&mut self, segment: Segment) {
+        self.lines.push(String::from(segment.gap_label()));
     }
 }
 
@@ -181,5 +182,20 @@ fn test_package_step_is_opaque() {
     assert_eq!(
         views_at(&db, files[0], "filter"),
         lines(&["own", "bindings: unbound", "package: definite"])
+    );
+}
+
+#[test]
+fn environment_gap_is_part_of_the_lexical_prefix() {
+    let mut db = OakDatabase::new();
+    let files = workspace_scripts(&mut db, &[("main.R", "x <- 1; with(df, x)")]);
+    assert_eq!(
+        views_at(&db, files[0], "x)"),
+        lines(&[
+            "bindings: unbound",
+            "environment gap",
+            "own",
+            "bindings: definite"
+        ])
     );
 }

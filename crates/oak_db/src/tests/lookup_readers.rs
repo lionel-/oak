@@ -111,6 +111,7 @@ fn describe(db: &TestDb, suppliers: &[Supplier]) -> Vec<String> {
         .iter()
         .map(|supplier| {
             let line = match &supplier.evidence {
+                SupplierEvidence::UnidentifiedEnvironment => String::from("environment gap"),
                 SupplierEvidence::Definitions {
                     definitions,
                     route: path,

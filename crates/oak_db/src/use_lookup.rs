@@ -1,4 +1,5 @@
 use std::cell::OnceCell;
+use std::iter;
 
 use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::use_def_map::Bindings;
@@ -39,6 +40,14 @@ pub struct UseLookup<'db> {
     use_id: UseId,
     name: Name<'db>,
     top_level: OnceCell<Option<&'db Bindings>>,
+}
+
+/// A lexical environment can supply a name even without a snapshot of a
+/// write, when Oak cannot identify the environment.
+pub(crate) struct LexicalScope<'db> {
+    pub(crate) scope: ScopeId,
+    pub(crate) bindings: Option<&'db Bindings>,
+    pub(crate) unidentified: bool,
 }
 
 /// A source of the [`UseLookup::environment()`] chain.
@@ -84,17 +93,36 @@ impl<'db> UseLookup<'db> {
         self.name
     }
 
-    /// The use's own non-file scope, then enclosing non-file scopes that bind the
-    /// name, innermost first, each with the bindings that reach the use. The
-    /// chain ends after a scope that definitely binds the name, since that
-    /// scope shadows every outer one.
-    ///
-    /// The file scope is excluded because its bindings join the loader
-    /// environment at the file's load position ([`Self::environment()`]).
-    pub(crate) fn lexical(&self) -> impl Iterator<Item = (ScopeId, &'db Bindings)> + 'db {
-        self.index
-            .reaching_bindings(self.scope, self.use_id)
-            .take_while(|(scope, _)| !is_file_scope(*scope))
+    /// Non-file scopes, innermost first. The snapshot chain skips ancestors
+    /// without writes, so match it to the scope chain to retain unidentified
+    /// environments even when they have no writes. Stop after the first
+    /// definite binding, just as the snapshot chain does.
+    pub(crate) fn lexical(&self) -> impl Iterator<Item = LexicalScope<'db>> + 'db {
+        let index = self.index;
+        let mut snapshots = index.reaching_bindings(self.scope, self.use_id).peekable();
+        let mut ancestors = index.ancestor_scope_ids(self.scope);
+        let mut bound = false;
+        iter::from_fn(move || {
+            while !bound {
+                let scope = ancestors.next()?;
+                if is_file_scope(scope) {
+                    return None;
+                }
+                let bindings = snapshots
+                    .next_if(|(owner, _)| *owner == scope)
+                    .map(|(_, bindings)| bindings);
+                let unidentified = index.scope(scope).kind().unidentified_environment();
+                if bindings.is_some() || unidentified {
+                    bound = bindings.is_some_and(|bindings| !bindings.may_be_unbound());
+                    return Some(LexicalScope {
+                        scope,
+                        bindings,
+                        unidentified,
+                    });
+                }
+            }
+            None
+        })
     }
 
     /// The file-scope bindings that reach the use, or `None` when a non-file

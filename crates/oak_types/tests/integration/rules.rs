@@ -359,22 +359,12 @@ fn test_c_options_are_not_elements() {
 
 #[test]
 fn test_quoted_arguments_are_not_inferred() {
-    // Nothing inside is recorded, so the quoting call supplies the type.
-    assert_eq!(
-        type_in("q <- quote(base::c(1, 2))\n", "base::c"),
-        shown("Unknown")
-    );
-    assert_eq!(type_in("q <- quote(x <- 1)\n", "x"), shown("Unknown"));
-    assert_eq!(type_in("q <- quote(\"a\")\n", "\"a\""), shown("Unknown"));
-    // `bquote()` evaluates its `.()` holes.
-    assert_eq!(
-        type_in("q <- bquote(f(.(\"a\"), \"b\"))\n", "\"a\""),
-        shown("\"a\"")
-    );
-    assert_eq!(
-        type_in("q <- bquote(f(.(\"a\"), \"b\"))\n", "\"b\""),
-        shown("Unknown")
-    );
+    assert_eq!(type_in("q <- quote(base::c(1, 2))\n", "base::c"), None);
+    assert_eq!(type_in("q <- quote(x <- 1)\n", "x"), None);
+    assert_eq!(type_in("q <- quote(\"a\")\n", "\"a\""), None);
+    let contents = "q <- bquote(f(.(\"a\"), \"b\"))\n";
+    assert_eq!(type_in(contents, "\"a\""), shown("\"a\""));
+    assert_eq!(type_in(contents, "\"b\""), None);
     // A quoted call is not evaluated, so it doesn't stop.
     assert_eq!(
         type_in("x <- if (k) \"a\" else quote(stop())\nx\n", "x\n"),
@@ -390,7 +380,7 @@ fn test_arguments_of_a_rejected_call_are_not_inferred() {
         "base::source(\"a.R\", nonexistent = TRUE)\n",
         "base::local(\"a.R\", e, nonexistent = TRUE)\n",
     ] {
-        assert_eq!(type_in(contents, "\"a.R\""), shown("Unknown"));
+        assert_eq!(type_in(contents, "\"a.R\""), None);
     }
     // `c()` evaluates its arguments before it checks its options.
     assert_eq!(
@@ -416,4 +406,66 @@ fn test_attached_stop_is_not_known_to_exit() {
         ),
         shown("\"ok\" | Unknown")
     );
+}
+
+#[test]
+fn test_nested_captures_limit_hover() {
+    let contents = "bquote(f(.(quote(42)), .(7), 8))";
+    assert_eq!(type_in(contents, "quote(42)"), shown("Unknown"));
+    assert_eq!(type_in(contents, "42"), None);
+    assert_eq!(type_in(contents, "7"), shown("7"));
+    assert_eq!(type_in(contents, "8"), None);
+    assert_eq!(type_in(contents, "f("), None);
+}
+
+#[test]
+fn test_substituted_argument_is_its_own_hole() {
+    assert_eq!(
+        type_in("function() { x <- 2; substitute(x) }", "x)"),
+        shown("2")
+    );
+    assert_eq!(
+        type_in("function() { x <- 2; substitute(a$x) }", "x)"),
+        shown("2")
+    );
+    assert_eq!(
+        type_in("function() { x <- 2; substitute(x(1)) }", "x(1"),
+        shown("2")
+    );
+    assert_eq!(type_in("function(x) substitute(x)", "x)"), shown("Unknown"));
+    assert_eq!(type_in("substitute(x)", "x)"), None);
+}
+
+#[test]
+fn evaluated_quotes_expose_only_the_code_the_walk_visits() {
+    let nested = r#"eval(quote(bquote(f(.(c(TRUE, "a")), c(1L, "c")))))"#;
+    assert_eq!(type_in(nested, "TRUE"), shown("TRUE"));
+    assert_eq!(type_in(nested, "1L"), None);
+    assert_eq!(
+        type_in(r#"eval(quote(c(TRUE, "a")))"#, "TRUE"),
+        shown("TRUE")
+    );
+}
+
+#[test]
+fn captures_follow_the_scan_even_in_pipes() {
+    for (source, needle) in [
+        (
+            r#"s <- FALSE; bquote(f(..(c(TRUE, "a"))), splice = s)"#,
+            "TRUE",
+        ),
+        (
+            r#"if (flag) quote <- identity; quote(c(TRUE, "a"))"#,
+            "TRUE",
+        ),
+        ("x %>% quote(1)", "1"),
+        ("x |> base::source(nonexistent = TRUE)", "TRUE"),
+        ("function(x) substitute(x, env = new.env())", "x,"),
+    ] {
+        assert_eq!(type_in(source, needle), None);
+    }
+    for splice in ["TRUE", "flag"] {
+        let source = format!("bquote(f(..(42)), splice = {splice})");
+        assert_eq!(type_in(&source, "42"), shown("42"));
+    }
 }

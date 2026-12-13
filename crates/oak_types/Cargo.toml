@@ -20,11 +20,13 @@ workspace = true
 aether_syntax.workspace = true
 biome_rowan.workspace = true
 indexmap.workspace = true
+log.workspace = true
 oak_core.workspace = true
 oak_db.workspace = true
 oak_semantic.workspace = true
 rustc-hash.workspace = true
 salsa.workspace = true
+stdext.workspace = true
 
 [dev-dependencies]
 aether_path.workspace = true
@@ -34,7 +36,6 @@ oak_package_metadata.workspace = true
 oak_scan.workspace = true
 oak_tidy.workspace = true
 oak_types = { workspace = true, features = ["testing"] }
-stdext.workspace = true
 syn = { workspace = true, features = ["visit"] }
 tempfile.workspace = true
 url.workspace = true

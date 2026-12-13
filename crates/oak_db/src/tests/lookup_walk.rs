@@ -101,7 +101,8 @@ fn lazy_read_walk(db: &TestDb, file: File) -> LookupWalk<'_> {
 /// Each path the walk visits as `<sourcing file or own>: <steps>`, each step
 /// its candidates written `<file>:<line>`, with a trailing `?` when the step
 /// covers the name only possibly. The lexical scopes in front of the paths
-/// must leave the name possibly unbound, and are not shown.
+/// must leave the name possibly unbound. Show them when they have candidates
+/// or a gap.
 fn walk_paths<'db>(db: &'db TestDb, walk: LookupWalk<'db>) -> Vec<String> {
     let mut paths = Paths {
         db,
@@ -131,15 +132,20 @@ impl<'db> Visit<'db> for Paths<'db> {
 
     fn step(&mut self, step: Step<'db>) {
         let coverage = step.coverage;
-        if step.segment == Segment::Lexical {
-            assert_eq!(coverage, Coverage::Possible);
-            return;
-        }
+        let segment = step.segment;
         let candidates: Vec<String> = step
             .into_candidates(self.db)
             .into_iter()
             .map(|definition| location(self.db, definition))
             .collect();
+        if segment == Segment::Lexical {
+            assert_eq!(coverage, Coverage::Possible);
+            if candidates.is_empty() {
+                return;
+            }
+            self.lexical().push(format!("{}?", candidates.join(" ")));
+            return;
+        }
         let suffix = match coverage {
             Coverage::Definite => "",
             Coverage::Possible => "?",
@@ -150,11 +156,24 @@ impl<'db> Visit<'db> for Paths<'db> {
         steps.push(format!("{}{suffix}", candidates.join(" ")));
     }
 
-    fn gap(&mut self) {
+    fn gap(&mut self, segment: Segment) {
+        if segment == Segment::Lexical {
+            self.lexical().push(String::from("environment gap"));
+            return;
+        }
         let Some((_, steps)) = self.paths.last_mut() else {
             panic!("A gap before any path");
         };
         steps.push(String::from("gap?"));
+    }
+}
+
+impl Paths<'_> {
+    fn lexical(&mut self) -> &mut Vec<String> {
+        if self.paths.is_empty() {
+            self.paths.push((String::from("lexical"), Vec::new()));
+        }
+        &mut self.paths[0].1
     }
 }
 
@@ -167,4 +186,17 @@ fn location(db: &dyn Db, definition: Definition) -> String {
 
 fn file_name(db: &dyn Db, file: File) -> String {
     file.path(db).file_name().unwrap().to_string()
+}
+
+#[test]
+fn environment_gap_precedes_the_enclosing_binding() {
+    let mut db = TestDb::new();
+    let files = workspace_scripts(&mut db, &[(
+        "main.R",
+        "x <- 1\nwith(df, {\n if (flag) x <- 2\n x\n})",
+    )]);
+    assert_eq!(walk_paths(&db, lazy_read_walk(&db, files[0])), [
+        "lexical: main.R:3?, environment gap",
+        "own: main.R:1"
+    ]);
 }

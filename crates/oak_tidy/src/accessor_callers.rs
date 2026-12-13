@@ -95,6 +95,10 @@ const BROAD_ACCESSORS: CallerReport = CallerReport {
 const INDEX_ACCESSORS: CallerReport = CallerReport {
     title: "semantic index callers",
     accessors: &[
+        Accessor::named("analysis_range_at"),
+        Accessor::named("analysis_scope_at"),
+        Accessor::named("captured_holes"),
+        Accessor::named("captured_regions"),
         Accessor::named("child_scopes"),
         Accessor::with_method_args("definitions", 1),
         Accessor::named("resolve_definition"),

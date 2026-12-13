@@ -15,6 +15,7 @@ use oak_ide::callee_help;
 use oak_ide::documentation_target;
 use oak_ide::goto_definition;
 use oak_ide::namespace_documentation_target;
+use oak_ide::static_hover;
 use oak_ide::static_signature_help;
 use oak_ide::visible_name_documentation;
 use oak_ide::BindingOwner;
@@ -2028,4 +2029,67 @@ fn test_conditional_export_in_front_of_unindexed_base_withholds_help() {
 
     assert_eq!(target(&db, file, "filter"), None);
     assert_eq!(callee_formals(&db, file, "filter"), None);
+}
+
+#[test]
+fn unidentified_environment_keeps_base_help_and_navigation() {
+    for indexed in [false, true] {
+        let mut db = OakDatabase::new();
+        if indexed {
+            install_library_package(&mut db, "base", &["sum", "with", "evalq"], "base.R", "sum <- function(..., na.rm = FALSE) NULL\nwith <- function(data, expr) NULL\nevalq <- function(expr, envir) NULL\n");
+        } else {
+            install_base_without_sources(&mut db);
+        }
+        let base = package(&db, "base");
+        for source in ["with(df, sum(x))", "evalq(sum(x), e)"] {
+            let file = upsert(&mut db, "test.R", source);
+            let start = offset_of(&db, file, "sum");
+            let documentation = lookup(&db, file, "sum");
+            assert_eq!(
+                target(&db, file, "sum"),
+                Some(vec![DocumentingPackage::Installed(base)])
+            );
+            assert_eq!(documentation.package_target().is_some(), indexed);
+            let Some(hover) = static_hover(&db, file, start) else {
+                panic!("missing hover")
+            };
+            let Some(signature) = static_signature_help(&db, file, offset_of(&db, file, "x)"))
+            else {
+                panic!("missing signature")
+            };
+            assert_eq!(hover.documentation, documentation);
+            assert_eq!(signature.documentation, documentation);
+            assert_eq!(signature.parameters, hover.parameters);
+            assert_eq!(
+                signature.parameters.map(|parameters| parameters
+                    .into_iter()
+                    .map(|parameter| parameter.name)
+                    .collect::<Vec<_>>()),
+                indexed.then(|| vec![String::from("..."), String::from("na.rm")])
+            );
+            assert_eq!(definition_count(&db, file, "sum"), usize::from(indexed));
+        }
+    }
+}
+
+#[test]
+fn unidentified_environment_keeps_attached_package_help() {
+    let mut db = OakDatabase::new();
+    install_library_package(
+        &mut db,
+        "dplyr",
+        &["mutate"],
+        "mutate.R",
+        "mutate <- function(data, ...) NULL\n",
+    );
+    let file = upsert(&mut db, "test.R", "library(dplyr); with(df, mutate(x))");
+    assert_eq!(
+        target(&db, file, "mutate"),
+        Some(vec![DocumentingPackage::Installed(package(&db, "dplyr"))])
+    );
+    assert_eq!(
+        callee_formals(&db, file, "mutate"),
+        Some(vec![String::from("data"), String::from("...")])
+    );
+    assert_eq!(definition_count(&db, file, "mutate"), 1);
 }

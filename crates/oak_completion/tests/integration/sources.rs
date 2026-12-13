@@ -357,3 +357,13 @@ fn test_roxygen_without_roxygen2() {
     let answer = complete("#' @<|>");
     assert_eq!(labels(&answer), Vec::<&str>::new());
 }
+
+#[test]
+fn unidentified_environment_keeps_package_completions() {
+    let mut fixture = pkg_fixture(PKG_SOURCES);
+    for code in ["with(df, library(pk<|>))", "evalq(library(pk<|>), e)"] {
+        let answer = fixture.complete("test.R", code);
+        assert_eq!(labels(&answer), vec!["pkg"]);
+        assert_eq!(item(&answer, "pkg").kind, Some(CompletionItemKind::MODULE));
+    }
+}

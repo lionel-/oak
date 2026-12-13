@@ -2,6 +2,8 @@
 //! symbols, definitions, uses, use-def maps), reusing the scan's decisions.
 //! See the module docs on [`super`] for the scan/walk split.
 
+use std::mem;
+
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRParameterName;
 use aether_syntax::RArgumentList;
@@ -41,18 +43,21 @@ use super::for_variable_name;
 use super::is_super_assignment;
 use super::replacement_root;
 use super::scan::Actual;
+use super::scan::ArgumentEffects;
 use super::scan::BodyScan;
 use super::scan::EffectSite;
 use super::scan::SourcedFile;
 use super::CallHead;
 use super::SemanticIndexBuilder;
 use crate::effects::AssignBinding;
+use crate::effects::QuoteHole;
 use crate::effects::ResolvedArgumentEffect;
 use crate::effects::TargetAccess;
 use crate::resolver::ImportsResolver;
 use crate::semantic_index::AttachRegion;
 use crate::semantic_index::CalleeDependency;
 use crate::semantic_index::CalleeUsage;
+use crate::semantic_index::CapturedRegion;
 use crate::semantic_index::Definition;
 use crate::semantic_index::DefinitionKind;
 use crate::semantic_index::EnclosingSnapshotId;
@@ -161,10 +166,23 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     self.walk_expression(&func);
                 }
 
-                if let Some((effects, uncertain)) = self.argument_effects(call) {
-                    self.walk_nse_call(call, effects, uncertain)
-                } else if let Ok(args) = call.arguments() {
-                    self.walk_arguments(&args.items());
+                match self.take_argument_effects(call) {
+                    ArgumentEffects::Ordinary => {
+                        if let Ok(args) = call.arguments() {
+                            self.walk_arguments(&args.items());
+                        }
+                    },
+                    ArgumentEffects::Scanned {
+                        actuals,
+                        uncertain_callee,
+                    } => self.walk_nse_call(call, actuals, uncertain_callee),
+                    ArgumentEffects::Walked => {
+                        stdext::debug_panic!(
+                            "Repeated walk of call at {:?}",
+                            call.syntax().text_trimmed_range()
+                        );
+                        return;
+                    },
                 }
 
                 self.walk_semantic_call(call);
@@ -221,16 +239,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             // `RParenthesizedExpression`, literals, and any future expression
             // types without needing explicit arms.
             //
-            // NOTE: This also means that identifiers and assignments inside
-            // quoting constructs (`~`, `quote()`, `bquote()`) are recorded as
-            // uses and bindings. Refining this requires special-casing these
-            // forms, which we defer as future work.
-            //
-            // Once quoting is handled, `declare()` and `~declare()` will need
-            // explicit treatment: its arguments are quoted (not evaluated) but
-            // should still be inspected for directives like `source()`.
-            // Currently this works by accident because the generic traversal is
-            // transparent to both `declare()` and `~`.
+            // NOTE: The walk records identifiers and assignments inside
+            // formulas as uses and bindings. Walking through `~` and
+            // `declare()` also lets it see directives such as `source()` in
+            // `~declare(...)`. Quoting formulas would need to preserve that.
             _ => {
                 self.walk_descendants(expr.syntax());
             },
@@ -420,9 +432,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     fn walk_replacement(&mut self, op: &RBinaryExpression, target: &AnyRExpression) {
         let scope = self.current_scope;
         let first_target_use = self.walk.uses[scope].len();
+        // Walking the target consumes its argument effects.
+        let root = replacement_root(target, &self.scan.call_resolutions);
         self.walk_expression(target);
 
-        let Some(root) = replacement_root(target, &self.scan.call_resolutions) else {
+        let Some(root) = root else {
             return;
         };
         let range = root.syntax().text_trimmed_range();
@@ -733,6 +747,19 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     },
                     // Quoted argument: only the unquote holes are live.
                     ResolvedArgumentEffect::Quote { holes } => {
+                        let scope = this.current_scope;
+                        this.walk
+                            .captures
+                            .entry(scope)
+                            .or_default()
+                            .push(CapturedRegion::new(
+                                &value,
+                                holes.iter().map(|hole| {
+                                    let (QuoteHole::Eager(expression) |
+                                    QuoteHole::Possible(expression)) = hole;
+                                    expression
+                                }),
+                            ));
                         for hole in holes {
                             LoopVisitor::<Walk>::visit_hole(this, hole);
                         }
@@ -763,11 +790,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             // `add_possible_caller_exit_definitions()`).
             (EvalEnv::Nested, EvalTiming::Eager) => {
                 let range = value.syntax().text_trimmed_range();
-                let kind = ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Eager);
+                let kind = placement.nested_scope(timing);
                 let scope = self.push_scope(kind, range);
-                if placement == ActualPlacement::Unidentified {
-                    self.walk.possibly_caller_scopes.insert(scope);
-                }
 
                 // Install the scanned names the descent recorded for this body,
                 // before collecting so lazy children inside can see them via
@@ -791,7 +815,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 }
 
                 self.walk_expression(value);
-                if placement == ActualPlacement::Unidentified {
+                if kind.unidentified_environment() {
                     self.add_possible_caller_exit_definitions(scope);
                 }
                 self.pop_scope(scope);
@@ -813,11 +837,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             // `local()`, the definitions of a block whose environment Oak
             // doesn't identify are possible definitions of the caller.
             (EvalEnv::Nested, EvalTiming::Lazy) => {
-                let kind = ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Lazy);
+                let kind = placement.nested_scope(timing);
                 let scope = self.push_scope(kind, value.syntax().text_trimmed_range());
-                if placement == ActualPlacement::Unidentified {
-                    self.walk.possibly_caller_scopes.insert(scope);
-                }
 
                 // Keep track of attach state. We discard any attaches made in
                 // the lazy context upon leaving it.
@@ -837,11 +858,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
-    fn argument_effects(&self, call: &RCall) -> Option<(Vec<Actual>, bool)> {
-        self.scan
+    fn take_argument_effects(&mut self, call: &RCall) -> ArgumentEffects {
+        let Some(resolution) = self
+            .scan
             .call_resolutions
-            .get(&call.syntax().text_trimmed_range())
-            .and_then(|resolution| resolution.arguments.clone())
+            .get_mut(&call.syntax().text_trimmed_range())
+        else {
+            return ArgumentEffects::Ordinary;
+        };
+        mem::replace(&mut resolution.arguments, ArgumentEffects::Walked)
     }
 }
 
@@ -894,11 +919,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             // recorded when it ends (see
             // `add_possible_caller_exit_definitions()`).
             let scope = &self.scopes[self.current_scope];
-            if scope.kind.is_lazy() &&
-                self.walk
-                    .possibly_caller_scopes
-                    .contains(&self.current_scope)
-            {
+            if scope.kind.is_lazy() && scope.kind.unidentified_environment() {
                 let kind = self.walk.definitions[self.current_scope][def_id]
                     .kind
                     .clone();
@@ -981,7 +1002,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.walk.use_def_maps[owner].ensure_symbol(symbol_id);
         let lazy = lazy ||
             owner != parent ||
-            matches!(self.scopes[scope].kind, ScopeKind::Nse(_, EvalTiming::Lazy));
+            (self.scopes[scope].kind.is_nse() && self.scopes[scope].kind.is_lazy());
         if lazy {
             self.walk.use_def_maps[owner].record_lazy_definition(symbol_id, def_id);
         } else {
@@ -989,7 +1010,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
 
         let reaches_end = !lazy && !self.scopes[owner].kind.is_lazy();
-        if self.walk.possibly_caller_scopes.contains(&owner) && !reaches_end {
+        if self.scopes[owner].kind.unidentified_environment() && !reaches_end {
             self.add_possible_caller_definition(owner, name, kind, range, lazy);
         }
     }

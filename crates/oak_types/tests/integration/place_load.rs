@@ -311,11 +311,10 @@ fn test_definition_without_a_value_keeps_the_previous_value() {
 }
 
 #[test]
-#[ignore = "data masking can supply `x` from `df` instead of the file scope"]
 fn test_data_masked_name_is_not_the_file_scope_value() {
     assert_eq!(
         type_in("x <- \"a\"\ny <- with(df, x)\n", "x)"),
-        shown("Unknown")
+        shown("Unknown | \"a\"")
     );
 }
 
@@ -450,5 +449,45 @@ fn test_supplied_evaluation_environment() {
             "x\n"
         ),
         shown("1")
+    );
+}
+
+#[test]
+fn test_unidentified_environment_only_affects_lookups_that_fall_through() {
+    let contents = "x <- 1; evalq({ x; x <- 3; local({ x }) }, e)";
+    assert_eq!(type_in(contents, "x;"), shown("Unknown | 1"));
+    assert_eq!(type_in(contents, "x }"), shown("3"));
+    assert_eq!(type_in("evalq(stop(), e)", "()"), shown("Unknown"));
+}
+
+#[test]
+fn test_unidentified_ancestor_without_a_binding() {
+    let contents = "x <- 1; with(df, { f <- function() x })";
+    assert_eq!(type_in(contents, "x }"), shown("Unknown | 1"));
+}
+
+#[test]
+fn unidentified_environment_retains_the_known_callee_result() {
+    assert_eq!(
+        type_in(r#"with(df, c(TRUE, "a"))"#, "(TRUE"),
+        shown(r#"Unknown | c("TRUE", "a")"#)
+    );
+    assert_eq!(
+        type_in("with(df, c(1, 2))", "(1"),
+        shown("Unknown | c(1, 2)")
+    );
+    assert_eq!(type_in("evalq(c(1), e)", "(1"), shown("Unknown | 1"));
+    assert_eq!(type_in("evalq(base::c(1), e)", "(1"), shown("1"));
+    assert_eq!(
+        type_in("evalq(base::c(c(1), 2), e)", "(c(1"),
+        shown("double[2] | Unknown")
+    );
+}
+
+#[test]
+fn lazy_unidentified_environment_reads_the_enclosing_binding() {
+    assert_eq!(
+        type_in("x <- 1; withr::defer(x, envir = e)", "x,"),
+        shown("Unknown | 1")
     );
 }

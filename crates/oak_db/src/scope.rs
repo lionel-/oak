@@ -1,3 +1,4 @@
+use aether_syntax::AnyRExpression;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_index_vec::Idx;
@@ -38,6 +39,21 @@ pub struct Scope<'db> {
 }
 
 impl<'db> Scope<'db> {
+    /// The holes of a captured argument that this scope analyzes, or
+    /// `None` for an ordinary argument. Reads the semantic index and needs
+    /// an argument from this file's current syntax tree.
+    pub fn captured_holes(
+        self,
+        db: &'db dyn Db,
+        argument: &AnyRExpression,
+    ) -> Option<impl Iterator<Item = AnyRExpression>> {
+        self.file(db)
+            .semantic_index(db)
+            .scope(self.scope_id(db))
+            .captured_regions()
+            .captured_holes(argument)
+    }
+
     /// The [`Definition`] entities bound in this scope, in [`DefinitionId`]
     /// order. The binding scope can differ from the scope containing the
     /// syntax. For example, `x <<- 1` in a function binds in an enclosing scope.
@@ -104,5 +120,20 @@ impl<'db> File {
             Some(scope) => scope,
             None => panic!("`scopes()` has an entity for every scope of the index"),
         }
+    }
+
+    /// The scope analyzing the token at `offset` and the range within which
+    /// its ancestors may supply a type. Captured code outside a hole has none.
+    /// Like [`Self::scope_at()`], this reads the index to locate the scope.
+    pub fn analysis_scope_at(
+        self,
+        db: &'db dyn Db,
+        offset: TextSize,
+    ) -> Option<(Scope<'db>, TextRange)> {
+        let (scope_id, scope) = self.semantic_index(db).scope_at(offset);
+        let range = scope
+            .captured_regions()
+            .analysis_range_at(scope.range(), offset)?;
+        Some((self.scope(db, scope_id)?, range))
     }
 }

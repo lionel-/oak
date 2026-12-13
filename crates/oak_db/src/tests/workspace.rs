@@ -856,3 +856,16 @@ fn test_package_without_source_request_fields_is_settled() {
     assert!(!a.is_pending(&db));
     assert!(b.is_pending(&db));
 }
+
+#[test]
+fn unidentified_environment_keeps_package_argument_hints() {
+    let mut db = TestDb::new();
+    register_library(&mut db, &["base", "one", "two"]);
+    let files = workspace_with_scripts(&mut db, &[(
+        "main.R",
+        r#"with(df, requireNamespace("one"))
+evalq(requireNamespace("two"), e)"#,
+    )]);
+    assert_eq!(files[0].package_argument_hints(&db), &["one", "two"]);
+    assert_eq!(package_fetch_demand_names(&db), vec!["base", "one", "two"]);
+}

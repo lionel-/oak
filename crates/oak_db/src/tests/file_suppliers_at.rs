@@ -15,6 +15,7 @@ use crate::Name;
 use crate::NamespaceVisibility;
 use crate::Package;
 use crate::Root;
+use crate::Segment;
 use crate::StepSource;
 use crate::Supplier;
 use crate::SupplierEvidence;
@@ -103,6 +104,7 @@ fn describe(db: &TestDb, suppliers: &[Supplier]) -> Vec<String> {
         .iter()
         .map(|supplier| {
             let line = match &supplier.evidence {
+                SupplierEvidence::UnidentifiedEnvironment => String::from("environment gap"),
                 SupplierEvidence::Definitions {
                     definitions,
                     route: path,
@@ -232,7 +234,7 @@ impl<'db> ValueVisit<'db> for PackageSteps {
 
     fn path(&mut self, _sourcing_file: Option<File>) {}
 
-    fn gap(&mut self) {}
+    fn gap(&mut self, _segment: Segment) {}
 }
 
 #[test]
@@ -676,6 +678,41 @@ fn test_base_with_known_names_supplies_only_listed_names() {
     assert_eq!(suppliers, vec!["export base"]);
     let suppliers = script_suppliers(&mut db, "|unknown\n");
     assert_eq!(suppliers, Vec::<String>::new());
+}
+
+#[test]
+fn unidentified_environment_keeps_base_but_does_not_invent_an_export() {
+    let mut db = TestDb::new();
+    let packages = install_library(&mut db, &[("base", "", None)]);
+    let (file, offset) = script(&mut db, "with(df, |stop())");
+    let Some(report) = file.suppliers_at(&db, offset) else {
+        panic!("missing stop")
+    };
+    assert_eq!(own_alternative(&db, &report), [
+        "environment gap?",
+        "unindexed base?"
+    ]);
+    assert_eq!(report.supplying_package(&db), Some("base"));
+
+    packages[0].set_export_names(&mut db, known_names(&["with", "stop"]));
+    let Some(report) = file.suppliers_at(&db, offset) else {
+        panic!("missing stop")
+    };
+    assert_eq!(own_alternative(&db, &report), [
+        "environment gap?",
+        "export base"
+    ]);
+    assert_eq!(report.supplying_package(&db), Some("base"));
+
+    let (file, offset) = script(&mut db, "with(df, |missing_name)");
+    let Some(report) = file.suppliers_at(&db, offset) else {
+        panic!("missing use")
+    };
+    assert_eq!(own_alternative(&db, &report), ["environment gap?"]);
+    assert_eq!(report.supplying_package(&db), None);
+    assert!(report.has_evidence());
+    assert!(file.name_may_be_in_scope(&db, offset, "missing_name"));
+    assert!(file.resolve_at(&db, offset).is_empty());
 }
 
 #[test]

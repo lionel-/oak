@@ -208,7 +208,7 @@ fn steps_at(db: &OakDatabase, file: File, needle: &str) -> Vec<String> {
 /// The value fold incorporates the same steps, on the same paths in the same
 /// order and with the same coverage, as goto and the supplier report walk.
 /// The fold's lines are rewritten in the walk's terms: path starts as `own`
-/// and `from <file>`, a gap as `attach gap`, and a step that doesn't bind the
+/// and `from <file>`, a gap without its coverage, and a step that doesn't bind the
 /// name, `undefined` in the fold, as the possible step it is in the walk.
 fn assert_readers_take_the_same_steps(
     db: &OakDatabase,
@@ -226,8 +226,8 @@ fn assert_readers_take_the_same_steps(
             if let Some(file) = step.strip_prefix("chain from ") {
                 return format!("from {file}");
             }
-            if step == "attach gap: possible" {
-                return String::from("attach gap");
+            if let Some(kind) = step.strip_suffix(" gap: possible") {
+                return format!("{kind} gap");
             }
             match step.strip_suffix(": undefined") {
                 Some(label) => format!("{label}: possible"),
@@ -791,6 +791,22 @@ fn test_gap_behind_a_winner() {
                 "top level: undefined",
                 "possible attach wrapper: undefined",
                 "attach gap: possible"
+            ])
+        )
+    );
+}
+
+#[test]
+fn environment_gap_follows_conditional_local_writes() {
+    assert_eq!(
+        script_case(&[STATS], "x <- 1; with(df, { if (flag) x <- 2; x })", "x }"),
+        (
+            shown("2 | 1 | Unknown"),
+            steps(&[
+                "lexical: possible",
+                "environment gap: possible",
+                "own chain",
+                "top level: definite"
             ])
         )
     );

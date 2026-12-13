@@ -7,6 +7,7 @@ use oak_db::File;
 use oak_db::LookupWork;
 use oak_db::Name;
 use oak_db::Scope;
+use oak_db::Segment;
 use oak_db::SourceCallView;
 use oak_db::StepSource;
 use oak_db::ValueStep;
@@ -105,18 +106,25 @@ impl<'db> ValueVisit<'db> for PathFold<'db> {
         }
     }
 
-    /// A reached attach gap may bind the name to an unknown value.
-    fn gap(&mut self) {
-        let Some(path) = self.path else {
-            return;
+    /// An unidentified environment or an unread attach can supply the name
+    /// before lookup reaches the next known binding.
+    fn gap(&mut self, segment: Segment) {
+        let place = match segment {
+            Segment::Lexical => &mut self.lexical,
+            Segment::Alternative => match &mut self.path {
+                Some(path) => path,
+                None => {
+                    stdext::debug_panic!("attach gap outside a lookup path");
+                    return;
+                },
+            },
         };
-        let gap = Place::defined(Type::Unknown, Definedness::PossiblyUndefined);
-        let path = path.or_fall_back_to(self.db, || {
+        *place = place.or_fall_back_to(self.db, || {
+            let gap = Place::defined(Type::Unknown, Definedness::PossiblyUndefined);
             #[cfg(feature = "testing")]
-            value_trace::record_step(|| String::from("attach gap"), &gap);
+            value_trace::record_step(|| String::from(segment.gap_label()), &gap);
             gap
         });
-        self.path = Some(path);
     }
 }
 

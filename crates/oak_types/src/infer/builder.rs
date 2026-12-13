@@ -21,15 +21,12 @@ use oak_db::Db;
 use oak_db::Definition;
 use oak_db::File;
 use oak_db::Scope;
-use oak_semantic::effects::ArgumentEffect;
 use oak_semantic::effects::CallContext;
 use oak_semantic::effects::CallMatch;
 use oak_semantic::effects::CalleeOrigin;
 use oak_semantic::effects::CalleeResolution;
 use oak_semantic::effects::DeclarationTable;
 use oak_semantic::effects::Placement;
-use oak_semantic::effects::QuoteHole;
-use oak_semantic::effects::ResolvedArgumentEffect;
 use oak_semantic::effects::ScopeContext;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::ScopeId;
@@ -38,7 +35,6 @@ use oak_semantic::semantic_index::UseId;
 use oak_semantic::value::Value;
 use oak_semantic::value_eval::Lookups;
 use oak_semantic::value_eval::StaticValue;
-use oak_semantic::Declaration;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
@@ -285,7 +281,8 @@ impl<'db> InferenceBuilder<'db> {
     /// Reuses the scan's literal parsing and precision limits. For example,
     /// the evaluator declines `0.1234567890123456789`, so its type is `Unknown`.
     fn infer_literal(&self, expression: &AnyRExpression) -> Type<'db> {
-        match self.evaluate(expression) {
+        let mut context = self.value_context(expression.syntax());
+        match CallContext::new(&mut context).resolve_static_value(expression) {
             Some(value) => Type::literal(self.db, value),
             None => Type::Unknown,
         }
@@ -387,19 +384,16 @@ impl<'db> InferenceBuilder<'db> {
         (value, binding)
     }
 
-    /// Known callees use their declared value or a type rule here.
-    /// Bare names resolve through
-    /// [`oak_db::SupplierReport::supplying_package()`], using the finished
-    /// index rather than the scan's in-progress bindings. Other calls are
-    /// `Unknown`.
+    /// Use a package candidate's declared value or type rule. A bare name
+    /// may also resolve in an unidentified environment. That alternative
+    /// contributes `Unknown`, even when the package function never returns.
     ///
     /// A bare callee name is recorded as `Unknown` rather than looked up as
     /// a value, because R skips bindings that aren't functions when it looks
     /// up a callee: after `c <- 1`, `c(2)` still calls `base::c()`.
     ///
-    /// Arguments the callee quotes, such as `quote()`'s `expr`, are not code
-    /// at this point, so nothing inside them is recorded except the holes
-    /// that escape back to evaluation, such as `bquote()`'s `.()` contents.
+    /// The index selects the expressions to infer inside arguments, even
+    /// when the call itself has no known result (for example, in a pipe).
     fn infer_call(&mut self, call: &RCall) -> Type<'db> {
         match call.function() {
             Ok(AnyRExpression::RIdentifier(identifier)) => {
@@ -411,112 +405,88 @@ impl<'db> InferenceBuilder<'db> {
             Err(_) => {},
         }
 
+        self.infer_arguments(call);
+
         // R inserts the left-hand side of `|>` as the first argument, and
         // magrittr's `%>%` rewrites its right-hand side too, so the written
         // arguments don't describe the call.
         if call.is_piped() {
-            for argument in call_argument_values(call) {
-                self.infer_expression(&argument);
-            }
             return Type::Unknown;
         }
 
-        let callee = callee_function(self.db, self.file, self.declarations, call);
-        let declaration = callee
-            .as_ref()
-            .and_then(|(package, name)| self.declarations.lookup(package, name));
-        self.infer_arguments(call, declaration.as_deref());
-
-        let Some((package, name)) = callee else {
+        let Some(callee) = callee_function(self.db, self.file, self.declarations, call) else {
             return Type::Unknown;
         };
-        let value = declaration
-            .as_ref()
-            .is_some_and(|declaration| declaration.has_value())
-            .then(|| self.evaluate(&AnyRExpression::RCall(call.clone())))
-            .flatten();
-
-        match KnownFunction::new(&package, &name) {
-            Some(KnownFunction::C) => {
-                let combined = match &declaration {
-                    Some(declaration) => self.infer_c(call, declaration),
-                    None => Type::Unknown,
-                };
-                match value {
-                    Some(value) => Type::literal(self.db, value),
-                    None => combined,
-                }
-            },
-            Some(KnownFunction::Stop) => Type::Never,
-            None => match value {
-                Some(value) => Type::literal(self.db, value),
-                None => Type::Unknown,
-            },
+        let result = self.infer_package_call(call, &callee);
+        if callee.may_be_shadowed {
+            UnionBuilder::new(self.db)
+                .add(Type::Unknown)
+                .add(result)
+                .build()
+        } else {
+            result
         }
     }
 
-    /// Infers the argument values of `call`, except those that the
-    /// declaration's argument effects quote. Those record only their
-    /// escaping holes. The arguments of a call R rejects are never
-    /// evaluated, and are quoted too, as the scan treats them. A declaration
-    /// without argument rules quotes nothing else, so its call is matched
-    /// here only when R may reject it.
-    fn infer_arguments(&mut self, call: &RCall, declaration: Option<&Declaration>) {
-        let effects = declaration
-            .filter(|declaration| {
-                declaration.has_argument_effects() || !declaration.signature().accepts_unnamed(call)
-            })
-            .and_then(|declaration| self.resolve_argument_effects(call, declaration));
-        let Some(effects) = effects else {
-            for argument in call_argument_values(call) {
-                self.infer_expression(&argument);
-            }
-            return;
+    fn infer_package_call(&mut self, call: &RCall, callee: &PackageCallee) -> Type<'db> {
+        let known = KnownFunction::new(&callee.package, &callee.name);
+        if known == Some(KnownFunction::Stop) {
+            return Type::Never;
+        }
+        let Some(declaration) = self.declarations.lookup(&callee.package, &callee.name) else {
+            return Type::Unknown;
         };
+        let has_value = declaration.has_value();
+        if !has_value && known != Some(KnownFunction::C) {
+            return Type::Unknown;
+        }
 
+        // An uncertain candidate contributes a result type but cannot
+        // establish that a coercion takes place.
+        let matched = CallMatch::new(&declaration, call);
+        let result = if known == Some(KnownFunction::C) {
+            self.infer_c(&matched, !callee.may_be_shadowed)
+        } else {
+            Type::Unknown
+        };
+        if !has_value {
+            return result;
+        }
+        let mut context = self.value_context(call.syntax());
+        match matched.value(&mut CallContext::new(&mut context)) {
+            Some(value) => Type::literal(self.db, value),
+            None => result,
+        }
+    }
+
+    /// Infer ordinary arguments in full. For a capture, infer only the holes
+    /// the walk visited. A hole can be the whole argument (`substitute(x)`),
+    /// so infer it directly without checking for capture again.
+    fn infer_arguments(&mut self, call: &RCall) {
         let Ok(arguments) = call.arguments() else {
             return;
         };
-        for (argument, effect) in arguments.items().iter().zip(effects) {
-            let Some(value) = argument.ok().and_then(|argument| argument.value()) else {
+        for argument in arguments.items().iter().flatten() {
+            let Some(value) = argument.value() else {
                 continue;
             };
-            let Some(ResolvedArgumentEffect::Quote { holes }) = effect.effect else {
+            let Some(holes) = self.scope.captured_holes(self.db, &value) else {
                 self.infer_expression(&value);
                 continue;
             };
             for hole in holes {
-                let (QuoteHole::Eager(hole) | QuoteHole::Possible(hole)) = hole;
                 self.infer_expression(&hole);
             }
         }
     }
 
-    /// Resolves the callee's argument effects, as the scan does. Words that
-    /// ask whether a name is bound, such as `substitute()`'s, see no
-    /// bindings (see [`LazyScopeContext::is_bound()`]).
-    fn resolve_argument_effects(
-        &self,
-        call: &RCall,
-        declaration: &Declaration,
-    ) -> Option<Vec<ArgumentEffect>> {
-        let mut context = LazyScopeContext {
-            db: self.db,
-            file: self.file,
-            declarations: self.declarations,
-            is_global: self.scope.scope_id(self.db) == ScopeId::from(0),
-            values: FxHashMap::default(),
-        };
-        CallMatch::new(declaration, call).argument_effects(&mut CallContext::new(&mut context))
-    }
-
     /// Infers `c()` from argument storage, length and NA facts. The result
     /// uses the highest storage kind, sums known lengths and allows NA if any
     /// argument does. The caller prefers a constant from evaluation when
-    /// there is one, but this rule still runs to record coercion events,
-    /// unless it returns `Unknown` before reaching them.
+    /// there is one, but this rule still runs to record coercion events
+    /// when the callee and the resulting storage are certain.
     ///
-    /// Arguments are matched to `declaration`, base's `c()` declaration, and
+    /// Arguments are matched to base's `c()` declaration, and
     /// a call whose arguments R may place differently is `Unknown`. The
     /// `recursive` and `use.names` options must be `TRUE` or `FALSE`, which
     /// change nothing for unnamed atomic elements.
@@ -531,8 +501,7 @@ impl<'db> InferenceBuilder<'db> {
     /// alternative. For example, with `y` typed as `"a" | Unknown`,
     /// `c(y, "b")` is `character[2] | Unknown`. A bare `Unknown` argument
     /// has no known alternatives to compute on.
-    fn infer_c(&mut self, call: &RCall, declaration: &Declaration) -> Type<'db> {
-        let call_match = CallMatch::new(declaration, call);
+    fn infer_c(&mut self, call_match: &CallMatch, record_coercions: bool) -> Type<'db> {
         if call_match.placement() != Placement::Certain {
             return Type::Unknown;
         }
@@ -580,7 +549,7 @@ impl<'db> InferenceBuilder<'db> {
             }
         }
 
-        let known = self.combine_c_arguments(&vectors);
+        let known = self.combine_c_arguments(&vectors, record_coercions);
         if !has_unknown_member {
             return known;
         }
@@ -590,10 +559,8 @@ impl<'db> InferenceBuilder<'db> {
             .build()
     }
 
-    /// Infers `c()` over the known argument alternatives. If the result's
-    /// storage is known, records a coercion event for each argument whose
-    /// storage differs from it.
-    fn combine_c_arguments(&mut self, vectors: &[CArgument]) -> Type<'db> {
+    /// Infers `c()` over the known argument alternatives.
+    fn combine_c_arguments(&mut self, vectors: &[CArgument], record_coercions: bool) -> Type<'db> {
         if vectors.is_empty() {
             return Type::Null;
         }
@@ -601,7 +568,7 @@ impl<'db> InferenceBuilder<'db> {
             return Type::Unknown;
         };
         for argument in vectors {
-            if argument.storage != storage {
+            if record_coercions && argument.storage != storage {
                 self.events.push(Event {
                     range: argument.range,
                     kind: EventKind::Coercion {
@@ -637,18 +604,14 @@ impl<'db> InferenceBuilder<'db> {
         matches!(literal.value(self.db), Value::Logical(elements) if matches!(elements[..], [Some(_)]))
     }
 
-    /// Evaluates `expression` with the scan's evaluator. Identifiers read the
-    /// types inferred for them, so `expression`'s subexpressions must have
-    /// been inferred.
-    fn evaluate(&self, expression: &AnyRExpression) -> Option<Value> {
-        let mut context = LazyScopeContext {
+    /// The evaluator reads identifier types, so infer subexpressions first.
+    fn value_context(&self, expression: &RSyntaxNode) -> LazyScopeContext<'db> {
+        LazyScopeContext {
             db: self.db,
             file: self.file,
             declarations: self.declarations,
-            is_global: self.scope.scope_id(self.db) == ScopeId::from(0),
             values: self.static_values(expression),
-        };
-        CallContext::new(&mut context).resolve_static_value(expression)
+        }
     }
 
     /// Collects values from identifier types that reduce to a literal or
@@ -659,15 +622,11 @@ impl<'db> InferenceBuilder<'db> {
     /// occurrence whose type is not a literal or `NULL` is skipped without
     /// excluding the name, so the known value of another occurrence still
     /// supplies it.
-    fn static_values(&self, expression: &AnyRExpression) -> FxHashMap<String, StaticValue> {
+    fn static_values(&self, expression: &RSyntaxNode) -> FxHashMap<String, StaticValue> {
         let mut values = FxHashMap::default();
         let mut conflicting = FxHashSet::default();
 
-        for identifier in expression
-            .syntax()
-            .descendants()
-            .filter_map(RIdentifier::cast)
-        {
+        for identifier in expression.descendants().filter_map(RIdentifier::cast) {
             let Some(ty) = self
                 .expressions
                 .get(&ExpressionKey::new(&AnyRExpression::RIdentifier(
@@ -709,21 +668,18 @@ struct LazyScopeContext<'db> {
     db: &'db dyn Db,
     file: File,
     declarations: &'db DeclarationTable,
-    is_global: bool,
     values: FxHashMap<String, StaticValue>,
 }
 
 impl ScopeContext for LazyScopeContext<'_> {
-    /// The type layer computes declared values and argument effects. Of
-    /// those, only `substitute()`'s asks about boundness, and treating every
-    /// name as unbound there leaves its whole argument quoted, which records
-    /// nothing inside it.
+    // Literal evaluation and `Combine` consult neither frame property.
     fn is_bound(&self, _name: &str, _inherits: bool) -> bool {
         false
     }
 
     fn is_global(&self) -> bool {
-        self.is_global
+        stdext::debug_panic!("value evaluation cannot inspect the caller frame");
+        false
     }
 
     fn resolve_callee(&mut self, call: &RCall) -> CalleeResolution {
@@ -733,7 +689,10 @@ impl ScopeContext for LazyScopeContext<'_> {
             _ => CalleeOrigin::Dynamic,
         };
         let declaration = callee_function(self.db, self.file, self.declarations, call)
-            .and_then(|(package, name)| self.declarations.lookup(&package, &name));
+            // A nested call can supply an exact argument value only when
+            // the package function is the sole candidate.
+            .filter(|callee| !callee.may_be_shadowed)
+            .and_then(|callee| self.declarations.lookup(&callee.package, &callee.name));
         CalleeResolution::settled(origin, declaration)
     }
 
@@ -764,6 +723,12 @@ impl KnownFunction {
     }
 }
 
+struct PackageCallee {
+    package: String,
+    name: String,
+    may_be_shadowed: bool,
+}
+
 /// Resolves annotated or type-supported bare names through the finished
 /// index. Returns `None` when a file binding supplies the name or package
 /// suppliers disagree. Qualified names use the written package and function
@@ -773,7 +738,7 @@ fn callee_function(
     file: File,
     declarations: &DeclarationTable,
     call: &RCall,
-) -> Option<(String, String)> {
+) -> Option<PackageCallee> {
     match call.function().ok()? {
         AnyRExpression::RIdentifier(identifier) => {
             let name = identifier.name_text();
@@ -782,13 +747,21 @@ fn callee_function(
             }
             let start = identifier.syntax().text_trimmed_range().start();
             let report = file.suppliers_at(db, start)?;
-            let package = report.supplying_package(db)?.to_string();
-            Some((package, name))
+            let supplier = report.supplying_package_with_shadowing(db)?;
+            Some(PackageCallee {
+                package: supplier.package.to_string(),
+                name,
+                may_be_shadowed: supplier.may_be_shadowed,
+            })
         },
         AnyRExpression::RNamespaceExpression(namespace) => {
             let package = namespace.left().ok()?.identifier_text()?;
             let name = namespace.right().ok()?.identifier_text()?;
-            Some((package, name))
+            Some(PackageCallee {
+                package,
+                name,
+                may_be_shadowed: false,
+            })
         },
         _ => None,
     }
@@ -946,17 +919,6 @@ fn assignment_operands(
         (assignment.left(), assignment.right())
     };
     (target.ok(), value.ok())
-}
-
-fn call_argument_values(call: &RCall) -> Vec<AnyRExpression> {
-    let Ok(arguments) = call.arguments() else {
-        return Vec::new();
-    };
-    arguments
-        .items()
-        .iter()
-        .filter_map(|argument| argument.ok()?.value())
-        .collect()
 }
 
 /// The syntax that roots a nested scope: the function definition for a

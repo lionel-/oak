@@ -4,6 +4,7 @@
 use crate::imports::attached_package_may_bind;
 use crate::lookup_walk::Coverage;
 use crate::lookup_walk::LookupWalk;
+use crate::lookup_walk::Segment;
 use crate::lookup_walk::Step;
 use crate::lookup_walk::StepSource;
 use crate::lookup_walk::Visit;
@@ -48,9 +49,9 @@ pub trait ValueVisit<'db> {
     /// one.
     fn path(&mut self, sourcing_file: Option<File>);
 
-    /// The path reached an attach gap: packages that an unread attach or
-    /// `Depends` list might have added. A gap is not a step.
-    fn gap(&mut self);
+    /// Before the first path, an unidentified lexical environment may bind
+    /// the name. Within a path, an unread attach or `Depends` list may do so.
+    fn gap(&mut self, segment: Segment);
 }
 
 impl<'db> UseLookup<'db> {
@@ -95,8 +96,8 @@ impl<'db, V: ValueVisit<'db>> Visit<'db> for ValueProjection<'_, 'db, V> {
         self.visit.path(sourcing_file);
     }
 
-    fn gap(&mut self) {
-        self.visit.gap();
+    fn gap(&mut self, segment: Segment) {
+        self.visit.gap(segment);
     }
 }
 
@@ -223,6 +224,15 @@ mod testing {
         }
     }
 
+    impl Segment {
+        pub fn gap_label(self) -> &'static str {
+            match self {
+                Self::Lexical => "environment gap",
+                Self::Alternative => "attach gap",
+            }
+        }
+    }
+
     /// A reader of the walk, for [`walk_labels()`].
     #[derive(Debug, Clone, Copy)]
     pub enum WalkReader {
@@ -235,7 +245,7 @@ mod testing {
     /// The walk as `reader` runs it for the use `use_id` of `scope`: each
     /// path's start as `own` or `from <sourcing file>`, each step as
     /// `<label>: <coverage>` ([`StepLabel::render()`]) and each reached gap as
-    /// `attach gap`.
+    /// `environment gap` or `attach gap`.
     pub fn walk_labels(
         db: &dyn Db,
         file: File,
@@ -291,9 +301,9 @@ mod testing {
             self.inner.path(sourcing_file);
         }
 
-        fn gap(&mut self) {
-            self.labels.push(String::from("attach gap"));
-            self.inner.gap();
+        fn gap(&mut self, segment: Segment) {
+            self.labels.push(String::from(segment.gap_label()));
+            self.inner.gap(segment);
         }
     }
 

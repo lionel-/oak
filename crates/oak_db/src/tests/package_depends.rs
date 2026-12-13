@@ -1076,9 +1076,7 @@ fn test_index_time_effects_agree_with_resolution_on_a_repeated_attach() {
     let file = files[0];
 
     let index = file.semantic_index(&db);
-    assert!(index
-        .scope_ids()
-        .all(|id| !matches!(index.scope(id).kind(), ScopeKind::Nse(..))));
+    assert!(index.scope_ids().all(|id| !index.scope(id).kind().is_nse()));
     assert_eq!(resolved_packages(&db, file, offset), vec!["other"]);
 }
 

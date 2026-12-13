@@ -346,3 +346,11 @@ fn test_unclosed_call_and_raw_string_take_values() {
         packages(ValueSyntax::String, false)
     );
 }
+
+#[test]
+fn unidentified_environment_keeps_the_package_domain() {
+    let mut db = db_with_libraries();
+    for code in ["with(df, library(dpl<|>))", "evalq(library(dpl<|>), e)"] {
+        assert_eq!(values_at(&mut db, code), packages(ValueSyntax::Name, true));
+    }
+}

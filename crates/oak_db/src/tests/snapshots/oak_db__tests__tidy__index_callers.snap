@@ -4,6 +4,7 @@ description: "Updating this snapshot means code outside `oak_db` gained or lost 
 expression: "oak_tidy::index_callers(&crates_dir)"
 ---
 == semantic index callers ==
+oak_types/src/infer/builder.rs: InferenceBuilder::infer_arguments -> captured_holes
 oak_types/src/infer/builder.rs: InferenceBuilder::infer_definition -> scope_at
 oak_types/src/infer/builder.rs: assignment_definitions -> definitions
 oak_types/src/infer/builder.rs: assignment_definitions -> scopes
@@ -14,4 +15,4 @@ oak_types/src/place_load.rs: place_load -> use_lookup
 oak_types/src/printer.rs: print_types -> definitions
 oak_types/src/printer.rs: print_types -> scopes
 oak_types/src/printer.rs: print_types -> use_sites
-oak_types/src/semantic_model.rs: SemanticModel::type_at -> scope_at
+oak_types/src/semantic_model.rs: SemanticModel::type_at -> analysis_scope_at

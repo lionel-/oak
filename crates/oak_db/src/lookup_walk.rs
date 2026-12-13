@@ -111,20 +111,19 @@ fn claim_covers(claim: ExportClaim) -> bool {
     }
 }
 
-/// Where a [`Step`] sits in the walk.
+/// Where a lookup step or gap sits in the walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Segment {
+pub enum Segment {
     /// A non-file scope around the use, shared by every path.
     Lexical,
-    /// A step of one path, after [`Visit::path()`] begins it: the file's own
+    /// A step of one path, after `Visit::path()` begins it: the file's own
     /// context, which walks the loader environment and then its fallback
     /// chain, or one sourcing context. A sourcing context walks this file's
     /// own top level and then its chain. When that top level binds the name
     /// on every path, a lazy read walks, for a file that sources this one at
     /// its top level, that file's end-of-file binding and then this file's
-    /// own top level ([`LookupWalk`]). A step
-    /// that more than one path walks, such as this file's own top level, is
-    /// visited once on each.
+    /// own top level. A step that more than one path walks, such as this
+    /// file's own top level, is visited once on each.
     Alternative,
 }
 
@@ -311,11 +310,10 @@ pub(crate) trait Visit<'db> {
     /// one. A walk that ends in the lexical scopes begins no path.
     fn path(&mut self, _sourcing_file: Option<File>) {}
 
-    /// The path reached an attach gap ([`LookupLayer::UnknownAttaches`]):
-    /// packages that an unread attach or `Depends` list might have added. A
-    /// gap is not a step. A gap behind a step that covers the name
-    /// definitely isn't reached.
-    fn gap(&mut self) {}
+    /// A possible binding without a known supplier: an unidentified
+    /// lexical environment or an attach gap ([`LookupLayer::UnknownAttaches`]).
+    /// A definite binding stops lookup before any gap behind it.
+    fn gap(&mut self, _segment: Segment) {}
 }
 
 /// The layer chains of the paths after the loader environment, from
@@ -434,10 +432,18 @@ impl<'db> LookupWalk<'db> {
     /// Visit the use's non-file scopes, innermost first, and return whether
     /// one covers the name definitely.
     fn lexical(&self, visit: &mut impl Visit<'db>) -> bool {
-        for (scope, bindings) in self.lookup.lexical() {
-            let position = Position::Bindings { scope, bindings };
-            if self.visit_step(Segment::Lexical, position, visit) {
-                return true;
+        for environment in self.lookup.lexical() {
+            if let Some(bindings) = environment.bindings {
+                let position = Position::Bindings {
+                    scope: environment.scope,
+                    bindings,
+                };
+                if self.visit_step(Segment::Lexical, position, visit) {
+                    return true;
+                }
+            }
+            if environment.unidentified {
+                visit.gap(Segment::Lexical);
             }
         }
         false
@@ -882,10 +888,12 @@ fn emit_covers<'db>(
     definite
 }
 
-/// Visit `step` in `segment`, or a gap for `None`.
+/// `None` denotes an attach gap. `lexical()` emits gaps for unidentified
+/// environments directly, after visiting their bindings.
 fn emit<'db>(step: Option<Step<'db>>, segment: Segment, visit: &mut impl Visit<'db>) {
     let Some(mut step) = step else {
-        visit.gap();
+        stdext::soft_assert!(segment == Segment::Alternative);
+        visit.gap(Segment::Alternative);
         return;
     };
     step.segment = segment;

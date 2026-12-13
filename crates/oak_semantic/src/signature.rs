@@ -139,24 +139,6 @@ impl Signature {
         self.complete
     }
 
-    /// Whether `call` supplies only unnamed arguments to a function that
-    /// takes any number of them, through `...` or, for an incomplete
-    /// signature, formals it doesn't list. No such argument can be unused, a
-    /// duplicate or an ambiguous partial name, so R accepts the call, and
-    /// [`MatchedArguments::is_rejected()`] is false without a match.
-    pub fn accepts_unnamed(&self, call: &RCall) -> bool {
-        if self.complete && self.dots().is_none() {
-            return false;
-        }
-        let Ok(arguments) = call.arguments() else {
-            return false;
-        };
-        arguments
-            .items()
-            .iter()
-            .all(|item| item.is_ok_and(|item| item.name_clause().is_none()))
-    }
-
     /// The position of `...`, if listed.
     pub fn dots(&self) -> Option<usize> {
         self.formals.iter().position(Formal::is_dots)

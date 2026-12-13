@@ -3,14 +3,18 @@ use aether_syntax::AnyRExpression;
 use biome_rowan::AstNode;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+use oak_db::stub_declarations;
+use oak_db::DbInputs;
 use oak_db::File;
 use oak_db::OakDatabase;
 use oak_db::Scope;
 use oak_scan::DbScan;
+use oak_semantic::declaration::Evaluation;
 use url::Url;
 
 use crate::infer::infer_scope_types;
 use crate::infer::ExpressionKey;
+use crate::SemanticModel;
 
 fn upsert(db: &mut OakDatabase, contents: &str) -> File {
     let url = match Url::parse("file:///project/R/test.R") {
@@ -83,4 +87,72 @@ fn function_sharing_an_nse_scope_range_is_inferred_in_its_own_scope_only() {
     assert_eq!(recorded(&db, function_scope, &call), (true, 1));
     // The `local()` scope records the function as a nested root.
     assert_eq!(recorded(&db, local_scope, &function), (true, 0));
+}
+
+#[test]
+fn rejected_arguments_create_no_scopes_or_types() {
+    let mut db = OakDatabase::new();
+    let contents = "base::source(local(function(x) x), nonexistent = 42)";
+    let file = upsert(&mut db, contents);
+    assert_eq!(file.scopes(&db).len(), 1);
+    let model = SemanticModel::new(&db, file);
+    for needle in ["local", "function", "x)", "42"] {
+        assert_eq!(model.type_at(offset_of(contents, needle)), None);
+    }
+}
+
+#[test]
+fn stub_argument_rules_agree_with_the_walk() {
+    let mut db = OakDatabase::new();
+    // `escaped` is a bquote hole, `bound` is a substitute hole, and
+    // neither word visits `inert`. An EvalQ body visits all three.
+    let mut contents = String::from("function(bound) {\n");
+    let mut expected = Vec::new();
+    for (package, stub) in db.stub_files().files(&db) {
+        for (name, declaration) in stub_declarations(&db, *stub).declarations() {
+            for entry in declaration.arguments() {
+                expected.push(match entry.evaluation() {
+                    None => continue,
+                    Some(Evaluation::Quote) => [false, false, false],
+                    Some(Evaluation::Bquote { .. }) => [true, false, false],
+                    Some(Evaluation::Substitute { .. }) => [false, true, false],
+                    Some(Evaluation::EvalQ { .. }) => [true; 3],
+                    Some(Evaluation::Qualified(_)) => panic!("unexpected qualified evaluation"),
+                });
+                let formal = declaration.formal(entry.formal()).name();
+                contents.push_str(&format!(
+                    "{package}::`{name}`({formal} = probe(.(escaped), bound, inert))\n"
+                ));
+            }
+        }
+    }
+    contents.push('}');
+    let file = upsert(&mut db, &contents);
+    let root = file.syntax_tree(&db);
+    assert_eq!(expected.len(), 20);
+    for (column, marker) in ["escaped", "bound,", "inert"].into_iter().enumerate() {
+        let probes = contents.match_indices(marker);
+        assert_eq!(probes.clone().count(), expected.len());
+        for ((offset, _), expected) in probes.zip(&expected) {
+            let offset = TextSize::from(offset as u32);
+            let scope = file.scope_at(&db, offset);
+            let used = scope
+                .use_sites(&db)
+                .iter()
+                .any(|(_, site)| site.range().start() == offset);
+            let Some(expression) = root
+                .token_at_offset(offset)
+                .right_biased()
+                .and_then(|token| token.parent())
+                .and_then(AnyRExpression::cast)
+            else {
+                panic!("missing probe at {offset:?}")
+            };
+            let inferred = recorded(&db, scope, &ExpressionKey::new(&expression)).0;
+            assert_eq!(
+                (offset, used, inferred),
+                (offset, expected[column], expected[column])
+            );
+        }
+    }
 }

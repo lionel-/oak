@@ -303,7 +303,7 @@ impl CallContext<'_> {
                 if !declaration.has_value() {
                     return None;
                 }
-                CallMatch::new(&declaration, call).value(self)?
+                return CallMatch::new(&declaration, call).value(self);
             },
             _ => literal_value(value)?,
         };

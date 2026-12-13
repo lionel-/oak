@@ -932,11 +932,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             }
             actuals.push(actual);
         }
-        self.scan
+        let resolution = self
+            .scan
             .call_resolutions
             .entry(call.syntax().text_trimmed_range())
-            .or_default()
-            .arguments = Some((actuals, uncertain_callee));
+            .or_default();
+        resolution.arguments = ArgumentEffects::Scanned {
+            actuals,
+            uncertain_callee,
+        };
     }
 
     fn scan_ordinary_argument(&mut self, value: &AnyRExpression) {
@@ -1048,7 +1052,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     let range = value.syntax().text_trimmed_range();
                     let watermark = self.scan.deferred_bodies.len();
                     self.scan.open_scopes.push(OpenScope {
-                        kind: ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Eager),
+                        kind: actual.placement.nested_scope(EvalTiming::Eager),
                         bindings: BindingSites::new(),
                     });
                     LoopVisitor::<Scan>::in_region(
@@ -1782,7 +1786,7 @@ fn names_unknown_binding(name: &str) -> bool {
 /// carry several of these at once.
 ///
 /// - `arguments`: the per-argument evaluation effects the call resolved to,
-///   filled in flow order. `None` means no annotated arguments (not NSE today).
+///   filled in flow order and consumed once by the walk.
 /// - `attach`: the package a `library()`/`require()` call attaches, recognized
 ///   shadow-aware on the resolve path. The walk reads it back to emit a scoped
 ///   `SemanticCall::Attach`.
@@ -1791,10 +1795,24 @@ fn names_unknown_binding(name: &str) -> bool {
 /// - `assign`: the bindings `assign()`-like calls create in the current scope.
 #[derive(Default)]
 pub(super) struct CallResolution {
-    pub(super) arguments: Option<(Vec<Actual>, bool)>,
+    pub(super) arguments: ArgumentEffects,
     pub(super) attach: Option<(String, Option<PathCoverage>)>,
     pub(super) source: Vec<SourcedFile>,
     pub(super) assign: Vec<AssignBinding>,
+}
+
+/// A second visit must not mistake a consumed decision for ordinary evaluation.
+#[derive(Default)]
+pub(super) enum ArgumentEffects {
+    #[default]
+    Ordinary,
+    /// The scan's decision for each argument, in call order. If another
+    /// callee may run, its argument rules may differ from these decisions.
+    Scanned {
+        actuals: Vec<Actual>,
+        uncertain_callee: bool,
+    },
+    Walked,
 }
 
 /// Where the code of a resolved source call runs, relative to the frame being
@@ -2311,7 +2329,6 @@ pub(super) enum ScanOrder {
 
 /// The selected treatment for one actual, including whether the evaluation
 /// could take place outside the frame selected for indexing.
-#[derive(Clone)]
 pub(super) struct Actual {
     pub(super) effect: Option<ResolvedArgumentEffect>,
     pub(super) placement: ActualPlacement,

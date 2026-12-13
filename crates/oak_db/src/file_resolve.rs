@@ -71,16 +71,41 @@ pub struct SupplierReport<'db> {
     pub packages: Vec<Package>,
 }
 
+/// A package candidate and the uncertainty from looking through an
+/// unidentified environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SupplyingPackage<'a> {
+    pub package: &'a str,
+    pub may_be_shadowed: bool,
+}
+
 impl SupplierReport<'_> {
     /// Whether the resolver found a binding or evidence that one may exist.
-    /// Uncertain evidence, such as a conditional export, counts even without a
-    /// definition, as does a scope that binds the name with no definition
-    /// resolved.
+    /// An unidentified environment counts even without a known binding, as
+    /// do conditional exports and bindings with no resolved definition.
     ///
     /// `false` means none of the layers searched supplied evidence. It does
     /// not check whether the inputs to lookup were complete.
     pub fn has_evidence(&self) -> bool {
         self.paths.iter().any(|path| !path.suppliers.is_empty())
+    }
+
+    /// The package candidate for a call and whether an unidentified
+    /// environment may supply a different callee.
+    pub fn supplying_package_with_shadowing<'a>(
+        &'a self,
+        db: &'a dyn Db,
+    ) -> Option<SupplyingPackage<'a>> {
+        let package = self.supplying_package(db)?;
+        // Every path shares the same lexical prefix.
+        let may_be_shadowed = self.paths[0]
+            .suppliers
+            .iter()
+            .any(|supplier| matches!(supplier.evidence, SupplierEvidence::UnidentifiedEnvironment));
+        Some(SupplyingPackage {
+            package,
+            may_be_shadowed,
+        })
     }
 
     /// The package that supplies the bare name according to effect
@@ -89,6 +114,10 @@ impl SupplierReport<'_> {
     /// also skips pattern exports and other evidence it can't check instead
     /// of declining, and any definition in user code gives `None`, possible
     /// or not.
+    ///
+    /// This looks through an unidentified environment to find a candidate
+    /// for argument hints or help. To predict a call's result, use
+    /// [`Self::supplying_package_with_shadowing()`] instead.
     ///
     /// - An unresolved local eager attach that could change the answer gives `None`.
     /// - A definition in a scope or file layer, possible or not, gives
@@ -146,7 +175,8 @@ impl SupplierReport<'_> {
 
 /// The package that supplies the name in `path` for
 /// [`SupplierReport::supplying_package()`]. `None` when a scope or file layer
-/// supplies it, `Some(None)` when no package evidence counts.
+/// supplies it, `Some(None)` when no package evidence counts. An unidentified
+/// environment has no known binding, so lookup continues past it.
 fn alternative_package<'a>(db: &'a dyn Db, path: &'a SupplierPath<'_>) -> Option<Option<&'a str>> {
     for supplier in &path.suppliers {
         match &supplier.evidence {
@@ -157,6 +187,7 @@ fn alternative_package<'a>(db: &'a dyn Db, path: &'a SupplierPath<'_>) -> Option
             },
             SupplierEvidence::UnknownPackage { name } => return Some(Some(name.as_str())),
             // Never ends a path, so skipped by the guard above.
+            SupplierEvidence::UnidentifiedEnvironment |
             SupplierEvidence::LazyData { .. } |
             SupplierEvidence::PatternExport { .. } |
             SupplierEvidence::ConditionalExport { .. } |
@@ -267,6 +298,9 @@ impl SupplierEvidence<'_> {
 /// layer, the route starts at the imported package.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SupplierEvidence<'db> {
+    /// An unidentified environment may supply the name. It provides no
+    /// definition and never ends the path.
+    UnidentifiedEnvironment,
     /// Definitions reached in a scope or file layer (empty `route`) or
     /// through a package's exports, as [`Package::resolve()`] finds them.
     ///
@@ -679,10 +713,14 @@ impl<'db> Visit<'db> for SupplierProjection<'db> {
         });
     }
 
-    /// A reached gap adds no supplier but means a local eager attach could
-    /// change the lookup.
-    fn gap(&mut self) {
-        self.uncertain_eager_attach = true;
+    fn gap(&mut self, segment: Segment) {
+        match segment {
+            Segment::Lexical => self.lexical.push(Supplier {
+                evidence: SupplierEvidence::UnidentifiedEnvironment,
+                definite: false,
+            }),
+            Segment::Alternative => self.uncertain_eager_attach = true,
+        }
     }
 }
 

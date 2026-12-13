@@ -48,6 +48,7 @@ use crate::semantic_index::EvalTiming;
 use crate::signature::FormalDefault;
 use crate::value::Value;
 use crate::value_eval::literal_value;
+use crate::value_eval::within_budget;
 use crate::value_eval::ValueBudget;
 
 /// How a call treats one of its arguments, compared between the callee the
@@ -635,7 +636,7 @@ impl CallMatch<'_> {
     /// type among them in that order. No value if double-to-character
     /// conversion is unsupported (see [`Value::coerce_up()`]), or if R may
     /// place the arguments differently than the match, as when a native pipe
-    /// adds an element.
+    /// adds an element. The value must fit the folding budget after coercion.
     ///
     /// Named elements are rejected conservatively because [`Value`] cannot
     /// represent a `names` attribute. The `recursive` and `use.names` options
@@ -688,7 +689,7 @@ impl CallMatch<'_> {
             }
         }
 
-        combine::concatenate(elements)
+        combine::concatenate(elements).filter(within_budget)
     }
 }
 

@@ -1,3 +1,6 @@
+use aether_syntax::AnyRExpression;
+use biome_rowan::AstNode;
+use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_semantic::DefinitionId;
 use oak_semantic::ScopeId;
@@ -8,6 +11,8 @@ use crate::tests::test_db::TestDb;
 use crate::File;
 use crate::FileRevision;
 use crate::Scope;
+use crate::SupplierEvidence;
+use crate::SupplyingPackage;
 
 fn new_file(db: &TestDb, contents: &str) -> File {
     File::new(
@@ -106,4 +111,93 @@ fn definition_name_and_scope(
         definition.name(db).text(db).to_string(),
         definition.scope(db),
     )
+}
+
+#[test]
+fn analysis_follows_nested_scopes_and_holes() {
+    let db = TestDb::new();
+    let source = "bquote(f(.(  # note\n  local(function(x) x)  ), quote(local(1))))";
+    let file = new_file(&db, source);
+    let analysis = |needle| {
+        file.analysis_scope_at(&db, offset_of(source, needle))
+            .map(|(scope, range)| (scope.scope_id(&db), range))
+    };
+    let range =
+        |text: &str| TextRange::at(offset_of(source, text), TextSize::from(text.len() as u32));
+    assert_eq!(file.scopes(&db).len(), 3);
+    assert_eq!(
+        analysis("x) "),
+        Some((ScopeId::from(2), range("function(x) x")))
+    );
+    assert_eq!(
+        analysis("local(function"),
+        Some((ScopeId::from(0), range("local(function(x) x)")))
+    );
+    assert_eq!(analysis("# note"), None);
+    assert_eq!(analysis("local(1)"), None);
+}
+
+#[test]
+fn unidentified_scope_can_supply_a_name_without_a_definition() {
+    let db = TestDb::new();
+    let source = "x <- 1; with(df, { function() { x; stop(); missing_name } })";
+    let file = new_file(&db, source);
+    let offset = offset_of(source, "missing_name");
+    let Some(report) = file.suppliers_at(&db, offset) else {
+        panic!("missing use")
+    };
+    assert!(report.has_evidence());
+    assert_eq!(
+        report.paths[0].suppliers[0].evidence,
+        SupplierEvidence::UnidentifiedEnvironment
+    );
+    assert!(!report.paths[0].suppliers[0].ends_path());
+    let Some(stop) = file.suppliers_at(&db, offset_of(source, "stop")) else {
+        panic!("missing stop")
+    };
+    assert_eq!(
+        stop.supplying_package_with_shadowing(&db),
+        Some(SupplyingPackage {
+            package: "base",
+            may_be_shadowed: true
+        })
+    );
+    assert!(!report.uncertain_eager_attach);
+    assert!(file.name_may_be_in_scope(&db, offset, "missing_name"));
+    let definitions = file.resolve_at(&db, offset_of(source, "x;"));
+    assert_eq!(definitions.len(), 1);
+    assert_eq!(
+        definitions[0].name_range(&db).map(|range| range.start()),
+        Some(TextSize::from(0))
+    );
+}
+
+#[test]
+fn lexical_iterator_stops_before_a_shadowed_environment_gap() {
+    let db = TestDb::new();
+    let source = "with(df, local({ x <- 1; x }))";
+    let file = new_file(&db, source);
+    let scope = file.scope_at(&db, offset_of(source, "x }"));
+    let lookup = file.use_lookup(&db, scope.scope_id(&db), UseId::from(0));
+    assert_eq!(lookup.lexical().count(), 1);
+}
+
+#[test]
+fn mismatched_capture_tree_has_no_holes() {
+    let db = TestDb::new();
+    let file = new_file(&db, "bquote(f(.(a), .(x)))");
+    let other = new_file(&db, "bquote(f(.(a), y +1))");
+    let scope = file.scope_at(&db, TextSize::from(0));
+    let Some(argument) = other
+        .syntax_tree(&db)
+        .descendants()
+        .filter_map(AnyRExpression::cast)
+        .find(|expression| expression.syntax().text_trimmed() == "f(.(a), y +1)")
+    else {
+        panic!("missing argument")
+    };
+    assert_eq!(
+        scope.captured_holes(&db, &argument).map(Iterator::count),
+        Some(0)
+    );
 }

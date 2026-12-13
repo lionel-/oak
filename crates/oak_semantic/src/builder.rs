@@ -64,6 +64,7 @@ use oak_index_vec::Idx;
 use oak_index_vec::IndexVec;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
+use scan::ArgumentEffects;
 use scan::BindingSites;
 use scan::BodyScan;
 use scan::CallResolution;
@@ -86,6 +87,8 @@ use crate::resolver::ExportWrites;
 use crate::resolver::ImportsResolver;
 use crate::semantic_index::AttachCandidates;
 use crate::semantic_index::CalleeDependency;
+use crate::semantic_index::CapturedRegion;
+use crate::semantic_index::CapturedRegions;
 use crate::semantic_index::Definition;
 use crate::semantic_index::DefinitionId;
 use crate::semantic_index::EnclosingSnapshotId;
@@ -280,6 +283,7 @@ struct ScanState {
 /// carried into the final [`SemanticIndex`]. Note that the scan reads some of
 /// this data mid-flight, which is why we keep both states in a single builder.
 struct WalkState {
+    captures: FxHashMap<ScopeId, Vec<CapturedRegion>>,
     cursor: control::Cursor<crate::use_def_map::FlowSnapshot>,
     symbol_tables: IndexVec<ScopeId, SymbolTableBuilder>,
     definitions: IndexVec<ScopeId, IndexVec<DefinitionId, Definition>>,
@@ -293,11 +297,6 @@ struct WalkState {
     lazy_snapshots: FxHashMap<(ScopeId, SymbolId, ScopeId), EnclosingSnapshotId>,
     semantic_calls: Vec<SemanticCall>,
     namespace_accesses: Vec<NamespaceAccess>,
-    // `Nested` scopes of blocks whose environment Oak doesn't identify,
-    // which R may run in the caller's frame. Each definition made in a lazy
-    // one, and each that reaches the end of an eager one, is also a possible
-    // definition of its parent.
-    possibly_caller_scopes: FxHashSet<ScopeId>,
 }
 
 impl<R: ImportsResolver> SemanticIndexBuilder<R> {
@@ -316,6 +315,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             parent: None,
             kind: ScopeKind::File,
             range,
+            captures: Default::default(),
             descendants: ScopeId::from(1)..ScopeId::from(1),
         });
 
@@ -366,6 +366,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 static_reads: Vec::new(),
             },
             walk: WalkState {
+                captures: FxHashMap::default(),
                 cursor: Default::default(),
                 symbol_tables,
                 definitions,
@@ -375,7 +376,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 lazy_snapshots: FxHashMap::default(),
                 semantic_calls: Vec::new(),
                 namespace_accesses: Vec::new(),
-                possibly_caller_scopes: FxHashSet::default(),
             },
         }
     }
@@ -392,6 +392,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             parent,
             kind,
             range,
+            captures: Default::default(),
             descendants,
         });
         self.current_scope = id;
@@ -417,8 +418,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
     /// The scope that owns definitions of a `Current + Lazy` NSE scope. The
     /// climb is iterative to handle e.g. `on_load(on_load(...))`. Every other
-    /// scope kind (`File`, `Function`, `Nse(Nested, _)`) owns its definitions
-    /// and stops the climb.
+    /// scope kind (`File`, `Function`, `Nse(Nested, _)`, `UnidentifiedNested`)
+    /// owns its definitions and stops the climb.
     fn enclosing_owner(&self) -> Option<ScopeId> {
         let parent = self.scopes[self.current_scope].parent?;
         self.ancestor_scope_ids(parent)
@@ -511,6 +512,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // range keep their recording order.
         self.callee_dependencies
             .sort_by_key(|dependency| (dependency.range.start(), dependency.range.end()));
+
+        for (scope, regions) in self.walk.captures {
+            self.scopes[scope].captures = CapturedRegions::new(regions);
+        }
 
         let index = SemanticIndex::new(
             self.scopes,
@@ -628,8 +633,8 @@ fn assignment_root(target: &AnyRExpression) -> Option<String> {
 /// argument or through eager `evalq()`. `quote(x)[1] <- v` hides the root,
 /// while `local(x)[1] <- v` evaluates it in a child scope.
 ///
-/// The scan must process `target` first, because its `call_resolutions`
-/// supply the argument effects.
+/// Inspect `target` after the scan records its argument effects and before
+/// the walk consumes them in `take_argument_effects()`.
 fn replacement_root(
     target: &AnyRExpression,
     call_resolutions: &FxHashMap<TextRange, CallResolution>,
@@ -656,8 +661,14 @@ fn evaluates_first_argument_here(
 ) -> bool {
     let effect = call_resolutions
         .get(&call.syntax().text_trimmed_range())
-        .and_then(|resolution| resolution.arguments.as_ref())
-        .and_then(|(actuals, _)| actuals.first())
+        .and_then(|resolution| match &resolution.arguments {
+            ArgumentEffects::Ordinary => None,
+            ArgumentEffects::Scanned { actuals, .. } => actuals.first(),
+            ArgumentEffects::Walked => {
+                stdext::debug_panic!("Replacement target inspected after the walk");
+                None
+            },
+        })
         .and_then(|actual| actual.effect.as_ref());
     matches!(
         effect,

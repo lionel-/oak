@@ -25,7 +25,8 @@ impl<'db> SemanticModel<'db> {
     /// `offset`, such as the identifier under the cursor. The bound name of
     /// an assignment has the type it binds. `None` when `offset` isn't on a
     /// token, is on an argument name such as `recursive` in
-    /// `c(1, recursive = TRUE)`, or no inferred expression contains it.
+    /// `c(1, recursive = TRUE)`, is captured outside a hole, or no inferred
+    /// expression contains it.
     ///
     /// Infers the whole scope containing `offset`.
     pub fn type_at(&self, offset: TextSize) -> Option<Type<'db>> {
@@ -45,10 +46,11 @@ impl<'db> SemanticModel<'db> {
             return None;
         }
 
-        let scope = self.file.scope_at(self.db, offset);
+        let (scope, range) = self.file.analysis_scope_at(self.db, offset)?;
         let inference = infer_scope_types(self.db, scope);
         parent
             .ancestors()
+            .take_while(|node| range.contains_range(node.text_trimmed_range()))
             .filter_map(AnyRExpression::cast)
             .find_map(|expression| inference.expression_type(&ExpressionKey::new(&expression)))
     }

@@ -12,6 +12,7 @@ use oak_core::syntax_ext::RBinaryExpressionExt;
 use crate::effects::QuoteHole;
 use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
+use crate::semantic_index::ScopeKind;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ActualPlacement {
@@ -20,6 +21,15 @@ pub(super) enum ActualPlacement {
     Disputed,
     // Even reads at the indexed site need not refer to caller bindings.
     Unidentified,
+}
+
+impl ActualPlacement {
+    pub(super) fn nested_scope(self, timing: EvalTiming) -> ScopeKind {
+        match self {
+            Self::Selected | Self::Disputed => ScopeKind::Nse(EvalEnv::Nested, timing),
+            Self::Unidentified => ScopeKind::UnidentifiedNested(timing),
+        }
+    }
 }
 
 pub(super) enum Evaluation {

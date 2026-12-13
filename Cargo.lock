@@ -2028,6 +2028,7 @@ dependencies = [
  "biome_rowan",
  "indexmap",
  "insta",
+ "log",
  "oak_core",
  "oak_db",
  "oak_package_metadata",

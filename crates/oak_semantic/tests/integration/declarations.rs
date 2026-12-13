@@ -32,7 +32,8 @@ use crate::common::semantic_call_kinds;
 use crate::resolvers::TestImportsResolver;
 
 const NESTED_EAGER: ScopeKind = ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Eager);
-const NESTED_LAZY: ScopeKind = ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Lazy);
+const UNIDENTIFIED_EAGER: ScopeKind = ScopeKind::UnidentifiedNested(EvalTiming::Eager);
+const UNIDENTIFIED_LAZY: ScopeKind = ScopeKind::UnidentifiedNested(EvalTiming::Lazy);
 const CURRENT_LAZY: ScopeKind = ScopeKind::Nse(EvalEnv::Current, EvalTiming::Lazy);
 
 #[test]
@@ -76,10 +77,10 @@ fn test_eval_block_in_an_unidentified_environment_is_nested() {
     // The block's definitions belong to its scope. R may run it in the
     // caller's frame, so they are possible definitions of the caller too.
     for (code, kind) in [
-        ("evalq(x <- 1, e)", NESTED_EAGER),
-        ("local(x <- 1, e)", NESTED_EAGER),
-        ("withr::defer(x <- 1, envir = e)", NESTED_LAZY),
-        ("rlang::on_load(x <- 1, env = e)", NESTED_LAZY),
+        ("evalq(x <- 1, e)", UNIDENTIFIED_EAGER),
+        ("local(x <- 1, e)", UNIDENTIFIED_EAGER),
+        ("withr::defer(x <- 1, envir = e)", UNIDENTIFIED_LAZY),
+        ("rlang::on_load(x <- 1, env = e)", UNIDENTIFIED_LAZY),
     ] {
         let index = index_with_base(code);
         assert_eq!(nse_scopes(&index), [kind]);
@@ -89,7 +90,7 @@ fn test_eval_block_in_an_unidentified_environment_is_nested() {
 
     // The global environment is not the frame of a function.
     let index = index_with_base("f <- function() evalq(x <- 1, globalenv())");
-    assert_eq!(nse_scopes(&index), [NESTED_EAGER]);
+    assert_eq!(nse_scopes(&index), [UNIDENTIFIED_EAGER]);
     assert!(!bound_in(&index, ScopeId::from(0), "x"));
     assert!(bound_in(&index, ScopeId::from(1), "x"));
     assert!(bound_in(&index, ScopeId::from(2), "x"));
@@ -226,15 +227,15 @@ fn test_supplied_environment_operation_is_recognized_through_its_callee() {
     // binding, although it follows `f`'s definition.
     let code = "f <- function() {\n  p <- \"a.R\"\n  evalq(p <- \"b.R\", environment())\n  source(p)\n}\nenvironment <- function() globalenv()\nf()\n";
     assert_eq!(sourced_paths(code), Vec::<String>::new());
-    assert_eq!(nse_scopes(&index_with_base(code)), [NESTED_EAGER]);
+    assert_eq!(nse_scopes(&index_with_base(code)), [UNIDENTIFIED_EAGER]);
 
     // A possible binding is enough.
     let index = index_with_base(
         "if (k) environment <- function() globalenv()\nevalq(x <- 1, environment())\n",
     );
-    assert_eq!(nse_scopes(&index), [NESTED_EAGER]);
+    assert_eq!(nse_scopes(&index), [UNIDENTIFIED_EAGER]);
     let index = index_with_base("if (k) globalenv <- environment\nevalq(x <- 1, globalenv())\n");
-    assert_eq!(nse_scopes(&index), [NESTED_EAGER]);
+    assert_eq!(nse_scopes(&index), [UNIDENTIFIED_EAGER]);
 
     // The qualified base function is the caller's frame.
     let index = index_with_base("evalq(x <- 1, base::environment())\n");
@@ -534,7 +535,7 @@ fn nse_scopes(index: &SemanticIndex) -> Vec<ScopeKind> {
     index
         .scope_ids()
         .map(|scope| index.scope(scope).kind())
-        .filter(|kind| matches!(kind, ScopeKind::Nse(..)))
+        .filter(|kind| kind.is_nse())
         .collect()
 }
 
