@@ -15,7 +15,7 @@ use crate::imports::attached_package_may_bind;
 use crate::lookup_counts::count_work;
 use crate::lookup_walk::Coverage;
 use crate::lookup_walk::CursorLookup;
-use crate::lookup_walk::ExportClaim;
+use crate::lookup_walk::DeclaredExport;
 use crate::lookup_walk::LookupWalk;
 use crate::lookup_walk::PackageSupplier;
 use crate::lookup_walk::Segment;
@@ -697,7 +697,7 @@ pub(crate) struct SupplierProjection<'db> {
 }
 
 impl<'db> Visit<'db> for SupplierProjection<'db> {
-    const READ_CLAIMS: bool = true;
+    const DECLARED_EXPORTS: bool = true;
 
     fn step(&mut self, step: Step<'db>) {
         match step.segment {
@@ -860,19 +860,19 @@ fn step_evidence<'db>(
         });
     }
 
-    let evidence = match package_step.claim? {
-        ExportClaim::Explicit => match unknown_import_source(db, &chain, text) {
+    let evidence = match package_step.declared_export? {
+        DeclaredExport::Explicit => match unknown_import_source(db, &chain, text) {
             Some(name) => SupplierEvidence::UnknownPackage { name },
             None => SupplierEvidence::Exported { route: chain },
         },
-        ExportClaim::Listed => SupplierEvidence::Exported { route: chain },
-        ExportClaim::Imported => SupplierEvidence::Exported {
+        DeclaredExport::Listed => SupplierEvidence::Exported { route: chain },
+        DeclaredExport::Imported => SupplierEvidence::Exported {
             route: vec![package],
         },
-        ExportClaim::Pattern => SupplierEvidence::PatternExport { package },
-        ExportClaim::Unindexed => SupplierEvidence::Unindexed { package },
-        ExportClaim::Conditional => SupplierEvidence::ConditionalExport { package },
-        ExportClaim::LazyData => SupplierEvidence::LazyData { package },
+        DeclaredExport::Pattern => SupplierEvidence::PatternExport { package },
+        DeclaredExport::Unindexed => SupplierEvidence::Unindexed { package },
+        DeclaredExport::Conditional => SupplierEvidence::ConditionalExport { package },
+        DeclaredExport::LazyData => SupplierEvidence::LazyData { package },
     };
     Some(evidence)
 }

@@ -47,7 +47,7 @@ enum Known<'a> {
     /// to a definition; a layer's count only when one does. A package layer's
     /// exported definitions are bound. A conditional export's own
     /// definitions are not writes of the layer: they bind the name only when
-    /// the directive's condition holds, which its claim already says.
+    /// the directive's condition holds, which its declared export already says.
     ///
     /// At a use, the resolver can't produce a definite scope with no resolved
     /// write: writes other than imports always resolve, and `source()`
@@ -60,10 +60,10 @@ enum Known<'a> {
     Writes { bound: bool },
     /// A layer with no write that can cover the name: a file layer where no
     /// definition resolves, or a package layer without exported definitions,
-    /// with its package facts if it binds the name to a package. The
-    /// package's metadata alone decides coverage, independently of the
-    /// candidates a navigation reader asks for: a conditional export's own
-    /// definitions are such candidates, and its claim says it binds the name
+    /// with its package facts if it binds the name to a package. The package's
+    /// metadata alone decides coverage, independently of the candidates a
+    /// navigation reader asks for: a conditional export's own definitions are
+    /// such candidates, and its declared export says it binds the name
     /// possibly.
     NoWrites(Option<&'a PackageStep<'a>>),
 }
@@ -86,10 +86,12 @@ impl Coverage {
         let covers = match known {
             Known::Writes { bound } => bound,
             Known::NoWrites(None) => false,
-            Known::NoWrites(Some(package)) => match (&package.supplier, package.claim) {
+            Known::NoWrites(Some(package)) => match (&package.supplier, package.declared_export) {
                 (PackageSupplier::Missing(_), _) => true,
                 (PackageSupplier::Package(_), None) => false,
-                (PackageSupplier::Package(_), Some(claim)) => claim_covers(claim),
+                (PackageSupplier::Package(_), Some(declared_export)) => {
+                    declared_export_covers(declared_export)
+                },
             },
         };
         if certain && covers {
@@ -100,14 +102,14 @@ impl Coverage {
     }
 }
 
-/// Whether a package's export claim binds the name on every path.
-fn claim_covers(claim: ExportClaim) -> bool {
-    match claim {
-        ExportClaim::Explicit | ExportClaim::Listed | ExportClaim::Imported => true,
-        ExportClaim::Pattern |
-        ExportClaim::Unindexed |
-        ExportClaim::Conditional |
-        ExportClaim::LazyData => false,
+/// Whether a package's declared export binds the name on every path.
+fn declared_export_covers(declared_export: DeclaredExport) -> bool {
+    match declared_export {
+        DeclaredExport::Explicit | DeclaredExport::Listed | DeclaredExport::Imported => true,
+        DeclaredExport::Pattern |
+        DeclaredExport::Unindexed |
+        DeclaredExport::Conditional |
+        DeclaredExport::LazyData => false,
     }
 }
 
@@ -137,7 +139,7 @@ pub(crate) struct Step<'db> {
     /// Whether the step may bind the name, established with its coverage:
     /// some write of a scope reaches the use or the scope binds the name on
     /// every path, some definition of a file layer resolves, or a package
-    /// layer has exported definitions, an export claim or a supplier absent
+    /// layer has exported definitions, a declared export or a supplier absent
     /// from the importer's environment. A possible attach's incomplete
     /// metadata is not counted ([`Self::possible_attach`]).
     pub(crate) binds: bool,
@@ -276,13 +278,13 @@ impl<'db> PackageSource<'db> {
 pub(crate) struct PackageStep<'db> {
     pub(crate) supplier: PackageSupplier<'db>,
     /// The supplier's export metadata for the name, read when no exported
-    /// definition resolves and either the step can end its path or the
-    /// reader asks for every claim ([`Visit::READ_CLAIMS`]). Otherwise only
-    /// a conditional export is read, as [`ExportClaim::Conditional`]. A
+    /// definition resolves and either the step can end its path or the reader
+    /// asks for every declared export ([`Visit::DECLARED_EXPORTS`]). Otherwise
+    /// only a conditional export is read, as [`DeclaredExport::Conditional`]. A
     /// conditional export's candidates are the package's own definitions.
     /// `None` otherwise, for a missing supplier, and when the metadata says
     /// nothing about the name.
-    pub(crate) claim: Option<ExportClaim>,
+    pub(crate) declared_export: Option<DeclaredExport>,
 }
 
 /// The package a package layer binds the name to.
@@ -297,11 +299,12 @@ pub(crate) enum PackageSupplier<'db> {
 
 /// What a reader projects from a [`LookupWalk`], in lookup order.
 pub(crate) trait Visit<'db> {
-    /// Whether package steps read their supplier's export metadata when no
-    /// definition resolves, even when the step can't end its path. The
-    /// supplier report reports such evidence, and the value reader turns it
-    /// into a possible unknown value; goto doesn't pay for it.
-    const READ_CLAIMS: bool = false;
+    /// Whether every package step reads what its supplier's metadata
+    /// declares about the name when no definition resolves. With `false`,
+    /// only a step that can end its path reads it. The supplier report
+    /// reports such evidence, and the value reader turns it into a possible
+    /// unknown value; goto doesn't pay for it.
+    const DECLARED_EXPORTS: bool = false;
 
     fn step(&mut self, step: Step<'db>);
 
@@ -469,7 +472,8 @@ impl<'db> LookupWalk<'db> {
         let mut own_top_level = None;
         for position in self.environment_positions() {
             let own = position.is_own_top_level();
-            let mut step = self.evaluate_counted(Segment::Alternative, position, V::READ_CLAIMS);
+            let mut step =
+                self.evaluate_counted(Segment::Alternative, position, V::DECLARED_EXPORTS);
             if own {
                 step = step.map(Step::shared);
                 own_top_level = step.clone();
@@ -543,7 +547,7 @@ impl<'db> LookupWalk<'db> {
         let step = self.evaluate_counted(
             Segment::Alternative,
             self.caller_state(caller),
-            V::READ_CLAIMS,
+            V::DECLARED_EXPORTS,
         );
         let step = step.filter(|step| step.binds);
         if step.is_some() && emit_covers(step, Segment::Alternative, visit) {
@@ -601,7 +605,7 @@ impl<'db> LookupWalk<'db> {
         if files.is_empty() {
             return None;
         }
-        let step = self.evaluate_counted(Segment::Alternative, position, V::READ_CLAIMS);
+        let step = self.evaluate_counted(Segment::Alternative, position, V::DECLARED_EXPORTS);
         Some((step.map(Step::shared), files))
     }
 
@@ -649,7 +653,7 @@ impl<'db> LookupWalk<'db> {
         position: Position<'db>,
         visit: &mut V,
     ) -> bool {
-        let step = self.evaluate_counted(segment, position, V::READ_CLAIMS);
+        let step = self.evaluate_counted(segment, position, V::DECLARED_EXPORTS);
         emit_covers(step, segment, visit)
     }
 
@@ -657,10 +661,10 @@ impl<'db> LookupWalk<'db> {
         &self,
         segment: Segment,
         position: Position<'db>,
-        read_claims: bool,
+        declared_exports: bool,
     ) -> Option<Step<'db>> {
         count_work!(StepEvaluation);
-        self.evaluate(segment, position, read_claims)
+        self.evaluate(segment, position, declared_exports)
     }
 
     /// A position's step. `None` for an attach gap
@@ -669,12 +673,12 @@ impl<'db> LookupWalk<'db> {
         &self,
         segment: Segment,
         position: Position<'db>,
-        read_claims: bool,
+        declared_exports: bool,
     ) -> Option<Step<'db>> {
         let (scope, bindings) = match position {
             Position::Bindings { scope, bindings } => (scope, bindings),
             Position::Layer { layer, read } => {
-                return self.evaluate_layer(segment, layer, read, read_claims);
+                return self.evaluate_layer(segment, layer, read, declared_exports);
             },
         };
         let bound = !bindings.may_be_unbound();
@@ -728,7 +732,7 @@ impl<'db> LookupWalk<'db> {
         segment: Segment,
         lookup_layer: LookupLayer,
         read: FileRead,
-        read_claims: bool,
+        declared_exports: bool,
     ) -> Option<Step<'db>> {
         #[cfg(feature = "testing")]
         let layer_label = LayerLabel::of(&lookup_layer);
@@ -790,7 +794,7 @@ impl<'db> LookupWalk<'db> {
                 (supplier, ExportAccess::ImportFrom)
             },
         };
-        let (exported, source, claim) = match supplier {
+        let (exported, source, declared_export) = match supplier {
             PackageSupplier::Package(package) => {
                 let exported = package.resolve(db, name, NamespaceVisibility::Exported);
                 if !exported.is_empty() {
@@ -798,36 +802,41 @@ impl<'db> LookupWalk<'db> {
                         StepSource::Package(PackageSource(PackageCandidates::Exported(exported)));
                     (true, source, None)
                 } else {
-                    // Export metadata is read only for a layer that can end
-                    // the path, or for a reader that asks for every claim.
-                    // Any other step reads only whether the export is
+                    // Export metadata is read only for a layer that can end the
+                    // path, or for a reader that asks for every declared
+                    // export. Any other step reads only whether the export is
                     // conditional, which tells whether the package's own
                     // definitions are candidates.
-                    let claim = match certain || read_claims {
-                        true => export_claim(db, package, name, access),
+                    let declared_export = match certain || declared_exports {
+                        true => declared_export(db, package, name, access),
                         false => is_possible_export(db, package, name)
-                            .then_some(ExportClaim::Conditional),
+                            .then_some(DeclaredExport::Conditional),
                     };
-                    // A conditional export's own definitions bind the name
-                    // only when the directive's condition holds, so the step
-                    // covers it possibly whatever they are, and they are read
-                    // only for a reader that asks for candidates. Own
-                    // definitions with no exported ones mean
-                    // `export_status()` is `NotExported`, so `export_claim()`
-                    // gives `Conditional` whenever they exist.
-                    let source = match claim {
-                        Some(ExportClaim::Conditional) => StepSource::Package(PackageSource(
+                    // A conditional export's own definitions bind the name only
+                    // when the directive's condition holds, so the step covers
+                    // it possibly whatever they are, and they are read only for
+                    // a reader that asks for candidates. Own definitions with
+                    // no exported ones mean `export_status()` is `NotExported`,
+                    // so `declared_export()` gives `Conditional` whenever they
+                    // exist.
+                    let source = match declared_export {
+                        Some(DeclaredExport::Conditional) => StepSource::Package(PackageSource(
                             PackageCandidates::Conditional(package),
                         )),
                         _ => no_package_candidates(),
                     };
-                    (false, source, claim)
+                    (false, source, declared_export)
                 }
             },
             PackageSupplier::Missing(_) => (false, no_package_candidates(), None),
         };
-        let binds = exported || claim.is_some() || matches!(supplier, PackageSupplier::Missing(_));
-        let package = PackageStep { supplier, claim };
+        let binds = exported ||
+            declared_export.is_some() ||
+            matches!(supplier, PackageSupplier::Missing(_));
+        let package = PackageStep {
+            supplier,
+            declared_export,
+        };
         let known = if exported {
             Known::Writes { bound: true }
         } else {
@@ -939,10 +948,10 @@ enum ExportAccess {
 }
 
 /// What a package's export metadata says about a name: from
-/// [`export_claim()`] when no definition resolves, or
-/// [`ExportClaim::Conditional`] for a conditional export's own definitions.
+/// [`declared_export()`] when no definition resolves, or
+/// [`DeclaredExport::Conditional`] for a conditional export's own definitions.
 #[derive(Clone, Copy)]
-pub(crate) enum ExportClaim {
+pub(crate) enum DeclaredExport {
     /// [`ExportStatus::Explicit`], which can re-export an import.
     Explicit,
     /// [`ExportStatus::Listed`].
@@ -957,15 +966,15 @@ pub(crate) enum ExportClaim {
 
 /// Classify `package`'s export metadata for `name`, read through `access`.
 /// `None` when the metadata gives no evidence about `name`.
-fn export_claim<'db>(
+fn declared_export<'db>(
     db: &'db dyn Db,
     package: Package,
     name: Name<'db>,
     access: ExportAccess,
-) -> Option<ExportClaim> {
+) -> Option<DeclaredExport> {
     let text = name.text(db).as_str();
-    // Read only for a pattern or unindexed status, so a claim of any other
-    // kind doesn't depend on whether the package's sources have arrived.
+    // Read only for a pattern or unindexed status, so a declared export of any
+    // other kind doesn't depend on whether the package's sources have arrived.
     let exports_known = || package.exports_known(db);
     let is_lazy_data = || {
         matches!(access, ExportAccess::Attach) &&
@@ -974,20 +983,20 @@ fn export_claim<'db>(
                 .binary_search_by(|lazy| lazy.as_str().cmp(text))
                 .is_ok()
     };
-    let claim = match package.export_status(db, text) {
-        ExportStatus::Explicit => ExportClaim::Explicit,
-        ExportStatus::Listed => ExportClaim::Listed,
-        ExportStatus::Pattern if !exports_known() => ExportClaim::Pattern,
-        ExportStatus::Unrestricted if !exports_known() => ExportClaim::Unindexed,
-        _ if is_possible_export(db, package, name) => ExportClaim::Conditional,
-        _ if is_lazy_data() => ExportClaim::LazyData,
+    let declared_export = match package.export_status(db, text) {
+        ExportStatus::Explicit => DeclaredExport::Explicit,
+        ExportStatus::Listed => DeclaredExport::Listed,
+        ExportStatus::Pattern if !exports_known() => DeclaredExport::Pattern,
+        ExportStatus::Unrestricted if !exports_known() => DeclaredExport::Unindexed,
+        _ if is_possible_export(db, package, name) => DeclaredExport::Conditional,
+        _ if is_lazy_data() => DeclaredExport::LazyData,
         _ => return None,
     };
-    match (access, claim) {
-        (ExportAccess::ImportFrom, ExportClaim::Pattern | ExportClaim::Unindexed) => {
-            Some(ExportClaim::Imported)
+    match (access, declared_export) {
+        (ExportAccess::ImportFrom, DeclaredExport::Pattern | DeclaredExport::Unindexed) => {
+            Some(DeclaredExport::Imported)
         },
-        _ => Some(claim),
+        _ => Some(declared_export),
     }
 }
 
@@ -997,8 +1006,8 @@ fn export_claim<'db>(
 ///
 /// Tracked so a tracked reader of the walk depends on this answer rather than
 /// on [`Package::export_names()`] and [`Package::namespace()`] as a whole.
-/// Every package step that misses the name and doesn't read its full export
-/// claim asks this, so a direct read would re-execute the reader after any
+/// Every package step that misses the name and doesn't read its full declared
+/// export asks this, so a direct read would re-execute the reader after any
 /// edit to the package's exports, even one that leaves `name` unexported. The `bool` compares equal across such
 /// edits, so Salsa backdates it. Reads only package inputs and `SourceDb`
 /// queries over them, so it cannot take part in a cycle.

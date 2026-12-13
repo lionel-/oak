@@ -67,8 +67,8 @@ impl<'db> UseLookup<'db> {
 }
 
 /// The value reader's projection of a [`LookupWalk`]. It reads every package
-/// step's export claim, so that a package step that isn't certainly in front
-/// of the use, with a pattern, conditional or lazy-data claim, still binds
+/// step's declared export, so that a package step that isn't certainly in front
+/// of the use, with a pattern, conditional or lazy-data export, still binds
 /// the name possibly.
 pub(crate) struct ValueProjection<'a, 'db, V> {
     db: &'db dyn Db,
@@ -77,7 +77,7 @@ pub(crate) struct ValueProjection<'a, 'db, V> {
 }
 
 impl<'db, V: ValueVisit<'db>> Visit<'db> for ValueProjection<'_, 'db, V> {
-    const READ_CLAIMS: bool = true;
+    const DECLARED_EXPORTS: bool = true;
 
     fn step(&mut self, step: Step<'db>) {
         let binds = binds(self.db, self.name, &step);
@@ -280,7 +280,7 @@ mod testing {
     }
 
     impl<'db, V: Visit<'db>> Visit<'db> for Recording<'_, 'db, V> {
-        const READ_CLAIMS: bool = V::READ_CLAIMS;
+        const DECLARED_EXPORTS: bool = V::DECLARED_EXPORTS;
 
         fn step(&mut self, step: Step<'db>) {
             let coverage = match step.coverage {
