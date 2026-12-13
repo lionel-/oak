@@ -9,6 +9,24 @@
 # declarations read have the same names, positions and defaults in all of them.
 # `source()` gained `catch.aborts` in R 4.4.0, after the formals read here.
 
+environment <- function(fun = NULL) {
+    declare(oak(Returns(if (.(missing(fun))) Environment(.(parent.frame())))))
+}
+
+globalenv <- function() {
+    declare(oak(Returns(Environment(.(globalenv())))))
+}
+
+parent.frame <- function(n = 1) {
+    declare(oak(Returns(
+        if (.(missing(n))) Environment(.(parent.frame(2))) else Environment
+    )))
+}
+
+new.env <- function(hash = TRUE, parent = parent.frame(), size = 29L) {
+    declare(oak(Returns(Environment(.(new.env(parent = parent))))))
+}
+
 evalq <- function(
     expr,
     envir = parent.frame(),
@@ -172,7 +190,13 @@ source <- function(
 ) {
     declare(oak(Source(
         .(file),
-        envir = if (.(local)) .(parent.frame()) else .(globalenv())
+        envir = if (.(is.environment(local))) {
+            .(local)
+        } else if (.(local)) {
+            .(parent.frame())
+        } else {
+            .(globalenv())
+        }
     )))
 }
 

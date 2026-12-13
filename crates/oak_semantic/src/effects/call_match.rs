@@ -50,6 +50,8 @@ pub struct ArgumentEffect {
     /// Whether R may evaluate the argument in an environment other than the
     /// caller's frame. Such an argument reads no tracked value.
     pub elsewhere: bool,
+    /// Read this inert environment before the code it places.
+    pub(crate) before_code: bool,
 }
 
 impl<'a> CallMatch<'a> {

@@ -440,23 +440,25 @@ impl<'db> InferenceBuilder<'db> {
         if known == Some(KnownFunction::Stop) {
             return Type::Never;
         }
-        let Some(declaration) = self.declarations.lookup(&callee.package, &callee.name) else {
+        let Some(declaration) = self
+            .declarations
+            .lookup_declaration(&callee.package, &callee.name)
+        else {
             return Type::Unknown;
         };
-        let has_value = declaration.has_value();
-        if !has_value && known != Some(KnownFunction::C) {
-            return Type::Unknown;
+        let matched = CallMatch::new(declaration, call);
+        if matched.returns_environment() {
+            return Type::Environment;
         }
 
         // An uncertain candidate contributes a result type but cannot
         // establish that a coercion takes place.
-        let matched = CallMatch::new(&declaration, call);
         let result = if known == Some(KnownFunction::C) {
             self.infer_c(&matched, !callee.may_be_shadowed)
         } else {
             Type::Unknown
         };
-        if !has_value {
+        if !declaration.has_value() {
             return result;
         }
         let mut context = self.value_context(call.syntax());
@@ -747,7 +749,10 @@ fn callee_function(
     match call.function().ok()? {
         AnyRExpression::RIdentifier(identifier) => {
             let name = identifier.name_text();
-            if !declarations.annotates(&name) && !KnownFunction::has_name(&name) {
+            if !declarations.annotates(&name) &&
+                !declarations.declares_environment(&name) &&
+                !KnownFunction::has_name(&name)
+            {
                 return None;
             }
             let start = identifier.syntax().text_trimmed_range().start();
@@ -828,7 +833,10 @@ impl ArgumentVector {
             .elements(db)
             .iter()
             .filter(|member| {
-                let unknown = matches!(member, Type::Unknown | Type::Function(_));
+                let unknown = matches!(
+                    member,
+                    Type::Unknown | Type::Function(_) | Type::Environment
+                );
                 unknown_member |= unknown;
                 !unknown
             })
@@ -841,7 +849,9 @@ impl ArgumentVector {
     fn of_member<'db>(db: &'db dyn Db, ty: Type<'db>) -> ArgumentVector {
         match ty {
             Type::Never => ArgumentVector::Never,
-            Type::Unknown | Type::Divergent(_) | Type::Function(_) => ArgumentVector::Unknown,
+            Type::Unknown | Type::Divergent(_) | Type::Function(_) | Type::Environment => {
+                ArgumentVector::Unknown
+            },
             Type::Null => ArgumentVector::Null,
             Type::Atomic(atomic) => ArgumentVector::Vector {
                 storage: atomic.storage(db),

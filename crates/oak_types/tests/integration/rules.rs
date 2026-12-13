@@ -1,7 +1,12 @@
 //! One test per inference rule, read through `SemanticModel::type_at()`.
 
+use oak_db::OakDatabase;
+
+use crate::support::install_package;
 use crate::support::shown;
+use crate::support::type_at;
 use crate::support::type_in;
+use crate::support::upsert;
 
 #[test]
 fn test_literals_read_as_the_evaluator_reads_them() {
@@ -32,6 +37,77 @@ fn test_literal_the_evaluator_declines_is_unknown() {
 #[test]
 fn test_null() {
     assert_eq!(type_in("x <- NULL\nx\n", "x"), shown("NULL"));
+}
+
+#[test]
+fn test_attached_type_only_environment_result() {
+    let mut db = OakDatabase::new();
+    install_package(&mut db, "rlang", Some(&["env"]), &[]);
+    let file = upsert(&mut db, "test.R", "library(rlang); e <- env(x = 1); e");
+    assert_eq!(type_at(&db, file, "e"), shown("environment"));
+}
+
+#[test]
+fn test_declared_environment_results() {
+    for call in [
+        "environment()",
+        "globalenv()",
+        "new.env(hash = FALSE)",
+        "parent.frame()",
+        "parent.frame(1)",
+        "rlang::current_env()",
+        "rlang::global_env()",
+        "rlang::caller_env(2)",
+        "rlang::env(x = 1)",
+    ] {
+        assert_eq!(
+            type_in(&format!("e <- {call}\ne\n"), "e\n"),
+            shown("environment")
+        );
+    }
+    for call in [
+        "environment(NULL)",
+        "environment(sum)",
+        "globalenv(1)",
+        "new.env(bad = 1)",
+    ] {
+        assert_eq!(
+            type_in(&format!("e <- {call}\ne\n"), "e\n"),
+            shown("Unknown")
+        );
+    }
+    assert_eq!(
+        type_in(
+            "if (flag) environment <- identity; e <- environment(); e",
+            "e"
+        ),
+        shown("Unknown")
+    );
+    assert_eq!(
+        type_in("evalq(environment(), e)", "()"),
+        shown("Unknown | environment")
+    );
+    assert_eq!(
+        type_in("e <- if (flag) environment() else globalenv(); e", "e"),
+        shown("environment")
+    );
+    assert_eq!(
+        type_in("e <- if (flag) environment() else 1; e", "e"),
+        shown("environment | 1")
+    );
+}
+
+#[test]
+fn test_environment_argument_precedes_the_block() {
+    for call in [
+        "evalq(e <- 3, e)",
+        "local(e <- 3, e)",
+        "eval(quote(e <- 3), e)",
+    ] {
+        let code = format!("e <- environment()\n{call}\ne\n");
+        assert_eq!(type_in(&code, "e)"), shown("environment"));
+        assert_eq!(type_in(&code, "e\n"), shown("3"));
+    }
 }
 
 #[test]

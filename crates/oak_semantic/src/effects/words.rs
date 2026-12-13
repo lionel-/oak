@@ -15,12 +15,16 @@ use biome_rowan::AstNode;
 use biome_rowan::AstPtr;
 use oak_core::syntax_ext::RIdentifierExt;
 
+use crate::builder::call_head;
+use crate::builder::CallHead;
 use crate::declaration::Condition;
 use crate::declaration::Declaration;
 use crate::declaration::EffectEntry;
+use crate::declaration::EnvOperand;
 use crate::declaration::Evaluation;
 use crate::declaration::Hole;
 use crate::declaration::Operand;
+use crate::declaration::TypeExpr;
 use crate::effects::call_match::ArgumentEffect;
 use crate::effects::call_match::CallMatch;
 use crate::effects::call_match::Placement;
@@ -34,6 +38,7 @@ use crate::effects::ArgumentDomain;
 use crate::effects::AssignBinding;
 use crate::effects::AttachTarget;
 use crate::effects::CallContext;
+use crate::effects::DeclarationTable;
 use crate::effects::Domain;
 use crate::effects::EnclosingWrite;
 use crate::effects::RangedAstPtr;
@@ -45,6 +50,7 @@ use crate::effects::SourceTarget;
 use crate::effects::TargetAccess;
 use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
+use crate::signature::EnvOperation;
 use crate::signature::FormalDefault;
 use crate::value::Value;
 use crate::value_eval::literal_value;
@@ -86,8 +92,8 @@ impl EvalQScope {
     /// the nested fallback. `enclos` only says where lookups continue when
     /// `envir` is not an environment; the index's one nested scope kind
     /// already continues in the caller, so `enclos` doesn't change the scope.
-    fn new(env: CallEnv, is_global: bool) -> Self {
-        let (env, identified) = match env.at(is_global) {
+    fn new(env: CallEnv) -> Self {
+        let (env, identified) = match env {
             CallEnv::Caller => (EvalEnv::Current, true),
             CallEnv::NewUnderCaller => (EvalEnv::Nested, true),
             CallEnv::Global | CallEnv::Unknown => (EvalEnv::Nested, false),
@@ -126,16 +132,32 @@ impl Declaration {
     /// validated after the elements are evaluated. Closures match their
     /// arguments before forcing any.
     pub fn matches_after_evaluation(&self) -> bool {
-        self.effects()
-            .iter()
-            .any(|effect| matches!(effect, EffectEntry::Combine { .. }))
+        if self.has_value() {
+            return true;
+        }
+        // The zero-argument stubs that return the global environment
+        // unconditionally describe one builtin and its alias.
+        let Some(Operand::Type(TypeExpr::Environment(Some(operand)))) = self.return_operand()
+        else {
+            return false;
+        };
+        self.signature().formals().is_empty() &&
+            matches!(
+                **operand,
+                Operand::Hole(Hole::Environment(EnvOperand::Operation(
+                    EnvOperation::GlobalEnv
+                )))
+            )
     }
 
     /// Whether the scan consumes anything in the declaration. Argument
     /// domains and the return type alone don't count: `requireNamespace()`,
     /// `loadNamespace()` and `stop()` are not semantic.
     pub fn is_semantic(&self) -> bool {
-        self.has_effects() || self.has_value() || self.returns_quoted_formal().is_some()
+        self.has_effects() ||
+            self.has_value() ||
+            self.produces_environment() ||
+            self.returns_quoted_formal().is_some()
     }
 
     /// Whether a call may bind names: through a source, an assign or a
@@ -236,35 +258,49 @@ impl CallMatch<'_> {
         }
         let declaration = self.declaration;
         let misplaced = self.is_misplaced();
-        let value_elsewhere = self.assign_value_elsewhere(ctx);
-        if !declaration.has_argument_effects() && !misplaced && value_elsewhere.is_none() {
+        let delayed = self.delayed_value();
+        if !declaration.has_argument_effects() && !misplaced && delayed.is_none() {
             return None;
         }
         let operands = self.operands();
         let is_global = ctx.current_scope_is_global();
+        // Siblings cannot change a frame fixed by the declaration. A supplied
+        // environment can move ahead of captured code only if it crosses no
+        // effects. In particular `delayedAssign()` forces `x` before `assign.env`.
+        let supplied = self.matched.arguments().any(|arg| {
+            arg.value.is_some() &&
+                arg.formal
+                    .is_some_and(|name| declaration.environment_argument(name))
+        });
+        let captured = |name: &str| {
+            !matches!(
+                declaration.evaluation_of(name),
+                None | Some(Evaluation::Qualified(_))
+            ) || delayed.is_some_and(|(value, _)| value == name)
+        };
+        let in_order = !misplaced && (!supplied || self.other_arguments_inert(captured, ctx));
+        let value_elsewhere = delayed.and_then(|(name, env)| {
+            // A literal reads no bindings in `eval.env`.
+            if literal_value(self.matched.get(name)?).is_some() {
+                return None;
+            }
+            (!in_order || operands.environment(Some(env), ctx, is_global) != CallEnv::Caller)
+                .then_some(name)
+        });
         let mut arguments = Vec::with_capacity(self.matched.len());
         for argument in self.matched.arguments() {
             let evaluation = argument
                 .formal
                 .and_then(|formal| declaration.evaluation_of(formal));
-            let (effect, elsewhere) = match (evaluation, argument.formal) {
-                (Some(evaluation), Some(formal)) => {
-                    let in_order = match evaluation {
-                        Evaluation::EvalQ {
-                            timing: EvalTiming::Eager,
-                            ..
-                        } => self.other_arguments_inert(formal, ctx),
-                        _ => true,
-                    };
-                    argument_effect(
-                        &operands,
-                        evaluation,
-                        argument.value,
-                        is_global,
-                        in_order,
-                        ctx,
-                    )
-                },
+            let (effect, elsewhere) = match evaluation {
+                Some(evaluation) => argument_effect(
+                    &operands,
+                    evaluation,
+                    argument.value,
+                    is_global,
+                    in_order,
+                    ctx,
+                ),
                 _ => (None, false),
             };
             let elsewhere = elsewhere ||
@@ -272,26 +308,30 @@ impl CallMatch<'_> {
                 argument
                     .formal
                     .is_some_and(|formal| value_elsewhere == Some(formal));
-            arguments.push(ArgumentEffect { effect, elsewhere });
+            let before_code = supplied &&
+                in_order &&
+                argument
+                    .formal
+                    .is_some_and(|name| declaration.environment_argument(name));
+            arguments.push(ArgumentEffect {
+                effect,
+                elsewhere,
+                before_code,
+            });
         }
         Some(arguments)
     }
 
-    /// The formal of an `Assign` value that R evaluates in a `value_envir`
-    /// other than the caller's frame, as `delayedAssign()` does with
-    /// `eval.env`.
-    fn assign_value_elsewhere(&self, ctx: &mut CallContext<'_>) -> Option<&str> {
+    /// The captured `Assign` value and its evaluation environment, as in
+    /// `delayedAssign()` with `eval.env`.
+    fn delayed_value(&self) -> Option<(&str, &Operand)> {
         let assign = self.declaration.assign_entry()?;
         let value_envir = assign.value_envir?;
         let Operand::Hole(Hole::Force(formal) | Hole::Substitute(formal)) = assign.value else {
             return None;
         };
-        let is_global = ctx.current_scope_is_global();
-        let env = self
-            .operands()
-            .environment(Some(value_envir), ctx)
-            .at(is_global);
-        (env != CallEnv::Caller).then(|| self.declaration.formal(*formal).name())
+        let value = self.declaration.formal(*formal).name();
+        self.matched.supplies(value).then_some((value, value_envir))
     }
 
     /// How the call treats each argument it supplies, by position, read from
@@ -300,6 +340,7 @@ impl CallMatch<'_> {
     pub(crate) fn argument_treatment(
         &self,
         is_global: bool,
+        declarations: &DeclarationTable,
     ) -> Option<Vec<(usize, ArgumentTreatment)>> {
         if self.placement() != Placement::Certain {
             return None;
@@ -327,9 +368,13 @@ impl CallMatch<'_> {
                     let treatment = match declaration.evaluation_of(argument.formal?)? {
                         Evaluation::Quote => ArgumentTreatment::Quote,
                         Evaluation::EvalQ { envir, timing, .. } => {
-                            let env = operands.environment(envir.as_ref(), &mut SyntaxReader);
+                            let env = operands.environment(
+                                envir.as_ref(),
+                                &mut SyntaxReader::Comparison(declarations),
+                                is_global,
+                            );
                             ArgumentTreatment::EvalQ {
-                                scope: EvalQScope::new(env, is_global),
+                                scope: EvalQScope::new(env),
                                 timing: *timing,
                             }
                         },
@@ -402,17 +447,6 @@ impl CallMatch<'_> {
         }
         let operands = self.operands();
 
-        let Some(envir) = operands.select(envir, ctx) else {
-            return unresolved("a flag that selects the environment is not a known logical value");
-        };
-        let env = match operands.environment(Some(envir), ctx) {
-            CallEnv::Caller => SelectedEnv::Caller,
-            CallEnv::Global => SelectedEnv::Global,
-            CallEnv::NewUnderCaller | CallEnv::Unknown => {
-                return unresolved("explicit environment is not tracked");
-            },
-        };
-
         let Some(path) = operands.select(path, ctx) else {
             return unresolved("a flag that selects the path is not a known logical value");
         };
@@ -447,6 +481,21 @@ impl CallMatch<'_> {
             return unresolved("expected exactly one file path");
         }
 
+        // Only a known path needs a destination. In particular, a frame
+        // lookup cannot explain a source whose path was already unknown.
+        let Some(envir) = operands.select(envir, ctx) else {
+            return unresolved("the environment condition is unknown");
+        };
+        if self.environment_may_change(envir, ctx) {
+            return unresolved("an argument may change the supplied environment");
+        }
+        let env = match operands.raw_environment(Some(envir), ctx) {
+            CallEnv::Caller => SelectedEnv::Caller,
+            CallEnv::Global => SelectedEnv::Global,
+            CallEnv::NewUnderCaller | CallEnv::Unknown => {
+                return unresolved("explicit environment is not tracked");
+            },
+        };
         let paths = paths
             .into_iter()
             .map(|path| SourcePath { path, target })
@@ -478,14 +527,10 @@ impl CallMatch<'_> {
             );
             None
         };
-        if operands.environment(Some(assign.envir), ctx).at(is_global) != CallEnv::Caller {
-            return unresolved("the target environment is not the calling frame");
-        }
-        let explicit_envir = matches!(
-            operands.select(assign.envir, ctx),
-            Some(Operand::Hole(Hole::Force(formal)))
-                if matches!(operands.formal_value(*formal), FormalValue::Supplied(_))
-        );
+        let Some(envir) = operands.select(assign.envir, ctx) else {
+            return unresolved("the target environment is unknown");
+        };
+        let explicit_envir = operands.supplied_expression(envir).is_some();
         let may_inherit = assign
             .inherits
             .is_some_and(|inherits| operands.logical(inherits, ctx) != Some(false));
@@ -495,6 +540,11 @@ impl CallMatch<'_> {
 
         let name_expr = operands.supplied_expression(assign.name)?;
         let name = self.assigned_name(ctx)?;
+        if self.environment_may_change(envir, ctx) ||
+            operands.environment(Some(envir), ctx, is_global) != CallEnv::Caller
+        {
+            return unresolved("the target environment is not the calling frame");
+        }
 
         Some(vec![AssignBinding {
             name,
@@ -502,6 +552,45 @@ impl CallMatch<'_> {
             value_expr: operands.supplied_expression(assign.value).map(AstPtr::new),
             target: TargetAccess::Write,
         }])
+    }
+
+    /// `assign()` can force its value before its environment. Do not rely
+    /// on the entry binding if another argument can overwrite it. Captured
+    /// syntax, including the value of `delayedAssign()`, isn't such a write.
+    fn environment_may_change(&self, envir: &Operand, ctx: &CallContext<'_>) -> bool {
+        let operands = self.operands();
+        let Operand::Hole(Hole::Force(formal)) = envir else {
+            return false;
+        };
+        let formal = operands.formal_name(*formal);
+        let Some(value) = self.matched.get(formal) else {
+            return false;
+        };
+        let name = match value {
+            AnyRExpression::RIdentifier(identifier) => identifier.name_text(),
+            AnyRExpression::RCall(call) => match call_head(call) {
+                CallHead::Bare(name) => name.to_string(),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let captured = self
+            .declaration
+            .assign_entry()
+            .and_then(|assign| match assign.value {
+                Operand::Hole(Hole::Substitute(formal)) => Some(operands.formal_name(*formal)),
+                _ => None,
+            });
+        self.matched.arguments().any(|argument| {
+            if argument.formal == Some(formal) ||
+                (captured.is_some() && argument.formal == captured)
+            {
+                return false;
+            }
+            argument
+                .value
+                .is_some_and(|other| ctx.may_write(other, &name))
+        })
     }
 
     /// The name an `Assign` call writes, by static evaluation, whatever
@@ -533,14 +622,14 @@ impl CallMatch<'_> {
     /// static evaluation, so it can be asked before any scan. Only an
     /// `Assign` with an `inherits` operand can search enclosing frames; with
     /// one, an explicit target environment other than the caller's frame may
-    /// be an enclosing frame too. A supplied environment operation such as
-    /// `environment()` counts as one, since whether its function is base's
-    /// depends on bindings (see [`SyntaxReader`]).
+    /// be an enclosing frame too. A bare `environment()` counts as one:
+    /// only a qualified producer or the declaration's default can rule out
+    /// a write to an enclosing frame before lookup (see [`SyntaxReader`]).
     ///
     /// Anything but an absent or literal `FALSE` `inherits` may search
     /// enclosing frames. The name must be a literal string, decoded, since no
     /// binding is tracked yet to read a value from.
-    pub fn enclosing_write(&self) -> EnclosingWrite {
+    pub fn enclosing_write(&self, declarations: &DeclarationTable) -> EnclosingWrite {
         let Some(assign) = self.declaration.assign_entry() else {
             return EnclosingWrite::None;
         };
@@ -557,8 +646,9 @@ impl CallMatch<'_> {
         let searches = operands
             .supplied_expression(inherits)
             .is_some_and(|value| !matches!(value, AnyRExpression::RFalseExpression(_)));
-        let elsewhere =
-            operands.environment(Some(assign.envir), &mut SyntaxReader) != CallEnv::Caller;
+        let elsewhere = operands
+            .raw_environment(Some(assign.envir), &mut SyntaxReader::Prepass(declarations)) !=
+            CallEnv::Caller;
         if !searches && !elsewhere {
             return EnclosingWrite::None;
         }
@@ -593,31 +683,28 @@ impl CallMatch<'_> {
         if self.is_rejected() || self.is_misplaced() {
             return false;
         }
-        if !self.other_arguments_inert(self.declaration.formal(*expr).name(), ctx) {
+        let code = self.declaration.formal(*expr).name();
+        if !self.other_arguments_inert(|name| name == code, ctx) {
             return false;
         }
         let is_global = ctx.current_scope_is_global();
-        self.operands().environment(envir, ctx).at(is_global) == CallEnv::Caller
+        self.operands().environment(envir, ctx, is_global) == CallEnv::Caller
     }
 
-    /// Whether every argument the call supplies, other than the one for
-    /// `code`, is free of effects by construction: empty, a literal or an
-    /// environment operation. R evaluates the other arguments before the
-    /// code runs, as `eval()` forces `envir` and `enclos` first, while the
-    /// scan and the walk read the arguments in written order. The two
-    /// orders agree only when no other argument has an effect, as in
+    /// Can the scan read the supplied environment before the captured code?
+    /// R can force `envir` and `enclos` first. An effect in another argument
+    /// could change the result, as in
     /// `evalq(source(p), environment(), { p <- "b.R"; environment() })`,
     /// where `source()` reads the `p` that `enclos` assigns.
-    fn other_arguments_inert(&self, code: &str, ctx: &mut CallContext<'_>) -> bool {
+    fn other_arguments_inert(
+        &self,
+        captured: impl Fn(&str) -> bool,
+        ctx: &mut CallContext<'_>,
+    ) -> bool {
         self.matched
             .arguments()
-            .filter(|argument| argument.formal != Some(code))
-            .all(|argument| match argument.value {
-                None => true,
-                Some(value) => {
-                    literal_value(value).is_some() || ctx.resolve_env_operation(value).is_some()
-                },
-            })
+            .filter(|argument| !argument.formal.is_some_and(&captured))
+            .all(|argument| argument.value.is_none_or(|value| ctx.inert(value)))
     }
 
     /// The argument a call that `Returns` a formal's syntax returns, as in
@@ -694,6 +781,27 @@ impl CallMatch<'_> {
 }
 
 impl Declaration {
+    /// The environment is selected before the captured code runs. Only
+    /// move inert operands: they introduce neither scopes nor definitions.
+    fn environment_argument(&self, name: &str) -> bool {
+        let reads = |operand: &Operand| operand.reads_formal(self, name);
+        self.arguments()
+            .iter()
+            .any(|entry| match entry.evaluation() {
+                Some(Evaluation::EvalQ { envir, enclos, .. }) => {
+                    envir.iter().chain(enclos).any(reads)
+                },
+                Some(Evaluation::Bquote { where_env, .. }) => where_env.iter().any(reads),
+                Some(Evaluation::Substitute { env }) => env.iter().any(reads),
+                _ => false,
+            }) ||
+            self.assign_entry().is_some_and(|assign| {
+                assign
+                    .value_envir
+                    .is_some_and(|eval| reads(eval) || reads(assign.envir))
+            })
+    }
+
     /// A read-write operator binds the result of applying its right operand
     /// to the target, as in `x %<>% f()`. Only a plain write binds the
     /// right operand itself.
@@ -739,7 +847,7 @@ impl Declaration {
             Operand::If {
                 condition: Condition::Force(flag),
                 then,
-                otherwise,
+                otherwise: Some(otherwise),
             } => match (then.as_ref(), otherwise.as_ref()) {
                 (Operand::Hole(Hole::Force(then)), Operand::Hole(Hole::Substitute(otherwise)))
                     if then == otherwise =>
@@ -826,6 +934,7 @@ fn inert_arguments(count: usize) -> Vec<ArgumentEffect> {
     let inert = ArgumentEffect {
         effect: Some(ResolvedArgumentEffect::Quote { holes: Vec::new() }),
         elsewhere: false,
+        before_code: false,
     };
     vec![inert; count]
 }
@@ -835,10 +944,8 @@ fn inert_arguments(count: usize) -> Vec<ArgumentEffect> {
 /// frame: an `EvalQ` block whose environment Oak doesn't identify, or the
 /// holes of a `Bquote` capture whose `where` is not the caller's frame.
 ///
-/// `in_order` is false for an eager `EvalQ` block when another argument
-/// of the call may have an effect (see
-/// [`CallMatch::other_arguments_inert()`]). The block's environment is then
-/// left unidentified.
+/// When `in_order` is false, argument matching or evaluation order leaves
+/// the supplied environment unidentified (see `CallMatch::argument_effects()`).
 fn argument_effect(
     operands: &CallOperands,
     evaluation: &Evaluation,
@@ -854,10 +961,10 @@ fn argument_effect(
         ),
         Evaluation::EvalQ { envir, timing, .. } => {
             let env = match in_order {
-                true => operands.environment(envir.as_ref(), ctx),
+                true => operands.environment(envir.as_ref(), ctx, is_global),
                 false => CallEnv::Unknown,
             };
-            let scope = EvalQScope::new(env, is_global);
+            let scope = EvalQScope::new(env);
             if !scope.identified {
                 log::trace!(
                     "Quoted block at {:?} analyzed in a nested scope: its environment is not one the index tracks",
@@ -881,8 +988,10 @@ fn argument_effect(
             let holes = value
                 .map(|expr| bquote::unquote_holes(expr, splice))
                 .unwrap_or_default();
-            let elsewhere =
-                operands.environment(where_env.as_ref(), ctx).at(is_global) != CallEnv::Caller;
+            let elsewhere = !holes.is_empty() &&
+                (!in_order ||
+                    operands.environment(where_env.as_ref(), ctx, is_global) !=
+                        CallEnv::Caller);
             (Some(ResolvedArgumentEffect::Quote { holes }), elsewhere)
         },
         Evaluation::Substitute { env } => {
@@ -890,13 +999,13 @@ fn argument_effect(
             // environment names a frame or list it can't see into, so the
             // argument stays a plain quote. Substitution is disabled in the
             // global environment.
-            let env = operands.environment(env.as_ref(), ctx);
-            let holes = match value {
-                Some(expr) if env == CallEnv::Caller && !is_global => {
-                    substitute::substituted_symbols(expr, ctx)
-                },
+            let mut holes = match value {
+                Some(expr) if in_order => substitute::substituted_symbols(expr, ctx),
                 _ => Vec::new(),
             };
+            if !holes.is_empty() && !operands.substitutes_in_caller(env.as_ref(), ctx, is_global) {
+                holes.clear();
+            }
             (Some(ResolvedArgumentEffect::Quote { holes }), false)
         },
         Evaluation::Qualified(_) => (None, false),
@@ -925,7 +1034,7 @@ fn attach_name(
         Operand::If {
             condition,
             then,
-            otherwise,
+            otherwise: Some(otherwise),
         } => match operands.condition(*condition, ctx) {
             Some(true) => attach_name(operands, then, ctx),
             Some(false) => attach_name(operands, otherwise, ctx),
@@ -960,7 +1069,11 @@ fn attach_name(
             },
             FormalValue::Default(_) | FormalValue::Missing => AttachName::Omitted,
         },
-        Operand::Hole(Hole::Environment(_)) | Operand::Type(_) => static_attach_name(None),
+        Operand::If {
+            otherwise: None, ..
+        } |
+        Operand::Hole(Hole::Environment(_)) |
+        Operand::Type(_) => static_attach_name(None),
     }
 }
 

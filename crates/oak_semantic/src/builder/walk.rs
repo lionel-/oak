@@ -726,11 +726,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         };
         let items = args.items();
 
-        for (i, item) in items.iter().enumerate() {
-            let Ok(arg) = item else { continue };
-            let Some(value) = arg.value() else { continue };
-
-            let actual = &effects[i];
+        // In `evalq(e <- 3, e)` the environment use reaches the definition
+        // from before the block. Only inert arguments move, so scopes
+        // and definitions stay in source order.
+        for (value, actual) in Actual::in_order(&items, &effects) {
             LoopVisitor::<Walk>::in_actual(self, actual.placement, &value, |this| {
                 let Some(effect) = &actual.effect else {
                     this.walk_ordinary_argument(&value);
@@ -1424,5 +1423,31 @@ impl<R: ImportsResolver> LoopVisitor<Walk> for SemanticIndexBuilder<R> {
     }
     fn repeated(&mut self, expr: &AnyRExpression) {
         self.walk_expression(expr);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aether_parser::parse;
+    use aether_parser::RParserOptions;
+    use aether_syntax::RCall;
+    use biome_rowan::AstNode;
+
+    use super::SemanticIndexBuilder;
+    use crate::stubs::bundled_declarations;
+    use crate::NoopImportsResolver;
+
+    #[test]
+    #[should_panic(expected = "missing argument treatment")]
+    fn test_missing_argument_treatment_is_not_silently_skipped() {
+        let root = parse("f(x)", RParserOptions::default()).tree();
+        let Some(call) = root.syntax().descendants().find_map(RCall::cast) else {
+            panic!("missing call")
+        };
+        let mut builder = SemanticIndexBuilder::new(
+            root.syntax().text_trimmed_range(),
+            NoopImportsResolver::new(bundled_declarations()),
+        );
+        builder.walk_nse_call(&call, vec![], false);
     }
 }

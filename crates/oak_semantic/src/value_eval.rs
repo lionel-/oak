@@ -13,17 +13,13 @@ use oak_core::string::decode_string;
 use oak_core::syntax_ext::RIdentifierExt;
 use rustc_hash::FxHashSet;
 
-use crate::builder::call_head;
-use crate::builder::CallHead;
 use crate::declaration::Declaration;
+use crate::effects::CallEnv;
 use crate::effects::CallMatch;
 use crate::effects::CalleeOrigin;
 use crate::effects::CalleeResolution;
 use crate::effects::ScopeContext;
 use crate::semantic_index::AmbiguityReason;
-use crate::signature::read_env_operation;
-use crate::signature::EnvOperation;
-use crate::signature::ENV_OPERATIONS;
 use crate::value::Double;
 use crate::value::Value;
 
@@ -76,41 +72,19 @@ pub struct Lookups(Option<Arc<LookupSet>>);
 /// would make each assignment quadratic in the number of earlier ones.
 #[derive(Debug, Clone, Default)]
 struct LookupSet {
+    /// A sourcing file may shadow the frame producer. This affects exported
+    /// constants, but no diagnostic needs the producer's name or call site.
+    imported_frame: bool,
     imports: Vec<CalleeImport>,
     call_ranges: FxHashSet<TextRange>,
 }
 
 impl StaticValue {
-    /// Evaluate at the assignment so callees resolve against bindings live
-    /// there, not at a later read. Return failed evaluations' lookups in
-    /// `Err` for later reads to record.
-    pub(crate) fn evaluate(
-        scope: &mut dyn ScopeContext,
-        value: &AnyRExpression,
+    /// Keep a failed evaluation's lookups for later reads to record.
+    pub(crate) fn from_evaluation(
+        value: Option<Value>,
+        lookups: Lookups,
     ) -> Result<StaticValue, Lookups> {
-        if !matches!(
-            value,
-            AnyRExpression::AnyRValue(
-                AnyRValue::RStringValue(_) |
-                    AnyRValue::RIntegerValue(_) |
-                    AnyRValue::RDoubleValue(_)
-            ) | AnyRExpression::RTrueExpression(_) |
-                AnyRExpression::RFalseExpression(_) |
-                AnyRExpression::RNullExpression(_) |
-                AnyRExpression::RNaExpression(_) |
-                AnyRExpression::RInfExpression(_) |
-                AnyRExpression::RNanExpression(_) |
-                AnyRExpression::RUnaryExpression(_) |
-                AnyRExpression::RIdentifier(_) |
-                AnyRExpression::RCall(_)
-        ) {
-            return Err(Lookups::default());
-        }
-
-        let mut ctx = CallContext::new(scope);
-        let value = ctx.resolve_static_value(value);
-        let lookups = Lookups::from_set(ctx.into_lookup_set());
-
         match value {
             Some(value) => Ok(StaticValue {
                 value: Arc::new(value),
@@ -188,7 +162,7 @@ impl Lookups {
     }
 
     fn from_set(set: LookupSet) -> Lookups {
-        if set.imports.is_empty() {
+        if !set.imported_frame && set.imports.is_empty() {
             Lookups(None)
         } else {
             Lookups(Some(Arc::new(set)))
@@ -217,6 +191,7 @@ impl LookupSet {
     /// Add the records of `other` whose call sites are not recorded yet,
     /// cloning only those.
     fn extend(&mut self, other: &LookupSet) {
+        self.imported_frame |= other.imported_frame;
         for import in &other.imports {
             if self.call_ranges.insert(import.call_range) {
                 self.imports.push(import.clone());
@@ -235,6 +210,9 @@ pub struct CallContext<'a> {
     /// Collected by static evaluation and left to the consumer to report, so
     /// requesting a value has no diagnostic side effect.
     callee_imports: LookupSet,
+    /// A frame used as a destination, not just read as data. For example,
+    /// `bquote(x, splice = e)` can read `e` without placing code in it.
+    used_imported_frame: bool,
 }
 
 impl<'a> CallContext<'a> {
@@ -242,6 +220,7 @@ impl<'a> CallContext<'a> {
         Self {
             scope,
             callee_imports: LookupSet::default(),
+            used_imported_frame: false,
         }
     }
 
@@ -251,8 +230,12 @@ impl<'a> CallContext<'a> {
         self.callee_imports.into_imports()
     }
 
-    fn into_lookup_set(self) -> LookupSet {
-        self.callee_imports
+    pub(crate) fn uses_imported_frame(&self) -> bool {
+        self.used_imported_frame
+    }
+
+    pub(crate) fn into_lookups(self) -> Lookups {
+        Lookups::from_set(self.callee_imports)
     }
 
     /// Whether `name` is bound in the current scope (see
@@ -295,19 +278,38 @@ impl CallContext<'_> {
             },
             AnyRExpression::RCall(call) => {
                 let resolution = self.scope.resolve_callee(call);
-                self.record_callee_import(call, &resolution);
-                if resolution.is_uncertain(Declaration::has_value) {
+                // `is.environment()` also tries the argument as ordinary data.
+                // Don't turn a declined frame into a value dependency there.
+                if resolution
+                    .declaration
+                    .as_deref()
+                    .is_some_and(|declaration| {
+                        declaration.produces_environment() && !declaration.has_value()
+                    })
+                {
                     return None;
                 }
-                let declaration = resolution.declaration?;
-                if !declaration.has_value() {
-                    return None;
-                }
-                return CallMatch::new(&declaration, call).value(self);
+                return self.static_call_value(call, &resolution);
             },
             _ => literal_value(value)?,
         };
         within_budget(&value).then_some(value)
+    }
+
+    pub(crate) fn static_call_value(
+        &mut self,
+        call: &RCall,
+        resolution: &CalleeResolution,
+    ) -> Option<Value> {
+        self.record_callee_import(call, resolution);
+        if resolution.is_uncertain(Declaration::has_value) {
+            return None;
+        }
+        let declaration = resolution.declaration.as_deref()?;
+        if !declaration.has_value() {
+            return None;
+        }
+        CallMatch::new(declaration, call).value(self)
     }
 
     fn read_binding(&mut self, name: &str) -> Option<Value> {
@@ -340,28 +342,76 @@ impl CallContext<'_> {
         self.resolve_static_value(value)?.as_scalar_logical()
     }
 
-    /// The environment operation a supplied argument performs, such as
-    /// `environment()`, when every function it calls is base's. A bare name
-    /// must resolve through imports with no binding of the file that may
-    /// shadow it, on some path or in a scope on the lookup chain, before or
-    /// after the call ([`ScopeContext::may_be_rebound()`]), and
-    /// `base::environment()` is base's by its package.
-    pub(crate) fn resolve_env_operation(&mut self, value: &AnyRExpression) -> Option<EnvOperation> {
-        read_env_operation(value, &mut |call| self.base_function(call))
+    pub(crate) fn environment_binding(&mut self, name: &str) -> CallEnv {
+        let Some((env, lookups)) = self.scope.environment(name) else {
+            return CallEnv::Unknown;
+        };
+        if let Some(set) = &lookups.0 {
+            self.used_imported_frame |= set.imported_frame;
+            self.callee_imports.extend(set);
+        }
+        CallEnv::from(env)
     }
 
-    fn base_function(&mut self, call: &RCall) -> Option<String> {
-        match call_head(call) {
-            CallHead::Qualified { package, function } if &*package == "base" => {
-                Some(function.to_string())
-            },
-            CallHead::Bare(name) if ENV_OPERATIONS.contains(&&*name) => {
+    /// An inert producer need not return an identifiable frame. In particular,
+    /// `parent.frame()` in `enclos` doesn't prevent placing an `evalq` block.
+    pub(crate) fn inert(&mut self, value: &AnyRExpression) -> bool {
+        match value {
+            AnyRExpression::RIdentifier(_) => true,
+            AnyRExpression::RCall(call) => {
                 let resolution = self.scope.resolve_callee(call);
-                (resolution.origin == CalleeOrigin::Import && !self.scope.may_be_rebound(&name))
-                    .then(|| name.to_string())
+                !resolution.is_uncertain(Declaration::produces_environment) &&
+                    resolution.declaration.is_some_and(|declaration| {
+                        declaration.produces_environment() &&
+                            self.inert_arguments(&CallMatch::new(&declaration, call))
+                    })
             },
-            _ => None,
+            _ => literal_value(value).is_some(),
         }
+    }
+
+    fn inert_arguments(&mut self, call: &CallMatch<'_>) -> bool {
+        call.matched()
+            .arguments()
+            .all(|arg| arg.value.is_none_or(|value| self.inert(value)))
+    }
+
+    pub(crate) fn may_write(&self, value: &AnyRExpression, name: &str) -> bool {
+        self.scope.may_write(value, name)
+    }
+
+    pub(crate) fn resolve_producer(&mut self, call: &RCall) -> Option<CallEnv> {
+        let resolution = self.scope.resolve_callee(call);
+        self.produced_environment(call, &resolution)
+    }
+
+    pub(crate) fn produced_environment(
+        &mut self,
+        call: &RCall,
+        resolution: &CalleeResolution,
+    ) -> Option<CallEnv> {
+        let declaration = resolution.declaration.as_deref()?;
+        if !declaration.produces_environment() {
+            return None;
+        }
+        let imported = resolution.origin == CalleeOrigin::Import;
+        self.callee_imports.imported_frame |= imported;
+        if resolution.is_uncertain(Declaration::produces_environment) {
+            return Some(CallEnv::Unknown);
+        }
+        let matched = CallMatch::new(declaration, call);
+        if !self.inert_arguments(&matched) {
+            return Some(CallEnv::Unknown);
+        }
+        // A fresh frame doesn't write through its parent, even when the
+        // parent was imported, as in `new.env(parent = environment())`.
+        let previous = self.used_imported_frame;
+        let env = matched.produced_environment(self);
+        match env {
+            CallEnv::Caller | CallEnv::Global => self.used_imported_frame |= imported,
+            CallEnv::NewUnderCaller | CallEnv::Unknown => self.used_imported_frame = previous,
+        }
+        Some(env)
     }
 
     /// Record `call` if its callee was resolved through imports.

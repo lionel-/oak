@@ -7,6 +7,7 @@ use crate::declaration::ArgumentEntry;
 use crate::declaration::Condition;
 use crate::declaration::Declaration;
 use crate::declaration::EffectEntry;
+use crate::declaration::EnvOperand;
 use crate::declaration::EnvOperation;
 use crate::declaration::Evaluation;
 use crate::declaration::FormalRef;
@@ -91,7 +92,7 @@ impl Declaration {
                 f.write_str(" + ")?;
             }
         }
-        if let Some(ty) = entry.ty {
+        if let Some(ty) = &entry.ty {
             write!(f, "{ty}")?;
         }
         Ok(())
@@ -259,6 +260,12 @@ impl Declaration {
                     Condition::Force(formal) => {
                         write!(f, "if (.({})) ", self.formal_text(*formal))?
                     },
+                    Condition::Predicate(predicate, formal) => write!(
+                        f,
+                        "if (.({}({}))) ",
+                        predicate.name(),
+                        self.formal_text(*formal)
+                    )?,
                     Condition::Missing(formal) => {
                         write!(f, "if (.(missing({}))) ", self.formal_text(*formal))?
                     },
@@ -272,8 +279,14 @@ impl Declaration {
                 } else {
                     self.write_operand(f, then)?;
                 }
-                f.write_str(" else ")?;
-                self.write_operand(f, otherwise)
+                if let Some(otherwise) = otherwise {
+                    f.write_str(" else ")?;
+                    self.write_operand(f, otherwise)?;
+                }
+                Ok(())
+            },
+            Operand::Type(TypeExpr::Environment(Some(operand))) => {
+                self.write_word(f, "Environment", &[WordPart::Operand(None, Some(operand))])
             },
             Operand::Type(ty) => write!(f, "{ty}"),
         }
@@ -283,7 +296,13 @@ impl Declaration {
         match hole {
             Hole::Force(formal) => write!(f, ".({})", self.formal_text(*formal)),
             Hole::Substitute(formal) => write!(f, ".(substitute({}))", self.formal_text(*formal)),
-            Hole::Environment(operation) => write!(f, ".({})", DisplayEnv(operation)),
+            Hole::Environment(EnvOperand::Operation(operation)) => {
+                write!(f, ".({})", DisplayEnv(operation))
+            },
+            Hole::Environment(EnvOperand::CallerOf) => f.write_str(".(parent.frame(2))"),
+            Hole::Environment(EnvOperand::NewWithParent(formal)) => {
+                write!(f, ".(new.env(parent = {}))", self.formal_text(*formal))
+            },
         }
     }
 
@@ -358,6 +377,7 @@ impl fmt::Display for TypeExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TypeExpr::Never => f.write_str("Never"),
+            TypeExpr::Environment(_) => f.write_str("Environment"),
             TypeExpr::Atomic(kind) => f.write_str(kind.word()),
         }
     }

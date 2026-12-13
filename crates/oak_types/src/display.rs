@@ -47,6 +47,7 @@ impl fmt::Display for DisplayType<'_> {
             Type::Never => f.write_str("Never"),
             Type::Divergent(_) => f.write_str("Divergent"),
             Type::Null => f.write_str("NULL"),
+            Type::Environment => f.write_str("environment"),
             Type::Atomic(atomic) => write_atomic(f, self.db, atomic),
             Type::Literal(literal) => write_value(f, literal.value(self.db)),
             Type::Function(function) => write_function(f, self.db, function, self.in_union),

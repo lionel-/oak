@@ -167,7 +167,8 @@ pub enum Operand {
     If {
         condition: Condition,
         then: Box<Operand>,
-        otherwise: Box<Operand>,
+        /// Only a return can omit `else`, leaving the result undeclared.
+        otherwise: Option<Box<Operand>>,
     },
     /// A type word. Only in a type position, such as `Returns()`.
     Type(TypeExpr),
@@ -183,6 +184,23 @@ pub enum Condition {
     /// default is uninterpretable, absent, or evaluated in another frame
     /// than the callee's.
     Missing(FormalRef),
+    Predicate(TypePredicate, FormalRef),
+}
+
+/// Type tests understood inside a declaration's condition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TypePredicate {
+    IsEnvironment,
+}
+
+impl TypePredicate {
+    const ALL: &[Self] = &[Self::IsEnvironment];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::IsEnvironment => "is.environment",
+        }
+    }
 }
 
 /// The R code inside `.()`, from the bounded set Oak interprets. Read in the
@@ -194,13 +212,23 @@ pub enum Hole {
     /// `.(substitute(x))`: the expression supplied for `x`, unevaluated.
     Substitute(FormalRef),
     /// `.(parent.frame())` and the other environment operations.
-    Environment(EnvOperation),
+    Environment(EnvOperand),
 }
 
-/// A type word. Only `Never` and the atomic names are core words.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Unlike formal defaults, declarations can refer to a matched formal or
+/// to the frame that called the function containing the call.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum EnvOperand {
+    Operation(EnvOperation),
+    CallerOf,
+    NewWithParent(FormalRef),
+}
+
+/// Only a return type can say which environment the call returns.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TypeExpr {
     Never,
+    Environment(Option<Box<Operand>>),
     Atomic(AtomicKind),
 }
 
@@ -274,9 +302,26 @@ impl Declaration {
 }
 
 /// `.(parent.frame())`, read in the callee's frame: the caller's frame.
-static CALLER_FRAME: Operand = Operand::Hole(Hole::Environment(EnvOperation::ParentFrame));
+static CALLER_FRAME: Operand = Operand::Hole(Hole::Environment(EnvOperand::Operation(
+    EnvOperation::ParentFrame,
+)));
 
 impl Operand {
+    pub(crate) fn reads_formal(&self, declaration: &Declaration, name: &str) -> bool {
+        match self {
+            Self::Hole(Hole::Force(formal)) => declaration.formal(*formal).name() == name,
+            Self::If {
+                then, otherwise, ..
+            } => {
+                then.reads_formal(declaration, name) ||
+                    otherwise
+                        .as_deref()
+                        .is_some_and(|operand| operand.reads_formal(declaration, name))
+            },
+            _ => false,
+        }
+    }
+
     /// The operand an environment operand of a core word stands for:
     /// `operand` when the declaration writes one, else `.(parent.frame())`,
     /// the caller's frame. Every environment operand of the core words has
@@ -303,8 +348,8 @@ impl ArgumentEntry {
         self.evaluation.as_ref()
     }
 
-    pub fn ty(&self) -> Option<TypeExpr> {
-        self.ty
+    pub fn ty(&self) -> Option<&TypeExpr> {
+        self.ty.as_ref()
     }
 }
 

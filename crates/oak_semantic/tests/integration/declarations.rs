@@ -22,6 +22,7 @@ use oak_semantic::stubs;
 use oak_semantic::stubs::bundled_declarations;
 use oak_semantic::stubs::parse_stub;
 use oak_semantic::stubs::ParsedStub;
+use oak_semantic::value::Value;
 use oak_semantic::Declaration;
 use oak_semantic::ImportsResolver;
 use oak_semantic::SourceResolution;
@@ -70,6 +71,370 @@ fn test_eval_block_runs_in_an_identified_environment() {
         assert_eq!(nse_scopes(&index), [CURRENT_LAZY]);
         assert!(bound_in(&index, ScopeId::from(0), "x"));
     }
+}
+
+#[test]
+fn test_frame_producers_come_from_the_resolved_declaration() {
+    let source = "\
+frame <- function() declare(oak(Returns(Environment(.(parent.frame())))))
+environment <- function() declare(oak(Returns(Environment)))
+evalq <- function(expr, envir) declare(oak(expr = EvalQ(.(envir))))
+";
+    let stub = parse_stub(&parse(source, RParserOptions::default()).tree());
+    assert_eq!(stub.diagnostics(), []);
+    let table = DeclarationTable::new([("base", &stub)]);
+    let index = build_with("e <- frame(); evalq(x <- 1, e)", TableResolver(&table));
+    assert_eq!(nse_scopes(&index), []);
+    assert!(bound_in(&index, ScopeId::from(0), "x"));
+    let index = build_with("evalq(x <- 1, environment())", TableResolver(&table));
+    assert_eq!(nse_scopes(&index), [UNIDENTIFIED_EAGER]);
+}
+
+#[test]
+fn test_frame_identity_follows_assignments_and_agreeing_paths() {
+    for setup in [
+        "e <- environment()",
+        "e <- base::environment()",
+        "e <- rlang::current_env()",
+        "first <- environment(); e <- first",
+        "e <- other <- environment()",
+        "other <- e <- environment()",
+        "if (flag) e <- environment() else e <- rlang::current_env()",
+    ] {
+        for call in [
+            "evalq(p <- 'b.R', e)",
+            "eval(quote(p <- 'b.R'), e)",
+            "local(p <- 'b.R', e)",
+            "with(e, p <- 'b.R')",
+        ] {
+            let code = format!("f <- function() {{ {setup}; {call}; source(p) }}");
+            assert_eq!(sourced_paths(&code), ["b.R"]);
+            assert_eq!(nse_scopes(&index_with_base(&code)), []);
+        }
+    }
+    let index = index_with_base("local({ e <- environment(); evalq(x <- 1, e) })");
+    assert_eq!(nse_scopes(&index), [NESTED_EAGER]);
+    assert!(bound_in(&index, ScopeId::from(1), "x"));
+    let index =
+        index_with_base("f <- function() on.exit({ e <- environment(); evalq(x <- 1, e) })");
+    assert_eq!(nse_scopes(&index), [CURRENT_LAZY]);
+    assert!(bound_in(&index, ScopeId::from(1), "x"));
+}
+
+#[test]
+fn test_global_and_file_identities_only_agree_at_the_reader() {
+    for producer in ["globalenv()", "rlang::global_env()"] {
+        let code = format!("e <- {producer}; evalq(p <- 'b.R', e); source(p)");
+        assert_eq!(sourced_paths(&code), ["b.R"]);
+        let code = format!("f <- function() {{ {code} }}");
+        assert_eq!(nse_scopes(&index_with_base(&code)), [UNIDENTIFIED_EAGER]);
+        assert_eq!(sourced_paths(&code), Vec::<String>::new());
+    }
+    let index =
+        index_with_base("if (flag) e <- environment() else e <- globalenv(); evalq(x <- 1, e)");
+    assert_eq!(nse_scopes(&index), [UNIDENTIFIED_EAGER]);
+}
+
+#[test]
+fn test_environment_identities_that_cannot_place_a_block() {
+    for producer in [
+        "parent.frame()",
+        "parent.frame(1)",
+        "parent.frame(2)",
+        "rlang::caller_env()",
+        "new.env()",
+        "rlang::env()",
+        "make_env()",
+        "environment(NULL)",
+        "environment(f)",
+        "list2env(x)",
+        "as.environment(x)",
+        "asNamespace('base')",
+        "emptyenv()",
+        "baseenv()",
+        "topenv()",
+        "parent.env(e)",
+        "Class$new()",
+        "data.frame(x = 1)",
+    ] {
+        let code = format!("e <- {producer}; evalq(x <- 1, e)");
+        assert_eq!(nse_scopes(&index_with_base(&code)), [UNIDENTIFIED_EAGER]);
+    }
+    for code in [
+        "e <- environment(); e$x <- 1; evalq(x <- 1, e)",
+        "e <- environment(); f <- function() evalq(x <- 1, e)",
+        "f <- function(e) evalq(x <- 1, e); f(environment())",
+        "e <- environment(); while (flag) evalq(x <- 1, e)",
+        "while (flag) { e <- base::environment(); evalq(x <- 1, e) }",
+        "evalq(x <- 1, environment(NULL))",
+        "evalq(x <- 1, parent.frame(1))",
+        "evalq(x <- 1, rlang::env())",
+    ] {
+        assert_eq!(nse_scopes(&index_with_base(code)), [UNIDENTIFIED_EAGER]);
+    }
+    let index = index_with_base("e <- environment(); local(evalq(x <- 1, e))");
+    assert_eq!(nse_scopes(&index), [NESTED_EAGER, UNIDENTIFIED_EAGER]);
+}
+
+#[test]
+fn test_frame_mutation_and_timing_limits() {
+    // The prepass does not see writes from a block through a captured frame.
+    let code = "f <- function() { p <- 'a.R'; e <- environment(); g <- function() evalq(p <- 'b.R', e); g(); source(p) }";
+    assert_eq!(sourced_paths(code), ["a.R"]);
+    assert_eq!(nse_scopes(&index_with_base(code)), [UNIDENTIFIED_EAGER]);
+    // A replacement loses the root's identity but not its aliases'.
+    let index = index_with_base(
+        "f <- function() { e <- environment(); a <- e; a$e <- globalenv(); evalq(x <- 1, e) }",
+    );
+    assert_eq!(nse_scopes(&index), []);
+    // Delayed values read the frame at registration, not forcing.
+    let code = "e <- environment(); p <- 'a.R'; delayedAssign('x', source(p), eval.env = e); p <- 'b.R'; x";
+    assert_eq!(sourced_paths(code), ["a.R"]);
+}
+
+#[test]
+fn test_new_environment_uses_the_matched_parent() {
+    for producer in [
+        "new.env(hash = FALSE)",
+        "new.env(size = 10L)",
+        "new.env(FALSE)",
+        "new.env(FALSE, environment(), 10L)",
+        "new.env(, e)",
+        "new.env(parent = e)",
+        "new.env(parent = rlang::current_env())",
+    ] {
+        let code = format!("e <- environment(); p <- 'a.R'; evalq(source(p), {producer})");
+        assert_eq!(nse_scopes(&index_with_base(&code)), [NESTED_EAGER]);
+        assert_eq!(sourced_paths(&code), ["a.R"]);
+    }
+    for producer in [
+        "new.env(FALSE, other)",
+        "new.env(parent = parent.frame())",
+        "new.env(size = { p <- 'b.R'; 10L })",
+    ] {
+        let code = format!("evalq(x <- 1, {producer})");
+        assert_eq!(nse_scopes(&index_with_base(&code)), [UNIDENTIFIED_EAGER]);
+    }
+    for call in [
+        "new.env(size = { p <- 'b.R'; 10L })",
+        "globalenv(p <- 'b.R')",
+        "rlang::global_env(p <- 'b.R')",
+    ] {
+        assert!(bound_in(&index_with_base(call), ScopeId::from(0), "p"));
+    }
+    assert!(!bound_in(
+        &index_with_base("environment(bad = p <- 1)"),
+        ScopeId::from(0),
+        "p"
+    ));
+}
+
+#[test]
+fn test_environment_and_logical_source_destinations() {
+    for local in ["environment()", "globalenv()", "TRUE", "FALSE"] {
+        let code =
+            format!("f <- function() {{ e <- {local}; source('a.R', local = e); source(p) }}");
+        let resolver =
+            candidate_files().with_source_report("a.R", &["p"], Default::default(), &[(
+                "p",
+                Value::Character(vec![Some("b.R".to_string())]),
+            )]);
+        let index = build_with(&code, resolver);
+        let current = matches!(local, "environment()" | "TRUE");
+        assert_eq!(index.semantic_calls().len(), if current { 2 } else { 1 });
+        assert_eq!(index.has_dynamic_source(), !current);
+        assert!(bound_in(&index, ScopeId::from(1), "p"));
+        assert_eq!(sourced_paths(&format!("source('a.R', local = {local})")), [
+            "a.R"
+        ]);
+    }
+    for local in [
+        "new.env()",
+        "unknown",
+        "parent.frame()",
+        "make_env()",
+        "NULL",
+        "'not logical'",
+    ] {
+        let index = index_with_base(&format!("e <- {local}; source('a.R', local = e)"));
+        assert!(index.has_dynamic_source());
+        assert_eq!(index.semantic_calls(), []);
+    }
+    for producer in ["environment()", "globalenv()"] {
+        assert_eq!(
+            sourced_paths(&format!(
+                "e <- {producer}; targets::tar_source('a.R', envir = e)"
+            )),
+            ["a.R"]
+        );
+    }
+    assert_eq!(
+        sourced_paths("e <- new.env(); targets::tar_source('a.R', envir = e)"),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn test_named_environment_readers() {
+    for call in [
+        "assign('x', 1, envir = e)",
+        "delayedAssign('x', 1, assign.env = e)",
+    ] {
+        let index = index_with_base(&format!("f <- function() {{ e <- environment(); {call} }}"));
+        assert!(bound_in(&index, ScopeId::from(1), "x"));
+        let index = index_with_base(&format!("f <- function() {{ e <- globalenv(); {call} }}"));
+        assert!(!bound_in(&index, ScopeId::from(1), "x"));
+    }
+    for call in [
+        "bquote(.(source(p)), where = e)",
+        "delayedAssign('x', source(p), eval.env = e, assign.env = e)",
+    ] {
+        let code = format!("p <- 'a.R'; e <- environment(); {call}");
+        assert_eq!(sourced_paths(&code), ["a.R"]);
+        for other in ["new.env()", "unknown"] {
+            let code = format!("p <- 'a.R'; e <- {other}; {call}");
+            assert_eq!(sourced_paths(&code), Vec::<String>::new());
+            assert_eq!(nse_scopes(&index_with_base(&code)), []);
+        }
+    }
+    let index = index_with_base("f <- function(x) { e <- environment(); substitute(x, e) }");
+    assert_eq!(index.uses_of("x").len(), 1);
+    for code in [
+        "x <- 1; e <- environment(); substitute(x, e)",
+        "f <- function(x) { e <- globalenv(); substitute(x, e) }",
+    ] {
+        assert_eq!(index_with_base(code).uses_of("x").len(), 0);
+    }
+    let index = index_with_base("e <- environment(); withr::defer(x <- 1, envir = e)");
+    assert_eq!(nse_scopes(&index), [CURRENT_LAZY]);
+}
+
+#[test]
+fn test_environment_use_precedes_the_code_it_places() {
+    for call in [
+        "evalq(e <- 3, e)",
+        "local(e <- 3, e)",
+        "eval(quote(e <- 3), e)",
+        "bquote(.(e <- 3), where = e)",
+        "delayedAssign('x', e <- 3, eval.env = e)",
+    ] {
+        let code = format!("e <- environment()\n{call}\n");
+        assert_eq!(reaching_lines(&code, "e)"), ["e <- environment()"]);
+    }
+    for call in [
+        "evalq(environment <- identity, environment())",
+        "eval(quote(environment <- identity), environment())",
+    ] {
+        assert_eq!(reaching_lines(call, "environment()"), Vec::<String>::new());
+    }
+    let code = "e <- environment()\nevalq(e <- 3, { e })";
+    assert_eq!(nse_scopes(&index_with_base(code)), [UNIDENTIFIED_EAGER]);
+    assert_eq!(reaching_lines(code, "e }"), [
+        "e <- environment()",
+        "evalq(e <- 3, { e })"
+    ]);
+}
+
+#[test]
+fn test_conditional_reader_keeps_written_order() {
+    let code = "e <- environment()\nif (flag) evalq <- function(expr, envir) { expr; envir }\nevalq(e <- 3, e)";
+    assert_eq!(reaching_lines(code, "e)"), [
+        "e <- environment()",
+        "evalq(e <- 3, e)"
+    ]);
+}
+
+#[test]
+fn test_lazily_shadowed_reader_keeps_written_order() {
+    let code = "f <- function() {\ne <- environment()\nevalq(e <- 3, e)\n}\nevalq <- function(expr, envir) { expr; envir }";
+    assert_eq!(reaching_lines(code, "e)"), [
+        "e <- environment()",
+        "evalq(e <- 3, e)"
+    ]);
+}
+
+#[test]
+fn test_incomplete_sibling_writes_decline_the_environment() {
+    for sibling in [
+        "source('missing.R', local = TRUE)",
+        "assign(nm, globalenv())",
+        "eval(expr)",
+    ] {
+        let code = format!(
+            "f <- function() {{ e <- environment(); assign('x', {{ {sibling}; 1 }}, envir = e) }}"
+        );
+        assert!(!bound_in(&index_with_base(&code), ScopeId::from(1), "x"));
+    }
+}
+
+#[test]
+fn test_assign_value_may_change_the_environment_but_captured_code_cannot() {
+    for call in [
+        "assign('x', { e <- b; 1 }, envir = e)",
+        "assign('x', { environment <- globalenv; 1 }, envir = environment())",
+        "assign('x', { environment <- globalenv; 1 }, envir = (environment)())",
+        "assign('x', 1, envir = e, inherits = TRUE)",
+    ] {
+        let index = index_with_base(&format!("e <- environment(); {call}"));
+        assert!(!bound_in(&index, ScopeId::from(0), "x"));
+    }
+    for call in [
+        "assign('x', { other <- b; 1 }, envir = e)",
+        "assign('x', { environment <- globalenv; 1 }, envir = base::environment())",
+        "delayedAssign('x', e <- other, assign.env = e)",
+    ] {
+        let index = index_with_base(&format!("e <- environment(); {call}"));
+        assert!(bound_in(&index, ScopeId::from(0), "x"));
+    }
+    for enclos in [
+        "parent.frame()",
+        "rlang::caller_env()",
+        "parent.frame(1)",
+        "other",
+        "new.env(parent = parent.frame())",
+    ] {
+        let code = format!(
+            "f <- function() {{ evalq(p <- 'b.R', environment(), enclos = {enclos}); source(p) }}"
+        );
+        assert_eq!(sourced_paths(&code), ["b.R"]);
+    }
+}
+
+#[test]
+fn test_prepass_needs_a_qualified_producer_or_a_default() {
+    for target in [
+        "",
+        ", envir = base::environment()",
+        ", envir = rlang::current_env()",
+    ] {
+        let code = format!("p <- 'a.R'; f <- function() assign('p', 'b.R'{target}); source(p)");
+        assert_eq!(sourced_paths(&code), ["a.R"]);
+    }
+    for target in ["environment()", "e", "base::globalenv()"] {
+        let code =
+            format!("p <- 'a.R'; f <- function() assign('p', 'b.R', envir = {target}); source(p)");
+        assert_eq!(sourced_paths(&code), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn test_import_dependent_environment_withholds_sourced_constants() {
+    for code in [
+        "assign('p', 'b.R', envir = environment())",
+        "assign('x', 1, envir = globalenv())",
+        "delayedAssign('x', 1, assign.env = environment())",
+        "e <- environment(); assign('p', 'b.R', envir = e)",
+    ] {
+        let index = index_with_base(&format!("q <- 'a.R'; {code}"));
+        assert!(index.export_values().is_empty());
+        assert!(index.export_writes().has_dynamic_exports());
+    }
+    let index = index_with_base("q <- 'a.R'; assign('p', 'b.R', envir = base::environment())");
+    assert_eq!(index.export_values().len(), 1);
+    assert_eq!(
+        index.export_values().get("q"),
+        Some(&Value::Character(vec![Some("a.R".to_string())]))
+    );
 }
 
 #[test]
@@ -244,6 +609,132 @@ fn test_supplied_environment_operation_is_recognized_through_its_callee() {
 }
 
 #[test]
+fn test_rebound_frame_producers_decline_silently() {
+    for code in [
+        "f <- function() evalq(x <- 1, environment()); environment <- 'prod'",
+        "f <- function() { e <- environment(); a <- e; local(x <- 1, a) }; environment <- function() globalenv()",
+        "if (is_dev) environment <- 'dev'; e <- environment(); evalq(x <- 1, e)",
+        "if (flag) environment <- identity; e <- environment(); a <- e; source('a.R', local = e); evalq(x <- 1, a)",
+    ] {
+        let index = index_with_base(code);
+        assert_eq!(nse_scopes(&index), [UNIDENTIFIED_EAGER]);
+        assert_eq!(index.diagnostics(), []);
+    }
+    for reader in [
+        "assign('x', 1, envir = e)",
+        "eval(quote(x <- 1), e)",
+        "delayedAssign('x', source(p), eval.env = e, assign.env = e)",
+    ] {
+        let index = index_with_base(&format!(
+            "f <- function() {{ e <- environment(); {reader} }}; environment <- 'prod'"
+        ));
+        assert!(!bound_in(&index, ScopeId::from(1), "x"));
+        assert_eq!(index.diagnostics(), []);
+    }
+}
+
+#[test]
+fn test_disputed_parent_of_fresh_environment_is_quiet() {
+    for reader in [
+        "assign('x', 1, envir = new.env(parent = environment()))",
+        "source('a.R', local = new.env(parent = environment()))",
+        "bquote(.(x), where = new.env(parent = environment()))",
+        "substitute(x, new.env(parent = environment()))",
+        "eval(quote(x <- 1), new.env(parent = environment()))",
+        "evalq(x <- 1, new.env(parent = new.env(parent = environment())))",
+    ] {
+        let index = index_with_base(&format!("f <- function(x) {reader}; environment <- my_env"));
+        assert_eq!(index.diagnostics(), []);
+        assert_eq!(index.has_dynamic_source(), reader.starts_with("source("));
+        if reader.starts_with("evalq(") {
+            assert_eq!(nse_scopes(&index), [UNIDENTIFIED_EAGER]);
+        }
+    }
+}
+
+#[test]
+fn test_disputed_frames_across_scopes_and_joins_are_quiet() {
+    let index = index_with_base(
+        "if (flag) environment <- my_env; e <- environment(); local({ evalq(x <- 1, e) })",
+    );
+    assert_eq!(nse_scopes(&index), [NESTED_EAGER, UNIDENTIFIED_EAGER]);
+    assert_eq!(index.diagnostics(), []);
+    let index = index_with_base("if (flag) { environment <- my_env; globalenv <- my_global }; if (cond) e <- environment() else e <- globalenv(); evalq(x <- 1, e)");
+    assert_eq!(nse_scopes(&index), [UNIDENTIFIED_EAGER]);
+    assert_eq!(index.diagnostics(), []);
+}
+
+#[test]
+fn test_disputed_frames_without_a_placement_are_quiet() {
+    for code in [
+        "f <- function(expr) { e <- environment(); eval(expr, e) }; environment <- my_env",
+        "if (flag) environment <- my_env; e <- environment(); source({ e <- FALSE; 'a.R' }, local = e)",
+        "f <- function() { e <- environment(); delayedAssign('x', 1, eval.env = e) }; environment <- my_env",
+    ] {
+        assert_eq!(index_with_base(code).diagnostics(), []);
+    }
+}
+
+#[test]
+fn test_competing_attach_declines_a_frame_lookup_silently() {
+    let resolver = || candidate_files().with_exports("mask", &["environment"]);
+    for reader in ["evalq(x <- 1, environment())", "evalq(x <- 1, e)"] {
+        let code = format!("if (flag) library(mask)\ne <- environment()\n{reader}");
+        let index = build_with(&code, resolver());
+        assert_eq!(index.diagnostics(), []);
+        assert_eq!(nse_scopes(&index), [UNIDENTIFIED_EAGER]);
+    }
+    let index = build_with(
+        "library(mask, character.only = flag); evalq(x <- 1, environment())",
+        resolver(),
+    );
+    assert_eq!(index.diagnostics(), []);
+    assert_eq!(nse_scopes(&index), [UNIDENTIFIED_EAGER]);
+}
+
+#[test]
+fn test_a_disputed_producer_that_cannot_place_code_is_quiet() {
+    for (name, body) in [
+        ("new.env", "e <- new.env(); evalq(x <- 1, e)"),
+        (
+            "environment",
+            "e <- new.env(parent = environment()); evalq(x <- 1, e)",
+        ),
+        ("parent.frame", "e <- parent.frame(); evalq(x <- 1, e)"),
+        ("globalenv", "evalq(x <- 1, globalenv())"),
+        ("globalenv", "e <- globalenv(); evalq(x <- 1, e)"),
+        ("environment", "e <- environment(); substitute(unbound, e)"),
+        ("environment", "e <- environment(); source(path, local = e)"),
+    ] {
+        let code = format!("f <- function() {{ {body} }}\n{name} <- identity");
+        assert_eq!(index_with_base(&code).diagnostics(), []);
+    }
+}
+
+#[test]
+fn test_unused_environment_lookup_is_quiet() {
+    for body in [
+        "e <- environment()",
+        "e <- environment(); f(e)",
+        "f(environment())",
+        "e <- environment(); e <- other; evalq(x <- 1, e)",
+        "e <- environment(); evalq(x <- 1, e, enclos = f())",
+        "evalq(x <- 1, base::environment())",
+        "e <- environment(); bquote(x, where = e)",
+        "e <- environment(); assign('x', 1, envir = e, inherits = TRUE)",
+    ] {
+        let code = format!("g <- function() {{ {body} }}\nenvironment <- identity");
+        assert_eq!(index_with_base(&code).diagnostics(), []);
+        let code = format!("if (flag) library(mask)\n{body}");
+        let index = build_with(
+            &code,
+            candidate_files().with_exports("mask", &["environment"]),
+        );
+        assert_eq!(index.diagnostics(), []);
+    }
+}
+
+#[test]
 fn test_dynamic_attach_keeps_its_package_as_a_possible_supplier() {
     // The package is not attached, but magrittr's `%<>%` may rebind `p`.
     assert_eq!(
@@ -358,6 +849,222 @@ fn test_rejected_call_has_no_effect_through_its_arguments() {
 fn test_source_dir_option_it_does_not_model_leaves_the_source_dynamic() {
     let index = index_with_base("sourceDir(\"R\", local = TRUE)\n");
     assert!(index.has_dynamic_source());
+}
+
+#[test]
+fn test_uncertain_frame_producer_is_not_inert() {
+    for target in [
+        "base::environment(), enclos = parent.frame()",
+        "new.env(parent = environment(), size = parent.frame())",
+    ] {
+        let call = format!("evalq(source(p), {target})");
+        let code = format!("p <- 'a.R'; if (flag) parent.frame <- function() {{ evalq(p <- 'b.R', base::parent.frame()); base::parent.frame() }}; {call}");
+        assert_eq!(sourced_paths(&code), Vec::<String>::new());
+        let code = format!("if (flag) library(mask); {call}");
+        let index = build_with(
+            &code,
+            candidate_files().with_exports("mask", &["parent.frame"]),
+        );
+        assert_eq!(nse_scopes(&index), [UNIDENTIFIED_EAGER]);
+        assert_eq!(index.diagnostics(), []);
+        let code = format!("f <- function() {{ p <- 'a.R'; {call} }}; parent.frame <- other");
+        assert_eq!(sourced_paths(&code), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn test_non_inert_siblings_keep_environment_uses_in_written_order() {
+    for call in [
+        "delayedAssign({ e <- new.env(); 'x' }, 1, assign.env = e)",
+        "evalq(x <- 1, { e <- new.env(); environment() }, enclos = e)",
+    ] {
+        let code = format!("e <- environment()\n{call}");
+        assert_eq!(reaching_lines(&code, "e)"), [call]);
+    }
+}
+
+#[test]
+fn test_misplaced_environment_use_stays_in_written_order() {
+    let code = "e <- environment()\nx |> evalq(e <- 3, e)";
+    assert_eq!(reaching_lines(code, "e)"), [
+        "e <- environment()",
+        "x |> evalq(e <- 3, e)"
+    ]);
+    assert_eq!(nse_scopes(&index_with_base(code)), [UNIDENTIFIED_EAGER]);
+}
+
+#[test]
+fn test_environment_lookup_precedes_block_attaches() {
+    for code in [
+        "evalq({ if (flag) library(mask); x <- 1 }, environment())",
+        "eval(quote({ if (flag) library(mask); x <- 1 }), environment())",
+    ] {
+        let index = build_with(
+            code,
+            candidate_files().with_exports("mask", &["environment"]),
+        );
+        let offset = TextSize::from((code.len() - "environment())".len()) as u32);
+        assert!(index.use_at(offset).is_some());
+        assert_eq!(index.eager_attach_candidates_at(offset).count(), 0);
+    }
+}
+
+#[test]
+fn test_environment_lookup_precedes_dead_code() {
+    let code = "if (flag) library(mask); evalq(repeat {}, environment())";
+    let index = build_with(code, candidate_files().with_exports("mask", &["other"]));
+    let offset = TextSize::from((code.len() - "environment())".len()) as u32);
+    assert_eq!(
+        index
+            .eager_attach_candidates_at(offset)
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
+        ["mask"]
+    );
+}
+
+#[test]
+fn test_declared_lazy_environments_ignore_non_inert_siblings() {
+    for call in [
+        "reactive({ x <- 1 }, label = paste0('r', i))",
+        "renderPlot({ x <- 1 }, height = function() 400)",
+        "renderTable(df, striped = input$s)",
+        "observe({ x <- 1 }, priority = input$p)",
+    ] {
+        let index = index_with_base(&format!("library(shiny); {call}"));
+        assert_eq!(nse_scopes(&index), [ScopeKind::Nse(
+            EvalEnv::Nested,
+            EvalTiming::Lazy
+        )]);
+        assert!(!bound_in(&index, ScopeId::from(0), "x"));
+    }
+    for call in [
+        "rlang::on_load(expr, ns = topenv(env))",
+        "withr::defer(x <- 1, priority = get_priority())",
+    ] {
+        assert_eq!(nse_scopes(&index_with_base(call)), [CURRENT_LAZY]);
+    }
+    assert_eq!(
+        nse_scopes(&index_with_base(
+            "e <- environment(); withr::defer(x <- 1, envir = e, priority = get_priority())"
+        )),
+        [UNIDENTIFIED_LAZY]
+    );
+}
+
+#[test]
+fn test_default_bquote_environment_ignores_splice_effects() {
+    assert_eq!(
+        sourced_paths("p <- 'a.R'; bquote(.(source(p)), splice = isTRUE(flag))"),
+        ["a.R"]
+    );
+}
+
+fn assert_unrelated_export(call: &str) {
+    let index = index_with_base(&format!("q <- 'a.R'; {call}"));
+    assert_eq!(
+        index.export_values().get("q"),
+        Some(&Value::Character(vec![Some("a.R".to_string())]))
+    );
+}
+
+#[test]
+fn test_fresh_environment_keeps_unrelated_exports() {
+    for call in [
+        "evalq(x <- 1, new.env())",
+        "evalq(x <- 1, new.env(parent = environment()))",
+    ] {
+        assert_unrelated_export(call);
+    }
+}
+
+#[test]
+fn test_unused_evaluation_frame_keeps_unrelated_exports() {
+    for call in [
+        "delayedAssign('x', 1, eval.env = environment())",
+        "e <- environment(); delayedAssign('x', 'a', eval.env = e)",
+        "eval(expr, environment())",
+        "e <- environment(); bquote(x, splice = e)",
+    ] {
+        assert_unrelated_export(call);
+    }
+}
+
+#[test]
+fn test_declined_frame_keeps_unrelated_exports() {
+    for call in [
+        "if (flag) environment <- identity; evalq(x <- 1, environment())",
+        "evalq(x <- 1, parent.frame())",
+        "assign('x', 1, envir = new.env())",
+    ] {
+        assert_unrelated_export(call);
+    }
+}
+
+#[test]
+fn test_declined_source_frame_keeps_unrelated_exports() {
+    for call in [
+        "source('b.R', local = parent.frame())",
+        "source('b.R', local = new.env())",
+        "if (flag) environment <- identity; source('b.R', local = environment())",
+    ] {
+        assert_unrelated_export(call);
+    }
+}
+
+#[test]
+fn test_frame_placement_withholds_lookup_dependent_exports() {
+    for reader in [
+        "evalq(p <- 'b.R', e)",
+        "local(p <- 'b.R', e)",
+        "eval(quote(p <- 'b.R'), e)",
+        "evalq(p <- 'b.R', environment())",
+        "local(p <- 'b.R', environment())",
+        "eval(quote(p <- 'b.R'), environment())",
+    ] {
+        let index = index_with_base(&format!("e <- environment(); {reader}"));
+        assert!(index.export_values().is_empty());
+        assert!(index.export_writes().has_dynamic_exports());
+        let index = index_with_base(&format!(
+            "e <- base::environment(); {}",
+            reader.replace("environment()", "base::environment()")
+        ));
+        assert_eq!(
+            index.export_values().get("p"),
+            Some(&Value::Character(vec![Some("b.R".to_string())]))
+        );
+    }
+}
+
+#[test]
+fn test_mixed_frame_join_preserves_value_lookup() {
+    let code = "f <- function() { if (flag) p <- c('a.R') else p <- environment(); source(p) }; c <- identity";
+    let index = index_with_base(code);
+    let [SemanticDiagnostic::AmbiguousCalleeResolution {
+        name,
+        call_range,
+        reason: AmbiguityReason::LazyShadow { overwrite_range },
+    }] = index.diagnostics()
+    else {
+        panic!("{:?}", index.diagnostics())
+    };
+    assert_eq!(name, "c");
+    assert_eq!(&code[*call_range], "c('a.R')");
+    assert_eq!(&code[*overwrite_range], "c");
+}
+
+#[test]
+fn test_replaced_delayed_and_piped_frames_are_unidentified() {
+    for code in [
+        "e <- environment(); e <- other; evalq(x <- 1, e)",
+        "e <- environment(); delayedAssign('e', other); evalq(x <- 1, e)",
+        "e <- x |> environment(); evalq(x <- 1, e)",
+    ] {
+        assert_eq!(nse_scopes(&index_with_base(code)), [UNIDENTIFIED_EAGER]);
+    }
+    let index = index_with_base("source('a.R', local = new.env())");
+    assert!(index.has_dynamic_source());
+    assert_eq!(index.semantic_calls(), []);
 }
 
 #[test]

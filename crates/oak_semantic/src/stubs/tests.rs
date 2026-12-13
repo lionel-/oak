@@ -6,6 +6,7 @@ use aether_parser::RParserOptions;
 use super::*;
 use crate::declaration::Condition;
 use crate::declaration::EffectEntry;
+use crate::declaration::EnvOperand;
 use crate::declaration::Evaluation;
 use crate::declaration::FormalRef;
 use crate::declaration::Hole;
@@ -307,6 +308,7 @@ fn call_env(declaration: &Declaration, operand: &Operand, supplied: &BTreeSet<St
             otherwise,
         } => {
             let holds = match condition {
+                Condition::Predicate(..) => None,
                 Condition::Missing(formal) => Some(!supplied.contains(name(*formal))),
                 Condition::Force(formal) if supplied.contains(name(*formal)) => None,
                 Condition::Force(formal) => match declaration.formal(*formal).default() {
@@ -316,11 +318,16 @@ fn call_env(declaration: &Declaration, operand: &Operand, supplied: &BTreeSet<St
             };
             match holds {
                 Some(true) => call_env(declaration, then, supplied),
-                Some(false) => call_env(declaration, otherwise, supplied),
+                Some(false) => otherwise.as_deref().map_or(StubEnv::Unknown, |operand| {
+                    call_env(declaration, operand, supplied)
+                }),
                 None => StubEnv::Unknown,
             }
         },
-        Operand::Hole(Hole::Environment(operation)) => operation_env(operation),
+        Operand::Hole(Hole::Environment(EnvOperand::Operation(operation))) => {
+            operation_env(operation)
+        },
+        Operand::Hole(Hole::Environment(_)) => StubEnv::Unknown,
         Operand::Hole(Hole::Force(formal)) if supplied.contains(name(*formal)) => {
             StubEnv::Supplied(name(*formal).to_string())
         },

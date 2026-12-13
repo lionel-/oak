@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRParameterName;
+use aether_syntax::RArgumentList;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
 use aether_syntax::RForStatement;
@@ -27,7 +28,6 @@ use oak_core::syntax_ext::RIdentifierExt;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
-use super::assignment_call_operator;
 use super::assignment_name;
 use super::assignment_root;
 use super::attaches::FlowAttaches;
@@ -46,6 +46,7 @@ use super::effects::EffectSelection;
 use super::effects::EvaluatedExpr;
 use super::for_variable_name;
 use super::frame_writes;
+use super::function_head;
 use super::insert_call_writes;
 use super::is_super_assignment;
 use super::replacement_root;
@@ -53,6 +54,8 @@ use super::CallHead;
 use super::SemanticIndexBuilder;
 use crate::effects::ArgumentEffect;
 use crate::effects::AssignBinding;
+use crate::effects::CallContext;
+use crate::effects::CallEnv;
 use crate::effects::CalleeResolution;
 use crate::effects::Effects;
 use crate::effects::Lookups;
@@ -77,6 +80,8 @@ use crate::semantic_index::SemanticDiagnostic;
 use crate::semantic_index::SymbolFlags;
 #[cfg(feature = "testing")]
 use crate::value::Value;
+use crate::value_eval::literal_value;
+use crate::value_eval::within_budget;
 
 // Traversal
 
@@ -101,6 +106,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// the walk records them after the scan. `scan_parameter_defaults()` seeds
     /// the formals instead.
     pub(super) fn begin_scan(&mut self) {
+        self.scan.frames.enter();
         self.scan.cursor = Cursor::default();
         self.scan.cursor.dead = self.walk.cursor.dead;
         let range = self.scopes[self.current_scope].range;
@@ -286,15 +292,19 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             },
 
             AnyRExpression::RCall(call) => {
-                if let Ok(func) = call.function() {
-                    self.scan_expression(&func);
-                }
-                self.scan_call(call);
+                let head = match call.function() {
+                    Ok(func) => {
+                        self.scan_expression(&func);
+                        function_head(func)
+                    },
+                    Err(_) => CallHead::Dynamic,
+                };
+                self.scan_call(call, &head);
 
                 // `` `<-`(p, v) `` writes `p` like `p <- v`, but the scan
                 // records no definition for it. Invalidate the target's value
                 // without treating it as definitely bound.
-                if assignment_call_operator(call).is_some() {
+                if head.assignment_operator().is_some() {
                     self.invalidate_target(call.argument_value(0).as_ref());
                 }
             },
@@ -362,7 +372,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 let Some(value) = &value else {
                     return FlowValue::unknown();
                 };
-                StaticValue::evaluate(&mut ScanBindings { builder: this }, value).into()
+                this.assignment_value(value)
             }),
             // Target calls such as `quote()` can hide the root from lookup.
             // Scan them first so `replacement_root()` has their argument effects.
@@ -370,6 +380,46 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.with_promise_writes(|this| this.scan_expression(&target));
                 self.scan_replacement(bin, &target);
                 FlowValue::unknown()
+            },
+        }
+    }
+
+    /// An alias shares the binding's value and lookups. For a call, resolve
+    /// the callee once at the assignment, whether it returns a frame or data.
+    fn assignment_value(&mut self, value: &AnyRExpression) -> FlowValue {
+        match value {
+            AnyRExpression::RIdentifier(identifier) => {
+                let name = identifier.name_text();
+                let value = self.scan.bound_so_far.alias(&name, self.scan.order);
+                if let FlowValue::Static(data) = &value {
+                    #[cfg(feature = "testing")]
+                    ScanBindings { builder: self }
+                        .record_static_read(identifier.syntax().text_trimmed_range(), data.value());
+                    if !within_budget(data.value()) {
+                        return FlowValue::Dynamic(value.into_lookups());
+                    }
+                }
+                value
+            },
+            AnyRExpression::RCall(call) => {
+                let resolution = self.resolve_callee(call);
+                let frame = self.scan.frames.current;
+                let mut bindings = ScanBindings { builder: self };
+                let mut ctx = CallContext::new(&mut bindings);
+                if let Some(result) = ctx.produced_environment(call, &resolution) {
+                    let lookups = ctx.into_lookups();
+                    return match result {
+                        CallEnv::Caller => FlowValue::Environment(ScanEnv::Frame(frame), lookups),
+                        CallEnv::Global => FlowValue::Environment(ScanEnv::Global, lookups),
+                        CallEnv::NewUnderCaller | CallEnv::Unknown => FlowValue::Dynamic(lookups),
+                    };
+                }
+                let value = ctx.static_call_value(call, &resolution);
+                StaticValue::from_evaluation(value, ctx.into_lookups()).into()
+            },
+            _ => match literal_value(value).filter(within_budget) {
+                Some(value) => FlowValue::Static(StaticValue::without_lookups(value)),
+                None => FlowValue::unknown(),
             },
         }
     }
@@ -626,7 +676,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Scan a call for effects (NSE scopes, attaches, sources, assigns) and
     /// record its decisions for the walk to reuse. The callee is resolved once
     /// through [`resolve_effects`].
-    fn scan_call(&mut self, call: &RCall) {
+    fn scan_call(&mut self, call: &RCall, head: &CallHead) {
         let CallEffects {
             effects:
                 Effects {
@@ -643,7 +693,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             possible_write,
             selection,
             target_lookups,
-        } = self.resolve_effects(call);
+        } = self.resolve_effects(call, head);
+        // A placed `eval(quote(...))` returns before ordinary call effects.
+        if !self.scan.cursor.dead {
+            self.scan.import_dependent_write |= target_lookups;
+        }
         let quoted_writes = match evaluated_expr {
             Some(EvaluatedExpr::InCaller {
                 quoted,
@@ -689,7 +743,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             return;
         }
 
-        self.scan.import_dependent_write |= target_lookups;
         self.scan.has_dynamic_source |= dynamic_source;
         self.scan.has_dynamic_attach |= dynamic_attach;
         if dynamic_attach && attach.is_none() {
@@ -794,11 +847,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// block that runs in the current frame, so the walk indexes `expr`
     /// there.
     ///
-    /// R evaluates the call's other arguments, such as `envir`, before the
-    /// expression. The scan and the walk read the arguments in written
-    /// order, which gives the same result because the frame is identified
-    /// only when no other argument has an effect (see
-    /// `CallMatch::evaluates_in_caller()`).
+    /// The other arguments are inert (`CallMatch::evaluates_in_caller()`),
+    /// but their uses still precede any attaches or exits in the block.
     fn scan_evaluated_in_caller(
         &mut self,
         call: &RCall,
@@ -807,13 +857,33 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         argument: TextRange,
     ) {
         let Ok(args) = call.arguments() else { return };
-        for value in args.items().iter().flatten().filter_map(|arg| arg.value()) {
-            if value.syntax().text_trimmed_range() == argument {
-                self.scan_quoted_block_in_caller(quoted, expr);
-            } else {
+        let items = args.items();
+        let actuals: Vec<_> = items
+            .iter()
+            .map(|item| Actual {
+                effect: None,
+                placement: ActualPlacement::Selected,
+                before_code: item
+                    .ok()
+                    .and_then(|arg| arg.value())
+                    .is_some_and(|value| value.syntax().text_trimmed_range() != argument),
+            })
+            .collect();
+        for (value, actual) in Actual::in_order(&items, &actuals) {
+            if actual.before_code {
                 self.scan_ordinary_argument(&value);
+            } else {
+                self.scan_quoted_block_in_caller(quoted, expr);
             }
         }
+        self.scan
+            .call_resolutions
+            .entry(call.syntax().text_trimmed_range())
+            .or_default()
+            .arguments = ArgumentEffects::Scanned {
+            actuals,
+            uncertain_callee: false,
+        };
     }
 
     fn scan_quoted_block_in_caller(&mut self, quoted: &RCall, expr: &AnyRExpression) {
@@ -835,6 +905,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         timing: EvalTiming::Eager,
                     }),
                     elsewhere: false,
+                    before_code: false,
                 }
             })
             .collect();
@@ -867,7 +938,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let Ok(args) = call.arguments() else { return };
         let items = args.items();
         let uncertain_callee = selection != EffectSelection::Settled;
-        let disputed = selection == EffectSelection::Disputed;
+        // When the reader is uncertain, either argument order is possible.
+        // Keep the entry bindings as well as the block's writes at the
+        // environment use, even for a reader shadowed in a lazy body.
+        let disputed = selection == EffectSelection::Disputed ||
+            (uncertain_callee && arguments.iter().flatten().any(|arg| arg.before_code));
         if arguments.is_none() && !disputed {
             for arg in items.iter().flatten() {
                 if let Some(value) = arg.value() {
@@ -876,11 +951,27 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             }
             return;
         }
-        let mut arguments = arguments.unwrap_or_default().into_iter();
-        let mut actuals = Vec::new();
-        for item in items.iter() {
-            let ArgumentEffect { effect, elsewhere } = arguments.next().unwrap_or_default();
-            let value = item.ok().and_then(|arg| arg.value());
+        let arguments = arguments.unwrap_or_else(|| vec![ArgumentEffect::default(); items.len()]);
+        let actuals: Vec<_> = arguments
+            .into_iter()
+            .map(|argument| {
+                let placement = if argument.elsewhere {
+                    ActualPlacement::Unidentified
+                } else if disputed {
+                    ActualPlacement::Disputed
+                } else {
+                    ActualPlacement::Selected
+                };
+                Actual {
+                    effect: argument.effect,
+                    placement,
+                    before_code: !uncertain_callee && argument.before_code,
+                }
+            })
+            .collect();
+        for (value, actual) in Actual::in_order(&items, &actuals) {
+            let elsewhere = actual.placement == ActualPlacement::Unidentified;
+            let effect = &actual.effect;
             // A lazy body in an environment Oak doesn't identify is analyzed
             // in a nested scope, but R may run it later in the caller's frame,
             // as `withr::defer(x <- 1, envir = e)` does when `e` is that frame.
@@ -904,33 +995,22 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         ..
                     })
                 );
-            let placement = if elsewhere {
-                ActualPlacement::Unidentified
-            } else if disputed {
-                ActualPlacement::Disputed
-            } else {
-                ActualPlacement::Selected
-            };
-            let actual = Actual { effect, placement };
-            if let Some(value) = value {
-                LoopVisitor::<Scan>::in_actual(self, placement, &value, |this| {
-                    if elsewhere {
-                        this.without_lookup_point(|this| {
-                            this.scan_argument(&value, &actual, uncertain_callee)
-                        });
-                        if unplaced_eager_body {
-                            this.unknown_write();
-                        }
-                        if unplaced_lazy_body {
-                            this.veto_argument_writes(&value);
-                            this.record_unplaced_lazy_bindings(&value);
-                        }
-                    } else {
-                        this.scan_argument(&value, &actual, uncertain_callee);
+            LoopVisitor::<Scan>::in_actual(self, actual.placement, &value, |this| {
+                if elsewhere {
+                    this.without_lookup_point(|this| {
+                        this.scan_argument(&value, actual, uncertain_callee)
+                    });
+                    if unplaced_eager_body {
+                        this.unknown_write();
                     }
-                });
-            }
-            actuals.push(actual);
+                    if unplaced_lazy_body {
+                        this.veto_argument_writes(&value);
+                        this.record_unplaced_lazy_bindings(&value);
+                    }
+                } else {
+                    this.scan_argument(&value, actual, uncertain_callee);
+                }
+            });
         }
         let resolution = self
             .scan
@@ -1037,9 +1117,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // No `record_enclosing_flow()`: eager `Nested` bodies are
                 // never scanned at walk time, so nothing would read it.
                 //
-                // Only `local(expr)` identifies a fresh child frame that
-                // can inherit values. Other shapes may use a data mask or
-                // an explicit environment, so withhold reads inside and
+                // A fresh child of the caller can inherit values. In an
+                // unidentified environment, withhold reads inside and
                 // invalidate only identified writes afterwards.
                 //
                 // Even a fresh child can write the outer frame through
@@ -1051,6 +1130,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
                     let range = value.syntax().text_trimmed_range();
                     let watermark = self.scan.deferred_bodies.len();
+                    let owner = self.scan.frames.enter();
                     self.scan.open_scopes.push(OpenScope {
                         kind: actual.placement.nested_scope(EvalTiming::Eager),
                         bindings: BindingSites::new(),
@@ -1068,6 +1148,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         },
                     );
 
+                    self.scan.frames.current = owner;
                     if let Some(scope) = self.scan.open_scopes.pop() {
                         // A block whose environment Oak doesn't identify may
                         // run in the caller's frame, so each name it binds is
@@ -1404,11 +1485,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
     /// Where the selected environment is relative to the frame being scanned.
     fn source_destination(&self, env: SelectedEnv) -> SourceDestination {
-        match env {
-            SelectedEnv::Global if !self.scan_scope_is_global() => {
-                SourceDestination::GlobalFromChild
-            },
-            _ => SourceDestination::CurrentFrame,
+        if env.is_caller(self.scan_scope_is_global()) {
+            SourceDestination::CurrentFrame
+        } else {
+            SourceDestination::GlobalFromChild
         }
     }
 
@@ -1761,17 +1841,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             state.has_unordered_hooks() ||
             self.scan.super_targets.has_named_target(sym)
     }
-
-    /// Whether a scope on the lookup chain of the scanned code binds `name`
-    /// anywhere in the file. A function runs when it is called, which may
-    /// follow a binding that its enclosing scope makes after defining it, so
-    /// the flow state at the definition doesn't rule that binding out. The
-    /// scanned unit's own scope counts the bindings scanned so far, and its
-    /// flow state already covers those.
-    fn lookup_chain_binds(&self, name: &str) -> bool {
-        self.ancestor_scope_ids(self.current_scope)
-            .any(|scope| self.scope_binds_anywhere(scope, name))
-    }
 }
 
 /// Escaped names retain their source spelling in the scan. For example,
@@ -1877,15 +1946,32 @@ impl<R: ImportsResolver> ScopeContext for ScanBindings<'_, R> {
         self.builder.resolve_callee(call)
     }
 
-    fn may_be_rebound(&self, name: &str) -> bool {
-        self.builder.callee_may_be_rebound(name) || self.builder.lookup_chain_binds(name)
+    fn environment(&self, name: &str) -> Option<(SelectedEnv, &Lookups)> {
+        let scan = &self.builder.scan;
+        if scan.order != ScanOrder::AtSite || names_unknown_binding(name) {
+            return None;
+        }
+        let FlowValue::Environment(env, lookups) = scan.bound_so_far.values.get(name)? else {
+            return None;
+        };
+        let selected = match env {
+            ScanEnv::Frame(frame) if *frame == scan.frames.current => SelectedEnv::Caller,
+            ScanEnv::Global => SelectedEnv::Global,
+            ScanEnv::Frame(_) => return None,
+        };
+        Some((selected, lookups))
+    }
+
+    fn may_write(&self, expr: &AnyRExpression, name: &str) -> bool {
+        // A sibling such as `source()` can replace the destination before
+        // the reader forces it, even if its writes aren't visible here.
+        let writes = frame_writes(expr, self.builder.resolver.declarations());
+        writes.is_incomplete() || writes.has_named_target(name)
     }
 
     fn static_value(&self, name: &str) -> Option<Result<&StaticValue, &Lookups>> {
-        if self.builder.scan.order != ScanOrder::AtSite || names_unknown_binding(name) {
-            return None;
-        }
-        self.builder.scan.bound_so_far.static_value(name)
+        let scan = &self.builder.scan;
+        scan.bound_so_far.static_value(name, scan.order)
     }
 
     #[cfg(feature = "testing")]
@@ -2124,15 +2210,29 @@ impl FlowState {
         &self.lazy_targets
     }
 
+    fn can_read_value(&self, name: &str, order: ScanOrder) -> bool {
+        order == ScanOrder::AtSite && !names_unknown_binding(name) && self.is_bound(name)
+    }
+
+    fn alias(&self, name: &str, order: ScanOrder) -> FlowValue {
+        match self.values.get(name) {
+            Some(value @ FlowValue::Environment(..)) => value.clone(),
+            Some(value) if self.can_read_value(name, order) => value.clone(),
+            _ => FlowValue::unknown(),
+        }
+    }
+
     /// What `name` holds, for a name bound on every path (see
     /// [`ScopeContext::static_value()`]).
-    fn static_value(&self, name: &str) -> Option<Result<&StaticValue, &Lookups>> {
-        if !self.is_bound(name) {
+    fn static_value(&self, name: &str, order: ScanOrder) -> Option<Result<&StaticValue, &Lookups>> {
+        if !self.can_read_value(name, order) {
             return None;
         }
         match self.values.get(name) {
             Some(FlowValue::Static(value)) => Some(Ok(value)),
-            Some(FlowValue::Dynamic(lookups)) => Some(Err(lookups)),
+            Some(FlowValue::Dynamic(lookups) | FlowValue::Environment(_, lookups)) => {
+                Some(Err(lookups))
+            },
             None => Some(Err(Lookups::empty())),
         }
     }
@@ -2142,7 +2242,7 @@ impl FlowState {
     fn static_values(&self) -> impl Iterator<Item = (String, StaticValue)> + '_ {
         self.values.iter().filter_map(|(name, value)| match value {
             FlowValue::Static(value) => Some((name.clone(), value.clone())),
-            FlowValue::Dynamic(_) => None,
+            FlowValue::Dynamic(_) | FlowValue::Environment(..) => None,
         })
     }
 
@@ -2273,11 +2373,37 @@ impl FlowState {
     }
 }
 
+/// Eager bodies have no arena scope yet. Only a binding owner enters a
+/// frame, so deferred code such as `on.exit()` uses its owner's identity.
+#[derive(Default)]
+pub(super) struct Frames {
+    current: FrameId,
+    next: usize,
+}
+
+impl Frames {
+    fn enter(&mut self) -> FrameId {
+        self.next += 1;
+        std::mem::replace(&mut self.current, FrameId(self.next))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FrameId(usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanEnv {
+    Frame(FrameId),
+    Global,
+}
+
 /// What a name bound on every path holds, as far as the scan can tell.
 #[derive(Clone, Debug)]
 enum FlowValue {
     /// Bound to a value static evaluation found exactly.
     Static(StaticValue),
+    /// A frame identified on every path reaching this binding.
+    Environment(ScanEnv, Lookups),
     /// Bound without a single statically known value, not necessarily an
     /// unknown type. Keep evaluation lookups so an effect reading the binding
     /// records the same dependencies as evaluating its expression directly.
@@ -2298,13 +2424,19 @@ impl FlowValue {
     fn join(self, other: FlowValue) -> FlowValue {
         match (self, other) {
             (FlowValue::Static(value), FlowValue::Static(other)) => value.join(other).into(),
-            (FlowValue::Static(value), FlowValue::Dynamic(lookups)) |
-            (FlowValue::Dynamic(lookups), FlowValue::Static(value)) => {
-                FlowValue::Dynamic(value.into_lookups().join(lookups))
+            (FlowValue::Environment(env, lookups), FlowValue::Environment(other, more))
+                if env == other =>
+            {
+                FlowValue::Environment(env, lookups.join(more))
             },
-            (FlowValue::Dynamic(lookups), FlowValue::Dynamic(other)) => {
-                FlowValue::Dynamic(lookups.join(other))
-            },
+            (left, right) => FlowValue::Dynamic(left.into_lookups().join(right.into_lookups())),
+        }
+    }
+
+    fn into_lookups(self) -> Lookups {
+        match self {
+            Self::Static(value) => value.into_lookups(),
+            Self::Dynamic(lookups) | Self::Environment(_, lookups) => lookups,
         }
     }
 }
@@ -2330,8 +2462,34 @@ pub(super) enum ScanOrder {
 /// The selected treatment for one actual, including whether the evaluation
 /// could take place outside the frame selected for indexing.
 pub(super) struct Actual {
+    /// Visit this inert argument before the code it places.
+    before_code: bool,
     pub(super) effect: Option<ResolvedArgumentEffect>,
     pub(super) placement: ActualPlacement,
+}
+
+impl Actual {
+    /// Keep the decisions in source order for syntax lookups. Both passes
+    /// visit inert environments first: even a name must see the bindings
+    /// and attached packages from before the block runs.
+    pub(super) fn in_order<'a>(
+        items: &'a RArgumentList,
+        actuals: &'a [Self],
+    ) -> impl Iterator<Item = (AnyRExpression, &'a Self)> + 'a {
+        assert_eq!(items.len(), actuals.len(), "missing argument treatment");
+        let passes: &[bool] = if actuals.iter().any(|actual| actual.before_code) {
+            &[true, false]
+        } else {
+            &[false]
+        };
+        passes.iter().flat_map(move |&early| {
+            items
+                .iter()
+                .zip(actuals)
+                .filter(move |(_, actual)| actual.before_code == early)
+                .filter_map(|(item, actual)| Some((item.ok()?.value()?, actual)))
+        })
+    }
 }
 
 /// A scope the scan has entered but the walk has not yet allocated in the
@@ -2572,8 +2730,14 @@ mod tests {
     use super::compose_source_coverage;
     use super::FlowState;
     use super::FlowValue;
+    use super::FrameId;
+    use super::Lookups;
     use super::PathCoverage;
+    use super::ScanEnv;
+    use super::ScanOrder;
+    use super::StaticValue;
     use crate::builder::body_names::tests::first_function;
+    use crate::value::Value;
 
     #[test]
     fn source_coverage_composition() {
@@ -2594,6 +2758,39 @@ mod tests {
             state.write(name.to_string(), FlowValue::unknown());
         }
         state
+    }
+
+    #[test]
+    fn test_alias_requires_a_lookup_point() {
+        let mut state = FlowState::default();
+        let value = FlowValue::Static(StaticValue::without_lookups(Value::Null));
+        state.write("p".into(), value.clone());
+        assert!(matches!(
+            state.alias("p", ScanOrder::AtSite),
+            FlowValue::Static(_)
+        ));
+        assert!(state.alias("p", ScanOrder::Unordered).is_unknown());
+
+        // Even a stored value can't supply an undecodable or unbound read.
+        state.write(r"\x70".into(), value.clone());
+        state.values.insert("unbound".into(), value);
+        assert!(state.alias(r"\x70", ScanOrder::AtSite).is_unknown());
+        assert!(state.alias("unbound", ScanOrder::AtSite).is_unknown());
+    }
+
+    #[test]
+    fn test_static_read_of_a_frame_keeps_its_lookups() {
+        let mut state = FlowState::default();
+        state.write(
+            "e".into(),
+            FlowValue::Environment(ScanEnv::Frame(FrameId(1)), Lookups::default()),
+        );
+        let Some(FlowValue::Environment(_, lookups)) = state.values.get("e") else {
+            panic!("missing frame")
+        };
+        assert!(
+            matches!(state.static_value("e", ScanOrder::AtSite), Some(Err(read)) if std::ptr::eq(read, lookups))
+        );
     }
 
     #[test]

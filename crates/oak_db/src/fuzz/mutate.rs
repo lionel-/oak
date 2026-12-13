@@ -35,6 +35,7 @@ use self::program::closable_cycles;
 use self::program::close_cycle;
 use self::program::cycle_edge_slots;
 use self::program::flip_invocation;
+use self::program::frame_slots;
 use self::program::function_slots;
 use self::program::insert_statement;
 use self::program::insertable_block_slots;
@@ -53,6 +54,7 @@ use self::program::shadowable_slots;
 use self::program::swap_provider;
 use self::program::unnest_statement;
 use self::program::value_slots;
+use self::program::write_through_frame;
 use self::workspace::add_export;
 use self::workspace::add_file;
 use self::workspace::add_package;
@@ -82,8 +84,8 @@ use crate::fuzz::spec::DependsEdit;
 use crate::fuzz::spec::WorkspaceSpec;
 use crate::fuzz::traversal::slots_where;
 
-/// The type probe needs function values to flow through other bindings.
-/// Keep its extra candidate out of the semantic oracle's seeded histories.
+/// The type probe needs functions and frames to flow through bindings.
+/// Keep its extra candidates out of the semantic oracle's seeded histories.
 pub(super) struct ProbeMutator;
 
 impl Mutate<Scenario> for ProbeMutator {
@@ -93,6 +95,15 @@ impl Mutate<Scenario> for ProbeMutator {
                 alias_or_rebind_function(context.rng(), scenario);
                 Ok(())
             })?;
+            let slots = frame_slots(scenario);
+            if !slots.is_empty() {
+                mutations.mutation(|context| {
+                    let rng = context.rng();
+                    let slot = &slots[rng.index(slots.len())];
+                    write_through_frame(rng, scenario, slot);
+                    Ok(())
+                })?;
+            }
         }
         ScenarioMutator.mutate(mutations, scenario)
     }

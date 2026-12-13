@@ -70,14 +70,14 @@ fn substitute(index: usize) -> Operand {
 }
 
 fn environment(operation: EnvOperation) -> Operand {
-    Operand::Hole(Hole::Environment(operation))
+    Operand::Hole(Hole::Environment(EnvOperand::Operation(operation)))
 }
 
 fn if_operand(condition: usize, then: Operand, otherwise: Operand) -> Operand {
     Operand::If {
         condition: Condition::Force(FormalRef(condition)),
         then: Box::new(then),
-        otherwise: Box::new(otherwise),
+        otherwise: Some(Box::new(otherwise)),
     }
 }
 
@@ -85,7 +85,7 @@ fn if_missing(formal: usize, then: Operand, otherwise: Operand) -> Operand {
     Operand::If {
         condition: Condition::Missing(FormalRef(formal)),
         then: Box::new(then),
-        otherwise: Box::new(otherwise),
+        otherwise: Some(Box::new(otherwise)),
     }
 }
 
@@ -612,7 +612,7 @@ fn test_every_atomic_word() {
     let types: Vec<Option<TypeExpr>> = declaration
         .arguments()
         .iter()
-        .map(|entry| entry.ty())
+        .map(|entry| entry.ty().cloned())
         .collect();
     let expected: Vec<Option<TypeExpr>> = AtomicKind::ALL
         .iter()
@@ -645,7 +645,7 @@ fn test_qualified_type_is_invalid() {
     assert_eq!(
         messages("function(x) declare(oak(x = Quote + vctrs::Vctr))"),
         vec![String::from(
-            "A type is `Never` or an atomic type name such as `Character`."
+            "A type is `Never`, `Environment` or an atomic type name such as `Character`."
         )]
     );
 }
@@ -776,6 +776,73 @@ fn test_unknown_word_argument_is_invalid() {
 }
 
 #[test]
+fn test_environment_returns() {
+    let source = "function(fun = NULL) declare(oak(Returns(if (.(missing(fun))) Environment(.(parent.frame())))))";
+    assert_eq!(parse_clean(source).effects(), &[EffectEntry::Returns(
+        Operand::If {
+            condition: Condition::Missing(formal(0)),
+            then: Box::new(Operand::Type(TypeExpr::Environment(Some(Box::new(
+                environment(EnvOperation::ParentFrame)
+            ))))),
+            otherwise: None,
+        }
+    )]);
+    let bare = parse_clean("function(...) declare(oak(Returns(Environment)))");
+    assert!(!bare.is_semantic());
+    for source in [
+        source,
+        "function() declare(oak(Returns(Environment(.(globalenv())))))",
+        "function(n = 1) declare(oak(Returns(if (.(missing(n))) Environment(.(parent.frame(2))) else Environment)))",
+        "function(parent = parent.frame()) declare(oak(Returns(Environment(.(new.env(parent = parent))))))",
+    ] {
+        assert_round_trip(source);
+        let declaration = parse_clean(source);
+        assert!(declaration.is_semantic());
+        assert!(!declaration.has_value());
+    }
+    assert_round_trip("function(e) declare(oak(e = Environment, Returns(Environment)))");
+    assert_round_trip("function(file, local = FALSE) declare(oak(Source(.(file), envir = if (.(is.environment(local))) .(local) else if (.(local)) .(parent.frame()) else .(globalenv()))))");
+}
+
+#[test]
+fn test_environment_operand_is_only_a_return_type() {
+    for entry in [
+        "x = Environment(.(x))",
+        "x = Quote + Environment(.(x))",
+        "pkg::Word(Environment(.(x)))",
+    ] {
+        assert_eq!(messages(&format!("function(x) declare(oak({entry}))")), [
+            "An environment operand is only allowed in `Returns(Environment(...))`."
+        ]);
+    }
+    assert_eq!(
+        messages("function(x) declare(oak(pkg::Word(if (.(x)) Environment)))"),
+        ["An `if` operand needs an `else` branch."]
+    );
+    assert_eq!(
+        messages("function() declare(oak(Returns(Environment(.(new.env(parent = e))))))"),
+        ["`e` is not a formal of this function."]
+    );
+    let declaration =
+        parse_clean("function(e, x = new.env(parent = e)) declare(oak(Returns(Environment)))");
+    assert_eq!(
+        declaration.signature().formals()[1].default(),
+        Some(&FormalDefault::Uninterpreted)
+    );
+    for result in [
+        "if (.(is.environment(x))) Environment",
+        "Environment(.(new.env(parent = x)))",
+    ] {
+        assert_eq!(
+            messages(&format!(
+                "function(x) declare(oak(x = Quote, Returns({result})))"
+            )),
+            ["`.(x)` forces `x`, which its entry captures."]
+        );
+    }
+}
+
+#[test]
 fn test_returns() {
     let declaration = parse_clean("function(...) declare(oak(Returns(Never)))");
     assert_eq!(declaration.effects(), &[EffectEntry::Returns(
@@ -850,12 +917,50 @@ fn test_package_names_may_repeat() {
 // Holes
 
 #[test]
-fn test_env_operation_with_argument_is_invalid() {
-    let source = "function(file) declare(oak(Source(.(file), envir = .(parent.frame(2)))))";
+fn test_second_generation_only_in_a_returned_environment() {
+    for entry in [
+        "Source(.(x), envir = .(parent.frame(2)))",
+        "x = EvalQ(.(parent.frame(2)))",
+        "Returns(.(parent.frame(2)))",
+        "pkg::Word(.(parent.frame(n = 2L)))",
+    ] {
+        assert_eq!(messages(&format!("function(x) declare(oak({entry}))")), [
+            "`.(parent.frame(2))` is only allowed inside `Returns(Environment(...))`."
+        ]);
+    }
+}
+
+#[test]
+fn test_second_generation_spellings() {
+    let canonical =
+        parse_clean("function() declare(oak(Returns(Environment(.(parent.frame(2))))))");
+    for depth in ["2L", "2.0", "n = 2", "n = 2L"] {
+        let source =
+            format!("function() declare(oak(Returns(Environment(.(parent.frame({depth}))))))");
+        assert_eq!(parse_clean(&source), canonical);
+        assert_round_trip(&source);
+    }
+}
+
+#[test]
+fn test_invalid_environment_return_and_predicate() {
+    assert_eq!(
+        messages("function() declare(oak(Returns(Environment())))"),
+        ["`Environment` needs an argument for `envir`."]
+    );
+    assert_eq!(messages("function(x) declare(oak(Returns(.(is.environment(x)))))"), ["A `.()` hole holds a formal, `substitute()` of a formal, or one of `parent.frame()`, `globalenv()`, `environment()` and `new.env()`."]);
+    for argument in ["", "...", "x, x"] {
+        assert_eq!(messages(&format!("function(x, ...) declare(oak(Returns(if (.(is.environment({argument}))) Environment)))")), ["An `if` condition takes a formal in a hole, as in `.(x)`, `.(missing(x))` or `.(is.environment(x))`."]);
+    }
+}
+
+#[test]
+fn test_unsupported_parent_frame_depth_is_invalid() {
+    let source = "function(file) declare(oak(Source(.(file), envir = .(parent.frame(3)))))";
     let parsed = parse_source(source);
     assert_eq!(parsed.declaration.effects(), &[]);
     assert_eq!(parsed.diagnostics, vec![DeclarationDiagnostic {
-        range: range_of(source, ".(parent.frame(2))"),
+        range: range_of(source, ".(parent.frame(3))"),
         message: String::from(
             "A `.()` hole holds a formal, `substitute()` of a formal, or one of `parent.frame()`, `globalenv()`, `environment()` and `new.env()`."
         ),
@@ -926,7 +1031,7 @@ fn test_malformed_holes() {
 }
 
 #[test]
-fn test_if_without_else_is_invalid() {
+fn test_if_without_else_is_invalid_outside_returns() {
     let source =
         "function(character.only, pkg) declare(oak(Attach(if (.(character.only)) .(pkg))))";
     let parsed = parse_source(source);
@@ -938,9 +1043,9 @@ fn test_if_without_else_is_invalid() {
 }
 
 #[test]
-fn test_if_condition_must_force_a_formal() {
+fn test_if_condition_needs_a_hole() {
     let expected = vec![String::from(
-        "The condition of an `if` operand is a `.()` hole holding a formal or `missing()` of a formal, as in `if (.(local))` or `if (.(missing(envir)))`.",
+        "An `if` condition takes a formal in a hole, as in `.(x)`, `.(missing(x))` or `.(is.environment(x))`.",
     )];
     assert_eq!(
         messages("function(a, b) declare(oak(Attach(if (a) .(a) else .(b))))"),
@@ -1102,7 +1207,7 @@ fn test_missing_without_hole_is_invalid() {
     assert_eq!(
         messages("function(e) declare(oak(Attach(if (missing(e)) .(e) else .(e))))"),
         vec![String::from(
-            "The condition of an `if` operand is a `.()` hole holding a formal or `missing()` of a formal, as in `if (.(local))` or `if (.(missing(envir)))`."
+            "An `if` condition takes a formal in a hole, as in `.(x)`, `.(missing(x))` or `.(is.environment(x))`."
         )]
     );
 }

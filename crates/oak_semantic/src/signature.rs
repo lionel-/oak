@@ -263,27 +263,13 @@ impl Formal {
 /// and `new.env()` with an optional `parent` that is itself an environment
 /// operation. Any other argument means a frame Oak doesn't interpret.
 pub(crate) fn env_operation(expr: &AnyRExpression) -> Option<EnvOperation> {
-    read_env_operation(expr, &mut |call| match call.function() {
-        Ok(AnyRExpression::RIdentifier(function)) => Some(function.name_text()),
-        _ => None,
-    })
-}
-
-/// The functions an environment operation calls.
-pub(crate) const ENV_OPERATIONS: [&str; 4] =
-    ["parent.frame", "globalenv", "environment", "new.env"];
-
-/// Recognize an environment operation as [`env_operation()`] does, with
-/// `base_function` naming the base function each call runs, or `None` when
-/// it may run another one.
-pub(crate) fn read_env_operation(
-    expr: &AnyRExpression,
-    base_function: &mut dyn FnMut(&RCall) -> Option<String>,
-) -> Option<EnvOperation> {
     let AnyRExpression::RCall(call) = expr else {
         return None;
     };
-    let function = base_function(call)?;
+    let AnyRExpression::RIdentifier(function) = call.function().ok()? else {
+        return None;
+    };
+    let function = function.name_text();
     let arguments = call
         .arguments()
         .ok()?
@@ -293,7 +279,7 @@ pub(crate) fn read_env_operation(
         .ok()?;
     match (function.as_str(), arguments.as_slice()) {
         ("parent.frame", []) => Some(EnvOperation::ParentFrame),
-        ("parent.frame", [generation]) if is_first_generation(generation) => {
+        ("parent.frame", [generation]) if is_generation(generation, 1) => {
             Some(EnvOperation::ParentFrame)
         },
         ("globalenv", []) => Some(EnvOperation::GlobalEnv),
@@ -302,7 +288,7 @@ pub(crate) fn read_env_operation(
             parent: Box::new(EnvOperation::Environment),
         }),
         ("new.env", [parent]) if argument_name(parent).as_deref() == Some("parent") => {
-            let parent = read_env_operation(&parent.value()?, base_function)?;
+            let parent = env_operation(&parent.value()?)?;
             Some(EnvOperation::NewEnv {
                 parent: Box::new(parent),
             })
@@ -311,15 +297,15 @@ pub(crate) fn read_env_operation(
     }
 }
 
-/// `1` as the `n` of `parent.frame(n)`, the default.
-fn is_first_generation(argument: &RArgument) -> bool {
+/// The literal `n` of `parent.frame(n)`, named or positional.
+pub(crate) fn is_generation(argument: &RArgument, depth: i32) -> bool {
     if argument.name_clause().is_some() && argument_name(argument).as_deref() != Some("n") {
         return false;
     }
     match argument.value().and_then(|value| literal_value(&value)) {
-        Some(Value::Integer(elements)) => elements.as_slice() == [Some(1)],
+        Some(Value::Integer(elements)) => elements.as_slice() == [Some(depth)],
         Some(Value::Double(elements)) => {
-            matches!(elements.as_slice(), [Some(element)] if element.get() == 1.0)
+            matches!(elements.as_slice(), [Some(element)] if element.get() == f64::from(depth))
         },
         _ => false,
     }

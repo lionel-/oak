@@ -7,7 +7,6 @@ use biome_rowan::AstSeparatedList;
 use biome_rowan::TextRange;
 use oak_core::syntax_ext::strip_parentheses;
 
-use super::call_head;
 use super::function_head;
 use super::is_string_literal;
 use super::scan::ScanBindings;
@@ -46,9 +45,9 @@ pub(super) struct CallEffects {
     /// TRUE)`, where an enclosing frame may hold the binding.
     pub(super) possible_write: Option<String>,
     pub(super) selection: EffectSelection,
-    /// The source paths or assigned names were computed through import
-    /// lookups, as in `assign(c("p"), v)`. They hold under this file's
-    /// imports, but a sourcing file may resolve those callees differently.
+    /// A source path, assigned name or evaluation frame depends on imports,
+    /// as in `assign(c("p"), v)` or `evalq(p <- v, environment())`. A
+    /// sourcing file may resolve those callees differently.
     pub(super) target_lookups: bool,
 }
 
@@ -85,19 +84,22 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Resolve `call`'s effects, including whether it may write unknown names
     /// or call a function other than the one the declaration describes.
     /// A call without a declaration has empty effects.
-    pub(super) fn resolve_effects(&mut self, call: &RCall) -> CallEffects {
-        let head = call_head(call);
-        let resolution = self.resolve_head(&head);
+    pub(super) fn resolve_effects(&mut self, call: &RCall, head: &CallHead) -> CallEffects {
+        let resolution = self.resolve_head(head);
         let is_global = self.scan_scope_is_global();
-        if let Some(reason) = call_effect_ambiguity(call, &resolution, is_global) {
-            self.record_call_ambiguity(call, reason);
+        if let Some(reason) =
+            call_effect_ambiguity(call, &resolution, is_global, self.resolver.declarations())
+        {
+            if let CallHead::Bare(name) = head {
+                self.record_scope_ambiguity(name, call.syntax().text_trimmed_range(), reason);
+            }
         }
         let uncertain_callee = resolution.is_uncertain(Declaration::has_effects);
         let selection = if !uncertain_callee {
             EffectSelection::Settled
         } else if self.in_eager_attach_flow() &&
             (resolution.eager_alternatives().is_some() ||
-                matches!(&head, CallHead::Bare(name) if self.has_possible_local_binding(name)))
+                matches!(head, CallHead::Bare(name) if self.has_possible_local_binding(name)))
         {
             EffectSelection::Disputed
         } else {
@@ -105,7 +107,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         };
         let Some(declaration) = resolution.declaration else {
             return CallEffects {
-                unknown_write: self.may_write_unknown_names(call, &resolution),
+                unknown_write: self.may_write_unknown_names(call, head, &resolution),
                 selection,
                 ..CallEffects::default()
             };
@@ -118,6 +120,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // R rejects the call before forcing any argument, so the call has no
         // effect and its arguments are never evaluated.
         let arguments = call_match.argument_effects(&mut ctx);
+        let argument_lookups = ctx.uses_imported_frame();
         if call_match.is_rejected() {
             log::trace!(
                 "Call at {:?} has no effect: R rejects its arguments",
@@ -139,8 +142,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // effects are kept for the walk's scopes, but every argument counts
         // as evaluated elsewhere, so none reads or establishes values.
         let misplaced = call_match.is_misplaced();
-        let attach = call_match.attach(&mut ctx);
         let in_caller = declaration.has_eval() && call_match.evaluates_in_caller(&mut ctx);
+        let eval_lookups = in_caller && ctx.uses_imported_frame();
+        let attach = call_match.attach(&mut ctx);
         let mut callee_imports = ctx.into_callee_imports();
 
         // Resolve the write targets in their own context to tell whether
@@ -153,10 +157,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             None if declaration.has_assign() => call_match.assigned_name(&mut ctx),
             _ => None,
         };
+        let imported_frame = (source.is_some() || assign.is_some()) && ctx.uses_imported_frame();
         let target_imports = ctx.into_callee_imports();
-        let target_lookups = !target_imports.is_empty();
+        let target_lookups = imported_frame || !target_imports.is_empty();
         callee_imports.extend(target_imports);
-
         self.record_callee_imports(callee_imports);
 
         let (attach, dynamic_attach, attach_candidates) = match attach {
@@ -186,6 +190,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .eval_expr()
             .cloned()
             .and_then(|expr| self.resolve_evaluated_expr(expr, in_caller && !uncertain_callee));
+        // `eval(expr, e)` only places code when it recovers the expression
+        // to scan, as in `eval(quote(x <- 1), e)`.
+        let eval_placement =
+            eval_lookups && matches!(evaluated_expr, Some(EvaluatedExpr::InCaller { .. }));
         CallEffects {
             dynamic_source,
             dynamic_attach,
@@ -200,7 +208,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             unknown_write,
             possible_write,
             selection,
-            target_lookups,
+            target_lookups: target_lookups || argument_lookups || eval_placement,
         }
     }
 
@@ -256,13 +264,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///
     /// Any other call is assumed to write only its own frame, including calls
     /// to functions defined in the file.
-    fn may_write_unknown_names(&mut self, call: &RCall, resolution: &CalleeResolution) -> bool {
-        let head = call_head(call);
-        if self.may_reach_writer(&head, resolution) {
-            return true;
-        }
-
-        self.passes_writer(call)
+    fn may_write_unknown_names(
+        &mut self,
+        call: &RCall,
+        head: &CallHead,
+        resolution: &CalleeResolution,
+    ) -> bool {
+        self.may_reach_writer(head, resolution) || self.passes_writer(call, head)
     }
 
     /// Whether a function named `head`, whose `resolution` found no
@@ -300,8 +308,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///
     /// Only asked for a call without a declaration: a call whose declaration models
     /// its arguments, such as `assign("source", f)`, doesn't call them.
-    fn passes_writer(&mut self, call: &RCall) -> bool {
-        writer_argument(call, |head| {
+    fn passes_writer(&mut self, call: &RCall, head: &CallHead) -> bool {
+        writer_argument(call, head, |head| {
             let resolution = self.resolve_head(&head);
             resolution
                 .declaration
@@ -309,13 +317,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 .is_some_and(|declaration| declaration.writes_names()) ||
                 self.may_reach_writer(&head, &resolution)
         })
-    }
-
-    fn record_call_ambiguity(&mut self, call: &RCall, reason: AmbiguityReason) {
-        let CallHead::Bare(name) = call_head(call) else {
-            return;
-        };
-        self.record_scope_ambiguity(&name, call.syntax().text_trimmed_range(), reason);
     }
 
     /// A conditional attach and a conditional local binding can both
@@ -343,7 +344,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///
     /// Several effects can read one binding's lookups. Deduplicate them by
     /// call site so each produces only one dependency and ambiguity report.
-    pub(super) fn record_callee_imports(&mut self, callee_imports: Vec<CalleeImport>) {
+    fn record_callee_imports(&mut self, callee_imports: Vec<CalleeImport>) {
         if self.scan.cursor.dead {
             return;
         }
@@ -382,15 +383,29 @@ fn call_effect_ambiguity(
     call: &RCall,
     resolution: &CalleeResolution,
     is_global: bool,
+    declarations: &DeclarationTable,
 ) -> Option<AmbiguityReason> {
     let Some(alternatives) = resolution.eager_alternatives() else {
         return resolution.ambiguity(Declaration::has_effects);
     };
-    let chosen = argument_treatment(call, resolution.declaration.as_deref(), is_global);
+    let chosen = argument_treatment(
+        call,
+        resolution.declaration.as_deref(),
+        is_global,
+        declarations,
+    );
     for alternative in alternatives {
         let changes_arguments = chosen
             .as_ref()
-            .zip(argument_treatment(call, alternative.declaration.as_deref(), is_global).as_ref())
+            .zip(
+                argument_treatment(
+                    call,
+                    alternative.declaration.as_deref(),
+                    is_global,
+                    declarations,
+                )
+                .as_ref(),
+            )
             .is_some_and(|(chosen, alternative)| chosen != alternative);
         let missing_effect = resolution.declaration.is_none() &&
             alternative.declaration.as_ref().is_some_and(|declaration| {
@@ -417,11 +432,12 @@ fn argument_treatment(
     call: &RCall,
     declaration: Option<&Declaration>,
     is_global: bool,
+    declarations: &DeclarationTable,
 ) -> Option<Vec<(usize, ArgumentTreatment)>> {
     let Some(declaration) = declaration else {
         return Some(Vec::new());
     };
-    CallMatch::new(declaration, call).argument_treatment(is_global)
+    CallMatch::new(declaration, call).argument_treatment(is_global, declarations)
 }
 
 /// Without a complete witness, a possible writer still invalidates values.
@@ -494,12 +510,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 }
 
 /// Test function-valued arguments using the caller's name resolution rule.
-pub(super) fn writer_argument(call: &RCall, mut is_writer: impl FnMut(CallHead) -> bool) -> bool {
+pub(super) fn writer_argument(
+    call: &RCall,
+    head: &CallHead,
+    mut is_writer: impl FnMut(CallHead) -> bool,
+) -> bool {
     let Ok(args) = call.arguments() else {
         return false;
     };
-    let looks_up_strings = match call_head(call) {
-        CallHead::Bare(name) => matches!(&*name, "do.call" | "match.fun"),
+    let looks_up_strings = match head {
+        CallHead::Bare(name) => matches!(&**name, "do.call" | "match.fun"),
         head @ CallHead::Qualified { .. } => {
             head.is_base_qualified("do.call") || head.is_base_qualified("match.fun")
         },

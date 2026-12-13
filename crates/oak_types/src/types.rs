@@ -28,6 +28,8 @@ pub enum Type<'db> {
     /// A placeholder for a query's own result inside a query cycle.
     Divergent(DivergentType),
     Null,
+    /// An environment, without a particular frame identity.
+    Environment,
     /// A vector of one storage kind whose contents are unknown.
     Atomic(AtomicType<'db>),
     /// Exactly one known value, including computed values such as `c(1, 2)`
@@ -78,6 +80,7 @@ impl<'db> Type<'db> {
             Type::Never |
             Type::Divergent(_) |
             Type::Null |
+            Type::Environment |
             Type::Atomic(_) |
             Type::Literal(_) |
             Type::Function(_) => self,
@@ -138,13 +141,15 @@ impl<'db> Type<'db> {
                 Type::Null |
                 Type::Atomic(_) |
                 Type::Literal(_) |
-                Type::Function(_),
+                Type::Function(_) |
+                Type::Environment,
                 Type::Unknown |
                 Type::Divergent(_) |
                 Type::Null |
                 Type::Atomic(_) |
                 Type::Literal(_) |
-                Type::Function(_),
+                Type::Function(_) |
+                Type::Environment,
             ) => false,
         }
     }
@@ -173,6 +178,7 @@ impl<'db> Type<'db> {
             Type::Never |
             Type::Divergent(_) |
             Type::Null |
+            Type::Environment |
             Type::Atomic(_) |
             Type::Function(_) => self,
         }

@@ -93,6 +93,26 @@ fn install_shiny_for_attach_witness(db: &mut TestDb) {
 }
 
 #[test]
+fn test_later_attach_masks_a_frame_producer_and_a_value_producer() {
+    let mut db = TestDb::new();
+    install_packages(&mut db, &["mask"]);
+    let Some(package) = db.default_environment().package_by_name(&db, "mask") else {
+        panic!("missing test package");
+    };
+    package.set_export_names(
+        &mut db,
+        Some(vec!["c".to_string(), "environment".to_string()]),
+    );
+    let source =
+        "f <- function() { evalq(x <- 1, environment()); source(c('a.R')) }\nlibrary(mask)\n";
+    let file = new_file(&db, "a.R", source);
+    let index = file.semantic_index(&db);
+    assert_eq!(index.scope_ids().count(), 3);
+    assert!(index.has_dynamic_source());
+    assert_eq!(file.diagnostics(&db), &Vec::new());
+}
+
+#[test]
 fn test_diagnostic_conditional_attach_branch_join() {
     // `library(shiny)` attaches on only the `if` path, so the attach drops at
     // the join and `reactive()` reads as plain. `reactive`'s NSE annotation
@@ -1126,6 +1146,29 @@ fn test_diagnostic_inherited_shadow_for_a_value_callee_read_through_a_binding() 
         helpers_source,
         helpers.diagnostics(&db)
     ));
+}
+
+#[test]
+fn test_inherited_frame_lookup_is_silent_and_withholds_exports() {
+    for binding in ["'prod'", "function() new.env()"] {
+        let mut db = TestDb::new();
+        let root = workspace_root(&db, "w");
+        let main = new_file(
+            &db,
+            "w/main.R",
+            &format!("environment <- {binding}\nsource('helpers.R')\nsource(p)"),
+        );
+        let helpers = new_file(
+            &db,
+            "w/helpers.R",
+            "e <- environment()\nevalq(p <- 'b.R', e)",
+        );
+        let b = new_file(&db, "w/b.R", "x <- 1");
+        root.set_scripts(&mut db).to(vec![main, helpers, b]);
+        db.workspace_roots().set_roots(&mut db).to(vec![root]);
+        assert_eq!(helpers.diagnostics(&db), &Vec::new());
+        assert!(main.semantic_index(&db).has_dynamic_source());
+    }
 }
 
 #[test]

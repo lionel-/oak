@@ -3,16 +3,28 @@
 //! environment operand names.
 
 use aether_syntax::AnyRExpression;
+use oak_core::syntax_ext::RIdentifierExt;
 
+use crate::builder::call_head;
+use crate::builder::CallHead;
 use crate::declaration::Condition;
 use crate::declaration::Declaration;
+use crate::declaration::EffectEntry;
+use crate::declaration::EnvOperand;
 use crate::declaration::FormalRef;
 use crate::declaration::Hole;
 use crate::declaration::Operand;
+use crate::declaration::TypeExpr;
+use crate::declaration::TypePredicate;
 use crate::effects::CallContext;
+use crate::effects::CallMatch;
+use crate::effects::DeclarationTable;
+use crate::effects::Placement;
+use crate::effects::SelectedEnv;
 use crate::signature::EnvOperation;
 use crate::signature::FormalDefault;
 use crate::signature::MatchedArguments;
+use crate::value::Value;
 use crate::value_eval::literal_value;
 
 /// A declaration with a call's arguments matched to its signature.
@@ -43,19 +55,105 @@ pub(crate) enum CallEnv {
     Global,
     /// A new environment whose parent is the scope containing the call.
     NewUnderCaller,
-    /// An environment Oak doesn't identify, such as the value of a variable
-    /// or an uninterpreted default.
+    /// An environment Oak doesn't identify, such as an uninterpreted default.
     Unknown,
 }
 
 impl CallEnv {
-    /// Read `Global` as the caller's frame for a call at the top level of a
-    /// file, where the two are the same environment.
-    pub(crate) fn at(self, is_global: bool) -> CallEnv {
+    /// A file has one index, independent of how it is sourced. Assume its
+    /// top level is global here, not when storing or joining identities.
+    fn at(self, file_frame: bool) -> Self {
         match self {
-            CallEnv::Global if is_global => CallEnv::Caller,
+            Self::Global if file_frame => Self::Caller,
             env => env,
         }
+    }
+
+    fn new_under(self) -> Self {
+        match self {
+            Self::Caller => Self::NewUnderCaller,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl From<SelectedEnv> for CallEnv {
+    fn from(env: SelectedEnv) -> Self {
+        match env {
+            SelectedEnv::Caller => Self::Caller,
+            SelectedEnv::Global => Self::Global,
+        }
+    }
+}
+
+impl SelectedEnv {
+    pub(crate) fn is_caller(self, is_global: bool) -> bool {
+        CallEnv::from(self).at(is_global) == CallEnv::Caller
+    }
+}
+
+impl Declaration {
+    pub(super) fn return_operand(&self) -> Option<&Operand> {
+        self.effects().iter().find_map(|effect| match effect {
+            EffectEntry::Returns(operand) => Some(operand),
+            _ => None,
+        })
+    }
+
+    /// A bare result kind is for inference alone. Only an operand can
+    /// identify the frame in which another call runs.
+    pub fn produces_environment(&self) -> bool {
+        self.return_operand()
+            .is_some_and(|operand| environment_result(operand, true))
+    }
+
+    pub(super) fn has_environment_result(&self) -> bool {
+        self.return_operand()
+            .is_some_and(|operand| environment_result(operand, false))
+    }
+}
+
+fn environment_result(operand: &Operand, needs_identity: bool) -> bool {
+    match operand {
+        Operand::If {
+            then, otherwise, ..
+        } => {
+            environment_result(then, needs_identity) ||
+                otherwise
+                    .as_deref()
+                    .is_some_and(|operand| environment_result(operand, needs_identity))
+        },
+        Operand::Type(TypeExpr::Environment(env)) => !needs_identity || env.is_some(),
+        _ => false,
+    }
+}
+
+impl CallMatch<'_> {
+    /// The declared result kind depends on argument matching, not on
+    /// whether the scan can identify the environment.
+    pub fn returns_environment(&self) -> bool {
+        matches!(
+            self.return_type(&mut SyntaxReader::Literals),
+            Some(TypeExpr::Environment(_))
+        )
+    }
+
+    fn return_type(&self, reader: &mut dyn ArgumentReader) -> Option<&TypeExpr> {
+        if self.placement() != Placement::Certain {
+            return None;
+        }
+        let operand = self.declaration.return_operand()?;
+        let Operand::Type(ty) = self.operands().select(operand, reader)? else {
+            return None;
+        };
+        Some(ty)
+    }
+
+    pub(crate) fn produced_environment(&self, reader: &mut dyn ArgumentReader) -> CallEnv {
+        let Some(TypeExpr::Environment(Some(operand))) = self.return_type(reader) else {
+            return CallEnv::Unknown;
+        };
+        self.operands().raw_environment(Some(operand), reader)
     }
 }
 
@@ -99,11 +197,23 @@ impl<'a> CallOperands<'a> {
     ) -> Option<bool> {
         match condition {
             Condition::Missing(formal) => Some(!self.matched.supplies(self.formal_name(formal))),
-            Condition::Force(formal) => match self.formal_value(formal) {
-                FormalValue::Supplied(value) => reader.logical(value),
-                FormalValue::Default(FormalDefault::Value(value)) => value.as_scalar_logical(),
-                FormalValue::Default(_) | FormalValue::Missing => None,
+            Condition::Force(formal) => self.constant(formal, reader)?.as_scalar_logical(),
+            Condition::Predicate(TypePredicate::IsEnvironment, formal) => {
+                if self.formal_environment(formal, reader) != CallEnv::Unknown {
+                    return Some(true);
+                }
+                // A constant of R data rules out an environment. A failed
+                // lookup doesn't: the formal could still hold either kind.
+                self.constant(formal, reader).map(|_| false)
             },
+        }
+    }
+
+    fn constant(&self, formal: FormalRef, reader: &mut dyn ArgumentReader) -> Option<Value> {
+        match self.formal_value(formal) {
+            FormalValue::Supplied(value) => reader.constant(value),
+            FormalValue::Default(FormalDefault::Value(value)) => Some(value.clone()),
+            _ => None,
         }
     }
 
@@ -121,7 +231,7 @@ impl<'a> CallOperands<'a> {
     }
 
     /// The branch of `operand` that applies at the call, after following its
-    /// `if` conditions. `None` when a condition is unknown.
+    /// `if` conditions. An unknown condition or an absent `else` gives `None`.
     pub(crate) fn select<'o>(
         &self,
         operand: &'o Operand,
@@ -136,80 +246,124 @@ impl<'a> CallOperands<'a> {
         {
             operand = match self.condition(*condition, reader)? {
                 true => then,
-                false => otherwise,
+                false => otherwise.as_deref()?,
             };
         }
         Some(operand)
     }
 
     /// The environment an environment operand names at the call. An omitted
-    /// operand is the caller's frame (see
-    /// [`Operand::environment_or_caller()`]).
-    ///
-    /// A hole's environment operation is written in the declaration and read
-    /// in the callee's frame, where `parent.frame()` is the caller. A
-    /// supplied argument is read in the caller's frame, where `environment()`
-    /// is the caller and `parent.frame()` is the caller's caller, which the
-    /// index has no scope for. Only `reader` recognizes a supplied operation,
-    /// since its functions may not be base's.
+    /// operand is the caller's frame (see `Operand::environment_or_caller()`).
     pub(crate) fn environment(
         &self,
         operand: Option<&Operand>,
         reader: &mut dyn ArgumentReader,
+        is_global: bool,
     ) -> CallEnv {
-        let Some(operand) = self.select(Operand::environment_or_caller(operand), reader) else {
-            return CallEnv::Unknown;
-        };
-        match operand {
-            Operand::Hole(Hole::Environment(operation)) => callee_frame_env(operation),
-            Operand::Hole(Hole::Force(formal)) => match self.formal_value(*formal) {
-                FormalValue::Supplied(value) => reader
-                    .env_operation(value)
-                    .map_or(CallEnv::Unknown, |operation| caller_frame_env(&operation)),
-                FormalValue::Default(FormalDefault::Environment(operation)) => {
-                    callee_frame_env(operation)
-                },
-                FormalValue::Default(_) | FormalValue::Missing => CallEnv::Unknown,
+        self.raw_environment(operand, reader).at(is_global)
+    }
+
+    /// R substitutes bindings of the caller except in the global environment.
+    pub(crate) fn substitutes_in_caller(
+        &self,
+        operand: Option<&Operand>,
+        reader: &mut dyn ArgumentReader,
+        is_global: bool,
+    ) -> bool {
+        !SelectedEnv::Global.is_caller(is_global) &&
+            self.environment(operand, reader, is_global) == CallEnv::Caller
+    }
+
+    /// Producers and `Source` distinguish the global environment from the
+    /// file's frame. Defaults and holes run in the callee's frame, where
+    /// `parent.frame()` is the caller. A supplied argument runs in the
+    /// caller's frame, where `environment()` is the caller and `parent.frame()`
+    /// is the caller's caller, which the index has no scope for. Only the
+    /// reader knows whether those functions are base's.
+    pub(crate) fn raw_environment(
+        &self,
+        operand: Option<&Operand>,
+        reader: &mut dyn ArgumentReader,
+    ) -> CallEnv {
+        match self.select(Operand::environment_or_caller(operand), reader) {
+            Some(Operand::Hole(Hole::Environment(EnvOperand::Operation(operation)))) => {
+                callee_frame_env(operation)
             },
-            Operand::Hole(Hole::Substitute(_)) | Operand::Type(_) | Operand::If { .. } => {
-                CallEnv::Unknown
+            Some(Operand::Hole(Hole::Environment(EnvOperand::NewWithParent(formal)))) => {
+                self.formal_environment(*formal, reader).new_under()
             },
+            Some(Operand::Hole(Hole::Force(formal))) => self.formal_environment(*formal, reader),
+            _ => CallEnv::Unknown,
+        }
+    }
+
+    fn formal_environment(&self, formal: FormalRef, reader: &mut dyn ArgumentReader) -> CallEnv {
+        match self.formal_value(formal) {
+            FormalValue::Supplied(value) => reader.environment(value),
+            FormalValue::Default(FormalDefault::Environment(operation)) => {
+                callee_frame_env(operation)
+            },
+            _ => CallEnv::Unknown,
         }
     }
 }
 
 /// How the operands read the arguments a call supplies.
 pub(crate) trait ArgumentReader {
-    /// A supplied argument as a logical scalar.
-    fn logical(&mut self, value: &AnyRExpression) -> Option<bool>;
-
-    /// The environment operation a supplied argument performs, when its
-    /// functions are base's.
-    fn env_operation(&mut self, value: &AnyRExpression) -> Option<EnvOperation>;
+    /// A supplied argument as a constant of R data.
+    fn constant(&mut self, value: &AnyRExpression) -> Option<Value>;
+    /// The environment a supplied argument names in the caller's frame.
+    fn environment(&mut self, value: &AnyRExpression) -> CallEnv;
 }
 
 impl ArgumentReader for CallContext<'_> {
-    fn logical(&mut self, value: &AnyRExpression) -> Option<bool> {
-        self.resolve_static_bool(value)
+    fn constant(&mut self, value: &AnyRExpression) -> Option<Value> {
+        self.resolve_static_value(value)
     }
 
-    fn env_operation(&mut self, value: &AnyRExpression) -> Option<EnvOperation> {
-        self.resolve_env_operation(value)
+    fn environment(&mut self, value: &AnyRExpression) -> CallEnv {
+        match value {
+            AnyRExpression::RIdentifier(identifier) => {
+                self.environment_binding(&identifier.name_text())
+            },
+            AnyRExpression::RCall(call) => self.resolve_producer(call).unwrap_or(CallEnv::Unknown),
+            _ => CallEnv::Unknown,
+        }
     }
 }
 
-/// Reads supplied arguments from their syntax alone, for questions asked
-/// before any binding is tracked. A supplied environment operation is never
-/// recognized: whether its functions are base's depends on bindings.
-pub(crate) struct SyntaxReader;
+/// Before the scan, a bare producer can be rebound. Only a qualified
+/// producer can rule out a write to an enclosing frame. For comparing two
+/// declarations, read a bare call by spelling as well.
+pub(crate) enum SyntaxReader<'a> {
+    Literals,
+    Prepass(&'a DeclarationTable),
+    Comparison(&'a DeclarationTable),
+}
 
-impl ArgumentReader for SyntaxReader {
-    fn logical(&mut self, value: &AnyRExpression) -> Option<bool> {
-        literal_value(value)?.as_scalar_logical()
+impl ArgumentReader for SyntaxReader<'_> {
+    fn constant(&mut self, value: &AnyRExpression) -> Option<Value> {
+        literal_value(value)
     }
 
-    fn env_operation(&mut self, _value: &AnyRExpression) -> Option<EnvOperation> {
-        None
+    fn environment(&mut self, value: &AnyRExpression) -> CallEnv {
+        let AnyRExpression::RCall(call) = value else {
+            return CallEnv::Unknown;
+        };
+        let declaration = match (&*self, call_head(call)) {
+            (
+                Self::Prepass(declarations) | Self::Comparison(declarations),
+                CallHead::Qualified { package, function },
+            ) => declarations.lookup_declaration(&package, &function),
+            (Self::Comparison(declarations), CallHead::Bare(name)) => declarations
+                .lookup_any(&name)
+                .find(|declaration| declaration.produces_environment()),
+            _ => None,
+        };
+        let Some(declaration) = declaration else {
+            return CallEnv::Unknown;
+        };
+        CallMatch::new(declaration, call).produced_environment(self)
     }
 }
 
@@ -220,23 +374,6 @@ fn callee_frame_env(operation: &EnvOperation) -> CallEnv {
         EnvOperation::GlobalEnv => CallEnv::Global,
         // The callee's own frame, which no scope of the index stands for.
         EnvOperation::Environment => CallEnv::Unknown,
-        EnvOperation::NewEnv { parent } => new_env_under(callee_frame_env(parent)),
-    }
-}
-
-/// An environment operation written at the call, read in the caller's frame.
-fn caller_frame_env(operation: &EnvOperation) -> CallEnv {
-    match operation {
-        EnvOperation::Environment => CallEnv::Caller,
-        EnvOperation::GlobalEnv => CallEnv::Global,
-        EnvOperation::ParentFrame => CallEnv::Unknown,
-        EnvOperation::NewEnv { parent } => new_env_under(caller_frame_env(parent)),
-    }
-}
-
-fn new_env_under(parent: CallEnv) -> CallEnv {
-    match parent {
-        CallEnv::Caller => CallEnv::NewUnderCaller,
-        CallEnv::Global | CallEnv::NewUnderCaller | CallEnv::Unknown => CallEnv::Unknown,
+        EnvOperation::NewEnv { parent } => callee_frame_env(parent).new_under(),
     }
 }

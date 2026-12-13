@@ -24,18 +24,21 @@ use crate::declaration::AtomicKind;
 use crate::declaration::Condition;
 use crate::declaration::Declaration;
 use crate::declaration::EffectEntry;
+use crate::declaration::EnvOperand;
 use crate::declaration::Evaluation;
 use crate::declaration::FormalRef;
 use crate::declaration::Hole;
 use crate::declaration::Operand;
 use crate::declaration::QualifiedWord;
 use crate::declaration::TypeExpr;
+use crate::declaration::TypePredicate;
 use crate::declaration::WordArgument;
 use crate::effects::DirWalk;
 use crate::effects::SourceTarget;
 use crate::effects::TargetAccess;
 use crate::semantic_index::EvalTiming;
 use crate::signature::env_operation;
+use crate::signature::is_generation;
 use crate::signature::match_arguments;
 use crate::signature::supplied_name;
 use crate::signature::ArgumentMatch;
@@ -76,10 +79,11 @@ const EFFECT_WORDS: &[&str] = &[
 
 const EXPECTED_EVALUATION: &str =
     "A named entry takes `Quote`, `EvalQ()`, `Bquote`, `Substitute`, a type word, or an evaluation word and a type word joined by `+`.";
-const EXPECTED_TYPE: &str = "A type is `Never` or an atomic type name such as `Character`.";
+const EXPECTED_TYPE: &str =
+    "A type is `Never`, `Environment` or an atomic type name such as `Character`.";
 const EXPECTED_EFFECT: &str = "An unnamed entry takes `Attach()`, `Source()`, `Assign()`, `BindingOperator`, `Eval()`, `PackageName()`, `Combine` or `Returns()`.";
 const EXPECTED_HOLE_CONTENT: &str = "A `.()` hole holds a formal, `substitute()` of a formal, or one of `parent.frame()`, `globalenv()`, `environment()` and `new.env()`.";
-const EXPECTED_CONDITION: &str = "The condition of an `if` operand is a `.()` hole holding a formal or `missing()` of a formal, as in `if (.(local))` or `if (.(missing(envir)))`.";
+const EXPECTED_CONDITION: &str = "An `if` condition takes a formal in a hole, as in `.(x)`, `.(missing(x))` or `.(is.environment(x))`.";
 const EXPECTED_MISSING: &str = "`missing()` in a hole takes one formal, as in `.(missing(envir))`.";
 const MISSING_OUTSIDE_CONDITION: &str =
     "`.(missing())` is only an `if` condition, as in `if (.(missing(envir))) .(parent.frame()) else .(envir)`.";
@@ -220,6 +224,11 @@ enum Slot {
     Value,
     /// A value slot that also takes type words.
     Type,
+    /// A type slot that also takes an environment operand and optional `else`.
+    Return,
+    /// A frame inside `Returns(Environment(...))`, which can name the
+    /// caller's caller with `.(parent.frame(2))`.
+    ReturnedEnvironment,
 }
 
 impl Parser {
@@ -261,7 +270,7 @@ impl Parser {
                 self.evaluation_and_type(binary)
             },
             _ if core_name(value).is_some_and(|name| is_type_word(&name)) => {
-                self.type_word(value).map(|ty| (None, Some(ty)))
+                self.type_word(value, Slot::Type).map(|ty| (None, Some(ty)))
             },
             _ => self
                 .evaluation(value)
@@ -293,7 +302,7 @@ impl Parser {
         let left = binary.left().ok()?;
         let right = binary.right().ok()?;
         let evaluation = self.evaluation(&left)?;
-        let ty = self.type_word(&right)?;
+        let ty = self.type_word(&right, Slot::Type)?;
         Some((Some(evaluation), Some(ty)))
     }
 
@@ -362,12 +371,29 @@ impl Parser {
         }
     }
 
-    fn type_word(&mut self, expr: &AnyRExpression) -> Option<TypeExpr> {
+    fn type_word(&mut self, expr: &AnyRExpression, slot: Slot) -> Option<TypeExpr> {
         let range = expr.syntax().text_trimmed_range();
         match self.head(expr) {
             Head::Core { name, call } => {
                 let ty = if name == "Never" {
                     TypeExpr::Never
+                } else if name == "Environment" {
+                    if let Some(call) = &call {
+                        if slot == Slot::Return {
+                            let arguments =
+                                self.word_arguments(&name, range, Some(call), &["envir"], &[
+                                    "envir",
+                                ])?;
+                            let operand =
+                                self.operand(arguments[0].as_ref()?, Slot::ReturnedEnvironment)?;
+                            return Some(TypeExpr::Environment(Some(Box::new(operand))));
+                        }
+                        if !call.arguments().ok()?.items().is_empty() {
+                            self.error(range, "An environment operand is only allowed in `Returns(Environment(...))`.");
+                            return None;
+                        }
+                    }
+                    TypeExpr::Environment(None)
                 } else if let Some(kind) = AtomicKind::ALL.iter().find(|kind| kind.word() == name) {
                     TypeExpr::Atomic(*kind)
                 } else {
@@ -483,7 +509,7 @@ impl Parser {
             "Combine" => self.combine(range, call),
             "Returns" => {
                 let arguments = self.word_arguments(&name, range, call, &["type"], &["type"])?;
-                let ty = self.operand(arguments[0].as_ref()?, Slot::Type)?;
+                let ty = self.operand(arguments[0].as_ref()?, Slot::Return)?;
                 Some(EffectEntry::Returns(ty))
             },
             _ => {
@@ -725,15 +751,15 @@ impl Parser {
             return self.if_operand(statement, slot);
         }
         if let Some(call) = hole_call(&expr) {
-            return self.hole(&call).map(Operand::Hole);
+            return self.hole(&call, slot).map(Operand::Hole);
         }
         if let AnyRExpression::RDots(dots) = &expr {
             self.error(dots.syntax().text_trimmed_range(), DOTS_AS_OPERAND);
             return None;
         }
         match slot {
-            Slot::Type => self.type_word(&expr).map(Operand::Type),
-            Slot::Value => {
+            Slot::Type | Slot::Return => self.type_word(&expr, slot).map(Operand::Type),
+            Slot::Value | Slot::ReturnedEnvironment => {
                 self.error(
                     expr.syntax().text_trimmed_range(),
                     "Expected a `.()` hole, or an `if` whose condition is a hole.",
@@ -765,28 +791,32 @@ impl Parser {
         Some(expr)
     }
 
-    /// `if (.(formal)) then else otherwise` or
-    /// `if (.(missing(formal))) then else otherwise`.
+    /// A condition tests a formal directly, with `missing()` or with a type
+    /// predicate such as `is.environment()`. Only a return type may omit
+    /// `else`, leaving the result unknown when the condition is false.
     fn if_operand(&mut self, statement: &RIfStatement, slot: Slot) -> Option<Operand> {
         let condition = self.condition(&strip_parentheses(statement.condition().ok()?))?;
 
         let then = self.operand(&statement.consequence().ok()?, slot)?;
-        let Some(else_clause) = statement.else_clause() else {
-            self.error(
-                statement.syntax().text_trimmed_range(),
-                "An `if` operand needs an `else` branch.",
-            );
-            return None;
+        let otherwise = match statement.else_clause() {
+            Some(clause) => Some(Box::new(self.operand(&clause.alternative().ok()?, slot)?)),
+            None if slot == Slot::Return => None,
+            None => {
+                self.error(
+                    statement.syntax().text_trimmed_range(),
+                    "An `if` operand needs an `else` branch.",
+                );
+                return None;
+            },
         };
-        let otherwise = self.operand(&else_clause.alternative().ok()?, slot)?;
         Some(Operand::If {
             condition,
             then: Box::new(then),
-            otherwise: Box::new(otherwise),
+            otherwise,
         })
     }
 
-    /// The condition of an `if` operand: `.(formal)` or `.(missing(formal))`.
+    /// A logical formal, a missingness check or a type test.
     fn condition(&mut self, condition: &AnyRExpression) -> Option<Condition> {
         let range = condition.syntax().text_trimmed_range();
         let Some(call) = hole_call(condition) else {
@@ -796,7 +826,15 @@ impl Parser {
         if let Some(missing) = missing_call(&call) {
             return self.missing(&missing, range).map(Condition::Missing);
         }
-        let Hole::Force(formal) = self.hole(&call)? else {
+        if let Some((predicate, test)) = predicate_call(&call) {
+            let Some(AnyRExpression::RIdentifier(identifier)) = only_unnamed_argument(&test) else {
+                self.error(range, EXPECTED_CONDITION);
+                return None;
+            };
+            let formal = self.forced_formal(&identifier.name_text(), range)?;
+            return Some(Condition::Predicate(predicate, formal));
+        }
+        let Hole::Force(formal) = self.hole(&call, Slot::Value)? else {
             self.error(range, EXPECTED_CONDITION);
             return None;
         };
@@ -820,7 +858,7 @@ impl Parser {
     }
 
     /// The content of a `.()` hole call.
-    fn hole(&mut self, call: &RCall) -> Option<Hole> {
+    fn hole(&mut self, call: &RCall, slot: Slot) -> Option<Hole> {
         let range = call.syntax().text_trimmed_range();
         let Some(content) = only_unnamed_argument(call) else {
             self.error(range, "A `.()` hole takes exactly one unnamed argument.");
@@ -836,11 +874,9 @@ impl Parser {
                 self.error(range, MISSING_OUTSIDE_CONDITION);
                 None
             },
-            AnyRExpression::RIdentifier(identifier) => {
-                let formal = self.value_formal_in_hole(&identifier.name_text(), range)?;
-                self.entry_forced.push((formal, range, Forcing::Hole));
-                Some(Hole::Force(formal))
-            },
+            AnyRExpression::RIdentifier(identifier) => self
+                .forced_formal(&identifier.name_text(), range)
+                .map(Hole::Force),
             AnyRExpression::RCall(inner) if is_call_to(inner, "substitute") => {
                 let Some(AnyRExpression::RIdentifier(identifier)) = only_unnamed_argument(inner)
                 else {
@@ -853,14 +889,37 @@ impl Parser {
                 let formal = self.value_formal_in_hole(&identifier.name_text(), range)?;
                 Some(Hole::Substitute(formal))
             },
-            _ => match env_operation(&content) {
-                Some(operation) => Some(Hole::Environment(operation)),
-                None => {
-                    self.error(range, EXPECTED_HOLE_CONTENT);
-                    None
-                },
+            AnyRExpression::RCall(inner)
+                if is_call_to(inner, "parent.frame") &&
+                    only_argument(inner).is_some_and(|arg| is_generation(&arg, 2)) =>
+            {
+                if slot != Slot::ReturnedEnvironment {
+                    self.error(
+                        range,
+                        "`.(parent.frame(2))` is only allowed inside `Returns(Environment(...))`.",
+                    );
+                    return None;
+                }
+                Some(Hole::Environment(EnvOperand::CallerOf))
+            },
+            _ => {
+                if let Some(operation) = env_operation(&content) {
+                    return Some(Hole::Environment(EnvOperand::Operation(operation)));
+                }
+                if let Some(parent) = parent_formal(&content) {
+                    let formal = self.forced_formal(&parent, range)?;
+                    return Some(Hole::Environment(EnvOperand::NewWithParent(formal)));
+                }
+                self.error(range, EXPECTED_HOLE_CONTENT);
+                None
             },
         }
+    }
+
+    fn forced_formal(&mut self, name: &str, range: TextRange) -> Option<FormalRef> {
+        let formal = self.value_formal_in_hole(name, range)?;
+        self.entry_forced.push((formal, range, Forcing::Hole));
+        Some(formal)
     }
 
     fn formal_in_hole(&mut self, name: &str, range: TextRange) -> Option<FormalRef> {
@@ -1116,16 +1175,49 @@ fn core_name(expr: &AnyRExpression) -> Option<String> {
 }
 
 fn is_type_word(name: &str) -> bool {
-    name == "Never" || AtomicKind::ALL.iter().any(|kind| kind.word() == name)
+    matches!(name, "Never" | "Environment") ||
+        AtomicKind::ALL.iter().any(|kind| kind.word() == name)
+}
+
+fn predicate_call(hole: &RCall) -> Option<(TypePredicate, RCall)> {
+    let AnyRExpression::RCall(test) = strip_parentheses(only_unnamed_argument(hole)?) else {
+        return None;
+    };
+    let predicate = TypePredicate::ALL
+        .iter()
+        .find(|predicate| is_call_to(&test, predicate.name()))?;
+    Some((*predicate, test))
+}
+
+fn parent_formal(expr: &AnyRExpression) -> Option<String> {
+    let AnyRExpression::RCall(call) = expr else {
+        return None;
+    };
+    if !is_call_to(call, "new.env") {
+        return None;
+    }
+    let arguments = call.arguments().ok()?;
+    let mut items = arguments.items().iter();
+    let parent = items.next()?.ok()?;
+    if items.next().is_some() || supplied_name(&parent.name_clause()?.name().ok()?) != "parent" {
+        return None;
+    }
+    let AnyRExpression::RIdentifier(identifier) = parent.value()? else {
+        return None;
+    };
+    Some(identifier.name_text())
 }
 
 /// The value of a call's only argument, when it has one and it is unnamed.
 fn only_unnamed_argument(call: &RCall) -> Option<AnyRExpression> {
+    only_argument(call)
+        .filter(|arg| arg.name_clause().is_none())?
+        .value()
+}
+
+fn only_argument(call: &RCall) -> Option<RArgument> {
     let arguments = call.arguments().ok()?;
     let mut items = arguments.items().iter();
     let only = items.next()?.ok()?;
-    if items.next().is_some() || only.name_clause().is_some() {
-        return None;
-    }
-    only.value()
+    items.next().is_none().then_some(only)
 }

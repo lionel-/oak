@@ -184,6 +184,7 @@ struct SemanticIndexBuilder<R: ImportsResolver> {
 /// eager callee after the call.
 struct ScanState {
     cursor: control::Cursor<scan::ScanPredecessor>,
+    frames: scan::Frames,
     has_dynamic_attach: bool,
     has_dynamic_source: bool,
     bound_anywhere: IndexVec<ScopeId, BindingSites>,
@@ -205,10 +206,11 @@ struct ScanState {
     super_targets: NameSet,
     // What the file's top-level scan leaves, for a file sourcing this one.
     file_exit: FileExit,
-    // A source path or assigned name was computed through import lookups,
-    // as in `nm <- c("q"); assign(nm, v)`. A sourcing file may resolve `c()`
-    // differently and make the write hit another name, so `scan_file()`
-    // reports an unknown write. Only writes in the file's own scan unit
+    // A source path, assigned name or evaluation frame depends on imports,
+    // as in `nm <- c("q"); assign(nm, v)` or `evalq(x <- 1, environment())`.
+    // A sourcing file may resolve the call differently and make the write
+    // hit another name or frame, so `scan_file()` reports an unknown write.
+    // Only writes in the file's own scan unit
     // count: function bodies are scanned after `file_exit` is saved.
     import_dependent_write: bool,
     // Unordered hooks in an ancestor may rebind a callee before
@@ -337,6 +339,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             resolver,
             scan: ScanState {
                 cursor: Default::default(),
+                frames: Default::default(),
                 has_dynamic_attach: false,
                 has_dynamic_source: false,
                 bound_anywhere,
@@ -692,12 +695,12 @@ fn insert_call_super_targets(targets: &mut NameSet, call: &RCall, declarations: 
         },
         CallHead::Bare(function) => {
             for declaration in declarations.lookup_any(function) {
-                insert_enclosing_write(targets, declaration, call);
+                insert_enclosing_write(targets, declaration, call, declarations);
             }
         },
         CallHead::Qualified { package, function } => {
             if let Some(declaration) = declarations.lookup(package, function) {
-                insert_enclosing_write(targets, &declaration, call);
+                insert_enclosing_write(targets, &declaration, call, declarations);
             }
         },
     }
@@ -710,11 +713,16 @@ fn insert_target_root(targets: &mut NameSet, target: Option<&AnyRExpression>) {
     }
 }
 
-fn insert_enclosing_write(targets: &mut NameSet, declaration: &Declaration, call: &RCall) {
+fn insert_enclosing_write(
+    targets: &mut NameSet,
+    declaration: &Declaration,
+    call: &RCall,
+    declarations: &DeclarationTable,
+) {
     if !declaration.has_assign() {
         return;
     }
-    match CallMatch::new(declaration, call).enclosing_write() {
+    match CallMatch::new(declaration, call).enclosing_write(declarations) {
         EnclosingWrite::None => {},
         EnclosingWrite::Name(name) => targets.insert(&name),
         EnclosingWrite::Unknown => targets.mark_incomplete(),
@@ -807,7 +815,7 @@ fn insert_call_writes(writes: &mut NameSet, call: &RCall, declarations: &Declara
         CallHead::Undecodable => writes.mark_incomplete(),
         CallHead::Dynamic => {},
     }
-    if writer_argument(call, |head| match head {
+    if writer_argument(call, &head, |head| match head {
         CallHead::Bare(name) => declarations.lookup_any(&name).any(writes_names),
         CallHead::Qualified { package, function } => declarations
             .lookup(&package, &function)
@@ -817,14 +825,6 @@ fn insert_call_writes(writes: &mut NameSet, call: &RCall, declarations: &Declara
     }) {
         writes.mark_incomplete();
     }
-}
-
-/// Recognize an assignment operator used as a callee, in any spelling
-/// [`call_head()`] merges. For example, R evaluates `` `<<-`(x, v) `` as
-/// `x <<- v`. Return `None` for any other callee, including one whose
-/// spelling can't be decoded.
-fn assignment_call_operator(call: &RCall) -> Option<AssignmentOperator> {
-    call_head(call).assignment_operator()
 }
 
 /// An assignment operator called directly as a function.
@@ -876,6 +876,7 @@ pub(super) enum CallHead {
 }
 
 impl CallHead {
+    /// R evaluates `` `<<-`(x, v) `` as `x <<- v`.
     fn assignment_operator(&self) -> Option<AssignmentOperator> {
         match self {
             CallHead::Bare(function) | CallHead::Qualified { function, .. } => {

@@ -112,6 +112,42 @@ fn scenario_with(statements: Vec<Stmt>) -> Scenario {
 }
 
 #[test]
+fn test_probe_mutates_a_write_through_a_named_frame() {
+    let mut session = Session::new().seed(0);
+    let found = (0..256).any(|_| {
+        let mut scenario = scenario_with(vec![function_def("fun", vec![])]);
+        let _ = session.mutate_with(&mut super::ProbeMutator, &mut scenario);
+        let text = scenario.initial.files[0].program.render().text;
+        text.contains("e <- environment()") && text.contains("assign(\"p\", 1, -1, e)")
+    });
+    assert!(found);
+}
+
+#[test]
+fn test_insert_function_keeps_the_semantic_seed_stream() {
+    struct FunctionChoice;
+    impl Choose for FunctionChoice {
+        fn index(&mut self, len: usize) -> usize {
+            1 % len
+        }
+        fn odds(&mut self, _percent: u32) -> bool {
+            panic!("unexpected random draw")
+        }
+    }
+    let mut scenario = scenario_with(vec![]);
+    Step::InsertStatement.apply(&mut FunctionChoice, &mut scenario);
+    assert_eq!(
+        scenario.initial.files[0].program.render().text,
+        scenario_with(vec![function_def("val_1", vec![])])
+            .initial
+            .files[0]
+            .program
+            .render()
+            .text
+    );
+}
+
+#[test]
 fn test_nesting_rebases_a_later_destination() {
     let mut scenario = scenario_with(vec![binding("value"), function_def("fun", vec![])]);
     nest_statement(&mut FixedChoice(0), &mut scenario);

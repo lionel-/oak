@@ -35,6 +35,7 @@ pub use call_match::Placement;
 pub use domain::ArgumentDomain;
 pub use domain::CalleeDomains;
 pub use domain::Domain;
+pub(crate) use operand::CallEnv;
 pub(crate) use words::ArgumentTreatment;
 
 pub use crate::value_eval::CallContext;
@@ -138,6 +139,18 @@ impl DeclarationTable {
         self.named(name)
             .iter()
             .any(|entry| entry.declaration.is_semantic())
+    }
+
+    /// Type-only results are not semantic declarations.
+    pub fn declares_environment(&self, name: &str) -> bool {
+        self.named(name)
+            .iter()
+            .any(|entry| entry.declaration.has_environment_result())
+    }
+
+    /// Include type-only returns, which the scan's `lookup()` skips.
+    pub fn lookup_declaration(&self, package: &str, function: &str) -> Option<&Declaration> {
+        self.lookup_entry(package, function).map(AsRef::as_ref)
     }
 
     fn lookup_entry(&self, package: &str, function: &str) -> Option<&Arc<Declaration>> {
@@ -398,14 +411,14 @@ pub trait ScopeContext {
     /// definition can shadow a declared value.
     fn resolve_callee(&mut self, call: &RCall) -> CalleeResolution;
 
-    /// Whether a binding of `name` may exist here on some path, be made at
-    /// an unknown time, or be made anywhere in the file by a scope that
-    /// lookups from here reach, so that a bare call may reach another
-    /// function than the one imports supply, even when
-    /// [`Self::resolve_callee()`] finds no binding on every path. The
-    /// default answers `true`, for a context that doesn't track possible
-    /// bindings.
-    fn may_be_rebound(&self, _name: &str) -> bool {
+    /// Only the scan holds frame identities. Readers see a destination and
+    /// the lookups that selected it.
+    fn environment(&self, _name: &str) -> Option<(SelectedEnv, &Lookups)> {
+        None
+    }
+
+    /// Whether evaluating an argument can change a name read by another.
+    fn may_write(&self, _expr: &AnyRExpression, _name: &str) -> bool {
         true
     }
 

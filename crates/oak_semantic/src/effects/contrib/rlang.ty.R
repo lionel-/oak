@@ -7,6 +7,24 @@
 # Checked against every release from rlang 1.0.2 to 1.3.0: the signatures are
 # the same in all of them.
 
+current_env <- function() {
+    declare(oak(Returns(Environment(.(parent.frame())))))
+}
+
+global_env <- function() {
+    declare(oak(Returns(Environment(.(globalenv())))))
+}
+
+caller_env <- function(n = 1) {
+    declare(oak(Returns(
+        if (.(missing(n))) Environment(.(parent.frame(2))) else Environment
+    )))
+}
+
+env <- function(...) {
+    declare(oak(Returns(Environment)))
+}
+
 `%<~%` <- function(lhs, rhs) {
     declare(oak(BindingOperator))
 }

@@ -80,6 +80,7 @@ pub(crate) struct UnionBuilder<'db> {
 enum UnionElement<'db> {
     Unknown,
     Null,
+    Environment,
     Divergent(DivergentType),
     Function(FunctionId<'db>),
     Vectors(VectorMembers<'db>),
@@ -148,6 +149,7 @@ impl<'db> UnionBuilder<'db> {
                 }
             },
             Type::Null => self.push_once(UnionElement::Null),
+            Type::Environment => self.push_once(UnionElement::Environment),
             Type::Function(function) => self.push_once(UnionElement::Function(function)),
             Type::Divergent(divergent) => self.push_once(UnionElement::Divergent(divergent)),
             Type::Atomic(atomic) => self.add_atomic(atomic),
@@ -169,6 +171,7 @@ impl<'db> UnionBuilder<'db> {
             match element {
                 UnionElement::Unknown => types.push(Type::Unknown),
                 UnionElement::Null => types.push(Type::Null),
+                UnionElement::Environment => types.push(Type::Environment),
                 UnionElement::Function(function) => types.push(Type::Function(function)),
                 UnionElement::Divergent(divergent) => types.push(Type::Divergent(divergent)),
                 UnionElement::Vectors(members) => {
@@ -199,6 +202,7 @@ impl<'db> UnionBuilder<'db> {
             .iter()
             .any(|existing| match (existing, &element) {
                 (UnionElement::Unknown, UnionElement::Unknown) |
+                (UnionElement::Environment, UnionElement::Environment) |
                 (UnionElement::Null, UnionElement::Null) => true,
                 (UnionElement::Function(existing), UnionElement::Function(function)) => {
                     existing == function
@@ -276,6 +280,7 @@ impl<'db> UnionBuilder<'db> {
             UnionElement::Unknown |
             UnionElement::Null |
             UnionElement::Divergent(_) |
+            UnionElement::Environment |
             UnionElement::Function(_) => {
                 panic!("`position` is the index of a `Vectors` element")
             },
@@ -288,6 +293,7 @@ impl<'db> UnionBuilder<'db> {
             UnionElement::Unknown |
             UnionElement::Null |
             UnionElement::Divergent(_) |
+            UnionElement::Environment |
             UnionElement::Function(_) => None,
         })
     }
@@ -300,6 +306,7 @@ impl<'db> UnionBuilder<'db> {
                 UnionElement::Unknown |
                 UnionElement::Null |
                 UnionElement::Divergent(_) |
+                UnionElement::Environment |
                 UnionElement::Function(_) => None,
             })
     }

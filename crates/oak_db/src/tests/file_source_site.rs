@@ -611,6 +611,50 @@ fn test_disputed_source_coverage_in_later_invocation() {
 }
 
 #[test]
+fn test_source_in_assign_value_can_replace_the_destination() {
+    let mut db = TestDb::new();
+    let files = setup_with_candidates(&mut db, &[
+        ("w/set_e.R", "e <- globalenv()"),
+        ("w/main.R", "f <- function() { e <- environment(); assign('x', { source('set_e.R', local = TRUE); 1 }, envir = e) }"),
+    ]);
+    assert_eq!(sourced_paths(&db, files[1]), ["set_e.R"]);
+    assert!(files[1]
+        .semantic_index(&db)
+        .symbols(ScopeId::from(1))
+        .get("x")
+        .is_none());
+}
+
+#[test]
+fn test_imported_frame_write_keeps_the_sourcing_files_own_constant() {
+    let mut db = TestDb::new();
+    let files = setup_with_candidates(&mut db, &[
+        ("w/helpers.R", "assign('x', 1, envir = globalenv())"),
+        ("w/main.R", "p <- 'a.R'; source('helpers.R'); source(p)"),
+    ]);
+    assert!(files[0].export_writes(&db).has_dynamic_exports());
+    assert_eq!(sourced_paths(&db, files[1]), ["helpers.R", "a.R"]);
+    assert!(!files[1].semantic_index(&db).has_dynamic_source());
+    // The incomplete write summary propagates, not the helper's ban on
+    // exporting constants.
+    assert!(files[1].export_writes(&db).has_dynamic_exports());
+    assert!(files[1].export_values(&db).contains_key("p"));
+}
+
+#[test]
+fn test_imported_constant_only_withholds_its_own_value() {
+    let mut db = TestDb::new();
+    let files = setup_with_candidates(&mut db, &[
+        ("w/helpers.R", "p <- c('a.R'); q <- 'b.R'"),
+        ("w/main.R", "source('helpers.R'); source(q); source(p)"),
+    ]);
+    assert!(!files[0].export_writes(&db).has_dynamic_exports());
+    assert_eq!(files[0].export_values(&db).len(), 1);
+    assert_eq!(sourced_paths(&db, files[1]), ["helpers.R", "b.R"]);
+    assert!(files[1].semantic_index(&db).has_dynamic_source());
+}
+
+#[test]
 fn test_source_reads_a_constant_the_sourced_file_exports() {
     let mut db = TestDb::new();
     let files = setup_with_candidates(&mut db, &[

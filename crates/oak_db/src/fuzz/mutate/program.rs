@@ -359,6 +359,43 @@ pub(super) fn alias_or_rebind_function(rng: &mut impl Choose, scenario: &mut Sce
     }
 }
 
+/// Inside a function, only the current frame places `p` in the body.
+pub(super) fn write_through_frame(rng: &mut impl Choose, scenario: &mut Scenario, slot: &Slot) {
+    let Some(body) = block_mut(scenario, slot) else {
+        panic!("invalid function slot: {slot:?}");
+    };
+    let producer = if rng.odds(50) {
+        "environment"
+    } else {
+        "globalenv"
+    };
+    let frame = Stmt::bind("e", Expr::Call {
+        name: producer.to_string(),
+    });
+    let write = Stmt::Expr(Expr::Apply {
+        package: None,
+        name: "assign".to_string(),
+        args: vec![
+            Expr::Str("p".to_string()),
+            Expr::Num(1),
+            Expr::Num(-1),
+            Expr::Ident("e".to_string()),
+        ],
+    });
+    body.splice(0..0, [frame, write]);
+}
+
+pub(super) fn frame_slots(scenario: &Scenario) -> Vec<Slot> {
+    let programs = programs(scenario);
+    function_slots(scenario)
+        .into_iter()
+        .filter(|slot| {
+            slot.path.len() < MAX_DEPTH &&
+                count_statements(&programs[slot.program].statements) + 2 <= MAX_STATEMENTS
+        })
+        .collect()
+}
+
 pub(super) fn function_slots(scenario: &Scenario) -> Vec<Slot> {
     let programs = programs(scenario);
     slots_where(scenario, |stmt| {
