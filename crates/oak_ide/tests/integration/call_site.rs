@@ -1,3 +1,6 @@
+use oak_ide::ActiveFormal;
+use oak_ide::ActiveFormal::Matched;
+use oak_ide::ActiveFormal::Recovered;
 use oak_ide::ArgumentPosition;
 use oak_ide::CallSite;
 use oak_ide::CalleeTopic;
@@ -151,42 +154,47 @@ fn test_outside_parentheses() {
     assert_eq!(call_site_at_cursor("x<|>"), None);
 }
 
-fn active_formal(code: &str) -> Option<usize> {
+fn active_formal(code: &str) -> Option<ActiveFormal> {
     let signature = Signature::from_names(["a", "b", "c", "d"]);
     call_site_at_cursor(code).unwrap().active_formal(&signature)
 }
 
 #[test]
 fn test_active_formal() {
-    assert_eq!(active_formal("f(<|>)"), Some(0));
-    assert_eq!(active_formal("f(1, <|>)"), Some(1));
+    assert_eq!(active_formal("f(<|>)"), Some(Matched(0)));
+    assert_eq!(active_formal("f(1, <|>)"), Some(Matched(1)));
 
     // Named arguments reserve their formals even when supplied after the cursor.
-    assert_eq!(active_formal("f(1, <|>, b = 2)"), Some(2));
-    assert_eq!(active_formal("f(a, b = 1, <|>, d = 2)"), Some(2));
+    assert_eq!(active_formal("f(1, <|>, b = 2)"), Some(Matched(2)));
+    assert_eq!(active_formal("f(a, b = 1, <|>, d = 2)"), Some(Matched(2)));
 
-    assert_eq!(active_formal("f(1, c = <|>)"), Some(2));
-    assert_eq!(active_formal("f(d = 1<|>)"), Some(3));
+    assert_eq!(active_formal("f(1, c = <|>)"), Some(Matched(2)));
+    assert_eq!(active_formal("f(d = 1<|>)"), Some(Matched(3)));
 
     assert_eq!(active_formal("f(1, 2, 3, 4, <|>)"), None);
 
-    // An unknown name falls back to positional matching.
-    assert_eq!(active_formal("f(zzz = <|>)"), Some(0));
+    // R rejects a name no formal takes. Without the name, the argument
+    // matches by position.
+    assert_eq!(active_formal("f(zzz = <|>)"), Some(Recovered(0)));
+    assert_eq!(active_formal("f(1, zzz = <|>)"), Some(Recovered(1)));
+
+    // R rejects a formal supplied twice.
+    assert_eq!(active_formal("f(b = 1, b = <|>)"), Some(Recovered(1)));
 
     // An empty named argument leaves its formal to a positional argument.
-    assert_eq!(active_formal("f(a = , <|>)"), Some(0));
-    assert_eq!(active_formal("f(b = , 1, <|>)"), Some(1));
+    assert_eq!(active_formal("f(a = , <|>)"), Some(Matched(0)));
+    assert_eq!(active_formal("f(b = , 1, <|>)"), Some(Matched(1)));
 
     // Names are read as R matches them.
-    assert_eq!(active_formal(r#"f("\x63" = <|>)"#), Some(2));
-    assert_eq!(active_formal("f(`d` = 1, <|>)"), Some(0));
+    assert_eq!(active_formal(r#"f("\x63" = <|>)"#), Some(Matched(2)));
+    assert_eq!(active_formal("f(`d` = 1, <|>)"), Some(Matched(0)));
 }
 
 #[test]
 fn test_active_formal_reads_names_as_r_does() {
     let signature = Signature::from_names(["NULL", "x"]);
     let site = call_site_at_cursor("f(1, NULL = <|>)").unwrap();
-    assert_eq!(site.active_formal(&signature), Some(0));
+    assert_eq!(site.active_formal(&signature), Some(Matched(0)));
 }
 
 /// An incomplete signature matches exact names and positions only, and
@@ -197,10 +205,10 @@ fn test_active_formal_with_incomplete_signature() {
     static SIGNATURE: Signature = Signature::prefix(&FORMALS);
     let active_formal = |code: &str| call_site_at_cursor(code).unwrap().active_formal(&SIGNATURE);
 
-    assert_eq!(active_formal("f(1, <|>)"), Some(1));
+    assert_eq!(active_formal("f(1, <|>)"), Some(Matched(1)));
     assert_eq!(active_formal("f(1, 2, <|>)"), None);
     assert_eq!(active_formal("f(a = <|>)"), None);
-    assert_eq!(active_formal("f(ab = , <|>)"), Some(1));
+    assert_eq!(active_formal("f(ab = , <|>)"), Some(Matched(1)));
 }
 
 fn topic(name: &str, written_package: Option<&str>) -> Option<CalleeTopic> {

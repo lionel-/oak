@@ -72,18 +72,18 @@ impl CallSite {
         first.value.as_deref()
     }
 
-    /// The index of the formal the active argument matches, with R's
-    /// argument matching ([`match_supplied()`]) against the callee's
-    /// `signature`. Arguments after the cursor take part too: a name
-    /// supplied there reserves its formal.
+    /// The formal of the argument at the cursor, with R's argument matching
+    /// ([`match_supplied()`]) against the callee's `signature`. Arguments
+    /// after the cursor take part too: a name supplied there reserves its
+    /// formal. An argument that goes to `...` matches the `...` formal.
     ///
-    /// An argument that goes to `...` matches the `...` formal. While the
-    /// user is typing, the active argument may carry a name that no formal
-    /// takes or that abbreviates several, which R would reject. It then
-    /// matches as if it had no name. `None` when the positional arguments
-    /// use up the formals, and for an argument an incomplete signature
-    /// can't place.
-    pub fn active_formal(&self, signature: &Signature) -> Option<usize> {
+    /// While the user is typing, the argument may carry a name that R would
+    /// reject: one that repeats a supplied formal, that no formal takes, or
+    /// that abbreviates several. Such an argument is
+    /// [`ActiveFormal::Recovered`]. `None` when the positional arguments use
+    /// up the formals, and for an argument an incomplete signature can't
+    /// place.
+    pub fn active_formal(&self, signature: &Signature) -> Option<ActiveFormal> {
         let mut supplied: Vec<SuppliedArgument> = self
             .arguments
             .iter()
@@ -101,22 +101,48 @@ impl CallSite {
             supplied.push(SuppliedArgument::Positional);
         }
 
-        let matched = match match_supplied(signature, &supplied).arguments()[active] {
+        match match_supplied(signature, &supplied).arguments()[active] {
+            ArgumentMatch::Formal { index, .. } => Some(ActiveFormal::Matched(index)),
+            ArgumentMatch::Dots => signature.dots().map(ActiveFormal::Matched),
+            ArgumentMatch::Duplicate { index } => Some(ActiveFormal::Recovered(index)),
             ArgumentMatch::AmbiguousPartial | ArgumentMatch::Unused
                 if supplied[active] != SuppliedArgument::Positional =>
             {
                 supplied[active] = SuppliedArgument::Positional;
-                match_supplied(signature, &supplied).arguments()[active]
+                match match_supplied(signature, &supplied).arguments()[active] {
+                    ArgumentMatch::Formal { index, .. } => Some(ActiveFormal::Recovered(index)),
+                    ArgumentMatch::Dots => signature.dots().map(ActiveFormal::Recovered),
+                    ArgumentMatch::Duplicate { .. } |
+                    ArgumentMatch::AmbiguousPartial |
+                    ArgumentMatch::Unused |
+                    ArgumentMatch::Unknown => None,
+                }
             },
-            matched => matched,
-        };
-
-        match matched {
-            ArgumentMatch::Formal { index, .. } | ArgumentMatch::Duplicate { index } => Some(index),
-            ArgumentMatch::Dots => signature.dots(),
             ArgumentMatch::AmbiguousPartial | ArgumentMatch::Unused | ArgumentMatch::Unknown => {
                 None
             },
+        }
+    }
+}
+
+/// The formal of the argument at the cursor
+/// ([`CallSite::active_formal()`]), as an index into the signature's
+/// formals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveFormal {
+    /// R matches the argument to the formal at this index.
+    Matched(usize),
+    /// R would reject the argument as written. This is the formal it most
+    /// plausibly means: the one a repeated name repeats, or the one the
+    /// argument takes by position once its name is ignored.
+    Recovered(usize),
+}
+
+impl ActiveFormal {
+    /// The formal's index, whether R matches the argument or not.
+    pub fn index(self) -> usize {
+        match self {
+            ActiveFormal::Matched(index) | ActiveFormal::Recovered(index) => index,
         }
     }
 }

@@ -100,11 +100,11 @@ impl Signature {
     /// by its displayed parameters. No formal records a default, so
     /// [`MatchedArguments::missing()`] reports every formal without an
     /// argument.
-    pub fn from_names(names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    pub fn from_names(names: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
         Self::complete(
             names
                 .into_iter()
-                .map(|name| Formal::new(name.into(), None))
+                .map(|name| Formal::new(name.as_ref().to_string(), None))
                 .collect(),
         )
     }

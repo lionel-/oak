@@ -56,13 +56,14 @@ use biome_line_index::WideEncoding;
 use biome_text_size::TextRange;
 use biome_text_size::TextSize;
 use oak_db::File;
+use oak_ide::ActiveFormal;
 use oak_ide::BindingOwner;
 use oak_ide::CalleeTopic;
 use oak_ide::DocumentationLookup;
+use oak_ide::Signature;
 use oak_ide::SignatureParameter;
 use oak_ide::StaticHover;
 use oak_ide::StaticSignatureHelp;
-use oak_semantic::signature::Signature;
 use tower_lsp_server::ls_types::Documentation;
 use tower_lsp_server::ls_types::Hover;
 use tower_lsp_server::ls_types::HoverContents;
@@ -362,7 +363,7 @@ pub fn handle_signature_help(
     // parameter matches".
     let active = call
         .active_formal(&signature)
-        .unwrap_or(parameters.len() + 1);
+        .map_or(parameters.len() + 1, ActiveFormal::index);
     let active = u32::try_from(active).ok();
 
     let label = oak_ide::signature_label(

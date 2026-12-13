@@ -1,6 +1,7 @@
 use oak_db::OakDatabase;
 use oak_ide::signature_label;
 use oak_ide::static_signature_help;
+use oak_ide::ActiveFormal;
 use oak_ide::BindingOwner;
 use oak_ide::CalleeTopic;
 use oak_ide::SignatureLabel;
@@ -127,7 +128,12 @@ fn test_active_parameter() {
 
         assert_eq!(static_label(&help).text, "ark_sig(a, b, c, d)");
         assert_eq!(
-            (code.as_str(), help.call.active_formal(&signature(&help))),
+            (
+                code.as_str(),
+                help.call
+                    .active_formal(&signature(&help))
+                    .map(ActiveFormal::index)
+            ),
             (code.as_str(), expected)
         );
     }
@@ -140,7 +146,7 @@ fn test_active_parameter_of_supplied_parameters() {
     assert_eq!(
         help.call
             .active_formal(&Signature::from_names(["x", "y", "z"])),
-        Some(2)
+        Some(ActiveFormal::Matched(2))
     );
 }
 
@@ -293,7 +299,10 @@ fn test_enclosing_call() {
 fn test_cursor_before_argument_name_is_in_that_argument() {
     let code = "ark_sig <- function(a, b, c, d) NULL\nark_sig(<|>b = 1)";
     let help = signature_help_at_cursor(code).unwrap();
-    assert_eq!(help.call.active_formal(&signature(&help)), Some(1));
+    assert_eq!(
+        help.call.active_formal(&signature(&help)),
+        Some(ActiveFormal::Matched(1))
+    );
 }
 
 #[test]

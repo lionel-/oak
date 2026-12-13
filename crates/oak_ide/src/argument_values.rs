@@ -19,6 +19,7 @@ use oak_semantic::signature::MatchedArguments;
 
 use crate::call_site;
 use crate::enclosing_call;
+use crate::ActiveFormal;
 
 /// Completion candidates and insertion syntax from [`argument_values()`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,11 +60,9 @@ pub enum ValueSyntax {
 ///   package on its re-export chain ([`oak_db::Package::reexport_chain()`]),
 ///   unless a definition earlier on that chain stops lookup.
 /// - [`CallSite::active_formal()`](crate::CallSite::active_formal()) matches
-///   the argument against the formals of the declaration's signature. A call
-///   with an argument named other than exactly one of those formals gets no
-///   candidates. R matches such a name by partial name or to `...` before
-///   binding positional arguments, so the cursor's argument could bind
-///   another formal.
+///   the argument against the formals of the declaration's signature, with
+///   partial names and `...` as R matches them. An argument R would reject
+///   ([`ActiveFormal::Recovered`]) gets no candidates.
 /// - A call on the right of `|>` or `%>%` gets no candidates, because the pipe
 ///   inserts its left side as the first argument.
 /// - The cursor must be at an empty value, within a bare name, or inside a
@@ -92,15 +91,10 @@ pub fn argument_values(db: &dyn Db, file: File, offset: TextSize) -> Option<Argu
     let callee = file.callee_domains(db, &call)?;
     let signature = callee.signature();
     let formals: Vec<&str> = signature.formals().iter().map(Formal::name).collect();
-    let names_are_exact = site
-        .arguments
-        .iter()
-        .filter_map(|argument| argument.name.as_deref())
-        .all(|name| formals.contains(&name));
-    if !names_are_exact {
+    let ActiveFormal::Matched(index) = site.active_formal(signature)? else {
         return None;
-    }
-    let formal = formals.get(site.active_formal(signature)?)?;
+    };
+    let formal = formals.get(index)?;
     let argument = callee.get(formal)?;
     let evaluated = argument
         .disabled_by

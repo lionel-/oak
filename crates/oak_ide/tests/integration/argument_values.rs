@@ -169,6 +169,23 @@ fn test_other_positions_take_nothing() {
     }
 }
 
+/// R matches an abbreviated name to its formal before binding positional
+/// arguments, so the cursor's argument is still `package`.
+#[test]
+fn test_partial_argument_names_match_as_r_matches_them() {
+    let mut db = db_with_libraries();
+    for code in [
+        "library(pack = \"dp<|>\")",
+        "library(\"dp<|>\", lib = \"/tmp/lib\")",
+        "library(\"dp<|>\", char = TRUE)",
+    ] {
+        assert_eq!(
+            values_at(&mut db, code),
+            packages(ValueSyntax::String, true)
+        );
+    }
+}
+
 #[test]
 fn test_completion_keeps_its_call_site_matching_for_incomplete_calls() {
     let mut db = db_with_libraries();
