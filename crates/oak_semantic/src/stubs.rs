@@ -29,6 +29,7 @@ use aether_parser::parse;
 #[cfg(feature = "testing")]
 use aether_parser::RParserOptions;
 use aether_syntax::AnyRExpression;
+use aether_syntax::AnyRStatement;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RFunctionDefinition;
 use aether_syntax::RRoot;
@@ -95,8 +96,16 @@ pub fn bundled_declarations() -> &'static DeclarationTable {
 /// while reading it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedStub {
-    declarations: BTreeMap<String, Arc<Declaration>>,
+    declarations: BTreeMap<String, StubBinding>,
     diagnostics: Vec<StubDiagnostic>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StubBinding {
+    // The top-level statement that supplied the declaration. Its position
+    // in the list distinguishes duplicates without tracking byte offsets.
+    statement: usize,
+    declaration: Arc<Declaration>,
 }
 
 /// A problem in a stub, at a range of the stub file.
@@ -109,14 +118,31 @@ pub struct StubDiagnostic {
 impl ParsedStub {
     /// The declaration of the function `name`.
     pub fn declaration(&self, name: &str) -> Option<&Arc<Declaration>> {
-        self.declarations.get(name)
+        Some(&self.declarations.get(name)?.declaration)
+    }
+
+    /// The declaration of a literal from this stub's syntax tree. Only the
+    /// literal retained by [`parse_stub()`] owns the declaration, not a
+    /// duplicate binding or a function nested in its defaults or body.
+    pub fn declaration_for(&self, function: &RFunctionDefinition) -> Option<&Arc<Declaration>> {
+        let statement = function
+            .syntax()
+            .ancestors()
+            .filter_map(AnyRStatement::cast)
+            .last()?;
+        let (name, literal) = function_binding(&statement.expression()?)?;
+        let binding = self.declarations.get(&name)?;
+        if literal != *function || binding.statement != statement.syntax().index() {
+            return None;
+        }
+        Some(&binding.declaration)
     }
 
     /// Every declaration, ordered by function name.
     pub fn declarations(&self) -> impl Iterator<Item = (&str, &Arc<Declaration>)> {
         self.declarations
             .iter()
-            .map(|(name, declaration)| (name.as_str(), declaration))
+            .map(|(name, binding)| (name.as_str(), &binding.declaration))
     }
 
     pub fn diagnostics(&self) -> &[StubDiagnostic] {
@@ -172,7 +198,10 @@ pub fn parse_stub(root: &RRoot) -> ParsedStub {
                     message: format!("In `{name}`: {}", diagnostic.message),
                 }),
         );
-        declarations.insert(name, Arc::new(parsed.declaration));
+        declarations.insert(name, StubBinding {
+            statement: statement.syntax().index(),
+            declaration: Arc::new(parsed.declaration),
+        });
     }
 
     ParsedStub {

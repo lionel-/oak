@@ -4,6 +4,7 @@ use oak_semantic::value::Value;
 use super::fixtures::atomic;
 use super::fixtures::chr;
 use super::fixtures::dbl;
+use super::fixtures::function;
 use super::fixtures::int;
 use super::fixtures::show;
 use super::fixtures::string;
@@ -12,6 +13,23 @@ use crate::types::AtomicKind::Character;
 use crate::types::AtomicKind::Double;
 use crate::types::AtomicKind::Integer;
 use crate::Type;
+
+#[test]
+fn function_containment_uses_literal_identity() {
+    let db = OakDatabase::new();
+    let stop = function(&db, "stop");
+    let other = function(&db, "quote");
+    let number = int(&db, &[Some(1)]);
+    assert!(stop.contains(&db, stop));
+    assert!(stop.contains(&db, Type::Never));
+    assert!(Type::Unknown.contains(&db, stop));
+    assert!(!stop.contains(&db, Type::Unknown));
+    assert!(!stop.contains(&db, other));
+    assert!(!stop.contains(&db, number));
+    assert!(!number.contains(&db, stop));
+    assert!(union(&db, &[other, Type::Unknown]).contains(&db, stop));
+    assert!(!union(&db, &[other, number]).contains(&db, stop));
+}
 
 #[test]
 fn atomic_contains_literals_of_its_storage_length_and_na() {

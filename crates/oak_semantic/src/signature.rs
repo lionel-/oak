@@ -13,6 +13,7 @@ use aether_syntax::RParameter;
 use aether_syntax::RParameters;
 use biome_rowan::AstNode;
 use biome_rowan::AstSeparatedList;
+use oak_core::identifier::is_valid_symbol;
 use oak_core::string::decode_string;
 use oak_core::syntax_ext::RIdentifierExt;
 
@@ -45,6 +46,16 @@ pub struct Formal {
     /// `None` when the formal has no default, so a call that omits it leaves
     /// it missing. A name-only prefix records no defaults.
     default: Option<FormalDefault>,
+}
+
+/// A formal name as written in a header. Oak retains escapes when it
+/// strips backticks, so quoting the name must not escape them again.
+pub fn formal_symbol(name: &str) -> String {
+    if is_valid_symbol(name) {
+        name.to_string()
+    } else {
+        format!("`{name}`")
+    }
 }
 
 /// A formal's default, when it has one.

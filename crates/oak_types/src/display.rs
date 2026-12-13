@@ -1,6 +1,10 @@
 use std::fmt;
+use std::fmt::Write;
 
 use oak_db::Db;
+use oak_db::Formal;
+use oak_db::FunctionId;
+use oak_semantic::signature::formal_symbol;
 use oak_semantic::value::Double;
 use oak_semantic::value::Value;
 
@@ -15,15 +19,25 @@ impl<'db> Type<'db> {
     /// Rust's debug escaping for strings. Atomic types use `storage[length]`,
     /// with `?` for an unknown length and `, NA?` when the vector may contain
     /// NA. For example, `character[2]` is two non-NA strings, and
-    /// `double[?, NA?]` is any double vector. Union members are separated by `|`.
+    /// `double[?, NA?]` is any double vector.
+    ///
+    /// Functions show their header, including declared types, as in
+    /// `function(x: Integer = 1L) -> Character`. An incomplete signature
+    /// displays as `function`. Union members are separated by `|`; a function
+    /// with a return type is parenthesized to show where that type ends.
     pub fn display(self, db: &'db dyn Db) -> DisplayType<'db> {
-        DisplayType { ty: self, db }
+        DisplayType {
+            ty: self,
+            db,
+            in_union: false,
+        }
     }
 }
 
 pub struct DisplayType<'db> {
     ty: Type<'db>,
     db: &'db dyn Db,
+    in_union: bool,
 }
 
 impl fmt::Display for DisplayType<'_> {
@@ -35,17 +49,69 @@ impl fmt::Display for DisplayType<'_> {
             Type::Null => f.write_str("NULL"),
             Type::Atomic(atomic) => write_atomic(f, self.db, atomic),
             Type::Literal(literal) => write_value(f, literal.value(self.db)),
+            Type::Function(function) => write_function(f, self.db, function, self.in_union),
             Type::Union(union) => {
                 for (index, member) in union.elements(self.db).iter().enumerate() {
                     if index > 0 {
                         f.write_str(" | ")?;
                     }
-                    write!(f, "{}", member.display(self.db))?;
+                    DisplayType {
+                        ty: *member,
+                        db: self.db,
+                        in_union: true,
+                    }
+                    .fmt(f)?;
                 }
                 Ok(())
             },
         }
     }
+}
+
+fn write_function<'db>(
+    f: &mut fmt::Formatter<'_>,
+    db: &'db dyn Db,
+    function: FunctionId<'db>,
+    in_union: bool,
+) -> fmt::Result {
+    if !function.signature(db).is_complete() {
+        return f.write_str("function");
+    }
+    let Some(formals) = function.formals(db) else {
+        return f.write_str("function");
+    };
+    let declaration = function.declaration(db).as_deref();
+    let arguments = declaration.map_or(&[][..], |declaration| declaration.arguments());
+    let result = declaration.and_then(|declaration| declaration.display_return_type());
+    if in_union && result.is_some() {
+        f.write_str("(")?;
+    }
+    f.write_str("function(")?;
+    for (index, formal) in formals.iter().enumerate() {
+        if index > 0 {
+            f.write_str(", ")?;
+        }
+        let mut label = formal_symbol(&formal.name);
+        if let Some(ty) = arguments
+            .iter()
+            .find(|entry| entry.formal().index() == index)
+            .and_then(|entry| entry.ty())
+        {
+            write!(label, ": {ty}")?;
+        }
+        if let Some(default) = &formal.default {
+            write!(label, " = {default}")?;
+        }
+        f.write_str(&Formal::truncate_label(&label))?;
+    }
+    f.write_str(")")?;
+    if let Some(ty) = result {
+        write!(f, " -> {ty}")?;
+        if in_union {
+            f.write_str(")")?;
+        }
+    }
+    Ok(())
 }
 
 impl fmt::Display for AtomicKind {

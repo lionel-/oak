@@ -15,6 +15,7 @@ use url::Url;
 use crate::infer::infer_scope_types;
 use crate::infer::ExpressionKey;
 use crate::SemanticModel;
+use crate::Type;
 
 fn upsert(db: &mut OakDatabase, contents: &str) -> File {
     let url = match Url::parse("file:///project/R/test.R") {
@@ -85,8 +86,19 @@ fn function_sharing_an_nse_scope_range_is_inferred_in_its_own_scope_only() {
     assert_eq!(recorded(&db, file_scope, &call), (false, 0));
     assert_eq!(recorded(&db, local_scope, &call), (false, 0));
     assert_eq!(recorded(&db, function_scope, &call), (true, 1));
-    // The `local()` scope records the function as a nested root.
-    assert_eq!(recorded(&db, local_scope, &function), (true, 0));
+    // The value of the `local()` block is the function, not the result
+    // of its body. The call itself has no result rule.
+    let Some(identity) = file.function(&db, function_scope.scope_id(&db)) else {
+        panic!("Missing function scope");
+    };
+    assert_eq!(
+        infer_scope_types(&db, local_scope).expression_type(&function),
+        Some(Type::Function(identity))
+    );
+    assert_eq!(
+        SemanticModel::new(&db, file).type_at(offset_of(contents, "(")),
+        Some(Type::Unknown)
+    );
 }
 
 #[test]

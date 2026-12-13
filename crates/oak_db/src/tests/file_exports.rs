@@ -5,6 +5,7 @@ use biome_rowan::TextSize;
 use salsa::Setter;
 
 use crate::test_path::file_path;
+use crate::tests::resolver::install_packages;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
 use crate::DbInputs;
@@ -396,6 +397,17 @@ fn variable(name: &str, name_range: TextRange) -> ExportedSymbol {
     ExportedSymbol {
         kind: ExportedSymbolKind::Variable { name_range },
         name: name.to_string(),
+    }
+}
+
+#[test]
+fn test_exports_classified_pipe_result_is_a_variable() {
+    let mut db = TestDb::new();
+    install_packages(&mut db, &["magrittr"]);
+    for stage in ["function(y) y", "(function(y) y)"] {
+        let text = format!("library(magrittr)\nx %<>% {stage}\n");
+        let file = setup_workspace(&mut db, &[("w/a.R", &text)])[0];
+        assert_eq!(classified(&db, file), [variable("x", first(&text, "x"))]);
     }
 }
 

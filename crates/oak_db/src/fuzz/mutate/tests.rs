@@ -16,6 +16,7 @@ use rand::SeedableRng;
 use super::history::different_query;
 use super::history::pending_replacements;
 use super::history::settleable_queries;
+use super::program::alias_or_rebind_function;
 use super::program::change_value_at;
 use super::program::is_source;
 use super::program::nest_statement;
@@ -688,6 +689,46 @@ fn test_shadow_is_not_offered_for_an_already_shadowed_call() {
         function_def("fun", vec![source("b.R")]),
     ]);
     assert_eq!(shadowable_slots(&nested).len(), 1);
+}
+
+#[test]
+fn test_alias_and_rebindings_follow_the_function() {
+    let rebind = |condition, value| Stmt::If {
+        condition: ident(condition),
+        then: vec![Stmt::bind("val_0", value)],
+        otherwise: vec![],
+    };
+    for (choice, inserted) in [
+        (0, vec![Stmt::bind("val_1", ident("val_0"))]),
+        (2, vec![
+            function_def("val_1", vec![]),
+            rebind("val_2", ident("val_1")),
+        ]),
+        (1, vec![rebind("val_1", Expr::Num(1))]),
+    ] {
+        let function = function_def("val_0", vec![Stmt::use_of("x")]);
+        let mut scenario = scenario_with(vec![function.clone(), Stmt::use_of("val_0")]);
+        alias_or_rebind_function(&mut FixedChoice(choice), &mut scenario);
+        let mut statements = vec![function];
+        statements.extend(inserted);
+        statements.push(Stmt::use_of("val_0"));
+        let expected = Program { statements };
+        assert_eq!(
+            scenario.initial.files[0].program.render().text,
+            expected.render().text
+        );
+        assert!(scenario.validate().is_ok());
+    }
+}
+
+#[test]
+fn test_function_rebinding_respects_the_last_statement_slot() {
+    let mut statements = vec![Stmt::use_of("val_0"); MAX_STATEMENTS - 2];
+    statements.push(function_def("val_0", vec![]));
+    let mut scenario = scenario_with(statements);
+    alias_or_rebind_function(&mut FixedChoice(2), &mut scenario);
+    let program = &scenario.initial.files[0].program;
+    assert_eq!(count_statements(&program.statements), MAX_STATEMENTS);
 }
 
 #[test]

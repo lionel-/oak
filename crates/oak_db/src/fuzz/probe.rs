@@ -36,7 +36,7 @@ use salsa::plumbing::current_revision;
 use crate::fuzz::artifact::Artifact;
 use crate::fuzz::corpus;
 use crate::fuzz::generate;
-use crate::fuzz::mutate::ScenarioMutator;
+use crate::fuzz::mutate::ProbeMutator;
 use crate::fuzz::oracle::compare::Ledger;
 use crate::fuzz::panics::catch_quietly;
 pub use crate::fuzz::run::Checkpoint;
@@ -86,7 +86,7 @@ impl Mutator {
     /// leaving it unchanged.
     pub fn mutate(&mut self, scenario: &mut Scenario) -> bool {
         self.session
-            .mutate_with(&mut ScenarioMutator, scenario)
+            .mutate_with(&mut ProbeMutator, scenario)
             .is_ok()
     }
 }

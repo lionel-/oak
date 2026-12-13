@@ -4,6 +4,7 @@ use salsa::Setter;
 use stdext::SortedVec;
 
 use crate::test_path::file_path;
+use crate::tests::resolver::install_packages;
 use crate::tests::test_db::make_package;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
@@ -55,6 +56,17 @@ assign(\"assigned\", function() 1)
         ("lambda", BindingKind::Function),
         ("right", BindingKind::Function),
     ]);
+}
+
+#[test]
+fn test_file_bindings_pipe_result_has_unknown_kind() {
+    let mut db = TestDb::new();
+    install_packages(&mut db, &["magrittr"]);
+    for stage in ["function(y) y", "(function(y) y)"] {
+        let text = format!("library(magrittr)\nx %<>% {stage}\n");
+        let file = setup_workspace(&mut db, &[("w/a.R", &text)])[0];
+        assert_eq!(kinds(file.bindings(&db)), [("x", BindingKind::Unknown)]);
+    }
 }
 
 #[test]

@@ -68,6 +68,18 @@ fn c_records_coercion_without_a_value() {
 }
 
 #[test]
+fn c_records_coercion_for_the_vector_alternative_of_a_possible_function() {
+    let contents = "y <- if (flag) 1 else function() 1; c(y, \"a\")";
+    assert_eq!(file_scope_events(contents), vec![Event {
+        range: TextRange::at(range_of(contents, "y,").start(), TextSize::from(1)),
+        kind: EventKind::Coercion {
+            from: AtomicKind::Double,
+            to: AtomicKind::Character
+        },
+    }]);
+}
+
+#[test]
 fn c_of_one_storage_records_nothing() {
     assert_eq!(
         file_scope_events("x <- c(\"a\", NA_character_, NULL)\n"),

@@ -4,6 +4,7 @@ use oak_db::OakDatabase;
 use super::fixtures::atomic;
 use super::fixtures::chr;
 use super::fixtures::dbl;
+use super::fixtures::function;
 use super::fixtures::int;
 use super::fixtures::lgl;
 use super::fixtures::show;
@@ -15,6 +16,24 @@ use crate::types::AtomicKind::Integer;
 use crate::types::RecursivelyDefined;
 use crate::union::UnionBuilder;
 use crate::Type;
+
+#[test]
+fn functions_keep_their_first_positions_and_deduplicate_by_identity() {
+    let db = OakDatabase::new();
+    let stop = function(&db, "stop");
+    let quote = function(&db, "quote");
+    assert_eq!(union(&db, &[stop, stop]), stop);
+    let members = [quote, Type::Unknown, stop, quote, Type::Null, stop];
+    let Type::Union(result) = union(&db, &members) else {
+        panic!("Expected a union")
+    };
+    assert_eq!(result.elements(&db), &[
+        quote,
+        Type::Unknown,
+        stop,
+        Type::Null
+    ]);
+}
 
 #[test]
 fn atomic_keeps_literal_of_other_length() {

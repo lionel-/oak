@@ -896,6 +896,34 @@ fn test_outline_binding_operator_needs_its_package_attached() {
 }
 
 #[test]
+fn test_outline_pipe_result_is_a_variable() {
+    let mut db = TestDb::new();
+    install_packages(&mut db, &["magrittr"]);
+    let text = "library(magrittr)\nx %<>% function(y) y\nx %<>% (function(y) y)\n";
+    let file = setup_workspace(&mut db, &[("w/a.R", text)])[0];
+    // Anonymous functions have no outline entry of their own.
+    assert_eq!(
+        render(text, file.outline(&db), |_| true),
+        "\
+Variable x 1:0-1:20 @1:0-1:1
+Variable x 2:0-2:22 @2:0-2:1
+"
+    );
+}
+
+#[test]
+fn test_outline_walks_the_pipe_stage_without_treating_it_as_the_value() {
+    let mut db = TestDb::new();
+    install_packages(&mut db, &["magrittr"]);
+    let text = "library(magrittr)\nx %<>% f(g <- function() 1)\n";
+    let file = setup_workspace(&mut db, &[("w/a.R", text)])[0];
+    assert_eq!(
+        render(text, file.outline(&db), |_| true),
+        "Variable x 1:0-1:27 @1:0-1:1\n  Function g (function()) 1:9-1:26 @1:9-1:10\n"
+    );
+}
+
+#[test]
 fn test_outline_assign_call_keeps_headings_in_arguments() {
     let text = "
 assign(

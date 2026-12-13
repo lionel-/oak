@@ -299,8 +299,8 @@ fn assignment_target(node: &RBinaryExpression) -> Option<AnyRExpression> {
 
 /// The assigned value, accounting for assignment direction and `assign()`.
 /// Returns `None` for parameters, loop variables, imports or a missing value.
-/// Replacement writes also return `None`, since their assigned value is the
-/// replacement function's result, not the assignment's right-hand side.
+/// Replacement writes and read-write operators like `%<>%` also return
+/// `None`: they bind the result of a call, not the right-hand side.
 pub(crate) fn value_node(kind: &DefinitionKind, root: &RSyntaxNode) -> Option<AnyRExpression> {
     match kind {
         DefinitionKind::Assignment(ptr) | DefinitionKind::SuperAssignment(ptr) => {

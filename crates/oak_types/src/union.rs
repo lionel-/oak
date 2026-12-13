@@ -2,6 +2,7 @@ use std::hash::BuildHasherDefault;
 
 use indexmap::IndexMap;
 use oak_db::Db;
+use oak_db::FunctionId;
 use oak_semantic::value::Value;
 use rustc_hash::FxHasher;
 
@@ -80,6 +81,7 @@ enum UnionElement<'db> {
     Unknown,
     Null,
     Divergent(DivergentType),
+    Function(FunctionId<'db>),
     Vectors(VectorMembers<'db>),
 }
 
@@ -146,6 +148,7 @@ impl<'db> UnionBuilder<'db> {
                 }
             },
             Type::Null => self.push_once(UnionElement::Null),
+            Type::Function(function) => self.push_once(UnionElement::Function(function)),
             Type::Divergent(divergent) => self.push_once(UnionElement::Divergent(divergent)),
             Type::Atomic(atomic) => self.add_atomic(atomic),
             Type::Literal(literal) => {
@@ -166,6 +169,7 @@ impl<'db> UnionBuilder<'db> {
             match element {
                 UnionElement::Unknown => types.push(Type::Unknown),
                 UnionElement::Null => types.push(Type::Null),
+                UnionElement::Function(function) => types.push(Type::Function(function)),
                 UnionElement::Divergent(divergent) => types.push(Type::Divergent(divergent)),
                 UnionElement::Vectors(members) => {
                     types.extend(members.atomic.map(Type::Atomic));
@@ -196,6 +200,9 @@ impl<'db> UnionBuilder<'db> {
             .any(|existing| match (existing, &element) {
                 (UnionElement::Unknown, UnionElement::Unknown) |
                 (UnionElement::Null, UnionElement::Null) => true,
+                (UnionElement::Function(existing), UnionElement::Function(function)) => {
+                    existing == function
+                },
                 (UnionElement::Divergent(existing), UnionElement::Divergent(divergent)) => {
                     existing == divergent
                 },
@@ -266,7 +273,10 @@ impl<'db> UnionBuilder<'db> {
         };
         match &mut self.elements[position] {
             UnionElement::Vectors(members) => members,
-            UnionElement::Unknown | UnionElement::Null | UnionElement::Divergent(_) => {
+            UnionElement::Unknown |
+            UnionElement::Null |
+            UnionElement::Divergent(_) |
+            UnionElement::Function(_) => {
                 panic!("`position` is the index of a `Vectors` element")
             },
         }
@@ -275,7 +285,10 @@ impl<'db> UnionBuilder<'db> {
     fn vector_members(&self) -> impl Iterator<Item = &VectorMembers<'db>> {
         self.elements.iter().filter_map(|element| match element {
             UnionElement::Vectors(members) => Some(members),
-            UnionElement::Unknown | UnionElement::Null | UnionElement::Divergent(_) => None,
+            UnionElement::Unknown |
+            UnionElement::Null |
+            UnionElement::Divergent(_) |
+            UnionElement::Function(_) => None,
         })
     }
 
@@ -284,7 +297,10 @@ impl<'db> UnionBuilder<'db> {
             .iter_mut()
             .filter_map(|element| match element {
                 UnionElement::Vectors(members) => Some(members),
-                UnionElement::Unknown | UnionElement::Null | UnionElement::Divergent(_) => None,
+                UnionElement::Unknown |
+                UnionElement::Null |
+                UnionElement::Divergent(_) |
+                UnionElement::Function(_) => None,
             })
     }
 }

@@ -2,7 +2,8 @@
 //! checkpoint of `oak_db`'s fuzz scenarios: the generated seed corpora, their
 //! mutated descendants and the named corpus cases.
 //!
-//! The answers are display strings, so the two databases' Salsa ids never
+//! Compare display strings and identify functions by path and scope ordinal,
+//! since different literals can display the same header. Salsa ids never
 //! enter the comparison. `oak_db::fuzz::probe` skips a checkpoint by the
 //! semantic oracle's rule when an `oak_db` cycle fallback may be read. The
 //! cycles of this crate's fixpoint queries (`infer_definition_types()`,
@@ -33,6 +34,7 @@ use oak_db::fuzz::probe::Verdict;
 use oak_db::fuzz::probe::WorldView;
 use oak_db::fuzz::Runner;
 use oak_db::Db;
+use oak_db::File;
 use oak_db::Name;
 use oak_semantic::semantic_index::SourceRank;
 use salsa::EventKind;
@@ -41,7 +43,9 @@ use crate::place::Definedness;
 use crate::place::Place;
 use crate::place_load::end_of_file_place;
 use crate::place_load::source_call_place;
+use crate::Length;
 use crate::SemanticModel;
+use crate::Type;
 
 const SEEDS: Range<u64> = 0..4;
 
@@ -66,6 +70,7 @@ fn test_types_agree_with_a_fresh_database() {
         }
     }
     let mut seed_gaps = Vec::new();
+    let mut descendants = FunctionCases::default();
     for seed in SEEDS {
         let mut corpus = probe::seed_corpus(seed);
         let before = probe.summary().historical.finalized.clone();
@@ -83,8 +88,13 @@ fn test_types_agree_with_a_fresh_database() {
                 continue;
             }
             check(&runner, &mut probe, &corpus[entry]);
+            descendants.add(&probe.scenario_functions);
         }
     }
+    eprintln!("mutated descendants: {descendants:?}");
+    assert!(descendants.aliases > 0);
+    assert!(descendants.with_scalar > 0);
+    assert!(descendants.with_function > 0);
 
     let summary = probe.summary();
     eprintln!("{}", summary.render());
@@ -250,6 +260,9 @@ struct TypeProbe {
     cycle_earlier: bool,
     /// The checkpoints of the scenario concluded so far.
     scenario_checkpoints: usize,
+    /// Count a checkpoint's end-of-file bindings only if both sides agreed.
+    checkpoint_functions: FunctionCases,
+    scenario_functions: FunctionCases,
     summary: Summary,
     finding: Option<Finding>,
 }
@@ -418,6 +431,8 @@ impl TypeProbe {
             historical_before: 0,
             cycle_earlier: false,
             scenario_checkpoints: 0,
+            checkpoint_functions: FunctionCases::default(),
+            scenario_functions: FunctionCases::default(),
             summary: Summary::default(),
             finding: None,
         }
@@ -499,6 +514,7 @@ impl Probe for TypeProbe {
                 self.historical_before = 0;
                 self.cycle_earlier = false;
                 self.scenario_checkpoints = 0;
+                self.scenario_functions = FunctionCases::default();
                 Arc::clone(&self.historical)
             },
             Side::Fresh => Arc::clone(&self.fresh),
@@ -513,13 +529,14 @@ impl Probe for TypeProbe {
         let files = world.files();
         let names = world.names();
 
+        self.checkpoint_functions = FunctionCases::default();
         let first_group = self.first_group(side);
         let mut groups: [Vec<String>; GROUPS] = Default::default();
         for offset in 0..GROUPS {
             let group = (first_group + offset) % GROUPS;
             groups[group] = match group {
                 0 => types(db, &files),
-                1 => end_of_file_places(db, &files, &names),
+                1 => end_of_file_places(db, &files, &names, &mut self.checkpoint_functions),
                 _ => source_call_places(db, &files, &names),
             };
         }
@@ -544,6 +561,7 @@ impl Probe for TypeProbe {
 
         match verdict {
             Verdict::Agreed => {
+                self.scenario_functions.add(&self.checkpoint_functions);
                 self.summary.agreed_by_fresh_offset[self.fresh_offset()] += 1;
                 let bucket = if during {
                     &mut self.summary.agreed_during_cycle
@@ -582,11 +600,11 @@ fn types(db: &dyn Db, files: &[FileView<'_>]) -> Vec<String> {
         let path = file.path();
         let model = SemanticModel::new(db, file.file());
         for (site, offset) in file.sites().into_iter().enumerate() {
-            let ty = model.type_at(offset).map(|ty| ty.display(db).to_string());
+            let ty = model.type_at(offset).map(|ty| render_type(db, ty));
             answers.push(format!("{path} site {site} at {offset:?}: {ty:?}"));
         }
         for (name, offset) in file.lazy_uses() {
-            let ty = model.type_at(offset).map(|ty| ty.display(db).to_string());
+            let ty = model.type_at(offset).map(|ty| render_type(db, ty));
             answers.push(format!("{path} lazy {name} at {offset:?}: {ty:?}"));
         }
     }
@@ -602,12 +620,15 @@ fn end_of_file_places(
     db: &dyn Db,
     files: &[FileView<'_>],
     names: &BTreeSet<String>,
+    functions: &mut FunctionCases,
 ) -> Vec<String> {
     let mut answers = Vec::new();
     for file in files.iter().rev() {
         let path = file.path();
         for name in names {
-            let place = end_of_file_place(db, file.file(), Name::new(db, name.as_str()));
+            let symbol = Name::new(db, name.as_str());
+            let place = end_of_file_place(db, file.file(), symbol);
+            functions.record(db, file.file(), symbol, place);
             answers.push(format!(
                 "{path} end of file {name}: {}",
                 render_place(db, place)
@@ -615,6 +636,47 @@ fn end_of_file_places(
         }
     }
     answers
+}
+
+/// The outcomes of aliasing or conditionally rebinding a function. A
+/// literal reaching its own binding doesn't exercise any of these cases.
+#[derive(Debug, Default)]
+struct FunctionCases {
+    aliases: usize,
+    with_scalar: usize,
+    with_function: usize,
+}
+
+impl FunctionCases {
+    fn record<'db>(&mut self, db: &'db dyn Db, file: File, name: Name<'db>, place: Place<'db>) {
+        let union = match place.chain_type() {
+            Some(Type::Function(_)) => {
+                if let [definition] = file.resolve_export(db, name)[..] {
+                    self.aliases += usize::from(definition.function(db).is_none());
+                }
+                return;
+            },
+            Some(Type::Union(union)) => union,
+            _ => return,
+        };
+        let mut functions = 0;
+        let mut scalar = false;
+        for member in union.elements(db) {
+            match member {
+                Type::Function(_) => functions += 1,
+                Type::Literal(value) => scalar |= value.len(db) == Length::known(1),
+                _ => {},
+            }
+        }
+        self.with_scalar += usize::from(functions > 0 && scalar);
+        self.with_function += usize::from(functions > 1);
+    }
+
+    fn add(&mut self, other: &Self) {
+        self.aliases += other.aliases;
+        self.with_scalar += other.with_scalar;
+        self.with_function += other.with_function;
+    }
 }
 
 fn source_call_places(
@@ -652,8 +714,26 @@ fn render_place(db: &dyn Db, place: Place<'_>) -> String {
                 Definedness::AlwaysDefined => "always",
                 Definedness::PossiblyUndefined => "possibly",
             };
-            format!("{definedness} {}", ty.display(db))
+            format!("{definedness} {}", render_type(db, ty))
         },
+    }
+}
+
+fn render_type<'db>(db: &'db dyn Db, ty: Type<'db>) -> String {
+    match ty {
+        Type::Function(function) => format!(
+            "{} at {}:{:?}",
+            ty.display(db),
+            function.file(db).path(db),
+            function.scope_id(db)
+        ),
+        Type::Union(union) => union
+            .elements(db)
+            .iter()
+            .map(|member| render_type(db, *member))
+            .collect::<Vec<_>>()
+            .join(" | "),
+        _ => ty.display(db).to_string(),
     }
 }
 

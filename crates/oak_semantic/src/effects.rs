@@ -185,8 +185,8 @@ pub enum AttachTarget {
 /// - The bound name feeds the symbol table.
 /// - `name_expr` anchors the goto target and carries a trimmed range that can
 ///   be matched against a cursor (e.g. for goto/rename).
-/// - `value_expr` is what a type checker infers the binding's type from (`None`
-///   with no value argument).
+/// - `value_expr` is the expression whose value is bound, if written. A
+///   read-write operator such as `%<>%` computes the value implicitly.
 /// - `target` tells the walk whether the bound name is also read here.
 #[derive(Debug, Clone)]
 pub struct AssignBinding {

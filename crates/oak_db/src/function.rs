@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use aether_syntax::AnyRExpression;
 use aether_syntax::RFunctionDefinition;
 use aether_syntax::RParameter;
@@ -5,6 +8,7 @@ use aether_syntax::RSyntaxNode;
 use biome_rowan::AstNode;
 use biome_rowan::Direction;
 use oak_core::syntax_ext::strip_parentheses;
+use oak_semantic::declaration::Declaration;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::ScopeKind;
 use oak_semantic::signature::map_formals;
@@ -12,6 +16,7 @@ use oak_semantic::signature::Formal as SignatureFormal;
 use oak_semantic::signature::Signature;
 
 use crate::definition::value_node;
+use crate::stub_declarations;
 use crate::Db;
 use crate::Definition;
 use crate::File;
@@ -94,6 +99,26 @@ impl<'db> FunctionId<'db> {
         }
     }
 
+    /// Only a top-level literal in a bundled stub can have a declaration.
+    /// A source definition with the same name is a different function.
+    /// Read the stub directly because the scan filters out declarations
+    /// that only state a return type.
+    #[salsa::tracked(returns(ref))]
+    pub fn declaration(self, db: &'db dyn Db) -> Option<Arc<Declaration>> {
+        let file = self.file(db);
+        if !db
+            .stub_files()
+            .files(db)
+            .iter()
+            .any(|(_, stub)| *stub == file)
+        {
+            return None;
+        }
+        stub_declarations(db, file)
+            .declaration_for(&self.literal(db)?)
+            .map(Arc::clone)
+    }
+
     /// The formals for display. Defaults need their source spelling, which
     /// the signature omits: `1e3` and `1000` have the same value.
     pub fn formals(self, db: &'db dyn Db) -> Option<Vec<Formal>> {
@@ -129,6 +154,19 @@ pub struct Formal {
     /// default inline, and a `#` comment in a multiline default can't turn
     /// the rest of the label into a comment.
     pub default: Option<String>,
+}
+
+impl Formal {
+    /// Limit a complete parameter label, including its name and any type
+    /// annotation, so long defaults don't overwhelm a hover or signature.
+    pub fn truncate_label(label: &str) -> Cow<'_, str> {
+        const MAX_CHARS: usize = 200;
+
+        match label.char_indices().nth(MAX_CHARS) {
+            None => label.into(),
+            Some((index, _)) => format!("{}...", &label[..index]).into(),
+        }
+    }
 }
 
 fn formal(formal: SignatureFormal, parameter: &RParameter) -> Formal {

@@ -174,7 +174,7 @@ pub(super) fn value_statement(rng: &mut impl Choose, name: &str, room: usize) ->
     }
 }
 
-fn random_condition(rng: &mut impl Choose) -> Expr {
+pub(super) fn random_condition(rng: &mut impl Choose) -> Expr {
     if rng.odds(50) {
         Expr::Logical(LOGICALS[rng.index(LOGICALS.len())])
     } else {

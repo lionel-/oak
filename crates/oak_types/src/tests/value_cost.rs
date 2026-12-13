@@ -798,6 +798,34 @@ fn place_load_at<'db, T>(
     load(db, scope, use_id)
 }
 
+/// The defining file reruns inference on a body edit. Its end-of-file
+/// binding still has the same identity, so the reader need not rerun.
+#[test]
+fn test_function_body_edit_keeps_the_readers_type() {
+    let mut cost = CostDb::new();
+    let files = workspace_package(&mut cost, &[
+        ("a.R", "x <- function(a) a\n"),
+        ("b.R", "y <- x\ny\n"),
+    ]);
+    let y = definition_of_y(&cost.db, files[1]);
+    for (revision, text, expected) in [
+        (1, None, "function(a)"),
+        (2, Some("x <- function(a) { a + 1 }\n"), "function(a)"),
+        (3, Some("x <- function(b) b\n"), "function(b)"),
+    ] {
+        if let Some(text) = text {
+            files[0]
+                .set_source_text_override(&mut cost.db)
+                .to(Some(text.to_string()));
+        }
+        let ty = place_load_at(&cost.db, files[1], "y\n", place_load);
+        assert_eq!(ty.display(&cost.db).to_string(), expected);
+        assert_eq!(cost.executions("infer_definition_types"), revision + 1);
+        assert_eq!(cost.inferences_of(y), 1);
+        assert_eq!(cost.executions("infer_scope_types"), 0);
+    }
+}
+
 /// `c.R` binds `y` to `x`, which the loader siblings `b.R` and, behind it,
 /// `a.R` bind. Each edit to `b.R` sets its text and then checks `y`'s type,
 /// the steps of the read of `x`, and whether `y`'s inference re-executed:

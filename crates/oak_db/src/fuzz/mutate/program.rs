@@ -26,6 +26,7 @@ use crate::fuzz::choose::binding_name;
 use crate::fuzz::choose::change_value;
 use crate::fuzz::choose::has_constant;
 use crate::fuzz::choose::name_vocabulary;
+use crate::fuzz::choose::random_condition;
 use crate::fuzz::choose::random_value;
 use crate::fuzz::choose::value_statement;
 use crate::fuzz::choose::Choose;
@@ -314,6 +315,61 @@ pub(super) fn shadow_callee(rng: &mut impl Choose, scenario: &mut Scenario) {
     };
     // Put the binding in the callee's own block, immediately before the call.
     block.insert(index, shadow(name));
+}
+
+/// Insert immediately after a function binding so the alias reads that
+/// function or the rebinding competes with it in the same scope.
+pub(super) fn alias_or_rebind_function(rng: &mut impl Choose, scenario: &mut Scenario) {
+    let Some(slot) = pick(rng, function_slots(scenario)) else {
+        return;
+    };
+    let Some(program) = program_mut(scenario, slot.program) else {
+        panic!("invalid program for function slot: {slot:?}");
+    };
+    // Only the competing function needs a second statement slot.
+    let room_for_two = count_statements(&program.statements) + 2 <= MAX_STATEMENTS;
+    let Some((block, index)) = owner_of(&mut program.statements, &slot.path) else {
+        panic!("invalid function slot: {slot:?}");
+    };
+    let Stmt::Bind { name, .. } = &block[index] else {
+        panic!("expected a function binding: {slot:?}");
+    };
+    let other = if name == "val_0" { "val_1" } else { "val_0" };
+    let choice = rng.index(if room_for_two { 3 } else { 2 });
+    if choice == 0 || slot.path.len() == MAX_DEPTH {
+        block.insert(index + 1, Stmt::bind(other, Expr::Ident(name.clone())));
+        return;
+    }
+
+    // Branches must be flat so the mutator can address every nested block.
+    // Bind a second function outside the branch and rebind through its name.
+    let value = if choice == 1 {
+        Expr::Num(1)
+    } else {
+        Expr::Ident(other.to_string())
+    };
+    let rebind = Stmt::If {
+        condition: random_condition(rng),
+        then: vec![Stmt::bind(name, value)],
+        otherwise: vec![],
+    };
+    block.insert(index + 1, rebind);
+    if choice == 2 {
+        block.insert(index + 1, function_def(other, vec![]));
+    }
+}
+
+pub(super) fn function_slots(scenario: &Scenario) -> Vec<Slot> {
+    let programs = programs(scenario);
+    slots_where(scenario, |stmt| {
+        matches!(stmt, Stmt::Bind {
+            value: Expr::Function { .. },
+            ..
+        })
+    })
+    .into_iter()
+    .filter(|slot| has_room(programs[slot.program]))
+    .collect()
 }
 
 /// Renames one definition or use to a different generated name.

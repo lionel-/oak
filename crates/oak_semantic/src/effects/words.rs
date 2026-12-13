@@ -694,8 +694,9 @@ impl CallMatch<'_> {
 }
 
 impl Declaration {
-    /// The binding a `BindingOperator` creates (`x %<>% f()`): the name on
-    /// its left, without evaluating it, bound to the value on its right.
+    /// A read-write operator binds the result of applying its right operand
+    /// to the target, as in `x %<>% f()`. Only a plain write binds the
+    /// right operand itself.
     pub fn assign_operator(&self, bin: &RBinaryExpression) -> Option<Vec<AssignBinding>> {
         let access = self.binding_operator()?;
         let left = bin.left().ok()?;
@@ -706,7 +707,7 @@ impl Declaration {
         Some(vec![AssignBinding {
             name,
             name_expr: RangedAstPtr::new(&left),
-            value_expr: Some(AstPtr::new(&right)),
+            value_expr: (access == TargetAccess::Write).then(|| AstPtr::new(&right)),
             target: access,
         }])
     }

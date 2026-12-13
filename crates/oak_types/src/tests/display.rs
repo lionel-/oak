@@ -3,6 +3,7 @@ use oak_db::OakDatabase;
 use super::fixtures::atomic;
 use super::fixtures::chr;
 use super::fixtures::dbl;
+use super::fixtures::function;
 use super::fixtures::int;
 use super::fixtures::lgl;
 use super::fixtures::show;
@@ -61,6 +62,17 @@ fn atomic_types_display_length_and_na() {
     );
     assert_eq!(show(&db, atomic(&db, Double, None, false)), "double[?]");
     assert_eq!(show(&db, atomic(&db, Raw, Some(1), true)), "raw[1, NA?]");
+}
+
+#[test]
+fn a_declared_return_type_ends_inside_the_function_union_member() {
+    let db = OakDatabase::new();
+    let ty = union(&db, &[
+        function(&db, "stop"),
+        dbl(&db, &[Some(2.0)]),
+        function(&db, "quote"),
+    ]);
+    assert_eq!(show(&db, ty), "(function(..., call. = TRUE, domain = NULL) -> Never) | 2 | (function(expr) -> .(substitute(expr)))");
 }
 
 #[test]

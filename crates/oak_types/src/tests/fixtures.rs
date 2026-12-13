@@ -1,4 +1,6 @@
+use oak_db::stub_file;
 use oak_db::Db;
+use oak_db::Name;
 use oak_semantic::value::Double;
 use oak_semantic::value::Value;
 
@@ -7,6 +9,19 @@ use crate::types::AtomicType;
 use crate::union::UnionBuilder;
 use crate::Length;
 use crate::Type;
+
+pub(super) fn function<'db>(db: &'db dyn Db, name: &str) -> Type<'db> {
+    let Some(base) = stub_file(db, "base") else {
+        panic!("Missing base stub")
+    };
+    let [definition] = base.resolve_export(db, Name::new(db, name))[..] else {
+        panic!("Expected one definition for {name}")
+    };
+    let Some(function) = definition.function(db) else {
+        panic!("Expected a function for {name}")
+    };
+    Type::Function(function)
+}
 
 /// A character literal. `None` elements are NA.
 pub(super) fn chr<'db>(db: &'db dyn Db, elements: &[Option<&str>]) -> Type<'db> {

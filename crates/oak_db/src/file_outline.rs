@@ -598,8 +598,9 @@ impl Collector<'_> {
     /// `x %<>% f()`. Returns `false` if the semantic index records no such
     /// binding at `node`.
     ///
-    /// A binding operator is listed like an assignment. A call lists the
-    /// binding, then walks its arguments like any other call, nested under
+    /// A write-only operator is listed like an assignment. A read-write
+    /// operator lists a variable and walks the right operand beneath it.
+    /// A call lists the binding, then walks its arguments nested under
     /// the binding. So headings and other bindings in the arguments are kept,
     /// and bindings in the arguments are in-block bindings.
     fn assign_site(&mut self, node: &RSyntaxNode, ctx: Context) -> bool {
@@ -616,9 +617,16 @@ impl Collector<'_> {
 
         let index = self.binding(name, function, node.text_trimmed_range(), name_range, ctx);
 
-        match RCall::cast_ref(node) {
-            Some(call) => self.arguments(&call, ctx.nested(index).not_top_level()),
-            None => self.bound_value(index, function, value.as_ref(), ctx),
+        if let Some(call) = RCall::cast_ref(node) {
+            self.arguments(&call, ctx.nested(index).not_top_level());
+        } else if value.is_some() {
+            self.bound_value(index, function, value.as_ref(), ctx);
+        } else if let Some(stage) =
+            RBinaryExpression::cast_ref(node).and_then(|binary| binary.right().ok())
+        {
+            // A read-write operator's right operand can contain bindings
+            // even though it isn't the value bound to the left operand.
+            self.expression(&stage, ctx.nested(index));
         }
         true
     }

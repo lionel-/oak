@@ -1,4 +1,5 @@
 use oak_db::Db;
+use oak_db::FunctionId;
 use oak_semantic::value::Value;
 
 use crate::length::Length;
@@ -33,6 +34,8 @@ pub enum Type<'db> {
     /// or `paste0("a", "b")`. A literal can contain multiple elements
     /// because R has vectors rather than scalars.
     Literal(LiteralType<'db>),
+    /// A function identified by its literal, not by its name or signature.
+    Function(FunctionId<'db>),
     Union(UnionType<'db>),
 }
 
@@ -76,7 +79,8 @@ impl<'db> Type<'db> {
             Type::Divergent(_) |
             Type::Null |
             Type::Atomic(_) |
-            Type::Literal(_) => self,
+            Type::Literal(_) |
+            Type::Function(_) => self,
         }
     }
 
@@ -129,12 +133,18 @@ impl<'db> Type<'db> {
             (Type::Atomic(atomic), Type::Literal(literal)) => atomic.contains_literal(db, literal),
             (Type::Literal(literal), Type::Literal(other)) => literal.value(db) == other.value(db),
             (
-                Type::Never | Type::Divergent(_) | Type::Null | Type::Atomic(_) | Type::Literal(_),
+                Type::Never |
+                Type::Divergent(_) |
+                Type::Null |
+                Type::Atomic(_) |
+                Type::Literal(_) |
+                Type::Function(_),
                 Type::Unknown |
                 Type::Divergent(_) |
                 Type::Null |
                 Type::Atomic(_) |
-                Type::Literal(_),
+                Type::Literal(_) |
+                Type::Function(_),
             ) => false,
         }
     }
@@ -159,7 +169,12 @@ impl<'db> Type<'db> {
                     |builder, member| builder.add(member.widen(db)),
                 )
                 .build(),
-            Type::Unknown | Type::Never | Type::Divergent(_) | Type::Null | Type::Atomic(_) => self,
+            Type::Unknown |
+            Type::Never |
+            Type::Divergent(_) |
+            Type::Null |
+            Type::Atomic(_) |
+            Type::Function(_) => self,
         }
     }
 }

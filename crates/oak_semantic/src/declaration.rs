@@ -126,9 +126,9 @@ pub enum EffectEntry {
         value_envir: Option<Operand>,
         inherits: Option<Operand>,
     },
-    /// `BindingOperator(read = FALSE)`: a binary operator that binds the
-    /// name on its left to the value on its right, reading the name first
-    /// when `read = TRUE` (`x %<>% f()`).
+    /// `BindingOperator(read = FALSE)` binds the name on the left to the
+    /// value on the right. With `read = TRUE`, the operator reads the name
+    /// and binds the computed result, as in `x %<>% f()`.
     BindingOperator { access: TargetAccess },
     /// `Eval(expr, envir =, enclos =)`: evaluates the value of `expr` in
     /// `envir`, with `envir` and `enclos` read as in

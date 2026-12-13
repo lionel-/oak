@@ -95,8 +95,8 @@ pub(crate) struct ScopeInference<'db> {
 }
 
 impl<'db> ScopeInference<'db> {
-    /// Looks up a recorded expression type. Nested scope roots are recorded
-    /// as `Unknown`, but their contents are inferred separately.
+    /// Looks up a recorded expression type. A function literal has its own
+    /// type here, but its body is inferred in the function's scope.
     pub(crate) fn expression_type(&self, expression: &ExpressionKey) -> Option<Type<'db>> {
         self.expressions.get(expression).copied()
     }
@@ -110,8 +110,10 @@ impl<'db> ScopeInference<'db> {
 #[derive(Debug, PartialEq, Eq, salsa::SalsaValue)]
 pub(crate) struct DefinitionInference<'db> {
     expressions: FxHashMap<ExpressionKey, Type<'db>>,
-    /// `Unknown` for parameters, loop variables, `assign()` definitions and
-    /// replacement writes because their bound values are not inferred.
+    /// `Unknown` for parameters, loop variables and replacement writes.
+    /// For `assign()` and write-only binding operators such as `:=`, only
+    /// a function literal identifies a known value. A read-write operator
+    /// such as `%<>%` binds an unknown result.
     /// `Import` definitions also carry `Unknown` here. Place loading follows
     /// their targets instead.
     binding: Type<'db>,

@@ -80,9 +80,9 @@ fn test_magrittr_compound_assignment_target_read_resolves_to_prior_binding() {
 }
 
 #[test]
-fn test_magrittr_compound_assignment_name_and_value_handles() {
-    // The `name` handle is the left operand (goto, rename), the `value` handle
-    // the right operand.
+fn test_magrittr_compound_assignment_has_a_name_but_no_value_handle() {
+    // The left operand anchors goto and rename. The assigned value is
+    // the result of the pipe, not the right operand.
     let source = "x %<>% f()";
     let parsed = parse(source, RParserOptions::default());
     assert!(!parsed.has_errors());
@@ -92,19 +92,11 @@ fn test_magrittr_compound_assignment_name_and_value_handles() {
         TestImportsResolver::with_attached(&["magrittr"]),
     );
 
-    let Some(DefinitionKind::Assign {
-        name,
-        value: Some(value),
-        ..
-    }) = only_assign_def(&index)
-    else {
-        panic!("expected an assign def with a value handle");
+    let Some(DefinitionKind::Assign { name, value, .. }) = only_assign_def(&index) else {
+        panic!("expected an assign definition");
     };
     assert_eq!(name.to_node(&root).syntax().text_trimmed().to_string(), "x");
-    assert_eq!(
-        value.to_node(&root).syntax().text_trimmed().to_string(),
-        "f()"
-    );
+    assert!(value.is_none());
 }
 
 #[test]

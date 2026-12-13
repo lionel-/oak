@@ -8,7 +8,7 @@ oak_types/src/infer/builder.rs: InferenceBuilder::infer_arguments -> captured_ho
 oak_types/src/infer/builder.rs: InferenceBuilder::infer_definition -> scope_at
 oak_types/src/infer/builder.rs: assignment_definitions -> definitions
 oak_types/src/infer/builder.rs: assignment_definitions -> scopes
-oak_types/src/infer/builder.rs: child_scope_ranges -> child_scopes
+oak_types/src/infer/builder.rs: child_scopes -> child_scopes
 oak_types/src/infer/builder.rs: use_ids -> use_sites
 oak_types/src/place_load.rs: bindings_type -> resolve_definition
 oak_types/src/place_load.rs: place_load -> use_lookup

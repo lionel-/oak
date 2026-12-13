@@ -18,6 +18,7 @@ use crate::effects::DirWalk;
 use crate::effects::SourceTarget;
 use crate::effects::TargetAccess;
 use crate::semantic_index::EvalTiming;
+use crate::signature;
 use crate::signature::FormalDefault;
 use crate::value::Value;
 use crate::value_eval::parse_decimal;
@@ -71,6 +72,17 @@ fn separate(f: &mut fmt::Formatter<'_>, first: &mut bool) -> fmt::Result {
 }
 
 impl Declaration {
+    /// The operand of `Returns()` in declaration syntax. Holes need the
+    /// signature to turn their formal references back into names.
+    pub fn display_return_type(&self) -> Option<impl fmt::Display + '_> {
+        self.effects.iter().find_map(|effect| match effect {
+            EffectEntry::Returns(operand) => {
+                Some(fmt::from_fn(move |f| self.write_operand(f, operand)))
+            },
+            _ => None,
+        })
+    }
+
     fn write_argument(&self, f: &mut fmt::Formatter<'_>, entry: &ArgumentEntry) -> fmt::Result {
         write!(f, "{} = ", self.formal_text(entry.formal))?;
         if let Some(evaluation) = &entry.evaluation {
@@ -80,7 +92,7 @@ impl Declaration {
             }
         }
         if let Some(ty) = entry.ty {
-            write_type(f, ty)?;
+            write!(f, "{ty}")?;
         }
         Ok(())
     }
@@ -263,7 +275,7 @@ impl Declaration {
                 f.write_str(" else ")?;
                 self.write_operand(f, otherwise)
             },
-            Operand::Type(ty) => write_type(f, *ty),
+            Operand::Type(ty) => write!(f, "{ty}"),
         }
     }
 
@@ -321,17 +333,13 @@ impl WordPart<'_> {
     }
 }
 
-/// A formal's name as an identifier. Oak reads backticked names without
-/// decoding their escapes, so the name goes between backticks as it is:
-/// escaping its backslashes would change the name read back.
-///
-/// A bare `..1` parses as a dots accessor rather than an identifier, which a
-/// hole or `missing()` doesn't take, so a formal with that name is
-/// backticked.
+/// Unlike a header, a hole or `missing()` needs `..1` as an identifier,
+/// not a dots accessor. Use the same spelling throughout the declaration.
 fn formal_symbol(name: &str) -> String {
-    match is_valid_symbol(name) && !is_dot_dot_n(name) {
-        true => name.to_string(),
-        false => format!("`{name}`"),
+    if is_dot_dot_n(name) {
+        format!("`{name}`")
+    } else {
+        signature::formal_symbol(name)
     }
 }
 
@@ -346,10 +354,12 @@ fn vocabulary_name(name: &str) -> String {
     }
 }
 
-fn write_type(f: &mut fmt::Formatter<'_>, ty: TypeExpr) -> fmt::Result {
-    match ty {
-        TypeExpr::Never => f.write_str("Never"),
-        TypeExpr::Atomic(kind) => f.write_str(kind.word()),
+impl fmt::Display for TypeExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TypeExpr::Never => f.write_str("Never"),
+            TypeExpr::Atomic(kind) => f.write_str(kind.word()),
+        }
     }
 }
 

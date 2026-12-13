@@ -1,4 +1,8 @@
 use aether_syntax::AnyRExpression;
+use biome_rowan::TextSize;
+use oak_semantic::declaration::EffectEntry;
+use oak_semantic::declaration::Operand;
+use oak_semantic::declaration::TypeExpr;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::signature::EnvOperation;
 use oak_semantic::signature::Formal;
@@ -11,6 +15,7 @@ use salsa::Setter;
 use crate::definition::value_node;
 use crate::stub_file;
 use crate::test_path::file_path;
+use crate::tests::resolver::install_packages;
 use crate::tests::test_db::TestDb;
 use crate::Db;
 use crate::File;
@@ -51,6 +56,56 @@ fn function_scopes_identify_literals_without_a_binding() {
     assert_eq!(outer.signature(&db), &Signature::from_names(["x"]));
     assert_eq!(inner.signature(&db), &Signature::from_names(["y"]));
     assert_eq!(anonymous.signature(&db), &Signature::complete(vec![]));
+}
+
+#[test]
+fn only_the_retained_stub_literal_has_a_declaration() {
+    let mut db = TestDb::new();
+    let Some(stub) = stub_file(&db, "base") else {
+        panic!("Missing base stub")
+    };
+    let text = "f <- function(x = function() 1) declare(oak(Returns(Never)))";
+    stub.set_source_text_override(&mut db).to(Some(format!(
+        "{text}\nf <- function(a) declare(oak(Returns(Character)))"
+    )));
+    let source = new_file(&db, text);
+    assert_eq!(require_named_function(&db, source).declaration(&db), &None);
+    let literal = |header: &str| {
+        let Some(offset) = stub.source_text(&db).find(header) else {
+            panic!("Missing {header}")
+        };
+        let offset = TextSize::from(offset as u32);
+        let scope = stub.scope_at(&db, offset);
+        assert_eq!(scope.range(&db).start(), offset);
+        let Some(function) = stub.function(&db, scope.scope_id(&db)) else {
+            panic!("Missing function scope for {header}")
+        };
+        function
+    };
+    let retained = literal("function(x =");
+    let nested_default = literal("function() 1");
+    let duplicate = literal("function(a)");
+    let Some(declaration) = retained.declaration(&db) else {
+        panic!("Missing declaration")
+    };
+    assert_eq!(declaration.effects(), &[EffectEntry::Returns(
+        Operand::Type(TypeExpr::Never)
+    )]);
+    assert_eq!(nested_default.declaration(&db), &None);
+    assert_eq!(duplicate.declaration(&db), &None);
+}
+
+#[test]
+fn function_pipe_stage_is_not_the_assigned_literal() {
+    let mut db = TestDb::new();
+    install_packages(&mut db, &["magrittr"]);
+    for stage in ["function(y) y", "(function(y) y)"] {
+        let file = new_file(&db, &format!("library(magrittr)\nx %<>% {stage}\n"));
+        let [definition] = file.resolve_export(&db, Name::new(&db, "x"))[..] else {
+            panic!("Expected one definition of x")
+        };
+        assert_eq!(definition.function(&db), None);
+    }
 }
 
 #[test]

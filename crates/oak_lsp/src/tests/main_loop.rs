@@ -382,20 +382,20 @@ async fn test_hover_without_help_shows_the_inferred_type() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("script.R");
     state
-        .handle_event_once(did_open(&path, "a <- \"helpers.R\"\na\nb <- g()\nb\n"))
+        .handle_event_once(did_open(&path, "a <- \"helpers.R\"\na\nb <- g()\nb\nf <- function(x, y = 1, ...) x\nalias <- f\nalias\n"))
         .await;
 
-    let hover_params = |line| HoverParams {
+    let hover_params = |line, column| HoverParams {
         text_document_position_params: TextDocumentPositionParams {
             text_document: TextDocumentIdentifier {
                 uri: Uri::from_file_path(&path).unwrap(),
             },
-            position: Position::new(line, 0),
+            position: Position::new(line, column),
         },
         work_done_progress_params: Default::default(),
     };
 
-    let hover = answer(&mut state, LspRequest::Hover(hover_params(1))).await;
+    let hover = answer(&mut state, LspRequest::Hover(hover_params(1, 0))).await;
     let LspResponse::Hover(Some(hover)) = hover else {
         panic!("Expected hover, got {hover:?}");
     };
@@ -407,8 +407,26 @@ async fn test_hover_without_help_shows_the_inferred_type() {
         })
     );
 
-    let hover = answer(&mut state, LspRequest::Hover(hover_params(3))).await;
-    assert!(matches!(hover, LspResponse::Hover(None)));
+    // An unknown value and the punctuation in a parameter list.
+    for (line, column) in [(3, 0), (4, 13), (4, 15), (4, 19), (4, 27)] {
+        let hover = answer(&mut state, LspRequest::Hover(hover_params(line, column))).await;
+        assert!(matches!(hover, LspResponse::Hover(None)));
+    }
+
+    // The function keyword and the alias both show the inferred header.
+    for (line, column) in [(4, 5), (6, 0)] {
+        let hover = answer(&mut state, LspRequest::Hover(hover_params(line, column))).await;
+        let LspResponse::Hover(Some(hover)) = hover else {
+            panic!("Expected hover, got {hover:?}");
+        };
+        assert_eq!(
+            hover.contents,
+            HoverContents::Markup(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value: String::from("``` r\nfunction(x, y = 1, ...)\n```\n"),
+            })
+        );
+    }
 }
 
 /// A position past the end of the document, as in a request sent before the

@@ -55,8 +55,8 @@ use crate::Type;
 ///
 /// Identifier lookups use the scope containing the syntax. Child scopes,
 /// including functions and NSE arguments such as `local()` bodies, are
-/// inferred separately. This builder records their roots as `Unknown`
-/// without entering them (see [`Self::is_nested_scope()`]).
+/// inferred separately. A function's identity gives the literal its type
+/// without inferring the body.
 pub(super) struct InferenceBuilder<'db> {
     db: &'db dyn Db,
     file: File,
@@ -72,14 +72,21 @@ impl<'db> InferenceBuilder<'db> {
         db: &'db dyn Db,
         definition: Definition<'db>,
     ) -> DefinitionInference<'db> {
+        let kind = definition.kind(db);
         let (DefinitionKind::Assignment(assignment) | DefinitionKind::SuperAssignment(assignment)) =
-            definition.kind(db)
+            kind
         else {
+            // `assign()` can bind a literal without an assignment expression.
             // Place loading follows `source()` imports to their targets.
-            // Other definition kinds have no inferred value.
+            let binding = match kind {
+                DefinitionKind::Assign { value: Some(_), .. } => definition
+                    .function(db)
+                    .map_or(Type::Unknown, Type::Function),
+                _ => Type::Unknown,
+            };
             return DefinitionInference {
                 expressions: FxHashMap::default(),
-                binding: Type::Unknown,
+                binding,
                 events: Vec::new(),
                 cycle_recovery: None,
             };
@@ -122,13 +129,13 @@ impl<'db> InferenceBuilder<'db> {
             }
         } else if let Some(scope_root) = scope_root(db, &root, scope) {
             match &scope_root {
-                // The enclosing scope types the function itself. This scope
-                // infers its parameters and body.
+                // Hover on `function` reaches the body scope, so record the
+                // literal here as well as in the enclosing scope.
                 AnyRExpression::RFunctionDefinition(function)
                     if scope.kind(db) == ScopeKind::Function =>
                 {
                     builder.infer_children(function.syntax());
-                    builder.record(&scope_root, Type::Unknown);
+                    builder.record(&scope_root, builder.function_type(scope.scope_id(db)));
                 },
                 _ => {
                     builder.infer_expression(&scope_root);
@@ -172,8 +179,9 @@ impl<'db> InferenceBuilder<'db> {
     }
 
     fn infer_expression_impl(&mut self, expression: &AnyRExpression) -> Type<'db> {
-        if self.is_nested_scope(expression) {
-            return Type::Unknown;
+        let range = expression.syntax().text_trimmed_range();
+        if let Some(child) = child_scopes(self.db, self.scope).get(&range) {
+            return self.function_type(*child);
         }
 
         match expression {
@@ -231,6 +239,10 @@ impl<'db> InferenceBuilder<'db> {
 
             AnyRExpression::RCall(call) => self.infer_call(call),
 
+            // A literal without an indexed scope has no identity. Its body
+            // never belongs to the enclosing scope.
+            AnyRExpression::RFunctionDefinition(_) => Type::Unknown,
+
             AnyRExpression::AnyRValue(_) |
             AnyRExpression::RBinaryExpression(_) |
             AnyRExpression::RBogusExpression(_) |
@@ -239,7 +251,6 @@ impl<'db> InferenceBuilder<'db> {
             AnyRExpression::RDots(_) |
             AnyRExpression::RExtractExpression(_) |
             AnyRExpression::RForStatement(_) |
-            AnyRExpression::RFunctionDefinition(_) |
             AnyRExpression::RNamespaceExpression(_) |
             AnyRExpression::RNextExpression(_) |
             AnyRExpression::RRepeatStatement(_) |
@@ -268,14 +279,10 @@ impl<'db> InferenceBuilder<'db> {
         }
     }
 
-    /// Roots of child scopes belong to separate inference regions. A child
-    /// can share its parent's range, as the function scope in
-    /// `local(function(x) x)` shares the `local()` scope's range, so a root
-    /// is recognized by the child scopes of this builder's scope rather than
-    /// by comparing ranges with the scope itself.
-    fn is_nested_scope(&self, expression: &AnyRExpression) -> bool {
-        let range = expression.syntax().text_trimmed_range();
-        child_scope_ranges(self.db, self.scope).contains(&range)
+    fn function_type(&self, scope: ScopeId) -> Type<'db> {
+        self.file
+            .function(self.db, scope)
+            .map_or(Type::Unknown, Type::Function)
     }
 
     /// Reuses the scan's literal parsing and precision limits. For example,
@@ -496,11 +503,9 @@ impl<'db> InferenceBuilder<'db> {
     /// storage depends on which arguments are `NULL`, as in `c(y, 1L)` with
     /// `y` either `"a"` or `NULL` (see [`certain_storage()`]).
     ///
-    /// For an argument with an `Unknown` union member, this rule computes on
-    /// the known alternatives and adds `Unknown` to the result for the unknown
-    /// alternative. For example, with `y` typed as `"a" | Unknown`,
-    /// `c(y, "b")` is `character[2] | Unknown`. A bare `Unknown` argument
-    /// has no known alternatives to compute on.
+    /// A function or `Unknown` alternative contributes `Unknown` to the
+    /// result without hiding the vector alternatives. For example, with
+    /// `y` typed as `"a" | function()`, `c(y, "b")` is `character[2] | Unknown`.
     fn infer_c(&mut self, call_match: &CallMatch, record_coercions: bool) -> Type<'db> {
         if call_match.placement() != Placement::Certain {
             return Type::Unknown;
@@ -811,10 +816,9 @@ enum ArgumentVector {
 }
 
 impl ArgumentVector {
-    /// The contribution of `ty`'s known alternatives, and whether `ty` is a
-    /// union with an `Unknown` member, which the caller adds back to the
-    /// result. A bare `Unknown` has no known alternatives, so it contributes
-    /// [`ArgumentVector::Unknown`].
+    /// The vector alternatives and whether the caller must add `Unknown`
+    /// for a function or unknown alternative. With no vector alternatives
+    /// the result is unknown, not `Never`.
     fn of<'db>(db: &'db dyn Db, ty: Type<'db>) -> (ArgumentVector, bool) {
         let Type::Union(union) = ty else {
             return (Self::of_member(db, ty), false);
@@ -824,20 +828,20 @@ impl ArgumentVector {
             .elements(db)
             .iter()
             .filter(|member| {
-                let unknown = matches!(member, Type::Unknown);
+                let unknown = matches!(member, Type::Unknown | Type::Function(_));
                 unknown_member |= unknown;
                 !unknown
             })
             .map(|member| Self::of_member(db, *member))
             .reduce(ArgumentVector::join)
-            .unwrap_or(ArgumentVector::Never);
+            .unwrap_or(ArgumentVector::Unknown);
         (vector, unknown_member)
     }
 
     fn of_member<'db>(db: &'db dyn Db, ty: Type<'db>) -> ArgumentVector {
         match ty {
             Type::Never => ArgumentVector::Never,
-            Type::Unknown | Type::Divergent(_) => ArgumentVector::Unknown,
+            Type::Unknown | Type::Divergent(_) | Type::Function(_) => ArgumentVector::Unknown,
             Type::Null => ArgumentVector::Null,
             Type::Atomic(atomic) => ArgumentVector::Vector {
                 storage: atomic.storage(db),
@@ -971,13 +975,14 @@ fn use_ids<'db>(db: &'db dyn Db, scope: Scope<'db>) -> FxHashMap<TextRange, UseI
         .collect()
 }
 
-/// The ranges of the child scopes of `scope`, to tell where nested
-/// inference regions start.
+/// Maps each direct child's root expression range to its scope ID.
+/// Descendants can share that range, as the function and `local()` scopes
+/// do in `local(function(x) x)`.
 #[salsa::tracked(returns(ref))]
-fn child_scope_ranges<'db>(db: &'db dyn Db, scope: Scope<'db>) -> FxHashSet<TextRange> {
+fn child_scopes<'db>(db: &'db dyn Db, scope: Scope<'db>) -> FxHashMap<TextRange, ScopeId> {
     scope
         .child_scopes(db)
         .iter()
-        .map(|child| child.range(db))
+        .map(|child| (child.range(db), child.scope_id(db)))
         .collect()
 }

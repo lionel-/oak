@@ -1,8 +1,6 @@
 //! Static signature help and shared label construction for static and
 //! host-supplied parameters.
 
-use std::borrow::Cow;
-
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_core::syntax_ext::last_token_before;
@@ -116,7 +114,7 @@ pub fn signature_label<'a>(
             text.push_str(", ");
         }
         let start = TextSize::of(text.as_str());
-        text.push_str(truncate_label(label).as_ref());
+        text.push_str(&Formal::truncate_label(label));
         parameters.push(TextRange::new(start, TextSize::of(text.as_str())));
     }
 
@@ -131,13 +129,4 @@ fn static_parameter_label(formal: &Formal) -> String {
         return formal.name.clone();
     };
     format!("{} = {default}", formal.name)
-}
-
-fn truncate_label(label: &str) -> Cow<'_, str> {
-    const MAX_CHARS: usize = 200;
-
-    match label.char_indices().nth(MAX_CHARS) {
-        None => label.into(),
-        Some((index, _)) => format!("{}...", &label[..index]).into(),
-    }
 }

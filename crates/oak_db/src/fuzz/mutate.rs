@@ -28,12 +28,14 @@ use self::history::different_query;
 use self::history::insert_op;
 use self::history::insert_reexport_removal;
 use self::program::add_source_edge;
+use self::program::alias_or_rebind_function;
 use self::program::break_cycle;
 use self::program::change_value_at;
 use self::program::closable_cycles;
 use self::program::close_cycle;
 use self::program::cycle_edge_slots;
 use self::program::flip_invocation;
+use self::program::function_slots;
 use self::program::insert_statement;
 use self::program::insertable_block_slots;
 use self::program::is_flippable;
@@ -79,6 +81,22 @@ use crate::fuzz::spec::depends_owners;
 use crate::fuzz::spec::DependsEdit;
 use crate::fuzz::spec::WorkspaceSpec;
 use crate::fuzz::traversal::slots_where;
+
+/// The type probe needs function values to flow through other bindings.
+/// Keep its extra candidate out of the semantic oracle's seeded histories.
+pub(super) struct ProbeMutator;
+
+impl Mutate<Scenario> for ProbeMutator {
+    fn mutate(&mut self, mutations: &mut Candidates<'_>, scenario: &mut Scenario) -> Result<()> {
+        if !mutations.shrink() && !function_slots(scenario).is_empty() {
+            mutations.mutation(|context| {
+                alias_or_rebind_function(context.rng(), scenario);
+                Ok(())
+            })?;
+        }
+        ScenarioMutator.mutate(mutations, scenario)
+    }
+}
 
 pub(crate) struct ScenarioMutator;
 
