@@ -17,6 +17,7 @@ mod file_revision;
 mod file_sections;
 mod file_source_site;
 mod file_visible_names;
+mod function;
 // Non-test fuzz builds use only `Runner::open()`, `execute_json()`,
 // `mutate_json()` and the `probe` facade, while unit tests exercise the rest of
 // the model. Test builds omit this allowance, so they still report items unused
@@ -70,7 +71,6 @@ pub use db::IdentityMap;
 pub use db::SourceDb;
 pub use definition::navigation_targets;
 pub use definition::Definition;
-pub use definition::Formal;
 pub use definition::ReplacementTrace;
 pub use diagnostic::Annotation;
 pub use diagnostic::Diagnostic;
@@ -102,6 +102,8 @@ pub use file_source_site::SourceSite;
 pub use file_visible_names::VisibleBinding;
 pub use file_visible_names::VisibleName;
 pub use file_visible_names::VisibleNames;
+pub use function::Formal;
+pub use function::FunctionId;
 pub use identifier::Identifier;
 pub use identifier::MemberKind;
 pub use identifier::NameSpelling;
@@ -154,6 +156,7 @@ pub use package_rd::RdFile;
 pub use package_rd::RdTopic;
 pub use package_rd::RdTopicLookup;
 pub use package_resolve::ExportStatus;
+pub use package_resolve::PackageProjection;
 pub use package_roxygen::RoxygenTag;
 pub use scope::Scope;
 pub use search::implied_attach_names;

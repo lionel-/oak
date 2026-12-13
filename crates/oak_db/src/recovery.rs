@@ -29,6 +29,7 @@ use crate::File;
 use crate::Name;
 use crate::NamespaceVisibility;
 use crate::Package;
+use crate::PackageProjection;
 
 /// One variant per query that declares a `cycle_result` handler, carrying
 /// that query's salsa key.
@@ -42,7 +43,7 @@ pub(crate) enum Recovery<'db> {
     AttachedPackagesAnywhere(File),
     InheritedLayers(File, CollationView),
     CrossFileLayers(File, CollationView),
-    PackageResolve(Package, Name<'db>, NamespaceVisibility),
+    PackageResolve(Package, Name<'db>, NamespaceVisibility, PackageProjection),
     BaseBinds(Package, Name<'db>),
 }
 
@@ -152,7 +153,7 @@ pub(crate) fn ingredient(recovery: &Recovery<'_>) -> &'static str {
         Recovery::AttachedPackagesAnywhere(_) => "File::attached_packages_anywhere_",
         Recovery::InheritedLayers(..) => "File::inherited_layers_",
         Recovery::CrossFileLayers(..) => "File::cross_file_layers_",
-        Recovery::PackageResolve(..) => "Package::resolve_",
+        Recovery::PackageResolve(..) => "Package::resolve_projected_",
         Recovery::BaseBinds(..) => "base_binds",
     }
 }
@@ -204,11 +205,18 @@ pub(crate) fn render(db: &dyn Db, recovery: Recovery<'_>) -> String {
         Recovery::CrossFileLayers(file, view) => {
             format!("cross_file_layers({}, {view:?})", path_name(file.path(db)))
         },
-        Recovery::PackageResolve(package, name, visibility) => format!(
-            "Package::resolve({}, {}, {visibility:?})",
-            package.name(db),
-            name.text(db).as_str(),
-        ),
+        Recovery::PackageResolve(package, name, visibility, projection) => {
+            let package = package.name(db);
+            let name = name.text(db);
+            match projection {
+                PackageProjection::All => {
+                    format!("Package::resolve({package}, {name}, {visibility:?})")
+                },
+                _ => format!(
+                    "Package::resolve_projected[{projection:?}]({package}, {name}, {visibility:?})"
+                ),
+            }
+        },
         Recovery::BaseBinds(package, name) => {
             format!(
                 "base_binds({}, {})",

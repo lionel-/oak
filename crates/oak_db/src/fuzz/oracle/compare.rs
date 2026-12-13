@@ -65,7 +65,7 @@ pub(crate) struct Counts {
     /// (see `cycles::reexport_cyclic()`) at the latest historical firing,
     /// apart from source and loader cycles, which edits to programs break.
     /// Only removing a re-export edge breaks a re-export cycle in the model.
-    /// Counted only once a `Package::resolve()` fallback that made an earlier
+    /// Counted only once a `Package::resolve_projected()` fallback that made an earlier
     /// checkpoint skip has executed again, so package resolution recovered
     /// rather than a source or loader cycle beside the re-export cycle.
     pub(crate) resumed_after_reexport_break: usize,
@@ -358,9 +358,9 @@ impl Observe for Record {
     }
 }
 
-/// How a `Package::resolve()` key starts in [`recovery::Site::key`]: the
+/// How a `Package::resolve_projected()` key starts in [`recovery::Site::key`]: the
 /// handler's ingredient name, see `recovery::ingredient()`.
-const PACKAGE_RESOLVE_KEY: &str = "Package::resolve_(";
+const PACKAGE_RESOLVE_KEY: &str = "Package::resolve_projected_(";
 
 pub(crate) struct Compare<'scenario, R: Reference> {
     scenario: &'scenario Scenario,
@@ -375,7 +375,7 @@ pub(crate) struct Compare<'scenario, R: Reference> {
     /// `cycles::reexport_cyclic()`) when the latest historical firing was
     /// accounted.
     reexport_cyclic_at_firing: bool,
-    /// `Package::resolve()` keys whose kept fallback made a historical
+    /// `Package::resolve_projected()` keys whose kept fallback made a historical
     /// checkpoint skip. A re-export break counts as resumed only once one of
     /// them cleared, so a resumption that a source or loader cycle's break
     /// produced while an unrelated re-export cycle existed does not count.

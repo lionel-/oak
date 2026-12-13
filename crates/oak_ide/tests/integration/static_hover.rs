@@ -428,6 +428,11 @@ fn test_function_local_definition_in_package_has_no_target() {
 }
 
 #[test]
+fn incomplete_function_without_parameters_has_no_hover() {
+    assert_eq!(static_hover_at_cursor("f<|> <- function"), None);
+}
+
+#[test]
 fn test_definition_without_function_value_is_none() {
     assert_eq!(static_hover_at_cursor("x<|> <- 1"), None);
     assert_eq!(

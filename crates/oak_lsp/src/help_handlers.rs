@@ -351,8 +351,9 @@ pub fn handle_signature_help(
         },
     };
 
-    // The parameters come from the callee's definition or from the host, and
-    // either way list every formal.
+    // Match against the displayed parameters from the definition or host.
+    // A malformed definition supplies only its known prefix, so no later
+    // parameter can shift into the position of an unreadable one.
     let signature =
         Signature::from_names(parameters.iter().map(|parameter| parameter.name.as_str()));
 
@@ -1133,6 +1134,18 @@ mod tests {
         // `g` has no static definition, so there is no fallback signature.
         let help = signature_help_at("g()", 0, 2, |_| Ok(SignatureHelpReply::Decline));
         assert_eq!(help, None);
+    }
+
+    #[test]
+    fn test_signature_help_stops_at_a_malformed_parameter() {
+        let Some(help) = signature_help_at("f <- function(x, 1, y) NULL\nf(1, )", 1, 5, |_| {
+            Ok(SignatureHelpReply::Decline)
+        }) else {
+            panic!("Expected signature help")
+        };
+        assert_eq!(signature_label(&help), "f(x)");
+        assert_eq!(help.active_parameter, Some(2));
+        assert_eq!(help.signatures[0].active_parameter, Some(2));
     }
 
     #[test]

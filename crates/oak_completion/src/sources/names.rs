@@ -116,7 +116,8 @@ fn definition_item(
 
             let mut item = items.function(name, None, data)?;
             item.detail = definition
-                .formals(db)
+                .function(db)
+                .and_then(|function| function.formals(db))
                 .map(|formals| signature(name, &formals));
             item.documentation = documentation.map(markdown);
             Ok(item)

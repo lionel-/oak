@@ -93,7 +93,13 @@ fn first_formals(db: &TestDb, names: &VisibleNames, name: &str) -> Vec<String> {
             let VisibleBinding::Definition { definition, .. } = binding else {
                 panic!("Expected a definition");
             };
-            definition.formals(db).unwrap()[0].name.clone()
+            let Some(function) = definition.function(db) else {
+                panic!("Expected a function literal");
+            };
+            let Some(first) = function.signature(db).formals().first() else {
+                panic!("Expected at least one formal");
+            };
+            first.name().to_string()
         })
         .collect()
 }

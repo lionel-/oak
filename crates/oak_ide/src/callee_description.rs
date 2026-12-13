@@ -138,10 +138,10 @@ fn describe_resolution<'db>(db: &'db dyn Db, resolved: NameResolution<'db>) -> C
 
 fn agreed_formals(db: &dyn Db, definitions: &[Definition]) -> Option<Vec<Formal>> {
     let (first, rest) = definitions.split_first()?;
-    let formals = first.formals(db)?;
+    let formals = first.function(db)?.formals(db)?;
 
     for definition in rest {
-        if definition.formals(db)? != formals {
+        if definition.function(db)?.formals(db)? != formals {
             return None;
         }
     }

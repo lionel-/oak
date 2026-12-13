@@ -22,6 +22,7 @@ use crate::NamespaceVisibility;
 use crate::OakDatabase;
 use crate::Package;
 use crate::PackageFiles;
+use crate::PackageProjection;
 
 /// Every cycle handler, named as the inventory names its query.
 pub(crate) struct Handlers {
@@ -79,6 +80,9 @@ impl Handlers {
         );
         let name = Name::new(&db, "x");
         let view = CollationView::Eager;
+        let package_resolve = |projection| {
+            Recovery::PackageResolve(package, name, NamespaceVisibility::Exported, projection)
+        };
         let recoveries = [
             Recovery::SemanticIndex(file),
             Recovery::Exports(file),
@@ -88,7 +92,9 @@ impl Handlers {
             Recovery::AttachedPackagesAnywhere(file),
             Recovery::InheritedLayers(file, view),
             Recovery::CrossFileLayers(file, view),
-            Recovery::PackageResolve(package, name, NamespaceVisibility::Exported),
+            package_resolve(PackageProjection::All),
+            package_resolve(PackageProjection::Analysis),
+            package_resolve(PackageProjection::Sources),
             Recovery::BaseBinds(package, name),
         ];
 
@@ -133,11 +139,19 @@ impl Handlers {
             }
         }
         for query in &self.inventory {
-            let handler = self.handlers.iter().find(|handler| &handler.query == query);
-            let required = handler.is_none_or(|handler| handler.unreachable.is_none());
-            let fired = handler.is_some_and(|handler| firings.count(&handler.firing) > 0);
-            if required && !fired {
+            // Each projection of package resolution must fire independently.
+            let mut handlers = self
+                .handlers
+                .iter()
+                .filter(|handler| &handler.query == query)
+                .peekable();
+            if handlers.peek().is_none() {
                 gaps.unfired.push(query.clone());
+            }
+            for handler in handlers {
+                if handler.unreachable.is_none() && firings.count(&handler.firing) == 0 {
+                    gaps.unfired.push(handler.firing.clone());
+                }
             }
         }
         gaps
@@ -203,9 +217,8 @@ fn unreachable(recovery: &Recovery<'_>) -> Option<&'static str> {
 mod tests {
     use super::*;
 
-    /// `Handlers::load()` lists one `Recovery` of each variant, which the
-    /// compiler cannot check. An inventory query without a listed variant, or
-    /// a listed variant naming no inventory query, fails here.
+    /// Each inventory query has a recovery variant. Several projections
+    /// can share a query but must have distinct firing names.
     #[test]
     fn test_every_cycle_result_query_has_one_recovery_variant() {
         let handlers = Handlers::load();
@@ -215,7 +228,6 @@ mod tests {
             .map(|handler| handler.query.clone())
             .collect();
 
-        assert_eq!(queries.len(), handlers.handlers.len());
         assert_eq!(queries, handlers.inventory);
     }
 

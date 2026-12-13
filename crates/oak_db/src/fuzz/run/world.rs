@@ -45,6 +45,7 @@ use crate::OakDatabase;
 use crate::Package;
 use crate::PackageFiles;
 use crate::PackagePlacement;
+use crate::PackageProjection;
 use crate::Root;
 use crate::RootKind;
 use crate::SourceDb;
@@ -408,9 +409,14 @@ impl World {
                 let _ = self.file(*id).cross_file_layers(db, *view);
             },
             Query::PackageResolve(id, name, visibility) => {
-                let definitions =
-                    self.package(*id)
-                        .resolve(db, Name::new(db, name.as_str()), *visibility);
+                let package = self.package(*id);
+                let name = Name::new(db, name.as_str());
+                let definitions = package.resolve(db, name, *visibility);
+                // Exercise recovery for each projection. The scenario's
+                // definition comparison is for the unfiltered lookup.
+                for projection in [PackageProjection::Analysis, PackageProjection::Sources] {
+                    let _ = package.resolve_projected(db, name, *visibility, projection);
+                }
                 let answer = Answer::Definitions(&definitions);
                 return observer.answered(db, &self.spec, query, answer);
             },

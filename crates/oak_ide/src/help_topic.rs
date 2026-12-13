@@ -444,11 +444,16 @@ fn is_call_function(expression: &AnyRExpression) -> bool {
 /// Asks the semantic index rather than matching assignment syntax, so the
 /// rules for what binds a name stay in one place. [`File::resolve_at()`] on a
 /// binding's own name returns that binding, whose name range then equals the
-/// expression's. Parameters and non-function values have no formals.
+/// expression's. Parameters and non-function values have no function literal.
+/// A bare `f <- function` has no parameter list to describe.
 fn is_function_definition_name(db: &dyn Db, file: File, expression: &AnyRExpression) -> bool {
     let range = expression.syntax().text_trimmed_range();
     file.resolve_at(db, range.start()).iter().any(|definition| {
-        definition.name_range(db) == Some(range) && definition.formals(db).is_some()
+        definition.name_range(db) == Some(range) &&
+            definition
+                .function(db)
+                .and_then(|function| function.formals(db))
+                .is_some()
     })
 }
 

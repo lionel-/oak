@@ -20,6 +20,7 @@ mod file_sections;
 mod file_source_site;
 mod file_suppliers_at;
 mod file_visible_names;
+mod function;
 mod fuzz;
 mod identifier;
 mod identity;

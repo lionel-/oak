@@ -10,6 +10,7 @@ use aether_syntax::RArgument;
 use aether_syntax::RCall;
 use aether_syntax::RFunctionDefinition;
 use aether_syntax::RParameter;
+use aether_syntax::RParameters;
 use biome_rowan::AstNode;
 use biome_rowan::AstSeparatedList;
 use oak_core::string::decode_string;
@@ -21,10 +22,10 @@ use crate::value_eval::within_budget;
 
 /// A function's formals in signature order, `...` included.
 ///
-/// A complete signature lists every formal, as a function literal does. An
-/// incomplete one lists a prefix of them, through the last formal a consumer
-/// reads, so the arguments it can't place may still match an unlisted
-/// formal. [`match_arguments()`] decides partial names, unused arguments and
+/// A complete signature lists every formal. An incomplete one lists a prefix:
+/// either the formals a consumer reads or those known before a syntax error
+/// in a function literal. An unplaced argument may match an unlisted formal,
+/// so [`match_arguments()`] decides partial names, unused arguments and
 /// missing formals only for complete signatures.
 ///
 /// Holds no syntax: a signature compares equal across edits that keep the
@@ -42,7 +43,7 @@ pub struct Formal {
     /// Without backticks. `...` for dots.
     name: Cow<'static, str>,
     /// `None` when the formal has no default, so a call that omits it leaves
-    /// it missing. Not recorded in incomplete signatures.
+    /// it missing. A name-only prefix records no defaults.
     default: Option<FormalDefault>,
 }
 
@@ -114,21 +115,18 @@ impl Signature {
         }
     }
 
-    /// The complete signature of a function literal. A default is
-    /// interpreted only when it is a literal or an environment operation
-    /// ([`env_operation()`]). A parameter whose name doesn't
-    /// parse is left out, as is the default of `function(x = )`, which R
-    /// rejects but which appears while the user types.
+    /// The signature of a function literal. Stop at a malformed parameter:
+    /// skipping it would shift every later positional match. Keep the name
+    /// of `function(x = )`, but don't claim to know the complete list.
     pub fn from_function(function: &RFunctionDefinition) -> Self {
         let Ok(parameters) = function.parameters() else {
-            return Self::complete(Vec::new());
+            return Self::prefix(&[]);
         };
-        let formals = parameters
-            .items()
-            .iter()
-            .filter_map(|parameter| Formal::from_parameter(&parameter.ok()?))
-            .collect();
-        Self::complete(formals)
+        let (formals, complete) = map_formals(&parameters, |formal, _| formal);
+        Self {
+            formals: Cow::Owned(formals),
+            complete,
+        }
     }
 
     pub fn formals(&self) -> &[Formal] {
@@ -152,6 +150,31 @@ impl Signature {
     fn names(&self) -> Vec<&str> {
         self.formals.iter().map(Formal::name).collect()
     }
+}
+
+/// Map the known prefix of a parameter list for matching or display. The
+/// second result says whether the list is complete. A missing default or
+/// separator ends the prefix after the last readable name.
+pub fn map_formals<T>(
+    parameters: &RParameters,
+    mut map: impl FnMut(Formal, &RParameter) -> T,
+) -> (Vec<T>, bool) {
+    let mut formals = Vec::new();
+    for element in parameters.items().elements() {
+        let Ok(parameter) = element.node() else {
+            return (formals, false);
+        };
+        let Some(formal) = Formal::from_parameter(parameter) else {
+            return (formals, false);
+        };
+        let missing_default = parameter.default().is_some() && formal.default().is_none();
+        formals.push(map(formal, parameter));
+        if missing_default || element.trailing_separator().is_err() {
+            return (formals, false);
+        }
+    }
+    let complete = parameters.l_paren_token().is_ok() && parameters.r_paren_token().is_ok();
+    (formals, complete)
 }
 
 /// An incomplete [`Signature`] in a `'static`, from formal names. Each formal
@@ -178,8 +201,7 @@ impl Formal {
         }
     }
 
-    /// A formal listed by name in an incomplete signature, which records no
-    /// defaults.
+    /// A formal listed by name alone, without a recorded default.
     pub const fn name_only(name: &'static str) -> Self {
         Self {
             name: Cow::Borrowed(name),
@@ -1297,6 +1319,34 @@ mod tests {
                 )])))
             ),
         ]);
+    }
+
+    #[test]
+    fn malformed_parameters_give_only_a_known_prefix() {
+        let signatures = [
+            ("function", vec![]),
+            ("function(first", vec!["first"]),
+            ("function(first, 1, later) NULL", vec!["first"]),
+            ("function(first = ) NULL", vec!["first"]),
+            ("function(first second) NULL", vec!["first"]),
+        ];
+        for (source, names) in signatures {
+            let signature = Signature::from_function(&function(source));
+            assert_eq!(signature, Signature::from_names(names).into_prefix());
+        }
+    }
+
+    #[test]
+    fn missing_parameter_does_not_make_later_arguments_unused() {
+        let signature = Signature::from_function(&function("function(first, 1) NULL"));
+        let matched = match_arguments(&signature, &call("f(fi = 1, extra = 2)"));
+        assert_eq!(matched.matches(), &[
+            ArgumentMatch::Unknown,
+            ArgumentMatch::Unknown
+        ]);
+        assert!(!matched.is_rejected());
+        assert_eq!(matched.missing().count(), 0);
+        assert!(match_arguments(&signature, &call("f(first = 1, first = 2)")).is_rejected());
     }
 
     #[test]

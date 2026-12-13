@@ -463,7 +463,11 @@ fn test_scenario_mutual_reexport_has_no_terminal_definition() {
     );
     assert_eq!(fired, [
         "Package::resolve(lib0, exp_a, Exported)",
-        "Package::resolve(lib1, exp_a, Exported)"
+        "Package::resolve(lib1, exp_a, Exported)",
+        "Package::resolve_projected[Analysis](lib0, exp_a, Exported)",
+        "Package::resolve_projected[Analysis](lib1, exp_a, Exported)",
+        "Package::resolve_projected[Sources](lib0, exp_a, Exported)",
+        "Package::resolve_projected[Sources](lib1, exp_a, Exported)"
     ]);
 }
 

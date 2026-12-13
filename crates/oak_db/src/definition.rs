@@ -1,10 +1,7 @@
 use aether_syntax::AnyRExpression;
 use aether_syntax::RBinaryExpression;
-use aether_syntax::RParameter;
 use aether_syntax::RSyntaxNode;
 use biome_rowan::AstNode;
-use biome_rowan::AstSeparatedList;
-use biome_rowan::Direction;
 use biome_rowan::TextRange;
 use oak_core::syntax_ext::assignment_target_root;
 use oak_core::syntax_ext::RBinaryExpressionExt;
@@ -12,7 +9,6 @@ use oak_semantic::semantic_index::DefinitionId;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::ScopedUseId;
-use oak_semantic::signature::Formal as SignatureFormal;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
@@ -65,29 +61,6 @@ impl<'db> Definition<'db> {
         let parse = self.file(db).parse(db);
         let root = parse.tree().syntax().clone();
         Some(name_node(self.kind(db), &root)?.text_trimmed_range())
-    }
-
-    /// Returns the formal parameters as written in the bound function's source.
-    /// The value must be a function definition, either `function(...)` or
-    /// `\(...)`. Other values, including `.Primitive()` calls, and bindings
-    /// for parameters, loop variables or `source()` imports return `None`.
-    ///
-    /// Callers read one callee at a time, so this uses the memoized
-    /// [`File::parse()`] tree without a separate tracked query.
-    pub fn formals(self, db: &'db dyn crate::Db) -> Option<Vec<Formal>> {
-        let root = self.file(db).parse(db).syntax();
-        let AnyRExpression::RFunctionDefinition(function) = value_node(self.kind(db), &root)?
-        else {
-            return None;
-        };
-        let parameters = function.parameters().ok()?;
-
-        let formals = parameters
-            .items()
-            .iter()
-            .filter_map(|parameter| formal(&parameter.ok()?))
-            .collect();
-        Some(formals)
     }
 }
 
@@ -289,52 +262,6 @@ fn local_root_definitions<'db>(db: &'db dyn Db, file: File, root: ScopedUseId) -
     }
     local.leaves_file |= may_be_unbound;
     local
-}
-
-/// A function parameter as written in its definition, for display. Its name
-/// and the parameters it skips are those of the formal the matcher reads
-/// ([`oak_semantic::signature::Formal::from_parameter()`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Formal {
-    /// The parameter name without backticks, `...` for dots.
-    pub name: String,
-    /// Source text of the default expression on one line, `None` without a
-    /// default. Comments are dropped and each run of whitespace or newlines
-    /// between tokens becomes one space, so a signature label can show the
-    /// default inline, and a `#` comment in a multiline default can't turn
-    /// the rest of the label into a comment.
-    pub default: Option<String>,
-}
-
-fn formal(parameter: &RParameter) -> Option<Formal> {
-    let name = SignatureFormal::from_parameter(parameter)?
-        .name()
-        .to_string();
-
-    // While the user is typing `function(x = )`, keep the parameter even
-    // though its default is missing and R would reject the definition.
-    let default = parameter
-        .default()
-        .and_then(|default| default.value().ok())
-        .map(|value| one_line_text(value.syntax()));
-
-    Some(Formal { name, default })
-}
-
-/// The tokens of `node` separated by one space wherever the source has trivia
-/// between them. Trivia holds whitespace, newlines and comments, so this
-/// drops comments.
-fn one_line_text(node: &RSyntaxNode) -> String {
-    let mut text = String::new();
-    let mut separated = false;
-    for token in node.descendants_tokens(Direction::Next) {
-        if !text.is_empty() && (separated || !token.leading_trivia().is_empty()) {
-            text.push(' ');
-        }
-        text.push_str(token.text_trimmed());
-        separated = !token.trailing_trivia().is_empty();
-    }
-    text
 }
 
 /// The syntax node of the bound name for `kind`.

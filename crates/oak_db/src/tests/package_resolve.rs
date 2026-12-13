@@ -1,18 +1,29 @@
 use oak_package_metadata::namespace::Import;
 use oak_package_metadata::namespace::Namespace;
+use oak_semantic::signature::Signature;
+use oak_semantic::stubs::packages;
+use salsa::plumbing::AsId;
 use salsa::Setter;
 use stdext::SortedVec;
 
+use crate::stub_declarations;
+use crate::stub_file;
 use crate::test_path::file_path;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
+use crate::Db;
 use crate::DbInputs;
+use crate::Definition;
 use crate::File;
 use crate::FileRevision;
+use crate::FunctionId;
 use crate::Name;
 use crate::NamespaceVisibility;
 use crate::Package;
 use crate::PackageFiles;
+use crate::PackageProjection;
+use crate::PackageProjection::Analysis;
+use crate::PackageProjection::Sources;
 
 /// Build a workspace package in its own root and return its files in input order.
 fn setup_package(
@@ -79,6 +90,416 @@ fn new_package(
 
 fn name<'db>(db: &'db TestDb, text: &str) -> Name<'db> {
     Name::new(db, text)
+}
+
+fn one_function<'db>(db: &'db TestDb, definitions: &[Definition<'db>]) -> FunctionId<'db> {
+    let [definition] = definitions else {
+        panic!("Expected one definition")
+    };
+    match definition.function(db) {
+        Some(function) => function,
+        None => panic!("Expected a function literal"),
+    }
+}
+
+#[test]
+fn missing_stub_or_declaration() {
+    let mut db = TestDb::new();
+    for (package, binding) in [("nostub", "stop"), ("base", "stopifnot")] {
+        let source = format!("{binding} <- function(x) x");
+        let (package, files) = setup_package(&mut db, package, &[binding], &[(
+            "workspace/pkg/R/a.R",
+            &source,
+        )]);
+        assert_eq!(
+            projected_files(&db, package, binding, NamespaceVisibility::Exported),
+            [files.clone(), files]
+        );
+    }
+}
+
+#[test]
+fn every_declaration_has_a_literal_with_the_same_signature() {
+    let mut db = TestDb::new();
+    for package in packages() {
+        let (supplier, _) = new_package(&mut db, package, &[], &[], &[]);
+        let Some(file) = stub_file(&db, package) else {
+            panic!("Missing stub for {package}");
+        };
+        for (binding, declaration) in stub_declarations(&db, file).declarations() {
+            let definitions = supplier.resolve_projected(
+                &db,
+                name(&db, binding),
+                NamespaceVisibility::Internal,
+                Analysis,
+            );
+            let function = one_function(&db, &definitions);
+            assert_eq!(function.file(&db), file);
+            assert_eq!(function.signature(&db), declaration.signature());
+        }
+    }
+}
+
+#[test]
+fn declaration_keeps_its_identity_when_sources_arrive() {
+    let mut db = TestDb::new();
+    let Some(stub) = stub_file(&db, "base") else {
+        panic!("Missing base stub");
+    };
+    let id = one_function(&db, &stub.resolve_export(&db, name(&db, "stop"))).as_id();
+    let (base, _) = setup_package(&mut db, "base", &[], &[]);
+    let stop = name(&db, "stop");
+    let visibility = NamespaceVisibility::Exported;
+    let analysis = base.resolve_projected(&db, stop, visibility, Analysis);
+    assert_eq!(one_function(&db, &analysis).as_id(), id);
+    assert_eq!(base.resolve_projected(&db, stop, visibility, Sources), []);
+
+    let source = File::new(
+        &db,
+        file_path("workspace/base/R/stop.R"),
+        FileRevision::zero(),
+        Some("stop <- function(message) NULL".to_string()),
+        Some(base),
+    );
+    base.set_source_files(&mut db, vec![source]);
+    let stop = name(&db, "stop");
+    let analysis = base.resolve_projected(&db, stop, visibility, Analysis);
+    assert_eq!(one_function(&db, &analysis).as_id(), id);
+    assert_eq!(db.executions_for("semantic_index", source), 0);
+    let navigation = base.resolve_projected(&db, stop, visibility, Sources);
+    assert_eq!(navigation, source.resolve_export(&db, stop));
+    assert_eq!(
+        one_function(&db, &navigation).signature(&db),
+        &Signature::from_names(["message"])
+    );
+}
+
+#[test]
+fn undeclared_functions_keep_all_source_candidates() {
+    let mut db = TestDb::new();
+    let (package, files) = setup_package(&mut db, "shiny", &["f", "missing"], &[
+        ("workspace/shiny/R/a.R", "f <- function(a) a"),
+        ("workspace/shiny/R/b.R", "f <- function(b) b"),
+    ]);
+    let visibility = NamespaceVisibility::Exported;
+    assert_eq!(projected_files(&db, package, "f", visibility), [
+        files.clone(),
+        files
+    ]);
+    assert_eq!(projected_files(&db, package, "missing", visibility), [
+        vec![],
+        vec![]
+    ]);
+}
+
+#[test]
+fn primitive_stubs_are_only_for_analysis_and_follow_shipped_stubs() {
+    let mut db = TestDb::new();
+    let (base, files) = setup_package(&mut db, "base", &[], &[(
+        "workspace/base/R/sum.R",
+        "source('primitives.R')\nsum <- function(x) x",
+    )]);
+    base.set_source_files(&mut db, vec![]);
+    let text = "sum <- function(..., na.rm = FALSE) NULL\nc <- function(...) NULL";
+    let primitives = File::new(
+        &db,
+        file_path("workspace/base/primitives.R"),
+        FileRevision::zero(),
+        Some(text.to_string()),
+        Some(base),
+    );
+    base.set_generated_files(&mut db, vec![primitives]);
+    let sum = name(&db, "sum");
+    let visibility = NamespaceVisibility::Exported;
+    let analysis = base.resolve_projected(&db, sum, visibility, Analysis);
+    let function = one_function(&db, &analysis);
+    assert_eq!(function.file(&db), primitives);
+    assert_eq!(function.signature(&db).dots(), Some(0));
+    let id = function.as_id();
+    assert_eq!(base.resolve_projected(&db, sum, visibility, Sources), []);
+
+    base.set_source_files(&mut db, files.clone());
+    let sum = name(&db, "sum");
+    let analysis = base.resolve_projected(&db, sum, visibility, Analysis);
+    assert_eq!(one_function(&db, &analysis).as_id(), id);
+    assert_eq!(
+        base.resolve_projected(&db, sum, visibility, Sources),
+        files[0].resolve_export(&db, sum)
+    );
+    let combine = name(&db, "c");
+    let Some(stub) = stub_file(&db, "base") else {
+        panic!("Missing base stub")
+    };
+    assert_eq!(
+        files[0].resolve_export(&db, combine),
+        primitives.resolve_export(&db, combine)
+    );
+    assert_eq!(projected_files(&db, base, "c", visibility), [
+        vec![stub],
+        vec![]
+    ]);
+}
+
+fn projected_files(
+    db: &TestDb,
+    package: Package,
+    binding: &str,
+    visibility: NamespaceVisibility,
+) -> [Vec<File>; 2] {
+    let binding = name(db, binding);
+    [Analysis, Sources].map(|projection| {
+        package
+            .resolve_projected(db, binding, visibility, projection)
+            .iter()
+            .map(|definition| definition.file(db))
+            .collect()
+    })
+}
+
+#[salsa::tracked(returns(copy))]
+fn candidate_count(db: &dyn Db, package: Package, projection: PackageProjection) -> usize {
+    package
+        .resolve_projected(
+            db,
+            Name::new(db, "f"),
+            NamespaceVisibility::Exported,
+            projection,
+        )
+        .len()
+}
+
+#[test]
+fn unrelated_package_files_do_not_invalidate_projection_readers() {
+    let mut db = TestDb::new();
+    let (package, _) = setup_package(&mut db, "pkg", &["f"], &[(
+        "workspace/pkg/R/a.R",
+        "f <- function(x) x",
+    )]);
+    for projection in [Analysis, Sources] {
+        assert_eq!(candidate_count(&db, package, projection), 1);
+    }
+    let other = File::new(
+        &db,
+        file_path("workspace/pkg/R/b.R"),
+        FileRevision::zero(),
+        Some("x <- 1".to_string()),
+        Some(package),
+    );
+    package.add_source_file(&mut db, other);
+    for projection in [Analysis, Sources] {
+        assert_eq!(candidate_count(&db, package, projection), 1);
+    }
+    assert_eq!(db.executions_of("Package::resolve_projected"), 4);
+    assert_eq!(db.executions_of("candidate_count"), 2);
+}
+
+#[test]
+fn mixed_candidates_are_all_preserved() {
+    let mut db = TestDb::new();
+    let (pkg, files) = setup_package(&mut db, "pkg", &["f"], &[
+        ("workspace/pkg/R/a.R", "f <- function(x) x"),
+        ("workspace/pkg/R/b.R", "f <- g"),
+    ]);
+    assert_eq!(
+        projected_files(&db, pkg, "f", NamespaceVisibility::Exported),
+        [files.clone(), files]
+    );
+}
+
+#[test]
+fn a_generated_nonliteral_shadows_source_for_analysis() {
+    let mut db = TestDb::new();
+    let (base, files) = setup_package(&mut db, "base", &[], &[(
+        "workspace/base/R/a.R",
+        "`[` <- function(x) x",
+    )]);
+    let generated = File::new(
+        &db,
+        file_path("workspace/base/primitives.R"),
+        FileRevision::zero(),
+        Some("`[` <- .Primitive('[')".to_string()),
+        Some(base),
+    );
+    base.set_generated_files(&mut db, vec![generated]);
+    assert_eq!(
+        projected_files(&db, base, "[", NamespaceVisibility::Exported),
+        [vec![generated], files]
+    );
+    let analysis =
+        base.resolve_projected(&db, name(&db, "["), NamespaceVisibility::Exported, Analysis);
+    assert_eq!(
+        analysis
+            .into_iter()
+            .map(|definition| definition.function(&db))
+            .collect::<Vec<_>>(),
+        [None]
+    );
+}
+
+#[test]
+fn declared_name_with_no_literal_stays_in_the_stub() {
+    check_declared_binding("f <- g", &[false]);
+}
+
+#[test]
+fn declared_name_with_two_literals_stays_in_the_stub() {
+    check_declared_binding("if (flag) f <- function(y) y", &[true, true]);
+}
+
+fn check_declared_binding(extra: &str, literals: &[bool]) {
+    let mut db = TestDb::new();
+    let (base, files) = setup_package(&mut db, "base", &[], &[(
+        "workspace/base/R/a.R",
+        "f <- function(x) x",
+    )]);
+    let Some(stub) = stub_file(&db, "base") else {
+        panic!("Missing base stub")
+    };
+    stub.set_source_text_override(&mut db).to(Some(format!(
+        "f <- function(x) {{ declare(oak(Returns(Never))) }}\n{extra}"
+    )));
+    assert!(stub_declarations(&db, stub).declaration("f").is_some());
+    base.set_source_files(&mut db, vec![]);
+    for sources in [vec![], files] {
+        base.set_source_files(&mut db, sources.clone());
+        let visibility = NamespaceVisibility::Exported;
+        let analysis = base.resolve_projected(&db, name(&db, "f"), visibility, Analysis);
+        assert_eq!(analysis, stub.resolve_export(&db, name(&db, "f")));
+        assert_eq!(
+            analysis
+                .iter()
+                .map(|definition| definition.function(&db).is_some())
+                .collect::<Vec<_>>(),
+            literals
+        );
+        assert_eq!(projected_files(&db, base, "f", visibility), [
+            vec![stub; literals.len()],
+            sources
+        ]);
+    }
+}
+
+#[test]
+fn projections_honor_visibility() {
+    let mut db = TestDb::new();
+    let (pkg, files) = setup_package(&mut db, "shiny", &[], &[(
+        "workspace/shiny/R/a.R",
+        "f <- function(x) x",
+    )]);
+    assert_eq!(
+        projected_files(&db, pkg, "f", NamespaceVisibility::Internal),
+        [files.clone(), files]
+    );
+    assert_eq!(
+        projected_files(&db, pkg, "f", NamespaceVisibility::Exported),
+        [vec![], vec![]]
+    );
+    assert_eq!(
+        projected_files(&db, pkg, "renderText", NamespaceVisibility::Exported),
+        [vec![], vec![]]
+    );
+}
+
+#[test]
+fn projections_follow_reexports_to_the_supplier() {
+    let mut db = TestDb::new();
+    let root = workspace_root(&db, "workspace");
+    let (shiny, files) = new_package(&mut db, "shiny", &["renderText"], &[], &[(
+        "workspace/shiny/R/a.R",
+        "renderText <- function(x) x",
+    )]);
+    let (pkg, _) = new_package(
+        &mut db,
+        "pkg",
+        &["renderText"],
+        &[("renderText", "shiny")],
+        &[],
+    );
+    root.set_packages(&mut db).to(vec![shiny, pkg]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+    let Some(stub) = stub_file(&db, "shiny") else {
+        panic!("Missing shiny stub")
+    };
+    assert_eq!(
+        projected_files(&db, pkg, "renderText", NamespaceVisibility::Exported),
+        [vec![stub], files]
+    );
+    assert_eq!(
+        projected_files(&db, pkg, "renderText", NamespaceVisibility::Internal),
+        [vec![], vec![]]
+    );
+}
+
+#[test]
+fn forwarded_bindings_appear_only_once() {
+    let mut db = TestDb::new();
+    let (pkg, files) = setup_package(&mut db, "pkg", &["f"], &[
+        ("workspace/pkg/R/a.R", "f <- function(x) x"),
+        ("workspace/pkg/R/b.R", "source('R/a.R')"),
+    ]);
+    let binding = name(&db, "f");
+    let [definition] = files[0].resolve_export(&db, binding)[..] else {
+        panic!("Expected one definition of `f`");
+    };
+    assert_eq!(pkg.resolve(&db, binding, NamespaceVisibility::Exported), [
+        definition, definition
+    ]);
+    assert_eq!(
+        projected_files(&db, pkg, "f", NamespaceVisibility::Exported),
+        [vec![files[0]], vec![files[0]]]
+    );
+}
+
+#[test]
+fn navigation_excludes_generated_definitions_forwarded_from_another_package() {
+    let mut db = TestDb::new();
+    let root = workspace_root(&db, "workspace");
+    let (base, _) = new_package(&mut db, "base", &[], &[], &[]);
+    let generated = File::new(
+        &db,
+        file_path("workspace/base/primitives.R"),
+        FileRevision::zero(),
+        Some("sum <- function(...) NULL".to_string()),
+        Some(base),
+    );
+    base.set_generated_files(&mut db, vec![generated]);
+    let (pkg, _) = new_package(&mut db, "pkg", &["sum"], &[], &[(
+        "workspace/pkg/R/a.R",
+        "source('base/primitives.R')",
+    )]);
+    root.set_packages(&mut db).to(vec![base, pkg]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+    let sum = name(&db, "sum");
+    let visibility = NamespaceVisibility::Exported;
+    assert_eq!(
+        pkg.resolve(&db, sum, visibility),
+        generated.resolve_export(&db, sum)
+    );
+    assert_eq!(projected_files(&db, pkg, "sum", visibility), [
+        vec![generated],
+        vec![]
+    ]);
+}
+
+#[test]
+fn sourced_scripts_are_not_generated_files() {
+    let mut db = TestDb::new();
+    let (pkg, _) = setup_package(&mut db, "pkg", &["f"], &[(
+        "workspace/pkg/R/a.R",
+        "source('inst/helper.R')",
+    )]);
+    let script = File::new(
+        &db,
+        file_path("workspace/pkg/inst/helper.R"),
+        FileRevision::zero(),
+        Some("f <- function(x) x".to_string()),
+        Some(pkg),
+    );
+    pkg.set_scripts(&mut db).to(vec![script]);
+    assert_eq!(
+        projected_files(&db, pkg, "f", NamespaceVisibility::Exported),
+        [vec![script], vec![script]]
+    );
 }
 
 #[test]
@@ -317,6 +738,10 @@ fn test_mutual_reexport_does_not_cycle() {
     root.set_packages(&mut db).to(vec![a, b]);
     db.workspace_roots().set_roots(&mut db).to(vec![root]);
 
+    assert_eq!(
+        projected_files(&db, a, "foo", NamespaceVisibility::Exported),
+        [vec![], vec![]]
+    );
     assert!(a
         .resolve(&db, name(&db, "foo"), NamespaceVisibility::Exported)
         .is_empty());

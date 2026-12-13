@@ -1,11 +1,28 @@
+use rustc_hash::FxHashSet;
+
 use crate::recovery::record;
 use crate::recovery::Recovery;
+use crate::stub_declarations;
+use crate::stub_file;
 use crate::Db;
 use crate::Definition;
+use crate::File;
 use crate::Name;
 use crate::NamespaceVisibility;
 use crate::Package;
 use crate::SourceDb;
+
+/// Which definitions of a package binding to return, including when a
+/// re-export leads to another package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PackageProjection {
+    /// All definitions in the package's files, as in [`Package::resolve()`].
+    All,
+    /// Prefer a shipped declaration, then generated bindings, then sources.
+    Analysis,
+    /// Source definitions for navigation, never generated or shipped stubs.
+    Sources,
+}
 
 #[salsa::tracked]
 impl<'db> Package {
@@ -44,12 +61,26 @@ impl<'db> Package {
     /// Returns an empty `Vec` when neither the package nor an eligible
     /// re-export provides a definition. Also returns an empty `Vec` when
     /// `Exported` is requested and [`Package::export_status()`] excludes the name.
-    #[salsa::tracked(returns(clone), cycle_result = resolve_cycle_result)]
     pub fn resolve(
         self,
         db: &'db dyn Db,
         name: Name<'db>,
         visibility: NamespaceVisibility,
+    ) -> Vec<Definition<'db>> {
+        self.resolve_projected(db, name, visibility, PackageProjection::All)
+    }
+
+    /// Apply the visibility and re-export rules of [`Self::resolve()`] to
+    /// one projection. A tier wins by binding the name. Keep every candidate,
+    /// even when [`Definition::function()`] can't identify its value.
+    /// Analysis and navigation return each definition once, in lookup order.
+    #[salsa::tracked(returns(clone), cycle_result = resolve_cycle_result)]
+    pub fn resolve_projected(
+        self,
+        db: &'db dyn Db,
+        name: Name<'db>,
+        visibility: NamespaceVisibility,
+        projection: PackageProjection,
     ) -> Vec<Definition<'db>> {
         let name_str = name.text(db).as_str();
 
@@ -61,23 +92,75 @@ impl<'db> Package {
             },
         };
 
-        let mut results = Vec::new();
-        for &file in self.files(db) {
-            results.extend(file.resolve_export(db, name));
-        }
-
-        // Re-exports. A name brought in by `importFrom()` and surfaced again by
-        // `export()` has no binding in this package's own files, so the loop
-        // above finds no definition. The source package must export the name
-        // for lookup to continue.
-        if results.is_empty() && follows_imports {
-            if let Some(source) = self.import_source(db, name_str) {
-                results = source.resolve(db, name, NamespaceVisibility::Exported);
+        if projection == PackageProjection::Analysis {
+            if let Some(definitions) = stub_function(db, self.name(db), name) {
+                return definitions;
+            }
+            let generated = definitions_in_files(db, self.generated_files(db), name);
+            if !generated.is_empty() {
+                return generated;
             }
         }
 
+        let mut results = match projection {
+            PackageProjection::All => self
+                .files(db)
+                .iter()
+                .flat_map(|file| file.resolve_export(db, name))
+                .collect(),
+            PackageProjection::Analysis | PackageProjection::Sources => {
+                definitions_in_files(db, self.source_files(db), name)
+            },
+        };
+        if projection == PackageProjection::Sources {
+            // `source()` can forward a generated binding from another package
+            // or an ordinary script outside this package's `source_files()`.
+            results.retain(|definition| {
+                let file = definition.file(db);
+                !file
+                    .package(db)
+                    .is_some_and(|owner| owner.generated_files(db).contains(&file))
+            });
+        }
+        if results.is_empty() && follows_imports {
+            if let Some(source) = self.import_source(db, name_str) {
+                return source.resolve_projected(
+                    db,
+                    name,
+                    NamespaceVisibility::Exported,
+                    projection,
+                );
+            }
+        }
         results
     }
+}
+
+/// Definitions of a function declared in Oak's stub, even without an
+/// installed package. Only `None` means the stub doesn't declare the name.
+/// A declaration with no usable definition must still stop analysis from
+/// switching to the sources when they arrive.
+fn stub_function<'db>(
+    db: &'db dyn Db,
+    package: &str,
+    name: Name<'db>,
+) -> Option<Vec<Definition<'db>>> {
+    let file = stub_file(db, package)?;
+    stub_declarations(db, file).declaration(name.text(db))?;
+    Some(file.resolve_export(db, name))
+}
+
+fn definitions_in_files<'db>(
+    db: &'db dyn Db,
+    files: &[File],
+    name: Name<'db>,
+) -> Vec<Definition<'db>> {
+    let mut seen = FxHashSet::default();
+    files
+        .iter()
+        .flat_map(|file| file.resolve_export(db, name))
+        .filter(|definition| seen.insert(*definition))
+        .collect()
 }
 
 /// Return no candidates when re-export resolution revisits the same query key.
@@ -88,8 +171,12 @@ fn resolve_cycle_result<'db>(
     package: Package,
     name: Name<'db>,
     visibility: NamespaceVisibility,
+    projection: PackageProjection,
 ) -> Vec<Definition<'db>> {
-    record(db, Recovery::PackageResolve(package, name, visibility));
+    record(
+        db,
+        Recovery::PackageResolve(package, name, visibility, projection),
+    );
     log::warn!(
         "Cyclic NAMESPACE re-export of `{}` detected at `{}`. Resolving to no candidates.",
         name.text(db).as_str(),
