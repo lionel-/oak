@@ -33,6 +33,7 @@ use oak_db::fuzz::probe::Side;
 use oak_db::fuzz::probe::Verdict;
 use oak_db::fuzz::probe::WorldView;
 use oak_db::fuzz::Runner;
+use oak_db::stub_file;
 use oak_db::Db;
 use oak_db::File;
 use oak_db::Name;
@@ -93,6 +94,7 @@ fn test_types_agree_with_a_fresh_database() {
     }
     eprintln!("mutated descendants: {descendants:?}");
     assert!(descendants.aliases > 0);
+    assert!(descendants.package_values > 0);
     assert!(descendants.with_scalar > 0);
     assert!(descendants.with_function > 0);
 
@@ -638,11 +640,12 @@ fn end_of_file_places(
     answers
 }
 
-/// The outcomes of aliasing or conditionally rebinding a function. A
+/// Package reads, aliases and conditional rebindings of functions. A
 /// literal reaching its own binding doesn't exercise any of these cases.
 #[derive(Debug, Default)]
 struct FunctionCases {
     aliases: usize,
+    package_values: usize,
     with_scalar: usize,
     with_function: usize,
 }
@@ -650,7 +653,11 @@ struct FunctionCases {
 impl FunctionCases {
     fn record<'db>(&mut self, db: &'db dyn Db, file: File, name: Name<'db>, place: Place<'db>) {
         let union = match place.chain_type() {
-            Some(Type::Function(_)) => {
+            Some(Type::Function(function)) => {
+                if Some(function.file(db)) == stub_file(db, "base") {
+                    self.package_values += 1;
+                    return;
+                }
                 if let [definition] = file.resolve_export(db, name)[..] {
                     self.aliases += usize::from(definition.function(db).is_none());
                 }
@@ -674,6 +681,7 @@ impl FunctionCases {
 
     fn add(&mut self, other: &Self) {
         self.aliases += other.aliases;
+        self.package_values += other.package_values;
         self.with_scalar += other.with_scalar;
         self.with_function += other.with_function;
     }

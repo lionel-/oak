@@ -735,7 +735,10 @@ fn test_alias_and_rebindings_follow_the_function() {
         otherwise: vec![],
     };
     for (choice, inserted) in [
-        (0, vec![Stmt::bind("val_1", ident("val_0"))]),
+        (0, vec![
+            Stmt::bind("val_1", ident("val_0")),
+            Stmt::bind("val_2", ident("stop")),
+        ]),
         (2, vec![
             function_def("val_1", vec![]),
             rebind("val_2", ident("val_1")),

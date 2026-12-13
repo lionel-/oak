@@ -369,7 +369,8 @@ fn identity_and_signature_stop_invalidation() {
         let function = require_named_function(&db, file);
         assert_eq!(function.as_id(), id);
         assert_eq!(formal_count(&db, file), Some(1));
-        assert_eq!(db.executions_of("named_function"), revision);
+        assert_eq!(db.executions_of("Definition < 'db >::function"), revision);
+        assert_eq!(db.executions_of("named_function"), 1);
         assert_eq!(db.executions_of("FunctionId < 'db >::signature"), revision);
         assert_eq!(db.executions_of("formal_count"), 1);
     }
@@ -379,7 +380,7 @@ fn identity_and_signature_stop_invalidation() {
     let function = require_named_function(&db, file);
     assert_eq!(function.as_id(), id);
     assert_eq!(formal_count(&db, file), Some(2));
-    assert_eq!(db.executions_of("named_function"), 5);
+    assert_eq!(db.executions_of("named_function"), 1);
     assert_eq!(db.executions_of("formal_count"), 2);
 
     // Inserting an earlier scope renumbers `f`. Its former ordinal now names `g`.
@@ -388,5 +389,5 @@ fn identity_and_signature_stop_invalidation() {
     let function = require_named_function(&db, file);
     assert_ne!(function.as_id(), id);
     assert_eq!(function.scope_id(&db), ScopeId::from(2));
-    assert_eq!(db.executions_of("named_function"), 6);
+    assert_eq!(db.executions_of("named_function"), 2);
 }

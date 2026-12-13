@@ -165,8 +165,10 @@ pub enum ItemDocumentation {
     Documented(PackageDocumentation),
     /// No documentation source is safe to consult, so only what the item
     /// already holds should be shown. Another page may exist, but Oak can't
-    /// establish that it describes this item. This covers four cases.
+    /// establish that it describes this item.
     ///
+    /// - For a qualified or bare name, a package's conditional definition
+    ///   competes with an import it re-exports under the same name.
     /// - A binding owned by user code ([`oak_ide::BindingOwner::UserCode`])
     ///   binds the item's name or its callee, as with the formals of a
     ///   script's `mean <- function(x) x`. A function of the same name

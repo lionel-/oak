@@ -143,8 +143,9 @@ impl DocumentationRoute {
     }
 
     /// Resolve the route in the current `file`. Returns `None` if the
-    /// qualified or named package is unknown, the exporter is no longer live, the
-    /// text through the callee's end has changed, or the callee has no
+    /// package is unknown, a re-export has competing suppliers, the
+    /// exporter is no longer live, the text through the callee's end has
+    /// changed, or the callee has no
     /// package target ([`oak_ide::DocumentationLookup::package_target()`]).
     /// A guessed `base` target is not enough to document parameters.
     ///
@@ -161,13 +162,7 @@ impl DocumentationRoute {
                 visibility,
             } => {
                 let package = file.package_by_name(db, package)?;
-                Some(namespace_documentation_target(
-                    db,
-                    file,
-                    package,
-                    name,
-                    *visibility,
-                ))
+                namespace_documentation_target(db, file, package, name, *visibility)
             },
             Self::Visible {
                 package,
@@ -177,13 +172,7 @@ impl DocumentationRoute {
                 if !is_live_exporter(db, file, *package) {
                     return None;
                 }
-                Some(namespace_documentation_target(
-                    db,
-                    file,
-                    *package,
-                    name,
-                    *visibility,
-                ))
+                namespace_documentation_target(db, file, *package, name, *visibility)
             },
             Self::Callee { range, prefix } => {
                 if prefix_hash(db, file, *range) != Some(*prefix) {

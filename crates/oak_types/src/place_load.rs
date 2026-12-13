@@ -6,6 +6,7 @@ use oak_db::File;
 #[cfg(feature = "testing")]
 use oak_db::LookupWork;
 use oak_db::Name;
+use oak_db::PackageSource;
 use oak_db::Scope;
 use oak_db::Segment;
 use oak_db::SourceCallView;
@@ -154,8 +155,7 @@ impl<'db> PathFold<'db> {
 /// ([`ValueStep::definite`]), and its source says how its writes are typed. A
 /// sourcing file is typed from its writes at its `source()` calls
 /// ([`source_call_place()`]). An eager file read's end-of-file writes can
-/// postdate the use and package values are not modeled, so these steps
-/// contribute `Unknown` when they bind the name.
+/// postdate the use, so it contributes `Unknown` when it binds the name.
 fn step_place<'db>(db: &'db dyn Db, name: Name<'db>, step: &ValueStep<'db>) -> Place<'db> {
     if !step.binds {
         return Place::Undefined;
@@ -174,9 +174,27 @@ fn step_place<'db>(db: &'db dyn Db, name: Name<'db>, step: &ValueStep<'db>) -> P
             Some(ty) => ty,
             None => return Place::Undefined,
         },
-        StepSource::EagerFile(_) | StepSource::Package(_) => Type::Unknown,
+        StepSource::EagerFile(_) => Type::Unknown,
+        StepSource::Package(package) => package_value_type(db, package),
     };
     Place::defined(ty, Definedness::from_definite(step.definite))
+}
+
+/// Only a literal identifies a package function. Do not infer the package's
+/// scopes to follow aliases or evaluate other definitions.
+pub(crate) fn package_value_type<'db>(db: &'db dyn Db, source: &PackageSource<'db>) -> Type<'db> {
+    let mut builder = UnionBuilder::new(db);
+    for definition in source.definitions() {
+        builder.add_in_place(
+            definition
+                .function(db)
+                .map_or(Type::Unknown, Type::Function),
+        );
+    }
+    if source.has_unknown() {
+        builder.add_in_place(Type::Unknown);
+    }
+    builder.build()
 }
 
 /// Read [`end_of_file_place()`], counting the read as `end_of_file_reads`

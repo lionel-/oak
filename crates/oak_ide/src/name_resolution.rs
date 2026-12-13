@@ -4,6 +4,7 @@ use oak_db::Definition;
 use oak_db::File;
 use oak_db::Identifier;
 use oak_db::Package;
+use oak_db::PackageProjection;
 use oak_db::Supplier;
 use oak_db::SupplierEvidence;
 use oak_db::SupplierReport;
@@ -71,13 +72,14 @@ pub(crate) fn resolve_name<'db>(
             visibility,
             range,
         } if range == expression => {
-            let package = file.package_by_name(db, package.text(db).as_str())?;
+            let (package, source) =
+                file.resolve_namespace(db, package, name, visibility, PackageProjection::All);
+            let package = package?;
             let text = name.text(db).as_str();
-            let definitions = package.resolve(db, name, visibility);
-            let documentation =
-                qualified_packages(db, package, text, visibility, || definitions.clone());
+            let definitions = source.into_definitions();
+            let documentation = qualified_packages(db, package, text, visibility);
             Some(NameResolution {
-                documentation: Some(documentation),
+                documentation,
                 documentation_guessed: false,
                 non_package_binding: false,
                 packages: package
@@ -168,7 +170,9 @@ fn bare_resolution<'db>(db: &'db dyn Db, report: SupplierReport<'db>) -> NameRes
     let declines = candidates.iter().any(|evidence| {
         matches!(
             evidence,
-            SupplierEvidence::PatternExport { .. } | SupplierEvidence::UnknownPackage { .. }
+            SupplierEvidence::PatternExport { .. } |
+                SupplierEvidence::UnknownPackage { .. } |
+                SupplierEvidence::MixedReexport { .. }
         )
     });
     if declines {
@@ -290,10 +294,12 @@ fn documenting_packages(
             SupplierEvidence::Definitions { route, .. } | SupplierEvidence::Exported { route } => {
                 suppliers.push(*route.last()?);
             },
-            SupplierEvidence::LazyData { package } | SupplierEvidence::Unindexed { package } => {
+            SupplierEvidence::LazyData { package, .. } |
+            SupplierEvidence::Unindexed { package } => {
                 suppliers.push(*package);
             },
             SupplierEvidence::UnidentifiedEnvironment |
+            SupplierEvidence::MixedReexport { .. } |
             SupplierEvidence::PatternExport { .. } |
             SupplierEvidence::UnknownPackage { .. } |
             SupplierEvidence::ConditionalExport { .. } => {

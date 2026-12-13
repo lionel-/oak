@@ -5,6 +5,9 @@ use biome_rowan::TextSize;
 use oak_package_metadata::namespace::Namespace;
 use salsa::Setter;
 
+use crate::file_resolve::SupplierProjection;
+use crate::lookup_walk::CursorLookup;
+use crate::lookup_walk::LookupWalk;
 use crate::navigation_targets;
 use crate::test_path::file_path;
 use crate::tests::environment_packages::package;
@@ -126,10 +129,15 @@ fn describe(db: &TestDb, suppliers: &[Supplier]) -> Vec<String> {
                     route(path),
                     positions(db, definitions).join(",")
                 ),
+                SupplierEvidence::MixedReexport { definitions } => {
+                    format!("mixed {}", positions(db, definitions).join(","))
+                },
                 SupplierEvidence::Exported { route: path } => {
                     format!("export {}", route(path))
                 },
-                SupplierEvidence::LazyData { package } => format!("lazy {}", package_name(package)),
+                SupplierEvidence::LazyData { package, .. } => {
+                    format!("lazy {}", package_name(package))
+                },
                 SupplierEvidence::PatternExport { package } => {
                     format!("pattern {}", package_name(package))
                 },
@@ -681,6 +689,89 @@ fn test_lazy_data() {
             supplying_package: Some(String::from("stats")),
         }
     );
+}
+
+#[test]
+fn conditional_write_and_its_fallback_have_distinct_suppliers() {
+    let front = (
+        "front",
+        "exportPattern('.')",
+        Some("if (flag) filter <- function(y) y"),
+        "",
+    );
+    let got = script_readers(&[front, STATS], "library(front)\nfilter", "filter");
+    assert_eq!(
+        got.paths,
+        paths(&[("own", &[
+            "definitions front front.R:1:11?",
+            "definitions stats stats.R:1:1",
+        ])])
+    );
+    assert_eq!(got.packages, strings(&["front", "stats"]));
+}
+
+#[test]
+fn mixed_reexport_ends_the_path_without_a_unique_route() {
+    let relay = (
+        "relay",
+        "export(f)\nimportFrom(p, f)",
+        Some("if (flag) f <- function(y) y"),
+        "",
+    );
+    for (libraries, expected, consulted) in [
+        (vec![relay, P], "mixed relay.R:1:11,p.R:1:1", vec![
+            "relay", "p",
+        ]),
+        (vec![relay], "mixed relay.R:1:11", vec!["relay"]),
+    ] {
+        let got = script_readers(&libraries, "library(relay)\nf", "f");
+        assert_eq!(got.paths, paths(&[("own", &[expected])]));
+        assert_eq!(got.packages, strings(&consulted));
+        assert_eq!(got.supplying_package, None);
+    }
+}
+
+#[test]
+fn named_import_without_targets_reports_only_the_donor() {
+    let relay = ("relay", "export(f)\nimportFrom(p, f)", None, "");
+    for donor in [None, Some(("p", "if (unix) export(f)", None, ""))] {
+        let mut db = TestDb::new();
+        let mut libraries = vec![relay];
+        libraries.extend(donor);
+        install_library(&mut db, &libraries);
+        for (import, route) in [
+            ("importFrom(p, f)", "export p"),
+            ("importFrom(relay, f)", "export relay>p"),
+        ] {
+            let file = workspace_package(&mut db, import, "g <- function() f");
+            let got = readers(&db, file, last(&db, file, "f"));
+            let expected = if donor.is_some() { route } else { "unknown p" };
+            assert_eq!(got.paths, paths(&[("own", &[expected])]));
+        }
+    }
+}
+
+#[test]
+fn a_possible_dataset_does_not_make_the_callee_uncertain() {
+    let mut db = TestDb::new();
+    let front = install_library(&mut db, &[("front", "export(other)", None, ""), STATS])[0];
+    front.set_has_lazy_data_index(&mut db).to(true);
+    let file = workspace_scripts(&mut db, &[("main.R", "if (flag) library(front)\nfilter()")])[0];
+    let offset = last(&db, file, "filter");
+    let stats = "definitions stats stats.R:1:1";
+    for (names, suppliers) in [
+        (None, vec![stats]),
+        (Some(vec![String::from("filter")]), vec![
+            "lazy front?",
+            stats,
+        ]),
+    ] {
+        front.set_lazy_data(&mut db, names);
+        let got = readers(&db, file, offset);
+        assert_eq!(got.paths, paths(&[("own", &suppliers)]));
+        assert!(!got.uncertain_eager_attach);
+        assert_eq!(got.supplying_package.as_deref(), Some("stats"));
+    }
 }
 
 /// The source of a front package's `R/` file that defines `filter`.
@@ -1311,4 +1402,29 @@ fn test_navigation_through_a_replacement_that_reaches_itself_across_files() {
         strings(&["helper.R:1:1"]),
         strings(&["main.R:1:1"]),
     ]);
+}
+
+#[test]
+fn a_dataset_that_stops_the_walk_also_ends_the_supplier_path() {
+    let mut db = TestDb::new();
+    let front = install_library(&mut db, &[("front", "", None, ""), STATS])[0];
+    front.set_lazy_data(&mut db, vec![String::from("filter")]);
+    let file = workspace_scripts(&mut db, &[("main.R", "library(front)\nfilter")])[0];
+    let Some(CursorLookup::Use(lookup)) = file.cursor_lookup(&db, last(&db, file, "filter")) else {
+        panic!("Missing use of filter")
+    };
+    let mut projection = SupplierProjection::new(&db, lookup.name());
+    LookupWalk::at_use(lookup)
+        .in_value_position()
+        .run(&mut projection);
+    let report = projection.into_report();
+    let [supplier] = report.paths[0].suppliers.as_slice() else {
+        panic!("Expected one supplier")
+    };
+    assert_eq!(supplier.evidence, SupplierEvidence::LazyData {
+        package: front,
+        binds: true
+    });
+    assert!(supplier.ends_path());
+    assert_eq!(report.supplying_package(&db), Some("front"));
 }

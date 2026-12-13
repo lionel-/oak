@@ -115,10 +115,13 @@ fn describe(db: &TestDb, suppliers: &[Supplier]) -> Vec<String> {
                 SupplierEvidence::Definitions { route: path, .. } => {
                     format!("definitions {}", route(path))
                 },
+                SupplierEvidence::MixedReexport { .. } => String::from("mixed re-export"),
                 SupplierEvidence::Exported { route: path } => {
                     format!("export {}", route(path))
                 },
-                SupplierEvidence::LazyData { package } => format!("lazy {}", package_name(package)),
+                SupplierEvidence::LazyData { package, .. } => {
+                    format!("lazy {}", package_name(package))
+                },
                 SupplierEvidence::PatternExport { package } => {
                     format!("pattern {}", package_name(package))
                 },
@@ -216,6 +219,54 @@ fn test_pattern_package_without_sources_is_not_a_definite_binding() {
     let mut steps = PackageSteps::default();
     file.use_lookup(&db, scope, use_id).walk_values(&mut steps);
     assert_eq!(steps.definite, vec![false, true]);
+}
+
+/// A bulk import and a value attach both need only export metadata on
+/// a miss. The attach has already checked its dataset index.
+#[test]
+fn a_value_attach_and_a_bulk_import_share_the_export_miss() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[("pkg", "export(other)", None)]);
+    let (file, offset) = script(&mut db, "library(pkg)\n|mystery");
+    let Some((scope, use_id, _)) = file.semantic_index(&db).use_at(offset) else {
+        panic!("Missing use")
+    };
+    file.use_lookup(&db, scope, use_id)
+        .walk_values(&mut PackageSteps::default());
+    assert_eq!(db.executions_of("export_miss"), 1);
+    assert_eq!(db.executions_of("lazy_data_contains"), 1);
+    let (text, offset) = cursor("g <- function() |mystery");
+    let Ok(namespace) = Namespace::parse("import(pkg)") else {
+        panic!("Invalid namespace")
+    };
+    let (package, files) = make_package(&mut db, "mypkg", namespace, &[("ws/mypkg/R/g.R", &text)]);
+    let root = workspace_root(&db, "ws/mypkg");
+    root.set_packages(&mut db).to(vec![package]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+    let Some(report) = files[0].suppliers_at(&db, offset) else {
+        panic!("Missing report")
+    };
+    assert!(!report.has_evidence());
+    assert_eq!(db.executions_of("export_miss"), 1);
+    assert_eq!(db.executions_of("lazy_data_contains"), 1);
+}
+
+/// After a possible local write, values can still reach the base stub.
+/// Goto offers only the local definition.
+#[test]
+fn test_value_lookup_uses_the_base_stub_without_a_library() {
+    let mut db = TestDb::new();
+    let (file, offset) = script(&mut db, "if (flag) stop <- 1; |stop");
+    let Some((scope, use_id, _)) = file.semantic_index(&db).use_at(offset) else {
+        panic!("Missing use")
+    };
+    let mut steps = PackageSteps::default();
+    file.use_lookup(&db, scope, use_id).walk_values(&mut steps);
+    assert_eq!(steps.definite, vec![true]);
+    let [definition] = file.resolve_at(&db, offset)[..] else {
+        panic!("Expected only the local binding")
+    };
+    assert_eq!(definition.file(&db), file);
 }
 
 /// Whether each package step of a value walk that binds the name is

@@ -117,7 +117,15 @@ pub enum LayerPackage {
 /// stands for packages that an unread attach or Depends list might have added.
 #[derive(Clone)]
 pub enum LookupLayer {
-    Import { layer: ImportLayer, certain: bool },
+    Import {
+        layer: ImportLayer,
+        certain: bool,
+    },
+    /// The base namespace or search-path tail, when the environment has
+    /// no base package. Only analysis can supply a declaration here.
+    MissingBase {
+        certain: bool,
+    },
     PossibleAttach(Package),
     UnknownAttaches,
 }
@@ -128,7 +136,7 @@ impl LookupLayer {
         match self {
             Self::Import { layer, certain } => Some((layer, certain)),
             Self::PossibleAttach(package) => Some((ImportLayer::Package(package), false)),
-            Self::UnknownAttaches => None,
+            Self::MissingBase { .. } | Self::UnknownAttaches => None,
         }
     }
 
@@ -201,6 +209,9 @@ pub(crate) struct FileLoadLayers {
     pub environments: EnvironmentChain,
     pub current_file: File,
     enclosing: Vec<ImportLayer>,
+    /// Keep the base namespace position even when no package layer can
+    /// represent it. Listings and effect lookup use only `enclosing`.
+    missing_namespace_base: bool,
     earlier: AttachBand,
     later: LaterAttaches,
     tail: SearchPathTail,
@@ -320,11 +331,10 @@ impl FileLoadLayers {
     ) -> Vec<ImportLayer> {
         let attaches = self.own_attach_layers(db, own);
         lookup_order_with_tail(
-            db,
             &self.enclosing,
             attaches,
             self.earlier.layers(),
-            self.tail,
+            &self.tail.expand(db).layers,
             Clone::clone,
         )
     }
@@ -352,11 +362,10 @@ impl FileLoadLayers {
         // contributed by sourcing files.
         let own = own.band_after_tail(db).layers();
         lookup_order_with_tail(
-            db,
             &enclosing,
             own.iter().cloned(),
             &attaches,
-            self.tail,
+            &self.tail.expand(db).layers,
             Clone::clone,
         )
     }
@@ -407,11 +416,10 @@ impl FileLoadLayers {
 /// `attaches` and `tail`. The context types choose the seeds and pass only
 /// the remaining attaches that belong below `own`.
 fn lookup_order_with_tail<T>(
-    db: &dyn SourceDb,
     enclosing: &[ImportLayer],
     own: impl IntoIterator<Item = T>,
     attaches: &[ImportLayer],
-    tail: SearchPathTail,
+    tail: &[ImportLayer],
     layer: impl Fn(&ImportLayer) -> T,
 ) -> Vec<T> {
     // Namespace lookup has already searched `base` among the enclosing layers.
@@ -421,8 +429,7 @@ fn lookup_order_with_tail<T>(
         .chain(own)
         .chain(attaches.iter().map(&layer))
         .chain(
-            tail.layers(db)
-                .iter()
+            tail.iter()
                 .filter(|item| !enclosing.contains(item))
                 .map(&layer),
         )
@@ -495,13 +502,38 @@ impl<'a> OwnAttaches<'a> {
     }
 }
 
+/// Keep the result of looking up `base` while expanding the tail. A
+/// missing package has no import layer, but analysis can supply a stub.
+struct ExpandedTail {
+    layers: Vec<ImportLayer>,
+    missing_base: bool,
+}
+
 impl SearchPathTail {
-    fn layers(self, db: &dyn SourceDb) -> Vec<ImportLayer> {
+    fn expand(self, db: &dyn SourceDb) -> ExpandedTail {
         count_work!(TailExpansion);
-        match self {
-            SearchPathTail::Base(environment) => base_layer(db, environment).into_iter().collect(),
-            SearchPathTail::Default(environment) => default_search_path_layers(db, environment),
+        let environment = self.environment();
+        let names = self.attached_names();
+        let mut layers = Vec::with_capacity(names.len());
+        let mut missing_base = false;
+        for &name in names {
+            match environment.package_by_name(db, name) {
+                Some(package) => layers.push(ImportLayer::Package(package)),
+                None if name == "base" => missing_base = true,
+                None => {},
+            }
         }
+        ExpandedTail {
+            layers,
+            missing_base,
+        }
+    }
+}
+
+impl ExpandedTail {
+    fn missing_base(&self) -> Option<LookupLayer> {
+        self.missing_base
+            .then_some(LookupLayer::MissingBase { certain: true })
     }
 }
 
@@ -657,10 +689,27 @@ pub(crate) struct InheritedLayers {
     shared_attaches: usize,
 }
 
+/// A sourcing file passes on the position of the base namespace even
+/// when its environment has no base package to list.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum EnclosingLayer {
+    Import(ImportLayer),
+    MissingBase,
+}
+
+impl EnclosingLayer {
+    fn import(&self) -> Option<&ImportLayer> {
+        match self {
+            Self::Import(layer) => Some(layer),
+            Self::MissingBase => None,
+        }
+    }
+}
+
 /// A definition layer of [`InheritedLayers`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct InheritedLayer {
-    layer: ImportLayer,
+    layer: EnclosingLayer,
     /// Whether the layer is certainly in front of the use on every run the
     /// entry stands for. A possible layer offers candidates without ending
     /// the lookup path.
@@ -669,9 +718,13 @@ struct InheritedLayer {
 
 impl InheritedLayer {
     fn lookup_layer(&self) -> LookupLayer {
-        LookupLayer::Import {
-            layer: self.layer.clone(),
-            certain: self.certain,
+        let certain = self.certain;
+        match &self.layer {
+            EnclosingLayer::Import(layer) => LookupLayer::Import {
+                layer: layer.clone(),
+                certain,
+            },
+            EnclosingLayer::MissingBase => LookupLayer::MissingBase { certain },
         }
     }
 }
@@ -711,7 +764,9 @@ impl InheritedLayers {
     /// on purpose: they resolve callees through [`File::context_lookups()`],
     /// where a possible layer can end the path.
     pub(crate) fn enclosing_layers(&self) -> impl Iterator<Item = &ImportLayer> + '_ {
-        self.enclosing.iter().map(|inherited| &inherited.layer)
+        self.enclosing
+            .iter()
+            .filter_map(|inherited| inherited.layer.import())
     }
 
     /// The definition layers `direct` asks for, in lookup order.
@@ -724,7 +779,7 @@ impl InheritedLayers {
         };
         direct
             .iter()
-            .chain(rest.iter().map(|inherited| &inherited.layer))
+            .chain(rest.iter().filter_map(|inherited| inherited.layer.import()))
     }
 
     /// One lookup order per tail from [`Self::tails()`], including the sourced
@@ -739,11 +794,10 @@ impl InheritedLayers {
         self.tails()
             .map(|tail| {
                 lookup_order_with_tail(
-                    db,
                     &enclosing,
                     own.iter().cloned(),
                     self.attaches.layers(),
-                    tail,
+                    &tail.expand(db).layers,
                     Clone::clone,
                 )
             })
@@ -761,6 +815,7 @@ impl InheritedLayers {
             return self
                 .tails()
                 .map(|tail| {
+                    let tail = tail.expand(db);
                     // As in `lookup_order_with_tail()`, the tail skips imports
                     // the definition layers already searched, but only certain
                     // ones: a possible `base` lifted from a package's load
@@ -768,7 +823,7 @@ impl InheritedLayers {
                     let searched = |layer: &&ImportLayer| {
                         self.enclosing
                             .iter()
-                            .any(|seen| seen.certain && seen.layer == **layer)
+                            .any(|seen| seen.certain && seen.layer.import() == Some(*layer))
                     };
                     self.enclosing
                         .iter()
@@ -776,11 +831,12 @@ impl InheritedLayers {
                         .chain(own.iter().cloned())
                         .chain(self.attaches.layers().iter().map(LookupLayer::certain))
                         .chain(
-                            tail.layers(db)
+                            tail.layers
                                 .iter()
                                 .filter(|layer| !searched(layer))
                                 .map(LookupLayer::certain),
                         )
+                        .chain(tail.missing_base())
                         .collect()
                 })
                 .collect();
@@ -788,6 +844,7 @@ impl InheritedLayers {
         let mut alternatives = Vec::new();
         for call in &self.calls {
             for tail in self.tails() {
+                let tail = tail.expand(db);
                 let direct = |layer: &ImportLayer| LookupLayer::Import {
                     layer: layer.clone(),
                     certain: !call.possible,
@@ -808,7 +865,8 @@ impl InheritedLayers {
                             .iter()
                             .map(LookupLayer::certain),
                     )
-                    .chain(tail.layers(db).iter().map(LookupLayer::certain))
+                    .chain(tail.layers.iter().map(LookupLayer::certain))
+                    .chain(tail.missing_base())
                     .collect();
                 alternatives.push(layers);
             }
@@ -1101,19 +1159,11 @@ impl File {
         let mut alternatives = Vec::new();
         if loader {
             let context = self.cross_file_layers(db, view.collation);
-            let layers = if let Some(events) = &events {
-                let local = self.walk_eager_events(db, context.attached_before_own(db), events);
-                lookup_order_with_tail(
-                    db,
-                    &context.enclosing,
-                    local,
-                    context.earlier.layers(),
-                    context.tail,
-                    LookupLayer::certain,
-                )
+            let local = if let Some(events) = &events {
+                self.walk_eager_events(db, context.attached_before_own(db), events)
             } else {
                 context
-                    .loader_lookup_order(db, own())
+                    .own_attach_layers(db, own())
                     .into_iter()
                     .map(|layer| LookupLayer::Import {
                         layer,
@@ -1121,6 +1171,21 @@ impl File {
                     })
                     .collect()
             };
+            let tail = context.tail.expand(db);
+            let mut layers = lookup_order_with_tail(
+                &context.enclosing,
+                local,
+                context.earlier.layers(),
+                &tail.layers,
+                LookupLayer::certain,
+            );
+            if context.missing_namespace_base {
+                layers.insert(context.enclosing.len(), LookupLayer::MissingBase {
+                    certain: true,
+                });
+            } else {
+                layers.extend(tail.missing_base());
+            }
             alternatives.push((None, layers));
         }
         if sourcing {
@@ -1486,7 +1551,12 @@ fn build_inherited_layers(
     // The merged layers are possible only for a whole file the eager view
     // can't pin down. `calls` then holds them too, so lookup at this level
     // reads them there, but a file this one sources lifts them from here.
-    let certain = |certain: bool| move |layer: ImportLayer| InheritedLayer { layer, certain };
+    let certain = |certain: bool| {
+        move |layer: ImportLayer| InheritedLayer {
+            layer: EnclosingLayer::Import(layer),
+            certain,
+        }
+    };
     let mut enclosing: Vec<InheritedLayer> = merged
         .enclosing
         .into_iter()
@@ -1500,6 +1570,13 @@ fn build_inherited_layers(
     let mut lifted_layers = LiftedLayers::default();
     for layer in own_cross.definition_layers() {
         lifted_layers.push(&mut enclosing, certain(true)(layer));
+    }
+
+    if own_cross.missing_namespace_base {
+        lifted_layers.push(&mut enclosing, InheritedLayer {
+            layer: EnclosingLayer::MissingBase,
+            certain: true,
+        });
     }
 
     // With several sourcing contexts above `source_site`, each context's
@@ -1554,7 +1631,7 @@ fn build_inherited_layers(
 /// is two layers.
 #[derive(Default)]
 struct LiftedLayers {
-    certain: FxHashMap<ImportLayer, bool>,
+    certain: FxHashMap<EnclosingLayer, bool>,
 }
 
 impl LiftedLayers {
@@ -1618,6 +1695,7 @@ pub(crate) fn lower_load_context(
     let environment = kind.environment(db, file);
 
     let mut enclosing = Vec::new();
+    let mut missing_namespace_base = false;
     if let LoadKind::Namespace(package) = kind {
         let namespace = package.namespace(db);
         extend_with_namespace_imports(*package, namespace, &mut enclosing);
@@ -1630,6 +1708,8 @@ pub(crate) fn lower_load_context(
             if base != ImportLayer::Package(*package) {
                 enclosing.push(base);
             }
+        } else {
+            missing_namespace_base = true;
         }
     }
 
@@ -1637,6 +1717,7 @@ pub(crate) fn lower_load_context(
         environments: environments.clone(),
         current_file: file,
         enclosing,
+        missing_namespace_base,
         earlier: AttachBand::from_walk(loader_attach_walk(db, file, context)),
         later: LaterAttaches::none(file.environment(db)),
         tail: search_path.tail(environment),
@@ -1795,17 +1876,4 @@ fn base_layer(db: &dyn SourceDb, environment: Environment) -> Option<ImportLayer
     environment
         .package_by_name(db, "base")
         .map(ImportLayer::Package)
-}
-
-/// The default startup search path as `Package` layers, `stats` first through
-/// `base` last in lookup order. Omit packages not found in `environment`.
-fn default_search_path_layers(db: &dyn SourceDb, environment: Environment) -> Vec<ImportLayer> {
-    crate::search::DEFAULT_SEARCH_PATH_PACKAGES
-        .iter()
-        .filter_map(|name| {
-            environment
-                .package_by_name(db, name)
-                .map(ImportLayer::Package)
-        })
-        .collect()
 }

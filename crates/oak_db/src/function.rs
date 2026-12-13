@@ -56,10 +56,15 @@ impl File {
     }
 }
 
+#[salsa::tracked]
 impl<'db> Definition<'db> {
     /// The function literal assigned by this definition, not the scope in
     /// which the name is bound. Aliases and calls such as `.Primitive()`
     /// have no literal here.
+    ///
+    /// Tracked so body and signature edits that preserve the literal's
+    /// scope backdate and don't rerun readers of package values.
+    #[salsa::tracked(returns(copy))]
     pub fn function(self, db: &'db dyn Db) -> Option<FunctionId<'db>> {
         let file = self.file(db);
         let root = file.parse(db).syntax();

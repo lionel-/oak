@@ -25,8 +25,8 @@ use crate::item::ItemBuilder;
 /// An unknown package adds nothing. The `Namespace` context runs no other
 /// source, so `foo::` for a missing `foo` lists nothing (posit-dev/ark#833).
 ///
-/// Each name gets the documentation target of `package::name` or
-/// `package:::name` in `file`, according to `visibility`.
+/// Use the documentation target of `package::name` or `package:::name`
+/// when the supplier is unambiguous.
 pub(crate) fn add_names(
     db: &dyn Db,
     file: File,
@@ -62,19 +62,18 @@ pub(crate) fn add_names(
             shape: NameShape::of(name),
             origin: Origin::Package,
         };
-        let documentation = PackageDocumentation {
-            target: namespace_documentation_target(db, file, completions.package, name, visibility),
-            route: DocumentationRoute::Qualified {
-                package: package.to_string(),
-                name: name.to_string(),
-                visibility,
-            },
-        };
-        out.push_with_documentation(
-            Source::Namespace,
-            relevance,
-            item,
-            ItemDocumentation::Documented(documentation),
-        );
+        let documentation =
+            match namespace_documentation_target(db, file, completions.package, name, visibility) {
+                None => ItemDocumentation::Undocumented,
+                Some(target) => ItemDocumentation::Documented(PackageDocumentation {
+                    target,
+                    route: DocumentationRoute::Qualified {
+                        package: package.to_string(),
+                        name: name.to_string(),
+                        visibility,
+                    },
+                }),
+            };
+        out.push_with_documentation(Source::Namespace, relevance, item, documentation);
     }
 }

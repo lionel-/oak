@@ -28,10 +28,21 @@ use crate::Name;
 ///    sourcing context when this file's own top level may leave the name
 ///    unbound. Readers union results across the walk's paths.
 ///
-/// Within alternatives, the walk stops goto, the supplier report and the
-/// value reader ([`UseLookup::walk_values()`]) at the same layer: the first
-/// that is certainly in front of the use and covers the name definitely. A
-/// possible attach and an attach gap never stop lookup.
+/// Each path stops at the first definite binding certainly in front of
+/// the use. Given the same evidence and kind of use, all readers stop at
+/// the same step. A projection selects definitions, not coverage. Only
+/// analysis takes shipped declarations as evidence, including at a missing
+/// base position ([`LookupLayer::MissingBase`]).
+///
+/// A conditional write under a pattern or unrestricted export leaves later
+/// layers reachable. Explicit and listed exports and matching `importFrom()`
+/// entries bind the name even when its value is unknown.
+///
+/// At a value use a dataset masks an attached export. The index does not
+/// distinguish use kinds, so goto and the supplier report resolve exports
+/// first for every use. On a miss they continue past a dataset. A definite
+/// export stops them even if a dataset of the same name would mask that
+/// export in R and a call would look for a function in a later layer.
 pub struct UseLookup<'db> {
     db: &'db dyn Db,
     file: File,

@@ -8,7 +8,6 @@ use oak_db::Definition;
 use oak_db::Environment;
 use oak_db::EnvironmentStatus;
 use oak_db::File;
-use oak_db::Name;
 use oak_db::NamespaceVisibility;
 use oak_db::Package;
 use oak_db::VisibleBinding;
@@ -292,15 +291,20 @@ pub(crate) fn lookup_resolution(
 /// Find documentation candidates for `package::name` or `package:::name`
 /// without requiring the expression in `file`, such as for a completion
 /// candidate after `package::`. Uses [`documentation_target()`]'s rules for
-/// qualified names. The target takes `file`'s environment.
+/// qualified names. The target takes `file`'s environment. A mixed
+/// re-export has no unique supplier and gives `None`.
 pub fn namespace_documentation_target(
     db: &dyn Db,
     file: File,
     package: Package,
     name: &str,
     visibility: NamespaceVisibility,
-) -> DocumentationTarget {
-    target(db, file, namespace_packages(db, package, name, visibility))
+) -> Option<DocumentationTarget> {
+    Some(target(
+        db,
+        file,
+        qualified_packages(db, package, name, visibility)?,
+    ))
 }
 
 /// The documentation candidates for `package`'s overview page, such as for a
@@ -391,7 +395,7 @@ pub fn visible_name_documentation(
     Some(VisibleNameDocumentation::Package {
         package,
         visibility,
-        target: namespace_documentation_target(db, file, package, text, visibility),
+        target: namespace_documentation_target(db, file, package, text, visibility)?,
     })
 }
 
@@ -426,70 +430,15 @@ fn visible_definition_package<'db>(db: &'db dyn Db, name: &VisibleName<'db>) -> 
     definitions.iter().all(in_package).then_some(package)
 }
 
-fn namespace_packages(
+/// A mixed re-export has no single package to document it.
+pub(crate) fn qualified_packages(
     db: &dyn Db,
     package: Package,
     name: &str,
     visibility: NamespaceVisibility,
-) -> Vec<DocumentingPackage> {
-    qualified_packages(db, package, name, visibility, || {
-        package.resolve(db, Name::new(db, name), visibility)
-    })
-}
-
-/// For `package::name`, the defining package comes first when `package`
-/// re-exports `name`, then the re-export hops back to `package`. Without a
-/// re-export, `package` alone. An import without an export isn't reachable
-/// through `::`, and `:::` doesn't search imports either, so the import's
-/// source doesn't document what the expression names.
-///
-/// `definitions` supplies the name's definitions through `package`. It runs
-/// only for a re-export, so a caller without resolved definitions resolves
-/// them only when they can change the answer.
-pub(crate) fn qualified_packages<'db>(
-    db: &'db dyn Db,
-    package: Package,
-    name: &str,
-    visibility: NamespaceVisibility,
-    definitions: impl FnOnce() -> Vec<Definition<'db>>,
-) -> Vec<DocumentingPackage> {
-    match reexport_hops(db, package, name, visibility) {
-        Some(chain) => reexport_packages(db, chain, &definitions()),
-        None => vec![DocumentingPackage::new(db, package)],
-    }
-}
-
-/// The `importFrom()` chain in resolution lookup order, starting with
-/// `package`, or `None` if no other package is reached. `Internal` visibility
-/// does not follow imports.
-fn reexport_hops(
-    db: &dyn Db,
-    package: Package,
-    name: &str,
-    visibility: NamespaceVisibility,
-) -> Option<Vec<Package>> {
-    let chain = package.reexport_chain(db, name, visibility);
-    (chain.len() > 1).then_some(chain)
-}
-
-/// Convert a re-export chain from resolution lookup order to help priority
-/// order. A package that binds the name itself stops resolution, so discard
-/// any hops beyond the package holding a resolved definition before reversing
-/// the chain. Without definitions, use the whole `NAMESPACE` chain.
-fn reexport_packages(
-    db: &dyn Db,
-    mut chain: Vec<Package>,
-    definitions: &[Definition],
-) -> Vec<DocumentingPackage> {
-    let defining = definitions
-        .iter()
-        .find_map(|definition| namespace_definition_package(db, *definition));
-    if let Some(position) =
-        defining.and_then(|defining| chain.iter().position(|package| *package == defining))
-    {
-        chain.truncate(position + 1);
-    }
-    reversed_route(db, &chain)
+) -> Option<Vec<DocumentingPackage>> {
+    let route = package.supplying_route(db, name, visibility)?;
+    Some(reversed_route(db, &route))
 }
 
 /// Convert a supplier route to help priority order, with the supplying

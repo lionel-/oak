@@ -1,7 +1,6 @@
 //! Name lookup at a use for a reader of values, projected from the
 //! [`LookupWalk`].
 
-use crate::imports::attached_package_may_bind;
 use crate::lookup_walk::Coverage;
 use crate::lookup_walk::LookupWalk;
 use crate::lookup_walk::Segment;
@@ -9,9 +8,10 @@ use crate::lookup_walk::Step;
 use crate::lookup_walk::StepSource;
 use crate::lookup_walk::Visit;
 use crate::use_lookup::UseLookup;
+#[cfg(feature = "testing")]
 use crate::Db;
 use crate::File;
-use crate::Name;
+use crate::PackageProjection;
 
 /// One step of a use's lookup, as a reader of values sees it.
 pub struct ValueStep<'db> {
@@ -23,7 +23,7 @@ pub struct ValueStep<'db> {
     pub binds: bool,
     /// Whether the step binds the name on every path and is certainly in
     /// front of the use, so that the walk visits nothing after it on its
-    /// path: the step's coverage, the same for every reader of the walk.
+    /// path. See [`UseLookup`] for the shared stopping rule.
     pub definite: bool,
     #[cfg(feature = "testing")]
     label: StepLabel,
@@ -57,35 +57,25 @@ pub trait ValueVisit<'db> {
 impl<'db> UseLookup<'db> {
     /// Walk this use's lookup for a reader of values.
     pub fn walk_values(self, visit: &mut impl ValueVisit<'db>) {
-        let mut projection = ValueProjection {
-            db: self.db(),
-            name: self.name(),
-            visit,
-        };
-        LookupWalk::at_use(self).run(&mut projection);
+        LookupWalk::at_use(self)
+            .in_value_position()
+            .run(&mut ValueProjection(visit));
     }
 }
 
-/// The value reader's projection of a [`LookupWalk`]. It reads every package
-/// step's declared export, so that a package step that isn't certainly in front
-/// of the use, with a pattern, conditional or lazy-data export, still binds
-/// the name possibly.
-pub(crate) struct ValueProjection<'a, 'db, V> {
-    db: &'db dyn Db,
-    name: Name<'db>,
-    visit: &'a mut V,
-}
+/// Include possible bindings even when they have no definitions.
+struct ValueProjection<'a, V>(&'a mut V);
 
-impl<'db, V: ValueVisit<'db>> Visit<'db> for ValueProjection<'_, 'db, V> {
+impl<'db, V: ValueVisit<'db>> Visit<'db> for ValueProjection<'_, V> {
+    const PROJECTION: PackageProjection = PackageProjection::Analysis;
     const DECLARED_EXPORTS: bool = true;
 
     fn step(&mut self, step: Step<'db>) {
-        let binds = binds(self.db, self.name, &step);
         #[cfg(feature = "testing")]
         let label = StepLabel::of(&step);
-        self.visit.step(ValueStep {
+        self.0.step(ValueStep {
             source: step.source,
-            binds,
+            binds: step.binds,
             definite: step.coverage == Coverage::Definite,
             #[cfg(feature = "testing")]
             label,
@@ -93,22 +83,12 @@ impl<'db, V: ValueVisit<'db>> Visit<'db> for ValueProjection<'_, 'db, V> {
     }
 
     fn path(&mut self, sourcing_file: Option<File>) {
-        self.visit.path(sourcing_file);
+        self.0.path(sourcing_file);
     }
 
     fn gap(&mut self, segment: Segment) {
-        self.visit.gap(segment);
+        self.0.gap(segment);
     }
-}
-
-/// Whether `step` may bind `name`, for [`ValueStep::binds`]: the walk's
-/// [`Step::binds`], or, for a possible attach, the package's export or
-/// lazy-data metadata being incomplete, as for
-/// [`SupplierReport::uncertain_eager_attach`](crate::SupplierReport).
-fn binds(db: &dyn Db, name: Name, step: &Step) -> bool {
-    step.binds ||
-        step.possible_attach
-            .is_some_and(|attached| attached_package_may_bind(db, attached, name.text(db)))
 }
 
 #[cfg(feature = "testing")]
@@ -125,18 +105,19 @@ mod testing {
     use oak_semantic::ScopeId;
     use oak_semantic::UseId;
 
-    use crate::file_imports::LookupLayer;
     use crate::file_resolve::Lookup;
     use crate::file_resolve::SupplierProjection;
     use crate::lookup_walk::Coverage;
     use crate::lookup_walk::LookupWalk;
     use crate::lookup_walk::Segment;
     use crate::lookup_walk::Step;
+    use crate::lookup_walk::StepLayer;
     use crate::lookup_walk::Visit;
     use crate::Db;
     use crate::File;
     use crate::ImportLayer;
     use crate::Package;
+    use crate::PackageProjection;
 
     /// How tests name a step, kept as plain identities and rendered only
     /// when a test reads it ([`StepLabel::render()`]).
@@ -167,6 +148,7 @@ mod testing {
                 };
             };
             let label = match kind {
+                LayerKind::BaseStub => String::from("base stub"),
                 LayerKind::File(file) => format!("file {}", file_name(db, file)),
                 LayerKind::Sourcing(file) => format!("sourcing {}", file_name(db, file)),
                 LayerKind::ImportFrom(package) => format!("importFrom of {}", package.name(db)),
@@ -193,6 +175,7 @@ mod testing {
 
     #[derive(Clone, Copy)]
     enum LayerKind {
+        BaseStub,
         File(File),
         Sourcing(File),
         ImportFrom(Package),
@@ -202,10 +185,9 @@ mod testing {
     }
 
     impl LayerLabel {
-        /// `None` for an attach gap, which is not a step.
-        pub(crate) fn of(layer: &LookupLayer) -> Option<Self> {
+        pub(crate) fn of(layer: &StepLayer) -> Self {
             let (kind, certain) = match layer {
-                LookupLayer::Import { layer, certain } => {
+                StepLayer::Import { layer, certain } => {
                     let kind = match layer {
                         ImportLayer::File(file) => LayerKind::File(*file),
                         ImportLayer::SourcingFile(view) => LayerKind::Sourcing(view.file()),
@@ -215,12 +197,10 @@ mod testing {
                     };
                     (kind, *certain)
                 },
-                LookupLayer::PossibleAttach(package) => {
-                    (LayerKind::PossibleAttach(*package), false)
-                },
-                LookupLayer::UnknownAttaches => return None,
+                StepLayer::MissingBase { certain } => (LayerKind::BaseStub, *certain),
+                StepLayer::PossibleAttach(package) => (LayerKind::PossibleAttach(*package), false),
             };
-            Some(Self { kind, certain })
+            Self { kind, certain }
         }
     }
 
@@ -281,6 +261,7 @@ mod testing {
 
     impl<'db, V: Visit<'db>> Visit<'db> for Recording<'_, 'db, V> {
         const DECLARED_EXPORTS: bool = V::DECLARED_EXPORTS;
+        const PROJECTION: PackageProjection = V::PROJECTION;
 
         fn step(&mut self, step: Step<'db>) {
             let coverage = match step.coverage {

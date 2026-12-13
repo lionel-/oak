@@ -799,6 +799,42 @@ fn test_bare_reexport_lists_defining_then_attached_package() {
 }
 
 #[test]
+fn mixed_reexport_has_no_unique_documentation_target() {
+    let mut db = OakDatabase::new();
+    install_library_package(&mut db, "donor", &["f"], "f.R", "f <- function(x) x");
+    install_library_package(
+        &mut db,
+        "wrapper",
+        &["f"],
+        "f.R",
+        "if (flag) f <- function(y) y",
+    );
+    set_package_namespace(&mut db, "wrapper", "importFrom(donor, f)\nexport(f)");
+    let file = upsert(&mut db, "test.R", "library(wrapper)\nf()\nwrapper::f()");
+    assert_eq!(target(&db, file, "f"), None);
+    assert_eq!(target(&db, file, "wrapper::f"), None);
+    assert_eq!(
+        namespace_documentation_target(
+            &db,
+            file,
+            package(&db, "wrapper"),
+            "f",
+            NamespaceVisibility::Exported
+        ),
+        None
+    );
+    let visible = file.visible_names_at(&db, last_unqualified_offset(&db, file, "f"));
+    let Some(entry) = visible
+        .entries
+        .iter()
+        .find(|entry| entry.name.text(&db) == "f")
+    else {
+        panic!("Missing visible f")
+    };
+    assert_eq!(visible_name_documentation(&db, file, entry), None);
+}
+
+#[test]
 fn test_reexport_chain_lists_every_hop() {
     for sources in [false, true] {
         let mut db = OakDatabase::new();
@@ -945,8 +981,11 @@ fn test_attached_package_with_sources_supplies_target_and_formals() {
 fn test_namespace_documentation_target_for_completions() {
     let (db, file, reexport, source) = reexport_fixture(false);
 
-    let target =
-        namespace_documentation_target(&db, file, reexport, "foo", NamespaceVisibility::Exported);
+    let Some(target) =
+        namespace_documentation_target(&db, file, reexport, "foo", NamespaceVisibility::Exported)
+    else {
+        panic!("Missing re-export target")
+    };
     assert_eq!(target.packages(), [
         DocumentingPackage::Installed(source),
         DocumentingPackage::Installed(reexport),
@@ -1240,53 +1279,60 @@ fn test_broad_pattern_package_with_known_names() {
 
 #[test]
 fn test_pattern_export_before_a_definite_supplier_declines_help_where_goto_navigates() {
-    let mut db = OakDatabase::new();
-    install_library_package(
-        &mut db,
-        "stats",
-        &["filter"],
-        "filter.R",
-        "filter <- function(x) NULL\n",
-    );
-    install_library_package_files(&mut db, "pattern", &[], &[]);
-    set_package_namespace(&mut db, "pattern", "exportPattern(\"^[[:alpha:]]+\")\n");
-    let stats = package(&db, "stats");
-    let pattern = package(&db, "pattern");
-    let file = upsert(&mut db, "test.R", "library(pattern)\nfilter()\n");
-    let offset = last_unqualified_offset(&db, file, "filter");
+    for namespace in [
+        "exportPattern(\"^[[:alpha:]]+\")\n",
+        "exportPattern('.')\nif (unix) export(filter)",
+    ] {
+        let mut db = OakDatabase::new();
+        install_library_package(
+            &mut db,
+            "stats",
+            &["filter"],
+            "filter.R",
+            "filter <- function(x) NULL\n",
+        );
+        install_library_package_files(&mut db, "pattern", &[], &[]);
+        set_package_namespace(&mut db, "pattern", namespace);
+        let stats = package(&db, "stats");
+        let pattern = package(&db, "pattern");
+        let file = upsert(&mut db, "test.R", "library(pattern)\nfilter()\n");
+        let offset = last_unqualified_offset(&db, file, "filter");
 
-    let definitions = file.resolve_at(&db, offset);
-    assert_eq!(definitions.len(), 1);
-    assert_eq!(definitions[0].file(&db).package(&db), Some(stats));
+        let definitions = file.resolve_at(&db, offset);
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].file(&db).package(&db), Some(stats));
 
-    // The pattern export may not bind `filter`, so `stats` stays behind it.
-    let report = file.suppliers_at(&db, offset).unwrap();
-    assert_eq!(report.paths.len(), 1);
-    assert_eq!(report.paths[0].suppliers, vec![
-        Supplier {
-            evidence: SupplierEvidence::PatternExport { package: pattern },
-            definite: true,
-        },
-        Supplier {
-            evidence: SupplierEvidence::Definitions {
-                definitions,
-                route: vec![stats],
+        // The pattern export may not bind `filter`, so `stats` stays behind it.
+        let Some(report) = file.suppliers_at(&db, offset) else {
+            panic!("Missing supplier report")
+        };
+        assert_eq!(report.paths.len(), 1);
+        assert_eq!(report.paths[0].suppliers, vec![
+            Supplier {
+                evidence: SupplierEvidence::PatternExport { package: pattern },
+                definite: true,
             },
-            definite: true,
-        },
-    ]);
-    assert!(!report.uncertain_eager_attach);
+            Supplier {
+                evidence: SupplierEvidence::Definitions {
+                    definitions,
+                    route: vec![stats],
+                },
+                definite: true,
+            },
+        ]);
+        assert!(!report.uncertain_eager_attach);
 
-    assert_eq!(report.packages, vec![pattern, stats]);
+        assert_eq!(report.packages, vec![pattern, stats]);
 
-    // Effect resolution skips the pattern export.
-    assert_eq!(report.supplying_package(&db), Some("stats"));
+        // Effect resolution skips the pattern export.
+        assert_eq!(report.supplying_package(&db), Some("stats"));
 
-    // Help can't check the pattern export's binding, so it declines.
-    let lookup_filter = lookup(&db, file, "filter");
-    assert_eq!(lookup_filter.page_target(), None);
-    assert_eq!(lookup_filter.packages(), vec![pattern, stats]);
-    assert_eq!(callee_formals(&db, file, "filter"), None);
+        // Help can't check the pattern export's binding, so it declines.
+        let lookup_filter = lookup(&db, file, "filter");
+        assert_eq!(lookup_filter.page_target(), None);
+        assert_eq!(lookup_filter.packages(), vec![pattern, stats]);
+        assert_eq!(callee_formals(&db, file, "filter"), None);
+    }
 }
 
 #[test]

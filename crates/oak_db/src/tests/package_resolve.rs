@@ -268,6 +268,38 @@ fn candidate_count(db: &dyn Db, package: Package, projection: PackageProjection)
         .len()
 }
 
+#[salsa::tracked(returns(copy))]
+fn imported_count(db: &dyn Db, relay: Package) -> usize {
+    let Some((_, resolution)) = relay.named_import(db, Name::new(db, "f"), Analysis) else {
+        panic!("Missing import")
+    };
+    resolution.source.definitions().len()
+}
+
+#[test]
+fn unrelated_donor_exports_do_not_invalidate_named_imports() {
+    let mut db = TestDb::new();
+    let root = workspace_root(&db, "workspace");
+    let (donor, _) = new_package(&mut db, "donor", &[], &[], &[]);
+    let (relay, _) = new_package(&mut db, "relay", &["f"], &[("f", "donor")], &[]);
+    root.set_packages(&mut db).to(vec![donor, relay]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+    for namespace in ["exportPattern('.')", "exportPattern('.')\nexport(other)"] {
+        let Ok(namespace) = Namespace::parse(namespace) else {
+            panic!("Invalid namespace")
+        };
+        donor.set_namespace_override(&mut db).to(Some(namespace));
+        assert_eq!(imported_count(&db, relay), 0);
+        assert_eq!(candidate_count(&db, relay, Analysis), 0);
+    }
+    donor.set_export_names(&mut db, Some(vec![String::from("other")]));
+    assert_eq!(imported_count(&db, relay), 0);
+    assert_eq!(candidate_count(&db, relay, Analysis), 0);
+    assert_eq!(db.executions_of("imported_count"), 1);
+    // The donor runs for all three revisions, the relay only for the first.
+    assert_eq!(db.executions_of("Package::resolve_projected_binding"), 4);
+}
+
 #[test]
 fn unrelated_package_files_do_not_invalidate_projection_readers() {
     let mut db = TestDb::new();
@@ -289,7 +321,7 @@ fn unrelated_package_files_do_not_invalidate_projection_readers() {
     for projection in [Analysis, Sources] {
         assert_eq!(candidate_count(&db, package, projection), 1);
     }
-    assert_eq!(db.executions_of("Package::resolve_projected"), 4);
+    assert_eq!(db.executions_of("Package::resolve_projected_binding"), 4);
     assert_eq!(db.executions_of("candidate_count"), 2);
 }
 
@@ -304,6 +336,32 @@ fn mixed_candidates_are_all_preserved() {
         projected_files(&db, pkg, "f", NamespaceVisibility::Exported),
         [files.clone(), files]
     );
+}
+
+#[test]
+fn a_conditional_generated_write_leaves_the_source_reachable() {
+    let mut db = TestDb::new();
+    let (base, files) = setup_package(&mut db, "base", &[], &[(
+        "workspace/base/R/f.R",
+        "f <- function(x) x",
+    )]);
+    let generated = File::new(
+        &db,
+        file_path("workspace/base/generated.R"),
+        FileRevision::zero(),
+        Some(String::from("if (flag) f <- function(y) y")),
+        Some(base),
+    );
+    base.set_generated_files(&mut db, vec![generated]);
+    let visibility = NamespaceVisibility::Exported;
+    assert_eq!(projected_files(&db, base, "f", visibility), [
+        vec![generated, files[0]],
+        files.clone()
+    ]);
+    let all = base.resolve(&db, name(&db, "f"), visibility);
+    assert_eq!(all.iter().map(|def| def.file(&db)).collect::<Vec<_>>(), [
+        files[0], generated
+    ]);
 }
 
 #[test]
@@ -401,6 +459,59 @@ fn projections_honor_visibility() {
 }
 
 #[test]
+fn only_analysis_follows_reexports_to_the_base_stub() {
+    let mut db = TestDb::new();
+    let (relay, _) = new_package(&mut db, "relay", &["stop"], &[("stop", "base")], &[]);
+    let stop = name(&db, "stop");
+    let visibility = NamespaceVisibility::Exported;
+    let definitions = relay.resolve_projected(&db, stop, visibility, Analysis);
+    assert_eq!(
+        Some(one_function(&db, &definitions).file(&db)),
+        stub_file(&db, "base")
+    );
+    assert!(relay.resolve(&db, stop, visibility).is_empty());
+    assert!(relay
+        .resolve_projected(&db, stop, visibility, Sources)
+        .is_empty());
+}
+
+#[test]
+fn only_analysis_finds_a_shipped_declaration_behind_conditional_writes() {
+    let mut db = TestDb::new();
+    let (relay, files) = new_package(
+        &mut db,
+        "relay",
+        &["current_env"],
+        &[("current_env", "rlang")],
+        &[
+            (
+                "workspace/relay/R/a.R",
+                "if (flag) current_env <- function(x) x",
+            ),
+            (
+                "workspace/relay/R/b.R",
+                "if (other) current_env <- function(y) y",
+            ),
+        ],
+    );
+    let Some(stub) = stub_file(&db, "rlang") else {
+        panic!("Missing rlang stub")
+    };
+    let visibility = NamespaceVisibility::Exported;
+    assert_eq!(projected_files(&db, relay, "current_env", visibility), [
+        vec![files[0], files[1], stub],
+        files.clone(),
+    ]);
+    files[1]
+        .set_source_text_override(&mut db)
+        .to(Some(String::from("current_env <- function(y) y")));
+    assert_eq!(projected_files(&db, relay, "current_env", visibility), [
+        files.clone(),
+        files
+    ]);
+}
+
+#[test]
 fn projections_follow_reexports_to_the_supplier() {
     let mut db = TestDb::new();
     let root = workspace_root(&db, "workspace");
@@ -428,6 +539,39 @@ fn projections_follow_reexports_to_the_supplier() {
         projected_files(&db, pkg, "renderText", NamespaceVisibility::Internal),
         [vec![], vec![]]
     );
+}
+
+#[test]
+fn filtering_generated_targets_does_not_expose_a_shadowed_import() {
+    let mut db = TestDb::new();
+    let root = workspace_root(&db, "workspace");
+    let (donor, files) = new_package(&mut db, "donor", &["f"], &[], &[(
+        "workspace/donor/R/a.R",
+        "f <- function(x) x",
+    )]);
+    let (relay, _) = new_package(&mut db, "relay", &["f"], &[("f", "donor")], &[]);
+    root.set_packages(&mut db).to(vec![donor, relay]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+    let generated = File::new(
+        &db,
+        file_path("workspace/relay/generated.R"),
+        FileRevision::zero(),
+        Some(String::from("f <- function(y) y")),
+        Some(relay),
+    );
+    relay.set_generated_files(&mut db, vec![generated]);
+    let visibility = NamespaceVisibility::Exported;
+    assert_eq!(projected_files(&db, relay, "f", visibility), [
+        vec![generated],
+        vec![]
+    ]);
+    generated
+        .set_source_text_override(&mut db)
+        .to(Some(String::from("if (flag) f <- function(y) y")));
+    assert_eq!(projected_files(&db, relay, "f", visibility), [
+        vec![generated, files[0]],
+        files
+    ]);
 }
 
 #[test]

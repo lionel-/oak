@@ -76,11 +76,15 @@ pub(crate) enum ObservedEvidence {
         definitions: Vec<Resolved>,
         route: Vec<String>,
     },
+    MixedReexport {
+        definitions: Vec<Resolved>,
+    },
     Exported {
         route: Vec<String>,
     },
     LazyData {
         package: String,
+        binds: bool,
     },
     PatternExport {
         package: String,
@@ -266,10 +270,14 @@ fn observe_evidence<'db>(db: &'db dyn Db, evidence: &SupplierEvidence<'db>) -> O
             definitions: observe_definitions(db, definitions),
             route: route(packages),
         },
+        SupplierEvidence::MixedReexport { definitions } => ObservedEvidence::MixedReexport {
+            definitions: observe_definitions(db, definitions),
+        },
         SupplierEvidence::Exported { route: packages } => ObservedEvidence::Exported {
             route: route(packages),
         },
-        SupplierEvidence::LazyData { package } => ObservedEvidence::LazyData {
+        SupplierEvidence::LazyData { package, binds } => ObservedEvidence::LazyData {
+            binds: *binds,
             package: package_path(db, *package),
         },
         SupplierEvidence::PatternExport { package } => ObservedEvidence::PatternExport {

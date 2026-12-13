@@ -5,37 +5,45 @@
 //! plain `f`. Inference records a bare callee as `Unknown` without looking it
 //! up, so a callee's type would not depend on lookup.
 //!
-//! Package values are opaque, so many of these types are `Unknown` whether
-//! the walk stops early, continues too far or finds no supplier. Those cases
-//! also pin the value path's steps ([`value_steps()`]), and check that the
-//! value reader takes the same steps as goto and the report
-//! ([`walk_labels()`]).
+//! For the same evidence and kind of use, compare the value path's
+//! steps ([`value_steps()`]) with goto and the report ([`walk_labels()`]).
+//! Test values separately when a stub or an attached
+//! dataset changes where value lookup stops.
 
 use std::fs;
 
 use aether_path::FilePath;
 use biome_rowan::TextSize;
+use oak_db::stub_file;
 use oak_db::walk_labels;
 use oak_db::DbInputs;
 use oak_db::EnvironmentStatus;
 use oak_db::File;
 use oak_db::FileRevision;
+use oak_db::Name;
+use oak_db::NamespaceVisibility;
 use oak_db::OakDatabase;
 use oak_db::Package;
 use oak_db::PackageFiles;
+use oak_db::PackageProjection;
 use oak_db::Root;
 use oak_db::RootKind;
+use oak_db::Supplier;
+use oak_db::SupplierEvidence;
 use oak_db::WalkReader;
 use oak_package_metadata::namespace::Namespace;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::UseId;
 use oak_types::value_steps;
+use oak_types::SemanticModel;
+use oak_types::Type;
 use salsa::Setter;
 use tempfile::TempDir;
 
 use crate::support::project_url;
 use crate::support::shown;
 use crate::support::type_at;
+use crate::support::value_steps_at;
 use crate::support::workspace_scripts;
 
 /// A library package: name, `NAMESPACE` text, source of its single `R/` file
@@ -189,10 +197,17 @@ fn checked_type_at(db: &OakDatabase, file: File, needle: &str) -> Option<String>
     type_at(db, file, needle)
 }
 
+fn last(db: &OakDatabase, file: File, needle: &str) -> TextSize {
+    let Some(offset) = file.source_text(db).rfind(needle) else {
+        panic!("Missing {needle}")
+    };
+    TextSize::from(offset as u32)
+}
+
 /// The value-path steps at the last occurrence of `needle`, checked against
 /// the steps goto and the report take.
 fn steps_at(db: &OakDatabase, file: File, needle: &str) -> Vec<String> {
-    let offset = TextSize::from(file.source_text(db).rfind(needle).unwrap() as u32);
+    let offset = last(db, file, needle);
     let scope = file.scope_at(db, offset);
     let use_id = scope
         .use_sites(db)
@@ -240,6 +255,44 @@ fn assert_readers_take_the_same_steps(
     assert_eq!(walk(WalkReader::Report), values);
 }
 
+/// Check the shared stopping point as well as each reader's answer. A
+/// terminating package step must have a terminating supplier, even without
+/// a navigation target.
+fn check_readers(
+    db: &OakDatabase,
+    file: File,
+    needle: &str,
+    ty: &str,
+    targets: &[Package],
+    supplier: Option<&str>,
+) {
+    assert_eq!(checked_type_at(db, file, needle), shown(ty));
+    let offset = last(db, file, needle);
+    let files: Vec<_> = file
+        .resolve_at(db, offset)
+        .iter()
+        .map(|def| def.file(db))
+        .collect();
+    assert_eq!(
+        files,
+        targets
+            .iter()
+            .map(|pkg| pkg.source_files(db)[0])
+            .collect::<Vec<_>>()
+    );
+    let Some(report) = file.suppliers_at(db, offset) else {
+        panic!("Missing supplier report")
+    };
+    assert_eq!(report.paths.len(), 1);
+    let endings: Vec<_> = report.paths[0]
+        .suppliers
+        .iter()
+        .map(Supplier::ends_path)
+        .collect();
+    assert_eq!(endings, [true]);
+    assert_eq!(report.supplying_package(db), supplier);
+}
+
 fn steps(steps: &[&str]) -> Vec<String> {
     steps.iter().map(|step| step.to_string()).collect()
 }
@@ -264,7 +317,7 @@ fn test_top_level_scope_with_a_local_write_and_an_unresolved_source() {
         "if (cond) filter <- 1 else source(\"missing.R\")\nfilter\n",
         "filter",
     );
-    assert_eq!(ty, shown("1 | Unknown"));
+    assert_eq!(ty, shown("1 | function(x)"));
 }
 
 #[test]
@@ -287,7 +340,7 @@ fn test_function_scope_with_a_local_write_and_an_unresolved_source() {
         "f <- function() {\n  if (cond) filter <- 1 else source(\"missing.R\")\n  filter\n}\n",
         "filter",
     );
-    assert_eq!(ty, shown("1 | Unknown"));
+    assert_eq!(ty, shown("1 | function(x)"));
 }
 
 #[test]
@@ -337,7 +390,7 @@ fn test_possible_attach_with_a_definition() {
     assert_eq!(
         case,
         (
-            shown("Unknown"),
+            shown("function() | function(x)"),
             steps(&[
                 "own chain",
                 "top level: undefined",
@@ -379,7 +432,7 @@ fn test_reached_gap_in_front_of_a_supplier() {
     assert_eq!(
         case,
         (
-            shown("Unknown"),
+            shown("Unknown | function()"),
             steps(&[
                 "own chain",
                 "top level: undefined",
@@ -401,7 +454,7 @@ fn test_gap_before_an_attach_leaves_it_possible() {
     assert_eq!(
         case,
         (
-            shown("Unknown"),
+            shown("function() | Unknown"),
             steps(&[
                 "own chain",
                 "top level: undefined",
@@ -490,7 +543,7 @@ fn test_pattern_export() {
     assert_eq!(
         case,
         (
-            shown("Unknown"),
+            shown("Unknown | function(x)"),
             steps(&[
                 "own chain",
                 "top level: undefined",
@@ -503,23 +556,30 @@ fn test_pattern_export() {
 
 #[test]
 fn test_conditional_export() {
-    let case = script_case(
-        &[
-            (
-                "cond",
-                "if (unix) export(filter)\n",
-                Some("filter <- function(x) x\n"),
-                "",
-            ),
-            STATS,
-        ],
-        "library(cond)\nfilter\n",
-        "filter",
-    );
+    let (mut db, _dir, packages) = library_db(&[
+        (
+            "cond",
+            "if (unix) export(filter)\n",
+            Some("filter <- function(x) x\n"),
+            "",
+        ),
+        STATS,
+    ]);
+    let file = workspace_scripts(&mut db, &[("main.R", "library(cond)\nfilter\n")])[0];
+    let case = case_at(&db, file, "filter");
+    let Some(Type::Union(union)) = SemanticModel::new(&db, file).type_at(last(&db, file, "filter"))
+    else {
+        panic!("Expected both filter functions")
+    };
+    let [Type::Function(front), Type::Function(back)] = union.elements(&db) else {
+        panic!("Expected both filter functions")
+    };
+    assert_eq!(front.file(&db), packages[0].source_files(&db)[0]);
+    assert_eq!(back.file(&db), packages[1].source_files(&db)[0]);
     assert_eq!(
         case,
         (
-            shown("Unknown"),
+            shown("function(x) | function(x)"),
             steps(&[
                 "own chain",
                 "top level: undefined",
@@ -530,49 +590,68 @@ fn test_conditional_export() {
     );
 }
 
+/// The dataset ends value lookup, but navigation and the supplier report
+/// still reach the function behind it.
 #[test]
 fn test_lazy_data() {
     let (mut db, _dir, packages) = library_db(&[("pkg", "", Some(""), ""), STATS]);
     packages[0].set_lazy_data(&mut db, vec![String::from("filter")]);
-    let files = workspace_scripts(&mut db, &[("main.R", "library(pkg)\nfilter\n")]);
+    let file = workspace_scripts(&mut db, &[("main.R", "library(pkg)\nfilter\n")])[0];
+    let offset = last(&db, file, "filter");
+    let [definition] = file.resolve_at(&db, offset)[..] else {
+        panic!("Expected the stats function")
+    };
+    assert_eq!(definition.file(&db), packages[1].source_files(&db)[0]);
+    let Some(report) = file.suppliers_at(&db, offset) else {
+        panic!("Missing supplier report")
+    };
+    assert_eq!(report.supplying_package(&db), Some("stats"));
+    assert_eq!(type_at(&db, file, "filter"), shown("Unknown"));
     assert_eq!(
-        case_at(&db, files[0], "filter"),
-        (
-            shown("Unknown"),
-            steps(&[
-                "own chain",
-                "top level: undefined",
-                "package pkg: possible",
-                "package stats: definite"
-            ])
-        )
+        value_steps_at(&db, file, "filter"),
+        steps(&["own chain", "top level: undefined", "package pkg: definite"])
     );
 }
 
-/// A lazy dataset doesn't end lookup, so a variable behind it joins the
-/// dataset's `Unknown` with the candidates in front of it and behind it.
-/// Every candidate behind a package layer is a package, whose value is
-/// `Unknown` too, so the join shows in the steps.
 #[test]
-fn test_lazy_data_joins_the_candidates_around_it() {
+fn test_lazy_data_keeps_only_candidates_in_front_of_it() {
     let (mut db, _dir, packages) = library_db(&[("pkg", "", Some(""), ""), STATS]);
     packages[0].set_lazy_data(&mut db, vec![String::from("filter")]);
     let files = workspace_scripts(&mut db, &[(
         "main.R",
         "library(pkg)\nif (cond) filter <- 1\nfilter\n",
     )]);
-    assert_eq!(
-        case_at(&db, files[0], "filter\n"),
-        (
-            shown("1 | Unknown"),
-            steps(&[
-                "own chain",
-                "top level: possible",
-                "package pkg: possible",
-                "package stats: definite"
-            ])
-        )
+    assert_eq!(type_at(&db, files[0], "filter\n"), shown("1 | Unknown"));
+}
+
+#[test]
+fn test_unread_lazy_data_can_mask_an_export_or_a_later_function() {
+    let (mut db, _dir, packages) = library_db(&[P, STATS]);
+    let package = packages[0];
+    package.set_has_lazy_data_index(&mut db).to(true);
+    let file = workspace_scripts(&mut db, &[("main.R", "library(p)\nf\nfilter\np::f")])[0];
+    assert_eq!(type_at(&db, file, "p::f"), shown("function()"));
+    check_readers(
+        &db,
+        file,
+        "f\n",
+        "function() | Unknown",
+        &packages[..1],
+        Some("p"),
     );
+    check_readers(
+        &db,
+        file,
+        "filter",
+        "Unknown | function(x)",
+        &packages[1..],
+        Some("stats"),
+    );
+    package.set_lazy_data(&mut db, vec![]);
+    assert_eq!(type_at(&db, file, "f\n"), shown("function()"));
+    assert_eq!(type_at(&db, file, "filter"), shown("function(x)"));
+    package.set_lazy_data(&mut db, vec![String::from("f")]);
+    assert_eq!(type_at(&db, file, "f\n"), shown("Unknown"));
 }
 
 #[test]
@@ -581,7 +660,7 @@ fn test_top_level_read_under_a_pinned_source_call() {
     assert_eq!(
         case,
         (
-            shown("Unknown | 1"),
+            shown("function(x) | 1"),
             steps(&[
                 "own chain",
                 "top level: undefined",
@@ -604,7 +683,7 @@ fn test_top_level_read_under_a_function_body_source_call() {
     assert_eq!(
         case,
         (
-            shown("Unknown"),
+            shown("function(x) | Unknown"),
             steps(&[
                 "own chain",
                 "top level: undefined",
@@ -628,7 +707,7 @@ fn test_function_body_read_under_a_pinned_source_call() {
     assert_eq!(
         case,
         (
-            shown("Unknown | 1"),
+            shown("function(x) | 1"),
             steps(&[
                 "lexical: undefined",
                 "own chain",
@@ -650,7 +729,7 @@ fn test_function_body_read_under_a_function_body_source_call() {
     assert_eq!(
         case,
         (
-            shown("Unknown | 1"),
+            shown("function(x) | 1"),
             steps(&[
                 "lexical: undefined",
                 "own chain",
@@ -754,7 +833,7 @@ fn test_eager_read_of_a_conditional_export_in_an_earlier_sourced_file() {
     assert_eq!(
         case_at(&db, files[2], "f\n"),
         (
-            shown("Unknown"),
+            shown("Unknown | function()"),
             steps(&[
                 "own chain",
                 "top level: undefined",
@@ -776,7 +855,7 @@ fn test_gap_behind_a_winner() {
     assert_eq!(
         case_at(&db, file, "f\n"),
         (
-            shown("Unknown"),
+            shown("function()"),
             steps(&["own chain", "top level: undefined", "import q: definite"])
         )
     );
@@ -810,4 +889,548 @@ fn environment_gap_follows_conditional_local_writes() {
             ])
         )
     );
+}
+
+#[test]
+fn test_package_values_follow_imports_and_reexports() {
+    let (mut db, _dir, _) = library_db(&[P, ("relay", "export(f)\nimportFrom(p, f)\n", None, "")]);
+    let file = workspace_package(
+        &mut db,
+        "importFrom(relay, f)\n",
+        "g <- function() f\nrelay::f\nrelay:::f",
+    );
+    assert_eq!(
+        checked_type_at(&db, file, "f\nrelay::f"),
+        shown("function()")
+    );
+    assert_eq!(type_at(&db, file, "relay::f"), shown("function()"));
+    assert_eq!(type_at(&db, file, "relay:::f"), shown("Unknown"));
+}
+
+#[test]
+fn test_imports_and_reexports_can_reach_the_base_stub() {
+    let (mut db, _dir, _) =
+        library_db(&[("relay", "export(stop)\nimportFrom(base, stop)\n", None, "")]);
+    let file = workspace_package(
+        &mut db,
+        "importFrom(base, stop)\n",
+        "reader <- function() stop\nrelay::stop",
+    );
+    for needle in ["stop\n", "relay::stop"] {
+        assert_eq!(
+            type_at(&db, file, needle),
+            shown("function(..., call. = TRUE, domain = NULL) -> Never")
+        );
+    }
+}
+
+#[test]
+fn test_package_value_through_a_sourced_binding() {
+    let (mut db, _dir, _) = library_db(&[P]);
+    let files = workspace_scripts(&mut db, &[
+        ("main.R", "source('helper.R')\ng\n"),
+        ("helper.R", "library(p)\ng <- f\n"),
+    ]);
+    assert_eq!(checked_type_at(&db, files[0], "g"), shown("function()"));
+}
+
+#[test]
+fn test_missing_base_precedes_depends_but_follows_imports() {
+    let mask = ("mask", "export(stop)", Some("stop <- function(x) x"), "");
+    let reader = Some("reader <- function() stop");
+    let (db, _dir, packages) = library_db(&[
+        mask,
+        ("client", "", reader, "mask"),
+        ("importer", "importFrom(mask, stop)", reader, "mask"),
+    ]);
+    let read = |package: Package| type_at(&db, package.source_files(&db)[0], "stop");
+    assert_eq!(
+        read(packages[1]),
+        shown("function(..., call. = TRUE, domain = NULL) -> Never")
+    );
+    assert_eq!(read(packages[2]), shown("function(x)"));
+    assert_eq!(
+        script_type(&[mask], "library(mask)\nstop", "stop"),
+        shown("function(x)")
+    );
+}
+
+#[test]
+fn test_attached_lazy_data_masks_even_a_conditional_export() {
+    for (namespace, conditional) in [
+        ("if (unix) export(filter)", true),
+        ("export(filter)", false),
+    ] {
+        let (mut db, _dir, packages) = library_db(&[
+            ("pkg", namespace, Some("filter <- function(y) y"), ""),
+            STATS,
+        ]);
+        let file =
+            workspace_scripts(&mut db, &[("main.R", "library(pkg)\nfilter\npkg::filter")])[0];
+        let before = if conditional {
+            "function(y) | function(x)"
+        } else {
+            "function(y)"
+        };
+        assert_eq!(type_at(&db, file, "filter\n"), shown(before));
+        packages[0].set_lazy_data(&mut db, vec![String::from("filter")]);
+        assert_eq!(type_at(&db, file, "filter\n"), shown("Unknown"));
+        let definitions = file.resolve_at(&db, last(&db, file, "filter\n"));
+        let files: Vec<_> = definitions
+            .iter()
+            .map(|definition| definition.file(&db))
+            .collect();
+        let own = packages[0].source_files(&db)[0];
+        if conditional {
+            assert_eq!(files, [own, packages[1].source_files(&db)[0]]);
+        } else {
+            assert_eq!(files, [own]);
+            assert_eq!(type_at(&db, file, "pkg::filter"), shown("function(y)"));
+        }
+    }
+}
+
+#[test]
+fn test_conditional_package_write_keeps_the_next_package() {
+    let front = (
+        "front",
+        "exportPattern(\".\")",
+        Some("if (flag) filter <- function(y) y"),
+        "",
+    );
+    let (mut db, _dir, packages) = library_db(&[front, STATS]);
+    let file = workspace_scripts(&mut db, &[("main.R", "library(front)\nfilter")])[0];
+    let source = packages[0].source_files(&db)[0];
+    let conditional = |db: &OakDatabase| {
+        assert_eq!(
+            checked_type_at(db, file, "filter"),
+            shown("function(y) | function(x)")
+        );
+        let definitions = file.resolve_at(db, last(db, file, "filter"));
+        assert_eq!(
+            definitions
+                .iter()
+                .map(|def| def.file(db))
+                .collect::<Vec<_>>(),
+            [source, packages[1].source_files(db)[0]]
+        );
+        let Some(report) = file.suppliers_at(db, last(db, file, "filter")) else {
+            panic!("Missing supplier report")
+        };
+        assert_eq!(report.packages, packages);
+        assert_eq!(report.supplying_package(db), Some("stats"));
+        assert_eq!(
+            report.paths[0].suppliers,
+            packages
+                .iter()
+                .zip(definitions)
+                .map(|(&package, definition)| Supplier {
+                    evidence: SupplierEvidence::Definitions {
+                        definitions: vec![definition],
+                        route: vec![package]
+                    },
+                    definite: package == packages[1],
+                })
+                .collect::<Vec<_>>()
+        );
+    };
+    conditional(&db);
+    source
+        .set_source_text_override(&mut db)
+        .to(Some(String::from("filter <- function(y) y")));
+    check_readers(
+        &db,
+        file,
+        "filter",
+        "function(y)",
+        &packages[..1],
+        Some("front"),
+    );
+    source
+        .set_source_text_override(&mut db)
+        .to(front.2.map(String::from));
+    conditional(&db);
+}
+
+#[test]
+fn test_import_from_requires_the_conditional_pattern_export() {
+    let (mut db, _dir, packages) = library_db(&[(
+        "front",
+        "exportPattern(\".\")",
+        Some("if (flag) stop <- function(y) y"),
+        "",
+    )]);
+    let file = workspace_package(&mut db, "importFrom(front, stop)", "g <- function() stop");
+    check_readers(&db, file, "stop", "function(y)", &packages, Some("front"));
+}
+
+#[test]
+fn test_import_from_a_conditional_export_with_a_conditional_write() {
+    let (mut db, _dir, packages) = library_db(&[
+        (
+            "front",
+            "if (cond) export(stop)",
+            Some("if (flag) stop <- function(y) y"),
+            "",
+        ),
+        ("base", "export(stop)", Some("stop <- function(x) x"), ""),
+    ]);
+    let file = workspace_package(&mut db, "importFrom(front, stop)", "g <- function() stop");
+    check_readers(
+        &db,
+        file,
+        "stop",
+        "function(y) | Unknown",
+        &packages[..1],
+        Some("front"),
+    );
+}
+
+#[test]
+fn test_listed_export_masks_later_packages_even_with_a_conditional_write() {
+    check_certain_export("exportPattern(\".\")", Some(vec![String::from("stop")]));
+}
+
+#[test]
+fn test_explicit_export_masks_later_packages_even_with_a_conditional_write() {
+    check_certain_export("export(stop)", None);
+}
+
+fn check_certain_export(namespace: &str, listed: Option<Vec<String>>) {
+    let (mut db, _dir, packages) = library_db(&[
+        (
+            "front",
+            namespace,
+            Some("if (flag) stop <- function(y) y"),
+            "",
+        ),
+        ("mask", "export(stop)", Some("stop <- function(x) x"), ""),
+    ]);
+    packages[0].set_export_names(&mut db, listed);
+    let file = workspace_scripts(&mut db, &[(
+        "main.R",
+        "library(mask)\nlibrary(front)\nstop\nfront::stop",
+    )])[0];
+    check_readers(
+        &db,
+        file,
+        "stop\n",
+        "function(y) | Unknown",
+        &packages[..1],
+        Some("front"),
+    );
+    assert_eq!(
+        type_at(&db, file, "front::stop"),
+        shown("function(y) | Unknown")
+    );
+}
+
+#[test]
+fn test_conditional_package_write_keeps_the_reexport() {
+    let front = (
+        "front",
+        "export(f)\nimportFrom(p, f)",
+        Some("if (flag) f <- function(y) y"),
+        "",
+    );
+    for (libraries, expected) in [
+        (vec![front, P], "function(y) | function()"),
+        (vec![front], "function(y) | Unknown"),
+    ] {
+        let (mut db, _dir, packages) = library_db(&libraries);
+        let file = workspace_scripts(&mut db, &[(
+            "main.R",
+            "library(front)\nf\nfront::f\nfront:::f",
+        )])[0];
+        check_readers(&db, file, "f\nfront::f", expected, &packages, None);
+        let offset = last(&db, file, "f\nfront::f");
+        let Some(report) = file.suppliers_at(&db, offset) else {
+            panic!("Missing supplier report")
+        };
+        assert_eq!(report.packages, packages);
+        assert_eq!(report.paths[0].suppliers, [Supplier {
+            evidence: SupplierEvidence::MixedReexport {
+                definitions: file.resolve_at(&db, offset)
+            },
+            definite: true,
+        }]);
+        assert_eq!(type_at(&db, file, "front::f"), shown(expected));
+        assert_eq!(type_at(&db, file, "front:::f"), shown("function(y)"));
+    }
+}
+
+#[test]
+fn test_explicit_import_from_an_absent_non_base_package() {
+    let (mut db, _dir, _) = library_db(&[]);
+    let file = workspace_package(
+        &mut db,
+        "importFrom(rlang, current_env)",
+        "reader <- function() current_env",
+    );
+    assert_eq!(
+        type_at(&db, file, "current_env"),
+        shown("function() -> Environment(.(parent.frame()))")
+    );
+}
+
+#[test]
+fn test_last_attach_wins() {
+    let other = ("other", "export(f)", Some("f <- function(x) x"), "");
+    assert_eq!(
+        script_type(&[P, other], "library(p)\nlibrary(other)\nf", "f"),
+        shown("function(x)")
+    );
+}
+
+#[test]
+fn test_attached_function_prefers_the_non_base_stub() {
+    let (mut db, _dir, _) = library_db(&[(
+        "rlang",
+        "export(current_env)",
+        Some("current_env <- function(x) x"),
+        "",
+    )]);
+    let file = workspace_scripts(&mut db, &[("main.R", "library(rlang)\ncurrent_env")])[0];
+    let Some(Type::Function(function)) =
+        SemanticModel::new(&db, file).type_at(last(&db, file, "current_env"))
+    else {
+        panic!("Missing attached current_env")
+    };
+    assert_eq!(Some(function.file(&db)), stub_file(&db, "rlang"));
+}
+
+#[test]
+fn named_import_without_targets_still_names_the_donor() {
+    let relay = ("relay", "export(f)\nimportFrom(p, f)", None, "");
+    let base = ("base", "", Some("f <- function(x) x"), "");
+    for donor in [
+        None,
+        Some(("p", "exportPattern('.')", Some(""), "")),
+        Some(("p", "if (unix) export(f)", None, "")),
+        Some(("p", "", Some("f <- function(private) private"), "")),
+    ] {
+        let mut libraries = vec![relay, base];
+        libraries.extend(donor);
+        let (mut db, _dir, packages) = library_db(&libraries);
+        for (import, through_relay) in [("importFrom(p, f)", false), ("importFrom(relay, f)", true)]
+        {
+            let file = workspace_package(&mut db, import, "g <- function() f");
+            check_readers(&db, file, "f", "Unknown", &[], Some("p"));
+            let Some(report) = file.suppliers_at(&db, last(&db, file, "f")) else {
+                panic!("Missing supplier report")
+            };
+            let expected = if donor.is_none() {
+                SupplierEvidence::UnknownPackage {
+                    name: String::from("p"),
+                }
+            } else {
+                let route = if through_relay {
+                    vec![packages[0], packages[2]]
+                } else {
+                    vec![packages[2]]
+                };
+                SupplierEvidence::Exported { route }
+            };
+            assert_eq!(report.paths[0].suppliers, [Supplier {
+                evidence: expected,
+                definite: true
+            }]);
+        }
+    }
+}
+
+#[test]
+fn direct_and_reexported_named_imports_require_the_same_conditional_directive() {
+    let relay = ("relay", "export(f)\nimportFrom(p, f)", None, "");
+    let donor = (
+        "p",
+        "if (unix) export(f)",
+        Some("if (flag) f <- function(y) y"),
+        "",
+    );
+    let (mut db, _dir, packages) = library_db(&[donor, relay]);
+    for import in ["importFrom(p, f)", "importFrom(relay, f)"] {
+        let file = workspace_package(
+            &mut db,
+            import,
+            "g <- function() f\np::f\nrelay::f\nrelay:::f",
+        );
+        check_readers(
+            &db,
+            file,
+            "f\np::f",
+            "function(y) | Unknown",
+            &packages[..1],
+            Some("p"),
+        );
+        assert_eq!(
+            type_at(&db, file, "relay::f"),
+            shown("function(y) | Unknown")
+        );
+        assert_eq!(type_at(&db, file, "p::f"), shown("function(y) | Unknown"));
+        let (_, source) = file.resolve_namespace(
+            &db,
+            Name::new(&db, "p"),
+            Name::new(&db, "f"),
+            NamespaceVisibility::Exported,
+            PackageProjection::All,
+        );
+        assert_eq!(
+            source.definitions(),
+            file.resolve_at(&db, last(&db, file, "f\np::f"))
+        );
+        assert_eq!(type_at(&db, file, "relay:::f"), shown("Unknown"));
+    }
+}
+
+#[test]
+fn skipped_package_can_change_the_result_of_a_base_call() {
+    let base = (
+        "base",
+        "",
+        Some("stop <- function(...) NULL\nc <- function(...) NULL"),
+        "",
+    );
+    for (namespace, source) in [
+        (
+            "if (unix) export(stop, c)",
+            Some("stop <- c <- function(...) 1"),
+        ),
+        ("if (unix) export(stop, c)", None),
+        ("exportPattern('.')", None),
+        (
+            "exportPattern('.')",
+            Some("if (flag) stop <- c <- function(...) 1"),
+        ),
+    ] {
+        let front = ("front", namespace, source, "");
+        let (mut db, _dir, _) = library_db(&[front, base]);
+        let file = workspace_scripts(&mut db, &[("main.R", "library(front)\nc(1)\nstop()")])[0];
+        assert_eq!(type_at(&db, file, "()"), shown("Unknown"));
+        assert_eq!(type_at(&db, file, "(1)"), shown("Unknown | 1"));
+    }
+}
+
+#[test]
+fn unindexed_base_is_not_a_competitor_to_its_own_fallback() {
+    let (mut db, _dir, _) = library_db(&[("base", "", None, "")]);
+    let file = workspace_scripts(&mut db, &[("main.R", "c(1)\nstop()")])[0];
+    assert_eq!(type_at(&db, file, "()"), shown("Never"));
+    assert_eq!(type_at(&db, file, "(1)"), shown("1"));
+}
+
+#[test]
+fn a_conditional_directive_can_export_a_fallback_beside_a_pattern() {
+    let relay = ("relay", "export(f)\nimportFrom(p, f)", None, "");
+    let donor = (
+        "p",
+        "exportPattern('.')\nif (unix) export(f)",
+        Some("if (flag) f <- function(y) y"),
+        "",
+    );
+    let (mut db, _dir, _) = library_db(&[donor, relay, Q]);
+    let files = workspace_scripts(&mut db, &[
+        ("alone.R", "library(p)\nf\np::f"),
+        ("behind.R", "library(q)\nlibrary(p)\nf"),
+    ]);
+    assert_eq!(
+        checked_type_at(&db, files[0], "f\np::f"),
+        type_at(&db, files[0], "p::f")
+    );
+    assert_eq!(
+        checked_type_at(&db, files[1], "f"),
+        shown("function(y) | Unknown | function()")
+    );
+    let file = workspace_package(
+        &mut db,
+        "importFrom(p, f)",
+        "g <- function() f\np::f\nrelay::f",
+    );
+    for needle in ["f\np::f", "p::f", "relay::f"] {
+        assert_eq!(type_at(&db, file, needle), shown("function(y) | Unknown"));
+    }
+}
+
+#[test]
+fn a_dataset_alone_cannot_shadow_a_call_on_a_possible_attach() {
+    let base = ("base", "", Some("stop <- function(...) NULL"), "");
+    let (mut db, _dir, packages) = library_db(&[("front", "export(other)", None, ""), base]);
+    packages[0].set_has_lazy_data_index(&mut db).to(true);
+    let file = workspace_scripts(&mut db, &[("main.R", "if (flag) library(front)\nstop()")])[0];
+    assert_eq!(type_at(&db, file, "()"), shown("Never"));
+    packages[0].set_lazy_data(&mut db, vec![String::from("stop")]);
+    assert_eq!(type_at(&db, file, "()"), shown("Never"));
+}
+
+#[test]
+fn possible_attaches_treat_fetched_pattern_misses_conservatively() {
+    let base = ("base", "", Some("stop <- function(...) NULL"), "");
+    for pattern in ["exportPattern('.')", "exportPattern('^foo')"] {
+        let front = ("front", pattern, Some("foo <- function() 1"), "");
+        let (mut db, _dir, _) = library_db(&[front, STATS, base]);
+        let file = workspace_scripts(&mut db, &[(
+            "main.R",
+            "if (flag) library(front)\nfilter\nstop()",
+        )])[0];
+        assert_eq!(
+            checked_type_at(&db, file, "filter"),
+            shown("Unknown | function(x)")
+        );
+        assert_eq!(type_at(&db, file, "()"), shown("Unknown"));
+    }
+}
+
+#[test]
+fn a_conditional_pattern_can_export_a_fetched_stop() {
+    let front = ("front", r#"if (unix) exportPattern("^[^\\.]")"#, None, "");
+    let base = ("base", "", Some("stop <- function(...) NULL"), "");
+    let (mut db, dir, packages) = library_db(&[front, base]);
+    let Some(path) = FilePath::from_path_buf(dir.path().join("front/R/stop.R")) else {
+        panic!("Invalid package file path")
+    };
+    let stop = File::new(
+        &db,
+        path,
+        FileRevision::zero(),
+        Some(String::from(r#"stop <- function(...) "front""#)),
+        Some(packages[0]),
+    );
+    packages[0].set_source_files(&mut db, vec![stop]);
+    let file = workspace_scripts(&mut db, &[(
+        "main.R",
+        "if (flag) library(front)\nstop(\"x\")",
+    )])[0];
+    assert_eq!(type_at(&db, file, "(\"x\")"), shown("Unknown"));
+}
+
+#[test]
+fn an_uncertain_mixed_reexport_can_shadow_a_base_call() {
+    let donor = ("donor", "export(c)", Some("c <- function(...) 2"), "");
+    let wrapper = (
+        "wrapper",
+        "importFrom(donor, c)\nexport(c)",
+        Some("if (flag) c <- function(...) 1"),
+        "",
+    );
+    let base = ("base", "", Some("c <- function(...) NULL"), "");
+    let (mut db, _dir, _) = library_db(&[wrapper, donor, base]);
+    let files = workspace_scripts(&mut db, &[
+        (
+            "main.R",
+            "run <- function() { library(wrapper); source('helper.R') }",
+        ),
+        ("helper.R", "c(1)"),
+    ]);
+    let file = files[1];
+    let Some(report) = file.suppliers_at(&db, last(&db, file, "c")) else {
+        panic!("Missing report")
+    };
+    assert_eq!(report.supplying_package(&db), Some("base"));
+    assert_eq!(
+        report
+            .supplying_package_with_shadowing(&db)
+            .map(|candidate| candidate.may_be_shadowed),
+        Some(true)
+    );
+    assert_eq!(type_at(&db, file, "(1)"), shown("Unknown | 1"));
 }

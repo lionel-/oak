@@ -16,10 +16,13 @@ use oak_core::syntax_ext::AnyRStatementExt;
 use oak_core::syntax_ext::RBinaryExpressionExt;
 use oak_core::syntax_ext::RCallExt;
 use oak_core::syntax_ext::RIdentifierExt;
+use oak_db::namespace_selectors;
 use oak_db::stub_declaration_table;
 use oak_db::Db;
 use oak_db::Definition;
 use oak_db::File;
+use oak_db::Name;
+use oak_db::PackageProjection;
 use oak_db::Scope;
 use oak_semantic::effects::CallContext;
 use oak_semantic::effects::CallMatch;
@@ -45,6 +48,7 @@ use super::ScopeInference;
 use crate::events::Event;
 use crate::events::EventKind;
 use crate::length::Length;
+use crate::place_load::package_value_type;
 use crate::place_load::place_load;
 use crate::types::AtomicKind;
 use crate::types::AtomicType;
@@ -205,6 +209,20 @@ impl<'db> InferenceBuilder<'db> {
 
             AnyRExpression::RIdentifier(identifier) => self.infer_identifier(identifier),
 
+            AnyRExpression::RNamespaceExpression(namespace) => {
+                let Some((package, name, visibility)) = namespace_selectors(namespace) else {
+                    return Type::Unknown;
+                };
+                let (_, source) = self.file.resolve_namespace(
+                    self.db,
+                    Name::new(self.db, package.as_str()),
+                    Name::new(self.db, name.as_str()),
+                    visibility,
+                    PackageProjection::Analysis,
+                );
+                package_value_type(self.db, &source)
+            },
+
             AnyRExpression::RParenthesizedExpression(parenthesized) => match parenthesized.body() {
                 Ok(body) => self.infer_expression(&body),
                 Err(_) => Type::Unknown,
@@ -251,7 +269,6 @@ impl<'db> InferenceBuilder<'db> {
             AnyRExpression::RDots(_) |
             AnyRExpression::RExtractExpression(_) |
             AnyRExpression::RForStatement(_) |
-            AnyRExpression::RNamespaceExpression(_) |
             AnyRExpression::RNextExpression(_) |
             AnyRExpression::RRepeatStatement(_) |
             AnyRExpression::RSubset(_) |
@@ -395,16 +412,19 @@ impl<'db> InferenceBuilder<'db> {
     /// may also resolve in an unidentified environment. That alternative
     /// contributes `Unknown`, even when the package function never returns.
     ///
-    /// A bare callee name is recorded as `Unknown` rather than looked up as
-    /// a value, because R skips bindings that aren't functions when it looks
-    /// up a callee: after `c <- 1`, `c(2)` still calls `base::c()`.
+    /// Named callees use `callee_function()` rather than value lookup. In
+    /// particular, R skips non-functions for a bare name: after `c <- 1`,
+    /// `c(2)` still calls `base::c()`.
     ///
     /// The index selects the expressions to infer inside arguments, even
     /// when the call itself has no known result (for example, in a pipe).
     fn infer_call(&mut self, call: &RCall) -> Type<'db> {
         match call.function() {
-            Ok(AnyRExpression::RIdentifier(identifier)) => {
-                self.record(&AnyRExpression::RIdentifier(identifier), Type::Unknown);
+            Ok(
+                function @ (AnyRExpression::RIdentifier(_) |
+                AnyRExpression::RNamespaceExpression(_)),
+            ) => {
+                self.record(&function, Type::Unknown);
             },
             Ok(function) => {
                 self.infer_expression(&function);

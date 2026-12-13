@@ -6,6 +6,7 @@ use oak_db::OakDatabase;
 use oak_db::PackageProjection;
 use oak_types::SemanticModel;
 use oak_types::Type;
+use salsa::plumbing::AsId;
 use salsa::Setter;
 
 use crate::support::install_package;
@@ -238,6 +239,11 @@ fn test_declared_type_words_follow_their_formals() {
         shown("function(h = function() 1) -> .(h)")
     );
     assert_eq!(type_at(&db, file, "function()"), shown("function()"));
+    let reader = upsert(&mut db, "reader.R", "base::f");
+    assert_eq!(
+        type_at(&db, reader, "f"),
+        shown("function(x: Integer, y: Double = 1, ...) -> Character")
+    );
 }
 
 #[test]
@@ -274,4 +280,133 @@ fn test_c_keeps_the_vector_alternative_of_a_possible_function() {
         ),
         shown("Unknown")
     );
+}
+
+const STOP: &str = "function(..., call. = TRUE, domain = NULL) -> Never";
+
+#[test]
+fn test_package_values_without_a_library() {
+    assert_eq!(type_in("g <- stop; g", "g"), shown(STOP));
+    assert_eq!(type_in("f <- function() stop", "stop"), shown(STOP));
+    assert_eq!(type_in("stop <- 1; stop\n", "stop\n"), shown("1"));
+    assert_eq!(type_in("stop <- 1; base::stop", "base::stop"), shown(STOP));
+    assert_eq!(type_in("g <- base:::stop; g", "g"), shown(STOP));
+    assert_eq!(
+        type_in("f <- function() base::stop; base::c", "base::stop"),
+        shown(STOP)
+    );
+    assert_eq!(type_in("'base'::'stop'", "'stop'"), shown(STOP));
+    assert_eq!(
+        type_in("with(df, stop)", "stop"),
+        shown(&format!("Unknown | ({STOP})"))
+    );
+}
+
+#[test]
+fn test_package_values_do_not_change_call_heads() {
+    assert_eq!(type_in("stop('x')", "stop"), shown("Unknown"));
+    assert_eq!(type_in("base::stop('x')", "base::stop"), shown("Unknown"));
+    assert_eq!(type_in("base::stop('x')", "('x')"), shown("Never"));
+    assert_eq!(type_in("g <- stop; g('x')", "('x')"), shown("Unknown"));
+}
+
+#[test]
+fn test_package_values_join_the_reaching_bindings() {
+    let mut db = OakDatabase::new();
+    install_package(&mut db, "base", None, &[(
+        "base.R",
+        "identity <- function(x) x",
+    )]);
+    let file = upsert(&mut db, "test.R", "if (flag) stop <- identity; stop\n");
+    assert_eq!(
+        type_at(&db, file, "stop\n"),
+        shown(&format!("function(x) | ({STOP})"))
+    );
+}
+
+#[test]
+fn test_package_values_keep_the_stub_identity_when_sources_arrive() {
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", "stop\nbase::stop");
+    let identity = |db: &OakDatabase| {
+        let model = SemanticModel::new(db, file);
+        let Some(Type::Function(function)) = model.type_at(TextSize::from(0)) else {
+            panic!("Missing stop")
+        };
+        assert_eq!(
+            model.type_at(TextSize::from(11)),
+            Some(Type::Function(function))
+        );
+        assert_eq!(Some(function.file(db)), stub_file(db, "base"));
+        function.as_id()
+    };
+    let before = identity(&db);
+    let files = install_package(&mut db, "base", None, &[(
+        "base.R",
+        "stop <- function(msg) msg",
+    )]);
+    assert_eq!(identity(&db), before);
+    let Some(base) = files[0].package(&db) else {
+        panic!("Missing base")
+    };
+    base.set_source_files(&mut db, Vec::new());
+    assert_eq!(identity(&db), before);
+    base.set_export_names(&mut db, Some(Vec::new()));
+    assert_eq!(type_at(&db, file, "stop\n"), shown("Unknown"));
+    assert_eq!(type_at(&db, file, "base::"), shown("Unknown"));
+}
+
+#[test]
+fn test_package_values_respect_visibility_and_require_a_literal() {
+    let mut db = OakDatabase::new();
+    let source = "f <- function(x) x\n\
+                  hidden <- function(y) y\n\
+                  alias <- f\n\
+                  val <- 1\n\
+                  res <- f(1)\n\
+                  if (flag) mixed <- function(a) a else mixed <- f";
+    install_package(
+        &mut db,
+        "pkg",
+        Some(&["f", "alias", "val", "res", "mixed"]),
+        &[("a.R", source)],
+    );
+    let file = upsert(
+        &mut db,
+        "test.R",
+        "library(pkg)\nf\npkg::f\npkg::hidden\npkg:::hidden\nhidden\nalias\nval\nres\npkg::mixed",
+    );
+    assert_eq!(type_at(&db, file, "f\npkg::f"), shown("function(x)"));
+    assert_eq!(type_at(&db, file, "pkg::f"), shown("function(x)"));
+    assert_eq!(type_at(&db, file, "pkg::hidden"), shown("Unknown"));
+    assert_eq!(type_at(&db, file, "pkg:::hidden"), shown("function(y)"));
+    assert_eq!(type_at(&db, file, "hidden\nalias"), shown("Unknown"));
+    for name in ["alias", "val", "res"] {
+        assert_eq!(type_at(&db, file, name), shown("Unknown"));
+    }
+    assert_eq!(type_at(&db, file, "mixed"), shown("function(a) | Unknown"));
+}
+
+#[test]
+fn test_qualified_values_in_unreachable_but_not_quoted_code() {
+    let source = "for (i in 1:2) { break; g <- base::stop; h <- stop }";
+    assert_eq!(type_in(source, "base::stop"), shown(STOP));
+    assert_eq!(type_in(source, "stop }"), shown(STOP));
+    assert_eq!(type_in("quote(base::stop)", "base::stop"), None);
+    assert_eq!(type_in("`base`::`stop`", "`stop`"), shown(STOP));
+}
+
+#[test]
+fn test_non_base_stub_requires_a_supplier() {
+    assert_eq!(type_in("current_env", "current_env"), shown("Unknown"));
+    for value in ["rlang::current_env", "rlang:::current_env"] {
+        let mut db = OakDatabase::new();
+        let file = upsert(&mut db, "test.R", value);
+        let Some(Type::Function(function)) =
+            SemanticModel::new(&db, file).type_at(TextSize::from(0))
+        else {
+            panic!("Missing qualified current_env")
+        };
+        assert_eq!(Some(function.file(&db)), stub_file(&db, "rlang"));
+    }
 }

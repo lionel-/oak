@@ -861,6 +861,40 @@ fn test_notebook_read_that_a_later_cell_ends() {
     }
 }
 
+/// A report needs positive dataset evidence only on an attach miss. A
+/// warm miss reuses the whole fallback, including dataset membership.
+#[test]
+fn package_evidence_is_read_on_demand() {
+    let mut db = TestDb::new();
+    let packages = install_library(&mut db, &[STATS]);
+    let file = workspace_scripts(&mut db, &[("main.R", "filter\nmystery\n")])[0];
+    let hit = offsets(&db, file, "filter")[0];
+    let miss = offsets(&db, file, "mystery")[0];
+    let counts = |db: &TestDb| {
+        (
+            db.executions_of("File::export_is_bound"),
+            db.executions_of("Package::has_conditional_export"),
+            db.executions_of("export_miss"),
+            db.executions_of("lazy_data_contains"),
+        )
+    };
+    measure(&db, file, Reader::Goto, hit);
+    measure(&db, file, Reader::Report, hit);
+    assert_eq!(counts(&db), (1, 0, 0, 0));
+    measure(&db, file, Reader::Goto, miss);
+    assert_eq!(counts(&db), (1, 1, 0, 0));
+    measure(&db, file, Reader::Report, miss);
+    assert_eq!(counts(&db), (1, 1, 1, 1));
+    measure(&db, file, Reader::Report, miss);
+    assert_eq!(counts(&db), (1, 1, 1, 1));
+    packages[0].set_lazy_data(&mut db, vec![String::from("other")]);
+    measure(&db, file, Reader::Report, miss);
+    assert_eq!(counts(&db), (1, 1, 1, 2));
+    packages[0].set_lazy_data(&mut db, vec![String::from("mystery")]);
+    measure(&db, file, Reader::Report, miss);
+    assert_eq!(counts(&db), (1, 1, 2, 3));
+}
+
 /// `front` conditionally exports a `filter` its sources define, in front of
 /// `stats`; the script reads `filter` twice.
 fn conditional_export_fixture(db: &mut TestDb) -> (File, Vec<TextSize>) {

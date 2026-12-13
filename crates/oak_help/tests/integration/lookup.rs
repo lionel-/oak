@@ -395,13 +395,15 @@ async fn test_lookup_reads_async_rendered_html_and_failed_topics() {
         .default_environment()
         .package_by_name(&fixture.db, FIXTURE)
         .unwrap();
-    let target = namespace_documentation_target(
+    let Some(target) = namespace_documentation_target(
         &fixture.db,
         file,
         package,
         "plain",
         NamespaceVisibility::Exported,
-    );
+    ) else {
+        panic!("Missing documentation target for plain")
+    };
     let target = HelpTarget::snapshot(&fixture.db, &target);
 
     let job = job(fixture.cache.lookup(&fixture.db, &target, "plain").unwrap());

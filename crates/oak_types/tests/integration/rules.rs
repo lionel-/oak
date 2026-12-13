@@ -341,11 +341,6 @@ fn test_parentheses_are_their_body() {
 }
 
 #[test]
-fn test_reading_a_package_function_is_unknown() {
-    assert_eq!(type_in("g <- stop; g", "g"), shown("Unknown"));
-}
-
-#[test]
 fn test_other_expressions_are_unknown() {
     assert_eq!(type_in("x <- 1 + 2\nx\n", "x"), shown("Unknown"));
     assert_eq!(type_in("x <- foo(1)\nx\n", "x"), shown("Unknown"));

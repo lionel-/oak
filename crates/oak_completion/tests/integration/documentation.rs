@@ -183,6 +183,30 @@ fn test_reexport_lists_defining_package_first() {
     assert_eq!(packages(target), installed(&[inner, outer]));
 }
 
+#[test]
+fn mixed_reexport_completions_have_no_package_target() {
+    let mut fixture = Fixture::with_library(&[
+        LibraryPackage {
+            name: "donor",
+            namespace: "export(helper)",
+            sources: &[("d.R", "helper <- function(x) x")],
+            ..Default::default()
+        },
+        LibraryPackage {
+            name: "relay",
+            namespace: "importFrom(donor, helper)\nexport(helper)",
+            sources: &[("r.R", "if (flag) helper <- function(y) y")],
+            ..Default::default()
+        },
+    ]);
+    for (code, source) in [
+        ("relay::<|>", Source::Namespace),
+        ("library(relay)\nhel<|>", Source::Names),
+    ] {
+        assert_eq!(documentation(&mut fixture, code, source, "helper"), None);
+    }
+}
+
 /// Each source's route finds its target again. A callee's route survives
 /// typing after the callee but not an edit before it.
 #[test]

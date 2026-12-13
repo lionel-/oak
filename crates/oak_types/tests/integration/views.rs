@@ -172,10 +172,9 @@ fn test_sourcing_call_layer_reads_the_call() {
     );
 }
 
-/// A package step is opaque, with the step's coverage: an attached package
-/// that exports the name ends the path.
+/// An explicit export ends the path even without a source definition.
 #[test]
-fn test_package_step_is_opaque() {
+fn test_package_step_without_sources() {
     let mut db = OakDatabase::new();
     install_package(&mut db, "dplyr", Some(&["filter"]), &[]);
     let files = workspace_scripts(&mut db, &[("main.R", "library(dplyr)\nfilter\n")]);

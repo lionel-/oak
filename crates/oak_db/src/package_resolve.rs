@@ -24,6 +24,116 @@ pub enum PackageProjection {
     Sources,
 }
 
+impl PackageProjection {
+    pub(crate) fn declaration<'db>(
+        self,
+        db: &'db dyn Db,
+        package: &str,
+        name: Name<'db>,
+    ) -> Option<PackageSource<'db>> {
+        if self != Self::Analysis {
+            return None;
+        }
+        let file = stub_file(db, package)?;
+        stub_declarations(db, file).declaration(name.text(db))?;
+        Some(PackageSource::from_definitions(
+            file.resolve_export(db, name),
+        ))
+    }
+}
+
+/// The projected values of a package binding. An unknown value can occur
+/// alone or alongside definitions, for example when a dataset may mask them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, salsa::SalsaValue)]
+pub struct PackageSource<'db> {
+    definitions: Vec<Definition<'db>>,
+    has_unknown: bool,
+}
+
+impl<'db> PackageSource<'db> {
+    fn from_definitions(definitions: Vec<Definition<'db>>) -> Self {
+        Self {
+            has_unknown: definitions.is_empty(),
+            definitions,
+        }
+    }
+
+    pub(crate) fn unknown() -> Self {
+        Self::from_definitions(Vec::new())
+    }
+
+    pub(crate) fn union(mut self, other: Self) -> Self {
+        self.definitions.extend(other.definitions);
+        self.has_unknown |= other.has_unknown;
+        self
+    }
+
+    pub fn definitions(&self) -> &[Definition<'db>] {
+        &self.definitions
+    }
+
+    /// Whether a value reader must include Unknown alongside any literals.
+    pub fn has_unknown(&self) -> bool {
+        self.has_unknown
+    }
+
+    pub fn into_definitions(self) -> Vec<Definition<'db>> {
+        self.definitions
+    }
+}
+
+/// Whether a lookup can pass this binding, assuming it reaches the layer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, salsa::SalsaValue)]
+pub(crate) enum Binding {
+    #[default]
+    Unresolved,
+    Conditional,
+    Definite,
+}
+
+/// The namespace's answer, before an attach or import exposes the name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, salsa::SalsaValue)]
+pub(crate) struct Resolution<'db> {
+    pub(crate) binding: Binding,
+    pub(crate) source: PackageSource<'db>,
+    /// A conditional own write competes with an import, possibly at a
+    /// later hop. No single package accounts for both alternatives.
+    pub(crate) mixed: bool,
+}
+
+impl<'db> Resolution<'db> {
+    fn definite(source: PackageSource<'db>) -> Self {
+        Self {
+            binding: Binding::Definite,
+            source,
+            mixed: false,
+        }
+    }
+
+    /// A qualified read or named import requires a value even on a miss.
+    fn required(self) -> PackageSource<'db> {
+        match self.binding {
+            Binding::Unresolved => PackageSource::unknown(),
+            _ => self.source,
+        }
+    }
+
+    /// An explicit or listed export can find a value in the exporter's
+    /// namespace chain when the own write didn't run.
+    fn guaranteed_export(self) -> Self {
+        match self.binding {
+            Binding::Definite => self,
+            _ => Self::definite(self.source.union(PackageSource::unknown())),
+        }
+    }
+}
+
+/// The source of a matching `importFrom()`, even when it is not installed.
+pub(crate) enum Donor<'db> {
+    Present(Package),
+    Missing(&'db str),
+}
+
 #[salsa::tracked]
 impl<'db> Package {
     /// Resolve `name` against this package's top-level bindings.
@@ -71,10 +181,10 @@ impl<'db> Package {
     }
 
     /// Apply the visibility and re-export rules of [`Self::resolve()`] to
-    /// one projection. A tier wins by binding the name. Keep every candidate,
-    /// even when [`Definition::function()`] can't identify its value.
-    /// Analysis and navigation return each definition once, in lookup order.
-    #[salsa::tracked(returns(clone), cycle_result = resolve_cycle_result)]
+    /// one projection. A conditional write leaves the next tier or a
+    /// permitted re-export reachable. Keep candidates even when
+    /// [`Definition::function()`] cannot identify their values.
+    /// `Analysis` and `Sources` return each definition once, in lookup order.
     pub fn resolve_projected(
         self,
         db: &'db dyn Db,
@@ -82,89 +192,258 @@ impl<'db> Package {
         visibility: NamespaceVisibility,
         projection: PackageProjection,
     ) -> Vec<Definition<'db>> {
-        let name_str = name.text(db).as_str();
+        self.resolve_projected_binding(db, name, visibility, projection)
+            .source
+            .into_definitions()
+    }
 
-        let follows_imports = match visibility {
-            NamespaceVisibility::Internal => false,
-            NamespaceVisibility::Exported => match self.export_status(db, name_str) {
-                ExportStatus::NotExported => return Vec::new(),
-                status => status.follows_imports(),
-            },
+    /// Re-exports can revisit the same package and name. The cycle fallback
+    /// supplies no candidates, like an import whose donor is unavailable.
+    #[salsa::tracked(returns(clone), cycle_result = resolve_cycle_result)]
+    pub(crate) fn resolve_projected_binding(
+        self,
+        db: &'db dyn Db,
+        name: Name<'db>,
+        visibility: NamespaceVisibility,
+        projection: PackageProjection,
+    ) -> Resolution<'db> {
+        let mut resolved = self.resolve_namespace_binding(db, name, visibility, projection);
+        if projection != PackageProjection::All && resolved.source.definitions.len() > 1 {
+            let mut seen = FxHashSet::default();
+            resolved
+                .source
+                .definitions
+                .retain(|definition| seen.insert(*definition));
+        }
+        resolved
+    }
+
+    fn resolve_namespace_binding(
+        self,
+        db: &'db dyn Db,
+        name: Name<'db>,
+        visibility: NamespaceVisibility,
+        projection: PackageProjection,
+    ) -> Resolution<'db> {
+        if visibility == NamespaceVisibility::Internal {
+            return self.own_binding(db, name, projection);
+        }
+        let export = self.export_status(db, name.text(db));
+        if export == ExportStatus::NotExported {
+            return Resolution::default();
+        }
+        let own = self.own_binding(db, name, projection);
+        if own.binding == Binding::Definite {
+            return own;
+        }
+        let import = if export.follows_imports() {
+            self.named_import(db, name, projection)
+        } else {
+            None
         };
-
-        if projection == PackageProjection::Analysis {
-            if let Some(definitions) = stub_function(db, self.name(db), name) {
-                return definitions;
-            }
-            let generated = definitions_in_files(db, self.generated_files(db), name);
-            if !generated.is_empty() {
-                return generated;
-            }
-        }
-
-        let mut results = match projection {
-            PackageProjection::All => self
-                .files(db)
-                .iter()
-                .flat_map(|file| file.resolve_export(db, name))
-                .collect(),
-            PackageProjection::Analysis | PackageProjection::Sources => {
-                definitions_in_files(db, self.source_files(db), name)
+        match import {
+            Some((_, imported)) if own.binding == Binding::Unresolved => imported,
+            Some((_, imported)) => Resolution {
+                binding: Binding::Definite,
+                source: own.source.union(imported.source),
+                mixed: true,
             },
+            None if matches!(export, ExportStatus::Explicit | ExportStatus::Listed) => {
+                own.guaranteed_export()
+            },
+            None => own,
+        }
+    }
+
+    /// All projections test the exporting files before filtering targets.
+    /// Analysis reads generated bindings first and can skip the sources
+    /// only when the generated tier binds the name on every path.
+    fn own_binding(
+        self,
+        db: &'db dyn Db,
+        name: Name<'db>,
+        projection: PackageProjection,
+    ) -> Resolution<'db> {
+        if projection != PackageProjection::Analysis {
+            return binding_in_files(db, self.files(db), name, projection);
+        }
+        if let Some(declaration) = projection.declaration(db, self.name(db), name) {
+            return Resolution::definite(declaration);
+        }
+        let generated = binding_in_files(db, self.generated_files(db), name, projection);
+        if generated.binding == Binding::Definite {
+            return generated;
+        }
+        let sources = binding_in_files(db, self.source_files(db), name, projection);
+        match (generated.binding, sources.binding) {
+            (Binding::Unresolved, _) => sources,
+            (_, Binding::Unresolved) => generated,
+            _ => Resolution {
+                source: generated.source.union(sources.source),
+                ..sources
+            },
+        }
+    }
+
+    /// R requires the donor to export the name for `importFrom()` to
+    /// succeed. For a pattern that requires the write itself. For a
+    /// conditional `export()` it requires the directive, not the write.
+    pub(crate) fn named_import(
+        self,
+        db: &'db dyn Db,
+        name: Name<'db>,
+        projection: PackageProjection,
+    ) -> Option<(Donor<'db>, Resolution<'db>)> {
+        let donor = self.imported_from(db).get(name.text(db).as_str())?;
+        let Some(package) = self.dependency(db, donor) else {
+            let source = projection
+                .declaration(db, donor, name)
+                .unwrap_or_else(PackageSource::unknown);
+            return Some((Donor::Missing(donor), Resolution::definite(source)));
         };
-        if projection == PackageProjection::Sources {
-            // `source()` can forward a generated binding from another package
-            // or an ordinary script outside this package's `source_files()`.
-            results.retain(|definition| {
-                let file = definition.file(db);
-                !file
-                    .package(db)
-                    .is_some_and(|owner| owner.generated_files(db).contains(&file))
-            });
+        Some((
+            Donor::Present(package),
+            package.required_export(db, name, projection),
+        ))
+    }
+
+    /// A successful `pkg::name` or `importFrom(pkg, name)` requires the
+    /// export. A pattern alone requires the write. A conditional `export()`
+    /// can also find a fallback value in the namespace chain.
+    fn required_export(
+        self,
+        db: &'db dyn Db,
+        name: Name<'db>,
+        projection: PackageProjection,
+    ) -> Resolution<'db> {
+        let exported = self.exported_binding(db, name, projection);
+        match exported.binding {
+            Binding::Definite => exported,
+            Binding::Unresolved if self.has_conditional_export(db, name) => {
+                self.conditional_export(db, name, projection)
+            },
+            _ => Resolution::definite(exported.required()),
         }
-        if results.is_empty() && follows_imports {
-            if let Some(source) = self.import_source(db, name_str) {
-                return source.resolve_projected(
-                    db,
-                    name,
-                    NamespaceVisibility::Exported,
-                    projection,
-                );
-            }
+    }
+
+    /// A conditional `export()` can supply a namespace fallback when a
+    /// pattern's own write did not run. The directive may also not run,
+    /// so the fallback changes the possible values, not the binding.
+    pub(crate) fn exported_binding(
+        self,
+        db: &'db dyn Db,
+        name: Name<'db>,
+        projection: PackageProjection,
+    ) -> Resolution<'db> {
+        let exported =
+            self.resolve_projected_binding(db, name, NamespaceVisibility::Exported, projection);
+        if exported.binding == Binding::Conditional && self.has_conditional_export(db, name) {
+            return Resolution {
+                binding: Binding::Conditional,
+                ..exported.guaranteed_export()
+            };
         }
-        results
+        exported
+    }
+
+    /// A known export list settles both presence and absence. Depend on the
+    /// answer for this name, not on unrelated edits to the donor's namespace.
+    #[salsa::tracked(returns(copy))]
+    pub(crate) fn has_conditional_export(self, db: &'db dyn SourceDb, name: Name<'db>) -> bool {
+        self.export_names(db).is_none() &&
+            self.namespace(db)
+                .possible_exports
+                .contains_str(name.text(db))
+    }
+
+    /// Candidates if the conditional directive runs. Only own definitions
+    /// are visible through this directive, not the package's imports.
+    pub(crate) fn conditional_export(
+        self,
+        db: &'db dyn Db,
+        name: Name<'db>,
+        projection: PackageProjection,
+    ) -> Resolution<'db> {
+        self.resolve_projected_binding(db, name, NamespaceVisibility::Internal, projection)
+            .guaranteed_export()
     }
 }
 
-/// Definitions of a function declared in Oak's stub, even without an
-/// installed package. Only `None` means the stub doesn't declare the name.
-/// A declaration with no usable definition must still stop analysis from
-/// switching to the sources when they arrive.
-fn stub_function<'db>(
-    db: &'db dyn Db,
-    package: &str,
-    name: Name<'db>,
-) -> Option<Vec<Definition<'db>>> {
-    let file = stub_file(db, package)?;
-    stub_declarations(db, file).declaration(name.text(db))?;
-    Some(file.resolve_export(db, name))
+impl File {
+    /// Resolve a qualified name in this file's environment. Documentation
+    /// also needs the named package, which may be absent even on a stub hit.
+    pub fn resolve_namespace<'db>(
+        self,
+        db: &'db dyn Db,
+        package: Name<'db>,
+        name: Name<'db>,
+        visibility: NamespaceVisibility,
+        projection: PackageProjection,
+    ) -> (Option<Package>, PackageSource<'db>) {
+        let text = package.text(db).as_str();
+        let package = self.package_by_name(db, text);
+        let source = match package {
+            Some(package) => match visibility {
+                NamespaceVisibility::Exported => {
+                    package.required_export(db, name, projection).source
+                },
+                NamespaceVisibility::Internal => package
+                    .resolve_projected_binding(db, name, visibility, projection)
+                    .required(),
+            },
+            None => projection
+                .declaration(db, text, name)
+                .unwrap_or_else(PackageSource::unknown),
+        };
+        (package, source)
+    }
 }
 
-fn definitions_in_files<'db>(
+/// Check the exporting file, not the target of a `source()` forward. A
+/// generated definition can settle the binding even when the projection
+/// excludes it as a navigation target.
+fn binding_in_files<'db>(
     db: &'db dyn Db,
     files: &[File],
     name: Name<'db>,
-) -> Vec<Definition<'db>> {
-    let mut seen = FxHashSet::default();
-    files
-        .iter()
-        .flat_map(|file| file.resolve_export(db, name))
-        .filter(|definition| seen.insert(*definition))
-        .collect()
+    projection: PackageProjection,
+) -> Resolution<'db> {
+    let mut binding = Binding::Unresolved;
+    let mut definitions = Vec::new();
+    for &file in files {
+        let hits = file.resolve_export(db, name);
+        if hits.is_empty() {
+            continue;
+        }
+        if binding != Binding::Definite {
+            binding = if file.export_is_bound(db, name) {
+                Binding::Definite
+            } else {
+                Binding::Conditional
+            };
+        }
+        definitions.extend(hits);
+    }
+    if binding == Binding::Unresolved {
+        return Resolution::default();
+    }
+    if projection == PackageProjection::Sources {
+        definitions.retain(|definition| {
+            let origin = definition.file(db);
+            !origin
+                .package(db)
+                .is_some_and(|owner| owner.generated_files(db).contains(&origin))
+        });
+    }
+    Resolution {
+        binding,
+        source: PackageSource::from_definitions(definitions),
+        mixed: false,
+    }
 }
 
 /// Return no candidates when re-export resolution revisits the same query key.
-/// This matches the result for a re-export whose source package is not loaded.
+/// This matches a re-export with no known definition or declaration.
 fn resolve_cycle_result<'db>(
     db: &'db dyn Db,
     _id: salsa::Id,
@@ -172,7 +451,7 @@ fn resolve_cycle_result<'db>(
     name: Name<'db>,
     visibility: NamespaceVisibility,
     projection: PackageProjection,
-) -> Vec<Definition<'db>> {
+) -> Resolution<'db> {
     record(
         db,
         Recovery::PackageResolve(package, name, visibility, projection),
@@ -182,7 +461,7 @@ fn resolve_cycle_result<'db>(
         name.text(db).as_str(),
         package.name(db),
     );
-    Vec::new()
+    Resolution::default()
 }
 
 /// How a package's `NAMESPACE` exports a name, from

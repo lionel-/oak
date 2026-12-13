@@ -153,7 +153,7 @@ pub(crate) fn ingredient(recovery: &Recovery<'_>) -> &'static str {
         Recovery::AttachedPackagesAnywhere(_) => "File::attached_packages_anywhere_",
         Recovery::InheritedLayers(..) => "File::inherited_layers_",
         Recovery::CrossFileLayers(..) => "File::cross_file_layers_",
-        Recovery::PackageResolve(..) => "Package::resolve_projected_",
+        Recovery::PackageResolve(..) => "Package::resolve_projected_binding_",
         Recovery::BaseBinds(..) => "base_binds",
     }
 }
@@ -213,7 +213,7 @@ pub(crate) fn render(db: &dyn Db, recovery: Recovery<'_>) -> String {
                     format!("Package::resolve({package}, {name}, {visibility:?})")
                 },
                 _ => format!(
-                    "Package::resolve_projected[{projection:?}]({package}, {name}, {visibility:?})"
+                    "Package::resolve_projected_binding[{projection:?}]({package}, {name}, {visibility:?})"
                 ),
             }
         },

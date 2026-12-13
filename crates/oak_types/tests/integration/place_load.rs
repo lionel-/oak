@@ -89,10 +89,9 @@ fn test_use_that_may_be_unbound_has_the_type_of_its_bindings() {
     );
 }
 
-/// A package binding's value is not modeled, so it joins the union as
-/// `Unknown`.
+/// Package constants and missing definitions contribute `Unknown`.
 #[test]
-fn test_package_layer_with_evidence_is_unknown() {
+fn test_package_layer_without_a_literal_function_is_unknown() {
     let mut db = OakDatabase::new();
     install_package(&mut db, "base", None, &[("base.R", "pi <- 3.14\n")]);
     install_package(&mut db, "pkg", Some(&["helper"]), &[]);

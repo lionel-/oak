@@ -12,7 +12,12 @@ use oak_semantic::use_def_map::Bindings;
 use oak_semantic::ScopeId;
 
 use crate::file_imports::LookupLayer;
+use crate::imports::attached_export_may_bind;
+use crate::imports::lazy_data_contains;
 use crate::lookup_counts::count_work;
+use crate::package_resolve::Binding;
+use crate::package_resolve::Donor;
+use crate::package_resolve::Resolution;
 use crate::use_lookup::EnvironmentSource;
 use crate::use_lookup::UseLookup;
 #[cfg(feature = "testing")]
@@ -23,8 +28,9 @@ use crate::ExportStatus;
 use crate::File;
 use crate::ImportLayer;
 use crate::Name;
-use crate::NamespaceVisibility;
 use crate::Package;
+use crate::PackageProjection;
+use crate::PackageSource;
 use crate::SourceCallView;
 use crate::SourceDb;
 
@@ -40,76 +46,15 @@ pub(crate) enum Coverage {
     Definite,
 }
 
-/// What a step knows about the name, as [`Coverage::of()`] reads it.
-enum Known<'a> {
-    /// Writes of a scope or layer, `bound` when they bind the name on every
-    /// path through it. A scope's writes count whether or not each resolves
-    /// to a definition; a layer's count only when one does. A package layer's
-    /// exported definitions are bound. A conditional export's own
-    /// definitions are not writes of the layer: they bind the name only when
-    /// the directive's condition holds, which its declared export already says.
-    ///
-    /// At a use, the resolver can't produce a definite scope with no resolved
-    /// write: writes other than imports always resolve, and `source()`
-    /// imports come from the target's `exports()`, which
-    /// [`File::resolve_export()`] also reads. The rule still counts such
-    /// writes because an unresolved write binds the name in R, and the value
-    /// reader treats it as an unknown value. A file layer reads a file
-    /// through [`File::export_binding()`], which counts no write where no
-    /// definition resolves.
-    Writes { bound: bool },
-    /// A layer with no write that can cover the name: a file layer where no
-    /// definition resolves, or a package layer without exported definitions,
-    /// with its package facts if it binds the name to a package. The package's
-    /// metadata alone decides coverage, independently of the candidates a
-    /// navigation reader asks for: a conditional export's own definitions are
-    /// such candidates, and its declared export says it binds the name
-    /// possibly.
-    NoWrites(Option<&'a PackageStep<'a>>),
-}
-
 impl Coverage {
-    /// The coverage rule: one place for every step and reader.
-    ///
-    /// Writes cover the name when they bind it on every path. A layer
-    /// without writes covers it from its package's metadata, whatever
-    /// navigation candidates the step gives: an
-    /// explicit or listed export, an `importFrom()` of a
-    /// pattern export or of an unindexed `base` (R refuses to install the
-    /// importer unless the source exports the name), or an `importFrom()` of
-    /// a package absent from the importer's environment. A pattern or
-    /// conditional export, an unindexed `base` and lazy data are possible
-    /// bindings, and so is a package whose metadata the walk didn't read. A
-    /// step that isn't certainly in front of the use never covers the name
-    /// definitely.
-    fn of(certain: bool, known: Known) -> Self {
-        let covers = match known {
-            Known::Writes { bound } => bound,
-            Known::NoWrites(None) => false,
-            Known::NoWrites(Some(package)) => match (&package.supplier, package.declared_export) {
-                (PackageSupplier::Missing(_), _) => true,
-                (PackageSupplier::Package(_), None) => false,
-                (PackageSupplier::Package(_), Some(declared_export)) => {
-                    declared_export_covers(declared_export)
-                },
-            },
-        };
-        if certain && covers {
+    /// A definite binding stops the walk only when the layer is certainly
+    /// in front of the use.
+    fn of(certain: bool, binding: Binding) -> Self {
+        if certain && binding == Binding::Definite {
             Coverage::Definite
         } else {
             Coverage::Possible
         }
-    }
-}
-
-/// Whether a package's declared export binds the name on every path.
-fn declared_export_covers(declared_export: DeclaredExport) -> bool {
-    match declared_export {
-        DeclaredExport::Explicit | DeclaredExport::Listed | DeclaredExport::Imported => true,
-        DeclaredExport::Pattern |
-        DeclaredExport::Unindexed |
-        DeclaredExport::Conditional |
-        DeclaredExport::LazyData => false,
     }
 }
 
@@ -136,24 +81,18 @@ pub(crate) struct Step<'db> {
     /// The walk's name, which [`Self::into_candidates()`] resolves.
     name: Name<'db>,
     pub(crate) coverage: Coverage,
-    /// Whether the step may bind the name, established with its coverage:
-    /// some write of a scope reaches the use or the scope binds the name on
-    /// every path, some definition of a file layer resolves, or a package
-    /// layer has exported definitions, a declared export or a supplier absent
-    /// from the importer's environment. A possible attach's incomplete
-    /// metadata is not counted ([`Self::possible_attach`]).
+    /// Whether the evidence requested by this reader gives a possible or
+    /// definite binding for this kind of use.
     pub(crate) binds: bool,
     /// Whether the step is certainly in front of the use. [`Self::coverage`]
     /// already applies it. The supplier report also reads it for evidence
     /// that doesn't cover the name.
     pub(crate) certain: bool,
-    /// The package of a possible attach ([`LookupLayer::PossibleAttach`]),
-    /// which R may or may not have attached in front of the use. The step
-    /// carries the package's candidates and evidence like any other.
-    pub(crate) possible_attach: Option<Package>,
-    /// What a package layer binds the name to. `None` for scopes, file
-    /// layers and an `importFrom()` layer that doesn't import the name.
-    pub(crate) package: Option<PackageStep<'db>>,
+    /// An eager attach that may not have run. The report records its
+    /// uncertainty separately from other layers that may not be in front.
+    pub(crate) possible_attach: bool,
+    /// `None` for scopes and file layers.
+    pub(crate) package: Option<PackageEvidence<'db>>,
     /// Where the step's writes come from and as of when they describe the
     /// value at the use. A reader of values matches on it, and
     /// [`Self::into_candidates()`] projects it to definitions.
@@ -173,14 +112,11 @@ impl<'db> Step<'db> {
     /// `source()` import is replaced by the definitions it forwards to.
     /// Replacement writes are kept as they are.
     ///
-    /// A scope's, a file's, a sourcing file's at its calls and a conditional
-    /// export's definitions are read only here. The walk takes those steps'
-    /// coverage from facts that backdate across edits that only change
-    /// definition identities ([`File::export_binding()`],
-    /// [`File::source_call_binds()`], [`is_possible_export()`]), so a reader
-    /// that never calls this, such as the value reader, doesn't depend on
-    /// those identities. A package's exported definitions are still read
-    /// while the walk evaluates the step, and this hands them over.
+    /// Only this method reads the definitions of scopes, file layers and
+    /// `source()` calls. The walk takes coverage from [`File::export_binding()`]
+    /// and [`File::source_call_binds()`], so the value reader does not depend
+    /// on those definition identities. Package steps already hold their
+    /// definitions.
     pub(crate) fn into_candidates(self, db: &'db dyn Db) -> Vec<Definition<'db>> {
         let (source, name) = (self.source, self.name);
         match self.shared {
@@ -224,7 +160,7 @@ pub enum StepSource<'db> {
     EagerFile(File),
     /// A sourcing file seen at its `source()` calls.
     SourceCall(SourceCallView),
-    /// A package layer. Package values are not modeled.
+    /// A package layer, with the definitions for this reader.
     Package(PackageSource<'db>),
 }
 
@@ -242,68 +178,61 @@ impl<'db> StepSource<'db> {
                 file.resolve_export(db, name)
             },
             StepSource::SourceCall(view) => view.definitions(db, name),
-            StepSource::Package(package) => package.candidates(db, name),
+            StepSource::Package(package) => package.into_definitions(),
         }
     }
 }
 
-/// Where a package step's candidates come from.
-#[derive(Clone)]
-pub struct PackageSource<'db>(PackageCandidates<'db>);
-
-#[derive(Clone)]
-enum PackageCandidates<'db> {
-    /// The package's exported definitions, which the walk reads to evaluate
-    /// the step. Empty when the step has no candidates.
-    Exported(Vec<Definition<'db>>),
-    /// The package of a conditional export, whose own definitions, read on
-    /// demand, bind the name only when the directive's condition holds.
-    Conditional(Package),
+/// A package step keeps the evidence for stopping separate from the
+/// projected values. Even a miss names the package the report consulted.
+struct PackageStep<'db> {
+    evidence: PackageEvidence<'db>,
+    source: PackageSource<'db>,
 }
 
-impl<'db> PackageSource<'db> {
-    fn candidates(self, db: &'db dyn Db, name: Name<'db>) -> Vec<Definition<'db>> {
-        match self.0 {
-            PackageCandidates::Exported(definitions) => definitions,
-            PackageCandidates::Conditional(package) => {
-                package.resolve(db, name, NamespaceVisibility::Internal)
+#[derive(Clone, Copy)]
+pub(crate) enum PackageEvidence<'db> {
+    NotImported,
+    NamedOnly(&'db str),
+    Present(Package, Finding),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Finding {
+    Binding { binding: Binding, mixed: bool },
+    ConditionalDirective,
+    Pattern,
+    Unindexed,
+    Dataset,
+}
+
+impl PackageEvidence<'_> {
+    fn binding(self, value_position: bool) -> Binding {
+        match self {
+            Self::NotImported => Binding::Unresolved,
+            Self::NamedOnly(_) => Binding::Definite,
+            Self::Present(_, finding) => match finding {
+                Finding::Binding { binding, .. } => binding,
+                Finding::Dataset if value_position => Binding::Definite,
+                Finding::Dataset => Binding::Unresolved,
+                Finding::ConditionalDirective | Finding::Pattern | Finding::Unindexed => {
+                    Binding::Conditional
+                },
             },
         }
     }
 }
 
-/// The package facts of a [`Step`]: the supplier the layer binds the name
-/// to and what the supplier's export metadata says.
-#[derive(Clone)]
-pub(crate) struct PackageStep<'db> {
-    pub(crate) supplier: PackageSupplier<'db>,
-    /// The supplier's export metadata for the name, read when no exported
-    /// definition resolves and either the step can end its path or the reader
-    /// asks for every declared export ([`Visit::DECLARED_EXPORTS`]). Otherwise
-    /// only a conditional export is read, as [`DeclaredExport::Conditional`]. A
-    /// conditional export's candidates are the package's own definitions.
-    /// `None` otherwise, for a missing supplier, and when the metadata says
-    /// nothing about the name.
-    pub(crate) declared_export: Option<DeclaredExport>,
-}
-
-/// The package a package layer binds the name to.
-#[derive(Clone)]
-pub(crate) enum PackageSupplier<'db> {
-    Package(Package),
-    /// An `importFrom()` source absent from the importer's environment,
-    /// known by name only. The name is borrowed from the importer's
-    /// [`Package::imported_from()`].
-    Missing(&'db str),
-}
-
-/// What a reader projects from a [`LookupWalk`], in lookup order.
+/// What a reader projects from a [`LookupWalk`], in lookup order. Readers
+/// request definitions and optional evidence, never a stopping policy.
 pub(crate) trait Visit<'db> {
-    /// Whether every package step reads what its supplier's metadata
-    /// declares about the name when no definition resolves. With `false`,
-    /// only a step that can end its path reads it. The supplier report
-    /// reports such evidence, and the value reader turns it into a possible
-    /// unknown value; goto doesn't pay for it.
+    /// Which definitions to return from a package and its re-export chain.
+    const PROJECTION: PackageProjection = PackageProjection::All;
+
+    /// Include non-stopping evidence on export misses: patterns, unindexed
+    /// base, possible attaches with incomplete metadata and dataset names.
+    /// Goto only needs conditional directives that can supply definitions.
+    /// Explicit and listed exports are checked for every reader.
     const DECLARED_EXPORTS: bool = false;
 
     fn step(&mut self, step: Step<'db>);
@@ -380,6 +309,7 @@ pub(crate) struct LookupWalk<'db> {
     /// The use, whose lexical scopes, environment and alternatives the walk
     /// visits.
     lookup: UseLookup<'db>,
+    value_position: bool,
 }
 
 /// What a step is evaluated from.
@@ -391,7 +321,15 @@ enum Position<'db> {
         bindings: &'db Bindings,
     },
     /// A layer, with how a file layer's writes describe the value.
-    Layer { layer: LookupLayer, read: FileRead },
+    Layer { layer: StepLayer, read: FileRead },
+}
+
+/// A lookup layer that can give a step. An attach gap goes straight to
+/// the visitor and never becomes a position.
+pub(crate) enum StepLayer {
+    Import { layer: ImportLayer, certain: bool },
+    PossibleAttach(Package),
+    MissingBase { certain: bool },
 }
 
 /// How the writes of a file layer describe the value at the use, which
@@ -420,7 +358,15 @@ impl<'db> LookupWalk<'db> {
         Self {
             db: lookup.db(),
             lookup,
+            value_position: false,
         }
+    }
+
+    /// Datasets mask exports at value uses. Goto and supplier reporting
+    /// approximate every use as a callee for datasets (see [`UseLookup`]).
+    pub(crate) fn in_value_position(mut self) -> Self {
+        self.value_position = true;
+        self
     }
 
     /// Visit every step of every path the walk keeps, in lookup order (see
@@ -472,8 +418,7 @@ impl<'db> LookupWalk<'db> {
         let mut own_top_level = None;
         for position in self.environment_positions() {
             let own = position.is_own_top_level();
-            let mut step =
-                self.evaluate_counted(Segment::Alternative, position, V::DECLARED_EXPORTS);
+            let mut step = self.evaluate::<V>(Segment::Alternative, position);
             if own {
                 step = step.map(Step::shared);
                 own_top_level = step.clone();
@@ -513,9 +458,7 @@ impl<'db> LookupWalk<'db> {
         let sourcing_read = self.sourcing_read();
         for (sourcing_file, layers) in chains.sourcing {
             visit.path(Some(sourcing_file));
-            if let Some(step) = &own_top_level {
-                emit(Some(step.clone()), Segment::Alternative, visit);
-            }
+            emit(own_top_level.clone(), Segment::Alternative, visit);
             self.path(layers.into_iter(), sourcing_read, visit);
         }
         for &sourcing_file in ended {
@@ -544,13 +487,9 @@ impl<'db> LookupWalk<'db> {
         visit: &mut V,
     ) {
         visit.path(Some(caller));
-        let step = self.evaluate_counted(
-            Segment::Alternative,
-            self.caller_state(caller),
-            V::DECLARED_EXPORTS,
-        );
+        let step = self.evaluate::<V>(Segment::Alternative, self.caller_state(caller));
         let step = step.filter(|step| step.binds);
-        if step.is_some() && emit_covers(step, Segment::Alternative, visit) {
+        if emit_covers(step, Segment::Alternative, visit) {
             return;
         }
         emit(own_top_level.clone(), Segment::Alternative, visit);
@@ -563,7 +502,7 @@ impl<'db> LookupWalk<'db> {
     /// is the one place that picks the point at which that state is read.
     fn caller_state(&self, caller: File) -> Position<'db> {
         Position::Layer {
-            layer: LookupLayer::Import {
+            layer: StepLayer::Import {
                 layer: ImportLayer::File(caller),
                 certain: true,
             },
@@ -605,7 +544,7 @@ impl<'db> LookupWalk<'db> {
         if files.is_empty() {
             return None;
         }
-        let step = self.evaluate_counted(Segment::Alternative, position, V::DECLARED_EXPORTS);
+        let step = self.evaluate::<V>(Segment::Alternative, position);
         Some((step.map(Step::shared), files))
     }
 
@@ -629,6 +568,16 @@ impl<'db> LookupWalk<'db> {
         visit: &mut impl Visit<'db>,
     ) {
         for layer in layers {
+            let layer = match layer {
+                LookupLayer::Import { layer, certain } => StepLayer::Import { layer, certain },
+                LookupLayer::PossibleAttach(package) => StepLayer::PossibleAttach(package),
+                LookupLayer::MissingBase { certain } => StepLayer::MissingBase { certain },
+                LookupLayer::UnknownAttaches => {
+                    count_work!(StepEvaluation);
+                    visit.gap(Segment::Alternative);
+                    continue;
+                },
+            };
             if self.visit_step(Segment::Alternative, Position::Layer { layer, read }, visit) {
                 break;
             }
@@ -645,40 +594,28 @@ impl<'db> LookupWalk<'db> {
         }
     }
 
-    /// Evaluate `position` and visit its step, or its gap. Returns whether
-    /// the step covers the name definitely.
+    /// Visit the position's step, if any. Returns whether it covers the name.
     fn visit_step<V: Visit<'db>>(
         &self,
         segment: Segment,
         position: Position<'db>,
         visit: &mut V,
     ) -> bool {
-        let step = self.evaluate_counted(segment, position, V::DECLARED_EXPORTS);
+        let step = self.evaluate::<V>(segment, position);
         emit_covers(step, segment, visit)
     }
 
-    fn evaluate_counted(
+    /// A position's step. A missing base has no step unless this projection
+    /// supplies a declaration. `path()` handles attach gaps directly.
+    fn evaluate<V: Visit<'db>>(
         &self,
         segment: Segment,
         position: Position<'db>,
-        declared_exports: bool,
-    ) -> Option<Step<'db>> {
-        count_work!(StepEvaluation);
-        self.evaluate(segment, position, declared_exports)
-    }
-
-    /// A position's step. `None` for an attach gap
-    /// ([`LookupLayer::UnknownAttaches`]), which is not a step.
-    fn evaluate(
-        &self,
-        segment: Segment,
-        position: Position<'db>,
-        declared_exports: bool,
     ) -> Option<Step<'db>> {
         let (scope, bindings) = match position {
             Position::Bindings { scope, bindings } => (scope, bindings),
             Position::Layer { layer, read } => {
-                return self.evaluate_layer(segment, layer, read, declared_exports);
+                return self.evaluate_layer::<V>(segment, layer, read);
             },
         };
         let bound = !bindings.may_be_unbound();
@@ -688,27 +625,25 @@ impl<'db> LookupWalk<'db> {
             scope,
             bindings,
         };
-        let coverage = Coverage::of(true, Known::Writes { bound });
-        Some(self.new_step(segment, source, coverage, binds))
+        Some(self.new_step(segment, source, true, writes(binds, bound)))
     }
 
-    /// A step of the walk's name that is certainly in front of the use and
-    /// has no package facts or layer, as a scope or this file's own top
-    /// level gives.
+    /// Apply layer certainty once, after classifying the binding.
     fn new_step(
         &self,
         segment: Segment,
         source: StepSource<'db>,
-        coverage: Coverage,
-        binds: bool,
+        certain: bool,
+        binding: Binding,
     ) -> Step<'db> {
+        count_work!(StepEvaluation);
         Step {
             segment,
             name: self.lookup.name(),
-            coverage,
-            binds,
-            certain: true,
-            possible_attach: None,
+            coverage: Coverage::of(certain, binding),
+            binds: binding != Binding::Unresolved,
+            certain,
+            possible_attach: false,
             package: None,
             source,
             shared: None,
@@ -717,151 +652,83 @@ impl<'db> LookupWalk<'db> {
         }
     }
 
-    /// A layer's step, or `None` for an attach gap
-    /// ([`LookupLayer::UnknownAttaches`]). Exported package definitions bind
-    /// the name on every path; a conditional export's own definitions may
-    /// not. A file layer's definitions bind it when the file binds the name
-    /// on every path, or at every call of a
-    /// [`SourceCallView`].
-    ///
-    /// A package layer queries the one name through [`Package::resolve()`]
-    /// and its export metadata. Enumerating [`Package::names()`] instead
-    /// would parse every file in each package walked, even for a lookup miss.
-    fn evaluate_layer(
+    fn evaluate_layer<V: Visit<'db>>(
         &self,
         segment: Segment,
-        lookup_layer: LookupLayer,
+        lookup_layer: StepLayer,
         read: FileRead,
-        declared_exports: bool,
     ) -> Option<Step<'db>> {
         #[cfg(feature = "testing")]
         let layer_label = LayerLabel::of(&lookup_layer);
-        let (layer, certain, possible_attach) = match lookup_layer {
-            LookupLayer::Import { layer, certain } => (layer, certain, None),
-            LookupLayer::PossibleAttach(package) => {
-                (ImportLayer::Package(package), false, Some(package))
-            },
-            LookupLayer::UnknownAttaches => return None,
-        };
         let db = self.db;
         let name = self.lookup.name();
-        let step = |source, coverage, binds, package| {
+        let (layer, certain, possible_attach) = match lookup_layer {
+            StepLayer::Import { layer, certain } => (layer, certain, false),
+            StepLayer::PossibleAttach(package) => (ImportLayer::Package(package), false, true),
+            StepLayer::MissingBase { certain } => {
+                let source = V::PROJECTION.declaration(db, "base", name)?;
+                let evidence = PackageEvidence::NamedOnly("base");
+                return Some(Step {
+                    package: Some(evidence),
+                    #[cfg(feature = "testing")]
+                    layer: Some(layer_label),
+                    ..self.new_step(
+                        segment,
+                        StepSource::Package(source),
+                        certain,
+                        evidence.binding(self.value_position),
+                    )
+                });
+            },
+        };
+        let step = |source, binding, package| {
             Some(Step {
-                certain,
                 possible_attach,
                 package,
                 #[cfg(feature = "testing")]
-                layer: layer_label,
-                ..self.new_step(segment, source, coverage, binds)
+                layer: Some(layer_label),
+                ..self.new_step(segment, source, certain, binding)
             })
         };
-
-        let no_package_candidates =
-            || StepSource::Package(PackageSource(PackageCandidates::Exported(Vec::new())));
-        let (supplier, access) = match layer {
+        let access = match layer {
             ImportLayer::File(file) => {
                 count_work!(FileLayerBinding);
                 let binding = file.export_binding(db, name);
-                let coverage = self.file_layer_coverage(certain, binding.binds, binding.bound);
                 let source = match read {
                     FileRead::EndOfFile => StepSource::EndOfFile(file),
                     FileRead::Eager => StepSource::EagerFile(file),
                 };
-                return step(source, coverage, binding.binds, None);
+                return step(source, writes(binding.binds, binding.bound), None);
             },
             ImportLayer::SourcingFile(view) => {
                 count_work!(FileLayerBinding);
                 let binding = view.binds(db, name);
-                let coverage = self.file_layer_coverage(certain, binding.binds, binding.bound);
-                return step(StepSource::SourceCall(view), coverage, binding.binds, None);
+                return step(
+                    StepSource::SourceCall(view),
+                    writes(binding.binds, binding.bound),
+                    None,
+                );
             },
-            ImportLayer::Import(package) => {
-                (PackageSupplier::Package(package), ExportAccess::Import)
+            ImportLayer::Import(package) => Access::Import(package),
+            ImportLayer::Package(package) => Access::Attach {
+                package,
+                possible_attach,
             },
-            ImportLayer::Package(package) => {
-                (PackageSupplier::Package(package), ExportAccess::Attach)
-            },
-            ImportLayer::From(importer) => {
-                let Some(source) = importer.imported_from(db).get(name.text(db).as_str()) else {
-                    // The layer doesn't import the name.
-                    let coverage = Coverage::of(certain, Known::NoWrites(None));
-                    return step(no_package_candidates(), coverage, false, None);
-                };
-                let supplier = match importer.dependency(db, source) {
-                    Some(package) => PackageSupplier::Package(package),
-                    None => PackageSupplier::Missing(source.as_str()),
-                };
-                (supplier, ExportAccess::ImportFrom)
-            },
+            ImportLayer::From(importer) => Access::From(importer),
         };
-        let (exported, source, declared_export) = match supplier {
-            PackageSupplier::Package(package) => {
-                let exported = package.resolve(db, name, NamespaceVisibility::Exported);
-                if !exported.is_empty() {
-                    let source =
-                        StepSource::Package(PackageSource(PackageCandidates::Exported(exported)));
-                    (true, source, None)
-                } else {
-                    // Export metadata is read only for a layer that can end the
-                    // path, or for a reader that asks for every declared
-                    // export. Any other step reads only whether the export is
-                    // conditional, which tells whether the package's own
-                    // definitions are candidates.
-                    let declared_export = match certain || declared_exports {
-                        true => declared_export(db, package, name, access),
-                        false => is_possible_export(db, package, name)
-                            .then_some(DeclaredExport::Conditional),
-                    };
-                    // A conditional export's own definitions bind the name only
-                    // when the directive's condition holds, so the step covers
-                    // it possibly whatever they are, and they are read only for
-                    // a reader that asks for candidates. Own definitions with
-                    // no exported ones mean `export_status()` is `NotExported`,
-                    // so `declared_export()` gives `Conditional` whenever they
-                    // exist.
-                    let source = match declared_export {
-                        Some(DeclaredExport::Conditional) => StepSource::Package(PackageSource(
-                            PackageCandidates::Conditional(package),
-                        )),
-                        _ => no_package_candidates(),
-                    };
-                    (false, source, declared_export)
-                }
-            },
-            PackageSupplier::Missing(_) => (false, no_package_candidates(), None),
-        };
-        let binds = exported ||
-            declared_export.is_some() ||
-            matches!(supplier, PackageSupplier::Missing(_));
-        let package = PackageStep {
-            supplier,
-            declared_export,
-        };
-        let known = if exported {
-            Known::Writes { bound: true }
-        } else {
-            Known::NoWrites(Some(&package))
-        };
-        let coverage = Coverage::of(certain, known);
-        step(source, coverage, binds, Some(package))
-    }
-
-    /// A file layer's coverage: its writes when some definition of the name
-    /// resolves, bound when the file binds the name on every path, or at
-    /// every call of a [`SourceCallView`]. A file layer is read through
-    /// [`File::export_binding()`] and a sourcing file at its calls through
-    /// [`SourceCallView::binds()`], with the definitions left to
-    /// [`Step::into_candidates()`].
-    ///
-    /// A layer whose definitions are empty doesn't bind the name, even when
-    /// the name is bound there to an import that resolves to nothing. Effect
-    /// resolution counts such a name as bound.
-    fn file_layer_coverage(&self, certain: bool, binds: bool, bound: bool) -> Coverage {
-        let known = match binds {
-            true => Known::Writes { bound },
-            false => Known::NoWrites(None),
-        };
-        Coverage::of(certain, known)
+        let PackageStep { evidence, source } = package_step(
+            db,
+            name,
+            access,
+            V::PROJECTION,
+            self.value_position,
+            V::DECLARED_EXPORTS,
+        );
+        step(
+            StepSource::Package(source),
+            evidence.binding(self.value_position),
+            Some(evidence),
+        )
     }
 
     fn own_position(&self) -> Option<Position<'db>> {
@@ -885,8 +752,7 @@ fn covers(step: &Option<Step>) -> bool {
         .is_some_and(|step| step.coverage == Coverage::Definite)
 }
 
-/// Visit `step` in `segment`, or a gap for `None`, and return whether it
-/// covers the name definitely, which ends its path.
+/// Visit the step if present. Definite coverage ends the path.
 fn emit_covers<'db>(
     step: Option<Step<'db>>,
     segment: Segment,
@@ -897,21 +763,16 @@ fn emit_covers<'db>(
     definite
 }
 
-/// `None` denotes an attach gap. `lexical()` emits gaps for unidentified
-/// environments directly, after visiting their bindings.
 fn emit<'db>(step: Option<Step<'db>>, segment: Segment, visit: &mut impl Visit<'db>) {
-    let Some(mut step) = step else {
-        stdext::soft_assert!(segment == Segment::Alternative);
-        visit.gap(Segment::Alternative);
-        return;
-    };
-    step.segment = segment;
-    visit.step(step);
+    if let Some(mut step) = step {
+        step.segment = segment;
+        visit.step(step);
+    }
 }
 
 fn sibling<'db>(member: File) -> Position<'db> {
     Position::Layer {
-        layer: LookupLayer::Import {
+        layer: StepLayer::Import {
             layer: ImportLayer::File(member),
             certain: true,
         },
@@ -934,90 +795,208 @@ fn resolve_bindings<'db>(
         .collect()
 }
 
-/// How a package layer reaches the package whose exports it searches.
-#[derive(Clone, Copy)]
-enum ExportAccess {
-    /// A bulk `import()`, which doesn't bring in lazy data.
-    Import,
-    /// An attach, which also finds lazy datasets.
-    Attach,
-    /// An `importFrom()` of the name. R refuses to install the importer
-    /// unless the package exports the name, so the import binds it even when
-    /// the package's metadata alone can't confirm the export.
-    ImportFrom,
-}
-
-/// What a package's export metadata says about a name: from
-/// [`declared_export()`] when no definition resolves, or
-/// [`DeclaredExport::Conditional`] for a conditional export's own definitions.
-#[derive(Clone, Copy)]
-pub(crate) enum DeclaredExport {
-    /// [`ExportStatus::Explicit`], which can re-export an import.
-    Explicit,
-    /// [`ExportStatus::Listed`].
-    Listed,
-    /// An `importFrom()` of a pattern export or of unindexed `base`.
-    Imported,
-    Pattern,
-    Unindexed,
-    Conditional,
-    LazyData,
-}
-
-/// Classify `package`'s export metadata for `name`, read through `access`.
-/// `None` when the metadata gives no evidence about `name`.
-fn declared_export<'db>(
-    db: &'db dyn Db,
-    package: Package,
-    name: Name<'db>,
-    access: ExportAccess,
-) -> Option<DeclaredExport> {
-    let text = name.text(db).as_str();
-    // Read only for a pattern or unindexed status, so a declared export of any
-    // other kind doesn't depend on whether the package's sources have arrived.
-    let exports_known = || package.exports_known(db);
-    let is_lazy_data = || {
-        matches!(access, ExportAccess::Attach) &&
-            package
-                .lazy_data(db)
-                .binary_search_by(|lazy| lazy.as_str().cmp(text))
-                .is_ok()
-    };
-    let declared_export = match package.export_status(db, text) {
-        ExportStatus::Explicit => DeclaredExport::Explicit,
-        ExportStatus::Listed => DeclaredExport::Listed,
-        ExportStatus::Pattern if !exports_known() => DeclaredExport::Pattern,
-        ExportStatus::Unrestricted if !exports_known() => DeclaredExport::Unindexed,
-        _ if is_possible_export(db, package, name) => DeclaredExport::Conditional,
-        _ if is_lazy_data() => DeclaredExport::LazyData,
-        _ => return None,
-    };
-    match (access, declared_export) {
-        (ExportAccess::ImportFrom, DeclaredExport::Pattern | DeclaredExport::Unindexed) => {
-            Some(DeclaredExport::Imported)
-        },
-        _ => Some(declared_export),
+/// A scope counts unresolved writes. A file layer counts a write only if
+/// it resolves, as reported by `export_binding()` or `SourceCallView::binds()`.
+fn writes(binds: bool, bound: bool) -> Binding {
+    match (binds, bound) {
+        (false, _) => Binding::Unresolved,
+        (true, false) => Binding::Conditional,
+        (true, true) => Binding::Definite,
     }
 }
 
-/// Whether a conditional `NAMESPACE` directive lists `name` while
-/// `package`'s export list is unknown. A known export list settles both
-/// presence and absence.
-///
-/// Tracked so a tracked reader of the walk depends on this answer rather than
-/// on [`Package::export_names()`] and [`Package::namespace()`] as a whole.
-/// Every package step that misses the name and doesn't read its full declared
-/// export asks this, so a direct read would re-execute the reader after any
-/// edit to the package's exports, even one that leaves `name` unexported. The `bool` compares equal across such
-/// edits, so Salsa backdates it. Reads only package inputs and `SourceDb`
-/// queries over them, so it cannot take part in a cycle.
+enum Access {
+    Import(Package),
+    Attach {
+        package: Package,
+        possible_attach: bool,
+    },
+    From(Package),
+}
+
+fn package_step<'db>(
+    db: &'db dyn Db,
+    name: Name<'db>,
+    access: Access,
+    projection: PackageProjection,
+    value_position: bool,
+    miss_evidence: bool,
+) -> PackageStep<'db> {
+    let lookup = |package, demand| {
+        PackageStep::from_exports(
+            db,
+            package,
+            name,
+            projection,
+            miss_evidence.then_some(demand),
+        )
+    };
+    match access {
+        Access::From(importer) => match importer.named_import(db, name, projection) {
+            None => PackageStep {
+                evidence: PackageEvidence::NotImported,
+                source: PackageSource::default(),
+            },
+            Some((Donor::Missing(donor), resolved)) => PackageStep {
+                evidence: PackageEvidence::NamedOnly(donor),
+                source: resolved.source,
+            },
+            Some((Donor::Present(package), resolved)) => PackageStep::resolved(package, resolved),
+        },
+        Access::Import(package) => lookup(package, MissEvidence {
+            possible_attach: false,
+            check_data: false,
+        }),
+        Access::Attach {
+            package,
+            possible_attach,
+        } => {
+            if !value_position {
+                return lookup(package, MissEvidence {
+                    possible_attach,
+                    check_data: true,
+                });
+            }
+            let demand = MissEvidence {
+                possible_attach,
+                check_data: false,
+            };
+            // attachNamespace() copies datasets over exports. Read the
+            // index first so a known dataset needs no export lookup.
+            match lazy_data_contains(db, package, name) {
+                Some(true) => PackageStep::unknown(package, Finding::Dataset),
+                Some(false) => lookup(package, demand),
+                None => lookup(package, demand).with_possible_dataset(),
+            }
+        },
+    }
+}
+
+impl<'db> PackageStep<'db> {
+    fn from_exports(
+        db: &'db dyn Db,
+        package: Package,
+        name: Name<'db>,
+        projection: PackageProjection,
+        demand: Option<MissEvidence>,
+    ) -> Self {
+        let resolved = package.exported_binding(db, name, projection);
+        if resolved.binding != Binding::Unresolved {
+            return Self::resolved(package, resolved);
+        }
+        let miss = match demand {
+            Some(demand) => export_miss(db, package, name, demand),
+            None => package
+                .has_conditional_export(db, name)
+                .then_some(ExportMiss::ConditionalDirective),
+        };
+        match miss {
+            None => Self::resolved(package, resolved),
+            Some(ExportMiss::ConditionalDirective) => Self {
+                evidence: PackageEvidence::Present(package, Finding::ConditionalDirective),
+                source: package.conditional_export(db, name, projection).source,
+            },
+            Some(ExportMiss::Pattern) => Self::unknown(package, Finding::Pattern),
+            Some(ExportMiss::Unindexed) => Self::unknown(package, Finding::Unindexed),
+            Some(ExportMiss::Dataset) => Self::unknown(package, Finding::Dataset),
+            Some(ExportMiss::Possible) => Self::conditional(package),
+        }
+    }
+
+    /// An unread index adds a possible value without weakening a definite
+    /// export. Even a miss can still be a dataset.
+    fn with_possible_dataset(self) -> Self {
+        if let PackageEvidence::Present(
+            package,
+            Finding::Binding {
+                binding: Binding::Unresolved,
+                ..
+            },
+        ) = self.evidence
+        {
+            return Self::conditional(package);
+        }
+        Self {
+            source: self.source.union(PackageSource::unknown()),
+            ..self
+        }
+    }
+
+    fn conditional(package: Package) -> Self {
+        Self::unknown(package, Finding::Binding {
+            binding: Binding::Conditional,
+            mixed: false,
+        })
+    }
+
+    fn resolved(package: Package, resolved: Resolution<'db>) -> Self {
+        let finding = Finding::Binding {
+            binding: resolved.binding,
+            mixed: resolved.mixed,
+        };
+        Self {
+            evidence: PackageEvidence::Present(package, finding),
+            source: resolved.source,
+        }
+    }
+
+    fn unknown(package: Package, finding: Finding) -> Self {
+        Self {
+            evidence: PackageEvidence::Present(package, finding),
+            source: PackageSource::unknown(),
+        }
+    }
+}
+
+/// What can still matter after an export miss. Only a possible eager
+/// attach needs the conservative check for incomplete export metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct MissEvidence {
+    possible_attach: bool,
+    /// Only a report on an attach needs positive dataset evidence here.
+    /// A bulk import excludes data and a value attach checked it first.
+    check_data: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, salsa::SalsaValue)]
+enum ExportMiss {
+    ConditionalDirective,
+    Pattern,
+    Unindexed,
+    Dataset,
+    /// Incomplete metadata leaves a possible binding without a target.
+    Possible,
+}
+
+/// Cache the per-name fallback so warm supplier lookups don't repeat the
+/// metadata and lazy-data queries on every miss. Reads only `SourceDb`
+/// inputs and queries over them, so it cannot re-enter lookup.
 #[salsa::tracked(returns(copy))]
-fn is_possible_export<'db>(db: &'db dyn SourceDb, package: Package, name: Name<'db>) -> bool {
-    package.export_names(db).is_none() &&
-        package
-            .namespace(db)
-            .possible_exports
-            .contains_str(name.text(db))
+fn export_miss<'db>(
+    db: &'db dyn SourceDb,
+    package: Package,
+    name: Name<'db>,
+    demand: MissEvidence,
+) -> Option<ExportMiss> {
+    match package.export_status(db, name.text(db)) {
+        ExportStatus::Pattern if !package.exports_known(db) => return Some(ExportMiss::Pattern),
+        ExportStatus::Unrestricted if !package.exports_known(db) => {
+            return Some(ExportMiss::Unindexed)
+        },
+        _ => {},
+    }
+    if package.has_conditional_export(db, name) {
+        return Some(ExportMiss::ConditionalDirective);
+    }
+    // Fetched sources don't tell us whether every export pattern was
+    // parsed, so a possible attach keeps the conservative pattern check.
+    if demand.possible_attach && attached_export_may_bind(db, package, name) {
+        return Some(ExportMiss::Possible);
+    }
+    if demand.check_data && lazy_data_contains(db, package, name) == Some(true) {
+        return Some(ExportMiss::Dataset);
+    }
+    None
 }
 
 /// What a cursor at an offset looks up, from [`File::cursor_lookup()`].
@@ -1051,21 +1030,15 @@ impl File {
 
 #[cfg(test)]
 mod tests {
+    use super::Binding;
     use super::Coverage;
-    use super::Known;
 
     /// Writes that bind the name on every path cover it whether or not any
     /// resolves to a definition, once the step is certainly in front of the
     /// use.
     #[test]
     fn test_bound_writes_without_candidates_cover_the_name_when_certain() {
-        assert_eq!(
-            Coverage::of(true, Known::Writes { bound: true }),
-            Coverage::Definite
-        );
-        assert_eq!(
-            Coverage::of(false, Known::Writes { bound: true }),
-            Coverage::Possible
-        );
+        assert_eq!(Coverage::of(true, Binding::Definite), Coverage::Definite);
+        assert_eq!(Coverage::of(false, Binding::Definite), Coverage::Possible);
     }
 }

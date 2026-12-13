@@ -55,3 +55,15 @@ fn test_argument_name_shows_nothing() {
         None
     );
 }
+
+#[test]
+fn package_function_values_show_declared_headers() {
+    for code in ["g <- stop; <|>g", "base::<|>stop"] {
+        assert_eq!(
+            type_hover_at_cursor(code),
+            Some(String::from(
+                "function(..., call. = TRUE, domain = NULL) -> Never"
+            ))
+        );
+    }
+}

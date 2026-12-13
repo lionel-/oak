@@ -292,9 +292,7 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
                         .dependency(db, import)
                         .is_none_or(|source| attached_package_may_bind(db, source, name))
                 }) ||
-                package
-                    .complete_lazy_data(db)
-                    .is_none_or(|names| names.iter().any(|entry| entry == name))
+                lazy_data_contains(db, package, Name::new(db, name)) != Some(false)
             {
                 return AttachLookup::Incomplete;
             }
@@ -446,14 +444,34 @@ pub(crate) fn attach_may_bind(
             .any(|pkg| attached_package_may_bind(db, pkg, name))
 }
 
-/// Whether this package layer, independently of its dependencies, may bind `name`.
-pub(crate) fn attached_package_may_bind(db: &dyn SourceDb, pkg: Package, name: &str) -> bool {
-    if pkg.complete_lazy_data(db).is_none_or(|names| {
+/// `None` until the lazy-data index has been read. Track membership per
+/// name so an unrelated dataset doesn't invalidate readers of this one.
+#[salsa::tracked(returns(copy))]
+pub(crate) fn lazy_data_contains<'db>(
+    db: &'db dyn SourceDb,
+    package: Package,
+    name: Name<'db>,
+) -> Option<bool> {
+    let names = package.complete_lazy_data(db)?;
+    let text = name.text(db).as_str();
+    Some(
         names
-            .binary_search_by(|entry| entry.as_str().cmp(name))
-            .is_ok()
-    }) || *package_layer_binds(db, pkg, Name::new(db, name))
-    {
+            .binary_search_by(|entry| entry.as_str().cmp(text))
+            .is_ok(),
+    )
+}
+
+/// Whether this package layer, independently of its dependencies, may bind `name`.
+fn attached_package_may_bind(db: &dyn SourceDb, pkg: Package, name: &str) -> bool {
+    let binding = Name::new(db, name);
+    lazy_data_contains(db, pkg, binding) != Some(false) ||
+        attached_export_may_bind(db, pkg, binding)
+}
+
+/// Conservative export check for a possible attach. It needs no package
+/// file bindings and makes no assumption about lazy data.
+pub(crate) fn attached_export_may_bind(db: &dyn SourceDb, pkg: Package, binding: Name) -> bool {
+    if *package_layer_binds(db, pkg, binding) {
         return true;
     }
     if pkg.export_names(db).is_some() {
@@ -464,7 +482,7 @@ pub(crate) fn attached_package_may_bind(db: &dyn SourceDb, pkg: Package, name: &
     };
     // Parsed patterns need not include conditional or undecodable
     // patterns. Only the complete export list settles those misses.
-    ns.possible_exports.contains_str(name) || ns.has_export_patterns()
+    ns.possible_exports.contains_str(binding.text(db)) || ns.has_export_patterns()
 }
 
 /// Base has no `NAMESPACE`, so top-level file bindings stand in for exports.

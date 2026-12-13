@@ -5,8 +5,7 @@ use oak_db::Db;
 use oak_db::Definition;
 use oak_db::File;
 use oak_db::Identifier;
-use oak_db::Name;
-use oak_db::NamespaceVisibility;
+use oak_db::PackageProjection;
 
 use crate::NavigationTarget;
 
@@ -31,7 +30,10 @@ pub fn goto_definition(db: &dyn Db, file: File, offset: TextSize) -> Vec<Navigat
             name,
             visibility,
             ..
-        }) => goto_namespace_access(db, file, package, name, visibility),
+        }) => file
+            .resolve_namespace(db, package, name, visibility, PackageProjection::All)
+            .1
+            .into_definitions(),
         Some(Identifier::Member { .. }) => return Vec::new(),
         None => return Vec::new(),
     };
@@ -45,19 +47,6 @@ pub fn goto_definition(db: &dyn Db, file: File, offset: TextSize) -> Vec<Navigat
 
 fn goto_local_variable(db: &dyn Db, file: File, range: TextRange) -> Vec<Definition<'_>> {
     file.resolve_at(db, range.start())
-}
-
-/// `package` resolves in `file`'s environment, as `::` does at runtime.
-fn goto_namespace_access<'a>(
-    db: &'a dyn Db,
-    file: File,
-    package: Name<'a>,
-    name: Name<'a>,
-    visibility: NamespaceVisibility,
-) -> Vec<Definition<'a>> {
-    file.package_by_name(db, package.text(db).as_str())
-        .map(|package| package.resolve(db, name, visibility))
-        .unwrap_or_default()
 }
 
 fn navigation_target(db: &dyn Db, def: Definition) -> Option<NavigationTarget> {

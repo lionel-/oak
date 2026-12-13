@@ -336,6 +336,19 @@ fn classify_namespace(
     let identifier = token.parent()?;
     let expr = RNamespaceExpression::cast(identifier.parent()?)?;
 
+    let (package, name, visibility) = namespace_selectors(&expr)?;
+    Some((
+        package,
+        name,
+        visibility,
+        expr.syntax().text_trimmed_range(),
+    ))
+}
+
+/// Decode both selectors of `pkg::name` or `pkg:::name`, including quoted names.
+pub fn namespace_selectors(
+    expr: &RNamespaceExpression,
+) -> Option<(String, String, NamespaceVisibility)> {
     let left = expr.left().ok()?;
     let package: String = left.identifier_text()?;
 
@@ -349,12 +362,7 @@ fn classify_namespace(
         _ => return None,
     };
 
-    Some((
-        package,
-        name,
-        visibility,
-        expr.syntax().text_trimmed_range(),
-    ))
+    Some((package, name, visibility))
 }
 
 /// The name token the cursor is on, if any

@@ -42,6 +42,7 @@ use tempfile::TempDir;
 
 use crate::place_load::place_load;
 use crate::value_trace::value_steps;
+use crate::SemanticModel;
 
 type Events = Arc<Mutex<Vec<salsa::Event>>>;
 
@@ -826,6 +827,109 @@ fn test_function_body_edit_keeps_the_readers_type() {
     }
 }
 
+/// Shifting offsets, editing a sibling, or changing the body or formals
+/// preserves the function's identity. Only replacing the literal reruns inference.
+#[test]
+fn test_package_edits_reinfer_the_reader_only_when_the_function_changes() {
+    for value in ["f", "p::f"] {
+        let mut cost = CostDb::new();
+        let package = install_packages(&mut cost, &[P])[0];
+        let source = package.source_files(&cost.db)[0];
+        let sibling = package_source(&cost, package, "other.R", "other <- 1");
+        package.set_source_files(&mut cost.db, vec![source, sibling]);
+        let reader = workspace_scripts(&mut cost, &[(
+            "main.R",
+            &format!("library(p)\ny <- {value}\ny\n"),
+        )])[0];
+        let offset = offsets(&cost.db, reader, "y\n")[0];
+        for (edited, text, header, executions) in [
+            (source, "f <- function() 1", "function()", 1),
+            (sibling, "other <- 2", "function()", 1),
+            (source, "# moved\nf <- function() 1", "function()", 1),
+            (source, "f <- function() { 2 }", "function()", 1),
+            (source, "f <- function(x) x", "function(x)", 1),
+            (source, "f <- 1", "Unknown", 2),
+        ] {
+            edited
+                .set_source_text_override(&mut cost.db)
+                .to(Some(text.to_string()));
+            let Some(ty) = SemanticModel::new(&cost.db, reader).type_at(offset) else {
+                panic!("Missing y")
+            };
+            assert_eq!(ty.display(&cost.db).to_string(), header);
+            assert_eq!(cost.executions("infer_scope_types"), executions);
+            assert_eq!(cost.executions("infer_definition_types"), executions);
+        }
+    }
+}
+
+/// Reading an attached function depends on whether lazy data masks that
+/// name, not on the full list of datasets.
+#[test]
+fn test_only_a_same_named_dataset_reinfers_the_reader() {
+    let mut cost = CostDb::new();
+    let package = install_packages(&mut cost, &[P])[0];
+    let reader = workspace_scripts(&mut cost, &[("main.R", "library(p)\ny <- f\ny\n")])[0];
+    let offset = offsets(&cost.db, reader, "y\n")[0];
+    for (names, header, executions) in [
+        (vec![], "function()", 1),
+        (vec![String::from("other")], "function()", 1),
+        (vec![String::from("f")], "Unknown", 2),
+    ] {
+        package.set_lazy_data(&mut cost.db, names);
+        let Some(ty) = SemanticModel::new(&cost.db, reader).type_at(offset) else {
+            panic!("Missing y")
+        };
+        assert_eq!(ty.display(&cost.db).to_string(), header);
+        assert_eq!(cost.executions("infer_scope_types"), executions);
+        assert_eq!(cost.executions("infer_definition_types"), executions);
+    }
+}
+
+/// Fetching base sources doesn't change the selected declaration. Neither
+/// the reader's scope nor its definition should need another inference.
+#[test]
+fn test_base_sources_arrive_without_reinferring_the_reader() {
+    for value in ["stop", "base::stop"] {
+        let mut cost = CostDb::new();
+        let base = install_packages(&mut cost, &[("base", "", None)])[0];
+        let source = package_source(&cost, base, "stop.R", "stop <- function(msg) msg");
+        let reader = workspace_scripts(&mut cost, &[("main.R", &format!("y <- {value}\ny\n"))])[0];
+        let offset = offsets(&cost.db, reader, "y\n")[0];
+        for sources in [vec![], vec![source]] {
+            base.set_source_files(&mut cost.db, sources);
+            let Some(ty) = SemanticModel::new(&cost.db, reader).type_at(offset) else {
+                panic!("Missing y")
+            };
+            assert_eq!(
+                ty.display(&cost.db).to_string(),
+                "function(..., call. = TRUE, domain = NULL) -> Never"
+            );
+            assert_eq!(cost.executions("infer_scope_types"), 1);
+            assert_eq!(cost.executions("infer_definition_types"), 1);
+        }
+    }
+}
+
+fn package_source(cost: &CostDb, package: Package, file: &str, text: &str) -> File {
+    let path = cost
+        .disk
+        .path()
+        .join(package.name(&cost.db))
+        .join("R")
+        .join(file);
+    let Some(path) = FilePath::from_path_buf(path) else {
+        panic!("Invalid package source path")
+    };
+    File::new(
+        &cost.db,
+        path,
+        FileRevision::zero(),
+        Some(text.to_string()),
+        Some(package),
+    )
+}
+
 /// `c.R` binds `y` to `x`, which the loader siblings `b.R` and, behind it,
 /// `a.R` bind. Each edit to `b.R` sets its text and then checks `y`'s type,
 /// the steps of the read of `x`, and whether `y`'s inference re-executed:
@@ -939,13 +1043,10 @@ fn test_lazy_file_layer_edit_that_keeps_the_value_does_not_reinfer_the_reader() 
     assert_eq!(cost.inferences_of(y), 1);
 }
 
-/// `main.R` attaches `cond`, whose `NAMESPACE` exports `filter` under a
-/// condition, and binds `y` to `filter`. The package's sources arriving with
-/// a definition of `filter` leave `y`'s inference as it was: the walk reads
-/// the conditional export from its metadata, and only goto and the supplier
-/// report read the package's own definitions.
+/// The conditional export stays possible. Fetching its definition changes
+/// the value from Unknown to a function and reinfers `y` once.
 #[test]
-fn test_sources_of_a_conditional_export_arriving_do_not_reinfer_the_reader() {
+fn test_sources_of_a_conditional_export_supply_a_new_value() {
     let mut cost = CostDb::new();
     let [cond] = install_packages(&mut cost, &[("cond", "if (unix) export(filter)\n", None)])[..]
     else {
@@ -967,16 +1068,13 @@ fn test_sources_of_a_conditional_export_arriving_do_not_reinfer_the_reader() {
     );
     assert_eq!(cost.inferences_of(y), 1);
 
-    let source = File::new(
-        &cost.db,
-        FilePath::from_path_buf(cost.disk.path().join("cond/R/cond.R")).unwrap(),
-        FileRevision::zero(),
-        Some(String::from("filter <- function(x) x\n")),
-        Some(cond),
-    );
+    let source = package_source(&cost, cond, "cond.R", "filter <- function(x) x\n");
     cond.set_source_files(&mut cost.db, vec![source]);
-    assert_eq!(observe_y(&cost.db, files[0], "filter"), before);
-    assert_eq!(cost.inferences_of(y), 1);
+    assert_eq!(
+        observe_y(&cost.db, files[0], "filter"),
+        (String::from("function(x)"), before.1)
+    );
+    assert_eq!(cost.inferences_of(y), 2);
 }
 
 /// `helper.R` binds `y` to `x`, which it reads as of `main.R`'s top-level
@@ -1238,7 +1336,7 @@ fn test_distinct_uses_at_the_same_calls_share_the_call_results() {
 /// to `p`. The count is the cumulative executions of `y`'s inference.
 ///
 /// `p` rather than `stats`: `stats` is a default package, so the own chain
-/// would bind `f` too and add `Unknown` to every type.
+/// would see its `f` literal too and add that function to every type.
 #[test]
 fn test_source_call_coverage_edits_requery_the_reader() {
     let mut cost = CostDb::new();
@@ -1280,11 +1378,11 @@ fn test_source_call_coverage_edits_requery_the_reader() {
     };
     assert_eq!(
         edit("if (k) f <- 1L\n"),
-        expected("1L | Unknown", "sourcing main.R: possible", 2)
+        expected("1L | function()", "sourcing main.R: possible", 2)
     );
     assert_eq!(
         edit(""),
-        expected("Unknown", "sourcing main.R: undefined", 3)
+        expected("function()", "sourcing main.R: undefined", 3)
     );
     assert_eq!(
         edit("f <- 1L\n"),
@@ -1410,8 +1508,7 @@ fn test_fan_in() {
                 },
                 ..Cost::default()
             };
-            // Package values are not modeled, so `p`'s `f` reads as `Unknown`.
-            assert_eq!(read, ([cold, warm], String::from("Unknown")));
+            assert_eq!(read, ([cold, warm], String::from("function()")));
         }
     }
 }

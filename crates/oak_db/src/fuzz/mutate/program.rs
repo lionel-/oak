@@ -318,7 +318,8 @@ pub(super) fn shadow_callee(rng: &mut impl Choose, scenario: &mut Scenario) {
 }
 
 /// Insert immediately after a function binding so the alias reads that
-/// function or the rebinding competes with it in the same scope.
+/// function or the rebinding competes with it in the same scope. When two
+/// aliases fit, read a package function alongside the local one.
 pub(super) fn alias_or_rebind_function(rng: &mut impl Choose, scenario: &mut Scenario) {
     let Some(slot) = pick(rng, function_slots(scenario)) else {
         return;
@@ -326,7 +327,6 @@ pub(super) fn alias_or_rebind_function(rng: &mut impl Choose, scenario: &mut Sce
     let Some(program) = program_mut(scenario, slot.program) else {
         panic!("invalid program for function slot: {slot:?}");
     };
-    // Only the competing function needs a second statement slot.
     let room_for_two = count_statements(&program.statements) + 2 <= MAX_STATEMENTS;
     let Some((block, index)) = owner_of(&mut program.statements, &slot.path) else {
         panic!("invalid function slot: {slot:?}");
@@ -337,7 +337,14 @@ pub(super) fn alias_or_rebind_function(rng: &mut impl Choose, scenario: &mut Sce
     let other = if name == "val_0" { "val_1" } else { "val_0" };
     let choice = rng.index(if room_for_two { 3 } else { 2 });
     if choice == 0 || slot.path.len() == MAX_DEPTH {
+        let package_alias = if name == "val_2" { "val_3" } else { "val_2" };
         block.insert(index + 1, Stmt::bind(other, Expr::Ident(name.clone())));
+        if room_for_two {
+            block.insert(
+                index + 2,
+                Stmt::bind(package_alias, Expr::Ident("stop".to_string())),
+            );
+        }
         return;
     }
 

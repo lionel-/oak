@@ -7,11 +7,9 @@ use oak_semantic::effects::CalleeDomains;
 use oak_semantic::signature::match_arguments;
 use rustc_hash::FxHashSet;
 
-use crate::file_resolve::defining_route;
 use crate::stub_declaration_table;
 use crate::Db;
 use crate::File;
-use crate::Name;
 use crate::NamespaceVisibility;
 
 #[salsa::tracked]
@@ -82,14 +80,8 @@ impl File {
                     _ => NamespaceVisibility::Exported,
                 };
                 let package = self.package_by_name(db, &qualifier)?;
-                let route = package.reexport_chain(db, &name, visibility);
-                if route.len() == 1 {
-                    return None;
-                }
-                // Metadata gives the fallback route when no sources are
-                // available. A known definition stops lookup at its package.
-                let definitions = package.resolve(db, Name::new(db, name.as_str()), visibility);
-                defining_route(db, route, &definitions)
+                package
+                    .supplying_route(db, &name, visibility)?
                     .into_iter()
                     .skip(1)
                     .find_map(|package| declarations.lookup_domains(package.name(db), &name))

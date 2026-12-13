@@ -139,15 +139,17 @@ file_source_site.rs: fn File::sourced_by_at_top_level(self, db: &dyn Db) -> Vec<
 file_source_site.rs: fn File::top_level_source_targets(self, db: &dyn Db) -> Vec<File> [returns(ref)]
 file_source_site.rs: fn sourcing_files_by_target(db: &dyn Db) -> FxHashMap<File, Vec<File>> [returns(ref)]
 file_source_site.rs: fn top_level_sourcing_files_by_target(db: &dyn Db) -> FxHashMap<File, Vec<File>> [returns(ref)]
+function.rs: fn Definition<'db>::function(self, db: &'db dyn Db) -> Option<FunctionId<'db>> [returns(copy)]
 function.rs: fn FunctionId<'db>::declaration(self, db: &'db dyn Db) -> Option<Arc<Declaration>> [returns(ref)]
 function.rs: fn FunctionId<'db>::signature(self, db: &'db dyn Db) -> Signature [returns(ref)]
 imports.rs: fn base_binds(db: &'db dyn Db, base: Package, name: Name<'db>) -> bool [cycle_result = base_binds_cycle_result]
+imports.rs: fn lazy_data_contains(db: &'db dyn SourceDb, package: Package, name: Name<'db>) -> Option<bool> [returns(copy)]
 imports.rs: fn package_layer_binds(db: &'db dyn SourceDb, package: Package, name: Name<'db>) -> bool
 imports.rs: fn source_dir_scripts(db: &dyn SourceDb, file: File, path: String, walk: DirWalk) -> Vec<File> [returns(ref)]
 load_context.rs: fn load_kind(db: &dyn SourceDb, file: File) -> LoadKind [returns(copy)]
 load_context/contrib/shiny.rs: fn is_shiny_entry_file(db: &dyn SourceDb, file: File) -> bool [returns(copy)]
 load_context/contrib/shiny.rs: fn shiny_autoload(db: &dyn SourceDb, file: File) -> Option<Vec<File>> [returns(ref)]
-lookup_walk.rs: fn is_possible_export(db: &'db dyn SourceDb, package: Package, name: Name<'db>) -> bool [returns(copy)]
+lookup_walk.rs: fn export_miss(db: &'db dyn SourceDb, package: Package, name: Name<'db>, demand: MissEvidence) -> Option<ExportMiss> [returns(copy)]
 package.rs: fn Package::collation(self, db: &dyn SourceDb) -> Option<Vec<String>> [returns(ref)]
 package.rs: fn Package::depends(self, db: &dyn SourceDb) -> Option<Vec<String>> [returns(ref)]
 package.rs: fn Package::description(self, db: &dyn SourceDb) -> Option<Description> [returns(ref)]
@@ -163,7 +165,8 @@ package_names.rs: fn Package::names(self, db: &dyn Db, visibility: NamespaceVisi
 package_rd.rs: fn Package::rd_alias_index(self, db: &dyn SourceDb) -> FxHashMap<String, usize> [returns(ref)]
 package_rd.rs: fn rd_bytes(db: &'db dyn SourceDb, rd: RdKey<'db>) -> Option<Arc<[u8]>> [lru = 128]
 package_rd.rs: fn rd_contents(db: &'db dyn SourceDb, rd: RdKey<'db>) -> Option<RdContents> [returns(ref)]
-package_resolve.rs: fn Package::resolve_projected(self, db: &'db dyn Db, name: Name<'db>, visibility: NamespaceVisibility, projection: PackageProjection) -> Vec<Definition<'db>> [returns(clone), cycle_result = resolve_cycle_result]
+package_resolve.rs: fn Package::has_conditional_export(self, db: &'db dyn SourceDb, name: Name<'db>) -> bool [returns(copy)]
+package_resolve.rs: fn Package::resolve_projected_binding(self, db: &'db dyn Db, name: Name<'db>, visibility: NamespaceVisibility, projection: PackageProjection) -> Resolution<'db> [returns(clone), cycle_result = resolve_cycle_result]
 package_roxygen.rs: fn Package::roxygen_tags(self, db: &dyn SourceDb) -> Vec<RoxygenTag> [returns(deref)]
 scope.rs: fn File::scopes(self, db: &'db dyn Db) -> Vec<Scope<'db>> [returns(deref)]
 scope_queries.rs: fn Scope<'db>::symbol_table(self, db: &'db dyn Db) -> Arc<SymbolTable> [returns(deref)]
@@ -189,4 +192,4 @@ file_exports.rs: File::exports -> exports_cycle_result
 file_imports.rs: File::cross_file_layers -> cross_file_layers_cycle_result
 file_imports.rs: File::inherited_layers -> inherited_layers_cycle_result
 imports.rs: base_binds -> base_binds_cycle_result
-package_resolve.rs: Package::resolve_projected -> resolve_cycle_result
+package_resolve.rs: Package::resolve_projected_binding -> resolve_cycle_result
