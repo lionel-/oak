@@ -129,7 +129,10 @@ fn describe(db: &TestDb, suppliers: &[Supplier]) -> Vec<String> {
                     format!("conditional {}", package_name(package))
                 },
                 SupplierEvidence::UnknownPackage { name } => format!("unknown {name}"),
-                SupplierEvidence::Unindexed { package } => {
+                SupplierEvidence::Unindexed { package: None } => String::from("unindexed base"),
+                SupplierEvidence::Unindexed {
+                    package: Some(package),
+                } => {
                     format!("unindexed {}", package_name(package))
                 },
             };
@@ -246,7 +249,7 @@ fn a_value_attach_and_a_bulk_import_share_the_export_miss() {
     let Some(report) = files[0].suppliers_at(&db, offset) else {
         panic!("Missing report")
     };
-    assert!(!report.has_evidence());
+    assert_eq!(own_alternative(&db, &report), ["unindexed base?"]);
     assert_eq!(db.executions_of("export_miss"), 1);
     assert_eq!(db.executions_of("lazy_data_contains"), 1);
 }
@@ -328,7 +331,7 @@ fn test_pattern_package_with_sources_reports_its_definitions() {
     // Once sources are available, a pattern match alone is not evidence of
     // a binding.
     let suppliers = script_suppliers(&mut db, "library(pat)\n|other\n");
-    assert_eq!(suppliers, Vec::<String>::new());
+    assert_eq!(suppliers, ["unindexed base?"]);
 }
 
 fn known_names(names: &[&str]) -> Option<Vec<String>> {
@@ -494,7 +497,7 @@ fn test_helper_sees_the_parents_attach_in_the_parents_alternative() {
 
     let report = helper.suppliers_at(&db, TextSize::from(0)).unwrap();
     assert_eq!(report.paths.len(), 2);
-    assert_eq!(own_alternative(&db, &report), Vec::<String>::new());
+    assert_eq!(own_alternative(&db, &report), ["unindexed base?"]);
     assert_eq!(sourcing_alternative(&db, &report, main), vec![
         "export dplyr"
     ]);
@@ -543,11 +546,12 @@ fn test_binding_at_one_of_two_source_sites_is_not_definite() {
     let (main, helpers) = (files[0], files[1]);
 
     let report = helpers.suppliers_at(&db, TextSize::from(0)).unwrap();
-    assert_eq!(call_suppliers(&db, &report, main), vec![vec![], vec![
-        "definitions main.R"
-    ]]);
+    assert_eq!(call_suppliers(&db, &report, main), vec![
+        vec!["unindexed base?"],
+        vec!["definitions main.R"]
+    ]);
     // A file layer in one sourcing alternative means user code may supply the
-    // name, although the other alternative has no evidence.
+    // name, although the other alternative reaches only unindexed base.
     assert_eq!(report.supplying_package(&db), None);
 
     helpers
@@ -578,7 +582,7 @@ fn test_eager_and_function_body_calls_keep_distinct_attach_views() {
     let report = files[1].suppliers_at(&db, offset).unwrap();
     assert_eq!(call_suppliers(&db, &report, files[0]), vec![
         vec!["definitions pkga"],
-        vec!["definitions pkgb?", "definitions pkga?"],
+        vec!["definitions pkgb?", "definitions pkga?", "unindexed base?"],
     ]);
     let defs = files[1].resolve_at(&db, offset);
     assert_eq!(
@@ -603,7 +607,8 @@ fn test_unpinned_source_site_file_layer_is_not_definite() {
 
     let report = helpers.suppliers_at(&db, TextSize::from(0)).unwrap();
     assert_eq!(sourcing_alternative(&db, &report, main), vec![
-        "definitions main.R?"
+        "definitions main.R?",
+        "unindexed base?",
     ]);
 }
 
@@ -717,6 +722,20 @@ fn test_base_without_sources_is_unindexed() {
     install_library(&mut db, &[("base", "", Some("cat <- function() 1\n"))]);
     let suppliers = script_suppliers(&mut db, "|paste\n");
     assert_eq!(suppliers, Vec::<String>::new());
+}
+
+#[test]
+fn test_workspace_base_is_not_an_installed_export_list() {
+    let mut db = TestDb::new();
+    let base = make_spec_package(&mut db, ("base", "", Some("cat <- function(...) NULL")));
+    let (root, files) = workspace_scripts(&mut db, &[("ws/main.R", "quote(x)")]);
+    root.set_packages(&mut db).to(vec![base]);
+    let Some(report) = files[0].suppliers_at(&db, TextSize::from(0)) else {
+        panic!("Missing quote report")
+    };
+    assert_eq!(report.packages, []);
+    assert!(!report.has_evidence());
+    assert_eq!(report.supplying_package(&db), Some("base"));
 }
 
 #[test]
@@ -864,7 +883,10 @@ fn test_merged_grandparent_goto_and_report_are_pinned() {
             paths: SupplierPaths::new(
                 SupplierPath {
                     sourcing_file: None,
-                    suppliers: Vec::new(),
+                    suppliers: vec![Supplier {
+                        evidence: SupplierEvidence::Unindexed { package: None },
+                        definite: false
+                    }],
                 },
                 vec![SupplierPath {
                     sourcing_file: Some(files[1]),
@@ -954,6 +976,7 @@ fn test_two_grandparents_definitions_without_a_package() {
     assert_eq!(path_through(&db, leaf, "f()\n", mid), vec![
         "definitions a.R?",
         "definitions b.R?",
+        "unindexed base?",
     ]);
     assert_eq!(leaf.resolve_at(&db, TextSize::from(0)).len(), 2);
 }
@@ -1036,6 +1059,7 @@ fn test_lazily_sourcing_grandparent_definitions_stay_possible() {
     assert_eq!(sourcing_alternative(&db, &report, a), vec![
         "definitions a.R?",
         "definitions pkga?",
+        "unindexed base?",
     ]);
     assert_eq!(path_through(&db, leaf, "f()\n", mid), vec![
         "definitions a.R?",
@@ -1061,7 +1085,8 @@ fn test_possible_grandparent_definitions_stay_possible_when_lifted_again() {
     let (mid2, leaf) = (files[2], files[3]);
 
     assert_eq!(path_through(&db, leaf, "f()\n", mid2), vec![
-        "definitions a.R?"
+        "definitions a.R?",
+        "unindexed base?",
     ]);
 }
 
@@ -1083,6 +1108,7 @@ fn test_fan_in_two_levels_up_keeps_definitions_possible() {
     assert_eq!(path_through(&db, leaf, "f()\n", mid), vec![
         "definitions a.R?",
         "definitions b.R?",
+        "unindexed base?",
     ]);
     assert_eq!(leaf.resolve_at(&db, TextSize::from(0)).len(), 2);
 }
@@ -1102,8 +1128,8 @@ fn test_two_grandparents_definitions_are_possible_in_each_call_alternative() {
 
     let report = leaf.suppliers_at(&db, TextSize::from(0)).unwrap();
     assert_eq!(call_suppliers(&db, &report, mid), vec![
-        vec!["definitions a.R?", "definitions b.R?"],
-        vec!["definitions a.R?", "definitions b.R?"],
+        vec!["definitions a.R?", "definitions b.R?", "unindexed base?"],
+        vec!["definitions a.R?", "definitions b.R?", "unindexed base?"],
     ]);
     assert_eq!(leaf.resolve_at(&db, TextSize::from(0)).len(), 2);
 }
@@ -1198,6 +1224,7 @@ fn test_layer_reached_through_two_grandparents_is_reported_once() {
     assert_eq!(path_through(&db, leaf, "f()\n", parent), vec![
         "definitions root.R?",
         "definitions b.R?",
+        "unindexed base?",
     ]);
     assert_eq!(leaf.resolve_at(&db, TextSize::from(0)).len(), 2);
 }

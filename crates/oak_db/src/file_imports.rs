@@ -104,6 +104,42 @@ pub enum LayerPackage {
     Unresolved,
 }
 
+/// Unlike import listings, resolution needs a position for base even when
+/// the environment cannot supply a package.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ResolutionLayer {
+    Import(ImportLayer),
+    Base(Option<Package>),
+}
+
+impl ResolutionLayer {
+    fn base(db: &dyn SourceDb, environment: Environment) -> Self {
+        Self::Base(environment.package_by_name(db, "base"))
+    }
+
+    fn into_import(self) -> Option<ImportLayer> {
+        match self {
+            Self::Import(layer) => Some(layer),
+            Self::Base(package) => package.map(ImportLayer::Package),
+        }
+    }
+
+    fn packages(&self, db: &dyn SourceDb) -> Vec<LayerPackage> {
+        match self {
+            Self::Import(layer) => layer.packages(db),
+            Self::Base(Some(base)) => vec![LayerPackage::Attached(*base)],
+            Self::Base(None) => Vec::new(),
+        }
+    }
+
+    fn lookup(self, certain: bool) -> LookupLayer {
+        match self.into_import() {
+            Some(layer) => LookupLayer::Import { layer, certain },
+            None => LookupLayer::MissingBase { certain },
+        }
+    }
+}
+
 /// A layer of a position-specific lookup, walked in order until a definite
 /// binding stops it.
 ///
@@ -121,8 +157,7 @@ pub enum LookupLayer {
         layer: ImportLayer,
         certain: bool,
     },
-    /// The base namespace or search-path tail, when the environment has
-    /// no base package. Only analysis can supply a declaration here.
+    /// The environment has no base package. Its stub declares known bindings.
     MissingBase {
         certain: bool,
     },
@@ -200,7 +235,7 @@ impl AttachBand {
 /// only the loader's attaches and `later` is empty.
 ///
 /// The file's own lookups rewalk the later files' names with its own
-/// top-level attaches in the seed (see [`Self::loader_lookup_order()`]).
+/// top-level attaches in the seed (see [`Self::resolution_order()`]).
 /// Every other reader sees the bands through [`Self::attaches()`].
 ///
 /// Like [`InheritedLayers`], this omits the file's own attaches.
@@ -208,10 +243,7 @@ impl AttachBand {
 pub(crate) struct FileLoadLayers {
     pub environments: EnvironmentChain,
     pub current_file: File,
-    enclosing: Vec<ImportLayer>,
-    /// Keep the base namespace position even when no package layer can
-    /// represent it. Listings and effect lookup use only `enclosing`.
-    missing_namespace_base: bool,
+    enclosing: Vec<ResolutionLayer>,
     earlier: AttachBand,
     later: LaterAttaches,
     tail: SearchPathTail,
@@ -264,7 +296,7 @@ impl FileLoadLayers {
     /// namespace, in lookup order. Empty otherwise. Definitions from the
     /// other load-environment files are not included (see
     /// [`Self::lookup_order()`]).
-    pub(crate) fn enclosing(&self) -> &[ImportLayer] {
+    pub(crate) fn enclosing(&self) -> &[ResolutionLayer] {
         &self.enclosing
     }
 
@@ -297,8 +329,9 @@ impl FileLoadLayers {
         band
     }
 
-    fn definition_layers(&self) -> impl Iterator<Item = ImportLayer> + '_ {
+    fn definition_layers(&self) -> impl Iterator<Item = ResolutionLayer> + '_ {
         self.environment_files()
+            .map(ResolutionLayer::Import)
             .chain(self.enclosing.iter().cloned())
     }
 
@@ -309,34 +342,37 @@ impl FileLoadLayers {
             .map(ImportLayer::File)
     }
 
-    /// The file's own context in lookup order. Other files in its load
-    /// environments outrank the layers from [`Self::loader_lookup_order()`].
+    /// The file's own context as an import listing, without stub-only layers.
     pub(crate) fn lookup_order(&self, db: &dyn SourceDb, own: &OwnAttaches) -> Vec<ImportLayer> {
-        self.environment_files()
-            .chain(self.loader_lookup_order(db, own))
+        self.resolution_order(db, own)
+            .into_iter()
+            .filter_map(ResolutionLayer::into_import)
             .collect()
     }
 
-    /// The file's own context in lookup order, excluding definitions from
-    /// other load-environment files but retaining their attaches.
+    /// The file's environment files, namespace layers, attaches and search
+    /// path tail, with base at its lookup position even when missing.
     ///
     /// Attach lookup priority is highest for function-body attaches, then
     /// later files, own top-level attaches, earlier files and the loader,
     /// then the tail. [`Self::own_attach_layers()`] seeds the walks in runtime
     /// order so repeated attaches keep their original positions.
-    pub(crate) fn loader_lookup_order(
+    pub(crate) fn resolution_order(
         &self,
         db: &dyn SourceDb,
         own: &OwnAttaches,
-    ) -> Vec<ImportLayer> {
+    ) -> Vec<ResolutionLayer> {
         let attaches = self.own_attach_layers(db, own);
-        lookup_order_with_tail(
-            &self.enclosing,
-            attaches,
-            self.earlier.layers(),
-            &self.tail.expand(db).layers,
-            Clone::clone,
-        )
+        self.environment_files()
+            .map(ResolutionLayer::Import)
+            .chain(lookup_order_with_tail(
+                &self.enclosing,
+                attaches.into_iter().map(ResolutionLayer::Import),
+                self.earlier.layers(),
+                self.tail.expand(db),
+                |layer| layer,
+            ))
+            .collect()
     }
 
     /// The file's own context and its sourcing contexts `sites`, flattened
@@ -350,10 +386,10 @@ impl FileLoadLayers {
         own: &OwnAttaches,
         direct: DirectLayers,
     ) -> Vec<ImportLayer> {
-        let mut enclosing: Vec<ImportLayer> = self.definition_layers().collect();
+        let mut enclosing: Vec<ResolutionLayer> = self.definition_layers().collect();
         let mut attaches = self.attaches().layers;
         for site in sites {
-            enclosing.extend(site.enclosing(direct).cloned());
+            enclosing.extend(site.enclosing(direct));
             attaches.extend(site.attaches.layers().iter().cloned());
         }
 
@@ -363,11 +399,13 @@ impl FileLoadLayers {
         let own = own.band_after_tail(db).layers();
         lookup_order_with_tail(
             &enclosing,
-            own.iter().cloned(),
+            own.iter().cloned().map(ResolutionLayer::Import),
             &attaches,
-            &self.tail.expand(db).layers,
-            Clone::clone,
+            self.tail.expand(db),
+            |layer| layer,
         )
+        .filter_map(ResolutionLayer::into_import)
+        .collect()
     }
 
     /// The file's own attaches, the later files' attaches and the
@@ -415,25 +453,31 @@ impl FileLoadLayers {
 /// Assemble layers in lookup order, with `own` below `enclosing` but above
 /// `attaches` and `tail`. The context types choose the seeds and pass only
 /// the remaining attaches that belong below `own`.
-fn lookup_order_with_tail<T>(
-    enclosing: &[ImportLayer],
-    own: impl IntoIterator<Item = T>,
-    attaches: &[ImportLayer],
-    tail: &[ImportLayer],
-    layer: impl Fn(&ImportLayer) -> T,
-) -> Vec<T> {
-    // Namespace lookup has already searched `base` among the enclosing layers.
+fn lookup_order_with_tail<'a, T: 'a>(
+    enclosing: &'a [ResolutionLayer],
+    own: impl IntoIterator<Item = T> + 'a,
+    attaches: &'a [ImportLayer],
+    tail: Vec<ResolutionLayer>,
+    layer: impl Fn(ResolutionLayer) -> T + Copy + 'a,
+) -> impl Iterator<Item = T> + 'a {
+    // Namespace lookup has already searched base among the enclosing layers.
     enclosing
         .iter()
-        .map(&layer)
+        .cloned()
+        .map(layer)
         .chain(own)
-        .chain(attaches.iter().map(&layer))
         .chain(
-            tail.iter()
-                .filter(|item| !enclosing.contains(item))
-                .map(&layer),
+            attaches
+                .iter()
+                .cloned()
+                .map(ResolutionLayer::Import)
+                .map(layer),
         )
-        .collect()
+        .chain(
+            tail.into_iter()
+                .filter(|item| !enclosing.contains(item))
+                .map(layer),
+        )
 }
 
 /// A file's own `library()` and `require()` names, in call order within
@@ -502,38 +546,20 @@ impl<'a> OwnAttaches<'a> {
     }
 }
 
-/// Keep the result of looking up `base` while expanding the tail. A
-/// missing package has no import layer, but analysis can supply a stub.
-struct ExpandedTail {
-    layers: Vec<ImportLayer>,
-    missing_base: bool,
-}
-
 impl SearchPathTail {
-    fn expand(self, db: &dyn SourceDb) -> ExpandedTail {
+    fn expand(self, db: &dyn SourceDb) -> Vec<ResolutionLayer> {
         count_work!(TailExpansion);
         let environment = self.environment();
         let names = self.attached_names();
         let mut layers = Vec::with_capacity(names.len());
-        let mut missing_base = false;
         for &name in names {
-            match environment.package_by_name(db, name) {
-                Some(package) => layers.push(ImportLayer::Package(package)),
-                None if name == "base" => missing_base = true,
-                None => {},
+            if name == "base" {
+                layers.push(ResolutionLayer::base(db, environment));
+            } else if let Some(package) = environment.package_by_name(db, name) {
+                layers.push(ResolutionLayer::Import(ImportLayer::Package(package)));
             }
         }
-        ExpandedTail {
-            layers,
-            missing_base,
-        }
-    }
-}
-
-impl ExpandedTail {
-    fn missing_base(&self) -> Option<LookupLayer> {
-        self.missing_base
-            .then_some(LookupLayer::MissingBase { certain: true })
+        layers
     }
 }
 
@@ -689,27 +715,10 @@ pub(crate) struct InheritedLayers {
     shared_attaches: usize,
 }
 
-/// A sourcing file passes on the position of the base namespace even
-/// when its environment has no base package to list.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum EnclosingLayer {
-    Import(ImportLayer),
-    MissingBase,
-}
-
-impl EnclosingLayer {
-    fn import(&self) -> Option<&ImportLayer> {
-        match self {
-            Self::Import(layer) => Some(layer),
-            Self::MissingBase => None,
-        }
-    }
-}
-
 /// A definition layer of [`InheritedLayers`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct InheritedLayer {
-    layer: EnclosingLayer,
+    layer: ResolutionLayer,
     /// Whether the layer is certainly in front of the use on every run the
     /// entry stands for. A possible layer offers candidates without ending
     /// the lookup path.
@@ -718,14 +727,7 @@ struct InheritedLayer {
 
 impl InheritedLayer {
     fn lookup_layer(&self) -> LookupLayer {
-        let certain = self.certain;
-        match &self.layer {
-            EnclosingLayer::Import(layer) => LookupLayer::Import {
-                layer: layer.clone(),
-                certain,
-            },
-            EnclosingLayer::MissingBase => LookupLayer::MissingBase { certain },
-        }
+        self.layer.clone().lookup(self.certain)
     }
 }
 
@@ -755,22 +757,14 @@ impl InheritedLayers {
         iter::once(self.tail).chain(self.outer_tails.iter().copied())
     }
 
-    /// The definition layers without their certainty, for listings and the
-    /// walks that don't stop at a binding, such as the unknown-names check.
-    /// Lookup reads [`Self::alternatives()`], which keeps the certainty.
-    ///
-    /// [`Self::lookup_orders()`] reads these for the inherited-shadow
-    /// diagnostics, which stop at a binding but treat every layer as certain
-    /// on purpose: they resolve callees through [`File::context_lookups()`],
-    /// where a possible layer can end the path.
-    pub(crate) fn enclosing_layers(&self) -> impl Iterator<Item = &ImportLayer> + '_ {
-        self.enclosing
-            .iter()
-            .filter_map(|inherited| inherited.layer.import())
+    /// Inherited-shadow diagnostics and the unknown-name check consider
+    /// every layer, even one that only some calls see.
+    fn enclosing_layers(&self) -> impl Iterator<Item = &ResolutionLayer> + '_ {
+        self.enclosing.iter().map(|inherited| &inherited.layer)
     }
 
     /// The definition layers `direct` asks for, in lookup order.
-    fn enclosing(&self, direct: DirectLayers) -> impl Iterator<Item = &ImportLayer> + '_ {
+    fn enclosing(&self, direct: DirectLayers) -> impl Iterator<Item = ResolutionLayer> + '_ {
         let (direct, rest) = match (direct, &self.listed_direct) {
             (DirectLayers::Listed, Some(listed)) => {
                 (listed.as_slice(), &self.enclosing[self.shared_enclosing..])
@@ -779,7 +773,9 @@ impl InheritedLayers {
         };
         direct
             .iter()
-            .chain(rest.iter().filter_map(|inherited| inherited.layer.import()))
+            .cloned()
+            .map(ResolutionLayer::Import)
+            .chain(rest.iter().map(|inherited| inherited.layer.clone()))
     }
 
     /// One lookup order per tail from [`Self::tails()`], including the sourced
@@ -788,18 +784,19 @@ impl InheritedLayers {
     /// The walk over `own` is seeded with only the sourced file's own tail.
     /// Sourcing paths share these names, but an attach from one path may not
     /// have run in another, so sourcing-file attaches do not seed the walk.
-    fn lookup_orders(&self, db: &dyn SourceDb, own: &OwnAttaches) -> Vec<Vec<ImportLayer>> {
+    fn lookup_orders(&self, db: &dyn SourceDb, own: &OwnAttaches) -> Vec<Vec<ResolutionLayer>> {
         let own = own.band_after_tail(db).layers();
-        let enclosing: Vec<ImportLayer> = self.enclosing_layers().cloned().collect();
+        let enclosing: Vec<ResolutionLayer> = self.enclosing_layers().cloned().collect();
         self.tails()
             .map(|tail| {
                 lookup_order_with_tail(
                     &enclosing,
-                    own.iter().cloned(),
+                    own.iter().cloned().map(ResolutionLayer::Import),
                     self.attaches.layers(),
-                    &tail.expand(db).layers,
-                    Clone::clone,
+                    tail.expand(db),
+                    |layer| layer,
                 )
+                .collect()
             })
             .collect()
     }
@@ -811,40 +808,48 @@ impl InheritedLayers {
     /// lower-priority layers. Definition layers lifted from the files that
     /// source the parent keep their own certainty.
     fn alternatives(&self, db: &dyn SourceDb, own: &[LookupLayer]) -> Vec<Vec<LookupLayer>> {
+        // A possible namespace layer cannot replace a certain tail. Keep
+        // repeated real packages in per-call paths, which report each visit.
+        // The prefix replaced by each call contains only file layers, so
+        // any missing base in `enclosing` belongs to every call.
+        let tail_layers = |tail: SearchPathTail| {
+            tail.expand(db)
+                .into_iter()
+                .filter(|layer| {
+                    if !self.calls.is_empty() && !matches!(layer, ResolutionLayer::Base(None)) {
+                        return true;
+                    }
+                    !self
+                        .enclosing
+                        .iter()
+                        .any(|seen| seen.certain && &seen.layer == layer)
+                })
+                .map(|layer| layer.lookup(true))
+        };
         if self.calls.is_empty() {
             return self
                 .tails()
                 .map(|tail| {
-                    let tail = tail.expand(db);
-                    // As in `lookup_order_with_tail()`, the tail skips imports
-                    // the definition layers already searched, but only certain
-                    // ones: a possible `base` lifted from a package's load
-                    // context must not drop the tail's definite `base`.
-                    let searched = |layer: &&ImportLayer| {
-                        self.enclosing
-                            .iter()
-                            .any(|seen| seen.certain && seen.layer.import() == Some(*layer))
-                    };
                     self.enclosing
                         .iter()
                         .map(InheritedLayer::lookup_layer)
                         .chain(own.iter().cloned())
                         .chain(self.attaches.layers().iter().map(LookupLayer::certain))
-                        .chain(
-                            tail.layers
-                                .iter()
-                                .filter(|layer| !searched(layer))
-                                .map(LookupLayer::certain),
-                        )
-                        .chain(tail.missing_base())
+                        .chain(tail_layers(tail))
                         .collect()
                 })
                 .collect();
         }
-        let mut alternatives = Vec::new();
+
+        // Calls share the same tails. Expand and filter each tail once so
+        // `collect` can reserve the full length of each call's chain.
+        let tails: Vec<Vec<_>> = self
+            .tails()
+            .map(|tail| tail_layers(tail).collect())
+            .collect();
+        let mut alternatives = Vec::with_capacity(self.calls.len() * tails.len());
         for call in &self.calls {
-            for tail in self.tails() {
-                let tail = tail.expand(db);
+            for tail in &tails {
                 let direct = |layer: &ImportLayer| LookupLayer::Import {
                     layer: layer.clone(),
                     certain: !call.possible,
@@ -865,8 +870,7 @@ impl InheritedLayers {
                             .iter()
                             .map(LookupLayer::certain),
                     )
-                    .chain(tail.layers.iter().map(LookupLayer::certain))
-                    .chain(tail.missing_base())
+                    .chain(tail.iter().cloned())
                     .collect();
                 alternatives.push(layers);
             }
@@ -935,9 +939,9 @@ impl ImportView {
 /// as seen from one position. Comparing a call's resolution across them finds
 /// calls whose effect depends on how the file runs.
 pub(crate) struct ContextLookups {
-    pub own: Vec<ImportLayer>,
+    pub own: Vec<ResolutionLayer>,
     /// One entry per sourcing file and search-path tail it runs under.
-    pub sourcing: Vec<(File, Vec<ImportLayer>)>,
+    pub sourcing: Vec<(File, Vec<ResolutionLayer>)>,
 }
 
 /// [`ContextLookups`] for positions in one file, memoized by what decides
@@ -1171,21 +1175,14 @@ impl File {
                     })
                     .collect()
             };
-            let tail = context.tail.expand(db);
-            let mut layers = lookup_order_with_tail(
+            let layers = lookup_order_with_tail(
                 &context.enclosing,
                 local,
                 context.earlier.layers(),
-                &tail.layers,
-                LookupLayer::certain,
-            );
-            if context.missing_namespace_base {
-                layers.insert(context.enclosing.len(), LookupLayer::MissingBase {
-                    certain: true,
-                });
-            } else {
-                layers.extend(tail.missing_base());
-            }
+                context.tail.expand(db),
+                |layer| layer.lookup(true),
+            )
+            .collect();
             alternatives.push((None, layers));
         }
         if sourcing {
@@ -1347,7 +1344,9 @@ impl File {
         collation: CollationView,
         own: &OwnAttaches,
     ) -> ContextLookups {
-        let own_lookup = self.cross_file_layers(db, collation).lookup_order(db, own);
+        let own_lookup = self
+            .cross_file_layers(db, collation)
+            .resolution_order(db, own);
         let sourcing = self
             .inherited_layers(db, collation)
             .iter()
@@ -1551,16 +1550,13 @@ fn build_inherited_layers(
     // The merged layers are possible only for a whole file the eager view
     // can't pin down. `calls` then holds them too, so lookup at this level
     // reads them there, but a file this one sources lifts them from here.
-    let certain = |certain: bool| {
-        move |layer: ImportLayer| InheritedLayer {
-            layer: EnclosingLayer::Import(layer),
-            certain,
-        }
-    };
     let mut enclosing: Vec<InheritedLayer> = merged
         .enclosing
         .into_iter()
-        .map(certain(!merged.possible))
+        .map(|layer| InheritedLayer {
+            layer: ResolutionLayer::Import(layer),
+            certain: !merged.possible,
+        })
         .collect();
     let mut attaches = AttachBand::new(merged.attaches, complete);
     let shared_enclosing = enclosing.len();
@@ -1569,12 +1565,8 @@ fn build_inherited_layers(
     let grandparents = source_site.inherited_layers(db, view);
     let mut lifted_layers = LiftedLayers::default();
     for layer in own_cross.definition_layers() {
-        lifted_layers.push(&mut enclosing, certain(true)(layer));
-    }
-
-    if own_cross.missing_namespace_base {
         lifted_layers.push(&mut enclosing, InheritedLayer {
-            layer: EnclosingLayer::MissingBase,
+            layer,
             certain: true,
         });
     }
@@ -1627,11 +1619,11 @@ fn build_inherited_layers(
 ///
 /// The direct parent's own contribution, which the call alternatives replace,
 /// is never pushed here, so a lifted layer is compared with the lifted part
-/// only. Equality is `ImportLayer`'s: a sourcing file at two different calls
+/// only. Equality is `ResolutionLayer`'s: a sourcing file at two different calls
 /// is two layers.
 #[derive(Default)]
 struct LiftedLayers {
-    certain: FxHashMap<EnclosingLayer, bool>,
+    certain: FxHashMap<ResolutionLayer, bool>,
 }
 
 impl LiftedLayers {
@@ -1695,7 +1687,6 @@ pub(crate) fn lower_load_context(
     let environment = kind.environment(db, file);
 
     let mut enclosing = Vec::new();
-    let mut missing_namespace_base = false;
     if let LoadKind::Namespace(package) = kind {
         let namespace = package.namespace(db);
         extend_with_namespace_imports(*package, namespace, &mut enclosing);
@@ -1704,12 +1695,9 @@ pub(crate) fn lower_load_context(
         // R searches the base namespace right after a namespace's imports,
         // before anything attached. `base`'s own files already are that
         // namespace.
-        if let Some(base) = base_layer(db, environment) {
-            if base != ImportLayer::Package(*package) {
-                enclosing.push(base);
-            }
-        } else {
-            missing_namespace_base = true;
+        let base = ResolutionLayer::base(db, environment);
+        if base != ResolutionLayer::Base(Some(*package)) {
+            enclosing.push(base);
         }
     }
 
@@ -1717,7 +1705,6 @@ pub(crate) fn lower_load_context(
         environments: environments.clone(),
         current_file: file,
         enclosing,
-        missing_namespace_base,
         earlier: AttachBand::from_walk(loader_attach_walk(db, file, context)),
         later: LaterAttaches::none(file.environment(db)),
         tail: search_path.tail(environment),
@@ -1845,12 +1832,12 @@ fn package_names<'db, 'a>(
 fn extend_with_namespace_imports(
     package: Package,
     namespace: &Namespace,
-    layers: &mut Vec<ImportLayer>,
+    layers: &mut Vec<ResolutionLayer>,
 ) {
     if namespace.imports.is_empty() {
         return;
     }
-    layers.push(ImportLayer::From(package));
+    layers.push(ResolutionLayer::Import(ImportLayer::From(package)));
 }
 
 /// A missing `import(pkg)` source adds no layer, unlike `importFrom()`,
@@ -1859,21 +1846,11 @@ fn extend_with_namespace_package_imports(
     db: &dyn SourceDb,
     package: Package,
     namespace: &Namespace,
-    layers: &mut Vec<ImportLayer>,
+    layers: &mut Vec<ResolutionLayer>,
 ) {
     for pkg_name in &namespace.package_imports {
         if let Some(pkg) = package.dependency(db, pkg_name) {
-            layers.push(ImportLayer::Import(pkg));
+            layers.push(ResolutionLayer::Import(ImportLayer::Import(pkg)));
         }
     }
-}
-
-/// `base`, the last package on R's search path, and also the base namespace
-/// that package code searches right after its imports. `None` when
-/// `environment` has no `base` (the R system library is normally on
-/// `.libPaths()`, so it does once the environment resolves).
-fn base_layer(db: &dyn SourceDb, environment: Environment) -> Option<ImportLayer> {
-    environment
-        .package_by_name(db, "base")
-        .map(ImportLayer::Package)
 }

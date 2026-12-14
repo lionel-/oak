@@ -1,4 +1,3 @@
-use std::borrow::Borrow;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -21,6 +20,7 @@ use crate::directory::files_in_directory_recursive;
 use crate::file_imports::CollationView;
 use crate::file_imports::ImportLayer;
 use crate::file_imports::OwnAttaches;
+use crate::file_imports::ResolutionLayer;
 use crate::file_imports::SourceCallView;
 use crate::recovery::record;
 use crate::recovery::Recovery;
@@ -219,23 +219,27 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
         let source_db = self.db.as_source_db();
         let own = OwnAttaches::from_builder(self.file, attached);
 
-        let binding = layers
-            .lookup_order(source_db, &own)
-            .iter()
-            .find_map(|layer| layer_binding(self.db, layer, name));
-
-        match binding {
-            Some(LayerBinding::File) => None,
-            // For base's own files, the base layer is their own namespace,
-            // whose bindings are assignable like any namespace sibling's.
-            Some(LayerBinding::Package { package, .. })
-                if package == "base" && self.indexes_base() =>
+        let mut base = None;
+        for layer in layers.resolution_order(source_db, &own) {
+            if let ResolutionLayer::Base(package) = layer {
+                base = package;
+            }
+            let Some(binding) = effect_binding(self.db, &layer, name, |_| false) else {
+                continue;
+            };
+            // A stub binds the name but does not establish a lock. Base's
+            // own namespace is assignable while its files are being loaded.
+            let LayerBinding::Package { package, .. } = binding else {
+                return None;
+            };
+            if matches!(layer, ResolutionLayer::Base(None)) ||
+                (package == "base" && self.indexes_base())
             {
-                None
-            },
-            Some(LayerBinding::Package { package, .. }) => Some(package.to_string()),
-            None => self.base_binding_package(name),
+                return None;
+            }
+            return Some(package.to_string());
         }
+        self.base_binding_package(base?, name)
     }
 
     fn attach_lookup(
@@ -326,7 +330,7 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
         if layers
             .enclosing()
             .iter()
-            .any(|layer| layer_binding(self.db, layer, name).is_some())
+            .any(|layer| effect_binding(self.db, layer, name, |_| false).is_some())
         {
             return false;
         }
@@ -378,7 +382,7 @@ impl<'db> SalsaImportsResolver<'db> {
         let layers = self.db.cross_file_layers(self.file, CollationView::Eager);
         let source_db = self.db.as_source_db();
 
-        // `FileLoadLayers::lookup_order()` chooses the seed for this walk,
+        // `FileLoadLayers::resolution_order()` chooses the seed for this walk,
         // as it does for post-index own-context lookup. The builder has
         // already filtered `attached` for eager/lazy visibility.
         let own = OwnAttaches::from_builder(self.file, attached);
@@ -388,7 +392,7 @@ impl<'db> SalsaImportsResolver<'db> {
         let sourcing_binds = |_: &SourceCallView| false;
         effect_in_layers(
             self.db,
-            layers.lookup_order(source_db, &own).iter(),
+            &layers.resolution_order(source_db, &own),
             name,
             sourcing_binds,
         )
@@ -405,17 +409,10 @@ impl<'db> SalsaImportsResolver<'db> {
     ///
     /// Skip this check for base's own files. `base_binds()` reads their exports,
     /// which depend on the semantic index being built and would cycle.
-    fn base_binding_package(&self, name: &str) -> Option<String> {
+    fn base_binding_package(&self, base: Package, name: &str) -> Option<String> {
         if self.indexes_base() {
             return None;
         }
-        // Check the same `base` copy that lookup uses for this search-path tail.
-        let environment = self
-            .db
-            .cross_file_layers(self.file, CollationView::Eager)
-            .tail()
-            .environment();
-        let base = environment.package_by_name(self.db.as_source_db(), "base")?;
         self.db.base_binds(base, name).then(|| String::from("base"))
     }
 
@@ -521,67 +518,70 @@ fn base_binds_cycle_result<'db>(
 }
 
 /// Resolves a bare `name` call to its NSE effect through `layers`.
-///
-/// Falls through to base's builtins when no layer binds `name`, matching
-/// [`SalsaImportsResolver::resolve_effects_uncached`].
 pub(crate) fn resolve_effect<'layers>(
     db: &dyn Db,
-    layers: &'layers [ImportLayer],
+    layers: &'layers [ResolutionLayer],
     name: &str,
-) -> ResolvedEffect<&'layers ImportLayer> {
+) -> ResolvedEffect<'layers> {
     let sourcing_binds = |view: &SourceCallView| view.binding(db, Name::new(db, name)).is_bound();
-    effect_in_layers(ResolverDb::new(db), layers.iter(), name, sourcing_binds)
+    effect_in_layers(ResolverDb::new(db), layers, name, sourcing_binds)
 }
 
 /// The effect a bare call resolves to, with the layer that decided it, so
 /// that a description of the resolution names what decided it.
-pub(crate) struct ResolvedEffect<L> {
+pub(crate) struct ResolvedEffect<'layers> {
     pub declaration: Option<Arc<Declaration>>,
-    /// The first layer that binds the name. `None` when no layer does and
-    /// lookup falls through to base's builtins.
-    pub layer: Option<L>,
+    pub layer: Option<&'layers ResolutionLayer>,
 }
 
-/// Base is always on R's search path. Fall back to its stub when its
-/// install hasn't been scanned. Once present, its layer decides which
-/// declarations are visible using the same export facts as other packages.
-///
-/// `sourcing_binds` checks bindings at a sourcing layer's calls. The callback
-/// keeps per-call semantic-index reads outside [`ResolverDb`], which restricts
-/// the recursive queries available while building an index.
-fn effect_in_layers<L: Borrow<ImportLayer>>(
+/// `sourcing_binds` keeps per-call semantic-index reads outside [`ResolverDb`],
+/// which restricts the recursive queries available while building an index.
+fn effect_in_layers<'layers>(
     db: ResolverDb<'_>,
-    layers: impl Iterator<Item = L>,
+    layers: &'layers [ResolutionLayer],
     name: &str,
     sourcing_binds: impl Fn(&SourceCallView) -> bool,
-) -> ResolvedEffect<L> {
-    let mut fallback = stub_declaration_table(db.as_source_db()).lookup("base", name);
-    for item in layers {
-        let layer = item.borrow();
-        let binding = match layer {
-            ImportLayer::SourcingFile(view) => sourcing_binds(view).then_some(LayerBinding::File),
-            _ => layer_binding(db, layer, name),
+) -> ResolvedEffect<'layers> {
+    for layer in layers {
+        let Some(binding) = effect_binding(db, layer, name, &sourcing_binds) else {
+            continue;
         };
         let declaration = match binding {
-            Some(LayerBinding::File) => None,
-            Some(LayerBinding::Package { declaration, .. }) => declaration,
-            None => {
-                if let ImportLayer::Package(package) = layer {
-                    if package.name(db.as_source_db()) == "base" {
-                        fallback = None;
-                    }
-                }
-                continue;
-            },
+            LayerBinding::File => None,
+            LayerBinding::Package { declaration, .. } => declaration,
         };
         return ResolvedEffect {
             declaration,
-            layer: Some(item),
+            layer: Some(layer),
         };
     }
     ResolvedEffect {
-        declaration: fallback,
+        declaration: None,
         layer: None,
+    }
+}
+
+/// A binding without a declaration still hides every later declaration.
+fn effect_binding<'db>(
+    db: ResolverDb<'db>,
+    layer: &ResolutionLayer,
+    name: &str,
+    sourcing_binds: impl Fn(&SourceCallView) -> bool,
+) -> Option<LayerBinding<'db>> {
+    match layer {
+        ResolutionLayer::Base(None) => {
+            let declarations = stub_declaration_table(db.as_source_db());
+            declarations.lookup_declaration("base", name)?;
+            Some(LayerBinding::Package {
+                package: "base",
+                declaration: declarations.lookup("base", name),
+            })
+        },
+        ResolutionLayer::Base(Some(base)) => layer_binding(db, &ImportLayer::Package(*base), name),
+        ResolutionLayer::Import(ImportLayer::SourcingFile(view)) => {
+            sourcing_binds(view).then_some(LayerBinding::File)
+        },
+        ResolutionLayer::Import(layer) => layer_binding(db, layer, name),
     }
 }
 

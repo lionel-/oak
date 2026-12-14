@@ -131,7 +131,7 @@ fn test_own_binding_on_some_paths_reaches_the_caller() {
         Readers {
             goto: strings(&["defs.R:2", "main.R:2"]),
             paths: strings(&[
-                "own: defs.R:2 (possible)",
+                "own: defs.R:2 (possible), Unindexed { package: None } (possible)",
                 "from main.R: defs.R:2 (possible), main.R:2 (definite)",
             ]),
             help: (None, String::from("UserCode")),
@@ -321,7 +321,7 @@ fn test_conditional_own_and_caller_bindings_reach_the_grandparent() {
         Readers {
             goto: strings(&["defs.R:2", "main.R:3", "top.R:2"]),
             paths: strings(&[
-                "own: defs.R:2 (possible)",
+                "own: defs.R:2 (possible), Unindexed { package: None } (possible)",
                 "from main.R: defs.R:2 (possible), defs.R:2 main.R:3 (possible), top.R:2 (definite)",
             ]),
             help: (None, String::from("UserCode")),

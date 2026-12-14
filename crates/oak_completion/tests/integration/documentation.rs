@@ -455,7 +455,11 @@ fn test_workspace_tier_definitions_keep_their_documentation() {
 /// binding R can find, so completion and hover both use its package.
 #[test]
 fn test_conditional_definition_alone_carries_its_package() {
-    let mut fixture = Fixture::new();
+    let mut fixture = Fixture::with_library(&[LibraryPackage {
+        name: "base",
+        sources: &[("base.R", "")],
+        ..Default::default()
+    }]);
     fixture.write("DESCRIPTION", "Package: wspkg\nVersion: 1.0.0\n");
     fixture.write("NAMESPACE", "export(g)\n");
     fixture.write("R/a.R", "if (cond) f <- function(x) x\n");

@@ -145,7 +145,10 @@ fn describe(db: &TestDb, suppliers: &[Supplier]) -> Vec<String> {
                     format!("conditional {}", package_name(package))
                 },
                 SupplierEvidence::UnknownPackage { name } => format!("unknown {name}"),
-                SupplierEvidence::Unindexed { package } => {
+                SupplierEvidence::Unindexed { package: None } => String::from("unindexed base"),
+                SupplierEvidence::Unindexed {
+                    package: Some(package),
+                } => {
                     format!("unindexed {}", package_name(package))
                 },
             };
@@ -472,7 +475,7 @@ fn test_reached_gap_without_a_supplier() {
     );
     assert_eq!(readers, Readers {
         goto: strings(&[]),
-        paths: paths(&[("own", &[])]),
+        paths: paths(&[("own", &["unindexed base?"])]),
         uncertain_eager_attach: true,
         packages: strings(&["wrapper"]),
         supplying_package: None,
@@ -504,7 +507,7 @@ fn test_gap_before_an_attach_leaves_it_possible() {
     );
     assert_eq!(readers, Readers {
         goto: strings(&["q.R:1:1"]),
-        paths: paths(&[("own", &["definitions q q.R:1:1?"])]),
+        paths: paths(&[("own", &["definitions q q.R:1:1?", "unindexed base?"])]),
         uncertain_eager_attach: true,
         packages: strings(&["q", "wrapper"]),
         supplying_package: None,
@@ -860,7 +863,10 @@ fn conditional_write_row() -> CoverageRow {
     let files = workspace_scripts(&mut db, &[("main.R", main), ("helper.R", "filter\n")]);
     let readers = readers(&db, files[1], last(&db, files[1], "filter"));
     let [(own, own_suppliers), (_, suppliers)] = <[_; 2]>::try_from(readers.paths).unwrap();
-    assert_eq!((own.as_str(), own_suppliers), ("own", Vec::<String>::new()));
+    assert_eq!(
+        (own.as_str(), own_suppliers),
+        ("own", strings(&["unindexed base?"]))
+    );
     CoverageRow {
         kind: "conditional write",
         certain: true,
@@ -1130,7 +1136,7 @@ fn test_gap_behind_a_winner() {
     let file = workspace_package(&mut db, "", source);
     assert_eq!(readers(&db, file, last(&db, file, "f()")), Readers {
         goto: strings(&[]),
-        paths: paths(&[("own", &[])]),
+        paths: paths(&[("own", &["unindexed base?"])]),
         uncertain_eager_attach: true,
         packages: strings(&["wrapper"]),
         supplying_package: None,

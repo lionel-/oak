@@ -9,6 +9,8 @@ use super::lookup_readers::install_library;
 use super::lookup_readers::workspace_scripts;
 use super::lookup_readers::Library;
 use super::lookup_readers::P;
+use super::lookup_readers::Q;
+use super::lookup_readers::STATS;
 use super::test_db::TestDb;
 use crate::LookupCounts;
 
@@ -23,9 +25,8 @@ fn test_repeated_calls() {
         };
         assert_linear(fixture, |_| {
             let warm = LookupCounts {
-                step_evaluations: 1,
+                step_evaluations: if between == "f <- 1\n" { 1 } else { 2 },
                 alternative_chains: 1,
-                tail_expansions: 1,
                 source_call_bindings: 1,
                 source_call_candidates: 1,
                 file_layer_bindings: 1,
@@ -47,6 +48,35 @@ fn test_repeated_calls() {
                 },
             ]
         });
+    }
+}
+
+/// As in `grep50.warm`, writes distinguish the calls, but every call
+/// sees the same search-path tail. The caller and target each expand it once.
+#[test]
+fn test_repeated_calls_share_search_path_tail() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[
+        P,
+        Q,
+        STATS,
+        ("base", "export(library, source)", None, ""),
+    ]);
+    let calls = "x <- 1\nsource('target.R')\n".repeat(50);
+    let caller = format!("library(p)\nlibrary(q)\n{calls}");
+    let target = workspace_scripts(&mut db, &[("caller.R", &caller), ("target.R", "x\n")])[1];
+    let offset = TextSize::from(0);
+    measure(&db, target, Reader::Report, offset);
+    let warm = measure(&db, target, Reader::Report, offset);
+    assert_eq!(warm.work.alternative_chains, 51);
+    assert_eq!(warm.work.source_call_bindings, 50);
+    assert_eq!(warm.work.tail_expansions, 2);
+
+    // A filter inside the chain hides the tail's length from `collect`,
+    // making each five-layer vector grow to eight slots.
+    for (_, layers) in target.lookup_alternatives_at(&db, offset, false, true) {
+        assert_eq!(layers.len(), 5);
+        assert_eq!(layers.capacity(), layers.len());
     }
 }
 
@@ -188,7 +218,7 @@ fn test_lattice() {
                 let files = width * depth + 1;
                 let edges = width + (depth - 1) * width * width;
                 let warm = LookupCounts {
-                    step_evaluations: 1 + visits,
+                    step_evaluations: 1 + visits + width + 1,
                     alternative_builds: 1,
                     alternative_chains: width + 1,
                     tail_expansions: width + 1,

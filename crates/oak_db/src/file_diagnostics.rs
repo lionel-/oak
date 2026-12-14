@@ -11,6 +11,7 @@ use crate::diagnostic::DiagnosticKind;
 use crate::file_imports::CollationView;
 use crate::file_imports::ContextLookupsAt;
 use crate::file_imports::ImportLayer;
+use crate::file_imports::ResolutionLayer;
 use crate::imports::resolve_effect;
 use crate::imports::ResolvedEffect;
 use crate::stub_declaration_table;
@@ -142,10 +143,10 @@ fn own_binding_wins_at(db: &dyn Db, file: File, name: Name, offset: TextSize) ->
 /// their effects differ.
 fn resolve_usage<'layers>(
     db: &dyn Db,
-    layers: &'layers [ImportLayer],
+    layers: &'layers [ResolutionLayer],
     name: &str,
     usage: CalleeUsage,
-) -> ResolvedEffect<&'layers ImportLayer> {
+) -> ResolvedEffect<'layers> {
     let mut resolved = resolve_effect(db, layers, name);
     if let CalleeUsage::Value = usage {
         resolved.declaration = resolved
@@ -162,7 +163,7 @@ fn resolve_usage<'layers>(
 /// Combining them could let a matching context hide a differing one.
 fn sourcing_context_conflict_clauses(
     db: &dyn Db,
-    contexts: &[(File, Vec<ImportLayer>)],
+    contexts: &[(File, Vec<ResolutionLayer>)],
     standalone_effect: Option<&Arc<Declaration>>,
     callee: &str,
     usage: CalleeUsage,
@@ -217,13 +218,11 @@ fn same_effect(left: Option<&Arc<Declaration>>, right: Option<&Arc<Declaration>>
 
 /// Describes the binding that decided `resolved`, so the message names the
 /// same binding the effect comparison used.
-///
-/// If no layer binds the name, the lookup falls through to base builtins,
-/// which resolve by name without a scanned base root.
-fn describe_resolution(db: &dyn Db, resolved: &ResolvedEffect<&ImportLayer>) -> String {
+fn describe_resolution(db: &dyn Db, resolved: &ResolvedEffect) -> String {
     match resolved.layer {
-        Some(layer) => describe_source(db, layer),
-        None => "package `base`".to_string(),
+        Some(ResolutionLayer::Import(layer)) => describe_source(db, layer),
+        Some(ResolutionLayer::Base(_)) => "package `base`".to_string(),
+        None => "no known binding".to_string(),
     }
 }
 

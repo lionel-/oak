@@ -104,7 +104,7 @@ impl SupplierReport<'_> {
             .flat_map(|path| &path.suppliers)
             .any(|supplier| match supplier.evidence {
                 SupplierEvidence::LazyData { .. } => false,
-                SupplierEvidence::Unindexed { package: base } => base.name(db) != package,
+                SupplierEvidence::Unindexed { .. } => package != "base",
                 _ => !supplier.ends_path(),
             });
         Some(SupplyingPackage {
@@ -136,9 +136,8 @@ impl SupplierReport<'_> {
     ///   its import need not have the same supplier.
     /// - A path without such evidence is neutral. Paths that name different
     ///   packages give `None`.
-    /// - When no path names a package, the result is `base`, which is
-    ///   always on the search path, unless a consulted `base` with known
-    ///   exports does not bind the name.
+    /// - With no definite supplier, the registry defaults to `base` unless
+    ///   a consulted installation with known exports rules the name out.
     pub fn supplying_package<'a>(&'a self, db: &'a dyn Db) -> Option<&'a str> {
         if self.uncertain_eager_attach {
             return None;
@@ -166,16 +165,8 @@ impl SupplierReport<'_> {
             .paths
             .iter()
             .flat_map(|path| &path.suppliers)
-            .any(|supplier| {
-                matches!(
-                    supplier.evidence,
-                    SupplierEvidence::Unindexed { package } if package.name(db) == "base"
-                )
-            });
-        if base_consulted && !base_unindexed {
-            return None;
-        }
-        Some("base")
+            .any(|supplier| matches!(supplier.evidence, SupplierEvidence::Unindexed { .. }));
+        (!base_consulted || base_unindexed).then_some("base")
     }
 }
 
@@ -273,8 +264,9 @@ impl Supplier<'_> {
 }
 
 impl SupplierEvidence<'_> {
-    /// Definitions, mixed re-exports, explicit and listed exports, and
-    /// named imports bind the name. A dataset binds it in value position.
+    /// Definitions, mixed re-exports, explicit and listed exports, named
+    /// imports and base stub declarations bind the name. A dataset binds
+    /// it in value position.
     /// Such evidence ends the path when definite ([`Supplier::ends_path()`]).
     pub fn binds_name(&self) -> bool {
         matches!(
@@ -340,18 +332,18 @@ pub enum SupplierEvidence<'db> {
     ///
     /// [`Namespace::possible_exports`]: oak_package_metadata::namespace::Namespace::possible_exports
     ConditionalExport { package: Package },
-    /// An `importFrom()` entry binds the name from a package absent from
-    /// the importer's environment. The entry comes from the layer itself or, when no
-    /// definition resolves, the one at the end of a re-export route.
+    /// The supplying package is known by name only: a declaration in the
+    /// missing base's stub, or an `importFrom()` of an absent package,
+    /// directly or at the end of a re-export route.
     UnknownPackage { name: String },
     /// `base` has no `NAMESPACE` ([`ExportStatus::Unrestricted`]) and its
     /// exports aren't known from fetched sources or export names
     /// ([`Package::exports_known()`]). Its generated stubs cover only
-    /// primitives, so other bindings remain unknown. This evidence is never
-    /// definite.
+    /// primitives, so other bindings remain unknown. With no base package,
+    /// this covers names the bundled stub does not declare. Never definite.
     ///
     /// [`ExportStatus::Unrestricted`]: crate::ExportStatus::Unrestricted
-    Unindexed { package: Package },
+    Unindexed { package: Option<Package> },
 }
 
 #[salsa::tracked]
@@ -858,6 +850,9 @@ fn step_evidence<'db>(
     };
     let (package, finding) = match package {
         PackageEvidence::NotImported => return None,
+        PackageEvidence::UnindexedBase => {
+            return Some(SupplierEvidence::Unindexed { package: None })
+        },
         PackageEvidence::NamedOnly(source) => {
             return Some(SupplierEvidence::UnknownPackage {
                 name: source.to_string(),
@@ -884,7 +879,9 @@ fn step_evidence<'db>(
             None => SupplierEvidence::Exported { route: chain },
         },
         Finding::Pattern => SupplierEvidence::PatternExport { package },
-        Finding::Unindexed => SupplierEvidence::Unindexed { package },
+        Finding::Unindexed => SupplierEvidence::Unindexed {
+            package: Some(package),
+        },
         Finding::ConditionalDirective => SupplierEvidence::ConditionalExport { package },
         Finding::Dataset => SupplierEvidence::LazyData { package, binds },
         Finding::Binding { .. } => return None,

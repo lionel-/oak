@@ -295,9 +295,12 @@ fn documenting_packages(
                 suppliers.push(*route.last()?);
             },
             SupplierEvidence::LazyData { package, .. } |
-            SupplierEvidence::Unindexed { package } => {
+            SupplierEvidence::Unindexed {
+                package: Some(package),
+            } => {
                 suppliers.push(*package);
             },
+            SupplierEvidence::Unindexed { package: None } |
             SupplierEvidence::UnidentifiedEnvironment |
             SupplierEvidence::MixedReexport { .. } |
             SupplierEvidence::PatternExport { .. } |

@@ -30,9 +30,9 @@ use crate::Name;
 ///
 /// Each path stops at the first definite binding certainly in front of
 /// the use. Given the same evidence and kind of use, all readers stop at
-/// the same step. A projection selects definitions, not coverage. Only
-/// analysis takes shipped declarations as evidence, including at a missing
-/// base position ([`LookupLayer::MissingBase`]).
+/// the same step. A projection selects definitions, not coverage. At a missing
+/// base position ([`LookupLayer::MissingBase`]), a stub declaration binds
+/// the name for every reader but gives goto no target.
 ///
 /// A conditional write under a pattern or unrestricted export leaves later
 /// layers reachable. Explicit and listed exports and matching `importFrom()`

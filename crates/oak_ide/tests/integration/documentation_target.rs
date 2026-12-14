@@ -1710,6 +1710,7 @@ fn test_shiny_conditional_sibling_in_front_of_unindexed_base() {
 #[test]
 fn test_sole_conditional_definition_offers_its_formals() {
     let mut db = OakDatabase::new();
+    install_library_package(&mut db, "base", &[], "base.R", "");
     let file = upsert(&mut db, "test.R", "if (flag) f <- function(x) NULL\nf()\n");
 
     assert_eq!(target(&db, file, "f"), None);
@@ -2035,6 +2036,7 @@ fn test_conditional_export_in_front_of_a_package_defers_to_the_package() {
 #[test]
 fn test_sole_conditional_export_offers_its_definition() {
     let mut db = OakDatabase::new();
+    install_library_package(&mut db, "base", &[], "base.R", "");
     install_library_package(
         &mut db,
         "front",
@@ -2070,9 +2072,11 @@ fn test_conditional_export_in_front_of_unindexed_base_withholds_help() {
         "filter <- function(own) NULL\n",
     );
     set_package_namespace(&mut db, "front", "if (unix) export(filter)\n");
-    install_base_without_sources(&mut db);
     let file = upsert(&mut db, "test.R", "library(front)\nfilter()\n");
+    assert_eq!(target(&db, file, "filter"), None);
+    assert_eq!(callee_formals(&db, file, "filter"), None);
 
+    install_base_without_sources(&mut db);
     assert_eq!(target(&db, file, "filter"), None);
     assert_eq!(callee_formals(&db, file, "filter"), None);
 }

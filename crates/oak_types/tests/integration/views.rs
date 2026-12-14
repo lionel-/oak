@@ -120,6 +120,7 @@ fn test_loader_sibling_and_lazy_file_layer_read_at_end_of_file() {
         lines(&[
             "bindings: unbound",
             "own",
+            "package: unbound",
             "from main.R",
             "end of file main.R: definite"
         ])
@@ -144,9 +145,11 @@ fn test_file_layer_of_an_eager_sourcing_path_is_an_eager_file_read() {
         lines(&[
             "own",
             "bindings: unbound",
+            "package: unbound",
             "from main.R",
             "bindings: unbound",
-            "eager file main.R: possible"
+            "eager file main.R: possible",
+            "package: unbound"
         ])
     );
 }
@@ -165,6 +168,7 @@ fn test_sourcing_call_layer_reads_the_call() {
         lines(&[
             "own",
             "bindings: unbound",
+            "package: unbound",
             "from main.R",
             "bindings: unbound",
             "source call main.R: definite"

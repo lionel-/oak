@@ -416,7 +416,8 @@ fn test_reached_gap_without_a_supplier() {
                 "own chain",
                 "top level: undefined",
                 "possible attach wrapper: undefined",
-                "attach gap: possible"
+                "attach gap: possible",
+                "base stub: undefined",
             ])
         )
     );
@@ -460,7 +461,8 @@ fn test_gap_before_an_attach_leaves_it_possible() {
                 "top level: undefined",
                 "possible attach q: possible",
                 "possible attach wrapper: undefined",
-                "attach gap: possible"
+                "attach gap: possible",
+                "base stub: undefined",
             ])
         )
     );
@@ -481,7 +483,8 @@ fn test_conditional_local_literal_behind_a_reached_gap() {
                 "own chain",
                 "top level: possible",
                 "possible attach wrapper: undefined",
-                "attach gap: possible"
+                "attach gap: possible",
+                "base stub: undefined",
             ])
         )
     );
@@ -492,7 +495,10 @@ fn test_conditional_local_literal_without_a_gap() {
     let case = script_case(&[WRAPPER], "if (cond) mystery <- 1\nmystery\n", "mystery\n");
     assert_eq!(
         case,
-        (shown("1"), steps(&["own chain", "top level: possible"]))
+        (
+            shown("1"),
+            steps(&["own chain", "top level: possible", "base stub: undefined"])
+        )
     );
 }
 
@@ -755,6 +761,7 @@ fn test_reads_under_two_pinned_source_calls_with_distinct_writes() {
                 "own chain",
                 "top level: undefined",
                 "package stats: undefined",
+                "base stub: undefined",
                 "chain from main.R",
                 "top level: undefined",
                 "sourcing main.R: definite",
@@ -772,6 +779,7 @@ fn test_reads_under_two_pinned_source_calls_with_distinct_writes() {
                 "lexical: undefined",
                 "own chain",
                 "package stats: undefined",
+                "base stub: undefined",
                 "chain from main.R",
                 "file main.R: definite"
             ])
@@ -793,10 +801,12 @@ fn test_reads_under_two_pinned_source_calls_with_a_write_between_them() {
                 "own chain",
                 "top level: undefined",
                 "package stats: undefined",
+                "base stub: undefined",
                 "chain from main.R",
                 "top level: undefined",
                 "sourcing main.R: undefined",
                 "package stats: undefined",
+                "base stub: undefined",
                 "chain from main.R",
                 "top level: undefined",
                 "sourcing main.R: definite"
@@ -811,6 +821,7 @@ fn test_reads_under_two_pinned_source_calls_with_a_write_between_them() {
                 "lexical: undefined",
                 "own chain",
                 "package stats: undefined",
+                "base stub: undefined",
                 "chain from main.R",
                 "file main.R: definite"
             ])
@@ -837,6 +848,7 @@ fn test_eager_read_of_a_conditional_export_in_an_earlier_sourced_file() {
             steps(&[
                 "own chain",
                 "top level: undefined",
+                "base stub: undefined",
                 "chain from main.R",
                 "top level: undefined",
                 "file a.R: possible",
@@ -868,6 +880,7 @@ fn test_gap_behind_a_winner() {
             steps(&[
                 "own chain",
                 "top level: undefined",
+                "base stub: undefined",
                 "possible attach wrapper: undefined",
                 "attach gap: possible"
             ])
@@ -932,6 +945,75 @@ fn test_package_value_through_a_sourced_binding() {
         ("helper.R", "library(p)\ng <- f\n"),
     ]);
     assert_eq!(checked_type_at(&db, files[0], "g"), shown("function()"));
+}
+
+const MASK_QUOTE: Library = ("mask", "export(quote)", Some("quote <- function(x) x"), "");
+const QUOTE_READS: &str = "y <- 'a'\nquote(y <- 1)\ny\nquote";
+
+fn check_quote(db: &OakDatabase, file: File, package: &str, value: &str, signature: &str) {
+    assert_eq!(type_at(db, file, "quote"), shown(signature));
+    assert_eq!(type_at(db, file, "y\n"), shown(value));
+    let Some(report) = file.suppliers_at(db, last(db, file, "quote(")) else {
+        panic!("Missing quote report")
+    };
+    assert_eq!(report.supplying_package(db), Some(package));
+}
+
+#[test]
+fn test_missing_base_quote_agrees_with_scan() {
+    let (db, _dir, packages) = library_db(&[MASK_QUOTE, ("client", "", Some(QUOTE_READS), "mask")]);
+    check_quote(
+        &db,
+        packages[1].source_files(&db)[0],
+        "base",
+        "\"a\"",
+        "function(expr) -> .(substitute(expr))",
+    );
+}
+
+#[test]
+fn test_missing_base_quote_follows_imports_and_script_attaches() {
+    let other = ("other", "export(quote)", Some("quote <- function(z) z"), "");
+    let (mut db, _dir, packages) = library_db(&[
+        MASK_QUOTE,
+        other,
+        (
+            "client",
+            "importFrom(other, quote)",
+            Some(QUOTE_READS),
+            "mask",
+        ),
+    ]);
+    check_quote(
+        &db,
+        packages[2].source_files(&db)[0],
+        "other",
+        "1",
+        "function(z)",
+    );
+    let script = format!("library(mask)\n{QUOTE_READS}");
+    let file = workspace_scripts(&mut db, &[("main.R", &script)])[0];
+    check_quote(&db, file, "mask", "1", "function(x)");
+}
+
+#[test]
+fn test_present_base_decides_whether_quote_is_exported() {
+    let (mut db, _dir, packages) = library_db(&[
+        MASK_QUOTE,
+        ("base", "", None, ""),
+        ("client", "", Some(QUOTE_READS), "mask"),
+    ]);
+    let file = packages[2].source_files(&db)[0];
+    packages[1].set_export_names(&mut db, Some(vec![String::from("quote")]));
+    check_quote(
+        &db,
+        file,
+        "base",
+        "\"a\"",
+        "function(expr) -> .(substitute(expr))",
+    );
+    packages[1].set_export_names(&mut db, Some(Vec::new()));
+    check_quote(&db, file, "mask", "1", "function(x)");
 }
 
 #[test]

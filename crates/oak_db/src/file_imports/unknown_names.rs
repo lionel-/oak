@@ -12,7 +12,6 @@ use super::AttachBand;
 use super::AttachView;
 use super::CollationView;
 use super::FileLoadLayers;
-use super::ImportLayer;
 use super::InheritedLayers;
 use super::LayerPackage;
 use crate::imports::attach_may_bind;
@@ -120,7 +119,9 @@ struct Gate<'db, 'a> {
 impl Gate<'_, '_> {
     fn load_layers(&mut self, context: &FileLoadLayers) {
         self.complete &= !context.recovered_source_cycle();
-        self.layer_list(context.enclosing());
+        for layer in context.enclosing() {
+            self.packages(layer.packages(self.db));
+        }
         // The own context's rewalk of the later files' names attaches a
         // subset of this band's packages and meets a subset of its gaps.
         self.attach_band(&context.attaches());
@@ -129,7 +130,7 @@ impl Gate<'_, '_> {
 
     fn inherited_layers(&mut self, site: &InheritedLayers) {
         for layer in site.enclosing_layers() {
-            self.layer(layer);
+            self.packages(layer.packages(self.db));
         }
         self.attach_band(&site.attaches);
         self.tail(site.tail);
@@ -137,17 +138,13 @@ impl Gate<'_, '_> {
 
     fn attach_band(&mut self, band: &AttachBand) {
         self.complete &= band.is_complete();
-        self.layer_list(band.layers());
-    }
-
-    fn layer_list(&mut self, layers: &[ImportLayer]) {
-        for layer in layers {
-            self.layer(layer);
+        for layer in band.layers() {
+            self.packages(layer.packages(self.db));
         }
     }
 
-    fn layer(&mut self, layer: &ImportLayer) {
-        for layer_package in layer.packages(self.db) {
+    fn packages(&mut self, packages: Vec<LayerPackage>) {
+        for layer_package in packages {
             match layer_package {
                 LayerPackage::Imported(package) => self.package(package, false),
                 LayerPackage::Attached(package) => self.package(package, true),
@@ -200,7 +197,7 @@ impl Gate<'_, '_> {
         };
         // Lowering omits conditional imports and unresolved `import()`
         // packages. Unresolved `importFrom()` packages still have a layer
-        // for `Gate::layer()` to check.
+        // for `Gate::packages()` to check.
         self.complete &= !namespace.has_conditional_imports &&
             namespace
                 .package_imports

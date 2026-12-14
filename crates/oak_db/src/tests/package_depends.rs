@@ -3,16 +3,21 @@
 
 use biome_rowan::TextSize;
 use oak_package_metadata::namespace::Namespace;
+use oak_semantic::resolver::AttachLookup;
 use oak_semantic::semantic_index::AmbiguityReason;
 use oak_semantic::semantic_index::EvalEnv;
 use oak_semantic::semantic_index::EvalTiming;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::ScopeKind;
 use oak_semantic::semantic_index::SemanticDiagnostic;
+use oak_semantic::ImportsResolver;
 use salsa::Setter;
 
 use crate::file_imports::CollationView;
 use crate::file_imports::OwnAttaches;
+use crate::file_imports::ResolutionLayer;
+use crate::imports::resolve_effect;
+use crate::imports::SalsaImportsResolver;
 use crate::load_context::SearchPathKind;
 use crate::search::attach_closure;
 use crate::test_path::file_path;
@@ -31,6 +36,9 @@ use crate::PackageFiles;
 use crate::Root;
 use crate::Supplier;
 use crate::SupplierEvidence;
+use crate::SupplierPath;
+use crate::SupplierPaths;
+use crate::SupplyingPackage;
 use crate::VisibleBinding;
 
 /// Package name, `NAMESPACE` text, source for one `R/` file, and the contents
@@ -517,6 +525,169 @@ fn test_shared_dependency_keeps_its_first_attach_position() {
     assert_eq!(resolved_packages(&db, file, offset), vec!["a"]);
 }
 
+const MASK_QUOTE: LibrarySpec = ("mask", "export(quote)", "quote <- function(x) x", "");
+
+#[test]
+fn test_missing_base_quote_precedes_depends_during_scan() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[MASK_QUOTE]);
+    let file = workspace_package(&mut db, "mask", &[("R/a.R", "quote(y <- 1)")])[0];
+    let mut resolver = SalsaImportsResolver::new(&db, file);
+    let Some(quote) = resolver.resolve_qualified_effects("base", "quote") else {
+        panic!("Missing base::quote declaration")
+    };
+    assert_eq!(file.semantic_index(&db).export("y").count(), 0);
+    assert_eq!(resolver.resolve_effects("quote", &[]), Some(quote));
+}
+
+#[test]
+fn test_missing_base_quote_precedes_depends_in_supplier_report_and_goto() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[MASK_QUOTE]);
+    let (source, offset) = cursor("|quote(y <- 1)");
+    let file = workspace_package(&mut db, "mask", &[("R/a.R", &source)])[0];
+    let Some(report) = file.suppliers_at(&db, offset) else {
+        panic!("Missing quote report")
+    };
+    assert_eq!(report.supplying_package(&db), Some("base"));
+    assert_eq!(report.packages, []);
+    assert_eq!(file.resolve_at(&db, offset), []);
+}
+
+const BASE_QUOTE: LibrarySpec = ("base", "", "quote <- function(expr) expr", "");
+
+#[test]
+fn test_helper_quote_has_different_suppliers_standalone_and_sourced() {
+    for (library, targets) in [
+        (&[MASK_QUOTE, BASE_QUOTE][..], vec!["base", "mask"]),
+        (&[MASK_QUOTE][..], vec!["mask"]),
+    ] {
+        let mut db = TestDb::new();
+        install_library(&mut db, library);
+        let files = workspace_scripts(&mut db, &[
+            ("main.R", "library(mask)\nsource('helper.R')"),
+            ("helper.R", "quote(x)"),
+        ]);
+        let offset = TextSize::from(0);
+        let Some(report) = files[1].suppliers_at(&db, offset) else {
+            panic!("Missing quote report")
+        };
+        assert_eq!(report.supplying_package(&db), None);
+        assert_eq!(report.supplying_package_with_shadowing(&db), None);
+        assert_eq!(resolved_packages(&db, files[1], offset), targets);
+    }
+}
+
+#[test]
+fn test_possible_namespace_base_can_shadow_mask_in_a_sourcing_path() {
+    for library in [&[MASK_QUOTE, BASE_QUOTE][..], &[MASK_QUOTE][..]] {
+        let mut db = TestDb::new();
+        install_library(&mut db, library);
+        let files = workspace_package(&mut db, "mask", &[
+            ("R/a.R", "source('pkg/mid.R')"),
+            ("script.R", "library(mask)\nsource('pkg/mid.R')"),
+            ("mid.R", "source('pkg/leaf.R')"),
+            ("leaf.R", "quote(x)"),
+        ]);
+        assert_eq!(files[2].sourced_by(&db).len(), 2);
+        let Some(mut report) = files[3].suppliers_at(&db, TextSize::from(0)) else {
+            panic!("Missing quote report")
+        };
+        assert_eq!(report.supplying_package_with_shadowing(&db), None);
+        // Isolate the path through mid.R from leaf.R's standalone lookup.
+        let path = &report.paths[1];
+        assert_eq!(path.sourcing_file, Some(files[2]));
+        report.paths = SupplierPaths::new(path.clone(), []);
+        assert_eq!(
+            report.supplying_package_with_shadowing(&db),
+            Some(SupplyingPackage {
+                package: "mask",
+                may_be_shadowed: true,
+            })
+        );
+    }
+}
+
+#[test]
+fn test_missing_base_undeclared_name_has_unindexed_evidence() {
+    let mut db = TestDb::new();
+    let file = workspace_script(&mut db, "unknown()");
+    let Some(report) = file.suppliers_at(&db, TextSize::from(0)) else {
+        panic!("Missing unknown report")
+    };
+    assert_eq!(
+        report.paths,
+        SupplierPaths::new(
+            SupplierPath {
+                sourcing_file: None,
+                suppliers: vec![Supplier {
+                    evidence: SupplierEvidence::Unindexed { package: None },
+                    definite: false,
+                }],
+            },
+            []
+        )
+    );
+    assert_eq!(
+        report.supplying_package_with_shadowing(&db),
+        Some(SupplyingPackage {
+            package: "base",
+            may_be_shadowed: false,
+        })
+    );
+}
+
+#[test]
+fn test_missing_base_stops_the_lock_check_without_establishing_a_lock() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[MASK_QUOTE]);
+    let file = workspace_package(&mut db, "mask", &[("R/a.R", "f <- function() quote <<- 1")])[0];
+    let mut resolver = SalsaImportsResolver::new(&db, file);
+    assert_eq!(resolver.binding_package("quote", &[]), None);
+    assert_eq!(file.semantic_index(&db).diagnostics(), []);
+}
+
+#[test]
+fn test_missing_base_binds_domain_only_declarations() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[(
+        "mask",
+        "export(requireNamespace)",
+        "requireNamespace <- function(package) package",
+        "",
+    )]);
+    let file = workspace_package(&mut db, "mask", &[("R/a.R", "requireNamespace('x')")])[0];
+    let layers = file
+        .cross_file_layers(&db, CollationView::Eager)
+        .resolution_order(&db, &OwnAttaches::from_builder(file, &[]));
+    let effect = resolve_effect(&db, &layers, "requireNamespace");
+    assert_eq!(effect.declaration, None);
+    assert_eq!(effect.layer, Some(&ResolutionLayer::Base(None)));
+    let offset = TextSize::from(0);
+    assert_eq!(file.resolve_at(&db, offset), []);
+    let Some(report) = file.suppliers_at(&db, offset) else {
+        panic!("Missing requireNamespace report")
+    };
+    assert_eq!(report.supplying_package(&db), Some("base"));
+}
+
+#[test]
+fn test_missing_base_outranks_an_optional_attach_in_package_code() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[MASK_QUOTE]);
+    let file = workspace_package(&mut db, "", &[(
+        "R/a.R",
+        "if (flag) library(mask)\nquote(y <- 1)",
+    )])[0];
+    let mut resolver = SalsaImportsResolver::new(&db, file);
+    assert!(!resolver.attach_may_bind("mask", "quote"));
+    assert_eq!(file.semantic_index(&db).diagnostics(), []);
+    assert!(matches!(
+        resolver.attach_lookup("quote", &[], 0..0),
+        AttachLookup::Incomplete
+    ));
+}
+
 #[test]
 fn test_base_namespace_outranks_depends_in_package_code() {
     let mut db = TestDb::new();
@@ -666,6 +837,7 @@ const P_AND_Q: [LibrarySpec; 2] = [
 fn eager_join_respects_first_attach_including_depends() {
     let mut db = TestDb::new();
     let mut packages = P_AND_Q.to_vec();
+    packages.push(BASE);
     packages.push(("wrapper", "", "", "p"));
     install_library(&mut db, &packages);
     for (script, targets, exact) in [
@@ -734,7 +906,7 @@ fn eager_join_possible_position_is_not_a_witness() {
 fn eager_join_missing_depends_is_not_a_supplier_or_a_miss() {
     for (depends, uncertain) in [("unindexed", true), ("", false)] {
         let mut db = TestDb::new();
-        install_library(&mut db, &[("wrapper", "", "", depends)]);
+        install_library(&mut db, &[("wrapper", "", "", depends), BASE]);
         let (source, offset) = cursor("if (flag) library(wrapper)\n|mystery()");
         let file = workspace_script(&mut db, &source);
         let report = file.suppliers_at(&db, offset).unwrap();

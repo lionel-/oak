@@ -571,10 +571,10 @@ fn test_sourced_file_unbound_read() {
     assert_eq!(sourced_costs(0), vec![
         Cost {
             work: LookupCounts {
-                step_evaluations: 8,
+                step_evaluations: 10,
                 alternative_builds: 1,
                 alternative_chains: 4,
-                tail_expansions: 9,
+                tail_expansions: 8,
                 source_call_views: 4,
                 source_call_bindings: 3,
                 file_layer_bindings: 3,
@@ -589,10 +589,10 @@ fn test_sourced_file_unbound_read() {
         },
         Cost {
             work: LookupCounts {
-                step_evaluations: 8,
+                step_evaluations: 10,
                 alternative_builds: 1,
                 alternative_chains: 4,
-                tail_expansions: 4,
+                tail_expansions: 3,
                 source_call_bindings: 3,
                 file_layer_bindings: 3,
                 ..LookupCounts::default()
@@ -607,10 +607,10 @@ fn test_sourced_file_conditionally_bound_read() {
     assert_eq!(sourced_costs(1), vec![
         Cost {
             work: LookupCounts {
-                step_evaluations: 10,
+                step_evaluations: 13,
                 alternative_builds: 1,
                 alternative_chains: 4,
-                tail_expansions: 9,
+                tail_expansions: 8,
                 source_call_views: 4,
                 source_call_bindings: 3,
                 file_layer_bindings: 3,
@@ -627,10 +627,10 @@ fn test_sourced_file_conditionally_bound_read() {
         },
         Cost {
             work: LookupCounts {
-                step_evaluations: 10,
+                step_evaluations: 13,
                 alternative_builds: 1,
                 alternative_chains: 4,
-                tail_expansions: 4,
+                tail_expansions: 3,
                 source_call_bindings: 3,
                 file_layer_bindings: 3,
                 ..LookupCounts::default()
@@ -725,7 +725,7 @@ fn test_sourced_file_read_under_a_function_body_source_call() {
     assert_eq!(cost.costs(files[1], &[offset, offset]), vec![
         Cost {
             work: LookupCounts {
-                step_evaluations: 4,
+                step_evaluations: 6,
                 alternative_builds: 1,
                 alternative_chains: 2,
                 tail_expansions: 3,
@@ -739,7 +739,7 @@ fn test_sourced_file_read_under_a_function_body_source_call() {
         },
         Cost {
             work: LookupCounts {
-                step_evaluations: 4,
+                step_evaluations: 6,
                 alternative_builds: 1,
                 alternative_chains: 2,
                 tail_expansions: 2,
@@ -1027,6 +1027,7 @@ fn test_lazy_file_layer_edit_that_keeps_the_value_does_not_reinfer_the_reader() 
             steps(&[
                 "lexical: undefined",
                 "own chain",
+                "base stub: undefined",
                 "chain from main.R",
                 "file main.R: definite"
             ])
@@ -1062,7 +1063,8 @@ fn test_sources_of_a_conditional_export_supply_a_new_value() {
             steps(&[
                 "own chain",
                 "top level: undefined",
-                "package cond: possible"
+                "package cond: possible",
+                "base stub: undefined",
             ])
         )
     );
@@ -1110,6 +1112,7 @@ fn test_source_call_edits_reinfer_the_reader_only_when_the_value_changes() {
             steps(&[
                 "own chain",
                 "top level: undefined",
+                "base stub: undefined",
                 "chain from main.R",
                 "top level: undefined",
                 "sourcing main.R: definite",
@@ -1174,11 +1177,13 @@ fn test_lifted_grandparent_call_edit_that_keeps_the_value_does_not_reinfer_the_r
             steps(&[
                 "own chain",
                 "top level: undefined",
+                "base stub: undefined",
                 "chain from mid.R",
                 "top level: undefined",
                 "sourcing mid.R: undefined",
                 "sourcing a.R (uncertain): possible",
-                "sourcing b.R (uncertain): possible"
+                "sourcing b.R (uncertain): possible",
+                "base stub: undefined",
             ])
         )
     );
@@ -1263,6 +1268,7 @@ fn test_lifted_call_view_joins_the_value_at_each_rank() {
         steps(&[
             "own chain",
             "top level: undefined",
+            "base stub: undefined",
             "chain from mid.R",
             "top level: undefined",
             "sourcing mid.R: undefined",
@@ -1303,6 +1309,7 @@ fn test_unresolved_source_call_leaves_no_write_at_a_later_call() {
             steps(&[
                 "own chain",
                 "top level: undefined",
+                "base stub: undefined",
                 "chain from main.R",
                 "top level: undefined",
                 "sourcing main.R: definite",
@@ -1352,6 +1359,7 @@ fn test_source_call_coverage_edits_requery_the_reader() {
             "own chain",
             "top level: undefined",
             "package stats: undefined",
+            "base stub: undefined",
             "chain from main.R",
             "top level: undefined",
         ];
@@ -1407,12 +1415,13 @@ fn test_repeated_calls() {
     for between in ["", "other <- 1\n", "f <- 1\n"] {
         let bound = usize::from(between == "f <- 1\n");
         for size in SIZES {
+            let base_visits = if bound == 1 { 2 } else { size + 1 };
             let cold = Cost {
                 work: LookupCounts {
-                    step_evaluations: size + 1,
+                    step_evaluations: size + 1 + base_visits,
                     alternative_builds: 1,
                     alternative_chains: size + 1,
-                    tail_expansions: size + 2,
+                    tail_expansions: 3,
                     source_call_views: size + 1,
                     source_call_bindings: size,
                     file_layer_bindings: size,
@@ -1428,10 +1437,10 @@ fn test_repeated_calls() {
             };
             let warm = Cost {
                 work: LookupCounts {
-                    step_evaluations: size + 1,
+                    step_evaluations: size + 1 + base_visits,
                     alternative_builds: 1,
                     alternative_chains: size + 1,
-                    tail_expansions: size + 1,
+                    tail_expansions: 2,
                     source_call_bindings: size,
                     file_layer_bindings: size,
                     ..LookupCounts::default()
@@ -1480,7 +1489,7 @@ fn test_fan_in() {
             let lazy = usize::from(lazy);
             let cold = Cost {
                 work: LookupCounts {
-                    step_evaluations: 2 * size + 1,
+                    step_evaluations: 2 * size + 2,
                     alternative_builds: 1,
                     alternative_chains: size + 1,
                     tail_expansions: 3 * size + 1,
@@ -1498,7 +1507,7 @@ fn test_fan_in() {
             };
             let warm = Cost {
                 work: LookupCounts {
-                    step_evaluations: 2 * size + 1,
+                    step_evaluations: 2 * size + 2,
                     alternative_builds: 1,
                     alternative_chains: size + 1,
                     tail_expansions: size + 1,
@@ -1521,7 +1530,7 @@ fn test_chain() {
             let edges = depth - 1;
             let cold = Cost {
                 work: LookupCounts {
-                    step_evaluations: depth,
+                    step_evaluations: depth + 2 - bound,
                     alternative_builds: 1,
                     alternative_chains: 2,
                     tail_expansions: depth + 1,
@@ -1540,7 +1549,7 @@ fn test_chain() {
             };
             let warm = Cost {
                 work: LookupCounts {
-                    step_evaluations: depth,
+                    step_evaluations: depth + 2 - bound,
                     alternative_builds: 1,
                     alternative_chains: 2,
                     tail_expansions: 2,
@@ -1573,7 +1582,7 @@ fn test_lattice() {
                 let edges = width + (depth - 1) * width * width;
                 let cold = Cost {
                     work: LookupCounts {
-                        step_evaluations: 1 + visits,
+                        step_evaluations: 1 + visits + width + 1,
                         alternative_builds: 1,
                         alternative_chains: width + 1,
                         tail_expansions: files + width,
@@ -1592,7 +1601,7 @@ fn test_lattice() {
                 };
                 let warm = Cost {
                     work: LookupCounts {
-                        step_evaluations: 1 + visits,
+                        step_evaluations: 1 + visits + width + 1,
                         alternative_builds: 1,
                         alternative_chains: width + 1,
                         tail_expansions: width + 1,
@@ -1618,7 +1627,7 @@ fn test_fan_out() {
         let (cold, warm, ty) = if supplier == "none" {
             let cold = Cost {
                 work: LookupCounts {
-                    step_evaluations: 1,
+                    step_evaluations: 2,
                     alternative_builds: 1,
                     alternative_chains: 1,
                     tail_expansions: 2,
@@ -1630,7 +1639,7 @@ fn test_fan_out() {
             };
             let warm = Cost {
                 work: LookupCounts {
-                    step_evaluations: 1,
+                    step_evaluations: 2,
                     alternative_builds: 1,
                     alternative_chains: 1,
                     tail_expansions: 1,
@@ -1672,7 +1681,7 @@ fn test_fan_out() {
 #[test]
 fn test_unsourced_workspace() {
     let work = LookupCounts {
-        step_evaluations: 1,
+        step_evaluations: 2,
         alternative_builds: 1,
         alternative_chains: 1,
         tail_expansions: 1,

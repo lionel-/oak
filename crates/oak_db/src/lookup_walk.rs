@@ -18,6 +18,7 @@ use crate::lookup_counts::count_work;
 use crate::package_resolve::Binding;
 use crate::package_resolve::Donor;
 use crate::package_resolve::Resolution;
+use crate::stub_declaration_table;
 use crate::use_lookup::EnvironmentSource;
 use crate::use_lookup::UseLookup;
 #[cfg(feature = "testing")]
@@ -193,6 +194,9 @@ struct PackageStep<'db> {
 #[derive(Clone, Copy)]
 pub(crate) enum PackageEvidence<'db> {
     NotImported,
+    /// The stub does not declare this name. The report cannot rule out
+    /// base, but there is no binding to contribute to the value.
+    UnindexedBase,
     NamedOnly(&'db str),
     Present(Package, Finding),
 }
@@ -209,7 +213,7 @@ pub(crate) enum Finding {
 impl PackageEvidence<'_> {
     fn binding(self, value_position: bool) -> Binding {
         match self {
-            Self::NotImported => Binding::Unresolved,
+            Self::NotImported | Self::UnindexedBase => Binding::Unresolved,
             Self::NamedOnly(_) => Binding::Definite,
             Self::Present(_, finding) => match finding {
                 Finding::Binding { binding, .. } => binding,
@@ -605,8 +609,7 @@ impl<'db> LookupWalk<'db> {
         emit_covers(step, segment, visit)
     }
 
-    /// A position's step. A missing base has no step unless this projection
-    /// supplies a declaration. `path()` handles attach gaps directly.
+    /// A position's step. `path()` handles attach gaps directly.
     fn evaluate<V: Visit<'db>>(
         &self,
         segment: Segment,
@@ -666,8 +669,16 @@ impl<'db> LookupWalk<'db> {
             StepLayer::Import { layer, certain } => (layer, certain, false),
             StepLayer::PossibleAttach(package) => (ImportLayer::Package(package), false, true),
             StepLayer::MissingBase { certain } => {
-                let source = V::PROJECTION.declaration(db, "base", name)?;
-                let evidence = PackageEvidence::NamedOnly("base");
+                let declared = stub_declaration_table(db).lookup_declaration("base", name.text(db));
+                let (evidence, source) = match declared {
+                    Some(_) => (
+                        PackageEvidence::NamedOnly("base"),
+                        V::PROJECTION
+                            .declaration(db, "base", name)
+                            .unwrap_or_default(),
+                    ),
+                    None => (PackageEvidence::UnindexedBase, PackageSource::default()),
+                };
                 return Some(Step {
                     package: Some(evidence),
                     #[cfg(feature = "testing")]

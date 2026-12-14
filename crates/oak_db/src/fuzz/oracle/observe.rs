@@ -290,7 +290,7 @@ fn observe_evidence<'db>(db: &'db dyn Db, evidence: &SupplierEvidence<'db>) -> O
             ObservedEvidence::UnknownPackage { name: name.clone() }
         },
         SupplierEvidence::Unindexed { package } => ObservedEvidence::Unindexed {
-            package: package_path(db, *package),
+            package: package.map_or_else(|| String::from("base"), |base| package_path(db, base)),
         },
     }
 }

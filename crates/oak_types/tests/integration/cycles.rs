@@ -253,9 +253,11 @@ fn call_cycle_expected() -> (Vec<String>, Option<String>, Option<String>) {
     let steps = [
         "own chain",
         "top level: undefined",
+        "base stub: undefined",
         "chain from main.R",
         "top level: undefined",
         "sourcing main.R: undefined",
+        "base stub: undefined",
         "chain from main.R",
         "top level: undefined",
         "sourcing main.R: definite",
@@ -339,6 +341,7 @@ fn mixed_cycle_expected() -> (Vec<String>, Vec<String>, Vec<Option<String>>) {
     let a = [
         "own chain",
         "top level: undefined",
+        "base stub: undefined",
         "chain from app.R",
         "top level: undefined",
         "sourcing app.R: definite",

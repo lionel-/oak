@@ -509,10 +509,10 @@ fn test_sourced_file_unbound_read() {
             vec![
                 Cost {
                     work: LookupCounts {
-                        step_evaluations: 8,
+                        step_evaluations: 10,
                         alternative_builds: 1,
                         alternative_chains: 4,
-                        tail_expansions: 9,
+                        tail_expansions: 8,
                         source_call_views: 4,
                         source_call_bindings: 3,
                         source_call_candidates: 3,
@@ -526,10 +526,10 @@ fn test_sourced_file_unbound_read() {
                 },
                 Cost {
                     work: LookupCounts {
-                        step_evaluations: 8,
+                        step_evaluations: 10,
                         alternative_builds: 1,
                         alternative_chains: 4,
-                        tail_expansions: 4,
+                        tail_expansions: 3,
                         source_call_bindings: 3,
                         source_call_candidates: 3,
                         file_layer_bindings: 3,
@@ -541,10 +541,10 @@ fn test_sourced_file_unbound_read() {
             vec![
                 Cost {
                     work: LookupCounts {
-                        step_evaluations: 8,
+                        step_evaluations: 10,
                         alternative_builds: 1,
                         alternative_chains: 4,
-                        tail_expansions: 9,
+                        tail_expansions: 8,
                         source_call_views: 4,
                         source_call_bindings: 3,
                         source_call_candidates: 3,
@@ -560,10 +560,10 @@ fn test_sourced_file_unbound_read() {
                 },
                 Cost {
                     work: LookupCounts {
-                        step_evaluations: 8,
+                        step_evaluations: 10,
                         alternative_builds: 1,
                         alternative_chains: 4,
-                        tail_expansions: 4,
+                        tail_expansions: 3,
                         source_call_bindings: 3,
                         source_call_candidates: 3,
                         file_layer_bindings: 3,
@@ -586,10 +586,10 @@ fn test_sourced_file_conditionally_bound_read() {
             vec![
                 Cost {
                     work: LookupCounts {
-                        step_evaluations: 10,
+                        step_evaluations: 13,
                         alternative_builds: 1,
                         alternative_chains: 4,
-                        tail_expansions: 9,
+                        tail_expansions: 8,
                         source_call_views: 4,
                         source_call_bindings: 3,
                         source_call_candidates: 3,
@@ -603,10 +603,10 @@ fn test_sourced_file_conditionally_bound_read() {
                 },
                 Cost {
                     work: LookupCounts {
-                        step_evaluations: 10,
+                        step_evaluations: 13,
                         alternative_builds: 1,
                         alternative_chains: 4,
-                        tail_expansions: 4,
+                        tail_expansions: 3,
                         source_call_bindings: 3,
                         source_call_candidates: 3,
                         file_layer_bindings: 3,
@@ -618,10 +618,10 @@ fn test_sourced_file_conditionally_bound_read() {
             vec![
                 Cost {
                     work: LookupCounts {
-                        step_evaluations: 10,
+                        step_evaluations: 13,
                         alternative_builds: 1,
                         alternative_chains: 4,
-                        tail_expansions: 9,
+                        tail_expansions: 8,
                         source_call_views: 4,
                         source_call_bindings: 3,
                         source_call_candidates: 3,
@@ -636,10 +636,10 @@ fn test_sourced_file_conditionally_bound_read() {
                 },
                 Cost {
                     work: LookupCounts {
-                        step_evaluations: 10,
+                        step_evaluations: 13,
                         alternative_builds: 1,
                         alternative_chains: 4,
-                        tail_expansions: 4,
+                        tail_expansions: 3,
                         source_call_bindings: 3,
                         source_call_candidates: 3,
                         file_layer_bindings: 3,
@@ -1077,7 +1077,7 @@ fn test_lazy_read_bound_by_its_own_top_level_across_workspace_edits() {
 #[test]
 fn test_unbound_lazy_read_across_workspace_edits() {
     let work = LookupCounts {
-        step_evaluations: 1,
+        step_evaluations: 2,
         alternative_builds: 1,
         alternative_chains: 1,
         tail_expansions: 1,
@@ -1086,7 +1086,7 @@ fn test_unbound_lazy_read_across_workspace_edits() {
     // With `s1.R` as a caller, the read also walks `s1.R`'s sourcing path:
     // `s1.R`'s file layer, then its chain.
     let sourced = LookupCounts {
-        step_evaluations: 2,
+        step_evaluations: 4,
         alternative_chains: 2,
         tail_expansions: 3,
         file_layer_bindings: 1,
@@ -1176,7 +1176,7 @@ fn test_unbound_lazy_read_in_an_unsourced_workspace() {
     let mut db = TestDb::new();
     let files = gate_workspace(&mut db);
     let work = LookupCounts {
-        step_evaluations: 1,
+        step_evaluations: 2,
         alternative_builds: 1,
         alternative_chains: 1,
         tail_expansions: 1,
@@ -1248,7 +1248,7 @@ fn test_package_file_lazy_read_reads_no_reverse_map() {
     assert_eq!(
         cold_and_warm("y\n"),
         expected(LookupCounts {
-            step_evaluations: 1,
+            step_evaluations: 2,
             alternative_builds: 1,
             alternative_chains: 1,
             tail_expansions: 1,
