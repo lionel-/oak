@@ -63,7 +63,7 @@ impl Package {
     #[salsa::tracked(returns(ref))]
     pub fn names(self, db: &dyn Db, visibility: NamespaceVisibility) -> PackageNames {
         let bindings = self.bindings(db);
-        let is_base = self.name(db) == "base";
+        let is_base = self.is_base(db);
         let export_names = self.export_names(db);
 
         let mut names: BTreeMap<String, BindingKind> = BTreeMap::new();

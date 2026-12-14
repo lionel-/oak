@@ -14,13 +14,14 @@ use oak_semantic::UseId;
 use crate::lookup_counts::count_work;
 use crate::lookup_walk::Coverage;
 use crate::lookup_walk::CursorLookup;
-use crate::lookup_walk::Finding;
 use crate::lookup_walk::LookupWalk;
 use crate::lookup_walk::PackageEvidence;
 use crate::lookup_walk::Segment;
 use crate::lookup_walk::Step;
 use crate::lookup_walk::Visit;
 use crate::package_resolve::Binding;
+use crate::package_resolve::Condition;
+use crate::package_resolve::Missing;
 use crate::use_lookup::UseLookup;
 use crate::Db;
 use crate::Definition;
@@ -157,10 +158,7 @@ impl SupplierReport<'_> {
             return supplier;
         }
 
-        let base_consulted = self
-            .packages
-            .iter()
-            .any(|package| package.name(db) == "base");
+        let base_consulted = self.packages.iter().any(|package| package.is_base(db));
         let base_unindexed = self
             .paths
             .iter()
@@ -236,10 +234,10 @@ pub struct SupplierPath<'db> {
     /// definitions it reaches, even ones an earlier step already listed.
     /// A path with no evidence has an empty list.
     ///
-    /// A pattern may not bind the name. On an export miss the report
-    /// records a dataset but continues past it, even at a bare value use
-    /// (see [`UseLookup`]). Conditional exports and unindexed layers are
-    /// never definite.
+    /// A pattern may not bind the name. When no export evidence takes
+    /// precedence, [`File::suppliers_at()`] records a known dataset but
+    /// continues past it, even at a bare value use (see [`UseLookup`]).
+    /// Conditional exports and unindexed layers are never definite.
     pub suppliers: Vec<Supplier<'db>>,
 }
 
@@ -293,7 +291,7 @@ pub enum SupplierEvidence<'db> {
     /// definition and never ends the path.
     UnidentifiedEnvironment,
     /// Definitions reached in a scope or file layer (empty `route`) or
-    /// through a package's exports, as [`Package::resolve()`] finds them.
+    /// through a package's exports, including conditional directives.
     ///
     /// The list is empty for a scope that binds the name on every path
     /// though none of its definitions resolves. The scope still ends the
@@ -615,10 +613,14 @@ impl Package {
             visibility,
             PackageProjection::All,
         );
-        if resolved.mixed {
+        if resolved.competing_import() {
             return None;
         }
-        Some(defining_route(db, chain, resolved.source.definitions()))
+        Some(defining_route(
+            db,
+            chain,
+            resolved.into_source().definitions(),
+        ))
     }
 }
 
@@ -848,7 +850,7 @@ fn step_evidence<'db>(
             route: Vec::new(),
         });
     };
-    let (package, finding) = match package {
+    let (package, binding, competing_import) = match package {
         PackageEvidence::NotImported => return None,
         PackageEvidence::UnindexedBase => {
             return Some(SupplierEvidence::Unindexed { package: None })
@@ -858,33 +860,38 @@ fn step_evidence<'db>(
                 name: source.to_string(),
             });
         },
-        PackageEvidence::Present(package, finding) => (package, finding),
+        PackageEvidence::Present {
+            package,
+            binding,
+            competing_import,
+        } => (package, binding, competing_import),
     };
     let text = name.text(db).as_str();
     let chain = consult(db, package, text, consulted);
 
-    let evidence = match finding {
-        Finding::Binding { mixed: true, .. } => SupplierEvidence::MixedReexport {
+    let evidence = match binding {
+        _ if competing_import => SupplierEvidence::MixedReexport {
             definitions: candidates,
         },
         _ if !candidates.is_empty() => SupplierEvidence::Definitions {
             route: defining_route(db, chain, &candidates),
             definitions: candidates,
         },
-        Finding::Binding {
-            binding: Binding::Definite,
-            ..
-        } => match unknown_import_source(db, &chain, text) {
+        Binding::Definite => match unknown_import_source(db, &chain, text) {
             Some(name) => SupplierEvidence::UnknownPackage { name },
             None => SupplierEvidence::Exported { route: chain },
         },
-        Finding::Pattern => SupplierEvidence::PatternExport { package },
-        Finding::Unindexed => SupplierEvidence::Unindexed {
-            package: Some(package),
+        Binding::Incomplete(Missing::ExportNames) if package.is_base(db) => {
+            SupplierEvidence::Unindexed {
+                package: Some(package),
+            }
         },
-        Finding::ConditionalDirective => SupplierEvidence::ConditionalExport { package },
-        Finding::Dataset => SupplierEvidence::LazyData { package, binds },
-        Finding::Binding { .. } => return None,
+        Binding::Incomplete(Missing::ExportNames) => SupplierEvidence::PatternExport { package },
+        Binding::Conditional(Condition::Export) => SupplierEvidence::ConditionalExport { package },
+        Binding::LazyData => SupplierEvidence::LazyData { package, binds },
+        Binding::Unresolved |
+        Binding::Conditional(Condition::Write) |
+        Binding::Incomplete(Missing::ExportDirectives | Missing::LazyDataIndex) => return None,
     };
     Some(evidence)
 }

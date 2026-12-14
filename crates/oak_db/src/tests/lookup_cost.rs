@@ -861,8 +861,8 @@ fn test_notebook_read_that_a_later_cell_ends() {
     }
 }
 
-/// A report needs positive dataset evidence only on an attach miss. A
-/// warm miss reuses the whole fallback, including dataset membership.
+/// A report needs dataset evidence only when no export bound the name.
+/// Repeated reads reuse the whole answer, including dataset membership.
 #[test]
 fn package_evidence_is_read_on_demand() {
     let mut db = TestDb::new();
@@ -874,7 +874,7 @@ fn package_evidence_is_read_on_demand() {
         (
             db.executions_of("File::export_is_bound"),
             db.executions_of("Package::has_conditional_export"),
-            db.executions_of("export_miss"),
+            db.executions_of("export_evidence"),
             db.executions_of("lazy_data_contains"),
         )
     };
@@ -893,6 +893,34 @@ fn package_evidence_is_read_on_demand() {
     packages[0].set_lazy_data(&mut db, vec![String::from("mystery")]);
     measure(&db, file, Reader::Report, miss);
     assert_eq!(counts(&db), (1, 1, 2, 3));
+}
+
+#[test]
+fn package_text_edits_reuse_export_metadata() {
+    let mut db = TestDb::new();
+    let packages = install_library(&mut db, &[
+        ("front", "exportPattern('.')", Some(""), ""),
+        STATS,
+    ]);
+    let source = packages[0].source_files(&db)[0];
+    let file = workspace_scripts(&mut db, &[("main.R", "library(front)\nfilter")])[0];
+    let offset = offsets(&db, file, "filter")[0];
+    for (text, expected) in [
+        ("", "stats"),
+        ("filter <- function(x) x", "front"),
+        ("", "stats"),
+    ] {
+        source
+            .set_source_text_override(&mut db)
+            .to(Some(text.to_string()));
+        let Some(report) = file.suppliers_at(&db, offset) else {
+            panic!("Expected a supplier report")
+        };
+        assert_eq!(report.supplying_package(&db), Some(expected));
+        assert_eq!(db.executions_of("Package::has_conditional_export"), 1);
+        assert_eq!(db.executions_of("export_evidence"), 1);
+        assert_eq!(db.executions_of("lazy_data_contains"), 1);
+    }
 }
 
 /// `front` conditionally exports a `filter` its sources define, in front of

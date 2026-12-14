@@ -213,7 +213,7 @@ impl<'db> InferenceBuilder<'db> {
                 let Some((package, name, visibility)) = namespace_selectors(namespace) else {
                     return Type::Unknown;
                 };
-                let (_, source) = self.file.resolve_namespace(
+                let (_, source) = self.file.resolve_qualified_name(
                     self.db,
                     Name::new(self.db, package.as_str()),
                     Name::new(self.db, name.as_str()),

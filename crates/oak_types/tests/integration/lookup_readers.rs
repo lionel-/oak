@@ -1208,6 +1208,78 @@ fn check_certain_export(namespace: &str, listed: Option<Vec<String>>) {
 }
 
 #[test]
+fn a_self_import_with_a_conditional_write_keeps_the_cycle_fallback() {
+    let (mut db, _dir, packages) = library_db(&[(
+        "p",
+        "export(f)\nimportFrom(p, f)",
+        Some("if (flag) f <- function(y) y"),
+        "",
+    )]);
+    let file = workspace_scripts(&mut db, &[("main.R", "library(p)\nf\np::f")])[0];
+    let offset = last(&db, file, "f\n");
+    let Some(report) = file.suppliers_at(&db, offset) else {
+        panic!("Missing supplier report")
+    };
+    assert_eq!(report.packages, packages);
+    assert_eq!(report.paths.len(), 1);
+    assert_eq!(report.paths[0].suppliers, [Supplier {
+        evidence: SupplierEvidence::Unindexed { package: None },
+        definite: false,
+    }]);
+    assert!(file.resolve_at(&db, offset).is_empty());
+    assert_eq!(type_at(&db, file, "f\n"), shown("Unknown"));
+    assert_eq!(type_at(&db, file, "p::f"), shown("Unknown"));
+    assert_eq!(
+        packages[0].supplying_route(&db, "f", NamespaceVisibility::Exported),
+        Some(packages)
+    );
+}
+
+#[test]
+fn a_namespace_fallback_beside_a_write_keeps_one_supplier_through_a_relay() {
+    let relay = ("relay", "export(f)\nimportFrom(p, f)", None, "");
+    let donor = ("p", "export(f)", Some("if (flag) f <- function(y) y"), "");
+    let (mut db, _dir, packages) = library_db(&[relay, donor]);
+    let file = workspace_scripts(&mut db, &[("main.R", "library(relay)\nf\nrelay::f\np:::f")])[0];
+    check_readers(
+        &db,
+        file,
+        "f\nrelay",
+        "function(y) | Unknown",
+        &packages[1..],
+        Some("p"),
+    );
+    assert_eq!(
+        type_at(&db, file, "relay::f"),
+        shown("function(y) | Unknown")
+    );
+    assert_eq!(type_at(&db, file, "p:::f"), shown("function(y)"));
+    assert_eq!(
+        packages[0].supplying_route(&db, "f", NamespaceVisibility::Exported),
+        Some(packages)
+    );
+}
+
+#[test]
+fn unread_data_can_mask_a_reexport_without_changing_its_supplier() {
+    let relay = ("relay", "export(f)\nimportFrom(p, f)", None, "");
+    let (mut db, _dir, packages) = library_db(&[relay, P]);
+    packages[0].set_has_lazy_data_index(&mut db).to(true);
+    let file = workspace_scripts(&mut db, &[("main.R", "library(relay)\nf\nrelay::f")])[0];
+    check_readers(
+        &db,
+        file,
+        "f\n",
+        "function() | Unknown",
+        &packages[1..],
+        Some("p"),
+    );
+    assert_eq!(type_at(&db, file, "relay::f"), shown("function()"));
+    packages[0].set_lazy_data(&mut db, vec![]);
+    assert_eq!(type_at(&db, file, "f\n"), shown("function()"));
+}
+
+#[test]
 fn test_conditional_package_write_keeps_the_reexport() {
     let front = (
         "front",
@@ -1350,7 +1422,7 @@ fn direct_and_reexported_named_imports_require_the_same_conditional_directive() 
             shown("function(y) | Unknown")
         );
         assert_eq!(type_at(&db, file, "p::f"), shown("function(y) | Unknown"));
-        let (_, source) = file.resolve_namespace(
+        let (_, source) = file.resolve_qualified_name(
             &db,
             Name::new(&db, "p"),
             Name::new(&db, "f"),

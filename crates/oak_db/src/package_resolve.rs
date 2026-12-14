@@ -1,5 +1,7 @@
 use rustc_hash::FxHashSet;
 
+use crate::imports::attached_export_may_bind;
+use crate::imports::lazy_data_contains;
 use crate::recovery::record;
 use crate::recovery::Recovery;
 use crate::stub_declarations;
@@ -58,11 +60,11 @@ impl<'db> PackageSource<'db> {
         }
     }
 
-    pub(crate) fn unknown() -> Self {
+    fn unknown() -> Self {
         Self::from_definitions(Vec::new())
     }
 
-    pub(crate) fn union(mut self, other: Self) -> Self {
+    fn union(mut self, other: Self) -> Self {
         self.definitions.extend(other.definitions);
         self.has_unknown |= other.has_unknown;
         self
@@ -82,49 +84,120 @@ impl<'db> PackageSource<'db> {
     }
 }
 
-/// Whether a lookup can pass this binding, assuming it reaches the layer.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, salsa::SalsaValue)]
+/// What establishes a binding, before the walk considers layer certainty
+/// and whether the name is used as a value or a callee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, salsa::SalsaValue)]
 pub(crate) enum Binding {
-    #[default]
+    /// The requested evidence established no binding.
     Unresolved,
-    Conditional,
+    /// A write or export directive may not run.
+    Conditional(Condition),
+    /// Oak lacks evidence to settle whether the name is bound.
+    Incomplete(Missing),
+    /// The name is bound even if its value is unknown.
     Definite,
+    /// An attached dataset supplies the name. It binds only a value use
+    /// (see [`Coverage::of()`](crate::lookup_walk::Coverage::of)).
+    LazyData,
 }
 
-/// The namespace's answer, before an attach or import exposes the name.
-#[derive(Debug, Clone, Default, PartialEq, Eq, salsa::SalsaValue)]
-pub(crate) struct Resolution<'db> {
-    pub(crate) binding: Binding,
-    pub(crate) source: PackageSource<'db>,
-    /// A conditional own write competes with an import, possibly at a
-    /// later hop. No single package accounts for both alternatives.
-    pub(crate) mixed: bool,
+/// R decides at runtime whether this operation runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, salsa::SalsaValue)]
+pub(crate) enum Condition {
+    Write,
+    Export,
 }
 
-impl<'db> Resolution<'db> {
-    fn definite(source: PackageSource<'db>) -> Self {
+/// A fact Oak lacks that could establish a binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, salsa::SalsaValue)]
+pub(crate) enum Missing {
+    /// The export directives are known, but not the names they select: an
+    /// `exportPattern()` matches, or the package is `base`, which exports
+    /// every binding it defines. Oak has neither the sources nor
+    /// [`Package::export_names()`] to check for this name.
+    ExportNames,
+    /// On a possible attach, [`attached_export_may_bind()`] cannot rule
+    /// out an export even without a matching pattern. `NAMESPACE` may be
+    /// absent or unreadable, or Oak may not have parsed every pattern.
+    /// Even with all directives parsed, a stub declaration can name the
+    /// binding, as can an explicit or listed export after cycle recovery.
+    ExportDirectives,
+    /// An unread dataset index may supply the name on an attach.
+    LazyDataIndex,
+}
+
+/// A package's answer for one name and projection. A definite binding
+/// need not have a definition in that projection.
+#[derive(Debug, Clone, PartialEq, Eq, salsa::SalsaValue)]
+pub(crate) struct PackageResolution<'db> {
+    binding: Binding,
+    source: PackageSource<'db>,
+    /// Here or at a later re-export hop, a package's own conditional
+    /// definition competes with a name it imports, so no single package
+    /// supplies the name.
+    competing_import: bool,
+}
+
+impl<'db> PackageResolution<'db> {
+    fn new(binding: Binding, source: PackageSource<'db>) -> Self {
         Self {
-            binding: Binding::Definite,
+            binding,
             source,
-            mixed: false,
+            competing_import: false,
         }
     }
 
-    /// A qualified read or named import requires a value even on a miss.
-    fn required(self) -> PackageSource<'db> {
-        match self.binding {
-            Binding::Unresolved => PackageSource::unknown(),
-            _ => self.source,
-        }
+    fn unresolved() -> Self {
+        Self::new(Binding::Unresolved, PackageSource::default())
     }
 
-    /// An explicit or listed export can find a value in the exporter's
-    /// namespace chain when the own write didn't run.
-    fn guaranteed_export(self) -> Self {
+    /// A successful `::` or `importFrom()` establishes the export, not a
+    /// new value. Only a name with no evidence needs an unknown value.
+    fn assume_exported(self) -> Self {
         match self.binding {
+            Binding::Unresolved => Self::new(Binding::Definite, PackageSource::unknown()),
+            Binding::Conditional(_) | Binding::Incomplete(_) => Self {
+                binding: Binding::Definite,
+                ..self
+            },
             Binding::Definite => self,
-            _ => Self::definite(self.source.union(PackageSource::unknown())),
+            Binding::LazyData => unreachable!("Named exports do not include attached data"),
         }
+    }
+
+    /// An explicit or listed export can find a value in the namespace
+    /// chain if the own write didn't run. A conditional directive can do
+    /// the same without making the export definite.
+    fn with_namespace_fallback(mut self) -> Self {
+        if self.binding != Binding::Definite {
+            self.source.has_unknown = true;
+        }
+        self
+    }
+
+    /// A dataset may mask an export but cannot weaken its binding or
+    /// change which package supplies the export.
+    fn with_possible_dataset(mut self) -> Self {
+        if self.binding == Binding::Unresolved {
+            return Self::new(
+                Binding::Incomplete(Missing::LazyDataIndex),
+                PackageSource::unknown(),
+            );
+        }
+        self.source.has_unknown = true;
+        self
+    }
+
+    pub(crate) fn binding(&self) -> Binding {
+        self.binding
+    }
+
+    pub(crate) fn competing_import(&self) -> bool {
+        self.competing_import
+    }
+
+    pub(crate) fn into_source(self) -> PackageSource<'db> {
+        self.source
     }
 }
 
@@ -134,14 +207,66 @@ pub(crate) enum Donor<'db> {
     Missing(&'db str),
 }
 
+/// The name, use position and reader demand for bulk imports and attaches.
+pub(crate) struct PackageLookup<'db> {
+    db: &'db dyn Db,
+    name: Name<'db>,
+    value_position: bool,
+    projection: PackageProjection,
+    declared_exports: bool,
+}
+
+impl<'db> PackageLookup<'db> {
+    pub(crate) fn new(
+        db: &'db dyn Db,
+        name: Name<'db>,
+        value_position: bool,
+        projection: PackageProjection,
+        declared_exports: bool,
+    ) -> Self {
+        Self {
+            db,
+            name,
+            value_position,
+            projection,
+            declared_exports,
+        }
+    }
+
+    pub(crate) fn import(&self, package: Package) -> PackageResolution<'db> {
+        let checks = self.declared_exports.then_some(DeclaredExports {
+            possible_attach: false,
+            check_data: false,
+        });
+        package.exported_binding(self.db, self.name, self.projection, checks)
+    }
+
+    pub(crate) fn attach(&self, package: Package, possible_attach: bool) -> PackageResolution<'db> {
+        let checks = self.declared_exports.then_some(DeclaredExports {
+            possible_attach,
+            check_data: !self.value_position,
+        });
+        let exports = || package.exported_binding(self.db, self.name, self.projection, checks);
+        if !self.value_position {
+            return exports();
+        }
+        // attachNamespace() copies datasets over exports. A known dataset
+        // masks the export without needing to resolve it.
+        match lazy_data_contains(self.db, package, self.name) {
+            Some(true) => PackageResolution::new(Binding::LazyData, PackageSource::unknown()),
+            Some(false) => exports(),
+            None => exports().with_possible_dataset(),
+        }
+    }
+}
+
 #[salsa::tracked]
 impl<'db> Package {
     /// Resolve `name` against this package's top-level bindings.
     ///
-    /// - `Exported` (R's `pkg::name`) gates on [`Package::export_status()`]:
-    ///   the package's NAMESPACE `export()` and `exportPattern()` directives,
-    ///   or its known export names. An internal binding is invisible even if
-    ///   it exists.
+    /// - `Exported` gates on [`Package::export_status()`]. Unlike
+    ///   [`File::resolve_qualified_name()`] for `pkg::name`, it does not
+    ///   assume a conditional `export()` ran in this package.
     /// - `Internal` (R's `pkg:::name`) returns any top-level binding regardless
     ///   of `NAMESPACE`. R looks up `pkg:::name` in the namespace environment
     ///   without searching its imports, so this lookup does not follow
@@ -198,7 +323,7 @@ impl<'db> Package {
     }
 
     /// Re-exports can revisit the same package and name. The cycle fallback
-    /// supplies no candidates, like an import whose donor is unavailable.
+    /// is unresolved so it supplies neither definitions nor a binding.
     #[salsa::tracked(returns(clone), cycle_result = resolve_cycle_result)]
     pub(crate) fn resolve_projected_binding(
         self,
@@ -206,7 +331,7 @@ impl<'db> Package {
         name: Name<'db>,
         visibility: NamespaceVisibility,
         projection: PackageProjection,
-    ) -> Resolution<'db> {
+    ) -> PackageResolution<'db> {
         let mut resolved = self.resolve_namespace_binding(db, name, visibility, projection);
         if projection != PackageProjection::All && resolved.source.definitions.len() > 1 {
             let mut seen = FxHashSet::default();
@@ -224,13 +349,13 @@ impl<'db> Package {
         name: Name<'db>,
         visibility: NamespaceVisibility,
         projection: PackageProjection,
-    ) -> Resolution<'db> {
+    ) -> PackageResolution<'db> {
         if visibility == NamespaceVisibility::Internal {
             return self.own_binding(db, name, projection);
         }
         let export = self.export_status(db, name.text(db));
         if export == ExportStatus::NotExported {
-            return Resolution::default();
+            return PackageResolution::unresolved();
         }
         let own = self.own_binding(db, name, projection);
         if own.binding == Binding::Definite {
@@ -243,13 +368,16 @@ impl<'db> Package {
         };
         match import {
             Some((_, imported)) if own.binding == Binding::Unresolved => imported,
-            Some((_, imported)) => Resolution {
+            Some((_, imported)) => PackageResolution {
                 binding: Binding::Definite,
                 source: own.source.union(imported.source),
-                mixed: true,
+                competing_import: true,
             },
             None if matches!(export, ExportStatus::Explicit | ExportStatus::Listed) => {
-                own.guaranteed_export()
+                PackageResolution {
+                    binding: Binding::Definite,
+                    ..own.with_namespace_fallback()
+                }
             },
             None => own,
         }
@@ -263,12 +391,12 @@ impl<'db> Package {
         db: &'db dyn Db,
         name: Name<'db>,
         projection: PackageProjection,
-    ) -> Resolution<'db> {
+    ) -> PackageResolution<'db> {
         if projection != PackageProjection::Analysis {
             return binding_in_files(db, self.files(db), name, projection);
         }
         if let Some(declaration) = projection.declaration(db, self.name(db), name) {
-            return Resolution::definite(declaration);
+            return PackageResolution::new(Binding::Definite, declaration);
         }
         let generated = binding_in_files(db, self.generated_files(db), name, projection);
         if generated.binding == Binding::Definite {
@@ -278,101 +406,153 @@ impl<'db> Package {
         match (generated.binding, sources.binding) {
             (Binding::Unresolved, _) => sources,
             (_, Binding::Unresolved) => generated,
-            _ => Resolution {
+            _ => PackageResolution {
                 source: generated.source.union(sources.source),
                 ..sources
             },
         }
     }
 
-    /// R requires the donor to export the name for `importFrom()` to
-    /// succeed. For a pattern that requires the write itself. For a
-    /// conditional `export()` it requires the directive, not the write.
+    /// A matching `importFrom()` binds the name even if the donor is
+    /// unavailable. Only an unmatched import returns `None`.
     pub(crate) fn named_import(
         self,
         db: &'db dyn Db,
         name: Name<'db>,
         projection: PackageProjection,
-    ) -> Option<(Donor<'db>, Resolution<'db>)> {
+    ) -> Option<(Donor<'db>, PackageResolution<'db>)> {
         let donor = self.imported_from(db).get(name.text(db).as_str())?;
         let Some(package) = self.dependency(db, donor) else {
             let source = projection
                 .declaration(db, donor, name)
                 .unwrap_or_else(PackageSource::unknown);
-            return Some((Donor::Missing(donor), Resolution::definite(source)));
+            return Some((
+                Donor::Missing(donor),
+                PackageResolution::new(Binding::Definite, source),
+            ));
         };
         Some((
             Donor::Present(package),
-            package.required_export(db, name, projection),
+            package.resolve_named_export(db, name, projection),
         ))
     }
 
-    /// A successful `pkg::name` or `importFrom(pkg, name)` requires the
-    /// export. A pattern alone requires the write. A conditional `export()`
-    /// can also find a fallback value in the namespace chain.
-    fn required_export(
+    fn resolve_named_export(
         self,
         db: &'db dyn Db,
         name: Name<'db>,
         projection: PackageProjection,
-    ) -> Resolution<'db> {
-        let exported = self.exported_binding(db, name, projection);
-        match exported.binding {
-            Binding::Definite => exported,
-            Binding::Unresolved if self.has_conditional_export(db, name) => {
-                self.conditional_export(db, name, projection)
-            },
-            _ => Resolution::definite(exported.required()),
-        }
+    ) -> PackageResolution<'db> {
+        self.exported_binding(db, name, projection, None)
+            .assume_exported()
     }
 
-    /// A conditional `export()` can supply a namespace fallback when a
-    /// pattern's own write did not run. The directive may also not run,
-    /// so the fallback changes the possible values, not the binding.
-    pub(crate) fn exported_binding(
+    /// Attaches, imports and `::` share this single export decision. If
+    /// namespace lookup establishes no binding, `checks: None` asks only
+    /// about a conditional `export()` that could supply definitions.
+    fn exported_binding(
         self,
         db: &'db dyn Db,
         name: Name<'db>,
         projection: PackageProjection,
-    ) -> Resolution<'db> {
+        checks: Option<DeclaredExports>,
+    ) -> PackageResolution<'db> {
         let exported =
             self.resolve_projected_binding(db, name, NamespaceVisibility::Exported, projection);
-        if exported.binding == Binding::Conditional && self.has_conditional_export(db, name) {
-            return Resolution {
-                binding: Binding::Conditional,
-                ..exported.guaranteed_export()
-            };
+        match exported.binding {
+            Binding::Unresolved => {},
+            // A pattern requires the write itself unless a conditional
+            // directive can also export the name from the namespace chain.
+            Binding::Conditional(Condition::Write) if self.has_conditional_export(db, name) => {
+                return exported.with_namespace_fallback();
+            },
+            _ => return exported,
         }
-        exported
+        let binding = match checks {
+            Some(checks) => export_evidence(db, self, name, checks),
+            None if self.has_conditional_export(db, name) => {
+                Binding::Conditional(Condition::Export)
+            },
+            None => Binding::Unresolved,
+        };
+        match binding {
+            Binding::Unresolved => exported,
+            // A conditional directive admits own definitions, not imports.
+            Binding::Conditional(Condition::Export) => {
+                let own = self.resolve_projected_binding(
+                    db,
+                    name,
+                    NamespaceVisibility::Internal,
+                    projection,
+                );
+                PackageResolution {
+                    binding,
+                    ..own.with_namespace_fallback()
+                }
+            },
+            Binding::Incomplete(_) | Binding::LazyData => {
+                PackageResolution::new(binding, PackageSource::unknown())
+            },
+            Binding::Definite | Binding::Conditional(Condition::Write) => {
+                unreachable!("export_evidence cannot establish a write or a definite binding")
+            },
+        }
     }
 
     /// A known export list settles both presence and absence. Depend on the
     /// answer for this name, not on unrelated edits to the donor's namespace.
     #[salsa::tracked(returns(copy))]
-    pub(crate) fn has_conditional_export(self, db: &'db dyn SourceDb, name: Name<'db>) -> bool {
+    fn has_conditional_export(self, db: &'db dyn SourceDb, name: Name<'db>) -> bool {
         self.export_names(db).is_none() &&
             self.namespace(db)
                 .possible_exports
                 .contains_str(name.text(db))
     }
+}
 
-    /// Candidates if the conditional directive runs. Only own definitions
-    /// are visible through this directive, not the package's imports.
-    pub(crate) fn conditional_export(
-        self,
-        db: &'db dyn Db,
-        name: Name<'db>,
-        projection: PackageProjection,
-    ) -> Resolution<'db> {
-        self.resolve_projected_binding(db, name, NamespaceVisibility::Internal, projection)
-            .guaranteed_export()
+/// Extra checks after exports establish no binding. A certain value attach
+/// has already checked data and shares the bulk import's export-only key.
+/// A possible attach also checks whether an export can be ruled out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DeclaredExports {
+    possible_attach: bool,
+    check_data: bool,
+}
+
+/// Cache the evidence per name, independently of projection and file text.
+/// Only `SourceDb` queries are needed, so this cannot re-enter lookup.
+#[salsa::tracked(returns(copy))]
+fn export_evidence<'db>(
+    db: &'db dyn SourceDb,
+    package: Package,
+    name: Name<'db>,
+    checks: DeclaredExports,
+) -> Binding {
+    if matches!(
+        package.export_status(db, name.text(db)),
+        ExportStatus::Pattern | ExportStatus::Unrestricted
+    ) && !package.exports_known(db)
+    {
+        return Binding::Incomplete(Missing::ExportNames);
     }
+    if package.has_conditional_export(db, name) {
+        return Binding::Conditional(Condition::Export);
+    }
+    if checks.possible_attach && attached_export_may_bind(db, package, name) {
+        return Binding::Incomplete(Missing::ExportDirectives);
+    }
+    if checks.check_data && lazy_data_contains(db, package, name) == Some(true) {
+        return Binding::LazyData;
+    }
+    Binding::Unresolved
 }
 
 impl File {
-    /// Resolve a qualified name in this file's environment. Documentation
-    /// also needs the named package, which may be absent even on a stub hit.
-    pub fn resolve_namespace<'db>(
+    /// Resolve a qualified name in this file's environment. `::` assumes
+    /// the export succeeded, while `:::` searches only own bindings.
+    /// Documentation also needs the named package, which may be absent
+    /// even when analysis finds a shipped declaration.
+    pub fn resolve_qualified_name<'db>(
         self,
         db: &'db dyn Db,
         package: Name<'db>,
@@ -382,16 +562,18 @@ impl File {
     ) -> (Option<Package>, PackageSource<'db>) {
         let text = package.text(db).as_str();
         let package = self.package_by_name(db, text);
-        let source = match package {
-            Some(package) => match visibility {
-                NamespaceVisibility::Exported => {
-                    package.required_export(db, name, projection).source
-                },
-                NamespaceVisibility::Internal => package
-                    .resolve_projected_binding(db, name, visibility, projection)
-                    .required(),
+        let source = match (package, visibility) {
+            (Some(package), NamespaceVisibility::Exported) => {
+                package.resolve_named_export(db, name, projection).source
             },
-            None => projection
+            (Some(package), NamespaceVisibility::Internal) => {
+                let own = package.resolve_projected_binding(db, name, visibility, projection);
+                match own.binding {
+                    Binding::Unresolved => PackageSource::unknown(),
+                    _ => own.source,
+                }
+            },
+            (None, _) => projection
                 .declaration(db, text, name)
                 .unwrap_or_else(PackageSource::unknown),
         };
@@ -407,7 +589,7 @@ fn binding_in_files<'db>(
     files: &[File],
     name: Name<'db>,
     projection: PackageProjection,
-) -> Resolution<'db> {
+) -> PackageResolution<'db> {
     let mut binding = Binding::Unresolved;
     let mut definitions = Vec::new();
     for &file in files {
@@ -419,13 +601,13 @@ fn binding_in_files<'db>(
             binding = if file.export_is_bound(db, name) {
                 Binding::Definite
             } else {
-                Binding::Conditional
+                Binding::Conditional(Condition::Write)
             };
         }
         definitions.extend(hits);
     }
     if binding == Binding::Unresolved {
-        return Resolution::default();
+        return PackageResolution::unresolved();
     }
     if projection == PackageProjection::Sources {
         definitions.retain(|definition| {
@@ -435,11 +617,7 @@ fn binding_in_files<'db>(
                 .is_some_and(|owner| owner.generated_files(db).contains(&origin))
         });
     }
-    Resolution {
-        binding,
-        source: PackageSource::from_definitions(definitions),
-        mixed: false,
-    }
+    PackageResolution::new(binding, PackageSource::from_definitions(definitions))
 }
 
 /// Return no candidates when re-export resolution revisits the same query key.
@@ -451,7 +629,7 @@ fn resolve_cycle_result<'db>(
     name: Name<'db>,
     visibility: NamespaceVisibility,
     projection: PackageProjection,
-) -> Resolution<'db> {
+) -> PackageResolution<'db> {
     record(
         db,
         Recovery::PackageResolve(package, name, visibility, projection),
@@ -461,7 +639,7 @@ fn resolve_cycle_result<'db>(
         name.text(db).as_str(),
         package.name(db),
     );
-    Resolution::default()
+    PackageResolution::unresolved()
 }
 
 /// How a package's `NAMESPACE` exports a name, from
@@ -499,6 +677,10 @@ impl ExportStatus {
 }
 
 impl Package {
+    pub(crate) fn is_base(self, db: &dyn SourceDb) -> bool {
+        self.name(db) == "base"
+    }
+
     /// Classify how the package exports `name` using metadata and export
     /// names alone, without fetched sources. [`ExportStatus::Pattern`] is not
     /// proof of a binding. It permits export only if the package defines the
@@ -507,7 +689,7 @@ impl Package {
     /// Known export names replace pattern matching and `base`'s unrestricted
     /// exports, even when sources are fetched: they are R's own export list
     /// for the installed build, while sources can define bindings the build
-    /// doesn't export or miss bindings created at load time. `export()` is
+    /// doesn't export or omit bindings created at load time. `export()` is
     /// checked first, so an explicit export keeps following `importFrom()`.
     pub fn export_status(self, db: &dyn SourceDb, name: &str) -> ExportStatus {
         let listed = self.export_names(db).map(|names| {
@@ -520,7 +702,7 @@ impl Package {
             false => ExportStatus::NotExported,
         };
 
-        if self.name(db) == "base" {
+        if self.is_base(db) {
             return listed.map_or(ExportStatus::Unrestricted, listed_status);
         }
         if self.namespace(db).exports.contains_str(name) {

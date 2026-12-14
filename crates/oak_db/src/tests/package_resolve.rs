@@ -273,7 +273,7 @@ fn imported_count(db: &dyn Db, relay: Package) -> usize {
     let Some((_, resolution)) = relay.named_import(db, Name::new(db, "f"), Analysis) else {
         panic!("Missing import")
     };
-    resolution.source.definitions().len()
+    resolution.into_source().definitions().len()
 }
 
 #[test]
@@ -434,6 +434,31 @@ fn check_declared_binding(extra: &str, literals: &[bool]) {
             vec![stub; literals.len()],
             sources
         ]);
+    }
+}
+
+#[test]
+fn only_the_named_export_assumes_a_conditional_directive_ran() {
+    let mut db = TestDb::new();
+    let (package, files) = setup_package(&mut db, "pkg", &[], &[(
+        "workspace/pkg/R/f.R",
+        "f <- function(x) x",
+    )]);
+    let Ok(namespace) = Namespace::parse("if (unix) export(f)") else {
+        panic!("Invalid namespace")
+    };
+    package.set_namespace_override(&mut db).to(Some(namespace));
+    let exported = NamespaceVisibility::Exported;
+    let binding = name(&db, "f");
+    for projection in [PackageProjection::All, Analysis, Sources] {
+        assert!(package
+            .resolve_projected(&db, binding, exported, projection)
+            .is_empty());
+        let (donor, source) =
+            files[0].resolve_qualified_name(&db, name(&db, "pkg"), binding, exported, projection);
+        assert_eq!(donor, Some(package));
+        assert_eq!(source.definitions(), files[0].resolve_export(&db, binding));
+        assert!(!source.has_unknown());
     }
 }
 

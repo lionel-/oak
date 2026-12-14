@@ -31,7 +31,7 @@ pub fn goto_definition(db: &dyn Db, file: File, offset: TextSize) -> Vec<Navigat
             visibility,
             ..
         }) => file
-            .resolve_namespace(db, package, name, visibility, PackageProjection::All)
+            .resolve_qualified_name(db, package, name, visibility, PackageProjection::All)
             .1
             .into_definitions(),
         Some(Identifier::Member { .. }) => return Vec::new(),

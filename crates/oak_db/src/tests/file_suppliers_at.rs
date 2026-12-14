@@ -224,10 +224,10 @@ fn test_pattern_package_without_sources_is_not_a_definite_binding() {
     assert_eq!(steps.definite, vec![false, true]);
 }
 
-/// A bulk import and a value attach both need only export metadata on
-/// a miss. The attach has already checked its dataset index.
+/// A value attach has already checked its dataset index, so it needs
+/// the same export evidence as a bulk import.
 #[test]
-fn a_value_attach_and_a_bulk_import_share_the_export_miss() {
+fn a_value_attach_and_a_bulk_import_share_the_export_evidence() {
     let mut db = TestDb::new();
     install_library(&mut db, &[("pkg", "export(other)", None)]);
     let (file, offset) = script(&mut db, "library(pkg)\n|mystery");
@@ -236,7 +236,7 @@ fn a_value_attach_and_a_bulk_import_share_the_export_miss() {
     };
     file.use_lookup(&db, scope, use_id)
         .walk_values(&mut PackageSteps::default());
-    assert_eq!(db.executions_of("export_miss"), 1);
+    assert_eq!(db.executions_of("export_evidence"), 1);
     assert_eq!(db.executions_of("lazy_data_contains"), 1);
     let (text, offset) = cursor("g <- function() |mystery");
     let Ok(namespace) = Namespace::parse("import(pkg)") else {
@@ -250,7 +250,7 @@ fn a_value_attach_and_a_bulk_import_share_the_export_miss() {
         panic!("Missing report")
     };
     assert_eq!(own_alternative(&db, &report), ["unindexed base?"]);
-    assert_eq!(db.executions_of("export_miss"), 1);
+    assert_eq!(db.executions_of("export_evidence"), 1);
     assert_eq!(db.executions_of("lazy_data_contains"), 1);
 }
 

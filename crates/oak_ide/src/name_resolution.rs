@@ -73,7 +73,7 @@ pub(crate) fn resolve_name<'db>(
             range,
         } if range == expression => {
             let (package, source) =
-                file.resolve_namespace(db, package, name, visibility, PackageProjection::All);
+                file.resolve_qualified_name(db, package, name, visibility, PackageProjection::All);
             let package = package?;
             let text = name.text(db).as_str();
             let definitions = source.into_definitions();

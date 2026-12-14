@@ -40,9 +40,9 @@ use crate::Name;
 ///
 /// At a value use a dataset masks an attached export. The index does not
 /// distinguish use kinds, so goto and the supplier report resolve exports
-/// first for every use. On a miss they continue past a dataset. A definite
-/// export stops them even if a dataset of the same name would mask that
-/// export in R and a call would look for a function in a later layer.
+/// first for every use. A dataset alone does not stop either reader. A
+/// definite export stops both even if a dataset of the same name would mask
+/// that export in R and a call would look for a function in a later layer.
 pub struct UseLookup<'db> {
     db: &'db dyn Db,
     file: File,
