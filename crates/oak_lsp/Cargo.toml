@@ -85,6 +85,11 @@ harness = false
 required-features = ["testing"]
 
 [[bench]]
+name = "type_hover"
+harness = false
+required-features = ["testing"]
+
+[[bench]]
 name = "workspace_symbols"
 harness = false
 required-features = ["testing"]

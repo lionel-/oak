@@ -1,11 +1,12 @@
-//! Shared analysis setup for LSP tests and diagnostics benchmarks.
+//! Shared analysis setup for LSP tests and benchmarks.
 //!
 //! [`LspHarness`] prepares analysis state without starting background work.
 //! The prepared state can then be measured in one of two ways:
 //!
 //! - `control`: [`LspHarness::snapshot()`] and [`LspHarness::diagnose()`] run
 //!   one diagnostics pass on the caller's thread, with no main loop. This
-//!   isolates diagnostics compute.
+//!   isolates diagnostics compute. [`LspHarness::type_hover()`] runs type
+//!   inference on the same thread.
 //! - `session`: [`LspHarness::start()`] consumes the harness and returns an
 //!   [`LspSession`] that drives the production main loop, schedulers, and
 //!   analysis pool end to end.
@@ -75,8 +76,7 @@ use crate::panic;
 use crate::state::Workspace;
 use crate::state::WorldState;
 
-/// Owns the analysis inputs a diagnostics pass reads, with no executor
-/// attached.
+/// Owns the analysis inputs with no executor attached.
 pub struct LspHarness {
     state: WorldState,
     server_r: Option<PathBuf>,

@@ -1,8 +1,9 @@
-//! A diagnostics pass on the caller's thread, with no main loop, scheduler,
+//! Analysis on the caller's thread, with no main loop, scheduler,
 //! or analysis pool involved. Benchmarks use it as the compute-only control
 //! for the end-to-end measurements driven through `LspSession`.
 
 use aether_path::FilePath;
+use biome_text_size::TextSize;
 use legacy_ide::diagnostics::generate_diagnostics;
 use tower_lsp_server::ls_types::Diagnostic;
 
@@ -21,6 +22,13 @@ impl LspHarness {
     pub fn snapshot(&self) -> HarnessSnapshot {
         let _boundary = panic::test_boundary();
         HarnessSnapshot(self.state.snapshot())
+    }
+
+    /// Infer and display a type without scheduling a request or looking up help.
+    pub fn type_hover(&self, path: &FilePath, offset: TextSize) -> anyhow::Result<Option<String>> {
+        let _boundary = panic::test_boundary();
+        let file = self.state.open_file(path)?.file();
+        Ok(oak_ide::type_hover(self.state.db(), file, offset))
     }
 
     /// Generate diagnostics synchronously, without the auxiliary channel used
