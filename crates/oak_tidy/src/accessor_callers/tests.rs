@@ -1,7 +1,31 @@
+use std::path::Path;
+
+use super::read_sources;
 use super::render_report;
+use super::Accessor;
 use super::CallerReport;
 use super::BROAD_ACCESSORS;
 use super::INDEX_ACCESSORS;
+
+/// Inference needs `PackageResolution::value()`. Navigation sites can
+/// have different signatures from the shipped declarations.
+#[test]
+fn inference_does_not_read_package_sites() {
+    const SITES: CallerReport = CallerReport {
+        title: "package navigation in oak_types",
+        accessors: &[
+            Accessor::with_method_args("sites", 1),
+            Accessor::with_method_args("resolve", 3),
+        ],
+        skipped_crates: &[],
+    };
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let files = read_sources(&crates, &[crates.join("oak_types")]);
+    assert_eq!(
+        render_report(&files, &SITES),
+        "== package navigation in oak_types =="
+    );
+}
 
 fn report(files: &[(&str, &str)]) -> String {
     report_of(files, &BROAD_ACCESSORS)

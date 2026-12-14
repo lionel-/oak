@@ -22,7 +22,6 @@ use crate::NamespaceVisibility;
 use crate::OakDatabase;
 use crate::Package;
 use crate::PackageFiles;
-use crate::PackageProjection;
 
 /// Every cycle handler, named as the inventory names its query.
 pub(crate) struct Handlers {
@@ -80,9 +79,6 @@ impl Handlers {
         );
         let name = Name::new(&db, "x");
         let view = CollationView::Eager;
-        let package_resolve = |projection| {
-            Recovery::PackageResolve(package, name, NamespaceVisibility::Exported, projection)
-        };
         let recoveries = [
             Recovery::SemanticIndex(file),
             Recovery::Exports(file),
@@ -92,9 +88,7 @@ impl Handlers {
             Recovery::AttachedPackagesAnywhere(file),
             Recovery::InheritedLayers(file, view),
             Recovery::CrossFileLayers(file, view),
-            package_resolve(PackageProjection::All),
-            package_resolve(PackageProjection::Analysis),
-            package_resolve(PackageProjection::Sources),
+            Recovery::PackageResolve(package, name, NamespaceVisibility::Exported),
             Recovery::BaseBinds(package, name),
         ];
 
@@ -139,7 +133,6 @@ impl Handlers {
             }
         }
         for query in &self.inventory {
-            // Each projection of package resolution must fire independently.
             let mut handlers = self
                 .handlers
                 .iter()
@@ -217,8 +210,7 @@ fn unreachable(recovery: &Recovery<'_>) -> Option<&'static str> {
 mod tests {
     use super::*;
 
-    /// Each inventory query has a recovery variant. Several projections
-    /// can share a query but must have distinct firing names.
+    /// Each inventory query has a recovery variant.
     #[test]
     fn test_every_cycle_result_query_has_one_recovery_variant() {
         let handlers = Handlers::load();

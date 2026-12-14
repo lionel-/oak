@@ -18,8 +18,6 @@ use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
 use crate::directory::files_in_directory;
-use crate::imports::attached_export_may_bind;
-use crate::imports::lazy_data_contains;
 use crate::load_context::load_context;
 use crate::load_context::load_kind;
 use crate::load_context::search_path_kind;
@@ -29,8 +27,6 @@ use crate::load_context::LoadKind;
 use crate::load_context::SearchPathTail;
 use crate::lookup_counts::count_work;
 use crate::lookup_walk::Coverage;
-use crate::package_resolve::Binding;
-use crate::package_resolve::Missing;
 use crate::recovery::record;
 use crate::recovery::Recovery;
 use crate::search::attach_closure;
@@ -1375,14 +1371,7 @@ impl File {
             let walk = attach_closure(db, self.environment(db), seed, [package.as_str()]);
             !walk.is_complete() ||
                 walk.packages.into_iter().any(|package| {
-                    let binding = match lazy_data_contains(db, package, name) {
-                        Some(true) => Binding::LazyData,
-                        _ if attached_export_may_bind(db, package, name) => {
-                            Binding::Incomplete(Missing::ExportDirectives)
-                        },
-                        None => Binding::Incomplete(Missing::LazyDataIndex),
-                        Some(false) => Binding::Unresolved,
-                    };
+                    let binding = package.attached_binding(db, name, true).binding();
                     Coverage::of(false, binding, kind).is_some()
                 })
         })

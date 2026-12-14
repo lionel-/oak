@@ -4,7 +4,6 @@ use oak_db::Definition;
 use oak_db::File;
 use oak_db::Identifier;
 use oak_db::Package;
-use oak_db::PackageProjection;
 use oak_db::Supplier;
 use oak_db::SupplierEvidence;
 use oak_db::SupplierReport;
@@ -72,11 +71,10 @@ pub(crate) fn resolve_name<'db>(
             visibility,
             range,
         } if range == expression => {
-            let (package, source) =
-                file.resolve_qualified_name(db, package, name, visibility, PackageProjection::All);
+            let (package, resolution) = file.resolve_qualified_name(db, package, name, visibility);
             let package = package?;
             let text = name.text(db).as_str();
-            let definitions = source.into_definitions();
+            let definitions = resolution.sites(db).definitions().to_vec();
             let documentation = qualified_packages(db, package, text, visibility);
             Some(NameResolution {
                 documentation,

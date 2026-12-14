@@ -8,10 +8,8 @@ use crate::lookup_walk::Step;
 use crate::lookup_walk::StepSource;
 use crate::lookup_walk::Visit;
 use crate::use_lookup::UseLookup;
-#[cfg(feature = "testing")]
 use crate::Db;
 use crate::File;
-use crate::PackageProjection;
 
 /// One step of a use's lookup, as a reader of values sees it.
 pub struct ValueStep<'db> {
@@ -58,24 +56,23 @@ pub trait ValueVisit<'db> {
 impl<'db> UseLookup<'db> {
     /// Walk this use's lookup for a reader of values.
     pub fn walk_values(self, visit: &mut impl ValueVisit<'db>) {
-        LookupWalk::at_use(self).run(&mut ValueProjection(visit));
+        let db = self.db();
+        LookupWalk::at_use(self).run(&mut ValueProjection(visit, db));
     }
 }
 
 /// Include possible bindings even when they have no definitions.
-struct ValueProjection<'a, V>(&'a mut V);
+struct ValueProjection<'a, 'db, V>(&'a mut V, &'db dyn Db);
 
-impl<'db, V: ValueVisit<'db>> Visit<'db> for ValueProjection<'_, V> {
-    const PROJECTION: PackageProjection = PackageProjection::Analysis;
-    const DECLARED_EXPORTS: bool = true;
+impl<'db, V: ValueVisit<'db>> Visit<'db> for ValueProjection<'_, 'db, V> {
     const UNPLACED_ATTACHES: bool = true;
 
     fn step(&mut self, step: Step<'db>) {
-        self.0.step(step.into());
+        self.0.step(ValueStep::new(self.1, step));
     }
 
     fn callee_step(&mut self, step: Step<'db>) -> bool {
-        self.0.callee_step(step.into())
+        self.0.callee_step(ValueStep::new(self.1, step))
     }
 
     fn path(&mut self, sourcing_file: Option<File>) {
@@ -91,12 +88,12 @@ impl<'db, V: ValueVisit<'db>> Visit<'db> for ValueProjection<'_, V> {
     }
 }
 
-impl<'db> From<Step<'db>> for ValueStep<'db> {
-    fn from(step: Step<'db>) -> Self {
+impl<'db> ValueStep<'db> {
+    fn new(db: &'db dyn Db, step: Step<'db>) -> Self {
         #[cfg(feature = "testing")]
         let label = StepLabel::of(&step);
-        // Keep the resolution whole until projection. A value reader needs
-        // only its source; coverage already accounts for the binding.
+        // Coverage already accounts for the binding. Read only the value,
+        // so inference does not depend on navigation sites.
         let source = match step.source {
             StepSource::Bindings {
                 file,
@@ -110,7 +107,7 @@ impl<'db> From<Step<'db>> for ValueStep<'db> {
             StepSource::EndOfFile(file) => StepSource::EndOfFile(file),
             StepSource::EagerFile(file) => StepSource::EagerFile(file),
             StepSource::SourceCall(view) => StepSource::SourceCall(view),
-            StepSource::Package(resolution) => StepSource::Package(resolution.into_source()),
+            StepSource::Package(resolution) => StepSource::Package(resolution.value(db)),
         };
         Self {
             source,
@@ -147,7 +144,6 @@ mod testing {
     use crate::File;
     use crate::ImportLayer;
     use crate::Package;
-    use crate::PackageProjection;
 
     /// How tests name a step, kept as plain identities and rendered only
     /// when a test reads it ([`StepLabel::render()`]).
@@ -292,7 +288,8 @@ mod testing {
     impl<V> Recording<'_, '_, V> {
         fn record(&mut self, step: &Step) {
             let coverage = match step.coverage {
-                None | Some(Coverage::Possible) => "possible",
+                None => "undefined",
+                Some(Coverage::Possible) => "possible",
                 Some(Coverage::Definite) => "definite",
             };
             let label = StepLabel::of(step).render(self.db);
@@ -301,8 +298,6 @@ mod testing {
     }
 
     impl<'db, V: Visit<'db>> Visit<'db> for Recording<'_, 'db, V> {
-        const DECLARED_EXPORTS: bool = V::DECLARED_EXPORTS;
-        const PROJECTION: PackageProjection = V::PROJECTION;
         const UNPLACED_ATTACHES: bool = V::UNPLACED_ATTACHES;
 
         fn step(&mut self, step: Step<'db>) {

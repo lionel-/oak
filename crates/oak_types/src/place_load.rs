@@ -7,7 +7,7 @@ use oak_db::File;
 #[cfg(feature = "testing")]
 use oak_db::LookupWork;
 use oak_db::Name;
-use oak_db::PackageSource;
+use oak_db::PackageValue;
 use oak_db::Scope;
 use oak_db::Segment;
 use oak_db::SourceCallView;
@@ -195,16 +195,12 @@ fn step_place<'db>(db: &'db dyn Db, name: Name<'db>, step: &ValueStep<'db>) -> P
 
 /// Only a literal identifies a package function. Do not infer the package's
 /// scopes to follow aliases or evaluate other definitions.
-pub(crate) fn package_value_type<'db>(db: &'db dyn Db, source: &PackageSource<'db>) -> Type<'db> {
+pub(crate) fn package_value_type<'db>(db: &'db dyn Db, value: &PackageValue<'db>) -> Type<'db> {
     let mut builder = UnionBuilder::new(db);
-    for definition in source.definitions() {
-        builder.add_in_place(
-            definition
-                .function(db)
-                .map_or(Type::Unknown, Type::Function),
-        );
+    for &function in value.functions() {
+        builder.add_in_place(Type::Function(function));
     }
-    if source.has_unknown() {
+    if value.has_unknown() {
         builder.add_in_place(Type::Unknown);
     }
     builder.build()

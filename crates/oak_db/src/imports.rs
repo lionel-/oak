@@ -467,10 +467,14 @@ fn attached_package_may_bind(db: &dyn SourceDb, pkg: Package, name: &str) -> boo
 
 /// Conservative export check for a possible attach. It needs no package
 /// file bindings and makes no assumption about lazy data.
-pub(crate) fn attached_export_may_bind(db: &dyn SourceDb, pkg: Package, binding: Name) -> bool {
-    if *package_layer_binds(db, pkg, binding) {
-        return true;
-    }
+fn attached_export_may_bind(db: &dyn SourceDb, pkg: Package, binding: Name) -> bool {
+    *package_layer_binds(db, pkg, binding) || incomplete_export_directives(db, pkg, binding)
+}
+
+/// Whether missing or partially parsed directives leave an export possible.
+/// Finished lookup has already checked the binding, so it must not use the
+/// scan's declaration-by-name fallback here.
+pub(crate) fn incomplete_export_directives(db: &dyn SourceDb, pkg: Package, binding: Name) -> bool {
     if pkg.export_names(db).is_some() {
         return false;
     }

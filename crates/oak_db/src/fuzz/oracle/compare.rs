@@ -65,7 +65,7 @@ pub(crate) struct Counts {
     /// (see `cycles::reexport_cyclic()`) at the latest historical firing,
     /// apart from source and loader cycles, which edits to programs break.
     /// Only removing a re-export edge breaks a re-export cycle in the model.
-    /// Counted only once a `Package::resolve_projected_binding()` key whose
+    /// Counted only once a `Package::namespace_decision()` key whose
     /// fallback caused a skip has executed again. A source or loader cycle
     /// beside the re-export cycle could otherwise account for the recovery.
     pub(crate) resumed_after_reexport_break: usize,
@@ -358,9 +358,9 @@ impl Observe for Record {
     }
 }
 
-/// Prefix of a `Package::resolve_projected_binding()` key in [`recovery::Site::key`]:
+/// Prefix of a `Package::namespace_decision()` key in [`recovery::Site::key`]:
 /// the ingredient name from `recovery::ingredient()` and the opening `(`.
-const PACKAGE_RESOLVE_KEY: &str = "Package::resolve_projected_binding_(";
+const PACKAGE_RESOLVE_KEY: &str = "Package::namespace_decision_(";
 
 pub(crate) struct Compare<'scenario, R: Reference> {
     scenario: &'scenario Scenario,
@@ -375,7 +375,7 @@ pub(crate) struct Compare<'scenario, R: Reference> {
     /// `cycles::reexport_cyclic()`) when the latest historical firing was
     /// accounted.
     reexport_cyclic_at_firing: bool,
-    /// `Package::resolve_projected_binding()` keys whose kept fallback made
+    /// `Package::namespace_decision()` keys whose kept fallback made
     /// a historical checkpoint skip. A re-export break counts as resumed
     /// only once one of these keys clears.
     blocking_resolves: HashSet<String>,

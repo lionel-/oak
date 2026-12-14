@@ -36,9 +36,10 @@ use crate::Scope;
 /// definite binding. An attached dataset replaces any same-named export
 /// and binds a value use but not a callee.
 ///
-/// A projection selects definitions, not coverage. At a missing base position
-/// ([`LookupLayer::MissingBase`]), a stub declaration binds the name for
-/// every reader but gives goto no target. A conditional write under a pattern
+/// Package coverage is independent of the reader. A declaration binds
+/// its name at a missing base position ([`LookupLayer::MissingBase`]) or
+/// in installed base without export names, but gives goto no target of
+/// its own. Otherwise a conditional write under a pattern
 /// or unrestricted export leaves later layers reachable. Explicit and listed
 /// exports and matching `importFrom()` entries bind the name even when its
 /// value is unknown.

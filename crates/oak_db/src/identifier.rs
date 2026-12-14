@@ -54,7 +54,7 @@ pub enum MemberKind {
 }
 
 /// R's `::` vs `:::` distinction
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
 #[cfg_attr(feature = "fuzz", derive(serde::Serialize, serde::Deserialize))]
 pub enum NamespaceVisibility {
     Exported,

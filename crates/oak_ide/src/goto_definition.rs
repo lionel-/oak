@@ -5,7 +5,6 @@ use oak_db::Db;
 use oak_db::Definition;
 use oak_db::File;
 use oak_db::Identifier;
-use oak_db::PackageProjection;
 
 use crate::NavigationTarget;
 
@@ -31,9 +30,11 @@ pub fn goto_definition(db: &dyn Db, file: File, offset: TextSize) -> Vec<Navigat
             visibility,
             ..
         }) => file
-            .resolve_qualified_name(db, package, name, visibility, PackageProjection::All)
+            .resolve_qualified_name(db, package, name, visibility)
             .1
-            .into_definitions(),
+            .sites(db)
+            .definitions()
+            .to_vec(),
         Some(Identifier::Member { .. }) => return Vec::new(),
         None => return Vec::new(),
     };

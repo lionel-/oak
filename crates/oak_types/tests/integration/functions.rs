@@ -3,7 +3,6 @@ use oak_db::stub_file;
 use oak_db::Name;
 use oak_db::NamespaceVisibility;
 use oak_db::OakDatabase;
-use oak_db::PackageProjection;
 use oak_types::SemanticModel;
 use oak_types::Type;
 use salsa::plumbing::AsId;
@@ -196,13 +195,12 @@ fn test_package_headers_use_only_the_declaration_of_the_selected_literal() {
     let Some(package) = files[0].package(&db) else {
         panic!("Missing base")
     };
-    let header = |projection| {
-        let [definition] = package.resolve_projected(
-            &db,
-            Name::new(&db, "stop"),
-            NamespaceVisibility::Exported,
-            projection,
-        )[..] else {
+    let name = Name::new(&db, "stop");
+    let visibility = NamespaceVisibility::Exported;
+    let (_, resolution) =
+        files[0].resolve_qualified_name(&db, Name::new(&db, "base"), name, visibility);
+    let header = |definitions: &[oak_db::Definition]| {
+        let [definition] = definitions else {
             panic!("Missing stop")
         };
         let Some(range) = definition.name_range(&db) else {
@@ -214,11 +212,21 @@ fn test_package_headers_use_only_the_declaration_of_the_selected_literal() {
         assert_eq!(Some(ty), definition.function(&db).map(Type::Function));
         ty.display(&db).to_string()
     };
+    let value = resolution.value(&db);
+    let [function] = value.functions() else {
+        panic!("Missing stop function")
+    };
+    assert_eq!(Some(function.file(&db)), stub_file(&db, "base"));
+    let definitions = function.file(&db).resolve_export(&db, name);
+    assert_eq!(definitions[0].function(&db), Some(*function));
     assert_eq!(
-        header(PackageProjection::Analysis),
+        header(&definitions),
         "function(..., call. = TRUE, domain = NULL) -> Never"
     );
-    assert_eq!(header(PackageProjection::Sources), "function(msg)");
+    assert_eq!(
+        header(&package.resolve(&db, name, visibility)),
+        "function(msg)"
+    );
 }
 
 #[test]

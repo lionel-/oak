@@ -11,6 +11,7 @@ use salsa::Setter;
 use stdext::SortedVec;
 
 use crate::file_imports::CollationView;
+use crate::package_resolve::Binding;
 use crate::recovery;
 use crate::test_path::file_path;
 use crate::test_path::path_name;
@@ -25,8 +26,10 @@ use crate::File;
 use crate::FileRevision;
 use crate::Name;
 use crate::NamespaceVisibility;
+use crate::NoSite;
 use crate::Package;
 use crate::PackageFiles;
+use crate::PackageSites;
 
 /// Sorted so the assertion doesn't pin salsa's traversal order. Deduplicated
 /// because salsa re-runs cycle participants to fixpoint, making a handler's
@@ -218,6 +221,90 @@ fn test_package_resolve_fires_on_mutual_reexport() {
         "Package::resolve(a, foo, Exported)",
         "Package::resolve(b, foo, Exported)",
     ]);
+}
+
+/// Start from either side of the ring or its importer, with either reader
+/// cold. Recovery must discard even a conditional own site in the ring.
+#[test]
+fn recovered_reexports_have_no_edge_for_either_reader_to_follow() {
+    for first in ["a", "b", "outer"] {
+        for value_first in [true, false] {
+            let mut db = TestDb::new();
+            let a = disk_package(
+                &mut db,
+                "a",
+                "export(foo)\nimportFrom(b, foo)",
+                "if (flag) foo <- function() 1",
+            );
+            let b = disk_package(&mut db, "b", "export(foo)\nimportFrom(a, foo)", "");
+            let outer = disk_package(&mut db, "outer", "export(foo)\nimportFrom(a, foo)", "");
+            let root = workspace_root(&db, "ws");
+            root.set_packages(&mut db).to(vec![a, b, outer]);
+            db.workspace_roots().set_roots(&mut db).to(vec![root]);
+            let reader = outer.source_files(&db)[0];
+            let visibility = NamespaceVisibility::Exported;
+            let check = |db: &TestDb| {
+                let name = Name::new(db, "foo");
+                let (_, required) =
+                    reader.resolve_qualified_name(db, Name::new(db, first), name, visibility);
+                if value_first {
+                    assert!(required.value(db).has_unknown());
+                }
+                let sites = required.sites(db);
+                assert_eq!(sites.definitions(), []);
+                let target = if first == "b" { b } else { a };
+                assert_eq!(sites.without_site(), [NoSite::Required(target)]);
+                assert!(required.value(db).has_unknown());
+                assert_eq!(required.value(db).functions(), []);
+                for package in [a, b] {
+                    let raw = package.namespace_binding(db, name, visibility);
+                    assert_eq!(raw.binding(), Binding::Unresolved);
+                    assert!(!raw.value(db).has_unknown());
+                    assert_eq!(raw.sites(db).as_ref(), &PackageSites::default());
+                }
+                assert_eq!(
+                    outer.namespace_binding(db, name, visibility).binding(),
+                    Binding::Definite
+                );
+                assert_fired(&[
+                    "Package::resolve(a, foo, Exported)",
+                    "Package::resolve(b, foo, Exported)",
+                ]);
+            };
+            recovery::reset();
+            check(&db);
+            let generated = File::new(
+                &db,
+                file_path("ws/a/generated.R"),
+                FileRevision::zero(),
+                Some(String::from("foo <- function(x) x")),
+                Some(a),
+            );
+            a.set_generated_files(&mut db, vec![generated]);
+            recovery::reset();
+            let name = Name::new(&db, "foo");
+            let result = outer.namespace_binding(&db, name, visibility);
+            assert_eq!(
+                result
+                    .value(&db)
+                    .functions()
+                    .iter()
+                    .map(|function| function.file(&db))
+                    .collect::<Vec<_>>(),
+                [generated]
+            );
+            assert!(!result.value(&db).has_unknown());
+            assert_eq!(result.sites(&db).without_site(), []);
+            assert_eq!(resolve_foo(&db, outer), [
+                "ws/a/R/a.R: foo",
+                "ws/a/generated.R: foo"
+            ]);
+            assert_fired(&[]);
+            a.set_generated_files(&mut db, vec![]);
+            recovery::reset();
+            check(&db);
+        }
+    }
 }
 
 #[test]

@@ -26,6 +26,7 @@ use oak_db::File;
 use oak_db::FileRevision;
 use oak_db::LookupCounts;
 use oak_db::Name;
+use oak_db::NamespaceVisibility;
 use oak_db::OakDatabase;
 use oak_db::Package;
 use oak_db::PackageFiles;
@@ -860,6 +861,92 @@ fn test_package_edits_reinfer_the_reader_only_when_the_function_changes() {
             assert_eq!(cost.executions("infer_scope_types"), executions);
             assert_eq!(cost.executions("infer_definition_types"), executions);
         }
+    }
+}
+
+/// The identity of the donor matters to navigation even when neither
+/// donor has a site. Inference depends only on the binding and value.
+#[test]
+fn a_donor_switch_backdates_values_and_keeps_the_new_dependency() {
+    for (name, import) in [
+        ("f", None),
+        ("outer::f", None),
+        ("f", Some("importFrom(outer, f)")),
+        ("f", Some("import(outer)")),
+        ("w::f", None),
+    ] {
+        let mut cost = CostDb::new();
+        let [outer, relay, first, second] = install_packages(&mut cost, &[
+            ("outer", "export(f)\nimportFrom(w, f)", None),
+            ("w", "export(f)\nimportFrom(p, f)", None),
+            ("p", "export(f)", None),
+            ("q", "export(f)", None),
+        ])[..] else {
+            panic!("Missing packages")
+        };
+        let source = format!("y <- {name}\n{name}()\ny\n");
+        let reader = if let Some(namespace) = import {
+            let file = workspace_package(&mut cost, &[("main.R", &source)])[0];
+            let (Some(package), Ok(namespace)) =
+                (file.package(&cost.db), Namespace::parse(namespace))
+            else {
+                panic!("Missing importer")
+            };
+            package
+                .set_namespace_override(&mut cost.db)
+                .to(Some(namespace));
+            file
+        } else {
+            workspace_scripts(&mut cost, &[(
+                "main.R",
+                &format!("library(outer)\n{source}"),
+            )])[0]
+        };
+        let offset = offsets(&cost.db, reader, "y\n")[0];
+        let read = |cost: &CostDb| {
+            let Some(ty) = SemanticModel::new(&cost.db, reader).type_at(offset) else {
+                panic!("Missing y")
+            };
+            ty.display(&cost.db).to_string()
+        };
+        let counts = |cost: &CostDb| {
+            ["infer_scope_types", "infer_definition_types", "callee_type"]
+                .map(|query| cost.executions(query))
+        };
+        let route =
+            |cost: &CostDb| outer.supplying_route(&cost.db, "f", NamespaceVisibility::Exported);
+        assert_eq!(read(&cost), "Unknown");
+        assert_eq!(cost.executions("namespace_sites"), 0);
+        let before = counts(&cost);
+        assert_eq!(route(&cost), Some(vec![outer, relay, first]));
+        let Ok(namespace) = Namespace::parse("export(f)\nimportFrom(q, f)") else {
+            panic!("Invalid namespace")
+        };
+        relay
+            .set_namespace_override(&mut cost.db)
+            .to(Some(namespace));
+        assert_eq!(read(&cost), "Unknown");
+        assert_eq!(counts(&cost), before);
+        assert_eq!(route(&cost), Some(vec![outer, relay, second]));
+        let values = cost.executions("namespace_value");
+        let old = package_source(&cost, first, "p.R", "f <- function(old) old");
+        first.set_source_files(&mut cost.db, vec![old]);
+        assert_eq!(read(&cost), "Unknown");
+        assert_eq!(counts(&cost), before);
+        assert_eq!(cost.executions("namespace_value"), values);
+        let new = package_source(&cost, second, "q.R", "f <- function(new) new");
+        second.set_source_files(&mut cost.db, vec![new]);
+        assert_eq!(read(&cost), "function(new)");
+        assert_eq!(counts(&cost), [
+            before[0] + 1,
+            before[1] + 1,
+            before[2] + usize::from(name == "f")
+        ]);
+        let binding = Name::new(&cost.db, "f");
+        assert_eq!(
+            outer.resolve(&cost.db, binding, NamespaceVisibility::Exported),
+            new.resolve_export(&cost.db, binding)
+        );
     }
 }
 

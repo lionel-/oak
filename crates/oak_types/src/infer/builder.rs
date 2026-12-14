@@ -20,7 +20,6 @@ use oak_db::Definition;
 use oak_db::File;
 use oak_db::FunctionId;
 use oak_db::Name;
-use oak_db::PackageProjection;
 use oak_db::Scope;
 use oak_semantic::declaration::TypeExpr;
 use oak_semantic::effects::combine_values;
@@ -207,14 +206,13 @@ impl<'db> InferenceBuilder<'db> {
                 let Some((package, name, visibility)) = namespace_selectors(namespace) else {
                     return Type::Unknown;
                 };
-                let (_, source) = self.file.resolve_qualified_name(
+                let (_, resolution) = self.file.resolve_qualified_name(
                     self.db,
                     Name::new(self.db, package.as_str()),
                     Name::new(self.db, name.as_str()),
                     visibility,
-                    PackageProjection::Analysis,
                 );
-                package_value_type(self.db, &source)
+                package_value_type(self.db, &resolution.value(self.db))
             },
 
             AnyRExpression::RParenthesizedExpression(parenthesized) => match parenthesized.body() {

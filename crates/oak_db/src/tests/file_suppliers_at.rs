@@ -755,12 +755,12 @@ fn test_base_with_known_names_supplies_only_listed_names() {
 }
 
 #[test]
-fn unidentified_environment_keeps_base_but_does_not_invent_an_export() {
+fn unidentified_environment_keeps_undeclared_base_names_unindexed_until_listed() {
     let mut db = TestDb::new();
     let packages = install_library(&mut db, &[("base", "", None)]);
-    let (file, offset) = script(&mut db, "with(df, |stop())");
+    let (file, offset) = script(&mut db, "with(df, |paste())");
     let Some(report) = file.suppliers_at(&db, offset) else {
-        panic!("missing stop")
+        panic!("missing paste")
     };
     assert_eq!(own_alternative(&db, &report), [
         "environment gap?",
@@ -768,9 +768,9 @@ fn unidentified_environment_keeps_base_but_does_not_invent_an_export() {
     ]);
     assert_eq!(report.supplying_package(&db), Some("base"));
 
-    packages[0].set_export_names(&mut db, known_names(&["with", "stop"]));
+    packages[0].set_export_names(&mut db, known_names(&["with", "paste"]));
     let Some(report) = file.suppliers_at(&db, offset) else {
-        panic!("missing stop")
+        panic!("missing paste")
     };
     assert_eq!(own_alternative(&db, &report), [
         "environment gap?",

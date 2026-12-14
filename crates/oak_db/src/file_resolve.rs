@@ -15,7 +15,6 @@ use crate::lookup_counts::count_work;
 use crate::lookup_walk::Coverage;
 use crate::lookup_walk::CursorLookup;
 use crate::lookup_walk::LookupWalk;
-use crate::lookup_walk::PackageEvidence;
 use crate::lookup_walk::Segment;
 use crate::lookup_walk::Step;
 use crate::lookup_walk::StepSource;
@@ -23,6 +22,8 @@ use crate::lookup_walk::Visit;
 use crate::package_resolve::Binding;
 use crate::package_resolve::Condition;
 use crate::package_resolve::Missing;
+use crate::package_resolve::NoSite;
+use crate::package_resolve::Origin;
 use crate::use_lookup::UseLookup;
 use crate::Db;
 use crate::Definition;
@@ -31,7 +32,6 @@ use crate::File;
 use crate::Name;
 use crate::NamespaceVisibility;
 use crate::Package;
-use crate::PackageProjection;
 
 /// What can supply a bare name at a position, from [`File::suppliers_at()`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -306,8 +306,8 @@ pub enum SupplierEvidence<'db> {
     UnknownPackage { name: String },
     /// `base` has no `NAMESPACE` ([`ExportStatus::Unrestricted`]) and its
     /// exports aren't known from fetched sources or export names
-    /// ([`Package::exports_known()`]). Its generated stubs cover only
-    /// primitives, so other bindings remain unknown. With no base package,
+    /// ([`Package::exports_known()`]). The bundled stub does not declare
+    /// the name and no generated file defines it. With no base package,
     /// this covers names the bundled stub does not declare. Never definite.
     ///
     /// [`ExportStatus::Unrestricted`]: crate::ExportStatus::Unrestricted
@@ -545,22 +545,6 @@ pub(crate) struct ExportBinding {
     pub(crate) bound: bool,
 }
 
-/// The package that the route's last hop re-exports `name` from, when that
-/// package is absent from the last hop's environment.
-/// [`Package::reexport_chain()`] stops there without recording the missing
-/// package, so callers cannot distinguish this case from a local export
-/// using the route alone.
-fn unknown_import_source(db: &dyn Db, route: &[Package], name: &str) -> Option<String> {
-    let last = route.last()?;
-    if !last.export_status(db, name).follows_imports() {
-        return None;
-    }
-    let source = last.imported_from(db).get(name)?;
-    last.dependency(db, source)
-        .is_none()
-        .then(|| source.clone())
-}
-
 impl Package {
     /// The route to a single supplier for a qualified name. The full
     /// [`Self::reexport_chain()`] remains relevant for pending sources.
@@ -573,20 +557,17 @@ impl Package {
     ) -> Option<Vec<Package>> {
         let chain = self.reexport_chain(db, name, visibility);
         if visibility == NamespaceVisibility::Internal ||
-            (chain.len() == 1 && unknown_import_source(db, &chain, name).is_none())
+            (chain.len() == 1 &&
+                (!self.export_status(db, name).follows_imports() ||
+                    !self.imported_from(db).contains_key(name)))
         {
             return Some(chain);
         }
-        let resolved = self.resolve_projected_binding(
-            db,
-            Name::new(db, name),
-            visibility,
-            PackageProjection::All,
-        );
-        if resolved.competing_import() {
+        let sites = self.namespace_sites(db, Name::new(db, name), visibility);
+        if sites.competing_import() {
             return None;
         }
-        Some(defining_route(db, chain, resolved.source().definitions()))
+        Some(defining_route(db, chain, sites.definitions()))
     }
 }
 
@@ -678,8 +659,6 @@ pub(crate) struct SupplierProjection<'db> {
 }
 
 impl<'db> Visit<'db> for SupplierProjection<'db> {
-    const DECLARED_EXPORTS: bool = true;
-
     fn step(&mut self, step: Step<'db>) {
         match step.segment {
             Segment::Lexical => self.add_lexical(step),
@@ -815,49 +794,65 @@ fn step_evidence<'db>(
             route: Vec::new(),
         });
     };
-    let package = match step.package? {
-        PackageEvidence::NotImported => return None,
-        PackageEvidence::UnindexedBase => {
+    let binding = resolution.binding();
+    let package = match resolution.origin {
+        Origin::NotImported => return None,
+        Origin::MissingBase if binding == Binding::Unresolved => {
             return Some(SupplierEvidence::Unindexed { package: None })
         },
-        PackageEvidence::NamedOnly(source) => {
+        Origin::MissingBase => {
             return Some(SupplierEvidence::UnknownPackage {
-                name: source.to_string(),
-            });
+                name: String::from("base"),
+            })
         },
-        PackageEvidence::Present(package) => package,
+        Origin::Missing(source) => {
+            return Some(SupplierEvidence::UnknownPackage {
+                name: source.text(db).to_string(),
+            })
+        },
+        Origin::Namespace(package, _) => package,
     };
-    let binding = resolution.binding();
-    let competing_import = resolution.competing_import();
-    let candidates = resolution.into_source().into_definitions();
     let text = name.text(db).as_str();
     let chain = consult(db, package, text, consulted);
-
-    let evidence = match binding {
-        _ if competing_import => SupplierEvidence::MixedReexport {
-            definitions: candidates,
-        },
-        _ if !candidates.is_empty() => SupplierEvidence::Definitions {
-            route: defining_route(db, chain, &candidates),
-            definitions: candidates,
-        },
-        Binding::Definite => match unknown_import_source(db, &chain, text) {
-            Some(name) => SupplierEvidence::UnknownPackage { name },
-            None => SupplierEvidence::Exported { route: chain },
-        },
-        Binding::Incomplete(Missing::ExportNames) if package.is_base(db) => {
-            SupplierEvidence::Unindexed {
-                package: Some(package),
-            }
-        },
-        Binding::Incomplete(Missing::ExportNames) => SupplierEvidence::PatternExport { package },
-        Binding::Conditional(Condition::Export) => SupplierEvidence::ConditionalExport { package },
-        Binding::LazyData => SupplierEvidence::LazyData { package, binds },
+    match binding {
         Binding::Unresolved |
-        Binding::Conditional(Condition::Write) |
         Binding::Incomplete(Missing::ExportDirectives | Missing::LazyDataIndex) => return None,
-    };
-    Some(evidence)
+        Binding::Incomplete(Missing::ExportNames) if package.is_base(db) => {
+            return Some(SupplierEvidence::Unindexed {
+                package: Some(package),
+            });
+        },
+        Binding::Incomplete(Missing::ExportNames) => {
+            return Some(SupplierEvidence::PatternExport { package })
+        },
+        Binding::LazyData => return Some(SupplierEvidence::LazyData { package, binds }),
+        Binding::Conditional(_) | Binding::Definite => {},
+    }
+    let sites = resolution.sites(db);
+    let candidates = sites.definitions();
+    if sites.competing_import() {
+        return Some(SupplierEvidence::MixedReexport {
+            definitions: candidates.to_vec(),
+        });
+    }
+    if !candidates.is_empty() {
+        return Some(SupplierEvidence::Definitions {
+            route: defining_route(db, chain, candidates),
+            definitions: candidates.to_vec(),
+        });
+    }
+    match binding {
+        Binding::Definite => Some(match sites.without_site() {
+            [NoSite::Missing(name)] => SupplierEvidence::UnknownPackage {
+                name: name.text(db).to_string(),
+            },
+            _ => SupplierEvidence::Exported { route: chain },
+        }),
+        Binding::Conditional(Condition::Export) => {
+            Some(SupplierEvidence::ConditionalExport { package })
+        },
+        _ => None,
+    }
 }
 
 /// Read `package`'s full re-export chain for `name` and record its installed

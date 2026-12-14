@@ -861,8 +861,29 @@ fn test_notebook_read_that_a_later_cell_ends() {
     }
 }
 
-/// Goto and the report share dataset membership for each name, including
-/// hits. A change to the datasets doesn't invalidate export evidence.
+#[test]
+fn misses_and_incomplete_bindings_do_not_read_package_sites() {
+    for reader in [Reader::Report, Reader::Goto] {
+        let mut db = TestDb::new();
+        let packages = install_library(&mut db, &[
+            ("rlang", "export(current_env)", None, ""),
+            ("patpkg", "exportPattern('^z')", None, ""),
+            ("base", "", None, ""),
+        ]);
+        packages[0].set_has_lazy_data_index(&mut db).to(true);
+        let file = workspace_scripts(&mut db, &[(
+            "main.R",
+            "library(rlang); library(patpkg); nope(); z_cold()",
+        )])[0];
+        for name in ["nope", "z_cold"] {
+            measure(&db, file, reader, offsets(&db, file, name)[0]);
+            assert_eq!(db.executions_of("Package::namespace_sites"), 0);
+        }
+    }
+}
+
+/// Goto and the report share dataset membership on hits and misses, and
+/// export evidence on misses. Dataset edits do not invalidate that evidence.
 #[test]
 fn package_evidence_is_read_on_demand() {
     let mut db = TestDb::new();
@@ -882,7 +903,7 @@ fn package_evidence_is_read_on_demand() {
     measure(&db, file, Reader::Report, hit);
     assert_eq!(counts(&db), (1, 0, 0, 1));
     measure(&db, file, Reader::Goto, miss);
-    assert_eq!(counts(&db), (1, 1, 0, 2));
+    assert_eq!(counts(&db), (1, 1, 1, 2));
     measure(&db, file, Reader::Report, miss);
     assert_eq!(counts(&db), (1, 1, 1, 2));
     measure(&db, file, Reader::Report, miss);
