@@ -35,6 +35,7 @@ use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::ScopeKind;
 use oak_semantic::semantic_index::UseId;
+use oak_semantic::semantic_index::UseKind;
 use oak_semantic::value::Value;
 use oak_semantic::value_eval::Lookups;
 use oak_semantic::value_eval::StaticValue;
@@ -48,6 +49,7 @@ use super::ScopeInference;
 use crate::events::Event;
 use crate::events::EventKind;
 use crate::length::Length;
+use crate::place_load::callee_type;
 use crate::place_load::package_value_type;
 use crate::place_load::place_load;
 use crate::types::AtomicKind;
@@ -207,7 +209,7 @@ impl<'db> InferenceBuilder<'db> {
                 self.infer_literal(expression)
             },
 
-            AnyRExpression::RIdentifier(identifier) => self.infer_identifier(identifier),
+            AnyRExpression::RIdentifier(_) => self.infer_use(range).unwrap_or(Type::Unknown),
 
             AnyRExpression::RNamespaceExpression(namespace) => {
                 let Some((package, name, visibility)) = namespace_selectors(namespace) else {
@@ -312,13 +314,10 @@ impl<'db> InferenceBuilder<'db> {
         }
     }
 
-    fn infer_identifier(&self, identifier: &RIdentifier) -> Type<'db> {
-        let range = identifier.syntax().text_trimmed_range();
+    fn infer_use(&self, range: TextRange) -> Option<Type<'db>> {
         // Parameter names and `for` loop variables are identifiers, but not uses.
-        let Some(use_id) = use_ids(self.db, self.scope).get(&range) else {
-            return Type::Unknown;
-        };
-        place_load(self.db, self.scope, *use_id)
+        let &use_id = use_ids(self.db, self.scope).get(&range)?;
+        Some(place_load(self.db, self.scope, use_id))
     }
 
     /// Joins both arms, with `NULL` for a missing `else`. An arm inferred as
@@ -412,24 +411,20 @@ impl<'db> InferenceBuilder<'db> {
     /// may also resolve in an unidentified environment. That alternative
     /// contributes `Unknown`, even when the package function never returns.
     ///
-    /// Named callees use `callee_function()` rather than value lookup. In
-    /// particular, R skips non-functions for a bare name: after `c <- 1`,
-    /// `c(2)` still calls `base::c()`.
+    /// Infer the head as an expression. A direct string head names a use
+    /// rather than evaluating to the string. The rule for the call's result
+    /// still reads the package supplier through `callee_function()`.
     ///
     /// The index selects the expressions to infer inside arguments, even
     /// when the call itself has no known result (for example, in a pipe).
     fn infer_call(&mut self, call: &RCall) -> Type<'db> {
-        match call.function() {
-            Ok(
-                function @ (AnyRExpression::RIdentifier(_) |
-                AnyRExpression::RNamespaceExpression(_)),
-            ) => {
-                self.record(&function, Type::Unknown);
-            },
-            Ok(function) => {
+        if let Ok(function) = call.function() {
+            let range = function.syntax().text_trimmed_range();
+            if let Some(&head) = use_ids(self.db, self.scope).get(&range) {
+                self.record(&function, callee_type(self.db, self.scope, head));
+            } else {
                 self.infer_expression(&function);
-            },
-            Err(_) => {},
+            }
         }
 
         self.infer_arguments(call);
@@ -996,12 +991,30 @@ fn assignment_definitions<'db>(
         .collect()
 }
 
+/// Map each source range to a use for looking up its type, not for
+/// identifying the occurrence. Calls can share a lookup across separate
+/// definition queries without sharing their expression ranges.
 #[salsa::tracked(returns(ref))]
-fn use_ids<'db>(db: &'db dyn Db, scope: Scope<'db>) -> FxHashMap<TextRange, UseId> {
+pub(crate) fn use_ids<'db>(db: &'db dyn Db, scope: Scope<'db>) -> FxHashMap<TextRange, UseId> {
+    // A representative use is a safe query key only while all the walk's
+    // inputs agree. In particular, a name alone is not a snapshot.
+    let mut heads = FxHashMap::default();
     scope
         .use_sites(db)
         .iter()
-        .map(|(use_id, use_site)| (use_site.range(), use_id))
+        .map(|(id, site)| {
+            let lookup = match site.kind() {
+                UseKind::Value => id,
+                UseKind::Callee => {
+                    let head = heads.entry(site.symbol()).or_insert(id);
+                    if *head != id && !scope.same_lookup(db, *head, id) {
+                        *head = id;
+                    }
+                    *head
+                },
+            };
+            (site.range(), lookup)
+        })
         .collect()
 }
 

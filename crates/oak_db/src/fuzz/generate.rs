@@ -18,6 +18,7 @@ use std::array;
 use std::collections::BTreeMap;
 
 use oak_semantic::fuzz::Expr;
+use oak_semantic::fuzz::LoopForm;
 use oak_semantic::fuzz::Program;
 use oak_semantic::fuzz::Stmt;
 use rand::rngs::StdRng;
@@ -666,7 +667,23 @@ impl Draft {
 
         match motif {
             Motif::DoubleSource => close_value_cycle(&mut parts, 1),
-            Motif::ValueCycle => close_value_cycle(&mut parts, 0),
+            Motif::ValueCycle => {
+                close_value_cycle(&mut parts, 0);
+                // The loader cycle uses files 0 and 2. In the third file,
+                // enter a loop-carried cycle through the first call head
+                // before the assignment reads the same head again. The call
+                // after the write must not share the first two heads' type.
+                let name = binding_name(1);
+                parts[1].value = Expr::function(vec![]);
+                parts[1].revalue = Some(Stmt::Loop {
+                    form: LoopForm::For,
+                    body: vec![
+                        call(&name),
+                        Stmt::bind(&name, Expr::Call { name: name.clone() }),
+                        call(&name),
+                    ],
+                });
+            },
             Motif::Isolated |
             Motif::Chain |
             Motif::Diamond |

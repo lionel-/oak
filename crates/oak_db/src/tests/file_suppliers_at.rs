@@ -8,6 +8,7 @@ use crate::tests::test_db::make_package;
 use crate::tests::test_db::set_library_roots;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
+use crate::Coverage;
 use crate::DbInputs;
 use crate::File;
 use crate::FileRevision;
@@ -281,8 +282,9 @@ struct PackageSteps {
 
 impl<'db> ValueVisit<'db> for PackageSteps {
     fn step(&mut self, step: ValueStep<'db>) {
-        if matches!(step.source, StepSource::Package(_)) && step.binds {
-            self.definite.push(step.definite);
+        if matches!(step.source, StepSource::Package(_)) && step.coverage.is_some() {
+            self.definite
+                .push(step.coverage == Some(Coverage::Definite));
         }
     }
 
@@ -454,7 +456,7 @@ fn test_import_from_pattern_package_is_an_explicit_export() {
 }
 
 #[test]
-fn test_lazy_data_on_an_attach_does_not_stop_the_walk() {
+fn test_lazy_data_on_an_attach_stops_only_a_value_use() {
     let mut db = TestDb::new();
     let packages = install_library(&mut db, &[
         ("pkg", "", None),
@@ -462,6 +464,8 @@ fn test_lazy_data_on_an_attach_does_not_stop_the_walk() {
     ]);
     packages[0].set_lazy_data(&mut db, vec!["filter".to_string()]);
     let suppliers = script_suppliers(&mut db, "library(pkg)\n|filter\n");
+    assert_eq!(suppliers, vec!["lazy pkg"]);
+    let suppliers = script_suppliers(&mut db, "library(pkg)\n|filter()\n");
     assert_eq!(suppliers, vec!["lazy pkg", "definitions stats"]);
 }
 

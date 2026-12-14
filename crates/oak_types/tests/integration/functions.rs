@@ -14,6 +14,7 @@ use crate::support::shown;
 use crate::support::type_at;
 use crate::support::type_in;
 use crate::support::upsert;
+use crate::support::workspace_package;
 
 #[test]
 fn test_function_values_display_their_headers() {
@@ -303,9 +304,9 @@ fn test_package_values_without_a_library() {
 }
 
 #[test]
-fn test_package_values_do_not_change_call_heads() {
-    assert_eq!(type_in("stop('x')", "stop"), shown("Unknown"));
-    assert_eq!(type_in("base::stop('x')", "base::stop"), shown("Unknown"));
+fn test_package_call_heads_have_function_types() {
+    assert_eq!(type_in("stop('x')", "stop"), shown(STOP));
+    assert_eq!(type_in("base::stop('x')", "base::stop"), shown(STOP));
     assert_eq!(type_in("base::stop('x')", "('x')"), shown("Never"));
     assert_eq!(type_in("g <- stop; g('x')", "('x')"), shown("Unknown"));
 }
@@ -409,4 +410,98 @@ fn test_non_base_stub_requires_a_supplier() {
         };
         assert_eq!(Some(function.file(&db)), stub_file(&db, "rlang"));
     }
+}
+
+const C: &str = "function(..., recursive = FALSE, use.names = TRUE)";
+
+#[test]
+fn direct_call_heads_skip_non_functions() {
+    assert_eq!(type_in("c <- 1; c(2)", "c(2)"), shown(C));
+    assert_eq!(type_in(r#"c <- 1; "c"(2)"#, r#""c""#), shown(C));
+    assert_eq!(type_in(r#"c <- 1; "\x63"(2)"#, r#""\x63""#), shown(C));
+    assert_eq!(type_in("c <- 1; (c)(2)", "c)"), shown("1"));
+    assert_eq!(type_in(r#"c <- 1; ("c")(2)"#, r#""c""#), shown(r#""c""#));
+    assert_eq!(type_in("c <- g(); c(2)", "c(2)"), shown("Unknown"));
+    assert_eq!(type_in("c <- stop(); c(2)", "c(2)"), shown("Unknown"));
+    assert_eq!(type_in("f <- 1; f(2)", "f(2)"), shown("Unknown"));
+}
+
+#[test]
+fn callee_lookup_skips_frames_not_writes() {
+    assert_eq!(
+        type_in("c <- function(old) old; c <- 1; c(2)", "c(2)"),
+        shown(C)
+    );
+    for code in [
+        "c <- function(outer) outer; local({ c <- 1; c(2) })",
+        "c <- function(outer) outer; function() { c <- 1; c(2) }",
+        "c <- function(outer) outer; function() { c <- 1; function() { c <- 2; c(2) } }",
+    ] {
+        assert_eq!(type_in(code, "c(2)"), shown("function(outer)"));
+    }
+}
+
+#[test]
+fn callee_lookup_classifies_each_reaching_member() {
+    let mut db = OakDatabase::new();
+    install_package(&mut db, "base", None, &[("rev.R", "rev <- function(x) x")]);
+    for code in [
+        "if (flag) c <- rev; c(2)",
+        "if (flag) c <- rev else c <- 'a'; c(2)",
+        "c <- if (flag) rev else 'a'; c(2)",
+    ] {
+        let file = upsert(&mut db, "test.R", code);
+        assert_eq!(
+            type_at(&db, file, "c(2)"),
+            shown(&format!("function(x) | {C}"))
+        );
+    }
+    let file = upsert(&mut db, "test.R", "c <- if (flag) rev else g(); c(2)");
+    assert_eq!(type_at(&db, file, "c(2)"), shown("function(x) | Unknown"));
+    assert_eq!(
+        type_in("c <- if (flag) 1 else g(); c(2)", "c(2)"),
+        shown(&format!("Unknown | {C}"))
+    );
+}
+
+#[test]
+fn callee_lookup_stops_at_the_last_definite_write_in_a_collation() {
+    for (write, expected) in [
+        ("c <- 1", C.to_string()),
+        ("if (flag) c <- 1", format!("function(...) | {C}")),
+    ] {
+        let mut db = OakDatabase::new();
+        let files = workspace_package(&mut db, "mypkg", &[
+            ("a.R", "c <- function(...) 'old'"),
+            ("b.R", write),
+            ("reader.R", "c(2); function() c(3)"),
+        ]);
+        for head in ["c(2)", "c(3)"] {
+            assert_eq!(type_at(&db, files[2], head), shown(&expected));
+        }
+    }
+}
+
+#[test]
+fn a_loop_carried_callee_reaches_its_own_definition() {
+    let code = r#"for (i in 1:2) f <- if (i == 1) base::stop else f("x")"#;
+    // The recursive call has no result rule. Its result joins the function
+    // from the first iteration, even though its head is a known use.
+    assert_eq!(
+        type_in(code, "f(\"x\")"),
+        shown(&format!("({STOP}) | Unknown"))
+    );
+}
+
+#[test]
+fn a_non_function_in_evalq_keeps_the_unknown_enclosure() {
+    assert_eq!(
+        type_in("evalq({ c <- 1; c(2) }, e)", "c(2)"),
+        shown(&format!("Unknown | {C}"))
+    );
+    assert_eq!(
+        type_in("evalq({ c <- function(x) x; c(2) }, e)", "c(2)"),
+        shown("function(x)")
+    );
+    assert_eq!(type_in("evalq({ c <- 1; c }, e)", "c }"), shown("1"));
 }

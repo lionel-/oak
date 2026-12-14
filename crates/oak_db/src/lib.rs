@@ -137,6 +137,7 @@ pub use lookup_counts::reset_lookup_counts;
 pub use lookup_counts::LookupCounts;
 #[cfg(feature = "testing")]
 pub use lookup_counts::Work as LookupWork;
+pub use lookup_walk::Coverage;
 pub use lookup_walk::Segment;
 pub use lookup_walk::StepSource;
 pub use name::Name;

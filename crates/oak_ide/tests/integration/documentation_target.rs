@@ -319,19 +319,16 @@ fn test_lazy_data_alone_has_no_bare_target() {
     pkg.set_lazy_data(&mut db, vec![String::from("dataset")]);
     let file = upsert(&mut db, "test.R", "library(pkg)\ndataset\npkg::dataset\n");
 
-    // Bare names use callee lookup even outside calls, so lazy data is
-    // ignored. A qualified name can still target the dataset's package.
+    // An attached dataset stops a value read. Only the qualified name
+    // gives a documentation target.
     assert_eq!(target(&db, file, "dataset"), None);
     assert_eq!(
         target(&db, file, "pkg::dataset"),
         Some(vec![DocumentingPackage::Installed(pkg)])
     );
 
-    let base = install_base_without_sources(&mut db);
-    assert_eq!(
-        target(&db, file, "dataset"),
-        Some(vec![DocumentingPackage::Installed(base)])
-    );
+    install_base_without_sources(&mut db);
+    assert_eq!(target(&db, file, "dataset"), None);
 }
 
 #[test]

@@ -34,16 +34,17 @@ pub fn prepare_rename(
 /// with the replacement text already rendered in that site's spelling.
 ///
 /// Each site is rendered here rather than by the caller because how a name
-/// appears is R-language semantics: a use is a bare identifier, but a
-/// string-form binding (e.g. `assign("x", ..)`) must remain a quoted string.
+/// appears is R-language semantics: even a quoted call head becomes an
+/// identifier, but a string-form binding such as `assign("x", ..)` must
+/// remain a quoted string.
 ///
 /// Returns `Err` when the cursor isn't on a renamable identifier, when the
 /// symbol resolves to a definition in an installed package (which we can't
 /// edit) or shares a use with one, when `new_name` isn't a valid R name, when
 /// nothing in the database binds the cursor's symbol, or when a site isn't a
-/// name we can rewrite in
-/// place (a computed name or a raw string). With no binding a rename would
-/// produce no edits, so we refuse rather than silently succeed.
+/// name we can rewrite in place (a computed name or a raw string binding).
+/// With no binding a rename would produce no edits, so we refuse rather
+/// than silently succeed.
 pub fn rename(
     db: &dyn Db,
     file: File,
@@ -79,7 +80,7 @@ pub fn rename(
         .collect()
 }
 
-/// Preserve quoted sites because removing their quotes changes a binding name
+/// Preserve quoted bindings because removing their quotes changes a binding name
 /// into a variable reference.
 fn render(delimiter: Option<char>, new_name: &RName) -> String {
     match delimiter {
@@ -88,7 +89,7 @@ fn render(delimiter: Option<char>, new_name: &RName) -> String {
     }
 }
 
-/// The opening quote of the name at `range`, or `None` for an identifier.
+/// The quote to keep for a string binding, or `None` for an identifier.
 /// Errors when the site isn't a name that `render()` can rewrite in place.
 fn editable_delimiter(db: &dyn Db, file: File, range: TextRange) -> anyhow::Result<Option<char>> {
     let source = file.source_text(db);
@@ -97,7 +98,7 @@ fn editable_delimiter(db: &dyn Db, file: File, range: TextRange) -> anyhow::Resu
         Some(NameSpelling::Identifier) => Ok(None),
         Some(NameSpelling::Quoted(delimiter)) => Ok(Some(delimiter)),
         // A new name could need different dashes or brackets to delimit it,
-        // so raw strings are not rewritten.
+        // so raw string bindings are not rewritten.
         Some(NameSpelling::RawString) => Err(anyhow!(
             "Can't rename: symbol is bound by a raw string (`{text}`)."
         )),

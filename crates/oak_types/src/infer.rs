@@ -27,6 +27,8 @@ use crate::Type;
 
 mod builder;
 
+#[cfg(test)]
+pub(crate) use builder::use_ids;
 use builder::InferenceBuilder;
 
 /// A binding or place type that still changes at this iteration becomes
@@ -71,7 +73,7 @@ fn definition_cycle_recover<'db>(
 /// The types of every expression of `scope`, except inside nested scopes.
 ///
 /// Inference queries do not call this query, so it is never part of a
-/// cycle. Only definition queries, `end_of_file_place()` and
+/// cycle. Only definition queries, `callee_type()`, `end_of_file_place()` and
 /// `source_call_place()` participate in inference cycles.
 #[salsa::tracked(returns(ref))]
 pub(crate) fn infer_scope_types<'db>(db: &'db dyn Db, scope: Scope<'db>) -> ScopeInference<'db> {

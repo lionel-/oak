@@ -18,6 +18,7 @@ use crate::lookup_walk::LookupWalk;
 use crate::lookup_walk::PackageEvidence;
 use crate::lookup_walk::Segment;
 use crate::lookup_walk::Step;
+use crate::lookup_walk::StepSource;
 use crate::lookup_walk::Visit;
 use crate::package_resolve::Binding;
 use crate::package_resolve::Condition;
@@ -234,9 +235,9 @@ pub struct SupplierPath<'db> {
     /// definitions it reaches, even ones an earlier step already listed.
     /// A path with no evidence has an empty list.
     ///
-    /// A pattern may not bind the name. When no export evidence takes
-    /// precedence, [`File::suppliers_at()`] records a known dataset but
-    /// continues past it, even at a bare value use (see [`UseLookup`]).
+    /// A pattern may not bind the name. An attached dataset binds a value
+    /// use. For a callee it replaces any export in the attached environment
+    /// but does not end the path (see [`UseLookup`]).
     /// Conditional exports and unindexed layers are never definite.
     pub suppliers: Vec<Supplier<'db>>,
 }
@@ -616,11 +617,7 @@ impl Package {
         if resolved.competing_import() {
             return None;
         }
-        Some(defining_route(
-            db,
-            chain,
-            resolved.into_source().definitions(),
-        ))
+        Some(defining_route(db, chain, resolved.source().definitions()))
     }
 }
 
@@ -763,7 +760,7 @@ impl<'db> SupplierProjection<'db> {
     /// supplies or may supply the name.
     fn add_supplier(&mut self, step: Step<'db>) {
         let possible_attach = step.possible_attach;
-        self.uncertain_eager_attach |= possible_attach && step.binds;
+        self.uncertain_eager_attach |= possible_attach && step.coverage.is_some();
         let supplier = step_supplier(self.db, self.name, step, &mut self.consulted);
         let Some(supplier) = supplier else {
             return;
@@ -818,7 +815,7 @@ fn step_supplier<'db>(
     // A pattern or dataset can be certain evidence without binding the
     // name. For binding evidence, pass through the walk's stop unchanged.
     let definite = match &evidence {
-        evidence if evidence.binds_name() => coverage == Coverage::Definite,
+        evidence if evidence.binds_name() => coverage == Some(Coverage::Definite),
         SupplierEvidence::PatternExport { .. } | SupplierEvidence::LazyData { .. } => certain,
         _ => false,
     };
@@ -835,14 +832,13 @@ fn step_evidence<'db>(
     consulted: &mut Vec<Package>,
 ) -> Option<SupplierEvidence<'db>> {
     let coverage = step.coverage;
-    let binds = step.binds;
-    let package = step.package;
-    let candidates = step.into_candidates(db);
-    let Some(package) = package else {
+    let binds = step.coverage.is_some();
+    let StepSource::Package(resolution) = step.source else {
+        let candidates = step.into_candidates(db);
         // Only a scope covers the name without candidates: it binds the name
         // on every path through writes none of which resolves. It ends the
         // path, so it stays as evidence with no definitions.
-        if candidates.is_empty() && coverage != Coverage::Definite {
+        if candidates.is_empty() && coverage != Some(Coverage::Definite) {
             return None;
         }
         return Some(SupplierEvidence::Definitions {
@@ -850,7 +846,7 @@ fn step_evidence<'db>(
             route: Vec::new(),
         });
     };
-    let (package, binding, competing_import) = match package {
+    let package = match step.package? {
         PackageEvidence::NotImported => return None,
         PackageEvidence::UnindexedBase => {
             return Some(SupplierEvidence::Unindexed { package: None })
@@ -860,12 +856,11 @@ fn step_evidence<'db>(
                 name: source.to_string(),
             });
         },
-        PackageEvidence::Present {
-            package,
-            binding,
-            competing_import,
-        } => (package, binding, competing_import),
+        PackageEvidence::Present(package) => package,
     };
+    let binding = resolution.binding();
+    let competing_import = resolution.competing_import();
+    let candidates = resolution.into_source().into_definitions();
     let text = name.text(db).as_str();
     let chain = consult(db, package, text, consulted);
 

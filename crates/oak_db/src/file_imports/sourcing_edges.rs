@@ -93,10 +93,8 @@ impl File {
     /// See [`SourcingEdges`].
     ///
     /// Reads only this file's semantic index and [`File::source_sites()`].
-    /// No cycle handler: its only caller is
-    /// [`build_inherited_layers()`](super::build_inherited_layers), and
-    /// building a semantic index never reads inherited layers, so evaluation
-    /// can't return to this query while it is active.
+    /// No cycle handler: building a semantic index never reads inherited
+    /// layers or runs a finished value lookup, the two routes to this query.
     #[salsa::tracked(returns(ref))]
     pub(crate) fn sourcing_edges(self, db: &dyn Db) -> SourcingEdges {
         let index = self.semantic_index(db);
@@ -337,6 +335,17 @@ impl<'a> Unpinned<'a> {
 }
 
 impl SourcingEdges {
+    /// A dropped eager attach is absent from the end-of-file set. Skip
+    /// the per-name check on callers where all eager attaches are certain.
+    pub(super) fn has_dropped_attaches(&self) -> bool {
+        let eager = self
+            .attaches
+            .iter()
+            .filter(|attach| !attach.in_body)
+            .count();
+        !self.by_target.is_empty() && eager != self.at_end_of_file.0.len()
+    }
+
     fn call(&self, call: CallIndex) -> &SourceCall {
         &self.calls[call.0]
     }

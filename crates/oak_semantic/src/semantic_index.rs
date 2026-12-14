@@ -517,6 +517,13 @@ impl SemanticIndex {
             .flat_map(|sites| sites.iter().map(|site| (site.package.as_str(), site.range)))
     }
 
+    /// Compare the reaching attach sets of two known uses. Looking each
+    /// use up again by offset would scan the scope for every call head.
+    pub fn same_eager_attach_candidates(&self, left: &Use, right: &Use) -> bool {
+        self.attach_candidates.get(&left.range().start()) ==
+            self.attach_candidates.get(&right.range().start())
+    }
+
     /// All use sites for `name`, across every scope in the file. The
     /// many-sites counterpart to [`use_at`](Self::use_at), with the same
     /// `(ScopeId, UseId, &Use)` element.
@@ -642,22 +649,31 @@ impl SemanticIndex {
         scope: ScopeId,
         use_id: UseId,
     ) -> impl Iterator<Item = (ScopeId, &Bindings)> {
-        let local = self.use_def_map(scope).bindings_at_use(use_id);
-        let mut may_fall_through = local.may_be_unbound();
-        let mut chain = self.enclosing_bindings_chain(scope, use_id);
-
-        iter::once((scope, local)).chain(iter::from_fn(move || {
-            if !may_fall_through {
+        let mut snapshots = self.binding_snapshots(scope, use_id);
+        let mut bound = false;
+        iter::from_fn(move || {
+            if bound {
                 return None;
             }
-            let (ancestor_scope, bindings) = chain.next()?;
-            may_fall_through = bindings.may_be_unbound();
-            Some((ancestor_scope, bindings))
-        }))
+            let (scope, bindings) = snapshots.next()?;
+            bound = !bindings.may_be_unbound();
+            Some((scope, bindings))
+        })
     }
 
-    /// Returns the nearest enclosing binding snapshot for a use whose local
-    /// bindings may be unbound.
+    /// Local bindings followed by every recorded enclosing snapshot. A
+    /// callee can skip a definitely bound scope when its value is not a
+    /// function. Readers that stop at any binding use `reaching_bindings()`.
+    pub fn binding_snapshots(
+        &self,
+        scope: ScopeId,
+        use_id: UseId,
+    ) -> impl Iterator<Item = (ScopeId, &Bindings)> {
+        let local = self.use_def_map(scope).bindings_at_use(use_id);
+        iter::once((scope, local)).chain(self.enclosing_bindings_chain(scope, use_id))
+    }
+
+    /// Returns the nearest enclosing snapshot for a free variable or callee.
     ///
     /// [`Self::reaching_definitions`] and [`Self::use_is_bound`] consult all
     /// binding ancestors. Returns `None` when no lexical ancestor binds the
@@ -1178,6 +1194,14 @@ impl Ranged for Definition {
     }
 }
 
+/// How R looks up the name. Only a direct name or string call head skips
+/// non-functions. The name in `(f)()` is a value use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UseKind {
+    Value,
+    Callee,
+}
+
 // A site where a symbol is referenced by name. In ty, use sites are tracked
 // via `ScopedUseId` indices in a per-scope `AstIds` structure (mapping AST
 // node positions to use IDs). Our flat list serves the same purpose: the
@@ -1185,11 +1209,16 @@ impl Ranged for Definition {
 // use to its reaching definitions.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Use {
+    pub(crate) kind: UseKind,
     pub(crate) symbol: SymbolId,
     pub(crate) range: TextRange,
 }
 
 impl Use {
+    pub fn kind(&self) -> UseKind {
+        self.kind
+    }
+
     pub fn symbol(&self) -> SymbolId {
         self.symbol
     }

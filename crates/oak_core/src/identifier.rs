@@ -95,7 +95,7 @@ impl RName {
         let identifier = if is_valid_identifier(name) {
             name.to_string()
         } else {
-            format!("`{name}`")
+            sym_quote(name)
         };
         Self {
             semantic: name.to_string(),
@@ -302,6 +302,7 @@ mod tests {
     fn test_rname_wraps_non_identifier() {
         assert_eq!(identifier_text("foo bar"), "`foo bar`");
         assert_eq!(identifier_text("1foo"), "`1foo`");
+        assert_eq!(identifier_text(r"a\n"), r"`a\\n`");
     }
 
     #[test]

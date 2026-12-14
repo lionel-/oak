@@ -861,8 +861,8 @@ fn test_notebook_read_that_a_later_cell_ends() {
     }
 }
 
-/// A report needs dataset evidence only when no export bound the name.
-/// Repeated reads reuse the whole answer, including dataset membership.
+/// Goto and the report share dataset membership for each name, including
+/// hits. A change to the datasets doesn't invalidate export evidence.
 #[test]
 fn package_evidence_is_read_on_demand() {
     let mut db = TestDb::new();
@@ -880,19 +880,41 @@ fn package_evidence_is_read_on_demand() {
     };
     measure(&db, file, Reader::Goto, hit);
     measure(&db, file, Reader::Report, hit);
-    assert_eq!(counts(&db), (1, 0, 0, 0));
+    assert_eq!(counts(&db), (1, 0, 0, 1));
     measure(&db, file, Reader::Goto, miss);
-    assert_eq!(counts(&db), (1, 1, 0, 0));
-    measure(&db, file, Reader::Report, miss);
-    assert_eq!(counts(&db), (1, 1, 1, 1));
-    measure(&db, file, Reader::Report, miss);
-    assert_eq!(counts(&db), (1, 1, 1, 1));
-    packages[0].set_lazy_data(&mut db, vec![String::from("other")]);
+    assert_eq!(counts(&db), (1, 1, 0, 2));
     measure(&db, file, Reader::Report, miss);
     assert_eq!(counts(&db), (1, 1, 1, 2));
+    measure(&db, file, Reader::Report, miss);
+    assert_eq!(counts(&db), (1, 1, 1, 2));
+    packages[0].set_lazy_data(&mut db, vec![String::from("other")]);
+    measure(&db, file, Reader::Report, miss);
+    assert_eq!(counts(&db), (1, 1, 1, 3));
     packages[0].set_lazy_data(&mut db, vec![String::from("mystery")]);
     measure(&db, file, Reader::Report, miss);
-    assert_eq!(counts(&db), (1, 1, 2, 3));
+    assert_eq!(counts(&db), (1, 1, 1, 4));
+}
+
+/// A diagnostic pass visits each repeated call independently, but the
+/// attach decision depends on the name, not the use kind or call site.
+#[test]
+fn repeated_callees_share_the_attach_decision() {
+    let mut db = TestDb::new();
+    let stats = install_library(&mut db, &[STATS])[0];
+    let file = workspace_scripts(&mut db, &[("main.R", "filter(); filter(); filter")])[0];
+    let reads = offsets(&db, file, "filter");
+    assert_eq!(reads.len(), 3);
+    for &offset in &reads {
+        measure(&db, file, Reader::Report, offset);
+        assert_eq!(db.executions_of("Package::attached_binding"), 1);
+        assert_eq!(db.executions_of("lazy_data_contains"), 1);
+    }
+    stats.set_lazy_data(&mut db, vec![String::from("other")]);
+    measure(&db, file, Reader::Report, reads[0]);
+    assert_eq!(db.executions_of("Package::attached_binding"), 1);
+    stats.set_lazy_data(&mut db, vec![String::from("filter")]);
+    measure(&db, file, Reader::Report, reads[0]);
+    assert_eq!(db.executions_of("Package::attached_binding"), 2);
 }
 
 #[test]
@@ -919,7 +941,7 @@ fn package_text_edits_reuse_export_metadata() {
         assert_eq!(report.supplying_package(&db), Some(expected));
         assert_eq!(db.executions_of("Package::has_conditional_export"), 1);
         assert_eq!(db.executions_of("export_evidence"), 1);
-        assert_eq!(db.executions_of("lazy_data_contains"), 1);
+        assert_eq!(db.executions_of("lazy_data_contains"), 2);
     }
 }
 
@@ -1348,5 +1370,35 @@ fn gate_cost(db: &TestDb, file: File, needle: &str) -> GateCost {
         semantic_index: after.0 - before.0,
         sourcing_files_by_target: after.1 - before.1,
         top_level_sourcing_files_by_target: after.2 - before.2,
+    }
+}
+
+#[test]
+fn navigation_and_reports_skip_unplaced_attaches() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[P]);
+    let file = workspace_scripts(&mut db, &[(
+        "main.R",
+        "if (flag) library(p); function() f()",
+    )])[0];
+    let offset = offsets(&db, file, "f()")[0];
+    for reader in [Reader::Goto, Reader::Report] {
+        assert_eq!(measure(&db, file, reader, offset).work.step_evaluations, 2);
+    }
+}
+
+#[test]
+fn navigation_and_reports_skip_sourcing_attach_gaps() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[P]);
+    let files = workspace_scripts(&mut db, &[
+        ("main.R", "if (flag) library(p); source('h.R')"),
+        ("h.R", "f(); function() f()"),
+    ]);
+    for offset in offsets(&db, files[1], "f()") {
+        for reader in [Reader::Goto, Reader::Report] {
+            measure(&db, files[1], reader, offset);
+            assert_eq!(db.executions_of("File::unplaced_source_attach"), 0);
+        }
     }
 }

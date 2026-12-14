@@ -2,11 +2,13 @@
 //! checkpoint of `oak_db`'s fuzz scenarios: the generated seed corpora, their
 //! mutated descendants and the named corpus cases.
 //!
-//! Compare display strings and identify functions by path and scope ordinal,
-//! since different literals can display the same header. Salsa ids never
-//! enter the comparison. `oak_db::fuzz::probe` skips a checkpoint by the
-//! semantic oracle's rule when an `oak_db` cycle fallback may be read. The
-//! cycles of this crate's fixpoint queries (`infer_definition_types()`,
+//! In each database, also check every grouped callee type against a direct
+//! walk from its own use. Across databases compare display strings and
+//! identify functions by path and scope ordinal, since different literals
+//! can display the same header. Salsa ids never enter that comparison.
+//! `oak_db::fuzz::probe` skips a checkpoint by the semantic oracle's rule
+//! when an `oak_db` cycle fallback may be read. Cycles of this crate's
+//! fixpoint queries (`infer_definition_types()`, `callee_type()`,
 //! `end_of_file_place()` and `source_call_place()`) skip nothing: a converged
 //! fixpoint must depend only on the workspace, not on what the database
 //! memoized before, so checkpoints are compared during those cycles too.
@@ -38,11 +40,15 @@ use oak_db::Db;
 use oak_db::File;
 use oak_db::Name;
 use oak_semantic::semantic_index::SourceRank;
+use oak_semantic::semantic_index::UseKind;
 use salsa::EventKind;
 
+use crate::infer::use_ids;
 use crate::place::Definedness;
 use crate::place::Place;
+use crate::place_load::callee_type;
 use crate::place_load::end_of_file_place;
+use crate::place_load::place_load;
 use crate::place_load::source_call_place;
 use crate::Length;
 use crate::SemanticModel;
@@ -97,6 +103,7 @@ fn test_types_agree_with_a_fresh_database() {
     assert!(descendants.package_values > 0);
     assert!(descendants.with_scalar > 0);
     assert!(descendants.with_function > 0);
+    assert!(descendants.shared_heads > 0);
 
     let summary = probe.summary();
     eprintln!("{}", summary.render());
@@ -537,7 +544,7 @@ impl Probe for TypeProbe {
         for offset in 0..GROUPS {
             let group = (first_group + offset) % GROUPS;
             groups[group] = match group {
-                0 => types(db, &files),
+                0 => types(db, &files, &mut self.checkpoint_functions),
                 1 => end_of_file_places(db, &files, &names, &mut self.checkpoint_functions),
                 _ => source_call_places(db, &files, &names),
             };
@@ -596,7 +603,7 @@ impl Probe for TypeProbe {
 }
 
 /// The type at each query site and lazy use of every file.
-fn types(db: &dyn Db, files: &[FileView<'_>]) -> Vec<String> {
+fn types(db: &dyn Db, files: &[FileView<'_>], functions: &mut FunctionCases) -> Vec<String> {
     let mut answers = Vec::new();
     for file in files {
         let path = file.path();
@@ -608,6 +615,35 @@ fn types(db: &dyn Db, files: &[FileView<'_>]) -> Vec<String> {
         for (name, offset) in file.lazy_uses() {
             let ty = model.type_at(offset).map(|ty| render_type(db, ty));
             answers.push(format!("{path} lazy {name} at {offset:?}: {ty:?}"));
+        }
+        for &scope in file.file().scopes(db) {
+            for (id, site) in scope.use_sites(db).iter() {
+                if site.kind() != UseKind::Callee {
+                    continue;
+                }
+                let at = site.range();
+                let head = use_ids(db, scope)[&at];
+                functions.shared_heads += usize::from(head != id);
+
+                // A new walk input can make a previously safe grouping wrong.
+                // Compare exact members, including function identities. Cycle
+                // recovery may mark only the memoized union as recursive.
+                let grouped = callee_type(db, scope, head);
+                let direct = place_load(db, scope, id);
+                match (grouped, direct) {
+                    (Type::Union(grouped), Type::Union(direct)) => {
+                        assert_eq!(
+                            grouped.elements(db),
+                            direct.elements(db),
+                            "{path} at {at:?}: {id:?} grouped under {head:?}"
+                        );
+                    },
+                    _ => assert_eq!(
+                        grouped, direct,
+                        "{path} at {at:?}: {id:?} grouped under {head:?}"
+                    ),
+                }
+            }
         }
     }
     answers
@@ -640,10 +676,11 @@ fn end_of_file_places(
     answers
 }
 
-/// Package reads, aliases and conditional rebindings of functions. A
-/// literal reaching its own binding doesn't exercise any of these cases.
+/// Grouped heads, package reads, aliases and conditional rebindings of
+/// functions. A literal reaching its own binding exercises none of them.
 #[derive(Debug, Default)]
 struct FunctionCases {
+    shared_heads: usize,
     aliases: usize,
     package_values: usize,
     with_scalar: usize,
@@ -680,6 +717,7 @@ impl FunctionCases {
     }
 
     fn add(&mut self, other: &Self) {
+        self.shared_heads += other.shared_heads;
         self.aliases += other.aliases;
         self.package_values += other.package_values;
         self.with_scalar += other.with_scalar;
@@ -753,6 +791,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn test_fixpoint_queries_are_the_inventory_cycle_recovery_queries() {
     let queries = FixpointQueries::load();
     let expected = [
+        "callee_type",
         "end_of_file_place",
         "infer_definition_types",
         "source_call_place",

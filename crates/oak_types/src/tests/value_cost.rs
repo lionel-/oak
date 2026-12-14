@@ -2,13 +2,12 @@
 //! database and warm on repeated reads, and what an input change that keeps
 //! the read's type re-executes.
 //!
-//! These read `place_load()` directly rather than through `SemanticModel`,
+//! Most read `place_load()` directly rather than through `SemanticModel`,
 //! which infers every expression of the read's scope and memoizes the result,
 //! so a warm read there would not run lookup at all.
 //!
-//! The fixtures follow `oak_db`'s `tests/lookup_cost.rs`, except that names
-//! read as callees there, as in `f()`, are plain reads here. Inference records
-//! a bare callee as `Unknown` without calling `place_load()`.
+//! The fixtures follow `oak_db`'s `tests/lookup_cost.rs`. Plain reads and
+//! call heads share the walk, but only call heads classify the members.
 
 use std::fs;
 use std::path::Path;
@@ -43,6 +42,7 @@ use tempfile::TempDir;
 use crate::place_load::place_load;
 use crate::value_trace::value_steps;
 use crate::SemanticModel;
+use crate::Type;
 
 type Events = Arc<Mutex<Vec<salsa::Event>>>;
 
@@ -1810,4 +1810,192 @@ fn scaling_read(
     let (warm, warm_ty) = cost.measured_read(file, offset);
     assert_eq!(cold_ty, warm_ty);
     ([cold, warm], cold_ty)
+}
+
+#[test]
+fn a_local_callee_reads_only_the_snapshots_it_needs() {
+    let mut cost = CostDb::new();
+    let helper = "
+        function() {
+            f <- function(outer) 1
+            g <- function(outer) 2
+            function() {
+                f <- 1
+                g <- function(inner) 3
+                f(); f(); g(); g()
+            }
+        }
+    ";
+    let file = workspace_scripts(&mut cost, &[
+        ("caller.R", "source('helper.R')"),
+        ("helper.R", helper),
+    ])[1];
+    for (name, steps, inferences) in [("g()", 1, 1), ("f()", 2, 2)] {
+        let warm = Cost {
+            work: LookupCounts {
+                step_evaluations: steps,
+                ..LookupCounts::default()
+            },
+            ..Cost::default()
+        };
+        assert_eq!(cost.costs(file, &offsets(&cost.db, file, name)), [
+            Cost {
+                infer_definition_types: inferences,
+                ..warm
+            },
+            warm
+        ]);
+    }
+}
+
+/// A lazy read in a sourced file can see a later overwrite by its caller.
+/// Only a non-function there needs the caller's search path, and neither
+/// case needs to resolve the bindings at the call itself.
+#[test]
+fn a_covered_callee_builds_caller_tails_only_for_non_functions() {
+    for (write, expected, tails) in [
+        ("function(later) 1", "function(own) | function(later)", 0),
+        ("1", "function(own)", 1),
+    ] {
+        let mut cost = CostDb::new();
+        let helper = workspace_scripts(&mut cost, &[
+            ("main.R", &format!("source('helper.R'); f <- {write}")),
+            ("helper.R", "f <- function(own) 0; h <- function() f()"),
+        ])[1];
+        let read = offsets(&cost.db, helper, "f()")[0];
+        for _ in 0..2 {
+            let (counts, ty) = cost.measured_read(helper, read);
+            assert_eq!(ty, expected);
+            assert_eq!(counts.work.alternative_builds, tails);
+            assert_eq!(counts.work.alternative_chains, tails);
+            assert_eq!(counts.work.end_of_file_reads, 1);
+            assert_eq!(counts.work.file_layer_bindings, 1);
+            assert_eq!(counts.source_call_place, 0);
+        }
+        assert_eq!(cost.executions("end_of_file_place"), 1);
+    }
+}
+
+#[test]
+fn a_callee_depends_on_the_sibling_place_not_its_definition() {
+    let mut cost = CostDb::new();
+    let files = workspace_package(&mut cost, &[
+        ("a.R", "f <- function(old) NULL"),
+        ("b.R", "f <- 1"),
+        ("c.R", "y <- f()\ny\n"),
+    ]);
+    let y = definition_of_y(&cost.db, files[2]);
+    for (text, expected) in [
+        ("f <- 1", 1),
+        ("if (flag) f <- 1 else f <- 1", 1),
+        ("f <- function() 1", 2),
+        ("f <- function() 2", 2),
+    ] {
+        files[1]
+            .set_source_text_override(&mut cost.db)
+            .to(Some(text.to_string()));
+        let ty = place_load_at(&cost.db, files[2], "y\n", place_load);
+        assert_eq!(ty.display(&cost.db).to_string(), "Unknown");
+        assert_eq!(cost.inferences_of(y), expected);
+        assert_eq!(cost.executions("infer_scope_types"), 0);
+    }
+}
+
+/// Unlike the direct reads above, measure a whole scope as hover infers it,
+/// including calls that belong to separate definition queries.
+#[test]
+fn repeated_heads_share_a_walk_per_snapshot() {
+    for prefix in ["", "function() {\n"] {
+        let mut cost = CostDb::new();
+        let calls: String = (0..100)
+            .map(|i| format!("x{i} <- missing_head(1)\n"))
+            .collect();
+        let suffix = if prefix.is_empty() { "" } else { "}" };
+        let source = format!("{prefix}{calls}{suffix}");
+        let file = workspace_scripts(&mut cost, &[("main.R", &source)])[0];
+        let offset = offsets(&cost.db, file, "missing_head")[99];
+        for (text, walks) in [
+            (&source, 1),
+            (&source, 0),
+            (&source.replace("x0 ", "z0 "), 1),
+        ] {
+            file.set_source_text_override(&mut cost.db)
+                .to(Some(text.clone()));
+            reset_lookup_counts();
+            let ty = SemanticModel::new(&cost.db, file).type_at(offset);
+            assert_eq!(ty, Some(Type::Unknown));
+            assert_eq!(lookup_counts().alternative_builds, walks);
+        }
+    }
+}
+
+#[test]
+fn repeated_heads_share_a_lazy_enclosing_snapshot() {
+    let mut cost = CostDb::new();
+    let file = workspace_scripts(&mut cost, &[(
+        "main.R",
+        r#"f <- function(x) x; function() { f <- 1; f(1); "f"(2) }"#,
+    )])[0];
+    let offset = offsets(&cost.db, file, "\"f\"")[0];
+    reset_lookup_counts();
+    let ty = SemanticModel::new(&cost.db, file).type_at(offset);
+    assert_eq!(
+        ty.map(|ty| ty.display(&cost.db).to_string()).as_deref(),
+        Some("function(x)")
+    );
+    assert_eq!(lookup_counts().step_evaluations, 2);
+}
+
+#[test]
+fn repeated_sourcing_paths_share_the_attach_gap() {
+    let mut cost = CostDb::new();
+    install_packages(&mut cost, &[(
+        "mask",
+        "export(stop)",
+        Some("stop <- function(...) 'safe'"),
+    )]);
+    let files = workspace_scripts(&mut cost, &[
+        ("main.R", "if (flag) library(mask); source('mid.R')"),
+        ("mid.R", "source('h.R'); source('h.R')"),
+        ("h.R", "stop(1); stop(2)"),
+    ]);
+    let helper = files[2];
+    let offsets = offsets(&cost.db, helper, "stop(");
+    let uncertain = "(function(..., call. = TRUE, domain = NULL) -> Never) | Unknown";
+    for &offset in &offsets {
+        let (_, ty) = cost.measured_read(helper, offset);
+        assert_eq!(ty, uncertain);
+        assert_eq!(cost.executions("File::unplaced_source_attach"), 1);
+    }
+
+    // Moving the call rechecks the gap, but only changing the answer
+    // should re-run the head's inference.
+    for (text, expected, checks, heads) in [
+        (None, uncertain, 1, 1),
+        (
+            Some("# shift\nif (flag) library(mask); source('mid.R')"),
+            uncertain,
+            2,
+            1,
+        ),
+        (
+            Some("source('mid.R'); if (flag) library(mask)"),
+            "function(..., call. = TRUE, domain = NULL) -> Never",
+            3,
+            2,
+        ),
+    ] {
+        if let Some(text) = text {
+            files[0]
+                .set_source_text_override(&mut cost.db)
+                .to(Some(text.to_string()));
+        }
+        let ty = SemanticModel::new(&cost.db, helper).type_at(offsets[0]);
+        assert_eq!(
+            ty.map(|ty| ty.display(&cost.db).to_string()).as_deref(),
+            Some(expected)
+        );
+        assert_eq!(cost.executions("File::unplaced_source_attach"), checks);
+        assert_eq!(cost.executions("callee_type("), heads);
+    }
 }

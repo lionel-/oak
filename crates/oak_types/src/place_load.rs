@@ -1,5 +1,6 @@
 #[cfg(feature = "testing")]
 use oak_db::count_lookup_work;
+use oak_db::Coverage;
 use oak_db::Db;
 use oak_db::Definition;
 use oak_db::File;
@@ -18,6 +19,7 @@ use oak_semantic::semantic_index::SourceRank;
 use oak_semantic::semantic_index::UseId;
 use oak_semantic::use_def_map::Bindings;
 
+use crate::infer::cycle_normalized_type;
 use crate::infer::infer_definition_types;
 use crate::place::Definedness;
 use crate::place::Place;
@@ -26,16 +28,41 @@ use crate::union::UnionBuilder;
 use crate::value_trace;
 use crate::Type;
 
-/// The type at a use, folded from the paths of its lookup walk
-/// ([`oak_db::UseLookup::walk_values()`]).
-///
-/// Each path is folded with [`Place::or_fall_back_to()`], from the use's
-/// non-file scopes, which every path shares, to the step that ends it. The
-/// use's type is the union of the paths' types ([`Place::chain_type()`]). A
-/// path that ends undefined contributes nothing, because lookup errors on
-/// that path. A path that ends possibly undefined contributes the type of its
-/// known bindings. When every path ends undefined, the use is `Unknown`,
-/// since unbound names are diagnosed elsewhere.
+/// Share one walk across assignments whose heads read the same snapshot.
+/// A loop-carried binding can lead from this head through a definition
+/// back to the same head, just as for a file or sourcing-call place.
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = callee_cycle_initial,
+    cycle_fn = callee_cycle_recover
+)]
+pub(crate) fn callee_type<'db>(db: &'db dyn Db, scope: Scope<'db>, head: UseId) -> Type<'db> {
+    place_load(db, scope, head)
+}
+
+fn callee_cycle_initial<'db>(
+    _db: &'db dyn Db,
+    id: salsa::Id,
+    _scope: Scope<'db>,
+    _head: UseId,
+) -> Type<'db> {
+    Type::divergent(id)
+}
+
+fn callee_cycle_recover<'db>(
+    db: &'db dyn Db,
+    cycle: &salsa::Cycle,
+    previous: &Type<'db>,
+    ty: Type<'db>,
+    _scope: Scope<'db>,
+    _head: UseId,
+) -> Type<'db> {
+    cycle_normalized_type(db, *previous, ty, cycle)
+}
+
+/// The walk visits only reaching writes. Join their types across all
+/// paths. Unbound paths contribute nothing; if no path supplies a value,
+/// the name is unresolved, not an expression that never returns.
 pub(crate) fn place_load<'db>(db: &'db dyn Db, scope: Scope<'db>, use_id: UseId) -> Type<'db> {
     #[cfg(feature = "testing")]
     let _lookup = value_trace::Lookup::enter();
@@ -45,121 +72,104 @@ pub(crate) fn place_load<'db>(db: &'db dyn Db, scope: Scope<'db>, use_id: UseId)
     let mut fold = PathFold {
         db,
         name: lookup.name(),
-        lexical: Place::Undefined,
         top_level: None,
-        path: None,
-        paths: Vec::new(),
+        types: UnionBuilder::new(db),
     };
     lookup.walk_values(&mut fold);
-    fold.into_type()
+    match fold.types.build() {
+        Type::Never => Type::Unknown,
+        ty => ty,
+    }
 }
 
-/// Folds the paths of a value walk into the use's type.
+/// The flat union relies on `ValueStep::coverage` matching the walk's
+/// stopping rule. After a definite write the walk sends no earlier write
+/// in that frame. Only a callee with a non-function member can continue
+/// to the next frame. An undefined path adds no type to the union.
 struct PathFold<'db> {
     db: &'db dyn Db,
     name: Name<'db>,
-    /// The use's non-file scopes, folded. They start every path.
-    lexical: Place<'db>,
-    /// What this file's own top level contributes, once a path has read it.
-    /// The walk hands the same step to each path that holds it, wherever on
-    /// the path it comes.
+    /// Every sourcing path that reaches this file's top level reads the
+    /// same bindings. Infer them once, even on a caller-first path.
     top_level: Option<Place<'db>>,
-    /// The path being folded, once one has begun.
-    path: Option<Place<'db>>,
-    /// The paths folded before it.
-    paths: Vec<Place<'db>>,
+    types: UnionBuilder<'db>,
 }
 
 impl<'db> ValueVisit<'db> for PathFold<'db> {
     fn step(&mut self, step: ValueStep<'db>) {
-        let Some(path) = self.path else {
-            self.lexical = self.lexical.or_fall_back_to(self.db, || {
-                let place = step_place(self.db, self.name, &step);
-                #[cfg(feature = "testing")]
-                value_trace::record_step(|| step.label(self.db), &place);
-                place
-            });
-            return;
+        if let Some(ty) = self.read(step) {
+            self.types.add_in_place(ty);
+        }
+    }
+
+    fn callee_step(&mut self, step: ValueStep<'db>) -> bool {
+        let Some(ty) = self.read(step) else {
+            return false;
         };
-        // On a path, only this file's own top level is read from bindings.
-        let top_level = matches!(step.source, StepSource::Bindings { .. });
-        let path = path.or_fall_back_to(self.db, || {
-            let place = match self.top_level {
-                Some(place) if top_level => place,
-                _ => step_place(self.db, self.name, &step),
-            };
-            if top_level {
-                self.top_level = Some(place);
-            }
-            #[cfg(feature = "testing")]
-            value_trace::record_step(|| step.label(self.db), &place);
-            place
-        });
-        self.path = Some(path);
+        self.add_callee(ty)
     }
 
     #[cfg_attr(not(feature = "testing"), allow(unused_variables))]
     fn path(&mut self, sourcing_file: Option<File>) {
         #[cfg(feature = "testing")]
         value_trace::record_path(self.db, sourcing_file);
-        if let Some(path) = self.path.replace(self.lexical) {
-            self.paths.push(path);
-        }
     }
 
-    /// An unidentified environment or an unread attach can supply the name
-    /// before lookup reaches the next known binding.
+    #[cfg_attr(not(feature = "testing"), allow(unused_variables))]
     fn gap(&mut self, segment: Segment) {
-        let place = match segment {
-            Segment::Lexical => &mut self.lexical,
-            Segment::Alternative => match &mut self.path {
-                Some(path) => path,
-                None => {
-                    stdext::debug_panic!("attach gap outside a lookup path");
-                    return;
-                },
-            },
-        };
-        *place = place.or_fall_back_to(self.db, || {
-            let gap = Place::defined(Type::Unknown, Definedness::PossiblyUndefined);
-            #[cfg(feature = "testing")]
-            value_trace::record_step(|| String::from(segment.gap_label()), &gap);
-            gap
-        });
+        self.types.add_in_place(Type::Unknown);
+        #[cfg(feature = "testing")]
+        value_trace::record_step(
+            || String::from(segment.gap_label()),
+            &Place::defined(Type::Unknown, Definedness::PossiblyUndefined),
+        );
     }
 }
 
 impl<'db> PathFold<'db> {
-    /// The union of the paths' types. A walk that ends in the use's non-file
-    /// scopes begins no path, and the folded scopes are its only one.
-    fn into_type(mut self) -> Type<'db> {
-        self.paths.extend(self.path);
-        if self.paths.is_empty() {
-            self.paths.push(self.lexical);
-        }
+    fn read(&mut self, step: ValueStep<'db>) -> Option<Type<'db>> {
+        let place = match step.source {
+            StepSource::Bindings { scope, .. } if scope == ScopeId::from(0) => *self
+                .top_level
+                .get_or_insert_with(|| step_place(self.db, self.name, &step)),
+            _ => step_place(self.db, self.name, &step),
+        };
+        #[cfg(feature = "testing")]
+        value_trace::record_step(|| step.label(self.db), &place);
+        place.chain_type()
+    }
 
-        let mut builder = UnionBuilder::new(self.db);
-        let mut defined = false;
-        for ty in self.paths.into_iter().filter_map(Place::chain_type) {
-            defined = true;
-            builder.add_in_place(ty);
+    /// Keep candidates and return whether any member skips the frame.
+    /// A cycle placeholder is not evidence of a non-function. Keep it even
+    /// when it is the only member, so cycle recovery can remove it.
+    fn add_callee(&mut self, ty: Type<'db>) -> bool {
+        match ty {
+            Type::Function(_) | Type::Unknown | Type::Divergent(_) => {
+                self.types.add_in_place(ty);
+                false
+            },
+            Type::Union(union) => {
+                let mut falls_through = false;
+                for &member in union.elements(self.db) {
+                    falls_through |= self.add_callee(member);
+                }
+                falls_through
+            },
+            Type::Literal(_) | Type::Atomic(_) | Type::Null | Type::Environment => true,
+            Type::Never => false,
         }
-        if !defined {
-            return Type::Unknown;
-        }
-        builder.build()
     }
 }
 
 /// What `step` contributes to its path. Its definedness is the step's
-/// ([`ValueStep::definite`]), and its source says how its writes are typed. A
+/// ([`ValueStep::coverage`]), and its source says how its writes are typed. A
 /// sourcing file is typed from its writes at its `source()` calls
 /// ([`source_call_place()`]). An eager file read's end-of-file writes can
 /// postdate the use, so it contributes `Unknown` when it binds the name.
 fn step_place<'db>(db: &'db dyn Db, name: Name<'db>, step: &ValueStep<'db>) -> Place<'db> {
-    if !step.binds {
+    let Some(coverage) = step.coverage else {
         return Place::Undefined;
-    }
+    };
     let ty = match &step.source {
         StepSource::Bindings {
             file,
@@ -177,7 +187,10 @@ fn step_place<'db>(db: &'db dyn Db, name: Name<'db>, step: &ValueStep<'db>) -> P
         StepSource::EagerFile(_) => Type::Unknown,
         StepSource::Package(package) => package_value_type(db, package),
     };
-    Place::defined(ty, Definedness::from_definite(step.definite))
+    Place::defined(
+        ty,
+        Definedness::from_definite(coverage == Coverage::Definite),
+    )
 }
 
 /// Only a literal identifies a package function. Do not infer the package's
@@ -375,5 +388,33 @@ fn binding_type<'db>(db: &'db dyn Db, definition: Definition<'db>) -> Type<'db> 
     match infer_definition_types(db, definition).binding() {
         Type::Never => Type::Unknown,
         binding => binding,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oak_db::Name;
+    use oak_db::OakDatabase;
+
+    use super::PathFold;
+    use crate::union::UnionBuilder;
+    use crate::Type;
+
+    #[test]
+    fn cycle_placeholders_are_kept_without_skipping_the_frame() {
+        let db = OakDatabase::new();
+        let first = Type::divergent(salsa::Id::from_bits(1));
+        let second = Type::divergent(salsa::Id::from_bits(2));
+        let both = UnionBuilder::new(&db).add(first).add(second).build();
+        for ty in [first, both] {
+            let mut fold = PathFold {
+                db: &db,
+                name: Name::new(&db, "f"),
+                top_level: None,
+                types: UnionBuilder::new(&db),
+            };
+            assert!(!fold.add_callee(ty));
+            assert_eq!(fold.types.build(), ty);
+        }
     }
 }

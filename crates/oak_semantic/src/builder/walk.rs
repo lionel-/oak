@@ -6,6 +6,7 @@ use std::mem;
 
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRParameterName;
+use aether_syntax::AnyRValue;
 use aether_syntax::RArgumentList;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
@@ -47,8 +48,10 @@ use super::scan::ArgumentEffects;
 use super::scan::BodyScan;
 use super::scan::EffectSite;
 use super::scan::SourcedFile;
+use super::string_spelling;
 use super::CallHead;
 use super::SemanticIndexBuilder;
+use super::Spelling;
 use crate::effects::AssignBinding;
 use crate::effects::QuoteHole;
 use crate::effects::ResolvedArgumentEffect;
@@ -78,6 +81,7 @@ use crate::semantic_index::SymbolFlags;
 use crate::semantic_index::SymbolId;
 use crate::semantic_index::Use;
 use crate::semantic_index::UseId;
+use crate::semantic_index::UseKind;
 use crate::use_def_map::FlowSnapshot;
 
 // Traversal
@@ -100,16 +104,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             AnyRExpression::RIdentifier(ident) => {
                 let name = ident.name_text();
                 let range = ident.syntax().text_trimmed_range();
-                self.add_use(&name, range);
+                self.add_use(&name, range, UseKind::Value);
             },
 
             AnyRExpression::RDots(dots) => {
-                self.add_use("...", dots.syntax().text_trimmed_range());
+                self.add_use("...", dots.syntax().text_trimmed_range(), UseKind::Value);
             },
 
             AnyRExpression::RDotDotI(ddi) => {
                 let name = ddi.syntax().text_trimmed().to_string();
-                self.add_use(&name, ddi.syntax().text_trimmed_range());
+                self.add_use(&name, ddi.syntax().text_trimmed_range(), UseKind::Value);
             },
 
             AnyRExpression::RFunctionDefinition(func) => {
@@ -163,7 +167,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // Record the callee as a use (a no-op for `pkg::fn`) before
                 // handling NSE.
                 if let Ok(func) = call.function() {
-                    self.walk_expression(&func);
+                    self.walk_call_head(&func);
                 }
 
                 match self.take_argument_effects(call) {
@@ -246,6 +250,24 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             _ => {
                 self.walk_descendants(expr.syntax());
             },
+        }
+    }
+
+    fn walk_call_head(&mut self, head: &AnyRExpression) {
+        match head {
+            AnyRExpression::RIdentifier(ident) => {
+                self.add_use(
+                    &ident.name_text(),
+                    ident.syntax().text_trimmed_range(),
+                    UseKind::Callee,
+                );
+            },
+            AnyRExpression::AnyRValue(AnyRValue::RStringValue(string)) => {
+                if let Some(Spelling::Name(name)) = string_spelling(string) {
+                    self.add_use(&name, string.syntax().text_trimmed_range(), UseKind::Callee);
+                }
+            },
+            _ => self.walk_expression(head),
         }
     }
 
@@ -1231,19 +1253,21 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         true
     }
 
-    fn add_use(&mut self, name: &str, range: TextRange) {
+    fn add_use(&mut self, name: &str, range: TextRange, kind: UseKind) {
         let symbol_id =
             self.walk.symbol_tables[self.current_scope].intern(name, SymbolFlags::IS_USED);
         let use_id = self.walk.uses[self.current_scope].push(Use {
+            kind,
             symbol: symbol_id,
             range,
         });
         self.walk.use_def_maps[self.current_scope].ensure_symbol(symbol_id);
         self.walk.use_def_maps[self.current_scope].record_use(symbol_id, use_id);
 
-        // Associate free variables with the enclosing snapshot where the
-        // variable is defined
-        if self.walk.use_def_maps[self.current_scope].is_may_be_unbound(symbol_id) {
+        // A definitely bound local can still be skipped in callee position.
+        if kind == UseKind::Callee ||
+            self.walk.use_def_maps[self.current_scope].is_may_be_unbound(symbol_id)
+        {
             self.register_enclosing_snapshot(name, symbol_id, use_id);
         }
     }

@@ -139,16 +139,17 @@ impl<'db> Visit<'db> for Paths<'db> {
             .map(|definition| location(self.db, definition))
             .collect();
         if segment == Segment::Lexical {
-            assert_eq!(coverage, Coverage::Possible);
             if candidates.is_empty() {
+                assert_eq!(coverage, None);
                 return;
             }
+            assert_eq!(coverage, Some(Coverage::Possible));
             self.lexical().push(format!("{}?", candidates.join(" ")));
             return;
         }
         let suffix = match coverage {
-            Coverage::Definite => "",
-            Coverage::Possible => "?",
+            Some(Coverage::Definite) => "",
+            None | Some(Coverage::Possible) => "?",
         };
         let Some((_, steps)) = self.paths.last_mut() else {
             panic!("A step outside the lexical scopes before any path");

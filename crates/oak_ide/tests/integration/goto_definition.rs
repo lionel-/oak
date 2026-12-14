@@ -455,3 +455,17 @@ fn target(file: File, name: &str, range: TextRange) -> NavigationTarget {
         focus_range: range,
     }
 }
+
+#[test]
+fn goto_from_a_string_head() {
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "a.R", r#"foo <- function(x) x; "foo"(1)"#);
+    let targets = goto_definition(&db, file, TextSize::from(24));
+    assert_eq!(
+        targets
+            .iter()
+            .map(|target| (target.file, target.focus_range))
+            .collect::<Vec<_>>(),
+        [(file, range(0, 3))]
+    );
+}

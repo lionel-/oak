@@ -765,3 +765,20 @@ fn test_repeated_source_calls_reference_both_packages() {
         ]);
     }
 }
+
+#[test]
+fn references_include_string_heads_but_not_ordinary_strings() {
+    let mut db = OakDatabase::new();
+    let file = upsert(
+        &mut db,
+        "test.R",
+        r#"foo <- function(x) x; "foo"(1); foo("foo")"#,
+    );
+    for cursor in [0, 24] {
+        assert_eq!(ranges(&find_references(&db, file, offset(cursor), true)), [
+            range(0, 3),
+            range(22, 27),
+            range(32, 35)
+        ]);
+    }
+}

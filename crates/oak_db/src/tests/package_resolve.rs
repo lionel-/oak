@@ -273,7 +273,7 @@ fn imported_count(db: &dyn Db, relay: Package) -> usize {
     let Some((_, resolution)) = relay.named_import(db, Name::new(db, "f"), Analysis) else {
         panic!("Missing import")
     };
-    resolution.into_source().definitions().len()
+    resolution.source().definitions().len()
 }
 
 #[test]

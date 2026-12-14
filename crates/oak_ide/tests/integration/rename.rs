@@ -188,7 +188,7 @@ fn test_rename_unbound_use_errors() {
     assert!(err.to_string().contains("no binding"));
 }
 
-// --- rename: string definitions ---
+// --- rename: string heads and definitions ---
 
 /// Project edits to `(range, new_text)`, for asserting how each site renders.
 fn rendered(edits: &[oak_ide::RenameEdit]) -> Vec<(biome_rowan::TextRange, &str)> {
@@ -196,6 +196,72 @@ fn rendered(edits: &[oak_ide::RenameEdit]) -> Vec<(biome_rowan::TextRange, &str)
         .iter()
         .map(|e| (e.range, e.new_text.as_str()))
         .collect()
+}
+
+#[test]
+fn rename_string_heads_like_identifier_uses() -> anyhow::Result<()> {
+    let mut db = OakDatabase::new();
+    let file = upsert(
+        &mut db,
+        "test.R",
+        r#"foo <- function(x) x; "foo"(1); 'foo'(2); foo(3)"#,
+    );
+    for cursor in [0, 24, 34, 42] {
+        for (name, spelling) in [("bar", "bar"), ("a b", "`a b`"), (r"a\n", r"`a\\n`")] {
+            let edits = rename(&db, file, offset(cursor), name)?;
+            assert_eq!(rendered(&edits), [
+                (range(0, 3), spelling),
+                (range(22, 27), spelling),
+                (range(32, 37), spelling),
+                (range(42, 45), spelling),
+            ]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rename_raw_string_head_like_an_identifier_use() -> anyhow::Result<()> {
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", r#"foo <- function(x) x; r"(foo)"(1)"#);
+    let edits = rename(&db, file, offset(25), "bar")?;
+    assert_eq!(rendered(&edits), [
+        (range(0, 3), "bar"),
+        (range(22, 30), "bar")
+    ]);
+    Ok(())
+}
+
+#[test]
+fn rename_string_head_round_trip() -> anyhow::Result<()> {
+    let mut db = OakDatabase::new();
+    let mut source = String::from(r#"foo <- function(x) x; "foo"(1)"#);
+    for (name, expected) in [
+        ("a b", "`a b` <- function(x) x; `a b`(1)"),
+        ("foo", "foo <- function(x) x; foo(1)"),
+    ] {
+        let file = upsert(&mut db, "test.R", &source);
+        let edits = rename(&db, file, offset(0), name)?;
+        for edit in edits.into_iter().rev() {
+            source.replace_range(
+                usize::from(edit.range.start())..usize::from(edit.range.end()),
+                &edit.new_text,
+            );
+        }
+        assert_eq!(source, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn prepare_rename_string_head_selects_the_whole_token() -> anyhow::Result<()> {
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", r#"foo <- function(x) x; "\x66oo"(1)"#);
+    assert_eq!(
+        prepare_rename(&db, file, offset(24))?,
+        Some((range(22, 30), String::from("foo")))
+    );
+    Ok(())
 }
 
 #[test]

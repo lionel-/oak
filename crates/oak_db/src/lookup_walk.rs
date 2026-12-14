@@ -5,18 +5,25 @@
 //! what it visits ([`Visit`]) and never decide to stop.
 
 use std::cell::OnceCell;
+use std::iter;
 use std::rc::Rc;
 
 use biome_rowan::TextSize;
+use oak_semantic::semantic_index::UseKind;
 use oak_semantic::use_def_map::Bindings;
 use oak_semantic::ScopeId;
+use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
 
+use crate::file_imports::LookupFrame;
 use crate::file_imports::LookupLayer;
 use crate::lookup_counts::count_work;
 use crate::package_resolve::Binding;
 use crate::package_resolve::Condition;
 use crate::package_resolve::Donor;
+use crate::package_resolve::Missing;
 use crate::package_resolve::PackageLookup;
+use crate::package_resolve::PackageResolution;
 use crate::stub_declaration_table;
 use crate::use_lookup::EnvironmentSource;
 use crate::use_lookup::UseLookup;
@@ -35,22 +42,26 @@ use crate::SourceCallView;
 /// How a [`Step`] covers the name at the use, with the step's certainty of
 /// being in front of the use already applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Coverage {
+pub enum Coverage {
     /// The step may bind the name, or may not be in front of the use. Later
     /// steps on the path stay reachable.
     Possible,
     /// The step binds the name on every path and is certainly in front of the
-    /// use. Nothing later on the path is queried.
+    /// use. Nothing earlier in the same frame can reach the use.
     Definite,
 }
 
 impl Coverage {
     /// `None` means the step does not bind this use. A dataset can appear
     /// in a callee's supplier report without hiding a later function.
-    fn of(certain: bool, binding: Binding, value_position: bool) -> Option<Self> {
+    pub(crate) fn of(certain: bool, binding: Binding, kind: UseKind) -> Option<Self> {
         match binding {
             Binding::Unresolved => None,
-            Binding::LazyData if !value_position => None,
+            Binding::LazyData | Binding::Incomplete(Missing::LazyDataIndex)
+                if kind == UseKind::Callee =>
+            {
+                None
+            },
             Binding::Conditional(_) | Binding::Incomplete(_) => Some(Self::Possible),
             Binding::Definite | Binding::LazyData if certain => Some(Self::Definite),
             Binding::Definite | Binding::LazyData => Some(Self::Possible),
@@ -80,10 +91,8 @@ pub(crate) struct Step<'db> {
     pub(crate) segment: Segment,
     /// The walk's name, which [`Self::into_candidates()`] resolves.
     name: Name<'db>,
-    pub(crate) coverage: Coverage,
-    /// Whether the evidence requested by this reader gives a possible or
-    /// definite binding for this kind of use.
-    pub(crate) binds: bool,
+    /// `None` when the step doesn't bind this use.
+    pub(crate) coverage: Option<Coverage>,
     /// Whether the step is certainly in front of the use. [`Self::coverage`]
     /// already applies it. The supplier report also reads it for evidence
     /// that doesn't cover the name.
@@ -96,7 +105,7 @@ pub(crate) struct Step<'db> {
     /// Where the step's writes come from and as of when they describe the
     /// value at the use. A reader of values matches on it, and
     /// [`Self::into_candidates()`] projects it to definitions.
-    pub(crate) source: StepSource<'db>,
+    pub(crate) source: StepSource<'db, PackageResolution<'db>>,
     /// Candidates that the clones of one step resolve at most once between
     /// them ([`Self::shared()`]). Request-local: the walk's steps never
     /// outlive the walk.
@@ -137,9 +146,10 @@ impl<'db> Step<'db> {
 /// Where a step's writes come from, and as of when they describe the value
 /// at the use. The walk assigns it from the step's role on its path, so a
 /// reader of values never infers it from a layer's kind, its certainty or a
-/// definition's file.
+/// definition's file. The walk keeps the whole package resolution until
+/// it projects a value step, where only the package source is public.
 #[derive(Clone)]
-pub enum StepSource<'db> {
+pub enum StepSource<'db, P = PackageSource<'db>> {
     /// The bindings of `scope` of `file` that reach the use, read at the use:
     /// a lexical scope or this file's own top level. A write that resolves to
     /// no definition still binds the name, to an unknown value.
@@ -161,10 +171,10 @@ pub enum StepSource<'db> {
     /// A sourcing file seen at its `source()` calls.
     SourceCall(SourceCallView),
     /// A package layer, with the definitions for this reader.
-    Package(PackageSource<'db>),
+    Package(P),
 }
 
-impl<'db> StepSource<'db> {
+impl<'db> StepSource<'db, PackageResolution<'db>> {
     /// The definitions of `name` that the step gives, for
     /// [`Step::into_candidates()`].
     fn candidates(self, db: &'db dyn Db, name: Name<'db>) -> Vec<Definition<'db>> {
@@ -178,7 +188,7 @@ impl<'db> StepSource<'db> {
                 file.resolve_export(db, name)
             },
             StepSource::SourceCall(view) => view.definitions(db, name),
-            StepSource::Package(package) => package.into_definitions(),
+            StepSource::Package(package) => package.into_source().into_definitions(),
         }
     }
 }
@@ -192,11 +202,7 @@ pub(crate) enum PackageEvidence<'db> {
     /// base, but there is no binding to contribute to the value.
     UnindexedBase,
     NamedOnly(&'db str),
-    Present {
-        package: Package,
-        binding: Binding,
-        competing_import: bool,
-    },
+    Present(Package),
 }
 
 /// What a reader projects from a [`LookupWalk`], in lookup order. Readers
@@ -207,13 +213,23 @@ pub(crate) trait Visit<'db> {
 
     /// When no binding was established, check for unknown export names
     /// under a pattern or unrestricted base exports before a conditional
-    /// directive, then incomplete export metadata on a possible attach,
-    /// then a known dataset on an attach in callee position. Without this
-    /// flag only the directive is checked: it can supply definitions.
-    /// Value lookups always check attached datasets first.
+    /// directive, then incomplete export metadata on a possible attach.
+    /// Without this flag only the directive is checked: it can supply
+    /// definitions. Attach lookup checks datasets independently.
     const DECLARED_EXPORTS: bool = false;
 
+    /// Check for unplaced attaches at deferred uses and in sourcing files.
+    const UNPLACED_ATTACHES: bool = false;
+
     fn step(&mut self, step: Step<'db>);
+
+    /// Project a callee binding and report whether it has a non-function
+    /// member. Readers without type evidence treat every binding as a
+    /// candidate and skip none.
+    fn callee_step(&mut self, step: Step<'db>) -> bool {
+        self.step(step);
+        false
+    }
 
     /// A path after the lexical scopes begins: the file's own context, with
     /// `sourcing_file` `None`, or the context of a file that sources this
@@ -224,6 +240,10 @@ pub(crate) trait Visit<'db> {
     /// lexical environment or an attach gap ([`LookupLayer::UnknownAttaches`]).
     /// A definite binding stops lookup before any gap behind it.
     fn gap(&mut self, _segment: Segment) {}
+
+    /// Unplaced attaches have no route to report. Only types need the
+    /// competing unknown value.
+    fn unplaced_attach(&mut self) {}
 }
 
 /// The layer chains of the paths after the loader environment, from
@@ -236,58 +256,24 @@ struct Chains {
     sourcing: Vec<(File, Vec<LookupLayer>)>,
 }
 
-/// Lookup of one name, as a sequence of [`Step`]s per path. On each path,
-/// every candidate of each reached step is visited, and nothing after the
-/// first step that covers the name definitely is queried.
+/// Lookup of one name, in frames. A definite write hides all earlier
+/// writes in its frame. For a callee, even a conditional write of a
+/// non-function keeps the next frame reachable.
 ///
-/// The use's non-file scopes come first, innermost first, shared by every
-/// path. Then the paths fork, and each is visited whole after
-/// [`Visit::path()`]. The file's own path walks the loader environment, with
-/// this file's own top level at its load position, then its fallback chain.
-/// When this file's own top level may leave the name unbound, each sourcing
-/// path walks that top level, then its sourcing context's chain. The
-/// lexical scopes and this file's own top level are evaluated once; each
-/// path that reaches the own top level visits a copy of its step. Layers of
-/// the chains are evaluated on each chain that reaches them.
-///
-/// When this file's own top level binds the name on every path, a lazy read
-/// in a file that can be sourced
-/// ([`File::can_be_sourced()`]: a loader that fixes the load order gives no
-/// sourcing context) gives one path per file that sources this one at its
-/// top level ([`File::sourced_by_at_top_level()`]): that file's
-/// end-of-file binding of the name, then this file's own top level, each
-/// with its own coverage and ended by the ordinary stop. The caller comes
-/// first because the two top levels are one environment: the caller's
-/// end-of-file binding is the later state of that environment, and it
-/// already includes this file's writes through the import the `source()`
-/// call injects. When that binding doesn't bind the name, as under
-/// `source()` cycle recovery, the path holds the own top level alone. Such a
-/// path builds no chain, `source()` call view or search-path tail. An eager
-/// read runs while the `source()` call runs, before the caller's later
-/// writes, and reads no top-level callers.
-///
-/// The other sourcing paths are not visited when this file's own top level
-/// binds the name on every path and the own path reaches it, first in the
-/// loader environment or after loader siblings. In a file that can be
-/// sourced, these are every sourcing path of an eager read, and the path of
-/// any file whose `source()` calls of this file are all outside its top
-/// level (in a function body, a `local()` block, ...). After the lexical
-/// scopes, each would hold only that top level, which is the step that ends
-/// the own path, and the steps in front of it there are loader siblings. So
-/// every path left out is a suffix of the own path, past the lexical scopes,
-/// with the same last step. A reader may rely on this only when a suffix contributes
-/// nothing the full path doesn't already contribute: a union of candidates
-/// across paths, a verdict taken from each path's last definite binding, or
-/// a join of path values where a path's value contains its suffix's. Leaving
-/// the paths out avoids reading [`File::sourced_by()`]. A reader that needs
-/// the set of sourcing files, an answer per sourcing file, or a count over
-/// paths, must not take it from the walk's paths.
+/// Lexical scopes are shared by all paths. The own path visits this file
+/// at its load position. Sourcing paths share this file's top-level step
+/// but have their own callers and search paths. When that step ends lookup
+/// on the own path, a sourcing path with the same last step adds nothing
+/// to a union of candidates or a verdict based on the final supplier. Such
+/// paths are omitted. Lazy reads also see a top-level caller's later writes,
+/// so their caller-first paths cannot be omitted. A reader that needs the
+/// set of sourcing files, an answer per sourcing file, or a count over
+/// paths must not take it from the walk's paths.
 pub(crate) struct LookupWalk<'db> {
     db: &'db dyn Db,
     /// The use, whose lexical scopes, environment and alternatives the walk
     /// visits.
     lookup: UseLookup<'db>,
-    value_position: bool,
 }
 
 /// What a step is evaluated from.
@@ -323,11 +309,17 @@ enum FileRead {
     Eager,
 }
 
-impl Position<'_> {
-    /// Whether an environment position is this file's own top level, the
-    /// only environment position read from bindings.
-    fn is_own_top_level(&self) -> bool {
-        matches!(self, Position::Bindings { .. })
+/// Accumulate the reaching writes of one frame. A covered frame can
+/// still be skipped, but never consults another write in that frame.
+#[derive(Clone, Copy, Default)]
+struct Frame {
+    covered: bool,
+    falls_through: bool,
+}
+
+impl Frame {
+    fn ends_path(&self) -> bool {
+        self.covered && !self.falls_through
     }
 }
 
@@ -336,38 +328,30 @@ impl<'db> LookupWalk<'db> {
         Self {
             db: lookup.db(),
             lookup,
-            value_position: false,
         }
     }
 
-    /// Datasets mask exports at value uses. Goto and supplier reporting
-    /// approximate every use as a callee for datasets (see [`UseLookup`]).
-    pub(crate) fn in_value_position(mut self) -> Self {
-        self.value_position = true;
-        self
-    }
-
-    /// Visit every step of every path the walk keeps, in lookup order (see
-    /// [`LookupWalk`] for the sourcing paths it leaves out).
+    /// Visit the shared lexical prefix, then each reachable path in full.
     pub(crate) fn run(&self, visit: &mut impl Visit<'db>) {
-        if self.lexical(visit) {
-            return;
+        if !self.lexical(visit) {
+            self.fork(visit);
         }
-        self.fork(visit);
     }
 
-    /// Visit the use's non-file scopes, innermost first, and return whether
-    /// one covers the name definitely.
-    fn lexical(&self, visit: &mut impl Visit<'db>) -> bool {
+    /// Stop before building loader or sourcing contexts if a lexical
+    /// frame settles the lookup. A skipped frame still has an enclosure.
+    fn lexical<V: Visit<'db>>(&self, visit: &mut V) -> bool {
         for environment in self.lookup.lexical() {
-            if let Some(bindings) = environment.bindings {
-                let position = Position::Bindings {
+            let mut frame = Frame::default();
+            let steps = environment.bindings.into_iter().map(|bindings| {
+                self.evaluate::<V>(Segment::Lexical, Position::Bindings {
                     scope: environment.scope,
                     bindings,
-                };
-                if self.visit_step(Segment::Lexical, position, visit) {
-                    return true;
-                }
+                })
+            });
+            self.walk_frame(&mut frame, steps, visit);
+            if frame.ends_path() {
+                return true;
             }
             if environment.unidentified {
                 visit.gap(Segment::Lexical);
@@ -376,106 +360,130 @@ impl<'db> LookupWalk<'db> {
         false
     }
 
-    /// Walk the paths after the lexical scopes, each up to its first step
-    /// that covers the name definitely.
-    ///
-    /// The sourcing chains are built after the own path's environment, whose
-    /// own top level tells whether they are walked. When it binds the name on
-    /// every path, no chain is built: a lazy read gives each top-level caller a path that starts with the caller's
-    /// end-of-file binding ([`Self::caller_first_path()`]). When the own path
-    /// ended at a loader sibling before reaching that top level, the sourcing
-    /// files are read from [`File::sourced_by()`] first, and the top level is
-    /// evaluated only if a file sources this one. If it binds the name on
-    /// every path, each sourcing file that isn't a top-level caller of a
-    /// lazy read gives one path holding it.
+    /// The own path reads the top level at its load position. A sourcing
+    /// path shares that step, not the surrounding loader siblings. Build
+    /// only the tails that the two kinds of path can reach.
     fn fork<V: Visit<'db>>(&self, visit: &mut V) {
         visit.path(None);
-        let mut environment_bound = false;
-        // This file's own top level, which the walk hands to the sourcing
-        // paths.
         let mut own_top_level = None;
-        for position in self.environment_positions() {
-            let own = position.is_own_top_level();
-            let mut step = self.evaluate::<V>(Segment::Alternative, position);
-            if own {
-                step = step.map(Step::shared);
-                own_top_level = step.clone();
+        let mut own_falls_through = false;
+        let mut ended = false;
+        for environment in self.lookup.environments() {
+            let mut frame = Frame::default();
+            let steps = environment.map(|source| match source {
+                EnvironmentSource::OwnTopLevel(bindings) => {
+                    let position = Position::Bindings {
+                        scope: ScopeId::from(0),
+                        bindings,
+                    };
+                    let step = self.evaluate::<V>(Segment::Alternative, position).shared();
+                    own_top_level = Some(step.clone());
+                    step
+                },
+                EnvironmentSource::Sibling(member) => {
+                    self.evaluate::<V>(Segment::Alternative, sibling(member))
+                },
+            });
+            if let Some(skipped) = self.walk_frame(&mut frame, steps, visit) {
+                own_falls_through = skipped;
             }
-            if emit_covers(step, Segment::Alternative, visit) {
-                environment_bound = true;
+            if frame.ends_path() {
+                ended = true;
                 break;
             }
         }
 
         let own_bound = self.own_bound();
-        let mut ended: &[File] = &[];
-        let own_skipped = environment_bound && own_top_level.is_none();
-        if own_skipped {
-            if let Some((step, files)) = self.skipped_own_top_level::<V>() {
-                if covers(&step) {
-                    ended = files;
-                }
-                own_top_level = step;
-            }
+        let skipped = own_top_level.is_none() && self.lookup.top_level().is_some();
+        if skipped && !self.lookup.sourcing_context_files().is_empty() {
+            own_top_level = self
+                .own_position()
+                .map(|position| self.evaluate::<V>(Segment::Alternative, position).shared());
         }
-        let callers = match covers(&own_top_level) {
-            true => self.top_level_callers(),
-            false => &[],
+        let chains = if !ended || !own_bound {
+            self.chains::<V>(!ended, !own_bound)
+        } else {
+            Chains::default()
         };
-
-        let own_fallback = !environment_bound;
-        let sourcing = !own_bound;
-        let chains = match own_fallback || sourcing {
-            true => self.chains(own_fallback, sourcing),
-            false => Chains::default(),
-        };
-
         if let Some(layers) = chains.own {
-            self.path(layers.into_iter(), FileRead::EndOfFile, visit);
+            self.path(layers, FileRead::EndOfFile, Frame::default(), visit);
         }
-        let sourcing_read = self.sourcing_read();
-        for (sourcing_file, layers) in chains.sourcing {
-            visit.path(Some(sourcing_file));
-            emit(own_top_level.clone(), Segment::Alternative, visit);
-            self.path(layers.into_iter(), sourcing_read, visit);
+        for (file, layers) in chains.sourcing {
+            visit.path(Some(file));
+            let mut frame = Frame::default();
+            self.walk_frame(&mut frame, own_top_level.iter().cloned(), visit);
+            self.path(layers, self.sourcing_read(), frame, visit);
         }
-        for &sourcing_file in ended {
-            if callers.contains(&sourcing_file) {
-                continue;
+        if own_bound {
+            if let Some(step) = own_top_level {
+                self.bound_sourcing_paths(step, skipped || own_falls_through, visit);
             }
-            visit.path(Some(sourcing_file));
-            emit(own_top_level.clone(), Segment::Alternative, visit);
-        }
-        for &caller in callers {
-            self.caller_first_path(caller, &own_top_level, visit);
         }
     }
 
-    /// The path from `caller`, a file that sources this one at its top level,
-    /// when this file's own top level binds the name on every path: the
-    /// caller's state of the shared top-level environment at the read
-    /// ([`Self::caller_state()`]), then `own_top_level`. Each step has its own
-    /// coverage and the ordinary stop ends the path, so a caller step that
-    /// binds the name on every path ends it. A caller step that doesn't bind
-    /// the name, as under `source()` cycle recovery, is left out.
-    fn caller_first_path<V: Visit<'db>>(
+    /// A top-level caller's end-of-file binding includes this file's writes
+    /// and can overwrite them. Read it first for a lazy use. Build no call
+    /// views or search-path tails unless a non-function actually reaches us.
+    fn bound_sourcing_paths<V: Visit<'db>>(
         &self,
-        caller: File,
-        own_top_level: &Option<Step<'db>>,
+        own: Step<'db>,
+        include_others: bool,
         visit: &mut V,
     ) {
-        visit.path(Some(caller));
-        let step = self.evaluate::<V>(Segment::Alternative, self.caller_state(caller));
-        let step = step.filter(|step| step.binds);
-        if emit_covers(step, Segment::Alternative, visit) {
-            return;
+        let callers = self.top_level_callers();
+        let others = if include_others {
+            self.lookup.sourcing_context_files()
+        } else {
+            &[]
+        };
+        let caller_set: FxHashSet<_> = if others.is_empty() {
+            FxHashSet::default()
+        } else {
+            callers.iter().copied().collect()
+        };
+        let paths = others
+            .iter()
+            .filter(|file| !caller_set.contains(*file))
+            .map(|&file| (file, false))
+            .chain(callers.iter().map(|&file| (file, true)));
+        let mut tails = None;
+        for (file, caller_first) in paths {
+            let caller = caller_first
+                .then(|| self.evaluate::<V>(Segment::Alternative, self.caller_state(file)))
+                .filter(|step| step.coverage.is_some());
+            let prefix = |visit: &mut V| {
+                visit.path(Some(file));
+                let mut frame = Frame::default();
+                let steps = caller.iter().chain(iter::once(&own)).cloned();
+                self.walk_frame(&mut frame, steps, visit);
+                frame
+            };
+            let mut frame = prefix(visit);
+            if frame.ends_path() {
+                continue;
+            }
+            let tails = tails.get_or_insert_with(|| {
+                let mut tails = FxHashMap::<File, Vec<_>>::default();
+                for (file, layers) in self.chains::<V>(false, true).sourcing {
+                    tails.entry(file).or_default().push(layers);
+                }
+                tails
+            });
+            if let Some(chains) = tails.remove(&file) {
+                for (index, layers) in chains.into_iter().enumerate() {
+                    if index != 0 {
+                        frame = prefix(visit);
+                    }
+                    self.path(layers, self.sourcing_read(), frame, visit);
+                }
+            }
         }
-        emit(own_top_level.clone(), Segment::Alternative, visit);
     }
 
     /// Where a lazy read reads `caller`'s state of the top-level environment
-    /// it shares with this file: `caller`'s end of file, an export read through [`File::export_binding()`], never a
-    /// lookup in `caller`'s context. The binding there already includes this
+    /// it shares with this file: `caller`'s end of file, an export read
+    /// through [`File::export_binding()`], never a lookup in `caller`'s
+    /// context. The binding there already includes this
     /// file's writes, through the import the `source()` call injects. This
     /// is the one place that picks the point at which that state is read.
     fn caller_state(&self, caller: File) -> Position<'db> {
@@ -499,38 +507,14 @@ impl<'db> LookupWalk<'db> {
         self.lookup.file().top_level_sourcing_context_files(self.db)
     }
 
-    /// The loader environment's positions in lookup order, with this file's
-    /// own top level at its load position. Lazy, so that a step that covers
-    /// the name definitely early in a long collation stops the iteration.
-    fn environment_positions(&self) -> impl Iterator<Item = Position<'db>> + '_ {
-        self.lookup.environment().map(|source| match source {
-            EnvironmentSource::OwnTopLevel(bindings) => Position::Bindings {
-                scope: ScopeId::from(0),
-                bindings,
-            },
-            EnvironmentSource::Sibling(member) => sibling(member),
-        })
-    }
-
-    /// This file's own top level, for the sourcing paths, after the own path
-    /// ended at a loader sibling before reaching it, with the files that
-    /// source this one. `None` when no file does, or when there is no own top
-    /// level to visit.
-    fn skipped_own_top_level<V: Visit<'db>>(&self) -> Option<(Option<Step<'db>>, &'db [File])> {
-        let position = self.own_position()?;
-        let files = self.lookup.sourcing_context_files();
-        if files.is_empty() {
-            return None;
-        }
-        let step = self.evaluate::<V>(Segment::Alternative, position);
-        Some((step.map(Step::shared), files))
-    }
-
     /// The fallback chain of the file's own context when `own_fallback`, and
     /// the chain of each sourcing context when `sourcing`, built together.
-    fn chains(&self, own_fallback: bool, sourcing: bool) -> Chains {
+    fn chains<V: Visit<'db>>(&self, own_fallback: bool, sourcing: bool) -> Chains {
         let mut chains = Chains::default();
-        for (sourcing_file, layers) in self.lookup.alternatives(own_fallback, sourcing) {
+        for (sourcing_file, layers) in
+            self.lookup
+                .alternatives(own_fallback, sourcing, V::UNPLACED_ATTACHES)
+        {
             match sourcing_file {
                 None => chains.own = Some(layers),
                 Some(sourcing_file) => chains.sourcing.push((sourcing_file, layers)),
@@ -539,24 +523,50 @@ impl<'db> LookupWalk<'db> {
         chains
     }
 
-    fn path(
+    /// Sourced files share the caller's frame. On a covered path skip the
+    /// remaining file writes, not the caller's imports and attaches.
+    fn path<V: Visit<'db>>(
         &self,
-        layers: impl Iterator<Item = LookupLayer>,
+        layers: Vec<LookupLayer>,
         read: FileRead,
-        visit: &mut impl Visit<'db>,
+        mut shared: Frame,
+        visit: &mut V,
     ) {
+        let mut parents = FxHashMap::default();
         for layer in layers {
-            let layer = match layer {
-                LookupLayer::Import { layer, certain } => StepLayer::Import { layer, certain },
-                LookupLayer::PossibleAttach(package) => StepLayer::PossibleAttach(package),
-                LookupLayer::MissingBase { certain } => StepLayer::MissingBase { certain },
+            let (key, layer) = match layer {
+                LookupLayer::Import {
+                    layer,
+                    certain,
+                    frame,
+                } => (frame, StepLayer::Import { layer, certain }),
+                LookupLayer::PossibleAttach(package) => {
+                    (LookupFrame::Independent, StepLayer::PossibleAttach(package))
+                },
+                LookupLayer::MissingBase { certain } => {
+                    (LookupFrame::Independent, StepLayer::MissingBase { certain })
+                },
+                LookupLayer::UnplacedAttach => {
+                    count_work!(StepEvaluation);
+                    visit.unplaced_attach();
+                    continue;
+                },
                 LookupLayer::UnknownAttaches => {
                     count_work!(StepEvaluation);
                     visit.gap(Segment::Alternative);
                     continue;
                 },
             };
-            if self.visit_step(Segment::Alternative, Position::Layer { layer, read }, visit) {
+            let frame = match key {
+                LookupFrame::Shared => &mut shared,
+                LookupFrame::Parent(owner) => parents.entry(owner).or_default(),
+                LookupFrame::Independent => &mut Frame::default(),
+            };
+            let step = iter::once_with(|| {
+                self.evaluate::<V>(Segment::Alternative, Position::Layer { layer, read })
+            });
+            self.walk_frame(frame, step, visit);
+            if frame.ends_path() {
                 break;
             }
         }
@@ -572,23 +582,39 @@ impl<'db> LookupWalk<'db> {
         }
     }
 
-    /// Visit the position's step, if any. Returns whether it covers the name.
-    fn visit_step<V: Visit<'db>>(
+    /// Read reaching writes in this frame, newest first. A chain can
+    /// return to the same frame, so check coverage before pulling even
+    /// the first step. Only a non-function keeps the next frame reachable
+    /// past a definite write. Return that answer for the own top level
+    /// separately: sourcing paths do not share its loader siblings.
+    fn walk_frame(
         &self,
-        segment: Segment,
-        position: Position<'db>,
-        visit: &mut V,
-    ) -> bool {
-        let step = self.evaluate::<V>(segment, position);
-        emit_covers(step, segment, visit)
+        frame: &mut Frame,
+        mut steps: impl Iterator<Item = Step<'db>>,
+        visit: &mut impl Visit<'db>,
+    ) -> Option<bool> {
+        let mut own = None;
+        while !frame.covered {
+            let Some(step) = steps.next() else { break };
+            let top_level = matches!(step.source, StepSource::Bindings { scope, .. } if scope == ScopeId::from(0));
+            frame.covered |= step.coverage == Some(Coverage::Definite);
+            let falls_through = match self.lookup.kind() {
+                UseKind::Value => {
+                    visit.step(step);
+                    false
+                },
+                UseKind::Callee => visit.callee_step(step),
+            };
+            frame.falls_through |= falls_through;
+            if top_level {
+                own = Some(falls_through);
+            }
+        }
+        own
     }
 
     /// A position's step. `path()` handles attach gaps directly.
-    fn evaluate<V: Visit<'db>>(
-        &self,
-        segment: Segment,
-        position: Position<'db>,
-    ) -> Option<Step<'db>> {
+    fn evaluate<V: Visit<'db>>(&self, segment: Segment, position: Position<'db>) -> Step<'db> {
         let (scope, bindings) = match position {
             Position::Bindings { scope, bindings } => (scope, bindings),
             Position::Layer { layer, read } => {
@@ -602,24 +628,23 @@ impl<'db> LookupWalk<'db> {
             scope,
             bindings,
         };
-        Some(self.new_step(segment, source, true, writes(binds, bound)))
+        self.new_step(segment, source, true, writes(binds, bound))
     }
 
     /// Apply layer certainty once, after classifying the binding.
     fn new_step(
         &self,
         segment: Segment,
-        source: StepSource<'db>,
+        source: StepSource<'db, PackageResolution<'db>>,
         certain: bool,
         binding: Binding,
     ) -> Step<'db> {
         count_work!(StepEvaluation);
-        let coverage = Coverage::of(certain, binding, self.value_position);
+        let coverage = Coverage::of(certain, binding, self.lookup.kind());
         Step {
             segment,
             name: self.lookup.name(),
-            coverage: coverage.unwrap_or(Coverage::Possible),
-            binds: coverage.is_some(),
+            coverage,
             certain,
             possible_attach: false,
             package: None,
@@ -635,7 +660,7 @@ impl<'db> LookupWalk<'db> {
         segment: Segment,
         lookup_layer: StepLayer,
         read: FileRead,
-    ) -> Option<Step<'db>> {
+    ) -> Step<'db> {
         #[cfg(feature = "testing")]
         let layer_label = LayerLabel::of(&lookup_layer);
         let db = self.db;
@@ -659,30 +684,27 @@ impl<'db> LookupWalk<'db> {
                         PackageSource::default(),
                     ),
                 };
-                return Some(Step {
+                return Step {
                     package: Some(evidence),
                     #[cfg(feature = "testing")]
                     layer: Some(layer_label),
-                    ..self.new_step(segment, StepSource::Package(source), certain, binding)
-                });
+                    ..self.new_step(
+                        segment,
+                        StepSource::Package(PackageResolution::new(binding, source)),
+                        certain,
+                        binding,
+                    )
+                };
             },
         };
-        let step = |source, binding, package| {
-            Some(Step {
-                possible_attach,
-                package,
-                #[cfg(feature = "testing")]
-                layer: Some(layer_label),
-                ..self.new_step(segment, source, certain, binding)
-            })
+        let step = |source, binding, package| Step {
+            possible_attach,
+            package,
+            #[cfg(feature = "testing")]
+            layer: Some(layer_label),
+            ..self.new_step(segment, source, certain, binding)
         };
-        let lookup = PackageLookup::new(
-            db,
-            name,
-            self.value_position,
-            V::PROJECTION,
-            V::DECLARED_EXPORTS,
-        );
+        let lookup = PackageLookup::new(db, name, V::PROJECTION, V::DECLARED_EXPORTS);
         let (donor, resolution) = match layer {
             ImportLayer::File(file) => {
                 count_work!(FileLayerBinding);
@@ -710,7 +732,7 @@ impl<'db> LookupWalk<'db> {
             ImportLayer::From(importer) => {
                 let Some(import) = importer.named_import(db, name, V::PROJECTION) else {
                     return step(
-                        StepSource::Package(PackageSource::default()),
+                        StepSource::Package(PackageResolution::unresolved()),
                         Binding::Unresolved,
                         Some(PackageEvidence::NotImported),
                     );
@@ -720,18 +742,10 @@ impl<'db> LookupWalk<'db> {
         };
         let binding = resolution.binding();
         let evidence = match donor {
-            Donor::Present(package) => PackageEvidence::Present {
-                package,
-                binding,
-                competing_import: resolution.competing_import(),
-            },
+            Donor::Present(package) => PackageEvidence::Present(package),
             Donor::Missing(name) => PackageEvidence::NamedOnly(name),
         };
-        step(
-            StepSource::Package(resolution.into_source()),
-            binding,
-            Some(evidence),
-        )
+        step(StepSource::Package(resolution), binding, Some(evidence))
     }
 
     fn own_position(&self) -> Option<Position<'db>> {
@@ -745,31 +759,6 @@ impl<'db> LookupWalk<'db> {
         self.lookup
             .top_level()
             .is_some_and(|bindings| !bindings.may_be_unbound())
-    }
-}
-
-/// Whether an evaluated position is a step that covers the name definitely.
-/// A gap never does.
-fn covers(step: &Option<Step>) -> bool {
-    step.as_ref()
-        .is_some_and(|step| step.coverage == Coverage::Definite)
-}
-
-/// Visit the step if present. Definite coverage ends the path.
-fn emit_covers<'db>(
-    step: Option<Step<'db>>,
-    segment: Segment,
-    visit: &mut impl Visit<'db>,
-) -> bool {
-    let definite = covers(&step);
-    emit(step, segment, visit);
-    definite
-}
-
-fn emit<'db>(step: Option<Step<'db>>, segment: Segment, visit: &mut impl Visit<'db>) {
-    if let Some(mut step) = step {
-        step.segment = segment;
-        visit.step(step);
     }
 }
 
@@ -839,6 +828,8 @@ impl File {
 
 #[cfg(test)]
 mod tests {
+    use oak_semantic::semantic_index::UseKind;
+
     use super::Binding;
     use super::Condition;
     use super::Coverage;
@@ -848,27 +839,29 @@ mod tests {
     fn coverage_by_binding_and_use_position() {
         let possible = Some(Coverage::Possible);
         let definite = Some(Coverage::Definite);
-        for value_position in [false, true] {
-            let coverage = |binding| {
-                [false, true].map(|certain| Coverage::of(certain, binding, value_position))
-            };
+        for kind in [UseKind::Callee, UseKind::Value] {
+            let coverage =
+                |binding| [false, true].map(|certain| Coverage::of(certain, binding, kind));
             assert_eq!(coverage(Binding::Unresolved), [None, None]);
             for binding in [
                 Binding::Conditional(Condition::Write),
                 Binding::Conditional(Condition::Export),
                 Binding::Incomplete(Missing::ExportNames),
                 Binding::Incomplete(Missing::ExportDirectives),
-                Binding::Incomplete(Missing::LazyDataIndex),
             ] {
                 assert_eq!(coverage(binding), [possible, possible]);
             }
             assert_eq!(coverage(Binding::Definite), [possible, definite]);
-            let data = if value_position {
+            let data = if kind == UseKind::Value {
                 [possible, definite]
             } else {
                 [None, None]
             };
             assert_eq!(coverage(Binding::LazyData), data);
+            assert_eq!(
+                coverage(Binding::Incomplete(Missing::LazyDataIndex)),
+                [data[0]; 2]
+            );
         }
     }
 }

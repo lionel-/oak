@@ -25,10 +25,12 @@ infer.rs: fn infer_scope_types(db: &'db dyn Db, scope: Scope<'db>) -> ScopeInfer
 infer/builder.rs: fn assignment_definitions(db: &'db dyn Db, file: File) -> FxHashMap<ExpressionKey, Definition<'db>> [returns(ref)]
 infer/builder.rs: fn child_scopes(db: &'db dyn Db, scope: Scope<'db>) -> FxHashMap<TextRange, ScopeId> [returns(ref)]
 infer/builder.rs: fn use_ids(db: &'db dyn Db, scope: Scope<'db>) -> FxHashMap<TextRange, UseId> [returns(ref)]
+place_load.rs: fn callee_type(db: &'db dyn Db, scope: Scope<'db>, head: UseId) -> Type<'db> [returns(copy), cycle_initial = callee_cycle_initial, cycle_fn = callee_cycle_recover]
 place_load.rs: fn end_of_file_place(db: &'db dyn Db, file: File, name: Name<'db>) -> Place<'db> [returns(copy), cycle_initial = end_of_file_place_cycle_initial, cycle_fn = end_of_file_place_cycle_recover]
 place_load.rs: fn source_call_place(db: &'db dyn Db, file: File, rank: SourceRank, name: Name<'db>) -> Place<'db> [returns(copy), cycle_initial = source_call_place_cycle_initial, cycle_fn = source_call_place_cycle_recover]
 
 == cycle recovery ==
 infer.rs: infer_definition_types -> cycle_fn = definition_cycle_recover, cycle_initial = definition_cycle_initial
+place_load.rs: callee_type -> cycle_fn = callee_cycle_recover, cycle_initial = callee_cycle_initial
 place_load.rs: end_of_file_place -> cycle_fn = end_of_file_place_cycle_recover, cycle_initial = end_of_file_place_cycle_initial
 place_load.rs: source_call_place -> cycle_fn = source_call_place_cycle_recover, cycle_initial = source_call_place_cycle_initial

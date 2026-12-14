@@ -67,3 +67,11 @@ fn package_function_values_show_declared_headers() {
         );
     }
 }
+
+#[test]
+fn hover_on_a_string_head() {
+    assert_eq!(
+        type_hover_at_cursor(r#"foo <- function(x) x; "f<|>oo"(1)"#),
+        Some(String::from("function(x)"))
+    );
+}

@@ -375,10 +375,13 @@ fn test_call_on_the_right_of_a_native_pipe_is_unknown() {
 }
 
 #[test]
-fn test_callee_name_is_unknown() {
+fn test_callee_name_skips_a_non_function() {
     // R skips non-function bindings when it looks up a callee.
     let contents = "c <- 1\nx <- c(2)\ny <- c\n";
-    assert_eq!(type_in(contents, "c(2)"), shown("Unknown"));
+    assert_eq!(
+        type_in(contents, "c(2)"),
+        shown("function(..., recursive = FALSE, use.names = TRUE)")
+    );
     assert_eq!(type_in(contents, "c\n"), shown("1"));
 }
 
@@ -486,7 +489,10 @@ fn test_attached_stop_is_not_known_to_exit() {
 #[test]
 fn test_nested_captures_limit_hover() {
     let contents = "bquote(f(.(quote(42)), .(7), 8))";
-    assert_eq!(type_in(contents, "quote(42)"), shown("Unknown"));
+    assert_eq!(
+        type_in(contents, "quote(42)"),
+        shown("function(expr) -> .(substitute(expr))")
+    );
     assert_eq!(type_in(contents, "42"), None);
     assert_eq!(type_in(contents, "7"), shown("7"));
     assert_eq!(type_in(contents, "8"), None);

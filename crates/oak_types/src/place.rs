@@ -1,7 +1,6 @@
 use oak_db::Db;
 
 use crate::infer::cycle_normalized_type;
-use crate::union::UnionBuilder;
 use crate::Type;
 
 /// What one source, or a chain of sources merged in lookup order, says about
@@ -50,34 +49,6 @@ impl<'db> Place<'db> {
         match self {
             Self::Defined { ty, .. } => Some(ty),
             Self::Undefined => None,
-        }
-    }
-
-    /// Merges a later source of the same lookup chain into this place. A
-    /// definite place shadows the fallback, which isn't computed. A possible
-    /// binding unions its type with a defined fallback's and is definite only
-    /// if that fallback is definite, since R reaches it on the paths where
-    /// this place is unbound.
-    pub(crate) fn or_fall_back_to(
-        self,
-        db: &'db dyn Db,
-        fallback: impl FnOnce() -> Place<'db>,
-    ) -> Place<'db> {
-        let Self::Defined { ty, definedness } = self else {
-            return fallback();
-        };
-        if definedness == Definedness::AlwaysDefined {
-            return self;
-        }
-        match fallback() {
-            Self::Undefined => self,
-            Self::Defined {
-                ty: fallback_ty,
-                definedness,
-            } => Self::defined(
-                UnionBuilder::new(db).add(ty).add(fallback_ty).build(),
-                definedness,
-            ),
         }
     }
 

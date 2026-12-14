@@ -969,11 +969,11 @@ mod tests {
     }
 
     #[test]
-    fn test_hover_non_function_definition_without_documentation_is_none() {
+    fn test_hover_function_alias_without_documentation_shows_its_type() {
         let hover = hover_at("g <- function(x) NULL\nf <- g\nf(1)\n", 2, 0, |_| {
             Ok(HoverReply::Decline)
         });
-        assert_eq!(hover, None);
+        assert_eq!(hover_markup(hover), Some(r_code("function(x)")));
     }
 
     #[test]

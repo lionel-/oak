@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRParameterName;
+use aether_syntax::AnyRValue;
 use aether_syntax::RArgumentList;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
@@ -242,12 +243,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     fn scan_expression_inner(&mut self, expr: &AnyRExpression) {
         match expr {
             AnyRExpression::RIdentifier(ident) => {
-                if !self.scan.cursor.dead && self.in_eager_attach_flow() {
-                    self.scan.attached_so_far.record_candidates(
-                        ident.syntax().text_trimmed_range().start(),
-                        &mut self.scan.attach_candidates,
-                    );
-                }
+                self.record_attach_candidates(ident.syntax());
             },
 
             AnyRExpression::RFunctionDefinition(func) => {
@@ -294,6 +290,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             AnyRExpression::RCall(call) => {
                 let head = match call.function() {
                     Ok(func) => {
+                        // A string is a use only as a direct call head.
+                        if matches!(func, AnyRExpression::AnyRValue(AnyRValue::RStringValue(_))) {
+                            self.record_attach_candidates(func.syntax());
+                        }
                         self.scan_expression(&func);
                         function_head(func)
                     },
@@ -327,6 +327,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             _ => {
                 self.with_promise_writes(|this| this.scan_descendants(expr.syntax()));
             },
+        }
+    }
+
+    fn record_attach_candidates(&mut self, node: &RSyntaxNode) {
+        if !self.scan.cursor.dead && self.in_eager_attach_flow() {
+            self.scan.attached_so_far.record_candidates(
+                node.text_trimmed_range().start(),
+                &mut self.scan.attach_candidates,
+            );
         }
     }
 

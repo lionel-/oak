@@ -124,9 +124,8 @@ pub(crate) fn inherited_shadow_diagnostics(db: &dyn Db, file: File) -> Vec<Diagn
 /// A call in an eager scope runs while the file loads, so only bindings that
 /// definitely reach the callee win: in `source("a.R"); source <- 2`, the call
 /// runs the inherited `source`. This needs the callee's use, which is indexed
-/// at `offset` only when the callee is an identifier. A callee that isn't,
-/// such as the string in `"source"("a.R")` or the parenthesized
-/// `(source)("a.R")`, falls back to the export test of lazy scopes.
+/// at `offset` for both identifier and string heads. A parenthesized
+/// `(source)("a.R")` falls back to the export test of lazy scopes.
 fn own_binding_wins_at(db: &dyn Db, file: File, name: Name, offset: TextSize) -> bool {
     let index = file.semantic_index(db);
     let (scope, _) = index.scope_at(offset);

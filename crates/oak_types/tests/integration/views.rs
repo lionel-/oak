@@ -2,6 +2,7 @@
 //! ([`UseLookup::walk_values()`]), one test per kind.
 
 use biome_rowan::TextSize;
+use oak_db::Coverage;
 use oak_db::File;
 use oak_db::OakDatabase;
 use oak_db::Segment;
@@ -52,10 +53,10 @@ impl<'db> ValueVisit<'db> for Views<'_> {
             },
             StepSource::Package(_) => String::from("package"),
         };
-        let coverage = match (step.binds, step.definite) {
-            (false, _) => "unbound",
-            (true, false) => "possible",
-            (true, true) => "definite",
+        let coverage = match step.coverage {
+            None => "unbound",
+            Some(Coverage::Possible) => "possible",
+            Some(Coverage::Definite) => "definite",
         };
         self.lines.push(format!("{source}: {coverage}"));
     }

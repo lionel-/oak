@@ -1,3 +1,5 @@
+use std::ptr;
+
 use aether_parser::parse;
 use aether_parser::RParserOptions;
 use oak_semantic::build_index;
@@ -5,6 +7,7 @@ use oak_semantic::semantic_index::DefinitionId;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::semantic_index::UseId;
+use oak_semantic::semantic_index::UseKind;
 use oak_semantic::stubs::bundled_declarations;
 use oak_semantic::NoopImportsResolver;
 use stdext::assert_not;
@@ -1350,6 +1353,29 @@ x <- 2
         DefinitionId::from(0),
         DefinitionId::from(3)
     ]);
+}
+
+#[test]
+fn direct_heads_share_a_lazy_snapshot_even_when_bound_locally() {
+    let index = index(r#"f <- 1; function() { f <- 2; f(); "f"(); (f)(); ("f")(); pkg::f(); f }"#);
+    let scope = ScopeId::from(1);
+    let uses = index.uses(scope);
+    let kinds: Vec<_> = uses.iter().map(|(_, site)| site.kind()).collect();
+    assert_eq!(kinds, [
+        UseKind::Callee,
+        UseKind::Callee,
+        UseKind::Value,
+        UseKind::Value
+    ]);
+    let snapshot = |id| index.enclosing_bindings(scope, UseId::from(id));
+    let (Some((first, bare)), Some((second, string))) = (snapshot(0), snapshot(1)) else {
+        panic!("Missing callee snapshots")
+    };
+    assert_eq!([first, second], [ScopeId::from(0); 2]);
+    assert!(ptr::eq(bare, string));
+    assert_eq!(bare.definitions(), &[DefinitionId::from(0)]);
+    assert_eq!([snapshot(2), snapshot(3)], [None, None]);
+    assert_eq!(index.reaching_bindings(scope, UseId::from(0)).count(), 1);
 }
 
 #[test]

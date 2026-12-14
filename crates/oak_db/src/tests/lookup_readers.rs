@@ -5,9 +5,6 @@ use biome_rowan::TextSize;
 use oak_package_metadata::namespace::Namespace;
 use salsa::Setter;
 
-use crate::file_resolve::SupplierProjection;
-use crate::lookup_walk::CursorLookup;
-use crate::lookup_walk::LookupWalk;
 use crate::navigation_targets;
 use crate::test_path::file_path;
 use crate::tests::environment_packages::package;
@@ -685,11 +682,11 @@ fn test_lazy_data() {
     assert_eq!(
         readers(&db, files[0], last(&db, files[0], "filter")),
         Readers {
-            goto: strings(&["stats.R:1:1"]),
-            paths: paths(&[("own", &["lazy pkg", "definitions stats stats.R:1:1"],)]),
+            goto: vec![],
+            paths: paths(&[("own", &["lazy pkg"],)]),
             uncertain_eager_attach: false,
-            packages: strings(&["pkg", "stats"]),
-            supplying_package: Some(String::from("stats")),
+            packages: strings(&["pkg"]),
+            supplying_package: Some(String::from("pkg")),
         }
     );
 }
@@ -986,7 +983,7 @@ fn test_coverage_rule() {
             &["front.R:1:1", "stats.R:1:1"],
             &["definitions front front.R:1:1?", stats]
         ),
-        row("lazy data", true, &["stats.R:1:1"], &["lazy front", stats]),
+        row("lazy data", true, &[], &["lazy front"]),
         row("lazy data", false, &["stats.R:1:1"], &[
             "lazy front?",
             stats
@@ -1416,14 +1413,9 @@ fn a_dataset_that_stops_the_walk_also_ends_the_supplier_path() {
     let front = install_library(&mut db, &[("front", "", None, ""), STATS])[0];
     front.set_lazy_data(&mut db, vec![String::from("filter")]);
     let file = workspace_scripts(&mut db, &[("main.R", "library(front)\nfilter")])[0];
-    let Some(CursorLookup::Use(lookup)) = file.cursor_lookup(&db, last(&db, file, "filter")) else {
-        panic!("Missing use of filter")
+    let Some(report) = file.suppliers_at(&db, last(&db, file, "filter")) else {
+        panic!("Missing report")
     };
-    let mut projection = SupplierProjection::new(&db, lookup.name());
-    LookupWalk::at_use(lookup)
-        .in_value_position()
-        .run(&mut projection);
-    let report = projection.into_report();
     let [supplier] = report.paths[0].suppliers.as_slice() else {
         panic!("Expected one supplier")
     };

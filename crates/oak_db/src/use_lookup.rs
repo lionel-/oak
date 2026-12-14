@@ -2,15 +2,18 @@ use std::cell::OnceCell;
 use std::iter;
 
 use oak_semantic::semantic_index::SemanticIndex;
+use oak_semantic::semantic_index::UseKind;
 use oak_semantic::use_def_map::Bindings;
 use oak_semantic::ScopeId;
 use oak_semantic::UseId;
 
+use crate::file_imports::same_attach_view;
 use crate::file_imports::CollationView;
 use crate::file_imports::LookupLayer;
 use crate::Db;
 use crate::File;
 use crate::Name;
+use crate::Scope;
 
 /// The sources that can supply the name at one use, in lookup order, for
 /// [`LookupWalk`](crate::lookup_walk::LookupWalk), which evaluates them and
@@ -21,36 +24,34 @@ use crate::Name;
 ///
 /// 1. [`UseLookup::lexical()`] covers non-file scopes, innermost first,
 ///    and reads the semantic index only.
-/// 2. [`UseLookup::environment()`] places this file's top-level bindings at
-///    its load position among the loader's other files.
+/// 2. [`UseLookup::environments()`] places this file's top-level bindings at
+///    their load position among the loader's other files, grouped by frame.
 /// 3. [`UseLookup::alternatives()`] supplies one chain of [`LookupLayer`]s
-///    per context the walk asks for: the file's own fallback, and each
-///    sourcing context when this file's own top level may leave the name
-///    unbound. Readers union results across the walk's paths.
+///    per context the walk asks for: the file's own fallback and the sourcing
+///    contexts. Readers union results across the walk's paths.
 ///
-/// Each path stops at the first definite binding certainly in front of
-/// the use. Given the same evidence and kind of use, all readers stop at
-/// the same step. A projection selects definitions, not coverage. At a missing
-/// base position ([`LookupLayer::MissingBase`]), a stub declaration binds
-/// the name for every reader but gives goto no target.
+/// A definite binding stops lookup within its frame. At a callee use, a
+/// non-function member can take lookup to the next frame. Only the type
+/// reader classifies members. Goto and the supplier report stop at any
+/// definite binding. An attached dataset replaces any same-named export
+/// and binds a value use but not a callee.
 ///
-/// A conditional write under a pattern or unrestricted export leaves later
-/// layers reachable. Explicit and listed exports and matching `importFrom()`
-/// entries bind the name even when its value is unknown.
-///
-/// At a value use a dataset masks an attached export. The index does not
-/// distinguish use kinds, so goto and the supplier report resolve exports
-/// first for every use. A dataset alone does not stop either reader. A
-/// definite export stops both even if a dataset of the same name would mask
-/// that export in R and a call would look for a function in a later layer.
+/// A projection selects definitions, not coverage. At a missing base position
+/// ([`LookupLayer::MissingBase`]), a stub declaration binds the name for
+/// every reader but gives goto no target. A conditional write under a pattern
+/// or unrestricted export leaves later layers reachable. Explicit and listed
+/// exports and matching `importFrom()` entries bind the name even when its
+/// value is unknown.
 pub struct UseLookup<'db> {
     db: &'db dyn Db,
     file: File,
     index: &'db SemanticIndex,
     scope: ScopeId,
     use_id: UseId,
+    kind: UseKind,
     name: Name<'db>,
     top_level: OnceCell<Option<&'db Bindings>>,
+    unplaced: OnceCell<bool>,
 }
 
 /// A lexical environment can supply a name even without a snapshot of a
@@ -61,7 +62,7 @@ pub(crate) struct LexicalScope<'db> {
     pub(crate) unidentified: bool,
 }
 
-/// A source of the [`UseLookup::environment()`] chain.
+/// A source of the [`UseLookup::environments()`] chain.
 pub(crate) enum EnvironmentSource<'db> {
     /// This file's top-level bindings that reach the use.
     OwnTopLevel(&'db Bindings),
@@ -71,22 +72,42 @@ pub(crate) enum EnvironmentSource<'db> {
     Sibling(File),
 }
 
+impl Scope<'_> {
+    /// Whether a walk at either use would read the same name, reaching
+    /// writes and search path. Even a lazy body can rebind a local or
+    /// attach a package between calls. Eager enclosing snapshots can
+    /// differ as well, including behind a definite non-function.
+    pub fn same_lookup(self, db: &dyn Db, left: UseId, right: UseId) -> bool {
+        let index = self.file(db).semantic_index(db);
+        let scope = self.scope_id(db);
+        let first = &index.uses(scope)[left];
+        let second = &index.uses(scope)[right];
+        first.symbol() == second.symbol() &&
+            first.kind() == second.kind() &&
+            index
+                .binding_snapshots(scope, left)
+                .eq(index.binding_snapshots(scope, right)) &&
+            same_attach_view(index, scope, first, second)
+    }
+}
+
 impl File {
     /// Prepare name lookup at the use `use_id` of `scope`. Preparing reads
-    /// only this file's semantic index, and a lookup that a non-file scope
-    /// binds on every path reads no other file.
+    /// only this file's semantic index.
     pub fn use_lookup<'db>(self, db: &'db dyn Db, scope: ScopeId, use_id: UseId) -> UseLookup<'db> {
         let index = self.semantic_index(db);
-        let symbol = index.uses(scope)[use_id].symbol();
-        let name = Name::new(db, index.symbols(scope).symbol(symbol).name());
+        let site = &index.uses(scope)[use_id];
+        let name = Name::new(db, index.symbols(scope).symbol(site.symbol()).name());
         UseLookup {
             db,
             file: self,
             index,
             scope,
             use_id,
+            kind: site.kind(),
             name,
             top_level: OnceCell::new(),
+            unplaced: OnceCell::new(),
         }
     }
 }
@@ -104,13 +125,18 @@ impl<'db> UseLookup<'db> {
         self.name
     }
 
+    pub(crate) fn kind(&self) -> UseKind {
+        self.kind
+    }
+
     /// Non-file scopes, innermost first. The snapshot chain skips ancestors
     /// without writes, so match it to the scope chain to retain unidentified
-    /// environments even when they have no writes. Stop after the first
-    /// definite binding, just as the snapshot chain does.
+    /// environments even when they have no writes. For a callee, only the
+    /// walk can tell whether a definite binding ends lookup.
     pub(crate) fn lexical(&self) -> impl Iterator<Item = LexicalScope<'db>> + 'db {
         let index = self.index;
-        let mut snapshots = index.reaching_bindings(self.scope, self.use_id).peekable();
+        let value = self.kind() == UseKind::Value;
+        let mut snapshots = index.binding_snapshots(self.scope, self.use_id).peekable();
         let mut ancestors = index.ancestor_scope_ids(self.scope);
         let mut bound = false;
         iter::from_fn(move || {
@@ -124,7 +150,7 @@ impl<'db> UseLookup<'db> {
                     .map(|(_, bindings)| bindings);
                 let unidentified = index.scope(scope).kind().unidentified_environment();
                 if bindings.is_some() || unidentified {
-                    bound = bindings.is_some_and(|bindings| !bindings.may_be_unbound());
+                    bound = value && bindings.is_some_and(|bindings| !bindings.may_be_unbound());
                     return Some(LexicalScope {
                         scope,
                         bindings,
@@ -136,19 +162,12 @@ impl<'db> UseLookup<'db> {
         })
     }
 
-    /// The file-scope bindings that reach the use, or `None` when a non-file
-    /// scope definitely binds the name or no file-scope snapshot exists.
-    /// The bindings can be empty or may be unbound on some paths.
-    ///
-    /// A definite binding here ends every sourcing path at this file's own
-    /// top level at the latest, even if a later sibling stops
-    /// [`Self::environment()`] before this file is reached. A lazy use's path
-    /// from a top-level caller can end earlier, at the caller's end-of-file
-    /// binding.
+    /// The file-scope snapshot, if any. Callee lookup can reach it past a
+    /// definite binding in a nested scope.
     pub(crate) fn top_level(&self) -> Option<&'db Bindings> {
         *self.top_level.get_or_init(|| {
             self.index
-                .reaching_bindings(self.scope, self.use_id)
+                .binding_snapshots(self.scope, self.use_id)
                 .find(|(scope, _)| is_file_scope(*scope))
                 .map(|(_, bindings)| bindings)
         })
@@ -161,20 +180,21 @@ impl<'db> UseLookup<'db> {
     ///
     /// An eager use excludes later files in its own loader environment.
     /// Parent environments remain visible because they have already loaded.
-    pub(crate) fn environment(&self) -> impl Iterator<Item = EnvironmentSource<'db>> + 'db {
+    pub(crate) fn environments(
+        &self,
+    ) -> impl Iterator<Item = impl Iterator<Item = EnvironmentSource<'db>> + 'db> + 'db {
         let file = self.file;
         let top_level = self.top_level();
         let layers = file.cross_file_layers(self.db, self.collation_view());
-        layers
-            .environments
-            .lookup_files()
-            .filter_map(move |member| {
+        layers.environments.lookup_frames().map(move |frame| {
+            frame.filter_map(move |member| {
                 if member == file {
                     top_level.map(EnvironmentSource::OwnTopLevel)
                 } else {
                     Some(EnvironmentSource::Sibling(member))
                 }
             })
+        })
     }
 
     /// One chain of [`LookupLayer`]s per context, each paired with the
@@ -186,10 +206,16 @@ impl<'db> UseLookup<'db> {
         &self,
         own_fallback: bool,
         sourcing: bool,
+        unplaced: bool,
     ) -> Vec<(Option<File>, Vec<LookupLayer>)> {
-        let offset = self.index.uses(self.scope)[self.use_id].range().start();
-        self.file
-            .lookup_alternatives_in_scope(self.db, self.scope, offset, own_fallback, sourcing)
+        self.file.lookup_alternatives_in_scope(
+            self.db,
+            self.scope,
+            self.use_id,
+            own_fallback,
+            sourcing,
+            unplaced.then_some((self.name, &self.unplaced)),
+        )
     }
 
     /// The files that give the use a sourcing context, without building any

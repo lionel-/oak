@@ -54,10 +54,16 @@ impl EnvironmentChain {
         Self(vec![LoadEnvironment { files: vec![file] }])
     }
 
-    pub(crate) fn lookup_files(&self) -> impl Iterator<Item = File> + '_ {
+    pub(crate) fn lookup_frames(
+        &self,
+    ) -> impl Iterator<Item = impl Iterator<Item = File> + '_> + '_ {
         self.0
             .iter()
-            .flat_map(|environment| environment.files.iter().rev().copied())
+            .map(|environment| environment.files.iter().rev().copied())
+    }
+
+    pub(crate) fn lookup_files(&self) -> impl Iterator<Item = File> + '_ {
+        self.lookup_frames().flatten()
     }
 }
 

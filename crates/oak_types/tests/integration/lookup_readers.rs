@@ -1,10 +1,6 @@
 //! The type at a use for the lookup cases that `oak_db` pins for goto and the
 //! supplier report (`oak_db`'s `tests/lookup_readers.rs`).
 //!
-//! Where those cases read a name as a callee, as in `f()`, the read here is a
-//! plain `f`. Inference records a bare callee as `Unknown` without looking it
-//! up, so a callee's type would not depend on lookup.
-//!
 //! For the same evidence and kind of use, compare the value path's
 //! steps ([`value_steps()`]) with goto and the report ([`walk_labels()`]).
 //! Test values separately when a stub or an attached
@@ -596,22 +592,18 @@ fn test_conditional_export() {
     );
 }
 
-/// The dataset ends value lookup, but navigation and the supplier report
-/// still reach the function behind it.
+/// The dataset ends value lookup for every reader.
 #[test]
 fn test_lazy_data() {
     let (mut db, _dir, packages) = library_db(&[("pkg", "", Some(""), ""), STATS]);
     packages[0].set_lazy_data(&mut db, vec![String::from("filter")]);
     let file = workspace_scripts(&mut db, &[("main.R", "library(pkg)\nfilter\n")])[0];
     let offset = last(&db, file, "filter");
-    let [definition] = file.resolve_at(&db, offset)[..] else {
-        panic!("Expected the stats function")
-    };
-    assert_eq!(definition.file(&db), packages[1].source_files(&db)[0]);
+    assert_eq!(file.resolve_at(&db, offset), []);
     let Some(report) = file.suppliers_at(&db, offset) else {
         panic!("Missing supplier report")
     };
-    assert_eq!(report.supplying_package(&db), Some("stats"));
+    assert_eq!(report.supplying_package(&db), Some("pkg"));
     assert_eq!(type_at(&db, file, "filter"), shown("Unknown"));
     assert_eq!(
         value_steps_at(&db, file, "filter"),
@@ -1047,8 +1039,10 @@ fn test_attached_lazy_data_masks_even_a_conditional_export() {
             ("pkg", namespace, Some("filter <- function(y) y"), ""),
             STATS,
         ]);
-        let file =
-            workspace_scripts(&mut db, &[("main.R", "library(pkg)\nfilter\npkg::filter")])[0];
+        let file = workspace_scripts(&mut db, &[(
+            "main.R",
+            "library(pkg)\nfilter\nfilter()\npkg::filter",
+        )])[0];
         let before = if conditional {
             "function(y) | function(x)"
         } else {
@@ -1057,16 +1051,21 @@ fn test_attached_lazy_data_masks_even_a_conditional_export() {
         assert_eq!(type_at(&db, file, "filter\n"), shown(before));
         packages[0].set_lazy_data(&mut db, vec![String::from("filter")]);
         assert_eq!(type_at(&db, file, "filter\n"), shown("Unknown"));
-        let definitions = file.resolve_at(&db, last(&db, file, "filter\n"));
+        assert_eq!(file.resolve_at(&db, last(&db, file, "filter\n")), []);
+        assert_eq!(type_at(&db, file, "filter()"), shown("function(x)"));
+        let offset = last(&db, file, "filter()");
+        let definitions = file.resolve_at(&db, offset);
         let files: Vec<_> = definitions
             .iter()
             .map(|definition| definition.file(&db))
             .collect();
-        let own = packages[0].source_files(&db)[0];
-        if conditional {
-            assert_eq!(files, [own, packages[1].source_files(&db)[0]]);
-        } else {
-            assert_eq!(files, [own]);
+        assert_eq!(files, packages[1].source_files(&db));
+        let Some(report) = file.suppliers_at(&db, offset) else {
+            panic!("Missing report")
+        };
+        assert_eq!(report.packages, packages);
+        assert_eq!(report.supplying_package(&db), Some("stats"));
+        if !conditional {
             assert_eq!(type_at(&db, file, "pkg::filter"), shown("function(y)"));
         }
     }
@@ -1587,4 +1586,501 @@ fn an_uncertain_mixed_reexport_can_shadow_a_base_call() {
         Some(true)
     );
     assert_eq!(type_at(&db, file, "(1)"), shown("Unknown | 1"));
+}
+
+#[test]
+fn a_dataset_hides_later_value_definitions_but_not_functions() {
+    let (mut db, _dir, packages) = library_db(&[
+        ("ggplot2", "", None, ""),
+        (
+            "other",
+            "export(mpg)",
+            Some("mpg <- function(later) later"),
+            "",
+        ),
+    ]);
+    packages[0].set_lazy_data(&mut db, vec![String::from("mpg")]);
+    let file = workspace_scripts(&mut db, &[(
+        "main.R",
+        "library(other)\nlibrary(ggplot2)\nmpg\nmpg()",
+    )])[0];
+    assert_eq!(file.resolve_at(&db, last(&db, file, "mpg\n")), []);
+    assert_eq!(type_at(&db, file, "mpg\n"), shown("Unknown"));
+    assert_eq!(type_at(&db, file, "mpg()"), shown("function(later)"));
+    let definitions = file.resolve_at(&db, last(&db, file, "mpg()"));
+    assert_eq!(
+        definitions
+            .iter()
+            .map(|def| def.file(&db))
+            .collect::<Vec<_>>(),
+        packages[1].source_files(&db)
+    );
+}
+
+#[test]
+fn a_conditional_attach_is_a_gap_for_a_lazy_callee() {
+    let mask = ("maskc", "export(c)", Some("c <- function(mask) mask"), "");
+    let (mut db, _dir, packages) = library_db(&[mask]);
+    let files = workspace_scripts(&mut db, &[
+        (
+            "outside.R",
+            "if (flag) library(maskc); f <- function() c(1)",
+        ),
+        (
+            "inside.R",
+            "if (flag) { library(maskc); f <- function() c(1) }",
+        ),
+        (
+            "local.R",
+            "if (flag) library(maskc); f <- function() { c <- function(x) x; c(1) }",
+        ),
+        ("eager.R", r#"if (flag) library(maskc); "c"(1)"#),
+    ]);
+    let base = "function(..., recursive = FALSE, use.names = TRUE)";
+    assert_eq!(
+        type_at(&db, files[0], "c(1)"),
+        shown(&format!("Unknown | {base}"))
+    );
+    assert_eq!(type_at(&db, files[1], "c(1)"), shown("function(mask)"));
+    assert_eq!(type_at(&db, files[2], "c(1)"), shown("function(x)"));
+    assert_eq!(
+        type_at(&db, files[3], r#""c""#),
+        shown(&format!("function(mask) | {base}"))
+    );
+    packages[0].set_lazy_data(&mut db, vec![String::from("c")]);
+    assert_eq!(type_at(&db, files[0], "c(1)"), shown(base));
+}
+
+#[test]
+fn a_sourced_callee_skips_the_shared_frame_before_the_callers_attaches() {
+    let front = ("front", "export(f)", Some("f <- function(attached) 0"), "");
+    let (mut db, _dir, _) = library_db(&[front]);
+    for (main, helper, expected) in [
+        (
+            "library(front); f <- function(old) 0; source('helper.R')",
+            "f <- 1; f(1)",
+            "function(attached)",
+        ),
+        (
+            "library(front); source('helper.R')",
+            "f <- 1; h <- function() f(1)",
+            "function(attached)",
+        ),
+        (
+            "library(front); source('helper.R'); f <- 1",
+            "f <- function(own) 0; h <- function() f(1)",
+            "function(own) | function(attached)",
+        ),
+        (
+            "library(front); source('helper.R'); f <- function(later) 0",
+            "f <- 1; h <- function() f(1)",
+            "function(later)",
+        ),
+    ] {
+        let files = workspace_scripts(&mut db, &[("main.R", main), ("helper.R", helper)]);
+        assert_eq!(type_at(&db, files[1], "f(1)"), shown(expected));
+    }
+}
+
+#[test]
+fn a_sourced_body_sees_the_callers_parent_frames() {
+    let mut db = OakDatabase::new();
+    let files = workspace_scripts(&mut db, &[
+        ("app.R", "source('helper.R'); shinyApp(ui, server)"),
+        ("helper.R", "f <- 1; h <- function() f(2)"),
+        ("R/a.R", "f <- function(old) 0"),
+        ("R/b.R", "f <- 2"),
+        ("global.R", "f <- function(parent) 0"),
+    ]);
+    assert_eq!(type_at(&db, files[1], "f(2)"), shown("function(parent)"));
+}
+
+#[test]
+fn a_dataset_over_a_reexport_cannot_make_a_returning_call_never() {
+    let (mut db, _dir, packages) = library_db(&[
+        (
+            "safe",
+            "export(stop)",
+            Some("stop <- function(...) 'safe'"),
+            "",
+        ),
+        ("pkg", "importFrom(base, stop)\nexport(stop)", Some(""), ""),
+        ("base", "", Some("stop <- function(...) NULL"), ""),
+    ]);
+    packages[1].set_lazy_data(&mut db, vec![String::from("stop")]);
+    let file = workspace_scripts(&mut db, &[(
+        "main.R",
+        "library(safe); library(pkg); stop('hi')",
+    )])[0];
+    let offset = last(&db, file, "stop");
+    assert_eq!(type_at(&db, file, "('hi')"), shown("Unknown"));
+    assert_eq!(checked_type_at(&db, file, "stop"), shown("function(...)"));
+    assert_eq!(
+        file.resolve_at(&db, offset)
+            .iter()
+            .map(|def| def.file(&db))
+            .collect::<Vec<_>>(),
+        packages[0].source_files(&db)
+    );
+    assert_eq!(
+        file.suppliers_at(&db, offset)
+            .and_then(|report| report.supplying_package(&db).map(str::to_owned)),
+        shown("safe")
+    );
+}
+
+#[test]
+fn unread_data_over_a_definite_callee_stops_with_uncertainty() {
+    let (mut db, _dir, packages) = library_db(&[
+        (
+            "front",
+            "export(filter)",
+            Some("filter <- function(y) y"),
+            "",
+        ),
+        STATS,
+    ]);
+    let file = workspace_scripts(&mut db, &[("main.R", "library(front); filter()")])[0];
+    packages[0].set_has_lazy_data_index(&mut db).to(true);
+    assert_eq!(
+        checked_type_at(&db, file, "filter"),
+        shown("function(y) | Unknown")
+    );
+    packages[0].set_lazy_data(&mut db, vec![]);
+    assert_eq!(checked_type_at(&db, file, "filter"), shown("function(y)"));
+    packages[0].set_lazy_data(&mut db, vec![String::from("filter")]);
+    assert_eq!(checked_type_at(&db, file, "filter"), shown("function(x)"));
+}
+
+#[test]
+fn a_parent_frame_does_not_restore_an_overwritten_grandparent() {
+    let mut db = OakDatabase::new();
+    let files = workspace_scripts(&mut db, &[
+        ("gp.R", "f <- function(old) 0; source('app.R')"),
+        ("app.R", "f <- 1; source('h.R'); shinyApp(ui, server)"),
+        ("global.R", "# empty"),
+        ("h.R", "f(1)"),
+    ]);
+    assert_eq!(type_at(&db, files[3], "f(1)"), shown("Unknown"));
+}
+
+#[test]
+fn two_grandparents_share_the_overwritten_frame() {
+    let mut db = OakDatabase::new();
+    let files = workspace_scripts(&mut db, &[
+        ("app.R", "source('p.R'); shinyApp(ui, server)"),
+        ("global.R", "# empty"),
+        ("script.R", "f <- function(old) 0; source('p.R')"),
+        ("p.R", "f <- 1; source('h.R')"),
+        ("h.R", "f(1)"),
+    ]);
+    assert_eq!(type_at(&db, files[4], "f(1)"), shown("Unknown"));
+}
+
+#[test]
+fn each_sourcing_call_replays_the_covered_prefix() {
+    let (mut db, _dir, _) = library_db(&[
+        ("p1", "export(f)", Some("f <- function(one) 1"), ""),
+        ("p2", "export(f)", Some("f <- function(two) 2"), ""),
+    ]);
+    let files = workspace_scripts(&mut db, &[
+        (
+            "main.R",
+            "library(p1); source('h.R'); library(p2); source('h.R')",
+        ),
+        ("h.R", "f <- 1; f(1)"),
+    ]);
+    assert_eq!(
+        type_at(&db, files[1], "f(1)"),
+        shown("function(one) | function(two)")
+    );
+    assert_eq!(value_steps_at(&db, files[1], "f(1)"), [
+        "own chain",
+        "top level: definite",
+        "base stub: undefined",
+        "chain from main.R",
+        "top level: definite",
+        "package p1: definite",
+        "chain from main.R",
+        "top level: definite",
+        "package p2: definite",
+    ]);
+}
+
+const MASK_STOP: Library = (
+    "maskstop",
+    "export(stop)",
+    Some("stop <- function(mask) mask"),
+    "",
+);
+const MAYBE_STOP: &str = "Unknown | (function(..., call. = TRUE, domain = NULL) -> Never)";
+
+#[test]
+fn conditional_attach_in_a_lazy_body_can_mask_a_callee() {
+    let (mut db, _dir, _) = library_db(&[MASK_STOP]);
+    for code in [
+        "f <- function() { if (flag) library(maskstop); stop('hi') }",
+        "f <- function() { if (flag) library(maskstop); function() stop('hi') }",
+    ] {
+        let file = workspace_scripts(&mut db, &[("main.R", code)])[0];
+        assert_eq!(type_at(&db, file, "stop("), shown(MAYBE_STOP));
+    }
+}
+
+#[test]
+fn a_deferred_alias_keeps_the_conditional_attach_gap() {
+    let (mut db, _dir, _) = library_db(&[MASK_STOP]);
+    let file = workspace_scripts(&mut db, &[(
+        "main.R",
+        "if (flag) library(maskstop); f <- function() { g <- stop; g('hi') }",
+    )])[0];
+    assert_eq!(type_at(&db, file, "g('hi')"), shown(MAYBE_STOP));
+    assert_eq!(type_at(&db, file, "stop;"), shown(MAYBE_STOP));
+}
+
+#[test]
+fn a_conditional_repeat_of_a_dependency_cannot_mask_again() {
+    let (mut db, _dir, _) = library_db(&[MASK_STOP, ("wrapper", "", Some(""), "maskstop")]);
+    let file = workspace_scripts(&mut db, &[(
+        "main.R",
+        "library(wrapper); if (flag) library(maskstop); function() stop('hi')",
+    )])[0];
+    assert_eq!(type_at(&db, file, "stop("), shown("function(mask)"));
+}
+
+/// The two packages define visibly different functions. Each row gives the
+/// type, goto targets and selected supplier, for a value and a call head.
+#[test]
+fn attached_dataset_matrix() {
+    let stats: &[usize] = &[1];
+    let front: &[usize] = &[0];
+    let both: &[usize] = &[0, 1];
+    let later = ("function(x)", stats, Some("stats"));
+    let data = ("Unknown", &[][..], Some("front"));
+    let possible_data = ("Unknown | function(x)", stats, None);
+    let export = ("function(y) | Unknown", front, Some("front"));
+    let possible_export = ("function(y) | Unknown | function(x)", both, None);
+    let conditional = (possible_export.0, both, Some("stats"));
+    for (known, namespace, certain, possible) in [
+        (true, "", [data, later], [possible_data, later]),
+        (true, "export(filter)", [data, later], [
+            possible_data,
+            later,
+        ]),
+        (
+            false,
+            "",
+            [(possible_data.0, stats, Some("stats")), later],
+            [possible_data, later],
+        ),
+        (false, "export(filter)", [export; 2], [possible_export; 2]),
+        (
+            false,
+            "if (unix) export(filter)",
+            [conditional; 2],
+            [possible_export; 2],
+        ),
+    ] {
+        let (mut db, _dir, packages) = library_db(&[
+            ("front", namespace, Some("filter <- function(y) y"), ""),
+            STATS,
+        ]);
+        packages[0].set_has_lazy_data_index(&mut db).to(true);
+        if known {
+            packages[0].set_lazy_data(&mut db, vec![String::from("filter")]);
+        }
+        for (prefix, expected) in [("", certain), ("if (flag) ", possible)] {
+            let code = format!("{prefix}library(front)\nfilter\nfilter()");
+            let file = workspace_scripts(&mut db, &[("main.R", &code)])[0];
+            for (needle, (ty, targets, supplier)) in
+                ["filter\n", "filter()"].into_iter().zip(expected)
+            {
+                let offset = last(&db, file, needle);
+                assert_eq!(checked_type_at(&db, file, needle), shown(ty));
+                let files = file
+                    .resolve_at(&db, offset)
+                    .into_iter()
+                    .map(|def| def.file(&db))
+                    .collect::<Vec<_>>();
+                let expected_files = targets
+                    .iter()
+                    .map(|&index| packages[index].source_files(&db)[0])
+                    .collect::<Vec<_>>();
+                assert_eq!(files, expected_files);
+                let Some(report) = file.suppliers_at(&db, offset) else {
+                    panic!("Missing report")
+                };
+                assert_eq!(report.supplying_package(&db), supplier);
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_heads_respect_attach_visibility_and_local_writes() {
+    for (code, second) in [
+        ("filter(1); library(front); filter(2)", "function(y)"),
+        (
+            "function() { filter(1); library(front); filter(2) }",
+            "function(y)",
+        ),
+        // Both calls follow the attach in source order but lie outside its
+        // arm. Only the eager candidates distinguish them.
+        (
+            "if (flag) library(front) else filter(1); filter(2)",
+            "function(y) | function(x)",
+        ),
+    ] {
+        let (mut db, _dir, _) = library_db(&[
+            (
+                "front",
+                "export(filter)",
+                Some("filter <- function(y) y"),
+                "",
+            ),
+            STATS,
+        ]);
+        let file = workspace_scripts(&mut db, &[("main.R", code)])[0];
+        assert_eq!(type_at(&db, file, "filter(1)"), shown("function(x)"));
+        assert_eq!(type_at(&db, file, "filter(2)"), shown(second));
+    }
+    for code in [
+        "f(1); f <- function(x) x; f(2)",
+        "function() { f(1); f <- function(x) x; f(2) }",
+    ] {
+        let mut db = OakDatabase::new();
+        let file = workspace_scripts(&mut db, &[("main.R", code)])[0];
+        assert_eq!(type_at(&db, file, "f(1)"), shown("Unknown"));
+        assert_eq!(type_at(&db, file, "f(2)"), shown("function(x)"));
+    }
+}
+
+const BASE_STOP: &str = "function(..., call. = TRUE, domain = NULL) -> Never";
+const SOURCED_STOP: &str = "(function(..., call. = TRUE, domain = NULL) -> Never) | Unknown";
+
+#[test]
+fn a_sourcing_files_conditional_attach_reaches_heads_and_values() {
+    for target in ["h.R", "mid.R"] {
+        let (mut db, _dir, _) = library_db(&[MASK_STOP]);
+        let main = format!("if (flag) library(maskstop); source('{target}')");
+        let mut scripts = vec![
+            ("main.R", main.as_str()),
+            (
+                "h.R",
+                "stop('a'); stop; g <- function() { stop('hi'); stop }",
+            ),
+        ];
+        if target == "mid.R" {
+            scripts.push(("mid.R", "source('h.R')"));
+        }
+        let helper = workspace_scripts(&mut db, &scripts)[1];
+        for needle in ["stop('a')", "stop;", "stop('hi')", "stop }"] {
+            assert_eq!(type_at(&db, helper, needle), shown(SOURCED_STOP));
+        }
+    }
+}
+
+#[test]
+fn a_sourcing_attach_gap_belongs_to_the_call_that_can_see_it() {
+    let (mut db, _dir, _) = library_db(&[MASK_STOP]);
+    let files = workspace_scripts(&mut db, &[
+        (
+            "main.R",
+            "source('h.R'); if (flag) library(maskstop); source('h.R')",
+        ),
+        ("h.R", "stop('hi')"),
+    ]);
+    assert_eq!(value_steps_at(&db, files[1], "stop("), [
+        "own chain",
+        "top level: undefined",
+        "base stub: definite",
+        "chain from main.R",
+        "top level: undefined",
+        "sourcing main.R: undefined",
+        "base stub: definite",
+        "chain from main.R",
+        "top level: undefined",
+        "sourcing main.R: undefined",
+        "attach gap: possible",
+        "base stub: definite",
+    ]);
+}
+
+#[test]
+fn only_deferred_reads_see_a_conditional_attach_after_source() {
+    let (mut db, _dir, _) = library_db(&[MASK_STOP]);
+    let files = workspace_scripts(&mut db, &[
+        ("main.R", "source('h.R'); if (flag) library(maskstop)"),
+        ("h.R", "stop('a'); g <- function() stop('hi')"),
+    ]);
+    assert_eq!(type_at(&db, files[1], "stop('a')"), shown(BASE_STOP));
+    assert_eq!(type_at(&db, files[1], "stop('hi')"), shown(SOURCED_STOP));
+}
+
+#[test]
+fn a_sourcing_gap_respects_the_name_and_use_kind() {
+    let (mut db, _dir, packages) = library_db(&[MASK_STOP]);
+    let files = workspace_scripts(&mut db, &[
+        ("main.R", "if (flag) library(maskstop); source('h.R')"),
+        ("h.R", "stop; stop('hi'); c(1)"),
+    ]);
+    assert_eq!(type_at(&db, files[1], "stop('hi')"), shown(SOURCED_STOP));
+    assert_eq!(
+        type_at(&db, files[1], "c(1)"),
+        shown("function(..., recursive = FALSE, use.names = TRUE)")
+    );
+    packages[0].set_lazy_data(&mut db, vec![String::from("stop")]);
+    assert_eq!(type_at(&db, files[1], "stop('hi')"), shown(BASE_STOP));
+    assert_eq!(type_at(&db, files[1], "stop;"), shown(SOURCED_STOP));
+}
+
+#[test]
+fn a_shared_grandparent_precedes_the_loader_parent() {
+    let mut db = OakDatabase::new();
+    let files = workspace_scripts(&mut db, &[
+        ("gp.R", "f <- function(old) 0; source('app.R')"),
+        (
+            "app.R",
+            "if (flag) f <- 1; source('h.R'); shinyApp(ui, server)",
+        ),
+        ("global.R", "f <- function(g) 0"),
+        ("h.R", "g <- function() { f(1); f }"),
+    ]);
+    assert_eq!(
+        type_at(&db, files[3], "f(1)"),
+        shown("function(old) | function(g)")
+    );
+    assert_eq!(
+        checked_type_at(&db, files[3], "f }"),
+        shown("1 | function(old)")
+    );
+    assert_eq!(value_steps_at(&db, files[3], "f(1)"), [
+        "lexical: undefined",
+        "own chain",
+        "base stub: undefined",
+        "chain from app.R",
+        "file app.R: possible",
+        "file gp.R: definite",
+        "file global.R: definite",
+    ]);
+}
+
+#[test]
+fn merged_shared_grandparents_precede_the_loader_parent() {
+    let mut db = OakDatabase::new();
+    let files = workspace_scripts(&mut db, &[
+        ("app.R", "source('p.R'); shinyApp(ui, server)"),
+        ("global.R", "f <- function(g) 0"),
+        ("script.R", "f <- function(old) 0; source('p.R')"),
+        ("p.R", "if (flag) f <- 1; source('h.R')"),
+        ("h.R", "g <- function() { f(1); f }"),
+    ]);
+    assert_eq!(
+        type_at(&db, files[4], "f(1)"),
+        shown("function(old) | function(g)")
+    );
+    assert_eq!(
+        checked_type_at(&db, files[4], "f }"),
+        shown("1 | function(old) | function(g)")
+    );
 }

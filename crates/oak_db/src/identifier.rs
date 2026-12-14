@@ -12,6 +12,7 @@ use biome_rowan::TokenAtOffset;
 use oak_core::syntax_ext::AnyRSelectorExt;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::ScopedUseId;
+use oak_semantic::semantic_index::UseKind;
 
 use crate::Db;
 use crate::Definition;
@@ -132,8 +133,8 @@ impl<'db> File {
         Some((name, range, defs))
     }
 
-    /// How the name at `range` is spelled, when `range` is exactly a bare
-    /// identifier or string literal. Computed names return `None` because
+    /// How to spell a replacement for the name at `range`, when `range` is
+    /// exactly one name token. Computed names return `None` because
     /// their definition ranges cover expressions, such as `c("x")` in
     /// `assign(c("x"), 1)`.
     pub fn name_spelling_at(self, db: &'db dyn Db, range: TextRange) -> Option<NameSpelling> {
@@ -142,8 +143,16 @@ impl<'db> File {
         if !is_name_token(&token) || token.text_trimmed_range() != range {
             return None;
         }
+        // A string call head names a function directly. Unlike a string
+        // binding in `assign()`, it can be replaced by an identifier.
+        if token.kind() == RSyntaxKind::IDENT ||
+            self.semantic_index(db)
+                .use_at(range.start())
+                .is_some_and(|(_, _, site)| site.kind() == UseKind::Callee)
+        {
+            return Some(NameSpelling::Identifier);
+        }
         match token.kind() {
-            RSyntaxKind::IDENT => Some(NameSpelling::Identifier),
             RSyntaxKind::R_DOUBLE_QUOTED_STRING_LITERAL => Some(NameSpelling::Quoted('"')),
             RSyntaxKind::R_SINGLE_QUOTED_STRING_LITERAL => Some(NameSpelling::Quoted('\'')),
             RSyntaxKind::R_RAW_STRING_LITERAL => Some(NameSpelling::RawString),
@@ -287,10 +296,10 @@ pub struct ResolvedUse<'db> {
     pub replacement: Option<Definition<'db>>,
 }
 
-/// How a single name token is written in the source.
+/// How to write a replacement for a single name token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameSpelling {
-    /// A bare or backticked identifier.
+    /// A bare or backticked identifier, including for a string call head.
     Identifier,
     /// A string literal opened by this quote character.
     Quoted(char),

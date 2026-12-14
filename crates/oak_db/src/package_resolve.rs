@@ -139,7 +139,7 @@ pub(crate) struct PackageResolution<'db> {
 }
 
 impl<'db> PackageResolution<'db> {
-    fn new(binding: Binding, source: PackageSource<'db>) -> Self {
+    pub(crate) fn new(binding: Binding, source: PackageSource<'db>) -> Self {
         Self {
             binding,
             source,
@@ -147,7 +147,7 @@ impl<'db> PackageResolution<'db> {
         }
     }
 
-    fn unresolved() -> Self {
+    pub(crate) fn unresolved() -> Self {
         Self::new(Binding::Unresolved, PackageSource::default())
     }
 
@@ -196,6 +196,10 @@ impl<'db> PackageResolution<'db> {
         self.competing_import
     }
 
+    pub(crate) fn source(&self) -> &PackageSource<'db> {
+        &self.source
+    }
+
     pub(crate) fn into_source(self) -> PackageSource<'db> {
         self.source
     }
@@ -207,11 +211,10 @@ pub(crate) enum Donor<'db> {
     Missing(&'db str),
 }
 
-/// The name, use position and reader demand for bulk imports and attaches.
+/// The name and reader demand for bulk imports and attaches.
 pub(crate) struct PackageLookup<'db> {
     db: &'db dyn Db,
     name: Name<'db>,
-    value_position: bool,
     projection: PackageProjection,
     declared_exports: bool,
 }
@@ -220,43 +223,36 @@ impl<'db> PackageLookup<'db> {
     pub(crate) fn new(
         db: &'db dyn Db,
         name: Name<'db>,
-        value_position: bool,
         projection: PackageProjection,
         declared_exports: bool,
     ) -> Self {
         Self {
             db,
             name,
-            value_position,
             projection,
             declared_exports,
         }
     }
 
     pub(crate) fn import(&self, package: Package) -> PackageResolution<'db> {
-        let checks = self.declared_exports.then_some(DeclaredExports {
-            possible_attach: false,
-            check_data: false,
-        });
-        package.exported_binding(self.db, self.name, self.projection, checks)
+        package.exported_binding(
+            self.db,
+            self.name,
+            self.projection,
+            self.declared_exports.then_some(DeclaredExports {
+                possible_attach: false,
+            }),
+        )
     }
 
     pub(crate) fn attach(&self, package: Package, possible_attach: bool) -> PackageResolution<'db> {
-        let checks = self.declared_exports.then_some(DeclaredExports {
-            possible_attach,
-            check_data: !self.value_position,
-        });
-        let exports = || package.exported_binding(self.db, self.name, self.projection, checks);
-        if !self.value_position {
-            return exports();
-        }
-        // attachNamespace() copies datasets over exports. A known dataset
-        // masks the export without needing to resolve it.
-        match lazy_data_contains(self.db, package, self.name) {
-            Some(true) => PackageResolution::new(Binding::LazyData, PackageSource::unknown()),
-            Some(false) => exports(),
-            None => exports().with_possible_dataset(),
-        }
+        package.attached_binding(
+            self.db,
+            self.name,
+            self.projection,
+            self.declared_exports
+                .then_some(DeclaredExports { possible_attach }),
+        )
     }
 }
 
@@ -447,6 +443,29 @@ impl<'db> Package {
             .assume_exported()
     }
 
+    /// Repeated uses of the same name share the whole attach decision,
+    /// including dataset membership on both export hits and misses. Only
+    /// the finished lookup reads attaches here. Re-exports go through
+    /// `resolve_named_export()`, never back through the search path.
+    #[salsa::tracked(returns(clone))]
+    fn attached_binding(
+        self,
+        db: &'db dyn Db,
+        name: Name<'db>,
+        projection: PackageProjection,
+        checks: Option<DeclaredExports>,
+    ) -> PackageResolution<'db> {
+        // attachNamespace() copies datasets over exports. The resulting
+        // binding is the same for every use; Coverage decides who skips it.
+        match lazy_data_contains(db, self, name) {
+            Some(true) => PackageResolution::new(Binding::LazyData, PackageSource::unknown()),
+            Some(false) => self.exported_binding(db, name, projection, checks),
+            None => self
+                .exported_binding(db, name, projection, checks)
+                .with_possible_dataset(),
+        }
+    }
+
     /// Attaches, imports and `::` share this single export decision. If
     /// namespace lookup establishes no binding, `checks: None` asks only
     /// about a conditional `export()` that could supply definitions.
@@ -468,17 +487,15 @@ impl<'db> Package {
             },
             _ => return exported,
         }
-        let binding = match checks {
+        let evidence = match checks {
             Some(checks) => export_evidence(db, self, name, checks),
-            None if self.has_conditional_export(db, name) => {
-                Binding::Conditional(Condition::Export)
-            },
-            None => Binding::Unresolved,
+            None if self.has_conditional_export(db, name) => ExportEvidence::Conditional,
+            None => ExportEvidence::Absent,
         };
-        match binding {
-            Binding::Unresolved => exported,
+        match evidence {
+            ExportEvidence::Absent => exported,
             // A conditional directive admits own definitions, not imports.
-            Binding::Conditional(Condition::Export) => {
+            ExportEvidence::Conditional => {
                 let own = self.resolve_projected_binding(
                     db,
                     name,
@@ -486,15 +503,12 @@ impl<'db> Package {
                     projection,
                 );
                 PackageResolution {
-                    binding,
+                    binding: Binding::Conditional(Condition::Export),
                     ..own.with_namespace_fallback()
                 }
             },
-            Binding::Incomplete(_) | Binding::LazyData => {
-                PackageResolution::new(binding, PackageSource::unknown())
-            },
-            Binding::Definite | Binding::Conditional(Condition::Write) => {
-                unreachable!("export_evidence cannot establish a write or a definite binding")
+            ExportEvidence::Incomplete(missing) => {
+                PackageResolution::new(Binding::Incomplete(missing), PackageSource::unknown())
             },
         }
     }
@@ -510,13 +524,19 @@ impl<'db> Package {
     }
 }
 
-/// Extra checks after exports establish no binding. A certain value attach
-/// has already checked data and shares the bulk import's export-only key.
-/// A possible attach also checks whether an export can be ruled out.
+/// A possible attach also checks whether missing metadata could hide an
+/// export. Other attaches and bulk imports share one key per name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct DeclaredExports {
     possible_attach: bool,
-    check_data: bool,
+}
+
+/// What metadata can add after namespace lookup found no binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, salsa::SalsaValue)]
+enum ExportEvidence {
+    Absent,
+    Conditional,
+    Incomplete(Missing),
 }
 
 /// Cache the evidence per name, independently of projection and file text.
@@ -527,24 +547,21 @@ fn export_evidence<'db>(
     package: Package,
     name: Name<'db>,
     checks: DeclaredExports,
-) -> Binding {
+) -> ExportEvidence {
     if matches!(
         package.export_status(db, name.text(db)),
         ExportStatus::Pattern | ExportStatus::Unrestricted
     ) && !package.exports_known(db)
     {
-        return Binding::Incomplete(Missing::ExportNames);
+        return ExportEvidence::Incomplete(Missing::ExportNames);
     }
     if package.has_conditional_export(db, name) {
-        return Binding::Conditional(Condition::Export);
+        return ExportEvidence::Conditional;
     }
     if checks.possible_attach && attached_export_may_bind(db, package, name) {
-        return Binding::Incomplete(Missing::ExportDirectives);
+        return ExportEvidence::Incomplete(Missing::ExportDirectives);
     }
-    if checks.check_data && lazy_data_contains(db, package, name) == Some(true) {
-        return Binding::LazyData;
-    }
-    Binding::Unresolved
+    ExportEvidence::Absent
 }
 
 impl File {
