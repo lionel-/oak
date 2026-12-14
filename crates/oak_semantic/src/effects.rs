@@ -36,7 +36,11 @@ pub use domain::ArgumentDomain;
 pub use domain::CalleeDomains;
 pub use domain::Domain;
 pub(crate) use operand::CallEnv;
+pub use operand::DeclaredResult;
+pub use words::combine_values;
 pub(crate) use words::ArgumentTreatment;
+pub use words::CombineArgument;
+pub use words::CombineOperands;
 
 pub use crate::value_eval::CallContext;
 pub use crate::value_eval::CalleeImport;
@@ -139,13 +143,6 @@ impl DeclarationTable {
         self.named(name)
             .iter()
             .any(|entry| entry.declaration.is_semantic())
-    }
-
-    /// Type-only results are not semantic declarations.
-    pub fn declares_environment(&self, name: &str) -> bool {
-        self.named(name)
-            .iter()
-            .any(|entry| entry.declaration.has_environment_result())
     }
 
     /// Include type-only returns, which the scan's `lookup()` skips.

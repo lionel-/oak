@@ -81,7 +81,7 @@ fn test_declared_environment_results() {
             "if (flag) environment <- identity; e <- environment(); e",
             "e"
         ),
-        shown("Unknown")
+        shown("Unknown | environment")
     );
     assert_eq!(
         type_in("evalq(environment(), e)", "()"),

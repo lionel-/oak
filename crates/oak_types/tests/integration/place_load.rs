@@ -81,7 +81,7 @@ fn test_use_that_may_be_unbound_has_the_type_of_its_bindings() {
         shown("\"a\"")
     );
     // The analysis allows zero loop iterations. The first iteration reads
-    // an unbound `x`, the cycle's placeholder. `infer_c()` strips it to
+    // an unbound `x`, the cycle's placeholder. `infer_combine()` strips it to
     // `Never`, and `binding_type()` turns a `Never` binding into `Unknown`.
     assert_eq!(
         type_in("for (i in 1:3) x <- c(x, 1)\nx\n", "x\n"),
@@ -463,6 +463,8 @@ fn test_unidentified_environment_only_affects_lookups_that_fall_through() {
 fn test_unidentified_ancestor_without_a_binding() {
     let contents = "x <- 1; with(df, { f <- function() x })";
     assert_eq!(type_in(contents, "x }"), shown("Unknown | 1"));
+    let contents = "x <- 1; with(df, { function() { x; stop(); missing_name } })";
+    assert_eq!(type_in(contents, "();"), shown("Unknown"));
 }
 
 #[test]

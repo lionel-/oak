@@ -3,7 +3,8 @@
 //! mutated descendants and the named corpus cases.
 //!
 //! In each database, also check every grouped callee type against a direct
-//! walk from its own use. Across databases compare display strings and
+//! walk from its own use. Compare the results of these calls across edits
+//! and fresh databases. Across databases compare display strings and
 //! identify functions by path and scope ordinal, since different literals
 //! can display the same header. Salsa ids never enter that comparison.
 //! `oak_db::fuzz::probe` skips a checkpoint by the semantic oracle's rule
@@ -24,6 +25,8 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
 
+use aether_path::FilePath;
+use biome_rowan::TextSize;
 use oak_db::fuzz::probe;
 use oak_db::fuzz::probe::Checkpoint;
 use oak_db::fuzz::probe::EventCallback;
@@ -39,10 +42,15 @@ use oak_db::stub_file;
 use oak_db::Db;
 use oak_db::File;
 use oak_db::Name;
+use oak_db::OakDatabase;
+use oak_scan::DbScan;
 use oak_semantic::semantic_index::SourceRank;
 use oak_semantic::semantic_index::UseKind;
 use salsa::EventKind;
+use salsa::Setter;
+use url::Url;
 
+use super::fixtures::union;
 use crate::infer::use_ids;
 use crate::place::Definedness;
 use crate::place::Place;
@@ -622,6 +630,10 @@ fn types(db: &dyn Db, files: &[FileView<'_>], functions: &mut FunctionCases) -> 
                     continue;
                 }
                 let at = site.range();
+                // The generator writes `(` immediately after the head. Probe
+                // the call as well as the head, even outside a query site.
+                let result = model.type_at(at.end()).map(|ty| render_type(db, ty));
+                answers.push(format!("{path} call at {at:?}: {result:?}"));
                 let head = use_ids(db, scope)[&at];
                 functions.shared_heads += usize::from(head != id);
 
@@ -819,4 +831,52 @@ fn test_gaps_report_unconverged_and_converged_unreachable_queries() {
     });
     let converged = BTreeMap::from([(String::from("a"), 1), (String::from("b"), 1)]);
     assert_eq!(queries.gaps(&converged), Gaps::default());
+}
+
+/// Edit the head and arguments in one database. Compare the joined
+/// call with separate calls at the same arguments. `contains()` alone would
+/// let a spurious `Unknown` hide a lost alternative.
+#[test]
+fn calls_agree_with_binding_the_members_separately() {
+    let mut db = OakDatabase::new();
+    let url = match Url::parse("file:///project/R/calls.R") {
+        Ok(url) => url,
+        Err(err) => panic!("Invalid test URL: {err}"),
+    };
+    let file = db.upsert_editor(FilePath::from_url(&url), String::new());
+    let heads = [
+        "c",
+        "stop",
+        "globalenv",
+        "environment",
+        "(function() 1)",
+        "unknown()",
+    ];
+    for first in heads {
+        for second in heads {
+            for args in ["", "TRUE, 1L", "call. = TRUE, call. = FALSE", "..."] {
+                let source = format!(
+                    "function(...) {{
+                    f <- if (flag) {first} else {second}
+                    x <- {first}({args})
+                    y <- {second}({args})
+                    z <- f({args})
+                }}"
+                );
+                file.set_source_text_override(&mut db).to(Some(source));
+                let model = SemanticModel::new(&db, file);
+                let source = file.source_text(&db);
+                let [left, right, joined] = ["x <-", "y <-", "z <-"].map(|target| {
+                    let Some(offset) = source.find(target) else {
+                        panic!("missing target: {target}")
+                    };
+                    let Some(ty) = model.type_at(TextSize::from(offset as u32)) else {
+                        panic!("missing type: {source}")
+                    };
+                    ty
+                });
+                assert_eq!(joined, union(&db, &[left, right]), "{source}");
+            }
+        }
+    }
 }

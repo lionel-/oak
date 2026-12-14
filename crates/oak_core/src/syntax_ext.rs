@@ -72,14 +72,26 @@ impl AnyRStatementExt for AnyRStatement {
     }
 }
 
+/// The pipe operator directly to the left of a call, by syntax alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pipe {
+    Native,
+    Magrittr,
+}
+
 pub trait RCallExt {
     /// The value expression of the argument at `position`, counting in call
     /// order. `None` when there's no argument there or it has no value.
     fn argument_value(&self, position: usize) -> Option<AnyRExpression>;
 
+    /// The pipe whose right-hand side is this call, if any.
+    fn pipe(&self) -> Option<Pipe>;
+
     /// Whether this call is directly on the right of `|>` or `%>%`,
     /// regardless of any placeholder arguments.
-    fn is_piped(&self) -> bool;
+    fn is_piped(&self) -> bool {
+        self.pipe().is_some()
+    }
 }
 
 impl RCallExt for RCall {
@@ -93,17 +105,15 @@ impl RCallExt for RCall {
             .value()
     }
 
-    fn is_piped(&self) -> bool {
-        let Some(binary) = self.syntax().parent().and_then(RBinaryExpression::cast) else {
-            return false;
+    fn pipe(&self) -> Option<Pipe> {
+        let binary = RBinaryExpression::cast(self.syntax().parent()?)?;
+        let operator = binary.operator().ok()?;
+        let pipe = match operator.text_trimmed() {
+            "|>" => Pipe::Native,
+            "%>%" => Pipe::Magrittr,
+            _ => return None,
         };
-        let is_right = binary
-            .right()
-            .is_ok_and(|right| right.syntax() == self.syntax());
-        let is_pipe = binary
-            .operator()
-            .is_ok_and(|operator| matches!(operator.text_trimmed(), "|>" | "%>%"));
-        is_right && is_pipe
+        (binary.right().ok()?.syntax() == self.syntax()).then_some(pipe)
     }
 }
 

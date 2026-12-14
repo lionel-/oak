@@ -874,8 +874,12 @@ fn test_type_word_outside_type_position_is_invalid() {
 #[test]
 fn test_bare_and_called_words_are_equivalent() {
     assert_eq!(
-        parse_clean("function(...) declare(oak(Combine, Returns(Never)))"),
-        parse_clean("function(...) declare(oak(Combine(), Returns(Never())))")
+        parse_clean("function(...) declare(oak(Combine))"),
+        parse_clean("function(...) declare(oak(Combine()))")
+    );
+    assert_eq!(
+        parse_clean("function(...) declare(oak(Returns(Never)))"),
+        parse_clean("function(...) declare(oak(Returns(Never())))")
     );
 }
 
@@ -894,7 +898,7 @@ fn test_duplicate_single_entries() {
     assert_eq!(
         messages("function(x) declare(oak(Returns(Never), Returns(.(x))))"),
         vec![String::from(
-            "A declaration holds at most one `Returns()` entry."
+            "A declaration holds at most one `Combine` or `Returns()` entry."
         )]
     );
     assert_eq!(
@@ -905,6 +909,27 @@ fn test_duplicate_single_entries() {
             "A declaration holds at most one `Assign()` or `BindingOperator` entry."
         )]
     );
+}
+
+#[test]
+fn combine_and_returns_conflict_in_either_order() {
+    for (first, second) in [
+        ("Combine(...)", "Returns(Never)"),
+        ("Returns(Never)", "Combine(...)"),
+    ] {
+        let source = format!("function(...) declare(oak({first}, {second}))");
+        let parsed = parse_source(&source);
+        assert_eq!(
+            parsed.declaration,
+            parse_clean(&format!("function(...) declare(oak({first}))"))
+        );
+        assert_eq!(parsed.diagnostics, vec![DeclarationDiagnostic {
+            range: range_of(&source, second),
+            message: String::from(
+                "A declaration holds at most one `Combine` or `Returns()` entry."
+            ),
+        }]);
+    }
 }
 
 #[test]

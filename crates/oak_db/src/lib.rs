@@ -95,7 +95,6 @@ pub use file_resolve::SupplierEvidence;
 pub use file_resolve::SupplierPath;
 pub use file_resolve::SupplierPaths;
 pub use file_resolve::SupplierReport;
-pub use file_resolve::SupplyingPackage;
 pub use file_revision::FileRevision;
 pub use file_sections::CommentSection;
 pub use file_source_site::SourceSite;

@@ -12,7 +12,6 @@ use crate::File;
 use crate::FileRevision;
 use crate::Scope;
 use crate::SupplierEvidence;
-use crate::SupplyingPackage;
 
 fn new_file(db: &TestDb, contents: &str) -> File {
     File::new(
@@ -155,13 +154,7 @@ fn unidentified_scope_can_supply_a_name_without_a_definition() {
     let Some(stop) = file.suppliers_at(&db, offset_of(source, "stop")) else {
         panic!("missing stop")
     };
-    assert_eq!(
-        stop.supplying_package_with_shadowing(&db),
-        Some(SupplyingPackage {
-            package: "base",
-            may_be_shadowed: true
-        })
-    );
+    assert_eq!(stop.supplying_package(&db), Some("base"));
     assert!(!report.uncertain_eager_attach);
     assert!(file.name_may_be_in_scope(&db, offset, "missing_name"));
     let definitions = file.resolve_at(&db, offset_of(source, "x;"));

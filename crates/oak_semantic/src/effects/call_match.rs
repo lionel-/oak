@@ -3,10 +3,9 @@
 //! the arguments go. Each word of the declaration reads its operands through
 //! it (see `words.rs`).
 
-use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
-use aether_syntax::RSyntaxKind;
-use biome_rowan::AstNode;
+use oak_core::syntax_ext::Pipe;
+use oak_core::syntax_ext::RCallExt;
 
 use crate::declaration::Declaration;
 use crate::effects::operand::CallOperands;
@@ -64,7 +63,7 @@ impl<'a> CallMatch<'a> {
         let placement = if rejected && !declaration.matches_after_evaluation() {
             Placement::Rejected
         } else if rejected ||
-            is_native_pipe_rhs(call) ||
+            call.pipe() == Some(Pipe::Native) ||
             matched.forwards_dots() ||
             matched.has_unplaced_name()
         {
@@ -109,17 +108,38 @@ impl<'a> CallMatch<'a> {
     }
 }
 
-/// Whether `call` is the right-hand side of a native pipe, `lhs |> call`,
-/// which R evaluates with `lhs` spliced in as the first argument.
-pub(crate) fn is_native_pipe_rhs(call: &RCall) -> bool {
-    let Some(parent) = call.syntax().parent().and_then(RBinaryExpression::cast) else {
-        return false;
-    };
-    let Ok(operator) = parent.operator() else {
-        return false;
-    };
-    operator.kind() == RSyntaxKind::PIPE &&
-        parent
-            .right()
-            .is_ok_and(|right| right.syntax() == call.syntax())
+#[cfg(test)]
+mod tests {
+    use aether_parser::parse;
+    use aether_parser::RParserOptions;
+    use aether_syntax::RCall;
+    use biome_rowan::AstNode;
+
+    use super::CallMatch;
+    use crate::effects::DeclaredResult;
+    use crate::stubs::bundled_declarations;
+
+    #[test]
+    fn uncertain_placement_is_not_an_absent_result_rule() {
+        let parsed = parse("f(...)", RParserOptions::default());
+        let Some(call) = parsed.tree().syntax().descendants().find_map(RCall::cast) else {
+            panic!("Missing call")
+        };
+        let matched = |name| {
+            let Some(declaration) = bundled_declarations().lookup_declaration("base", name) else {
+                panic!("Missing declaration for {name}")
+            };
+            CallMatch::new(declaration, &call)
+        };
+        for name in ["c", "environment"] {
+            assert!(matches!(
+                matched(name).declared_result(|_| None),
+                DeclaredResult::Withheld
+            ));
+        }
+        assert!(matches!(
+            matched("with").declared_result(|_| None),
+            DeclaredResult::NoRule
+        ));
+    }
 }

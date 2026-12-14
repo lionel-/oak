@@ -291,7 +291,7 @@ impl CallContext<'_> {
                 }
                 return self.static_call_value(call, &resolution);
             },
-            _ => literal_value(value)?,
+            _ => return literal_constant(value),
         };
         within_budget(&value).then_some(value)
     }
@@ -464,6 +464,11 @@ impl ValueBudget {
         }
         self.elements <= MAX_VALUE_ELEMENTS && self.bytes <= MAX_VALUE_BYTES
     }
+}
+
+/// A literal as static evaluation reads it, including the folding budget.
+pub fn literal_constant(value: &AnyRExpression) -> Option<Value> {
+    literal_value(value).filter(within_budget)
 }
 
 /// The value of a literal: a string, `TRUE`, `FALSE`, `NULL`, a typed `NA`,

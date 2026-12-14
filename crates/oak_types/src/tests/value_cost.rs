@@ -863,6 +863,29 @@ fn test_package_edits_reinfer_the_reader_only_when_the_function_changes() {
     }
 }
 
+/// Neither accepting nor rejecting the argument of an undeclared function
+/// changes the result. Editing its formals should not invalidate the caller.
+#[test]
+fn an_undeclared_call_does_not_read_the_signature() {
+    let mut cost = CostDb::new();
+    let package = install_packages(&mut cost, &[P])[0];
+    let source = package.source_files(&cost.db)[0];
+    let reader = workspace_scripts(&mut cost, &[("main.R", "library(p)\ny <- f(1)\ny\n")])[0];
+    let offset = offsets(&cost.db, reader, "y\n")[0];
+    for text in ["f <- function() 1", "f <- function(x) 1"] {
+        source
+            .set_source_text_override(&mut cost.db)
+            .to(Some(text.to_string()));
+        assert_eq!(
+            SemanticModel::new(&cost.db, reader).type_at(offset),
+            Some(Type::Unknown)
+        );
+        assert_eq!(cost.executions("FunctionId < 'db >::signature"), 0);
+        assert_eq!(cost.executions("infer_scope_types"), 1);
+        assert_eq!(cost.executions("infer_definition_types"), 1);
+    }
+}
+
 /// Reading an attached function depends on whether lazy data masks that
 /// name, not on the full list of datasets.
 #[test]
@@ -1997,5 +2020,33 @@ fn repeated_sourcing_paths_share_the_attach_gap() {
         );
         assert_eq!(cost.executions("File::unplaced_source_attach"), checks);
         assert_eq!(cost.executions("callee_type("), heads);
+    }
+}
+
+/// Folding nested calls needs no extra lookup walks. Renaming a target
+/// rebuilds the shared walk but does not invalidate the declaration.
+#[test]
+fn repeated_declared_calls_share_the_lookup_and_declaration() {
+    let mut cost = CostDb::new();
+    let source: String = (0..100)
+        .map(|i| format!("x{i} <- c(c(TRUE, 1L), 'a')\n"))
+        .collect();
+    let file = workspace_scripts(&mut cost, &[("main.R", &source)])[0];
+    let offset = offsets(&cost.db, file, "(c(")[99];
+    for (text, walks) in [
+        (&source, 1),
+        (&source, 0),
+        (&source.replace("x0 ", "z0 "), 1),
+    ] {
+        file.set_source_text_override(&mut cost.db)
+            .to(Some(text.clone()));
+        reset_lookup_counts();
+        let ty = SemanticModel::new(&cost.db, file).type_at(offset);
+        assert_eq!(
+            ty.map(|ty| ty.display(&cost.db).to_string()),
+            Some(String::from(r#"c("1", "1", "a")"#))
+        );
+        assert_eq!(lookup_counts().alternative_builds, walks);
+        assert_eq!(cost.executions("FunctionId < 'db >::declaration"), 1);
     }
 }

@@ -197,8 +197,7 @@ enum HeldOnce {
     Source,
     Eval,
     Assignment,
-    Combine,
-    Returns,
+    Result,
     ArgumentHandler,
 }
 
@@ -1093,8 +1092,7 @@ impl HeldOnce {
             HeldOnce::Assignment => {
                 "A declaration holds at most one `Assign()` or `BindingOperator` entry."
             },
-            HeldOnce::Combine => "A declaration holds at most one `Combine` entry.",
-            HeldOnce::Returns => "A declaration holds at most one `Returns()` entry.",
+            HeldOnce::Result => "A declaration holds at most one `Combine` or `Returns()` entry.",
             HeldOnce::ArgumentHandler => {
                 "A declaration holds at most one `Bquote` or `Substitute` entry."
             },
@@ -1110,8 +1108,7 @@ fn held_once(effect: &EffectEntry) -> Option<HeldOnce> {
         EffectEntry::Assign { .. } | EffectEntry::BindingOperator { .. } => {
             Some(HeldOnce::Assignment)
         },
-        EffectEntry::Combine { .. } => Some(HeldOnce::Combine),
-        EffectEntry::Returns(_) => Some(HeldOnce::Returns),
+        EffectEntry::Combine { .. } | EffectEntry::Returns(_) => Some(HeldOnce::Result),
         EffectEntry::PackageName { .. } | EffectEntry::Qualified(_) => None,
     }
 }

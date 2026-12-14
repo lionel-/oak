@@ -18,6 +18,7 @@ use crate::declaration::TypeExpr;
 use crate::declaration::TypePredicate;
 use crate::effects::CallContext;
 use crate::effects::CallMatch;
+use crate::effects::CombineOperands;
 use crate::effects::DeclarationTable;
 use crate::effects::Placement;
 use crate::effects::SelectedEnv;
@@ -103,39 +104,53 @@ impl Declaration {
     /// A bare result kind is for inference alone. Only an operand can
     /// identify the frame in which another call runs.
     pub fn produces_environment(&self) -> bool {
-        self.return_operand()
-            .is_some_and(|operand| environment_result(operand, true))
-    }
-
-    pub(super) fn has_environment_result(&self) -> bool {
-        self.return_operand()
-            .is_some_and(|operand| environment_result(operand, false))
+        self.return_operand().is_some_and(environment_result)
     }
 }
 
-fn environment_result(operand: &Operand, needs_identity: bool) -> bool {
+fn environment_result(operand: &Operand) -> bool {
     match operand {
         Operand::If {
             then, otherwise, ..
-        } => {
-            environment_result(then, needs_identity) ||
-                otherwise
-                    .as_deref()
-                    .is_some_and(|operand| environment_result(operand, needs_identity))
-        },
-        Operand::Type(TypeExpr::Environment(env)) => !needs_identity || env.is_some(),
+        } => environment_result(then) || otherwise.as_deref().is_some_and(environment_result),
+        Operand::Type(TypeExpr::Environment(Some(_))) => true,
         _ => false,
     }
 }
 
+/// What the declaration says about this call's result. `Combine` supplies
+/// its operands in call order, without evaluating them.
+pub enum DeclaredResult<'a> {
+    Type(&'a TypeExpr),
+    Combine(CombineOperands<'a>),
+    /// The match failed, placement or a condition is uncertain, or the
+    /// selected operand isn't a type.
+    Withheld,
+    /// The declaration has neither `Returns` nor `Combine`.
+    NoRule,
+}
+
 impl CallMatch<'_> {
-    /// The declared result kind depends on argument matching, not on
-    /// whether the scan can identify the environment.
-    pub fn returns_environment(&self) -> bool {
-        matches!(
-            self.return_type(&mut SyntaxReader::Literals),
-            Some(TypeExpr::Environment(_))
-        )
+    /// A direct type such as `Never` needs no argument placement. A
+    /// conditional return and `Combine` do. A mismatch rules out even a
+    /// primitive's declared result, though the scan visits its arguments.
+    pub fn declared_result(
+        &self,
+        constant: impl Fn(&AnyRExpression) -> Option<Value>,
+    ) -> DeclaredResult<'_> {
+        let Some(operand) = self.declaration.return_operand() else {
+            return self.combine_result();
+        };
+        if self.matched.is_rejected() {
+            return DeclaredResult::Withheld;
+        }
+        match operand {
+            Operand::Type(ty) => DeclaredResult::Type(ty),
+            Operand::If { .. } => self
+                .return_type(&mut InferredValues(constant))
+                .map_or(DeclaredResult::Withheld, DeclaredResult::Type),
+            Operand::Hole(_) => DeclaredResult::Withheld,
+        }
     }
 
     fn return_type(&self, reader: &mut dyn ArgumentReader) -> Option<&TypeExpr> {
@@ -332,11 +347,24 @@ impl ArgumentReader for CallContext<'_> {
     }
 }
 
+/// Type inference already has each supplied argument's value when it is a
+/// constant. It doesn't track frame identities.
+struct InferredValues<F>(F);
+
+impl<F: Fn(&AnyRExpression) -> Option<Value>> ArgumentReader for InferredValues<F> {
+    fn constant(&mut self, value: &AnyRExpression) -> Option<Value> {
+        (self.0)(value)
+    }
+
+    fn environment(&mut self, _value: &AnyRExpression) -> CallEnv {
+        CallEnv::Unknown
+    }
+}
+
 /// Before the scan, a bare producer can be rebound. Only a qualified
 /// producer can rule out a write to an enclosing frame. For comparing two
 /// declarations, read a bare call by spelling as well.
 pub(crate) enum SyntaxReader<'a> {
-    Literals,
     Prepass(&'a DeclarationTable),
     Comparison(&'a DeclarationTable),
 }

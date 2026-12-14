@@ -988,6 +988,58 @@ fn test_missing_base_quote_follows_imports_and_script_attaches() {
     check_quote(&db, file, "mask", "1", "function(x)");
 }
 
+/// As in `oak_db`'s supplier tests, a helper can run on its own or after
+/// an attach. `c` makes the base alternative visible in the call result.
+#[test]
+fn a_helper_keeps_base_and_the_mask_from_its_caller() {
+    let mask = (
+        "mask",
+        "export(c, quote)",
+        Some("c <- function(x) x\nquote <- function(x) x"),
+        "",
+    );
+    let base = (
+        "base",
+        "",
+        Some("c <- function(...) NULL\nquote <- function(expr) expr"),
+        "",
+    );
+    for library in [&[mask, base][..], &[mask][..]] {
+        let (mut db, _dir, _) = library_db(library);
+        let files = workspace_scripts(&mut db, &[
+            ("main.R", "library(mask); source('helper.R')"),
+            ("helper.R", "quote(x); c(1)"),
+        ]);
+        assert_eq!(type_at(&db, files[1], "(x)"), shown("Unknown"));
+        assert_eq!(type_at(&db, files[1], "(1)"), shown("1 | Unknown"));
+
+        // The intermediate script is sourced both from a package namespace
+        // and from a script with the mask attached.
+        let caller = workspace_package(&mut db, "", "source('mid.R')");
+        let Some(package) = caller.package(&db) else {
+            panic!("Missing workspace package")
+        };
+        let [script, mid, leaf] = [
+            ("script.R", "library(mask); source('mid.R')"),
+            ("mid.R", "source('leaf.R')"),
+            ("leaf.R", "quote(x); c(1)"),
+        ]
+        .map(|(path, code)| {
+            File::new(
+                &db,
+                FilePath::from_url(&project_url(&format!("mypkg/{path}"))),
+                FileRevision::zero(),
+                Some(code.to_string()),
+                Some(package),
+            )
+        });
+        package.set_scripts(&mut db).to(vec![script, mid, leaf]);
+        assert_eq!(mid.sourced_by(&db).len(), 2);
+        assert_eq!(type_at(&db, leaf, "(x)"), shown("Unknown"));
+        assert_eq!(type_at(&db, leaf, "(1)"), shown("1 | Unknown"));
+    }
+}
+
 #[test]
 fn test_present_base_decides_whether_quote_is_exported() {
     let (mut db, _dir, packages) = library_db(&[
@@ -1579,13 +1631,7 @@ fn an_uncertain_mixed_reexport_can_shadow_a_base_call() {
         panic!("Missing report")
     };
     assert_eq!(report.supplying_package(&db), Some("base"));
-    assert_eq!(
-        report
-            .supplying_package_with_shadowing(&db)
-            .map(|candidate| candidate.may_be_shadowed),
-        Some(true)
-    );
-    assert_eq!(type_at(&db, file, "(1)"), shown("Unknown | 1"));
+    assert_eq!(type_at(&db, file, "(1)"), shown("1 | Unknown"));
 }
 
 #[test]
@@ -1816,6 +1862,33 @@ const MASK_STOP: Library = (
 const MAYBE_STOP: &str = "Unknown | (function(..., call. = TRUE, domain = NULL) -> Never)";
 
 #[test]
+fn a_conditional_reexport_can_mask_a_nonreturning_call() {
+    let wrapper = (
+        "wrapper",
+        "importFrom(maskstop, stop)\nif (unix) export(stop)",
+        None,
+        "",
+    );
+    let (mut db, _dir, _) = library_db(&[MASK_STOP, wrapper]);
+    let file = workspace_scripts(&mut db, &[("main.R", "library(wrapper); stop('x')")])[0];
+    assert_eq!(
+        type_at(&db, file, "stop('x')"),
+        shown("Unknown | (function(..., call. = TRUE, domain = NULL) -> Never)")
+    );
+    assert_eq!(type_at(&db, file, "('x')"), shown("Unknown"));
+}
+
+#[test]
+fn a_conditional_attach_of_an_uninstalled_package_can_mask_a_callee() {
+    let (mut db, _dir, _) = library_db(&[]);
+    let file = workspace_scripts(&mut db, &[(
+        "main.R",
+        "if (flag) library(absent); stop('x')",
+    )])[0];
+    assert_eq!(type_at(&db, file, "('x')"), shown("Unknown"));
+}
+
+#[test]
 fn conditional_attach_in_a_lazy_body_can_mask_a_callee() {
     let (mut db, _dir, _) = library_db(&[MASK_STOP]);
     for code in [
@@ -1824,6 +1897,7 @@ fn conditional_attach_in_a_lazy_body_can_mask_a_callee() {
     ] {
         let file = workspace_scripts(&mut db, &[("main.R", code)])[0];
         assert_eq!(type_at(&db, file, "stop("), shown(MAYBE_STOP));
+        assert_eq!(type_at(&db, file, "('hi')"), shown("Unknown"));
     }
 }
 
@@ -1835,6 +1909,7 @@ fn a_deferred_alias_keeps_the_conditional_attach_gap() {
         "if (flag) library(maskstop); f <- function() { g <- stop; g('hi') }",
     )])[0];
     assert_eq!(type_at(&db, file, "g('hi')"), shown(MAYBE_STOP));
+    assert_eq!(type_at(&db, file, "('hi')"), shown("Unknown"));
     assert_eq!(type_at(&db, file, "stop;"), shown(MAYBE_STOP));
 }
 
@@ -1977,6 +2052,8 @@ fn a_sourcing_files_conditional_attach_reaches_heads_and_values() {
         for needle in ["stop('a')", "stop;", "stop('hi')", "stop }"] {
             assert_eq!(type_at(&db, helper, needle), shown(SOURCED_STOP));
         }
+        assert_eq!(type_at(&db, helper, "('a')"), shown("Unknown"));
+        assert_eq!(type_at(&db, helper, "('hi')"), shown("Unknown"));
     }
 }
 
@@ -2015,6 +2092,8 @@ fn only_deferred_reads_see_a_conditional_attach_after_source() {
     ]);
     assert_eq!(type_at(&db, files[1], "stop('a')"), shown(BASE_STOP));
     assert_eq!(type_at(&db, files[1], "stop('hi')"), shown(SOURCED_STOP));
+    assert_eq!(type_at(&db, files[1], "('a')"), shown("Never"));
+    assert_eq!(type_at(&db, files[1], "('hi')"), shown("Unknown"));
 }
 
 #[test]
@@ -2029,9 +2108,12 @@ fn a_sourcing_gap_respects_the_name_and_use_kind() {
         type_at(&db, files[1], "c(1)"),
         shown("function(..., recursive = FALSE, use.names = TRUE)")
     );
+    assert_eq!(type_at(&db, files[1], "('hi')"), shown("Unknown"));
+    assert_eq!(type_at(&db, files[1], "(1)"), shown("1"));
     packages[0].set_lazy_data(&mut db, vec![String::from("stop")]);
     assert_eq!(type_at(&db, files[1], "stop('hi')"), shown(BASE_STOP));
     assert_eq!(type_at(&db, files[1], "stop;"), shown(SOURCED_STOP));
+    assert_eq!(type_at(&db, files[1], "('hi')"), shown("Never"));
 }
 
 #[test]

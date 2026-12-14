@@ -170,3 +170,23 @@ fn only_certain_callees_record_coercions() {
         },
     }]);
 }
+
+#[test]
+fn a_union_records_only_the_coercion_in_its_argument() {
+    let contents = "g <- if (flag) c else stop; g(c(TRUE, 1L), 'x')";
+    assert_eq!(file_scope_events(contents), vec![Event {
+        range: range_of(contents, "TRUE"),
+        kind: EventKind::Coercion {
+            from: AtomicKind::Logical,
+            to: AtomicKind::Integer,
+        },
+    }]);
+    let contents = "g <- c; g(TRUE, 1L)";
+    assert_eq!(file_scope_events(contents), vec![Event {
+        range: range_of(contents, "TRUE"),
+        kind: EventKind::Coercion {
+            from: AtomicKind::Logical,
+            to: AtomicKind::Integer,
+        },
+    }]);
+}

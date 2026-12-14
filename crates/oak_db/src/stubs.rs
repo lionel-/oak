@@ -94,12 +94,13 @@ pub fn stub_declarations(db: &dyn SourceDb, file: File) -> ParsedStub {
 /// Every reader depends on the whole table, and so on every stub file: each
 /// `File::semantic_index()` (through `SalsaImportsResolver` and the cycle
 /// fallback), `package_layer_binds()`, `File::callee_domains()`, the
-/// inherited-shadow diagnostics and type inference. This costs nothing
-/// because [`StubFiles`] is created once and its files are never set. If a
-/// declaration source could change, as a stub file whose text is edited or a
-/// package's own declarations, a change to one declaration would rerun all
-/// of these. Keeping them narrow would take two keyed queries in place of
-/// this one:
+/// inherited-shadow diagnostics and the lookup walk's base fallback. Call
+/// binding reads the individual function's declaration. The whole-table
+/// dependency costs nothing because [`StubFiles`] is created once and its
+/// files are never set. If a declaration source could change, as a stub file
+/// whose text is edited or a package's own declarations, a change to one
+/// declaration would rerun all of these. Keeping them narrow would take two
+/// keyed queries in place of this one:
 ///
 /// - The declaration of a package's function, keyed by package and name,
 ///   read from [`stub_file()`] and [`stub_declarations()`] of that package

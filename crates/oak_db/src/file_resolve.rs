@@ -74,13 +74,6 @@ pub struct SupplierReport<'db> {
     pub packages: Vec<Package>,
 }
 
-/// A package candidate and whether lookup passed another possible callee.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SupplyingPackage<'a> {
-    pub package: &'a str,
-    pub may_be_shadowed: bool,
-}
-
 impl SupplierReport<'_> {
     /// Whether the resolver found a binding or evidence that one may exist.
     /// An unidentified environment counts even without a known binding, as
@@ -92,29 +85,6 @@ impl SupplierReport<'_> {
         self.paths.iter().any(|path| !path.suppliers.is_empty())
     }
 
-    /// The registry candidate for a call and whether another function could
-    /// run instead. Lazy data cannot supply a callee. An unindexed base
-    /// layer is not a second candidate when the registry falls back to base.
-    pub fn supplying_package_with_shadowing<'a>(
-        &'a self,
-        db: &'a dyn Db,
-    ) -> Option<SupplyingPackage<'a>> {
-        let package = self.supplying_package(db)?;
-        let may_be_shadowed = self
-            .paths
-            .iter()
-            .flat_map(|path| &path.suppliers)
-            .any(|supplier| match supplier.evidence {
-                SupplierEvidence::LazyData { .. } => false,
-                SupplierEvidence::Unindexed { .. } => package != "base",
-                _ => !supplier.ends_path(),
-            });
-        Some(SupplyingPackage {
-            package,
-            may_be_shadowed,
-        })
-    }
-
     /// The package that supplies the bare name according to effect
     /// resolution's rule, which registry lookups by package name use. Like
     /// help, this passes over a package's possible bindings; unlike help, it
@@ -123,8 +93,7 @@ impl SupplierReport<'_> {
     /// or not.
     ///
     /// This looks through an unidentified environment to find a candidate
-    /// for argument hints or help. To predict a call's result, use
-    /// [`Self::supplying_package_with_shadowing()`] instead.
+    /// for argument hints or help.
     ///
     /// - An unresolved local eager attach that could change the answer gives `None`.
     /// - A definition in a scope or file layer, possible or not, gives

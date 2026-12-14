@@ -38,7 +38,6 @@ use crate::Supplier;
 use crate::SupplierEvidence;
 use crate::SupplierPath;
 use crate::SupplierPaths;
-use crate::SupplyingPackage;
 use crate::VisibleBinding;
 
 /// Package name, `NAMESPACE` text, source for one `R/` file, and the contents
@@ -573,7 +572,6 @@ fn test_helper_quote_has_different_suppliers_standalone_and_sourced() {
             panic!("Missing quote report")
         };
         assert_eq!(report.supplying_package(&db), None);
-        assert_eq!(report.supplying_package_with_shadowing(&db), None);
         assert_eq!(resolved_packages(&db, files[1], offset), targets);
     }
 }
@@ -593,18 +591,12 @@ fn test_possible_namespace_base_can_shadow_mask_in_a_sourcing_path() {
         let Some(mut report) = files[3].suppliers_at(&db, TextSize::from(0)) else {
             panic!("Missing quote report")
         };
-        assert_eq!(report.supplying_package_with_shadowing(&db), None);
+        assert_eq!(report.supplying_package(&db), None);
         // Isolate the path through mid.R from leaf.R's standalone lookup.
         let path = &report.paths[1];
         assert_eq!(path.sourcing_file, Some(files[2]));
         report.paths = SupplierPaths::new(path.clone(), []);
-        assert_eq!(
-            report.supplying_package_with_shadowing(&db),
-            Some(SupplyingPackage {
-                package: "mask",
-                may_be_shadowed: true,
-            })
-        );
+        assert_eq!(report.supplying_package(&db), Some("mask"));
     }
 }
 
@@ -628,13 +620,7 @@ fn test_missing_base_undeclared_name_has_unindexed_evidence() {
             []
         )
     );
-    assert_eq!(
-        report.supplying_package_with_shadowing(&db),
-        Some(SupplyingPackage {
-            package: "base",
-            may_be_shadowed: false,
-        })
-    );
+    assert_eq!(report.supplying_package(&db), Some("base"));
 }
 
 #[test]

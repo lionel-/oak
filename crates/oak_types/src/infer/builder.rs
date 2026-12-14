@@ -2,7 +2,6 @@ use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRValue;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
-use aether_syntax::RIdentifier;
 use aether_syntax::RIfStatement;
 use aether_syntax::RRoot;
 use aether_syntax::RSyntaxNode;
@@ -11,36 +10,32 @@ use biome_rowan::AstNodeList;
 use biome_rowan::AstSeparatedList;
 use biome_rowan::TextRange;
 use biome_rowan::WalkEvent;
-use oak_core::syntax_ext::AnyRSelectorExt;
 use oak_core::syntax_ext::AnyRStatementExt;
+use oak_core::syntax_ext::Pipe;
 use oak_core::syntax_ext::RBinaryExpressionExt;
 use oak_core::syntax_ext::RCallExt;
-use oak_core::syntax_ext::RIdentifierExt;
 use oak_db::namespace_selectors;
-use oak_db::stub_declaration_table;
 use oak_db::Db;
 use oak_db::Definition;
 use oak_db::File;
+use oak_db::FunctionId;
 use oak_db::Name;
 use oak_db::PackageProjection;
 use oak_db::Scope;
-use oak_semantic::effects::CallContext;
+use oak_semantic::declaration::TypeExpr;
+use oak_semantic::effects::combine_values;
 use oak_semantic::effects::CallMatch;
-use oak_semantic::effects::CalleeOrigin;
-use oak_semantic::effects::CalleeResolution;
-use oak_semantic::effects::DeclarationTable;
-use oak_semantic::effects::Placement;
-use oak_semantic::effects::ScopeContext;
+use oak_semantic::effects::CombineArgument;
+use oak_semantic::effects::CombineOperands;
+use oak_semantic::effects::DeclaredResult;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::ScopeKind;
 use oak_semantic::semantic_index::UseId;
 use oak_semantic::semantic_index::UseKind;
 use oak_semantic::value::Value;
-use oak_semantic::value_eval::Lookups;
-use oak_semantic::value_eval::StaticValue;
+use oak_semantic::value_eval::literal_constant;
 use rustc_hash::FxHashMap;
-use rustc_hash::FxHashSet;
 
 use super::infer_definition_types;
 use super::DefinitionInference;
@@ -66,8 +61,6 @@ use crate::Type;
 pub(super) struct InferenceBuilder<'db> {
     db: &'db dyn Db,
     file: File,
-    /// Fetched once, because each inferred call may consult it.
-    declarations: &'db DeclarationTable,
     scope: Scope<'db>,
     expressions: FxHashMap<ExpressionKey, Type<'db>>,
     events: Vec<Event>,
@@ -159,7 +152,6 @@ impl<'db> InferenceBuilder<'db> {
         Self {
             db,
             file,
-            declarations: stub_declaration_table(db),
             scope,
             expressions: FxHashMap::default(),
             events: Vec::new(),
@@ -307,8 +299,7 @@ impl<'db> InferenceBuilder<'db> {
     /// Reuses the scan's literal parsing and precision limits. For example,
     /// the evaluator declines `0.1234567890123456789`, so its type is `Unknown`.
     fn infer_literal(&self, expression: &AnyRExpression) -> Type<'db> {
-        let mut context = self.value_context(expression.syntax());
-        match CallContext::new(&mut context).resolve_static_value(expression) {
+        match literal_constant(expression) {
             Some(value) => Type::literal(self.db, value),
             None => Type::Unknown,
         }
@@ -407,79 +398,79 @@ impl<'db> InferenceBuilder<'db> {
         (value, binding)
     }
 
-    /// Use a package candidate's declared value or type rule. A bare name
-    /// may also resolve in an unidentified environment. That alternative
-    /// contributes `Unknown`, even when the package function never returns.
-    ///
-    /// Infer the head as an expression. A direct string head names a use
-    /// rather than evaluating to the string. The rule for the call's result
-    /// still reads the package supplier through `callee_function()`.
-    ///
-    /// The index selects the expressions to infer inside arguments, even
-    /// when the call itself has no known result (for example, in a pipe).
+    /// Infer the arguments once, then join the result for every member of
+    /// the head's type. The index selects the expressions to infer inside
+    /// arguments, even when the call has no known result.
     fn infer_call(&mut self, call: &RCall) -> Type<'db> {
-        if let Ok(function) = call.function() {
-            let range = function.syntax().text_trimmed_range();
-            if let Some(&head) = use_ids(self.db, self.scope).get(&range) {
-                self.record(&function, callee_type(self.db, self.scope, head));
-            } else {
-                self.infer_expression(&function);
-            }
-        }
-
+        let callee = self.infer_call_head(call);
         self.infer_arguments(call);
 
-        // R inserts the left-hand side of `|>` as the first argument, and
-        // magrittr's `%>%` rewrites its right-hand side too, so the written
-        // arguments don't describe the call.
-        if call.is_piped() {
+        // A magrittr stage need not run the call: `. %>% stop()` builds a
+        // function. Without a declaration for the pipe, withhold its result.
+        if call.pipe() == Some(Pipe::Magrittr) {
             return Type::Unknown;
         }
 
-        let Some(callee) = callee_function(self.db, self.file, self.declarations, call) else {
+        let Type::Union(union) = callee else {
+            return self.bind_member(call, callee);
+        };
+        // A coercion by one candidate need not occur for the others. Keep
+        // only the events from inferring the head and arguments.
+        let before_binding = self.events.len();
+        let mut results = UnionBuilder::new(self.db);
+        for &member in union.elements(self.db) {
+            results.add_in_place(self.bind_member(call, member));
+        }
+        self.events.truncate(before_binding);
+        results.build()
+    }
+
+    /// A direct string head names a use rather than evaluating to the
+    /// string. A qualified or parenthesized head is an ordinary expression.
+    fn infer_call_head(&mut self, call: &RCall) -> Type<'db> {
+        let Ok(function) = call.function() else {
             return Type::Unknown;
         };
-        let result = self.infer_package_call(call, &callee);
-        if callee.may_be_shadowed {
-            UnionBuilder::new(self.db)
-                .add(Type::Unknown)
-                .add(result)
-                .build()
-        } else {
-            result
+        let range = function.syntax().text_trimmed_range();
+        let Some(&head) = use_ids(self.db, self.scope).get(&range) else {
+            return self.infer_expression(&function);
+        };
+        let ty = callee_type(self.db, self.scope, head);
+        self.record(&function, ty);
+        ty
+    }
+
+    /// A rejected match contributes `Unknown`, not `Never`. Keep a cycle's
+    /// placeholder until recovery can replace it with a callee.
+    fn bind_member(&mut self, call: &RCall, member: Type<'db>) -> Type<'db> {
+        match member {
+            Type::Function(function) => self.bind_function(call, function),
+            Type::Divergent(_) => member,
+            _ => Type::Unknown,
         }
     }
 
-    fn infer_package_call(&mut self, call: &RCall, callee: &PackageCallee) -> Type<'db> {
-        let known = KnownFunction::new(&callee.package, &callee.name);
-        if known == Some(KnownFunction::Stop) {
-            return Type::Never;
-        }
-        let Some(declaration) = self
-            .declarations
-            .lookup_declaration(&callee.package, &callee.name)
-        else {
+    fn bind_function(&mut self, call: &RCall, function: FunctionId<'db>) -> Type<'db> {
+        // Without a declaration the result is unknown regardless of the
+        // match. Don't make the caller depend on the function's formals.
+        let Some(declaration) = function.declaration(self.db).as_deref() else {
             return Type::Unknown;
         };
         let matched = CallMatch::new(declaration, call);
-        if matched.returns_environment() {
-            return Type::Environment;
-        }
-
-        // An uncertain candidate contributes a result type but cannot
-        // establish that a coercion takes place.
-        let result = if known == Some(KnownFunction::C) {
-            self.infer_c(&matched, !callee.may_be_shadowed)
-        } else {
-            Type::Unknown
-        };
-        if !declaration.has_value() {
-            return result;
-        }
-        let mut context = self.value_context(call.syntax());
-        match matched.value(&mut CallContext::new(&mut context)) {
-            Some(value) => Type::literal(self.db, value),
-            None => result,
+        match matched.declared_result(|value| self.constant(value).cloned()) {
+            DeclaredResult::Type(TypeExpr::Never) => Type::Never,
+            DeclaredResult::Type(TypeExpr::Environment(_)) => Type::Environment,
+            DeclaredResult::Type(TypeExpr::Atomic(kind)) => {
+                let storage = AtomicKind::from(*kind);
+                Type::Atomic(AtomicType::new(
+                    self.db,
+                    storage,
+                    Length::any(),
+                    storage != AtomicKind::Raw,
+                ))
+            },
+            DeclaredResult::Combine(operands) => self.infer_combine(operands),
+            DeclaredResult::Withheld | DeclaredResult::NoRule => Type::Unknown,
         }
     }
 
@@ -504,16 +495,10 @@ impl<'db> InferenceBuilder<'db> {
         }
     }
 
-    /// Infers `c()` from argument storage, length and NA facts. The result
-    /// uses the highest storage kind, sums known lengths and allows NA if any
-    /// argument does. The caller prefers a constant from evaluation when
-    /// there is one, but this rule still runs to record coercion events
-    /// when the callee and the resulting storage are certain.
+    /// Infer `Combine` for inputs supported by the default method. Fold
+    /// literals after recording coercions. Otherwise use the highest storage
+    /// kind, sum known lengths and allow NA if any argument does.
     ///
-    /// Arguments are matched to base's `c()` declaration, and
-    /// a call whose arguments R may place differently is `Unknown`. The
-    /// `recursive` and `use.names` options must be `TRUE` or `FALSE`, which
-    /// change nothing for unnamed atomic elements.
     /// A named element is unsupported because it sets names. An argument
     /// with several storage kinds is also `Unknown`, since it would require
     /// separate result types for the alternatives. So is a call whose
@@ -523,28 +508,15 @@ impl<'db> InferenceBuilder<'db> {
     /// A function or `Unknown` alternative contributes `Unknown` to the
     /// result without hiding the vector alternatives. For example, with
     /// `y` typed as `"a" | function()`, `c(y, "b")` is `character[2] | Unknown`.
-    fn infer_c(&mut self, call_match: &CallMatch, record_coercions: bool) -> Type<'db> {
-        if call_match.placement() != Placement::Certain {
-            return Type::Unknown;
-        }
-        let bound = call_match.matched();
-
+    fn infer_combine(&mut self, operands: CombineOperands) -> Type<'db> {
         let mut vectors = Vec::new();
         let mut has_unknown_member = false;
-        for argument in bound.arguments() {
-            // An empty argument, as in `c(1, )`, is an error in R.
-            let Some(value) = argument.value else {
-                return Type::Unknown;
+        for argument in operands.arguments() {
+            let value = match argument {
+                CombineArgument::Element(value) => value,
+                CombineArgument::Flag(value) if self.is_flag(value) => continue,
+                CombineArgument::Flag(_) | CombineArgument::Unsupported => return Type::Unknown,
             };
-            if let Some("recursive" | "use.names") = argument.formal {
-                if !self.is_flag(value) {
-                    return Type::Unknown;
-                }
-                continue;
-            }
-            if argument.is_named {
-                return Type::Unknown;
-            }
             let ty = self
                 .expression_type(value)
                 .without_divergent(self.db, |_| true);
@@ -562,6 +534,7 @@ impl<'db> InferenceBuilder<'db> {
                 } => {
                     vectors.push(CArgument {
                         range: value.syntax().text_trimmed_range(),
+                        literal: ty.as_constant(self.db),
                         storage,
                         len,
                         na,
@@ -571,7 +544,7 @@ impl<'db> InferenceBuilder<'db> {
             }
         }
 
-        let known = self.combine_c_arguments(&vectors, record_coercions);
+        let known = self.combine_c_arguments(&vectors);
         if !has_unknown_member {
             return known;
         }
@@ -582,7 +555,7 @@ impl<'db> InferenceBuilder<'db> {
     }
 
     /// Infers `c()` over the known argument alternatives.
-    fn combine_c_arguments(&mut self, vectors: &[CArgument], record_coercions: bool) -> Type<'db> {
+    fn combine_c_arguments(&mut self, vectors: &[CArgument]) -> Type<'db> {
         if vectors.is_empty() {
             return Type::Null;
         }
@@ -590,7 +563,7 @@ impl<'db> InferenceBuilder<'db> {
             return Type::Unknown;
         };
         for argument in vectors {
-            if record_coercions && argument.storage != storage {
+            if argument.storage != storage {
                 self.events.push(Event {
                     range: argument.range,
                     kind: EventKind::Coercion {
@@ -598,6 +571,12 @@ impl<'db> InferenceBuilder<'db> {
                         to: storage,
                     },
                 });
+            }
+        }
+        if vectors.iter().all(|argument| argument.literal.is_some()) {
+            let elements = vectors.iter().map(|argument| argument.literal.cloned());
+            if let Some(value) = combine_values(elements) {
+                return Type::literal(self.db, value);
             }
         }
         let len = vectors
@@ -615,185 +594,25 @@ impl<'db> InferenceBuilder<'db> {
         vector
     }
 
+    /// Read the value at this occurrence, including a constant computed by
+    /// another call. No name or callee lookup is needed here.
+    fn constant(&self, expression: &AnyRExpression) -> Option<&'db Value> {
+        self.expression_type(expression)
+            .without_divergent(self.db, |_| true)
+            .as_constant(self.db)
+    }
+
     /// Whether `expression` is known to be `TRUE` or `FALSE`.
     fn is_flag(&self, expression: &AnyRExpression) -> bool {
-        let Type::Literal(literal) = self
-            .expression_type(expression)
-            .without_divergent(self.db, |_| true)
-        else {
-            return false;
-        };
-        matches!(literal.value(self.db), Value::Logical(elements) if matches!(elements[..], [Some(_)]))
-    }
-
-    /// The evaluator reads identifier types, so infer subexpressions first.
-    fn value_context(&self, expression: &RSyntaxNode) -> LazyScopeContext<'db> {
-        LazyScopeContext {
-            db: self.db,
-            file: self.file,
-            declarations: self.declarations,
-            values: self.static_values(expression),
-        }
-    }
-
-    /// Collects values from identifier types that reduce to a literal or
-    /// `NULL` after removing provisional `Divergent` members.
-    ///
-    /// The evaluator reads bindings by name, not use site. A name whose
-    /// occurrences have different known values is therefore excluded. An
-    /// occurrence whose type is not a literal or `NULL` is skipped without
-    /// excluding the name, so the known value of another occurrence still
-    /// supplies it.
-    fn static_values(&self, expression: &RSyntaxNode) -> FxHashMap<String, StaticValue> {
-        let mut values = FxHashMap::default();
-        let mut conflicting = FxHashSet::default();
-
-        for identifier in expression.descendants().filter_map(RIdentifier::cast) {
-            let Some(ty) = self
-                .expressions
-                .get(&ExpressionKey::new(&AnyRExpression::RIdentifier(
-                    identifier.clone(),
-                )))
-            else {
-                continue;
-            };
-            let value = match ty.without_divergent(self.db, |_| true) {
-                Type::Literal(literal) => literal.value(self.db).clone(),
-                Type::Null => Value::Null,
-                _ => continue,
-            };
-
-            let name = identifier.name_text();
-            if conflicting.contains(&name) {
-                continue;
-            }
-            match values.get(&name) {
-                Some(existing) if *existing != value => {
-                    values.remove(&name);
-                    conflicting.insert(name);
-                },
-                Some(_) => {},
-                None => {
-                    values.insert(name, value);
-                },
-            }
-        }
-
-        values
-            .into_iter()
-            .map(|(name, value)| (name, StaticValue::without_lookups(value)))
-            .collect()
-    }
-}
-
-struct LazyScopeContext<'db> {
-    db: &'db dyn Db,
-    file: File,
-    declarations: &'db DeclarationTable,
-    values: FxHashMap<String, StaticValue>,
-}
-
-impl ScopeContext for LazyScopeContext<'_> {
-    // Literal evaluation and `Combine` consult neither frame property.
-    fn is_bound(&self, _name: &str, _inherits: bool) -> bool {
-        false
-    }
-
-    fn is_global(&self) -> bool {
-        stdext::debug_panic!("value evaluation cannot inspect the caller frame");
-        false
-    }
-
-    fn resolve_callee(&mut self, call: &RCall) -> CalleeResolution {
-        let origin = match call.function() {
-            Ok(AnyRExpression::RIdentifier(_)) => CalleeOrigin::Import,
-            Ok(AnyRExpression::RNamespaceExpression(_)) => CalleeOrigin::Qualified,
-            _ => CalleeOrigin::Dynamic,
-        };
-        let declaration = callee_function(self.db, self.file, self.declarations, call)
-            // A nested call can supply an exact argument value only when
-            // the package function is the sole candidate.
-            .filter(|callee| !callee.may_be_shadowed)
-            .and_then(|callee| self.declarations.lookup(&callee.package, &callee.name));
-        CalleeResolution::settled(origin, declaration)
-    }
-
-    fn static_value(&self, name: &str) -> Option<Result<&StaticValue, &Lookups>> {
-        self.values.get(name).map(Ok)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KnownFunction {
-    C,
-    Stop,
-}
-
-impl KnownFunction {
-    fn new(package: &str, name: &str) -> Option<KnownFunction> {
-        match (package, name) {
-            ("base", "c") => Some(KnownFunction::C),
-            ("base", "stop") => Some(KnownFunction::Stop),
-            _ => None,
-        }
-    }
-
-    /// Whether some known function has this name, so that resolving the
-    /// callee can be skipped otherwise.
-    fn has_name(name: &str) -> bool {
-        matches!(name, "c" | "stop")
-    }
-}
-
-struct PackageCallee {
-    package: String,
-    name: String,
-    may_be_shadowed: bool,
-}
-
-/// Resolves annotated or type-supported bare names through the finished
-/// index. Returns `None` when a file binding supplies the name or package
-/// suppliers disagree. Qualified names use the written package and function
-/// without checking whether they exist.
-fn callee_function(
-    db: &dyn Db,
-    file: File,
-    declarations: &DeclarationTable,
-    call: &RCall,
-) -> Option<PackageCallee> {
-    match call.function().ok()? {
-        AnyRExpression::RIdentifier(identifier) => {
-            let name = identifier.name_text();
-            if !declarations.annotates(&name) &&
-                !declarations.declares_environment(&name) &&
-                !KnownFunction::has_name(&name)
-            {
-                return None;
-            }
-            let start = identifier.syntax().text_trimmed_range().start();
-            let report = file.suppliers_at(db, start)?;
-            let supplier = report.supplying_package_with_shadowing(db)?;
-            Some(PackageCallee {
-                package: supplier.package.to_string(),
-                name,
-                may_be_shadowed: supplier.may_be_shadowed,
-            })
-        },
-        AnyRExpression::RNamespaceExpression(namespace) => {
-            let package = namespace.left().ok()?.identifier_text()?;
-            let name = namespace.right().ok()?.identifier_text()?;
-            Some(PackageCallee {
-                package,
-                name,
-                may_be_shadowed: false,
-            })
-        },
-        _ => None,
+        self.constant(expression)
+            .and_then(Value::as_scalar_logical)
+            .is_some()
     }
 }
 
 /// An argument of `c()` that contributes elements in some alternative.
-struct CArgument {
+struct CArgument<'db> {
+    literal: Option<&'db Value>,
     range: TextRange,
     storage: AtomicKind,
     len: Length,

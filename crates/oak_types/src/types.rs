@@ -1,5 +1,6 @@
 use oak_db::Db;
 use oak_db::FunctionId;
+use oak_semantic::declaration::AtomicKind as DeclaredKind;
 use oak_semantic::value::Value;
 
 use crate::length::Length;
@@ -103,6 +104,15 @@ impl<'db> Type<'db> {
         )))
     }
 
+    /// The exact value of this type, if it represents a single constant.
+    pub(crate) fn as_constant(self, db: &'db dyn Db) -> Option<&'db Value> {
+        match self {
+            Type::Literal(literal) => Some(literal.value(db)),
+            Type::Null => Some(&Value::Null),
+            _ => None,
+        }
+    }
+
     /// Whether every value of `other` is a value of `self`.
     ///
     /// A `true` result proves containment. A `false` result can miss cases
@@ -197,6 +207,19 @@ pub enum AtomicKind {
     Double,
     Complex,
     Character,
+}
+
+impl From<DeclaredKind> for AtomicKind {
+    fn from(kind: DeclaredKind) -> Self {
+        match kind {
+            DeclaredKind::Raw => Self::Raw,
+            DeclaredKind::Logical => Self::Logical,
+            DeclaredKind::Integer => Self::Integer,
+            DeclaredKind::Double => Self::Double,
+            DeclaredKind::Complex => Self::Complex,
+            DeclaredKind::Character => Self::Character,
+        }
+    }
 }
 
 /// A vector of one storage kind with unknown contents, no `class` or `dim`,

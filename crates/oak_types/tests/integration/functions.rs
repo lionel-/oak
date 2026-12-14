@@ -308,7 +308,7 @@ fn test_package_call_heads_have_function_types() {
     assert_eq!(type_in("stop('x')", "stop"), shown(STOP));
     assert_eq!(type_in("base::stop('x')", "base::stop"), shown(STOP));
     assert_eq!(type_in("base::stop('x')", "('x')"), shown("Never"));
-    assert_eq!(type_in("g <- stop; g('x')", "('x')"), shown("Unknown"));
+    assert_eq!(type_in("g <- stop; g('x')", "('x')"), shown("Never"));
 }
 
 #[test]
@@ -485,12 +485,9 @@ fn callee_lookup_stops_at_the_last_definite_write_in_a_collation() {
 #[test]
 fn a_loop_carried_callee_reaches_its_own_definition() {
     let code = r#"for (i in 1:2) f <- if (i == 1) base::stop else f("x")"#;
-    // The recursive call has no result rule. Its result joins the function
-    // from the first iteration, even though its head is a known use.
-    assert_eq!(
-        type_in(code, "f(\"x\")"),
-        shown(&format!("({STOP}) | Unknown"))
-    );
+    assert_eq!(type_in(code, "f(\"x\")"), shown(STOP));
+    assert_eq!(type_in(code, "(\"x\")"), shown("Never"));
+    assert_eq!(type_in(code, "f <-"), shown(STOP));
 }
 
 #[test]
@@ -504,4 +501,144 @@ fn a_non_function_in_evalq_keeps_the_unknown_enclosure() {
         shown("function(x)")
     );
     assert_eq!(type_in("evalq({ c <- 1; c }, e)", "c }"), shown("1"));
+}
+
+#[test]
+fn a_call_uses_the_type_of_its_head() {
+    for code in [
+        r#"c <- 1; c("a.R")"#,
+        r#"base::c("a.R")"#,
+        r#"(c)("a.R")"#,
+        r#""c"("a.R")"#,
+        r#"g <- c; c <- rev; g("a.R")"#,
+        r#"g <- base::c; function() g("a.R")"#,
+    ] {
+        assert_eq!(type_in(code, r#"("a.R")"#), shown(r#""a.R""#));
+    }
+    assert_eq!(type_in("c <- 1; (c)(2)", "(2)"), shown("Unknown"));
+    assert_eq!(type_in("unknown()", "()"), shown("Unknown"));
+    assert_eq!(type_in("quote(1)", "(1)"), shown("Unknown"));
+}
+
+#[test]
+fn a_call_joins_the_result_of_each_candidate() {
+    let mut db = OakDatabase::new();
+    install_package(&mut db, "base", None, &[("rev.R", "rev <- function(x) x")]);
+    let file = upsert(&mut db, "test.R", r#"if (flag) c <- rev; c("a.R")"#);
+    assert_eq!(
+        type_at(&db, file, r#"("a.R")"#),
+        shown(r#"Unknown | "a.R""#)
+    );
+
+    let code = r#"g <- if (flag) c else h(); g("a")"#;
+    assert_eq!(type_in(code, "g("), shown(&format!("{C} | Unknown")));
+    assert_eq!(type_in(code, r#"("a")"#), shown(r#""a" | Unknown"#));
+    assert_eq!(
+        type_in("g <- if (flag) c else globalenv; g()", "()"),
+        shown("NULL | environment")
+    );
+    assert_eq!(
+        type_in("g <- if (flag) c else stop; g(TRUE, 1L)", "(TRUE"),
+        shown("c(1L, 1L)")
+    );
+}
+
+#[test]
+fn a_call_is_never_only_if_every_candidate_is() {
+    for code in [
+        r#"stop("x")"#,
+        r#"g <- stop; function() g("x")"#,
+        r#"g <- if (flag) stop else base::stop; g("x")"#,
+    ] {
+        assert_eq!(type_in(code, r#"("x")"#), shown("Never"));
+    }
+    let mut db = OakDatabase::new();
+    install_package(&mut db, "base", None, &[(
+        "identity.R",
+        "identity <- function(x) x",
+    )]);
+    for code in [
+        r#"if (flag) stop <- identity; stop("x")"#,
+        r#"if (flag) stop <- function() 1; stop("x")"#,
+        r#"if (flag) stop <- globalenv; stop("x")"#,
+    ] {
+        let file = upsert(&mut db, "test.R", code);
+        assert_eq!(type_at(&db, file, r#"("x")"#), shown("Unknown"));
+    }
+    assert_eq!(
+        type_in("stop(call. = TRUE, call. = FALSE)", "(call."),
+        shown("Unknown")
+    );
+}
+
+#[test]
+fn forwarded_dots_withhold_only_placement_dependent_results() {
+    for (call, expected) in [
+        ("c(...)", "Unknown"),
+        ("stop(...)", "Never"),
+        ("environment(...)", "Unknown"),
+        ("rlang::env(...)", "environment"),
+    ] {
+        assert_eq!(
+            type_in(&format!("function(...) {call}"), "(...)"),
+            shown(expected)
+        );
+    }
+}
+
+#[test]
+fn call_rules_follow_declarations_and_their_formal_references() {
+    let mut db = OakDatabase::new();
+    let Some(stub) = stub_file(&db, "base") else {
+        panic!("Missing base stub")
+    };
+    let file = upsert(&mut db, "test.R", "flag <- FALSE; f('a', deep = flag)");
+    for (body, expected) in [
+        ("Combine(..., recursive = .(deep))", r#""a""#),
+        ("Returns(Never)", "Never"),
+        ("Returns(Character)", "character[?, NA?]"),
+        (
+            "Returns(if (.(deep)) Never else Character)",
+            "character[?, NA?]",
+        ),
+        ("Returns(.(deep))", "Unknown"),
+    ] {
+        let source = format!("f <- function(..., deep = FALSE) declare(oak({body}))");
+        stub.set_source_text_override(&mut db).to(Some(source));
+        assert_eq!(type_at(&db, file, "('a'"), shown(expected));
+    }
+}
+
+#[test]
+fn combine_folds_the_inferred_value_at_each_argument() {
+    let code = "y <- 'a'; c(y, { y <- 'b'; y }, (if (flag) 'c' else 'c'))";
+    assert_eq!(type_in(code, "(y,"), shown(r#"c("a", "b", "c")"#));
+}
+
+#[test]
+fn a_native_pipe_withholds_placement_dependent_results() {
+    assert_eq!(type_in("sum |> stop()", "()"), shown("Never"));
+    assert_eq!(type_in("sum |> environment()", "()"), shown("Unknown"));
+    assert_eq!(type_in("sum |> c()", "()"), shown("Unknown"));
+}
+
+#[test]
+fn a_magrittr_stage_need_not_run_the_call() {
+    for code in [
+        ". %>% stop()",
+        "sum %>% stop()",
+        "1 %>% globalenv()",
+        "sum %>% environment()",
+        "sum %>% c()",
+    ] {
+        assert_eq!(type_in(code, "()"), shown("Unknown"));
+    }
+    assert_eq!(type_in("1 %>% c(2)", "2"), shown("2"));
+}
+
+#[test]
+fn combine_respects_the_folding_budget() {
+    // Each argument fits the 64 KiB budget but their combination does not.
+    let source = format!("x <- '{}'; c(x, x)", "a".repeat(32 * 1024 + 1));
+    assert_eq!(type_in(&source, "(x,"), shown("character[2]"));
 }

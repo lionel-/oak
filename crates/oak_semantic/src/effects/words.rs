@@ -39,6 +39,7 @@ use crate::effects::AssignBinding;
 use crate::effects::AttachTarget;
 use crate::effects::CallContext;
 use crate::effects::DeclarationTable;
+use crate::effects::DeclaredResult;
 use crate::effects::Domain;
 use crate::effects::EnclosingWrite;
 use crate::effects::RangedAstPtr;
@@ -52,6 +53,7 @@ use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
 use crate::signature::EnvOperation;
 use crate::signature::FormalDefault;
+use crate::signature::MatchedArguments;
 use crate::value::Value;
 use crate::value_eval::literal_value;
 use crate::value_eval::within_budget;
@@ -730,8 +732,24 @@ impl CallMatch<'_> {
     /// don't change unnamed atomic elements; a supplied one must still be a
     /// single logical, rather than guess R's handling of `NA` or other values.
     pub fn value(&self, ctx: &mut CallContext<'_>) -> Option<Value> {
+        let DeclaredResult::Combine(operands) = self.combine_result() else {
+            return None;
+        };
+        let elements = operands.arguments().filter_map(|argument| match argument {
+            CombineArgument::Element(value) => Some(ctx.resolve_static_value(value)),
+            CombineArgument::Flag(value) if ctx.resolve_static_bool(value).is_some() => None,
+            CombineArgument::Flag(_) | CombineArgument::Unsupported => Some(None),
+        });
+        combine_values(elements)
+    }
+
+    /// The result rule of a `Combine` entry: its operands when their placement
+    /// is certain, `Withheld` when it is not, and `NoRule` for a declaration
+    /// without the entry. The scan and type inference read the same operands
+    /// but get each argument's value from different places.
+    pub(super) fn combine_result(&self) -> DeclaredResult<'_> {
         let declaration = self.declaration;
-        let (dots, options) = declaration
+        let Some((dots, options)) = declaration
             .effects()
             .iter()
             .find_map(|effect| match effect {
@@ -741,43 +759,76 @@ impl CallMatch<'_> {
                     use_names,
                 } => Some((dots.is_some(), [recursive.as_ref(), use_names.as_ref()])),
                 _ => None,
-            })?;
+            })
+        else {
+            return DeclaredResult::NoRule;
+        };
         if self.placement() != Placement::Certain {
-            return None;
+            return DeclaredResult::Withheld;
         }
         let option_formals = options.map(|option| match option {
             Some(Operand::Hole(Hole::Force(formal))) => Some(declaration.formal(*formal).name()),
             _ => None,
         });
 
-        let mut elements = Vec::new();
-        let mut budget = ValueBudget::default();
-        for argument in self.matched.arguments() {
+        DeclaredResult::Combine(CombineOperands {
+            matched: &self.matched,
+            dots,
+            option_formals,
+        })
+    }
+}
+
+/// The arguments a `Combine` entry reads, matched to this call.
+pub struct CombineOperands<'a> {
+    matched: &'a MatchedArguments<'a>,
+    dots: bool,
+    option_formals: [Option<&'a str>; 2],
+}
+
+impl CombineOperands<'_> {
+    pub fn arguments(&self) -> impl Iterator<Item = CombineArgument<'_>> {
+        self.matched.arguments().filter_map(|argument| {
             // An empty argument such as `c("a", )` or `c("a", recursive = )`
             // is an error in R.
-            let value = argument.value?;
+            let Some(value) = argument.value else {
+                return Some(CombineArgument::Unsupported);
+            };
             match argument.formal {
-                Some(formal) if option_formals.contains(&Some(formal)) => {
-                    ctx.resolve_static_bool(value)?;
+                Some(formal) if self.option_formals.contains(&Some(formal)) => {
+                    Some(CombineArgument::Flag(value))
                 },
-                Some(_) => return None,
                 // `Combine` without `...` combines nothing.
-                None if !dots => {},
-                None => {
-                    if argument.is_named {
-                        return None;
-                    }
-                    let element = ctx.resolve_static_value(value)?;
-                    if !budget.add(&element) {
-                        return None;
-                    }
-                    elements.push(element);
-                },
+                None if !self.dots => None,
+                None if !argument.is_named => Some(CombineArgument::Element(value)),
+                _ => Some(CombineArgument::Unsupported),
             }
-        }
-
-        combine::concatenate(elements).filter(within_budget)
+        })
     }
+}
+
+/// How `Combine` uses a supplied argument.
+pub enum CombineArgument<'a> {
+    Element(&'a AnyRExpression),
+    /// A supplied option must be a non-missing logical scalar.
+    Flag(&'a AnyRExpression),
+    /// An empty argument, a named element or an unrecognized formal.
+    Unsupported,
+}
+
+/// Fold known elements, stopping at the first unknown or over-budget
+/// value. Coercion can increase the size, so check the result as well.
+pub fn combine_values(values: impl Iterator<Item = Option<Value>>) -> Option<Value> {
+    let mut budget = ValueBudget::default();
+    let mut elements = Vec::new();
+    for value in values {
+        let element = value?;
+        if !budget.add(&element) {
+            return None;
+        }
+        elements.push(element);
+    }
+    combine::concatenate(elements).filter(within_budget)
 }
 
 impl Declaration {
