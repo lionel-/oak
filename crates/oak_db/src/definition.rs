@@ -94,7 +94,7 @@ pub(crate) struct LocalReplacementTrace<'db> {
 /// is followed back to the bindings it modifies, through
 /// [`trace_replacements()`]. Goto, references, rename and completions call
 /// this on the definitions a lookup returns, whether the lookup is at a use
-/// ([`File::resolve_at()`], [`File::resolved_uses_of()`]), behind a
+/// in the typed resolver, behind a
 /// `source()` import or a file's export (`File::resolve_definition()`,
 /// `File::resolve_export()`), or in a package namespace
 /// ([`Package::resolve()`]).
@@ -117,8 +117,8 @@ pub fn navigation_targets<'db>(
 /// Follows each replacement write such as `x$a <- v` to the definitions its
 /// root use reads, recursively, so successive writes like
 /// `x$a <- 1; x$b <- 2` lead back to `x`'s plain bindings. The root use
-/// resolves as a cursor on it would, through [`File::resolve_at()`]'s
-/// lookup, so a write in a sourced file can lead back to the sourcing file's
+/// is a value use, so untyped lookup gives the same answer as the typed
+/// resolver. A write in a sourced file can lead back to the sourcing file's
 /// bindings at the `source()` call.
 ///
 /// Navigation and kinds treat a replacement as part of the binding it

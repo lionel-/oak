@@ -2,7 +2,7 @@
 //! supplier report (`oak_db`'s `tests/lookup_readers.rs`).
 //!
 //! For the same evidence and kind of use, compare the value path's
-//! steps ([`value_steps()`]) with goto and the report ([`walk_labels()`]).
+//! steps ([`value_steps()`]) with goto and the report ([`oak_types::assert_lookup_paths()`]).
 //! Values can include shipped functions or unknown data even when there
 //! are no package-file sites at that step.
 
@@ -13,7 +13,6 @@ use biome_rowan::TextSize;
 use oak_db::lookup_counts;
 use oak_db::reset_lookup_counts;
 use oak_db::stub_file;
-use oak_db::walk_labels;
 use oak_db::DbInputs;
 use oak_db::EnvironmentStatus;
 use oak_db::File;
@@ -27,11 +26,9 @@ use oak_db::Root;
 use oak_db::RootKind;
 use oak_db::Supplier;
 use oak_db::SupplierEvidence;
-use oak_db::WalkReader;
 use oak_package_metadata::namespace::Namespace;
-use oak_semantic::semantic_index::ScopeId;
-use oak_semantic::semantic_index::UseId;
 use oak_types::value_steps;
+use oak_types::Resolver;
 use oak_types::SemanticModel;
 use oak_types::Type;
 use salsa::Setter;
@@ -213,39 +210,8 @@ fn steps_at(db: &OakDatabase, file: File, needle: &str) -> Vec<String> {
         .map(|(use_id, _)| use_id)
         .unwrap();
     let steps = value_steps(db, scope, use_id);
-    assert_readers_take_the_same_steps(db, file, scope.scope_id(db), use_id, &steps);
+    oak_types::assert_lookup_paths(db, scope, use_id);
     steps
-}
-
-/// The value fold incorporates the same steps, on the same paths in the same
-/// order and with the same coverage, as goto and the supplier report walk.
-/// The fold's lines are rewritten in the walk's terms: path starts as `own`
-/// and `from <file>`, and a gap without its coverage.
-fn assert_readers_take_the_same_steps(
-    db: &OakDatabase,
-    file: File,
-    scope: ScopeId,
-    use_id: UseId,
-    value_steps: &[String],
-) {
-    let values: Vec<String> = value_steps
-        .iter()
-        .map(|step| {
-            if step == "own chain" {
-                return String::from("own");
-            }
-            if let Some(file) = step.strip_prefix("chain from ") {
-                return format!("from {file}");
-            }
-            if let Some(kind) = step.strip_suffix(" gap: possible") {
-                return format!("{kind} gap");
-            }
-            step.clone()
-        })
-        .collect();
-    let walk = |reader| walk_labels(db, file, scope, use_id, reader);
-    assert_eq!(walk(WalkReader::Goto), values);
-    assert_eq!(walk(WalkReader::Report), values);
 }
 
 /// Check the shared stopping point as well as each reader's answer. A
@@ -261,8 +227,9 @@ fn check_readers(
 ) {
     assert_eq!(checked_type_at(db, file, needle), shown(ty));
     let offset = last(db, file, needle);
-    let files: Vec<_> = file
-        .resolve_at(db, offset)
+    let files: Vec<_> = Resolver::new(db)
+        .resolve_at(file, offset)
+        .into_definitions()
         .iter()
         .map(|def| def.file(db))
         .collect();
@@ -273,7 +240,7 @@ fn check_readers(
             .map(|pkg| pkg.source_files(db)[0])
             .collect::<Vec<_>>()
     );
-    let Some(report) = file.suppliers_at(db, offset) else {
+    let Some(report) = Resolver::new(db).suppliers_at(file, offset) else {
         panic!("Missing supplier report")
     };
     assert_eq!(report.paths.len(), 1);
@@ -592,8 +559,13 @@ fn test_lazy_data() {
     packages[0].set_lazy_data(&mut db, vec![String::from("filter")]);
     let file = workspace_scripts(&mut db, &[("main.R", "library(pkg)\nfilter\n")])[0];
     let offset = last(&db, file, "filter");
-    assert_eq!(file.resolve_at(&db, offset), []);
-    let Some(report) = file.suppliers_at(&db, offset) else {
+    assert_eq!(
+        Resolver::new(&db)
+            .resolve_at(file, offset)
+            .into_definitions(),
+        []
+    );
+    let Some(report) = Resolver::new(&db).suppliers_at(file, offset) else {
         panic!("Missing supplier report")
     };
     assert_eq!(report.supplying_package(&db), Some("pkg"));
@@ -937,7 +909,7 @@ const QUOTE_READS: &str = "y <- 'a'\nquote(y <- 1)\ny\nquote";
 fn check_quote(db: &OakDatabase, file: File, package: &str, value: &str, signature: &str) {
     assert_eq!(type_at(db, file, "quote"), shown(signature));
     assert_eq!(type_at(db, file, "y\n"), shown(value));
-    let Some(report) = file.suppliers_at(db, last(db, file, "quote(")) else {
+    let Some(report) = Resolver::new(db).suppliers_at(file, last(db, file, "quote(")) else {
         panic!("Missing quote report")
     };
     assert_eq!(report.supplying_package(db), Some(package));
@@ -1067,10 +1039,12 @@ fn all_readers_see_the_same_base_alternative_to_a_local_stop() {
         };
         assert_eq!(type_at(&db, file, "stop()"), shown(expected));
         assert_eq!(
-            file.resolve_at(&db, offset),
+            Resolver::new(&db)
+                .resolve_at(file, offset)
+                .into_definitions(),
             file.resolve_export(&db, Name::new(&db, "stop"))
         );
-        let Some(report) = file.suppliers_at(&db, offset) else {
+        let Some(report) = Resolver::new(&db).suppliers_at(file, offset) else {
             panic!("Missing report")
         };
         let suppliers = &report.paths[0].suppliers;
@@ -1122,7 +1096,9 @@ fn a_pattern_needs_a_write_before_the_declaration_can_describe_it() {
         )])[0];
         let offset = last(&db, file, "current_env()");
         assert_eq!(checked_type_at(&db, file, "current_env()"), shown(expected));
-        let sites = file.resolve_at(&db, offset);
+        let sites = Resolver::new(&db)
+            .resolve_at(file, offset)
+            .into_definitions();
         assert_eq!(
             sites
                 .iter()
@@ -1133,7 +1109,7 @@ fn a_pattern_needs_a_write_before_the_declaration_can_describe_it() {
                 .map(|package| package.source_files(&db)[0])
                 .collect::<Vec<_>>()
         );
-        let Some(report) = file.suppliers_at(&db, offset) else {
+        let Some(report) = Resolver::new(&db).suppliers_at(file, offset) else {
             panic!("Missing report")
         };
         assert_eq!(report.packages, packages);
@@ -1173,7 +1149,7 @@ fn a_possible_attach_cannot_supply_a_name_excluded_by_the_namespace() {
             &packages[..1],
             Some("older"),
         );
-        let Some(report) = file.suppliers_at(&db, last(&db, file, "`:=`")) else {
+        let Some(report) = Resolver::new(&db).suppliers_at(file, last(&db, file, "`:=`")) else {
             panic!("Missing report")
         };
         assert!(!report.uncertain_attach);
@@ -1351,16 +1327,23 @@ fn test_attached_lazy_data_masks_even_a_conditional_export() {
         assert_eq!(type_at(&db, file, "filter\n"), shown(before));
         packages[0].set_lazy_data(&mut db, vec![String::from("filter")]);
         assert_eq!(type_at(&db, file, "filter\n"), shown("Unknown"));
-        assert_eq!(file.resolve_at(&db, last(&db, file, "filter\n")), []);
+        assert_eq!(
+            Resolver::new(&db)
+                .resolve_at(file, last(&db, file, "filter\n"))
+                .into_definitions(),
+            []
+        );
         assert_eq!(type_at(&db, file, "filter()"), shown("function(x)"));
         let offset = last(&db, file, "filter()");
-        let definitions = file.resolve_at(&db, offset);
+        let definitions = Resolver::new(&db)
+            .resolve_at(file, offset)
+            .into_definitions();
         let files: Vec<_> = definitions
             .iter()
             .map(|definition| definition.file(&db))
             .collect();
         assert_eq!(files, packages[1].source_files(&db));
-        let Some(report) = file.suppliers_at(&db, offset) else {
+        let Some(report) = Resolver::new(&db).suppliers_at(file, offset) else {
             panic!("Missing report")
         };
         assert_eq!(report.packages, packages);
@@ -1387,7 +1370,9 @@ fn test_conditional_package_write_keeps_the_next_package() {
             checked_type_at(db, file, "filter"),
             shown("function(y) | function(x)")
         );
-        let definitions = file.resolve_at(db, last(db, file, "filter"));
+        let definitions = Resolver::new(db)
+            .resolve_at(file, last(db, file, "filter"))
+            .into_definitions();
         assert_eq!(
             definitions
                 .iter()
@@ -1395,7 +1380,7 @@ fn test_conditional_package_write_keeps_the_next_package() {
                 .collect::<Vec<_>>(),
             [source, packages[1].source_files(db)[0]]
         );
-        let Some(report) = file.suppliers_at(db, last(db, file, "filter")) else {
+        let Some(report) = Resolver::new(db).suppliers_at(file, last(db, file, "filter")) else {
             panic!("Missing supplier report")
         };
         assert_eq!(report.packages, packages);
@@ -1516,7 +1501,7 @@ fn a_self_import_with_a_conditional_write_keeps_the_cycle_fallback() {
     )]);
     let file = workspace_scripts(&mut db, &[("main.R", "library(p)\nf\np::f")])[0];
     let offset = last(&db, file, "f\n");
-    let Some(report) = file.suppliers_at(&db, offset) else {
+    let Some(report) = Resolver::new(&db).suppliers_at(file, offset) else {
         panic!("Missing supplier report")
     };
     assert_eq!(report.packages, packages);
@@ -1525,7 +1510,10 @@ fn a_self_import_with_a_conditional_write_keeps_the_cycle_fallback() {
         evidence: SupplierEvidence::Unindexed { package: None },
         definite: false,
     }]);
-    assert!(file.resolve_at(&db, offset).is_empty());
+    assert!(Resolver::new(&db)
+        .resolve_at(file, offset)
+        .into_definitions()
+        .is_empty());
     assert_eq!(type_at(&db, file, "f\n"), shown("Unknown"));
     assert_eq!(type_at(&db, file, "p::f"), shown("Unknown"));
     assert_eq!(
@@ -1597,13 +1585,15 @@ fn test_conditional_package_write_keeps_the_reexport() {
         )])[0];
         check_readers(&db, file, "f\nfront::f", expected, &packages, None);
         let offset = last(&db, file, "f\nfront::f");
-        let Some(report) = file.suppliers_at(&db, offset) else {
+        let Some(report) = Resolver::new(&db).suppliers_at(file, offset) else {
             panic!("Missing supplier report")
         };
         assert_eq!(report.packages, packages);
         assert_eq!(report.paths[0].suppliers, [Supplier {
             evidence: SupplierEvidence::MixedReexport {
-                definitions: file.resolve_at(&db, offset)
+                definitions: Resolver::new(&db)
+                    .resolve_at(file, offset)
+                    .into_definitions()
             },
             definite: true,
         }]);
@@ -1669,7 +1659,7 @@ fn named_import_without_targets_still_names_the_donor() {
         {
             let file = workspace_package(&mut db, import, "g <- function() f");
             check_readers(&db, file, "f", "Unknown", &[], Some("p"));
-            let Some(report) = file.suppliers_at(&db, last(&db, file, "f")) else {
+            let Some(report) = Resolver::new(&db).suppliers_at(file, last(&db, file, "f")) else {
                 panic!("Missing supplier report")
             };
             let expected = if donor.is_none() {
@@ -1729,7 +1719,9 @@ fn direct_and_reexported_named_imports_require_the_same_conditional_directive() 
         );
         assert_eq!(
             resolution.sites(&db).definitions(),
-            file.resolve_at(&db, last(&db, file, "f\np::f"))
+            Resolver::new(&db)
+                .resolve_at(file, last(&db, file, "f\np::f"))
+                .into_definitions()
         );
         assert_eq!(type_at(&db, file, "relay:::f"), shown("Unknown"));
     }
@@ -1874,7 +1866,7 @@ fn an_uncertain_mixed_reexport_can_shadow_a_base_call() {
         ("helper.R", "c(1)"),
     ]);
     let file = files[1];
-    let Some(report) = file.suppliers_at(&db, last(&db, file, "c")) else {
+    let Some(report) = Resolver::new(&db).suppliers_at(file, last(&db, file, "c")) else {
         panic!("Missing report")
     };
     assert_eq!(report.supplying_package(&db), Some("base"));
@@ -1897,10 +1889,17 @@ fn a_dataset_hides_later_value_definitions_but_not_functions() {
         "main.R",
         "library(other)\nlibrary(ggplot2)\nmpg\nmpg()",
     )])[0];
-    assert_eq!(file.resolve_at(&db, last(&db, file, "mpg\n")), []);
+    assert_eq!(
+        Resolver::new(&db)
+            .resolve_at(file, last(&db, file, "mpg\n"))
+            .into_definitions(),
+        []
+    );
     assert_eq!(type_at(&db, file, "mpg\n"), shown("Unknown"));
     assert_eq!(type_at(&db, file, "mpg()"), shown("function(later)"));
-    let definitions = file.resolve_at(&db, last(&db, file, "mpg()"));
+    let definitions = Resolver::new(&db)
+        .resolve_at(file, last(&db, file, "mpg()"))
+        .into_definitions();
     assert_eq!(
         definitions
             .iter()
@@ -2009,14 +2008,17 @@ fn a_dataset_over_a_reexport_cannot_make_a_returning_call_never() {
     assert_eq!(type_at(&db, file, "('hi')"), shown("Unknown"));
     assert_eq!(checked_type_at(&db, file, "stop"), shown("function(...)"));
     assert_eq!(
-        file.resolve_at(&db, offset)
+        Resolver::new(&db)
+            .resolve_at(file, offset)
+            .into_definitions()
             .iter()
             .map(|def| def.file(&db))
             .collect::<Vec<_>>(),
         packages[0].source_files(&db)
     );
     assert_eq!(
-        file.suppliers_at(&db, offset)
+        Resolver::new(&db)
+            .suppliers_at(file, offset)
             .and_then(|report| report.supplying_package(&db).map(str::to_owned)),
         shown("safe")
     );
@@ -2219,8 +2221,9 @@ fn attached_dataset_matrix() {
             {
                 let offset = last(&db, file, needle);
                 assert_eq!(checked_type_at(&db, file, needle), shown(ty));
-                let files = file
-                    .resolve_at(&db, offset)
+                let files = Resolver::new(&db)
+                    .resolve_at(file, offset)
+                    .into_definitions()
                     .into_iter()
                     .map(|def| def.file(&db))
                     .collect::<Vec<_>>();
@@ -2229,7 +2232,7 @@ fn attached_dataset_matrix() {
                     .map(|&index| packages[index].source_files(&db)[0])
                     .collect::<Vec<_>>();
                 assert_eq!(files, expected_files);
-                let Some(report) = file.suppliers_at(&db, offset) else {
+                let Some(report) = Resolver::new(&db).suppliers_at(file, offset) else {
                     panic!("Missing report")
                 };
                 assert_eq!(report.supplying_package(&db), supplier);
@@ -2436,8 +2439,9 @@ fn check_attach(
 ) {
     assert_eq!(checked_type_at(db, file, needle), shown(ty));
     let offset = last(db, file, needle);
-    let files = file
-        .resolve_at(db, offset)
+    let files = Resolver::new(db)
+        .resolve_at(file, offset)
+        .into_definitions()
         .into_iter()
         .map(|definition| {
             definition
@@ -2449,7 +2453,7 @@ fn check_attach(
         })
         .collect::<Vec<_>>();
     assert_eq!(files, targets);
-    let Some(report) = file.suppliers_at(db, offset) else {
+    let Some(report) = Resolver::new(db).suppliers_at(file, offset) else {
         panic!("Missing report")
     };
     assert_eq!(report.uncertain_attach, uncertain);
@@ -2614,7 +2618,7 @@ fn unread_dependencies_keep_the_known_donor_and_the_unread_remainder() {
         "attach gap: possible",
         "package front: definite"
     ]);
-    let Some(report) = file.suppliers_at(&db, last(&db, file, "f()")) else {
+    let Some(report) = Resolver::new(&db).suppliers_at(file, last(&db, file, "f()")) else {
         panic!("Missing report")
     };
     assert_eq!(report.packages, packages[1..]);
@@ -2622,6 +2626,7 @@ fn unread_dependencies_keep_the_known_donor_and_the_unread_remainder() {
 
 #[test]
 fn post_call_attaches_stay_behind_the_childs_own_band() {
+    // Oak reads run during sourcing. At caller EOF, R uses mask if attached.
     for main in [
         "source('h.R'); if (flag) library(mask); run()",
         "source('h.R'); library(mask); run()",
@@ -2712,7 +2717,7 @@ fn a_dependency_already_attached_and_unreachable_attaches_do_not_compete() {
             &[&["front"]],
             false,
         );
-        let Some(report) = file.suppliers_at(&db, last(&db, file, "f()")) else {
+        let Some(report) = Resolver::new(&db).suppliers_at(file, last(&db, file, "f()")) else {
             panic!("Missing report")
         };
         assert_eq!(report.supplying_package(&db), Some("front"));
@@ -2749,7 +2754,7 @@ fn check_mask_wins(db: &OakDatabase, file: File, needle: &str, paths: &[&[&str]]
 }
 
 fn check_unique_supplier(db: &OakDatabase, file: File, needle: &str, package: &str) {
-    let Some(report) = file.suppliers_at(db, last(db, file, needle)) else {
+    let Some(report) = Resolver::new(db).suppliers_at(file, last(db, file, needle)) else {
         panic!("Missing report")
     };
     assert_eq!(report.supplying_package(db), Some(package));
@@ -2941,8 +2946,11 @@ fn a_pinned_call_excludes_the_other_arm() {
     for needle in ["f(1)", "f(2)"] {
         assert_eq!(checked_type_at(&db, file, needle), shown("Unknown"));
         let offset = last(&db, file, needle);
-        assert!(file.resolve_at(&db, offset).is_empty());
-        let Some(report) = file.suppliers_at(&db, offset) else {
+        assert!(Resolver::new(&db)
+            .resolve_at(file, offset)
+            .into_definitions()
+            .is_empty());
+        let Some(report) = Resolver::new(&db).suppliers_at(file, offset) else {
             panic!("Missing report")
         };
         assert_eq!(report.paths.iter().count(), 2);
@@ -2984,7 +2992,8 @@ fn dataset_evidence_survives_a_possible_attach_at_every_view() {
             &[&["data pkg?"]],
             false,
         );
-        let Some(report) = files[0].suppliers_at(&db, last(&db, files[0], needle)) else {
+        let Some(report) = Resolver::new(&db).suppliers_at(files[0], last(&db, files[0], needle))
+        else {
             panic!("Missing report")
         };
         assert_eq!(report.packages, packages);
@@ -3015,6 +3024,7 @@ const MASS_SELECT: Library = (
 
 #[test]
 fn a_redundant_caller_attach_does_not_flip_the_childs_winner() {
+    // At caller EOF, R uses MASS if attached, not the dplyr Oak sees during sourcing.
     for prefix in ["", "library(dplyr);"] {
         for guard in ["", "if (flag)"] {
             let (mut db, _dir, _) = library_db(&[DPLYR_SELECT, MASS_SELECT]);
@@ -3069,6 +3079,7 @@ fn the_callers_own_attaches_keep_their_relative_order() {
 
 #[test]
 fn a_grandparents_later_attach_stays_behind_the_direct_caller() {
+    // At main.R EOF, R uses MASS if attached, not the dplyr Oak sees during sourcing.
     for guard in ["", "if (flag)"] {
         let (mut db, _dir, _) = library_db(&[DPLYR_SELECT, MASS_SELECT]);
         let main = format!("source('mid.R'); {guard} library(MASS)");
@@ -3091,6 +3102,7 @@ fn a_grandparents_later_attach_stays_behind_the_direct_caller() {
 
 #[test]
 fn a_possible_child_attach_precedes_the_callers_last_winner() {
+    // Unlike Oak, R puts the caller's later dplyr ahead of xts at EOF if attached.
     let (mut db, _dir, _) = library_db(&[
         (
             "data.table",
@@ -3224,7 +3236,7 @@ fn check_attach_trees(
         let readers = |file: File, insertion: Option<(usize, usize)>| {
             let offset = last(&db, file, &needle);
             reset_lookup_counts();
-            let Some(report) = file.suppliers_at(&db, offset) else {
+            let Some(report) = Resolver::new(&db).suppliers_at(file, offset) else {
                 panic!("Missing report")
             };
             if let Some((inserted, _)) = insertion {
@@ -3250,7 +3262,9 @@ fn check_attach_trees(
                 .collect::<Vec<_>>();
             (
                 checked_type_at(&db, file, &needle),
-                file.resolve_at(&db, offset),
+                Resolver::new(&db)
+                    .resolve_at(file, offset)
+                    .into_definitions(),
                 paths,
                 report.uncertain_attach,
                 report.supplying_package(&db).map(str::to_string),
@@ -3316,7 +3330,19 @@ fn unrelated_attach_keeps_the_grandparent_ahead_of_the_callers_cross_file_band()
 }
 
 #[test]
+fn a_sourced_file_repeats_a_package_its_caller_attached_first() {
+    // Unlike Oak, R leaves mask at its first position, so front wins.
+    let (mut db, _dir, _) = library_db(&[MASK, FRONT]);
+    let files = workspace_scripts(&mut db, &[
+        ("main.R", "library(mask); library(front); source('h.R')"),
+        ("h.R", "library(mask); f()"),
+    ]);
+    check_mask_wins(&db, files[1], "f()", &[&["mask"], &["mask"]]);
+}
+
+#[test]
 fn unrelated_attach_preserves_the_direct_callers_repeat() {
+    // Unlike Oak, R ignores the repeat in mid.R, so front wins.
     let types = check_unrelated_attach(
         &[MASK, FRONT],
         &[
@@ -3375,7 +3401,7 @@ fn unrelated_attach_after_a_winner_is_not_a_consulted_package() {
         "library(front); if (flag) library(zzz); f(1); run <- function() f(2)",
     )])[0];
     for needle in ["f(1)", "f(2)"] {
-        let Some(report) = file.suppliers_at(&db, last(&db, file, needle)) else {
+        let Some(report) = Resolver::new(&db).suppliers_at(file, last(&db, file, needle)) else {
             panic!("Missing report")
         };
         assert_eq!(report.packages, [packages[0]]);
@@ -3400,7 +3426,10 @@ fn a_later_sibling_arm_is_not_excluded_from_the_deferred_caller_view() {
     let file = files[1];
     // The eager view stops at source(). The deferred view sees the later
     // attach but cannot tell that it belongs to the opposite arm.
-    assert!(file.resolve_at(&db, last(&db, file, "f(1)")).is_empty());
+    assert!(Resolver::new(&db)
+        .resolve_at(file, last(&db, file, "f(1)"))
+        .into_definitions()
+        .is_empty());
     check_attach(
         &db,
         file,

@@ -54,6 +54,7 @@ mod counting {
     /// A kind of counted work, one per field of [`LookupCounts`].
     #[derive(Debug, Clone, Copy)]
     pub enum Work {
+        SnapshotComparison,
         StepEvaluation,
         AttachReplay,
         AlternativeBuild,
@@ -97,14 +98,14 @@ mod counting {
     ///   `source_call_candidates`.
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
     pub struct LookupCounts {
+        /// Pairs compared by `Scope::same_lookup()`.
+        pub snapshot_comparisons: usize,
         /// Scopes and layers evaluated for a name: one per lexical scope, one
         /// for the file's own top level and one per loader sibling of the
         /// environment walk, and one per position of each alternative's layer
         /// chain the walk reaches, including attach gaps
         /// (`LookupLayer::UnknownAttaches`) and possible attaches. The lookup
-        /// walk counts them for every reader: goto
-        /// ([`File::resolve_at()`](crate::File::resolve_at)), the report
-        /// ([`File::suppliers_at()`](crate::File::suppliers_at)) and the
+        /// walk counts them for navigation, the supplier report and the
         /// value reader
         /// ([`UseLookup::walk_values()`](crate::UseLookup::walk_values)).
         pub step_evaluations: usize,
@@ -165,6 +166,7 @@ mod counting {
         COUNTS.with(|counts| {
             let mut current = counts.get();
             let field = match work {
+                Work::SnapshotComparison => &mut current.snapshot_comparisons,
                 Work::StepEvaluation => &mut current.step_evaluations,
                 Work::AttachReplay => &mut current.attach_replays,
                 Work::AlternativeBuild => &mut current.alternative_builds,

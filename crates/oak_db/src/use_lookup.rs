@@ -5,12 +5,15 @@ use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::semantic_index::UseKind;
 use oak_semantic::use_def_map::Bindings;
 use oak_semantic::ScopeId;
+use oak_semantic::ScopedUseId;
 use oak_semantic::UseId;
 
 use crate::file_imports::same_attach_view;
 use crate::file_imports::CollationView;
 use crate::file_imports::LookupLayer;
 use crate::file_imports::ReplayContext;
+use crate::file_imports::SourcingPath;
+use crate::lookup_counts::count_work;
 use crate::Db;
 use crate::File;
 use crate::Name;
@@ -32,10 +35,10 @@ use crate::Scope;
 ///    contexts. Readers union results across the walk's paths.
 ///
 /// A definite binding stops lookup within its frame. At a callee use, a
-/// non-function member can take lookup to the next frame. Only the type
-/// reader classifies members. Goto and the supplier report stop at any
-/// definite binding. An attached dataset replaces any same-named export
-/// and binds a value use but not a callee.
+/// non-function member can take lookup to the next frame. Typed readers classify
+/// the members. Untyped readers stop at any definite binding. An attached
+/// dataset replaces any same-named export and binds a value use but not a
+/// callee.
 ///
 /// Package coverage is independent of the reader. A declaration binds
 /// its name at a missing base position ([`LookupLayer::MissingBase`]) or
@@ -52,6 +55,8 @@ pub struct UseLookup<'db> {
     use_id: UseId,
     kind: UseKind,
     name: Name<'db>,
+    #[cfg(feature = "testing")]
+    pub(crate) trace: crate::lookup_walk::WalkTrace,
     top_level: OnceCell<Option<&'db Bindings>>,
 }
 
@@ -79,6 +84,7 @@ impl Scope<'_> {
     /// attach a package between calls. Eager enclosing snapshots can
     /// differ as well, including behind a definite non-function.
     pub fn same_lookup(self, db: &dyn Db, left: UseId, right: UseId) -> bool {
+        count_work!(SnapshotComparison);
         let index = self.file(db).semantic_index(db);
         let scope = self.scope_id(db);
         let first = &index.uses(scope)[left];
@@ -108,6 +114,8 @@ impl File {
             kind: site.kind(),
             name,
             top_level: OnceCell::new(),
+            #[cfg(feature = "testing")]
+            trace: Default::default(),
         }
     }
 }
@@ -119,6 +127,13 @@ impl<'db> UseLookup<'db> {
 
     pub(crate) fn file(&self) -> File {
         self.file
+    }
+
+    pub fn id(&self) -> ScopedUseId {
+        ScopedUseId {
+            scope: self.scope,
+            use_id: self.use_id,
+        }
     }
 
     pub fn name(&self) -> Name<'db> {
@@ -204,7 +219,7 @@ impl<'db> UseLookup<'db> {
     }
 
     /// One chain of [`LookupLayer`]s per context, each paired with the
-    /// sourcing file that gives it (`None` for the file's own context).
+    /// sourcing path that gives it (`None` for the file's own context).
     /// A sourcing file can supply multiple chains for distinct calls and
     /// search-path tails. `own_fallback` includes the file's own fallback
     /// context, and `sourcing` includes the sourcing contexts.
@@ -212,7 +227,7 @@ impl<'db> UseLookup<'db> {
         &self,
         own_fallback: bool,
         sourcing: bool,
-    ) -> Vec<(Option<File>, Vec<LookupLayer<'db>>)> {
+    ) -> Vec<(Option<SourcingPath>, Vec<LookupLayer<'db>>)> {
         self.file.lookup_alternatives_in_scope(
             self.db,
             self.scope,

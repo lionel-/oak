@@ -89,6 +89,9 @@ pub use file_imports::LayerPackage;
 pub use file_imports::SourceCallView;
 pub use file_outline::OutlineSymbol;
 pub use file_outline::OutlineSymbolKind;
+pub use file_resolve::CalleeStep;
+pub use file_resolve::CalleeWrites;
+pub use file_resolve::Resolution;
 pub use file_resolve::Supplier;
 pub use file_resolve::SupplierEvidence;
 pub use file_resolve::SupplierPath;
@@ -107,7 +110,8 @@ pub use identifier::Identifier;
 pub use identifier::MemberKind;
 pub use identifier::NameSpelling;
 pub use identifier::NamespaceVisibility;
-pub use identifier::ResolvedUse;
+#[cfg(any(test, feature = "fuzz"))]
+pub(crate) use identifier::ResolvedUse;
 pub use inputs::Environment;
 pub use inputs::EnvironmentFailure;
 pub use inputs::EnvironmentFailureKind;
@@ -136,8 +140,11 @@ pub use lookup_counts::LookupCounts;
 #[cfg(feature = "testing")]
 pub use lookup_counts::Work as LookupWork;
 pub use lookup_walk::Coverage;
+pub use lookup_walk::CursorLookup;
 pub use lookup_walk::Segment;
 pub use lookup_walk::StepSource;
+#[cfg(feature = "testing")]
+pub use lookup_walk::WalkTrace;
 pub use name::Name;
 pub use oak_package_metadata::description::MacroDependencyFields;
 pub use oak_package_metadata::description::Priority;
@@ -169,11 +176,7 @@ pub use stubs::stub_declared_names;
 pub use stubs::stub_file;
 pub use stubs::StubFiles;
 pub use use_lookup::UseLookup;
-#[cfg(feature = "testing")]
-pub use value_walk::walk_labels;
 pub use value_walk::ValueStep;
 pub use value_walk::ValueVisit;
-#[cfg(feature = "testing")]
-pub use value_walk::WalkReader;
 pub use workspace::all_package_dependencies;
 pub use workspace::package_fetch_demand;

@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use biome_rowan::TextSize;
 use oak_db::all_used_files;
 use oak_db::navigation_targets;
+use oak_db::workspace_files;
 use oak_db::Db;
 use oak_db::Definition;
 use oak_db::File;
@@ -12,17 +13,21 @@ use oak_db::MemberKind;
 use oak_db::Name;
 use oak_db::NamespaceVisibility;
 use oak_db::Package;
+use oak_db::Resolution;
 use oak_db::RootKind;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::ScopeId;
+use oak_types::ResolvedCursor;
+use oak_types::Resolver;
 
 use crate::rename::ensure_editable_definitions;
+use crate::rename::ensure_editable_use;
+use crate::rename::Renamable;
 use crate::FileRange;
 
 /// Find all references to the symbol at `offset` in `file`.
 ///
-/// Uses `resolve_at()` to confirm each candidate: a textual mention of the same
-/// name is only included when it resolves to the same definition set. A
+/// A use matches if it shares a reaching definition with the cursor. A
 /// `pkg::sym` cursor on a package we know about resolves `sym` to its
 /// definition and runs the same confirmation path. Member-name cursors (`$`/`@`
 /// RHS) and `pkg::sym` cursors on an unknown package fall back to a structural
@@ -33,60 +38,21 @@ pub fn find_references(
     offset: TextSize,
     include_declaration: bool,
 ) -> Vec<FileRange> {
-    // Only `Targets::Linked` can fail.
-    match references(db, file, offset, include_declaration, Targets::Reaching) {
-        Ok(refs) => refs,
-        Err(err) => {
-            log::error!("Can't find references: {err:?}");
-            Vec::new()
-        },
-    }
-}
-
-/// The sites [`crate::rename()`] edits: references with declarations, with
-/// targets widened by [`Targets::Linked`].
-///
-/// Errors when widening reaches a definition in an installed package. Its
-/// declaration would be dropped from the sites while the uses that read it
-/// are edited, so those uses would no longer read it.
-pub(crate) fn rename_sites(
-    db: &dyn Db,
-    file: File,
-    offset: TextSize,
-) -> anyhow::Result<Vec<FileRange>> {
-    references(db, file, offset, true, Targets::Linked)
-}
-
-/// Which definitions [`collect_definition_references()`] searches for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Targets {
-    /// The definitions the cursor resolves to, traced through replacement
-    /// writes. A use matches when it may resolve to any of them.
-    Reaching,
-    /// The definitions linked to the cursor's through uses: a use that may
-    /// resolve to a target makes every definition it may resolve to a
-    /// target, until no use adds one. After `if (c) x <- 1 else x <- 2`, a
-    /// use of `x` reads either binding, so renaming one must rename the
-    /// other to keep the use valid. A replacement write such as `x$a <- v`
-    /// is a target in its own right, linked through its root use to the
-    /// bindings it modifies.
-    Linked,
-}
-
-fn references(
-    db: &dyn Db,
-    file: File,
-    offset: TextSize,
-    include_declaration: bool,
-    targets: Targets,
-) -> anyhow::Result<Vec<FileRange>> {
     let Some(identifier) = Identifier::classify(db, file, offset) else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
 
     let mut refs = match identifier {
-        Identifier::Variable { .. } => {
-            find_variable_references(db, file, offset, include_declaration, targets)?
+        Identifier::Variable { name, range } => {
+            let cursor = Resolver::new(db).resolve_at(file, range.start());
+            collect_definition_references(
+                db,
+                file,
+                name,
+                &cursor.resolution().definitions,
+                include_declaration,
+                Some(&cursor),
+            )
         },
         Identifier::Member { name, kind, .. } => {
             find_member_references(db, file, name.text(db).as_str(), kind)
@@ -96,15 +62,7 @@ fn references(
             name,
             visibility,
             ..
-        } => find_namespace_references(
-            db,
-            file,
-            package,
-            name,
-            visibility,
-            include_declaration,
-            targets,
-        )?,
+        } => find_namespace_references(db, file, package, name, visibility, include_declaration),
     };
 
     // Installed-package sources are read-only, so references there are noise we
@@ -116,103 +74,81 @@ fn references(
         !is_library_file(db, reference.file) || reference.file.package(db) == cursor_package
     });
 
-    Ok(refs)
+    refs
 }
 
 /// Whether `file` belongs to an installed (library) package root.
-fn is_library_file(db: &dyn Db, file: File) -> bool {
+pub(crate) fn is_library_file(db: &dyn Db, file: File) -> bool {
     file.root(db)
         .is_some_and(|root| root.kind(db) == RootKind::Library)
 }
 
-fn find_variable_references(
-    db: &dyn Db,
+/// A replacement root links its write as well as the definitions it reads.
+/// Start with both, even if the root reads no binding.
+pub(crate) fn rename_sites<'db>(
+    db: &'db dyn Db,
     file: File,
-    offset: TextSize,
-    include_declaration: bool,
-    targets: Targets,
+    variable: Renamable<'db>,
 ) -> anyhow::Result<Vec<FileRange>> {
-    let Some((name, range, mut target_defs)) = file.resolve_variable_at(db, offset) else {
-        return Ok(Vec::new());
-    };
-    if targets == Targets::Linked {
-        // `linked_uses()` links a root use to its write as well as to the
-        // definitions it reads, so a cursor on the root of `x$a <- v` starts
-        // from both. This matters when the root reads no binding.
-        target_defs.extend(file.replacement_rooted_at(db, name, range));
+    let mut targets = variable.definitions;
+    if let Some(write) = file.replacement_rooted_at(db, variable.name, variable.range) {
+        ensure_editable_definitions(db, &[write])?;
+        targets.push(write);
     }
-    collect_definition_references(db, file, name, target_defs, include_declaration, targets)
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut results = linked_uses(db, file, variable.name, &mut targets, &variable.cursor)?;
+    // A replacement may acquire an origin only through a later use.
+    if targets
+        .iter()
+        .all(|&definition| is_replacement(db, definition))
+    {
+        return Ok(Vec::new());
+    }
+    add_declarations(db, &targets, &mut results);
+    sort_file_ranges(&mut results, db, file);
+    Ok(results)
 }
 
-/// Find every reference to the binding of `target_defs`, as [`Targets`]
-/// selects it.
-///
-/// Uses before and after a replacement write refer to the same binding. The
-/// write's root is listed once as a use, not as a declaration.
+/// References use direct intersection, not the transitive rename closure.
 fn collect_definition_references<'db>(
     db: &'db dyn Db,
     file: File,
     name: Name<'db>,
-    target_defs: Vec<Definition<'db>>,
+    target_defs: &[Definition<'db>],
     include_declaration: bool,
-    targets: Targets,
-) -> anyhow::Result<Vec<FileRange>> {
-    let trace = navigation_targets(db, target_defs);
-
-    // Rust-Analyzer does a pure text search across all files, then resolves
-    // each occurrences. We are more aligned with ty: we filter files by a text
-    // search, but then we walk a post-parse tree. ty walks a raw AST, we walk
-    // the index via `resolved_uses_of()`. The latter is more to the point.
-    let (target_defs, mut results) = match targets {
-        Targets::Reaching => {
-            if trace.origins.is_empty() {
-                return Ok(Vec::new());
-            }
-            let results = reaching_uses(db, file, name, &trace.origins);
-            (trace.origins, results)
-        },
-        Targets::Linked => {
-            let mut target_defs = trace.replacements;
-            target_defs.extend(trace.origins);
-            let results = linked_uses(db, file, name, &mut target_defs);
-            // Checked on the closure rather than the trace: in
-            // `if (c) { x$a <- 1; x } else x <- 2; x`, the write's root
-            // reaches no binding, but the last use links the write to
-            // `x <- 2`.
-            if target_defs.iter().all(|&def| is_replacement(db, def)) {
-                return Ok(Vec::new());
-            }
-            ensure_editable_definitions(db, &target_defs)?;
-            (target_defs, results)
-        },
-    };
-
-    // Bare `foo` and `pkg::foo` name the same binding when `foo` is a
-    // package-level definition, so include the qualified sites too. Locally
-    // scoped symbols (params, locals) can't be reached through `::`.
-    // `linked_uses()` already includes them.
-    if targets == Targets::Reaching && !is_locally_scoped(db, &target_defs) {
-        let packages = target_packages(db, &target_defs);
+    cursor: Option<&ResolvedCursor<'db>>,
+) -> Vec<FileRange> {
+    let targets = navigation_targets(db, target_defs.iter().copied()).origins;
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let mut results = reaching_uses(db, file, name, &targets, cursor);
+    if !is_locally_scoped(db, &targets) {
+        let packages = target_packages(db, &targets);
         collect_package_qualified_uses(db, file, packages, name, &mut results);
     }
-
     if include_declaration {
-        for &def in &target_defs {
-            // A replacement's name is its root, which the uses already list.
-            if is_replacement(db, def) {
-                continue;
-            }
-            if let Some(range) = def.name_range(db) {
-                results.push(FileRange {
-                    file: def.file(db),
-                    range,
-                });
-            }
+        add_declarations(db, &targets, &mut results);
+    }
+    sort_file_ranges(&mut results, db, file);
+    results
+}
+
+fn add_declarations(db: &dyn Db, targets: &[Definition], results: &mut Vec<FileRange>) {
+    for &def in targets {
+        // A replacement's name is its root, which the uses already list.
+        if is_replacement(db, def) {
+            continue;
+        }
+        if let Some(range) = def.name_range(db) {
+            results.push(FileRange {
+                file: def.file(db),
+                range,
+            });
         }
     }
-
-    sort_file_ranges(&mut results, db, file);
-    Ok(results)
 }
 
 fn is_replacement(db: &dyn Db, def: Definition<'_>) -> bool {
@@ -226,13 +162,19 @@ fn reaching_uses<'db>(
     file: File,
     name: Name<'db>,
     target_defs: &[Definition<'db>],
+    cursor: Option<&ResolvedCursor<'db>>,
 ) -> Vec<FileRange> {
     let targets: HashSet<Definition<'db>> = target_defs.iter().copied().collect();
     let mut results = Vec::new();
 
+    let resolver = Resolver::new(db);
+    let cursor_package = file.package(db);
     for file in reference_files(db, file, name, target_defs) {
-        for resolved in file.resolved_uses_of(db, name) {
-            let origins = navigation_targets(db, resolved.definitions).origins;
+        if is_library_file(db, file) && file.package(db) != cursor_package {
+            continue;
+        }
+        for resolved in resolver.resolve_uses_of(file, name, cursor) {
+            let origins = navigation_targets(db, resolved.resolution.definitions).origins;
             if origins.iter().any(|origin| targets.contains(origin)) {
                 results.push(FileRange {
                     file,
@@ -245,8 +187,9 @@ fn reaching_uses<'db>(
     results
 }
 
-/// Add to `target_defs` every definition that a use of `name` may resolve to
-/// along with a target, until no use adds one, and return those uses.
+/// Follow workspace uses of `name` until none adds a definition to
+/// `target_defs`. An installed definition prevents the rename. Installed
+/// uses neither link definitions nor contribute edits.
 ///
 /// A replacement write's root use links the write itself with the
 /// definitions the root resolves to. Uses resolve without tracing
@@ -265,37 +208,49 @@ fn reaching_uses<'db>(
 ///
 /// Each use and each package is resolved once. A use that meets no target
 /// yet is kept for later rounds, since a later use may add one of its
-/// definitions. The candidate files are those of [`reference_files()`],
-/// which change only when a file-scope definition joins locally scoped
-/// targets: then every matching file can hold a use of the name.
+/// definitions. A search confined to the cursor file expands to the
+/// workspace if a file-scope definition joins the targets.
 fn linked_uses<'db>(
     db: &'db dyn Db,
     file: File,
     name: Name<'db>,
     target_defs: &mut Vec<Definition<'db>>,
-) -> Vec<FileRange> {
+    cursor: &ResolvedCursor<'db>,
+) -> anyhow::Result<Vec<FileRange>> {
+    let resolver = Resolver::new(db);
     let mut targets: HashSet<Definition<'db>> = target_defs.iter().copied().collect();
     let mut searched_files: HashSet<File> = HashSet::new();
     let mut searched_packages: HashSet<Package> = HashSet::new();
     let mut searched_targets = 0;
-    let mut unmatched: Vec<(LinkedSite, Vec<Definition<'db>>)> = Vec::new();
+    let mut unmatched: Vec<(LinkedSite, Resolution<'db>)> = Vec::new();
     let mut matched = Vec::new();
-    let mut qualified_files: Option<Vec<File>> = None;
+    let mut qualified_files = Vec::new();
+    let text = name.text(db).as_str();
     let mut locally_scoped = is_locally_scoped(db, target_defs);
-    let mut candidate_files = reference_files(db, file, name, target_defs);
+    let mut candidate_files = if locally_scoped {
+        std::slice::from_ref(&file).iter()
+    } else {
+        workspace_files(db).iter()
+    };
 
     loop {
-        for candidate_file in candidate_files.drain(..) {
+        for &candidate_file in &mut candidate_files {
             if !searched_files.insert(candidate_file) {
                 continue;
             }
-            for resolved in candidate_file.resolved_uses_of(db, name) {
+            let source = candidate_file.source_text(db);
+            if source.contains(text) {
+                qualified_files.push(candidate_file);
+            } else if !locally_scoped && !has_name_escape(source) {
+                continue;
+            }
+            for resolved in resolver.resolve_uses_of(candidate_file, name, Some(cursor)) {
                 let site = FileRange {
                     file: candidate_file,
                     range: resolved.range,
                 };
-                let mut linked = resolved.definitions;
-                linked.extend(resolved.replacement);
+                let mut linked = resolved.resolution;
+                linked.definitions.extend(resolved.replacement);
                 unmatched.push((LinkedSite::Use(site), linked));
             }
         }
@@ -304,45 +259,50 @@ fn linked_uses<'db>(
             if !searched_packages.insert(package) {
                 continue;
             }
-            let files = qualified_files
-                .get_or_insert_with(|| all_matching_files(db, file, name.text(db).as_str()));
-            let sites = package_qualified_uses(db, files, package, name);
+            let sites = package_qualified_uses(db, &qualified_files, package, name);
             if sites.is_empty() {
                 continue;
             }
             let linked = package.resolve(db, name, NamespaceVisibility::Internal);
-            unmatched.push((LinkedSite::Qualified(sites), linked));
+            unmatched.push((LinkedSite::Qualified(sites), Resolution {
+                definitions: linked,
+                ..Resolution::default()
+            }));
         }
         searched_targets = target_defs.len();
 
         let mut added = false;
-        unmatched.retain(|(site, linked)| {
-            if !linked.iter().any(|def| targets.contains(def)) {
-                return true;
+        let mut pending = Vec::new();
+        for (site, linked) in unmatched.drain(..) {
+            if !linked.definitions.iter().any(|def| targets.contains(def)) {
+                pending.push((site, linked));
+                continue;
             }
-            for &def in linked {
+            ensure_editable_use(db, name, &linked)?;
+            ensure_editable_definitions(db, &linked.definitions)?;
+            for def in linked.definitions {
                 if targets.insert(def) {
                     target_defs.push(def);
                     added = true;
                 }
             }
             match site {
-                LinkedSite::Use(site) => matched.push(site.clone()),
-                LinkedSite::Qualified(sites) => matched.extend(sites.iter().cloned()),
+                LinkedSite::Use(site) => matched.push(site),
+                LinkedSite::Qualified(sites) => matched.extend(sites),
             }
-            false
-        });
+        }
+        unmatched = pending;
         if !added {
             break;
         }
 
         if locally_scoped && !is_locally_scoped(db, target_defs) {
             locally_scoped = false;
-            candidate_files = reference_files(db, file, name, target_defs);
+            candidate_files = workspace_files(db).iter();
         }
     }
 
-    matched
+    Ok(matched)
 }
 
 /// A site that links the definitions it may resolve to in [`linked_uses()`].
@@ -387,7 +347,10 @@ fn reference_files<'db>(
     if is_locally_scoped(db, target_defs) {
         vec![file]
     } else {
-        all_matching_files(db, file, name.text(db).as_str())
+        let text = name.text(db).as_str();
+        matching_files(db, file, |source| {
+            source.contains(text) || has_name_escape(source)
+        })
     }
 }
 
@@ -504,8 +467,7 @@ fn find_namespace_references<'db>(
     name: Name<'db>,
     visibility: NamespaceVisibility,
     include_declaration: bool,
-    targets: Targets,
-) -> anyhow::Result<Vec<FileRange>> {
+) -> Vec<FileRange> {
     let package = package.text(db).as_str();
     let target = primary.package_by_name(db, package);
 
@@ -523,9 +485,9 @@ fn find_namespace_references<'db>(
                 db,
                 primary,
                 name,
-                defs,
+                &defs,
                 include_declaration,
-                targets,
+                None,
             );
         }
     }
@@ -537,14 +499,29 @@ fn find_namespace_references<'db>(
     collect_namespace_uses(db, &files, package, name, &[target], &mut results);
 
     sort_file_ranges(&mut results, db, primary);
-    Ok(results)
+    results
+}
+
+/// Only bare uses include decoded string heads. A lambda or a newline
+/// escape is not evidence that the file could contain the missing name.
+fn has_name_escape(source: &str) -> bool {
+    source.split('\\').skip(1).any(|tail| {
+        matches!(
+            tail.as_bytes().first(),
+            Some(b'x' | b'u' | b'U' | b'0'..=b'7')
+        )
+    })
+}
+
+fn all_matching_files(db: &dyn Db, cursor_file: File, text: &str) -> Vec<File> {
+    matching_files(db, cursor_file, |source| source.contains(text))
 }
 
 /// Searches the workspace, its dependencies, and `cursor_file`'s package.
 ///
 /// The cursor package may not be a workspace dependency, but references within
 /// it must still be found.
-fn all_matching_files(db: &dyn Db, cursor_file: File, text: &str) -> Vec<File> {
+fn matching_files(db: &dyn Db, cursor_file: File, matches: impl Fn(&str) -> bool) -> Vec<File> {
     let cursor_package_files = cursor_file
         .package(db)
         .into_iter()
@@ -554,7 +531,7 @@ fn all_matching_files(db: &dyn Db, cursor_file: File, text: &str) -> Vec<File> {
     all_used_files(db)
         .iter()
         .chain(cursor_package_files)
-        .filter(|&&file| seen.insert(file) && file.source_text(db).contains(text))
+        .filter(|&&file| seen.insert(file) && matches(file.source_text(db)))
         .copied()
         .collect()
 }
@@ -570,4 +547,29 @@ fn sort_file_ranges(ranges: &mut Vec<FileRange>, db: &dyn Db, primary: File) {
         )
     });
     ranges.dedup_by(|a, b| a.file == b.file && a.range == b.range);
+}
+
+#[cfg(test)]
+mod tests {
+    use aether_path::FilePath;
+    use oak_db::OakDatabase;
+    use oak_scan::DbScan;
+    use url::Url;
+
+    use super::all_matching_files;
+    use super::has_name_escape;
+
+    #[test]
+    fn ordinary_escapes_do_not_trigger_searches() {
+        let mut db = OakDatabase::new();
+        let file = db.upsert_editor(
+            FilePath::from_url(&Url::parse("file:///main.R").unwrap()),
+            r#"g <- \(x) paste(x, "\n", "\\d+")"#.to_owned(),
+        );
+        assert!(!has_name_escape(file.source_text(&db)));
+        assert_eq!(all_matching_files(&db, file, "rare"), []);
+        for escape in [r"\x66", r"\u0066", r"\U00000066", r"\146"] {
+            assert!(has_name_escape(escape));
+        }
+    }
 }

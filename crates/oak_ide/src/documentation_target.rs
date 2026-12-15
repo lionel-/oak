@@ -197,7 +197,7 @@ impl DocumentingPackage {
 ///   definitions, they use the reversed `NAMESPACE` re-export chain instead.
 ///   If `pkg` imports the name without exporting it, or for `pkg:::f`, only
 ///   `pkg` is a candidate.
-/// - A bare name uses the possible suppliers from [`File::suppliers_at()`].
+/// - A bare name uses the possible suppliers from the untyped supplier report.
 ///   A definition in a package's namespace files, including fetched sources
 ///   and generated stubs, identifies that package. An explicit export can
 ///   identify a supplier even without a definition. After `library(dplyr)`

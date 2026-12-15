@@ -11,6 +11,7 @@ use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::SemanticCall;
 use oak_semantic::semantic_index::SemanticCallKind;
 use oak_semantic::semantic_index::SemanticIndex;
+use oak_semantic::semantic_index::SourceRank;
 use oak_semantic::semantic_index::Use;
 use oak_semantic::UseId;
 use rustc_hash::FxHashMap;
@@ -64,7 +65,7 @@ pub enum ImportLayer {
     /// bindings.
     SourcingFile(SourceCallView),
     /// The package whose NAMESPACE declares `importFrom(pkg, name)` entries.
-    /// [`Package::import_index`] says which entry, if any, binds a given name.
+    /// [`Package::import_source`] says which entry, if any, binds a given name.
     From(Package),
     /// A NAMESPACE `import(pkg)` layer. Exposes the package's exports but
     /// not its lazy data, which R excludes from the imports environment.
@@ -154,6 +155,24 @@ pub enum LookupFrame {
     Shared,
     Parent(File),
     Independent,
+}
+
+/// The call selects a path, even if a directory sibling or the sourced
+/// file's own writes settle lookup before it reaches the caller's layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SourcingPath {
+    pub(crate) file: File,
+    pub(crate) rank: Option<SourceRank>,
+}
+
+impl SourcingPath {
+    fn new(file: File, view: CallerView) -> Self {
+        let rank = match view {
+            CallerView::Pinned(rank) => Some(rank),
+            CallerView::Deferred(_) | CallerView::Whole => None,
+        };
+        Self { file, rank }
+    }
 }
 
 /// A layer of a position-specific lookup, walked in order until a definite
@@ -896,7 +915,7 @@ impl InheritedLayers {
         db: &dyn SourceDb,
         own: &[LookupLayer<'db>],
         replay: bool,
-    ) -> Vec<Vec<LookupLayer<'db>>> {
+    ) -> Vec<(SourcingPath, Vec<LookupLayer<'db>>)> {
         // A possible namespace layer cannot replace a certain tail. Keep
         // repeated real packages in per-call paths, which report each visit.
         // The prefix replaced by each call contains only file layers, so
@@ -935,7 +954,8 @@ impl InheritedLayers {
             return self
                 .tails()
                 .map(|tail| {
-                    self.enclosing
+                    let layers = self
+                        .enclosing
                         .iter()
                         .map(InheritedLayer::lookup_layer)
                         .chain(own.iter().cloned())
@@ -945,7 +965,8 @@ impl InheritedLayers {
                                 .map(|layer| LookupLayer::import(layer.clone(), true)),
                         )
                         .chain(tail_layers(tail))
-                        .collect()
+                        .collect();
+                    (SourcingPath::new(self.file, self.caller_view), layers)
                 })
                 .collect();
         }
@@ -994,7 +1015,7 @@ impl InheritedLayers {
                     )
                     .chain(tail.iter().cloned())
                     .collect();
-                alternatives.push(layers);
+                alternatives.push((SourcingPath::new(self.file, call.view), layers));
             }
         }
         alternatives
@@ -1256,7 +1277,7 @@ impl File {
             .into_iter()
             .map(|(site, layers)| {
                 (
-                    site.unwrap(),
+                    site.unwrap().file,
                     layers
                         .into_iter()
                         .filter_map(LookupLayer::into_visible)
@@ -1275,7 +1296,7 @@ impl File {
         offset: TextSize,
         loader: bool,
         sourcing: bool,
-    ) -> Vec<(Option<File>, Vec<LookupLayer<'db>>)> {
+    ) -> Vec<(Option<SourcingPath>, Vec<LookupLayer<'db>>)> {
         let view = ImportView::at(db, self, offset);
         self.lookup_alternatives_in(db, view, loader, sourcing, None)
     }
@@ -1292,7 +1313,7 @@ impl File {
         use_id: UseId,
         loader: bool,
         sourcing: bool,
-    ) -> Vec<(Option<File>, Vec<LookupLayer<'db>>)> {
+    ) -> Vec<(Option<SourcingPath>, Vec<LookupLayer<'db>>)> {
         let index = self.semantic_index(db);
         let offset = index.uses(scope)[use_id].range().start();
         let view = ImportView::in_scope(index, scope, offset);
@@ -1306,7 +1327,7 @@ impl File {
         loader: bool,
         sourcing: bool,
         use_index: Option<&SemanticIndex>,
-    ) -> Vec<(Option<File>, Vec<LookupLayer<'db>>)> {
+    ) -> Vec<(Option<SourcingPath>, Vec<LookupLayer<'db>>)> {
         count_work!(AlternativeBuild);
         let own = OnceCell::new();
         let own = || own.get_or_init(|| self.own_attaches(db, view.attaches));
@@ -1355,7 +1376,7 @@ impl File {
                     alternatives.extend(
                         site.alternatives(db, &local, replay)
                             .into_iter()
-                            .map(|layers| (Some(site.file), layers)),
+                            .map(|(path, layers)| (Some(path), layers)),
                     );
                 }
             }

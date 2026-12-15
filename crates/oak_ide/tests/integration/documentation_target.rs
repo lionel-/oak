@@ -25,6 +25,7 @@ use oak_ide::VisibleNameDocumentation;
 use oak_package_metadata::namespace::Namespace;
 use oak_package_metadata::tests::temp_palmerpenguin;
 use oak_scan::DbScan;
+use oak_types::Resolver;
 use salsa::Setter;
 
 use crate::support::default_package;
@@ -50,7 +51,10 @@ fn lookup(db: &OakDatabase, file: File, expression: &str) -> DocumentationLookup
 
 fn definition_count(db: &OakDatabase, file: File, expression: &str) -> usize {
     let start = last_unqualified_offset(db, file, expression);
-    file.resolve_at(db, start).len()
+    Resolver::new(db)
+        .resolve_at(file, start)
+        .into_definitions()
+        .len()
 }
 
 fn target(db: &OakDatabase, file: File, expression: &str) -> Option<Vec<DocumentingPackage>> {
@@ -690,7 +694,9 @@ fn test_possible_base_from_a_package_grandparent_keeps_the_definite_base() {
     root.set_scripts(&mut db).to(vec![b, mid, leaf]);
     assert_eq!(mid.sourced_by(&db).len(), 2);
 
-    let report = leaf.suppliers_at(&db, TextSize::from(0)).unwrap();
+    let report = Resolver::new(&db)
+        .suppliers_at(leaf, TextSize::from(0))
+        .unwrap();
     let definite: Vec<bool> = report
         .paths
         .iter()
@@ -1295,12 +1301,14 @@ fn test_pattern_export_before_a_definite_supplier_declines_help_where_goto_navig
         let file = upsert(&mut db, "test.R", "library(pattern)\nfilter()\n");
         let offset = last_unqualified_offset(&db, file, "filter");
 
-        let definitions = file.resolve_at(&db, offset);
+        let definitions = Resolver::new(&db)
+            .resolve_at(file, offset)
+            .into_definitions();
         assert_eq!(definitions.len(), 1);
         assert_eq!(definitions[0].file(&db).package(&db), Some(stats));
 
         // The pattern export may not bind `filter`, so `stats` stays behind it.
-        let Some(report) = file.suppliers_at(&db, offset) else {
+        let Some(report) = Resolver::new(&db).suppliers_at(file, offset) else {
             panic!("Missing supplier report")
         };
         assert_eq!(report.paths.len(), 1);
@@ -1693,7 +1701,7 @@ fn test_shiny_conditional_sibling_in_front_of_unindexed_base() {
     place_in_workspace_scripts(&mut db, vec![app, a, b, main]);
 
     let callee = last_unqualified_offset(&db, a, "f(");
-    let report = a.suppliers_at(&db, callee).unwrap();
+    let report = Resolver::new(&db).suppliers_at(a, callee).unwrap();
     assert_eq!(report.supplying_package(&db), None);
     assert!(report.has_evidence());
     assert_eq!(target(&db, a, "f"), None);
@@ -1908,7 +1916,7 @@ fn test_possible_attach_in_front_of_a_definite_attach_withholds_help() {
 /// withheld although one of these ends the lookup.
 fn attach_fallback(db: &OakDatabase, file: File, callee: &str) -> Vec<String> {
     let offset = last_unqualified_offset(db, file, &format!("{callee}("));
-    let report = file.suppliers_at(db, offset).unwrap();
+    let report = Resolver::new(db).suppliers_at(file, offset).unwrap();
     assert!(report.uncertain_attach);
     report
         .paths

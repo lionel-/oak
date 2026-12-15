@@ -42,6 +42,7 @@ use tempfile::TempDir;
 
 use crate::place_load::place_load;
 use crate::value_trace::value_steps;
+use crate::Resolver;
 use crate::SemanticModel;
 use crate::Type;
 
@@ -764,7 +765,10 @@ impl CostDb {
 /// reaches.
 fn definition_of_y(db: &OakDatabase, file: File) -> salsa::Id {
     let offset = *offsets(db, file, "y\n").last().unwrap();
-    let [definition] = file.resolve_at(db, offset)[..] else {
+    let [definition] = Resolver::new(db)
+        .resolve_at(file, offset)
+        .into_definitions()[..]
+    else {
         panic!("one definition of `y` reaches its read");
     };
     definition.as_id()
@@ -1397,7 +1401,9 @@ fn test_unresolved_source_call_leaves_no_write_at_a_later_call() {
     let main = "x <- 1L\nsource(\"missing.R\")\nsource(\"helper.R\")\nx\n";
     let files = workspace_scripts(&mut cost, &[("main.R", main), ("helper.R", "x\n")]);
     let read_in_main = *offsets(&cost.db, files[0], "x\n").last().unwrap();
-    let own_write = files[0].resolve_at(&cost.db, read_in_main);
+    let own_write = Resolver::new(&cost.db)
+        .resolve_at(files[0], read_in_main)
+        .into_definitions();
     let x = Name::new(&cost.db, "x");
     let Some(at_call) = files[0].binding_at_source_call(&cost.db, SourceRank::from(1), x) else {
         panic!("`x` is bound at the call of `helper.R`");
@@ -2143,14 +2149,15 @@ fn a_possible_supplier_switch_backdates_the_head() {
             assert_eq!(cost.executions("Package::namespace_value"), 0);
             assert_eq!(cost.executions("Package::namespace_sites"), index);
             assert_eq!(
-                helper
-                    .resolve_at(db, offset)
+                Resolver::new(db)
+                    .resolve_at(helper, offset)
+                    .into_definitions()
                     .iter()
                     .map(|def| def.file(db))
                     .collect::<Vec<_>>(),
                 package.source_files(db)
             );
-            let Some(report) = helper.suppliers_at(db, offset) else {
+            let Some(report) = Resolver::new(db).suppliers_at(helper, offset) else {
                 panic!("Missing report")
             };
             assert_eq!(report.packages, [*package]);
@@ -2170,12 +2177,18 @@ fn a_possible_supplier_switch_backdates_the_head() {
                 Some(Type::Unknown)
             );
             assert_eq!(cost.executions("callee_type("), index + 1);
-            let Some(report) = helper.suppliers_at(db, offset) else {
+            let Some(report) = Resolver::new(db).suppliers_at(helper, offset) else {
                 panic!("Missing report")
             };
             assert_eq!(report.packages, packages[index + 1..]);
             assert_eq!(report.uncertain_attach, index == 0);
-            assert_eq!(helper.resolve_at(db, offset).len(), 1 - index);
+            assert_eq!(
+                Resolver::new(db)
+                    .resolve_at(helper, offset)
+                    .into_definitions()
+                    .len(),
+                1 - index
+            );
         }
     }
 }

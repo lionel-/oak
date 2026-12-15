@@ -19,6 +19,7 @@ use oak_db::OakDatabase;
 use oak_db::SupplierEvidence;
 use oak_ide::callee_help;
 use oak_ide::goto_definition;
+use oak_types::Resolver;
 use oak_types::SemanticModel;
 
 use crate::support::install_library_package;
@@ -598,7 +599,7 @@ fn readers_entered_by(db: &OakDatabase, file: File, entry: Entry) -> Readers {
         .iter()
         .map(|target| location(db, target.file, target.focus_range.start()))
         .collect();
-    let report = file.suppliers_at(db, x).unwrap();
+    let report = Resolver::new(db).suppliers_at(file, x).unwrap();
     let paths = report
         .paths
         .iter()

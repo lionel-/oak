@@ -1,6 +1,7 @@
 //! The steps [`LookupWalk`] visits on each path, read from the walk itself
 //! rather than projected by a reader.
 
+use crate::file_imports::SourcingPath;
 use crate::lookup_walk::Coverage;
 use crate::lookup_walk::CursorLookup;
 use crate::lookup_walk::LookupWalk;
@@ -9,6 +10,7 @@ use crate::lookup_walk::Step;
 use crate::lookup_walk::Visit;
 use crate::tests::lookup_readers::workspace_scripts;
 use crate::tests::test_db::TestDb;
+use crate::CalleeWrites;
 use crate::Db;
 use crate::Definition;
 use crate::File;
@@ -122,8 +124,10 @@ struct Paths<'db> {
 }
 
 impl<'db> Visit<'db> for Paths<'db> {
-    fn path(&mut self, sourcing_file: Option<File>) {
-        let start = match sourcing_file {
+    type State = ();
+
+    fn path(&mut self, sourcing: Option<SourcingPath>) {
+        let start = match sourcing.map(|path| path.file) {
             Some(file) => file_name(self.db, file),
             None => String::from("own"),
         };
@@ -134,7 +138,7 @@ impl<'db> Visit<'db> for Paths<'db> {
         let coverage = step.coverage;
         let segment = step.segment;
         let candidates: Vec<String> = step
-            .into_candidates(self.db)
+            .candidates(self.db)
             .into_iter()
             .map(|definition| location(self.db, definition))
             .collect();
@@ -200,4 +204,25 @@ fn environment_gap_precedes_the_enclosing_binding() {
         "lexical: main.R:3?, environment gap",
         "own: main.R:1"
     ]);
+}
+
+/// Model a mixed step whose callable member has no definition site.
+#[test]
+fn a_classifier_can_keep_an_unknown_member_without_a_site() {
+    let mut db = TestDb::new();
+    let file = workspace_scripts(&mut db, &[("main.R", "f <- 1; f(2)")])[0];
+    let Some(CursorLookup::Use(lookup)) = file.cursor_lookup(&db, 8u32.into()) else {
+        panic!("No use of f");
+    };
+    let scalar = file.definition_at(&db, 0u32.into()).unwrap();
+    let resolved = lookup.resolve_with(|step| {
+        let skipped = step.definitions.pop();
+        CalleeWrites {
+            callable: true,
+            falls_through: true,
+            skipped,
+        }
+    });
+    assert_eq!(resolved.definitions, []);
+    assert_eq!(resolved.masking_write, Some(scalar));
 }

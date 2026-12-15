@@ -550,7 +550,7 @@ fn test_trace_replacements_from_an_on_load_hook() {
     // scope. The hook runs after the file, so its root reads the file's final
     // bindings, the write included.
     let replacements: Vec<_> = file
-        .resolved_uses_of(&db, Name::new(&db, "x"))
+        .resolve_uses_of(&db, Name::new(&db, "x"))
         .into_iter()
         .filter_map(|resolved| resolved.replacement)
         .collect();
@@ -569,7 +569,7 @@ fn test_trace_replacements_from_an_on_exit_hook() {
     let file = make_file(&mut db, "a.R", source);
 
     let replacements: Vec<_> = file
-        .resolved_uses_of(&db, Name::new(&db, "x"))
+        .resolve_uses_of(&db, Name::new(&db, "x"))
         .into_iter()
         .filter_map(|resolved| resolved.replacement)
         .collect();
@@ -604,7 +604,7 @@ fn test_resolved_uses_link_successive_replacements() {
 
     // Each root resolves to the previous write itself, not to `x <- 1`.
     let resolved: Vec<_> = file
-        .resolved_uses_of(&db, Name::new(&db, "x"))
+        .resolve_uses_of(&db, Name::new(&db, "x"))
         .into_iter()
         .map(|resolved| {
             (

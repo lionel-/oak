@@ -1,5 +1,5 @@
-//! The work goto ([`File::resolve_at()`]), navigation ([`navigation_targets()`]
-//! over goto's definitions) and the supplier report ([`File::suppliers_at()`])
+//! The work the untyped site probe ([`File::resolve_at()`]), navigation
+//! over those sites ([`navigation_targets()`]) and [`File::suppliers_at()`]
 //! do per query, cold on a fresh database and warm on repeated queries.
 
 use biome_rowan::TextSize;

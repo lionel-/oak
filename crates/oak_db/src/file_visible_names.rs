@@ -112,7 +112,7 @@ impl File {
     /// function body (`function(x) x|`) or sits in an unfinished function at
     /// the end of the file sees the function's names.
     ///
-    /// Not `#[salsa::tracked]`, like [`File::resolve_at()`], so cursor offsets
+    /// Not `#[salsa::tracked]`, like cursor lookup, so cursor offsets
     /// don't accumulate memos. It reads tracked file-level queries, and through
     /// [`Package::is_pending()`] also the workspace-wide
     /// [`crate::package_fetch_demand()`], which reads every workspace file's
@@ -136,7 +136,7 @@ impl File {
         let mut names = VisibleNamesBuilder::new(db);
 
         // The file scope joins the loader's lookup order below, like the
-        // file's own top-level definitions do in `resolve_at()`.
+        // file's own top-level definitions do in the lookup walk.
         let file_scope = ScopeId::from(0);
         for scope_id in index.ancestor_scope_ids(cursor_scope) {
             if scope_id == file_scope {

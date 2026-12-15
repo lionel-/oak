@@ -119,8 +119,9 @@ impl<'db> File {
     ///
     /// `None` when the cursor isn't on a `Variable` (a member name, a namespace
     /// access, or a non-name). The semantic index only tracks variables, so
-    /// they're the only classification `resolve_at` can answer for.
-    pub fn resolve_variable_at(
+    /// they're the only names this untyped probe resolves.
+    #[cfg(any(test, feature = "fuzz"))]
+    pub(crate) fn resolve_variable_at(
         self,
         db: &'db dyn Db,
         offset: TextSize,
@@ -160,6 +161,29 @@ impl<'db> File {
         }
     }
 
+    /// The binding written at this position, without looking up any use.
+    pub fn definition_at(self, db: &'db dyn Db, offset: TextSize) -> Option<Definition<'db>> {
+        let (scope, id, _) = self.semantic_index(db).definition_at(offset)?;
+        self.definition(db, scope, id)
+    }
+
+    /// Occurrences in scope order, with the write linked to each replacement root.
+    pub fn uses_with_replacements(
+        self,
+        db: &'db dyn Db,
+        name: Name<'db>,
+    ) -> impl Iterator<Item = (ScopedUseId, UseKind, TextRange, Option<Definition<'db>>)> + 'db
+    {
+        let roots = self.replacement_roots(db, name);
+        self.semantic_index(db)
+            .uses_of(name.text(db).as_str())
+            .into_iter()
+            .map(move |(scope, use_id, site)| {
+                let id = ScopedUseId { scope, use_id };
+                (id, site.kind(), site.range(), roots.get(&id).copied())
+            })
+    }
+
     /// All use-site ranges for `name` in this file, across every scope.
     pub fn uses_of(self, db: &'db dyn Db, name: Name<'db>) -> Vec<TextRange> {
         self.semantic_index(db)
@@ -172,21 +196,19 @@ impl<'db> File {
     /// The uses of `name` in this file, across every scope, in the order of
     /// [`File::uses_of()`], each with the definitions it may resolve to and
     /// the replacement write it is the root of.
-    pub fn resolved_uses_of(self, db: &'db dyn Db, name: Name<'db>) -> Vec<ResolvedUse<'db>> {
-        let roots = self.replacement_roots(db, name);
-        self.semantic_index(db)
-            .uses_of(name.text(db).as_str())
-            .into_iter()
-            .map(|(scope, use_id, use_site)| ResolvedUse {
-                range: use_site.range(),
-                definitions: self.resolve_use(db, scope, use_id),
-                replacement: roots.get(&ScopedUseId { scope, use_id }).copied(),
+    #[cfg(any(test, feature = "fuzz"))]
+    pub(crate) fn resolve_uses_of(self, db: &'db dyn Db, name: Name<'db>) -> Vec<ResolvedUse<'db>> {
+        self.uses_with_replacements(db, name)
+            .map(|(id, _, range, replacement)| ResolvedUse {
+                range,
+                definitions: self.resolve_use(db, id.scope, id.use_id),
+                replacement,
             })
             .collect()
     }
 
     /// The replacement write whose root is the use of `name` at `range`, as
-    /// [`ResolvedUse::replacement`] reports it, without resolving any use.
+    /// `uses_with_replacements()` reports it, without resolving any use.
     pub fn replacement_rooted_at(
         self,
         db: &'db dyn Db,
@@ -282,9 +304,10 @@ impl<'db> File {
     }
 }
 
-/// A use site from [`File::resolved_uses_of()`].
+/// A use site from the untyped database probe.
+#[cfg(any(test, feature = "fuzz"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedUse<'db> {
+pub(crate) struct ResolvedUse<'db> {
     pub range: TextRange,
     /// The definitions the use may resolve to, as [`File::resolve_at()`]
     /// returns them. A replacement write among them is not traced to the

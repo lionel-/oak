@@ -1,7 +1,9 @@
 //! Name lookup at a use for a reader of values, projected from the
 //! [`LookupWalk`].
 
+use crate::file_imports::SourcingPath;
 use crate::lookup_walk::Coverage;
+use crate::lookup_walk::Frame;
 use crate::lookup_walk::LookupWalk;
 use crate::lookup_walk::Segment;
 use crate::lookup_walk::Step;
@@ -77,16 +79,18 @@ impl<'db> StepPackage<'db> for PackageValue<'db> {
 struct ValueProjection<'a, V>(&'a mut V);
 
 impl<'db, V: ValueVisit<'db>> Visit<'db, PackageValue<'db>> for ValueProjection<'_, V> {
+    type State = ();
+
     fn step(&mut self, step: Step<'db, PackageValue<'db>>) {
         self.0.step(ValueStep::new(step));
     }
 
-    fn callee_step(&mut self, step: Step<'db, PackageValue<'db>>) -> bool {
+    fn callee_step(&mut self, step: Step<'db, PackageValue<'db>>, _frame: &mut Frame<()>) -> bool {
         self.0.callee_step(ValueStep::new(step))
     }
 
-    fn path(&mut self, sourcing_file: Option<File>) {
-        self.0.path(sourcing_file);
+    fn path(&mut self, sourcing: Option<SourcingPath>) {
+        self.0.path(sourcing.map(|path| path.file));
     }
 
     fn gap(&mut self, segment: Segment) {
@@ -108,28 +112,16 @@ impl<'db> ValueStep<'db> {
 }
 
 #[cfg(feature = "testing")]
-pub use testing::walk_labels;
-#[cfg(feature = "testing")]
 pub(crate) use testing::LayerLabel;
 #[cfg(feature = "testing")]
 use testing::StepLabel;
-#[cfg(feature = "testing")]
-pub use testing::WalkReader;
 
 #[cfg(feature = "testing")]
 mod testing {
-    use oak_semantic::ScopeId;
-    use oak_semantic::UseId;
-
     use crate::file_imports::PossibleSupplier;
-    use crate::file_resolve::Lookup;
-    use crate::file_resolve::SupplierProjection;
-    use crate::lookup_walk::Coverage;
-    use crate::lookup_walk::LookupWalk;
     use crate::lookup_walk::Segment;
     use crate::lookup_walk::Step;
     use crate::lookup_walk::StepLayer;
-    use crate::lookup_walk::Visit;
     use crate::Db;
     use crate::File;
     use crate::ImportLayer;
@@ -137,7 +129,7 @@ mod testing {
 
     /// How tests name a step, kept as plain identities and rendered only
     /// when a test reads it ([`StepLabel::render()`]).
-    #[derive(Clone, Copy)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) struct StepLabel {
         segment: Segment,
         layer: Option<LayerLabel>,
@@ -188,13 +180,13 @@ mod testing {
     }
 
     /// The layer a step was evaluated from, as [`StepLabel`] names it.
-    #[derive(Clone, Copy)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) struct LayerLabel {
         kind: LayerKind,
         certain: bool,
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum LayerKind {
         BaseStub,
         File(File),
@@ -239,94 +231,6 @@ mod testing {
                 Self::Lexical => "environment gap",
                 Self::Alternative => "attach gap",
             }
-        }
-    }
-
-    /// A reader of the walk, for [`walk_labels()`].
-    #[derive(Debug, Clone, Copy)]
-    pub enum WalkReader {
-        /// Goto ([`File::resolve_at()`]).
-        Goto,
-        /// The supplier report ([`File::suppliers_at()`]).
-        Report,
-    }
-
-    /// The walk as `reader` runs it for the use `use_id` of `scope`: each
-    /// path's start as `own` or `from <sourcing file>`, each step as
-    /// `<label>: <coverage>` ([`StepLabel::render()`]) and each reached gap as
-    /// `environment gap` or `attach gap`.
-    pub fn walk_labels(
-        db: &dyn Db,
-        file: File,
-        scope: ScopeId,
-        use_id: UseId,
-        reader: WalkReader,
-    ) -> Vec<String> {
-        let lookup = file.use_lookup(db, scope, use_id);
-        let name = lookup.name();
-        let mut labels = Vec::new();
-        let walk = LookupWalk::at_use(lookup);
-        match reader {
-            WalkReader::Goto => walk.run(&mut Recording {
-                db,
-                labels: &mut labels,
-                inner: Lookup::new(db),
-            }),
-            WalkReader::Report => walk.run(&mut Recording {
-                db,
-                labels: &mut labels,
-                inner: SupplierProjection::new(db, name),
-            }),
-        }
-        labels
-    }
-
-    /// Records what `inner` visits, then forwards it.
-    struct Recording<'a, 'db, V> {
-        db: &'db dyn Db,
-        labels: &'a mut Vec<String>,
-        inner: V,
-    }
-
-    impl<V> Recording<'_, '_, V> {
-        fn record(&mut self, step: &Step) {
-            let coverage = match step.coverage {
-                None => "undefined",
-                Some(Coverage::Possible) => "possible",
-                Some(Coverage::Definite) => "definite",
-            };
-            let label = StepLabel::of(step).render(self.db);
-            self.labels.push(format!("{label}: {coverage}"));
-        }
-    }
-
-    impl<'db, V: Visit<'db>> Visit<'db> for Recording<'_, 'db, V> {
-        fn step(&mut self, step: Step<'db>) {
-            self.record(&step);
-            self.inner.step(step);
-        }
-
-        fn callee_step(&mut self, step: Step<'db>) -> bool {
-            self.record(&step);
-            self.inner.callee_step(step)
-        }
-
-        fn path(&mut self, sourcing_file: Option<File>) {
-            let label = match sourcing_file {
-                Some(file) => format!("from {}", file_name(self.db, file)),
-                None => String::from("own"),
-            };
-            self.labels.push(label);
-            self.inner.path(sourcing_file);
-        }
-
-        fn consulted(&mut self, package: impl FnOnce() -> Package) {
-            self.inner.consulted(package);
-        }
-
-        fn gap(&mut self, segment: Segment) {
-            self.labels.push(String::from(segment.gap_label()));
-            self.inner.gap(segment);
         }
     }
 

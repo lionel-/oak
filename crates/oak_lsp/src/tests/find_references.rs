@@ -100,7 +100,7 @@ fn test_unbound_symbol_returns_empty() {
 #[test]
 fn test_different_binding_not_included() {
     // file2 has its own `foo` binding. Cursor on file1's `foo` -- the
-    // resolve_at confirm step excludes file2's `foo`.
+    // resolver excludes file2's `foo`.
     let code1 = "foo <- 1\nfoo\n";
     let (mut state, uri1) = make_state(test_path("a.R").as_str(), code1);
 

@@ -19,7 +19,7 @@ pub struct CalleeLookup<'db> {
     /// The installed packages resolution consulted
     /// ([`Package::is_installed()`]), in lookup order, whether or not they
     /// supplied a definition. For bare names, this includes each stopping
-    /// layer and its full re-export chain ([`File::suppliers_at()`]). Pending
+    /// layer and its full re-export chain (the untyped supplier report). Pending
     /// sources can change the callee or its formals, so hosts need this list
     /// even when `description` is `None`.
     pub packages: Vec<Package>,
@@ -47,7 +47,7 @@ pub struct CalleeDescription<'db> {
 /// [`documentation_target()`], so signature help and documentation lookup
 /// derive their results from the same lookup.
 ///
-/// For a bare name, [`File::suppliers_at()`] reports possible suppliers.
+/// For a bare name, the untyped supplier report lists possible suppliers.
 /// Lazy data is ignored because R skips non-functions when looking up a
 /// callee. A known binding that may not be in effect is passed over when a
 /// definite binding is behind it on the same lookup path, and the conditions

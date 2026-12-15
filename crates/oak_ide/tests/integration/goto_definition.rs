@@ -7,9 +7,8 @@
 //! - A cross-file `source()` jump
 //! - A `pkg::sym` / `pkg:::sym` namespace access
 //!
-//! The resolution itself is covered exhaustively by `oak_db`'s `file_resolve_at()` /
-//! `file_resolve()` / `package_resolve()` tests, and the use-def logic by `oak_semantic`,
-//! we don't re-test it here.
+//! `callee_navigation` checks typed lookup against references and rename.
+//! `oak_db` tests the underlying walk and `oak_semantic` the use-def map.
 //!
 //! The exception is visibility across notebook cells. It is user-visible
 //! behavior that the Positron e2e tests rely on, so the main rules and their
@@ -102,7 +101,7 @@ fn test_navigates_across_source_directive() {
 
 #[test]
 fn test_navigates_to_package_export_via_library_call() {
-    // The package-layer wiring (`resolve_at` -> `Package::resolve`) must survive
+    // The package resolution must survive
     // the handler's projection to a `NavigationTarget`. db-layer tests assert
     // `def.file`/`def.name`; this pins down that a package-resolved binding
     // actually yields a jump (i.e. its `name_range` is `Some`).

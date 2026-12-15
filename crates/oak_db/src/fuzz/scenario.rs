@@ -76,16 +76,14 @@ pub(crate) enum Query {
     ///
     /// [`LazyUse`]: oak_semantic::fuzz::LazyUse
     LazyLookup(FileId, String),
-    /// `File::suppliers_at()`, the supplier report behind help, the
-    /// unknown-names diagnostic, and callee resolution in type inference.
+    /// The untyped supplier report for the unknown-name diagnostic.
     SuppliersAt(FileId, Site),
     /// `File::suppliers_at()` at the use [`Query::LazyLookup`] runs at, with
     /// the same requirement that the use already be in the file's text.
     LazySuppliers(FileId, String),
-    /// `File::resolve_variable_at()`, the lookup behind rename and find
-    /// references.
+    /// Untyped lookup after snapping to the variable at the cursor.
     VariableAt(FileId, Site),
-    /// `File::resolved_uses_of()`, the per-file pass of find references.
+    /// Untyped use lookup with replacement links.
     ResolvedUsesOf(FileId, String),
     UsedPackages(FileId),
     SourcedBy(FileId),
@@ -377,7 +375,7 @@ impl Query {
             Query::SuppliersAt(file, site) => format!("suppliers_at[{}] {site:?}", file.0),
             Query::LazySuppliers(file, name) => format!("lazy_suppliers[{}] {name}", file.0),
             Query::VariableAt(file, site) => format!("variable_at[{}] {site:?}", file.0),
-            Query::ResolvedUsesOf(file, name) => format!("resolved_uses_of[{}] {name}", file.0),
+            Query::ResolvedUsesOf(file, name) => format!("resolve_uses_of[{}] {name}", file.0),
             Query::UsedPackages(file) => format!("used_packages[{}]", file.0),
             Query::SourcedBy(file) => format!("sourced_by[{}]", file.0),
             Query::VisibleNamesAt(file, site) => format!("visible_names_at[{}] {site:?}", file.0),

@@ -17,9 +17,9 @@
 //! `Query` has 29 variants, selected from tracked queries in the Salsa
 //! inventory and untracked position-specific methods.
 //! It includes production roots such as `diagnostics()`, `imports()`,
-//! `imports_at()`, `resolve_at()` and `suppliers_at()` at a cursor and at a
-//! lazy use, `resolve_variable_at()` and `resolved_uses_of()` for rename and
-//! find references, `used_packages()`,
+//! `imports_at()` and `suppliers_at()` at a cursor and at a lazy use,
+//! the untyped probes `resolve_at()`, `resolve_variable_at()` and
+//! `resolve_uses_of()`, `used_packages()`,
 //! `sourced_by()`, and the completion sources `visible_names_at()` and
 //! `Package::names()`, all five workspace aggregates, and
 //! cold entry into the nine queries with `cycle_result` handlers, including

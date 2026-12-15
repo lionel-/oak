@@ -118,7 +118,7 @@ The nightly toolchain is needed for formatting because `.rustfmt.toml` uses nigh
 just bench
 ```
 
-`just bench` runs `diagnostics`, `type_hover` and `workspace_symbols`. See the `bench*` recipes in the `justfile` for baseline comparisons and fixture setup. The diagnostics and workspace symbol benchmarks download missing fixtures, and `diagnostics` needs R on the `PATH` to read the default search path.
+`just bench` runs `diagnostics`, `navigation`, `type_hover` and `workspace_symbols`. See the `bench*` recipes in the `justfile` for baseline comparisons and fixture setup. The diagnostics and workspace symbol benchmarks download missing fixtures, and `diagnostics` needs R on the `PATH` to read the default search path.
 
 `type_hover` generates its own packages and scripts. To run it without R or the network, use `cargo bench --offline -p oak_lsp --features testing --bench type_hover`.
 

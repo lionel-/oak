@@ -24,7 +24,7 @@ use crate::File;
 use crate::Package;
 
 impl File {
-    /// Whether a binding is possible for the unknown-name diagnostic. A missing report
+    /// Untyped lookup: a name can exist even when it is not callable. A missing report
     /// is uncheckable, not a lookup miss.
     pub fn name_may_be_in_scope(self, db: &dyn Db, offset: TextSize) -> bool {
         self.suppliers_at(db, offset)
@@ -32,7 +32,7 @@ impl File {
     }
 
     /// Whether to enable resolver-based unknown-name warnings for this file.
-    /// [`File::suppliers_at()`] determines visibility at each use.
+    /// The untyped supplier report determines visibility at each use.
     ///
     /// An incomplete input can suppress warnings throughout the file, even
     /// if it affects only one context. The check covers both collation views,

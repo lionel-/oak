@@ -155,7 +155,7 @@ fn test_feature_projections_execute_no_query() {
 
     let report = files[0].suppliers_at(&db, offset);
     let variable = files[0].resolve_variable_at(&db, offset);
-    let uses = files[0].resolved_uses_of(&db, Name::new(&db, "x"));
+    let uses = files[0].resolve_uses_of(&db, Name::new(&db, "x"));
     assert!(uses
         .iter()
         .any(|resolved_use| resolved_use.replacement.is_some()));

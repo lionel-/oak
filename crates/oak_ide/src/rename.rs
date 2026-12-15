@@ -8,8 +8,13 @@ use oak_db::Definition;
 use oak_db::File;
 use oak_db::Name;
 use oak_db::NameSpelling;
+use oak_db::NoSite;
+use oak_db::Resolution;
 use oak_db::RootKind;
+use oak_types::ResolvedCursor;
+use oak_types::Resolver;
 
+use crate::find_references::is_library_file;
 use crate::find_references::rename_sites;
 use crate::RenameEdit;
 
@@ -19,15 +24,15 @@ use crate::RenameEdit;
 /// Returns `Ok(None)` when the cursor isn't on something we can rename (a
 /// non-identifier, a `pkg::sym` namespace access, or a `$`/`@` member name),
 /// so the client simply offers no rename. Returns `Err` when the cursor is on
-/// a renamable identifier that we still refuse, a symbol defined in an
-/// installed package or bound by a name we can't rewrite (`assign(c("x"), 1)`),
-/// so the client can surface why at prepare time.
+/// a symbol we can't safely edit. Check the cursor's alternatives here;
+/// execution checks the uses linked to them as well.
 pub fn prepare_rename(
     db: &dyn Db,
     file: File,
     offset: TextSize,
 ) -> anyhow::Result<Option<(TextRange, String)>> {
-    Ok(renamable_at(db, file, offset)?.map(|(range, name)| (range, name.text(db).to_string())))
+    Ok(renamable_at(db, file, offset)?
+        .map(|variable| (variable.range, variable.name.text(db).to_string())))
 }
 
 /// Rename the symbol at `offset` to `new_name`, returning one edit per site
@@ -40,24 +45,25 @@ pub fn prepare_rename(
 ///
 /// Returns `Err` when the cursor isn't on a renamable identifier, when the
 /// symbol resolves to a definition in an installed package (which we can't
-/// edit) or shares a use with one, when `new_name` isn't a valid R name, when
-/// nothing in the database binds the cursor's symbol, or when a site isn't a
-/// name we can rewrite in place (a computed name or a raw string binding).
-/// With no binding a rename would produce no edits, so we refuse rather
-/// than silently succeed.
+/// edit) or shares a workspace use with one, when `new_name` isn't a valid R
+/// name, when nothing in the database binds the cursor's symbol, or when a
+/// site isn't a name we can rewrite in place (a computed name or a raw
+/// string binding).
+/// Also refuse if a linked use can read a supplier without a site or
+/// skip a write that can hide one of the functions being renamed.
 pub fn rename(
     db: &dyn Db,
     file: File,
     offset: TextSize,
     new_name: &str,
 ) -> anyhow::Result<Vec<RenameEdit>> {
-    let Some(_) = renamable_at(db, file, offset)? else {
+    let Some(variable) = renamable_at(db, file, offset)? else {
         return Err(anyhow!("Can't rename identifier at cursor."));
     };
 
     let new_name = RName::parse(new_name)?;
 
-    let sites = rename_sites(db, file, offset)?;
+    let sites = rename_sites(db, file, variable)?;
     if sites.is_empty() {
         return Err(anyhow!(
             "Can't rename: symbol has no binding in the workspace."
@@ -108,44 +114,108 @@ fn editable_delimiter(db: &dyn Db, file: File, range: TextRange) -> anyhow::Resu
     }
 }
 
+/// The checked cursor and the bindings behind any replacement writes.
+pub(crate) struct Renamable<'db> {
+    pub(crate) name: Name<'db>,
+    pub(crate) range: TextRange,
+    pub(crate) cursor: ResolvedCursor<'db>,
+    pub(crate) definitions: Vec<Definition<'db>>,
+}
+
 fn renamable_at<'db>(
     db: &'db dyn Db,
     file: File,
     offset: TextSize,
-) -> anyhow::Result<Option<(TextRange, Name<'db>)>> {
-    let Some((name, range, defs)) = file.resolve_variable_at(db, offset) else {
+) -> anyhow::Result<Option<Renamable<'db>>> {
+    let Some(variable) = Resolver::new(db).resolve_variable_at(file, offset) else {
         return Ok(None);
     };
-    let defs = navigation_targets(db, defs).origins;
-    ensure_editable_definitions(db, &defs)?;
+    let resolution = variable.cursor.resolution();
+    ensure_editable_use(db, variable.name, resolution)?;
+    let trace = navigation_targets(db, resolution.definitions.iter().copied());
+    ensure_editable_definitions(db, &trace.origins)?;
+    ensure_editable_definitions(db, &trace.replacements)?;
 
     // Refuse at prepare time when a definition reaching the cursor can't be
     // rewritten, so the client doesn't ask for a new name in vain. `rename()`
     // still checks every site, including definitions this lookup doesn't
     // reach.
-    for def in &defs {
+    for def in &trace.origins {
         let Some(name_range) = def.name_range(db) else {
             continue;
         };
         editable_delimiter(db, def.file(db), name_range)?;
     }
 
-    Ok(Some((range, name)))
+    let mut definitions = trace.replacements;
+    definitions.extend(trace.origins);
+    Ok(Some(Renamable {
+        name: variable.name,
+        range: variable.range,
+        cursor: variable.cursor,
+        definitions,
+    }))
+}
+
+/// Check only the cursor or a use that has joined the rename closure.
+pub(crate) fn ensure_editable_use(
+    db: &dyn Db,
+    name: Name,
+    resolution: &Resolution,
+) -> anyhow::Result<()> {
+    let name = name.text(db);
+    if let Some(reason) = resolution.without_site {
+        let package = match reason {
+            NoSite::MissingBase => "base",
+            NoSite::Missing(name) => name.text(db).as_str(),
+            NoSite::Declaration(package) |
+            NoSite::Export(package) |
+            NoSite::Required(package) |
+            NoSite::NamespaceFallback(package) |
+            NoSite::LazyData(package) => package.name(db).as_str(),
+        };
+        return Err(anyhow!("Can't rename: `{name}` may come from package `{package}`, which has no editable definition for it."));
+    }
+    if let Some(write) = resolution.masking_write {
+        let location = write_location(db, write);
+        return Err(anyhow!("Can't rename: the non-function assignment to `{name}` at {location} can hide a function in the same scope."));
+    }
+    Ok(())
+}
+
+/// One-based line and column. The column counts UTF-16 code units, as
+/// in editor positions, rather than bytes in the file.
+fn write_location(db: &dyn Db, write: Definition) -> String {
+    let file = write.file(db);
+    let path = file.path(db);
+    let relative = file
+        .root(db)
+        .filter(|root| root.kind(db) == RootKind::Workspace)
+        .and_then(|root| path.as_path()?.strip_prefix(root.path(db).as_path()?).ok());
+    let path = relative
+        .map(|path| path.as_str().replace('\\', "/"))
+        .or_else(|| path.file_name().map(|name| name.to_string()))
+        .unwrap_or_else(|| path.to_string());
+    let Some(range) = write.name_range(db) else {
+        return path;
+    };
+    let Some(position) = file.line_index(db).line_col(range.start()) else {
+        return path;
+    };
+    let end = usize::from(range.start());
+    let start = end - position.col as usize;
+    let column = file.source_text(db)[start..end].encode_utf16().count() + 1;
+    let line = position.line + 1;
+    format!("{path}:{line}:{column}")
 }
 
 /// Errors when one of `defs` lies in an installed package, whose sources a
 /// rename can't edit.
 pub(crate) fn ensure_editable_definitions(db: &dyn Db, defs: &[Definition]) -> anyhow::Result<()> {
-    if defs.iter().any(|&def| is_library_def(db, def)) {
+    if defs.iter().any(|&def| is_library_file(db, def.file(db))) {
         return Err(anyhow!(
             "Can't rename: symbol is defined in an installed package."
         ));
     }
     Ok(())
-}
-
-fn is_library_def(db: &dyn Db, def: Definition) -> bool {
-    def.file(db)
-        .root(db)
-        .is_some_and(|root| root.kind(db) == RootKind::Library)
 }

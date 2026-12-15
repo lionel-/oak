@@ -47,7 +47,7 @@ pub(crate) struct NameResolution<'db> {
 /// For a qualified name, find the package in [`File::environment()`],
 /// then use [`Package::resolve()`] and follow
 /// [`documentation_target()`](crate::documentation_target()) for help.
-/// Bare names use [`File::suppliers_at()`], reduced by [`bare_resolution()`].
+/// Bare names use the untyped supplier report, reduced by [`bare_resolution()`].
 ///
 /// Returns `None` when `expression` is another kind of expression, such as
 /// `obj$f` or `f()`, or if package lookup in `file`'s environment fails.
@@ -62,7 +62,9 @@ pub(crate) fn resolve_name<'db>(
         // Reject a range spanning more than the classified name, such as
         // `-f` (classified as `f`) or `-pkg::f` (classified as `pkg::f`).
         Identifier::Variable { range, .. } if range == expression => {
-            let report = file.suppliers_at(db, range.start())?;
+            let report = file
+                .cursor_lookup(db, range.start())?
+                .suppliers_without_skipping();
             Some(bare_resolution(db, report))
         },
         Identifier::NamespaceAccess {

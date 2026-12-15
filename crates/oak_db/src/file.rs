@@ -152,7 +152,7 @@ impl File {
     /// returning nodes would pin a tree for as long as its memo lives.
     ///
     /// Prefer a narrow query such as `Identifier::classify()` or
-    /// [`Self::resolve_at()`] when it answers the question. Its unchanged
+    /// [`Self::definition_at()`] when it answers the question. Its unchanged
     /// result can stop invalidation from propagating to callers. Non-test
     /// callers outside `oak_db` are listed in an
     /// `oak_tidy::accessor_callers()` snapshot.
@@ -311,7 +311,7 @@ impl File {
     ///
     /// Not keyed on user configuration, so the memo isn't duplicated per
     /// setting combination. Consumers filter on severity and
-    /// [`crate::DiagnosticId::is_experimental`] instead.
+    /// [`crate::DiagnosticKind::is_experimental`] instead.
     ///
     /// Ranges shift whenever text above them changes, so unlike
     /// `attached_packages()` and friends this query can't backdate.

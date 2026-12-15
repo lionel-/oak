@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use super::crate_dirs_in;
 use super::read_sources;
 use super::render_report;
 use super::Accessor;
@@ -8,7 +9,9 @@ use super::BROAD_ACCESSORS;
 use super::INDEX_ACCESSORS;
 
 /// Inference needs `PackageResolution::value()`. Navigation sites can
-/// have different signatures from the shipped declarations.
+/// have different signatures from the shipped declarations. Only the
+/// request-time resolver may ask oak_db to project a walk to sites. No
+/// module in oak_types reads package sites directly.
 #[test]
 fn inference_does_not_read_package_sites() {
     const SITES: CallerReport = CallerReport {
@@ -24,6 +27,60 @@ fn inference_does_not_read_package_sites() {
     assert_eq!(
         render_report(&files, &SITES),
         "== package navigation in oak_types =="
+    );
+    const RESOLUTION: CallerReport = CallerReport {
+        title: "navigation in inference",
+        accessors: &[
+            Accessor::named("resolve_at"),
+            Accessor::named("resolve_variable_at"),
+            Accessor::named("resolve_uses_of"),
+            Accessor::named("suppliers_at"),
+        ],
+        skipped_crates: &[],
+    };
+    let mut inference = files;
+    inference.retain(|(path, _)| path != "oak_types/src/resolver.rs");
+    assert_eq!(
+        render_report(&inference, &RESOLUTION),
+        "== navigation in inference =="
+    );
+}
+
+/// The resolver supplies the classifier. Inference prepares value walks,
+/// and help explicitly asks for a supplier report without skipping scalars.
+#[test]
+fn lookup_boundaries() {
+    const LOOKUP: CallerReport = CallerReport {
+        title: "lookup outside oak_db",
+        accessors: &[
+            Accessor::named("cursor_lookup"),
+            Accessor::named("use_lookup"),
+            Accessor::named("walk_values"),
+            Accessor::named("resolve_with"),
+            Accessor::named("suppliers_with"),
+            Accessor::named("suppliers_without_skipping"),
+        ],
+        skipped_crates: &["oak_db"],
+    };
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut dirs = crate_dirs_in(&crates);
+    dirs.push(crates.join("../editors/zed"));
+    let files = read_sources(&crates, &dirs);
+    assert_eq!(
+        render_report(&files, &LOOKUP),
+        "\
+== lookup outside oak_db ==
+oak_ide/src/name_resolution.rs: resolve_name -> cursor_lookup
+oak_ide/src/name_resolution.rs: resolve_name -> suppliers_without_skipping
+oak_types/src/place_load.rs: fold_lookup -> walk_values
+oak_types/src/place_load.rs: place_load -> use_lookup
+oak_types/src/resolver.rs: Resolver::resolve -> resolve_with
+oak_types/src/resolver.rs: Resolver::resolve_at -> cursor_lookup
+oak_types/src/resolver.rs: Resolver::resolve_uses_of -> use_lookup
+oak_types/src/resolver.rs: Resolver::suppliers_at -> cursor_lookup
+oak_types/src/resolver.rs: Resolver::suppliers_at -> suppliers_with
+oak_types/src/resolver.rs: assert_lookup_paths -> suppliers_with
+oak_types/src/resolver.rs: assert_lookup_paths -> use_lookup"
     );
 }
 

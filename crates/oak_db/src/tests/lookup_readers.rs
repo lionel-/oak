@@ -1,4 +1,4 @@
-//! Goto ([`File::resolve_at()`]) and the supplier report
+//! The untyped site probe ([`File::resolve_at()`]) and supplier report
 //! ([`File::suppliers_at()`]) asserted side by side for the same use.
 
 use biome_rowan::TextSize;

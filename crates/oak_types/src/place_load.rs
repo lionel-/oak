@@ -1,5 +1,7 @@
 #[cfg(feature = "testing")]
 use oak_db::count_lookup_work;
+use oak_db::CalleeStep;
+use oak_db::CalleeWrites;
 use oak_db::Coverage;
 use oak_db::Db;
 use oak_db::Definition;
@@ -12,6 +14,7 @@ use oak_db::Scope;
 use oak_db::Segment;
 use oak_db::SourceCallView;
 use oak_db::StepSource;
+use oak_db::UseLookup;
 use oak_db::ValueStep;
 use oak_db::ValueVisit;
 use oak_semantic::semantic_index::ScopeId;
@@ -69,6 +72,10 @@ pub(crate) fn place_load<'db>(db: &'db dyn Db, scope: Scope<'db>, use_id: UseId)
 
     let file = scope.file(db);
     let lookup = file.use_lookup(db, scope.scope_id(db), use_id);
+    fold_lookup(db, lookup)
+}
+
+pub(crate) fn fold_lookup<'db>(db: &'db dyn Db, lookup: UseLookup<'db>) -> Type<'db> {
     let mut fold = PathFold {
         db,
         name: lookup.name(),
@@ -91,7 +98,7 @@ struct PathFold<'db> {
     name: Name<'db>,
     /// Every sourcing path that reaches this file's top level reads the
     /// same bindings. Infer them once, even on a caller-first path.
-    top_level: Option<Place<'db>>,
+    top_level: Option<Type<'db>>,
     types: UnionBuilder<'db>,
 }
 
@@ -128,69 +135,135 @@ impl<'db> ValueVisit<'db> for PathFold<'db> {
 
 impl<'db> PathFold<'db> {
     fn read(&mut self, step: ValueStep<'db>) -> Option<Type<'db>> {
-        let place = match step.source {
-            StepSource::Bindings { scope, .. } if scope == ScopeId::from(0) => *self
-                .top_level
-                .get_or_insert_with(|| step_place(self.db, self.name, &step)),
-            _ => step_place(self.db, self.name, &step),
+        let place = match step.coverage {
+            None => Place::Undefined,
+            Some(coverage) => load_step(
+                self.db,
+                self.name,
+                &step.source,
+                &mut self.top_level,
+                |package| package_value_type(self.db, package),
+            )
+            .map_or(Place::Undefined, |ty| {
+                Place::defined(
+                    ty,
+                    Definedness::from_definite(coverage == Coverage::Definite),
+                )
+            }),
         };
         #[cfg(feature = "testing")]
         value_trace::record_step(|| step.label(self.db), &place);
         place.chain_type()
     }
 
-    /// Keep candidates and return whether any member skips the frame.
-    /// A cycle placeholder is not evidence of a non-function. Keep it even
-    /// when it is the only member, so cycle recovery can remove it.
     fn add_callee(&mut self, ty: Type<'db>) -> bool {
-        match ty {
-            Type::Function(_) | Type::Unknown | Type::Divergent(_) => {
-                self.types.add_in_place(ty);
-                false
-            },
-            Type::Union(union) => {
-                let mut falls_through = false;
-                for &member in union.elements(self.db) {
-                    falls_through |= self.add_callee(member);
+        Members::classify(self.db, ty, |member| self.types.add_in_place(member)).falls_through
+    }
+}
+
+/// One partition of a loaded binding. A cycle placeholder is not evidence
+/// of a non-function. Keep it so cycle recovery can remove it.
+#[derive(Default)]
+struct Members {
+    callable: bool,
+    falls_through: bool,
+}
+
+impl Members {
+    fn classify<'db>(db: &'db dyn Db, ty: Type<'db>, mut keep: impl FnMut(Type<'db>)) -> Self {
+        let mut result = Self::default();
+        let members = match ty {
+            Type::Union(union) => union.elements(db),
+            _ => std::slice::from_ref(&ty),
+        };
+        for &member in members {
+            match member {
+                Type::Function(_) | Type::Unknown | Type::Divergent(_) => {
+                    result.callable = true;
+                    keep(member);
+                },
+                Type::Literal(_) | Type::Atomic(_) | Type::Null | Type::Environment => {
+                    result.falls_through = true
+                },
+                Type::Never => {},
+                Type::Union(_) => unreachable!("unions are flat"),
+            }
+        }
+        result
+    }
+
+    /// Only a mixed step needs attribution. A write with both kinds of
+    /// member stays a target: renaming it moves both together.
+    fn writes<'db>(
+        self,
+        db: &'db dyn Db,
+        definitions: &mut Vec<Definition<'db>>,
+    ) -> CalleeWrites<'db> {
+        let mut skipped = None;
+        if !self.callable && !self.falls_through {
+            definitions.clear();
+        } else if self.falls_through {
+            definitions.retain(|&definition| {
+                if self.callable &&
+                    Self::classify(db, binding_type(db, definition), |_| {}).callable
+                {
+                    return true;
                 }
-                falls_through
-            },
-            Type::Literal(_) | Type::Atomic(_) | Type::Null | Type::Environment => true,
-            Type::Never => false,
+                skipped.get_or_insert(definition);
+                false
+            });
+        }
+        CalleeWrites {
+            callable: self.callable,
+            falls_through: self.falls_through,
+            skipped,
         }
     }
 }
 
-/// What `step` contributes to its path. Its definedness is the step's
-/// ([`ValueStep::coverage`]), and its source says how its writes are typed. A
-/// sourcing file is typed from its writes at its `source()` calls
-/// ([`source_call_place()`]). An eager file read's end-of-file writes can
-/// postdate the use, so it contributes `Unknown` when it binds the name.
-fn step_place<'db>(db: &'db dyn Db, name: Name<'db>, step: &ValueStep<'db>) -> Place<'db> {
-    let Some(coverage) = step.coverage else {
-        return Place::Undefined;
-    };
-    let ty = match &step.source {
+/// Classify a step for a site reader. In particular an eager file read
+/// loads Unknown, so all its sites remain possible without inferring them.
+pub(crate) fn classify_writes<'db>(
+    db: &'db dyn Db,
+) -> impl FnMut(CalleeStep<'_, 'db>) -> CalleeWrites<'db> {
+    let mut top_level = None;
+    move |step| {
+        let ty = load_step(db, step.name, step.source, &mut top_level, |_| {
+            unreachable!("package steps never skip")
+        });
+        ty.map(|ty| Members::classify(db, ty, |_| {}))
+            .unwrap_or_default()
+            .writes(db, step.definitions)
+    }
+}
+
+/// Load a covered step at the time specified by the walk. Every sourcing
+/// path that reaches this file's top level reads the same snapshot.
+fn load_step<'db, P>(
+    db: &'db dyn Db,
+    name: Name<'db>,
+    source: &StepSource<'db, P>,
+    top_level: &mut Option<Type<'db>>,
+    package_type: impl FnOnce(&P) -> Type<'db>,
+) -> Option<Type<'db>> {
+    Some(match source {
         StepSource::Bindings {
             file,
             scope,
             bindings,
-        } => bindings_type(db, *file, *scope, bindings),
-        StepSource::EndOfFile(layer_file) => match read_end_of_file_place(db, *layer_file, name) {
-            Place::Defined { ty, .. } => ty,
-            Place::Undefined => return Place::Undefined,
+        } => {
+            let load = || bindings_type(db, *file, *scope, bindings);
+            if *scope == ScopeId::from(0) {
+                *top_level.get_or_insert_with(load)
+            } else {
+                load()
+            }
         },
-        StepSource::SourceCall(view) => match source_call_view_type(db, view, name) {
-            Some(ty) => ty,
-            None => return Place::Undefined,
-        },
+        StepSource::EndOfFile(file) => read_end_of_file_place(db, *file, name).chain_type()?,
+        StepSource::SourceCall(view) => source_call_view_type(db, view, name)?,
         StepSource::EagerFile(_) => Type::Unknown,
-        StepSource::Package(package) => package_value_type(db, package),
-    };
-    Place::defined(
-        ty,
-        Definedness::from_definite(coverage == Coverage::Definite),
-    )
+        StepSource::Package(package) => package_type(package),
+    })
 }
 
 /// Only a literal identifies a package function. Do not infer the package's
@@ -351,7 +424,7 @@ fn source_call_place_cycle_recover<'db>(
 
 /// The type of the definitions in `bindings`, with `source()` imports
 /// followed into their target files. Bindings with no write reach this only
-/// when they bind the name on every path ([`ValueStep::binds`]), and bind it
+/// when they bind the name on every path ([`Coverage::Definite`]), and bind it
 /// to an unknown value.
 fn bindings_type<'db>(
     db: &'db dyn Db,

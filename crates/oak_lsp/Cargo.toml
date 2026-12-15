@@ -85,6 +85,11 @@ harness = false
 required-features = ["testing"]
 
 [[bench]]
+name = "navigation"
+harness = false
+required-features = ["testing"]
+
+[[bench]]
 name = "type_hover"
 harness = false
 required-features = ["testing"]

@@ -7,13 +7,16 @@ use std::slice;
 use aether_path::FilePath;
 use biome_rowan::TextSize;
 use oak_semantic::semantic_index::DefinitionKind;
+use oak_semantic::semantic_index::SourceRank;
 use oak_semantic::DefinitionId;
 use oak_semantic::ScopeId;
 use oak_semantic::UseId;
 
+use crate::file_imports::SourcingPath;
 use crate::lookup_counts::count_work;
 use crate::lookup_walk::Coverage;
 use crate::lookup_walk::CursorLookup;
+use crate::lookup_walk::Frame;
 use crate::lookup_walk::LookupWalk;
 use crate::lookup_walk::Segment;
 use crate::lookup_walk::Step;
@@ -24,6 +27,7 @@ use crate::package_resolve::Condition;
 use crate::package_resolve::Missing;
 use crate::package_resolve::NoSite;
 use crate::package_resolve::Origin;
+use crate::package_resolve::PackageResolution;
 use crate::use_lookup::UseLookup;
 use crate::Db;
 use crate::Definition;
@@ -33,13 +37,12 @@ use crate::Name;
 use crate::NamespaceVisibility;
 use crate::Package;
 
-/// What can supply a bare name at a position, from [`File::suppliers_at()`].
+/// What can supply a bare name at a position.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupplierReport<'db> {
     /// The file's own context, then one path per sourcing context, each
     /// whole from the use's function-local bindings and parameters to the
-    /// evidence that ends it. The contexts match those walked by
-    /// [`File::resolve_at()`]. There is always at least one path.
+    /// evidence that ends it. There is always at least one path.
     ///
     /// Every path starts with the use's non-file scopes. The own context
     /// then walks the loader environments, in their lookup order with this
@@ -199,8 +202,8 @@ pub struct SupplierPath<'db> {
     /// The file whose `source()` calls give this path, `None` for the
     /// file's own context.
     pub sourcing_file: Option<File>,
-    /// Evidence in lookup order through the first step that covers the name
-    /// definitely ([`Supplier::ends_path()`]). Each path lists all the
+    /// Evidence in lookup order through the first step that ends the path
+    /// ([`Supplier::ends_path()`]). Each path lists all the
     /// definitions it reaches, even ones an earlier step already listed.
     /// A path with no evidence has an empty list.
     ///
@@ -215,16 +218,16 @@ pub struct SupplierPath<'db> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Supplier<'db> {
     pub evidence: SupplierEvidence<'db>,
-    /// Whether the report treats this evidence as unconditional. False for
-    /// conditional bindings and direct layers of function-body sourcing
-    /// calls. Definite evidence can still leave the existence of a binding
-    /// unknown, as a pattern export does.
+    /// For binding evidence, whether the frame ends the path here. A
+    /// definite write can leave a callee path open if any reaching member
+    /// skips the frame. For other evidence, such as a matching pattern,
+    /// certainty does not mean that the name is bound.
     pub definite: bool,
 }
 
 impl Supplier<'_> {
     /// Whether the walk stopped here. For binding evidence `definite`
-    /// records the walk's coverage. Other evidence, such as a known export
+    /// records the frame outcome. Other evidence, such as a known export
     /// pattern, can be certain without ending the path.
     pub fn ends_path(&self) -> bool {
         self.definite && self.evidence.binds_name()
@@ -316,7 +319,7 @@ pub enum SupplierEvidence<'db> {
 
 #[salsa::tracked]
 impl<'db> File {
-    /// Resolve the name at `offset` to its definition(s).
+    /// Untyped database probe at `offset`.
     ///
     /// Returns every binding that could reach the use, so a name defined on
     /// both arms of an `if`/`else` yields two. A cursor on a binding's own name
@@ -335,7 +338,8 @@ impl<'db> File {
     /// the tracked [`File::definitions()`] and looked up via
     /// [`File::definition()`], so they stay cached and identity-stable even
     /// though this lookup isn't.
-    pub fn resolve_at(self, db: &'db dyn Db, offset: TextSize) -> Vec<Definition<'db>> {
+    #[cfg(any(test, feature = "fuzz"))]
+    pub(crate) fn resolve_at(self, db: &'db dyn Db, offset: TextSize) -> Vec<Definition<'db>> {
         match self.cursor_lookup(db, offset) {
             Some(CursorLookup::Use(use_lookup)) => resolve_lookup(use_lookup),
             Some(CursorLookup::DefinitionSite(definition)) => definition.into_iter().collect(),
@@ -343,8 +347,7 @@ impl<'db> File {
         }
     }
 
-    /// Resolve the use at `(scope, use_id)` as [`File::resolve_at()`] resolves
-    /// a cursor on it.
+    /// Untyped lookup for replacement roots. These are value uses, never callees.
     pub(crate) fn resolve_use(
         self,
         db: &'db dyn Db,
@@ -354,48 +357,14 @@ impl<'db> File {
         resolve_lookup(self.use_lookup(db, scope, use_id))
     }
 
-    /// Report possible suppliers of the bare name at `offset`, grouped by
-    /// the lookup contexts used by [`File::resolve_at()`]. Returns `None`
-    /// when `offset` is not on a name.
-    ///
-    /// Unlike [`File::resolve_at()`], this reports evidence without a
-    /// definition, from the same walk. Explicit exports and named imports
-    /// end an alternative's walk, while matching export patterns without
-    /// sources are possible bindings that don't. Direct
-    /// layers of a function-body sourcing call can contribute candidates
-    /// without stopping lookup.
-    ///
-    /// Not tracked, like [`File::resolve_at()`], to avoid caching each offset.
-    pub fn suppliers_at(self, db: &'db dyn Db, offset: TextSize) -> Option<SupplierReport<'db>> {
-        let use_lookup = match self.cursor_lookup(db, offset)? {
-            CursorLookup::Use(use_lookup) => use_lookup,
-            CursorLookup::DefinitionSite(definition) => {
-                // The site binds the name, so it ends the path even when no
-                // definition resolves there.
-                let supplier = Supplier {
-                    evidence: SupplierEvidence::Definitions {
-                        definitions: definition.into_iter().collect(),
-                        route: Vec::new(),
-                    },
-                    definite: true,
-                };
-                return Some(SupplierReport {
-                    paths: SupplierPaths::new(
-                        SupplierPath {
-                            sourcing_file: None,
-                            suppliers: vec![supplier],
-                        },
-                        Vec::new(),
-                    ),
-                    uncertain_attach: false,
-                    packages: Vec::new(),
-                });
-            },
-        };
-
-        let mut projection = SupplierProjection::new(db, use_lookup.name());
-        LookupWalk::at_use(use_lookup).run(&mut projection);
-        Some(projection.into_report())
+    /// Untyped evidence for name existence and fetch demand. Neither
+    /// depends on which bindings can be called.
+    pub(crate) fn suppliers_at(
+        self,
+        db: &'db dyn Db,
+        offset: TextSize,
+    ) -> Option<SupplierReport<'db>> {
+        Some(self.cursor_lookup(db, offset)?.suppliers_without_skipping())
     }
 
     /// Return the definition at `(scope_id, def_id)`, or, for a `source()`
@@ -591,52 +560,316 @@ fn defining_route(
     route
 }
 
-/// Goto's projection of a use's [`LookupWalk`]: every candidate of every
-/// step, in lookup order.
+impl<'db> SupplierReport<'db> {
+    fn definition(definition: Option<Definition<'db>>) -> Self {
+        // The site binds the name, so it ends the path even when no
+        // definition resolves there.
+        let supplier = Supplier {
+            evidence: SupplierEvidence::Definitions {
+                definitions: definition.into_iter().collect(),
+                route: Vec::new(),
+            },
+            definite: true,
+        };
+        SupplierReport {
+            paths: SupplierPaths::new(
+                SupplierPath {
+                    sourcing_file: None,
+                    suppliers: vec![supplier],
+                },
+                Vec::new(),
+            ),
+            uncertain_attach: false,
+            packages: Vec::new(),
+        }
+    }
+}
+
+/// The raw sites reaching a use, with the evidence that cannot be
+/// represented by a target. A replacement is itself a write.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Resolution<'db> {
+    pub definitions: Vec<Definition<'db>>,
+    pub without_site: Option<NoSite<'db>>,
+    /// A non-function write that can hide a callable write in the same frame.
+    pub masking_write: Option<Definition<'db>>,
+}
+
+/// A covered scope or file step, before filtering its writes. The name
+/// selects the binding to read at the end of a file or at a source call.
+pub struct CalleeStep<'a, 'db> {
+    pub name: Name<'db>,
+    pub source: &'a StepSource<'db, PackageResolution<'db>>,
+    pub definitions: &'a mut Vec<Definition<'db>>,
+}
+
+/// Result of classifying a loaded non-package step for navigation. The
+/// classifier retains the callable candidates in the supplied vector.
+pub struct CalleeWrites<'db> {
+    pub callable: bool,
+    pub falls_through: bool,
+    pub skipped: Option<Definition<'db>>,
+}
+
+impl<'db> UseLookup<'db> {
+    /// Project sites, asking the type layer to classify reaching writes.
+    pub fn resolve_with(
+        self,
+        classify: impl FnMut(CalleeStep<'_, 'db>) -> CalleeWrites<'db>,
+    ) -> Resolution<'db> {
+        let db = self.db();
+        let mut reader = Classified {
+            db,
+            classify,
+            inner: Lookup::new(db),
+        };
+        LookupWalk::at_use(self).run(&mut reader);
+        reader.inner.result
+    }
+}
+
+impl<'db> CursorLookup<'db> {
+    /// Evidence for readers that treat any binding as a candidate, even
+    /// a non-function in callee position.
+    pub fn suppliers_without_skipping(self) -> SupplierReport<'db> {
+        let lookup = match self {
+            Self::Use(lookup) => lookup,
+            Self::DefinitionSite(definition) => return SupplierReport::definition(definition),
+        };
+        let mut projection = SupplierProjection::new(lookup.db(), lookup.name());
+        LookupWalk::at_use(lookup).run(&mut projection);
+        projection.into_report()
+    }
+
+    /// Project supplier paths with the same classification as site lookup.
+    pub fn suppliers_with(
+        self,
+        classify: impl FnMut(CalleeStep<'_, 'db>) -> CalleeWrites<'db>,
+    ) -> SupplierReport<'db> {
+        let lookup = match self {
+            Self::Use(lookup) => lookup,
+            Self::DefinitionSite(definition) => return SupplierReport::definition(definition),
+        };
+        let db = lookup.db();
+        let mut reader = Classified {
+            db,
+            classify,
+            inner: SupplierProjection::new(db, lookup.name()),
+        };
+        LookupWalk::at_use(lookup).run(&mut reader);
+        reader.inner.into_report()
+    }
+}
+
+/// Package values contain only function identities and uncertainty. They
+/// never skip a frame, including when a site describes a non-function.
+struct Classified<'db, C, V> {
+    db: &'db dyn Db,
+    classify: C,
+    inner: V,
+}
+
+/// Across steps, only a newer scalar can hide a function. Within one
+/// step the index cannot order the reaching writes. Refuse any separate
+/// scalar and callable writes there, even in disjoint branches or when
+/// a caller snapshot merges an older scalar with a conditional import.
+#[derive(Clone, Copy, Default)]
+struct FrameWrites<'db> {
+    skipped: Option<Definition<'db>>,
+    rank: Option<SourceRank>,
+}
+
+trait SiteVisit<'db>: Visit<'db> {
+    fn classify_step(
+        &mut self,
+        _step: &Step<'db>,
+        _frame: &mut FrameWrites<'db>,
+        _writes: &CalleeWrites<'db>,
+    ) {
+    }
+
+    fn writes(&mut self, segment: Segment, definitions: Vec<Definition<'db>>, ends_path: bool);
+}
+
+impl<'db, C, V> Visit<'db> for Classified<'db, C, V>
+where
+    C: FnMut(CalleeStep<'_, 'db>) -> CalleeWrites<'db>,
+    V: SiteVisit<'db>,
+{
+    type State = FrameWrites<'db>;
+
+    fn step(&mut self, step: Step<'db>) {
+        self.inner.step(step);
+    }
+
+    fn callee_step(&mut self, step: Step<'db>, frame: &mut Frame<Self::State>) -> bool {
+        if matches!(step.source, StepSource::Package(_)) {
+            self.inner.step(step);
+            return false;
+        }
+        if step.coverage.is_none() {
+            return false;
+        }
+        let mut definitions = step.candidates(self.db);
+        let writes = (self.classify)(CalleeStep {
+            name: step.name,
+            source: &step.source,
+            definitions: &mut definitions,
+        });
+        self.inner.classify_step(&step, &mut frame.state, &writes);
+        let ends_path = frame.ends_path() && !writes.falls_through;
+        if writes.callable || ends_path {
+            self.inner.writes(step.segment, definitions, ends_path);
+        }
+        writes.falls_through
+    }
+
+    fn after_callers(&mut self, own: &Step<'db>) {
+        self.inner.after_callers(own);
+    }
+
+    fn path(&mut self, sourcing: Option<SourcingPath>) -> Self::State {
+        self.inner.path(sourcing);
+        FrameWrites {
+            rank: sourcing.and_then(|path| path.rank),
+            skipped: None,
+        }
+    }
+    fn consulted(&mut self, package: impl FnOnce() -> Package) {
+        self.inner.consulted(package);
+    }
+    fn gap(&mut self, segment: Segment) {
+        self.inner.gap(segment);
+    }
+}
+
+/// Untyped projection for a replacement root or database probe.
 fn resolve_lookup(use_lookup: UseLookup<'_>) -> Vec<Definition<'_>> {
     let mut lookup = Lookup::new(use_lookup.db());
     LookupWalk::at_use(use_lookup).run(&mut lookup);
-    lookup.definitions
+    lookup.result.definitions
 }
 
-/// The candidates a lookup collects across steps.
-pub(crate) struct Lookup<'db> {
+struct Lookup<'db> {
     db: &'db dyn Db,
-    definitions: Vec<Definition<'db>>,
+    result: Resolution<'db>,
+    sourcing: SourcingWrites<'db>,
 }
 
-impl<'db> Visit<'db> for Lookup<'db> {
-    fn step(&mut self, step: Step<'db>) {
-        self.add(step);
-    }
+/// One caller's pinned calls are consecutive, in run order. Each can
+/// have several search-path tails. A lazy use also sees overwrites in
+/// callers that ran after the sourced file's own top level.
+#[derive(Default)]
+struct SourcingWrites<'db> {
+    caller: Option<File>,
+    first_callable: Option<SourceRank>,
+    own_callable: Option<bool>,
+    overwrite: Option<Definition<'db>>,
 }
 
 impl<'db> Lookup<'db> {
-    pub(crate) fn new(db: &'db dyn Db) -> Self {
+    fn new(db: &'db dyn Db) -> Self {
         Self {
             db,
-            definitions: Vec::new(),
+            result: Resolution::default(),
+            sourcing: SourcingWrites::default(),
         }
     }
+}
 
-    /// Add a step's candidates. A lexical scope's candidates are kept as the
-    /// scope gives them, so two `source()` imports forwarding to the same
-    /// definition list it twice. Later steps skip definitions already listed.
-    fn add(&mut self, step: Step<'db>) {
-        let segment = step.segment;
-        let candidates = step.into_candidates(self.db);
-        match segment {
-            Segment::Lexical => self.definitions.extend(candidates),
-            Segment::Alternative => self.extend(candidates),
-        }
-    }
+impl<'db> Visit<'db> for Lookup<'db> {
+    type State = ();
 
-    fn extend(&mut self, candidates: impl IntoIterator<Item = Definition<'db>>) {
-        // `Vec::contains()` preserves lookup order; each layer yields few definitions.
-        for def in candidates {
-            if !self.definitions.contains(&def) {
-                self.definitions.push(def);
+    fn step(&mut self, step: Step<'db>) {
+        if let StepSource::Package(package) = step.source {
+            if step.coverage.is_none() {
+                return;
             }
+            let sites = package.sites(self.db);
+            self.result.without_site = self
+                .result
+                .without_site
+                .or_else(|| sites.without_site().first().copied());
+            self.writes(step.segment, sites.definitions().to_vec(), false);
+        } else {
+            self.writes(step.segment, step.candidates(self.db), false);
+        }
+    }
+
+    fn path(&mut self, sourcing: Option<SourcingPath>) {
+        let caller = sourcing.map(|path| path.file);
+        if self.sourcing.caller != caller {
+            self.sourcing.caller = caller;
+            self.sourcing.first_callable = None;
+        }
+    }
+
+    fn after_callers(&mut self, own: &Step<'db>) {
+        let Some(overwrite) = self.sourcing.overwrite else {
+            return;
+        };
+        // A later loader sibling may have ended the own path. In that
+        // case check whether another caller forwarded this file's write
+        // to the call. A sibling or a different caller's own function
+        // does not run in the overwriting caller's frame.
+        let reached = self.sourcing.own_callable.unwrap_or_else(|| {
+            own.candidates(self.db)
+                .iter()
+                .any(|site| self.result.definitions.contains(site))
+        });
+        if reached {
+            self.result.masking_write.get_or_insert(overwrite);
+        }
+    }
+}
+
+impl<'db> SiteVisit<'db> for Lookup<'db> {
+    fn classify_step(
+        &mut self,
+        step: &Step<'db>,
+        frame: &mut FrameWrites<'db>,
+        writes: &CalleeWrites<'db>,
+    ) {
+        frame.skipped = frame.skipped.or(writes.skipped);
+        if writes.callable {
+            self.result.masking_write = self.result.masking_write.or(frame.skipped);
+        }
+        let sourcing = &mut self.sourcing;
+        // Only the shared frame carries the pinned rank. A callable
+        // from any of its steps can be hidden on a later call, but not
+        // on another search-path tail of the same call.
+        if let Some(rank) = frame.rank {
+            if sourcing.first_callable.is_some_and(|first| first < rank) {
+                self.result.masking_write = self.result.masking_write.or(writes.skipped);
+            }
+            if writes.callable {
+                sourcing.first_callable.get_or_insert(rank);
+            }
+        }
+        match &step.source {
+            StepSource::Bindings { scope, .. } if *scope == ScopeId::from(0) => {
+                sourcing.own_callable = Some(writes.callable);
+            },
+            StepSource::EndOfFile(file) if Some(*file) == sourcing.caller => {
+                sourcing.overwrite = sourcing.overwrite.or(writes.skipped);
+            },
+            _ => {},
+        }
+    }
+
+    /// Keep a lexical scope's candidates as given, including duplicate
+    /// forwards. Later steps skip definitions already listed.
+    fn writes(&mut self, segment: Segment, definitions: Vec<Definition<'db>>, _: bool) {
+        let targets = &mut self.result.definitions;
+        match segment {
+            Segment::Lexical => targets.extend(definitions),
+            Segment::Alternative => {
+                for definition in definitions {
+                    if !targets.contains(&definition) {
+                        targets.push(definition);
+                    }
+                }
+            },
         }
     }
 }
@@ -645,7 +878,7 @@ impl<'db> Lookup<'db> {
 /// gives one [`SupplierPath`], which starts with the lexical scopes'
 /// evidence and stays empty when no step on it has evidence. A walk that
 /// ends in the lexical scopes gives the file's own context alone.
-pub(crate) struct SupplierProjection<'db> {
+struct SupplierProjection<'db> {
     db: &'db dyn Db,
     name: Name<'db>,
     /// The lexical scopes' evidence, which starts every path.
@@ -658,7 +891,29 @@ pub(crate) struct SupplierProjection<'db> {
     consulted: Vec<Package>,
 }
 
+impl<'db> SiteVisit<'db> for SupplierProjection<'db> {
+    fn writes(&mut self, segment: Segment, definitions: Vec<Definition<'db>>, ends_path: bool) {
+        let supplier = Supplier {
+            evidence: SupplierEvidence::Definitions {
+                definitions,
+                route: Vec::new(),
+            },
+            definite: ends_path,
+        };
+        match segment {
+            Segment::Lexical => self.lexical.push(supplier),
+            Segment::Alternative => {
+                if let Some(path) = self.paths.last_mut() {
+                    path.suppliers.push(supplier);
+                }
+            },
+        }
+    }
+}
+
 impl<'db> Visit<'db> for SupplierProjection<'db> {
+    type State = ();
+
     fn step(&mut self, step: Step<'db>) {
         match step.segment {
             Segment::Lexical => self.add_lexical(step),
@@ -666,9 +921,9 @@ impl<'db> Visit<'db> for SupplierProjection<'db> {
         }
     }
 
-    fn path(&mut self, sourcing_file: Option<File>) {
+    fn path(&mut self, sourcing: Option<SourcingPath>) {
         self.paths.push(SupplierPath {
-            sourcing_file,
+            sourcing_file: sourcing.map(|path| path.file),
             suppliers: Vec::new(),
         });
     }
@@ -694,7 +949,7 @@ impl<'db> Visit<'db> for SupplierProjection<'db> {
 }
 
 impl<'db> SupplierProjection<'db> {
-    pub(crate) fn new(db: &'db dyn Db, name: Name<'db>) -> Self {
+    fn new(db: &'db dyn Db, name: Name<'db>) -> Self {
         Self {
             db,
             name,
@@ -731,7 +986,7 @@ impl<'db> SupplierProjection<'db> {
     }
 
     /// The report, with the lexical scopes' evidence in front of each path.
-    pub(crate) fn into_report(self) -> SupplierReport<'db> {
+    fn into_report(self) -> SupplierReport<'db> {
         let lexical = self.lexical;
         let with_lexical = |path: SupplierPath<'db>| SupplierPath {
             sourcing_file: path.sourcing_file,
@@ -791,7 +1046,7 @@ fn step_evidence<'db>(
     let coverage = step.coverage;
     let binds = step.coverage.is_some();
     let StepSource::Package(resolution) = step.source else {
-        let candidates = step.into_candidates(db);
+        let candidates = step.candidates(db);
         // Only a scope covers the name without candidates: it binds the name
         // on every path through writes none of which resolves. It ends the
         // path, so it stays as evidence with no definitions.

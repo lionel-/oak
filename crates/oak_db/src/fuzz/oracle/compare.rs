@@ -51,7 +51,7 @@ pub(crate) struct Counts {
     pub(crate) suppliers_at: Variant,
     pub(crate) lazy_suppliers: Variant,
     pub(crate) variable_at: Variant,
-    pub(crate) resolved_uses_of: Variant,
+    pub(crate) resolve_uses_of: Variant,
     pub(crate) export_values: Variant,
     /// Comparisons after an edit, where incremental evaluation can differ from a fresh database.
     pub(crate) compared_after_edit: usize,
@@ -117,7 +117,7 @@ impl Counts {
             suppliers_at,
             lazy_suppliers,
             variable_at,
-            resolved_uses_of,
+            resolve_uses_of,
             export_values,
             compared_after_edit: _,
             resumed: _,
@@ -137,7 +137,7 @@ impl Counts {
             ("suppliers_at", *suppliers_at),
             ("lazy_suppliers", *lazy_suppliers),
             ("variable_at", *variable_at),
-            ("resolved_uses_of", *resolved_uses_of),
+            ("resolve_uses_of", *resolve_uses_of),
             ("export_values", *export_values),
         ]
     }
@@ -150,7 +150,7 @@ impl Counts {
         self.suppliers_at.add(&other.suppliers_at);
         self.lazy_suppliers.add(&other.lazy_suppliers);
         self.variable_at.add(&other.variable_at);
-        self.resolved_uses_of.add(&other.resolved_uses_of);
+        self.resolve_uses_of.add(&other.resolve_uses_of);
         self.export_values.add(&other.export_values);
         self.compared_after_edit += other.compared_after_edit;
         self.resumed += other.resumed;
@@ -177,7 +177,7 @@ impl Counts {
             Query::SuppliersAt(..) => Some(&mut self.suppliers_at),
             Query::LazySuppliers(..) => Some(&mut self.lazy_suppliers),
             Query::VariableAt(..) => Some(&mut self.variable_at),
-            Query::ResolvedUsesOf(..) => Some(&mut self.resolved_uses_of),
+            Query::ResolvedUsesOf(..) => Some(&mut self.resolve_uses_of),
             Query::ExportValues(..) => Some(&mut self.export_values),
             Query::Diagnostics(..) |
             Query::Imports(..) |

@@ -2036,9 +2036,9 @@ mod tests {
         let file = state.db.file_by_path(&file_path).unwrap();
         let offset = file.source_text(&state.db).rfind(name).unwrap();
         let offset = offset.try_into().unwrap();
-        let report = file.suppliers_at(&state.db, offset).unwrap();
-        let definitions = file.resolve_at(&state.db, offset);
-        (report.has_evidence(), definitions.len())
+        let visible = file.name_may_be_in_scope(&state.db, offset);
+        let definitions = oak_ide::goto_definition(&state.db, file, offset);
+        (visible, definitions.len())
     }
 
     #[test]

@@ -95,7 +95,7 @@ fn lazy_suppliers(file: usize, name: &str) -> Query {
     Query::LazySuppliers(FileId(file), name.to_string())
 }
 
-fn resolved_uses_of(file: usize, name: &str) -> Query {
+fn resolve_uses_of(file: usize, name: &str) -> Query {
     Query::ResolvedUsesOf(FileId(file), name.to_string())
 }
 
@@ -988,10 +988,10 @@ fn test_compares_supplier_evidence_without_a_definition() {
 #[test]
 fn test_compares_the_variable_and_its_uses_after_an_edit() {
     let ops = vec![
-        Op::Query(resolved_uses_of(1, "val_0")),
+        Op::Query(resolve_uses_of(1, "val_0")),
         edit(0, vec![binding("val_2")]),
         Op::Query(Query::VariableAt(FileId(1), Site::LastIdentifier)),
-        Op::Query(resolved_uses_of(1, "val_0")),
+        Op::Query(resolve_uses_of(1, "val_0")),
     ];
     let scenario = Scenario::cold(acyclic_pair(), Query::VariableAt(FileId(1), Site::Eof), ops);
 
@@ -1003,7 +1003,7 @@ fn test_compares_the_variable_and_its_uses_after_an_edit() {
         reached: 2,
         compared: 2
     });
-    assert_eq!(counts.resolved_uses_of, Variant {
+    assert_eq!(counts.resolve_uses_of, Variant {
         reached: 2,
         compared: 2
     });

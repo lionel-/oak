@@ -342,7 +342,7 @@ impl World {
             Query::ResolvedUsesOf(id, name) => {
                 let uses = self
                     .file(*id)
-                    .resolved_uses_of(db, Name::new(db, name.as_str()));
+                    .resolve_uses_of(db, Name::new(db, name.as_str()));
                 let answer = Answer::ResolvedUses(&uses);
                 return observer.answered(db, &self.spec, query, answer);
             },

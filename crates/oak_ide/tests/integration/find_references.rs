@@ -385,7 +385,7 @@ fn test_cross_file_ambiguous_binding_includes_both_defs() {
 #[test]
 fn test_different_binding_not_included() {
     // file2 has its own `foo` binding. Cursor on file1's `foo` must not
-    // include file2's `foo` (confirmed distinct by resolve_at).
+    // include file2's `foo`.
     let mut db = OakDatabase::new();
     let file1 = upsert(&mut db, "a.R", "foo <- 1\nfoo\n");
     let _file2 = upsert(&mut db, "b.R", "foo <- 99\nfoo\n");
@@ -631,7 +631,7 @@ fn test_cursor_in_non_dependency_installed_package_finds_references() {
 fn test_cross_package_references_via_library() {
     // A script attaches `mypkg` and uses its exported `foo`. The use resolves
     // through the package layer to the binding in the package file, confirming
-    // the cross-package resolution feeds `resolve_at`. The def lives in an
+    // the resolver follows the attach. The def lives in an
     // installed package, so it is excluded from the results: only the script
     // use is reported, with or without `include_declaration`.
     let mut db = OakDatabase::new();

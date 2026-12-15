@@ -59,6 +59,7 @@ use crate::place_load::end_of_file_place;
 use crate::place_load::place_load;
 use crate::place_load::source_call_place;
 use crate::Length;
+use crate::Resolver;
 use crate::SemanticModel;
 use crate::Type;
 
@@ -624,6 +625,7 @@ fn types(db: &dyn Db, files: &[FileView<'_>], functions: &mut FunctionCases) -> 
             let ty = model.type_at(offset).map(|ty| render_type(db, ty));
             answers.push(format!("{path} lazy {name} at {offset:?}: {ty:?}"));
         }
+        check_shared_uses(db, file.file());
         for &scope in file.file().scopes(db) {
             for (id, site) in scope.use_sites(db).iter() {
                 if site.kind() != UseKind::Callee {
@@ -642,6 +644,7 @@ fn types(db: &dyn Db, files: &[FileView<'_>], functions: &mut FunctionCases) -> 
                 // recovery may mark only the memoized union as recursive.
                 let grouped = callee_type(db, scope, head);
                 let direct = place_load(db, scope, id);
+                crate::assert_lookup_paths(db, scope, id);
                 match (grouped, direct) {
                     (Type::Union(grouped), Type::Union(direct)) => {
                         assert_eq!(
@@ -659,6 +662,31 @@ fn types(db: &dyn Db, files: &[FileView<'_>], functions: &mut FunctionCases) -> 
         }
     }
     answers
+}
+
+/// Compare shared walks with independent cursor walks in both databases,
+/// including the no-site and masking evidence that never appears in a type.
+fn check_shared_uses(db: &dyn Db, file: File) {
+    let mut names = BTreeSet::new();
+    for &scope in file.scopes(db) {
+        let symbols = scope.symbol_table(db);
+        for (_, site) in scope.use_sites(db).iter() {
+            names.insert(symbols.symbol(site.symbol()).name());
+        }
+    }
+    for name in names {
+        let name = Name::new(db, name);
+        let resolver = Resolver::new(db);
+        let uses = file.uses_of(db, name);
+        let cursor = resolver.resolve_at(file, uses[uses.len() / 2].start());
+        let shared = resolver.resolve_uses_of(file, name, Some(&cursor));
+        assert_eq!(shared.len(), uses.len());
+        for (site, range) in shared.into_iter().zip(uses) {
+            assert_eq!(site.range, range);
+            let fresh = resolver.resolve_at(file, range.start());
+            assert_eq!(&site.resolution, fresh.resolution());
+        }
+    }
 }
 
 /// The end-of-file place of every name in every file, reading the files last

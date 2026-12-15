@@ -188,8 +188,7 @@ fn test_resolves_across_source_directive() {
     // `script.R` sources `helpers.R`; goto-def on the forwarded `helper` use
     // lands in `helpers.R`. Exercises the cross-file branch of
     // `definition_to_link` (the target file's own line index + URL). The
-    // resolution itself is covered exhaustively by `oak_db`'s `file_resolve_at`
-    // tests; this checks the goto-def wiring on top of it.
+    // IDE tests cover resolution; this checks the goto-def wiring.
     let script_wire = test_path("script.R");
     let helpers_wire = test_path("helpers.R");
     let helpers_uri: Uri = helpers_wire.as_str().parse().unwrap();

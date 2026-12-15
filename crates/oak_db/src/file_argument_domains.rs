@@ -52,6 +52,7 @@ impl File {
     /// tree. Fetch demand uses this lookup, which may read semantic indexes
     /// and package definitions. Neither those queries nor this lookup may
     /// check pending sources: that would call back into fetch demand.
+    /// Fetch demand uses untyped lookup and does not depend on inference.
     pub fn callee_domains(self, db: &dyn Db, call: &RCall) -> Option<CalleeDomains> {
         let declarations = stub_declaration_table(db);
         match call.function().ok()? {
