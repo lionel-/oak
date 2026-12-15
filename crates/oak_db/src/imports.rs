@@ -32,6 +32,7 @@ use crate::Db;
 use crate::ExportStatus;
 use crate::File;
 use crate::Name;
+use crate::NamespaceVisibility;
 use crate::Package;
 use crate::SourceDb;
 
@@ -204,6 +205,14 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
         effects
     }
 
+    fn resolve_qualified_effects(&mut self, package: &str, name: &str) -> Option<Arc<Declaration>> {
+        self.qualified_effect(package, name, NamespaceVisibility::Exported)
+    }
+
+    fn resolve_internal_effects(&mut self, package: &str, name: &str) -> Option<Arc<Declaration>> {
+        self.qualified_effect(package, name, NamespaceVisibility::Internal)
+    }
+
     /// Treat file bindings as assignable so `.onLoad()` can use `<<-` before
     /// the namespace is sealed. This misses runtime errors from function bodies
     /// called after sealing. Script bindings live in the global environment
@@ -310,7 +319,7 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
                 if !matches!(
                     origin.export_status(db, name),
                     ExportStatus::Explicit | ExportStatus::Listed
-                ) || self.declarations.lookup(source, name).is_none()
+                ) || own_effect(db, origin, name).is_none()
                 {
                     return AttachLookup::Incomplete;
                 }
@@ -354,6 +363,22 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
 }
 
 impl<'db> SalsaImportsResolver<'db> {
+    fn qualified_effect(
+        &self,
+        package: &str,
+        name: &str,
+        visibility: NamespaceVisibility,
+    ) -> Option<Arc<Declaration>> {
+        let db = self.db.as_source_db();
+        let declaration = self.declarations.lookup(package, name)?;
+        let Some(owner) = self.file.package_by_name(db, package) else {
+            return Some(declaration);
+        };
+        owner
+            .allows_declaration(db, Name::new(db, name), visibility)
+            .then_some(declaration)
+    }
+
     /// Walks the same load-time layer chain as name lookup at a use, but maps
     /// each layer to an NSE effect instead of a definition.
     ///
@@ -471,19 +496,9 @@ fn attached_export_may_bind(db: &dyn SourceDb, pkg: Package, binding: Name) -> b
     *package_layer_binds(db, pkg, binding) || incomplete_export_directives(db, pkg, binding)
 }
 
-/// Whether missing or partially parsed directives leave an export possible.
-/// Finished lookup has already checked the binding, so it must not use the
-/// scan's declaration-by-name fallback here.
+/// Whether the available export lists leave this name unsettled.
 pub(crate) fn incomplete_export_directives(db: &dyn SourceDb, pkg: Package, binding: Name) -> bool {
-    if pkg.export_names(db).is_some() {
-        return false;
-    }
-    let Ok(Some(ns)) = pkg.read_namespace(db) else {
-        return true;
-    };
-    // Parsed patterns need not include conditional or undecodable
-    // patterns. Only the complete export list settles those misses.
-    ns.possible_exports.contains_str(binding.text(db)) || ns.has_export_patterns()
+    pkg.export_in_list(db, binding).is_none()
 }
 
 /// Base has no `NAMESPACE`, so top-level file bindings stand in for exports.
@@ -655,37 +670,38 @@ fn layer_binding<'db>(
 /// semantic queries, so it cannot take part in a cycle.
 #[salsa::tracked]
 fn package_layer_binds<'db>(db: &'db dyn SourceDb, package: Package, name: Name<'db>) -> bool {
-    let name = name.text(db).as_str();
-    let status = package.export_status(db, name);
-    if package.export_names(db).is_some() && matches!(status, ExportStatus::NotExported) {
-        return false;
-    }
     // A pattern alone cannot establish a binding here. Consulting the
     // package's file bindings would re-enter semantic indexing.
-    package_declaration(db, package, name).is_some() ||
-        matches!(status, ExportStatus::Explicit | ExportStatus::Listed)
+    package.export_in_list(db, name) == Some(true) ||
+        own_effect(db, package, name.text(db)).is_some()
 }
 
-/// Follow re-exports one `importFrom` hop because a re-exported function's
-/// declaration is stubbed under its source package, not the re-exporter.
-///
-/// A stub declaration implies a binding, so a `Some` here binds `name` even
-/// when export data is missing.
+/// Follow one explicit re-export without reading either package's files.
 fn package_declaration(
     db: &dyn SourceDb,
     package: Package,
     name: &str,
 ) -> Option<Arc<Declaration>> {
-    let declarations = stub_declaration_table(db);
-    if let Some(declaration) = declarations.lookup(package.name(db), name) {
+    if let Some(declaration) = own_effect(db, package, name) {
         return Some(declaration);
     }
-    // Only an explicit re-export forwards a declaration from an imported name.
-    if !package.namespace(db).exports.contains_str(name) {
+    if !package.namespace(db).exports.contains_str(name) ||
+        package.export_in_list(db, Name::new(db, name)) == Some(false)
+    {
         return None;
     }
     let source = package.imported_from(db).get(name)?;
-    declarations.lookup(source, name)
+    match package.dependency(db, source) {
+        Some(donor) => own_effect(db, donor, name),
+        None => stub_declaration_table(db).lookup(source, name),
+    }
+}
+
+fn own_effect(db: &dyn SourceDb, package: Package, name: &str) -> Option<Arc<Declaration>> {
+    let declaration = stub_declaration_table(db).lookup(package.name(db), name)?;
+    package
+        .allows_declaration(db, Name::new(db, name), NamespaceVisibility::Exported)
+        .then_some(declaration)
 }
 
 /// Resolve `path` (the literal `source("path")` argument) against the anchor

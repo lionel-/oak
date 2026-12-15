@@ -15,6 +15,7 @@ use crate::effects::CalleeUncertainty;
 use crate::effects::DroppedAttach;
 use crate::resolver::AttachLookup;
 use crate::resolver::ImportsResolver;
+use crate::semantic_index::NamespaceAccessKind;
 use crate::semantic_index::ScopeId;
 
 impl<R: ImportsResolver> SemanticIndexBuilder<R> {
@@ -54,9 +55,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 }
             },
 
-            CallHead::Qualified { package, function } => CalleeResolution::settled(
+            CallHead::Qualified {
+                package,
+                function,
+                access,
+            } => CalleeResolution::settled(
                 CalleeOrigin::Qualified,
-                self.resolve_qualified_effects(package, function),
+                self.resolve_qualified_effects(package, function, *access),
             ),
 
             CallHead::Undecodable | CallHead::Dynamic => {
@@ -69,12 +74,20 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         &mut self,
         package: &str,
         function: &str,
+        access: NamespaceAccessKind,
     ) -> Option<Arc<Declaration>> {
         if !self.resolver.declarations().annotates(function) {
             return None;
         }
 
-        self.resolver.resolve_qualified_effects(package, function)
+        match access {
+            NamespaceAccessKind::Export => {
+                self.resolver.resolve_qualified_effects(package, function)
+            },
+            NamespaceAccessKind::Internal => {
+                self.resolver.resolve_internal_effects(package, function)
+            },
+        }
     }
 
     /// Local bindings take precedence over both dropped attaches and lazy

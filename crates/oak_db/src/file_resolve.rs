@@ -103,11 +103,12 @@ impl SupplierReport<'_> {
     ///   `None`: user code supplies the name. So does a scope that binds the
     ///   name with no definition resolved.
     /// - Skip package evidence that leaves the path open, including patterns
-    ///   and datasets in callee position. A terminating supplier names the
-    ///   package at the end of its route, the `importFrom()` source when that
+    ///   and datasets in callee position. A shipped declaration names the
+    ///   package even when the sites follow a re-export. Otherwise use the
+    ///   package at the end of the route, the `importFrom()` source when that
     ///   package is unknown, or the package that supplies a dataset.
-    /// - A terminating mixed re-export gives `None`: its own definition and
-    ///   its import need not have the same supplier.
+    /// - Without a declaration a terminating mixed re-export gives `None`:
+    ///   its own definition and its import need not have the same supplier.
     /// - A path without such evidence is neutral. Paths that name different
     ///   packages give `None`.
     /// - With no definite supplier, the registry defaults to `base` unless
@@ -147,6 +148,9 @@ impl SupplierReport<'_> {
 /// environment has no known binding, so lookup continues past it.
 fn alternative_package<'a>(db: &'a dyn Db, path: &'a SupplierPath<'_>) -> Option<Option<&'a str>> {
     for supplier in &path.suppliers {
+        if let Some(package) = supplier.declared_by.filter(|_| supplier.ends_path()) {
+            return Some(Some(package.name(db)));
+        }
         match &supplier.evidence {
             SupplierEvidence::Definitions { route, .. } if route.is_empty() => return None,
             _ if !supplier.ends_path() => {},
@@ -217,6 +221,9 @@ pub struct SupplierPath<'db> {
 /// Evidence about a name from one scope or layer of a lookup path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Supplier<'db> {
+    /// A declaration identifies the supplier independently of the route
+    /// to the definitions used for navigation and help.
+    pub declared_by: Option<Package>,
     pub evidence: SupplierEvidence<'db>,
     /// For binding evidence, whether the frame ends the path here. A
     /// definite write can leave a callee path open if any reaching member
@@ -253,7 +260,7 @@ impl SupplierEvidence<'_> {
 
 /// The kinds of [`Supplier`] evidence.
 ///
-/// A route runs from the layer's package toward the supplier, in resolution
+/// A route runs from the layer's package toward the real sites, in resolution
 /// lookup order ([`Package::reexport_chain()`]). It is `[pkg]` when `pkg`
 /// defines or exports the name itself, or `[wrapper, donor]` when `wrapper`
 /// re-exports `donor`'s binding through `importFrom()`. For an `importFrom()`
@@ -565,6 +572,7 @@ impl<'db> SupplierReport<'db> {
         // The site binds the name, so it ends the path even when no
         // definition resolves there.
         let supplier = Supplier {
+            declared_by: None,
             evidence: SupplierEvidence::Definitions {
                 definitions: definition.into_iter().collect(),
                 route: Vec::new(),
@@ -894,6 +902,7 @@ struct SupplierProjection<'db> {
 impl<'db> SiteVisit<'db> for SupplierProjection<'db> {
     fn writes(&mut self, segment: Segment, definitions: Vec<Definition<'db>>, ends_path: bool) {
         let supplier = Supplier {
+            declared_by: None,
             evidence: SupplierEvidence::Definitions {
                 definitions,
                 route: Vec::new(),
@@ -940,6 +949,7 @@ impl<'db> Visit<'db> for SupplierProjection<'db> {
     fn gap(&mut self, segment: Segment) {
         match segment {
             Segment::Lexical => self.lexical.push(Supplier {
+                declared_by: None,
                 evidence: SupplierEvidence::UnidentifiedEnvironment,
                 definite: false,
             }),
@@ -1023,6 +1033,10 @@ fn step_supplier<'db>(
 ) -> Option<Supplier<'db>> {
     let coverage = step.coverage;
     let certain = step.certain;
+    let declared_by = match &step.source {
+        StepSource::Package(resolution) => resolution.declared_by(db),
+        _ => None,
+    };
     let evidence = step_evidence(db, name, step, consulted)?;
     // A pattern or dataset can be certain evidence without binding the
     // name. For binding evidence, pass through the walk's stop unchanged.
@@ -1031,7 +1045,11 @@ fn step_supplier<'db>(
         SupplierEvidence::PatternExport { .. } | SupplierEvidence::LazyData { .. } => certain,
         _ => false,
     };
-    Some(Supplier { evidence, definite })
+    Some(Supplier {
+        declared_by,
+        evidence,
+        definite,
+    })
 }
 
 /// The report's evidence kind for `step`, with its route for a package step.

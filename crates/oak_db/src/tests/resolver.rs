@@ -245,36 +245,74 @@ fn test_namespace_import_from_enables_nse() {
 
 #[test]
 fn test_namespace_bulk_import_enables_nse() {
-    // `import(shiny)` makes all of shiny's exports visible. shiny exports
-    // `reactive`, so the bare call is NSE. The registry supplies the effect.
     let mut db = TestDb::new();
+    let (caller, file, shiny) = bulk_import_shiny(&mut db);
+    attach_to_workspace(&mut db, caller);
+    install(&mut db, &[shiny]);
+
+    let index = file.semantic_index(&db);
+    assert_eq!(index.scope_ids().count(), 2);
+    assert_eq!(
+        index.scope(ScopeId::from(1)).kind(),
+        ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Lazy)
+    );
+}
+
+#[test]
+fn a_bulk_import_of_workspace_shiny_supplies_the_shipped_effect() {
+    let mut db = TestDb::new();
+    let (caller, file, shiny) = bulk_import_shiny(&mut db);
     let root = workspace_root(&db, "ws");
-
-    let caller_ns = Namespace {
-        package_imports: vec!["shiny".to_string()],
-        ..Default::default()
-    };
-    let (caller, files) = make_package(&mut db, "caller", caller_ns, &[(
-        "ws/caller/R/a.R",
-        "reactive({\n    x <- 1\n})\n",
-    )]);
-
-    let shiny_ns = Namespace {
-        exports: SortedVec::from_vec(vec!["reactive".to_string()]),
-        ..Default::default()
-    };
-    let (shiny, _) = make_package(&mut db, "shiny", shiny_ns, &[]);
-
     root.set_packages(&mut db).to(vec![caller, shiny]);
     db.workspace_roots().set_roots(&mut db).to(vec![root]);
 
-    let index = files[0].semantic_index(&db);
-    let reactive_scope = ScopeId::from(1);
+    let index = file.semantic_index(&db);
     assert_eq!(index.scope_ids().count(), 2);
     assert_eq!(
-        index.scope(reactive_scope).kind(),
+        index.scope(ScopeId::from(1)).kind(),
         ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Lazy)
     );
+    assert_eq!(index.export("x").count(), 0);
+}
+
+fn bulk_import_shiny(db: &mut TestDb) -> (Package, File, Package) {
+    let namespace = Namespace {
+        package_imports: vec!["shiny".to_string()],
+        ..Default::default()
+    };
+    let (caller, files) = make_package(db, "caller", namespace, &[(
+        "ws/caller/R/a.R",
+        "reactive({ x <- 1 })",
+    )]);
+    let (shiny, _) = make_package(db, "shiny", exporting(&["reactive"]), &[]);
+    (caller, files[0], shiny)
+}
+
+#[test]
+fn qualified_calls_take_a_workspace_packages_shipped_effect() {
+    let mut db = TestDb::new();
+    let (shiny, files) = make_package(&mut db, "shiny", exporting(&["reactive"]), &[(
+        "ws/shiny/R/a.R",
+        "shiny::reactive({ x <- 1 }); shiny:::reactive({ y <- 1 })",
+    )]);
+    attach_to_workspace(&mut db, shiny);
+    assert_eq!(files[0].semantic_index(&db).scope_ids().count(), 3);
+}
+
+#[test]
+fn only_internal_calls_can_take_an_unexported_shipped_effect() {
+    let mut db = TestDb::new();
+    let (shiny, _) = make_package(&mut db, "shiny", Namespace::default(), &[]);
+    install(&mut db, &[shiny]);
+    let file = make_script(
+        &mut db,
+        "app.R",
+        "shiny::reactive({ x <- 1 }); shiny:::reactive({ y <- 1 })",
+    );
+    let index = file.semantic_index(&db);
+    assert_eq!(index.scope_ids().count(), 2);
+    assert_eq!(index.export("x").count(), 1);
+    assert_eq!(index.export("y").count(), 0);
 }
 
 #[test]

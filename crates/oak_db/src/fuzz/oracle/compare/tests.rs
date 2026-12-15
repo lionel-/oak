@@ -916,6 +916,7 @@ fn test_compares_lazy_suppliers_through_a_sourced_file() {
         compared: 1
     });
     let supplier = ObservedSupplier {
+        declared_by: None,
         evidence: ObservedEvidence::Definitions {
             definitions: vec![resolved("w/a.R", "val_0", 0..10)],
             route: vec![],
@@ -965,6 +966,7 @@ fn test_compares_supplier_evidence_without_a_definition() {
     });
     let base = "libs/base/DESCRIPTION".to_string();
     let supplier = ObservedSupplier {
+        declared_by: None,
         evidence: ObservedEvidence::Unindexed {
             package: base.clone(),
         },

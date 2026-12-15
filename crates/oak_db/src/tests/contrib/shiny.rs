@@ -673,6 +673,7 @@ fn test_sourced_shiny_r_file_sees_sibling_and_sourcing_file() {
             SupplierPath {
                 sourcing_file: None,
                 suppliers: vec![Supplier {
+                    declared_by: None,
                     evidence: SupplierEvidence::Definitions {
                         definitions: sibling_x,
                         route: Vec::new(),
@@ -683,6 +684,7 @@ fn test_sourced_shiny_r_file_sees_sibling_and_sourcing_file() {
             vec![SupplierPath {
                 sourcing_file: Some(app),
                 suppliers: vec![Supplier {
+                    declared_by: None,
                     evidence: SupplierEvidence::Definitions {
                         definitions: app_x,
                         route: Vec::new(),
@@ -723,6 +725,7 @@ fn test_definite_own_top_level_behind_a_possible_sibling_reads_the_caller_end_of
     let local_x = definition(file, "x <- 2");
     let sibling_x = definition(sibling, "x <- 3");
     let supplier = |definitions, definite| Supplier {
+        declared_by: None,
         evidence: SupplierEvidence::Definitions {
             definitions,
             route: Vec::new(),

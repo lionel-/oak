@@ -63,6 +63,7 @@ pub(crate) struct ObservedPath {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ObservedSupplier {
+    pub(crate) declared_by: Option<String>,
     pub(crate) evidence: ObservedEvidence,
     pub(crate) definite: bool,
 }
@@ -239,6 +240,9 @@ fn observe_report<'db>(db: &'db dyn Db, report: &SupplierReport<'db>) -> Observe
                     .suppliers
                     .iter()
                     .map(|supplier| ObservedSupplier {
+                        declared_by: supplier
+                            .declared_by
+                            .map(|package| package_path(db, package)),
                         evidence: observe_evidence(db, &supplier.evidence),
                         definite: supplier.definite,
                     })

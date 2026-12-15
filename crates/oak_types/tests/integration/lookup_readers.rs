@@ -19,6 +19,7 @@ use oak_db::File;
 use oak_db::FileRevision;
 use oak_db::Name;
 use oak_db::NamespaceVisibility;
+use oak_db::NoSite;
 use oak_db::OakDatabase;
 use oak_db::Package;
 use oak_db::PackageFiles;
@@ -1072,21 +1073,17 @@ fn all_readers_see_the_same_base_alternative_to_a_local_stop() {
 }
 
 #[test]
-fn a_pattern_needs_a_write_before_the_declaration_can_describe_it() {
+fn a_declaration_settles_a_pattern_export_without_a_definite_write() {
     let older = (
         "older",
         "export(current_env)",
         Some("current_env <- function(old) old"),
         "",
     );
-    for (source, expected, first_target) in [
-        (None, "Unknown | function(old)", 1),
-        (Some("other <- 1"), "function(old)", 1),
-        (
-            Some("if (flag) current_env <- function(x) x"),
-            "(function() -> Environment(.(parent.frame()))) | function(old)",
-            0,
-        ),
+    for (source, sites) in [
+        (None, 0),
+        (Some("other <- 1"), 0),
+        (Some("if (flag) current_env <- function(x) x"), 1),
     ] {
         let front = ("rlang", "exportPattern('^current_env$')", source, "");
         let (mut db, _dir, packages) = library_db(&[front, older]);
@@ -1094,35 +1091,60 @@ fn a_pattern_needs_a_write_before_the_declaration_can_describe_it() {
             "main.R",
             "library(older); library(rlang); current_env()",
         )])[0];
+        check_readers(
+            &db,
+            file,
+            "current_env()",
+            "function() -> Environment(.(parent.frame()))",
+            &packages[..sites],
+            Some("rlang"),
+        );
         let offset = last(&db, file, "current_env()");
-        assert_eq!(checked_type_at(&db, file, "current_env()"), shown(expected));
-        let sites = Resolver::new(&db)
-            .resolve_at(file, offset)
-            .into_definitions();
-        assert_eq!(
-            sites
-                .iter()
-                .map(|definition| definition.file(&db))
-                .collect::<Vec<_>>(),
-            packages[first_target..]
-                .iter()
-                .map(|package| package.source_files(&db)[0])
-                .collect::<Vec<_>>()
-        );
         let Some(report) = Resolver::new(&db).suppliers_at(file, offset) else {
-            panic!("Missing report")
+            panic!("Missing supplier report")
         };
-        assert_eq!(report.packages, packages);
-        assert_eq!(report.supplying_package(&db), Some("older"));
-        assert_eq!(
-            report.paths[0].suppliers.last().map(Supplier::ends_path),
-            Some(true)
-        );
+        assert_eq!(report.packages, [packages[0]]);
     }
 }
 
 #[test]
-fn a_possible_attach_cannot_supply_a_name_excluded_by_the_namespace() {
+fn a_builds_export_list_overrides_a_conflicting_reexport() {
+    let (mut db, _dir, packages) = library_db(&[
+        (
+            "rlang",
+            "export(current_env)\nimportFrom(donor, current_env)",
+            None,
+            "",
+        ),
+        (
+            "donor",
+            "export(current_env)",
+            Some("current_env <- function(old) old"),
+            "",
+        ),
+    ]);
+    packages[0].set_export_names(&mut db, Some(Vec::new()));
+    let file = workspace_scripts(&mut db, &[(
+        "main.R",
+        "library(donor); library(rlang); current_env(); rlang::current_env; rlang:::current_env",
+    )])[0];
+    check_readers(
+        &db,
+        file,
+        "current_env()",
+        "function(old)",
+        &packages[1..],
+        Some("donor"),
+    );
+    assert_eq!(type_at(&db, file, "rlang::current_env"), shown("Unknown"));
+    assert_eq!(
+        type_at(&db, file, "rlang:::current_env"),
+        shown("function() -> Environment(.(parent.frame()))")
+    );
+}
+
+#[test]
+fn a_possible_attach_cannot_supply_a_name_excluded_by_the_export_list() {
     let (mut db, _dir, packages) = library_db(&[
         (
             "older",
@@ -1130,8 +1152,22 @@ fn a_possible_attach_cannot_supply_a_name_excluded_by_the_namespace() {
             Some("`:=` <- function(a, b) a"),
             "",
         ),
-        ("S7", "export(new_class)", None, ""),
+        (
+            "S7",
+            r#"
+            S3method(print,S7_object)
+            export("method<-")
+            export(new_class)
+            if (getRversion() < "4.3.0") export(`@`)
+            if (getRversion() >= "4.3.0") S3method(base::`@`, S7_object)
+            importFrom(stats,setNames)
+            useDynLib(S7, .registration = TRUE)
+        "#,
+            None,
+            "",
+        ),
     ]);
+    assert_eq!(packages[1].export_names(&db), None);
     let files = workspace_scripts(&mut db, &[
         ("main.R", "library(older); if (flag) library(S7); x <- `:=`"),
         ("unconditional.R", "library(older); library(S7); x <- `:=`"),
@@ -1154,84 +1190,81 @@ fn a_possible_attach_cannot_supply_a_name_excluded_by_the_namespace() {
         };
         assert!(!report.uncertain_attach);
     }
+    let qualified = workspace_scripts(&mut db, &[("qualified.R", "S7::`:=`; S7:::`:=`")])[0];
+    assert_eq!(
+        type_at(&db, qualified, "S7:::`:=`"),
+        shown("function(lhs, rhs)")
+    );
+    assert_eq!(type_at(&db, qualified, "S7::`:=`"), shown("Unknown"));
 }
 
 #[test]
-fn a_possible_workspace_attach_does_not_supply_a_shipped_name() {
-    let (mut db, _dir, packages) = library_db(&[
-        (
-            "older",
-            "export(current_env)",
-            Some("current_env <- function(old) old"),
-            "",
-        ),
-        ("rlang", "export(other)", Some("other <- 1"), ""),
-    ]);
-    let files = workspace_scripts(&mut db, &[
-        (
-            "main.R",
-            "library(older); if (flag) library(rlang); current_env",
-        ),
-        (
-            "lazy.R",
-            "library(older); if (flag) library(rlang); function() current_env",
-        ),
-    ]);
-    // Use the fixture's real DESCRIPTION for the workspace package so the
-    // attach's Depends closure is known.
-    let scripts = db.workspace_roots().roots(&db)[0];
-    let [older, workspace] = db.library_roots().roots(&db)[..] else {
-        panic!("Missing library roots")
-    };
-    db.library_roots().set_roots(&mut db).to(vec![older]);
-    db.default_environment()
-        .set_status(&mut db)
-        .to(EnvironmentStatus::Resolved(vec![older]));
-    workspace.set_kind(&mut db).to(RootKind::Workspace);
-    db.workspace_roots()
-        .set_roots(&mut db)
-        .to(vec![scripts, workspace]);
-    assert!(!packages[1].is_installed(&db));
-    for file in files {
-        check_readers(
-            &db,
-            file,
-            "current_env",
-            "function(old)",
-            &packages[..1],
-            Some("older"),
-        );
+fn a_possible_workspace_attach_supplies_a_shipped_name_as_an_installed_one() {
+    for in_workspace in [false, true] {
+        let (mut db, _dir, packages) = library_db(&[
+            (
+                "older",
+                "export(current_env)",
+                Some("current_env <- function(old) old"),
+                "",
+            ),
+            ("rlang", "export(current_env)", Some("other <- 1"), ""),
+        ]);
+        let files = workspace_scripts(&mut db, &[
+            (
+                "main.R",
+                "library(older); if (flag) library(rlang); current_env",
+            ),
+            (
+                "lazy.R",
+                "library(older); if (flag) library(rlang); function() current_env",
+            ),
+        ]);
+        if in_workspace {
+            // Use the fixture's real DESCRIPTION for the workspace package so
+            // the attach's Depends closure is known.
+            let scripts = db.workspace_roots().roots(&db)[0];
+            let [older, workspace] = db.library_roots().roots(&db)[..] else {
+                panic!("Missing library roots")
+            };
+            db.library_roots().set_roots(&mut db).to(vec![older]);
+            db.default_environment()
+                .set_status(&mut db)
+                .to(EnvironmentStatus::Resolved(vec![older]));
+            workspace.set_kind(&mut db).to(RootKind::Workspace);
+            db.workspace_roots()
+                .set_roots(&mut db)
+                .to(vec![scripts, workspace]);
+        }
+        assert_eq!(packages[1].is_installed(&db), !in_workspace);
+        // `rlang` exports the name without a definition Oak can read, so the
+        // function its possible attach adds is the shipped declaration's. A
+        // deferred use replays the possible attach without a function
+        // identity, for an installed package too.
+        let expected = [
+            "(function() -> Environment(.(parent.frame()))) | function(old)",
+            "Unknown | function(old)",
+        ];
+        for (file, expected) in files.into_iter().zip(expected) {
+            assert_eq!(checked_type_at(&db, file, "current_env"), shown(expected));
+        }
     }
 }
 
 #[test]
-fn a_declaration_cannot_hide_a_named_donor() {
+fn a_declaration_supplies_the_type_but_not_the_reexport_sites() {
     let donor = (
         "donor",
         "export(current_env)",
         Some("current_env <- function(old) old"),
         "",
     );
-    for (source, expected, targets, supplier) in [
-        (
-            None,
-            "(function() -> Environment(.(parent.frame()))) | function(old)",
-            1..2,
-            None,
-        ),
-        (Some("other <- 1"), "function(old)", 1..2, Some("donor")),
-        (
-            Some("if (flag) current_env <- function(x) x"),
-            "(function() -> Environment(.(parent.frame()))) | function(old)",
-            0..2,
-            None,
-        ),
-        (
-            Some("current_env <- function(x) x"),
-            "function() -> Environment(.(parent.frame()))",
-            0..1,
-            Some("rlang"),
-        ),
+    let expected = "function() -> Environment(.(parent.frame()))";
+    for (source, targets) in [
+        (None, 1..2),
+        (Some("other <- 1"), 1..2),
+        (Some("if (flag) current_env <- function(x) x"), 0..2),
+        (Some("current_env <- function(x) x"), 0..1),
     ] {
         let front = (
             "rlang",
@@ -1250,7 +1283,7 @@ fn a_declaration_cannot_hide_a_named_donor() {
             "current_env()",
             expected,
             &packages[targets],
-            supplier,
+            Some("rlang"),
         );
         assert_eq!(type_at(&db, file, "rlang::current_env"), shown(expected));
     }
@@ -1391,6 +1424,7 @@ fn test_conditional_package_write_keeps_the_next_package() {
                 .iter()
                 .zip(definitions)
                 .map(|(&package, definition)| Supplier {
+                    declared_by: None,
                     evidence: SupplierEvidence::Definitions {
                         definitions: vec![definition],
                         route: vec![package]
@@ -1507,6 +1541,7 @@ fn a_self_import_with_a_conditional_write_keeps_the_cycle_fallback() {
     assert_eq!(report.packages, packages);
     assert_eq!(report.paths.len(), 1);
     assert_eq!(report.paths[0].suppliers, [Supplier {
+        declared_by: None,
         evidence: SupplierEvidence::Unindexed { package: None },
         definite: false,
     }]);
@@ -1590,6 +1625,7 @@ fn test_conditional_package_write_keeps_the_reexport() {
         };
         assert_eq!(report.packages, packages);
         assert_eq!(report.paths[0].suppliers, [Supplier {
+            declared_by: None,
             evidence: SupplierEvidence::MixedReexport {
                 definitions: Resolver::new(&db)
                     .resolve_at(file, offset)
@@ -1675,6 +1711,7 @@ fn named_import_without_targets_still_names_the_donor() {
                 SupplierEvidence::Exported { route }
             };
             assert_eq!(report.paths[0].suppliers, [Supplier {
+                declared_by: None,
                 evidence: expected,
                 definite: true
             }]);
@@ -1871,6 +1908,64 @@ fn an_uncertain_mixed_reexport_can_shadow_a_base_call() {
     };
     assert_eq!(report.supplying_package(&db), Some("base"));
     assert_eq!(type_at(&db, file, "(1)"), shown("1 | Unknown"));
+}
+
+#[test]
+fn a_dataset_masks_a_declared_export_even_when_the_callee_skips_the_dataset() {
+    let (mut db, _dir, packages) = library_db(&[
+        (
+            "rlang",
+            "export(current_env)",
+            Some("current_env <- function(x) x"),
+            "",
+        ),
+        (
+            "older",
+            "export(current_env)",
+            Some("current_env <- function(old) old"),
+            "",
+        ),
+    ]);
+    packages[0].set_lazy_data(&mut db, vec![String::from("current_env")]);
+    let file = workspace_scripts(&mut db, &[(
+        "main.R",
+        "library(older); library(rlang); current_env; current_env()",
+    )])[0];
+    check_readers(&db, file, "current_env;", "Unknown", &[], Some("rlang"));
+    let offset = last(&db, file, "current_env;");
+    let resolver = Resolver::new(&db);
+    let Some(report) = resolver.suppliers_at(file, offset) else {
+        panic!("Missing supplier report")
+    };
+    assert_eq!(report.paths[0].suppliers[0].declared_by, None);
+    assert_eq!(
+        resolver.resolve_at(file, offset).resolution().without_site,
+        Some(NoSite::LazyData(packages[0]))
+    );
+    assert_eq!(
+        checked_type_at(&db, file, "current_env()"),
+        shown("function(old)")
+    );
+    let call = last(&db, file, "current_env()");
+    let Some(report) = resolver.suppliers_at(file, call) else {
+        panic!("Missing supplier report")
+    };
+    assert_eq!(report.supplying_package(&db), Some("older"));
+    assert_eq!(
+        report.paths[0].suppliers[0].evidence,
+        SupplierEvidence::LazyData {
+            package: packages[0],
+            binds: false
+        }
+    );
+    let definitions = resolver.resolve_at(file, call).into_definitions();
+    assert_eq!(
+        definitions
+            .iter()
+            .map(|definition| definition.file(&db))
+            .collect::<Vec<_>>(),
+        packages[1].source_files(&db)
+    );
 }
 
 #[test]

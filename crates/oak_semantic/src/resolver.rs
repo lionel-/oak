@@ -159,10 +159,15 @@ pub trait ImportsResolver {
         None
     }
 
-    /// Resolve a namespace-qualified callee `pkg::fn` (or equivalently with
-    /// `:::`) to its declaration.
+    /// Resolve an exported callee `pkg::fn` to its declaration.
     fn resolve_qualified_effects(&mut self, package: &str, name: &str) -> Option<Arc<Declaration>> {
         self.declarations().lookup(package, name)
+    }
+
+    /// Resolve `pkg:::fn`. A resolver with export metadata can bypass the
+    /// export list here without changing which package owns the declaration.
+    fn resolve_internal_effects(&mut self, package: &str, name: &str) -> Option<Arc<Declaration>> {
+        self.resolve_qualified_effects(package, name)
     }
 
     /// The declarations of every package the host knows, by function name.
@@ -172,8 +177,9 @@ pub trait ImportsResolver {
     /// names no package declares.
     ///
     /// The table must contain every declaration that
-    /// [`resolve_effects()`](ImportsResolver::resolve_effects) and
-    /// [`resolve_qualified_effects()`](ImportsResolver::resolve_qualified_effects)
+    /// [`resolve_effects()`](ImportsResolver::resolve_effects),
+    /// [`resolve_qualified_effects()`](ImportsResolver::resolve_qualified_effects) and
+    /// [`resolve_internal_effects()`](ImportsResolver::resolve_internal_effects)
     /// can return, under the callee name it is returned for. The builder
     /// relies on this in two ways:
     ///

@@ -16,7 +16,6 @@ use aether_syntax::RNamespaceExpression;
 use aether_syntax::RParameter;
 use aether_syntax::RParameters;
 use aether_syntax::RStatementList;
-use aether_syntax::RSyntaxKind;
 use aether_syntax::RSyntaxNode;
 use biome_rowan::AstNode;
 use biome_rowan::AstNodeList;
@@ -42,6 +41,7 @@ use super::control::Snapshot;
 use super::control::Walk;
 use super::for_variable_name;
 use super::is_super_assignment;
+use super::namespace_access_kind;
 use super::replacement_root;
 use super::scan::Actual;
 use super::scan::ArgumentEffects;
@@ -68,7 +68,6 @@ use crate::semantic_index::EnclosingSnapshotKey;
 use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
 use crate::semantic_index::NamespaceAccess;
-use crate::semantic_index::NamespaceAccessKind;
 use crate::semantic_index::PathCoverage;
 use crate::semantic_index::ScopeId;
 use crate::semantic_index::ScopeKind;
@@ -500,13 +499,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     fn walk_namespace_access(&mut self, expr: &RNamespaceExpression) {
-        let Ok(operator) = expr.operator() else {
+        let Some(kind) = namespace_access_kind(expr) else {
             return;
-        };
-        let kind = match operator.kind() {
-            RSyntaxKind::COLON2 => NamespaceAccessKind::Export,
-            RSyntaxKind::COLON3 => NamespaceAccessKind::Internal,
-            _ => return,
         };
         let Some(package) = expr
             .left()

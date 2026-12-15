@@ -472,7 +472,10 @@ fn test_attached_depends_supplies_nse_effects() {
     // The index builder must find `shiny` through `meta`'s `Depends` to apply
     // the NSE effect for `reactive()`.
     let mut db = TestDb::new();
-    install_library(&mut db, &[("meta", "", "", "shiny"), ("shiny", "", "", "")]);
+    install_library(&mut db, &[
+        ("meta", "", "", "shiny"),
+        ("shiny", "export(reactive)", "", ""),
+    ]);
     let file = workspace_script(&mut db, "library(meta)\nreactive({\n    x <- 1\n})\n");
 
     let index = file.semantic_index(&db);
@@ -480,6 +483,15 @@ fn test_attached_depends_supplies_nse_effects() {
         index.scope(ScopeId::from(1)).kind(),
         ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Lazy)
     );
+}
+
+#[test]
+fn a_parsed_empty_namespace_excludes_the_shipped_effect() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[("shiny", "", "", "")]);
+    let file = workspace_script(&mut db, "library(shiny)\nreactive({ x <- 1 })");
+    let index = file.semantic_index(&db);
+    assert_eq!(index.scope_ids().collect::<Vec<_>>(), [ScopeId::from(0)]);
 }
 
 #[test]
@@ -613,6 +625,7 @@ fn test_missing_base_undeclared_name_has_unindexed_evidence() {
             SupplierPath {
                 sourcing_file: None,
                 suppliers: vec![Supplier {
+                    declared_by: None,
                     evidence: SupplierEvidence::Unindexed { package: None },
                     definite: false,
                 }],

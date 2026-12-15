@@ -4,6 +4,7 @@ use crate::lookup_counts::count_work;
 use crate::BindingKind;
 use crate::Bindings;
 use crate::Db;
+use crate::ExportStatus;
 use crate::Name;
 use crate::NamespaceVisibility;
 use crate::Package;
@@ -43,7 +44,8 @@ impl Package {
     ///   from bindings assigned at load time.
     /// - `base` has no `NAMESPACE`, so every indexed binding is exported.
     /// - Known export names ([`Package::export_names()`]) replace pattern
-    ///   matching and `base`'s indexed bindings for `Exported`, and both
+    ///   matching and `base`'s indexed bindings for `Exported`, override
+    ///   conflicting explicit directives for `Exported`, and both
     ///   visibilities list them, with unknown kind when no binding is indexed.
     ///
     /// Kinds come from [`Package::bindings()`]. An export with no local
@@ -85,6 +87,11 @@ impl Package {
             }
 
             for name in self.namespace(db).exports.iter() {
+                if visibility == NamespaceVisibility::Exported &&
+                    self.export_status(db, name) == ExportStatus::NotExported
+                {
+                    continue;
+                }
                 let kind = match bindings.get(name) {
                     Some(kind) => kind,
                     // `pkg:::name` does not search the imports environment. A

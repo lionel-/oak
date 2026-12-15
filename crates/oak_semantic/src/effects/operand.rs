@@ -381,7 +381,9 @@ impl ArgumentReader for SyntaxReader<'_> {
         let declaration = match (&*self, call_head(call)) {
             (
                 Self::Prepass(declarations) | Self::Comparison(declarations),
-                CallHead::Qualified { package, function },
+                CallHead::Qualified {
+                    package, function, ..
+                },
             ) => declarations.lookup_declaration(&package, &function),
             (Self::Comparison(declarations), CallHead::Bare(name)) => declarations
                 .lookup_any(&name)

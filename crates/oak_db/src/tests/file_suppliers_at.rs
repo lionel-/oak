@@ -732,10 +732,10 @@ fn test_base_without_sources_is_unindexed() {
 fn test_workspace_base_is_not_an_installed_export_list() {
     let mut db = TestDb::new();
     let base = make_spec_package(&mut db, ("base", "", Some("cat <- function(...) NULL")));
-    let (root, files) = workspace_scripts(&mut db, &[("ws/main.R", "quote(x)")]);
+    let (root, files) = workspace_scripts(&mut db, &[("ws/main.R", "paste(x)")]);
     root.set_packages(&mut db).to(vec![base]);
     let Some(report) = files[0].suppliers_at(&db, TextSize::from(0)) else {
-        panic!("Missing quote report")
+        panic!("Missing paste report")
     };
     assert_eq!(report.packages, []);
     assert!(!report.has_evidence());
@@ -814,6 +814,7 @@ fn test_definition_site_gives_one_path_ending_at_its_definition() {
             SupplierPath {
                 sourcing_file: None,
                 suppliers: vec![Supplier {
+                    declared_by: None,
                     evidence: SupplierEvidence::Definitions {
                         definitions,
                         route: Vec::new(),
@@ -888,6 +889,7 @@ fn test_merged_grandparent_goto_and_report_are_pinned() {
                 SupplierPath {
                     sourcing_file: None,
                     suppliers: vec![Supplier {
+                        declared_by: None,
                         evidence: SupplierEvidence::Unindexed { package: None },
                         definite: false
                     }],
@@ -896,6 +898,7 @@ fn test_merged_grandparent_goto_and_report_are_pinned() {
                     sourcing_file: Some(files[1]),
                     suppliers: vec![
                         Supplier {
+                            declared_by: None,
                             evidence: SupplierEvidence::Definitions {
                                 definitions: main_f,
                                 route: Vec::new(),
@@ -903,6 +906,7 @@ fn test_merged_grandparent_goto_and_report_are_pinned() {
                             definite: false,
                         },
                         Supplier {
+                            declared_by: None,
                             evidence: SupplierEvidence::Definitions {
                                 definitions: pkga_f,
                                 route: vec![packages[0]],

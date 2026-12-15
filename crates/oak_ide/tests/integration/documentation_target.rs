@@ -1,6 +1,7 @@
 use aether_path::FilePath;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+use oak_db::package_fetch_demand;
 use oak_db::DbInputs;
 use oak_db::EnvironmentStatus;
 use oak_db::File;
@@ -802,6 +803,69 @@ fn test_bare_reexport_lists_defining_then_attached_package() {
 }
 
 #[test]
+fn a_declared_reexport_keeps_the_real_help_route_and_fetch_dependencies() {
+    let mut db = OakDatabase::new();
+    install_library_package(
+        &mut db,
+        "donor",
+        &["current_env"],
+        "donor.R",
+        "current_env <- function(old) old",
+    );
+    install_library_package_files(&mut db, "rlang", &[], &[]);
+    set_package_namespace(
+        &mut db,
+        "rlang",
+        "export(current_env)\nimportFrom(donor, current_env)",
+    );
+    let front = package(&db, "rlang");
+    let donor = package(&db, "donor");
+    let file = upsert(
+        &mut db,
+        "test.R",
+        "library(rlang); current_env(); rlang::current_env()",
+    );
+    place_in_workspace_scripts(&mut db, vec![file]);
+    let reexport = [
+        DocumentingPackage::Installed(donor),
+        DocumentingPackage::Installed(front),
+    ];
+    let source = File::new(
+        &db,
+        FilePath::from_url(&lib_url("rlang/R/env.R")),
+        FileRevision::zero(),
+        Some(String::from("other <- 1")),
+        Some(front),
+    );
+    for (write, pages, formal) in [
+        (None, Some(&reexport[..]), Some("old")),
+        (Some("other <- 1"), Some(&reexport[..]), Some("old")),
+        (Some("if (flag) current_env <- function(x) x"), None, None),
+        (
+            Some("current_env <- function(x) x"),
+            Some(&reexport[1..]),
+            Some("x"),
+        ),
+    ] {
+        if let Some(write) = write {
+            source
+                .set_source_text_override(&mut db)
+                .to(Some(write.to_string()));
+            front.set_source_files(&mut db, vec![source]);
+        }
+        assert_eq!(package_fetch_demand(&db), &[donor, front]);
+        for expression in ["current_env", "rlang::current_env"] {
+            assert_eq!(lookup(&db, file, expression).packages(), [front, donor]);
+            assert_eq!(target(&db, file, expression).as_deref(), pages);
+            assert_eq!(
+                callee_formals(&db, file, expression),
+                formal.map(|name| vec![name.to_string()])
+            );
+        }
+    }
+}
+
+#[test]
 fn mixed_reexport_has_no_unique_documentation_target() {
     let mut db = OakDatabase::new();
     install_library_package(&mut db, "donor", &["f"], "f.R", "f <- function(x) x");
@@ -1314,10 +1378,12 @@ fn test_pattern_export_before_a_definite_supplier_declines_help_where_goto_navig
         assert_eq!(report.paths.len(), 1);
         assert_eq!(report.paths[0].suppliers, vec![
             Supplier {
+                declared_by: None,
                 evidence: SupplierEvidence::PatternExport { package: pattern },
                 definite: true,
             },
             Supplier {
+                declared_by: None,
                 evidence: SupplierEvidence::Definitions {
                     definitions,
                     route: vec![stats],

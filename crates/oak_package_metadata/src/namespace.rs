@@ -22,6 +22,9 @@ pub struct Namespace {
     /// Literal exports in conditional branches. They may be in scope, but
     /// are not definite exports for completion or resolution.
     pub possible_exports: SortedVec<String>,
+    /// A directive or argument the parser skipped could name other exports.
+    /// Patterns are tracked separately by [`Self::has_export_patterns()`].
+    pub has_unparsed_exports: bool,
     /// Whether the file calls `exportPattern()` somewhere, including in a
     /// conditional branch or with an undecodable argument, while
     /// `export_patterns` is empty. When `export_patterns` is non-empty this
@@ -87,6 +90,7 @@ impl Namespace {
 
         let mut exports = Vec::new();
         let mut possible_exports = Vec::new();
+        let mut has_unparsed_exports = false;
         let mut has_conditional_imports = false;
         let mut export_patterns = Vec::new();
         let mut imports = Vec::new();
@@ -101,17 +105,21 @@ impl Namespace {
                     expression,
                     &mut possible_exports,
                     &mut has_conditional_imports,
+                    &mut has_unparsed_exports,
                 );
                 continue;
             }
             let AnyRExpression::RCall(call) = expression else {
+                has_unparsed_exports = true;
                 continue;
             };
             let Ok(AnyRExpression::RIdentifier(fn_ident)) = call.function() else {
+                has_unparsed_exports = true;
                 continue;
             };
             let fn_name = fn_ident.name_text();
             let Ok(args) = call.arguments() else {
+                has_unparsed_exports = true;
                 continue;
             };
 
@@ -121,10 +129,12 @@ impl Namespace {
             // generic in the namespace will also export the generic"
             match fn_name.as_str() {
                 "export" | "exportMethods" => {
-                    collect_arg_identifiers(args.items().iter(), &mut exports);
+                    has_unparsed_exports |=
+                        !collect_arg_identifiers(args.items().iter(), &mut exports);
                 },
                 "exportPattern" => {
                     collect_patterns(args.items().iter(), &mut export_patterns);
+                    has_unparsed_exports |= args.items().is_empty();
                 },
                 "importFrom" => {
                     collect_imports(args.items().iter(), &mut imports);
@@ -132,7 +142,7 @@ impl Namespace {
                 "import" => {
                     collect_arg_identifiers(args.items().iter(), &mut package_imports);
                 },
-                _ => {},
+                directive => has_unparsed_exports |= !non_export_directive(directive),
             }
         }
 
@@ -147,6 +157,7 @@ impl Namespace {
         Ok(Namespace {
             imports,
             has_conditional_imports,
+            has_unparsed_exports,
             exports,
             possible_exports: SortedVec::from_vec(possible_exports),
             has_unexpanded_patterns: export_patterns.is_empty() &&
@@ -155,6 +166,12 @@ impl Namespace {
             export_patterns,
             package_imports,
         })
+    }
+
+    /// Every possible export is in `exports` or `possible_exports`. A
+    /// conditional directive need not run, but cannot export any other name.
+    pub fn exports_complete(&self) -> bool {
+        !self.has_unparsed_exports && !self.has_export_patterns()
     }
 
     pub fn has_export_patterns(&self) -> bool {
@@ -167,45 +184,65 @@ impl Namespace {
     }
 }
 
+// `parseNamespaceFile()` handles these without exporting object names.
+fn non_export_directive(name: &str) -> bool {
+    matches!(
+        name,
+        "S3method" |
+            "useDynLib" |
+            "exportClass" |
+            "exportClasses" |
+            "exportClassPattern" |
+            "importClassFrom" |
+            "importClassesFrom" |
+            "importMethodsFrom"
+    )
+}
+
 fn collect_conditional_directives(
     expression: AnyRExpression,
     out: &mut Vec<String>,
     has_imports: &mut bool,
+    unparsed: &mut bool,
 ) {
     match expression {
         AnyRExpression::RIfStatement(branch) => {
             if let Ok(then) = branch.consequence() {
-                collect_conditional_directives(then, out, has_imports);
+                collect_conditional_directives(then, out, has_imports, unparsed);
             }
             if let Some(otherwise) = branch
                 .else_clause()
                 .and_then(|clause| clause.alternative().ok())
             {
-                collect_conditional_directives(otherwise, out, has_imports);
+                collect_conditional_directives(otherwise, out, has_imports, unparsed);
             }
         },
         AnyRExpression::RBracedStatements(block) => {
             for statement in block.statements().iter() {
                 if let Some(expression) = statement.expression() {
-                    collect_conditional_directives(expression, out, has_imports);
+                    collect_conditional_directives(expression, out, has_imports, unparsed);
                 }
             }
         },
         AnyRExpression::RCall(call) => {
             let Ok(AnyRExpression::RIdentifier(function)) = call.function() else {
+                *unparsed = true;
                 return;
             };
-            *has_imports |= matches!(
-                function.name_text().as_str(),
-                "import" | "importFrom" | "importMethodsFrom" | "importClassesFrom"
-            );
-            if matches!(function.name_text().as_str(), "export" | "exportMethods") {
-                if let Ok(args) = call.arguments() {
-                    collect_arg_identifiers(args.items().iter(), out);
-                }
+            match function.name_text().as_str() {
+                "import" | "importFrom" | "importMethodsFrom" | "importClassesFrom" => {
+                    *has_imports = true
+                },
+                "export" | "exportMethods" => {
+                    *unparsed |= !call
+                        .arguments()
+                        .is_ok_and(|args| collect_arg_identifiers(args.items().iter(), out));
+                },
+                "exportPattern" => *unparsed = true,
+                directive => *unparsed |= !non_export_directive(directive),
             }
         },
-        _ => {},
+        _ => *unparsed = true,
     }
 }
 
@@ -232,18 +269,26 @@ fn collect_imports(args: impl Iterator<Item = SyntaxResult<RArgument>>, out: &mu
     }
 }
 
-/// Collect identifier names from call arguments.
+/// Keep the names we can read and report whether we decoded every argument.
 fn collect_arg_identifiers(
     args: impl Iterator<Item = SyntaxResult<RArgument>>,
     out: &mut Vec<String>,
-) {
+) -> bool {
+    let mut complete = true;
     for item in args {
-        let Ok(arg) = item else { continue };
-        let Some(name) = arg.value().as_ref().and_then(directive_name) else {
+        let Ok(arg) = item else {
+            complete = false;
             continue;
         };
+        let Some(name) = arg.value().as_ref().and_then(directive_name) else {
+            complete = false;
+            continue;
+        };
+        // R keeps argument tags and decodes escapes in quoted names.
+        complete &= arg.name_clause().is_none() && !name.contains('\\') && !name.is_empty();
         out.push(name);
     }
+    complete
 }
 
 /// Collect `exportPattern()` arguments, decoding the string escapes a regex
@@ -305,6 +350,46 @@ fn directive_name(value: &AnyRExpression) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complete_exports_include_possible_names_without_making_them_definite() {
+        let parsed = Namespace::parse(
+            r#"
+            S3method(print, obj)
+            export(new_class, "method<-")
+            if (version) { export(`@`); exportMethods(f) } else export(g)
+            if (other) S3method(base::`@`, obj)
+            importFrom(utils, head)
+            useDynLib(S7, .registration = TRUE)
+        "#,
+        )
+        .unwrap();
+        assert!(parsed.exports_complete());
+        assert_eq!(parsed.exports.to_vec(), ["method<-", "new_class"]);
+        assert_eq!(parsed.possible_exports.to_vec(), ["@", "f", "g"]);
+        assert!(Namespace::parse("").unwrap().exports_complete());
+    }
+
+    #[test]
+    fn incomplete_exports_cannot_exclude_omitted_names() {
+        for input in [
+            "exportPattern('.')",
+            "if (cond) exportPattern('.')",
+            "exportPattern()",
+            "{ export(f) }",
+            "x <- export(f)",
+            "x = export(f)",
+            "other(export(f))",
+            "if (cond) { x <- export(f) }",
+            "export(a, c(b, c))",
+            "exportMethods(a, 2)",
+            "if (cond) exportMethods(c(b, c))",
+            r#"export("\x66")"#,
+            "export(alias = f)",
+        ] {
+            assert!(!Namespace::parse(input).unwrap().exports_complete());
+        }
+    }
 
     #[test]
     fn parses_exports() {

@@ -96,6 +96,7 @@ use crate::semantic_index::EnclosingSnapshotKey;
 use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
 use crate::semantic_index::NamespaceAccess;
+use crate::semantic_index::NamespaceAccessKind;
 use crate::semantic_index::Scope;
 use crate::semantic_index::ScopeId;
 use crate::semantic_index::ScopeKind;
@@ -698,7 +699,9 @@ fn insert_call_super_targets(targets: &mut NameSet, call: &RCall, declarations: 
                 insert_enclosing_write(targets, declaration, call, declarations);
             }
         },
-        CallHead::Qualified { package, function } => {
+        CallHead::Qualified {
+            package, function, ..
+        } => {
             if let Some(declaration) = declarations.lookup(package, function) {
                 insert_enclosing_write(targets, &declaration, call, declarations);
             }
@@ -807,7 +810,9 @@ fn insert_call_writes(writes: &mut NameSet, call: &RCall, declarations: &Declara
                 declared_write(&idiom);
             }
         },
-        CallHead::Qualified { package, function } => {
+        CallHead::Qualified {
+            package, function, ..
+        } => {
             if let Some(declaration) = declarations.lookup(package, function) {
                 declared_write(&declaration);
             }
@@ -817,7 +822,9 @@ fn insert_call_writes(writes: &mut NameSet, call: &RCall, declarations: &Declara
     }
     if writer_argument(call, &head, |head| match head {
         CallHead::Bare(name) => declarations.lookup_any(&name).any(writes_names),
-        CallHead::Qualified { package, function } => declarations
+        CallHead::Qualified {
+            package, function, ..
+        } => declarations
             .lookup(&package, &function)
             .is_some_and(|declaration| writes_names(&declaration)),
         CallHead::Undecodable => true,
@@ -867,6 +874,7 @@ pub(super) enum CallHead {
     Qualified {
         package: HeadName,
         function: HeadName,
+        access: NamespaceAccessKind,
     },
     /// A name whose spelling the scan can't decode, such as the escaped
     /// backtick name `` `\x61ssign` ``. It may name any function.
@@ -890,7 +898,7 @@ impl CallHead {
     pub(super) fn is_base_qualified(&self, name: &str) -> bool {
         matches!(
             self,
-            CallHead::Qualified { package, function } if &**package == "base" && &**function == name
+            CallHead::Qualified { package, function, .. } if &**package == "base" && &**function == name
         )
     }
 }
@@ -954,12 +962,27 @@ fn qualified_head(ns_expr: &RNamespaceExpression) -> CallHead {
         .and_then(|right| selector_spelling(&right));
     match (package, function) {
         (Some(Spelling::Name(package)), Some(Spelling::Name(function))) => {
-            CallHead::Qualified { package, function }
+            let Some(access) = namespace_access_kind(ns_expr) else {
+                return CallHead::Dynamic;
+            };
+            CallHead::Qualified {
+                package,
+                function,
+                access,
+            }
         },
         (Some(Spelling::Undecodable), _) | (_, Some(Spelling::Undecodable)) => {
             CallHead::Undecodable
         },
         _ => CallHead::Dynamic,
+    }
+}
+
+fn namespace_access_kind(expr: &RNamespaceExpression) -> Option<NamespaceAccessKind> {
+    match expr.operator().ok()?.kind() {
+        RSyntaxKind::COLON2 => Some(NamespaceAccessKind::Export),
+        RSyntaxKind::COLON3 => Some(NamespaceAccessKind::Internal),
+        _ => None,
     }
 }
 

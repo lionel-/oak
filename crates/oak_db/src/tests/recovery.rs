@@ -34,7 +34,7 @@ use crate::PackageSites;
 /// Sorted so the assertion doesn't pin salsa's traversal order. Deduplicated
 /// because salsa re-runs cycle participants to fixpoint, making a handler's
 /// firing count an iteration artifact rather than behaviour.
-fn assert_fired(expected: &[&str]) {
+pub(super) fn assert_fired(expected: &[&str]) {
     let mut fired = recovery::fired();
     fired.sort();
     fired.dedup();

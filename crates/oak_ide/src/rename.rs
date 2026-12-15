@@ -168,17 +168,18 @@ pub(crate) fn ensure_editable_use(
         let package = match reason {
             NoSite::MissingBase => "base",
             NoSite::Missing(name) => name.text(db).as_str(),
-            NoSite::Declaration(package) |
             NoSite::Export(package) |
             NoSite::Required(package) |
             NoSite::NamespaceFallback(package) |
             NoSite::LazyData(package) => package.name(db).as_str(),
         };
-        return Err(anyhow!("Can't rename: `{name}` may come from package `{package}`, which has no editable definition for it."));
+        return Err(anyhow!(
+            "Can't rename: `{name}` may also be `{package}::{name}`, which can't be edited."
+        ));
     }
     if let Some(write) = resolution.masking_write {
         let location = write_location(db, write);
-        return Err(anyhow!("Can't rename: the non-function assignment to `{name}` at {location} can hide a function in the same scope."));
+        return Err(anyhow!("Can't rename: `{name}` is reassigned to a non-function at {location}, so renaming would change which function `{name}()` calls."));
     }
     Ok(())
 }

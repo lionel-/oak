@@ -116,8 +116,7 @@ fn refuse(db: &OakDatabase, (file, range): Site, message: &str) {
 
 const BASE_C: &str = "function(..., recursive = FALSE, use.names = TRUE)";
 const INSTALLED: &str = "Can't rename: symbol is defined in an installed package.";
-const NO_BASE_C: &str =
-    "Can't rename: `c` may come from package `base`, which has no editable definition for it.";
+const NO_BASE_C: &str = "Can't rename: `c` may also be `base::c`, which can't be edited.";
 
 #[test]
 fn scalar_before_base_with_and_without_sources() {
@@ -230,7 +229,7 @@ fn mixed_frame_keeps_only_the_functions_and_refuses_to_split_the_writes() {
         let inner = at(&db, file, "f <- function(x)");
         let scalar = at(&db, file, "f <- 1");
         let call = at(&db, file, "f(2)");
-        let message = "Can't rename: the non-function assignment to `f` at main.R:3:1 can hide a function in the same scope.";
+        let message = "Can't rename: `f` is reassigned to a non-function at main.R:3:1, so renaming would change which function `f()` calls.";
         head(&db, call, "function(x) | function(y)");
         check(&db, scalar, &[scalar], &[scalar], Ok(&[scalar]));
         for function in [inner, outer] {
@@ -341,7 +340,7 @@ fn lazy_caller_overwrites_the_sourced_function_in_the_shared_frame() {
     let scalar = at(&db, main, "f <-");
     let function = at(&db, child, "f <-");
     let call = at(&db, child, "f(2)");
-    let message = "Can't rename: the non-function assignment to `f` at main.R:2:1 can hide a function in the same scope.";
+    let message = "Can't rename: `f` is reassigned to a non-function at main.R:2:1, so renaming would change which function `f()` calls.";
     head(&db, call, "function(x)");
     check(&db, scalar, &[scalar], &[scalar], Ok(&[scalar]));
     for cursor in [function, call] {
@@ -365,7 +364,7 @@ fn named_donor_without_a_site_beside_an_editable_write() {
         let file = upsert(&mut db, "main.R", "library(wrapper); f(1)");
         let function = at(&db, package, "f <-");
         let call = at(&db, file, "f(1)");
-        let message = "Can't rename: `f` may come from package `donor`, which has no editable definition for it.";
+        let message = "Can't rename: `f` may also be `donor::f`, which can't be edited.";
         head(&db, call, "function(x) | Unknown");
         refuse(&db, call, message);
         check(&db, function, &[function], &[function, call], Err(message));
@@ -425,7 +424,7 @@ fn possible_attach_without_a_site_in_this_file_or_its_caller() {
         };
         let function = at(&db, file, "f <-");
         let call = at(&db, file, "f(1)");
-        let message = "Can't rename: `f` may come from package `mask`, which has no editable definition for it.";
+        let message = "Can't rename: `f` may also be `mask::f`, which can't be edited.";
         head(&db, call, "function(x) | Unknown");
         refuse(&db, call, message);
         check(&db, function, &[function], &[function, call], Err(message));
@@ -590,7 +589,7 @@ fn repeated_source_calls_share_the_callers_writes() {
     let function = at(&db, main, "f <- function");
     let call = at(&db, child, "f(2)");
     head(&db, call, "function(x)");
-    let message = "Can't rename: the non-function assignment to `f` at main.R:3:1 can hide a function in the same scope.";
+    let message = "Can't rename: `f` is reassigned to a non-function at main.R:3:1, so renaming would change which function `f()` calls.";
     check(&db, function, &[function], &[function, call], Err(message));
     check(&db, call, &[function], &[call, function], Err(message));
     refuse(&db, call, message);
@@ -613,7 +612,7 @@ fn loader_sibling_does_not_hide_an_overwrite_in_a_sourcing_frame() {
     head(&db, call, "function(y) | function(x)");
     let own = at(&db, a, "f <-");
     let sibling = at(&db, b, "f <-");
-    let message = "Can't rename: the non-function assignment to `f` at main.R:1:18 can hide a function in the same scope.";
+    let message = "Can't rename: `f` is reassigned to a non-function at main.R:1:18, so renaming would change which function `f()` calls.";
     check(&db, own, &[own], &[own, call], Err(message));
     refuse(&db, call, message);
     check(
@@ -679,7 +678,7 @@ fn masking_location_is_relative_with_a_utf16_column() {
     place_in_workspace_scripts(&mut db, vec![file]);
     let call = at(&db, file, "f(2)");
     head(&db, call, "function(x)");
-    refuse(&db, call, "Can't rename: the non-function assignment to `f` at tests/utils.R:2:14 can hide a function in the same scope.");
+    refuse(&db, call, "Can't rename: `f` is reassigned to a non-function at tests/utils.R:2:14, so renaming would change which function `f()` calls.");
 }
 
 #[test]
@@ -782,6 +781,32 @@ fn a_function_used_as_an_alias_value_does_not_own_the_alias_call() {
 }
 
 #[test]
+fn a_declared_reexport_navigates_and_refuses_rename_at_its_real_sites() {
+    let mut db = OakDatabase::new();
+    let donor = install_library_package(
+        &mut db,
+        "donor",
+        &["current_env"],
+        "donor.R",
+        "current_env <- function(old) old",
+    );
+    install_library_package_files(&mut db, "rlang", &[], &[]);
+    let front = default_package(&db, "rlang").unwrap();
+    let namespace =
+        Namespace::parse("export(current_env)\nimportFrom(donor, current_env)").unwrap();
+    front.set_namespace_override(&mut db).to(Some(namespace));
+    let file = upsert(&mut db, "main.R", "library(rlang); current_env()");
+    let range = TextRange::at(offset_of(&db, file, "current_env"), offset(11));
+    let call = (file, range);
+    let site = (donor, TextRange::at(offset(0), offset(11)));
+    check(&db, call, &[site], &[call], Err(INSTALLED));
+    refuse(&db, call, INSTALLED);
+    assert_eq!(pairs(&find_references(&db, donor, offset(0), true)), [
+        site, call
+    ]);
+}
+
+#[test]
 fn a_base_declaration_without_sources_refuses_rename() {
     let mut db = OakDatabase::new();
     install_library_package_files(&mut db, "base", &[], &[]);
@@ -793,7 +818,7 @@ fn a_base_declaration_without_sources_refuses_rename() {
     let answer = Resolver::new(&db).resolve_at(file, call.1.start());
     assert_eq!(
         answer.resolution().without_site,
-        Some(NoSite::Declaration(base))
+        Some(NoSite::Required(base))
     );
     refuse(&db, call, NO_BASE_C);
     check(
@@ -890,7 +915,7 @@ fn a_directory_sibling_can_be_masked_at_a_later_call() {
     place_in_workspace_scripts(&mut db, vec![main, sibling, child]);
     let function = at(&db, sibling, "f <-");
     let call = at(&db, child, "f()");
-    let message = "Can't rename: the non-function assignment to `f` at main.R:2:1 can hide a function in the same scope.";
+    let message = "Can't rename: `f` is reassigned to a non-function at main.R:2:1, so renaming would change which function `f()` calls.";
     check(&db, function, &[function], &[function, call], Err(message));
     check(&db, call, &[function], &[call, function], Err(message));
     refuse(&db, call, message);
@@ -908,7 +933,7 @@ fn a_conditional_own_function_can_be_masked_at_a_later_call() {
     let child = upsert(&mut db, "h.R", "if (p) f <- function() 'h'; f()");
     let function = at(&db, child, "f <-");
     let call = at(&db, child, "f()");
-    let message = "Can't rename: the non-function assignment to `f` at main.R:3:1 can hide a function in the same scope.";
+    let message = "Can't rename: `f` is reassigned to a non-function at main.R:3:1, so renaming would change which function `f()` calls.";
     head(&db, call, "function()");
     for cursor in [function, call] {
         check(&db, cursor, &[function], &[function, call], Err(message));
@@ -928,7 +953,7 @@ fn the_first_of_three_calls_can_supply_the_hidden_function() {
     let child = upsert(&mut db, "R/h.R", "f()");
     place_in_workspace_scripts(&mut db, vec![main, sibling, child]);
     let call = at(&db, child, "f()");
-    refuse(&db, call, "Can't rename: the non-function assignment to `f` at main.R:2:1 can hide a function in the same scope.");
+    refuse(&db, call, "Can't rename: `f` is reassigned to a non-function at main.R:2:1, so renaming would change which function `f()` calls.");
 }
 
 #[test]
@@ -976,7 +1001,7 @@ fn a_lazy_snapshot_cannot_order_the_scalar_and_conditional_import() {
     );
     let function = at(&db, child, "f <-");
     let call = at(&db, child, "f(2)");
-    let message = "Can't rename: the non-function assignment to `f` at main.R:1:1 can hide a function in the same scope.";
+    let message = "Can't rename: `f` is reassigned to a non-function at main.R:1:1, so renaming would change which function `f()` calls.";
     head(&db, call, "function(x)");
     check(&db, function, &[function], &[function, call], Err(message));
     refuse(&db, call, message);
