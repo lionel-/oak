@@ -55,6 +55,7 @@ mod counting {
     #[derive(Debug, Clone, Copy)]
     pub enum Work {
         StepEvaluation,
+        AttachReplay,
         AlternativeBuild,
         AlternativeChain,
         TailExpansion,
@@ -107,6 +108,8 @@ mod counting {
         /// value reader
         /// ([`UseLookup::walk_values()`](crate::UseLookup::walk_values)).
         pub step_evaluations: usize,
+        /// Attach bands reached through replay, including memo hits.
+        pub attach_replays: usize,
         /// Calls to `File::lookup_alternatives_in()`, which builds the layer
         /// chains behind `UseLookup::alternatives()`.
         pub alternative_builds: usize,
@@ -163,6 +166,7 @@ mod counting {
             let mut current = counts.get();
             let field = match work {
                 Work::StepEvaluation => &mut current.step_evaluations,
+                Work::AttachReplay => &mut current.attach_replays,
                 Work::AlternativeBuild => &mut current.alternative_builds,
                 Work::AlternativeChain => &mut current.alternative_chains,
                 Work::TailExpansion => &mut current.tail_expansions,

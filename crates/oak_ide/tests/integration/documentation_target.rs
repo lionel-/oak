@@ -1317,7 +1317,7 @@ fn test_pattern_export_before_a_definite_supplier_declines_help_where_goto_navig
                 definite: true,
             },
         ]);
-        assert!(!report.uncertain_eager_attach);
+        assert!(!report.uncertain_attach);
 
         assert_eq!(report.packages, vec![pattern, stats]);
 
@@ -1890,15 +1890,17 @@ fn test_possible_attach_in_front_of_a_definite_attach_withholds_help() {
         ("pkg", "", "foo <- function(x) NULL\n"),
         ("base2", "", "foo <- function(y) NULL\n"),
     ]);
-    let file = upsert(
-        &mut db,
-        "test.R",
-        "library(base2)\nif (flag) library(pkg)\nfoo()\n",
-    );
-
-    assert_eq!(attach_fallback(&db, file, "foo"), vec!["base2"]);
-    assert_eq!(target(&db, file, "foo"), None);
-    assert_eq!(callee_formals(&db, file, "foo"), None);
+    for call in ["foo()", "run <- function() foo()"] {
+        let file = upsert(
+            &mut db,
+            "test.R",
+            &format!("library(base2)\nif (flag) library(pkg)\n{call}\n"),
+        );
+        assert_eq!(attach_fallback(&db, file, "foo"), vec!["base2"]);
+        assert_eq!(definition_count(&db, file, "foo"), 2);
+        assert_eq!(target(&db, file, "foo"), None);
+        assert_eq!(callee_formals(&db, file, "foo"), None);
+    }
 }
 
 /// The packages that definitely supply `callee` in its supplier report,
@@ -1907,7 +1909,7 @@ fn test_possible_attach_in_front_of_a_definite_attach_withholds_help() {
 fn attach_fallback(db: &OakDatabase, file: File, callee: &str) -> Vec<String> {
     let offset = last_unqualified_offset(db, file, &format!("{callee}("));
     let report = file.suppliers_at(db, offset).unwrap();
-    assert!(report.uncertain_eager_attach);
+    assert!(report.uncertain_attach);
     report
         .paths
         .iter()

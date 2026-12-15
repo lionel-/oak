@@ -126,7 +126,7 @@ fn bare_resolution<'db>(db: &'db dyn Db, report: SupplierReport<'db>) -> NameRes
     let SupplierReport {
         paths,
         packages,
-        uncertain_eager_attach,
+        uncertain_attach,
     } = report;
 
     let paths: Vec<Vec<&SupplierEvidence>> = paths
@@ -137,7 +137,7 @@ fn bare_resolution<'db>(db: &'db dyn Db, report: SupplierReport<'db>) -> NameRes
         .iter()
         .flatten()
         .any(|evidence| has_non_package_definition(db, evidence));
-    if uncertain_eager_attach {
+    if uncertain_attach {
         // A navigable package definition is not necessarily the callee on
         // the path where the optional attach did not run.
         return NameResolution {

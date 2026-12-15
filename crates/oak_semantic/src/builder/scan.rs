@@ -795,6 +795,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             // their existing veto in repeated or unidentified frames.
             let coverage =
                 (effect_selection == EffectSelection::Settled).then_some(PathCoverage::Full);
+            // The pinned view needs the same reaching candidates as a use
+            // in this branch, including calls with a qualified head.
+            if !self.scan.cursor.dead && self.in_eager_attach_flow() {
+                self.scan
+                    .attached_so_far
+                    .record_candidates(range.start(), &mut self.scan.attach_candidates);
+            }
             for sourced in paths {
                 let resolutions = self.scan_source_call(&sourced, range, destination, coverage);
                 let entries = &mut self.scan.call_resolutions.entry(range).or_default().source;

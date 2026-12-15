@@ -785,7 +785,7 @@ fn unidentified_environment_keeps_undeclared_base_names_unindexed_until_listed()
     assert_eq!(own_alternative(&db, &report), ["environment gap?"]);
     assert_eq!(report.supplying_package(&db), None);
     assert!(report.has_evidence());
-    assert!(file.name_may_be_in_scope(&db, offset, "missing_name"));
+    assert!(file.name_may_be_in_scope(&db, offset));
     assert!(file.resolve_at(&db, offset).is_empty());
 }
 
@@ -823,7 +823,7 @@ fn test_definition_site_gives_one_path_ending_at_its_definition() {
             },
             Vec::new(),
         ),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: Vec::new(),
     });
 }
@@ -912,7 +912,7 @@ fn test_merged_grandparent_goto_and_report_are_pinned() {
                     ],
                 }],
             ),
-            uncertain_eager_attach: false,
+            uncertain_attach: false,
             packages: vec![packages[0]],
         }
     );

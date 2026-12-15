@@ -905,7 +905,7 @@ fn test_environment_lookup_precedes_block_attaches() {
         );
         let offset = TextSize::from((code.len() - "environment())".len()) as u32);
         assert!(index.use_at(offset).is_some());
-        assert_eq!(index.eager_attach_candidates_at(offset).count(), 0);
+        assert_eq!(index.attach_candidates_at_start(offset).count(), 0);
     }
 }
 
@@ -916,7 +916,7 @@ fn test_environment_lookup_precedes_dead_code() {
     let offset = TextSize::from((code.len() - "environment())".len()) as u32);
     assert_eq!(
         index
-            .eager_attach_candidates_at(offset)
+            .attach_candidates_at_start(offset)
             .map(|(name, _)| name)
             .collect::<Vec<_>>(),
         ["mask"]

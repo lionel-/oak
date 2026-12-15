@@ -44,7 +44,7 @@ pub(super) const STATS: Library = (
 struct Readers {
     goto: Vec<String>,
     paths: Vec<(String, Vec<String>)>,
-    uncertain_eager_attach: bool,
+    uncertain_attach: bool,
     packages: Vec<String>,
     supplying_package: Option<String>,
 }
@@ -65,7 +65,7 @@ fn readers(db: &TestDb, file: File, offset: TextSize) -> Readers {
                 (context, describe(db, &path.suppliers))
             })
             .collect(),
-        uncertain_eager_attach: report.uncertain_eager_attach,
+        uncertain_attach: report.uncertain_attach,
         packages: report
             .packages
             .iter()
@@ -295,7 +295,7 @@ fn test_top_level_scope_with_a_local_write_and_a_resolved_forward() {
         Readers {
             goto: strings(&["main.R:1:11", "helper.R:1:1"]),
             paths: paths(&[("own", &["definitions main.R:1:11,helper.R:1:1"])]),
-            uncertain_eager_attach: false,
+            uncertain_attach: false,
             packages: strings(&[]),
             supplying_package: None,
         }
@@ -315,7 +315,7 @@ fn test_top_level_scope_with_a_local_write_and_an_unresolved_source() {
             "definitions main.R:1:11?",
             "definitions stats stats.R:1:1"
         ],)]),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: strings(&["stats"]),
         supplying_package: None,
     });
@@ -337,7 +337,7 @@ fn test_function_scope_with_a_local_write_and_a_resolved_forward() {
         Readers {
             goto: strings(&["main.R:2:13", "helper.R:1:1"]),
             paths: paths(&[("own", &["definitions main.R:2:13,helper.R:1:1"])]),
-            uncertain_eager_attach: false,
+            uncertain_attach: false,
             packages: strings(&[]),
             supplying_package: None,
         }
@@ -357,7 +357,7 @@ fn test_function_scope_with_a_local_write_and_an_unresolved_source() {
             "definitions main.R:2:13?",
             "definitions stats stats.R:1:1"
         ],)]),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: strings(&["stats"]),
         supplying_package: None,
     });
@@ -390,7 +390,7 @@ fn test_lexical_and_own_top_level_evidence_start_every_path() {
                 "definitions stats stats.R:1:1",
             ]),
         ]),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: strings(&["stats"]),
         supplying_package: None,
     });
@@ -406,7 +406,7 @@ fn test_lexical_winner() {
     assert_eq!(readers, Readers {
         goto: strings(&["main.R:2:3"]),
         paths: paths(&[("own", &["definitions main.R:2:3"])]),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: strings(&[]),
         supplying_package: None,
     });
@@ -426,7 +426,7 @@ fn test_shiny_loader_sibling_and_sourcing_call_bind_the_name() {
             ("own", &["definitions b.R:1:1"]),
             ("app.R", &["definitions a.R:1:1"])
         ]),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: strings(&[]),
         supplying_package: None,
     });
@@ -453,7 +453,7 @@ fn test_possible_attach_with_a_definition() {
             "definitions pkga pkga.R:1:1?",
             "definitions stats stats.R:1:1"
         ],)]),
-        uncertain_eager_attach: true,
+        uncertain_attach: true,
         packages: strings(&["pkga", "stats"]),
         supplying_package: None,
     });
@@ -473,7 +473,7 @@ fn test_reached_gap_without_a_supplier() {
     assert_eq!(readers, Readers {
         goto: strings(&[]),
         paths: paths(&[("own", &["unindexed base?"])]),
-        uncertain_eager_attach: true,
+        uncertain_attach: true,
         packages: strings(&["wrapper"]),
         supplying_package: None,
     });
@@ -489,7 +489,7 @@ fn test_reached_gap_in_front_of_a_supplier() {
     assert_eq!(readers, Readers {
         goto: strings(&["q.R:1:1"]),
         paths: paths(&[("own", &["definitions q q.R:1:1"])]),
-        uncertain_eager_attach: true,
+        uncertain_attach: true,
         packages: strings(&["wrapper", "q"]),
         supplying_package: None,
     });
@@ -505,7 +505,7 @@ fn test_gap_before_an_attach_leaves_it_possible() {
     assert_eq!(readers, Readers {
         goto: strings(&["q.R:1:1"]),
         paths: paths(&[("own", &["definitions q q.R:1:1?", "unindexed base?"])]),
-        uncertain_eager_attach: true,
+        uncertain_attach: true,
         packages: strings(&["q", "wrapper"]),
         supplying_package: None,
     });
@@ -521,7 +521,7 @@ fn test_explicit_export_without_sources() {
     assert_eq!(readers, Readers {
         goto: strings(&[]),
         paths: paths(&[("own", &["export dplyr"])]),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: strings(&["dplyr"]),
         supplying_package: Some(String::from("dplyr")),
     });
@@ -535,7 +535,7 @@ fn test_import_from_a_package_that_is_not_installed() {
     assert_eq!(readers(&db, file, last(&db, file, "f()")), Readers {
         goto: strings(&[]),
         paths: paths(&[("own", &["unknown missing"])]),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: strings(&[]),
         supplying_package: Some(String::from("missing")),
     });
@@ -551,7 +551,7 @@ fn test_pattern_export() {
     assert_eq!(readers, Readers {
         goto: strings(&["stats.R:1:1"]),
         paths: paths(&[("own", &["pattern pat", "definitions stats stats.R:1:1"])]),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: strings(&["pat", "stats"]),
         supplying_package: Some(String::from("stats")),
     });
@@ -578,7 +578,7 @@ fn test_conditional_export() {
             "definitions cond cond.R:1:1?",
             "definitions stats stats.R:1:1"
         ],)]),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: strings(&["cond", "stats"]),
         supplying_package: Some(String::from("stats")),
     });
@@ -614,7 +614,7 @@ fn test_conditional_export_overlapping_another_export_is_definite() {
             Readers {
                 goto: strings(&["front.R:1:1"]),
                 paths: paths(&[("own", &["definitions front front.R:1:1"])]),
-                uncertain_eager_attach: false,
+                uncertain_attach: false,
                 packages: strings(&["front"]),
                 supplying_package: Some(String::from("front")),
             }
@@ -647,7 +647,7 @@ fn test_conditional_reexport_offers_only_own_definitions() {
             "conditional wrapper?",
             "definitions stats stats.R:1:1"
         ],)]),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: strings(&["wrapper", "stats"]),
         supplying_package: Some(String::from("stats")),
     });
@@ -667,7 +667,7 @@ fn test_conditional_reexport_offers_only_own_definitions() {
             "definitions wrapper wrapper.R:1:1?",
             "definitions stats stats.R:1:1"
         ],)]),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: strings(&["wrapper", "stats"]),
         supplying_package: Some(String::from("stats")),
     });
@@ -684,7 +684,7 @@ fn test_lazy_data() {
         Readers {
             goto: vec![],
             paths: paths(&[("own", &["lazy pkg"],)]),
-            uncertain_eager_attach: false,
+            uncertain_attach: false,
             packages: strings(&["pkg"]),
             supplying_package: Some(String::from("pkg")),
         }
@@ -769,7 +769,7 @@ fn a_possible_dataset_does_not_make_the_callee_uncertain() {
         front.set_lazy_data(&mut db, names);
         let got = readers(&db, file, offset);
         assert_eq!(got.paths, paths(&[("own", &suppliers)]));
-        assert!(!got.uncertain_eager_attach);
+        assert!(!got.uncertain_attach);
         assert_eq!(got.supplying_package.as_deref(), Some("stats"));
     }
 }
@@ -1050,7 +1050,7 @@ fn test_top_level_read_under_a_pinned_source_call() {
             ("own", &["definitions stats stats.R:1:1"]),
             ("main.R", &["definitions main.R:1:1"])
         ]),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: strings(&["stats"]),
         supplying_package: None,
     });
@@ -1072,7 +1072,7 @@ fn test_top_level_read_under_a_function_body_source_call() {
                 "definitions stats stats.R:1:1"
             ])
         ]),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: strings(&["stats"]),
         supplying_package: None,
     });
@@ -1091,7 +1091,7 @@ fn test_function_body_read_under_a_pinned_source_call() {
             ("own", &["definitions stats stats.R:1:1"]),
             ("main.R", &["definitions main.R:3:1"])
         ]),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: strings(&["stats"]),
         supplying_package: None,
     });
@@ -1110,7 +1110,7 @@ fn test_function_body_read_under_a_function_body_source_call() {
             ("own", &["definitions stats stats.R:1:1"]),
             ("main.R", &["definitions main.R:2:1"])
         ]),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: strings(&["stats"]),
         supplying_package: None,
     });
@@ -1125,7 +1125,7 @@ fn test_gap_behind_a_winner() {
     assert_eq!(readers(&db, file, last(&db, file, "f()")), Readers {
         goto: strings(&["q.R:1:1"]),
         paths: paths(&[("own", &["definitions q q.R:1:1"])]),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: strings(&["q"]),
         supplying_package: Some(String::from("q")),
     });
@@ -1134,7 +1134,7 @@ fn test_gap_behind_a_winner() {
     assert_eq!(readers(&db, file, last(&db, file, "f()")), Readers {
         goto: strings(&[]),
         paths: paths(&[("own", &["unindexed base?"])]),
-        uncertain_eager_attach: true,
+        uncertain_attach: true,
         packages: strings(&["wrapper"]),
         supplying_package: None,
     });
@@ -1153,7 +1153,7 @@ fn test_nested_conditional_binding_over_a_definite_outer_binding() {
             "definitions main.R:4:15?",
             "definitions main.R:2:3"
         ],)]),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: strings(&[]),
         supplying_package: None,
     });
@@ -1194,7 +1194,7 @@ fn test_sourced_read_under_two_calls_with_distinct_writes() {
                 "definitions main.R:4:1"
             ],)
         ]),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: strings(&["stats"]),
         supplying_package: None,
     });
@@ -1210,14 +1210,14 @@ fn test_reads_before_and_after_the_second_source_call() {
     assert_eq!(readers(&db, main, before), Readers {
         goto: strings(&["main.R:1:1", "helper.R:1:11"]),
         paths: paths(&[("own", &["definitions main.R:1:1,helper.R:1:11"])]),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: strings(&[]),
         supplying_package: None,
     });
     assert_eq!(readers(&db, main, after), Readers {
         goto: strings(&["main.R:4:1", "helper.R:1:11"]),
         paths: paths(&[("own", &["definitions main.R:4:1,helper.R:1:11"])]),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: strings(&[]),
         supplying_package: None,
     });
@@ -1260,7 +1260,7 @@ fn test_sourcing_contexts_in_two_environments_keep_distinct_tails() {
             ("helper.R", &["definitions base lib_a.R:1:1"]),
             ("helper.R", &["definitions base lib_b.R:1:1"])
         ]),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: strings(&["base", "base"]),
         supplying_package: Some(String::from("base")),
     });
@@ -1284,7 +1284,7 @@ fn test_attached_import_from_a_package_that_is_not_installed() {
     assert_eq!(readers, Readers {
         goto: strings(&[]),
         paths: paths(&[("own", &["unknown missing"])]),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: strings(&["wrapper"]),
         supplying_package: Some(String::from("missing")),
     });
@@ -1314,7 +1314,7 @@ fn test_reexport_chain_whose_last_hop_is_not_installed() {
     assert_eq!(readers, Readers {
         goto: strings(&[]),
         paths: paths(&[("own", &["unknown missing"])]),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: strings(&["wrapper", "relay"]),
         supplying_package: Some(String::from("missing")),
     });
@@ -1350,7 +1350,7 @@ fn test_reexport_chain_through_a_relay_that_defines_the_name() {
     assert_eq!(readers, Readers {
         goto: strings(&["relay.R:1:1"]),
         paths: paths(&[("own", &["definitions wrapper>relay relay.R:1:1"])]),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: strings(&["wrapper", "relay", "donor"]),
         supplying_package: Some(String::from("relay")),
     });

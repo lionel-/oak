@@ -1,6 +1,7 @@
 use std::cell::OnceCell;
 use std::iter;
 use std::slice;
+use std::sync::Arc;
 
 use biome_rowan::TextSize;
 use camino::Utf8Path;
@@ -10,12 +11,9 @@ use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::SemanticCall;
 use oak_semantic::semantic_index::SemanticCallKind;
 use oak_semantic::semantic_index::SemanticIndex;
-use oak_semantic::semantic_index::SourceRank;
 use oak_semantic::semantic_index::Use;
-use oak_semantic::semantic_index::UseKind;
 use oak_semantic::UseId;
 use rustc_hash::FxHashMap;
-use rustc_hash::FxHashSet;
 
 use crate::directory::files_in_directory;
 use crate::load_context::load_context;
@@ -26,7 +24,6 @@ use crate::load_context::LoadContext;
 use crate::load_context::LoadKind;
 use crate::load_context::SearchPathTail;
 use crate::lookup_counts::count_work;
-use crate::lookup_walk::Coverage;
 use crate::recovery::record;
 use crate::recovery::Recovery;
 use crate::search::attach_closure;
@@ -34,14 +31,18 @@ use crate::search::AttachWalk;
 use crate::Db;
 use crate::Environment;
 use crate::File;
-use crate::Name;
 use crate::Package;
 use crate::SourceDb;
 
+mod replay;
 mod source_call_view;
 mod sourcing_edges;
 mod unknown_names;
 
+use replay::AttachSupplier;
+use replay::CallerView;
+pub(crate) use replay::PossibleSupplier;
+pub(crate) use replay::ReplayContext;
 pub use source_call_view::BindingAtSourceCall;
 pub use source_call_view::SourceCallView;
 use sourcing_edges::PinnedCalls;
@@ -138,7 +139,7 @@ impl ResolutionLayer {
         }
     }
 
-    fn lookup(self, certain: bool) -> LookupLayer {
+    fn lookup<'db>(self, certain: bool) -> LookupLayer<'db> {
         match self.into_import() {
             Some(layer) => LookupLayer::import(layer, certain),
             None => LookupLayer::MissingBase { certain },
@@ -164,38 +165,47 @@ pub enum LookupFrame {
 ///
 /// R places a package at its first attach, so when an earlier attach is
 /// conditional or its walk was incomplete, a package can sit at more than one
-/// position. Each such position is a `PossibleAttach`. `UnknownAttaches`
+/// position. Each `PossibleAttach` offers a supplier at that position
+/// without ending the path. `UnknownAttaches`
 /// stands for packages that an unread attach or Depends list might have added.
-#[derive(Clone)]
-pub enum LookupLayer {
+#[derive(Clone, PartialEq, Eq, salsa::SalsaValue)]
+pub(crate) enum LookupLayer<'db> {
     Import {
         layer: ImportLayer,
         certain: bool,
         frame: LookupFrame,
     },
+    /// A certain package reached only when an earlier conditional attach
+    /// displaced a later visible one. Its sites and coverage still apply.
+    OpaqueImport(Package),
     /// The environment has no base package. Its stub declares known bindings.
     MissingBase {
         certain: bool,
     },
-    PossibleAttach(Package),
+    /// Resolve only after the enclosing frames have fallen through.
+    Replay(ReplayContext),
+    PossibleAttach(PossibleSupplier<'db>),
+    /// A visible package with no evidence for the name. Only the supplier
+    /// report needs its identity, and only if lookup reaches this position.
+    Consulted(AttachSupplier<'db>),
     UnknownAttaches,
-    /// A conditional attach here or in a sourcing file could supply this
-    /// use, but has no position on the search path.
-    UnplacedAttach,
 }
 
-impl LookupLayer {
+impl LookupLayer<'_> {
     #[cfg(test)]
     pub(crate) fn into_visible(self) -> Option<(ImportLayer, bool)> {
         match self {
             Self::Import { layer, certain, .. } => Some((layer, certain)),
-            Self::PossibleAttach(package) => Some((ImportLayer::Package(package), false)),
-            Self::MissingBase { .. } | Self::UnknownAttaches | Self::UnplacedAttach => None,
+            Self::OpaqueImport(package) => Some((ImportLayer::Package(package), true)),
+            Self::PossibleAttach(PossibleSupplier::Known(package)) => {
+                Some((ImportLayer::Package(package), false))
+            },
+            Self::Consulted(_) |
+            Self::PossibleAttach(_) |
+            Self::Replay(_) |
+            Self::MissingBase { .. } |
+            Self::UnknownAttaches => None,
         }
-    }
-
-    pub(crate) fn certain(layer: &ImportLayer) -> Self {
-        Self::import(layer.clone(), true)
     }
 
     fn import(layer: ImportLayer, certain: bool) -> Self {
@@ -714,6 +724,20 @@ impl AttachView {
     }
 }
 
+/// Listing and lookup usually share the same layers. A replaying path
+/// stores the visible packages only in the listing: changing a package
+/// need not invalidate a lookup it cannot supply. Conversely moving an
+/// attach across a call need not invalidate an unchanged EOF listing.
+#[salsa::tracked]
+pub(crate) struct Inheritance<'db> {
+    #[tracked]
+    #[returns(ref)]
+    listed: Arc<[InheritedLayers]>,
+    #[tracked]
+    #[returns(ref)]
+    lookup: Arc<[InheritedLayers]>,
+}
+
 /// Layers that a sourcing file makes visible to the sourced file. `file` is the
 /// file holding the `source()` call.
 ///
@@ -752,6 +776,8 @@ pub(crate) struct InheritedLayers {
     /// Eager call alternatives replace the direct parent's contribution. The
     /// remaining layers are shared with the flattened completion view.
     calls: Vec<SourceCallLayers>,
+    /// View for the single chain when there are no separate call alternatives.
+    caller_view: CallerView,
     /// The direct parent's definition layers that some call alternative reads,
     /// when `enclosing` lacks some of them: with a function-body call,
     /// `enclosing` holds the whole file, marked possible, while the eager
@@ -760,6 +786,8 @@ pub(crate) struct InheritedLayers {
     listed_direct: Option<Vec<ImportLayer>>,
     shared_enclosing: usize,
     shared_attaches: usize,
+    /// The caller or one of its ancestors needs first-attach replay.
+    replay: bool,
 }
 
 /// A definition layer of [`InheritedLayers`].
@@ -774,7 +802,7 @@ struct InheritedLayer {
 }
 
 impl InheritedLayer {
-    fn lookup_layer(&self) -> LookupLayer {
+    fn lookup_layer<'db>(&self) -> LookupLayer<'db> {
         let certain = self.certain;
         match self.layer.clone().into_import() {
             Some(layer) => LookupLayer::Import {
@@ -802,7 +830,7 @@ enum DirectLayers {
 struct SourceCallLayers {
     enclosing: Vec<ImportLayer>,
     attaches: Vec<ImportLayer>,
-    possible: bool,
+    view: CallerView,
 }
 
 impl InheritedLayers {
@@ -863,30 +891,12 @@ impl InheritedLayers {
     /// and attaches, so those layers contribute candidates without masking
     /// lower-priority layers. Definition layers lifted from the files that
     /// source the parent keep their own certainty.
-    fn alternatives(
+    fn alternatives<'db>(
         &self,
         db: &dyn SourceDb,
-        own: &[LookupLayer],
-        mut gaps: Option<&mut AttachGaps>,
-    ) -> Vec<Vec<LookupLayer>> {
-        // The direct call replaces the first layers when there are several
-        // calls. A gap in a lifted caller is common to all of them. Check it
-        // only once, regardless of how many search-path tails they share.
-        let start = if self.calls.is_empty() {
-            0
-        } else {
-            self.shared_enclosing
-        };
-        let shared_gap = gaps.as_deref_mut().is_some_and(|gaps| {
-            self.enclosing[start..]
-                .iter()
-                .any(|layer| match &layer.layer {
-                    ResolutionLayer::Import(import) if layer.frame == LookupFrame::Shared => {
-                        gaps.caller(import)
-                    },
-                    _ => false,
-                })
-        });
+        own: &[LookupLayer<'db>],
+        replay: bool,
+    ) -> Vec<Vec<LookupLayer<'db>>> {
         // A possible namespace layer cannot replace a certain tail. Keep
         // repeated real packages in per-call paths, which report each visit.
         // The prefix replaced by each call contains only file layers, so
@@ -905,7 +915,23 @@ impl InheritedLayers {
                 })
                 .map(|layer| layer.lookup(true))
         };
+        // Replay supplies both attach bands, still below the enclosing frames.
+        let attaches = if replay {
+            &[][..]
+        } else {
+            self.attaches.layers()
+        };
         if self.calls.is_empty() {
+            let caller;
+            let own = if replay {
+                caller = [LookupLayer::Replay(ReplayContext::Caller(
+                    self.file,
+                    self.caller_view,
+                ))];
+                &caller[..]
+            } else {
+                own
+            };
             return self
                 .tails()
                 .map(|tail| {
@@ -913,8 +939,11 @@ impl InheritedLayers {
                         .iter()
                         .map(InheritedLayer::lookup_layer)
                         .chain(own.iter().cloned())
-                        .chain(shared_gap.then_some(LookupLayer::UnplacedAttach))
-                        .chain(self.attaches.layers().iter().map(LookupLayer::certain))
+                        .chain(
+                            attaches
+                                .iter()
+                                .map(|layer| LookupLayer::import(layer.clone(), true)),
+                        )
                         .chain(tail_layers(tail))
                         .collect()
                 })
@@ -929,12 +958,24 @@ impl InheritedLayers {
             .collect();
         let mut alternatives = Vec::with_capacity(self.calls.len() * tails.len());
         for call in &self.calls {
-            let gap = shared_gap ||
-                gaps.as_deref_mut()
-                    .is_some_and(|gaps| call.enclosing.iter().any(|layer| gaps.caller(layer)));
+            let caller;
+            let own = if replay {
+                caller = [LookupLayer::Replay(ReplayContext::Caller(
+                    self.file, call.view,
+                ))];
+                &caller[..]
+            } else {
+                own
+            };
+            let (direct_attaches, shared_attaches) = if replay {
+                (&[][..], &[][..])
+            } else {
+                (&call.attaches[..], &attaches[self.shared_attaches..])
+            };
             for tail in &tails {
-                let direct =
-                    |layer: &ImportLayer| LookupLayer::import(layer.clone(), !call.possible);
+                let direct = |layer: &ImportLayer| {
+                    LookupLayer::import(layer.clone(), call.view != CallerView::Whole)
+                };
                 let layers = call
                     .enclosing
                     .iter()
@@ -945,12 +986,11 @@ impl InheritedLayers {
                             .map(InheritedLayer::lookup_layer),
                     )
                     .chain(own.iter().cloned())
-                    .chain(gap.then_some(LookupLayer::UnplacedAttach))
-                    .chain(call.attaches.iter().map(direct))
+                    .chain(direct_attaches.iter().map(direct))
                     .chain(
-                        self.attaches.layers()[self.shared_attaches..]
+                        shared_attaches
                             .iter()
-                            .map(LookupLayer::certain),
+                            .map(|layer| LookupLayer::import(layer.clone(), true)),
                     )
                     .chain(tail.iter().cloned())
                     .collect();
@@ -958,42 +998,6 @@ impl InheritedLayers {
             }
         }
         alternatives
-    }
-}
-
-/// Attach uncertainty for one value walk. The same sourcing file and call
-/// can occur on several paths, especially in a lattice of `source()` calls.
-struct AttachGaps<'db> {
-    db: &'db dyn Db,
-    name: Name<'db>,
-    kind: UseKind,
-    view: CollationView,
-    own: bool,
-    callers: FxHashMap<(File, Option<SourceRank>), bool>,
-}
-
-impl AttachGaps<'_> {
-    fn caller(&mut self, layer: &ImportLayer) -> bool {
-        match layer {
-            ImportLayer::SourcingFile(call) => call
-                .ranks()
-                .iter()
-                .any(|&rank| self.check(call.file(), Some(rank))),
-            // A deferred read sees the caller at end of file. For an eager
-            // read the unpinned whole-file layer already includes every
-            // attach, including conditional ones, as possible.
-            ImportLayer::File(file) if self.view == CollationView::Deferred => {
-                self.check(*file, None)
-            },
-            _ => false,
-        }
-    }
-
-    fn check(&mut self, file: File, rank: Option<SourceRank>) -> bool {
-        *self.callers.entry((file, rank)).or_insert_with(|| {
-            file.sourcing_edges(self.db).has_dropped_attaches() &&
-                file.unplaced_source_attach(self.db, rank, self.name, self.kind)
-        })
     }
 }
 
@@ -1061,7 +1065,7 @@ pub(crate) fn same_attach_view(
     left: &Use,
     right: &Use,
 ) -> bool {
-    if index.semantic_calls().is_empty() {
+    if !index.has_attaches() {
         return true;
     }
     let left_view = ImportView::in_scope(index, scope, left.range().start());
@@ -1225,7 +1229,7 @@ impl File {
     fn imports_in(self, db: &dyn Db, view: ImportView, direct: DirectLayers) -> Vec<ImportLayer> {
         let own = self.own_attaches(db, view.attaches);
         let context = self.cross_file_layers(db, view.collation);
-        let sites = self.inherited_layers(db, view.collation);
+        let sites = self.listed_layers(db, view.collation);
         if sites.is_empty() {
             return context.lookup_order(db, &own);
         }
@@ -1265,15 +1269,15 @@ impl File {
     /// [`File::lookup_alternatives_in_scope()`] for a cursor at `offset`,
     /// whose scope comes from [`File::cursor_scope()`].
     #[cfg(test)]
-    pub(crate) fn lookup_alternatives_at(
+    pub(crate) fn lookup_alternatives_at<'db>(
         self,
-        db: &dyn Db,
+        db: &'db dyn Db,
         offset: TextSize,
         loader: bool,
         sourcing: bool,
-    ) -> Vec<(Option<File>, Vec<LookupLayer>)> {
+    ) -> Vec<(Option<File>, Vec<LookupLayer<'db>>)> {
         let view = ImportView::at(db, self, offset);
-        self.lookup_alternatives_in(db, offset, view, loader, sourcing, None)
+        self.lookup_alternatives_in(db, view, loader, sourcing, None)
     }
 
     /// The file's own fallback context when `loader` is set, followed by
@@ -1281,123 +1285,37 @@ impl File {
     /// multiple chains for distinct calls and search-path tails. `scope`
     /// selects eager or lazy visibility, and the use's offset limits
     /// position-dependent attaches.
-    pub(crate) fn lookup_alternatives_in_scope(
+    pub(crate) fn lookup_alternatives_in_scope<'db>(
         self,
-        db: &dyn Db,
+        db: &'db dyn Db,
         scope: ScopeId,
         use_id: UseId,
         loader: bool,
         sourcing: bool,
-        unplaced: Option<(Name<'_>, &OnceCell<bool>)>,
-    ) -> Vec<(Option<File>, Vec<LookupLayer>)> {
+    ) -> Vec<(Option<File>, Vec<LookupLayer<'db>>)> {
         let index = self.semantic_index(db);
-        let site = &index.uses(scope)[use_id];
-        let offset = site.range().start();
+        let offset = index.uses(scope)[use_id].range().start();
         let view = ImportView::in_scope(index, scope, offset);
-        let gaps = unplaced.map(|(name, own)| {
-            let kind = site.kind();
-            let own = view.collation == CollationView::Deferred &&
-                *own.get_or_init(|| self.unplaced_attach(db, index, view.attaches, name, kind));
-            AttachGaps {
-                db,
-                name,
-                kind,
-                view: view.collation,
-                own,
-                callers: FxHashMap::default(),
-            }
-        });
-        self.lookup_alternatives_in(db, offset, view, loader, sourcing, gaps)
+        self.lookup_alternatives_in(db, view, loader, sourcing, Some(index))
     }
 
-    /// Project the caller's index to the gap for this name, so moving a
-    /// call without changing what it sees doesn't invalidate its readers.
-    /// Only a finished type lookup calls this. Index construction cannot
-    /// return to it through `semantic_index()` or `cross_file_layers()`.
-    #[salsa::tracked(returns(copy))]
-    fn unplaced_source_attach(
+    fn lookup_alternatives_in<'db>(
         self,
-        db: &dyn Db,
-        rank: Option<SourceRank>,
-        name: Name<'_>,
-        kind: UseKind,
-    ) -> bool {
-        let index = self.semantic_index(db);
-        let view = match rank {
-            Some(rank) => {
-                let Some(site) = self
-                    .source_sites(db)
-                    .iter()
-                    .find(|site| index.source_rank(site.offset()) == Some(rank))
-                else {
-                    return false;
-                };
-                AttachView::Eager(site.offset())
-            },
-            None => AttachView::Eof,
-        };
-        self.unplaced_attach(db, index, view, name, kind)
-    }
-
-    /// Deferred uses and sourcing edges have no ordered alternatives for
-    /// a dropped attach. Check whether it could reach the use if its branch
-    /// ran. Repeating an attached package (even through Depends) can't mask it.
-    fn unplaced_attach(
-        self,
-        db: &dyn Db,
-        index: &SemanticIndex,
-        view: AttachView,
-        name: Name<'_>,
-        kind: UseKind,
-    ) -> bool {
-        let visible = OnceCell::new();
-        attach_calls(index).any(|(call, package, region)| {
-            if view.sees(index, call, region) ||
-                !view.sees(index, call, &AttachRegion::Unconditional)
-            {
-                return false;
-            }
-            let seed = visible.get_or_init(|| {
-                let collation = match view {
-                    AttachView::Eager(_) => CollationView::Eager,
-                    _ => CollationView::Deferred,
-                };
-                let context = self.cross_file_layers(db, collation);
-                let mut seed = context.attached_before_own(db);
-                let layers = context.own_attach_layers(db, &self.own_attaches(db, view));
-                seed.extend(package_names(db, &layers));
-                seed
-            });
-            let walk = attach_closure(db, self.environment(db), seed, [package.as_str()]);
-            !walk.is_complete() ||
-                walk.packages.into_iter().any(|package| {
-                    let binding = package.attached_binding(db, name, true).binding();
-                    Coverage::of(false, binding, kind).is_some()
-                })
-        })
-    }
-
-    /// Keep a local eager attach in the same band as the ordinary local
-    /// attaches. In particular it cannot mask an enclosing namespace import.
-    fn lookup_alternatives_in(
-        self,
-        db: &dyn Db,
-        offset: TextSize,
+        db: &'db dyn Db,
         view: ImportView,
         loader: bool,
         sourcing: bool,
-        mut gaps: Option<AttachGaps>,
-    ) -> Vec<(Option<File>, Vec<LookupLayer>)> {
+        use_index: Option<&SemanticIndex>,
+    ) -> Vec<(Option<File>, Vec<LookupLayer<'db>>)> {
         count_work!(AlternativeBuild);
-        let gap = gaps.as_ref().is_some_and(|gaps| gaps.own);
         let own = OnceCell::new();
         let own = || own.get_or_init(|| self.own_attaches(db, view.attaches));
-        let events = self.eager_lookup_events(db, offset, &view);
+        let replay = use_index.is_some_and(SemanticIndex::has_partial_attaches);
         let mut alternatives = Vec::new();
         if loader {
             let context = self.cross_file_layers(db, view.collation);
-            let local = if let Some(events) = &events {
-                self.walk_eager_events(db, context.attached_before_own(db), events)
+            let local = if replay {
+                vec![LookupLayer::Replay(ReplayContext::Loader)]
             } else {
                 context
                     .own_attach_layers(db, own())
@@ -1407,9 +1325,7 @@ impl File {
             };
             let layers = lookup_order_with_tail(
                 &context.enclosing,
-                gap.then_some(LookupLayer::UnplacedAttach)
-                    .into_iter()
-                    .chain(local),
+                local,
                 context.earlier.layers(),
                 context.tail.expand(db),
                 |layer| layer.lookup(true),
@@ -1418,29 +1334,26 @@ impl File {
             alternatives.push((None, layers));
         }
         if sourcing {
-            let sites = self.inherited_layers(db, view.collation);
+            let sites = if use_index.is_some() {
+                self.lookup_layers(db, view.collation)
+            } else {
+                self.listed_layers(db, view.collation)
+            };
             if !sites.is_empty() {
-                let mut local = match events {
-                    Some(events) => self.walk_eager_events(
-                        db,
-                        search_path_kind(db, self).attached_names().to_vec(),
-                        &events,
-                    ),
-                    None => own()
+                let local = if replay || sites.iter().all(|site| site.replay) {
+                    Vec::new()
+                } else {
+                    own()
                         .band_after_tail(db)
                         .layers()
                         .iter()
-                        .map(LookupLayer::certain)
-                        .collect(),
+                        .map(|layer| LookupLayer::import(layer.clone(), true))
+                        .collect()
                 };
-                if gap {
-                    local.insert(0, LookupLayer::UnplacedAttach);
-                }
-                // A local gap already contributes Unknown to every chain.
-                let mut callers = gaps.as_mut().filter(|gaps| !gaps.own);
                 for site in sites {
+                    let replay = replay || site.replay;
                     alternatives.extend(
-                        site.alternatives(db, &local, callers.as_deref_mut())
+                        site.alternatives(db, &local, replay)
                             .into_iter()
                             .map(|layers| (Some(site.file), layers)),
                     );
@@ -1451,67 +1364,14 @@ impl File {
         alternatives
     }
 
-    /// Merge the supplemental sites into semantic-call order (forwarded
-    /// packages can share a source call's range). No path enumeration.
-    fn eager_lookup_events<'db>(
-        self,
-        db: &'db dyn Db,
-        offset: TextSize,
-        view: &ImportView,
-    ) -> Option<Vec<(&'db str, bool)>> {
-        if view.collation != CollationView::Eager {
-            return None;
-        }
-        let index = self.semantic_index(db);
-        let candidates: FxHashSet<_> = index.eager_attach_candidates_at(offset).collect();
-        if candidates.is_empty() {
-            return None;
-        }
-        let mut events = Vec::new();
-        for (call, package, region) in attach_calls(index) {
-            let candidate = candidates.contains(&(package.as_str(), call.range()));
-            if candidate || view.attaches.sees(index, call, region) {
-                events.push((package.as_str(), !candidate));
-            }
-        }
-        events.reverse();
-        Some(events)
+    pub(crate) fn listed_layers(self, db: &dyn Db, view: CollationView) -> &[InheritedLayers] {
+        self.inherited_layers(db, view)
+            .map_or(&[], |layers| layers.listed(db))
     }
 
-    /// Walk each event after the *certain* first attaches. An optional first
-    /// attach doesn't suppress a later occurrence: the package may occupy
-    /// either position. Neither position can then stop lookup by itself.
-    fn walk_eager_events<'db>(
-        self,
-        db: &'db dyn SourceDb,
-        mut attached: Vec<&'db str>,
-        events: &[(&str, bool)],
-    ) -> Vec<LookupLayer> {
-        let mut possible = FxHashSet::default();
-        let mut unknown_earlier = false;
-        let mut layers = Vec::new();
-        for &(name, certain) in events {
-            let walk = attach_closure(db, self.environment(db), &attached, [name]);
-            let gap = !walk.is_complete();
-            if gap {
-                layers.push(LookupLayer::UnknownAttaches);
-            }
-            if certain {
-                attached.extend(walk.package_names(db));
-            }
-            for package in walk.packages.into_iter().rev() {
-                let layer = if certain && !gap && !unknown_earlier && !possible.contains(&package) {
-                    LookupLayer::import(ImportLayer::Package(package), true)
-                } else {
-                    possible.insert(package);
-                    LookupLayer::PossibleAttach(package)
-                };
-                layers.push(layer);
-            }
-            unknown_earlier |= gap;
-        }
-        layers.reverse();
-        layers
+    fn lookup_layers(self, db: &dyn Db, view: CollationView) -> &[InheritedLayers] {
+        self.inherited_layers(db, view)
+            .map_or(&[], |layers| layers.lookup(db))
     }
 
     /// The layers `self` inherits from each file that sources it, one entry per
@@ -1526,17 +1386,37 @@ impl File {
     /// `exports()` or `semantic_index()` before `inherited_layers()`. The
     /// `NoopImportsResolver` rebuild removes the source sites that could
     /// otherwise re-enter this query.
-    #[salsa::tracked(returns(ref), cycle_result =
-    inherited_layers_cycle_result)]
-    pub(crate) fn inherited_layers(self, db: &dyn Db, view: CollationView) -> Vec<InheritedLayers> {
-        if !self.can_be_sourced(db) {
-            return Vec::new();
+    #[salsa::tracked(returns(copy), cycle_result = inherited_layers_cycle_result)]
+    pub(crate) fn inherited_layers(
+        self,
+        db: &dyn Db,
+        view: CollationView,
+    ) -> Option<Inheritance<'_>> {
+        let files = self.sourcing_context_files(db);
+        if files.is_empty() {
+            return None;
         }
-
-        self.sourced_by(db)
+        let mut sites: Arc<[_]> = files
             .iter()
-            .map(|&sourcing_file| build_inherited_layers(db, self, sourcing_file, view))
-            .collect()
+            .map(|&caller| build_inherited_layers(db, self, caller, view))
+            .collect();
+        let mut listed = Arc::clone(&sites);
+        if sites.iter().any(|site| site.replay) {
+            for site in Arc::make_mut(&mut listed) {
+                site.replay = false;
+            }
+            for site in Arc::make_mut(&mut sites)
+                .iter_mut()
+                .filter(|site| site.replay)
+            {
+                site.attaches = AttachBand::empty();
+                site.shared_attaches = 0;
+                for call in &mut site.calls {
+                    call.attaches = Vec::new();
+                }
+            }
+        }
+        Some(Inheritance::new(db, listed, sites))
     }
 
     /// The files that give this file a sourcing context, one per entry
@@ -1582,7 +1462,7 @@ impl File {
             .cross_file_layers(db, collation)
             .resolution_order(db, own);
         let sourcing = self
-            .inherited_layers(db, collation)
+            .listed_layers(db, collation)
             .iter()
             .flat_map(|site| {
                 site.lookup_orders(db, own)
@@ -1603,6 +1483,9 @@ impl File {
         let index = self.semantic_index(db);
         let mut top_level = Vec::new();
         let mut in_bodies = Vec::new();
+        if !index.has_attaches() {
+            return OwnAttaches::new(self, top_level, in_bodies);
+        }
         for (call, package, region) in attach_calls(index) {
             if !view.sees(index, call, region) {
                 continue;
@@ -1705,9 +1588,9 @@ fn inherited_layers_cycle_result(
     _id: salsa::Id,
     file: File,
     view: CollationView,
-) -> Vec<InheritedLayers> {
+) -> Option<Inheritance<'_>> {
     record(db, Recovery::InheritedLayers(file, view));
-    Vec::new()
+    None
 }
 
 /// What `source_site` contributes to `file`, which it sources: its own bands
@@ -1733,24 +1616,29 @@ fn build_inherited_layers(
         enclosing.push(ImportLayer::SourcingFile(calls.call_view()));
         enclosing
     };
-    let lower = |enclosing: Vec<ImportLayer>, own: OwnAttaches, possible: bool| {
+    let lower = |enclosing: Vec<ImportLayer>, own: OwnAttaches, view: CallerView| {
         let band = own.walk_after_tail(db);
         let complete = band.is_complete();
         let layers = SourceCallLayers {
             enclosing,
             attaches: band.layers,
-            possible,
+            view,
         };
         (layers, complete)
     };
-    let pinned = |calls: &PinnedCalls| lower(pinned_enclosing(calls), calls.attaches(), false);
+    let pinned = |calls: &PinnedCalls| {
+        lower(
+            pinned_enclosing(calls),
+            calls.attaches(),
+            CallerView::Pinned(calls.first_rank()),
+        )
+    };
     let unpinned = |contribution: Unpinned| {
         let enclosing = vec![ImportLayer::File(source_site)];
-        lower(
-            enclosing,
-            contribution.attaches(),
-            contribution.is_possible(),
-        )
+        lower(enclosing, contribution.attaches(), match contribution {
+            Unpinned::WholeFile(_) => CallerView::Whole,
+            Unpinned::EndOfFile(_) => CallerView::Deferred(file),
+        })
     };
     let (merged, mut complete) = match &all_pinned {
         Some(calls) if !lazy => pinned(calls),
@@ -1790,14 +1678,20 @@ fn build_inherited_layers(
         .map(|layer| InheritedLayer {
             layer: ResolutionLayer::Import(layer),
             frame: LookupFrame::Shared,
-            certain: !merged.possible,
+            certain: merged.view != CallerView::Whole,
         })
         .collect();
     let mut attaches = AttachBand::new(merged.attaches, complete);
     let shared_enclosing = enclosing.len();
     let shared_attaches = attaches.layers.len();
     let own_cross = source_site.cross_file_layers(db, view);
-    let grandparents = source_site.inherited_layers(db, view);
+    let grandparents = source_site.listed_layers(db, view);
+    let replay = edge.needs_replay() ||
+        (!grandparents.is_empty() &&
+            source_site
+                .lookup_layers(db, view)
+                .iter()
+                .any(|site| site.replay));
     let mut lifted_layers = LiftedLayers::default();
     for layer in own_cross.definition_layers() {
         lifted_layers.push(&mut enclosing, layer);
@@ -1851,9 +1745,11 @@ fn build_inherited_layers(
         tail,
         outer_tails,
         calls,
+        caller_view: merged.view,
         listed_direct,
         shared_enclosing,
         shared_attaches,
+        replay,
     }
 }
 

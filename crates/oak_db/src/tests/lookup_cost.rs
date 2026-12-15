@@ -1395,7 +1395,7 @@ fn gate_cost(db: &TestDb, file: File, needle: &str) -> GateCost {
 }
 
 #[test]
-fn navigation_and_reports_skip_unplaced_attaches() {
+fn navigation_and_reports_visit_possible_deferred_attaches() {
     let mut db = TestDb::new();
     install_library(&mut db, &[P]);
     let file = workspace_scripts(&mut db, &[(
@@ -1404,22 +1404,116 @@ fn navigation_and_reports_skip_unplaced_attaches() {
     )])[0];
     let offset = offsets(&db, file, "f()")[0];
     for reader in [Reader::Goto, Reader::Report] {
-        assert_eq!(measure(&db, file, reader, offset).work.step_evaluations, 2);
+        assert_eq!(measure(&db, file, reader, offset).work.step_evaluations, 3);
     }
 }
 
 #[test]
-fn navigation_and_reports_skip_sourcing_attach_gaps() {
+fn navigation_and_reports_share_caller_attach_events() {
     let mut db = TestDb::new();
     install_library(&mut db, &[P]);
     let files = workspace_scripts(&mut db, &[
         ("main.R", "if (flag) library(p); source('h.R')"),
         ("h.R", "f(); function() f()"),
     ]);
-    for offset in offsets(&db, files[1], "f()") {
+    for (offset, checks) in offsets(&db, files[1], "f()").into_iter().zip([1, 2]) {
         for reader in [Reader::Goto, Reader::Report] {
             measure(&db, files[1], reader, offset);
-            assert_eq!(db.executions_of("File::unplaced_source_attach"), 0);
+            assert_eq!(db.executions_of("File::caller_attach_view"), checks);
+            assert_eq!(db.executions_of("File::caller_attach_events"), 1);
         }
     }
+}
+
+#[test]
+fn repeated_calls_share_the_rank_index_replay_and_projection() {
+    for (prefix, checks) in [("", 0), ("if (flag) library(p); ", 50)] {
+        let mut db = TestDb::new();
+        install_library(&mut db, &[P]);
+        let calls = "source('h.R'); ".repeat(50);
+        let files = workspace_scripts(&mut db, &[
+            ("main.R", &format!("{prefix}{calls}")),
+            ("h.R", "f()"),
+        ]);
+        for reader in [Reader::Goto, Reader::Report] {
+            let cost = measure(&db, files[1], reader, TextSize::from(0));
+            assert_eq!(cost.work.alternative_chains, 51);
+            assert_eq!(db.executions_of("File::caller_attach_view"), checks);
+            let replays = usize::from(checks != 0);
+            assert_eq!(db.executions_of("File::caller_attach_events"), replays);
+            assert_eq!(db.executions_of("attach_replay"), replays);
+            assert_eq!(db.executions_of("attach_suppliers"), replays);
+            assert_eq!(db.executions_of("File::source_attach_offsets"), replays);
+        }
+    }
+}
+
+#[test]
+fn a_caller_replays_once_and_only_for_names_that_reach_its_attaches() {
+    for prefix in ["", "if (flag) library(p); "] {
+        let mut db = TestDb::new();
+        install_library(&mut db, &[P]);
+        let main = format!("{prefix}f <- function() 1; source('h.R')");
+        let mut helper = String::from("f(); ");
+        for number in 0..60 {
+            helper.push_str(&format!("name{number}(); "));
+        }
+        let file = workspace_scripts(&mut db, &[("main.R", &main), ("h.R", &helper)])[1];
+        for reader in [Reader::Goto, Reader::Report] {
+            measure(&db, file, reader, TextSize::from(0));
+        }
+        assert_eq!(db.executions_of("File::caller_attach_events"), 0);
+        assert_eq!(db.executions_of("attach_replay"), 0);
+        assert_eq!(db.executions_of("attach_suppliers"), 0);
+        for offset in offsets(&db, file, "name") {
+            assert!(file.name_may_be_in_scope(&db, offset));
+            measure(&db, file, Reader::Goto, offset);
+        }
+        let replays = usize::from(!prefix.is_empty());
+        assert_eq!(db.executions_of("File::caller_attach_events"), replays);
+        assert_eq!(db.executions_of("attach_replay"), replays);
+        assert_eq!(db.executions_of("attach_suppliers"), 60 * replays);
+    }
+}
+
+#[test]
+fn deferred_uses_with_the_same_attach_view_share_one_replay() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[P]);
+    let names = (0..60)
+        .map(|number| format!("name{number}(); "))
+        .collect::<String>();
+    let script = format!("if (flag) library(p); run <- function() {{ {names} }}");
+    let file = workspace_scripts(&mut db, &[("main.R", &script)])[0];
+    for offset in offsets(&db, file, "name") {
+        assert!(file.name_may_be_in_scope(&db, offset));
+    }
+    assert_eq!(db.executions_of("attach_replay"), 1);
+    assert_eq!(db.executions_of("attach_suppliers"), 60);
+}
+
+#[test]
+fn untracked_lookups_recycle_shifted_replay_keys() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[P]);
+    let file = workspace_scripts(&mut db, &[("main.R", "")])[0];
+    // Salsa 0.28 has a separate LRU per shard and keeps three active
+    // revisions. Allow enough shifts for a stale slot in the same shard
+    // without assuming any particular hash distribution.
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    let shards = (cpus * 4).next_power_of_two();
+    let suppliers = "attach_suppliers::interned_arguments";
+    for shift in 0..=3 * shards {
+        let prefix = "library(p); ".repeat(shift);
+        let source = format!("{prefix}if (flag) library(p); run <- function() f()");
+        file.set_source_text_override(&mut db).to(Some(source));
+        let offset = offsets(&db, file, "f()")[0];
+        file.resolve_at(&db, offset);
+        file.suppliers_at(&db, offset);
+        if db.reused_slot("ReplayKey") && db.reused_slot(suppliers) {
+            break;
+        }
+    }
+    assert!(db.reused_slot("ReplayKey"));
+    assert!(db.reused_slot(suppliers));
 }

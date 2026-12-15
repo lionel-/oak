@@ -155,8 +155,8 @@ fn unidentified_scope_can_supply_a_name_without_a_definition() {
         panic!("missing stop")
     };
     assert_eq!(stop.supplying_package(&db), Some("base"));
-    assert!(!report.uncertain_eager_attach);
-    assert!(file.name_may_be_in_scope(&db, offset, "missing_name"));
+    assert!(!report.uncertain_attach);
+    assert!(file.name_may_be_in_scope(&db, offset));
     let definitions = file.resolve_at(&db, offset_of(source, "x;"));
     assert_eq!(definitions.len(), 1);
     assert_eq!(

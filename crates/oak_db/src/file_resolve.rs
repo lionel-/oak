@@ -64,9 +64,9 @@ pub struct SupplierReport<'db> {
     /// the name on every path, each other sourcing file gives one path
     /// holding the non-file scopes and that top level.
     pub paths: SupplierPaths<'db>,
-    /// A local eager attach could change this lookup. This includes missing
+    /// A possible attach could change this lookup. This includes missing
     /// package metadata; it is not proof of a competing supplier.
-    pub uncertain_eager_attach: bool,
+    pub uncertain_attach: bool,
     /// The installed packages ([`Package::is_installed()`]) the paths'
     /// walks consulted, with their re-export chains, in first-encounter
     /// order. Pending sources in any of them can change
@@ -95,7 +95,7 @@ impl SupplierReport<'_> {
     /// This looks through an unidentified environment to find a candidate
     /// for argument hints or help.
     ///
-    /// - An unresolved local eager attach that could change the answer gives `None`.
+    /// - A possible attach that could change the answer gives `None`.
     /// - A definition in a scope or file layer, possible or not, gives
     ///   `None`: user code supplies the name. So does a scope that binds the
     ///   name with no definition resolved.
@@ -110,7 +110,7 @@ impl SupplierReport<'_> {
     /// - With no definite supplier, the registry defaults to `base` unless
     ///   a consulted installation with known exports rules the name out.
     pub fn supplying_package<'a>(&'a self, db: &'a dyn Db) -> Option<&'a str> {
-        if self.uncertain_eager_attach {
+        if self.uncertain_attach {
             return None;
         }
 
@@ -387,7 +387,7 @@ impl<'db> File {
                         },
                         Vec::new(),
                     ),
-                    uncertain_eager_attach: false,
+                    uncertain_attach: false,
                     packages: Vec::new(),
                 });
             },
@@ -652,7 +652,7 @@ pub(crate) struct SupplierProjection<'db> {
     lexical: Vec<Supplier<'db>>,
     /// The paths after the lexical scopes, without their evidence.
     paths: Vec<SupplierPath<'db>>,
-    uncertain_eager_attach: bool,
+    uncertain_attach: bool,
     /// The installed packages ([`Package::is_installed()`]) on the re-export
     /// chains of the package steps visited so far, in first-encounter order.
     consulted: Vec<Package>,
@@ -673,13 +673,22 @@ impl<'db> Visit<'db> for SupplierProjection<'db> {
         });
     }
 
+    fn consulted(&mut self, package: impl FnOnce() -> Package) {
+        consult(
+            self.db,
+            package(),
+            self.name.text(self.db),
+            &mut self.consulted,
+        );
+    }
+
     fn gap(&mut self, segment: Segment) {
         match segment {
             Segment::Lexical => self.lexical.push(Supplier {
                 evidence: SupplierEvidence::UnidentifiedEnvironment,
                 definite: false,
             }),
-            Segment::Alternative => self.uncertain_eager_attach = true,
+            Segment::Alternative => self.uncertain_attach = true,
         }
     }
 }
@@ -691,7 +700,7 @@ impl<'db> SupplierProjection<'db> {
             name,
             lexical: Vec::new(),
             paths: Vec::new(),
-            uncertain_eager_attach: false,
+            uncertain_attach: false,
             consulted: Vec::new(),
         }
     }
@@ -708,7 +717,7 @@ impl<'db> SupplierProjection<'db> {
     /// supplies or may supply the name.
     fn add_supplier(&mut self, step: Step<'db>) {
         let possible_attach = step.possible_attach;
-        self.uncertain_eager_attach |= possible_attach && step.coverage.is_some();
+        self.uncertain_attach |= possible_attach && step.coverage.is_some();
         let supplier = step_supplier(self.db, self.name, step, &mut self.consulted);
         let Some(supplier) = supplier else {
             return;
@@ -741,7 +750,7 @@ impl<'db> SupplierProjection<'db> {
         };
         SupplierReport {
             paths,
-            uncertain_eager_attach: self.uncertain_eager_attach,
+            uncertain_attach: self.uncertain_attach,
             packages: self.consulted,
         }
     }

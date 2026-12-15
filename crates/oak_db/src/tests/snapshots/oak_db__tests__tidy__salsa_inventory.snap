@@ -62,6 +62,14 @@ stubs.rs: struct StubFiles
   files: Vec<(String, File)> [returns(ref)]
 
 == interned ==
+file_imports/replay.rs: struct CallerCalls<'db>
+  calls: Vec<Occurrence> [returns(ref)]
+  band: CallerBand [returns(copy)]
+file_imports/replay.rs: struct ReplayKey<'db>
+  file: File [returns(copy)]
+  caller: Option<(File, CallerCalls<'db>)> [returns(copy)]
+  view: CollationView [returns(copy)]
+  calls: Vec<Occurrence> [returns(ref)]
 function.rs: struct FunctionId<'db> [debug]
   scope: FunctionScope<'db> [returns(copy)]
 name.rs: struct Name<'db> [debug]
@@ -77,6 +85,12 @@ definition.rs: struct Definition<'db> [debug]
   scope: ScopeId [returns(copy)]
   name: Name<'db>
   kind: DefinitionKind [tracked, no_eq]
+file_imports.rs: struct Inheritance<'db>
+  listed: Arc<[InheritedLayers]> [tracked, returns(ref)]
+  lookup: Arc<[InheritedLayers]> [tracked, returns(ref)]
+file_imports/replay.rs: struct AttachSupplier<'db>
+  package: Package [tracked, returns(copy)]
+  binds: bool [returns(copy)]
 scope.rs: struct Scope<'db> [debug]
   file: File [returns(copy)]
   scope_id: ScopeId [returns(copy)]
@@ -123,8 +137,13 @@ file_exports.rs: fn File::exports_classified(self, db: &dyn Db) -> Vec<ExportedS
 file_imports.rs: fn File::collation_siblings(self, db: &dyn SourceDb) -> Vec<File> [returns(ref)]
 file_imports.rs: fn File::cross_file_layers(self, db: &dyn Db, view: CollationView) -> FileLoadLayers [returns(ref), cycle_result = cross_file_layers_cycle_result]
 file_imports.rs: fn File::imports(self, db: &dyn Db) -> Vec<ImportLayer> [returns(ref)]
-file_imports.rs: fn File::inherited_layers(self, db: &dyn Db, view: CollationView) -> Vec<InheritedLayers> [returns(ref), cycle_result = inherited_layers_cycle_result]
-file_imports.rs: fn File::unplaced_source_attach(self, db: &dyn Db, rank: Option<SourceRank>, name: Name<'_>, kind: UseKind) -> bool [returns(copy)]
+file_imports.rs: fn File::inherited_layers(self, db: &dyn Db, view: CollationView) -> Option<Inheritance<'_>> [returns(copy), cycle_result = inherited_layers_cycle_result]
+file_imports/replay.rs: fn File::attach_layers(self, db: &'db dyn Db, scope: ScopeId, use_id: UseId, context: ReplayContext) -> Arc<[LookupLayer<'db>]> [returns(deref)]
+file_imports/replay.rs: fn File::caller_attach_events(self, db: &'db dyn Db, calls: CallerCalls<'db>) -> Band [returns(ref)]
+file_imports/replay.rs: fn File::caller_attach_view(self, db: &'db dyn Db, view: CallerView) -> CallerCalls<'db> [returns(copy)]
+file_imports/replay.rs: fn File::source_attach_offsets(self, db: &'db dyn Db) -> FxHashMap<SourceRank, TextSize> [returns(ref)]
+file_imports/replay.rs: fn attach_replay(db: &'db dyn Db, key: ReplayKey<'db>) -> Replay [returns(ref)]
+file_imports/replay.rs: fn attach_suppliers(db: &'db dyn Db, key: ReplayKey<'db>, name: Name<'db>, kind: UseKind) -> Arc<[LookupLayer<'db>]> [returns(ref)]
 file_imports/source_call_view.rs: fn File::binding_at_source_call(self, db: &'db dyn Db, rank: SourceRank, name: Name<'db>) -> Option<BindingAtSourceCall<'db>> [returns(ref)]
 file_imports/source_call_view.rs: fn File::listing_at_source_calls(self, db: &'db dyn Db, ranks: Vec<SourceRank>) -> Vec<ListedName<'db>> [returns(ref)]
 file_imports/source_call_view.rs: fn File::source_call_binds(self, db: &'db dyn Db, rank: SourceRank, name: Name<'db>) -> SourceCallBinds [returns(copy)]

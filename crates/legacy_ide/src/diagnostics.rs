@@ -1442,10 +1442,7 @@ fn resolver_may_bind(node: Node, name: &str, context: &DiagnosticContext) -> Res
         return true.ok();
     }
     let offset = node.start_byte().try_into()?;
-    context
-        .file
-        .name_may_be_in_scope(context.db, offset, name)
-        .ok()
+    context.file.name_may_be_in_scope(context.db, offset).ok()
 }
 
 #[cfg(test)]
@@ -1705,7 +1702,7 @@ mod tests {
     }
 
     #[test]
-    fn standalone_guarded_attach_in_a_lazy_body_stays_in_its_branch() {
+    fn standalone_guarded_attach_reaches_later_uses_in_the_same_body_and_descendants() {
         let library = TempDir::new().unwrap();
         install_package(library.path(), "pkg", &[
             "before", "inside", "after", "nested", "sibling", "outside",
@@ -1723,8 +1720,6 @@ mod tests {
         ";
         assert_eq!(messages(code, &state), [
             "No symbol named 'before' in scope.",
-            "No symbol named 'after' in scope.",
-            "No symbol named 'nested' in scope.",
             "No symbol named 'sibling' in scope.",
             "No symbol named 'outside' in scope."
         ]);
@@ -1850,7 +1845,6 @@ mod tests {
             "No symbol named 'typo' in scope."
         ]);
         assert_eq!(diagnostic_messages(&state, &after), [
-            "No symbol named 'visible' in scope.",
             "No symbol named 'typo' in scope."
         ]);
         assert_eq!(diagnostic_messages(&state, &main), [

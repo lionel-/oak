@@ -86,7 +86,6 @@ pub use file_exports::FileExports;
 pub use file_imports::BindingAtSourceCall;
 pub use file_imports::ImportLayer;
 pub use file_imports::LayerPackage;
-pub use file_imports::LookupLayer;
 pub use file_imports::SourceCallView;
 pub use file_outline::OutlineSymbol;
 pub use file_outline::OutlineSymbolKind;

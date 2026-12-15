@@ -26,7 +26,7 @@ pub struct PackageValue<'db> {
 }
 
 impl<'db> PackageValue<'db> {
-    fn unknown() -> Self {
+    pub(crate) fn unknown() -> Self {
         Self {
             functions: Vec::new(),
             has_unknown: true,
@@ -518,6 +518,28 @@ impl<'db> Package {
         PackageResolution::new(name, origin, Binding::Definite)
     }
 
+    /// The evidence a possible attach supplies even if its namespace
+    /// lookup misses. An explicit export can miss after cycle recovery.
+    fn possible_export(self, db: &'db dyn SourceDb, name: Name<'db>) -> bool {
+        matches!(
+            self.export_status(db, name.text(db)),
+            ExportStatus::Explicit | ExportStatus::Listed
+        ) || incomplete_export_directives(db, self, name)
+    }
+
+    /// For a possible position, a binding of any strength is enough.
+    /// If even a miss supplies evidence, the package files cannot change
+    /// coverage. Only readers of the actual supplier need them.
+    pub(crate) fn possible_attach_evidence(self, db: &'db dyn Db, name: Name<'db>) -> Binding {
+        if lazy_data_contains(db, self, name) == Some(true) {
+            return Binding::LazyData;
+        }
+        if self.possible_export(db, name) {
+            return Binding::Incomplete(Missing::ExportDirectives);
+        }
+        self.attached_binding(db, name, true).binding()
+    }
+
     /// Repeated uses share the attach decision, including dataset membership
     /// on both export hits and misses. Namespace imports never read data.
     #[salsa::tracked(returns(copy))]
@@ -535,13 +557,7 @@ impl<'db> Package {
             Binding::LazyData
         } else {
             match self.exported_binding(db, name) {
-                Binding::Unresolved
-                    if possible_attach &&
-                        (matches!(
-                            self.export_status(db, name.text(db)),
-                            ExportStatus::Explicit | ExportStatus::Listed
-                        ) || incomplete_export_directives(db, self, name)) =>
-                {
+                Binding::Unresolved if possible_attach && self.possible_export(db, name) => {
                     Binding::Incomplete(Missing::ExportDirectives)
                 },
                 Binding::Unresolved if dataset.is_none() => {

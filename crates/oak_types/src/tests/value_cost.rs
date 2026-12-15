@@ -2057,7 +2057,7 @@ fn repeated_heads_share_a_lazy_enclosing_snapshot() {
 }
 
 #[test]
-fn repeated_sourcing_paths_share_the_attach_gap() {
+fn repeated_sourcing_paths_share_possible_attaches() {
     let mut cost = CostDb::new();
     install_packages(&mut cost, &[(
         "mask",
@@ -2075,10 +2075,10 @@ fn repeated_sourcing_paths_share_the_attach_gap() {
     for &offset in &offsets {
         let (_, ty) = cost.measured_read(helper, offset);
         assert_eq!(ty, uncertain);
-        assert_eq!(cost.executions("File::unplaced_source_attach"), 1);
+        assert_eq!(cost.executions("File::caller_attach_events"), 1);
     }
 
-    // Moving the call rechecks the gap, but only changing the answer
+    // Moving the call rechecks the possible attaches, but only changing the answer
     // should re-run the head's inference.
     for (text, expected, checks, heads) in [
         (None, uncertain, 1, 1),
@@ -2105,8 +2105,78 @@ fn repeated_sourcing_paths_share_the_attach_gap() {
             ty.map(|ty| ty.display(&cost.db).to_string()).as_deref(),
             Some(expected)
         );
-        assert_eq!(cost.executions("File::unplaced_source_attach"), checks);
+        assert_eq!(cost.executions("File::caller_attach_events"), checks);
         assert_eq!(cost.executions("callee_type("), heads);
+    }
+}
+
+/// A caller can change which package might bind the head without changing
+/// the unknown value it contributes. The report still has to change sides.
+#[test]
+fn a_possible_supplier_switch_backdates_the_head() {
+    for code in ["f()", "run <- function() f()"] {
+        let mut cost = CostDb::new();
+        let packages = install_packages(&mut cost, &[
+            ("p", "export(f)", Some("f <- function(first) 1")),
+            ("q", "export(f)", Some("f <- function(second) 2")),
+        ]);
+        let files = workspace_scripts(&mut cost, &[
+            ("main.R", "if (flag) library(p); source('h.R')"),
+            ("h.R", code),
+        ]);
+        let helper = files[1];
+        let offset = offsets(&cost.db, helper, "f()")[0];
+        for (index, package) in packages.iter().enumerate() {
+            if index == 1 {
+                files[0]
+                    .set_source_text_override(&mut cost.db)
+                    .to(Some("if (flag) library(q); source('h.R')".to_string()));
+            }
+            let db = &cost.db;
+            assert_eq!(
+                SemanticModel::new(db, helper).type_at(offset),
+                Some(Type::Unknown)
+            );
+            assert_eq!(cost.executions("File::caller_attach_events"), index + 1);
+            assert_eq!(cost.executions("callee_type("), 1);
+            assert_eq!(cost.executions("Package::namespace_decision"), index);
+            assert_eq!(cost.executions("Package::namespace_value"), 0);
+            assert_eq!(cost.executions("Package::namespace_sites"), index);
+            assert_eq!(
+                helper
+                    .resolve_at(db, offset)
+                    .iter()
+                    .map(|def| def.file(db))
+                    .collect::<Vec<_>>(),
+                package.source_files(db)
+            );
+            let Some(report) = helper.suppliers_at(db, offset) else {
+                panic!("Missing report")
+            };
+            assert_eq!(report.packages, [*package]);
+            assert!(report.uncertain_attach);
+            assert_eq!(report.supplying_package(db), None);
+        }
+        let Ok(namespace) = Namespace::parse("export(other)") else {
+            panic!("Invalid namespace")
+        };
+        for (index, package) in packages.iter().enumerate() {
+            package
+                .set_namespace_override(&mut cost.db)
+                .to(Some(namespace.clone()));
+            let db = &cost.db;
+            assert_eq!(
+                SemanticModel::new(db, helper).type_at(offset),
+                Some(Type::Unknown)
+            );
+            assert_eq!(cost.executions("callee_type("), index + 1);
+            let Some(report) = helper.suppliers_at(db, offset) else {
+                panic!("Missing report")
+            };
+            assert_eq!(report.packages, packages[index + 1..]);
+            assert_eq!(report.uncertain_attach, index == 0);
+            assert_eq!(helper.resolve_at(db, offset).len(), 1 - index);
+        }
     }
 }
 
@@ -2135,5 +2205,57 @@ fn repeated_declared_calls_share_the_lookup_and_declaration() {
         );
         assert_eq!(lookup_counts().alternative_builds, walks);
         assert_eq!(cost.executions("FunctionId < 'db >::declaration"), 1);
+    }
+}
+
+#[test]
+fn unrelated_repeated_attaches_backdate_the_heads() {
+    let mut cost = CostDb::new();
+    install_packages(&mut cost, &[
+        ("r", "export(unrelated)", None),
+        ("s", "export(unrelated)", None),
+        ("x", "export(other)", None),
+    ]);
+    let main = |package: &str| {
+        format!("if (flag) library({package}); library(x); library({package}); source('h.R')")
+    };
+    let files = workspace_scripts(&mut cost, &[("main.R", &main("r")), ("h.R", "f(); g()")]);
+    for package in ["r", "s"] {
+        files[0]
+            .set_source_text_override(&mut cost.db)
+            .to(Some(main(package)));
+        for needle in ["f()", "g()"] {
+            let offset = offsets(&cost.db, files[1], needle)[0];
+            assert_eq!(
+                SemanticModel::new(&cost.db, files[1]).type_at(offset),
+                Some(Type::Unknown)
+            );
+        }
+        assert_eq!(cost.executions("callee_type("), 2);
+    }
+}
+
+#[test]
+fn a_possible_supplier_without_sources_does_not_reinfer_an_unknown_head() {
+    let mut cost = CostDb::new();
+    install_packages(&mut cost, &[
+        ("p", "export(f)", None),
+        ("q", "export(f)", None),
+    ]);
+    let files = workspace_scripts(&mut cost, &[
+        ("main.R", "if (flag) library(p); source('h.R')"),
+        ("h.R", "run <- function() f()"),
+    ]);
+    let offset = offsets(&cost.db, files[1], "f()")[0];
+    for package in ["p", "q"] {
+        files[0]
+            .set_source_text_override(&mut cost.db)
+            .to(Some(format!("if (flag) library({package}); source('h.R')")));
+        assert_eq!(
+            SemanticModel::new(&cost.db, files[1]).type_at(offset),
+            Some(Type::Unknown)
+        );
+        assert_eq!(cost.executions("callee_type("), 1);
+        assert_eq!(cost.executions("Package::namespace_value"), 0);
     }
 }

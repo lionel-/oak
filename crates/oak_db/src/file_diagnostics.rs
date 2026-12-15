@@ -39,10 +39,7 @@ use crate::Name;
 /// consulted for its value, such as `c()` in `source(c("helpers.R"))`, is
 /// ambiguous when the contexts disagree on its value.
 pub(crate) fn inherited_shadow_diagnostics(db: &dyn Db, file: File) -> Vec<Diagnostic> {
-    if file
-        .inherited_layers(db, CollationView::Deferred)
-        .is_empty()
-    {
+    if file.listed_layers(db, CollationView::Deferred).is_empty() {
         return Vec::new();
     }
 

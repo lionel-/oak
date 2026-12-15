@@ -1157,11 +1157,9 @@ fn test_lazy_use_sees_an_unconditional_top_level_attach_after_the_function() {
 }
 
 #[test]
-fn test_lazy_use_does_not_see_a_conditional_attach_outside_its_arm() {
-    // `library()` inside a conditional arm is not visible from a function body
-    // outside that arm.
+fn test_lazy_use_can_see_a_conditional_attach_outside_its_arm() {
     let mut db = TestDb::new();
-    install_library_package(&mut db, "dplyr", &["filter"], &[(
+    let (_root, pkg) = install_library_package(&mut db, "dplyr", &["filter"], &[(
         "library/dplyr/R/a.R",
         "filter <- function() 1\n",
     )]);
@@ -1170,7 +1168,7 @@ fn test_lazy_use_does_not_see_a_conditional_attach_outside_its_arm() {
     let file = make_file(&mut db, "a.R", source);
 
     let offset = TextSize::from(source.find("filter").unwrap() as u32);
-    assert!(file.resolve_at(&db, offset).is_empty());
+    assert_eq!(resolve_one(&db, file, offset).file(&db), pkg.files(&db)[0]);
 }
 
 /// A workspace holding `main.R`, which sources `helpers.R`, plus whatever else

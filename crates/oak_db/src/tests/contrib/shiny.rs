@@ -691,7 +691,7 @@ fn test_sourced_shiny_r_file_sees_sibling_and_sourcing_file() {
                 }],
             }],
         ),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: Vec::new(),
     });
 }
@@ -752,7 +752,7 @@ fn test_definite_own_top_level_behind_a_possible_sibling_reads_the_caller_end_of
                 suppliers: vec![supplier(local_x, false), supplier(top_x, true)],
             }],
         ),
-        uncertain_eager_attach: false,
+        uncertain_attach: false,
         packages: Vec::new(),
     });
     assert_eq!(report.supplying_package(&db), None);

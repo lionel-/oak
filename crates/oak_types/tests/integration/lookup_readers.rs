@@ -10,6 +10,8 @@ use std::fs;
 
 use aether_path::FilePath;
 use biome_rowan::TextSize;
+use oak_db::lookup_counts;
+use oak_db::reset_lookup_counts;
 use oak_db::stub_file;
 use oak_db::walk_labels;
 use oak_db::DbInputs;
@@ -406,7 +408,6 @@ fn test_reached_gap_without_a_supplier() {
             steps(&[
                 "own chain",
                 "top level: undefined",
-                "possible attach wrapper: undefined",
                 "attach gap: possible",
                 "base stub: undefined",
             ])
@@ -428,7 +429,6 @@ fn test_reached_gap_in_front_of_a_supplier() {
             steps(&[
                 "own chain",
                 "top level: undefined",
-                "possible attach wrapper: undefined",
                 "attach gap: possible",
                 "package q: definite"
             ])
@@ -451,7 +451,6 @@ fn test_gap_before_an_attach_leaves_it_possible() {
                 "own chain",
                 "top level: undefined",
                 "possible attach q: possible",
-                "possible attach wrapper: undefined",
                 "attach gap: possible",
                 "base stub: undefined",
             ])
@@ -473,7 +472,6 @@ fn test_conditional_local_literal_behind_a_reached_gap() {
             steps(&[
                 "own chain",
                 "top level: possible",
-                "possible attach wrapper: undefined",
                 "attach gap: possible",
                 "base stub: undefined",
             ])
@@ -868,7 +866,6 @@ fn test_gap_behind_a_winner() {
                 "own chain",
                 "top level: undefined",
                 "base stub: undefined",
-                "possible attach wrapper: undefined",
                 "attach gap: possible"
             ])
         )
@@ -1179,7 +1176,7 @@ fn a_possible_attach_cannot_supply_a_name_excluded_by_the_namespace() {
         let Some(report) = file.suppliers_at(&db, last(&db, file, "`:=`")) else {
             panic!("Missing report")
         };
-        assert!(!report.uncertain_eager_attach);
+        assert!(!report.uncertain_attach);
     }
 }
 
@@ -1914,7 +1911,7 @@ fn a_dataset_hides_later_value_definitions_but_not_functions() {
 }
 
 #[test]
-fn a_conditional_attach_is_a_gap_for_a_lazy_callee() {
+fn a_conditional_attach_contributes_unknown_to_a_lazy_callee() {
     let mask = ("maskc", "export(c)", Some("c <- function(mask) mask"), "");
     let (mut db, _dir, packages) = library_db(&[mask]);
     let files = workspace_scripts(&mut db, &[
@@ -2152,7 +2149,7 @@ fn conditional_attach_in_a_lazy_body_can_mask_a_callee() {
 }
 
 #[test]
-fn a_deferred_alias_keeps_the_conditional_attach_gap() {
+fn a_deferred_alias_keeps_the_conditional_attach_uncertainty() {
     let (mut db, _dir, _) = library_db(&[MASK_STOP]);
     let file = workspace_scripts(&mut db, &[(
         "main.R",
@@ -2308,7 +2305,7 @@ fn a_sourcing_files_conditional_attach_reaches_heads_and_values() {
 }
 
 #[test]
-fn a_sourcing_attach_gap_belongs_to_the_call_that_can_see_it() {
+fn a_possible_attach_belongs_to_the_call_that_can_see_it() {
     let (mut db, _dir, _) = library_db(&[MASK_STOP]);
     let files = workspace_scripts(&mut db, &[
         (
@@ -2317,7 +2314,16 @@ fn a_sourcing_attach_gap_belongs_to_the_call_that_can_see_it() {
         ),
         ("h.R", "stop('hi')"),
     ]);
-    assert_eq!(value_steps_at(&db, files[1], "stop("), [
+    check_attach(
+        &db,
+        files[1],
+        "stop(",
+        SOURCED_STOP,
+        &["maskstop.R"],
+        &[&["base"], &["base"], &["maskstop?", "base"]],
+        true,
+    );
+    assert_eq!(steps_at(&db, files[1], "stop("), [
         "own chain",
         "top level: undefined",
         "base stub: definite",
@@ -2328,7 +2334,7 @@ fn a_sourcing_attach_gap_belongs_to_the_call_that_can_see_it() {
         "chain from main.R",
         "top level: undefined",
         "sourcing main.R: undefined",
-        "attach gap: possible",
+        "opaque attach: possible",
         "base stub: definite",
     ]);
 }
@@ -2347,7 +2353,7 @@ fn only_deferred_reads_see_a_conditional_attach_after_source() {
 }
 
 #[test]
-fn a_sourcing_gap_respects_the_name_and_use_kind() {
+fn a_possible_source_attach_respects_the_name_and_use_kind() {
     let (mut db, _dir, packages) = library_db(&[MASK_STOP]);
     let files = workspace_scripts(&mut db, &[
         ("main.R", "if (flag) library(maskstop); source('h.R')"),
@@ -2414,5 +2420,1231 @@ fn merged_shared_grandparents_precede_the_loader_parent() {
     assert_eq!(
         checked_type_at(&db, files[4], "f }"),
         shown("1 | function(old) | function(g)")
+    );
+}
+
+/// Compare coverage on every step, then the type, target files and supplier
+/// routes on every path. `?` marks evidence that leaves the path open.
+fn check_attach(
+    db: &OakDatabase,
+    file: File,
+    needle: &str,
+    ty: &str,
+    targets: &[&str],
+    paths: &[&[&str]],
+    uncertain: bool,
+) {
+    assert_eq!(checked_type_at(db, file, needle), shown(ty));
+    let offset = last(db, file, needle);
+    let files = file
+        .resolve_at(db, offset)
+        .into_iter()
+        .map(|definition| {
+            definition
+                .file(db)
+                .path(db)
+                .file_name()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(files, targets);
+    let Some(report) = file.suppliers_at(db, offset) else {
+        panic!("Missing report")
+    };
+    assert_eq!(report.uncertain_attach, uncertain);
+    assert!(file.name_may_be_in_scope(db, offset));
+    if uncertain {
+        assert_eq!(report.supplying_package(db), None);
+    }
+    let routes = report
+        .paths
+        .iter()
+        .map(|path| {
+            path.suppliers
+                .iter()
+                .map(|supplier| {
+                    let mut label = match &supplier.evidence {
+                        SupplierEvidence::Definitions { route, .. } if route.is_empty() => {
+                            String::from("local")
+                        },
+                        SupplierEvidence::Definitions { route, .. } |
+                        SupplierEvidence::Exported { route } => {
+                            let mut label = route
+                                .iter()
+                                .map(|package| package.name(db).as_str())
+                                .collect::<Vec<_>>()
+                                .join(">");
+                            if matches!(supplier.evidence, SupplierEvidence::Exported { .. }) {
+                                label.push_str(" (no site)");
+                            }
+                            label
+                        },
+                        SupplierEvidence::LazyData {
+                            package,
+                            binds: false,
+                        } => format!("data {}", package.name(db)),
+                        SupplierEvidence::Unindexed { package: None } => String::from("unindexed"),
+                        SupplierEvidence::UnknownPackage { name } => name.clone(),
+                        other => panic!("Unexpected supplier: {other:?}"),
+                    };
+                    if !supplier.ends_path() {
+                        label.push('?');
+                    }
+                    label
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(routes, paths);
+}
+
+const MASK: Library = ("mask", "export(f)", Some("f <- function(mask) mask"), "");
+const FRONT: Library = ("front", "export(f)", Some("f <- function(front) front"), "");
+
+#[test]
+fn a_possible_attach_competes_with_a_conditional_local() {
+    for (workspace, source) in [(false, MASK.2), (false, None), (true, MASK.2)] {
+        let (mut db, _dir, packages) = library_db(&[("mask", "export(f)", source, "")]);
+        let file = workspace_scripts(&mut db, &[(
+            "main.R",
+            "if (flag) library(mask); run <- function() { if (p) f <- function() 1; f() }",
+        )])[0];
+        if workspace {
+            let scripts = db.workspace_roots().roots(&db)[0];
+            let root = db.library_roots().roots(&db)[0];
+            db.library_roots().set_roots(&mut db).to(vec![]);
+            db.default_environment()
+                .set_status(&mut db)
+                .to(EnvironmentStatus::Resolved(vec![]));
+            root.set_kind(&mut db).to(RootKind::Workspace);
+            db.workspace_roots()
+                .set_roots(&mut db)
+                .to(vec![scripts, root]);
+        }
+        assert_eq!(packages[0].is_installed(&db), !workspace);
+        let (targets, mask): (&[&str], _) = match source {
+            Some(_) => (&["main.R", "mask.R"], "mask?"),
+            None => (&["main.R"], "mask (no site)?"),
+        };
+        check_attach(
+            &db,
+            file,
+            "f()",
+            "function() | Unknown",
+            targets,
+            &[&["local?", mask, "unindexed?"]],
+            true,
+        );
+    }
+}
+
+#[test]
+fn possible_attaches_from_the_use_and_both_callers_all_reach_it() {
+    let (mut db, _dir, _) = library_db(&[MASK, P, Q]);
+    let files = workspace_scripts(&mut db, &[
+        ("main.R", "if (flag) library(q); source('mid.R')"),
+        ("mid.R", "if (flag) library(p); source('h.R')"),
+        ("h.R", "if (flag) library(mask); run <- function() f()"),
+    ]);
+    check_attach(
+        &db,
+        files[2],
+        "f()",
+        "Unknown",
+        &["mask.R", "p.R", "q.R"],
+        &[&["mask?", "unindexed?"], &[
+            "mask?",
+            "p?",
+            "q?",
+            "unindexed?",
+        ]],
+        true,
+    );
+}
+
+#[test]
+fn a_deferred_replay_keeps_distinct_suppliers_but_cannot_mask_an_import() {
+    let (mut db, _dir, _) = library_db(&[MASK, P, FRONT]);
+    let code = "library(front); if (a) library(mask); if (b) library(p); if (c) library(mask); run <- function() f()";
+    let file = workspace_scripts(&mut db, &[("main.R", code)])[0];
+    check_attach(
+        &db,
+        file,
+        "f()",
+        "Unknown | function(front)",
+        &["mask.R", "p.R", "front.R"],
+        &[&["mask?", "p?", "front"]],
+        true,
+    );
+    let file = workspace_package(&mut db, "importFrom(front, f)", code);
+    check_attach(
+        &db,
+        file,
+        "f()",
+        "function(front)",
+        &["front.R"],
+        &[&["front"]],
+        false,
+    );
+}
+
+#[test]
+fn unread_dependencies_keep_the_known_donor_and_the_unread_remainder() {
+    let wrapper = ("wrapper", "", None, "relay, absent");
+    let relay = ("relay", "export(f)\nimportFrom(mask, f)", None, "");
+    let (mut db, _dir, packages) = library_db(&[wrapper, relay, MASK, FRONT]);
+    let file = workspace_scripts(&mut db, &[(
+        "main.R",
+        "library(front); if (flag) library(wrapper); run <- function() f()",
+    )])[0];
+    check_attach(
+        &db,
+        file,
+        "f()",
+        "Unknown | function(front)",
+        &["mask.R", "front.R"],
+        &[&["relay>mask?", "front"]],
+        true,
+    );
+    assert_eq!(steps_at(&db, file, "f()"), [
+        "lexical: undefined",
+        "own chain",
+        "opaque attach: possible",
+        "attach gap: possible",
+        "package front: definite"
+    ]);
+    let Some(report) = file.suppliers_at(&db, last(&db, file, "f()")) else {
+        panic!("Missing report")
+    };
+    assert_eq!(report.packages, packages[1..]);
+}
+
+#[test]
+fn post_call_attaches_stay_behind_the_childs_own_band() {
+    for main in [
+        "source('h.R'); if (flag) library(mask); run()",
+        "source('h.R'); library(mask); run()",
+        "source('h.R'); if (flag) library(mask); library(mask); run()",
+        "source('h.R'); if (flag) library(mask); library(mid); library(mask); run()",
+    ] {
+        let (mut db, _dir, _) = library_db(&[MASK, FRONT, MID]);
+        let files = workspace_scripts(&mut db, &[
+            ("main.R", main),
+            ("h.R", "library(front); f(1); run <- function() f()"),
+        ]);
+        for needle in ["f(1)", "f()"] {
+            check_attach(
+                &db,
+                files[1],
+                needle,
+                "function(front)",
+                &["front.R"],
+                &[&["front"], &["front"]],
+                false,
+            );
+            check_unique_supplier(&db, files[1], needle, "front");
+        }
+    }
+}
+
+#[test]
+fn a_disputed_first_position_leaves_the_intervening_attach_reachable() {
+    let (mut db, _dir, _) = library_db(&[MASK, FRONT, ("wrapper", "", None, "mask")]);
+    for first in ["mask", "wrapper"] {
+        let prefix = format!("if (flag) library({first}); library(front); library(mask)");
+        let files = workspace_scripts(&mut db, &[
+            (
+                "main.R",
+                &format!("{prefix}; run <- function() f(); source('h.R')"),
+            ),
+            ("h.R", "f(1); read <- function() f()"),
+        ]);
+        check_attach(
+            &db,
+            files[0],
+            "f()",
+            "function(mask) | Unknown",
+            &["mask.R", "front.R"],
+            &[&["mask?", "front"]],
+            true,
+        );
+        assert_eq!(steps_at(&db, files[0], "f()"), [
+            "lexical: undefined",
+            "own chain",
+            "possible attach mask: possible",
+            "opaque import front: definite",
+        ]);
+        for needle in ["f(1)", "f()"] {
+            check_attach(
+                &db,
+                files[1],
+                needle,
+                if needle == "f(1)" {
+                    "function(mask) | function(front)"
+                } else {
+                    "function(mask) | Unknown"
+                },
+                &["mask.R", "front.R"],
+                &[&["unindexed?"], &["mask?", "front"]],
+                true,
+            );
+        }
+    }
+}
+
+#[test]
+fn a_dependency_already_attached_and_unreachable_attaches_do_not_compete() {
+    let (mut db, _dir, _) = library_db(&[MASK, FRONT, ("wrapper", "", None, "mask")]);
+    for text in [
+        "if (flag) library(mask); library(front); run <- function() f()",
+        "library(wrapper); library(front); if (flag) library(mask); run <- function() f()",
+        "library(front); run <- function() { f(); if (flag) library(mask) }",
+        "library(front); other <- function() library(mask); run <- function() f()",
+    ] {
+        let file = workspace_scripts(&mut db, &[("main.R", text)])[0];
+        check_attach(
+            &db,
+            file,
+            "f()",
+            "function(front)",
+            &["front.R"],
+            &[&["front"]],
+            false,
+        );
+        let Some(report) = file.suppliers_at(&db, last(&db, file, "f()")) else {
+            panic!("Missing report")
+        };
+        assert_eq!(report.supplying_package(&db), Some("front"));
+    }
+    let file = workspace_scripts(&mut db, &[(
+        "main.R",
+        "if (flag) library(mask); run <- function() { f <- function(local) 1; f() }",
+    )])[0];
+    check_attach(
+        &db,
+        file,
+        "f()",
+        "function(local)",
+        &["main.R"],
+        &[&["local"]],
+        false,
+    );
+}
+
+const MID: Library = ("mid", "export(unrelated)", None, "");
+const OTHER: Library = ("other", "export(f)", Some("f <- function(other) 1"), "");
+
+fn check_mask_wins(db: &OakDatabase, file: File, needle: &str, paths: &[&[&str]]) {
+    check_attach(
+        db,
+        file,
+        needle,
+        "function(mask)",
+        &["mask.R"],
+        paths,
+        false,
+    );
+    check_unique_supplier(db, file, needle, "mask");
+}
+
+fn check_unique_supplier(db: &OakDatabase, file: File, needle: &str, package: &str) {
+    let Some(report) = file.suppliers_at(db, last(db, file, needle)) else {
+        panic!("Missing report")
+    };
+    assert_eq!(report.supplying_package(db), Some(package));
+}
+
+#[test]
+fn a_repeat_never_exposes_a_deeper_supplier() {
+    for first in ["mask", "wrapper"] {
+        for between in ["", "library(mid);"] {
+            let (mut db, _dir, _) = library_db(&[OTHER, MID, MASK, ("wrapper", "", None, "mask")]);
+            let code = format!("library(other); if (flag) library({first}); {between} library(mask); f(1); run <- function() f(2)");
+            let file = workspace_scripts(&mut db, &[("main.R", &code)])[0];
+            for needle in ["f(1)", "f(2)"] {
+                check_mask_wins(&db, file, needle, &[&["mask"]]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_repeat_never_exposes_the_base_stub() {
+    let (mut db, _dir, _) = library_db(&[MASK_STOP, MID]);
+    let code = "if (flag) library(maskstop); library(mid); library(maskstop); stop(1); run <- function() stop(2)";
+    let file = workspace_scripts(&mut db, &[("main.R", code)])[0];
+    for needle in ["stop(1)", "stop(2)"] {
+        check_attach(
+            &db,
+            file,
+            needle,
+            "function(mask)",
+            &["maskstop.R"],
+            &[&["maskstop"]],
+            false,
+        );
+    }
+}
+
+#[test]
+fn both_arms_give_one_certain_attach() {
+    for prefix in ["", "library(other);"] {
+        let (mut db, _dir, _) = library_db(&[OTHER, MASK]);
+        let code = format!("{prefix} if (flag) {{ library(mask) }} else {{ library(mask) }}; f(1); run <- function() f(2); source('h.R')");
+        let files = workspace_scripts(&mut db, &[
+            ("main.R", &code),
+            ("h.R", "f(1); read <- function() f(2)"),
+        ]);
+        for needle in ["f(1)", "f(2)"] {
+            check_mask_wins(&db, files[0], needle, &[&["mask"]]);
+            check_mask_wins(&db, files[1], needle, &[&["unindexed?"], &["mask"]]);
+        }
+    }
+}
+
+#[test]
+fn an_earlier_dropped_attach_cannot_mask_a_later_winner() {
+    for after in ["", "library(mask);"] {
+        let (mut db, _dir, _) =
+            library_db(&[MASK, FRONT, OTHER, ("wrapper", "", None, "mask, other")]);
+        let code = format!(
+            "if (flag) library(wrapper); library(front); {after} f(1); run <- function() f(2)"
+        );
+        let file = workspace_scripts(&mut db, &[("main.R", &code)])[0];
+        if after.is_empty() {
+            for needle in ["f(1)", "f(2)"] {
+                check_attach(
+                    &db,
+                    file,
+                    needle,
+                    "function(front)",
+                    &["front.R"],
+                    &[&["front"]],
+                    false,
+                );
+            }
+        } else {
+            for needle in ["f(1)", "f(2)"] {
+                check_attach(
+                    &db,
+                    file,
+                    needle,
+                    if needle == "f(1)" {
+                        "function(mask) | function(front)"
+                    } else {
+                        "function(mask) | Unknown"
+                    },
+                    &["mask.R", "front.R"],
+                    &[&["mask?", "front"]],
+                    true,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn earlier_and_duplicate_caller_attaches_do_not_mask_the_child() {
+    for main in [
+        "if (flag) library(front); source('h.R'); run()",
+        "if (flag) library(mask); source('h.R'); run()",
+        "source('h.R'); if (flag) library(mask); run()",
+        "source('h.R'); library(mask); run()",
+    ] {
+        let (mut db, _dir, _) = library_db(&[MASK, FRONT]);
+        let files = workspace_scripts(&mut db, &[
+            ("main.R", main),
+            ("h.R", "library(mask); f(1); run <- function() f(2)"),
+        ]);
+        for needle in ["f(1)", "f(2)"] {
+            check_mask_wins(&db, files[1], needle, &[&["mask"], &["mask"]]);
+        }
+    }
+}
+
+#[test]
+fn a_grandparents_attach_stays_behind_the_pinned_caller() {
+    for calls in [1, 2] {
+        let (mut db, _dir, _) = library_db(&[MASK, FRONT]);
+        let mid = format!("library(mask); {}", "source('h.R');".repeat(calls));
+        let files = workspace_scripts(&mut db, &[
+            ("main.R", "if (flag) library(front); source('mid.R')"),
+            ("mid.R", &mid),
+            ("h.R", "f()"),
+        ]);
+        let mut paths = vec![&["unindexed?"][..]];
+        paths.extend(vec![&["mask"][..]; calls]);
+        check_mask_wins(&db, files[2], "f()", &paths);
+    }
+}
+
+#[test]
+fn the_pinned_callers_band_precedes_the_grandparents_disputed_repeat() {
+    // The caller's own band starts with a fresh tail. Its mask is not
+    // a repeat of either possible first position in the grandparent.
+    for calls in [1, 2] {
+        let (mut db, _dir, _) = library_db(&[MASK, FRONT]);
+        let mid = format!("library(mask); {}", "source('h.R');".repeat(calls));
+        let files = workspace_scripts(&mut db, &[
+            (
+                "main.R",
+                "if (flag) library(mask); library(front); library(mask); source('mid.R')",
+            ),
+            ("mid.R", &mid),
+            ("h.R", "f()"),
+        ]);
+        let mut paths = vec![&["unindexed?"][..]];
+        paths.extend(vec![&["mask"][..]; calls]);
+        check_mask_wins(&db, files[2], "f()", &paths);
+    }
+}
+
+#[test]
+fn a_caller_repeat_does_not_weaken_the_grandparents_certain_attach() {
+    for calls in [1, 2] {
+        let (mut db, _dir, _) = library_db(&[MASK, MID, OTHER]);
+        let mid = format!(
+            "if (flag) library(mask); library(mid); library(mask); {}",
+            "source('h.R');".repeat(calls)
+        );
+        let files = workspace_scripts(&mut db, &[
+            ("main.R", "library(other); library(mask); source('mid.R')"),
+            ("mid.R", &mid),
+            ("h.R", "f()"),
+        ]);
+        let mut paths = vec![&["unindexed?"][..]];
+        paths.extend(vec![&["mask"][..]; calls]);
+        check_mask_wins(&db, files[2], "f()", &paths);
+    }
+}
+
+#[test]
+fn a_pinned_call_excludes_the_other_arm() {
+    let (mut db, _dir, packages) = library_db(&[MASK, ("base", "", Some("x <- 1"), "")]);
+    packages[1].set_export_names(
+        &mut db,
+        Some(vec![
+            "library".to_string(),
+            "source".to_string(),
+            "x".to_string(),
+        ]),
+    );
+    let files = workspace_scripts(&mut db, &[
+        (
+            "main.R",
+            "if (flag) { library(mask) } else { source('h.R') }",
+        ),
+        ("h.R", "f(1); run <- function() f(2)"),
+    ]);
+    let file = files[1];
+    for needle in ["f(1)", "f(2)"] {
+        assert_eq!(checked_type_at(&db, file, needle), shown("Unknown"));
+        let offset = last(&db, file, needle);
+        assert!(file.resolve_at(&db, offset).is_empty());
+        let Some(report) = file.suppliers_at(&db, offset) else {
+            panic!("Missing report")
+        };
+        assert_eq!(report.paths.iter().count(), 2);
+        assert!(!report.has_evidence());
+        assert!(!report.uncertain_attach);
+        assert!(!file.name_may_be_in_scope(&db, offset));
+    }
+}
+
+#[test]
+fn dataset_evidence_survives_a_possible_attach_at_every_view() {
+    let (mut db, _dir, packages) = library_db(&[
+        ("pkg", "export(other)", None, ""),
+        ("base", "", Some("x <- 1"), ""),
+    ]);
+    packages[0].set_lazy_data(&mut db, vec!["mpg".to_string()]);
+    packages[1].set_export_names(
+        &mut db,
+        Some(vec![
+            "library".to_string(),
+            "source".to_string(),
+            "x".to_string(),
+        ]),
+    );
+    let files = workspace_scripts(&mut db, &[
+        (
+            "main.R",
+            "source('h.R'); if (flag) library(pkg); mpg(1); run <- function() mpg(2)",
+        ),
+        ("h.R", "read <- function() mpg(3)"),
+    ]);
+    for needle in ["mpg(1)", "mpg(2)"] {
+        check_attach(
+            &db,
+            files[0],
+            needle,
+            "Unknown",
+            &[],
+            &[&["data pkg?"]],
+            false,
+        );
+        let Some(report) = files[0].suppliers_at(&db, last(&db, files[0], needle)) else {
+            panic!("Missing report")
+        };
+        assert_eq!(report.packages, packages);
+    }
+    check_attach(
+        &db,
+        files[1],
+        "mpg(3)",
+        "Unknown",
+        &[],
+        &[&[], &["data pkg?"]],
+        false,
+    );
+}
+
+const DPLYR_SELECT: Library = (
+    "dplyr",
+    "export(select)",
+    Some("select <- function(data) data"),
+    "",
+);
+const MASS_SELECT: Library = (
+    "MASS",
+    "export(select)",
+    Some("select <- function(obj) obj"),
+    "",
+);
+
+#[test]
+fn a_redundant_caller_attach_does_not_flip_the_childs_winner() {
+    for prefix in ["", "library(dplyr);"] {
+        for guard in ["", "if (flag)"] {
+            let (mut db, _dir, _) = library_db(&[DPLYR_SELECT, MASS_SELECT]);
+            let main = format!("{prefix} source('h.R'); {guard} library(MASS)");
+            let files = workspace_scripts(&mut db, &[
+                ("main.R", &main),
+                ("h.R", "library(dplyr); run <- function(x) select(x)"),
+            ]);
+            check_attach(
+                &db,
+                files[1],
+                "select(x)",
+                "function(data)",
+                &["dplyr.R"],
+                &[&["dplyr"], &["dplyr"]],
+                false,
+            );
+            check_unique_supplier(&db, files[1], "select(x)", "dplyr");
+        }
+    }
+}
+
+#[test]
+fn the_callers_own_attaches_keep_their_relative_order() {
+    let (mut db, _dir, _) = library_db(&[DPLYR_SELECT, MASS_SELECT]);
+    let files = workspace_scripts(&mut db, &[
+        ("main.R", "library(dplyr); source('h.R'); library(MASS)"),
+        ("h.R", "run <- function(x) select(x)"),
+    ]);
+    check_attach(
+        &db,
+        files[1],
+        "select(x)",
+        "function(obj)",
+        &["MASS.R"],
+        &[&["unindexed?"], &["MASS"]],
+        false,
+    );
+    files[0].set_source_text_override(&mut db).to(Some(
+        "library(dplyr); source('h.R'); if (flag) library(MASS)".to_string(),
+    ));
+    check_attach(
+        &db,
+        files[1],
+        "select(x)",
+        "Unknown | function(data)",
+        &["MASS.R", "dplyr.R"],
+        &[&["unindexed?"], &["MASS?", "dplyr"]],
+        true,
+    );
+}
+
+#[test]
+fn a_grandparents_later_attach_stays_behind_the_direct_caller() {
+    for guard in ["", "if (flag)"] {
+        let (mut db, _dir, _) = library_db(&[DPLYR_SELECT, MASS_SELECT]);
+        let main = format!("source('mid.R'); {guard} library(MASS)");
+        let files = workspace_scripts(&mut db, &[
+            ("main.R", &main),
+            ("mid.R", "library(dplyr); source('h.R')"),
+            ("h.R", "run <- function(x) select(x)"),
+        ]);
+        check_attach(
+            &db,
+            files[2],
+            "select(x)",
+            "function(data)",
+            &["dplyr.R"],
+            &[&["unindexed?"], &["dplyr"]],
+            false,
+        );
+    }
+}
+
+#[test]
+fn a_possible_child_attach_precedes_the_callers_last_winner() {
+    let (mut db, _dir, _) = library_db(&[
+        (
+            "data.table",
+            "export(first)",
+            Some("first <- function(table) table"),
+            "",
+        ),
+        (
+            "xts",
+            "export(first)",
+            Some("first <- function(series) series"),
+            "",
+        ),
+        (
+            "dplyr",
+            "export(first)",
+            Some("first <- function(data) data"),
+            "",
+        ),
+    ]);
+    let files = workspace_scripts(&mut db, &[
+        (
+            "main.R",
+            "library(data.table); source('h.R'); library(dplyr)",
+        ),
+        ("h.R", "if (flag) library(xts); run <- function(x) first(x)"),
+    ]);
+    check_attach(
+        &db,
+        files[1],
+        "first(x)",
+        "Unknown | function(data)",
+        &["xts.R", "dplyr.R"],
+        &[&["xts?", "unindexed?"], &["xts?", "dplyr"]],
+        true,
+    );
+    files[0].set_source_text_override(&mut db).to(Some(
+        "library(data.table); source('h.R'); if (other) library(dplyr)".to_string(),
+    ));
+    check_attach(
+        &db,
+        files[1],
+        "first(x)",
+        "Unknown | function(table)",
+        &["xts.R", "dplyr.R", "data.table.R"],
+        &[&["xts?", "unindexed?"], &["xts?", "dplyr?", "data.table"]],
+        true,
+    );
+}
+
+#[test]
+fn an_unread_dependency_can_have_attached_a_later_package_first() {
+    let (mut db, _dir, _) = library_db(&[WRAPPER, MASK, FRONT]);
+    let code = "if (flag) library(wrapper); base::library(front); base::library(mask); f(1); run <- function() f(2)";
+    let file = workspace_scripts(&mut db, &[("main.R", code)])[0];
+    for needle in ["f(1)", "f(2)"] {
+        check_attach(
+            &db,
+            file,
+            needle,
+            "function(mask) | function(front) | Unknown",
+            &["mask.R", "front.R"],
+            &[&["mask?", "front?", "unindexed?"]],
+            true,
+        );
+    }
+}
+
+const ZZZ: Library = ("zzz", "export(unrelated)", Some("unrelated <- 1"), "");
+const GUARD: &str = "if (flag) library(zzz)\n";
+
+// The trees share the same package files. Compare actual definitions and
+// supplier evidence, normalizing only the path to each tree's sourcing file.
+fn check_unrelated_attach(
+    libraries: &[Library],
+    scripts: &[(&str, &str)],
+    head: &str,
+) -> [Option<String>; 2] {
+    let mut installed = libraries.to_vec();
+    installed.push(ZZZ);
+    let (db, _dir, _) = library_db(&installed);
+    check_attach_trees(db, scripts, head)
+}
+
+// List the sourcing chain through the head first, then any other files.
+// A collation sibling or a sourced child forwards only certain attaches,
+// so inserting the guard there does not trigger replay at the head.
+fn check_attach_trees(
+    mut db: OakDatabase,
+    scripts: &[(&str, &str)],
+    head: &str,
+) -> [Option<String>; 2] {
+    let eager = format!("{head}(1)");
+    let Some(target_index) = scripts.iter().position(|(_, text)| text.contains(&eager)) else {
+        panic!("Missing {eager}")
+    };
+    // Each line is a complete statement. Try one insertion at a time,
+    // including both sides of each source call and the end of the file.
+    let insertions = scripts.iter().enumerate().flat_map(|(file, (_, source))| {
+        std::iter::once(0)
+            .chain(source.match_indices('\n').map(|(pos, _)| pos + 1))
+            .map(move |offset| Some((file, offset)))
+    });
+    let insertions: Vec<_> = std::iter::once(None).chain(insertions).collect();
+    let mut trees = Vec::new();
+    for (tree, &insertion) in insertions.iter().enumerate() {
+        for (index, &(path, text)) in scripts.iter().enumerate() {
+            let mut source = text.to_string();
+            if let Some((_, offset)) = insertion.filter(|&(file, _)| file == index) {
+                source.insert_str(offset, GUARD);
+            }
+            let source = source
+                .replace("source('", &format!("source('tree{tree}/"))
+                .replace("sourceDir('", &format!("sourceDir('tree{tree}/"));
+            trees.push((format!("tree{tree}/{path}"), source));
+        }
+    }
+    let scripts_per_tree = scripts.len();
+    let direct = scripts[..target_index]
+        .last()
+        .and_then(|(path, _)| path.rsplit('/').next());
+    let scripts = trees
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect::<Vec<_>>();
+    let files = workspace_scripts(&mut db, &scripts);
+    let targets = files
+        .chunks_exact(scripts_per_tree)
+        .map(|tree| tree[target_index]);
+    [eager, format!("{head}(2)")].map(|needle| {
+        let readers = |file: File, insertion: Option<(usize, usize)>| {
+            let offset = last(&db, file, &needle);
+            reset_lookup_counts();
+            let Some(report) = file.suppliers_at(&db, offset) else {
+                panic!("Missing report")
+            };
+            if let Some((inserted, _)) = insertion {
+                let expected = if inserted == target_index {
+                    report.paths.len()
+                } else if inserted < target_index {
+                    report.paths.len() - 1
+                } else {
+                    0
+                };
+                assert_eq!(lookup_counts().attach_replays, expected);
+            }
+            let paths = report
+                .paths
+                .iter()
+                .map(|path| {
+                    (
+                        path.sourcing_file
+                            .map(|file| file.path(&db).file_name().unwrap_or_default().to_string()),
+                        path.suppliers.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            (
+                checked_type_at(&db, file, &needle),
+                file.resolve_at(&db, offset),
+                paths,
+                report.uncertain_attach,
+                report.supplying_package(&db).map(str::to_string),
+                report.packages,
+                file.name_may_be_in_scope(&db, offset),
+            )
+        };
+        let original = readers(files[target_index], None);
+        if direct.is_some() {
+            assert_eq!(original.2[1].0.as_deref(), direct);
+        }
+        for (target, &insertion) in targets.clone().zip(&insertions).skip(1) {
+            assert_eq!(readers(target, insertion), original);
+        }
+        original.0
+    })
+}
+
+const HEADS: &str = "f(1); run <- function() f(2)\n";
+
+#[test]
+fn unrelated_attach_preserves_the_shiny_callers_cross_file_order() {
+    let shiny = (
+        "shiny",
+        "export(dataTableOutput)",
+        Some("dataTableOutput <- function(shiny) 1"),
+        "",
+    );
+    let dt = (
+        "DT",
+        "export(dataTableOutput)",
+        Some("dataTableOutput <- function(dt) 1"),
+        "",
+    );
+    let types = check_unrelated_attach(
+        &[shiny, dt],
+        &[
+            ("app.R", "source('helpers.R')\nshinyApp(ui, server)\n"),
+            (
+                "helpers.R",
+                "dataTableOutput(1); out <- function() dataTableOutput(2)\n",
+            ),
+            ("global.R", "library(DT)\n"),
+        ],
+        "dataTableOutput",
+    );
+    assert_eq!(types, [shown("function(dt)"), shown("function(dt)")]);
+}
+
+#[test]
+fn unrelated_attach_keeps_the_grandparent_ahead_of_the_callers_cross_file_band() {
+    let types = check_unrelated_attach(
+        &[MASK, FRONT, ("shiny", "", Some(""), "")],
+        &[
+            ("main.R", "library(mask)\nsource('app.R')\n"),
+            ("app.R", "source('helpers.R')\nshinyApp(ui, server)\n"),
+            ("helpers.R", HEADS),
+            ("global.R", "library(front)\n"),
+        ],
+        "f",
+    );
+    assert_eq!(types, [shown("function(mask)"), shown("function(mask)")]);
+}
+
+#[test]
+fn unrelated_attach_preserves_the_direct_callers_repeat() {
+    let types = check_unrelated_attach(
+        &[MASK, FRONT],
+        &[
+            ("main.R", "library(mask)\nlibrary(front)\nsource('mid.R')\n"),
+            ("mid.R", "library(mask)\nsource('h.R')\n"),
+            ("h.R", HEADS),
+        ],
+        "f",
+    );
+    assert_eq!(types, [shown("function(mask)"), shown("function(mask)")]);
+}
+
+#[test]
+fn unrelated_attach_preserves_a_winner_after_an_unread_dependency() {
+    let types = check_unrelated_attach(
+        &[WRAPPER, FRONT],
+        &[(
+            "main.R",
+            "library(wrapper)\nlibrary(front)\nf(1); run <- function() f(2)\n",
+        )],
+        "f",
+    );
+    assert_eq!(types, [shown("function(front)"), shown("function(front)")]);
+}
+
+#[test]
+fn unrelated_attach_preserves_a_winner_after_an_uninstalled_package() {
+    let types = check_unrelated_attach(
+        &[FRONT],
+        &[(
+            "main.R",
+            "library(absent)\nlibrary(front)\nf(1); run <- function() f(2)\n",
+        )],
+        "f",
+    );
+    assert_eq!(types, [shown("function(front)"), shown("function(front)")]);
+}
+
+#[test]
+fn unrelated_attach_preserves_consulted_packages() {
+    check_unrelated_attach(
+        &[MID, FRONT],
+        &[(
+            "main.R",
+            "library(front)\nlibrary(mid)\nf(1); run <- function() f(2)\n",
+        )],
+        "f",
+    );
+}
+
+#[test]
+fn unrelated_attach_after_a_winner_is_not_a_consulted_package() {
+    let (mut db, _dir, packages) = library_db(&[FRONT, ZZZ]);
+    let file = workspace_scripts(&mut db, &[(
+        "main.R",
+        "library(front); if (flag) library(zzz); f(1); run <- function() f(2)",
+    )])[0];
+    for needle in ["f(1)", "f(2)"] {
+        let Some(report) = file.suppliers_at(&db, last(&db, file, needle)) else {
+            panic!("Missing report")
+        };
+        assert_eq!(report.packages, [packages[0]]);
+    }
+}
+
+#[test]
+fn a_later_sibling_arm_is_not_excluded_from_the_deferred_caller_view() {
+    let (mut db, _dir, packages) = library_db(&[MASK, ("base", "", Some("x <- 1"), "")]);
+    packages[1].set_export_names(
+        &mut db,
+        Some(vec![
+            "library".to_string(),
+            "source".to_string(),
+            "x".to_string(),
+        ]),
+    );
+    let files = workspace_scripts(&mut db, &[
+        ("main.R", "if (flag) source('h.R') else library(mask)"),
+        ("h.R", HEADS),
+    ]);
+    let file = files[1];
+    // The eager view stops at source(). The deferred view sees the later
+    // attach but cannot tell that it belongs to the opposite arm.
+    assert!(file.resolve_at(&db, last(&db, file, "f(1)")).is_empty());
+    check_attach(
+        &db,
+        file,
+        "f(2)",
+        "Unknown",
+        &["mask.R"],
+        &[&[], &["mask?"]],
+        true,
+    );
+}
+
+#[test]
+fn unrelated_attach_preserves_local_and_inherited_readers() {
+    let wrapper = ("wrapper", "", None, "mask, other");
+    let relay = ("relay", "export(f)\nimportFrom(mask, f)", None, "");
+    for prefix in [
+        "",
+        "library(mask)\nlibrary(front)\nlibrary(mask)\n",
+        "library(wrapper)\nlibrary(front)\nlibrary(mask)\n",
+        "library(front)\nlibrary(relay)\nlibrary(mid)\n",
+        "library(front)\nlibrary(nosite)\n",
+        "library(front)\nlibrary(mid)\nlibrary(other)\n",
+        "if (other) library(mask) else library(mask)\n",
+        "if (other) library(mask)\nlibrary(front)\nlibrary(mask)\n",
+    ] {
+        let libraries = [
+            MASK,
+            FRONT,
+            MID,
+            OTHER,
+            wrapper,
+            relay,
+            ("nosite", "export(f)", None, ""),
+        ];
+        check_unrelated_attach(&libraries, &[("main.R", &format!("{prefix}{HEADS}"))], "f");
+        check_unrelated_attach(
+            &libraries,
+            &[
+                ("main.R", &format!("{prefix}source('mid.R')\n")),
+                ("mid.R", "source('h.R')\n"),
+                ("h.R", HEADS),
+            ],
+            "f",
+        );
+    }
+}
+
+#[test]
+fn unrelated_attach_preserves_pinned_and_deferred_winners() {
+    for main in [
+        "library(dplyr)\nsource('h.R')\nlibrary(MASS)\n",
+        "source('h.R')\nlibrary(MASS)\n",
+        "library(dplyr)\nsource('h.R')\nlibrary(MASS)\nsource('h.R')\n",
+    ] {
+        for child in ["", "library(dplyr)\n"] {
+            let helper = format!("{child}select(1); run <- function() select(2)\n");
+            check_unrelated_attach(
+                &[DPLYR_SELECT, MASS_SELECT],
+                &[("main.R", main), ("h.R", &helper)],
+                "select",
+            );
+        }
+    }
+}
+
+#[test]
+fn unrelated_attach_preserves_an_unpinned_callers_packages() {
+    check_unrelated_attach(
+        &[FRONT, MID],
+        &[
+            (
+                "main.R",
+                "library(front)\nlibrary(mid)\nload <- function() source('h.R')\n",
+            ),
+            ("h.R", HEADS),
+        ],
+        "f",
+    );
+}
+
+#[test]
+fn unrelated_attach_preserves_a_conditional_export_at_two_grandparent_calls() {
+    let maybe = (
+        "maybe",
+        "if (unix) export(f)",
+        Some("f <- function(x) x"),
+        "",
+    );
+    check_unrelated_attach(
+        &[maybe],
+        &[
+            (
+                "main.R",
+                "library(maybe)\nsource('mid.R')\nsource('mid.R')\n",
+            ),
+            ("mid.R", "source('h.R')\n"),
+            ("h.R", HEADS),
+        ],
+        "f",
+    );
+}
+
+#[test]
+fn unrelated_attach_preserves_a_shared_grandparents_consultations() {
+    let maybe = (
+        "maybe",
+        "if (unix) export(f)",
+        Some("f <- function(x) x"),
+        "",
+    );
+    check_unrelated_attach(
+        &[maybe],
+        &[
+            (
+                "main.R",
+                "library(maybe)\nsource('left.R')\nsource('right.R')\n",
+            ),
+            ("left.R", "source('mid.R')\n"),
+            ("right.R", "source('mid.R')\n"),
+            ("mid.R", "source('h.R')\n"),
+            ("h.R", HEADS),
+        ],
+        "f",
+    );
+}
+
+#[test]
+fn unrelated_attach_preserves_a_lifted_unpinned_caller() {
+    check_unrelated_attach(
+        &[FRONT],
+        &[
+            (
+                "main.R",
+                "library(front)\nload <- function() source('mid.R')\n",
+            ),
+            ("mid.R", "source('h.R')\n"),
+            ("h.R", HEADS),
+        ],
+        "f",
+    );
+}
+
+#[test]
+fn unrelated_attach_preserves_the_base_stub_and_its_mask() {
+    for prefix in ["", "library(maskstop)\nlibrary(mid)\nlibrary(maskstop)\n"] {
+        check_unrelated_attach(
+            &[MASK_STOP, MID],
+            &[(
+                "main.R",
+                &format!("{prefix}stop(1); run <- function() stop(2)\n"),
+            )],
+            "stop",
+        );
+    }
+}
+
+#[test]
+fn unrelated_attach_preserves_source_dir_forwards() {
+    for lifted in [false, true] {
+        let middle = ("R/h.R", "source('helper.R')\n");
+        let mut scripts = vec![("main.R", "sourceDir('R')\n")];
+        if lifted {
+            scripts.extend([middle, ("helper.R", HEADS)]);
+        } else {
+            scripts.push(("R/h.R", HEADS));
+        }
+        scripts.push(("R/a.R", "library(front)\n"));
+        let types = check_unrelated_attach(&[FRONT], &scripts, "f");
+        assert_eq!(types[1], shown("function(front)"));
+    }
+}
+
+#[test]
+fn unrelated_attach_preserves_a_whole_file_body_consultation() {
+    let main = (
+        "main.R",
+        "library(front)\nload <- function() { if (verbose) library(mid); source('h.R') }\n",
+    );
+    check_unrelated_attach(&[FRONT, MID], &[main, ("h.R", HEADS)], "f");
+    check_unrelated_attach(
+        &[FRONT, MID],
+        &[main, ("h.R", "source('helper.R')\n"), ("helper.R", HEADS)],
+        "f",
+    );
+}
+
+#[test]
+fn replay_terminates_for_a_source_cycle_and_a_self_source() {
+    for target in ["b.R", "a.R"] {
+        let (mut db, _dir, _) = library_db(&[MASK, FRONT]);
+        let main = format!(
+            "base::library(front); if (flag) base::library(mask); source('{target}'); {HEADS}"
+        );
+        let other = if target == "b.R" { "source('a.R')" } else { "" };
+        let files = workspace_scripts(&mut db, &[
+            ("a.R", &main),
+            ("b.R", other),
+            ("caller.R", "source('a.R')"),
+        ]);
+        // The cyclic edge drops out during indexing. The independent caller
+        // keeps a sourced alternative that exercises inherited replay.
+        for (needle, ty) in [
+            ("f(1)", "function(mask) | function(front)"),
+            ("f(2)", "Unknown | function(front)"),
+        ] {
+            check_attach(
+                &db,
+                files[0],
+                needle,
+                ty,
+                &["mask.R", "front.R"],
+                &[&["mask?", "front"], &["mask?", "front"]],
+                true,
+            );
+        }
+    }
+}
+
+#[test]
+fn unrelated_attach_preserves_a_head_in_the_caller() {
+    let types = check_unrelated_attach(
+        &[FRONT],
+        &[
+            (
+                "main.R",
+                "source('child.R')\nf(1); run <- function() f(2)\n",
+            ),
+            ("child.R", "library(front)\n"),
+        ],
+        "f",
+    );
+    assert_eq!(types, [shown("function(front)"), shown("function(front)")]);
+}
+
+#[test]
+fn unrelated_attach_preserves_dataset_evidence() {
+    let (mut db, _dir, packages) = library_db(&[FRONT, ("data", "", None, ""), ZZZ]);
+    packages[1].set_lazy_data(&mut db, vec![String::from("f")]);
+    check_attach_trees(
+        db,
+        &[
+            ("main.R", "library(front)\nlibrary(data)\nsource('h.R')\n"),
+            ("h.R", HEADS),
+        ],
+        "f",
     );
 }

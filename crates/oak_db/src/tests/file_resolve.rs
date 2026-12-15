@@ -830,14 +830,14 @@ fn test_resolve_does_not_see_a_library_call_in_a_function_body() {
 }
 
 #[test]
-fn test_resolve_does_not_see_a_conditional_top_level_library_call() {
+fn test_resolve_can_see_a_conditional_top_level_library_call() {
     let mut db = TestDb::new();
     let root = workspace_root(&db, "ws");
     let dep_ns = Namespace {
         exports: SortedVec::from_vec(vec!["dep_fn".to_string()]),
         ..Default::default()
     };
-    let (dep, _dep_files) = make_package(&mut db, "dep", dep_ns, &[(
+    let (dep, dep_files) = make_package(&mut db, "dep", dep_ns, &[(
         "ws/dep/R/z.R",
         "dep_fn <- function() 1\n",
     )]);
@@ -853,7 +853,7 @@ fn test_resolve_does_not_see_a_conditional_top_level_library_call() {
     db.workspace_roots().set_roots(&mut db).to(vec![root]);
 
     let offset = append_lazy_use(&mut db, a, "dep_fn");
-    assert!(a.resolve_at(&db, offset).is_empty());
+    assert_eq!(resolve_one(&db, a, offset).file(&db), dep_files[0]);
 }
 
 #[test]

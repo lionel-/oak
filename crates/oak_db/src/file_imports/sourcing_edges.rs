@@ -32,6 +32,7 @@ pub(crate) struct SourcingEdges {
     attaches: Vec<AttachOccurrence>,
     /// The attaches [`AttachView::Eof`] sees.
     at_end_of_file: AttachSet,
+    has_dropped: bool,
     /// Each eager `source()` call with a resolved workspace target, in call
     /// order. Lazy calls are only a flag in [`TargetCalls`].
     calls: Vec<SourceCall>,
@@ -94,13 +95,17 @@ impl File {
     ///
     /// Reads only this file's semantic index and [`File::source_sites()`].
     /// No cycle handler: building a semantic index never reads inherited
-    /// layers or runs a finished value lookup, the two routes to this query.
+    /// layers, which supply caller views to finished lookups.
     #[salsa::tracked(returns(ref))]
     pub(crate) fn sourcing_edges(self, db: &dyn Db) -> SourcingEdges {
         let index = self.semantic_index(db);
 
         // `attach_calls()` yields the latest call first.
-        let mut occurrences: Vec<_> = attach_calls(index).collect();
+        let mut occurrences: Vec<_> = if index.has_attaches() {
+            attach_calls(index).collect()
+        } else {
+            Vec::new()
+        };
         occurrences.reverse();
         let attach_set = |view: AttachView| {
             let indices = occurrences
@@ -112,7 +117,9 @@ impl File {
             AttachSet(indices)
         };
         let at_end_of_file = attach_set(AttachView::Eof);
-
+        let has_dropped = occurrences.iter().any(|(call, _, region)| {
+            index.scope_is_eager(call.scope()) && !index.attach_is_certain(call.scope(), region)
+        });
         let mut calls: Vec<SourceCall> = Vec::new();
         let mut by_target: FxHashMap<File, TargetCalls> = FxHashMap::default();
         // The sites of one call share its offset and are consecutive. The
@@ -170,6 +177,7 @@ impl File {
             file: self,
             attaches,
             at_end_of_file,
+            has_dropped,
             calls,
             by_target,
         }
@@ -203,6 +211,15 @@ pub(crate) struct SourcingEdge<'a> {
 }
 
 impl<'a> SourcingEdge<'a> {
+    pub(super) fn needs_replay(&self) -> bool {
+        self.edges.has_dropped
+    }
+
+    pub(super) fn first_rank(&self) -> Option<SourceRank> {
+        let first = self.calls?.eager.first()?;
+        Some(self.edges.call(first.call).rank)
+    }
+
     /// Every eager call of the target together. `None` in the deferred view,
     /// which reads the end-of-file state, or when no eager call sources the
     /// target.
@@ -258,6 +275,10 @@ pub(crate) struct PinnedCalls<'a> {
 }
 
 impl<'a> PinnedCalls<'a> {
+    pub(super) fn first_rank(&self) -> SourceRank {
+        self.edges.call(self.first.call).rank
+    }
+
     /// The calls in call order.
     fn entries(&self) -> impl DoubleEndedIterator<Item = &'a PinnedEntry> + use<'a> {
         iter::once(self.first).chain(self.rest)
@@ -325,27 +346,12 @@ impl<'a> Unpinned<'a> {
             },
         }
     }
-
-    /// Whether the contribution's layers offer candidates without masking:
-    /// true for the whole file, which a lazy call may see before any of its
-    /// definitions.
-    pub(crate) fn is_possible(&self) -> bool {
-        matches!(self, Unpinned::WholeFile(_))
-    }
 }
 
 impl SourcingEdges {
-    /// A dropped eager attach is absent from the end-of-file set. Skip
-    /// the per-name check on callers where all eager attaches are certain.
-    pub(super) fn has_dropped_attaches(&self) -> bool {
-        let eager = self
-            .attaches
-            .iter()
-            .filter(|attach| !attach.in_body)
-            .count();
-        !self.by_target.is_empty() && eager != self.at_end_of_file.0.len()
+    pub(super) fn has_attaches(&self) -> bool {
+        !self.attaches.is_empty()
     }
-
     fn call(&self, call: CallIndex) -> &SourceCall {
         &self.calls[call.0]
     }

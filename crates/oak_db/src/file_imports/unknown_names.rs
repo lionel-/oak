@@ -3,7 +3,6 @@
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_package_metadata::namespace::Namespace;
-use oak_semantic::semantic_index::AttachRegion;
 use oak_semantic::semantic_index::SemanticDiagnostic;
 use rustc_hash::FxHashSet;
 
@@ -14,7 +13,6 @@ use super::CollationView;
 use super::FileLoadLayers;
 use super::InheritedLayers;
 use super::LayerPackage;
-use crate::imports::attach_may_bind;
 use crate::load_context::load_context;
 use crate::load_context::search_path_kind;
 use crate::load_context::LoadKind;
@@ -28,30 +26,9 @@ use crate::Package;
 impl File {
     /// Whether a binding is possible for the unknown-name diagnostic. A missing report
     /// is uncheckable, not a lookup miss.
-    pub fn name_may_be_in_scope(self, db: &dyn Db, offset: TextSize, name: &str) -> bool {
+    pub fn name_may_be_in_scope(self, db: &dyn Db, offset: TextSize) -> bool {
         self.suppliers_at(db, offset)
-            .is_none_or(|report| report.has_evidence() || report.uncertain_eager_attach) ||
-            self.lazy_unconfirmed_attach_may_bind(db, offset, name)
-    }
-
-    /// Deferred uses retain their existing policy for unconfirmed forwarded
-    /// attaches; local eager candidates are handled by supplier lookup.
-    fn lazy_unconfirmed_attach_may_bind(self, db: &dyn Db, offset: TextSize, name: &str) -> bool {
-        let index = self.semantic_index(db);
-        let (scope, _) = index.scope_at(offset);
-        if index.scope_is_eager(scope) {
-            return false;
-        }
-        let view = AttachView::Lazy {
-            offset,
-            scope_id: scope,
-        };
-        attach_calls(index).any(|(call, package, region)| {
-            matches!(region, AttachRegion::Unknown) &&
-                // Check the timing and scope if this attach did execute.
-                view.sees(index, call, &AttachRegion::Unconditional) &&
-                attach_may_bind(db, self, search_path_kind(db, self).attached_names(), package, name)
-        })
+            .is_none_or(|report| report.has_evidence() || report.uncertain_attach)
     }
 
     /// Whether to enable resolver-based unknown-name warnings for this file.
@@ -87,7 +64,7 @@ impl File {
 
         for view in [CollationView::Eager, CollationView::Deferred] {
             gate.load_layers(self.cross_file_layers(db, view));
-            for site in self.inherited_layers(db, view) {
+            for site in self.listed_layers(db, view) {
                 // Each call alternative walks a subset of the merged walk's
                 // names with the same seed and environment, so this band's
                 // packages cover the calls' attaches. Its completeness

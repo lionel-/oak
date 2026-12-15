@@ -17,6 +17,7 @@ use rustc_hash::FxHashSet;
 
 use crate::file_imports::LookupFrame;
 use crate::file_imports::LookupLayer;
+use crate::file_imports::PossibleSupplier;
 use crate::lookup_counts::count_work;
 use crate::package_resolve::Binding;
 use crate::package_resolve::Condition;
@@ -84,7 +85,7 @@ pub enum Segment {
 
 /// One scope or layer that contributes to the name on a path.
 #[derive(Clone)]
-pub(crate) struct Step<'db> {
+pub(crate) struct Step<'db, P = PackageResolution<'db>> {
     pub(crate) segment: Segment,
     /// The walk's name, which [`Self::into_candidates()`] resolves.
     name: Name<'db>,
@@ -94,13 +95,13 @@ pub(crate) struct Step<'db> {
     /// already applies it. The supplier report also reads it for evidence
     /// that doesn't cover the name.
     pub(crate) certain: bool,
-    /// An eager attach that may not have run. The report records its
+    /// A package whose position is possible. The report records its
     /// uncertainty separately from other layers that may not be in front.
     pub(crate) possible_attach: bool,
     /// Where the step's writes come from and as of when they describe the
     /// value at the use. A reader of values matches on it, and
     /// [`Self::into_candidates()`] projects it to definitions.
-    pub(crate) source: StepSource<'db, PackageResolution<'db>>,
+    pub(crate) source: StepSource<'db, P>,
     /// Candidates that the clones of one step resolve at most once between
     /// them ([`Self::shared()`]). Request-local: the walk's steps never
     /// outlive the walk.
@@ -128,7 +129,9 @@ impl<'db> Step<'db> {
             None => source.candidates(db, name),
         }
     }
+}
 
+impl<'db, P> Step<'db, P> {
     /// This step with candidates that its clones resolve at most once
     /// between them, for the own top level step the walk hands to every
     /// path that holds it.
@@ -141,8 +144,8 @@ impl<'db> Step<'db> {
 /// Where a step's writes come from, and as of when they describe the value
 /// at the use. The walk assigns it from the step's role on its path, so a
 /// reader of values never infers it from a layer's kind, its certainty or a
-/// definition's file. The walk carries a package resolution;
-/// a value step carries only its function identities and unknown flag.
+/// definition's file. The package payload is the resolution for navigation
+/// and reports, and only the function identities and unknown flag for values.
 #[derive(Clone)]
 pub enum StepSource<'db, P = PackageValue<'db>> {
     /// The bindings of `scope` of `file` that reach the use, read at the use:
@@ -167,6 +170,26 @@ pub enum StepSource<'db, P = PackageValue<'db>> {
     SourceCall(SourceCallView),
     /// A package layer, with the result for this reader.
     Package(P),
+}
+
+/// The package payload, independent of the binding that determines coverage.
+/// Navigation and reports carry the resolution directly. Only opaque steps
+/// need a closure, so ordinary steps never store or dispatch on a lazy key.
+pub(crate) trait StepPackage<'db>: Clone {
+    fn resolved(db: &'db dyn Db, resolution: PackageResolution<'db>) -> Self;
+
+    /// Only a reader of sites needs to identify an opaque supplier.
+    fn opaque(resolve: impl FnOnce() -> PackageResolution<'db>) -> Self;
+}
+
+impl<'db> StepPackage<'db> for PackageResolution<'db> {
+    fn resolved(_: &'db dyn Db, resolution: Self) -> Self {
+        resolution
+    }
+
+    fn opaque(resolve: impl FnOnce() -> Self) -> Self {
+        resolve()
+    }
 }
 
 impl<'db> StepSource<'db, PackageResolution<'db>> {
@@ -195,16 +218,13 @@ impl<'db> StepSource<'db, PackageResolution<'db>> {
 
 /// What a reader projects from a [`LookupWalk`], in lookup order. Readers
 /// request definitions and optional evidence, never a stopping policy.
-pub(crate) trait Visit<'db> {
-    /// Check for unplaced attaches at deferred uses and in sourcing files.
-    const UNPLACED_ATTACHES: bool = false;
-
-    fn step(&mut self, step: Step<'db>);
+pub(crate) trait Visit<'db, P = PackageResolution<'db>> {
+    fn step(&mut self, step: Step<'db, P>);
 
     /// Project a callee binding and report whether it has a non-function
     /// member. Readers without type evidence treat every binding as a
     /// candidate and skip none.
-    fn callee_step(&mut self, step: Step<'db>) -> bool {
+    fn callee_step(&mut self, step: Step<'db, P>) -> bool {
         self.step(step);
         false
     }
@@ -214,24 +234,24 @@ pub(crate) trait Visit<'db> {
     /// one. A walk that ends in the lexical scopes begins no path.
     fn path(&mut self, _sourcing_file: Option<File>) {}
 
+    /// A replay ruled out a visible package. It contributes no step, but
+    /// a report still tracks the installed packages that were consulted.
+    fn consulted(&mut self, _package: impl FnOnce() -> Package) {}
+
     /// A possible binding without a known supplier: an unidentified
     /// lexical environment or an attach gap ([`LookupLayer::UnknownAttaches`]).
     /// A definite binding stops lookup before any gap behind it.
     fn gap(&mut self, _segment: Segment) {}
-
-    /// Unplaced attaches have no route to report. Only types need the
-    /// competing unknown value.
-    fn unplaced_attach(&mut self) {}
 }
 
 /// The layer chains of the paths after the loader environment, from
 /// [`LookupWalk::chains()`].
 #[derive(Default)]
-struct Chains {
+struct Chains<'db> {
     /// The file's own fallback context.
-    own: Option<Vec<LookupLayer>>,
+    own: Option<Vec<LookupLayer<'db>>>,
     /// One chain per sourcing context, with the sourcing file that gives it.
-    sourcing: Vec<(File, Vec<LookupLayer>)>,
+    sourcing: Vec<(File, Vec<LookupLayer<'db>>)>,
 }
 
 /// Lookup of one name, in frames. A definite write hides all earlier
@@ -263,14 +283,18 @@ enum Position<'db> {
         bindings: &'db Bindings,
     },
     /// A layer, with how a file layer's writes describe the value.
-    Layer { layer: StepLayer, read: FileRead },
+    Layer {
+        layer: StepLayer<'db>,
+        read: FileRead,
+    },
 }
 
 /// A lookup layer that can give a step. An attach gap goes straight to
 /// the visitor and never becomes a position.
-pub(crate) enum StepLayer {
+pub(crate) enum StepLayer<'db> {
     Import { layer: ImportLayer, certain: bool },
-    PossibleAttach(Package),
+    OpaqueImport(Package),
+    PossibleAttach(PossibleSupplier<'db>),
     MissingBase { certain: bool },
 }
 
@@ -310,7 +334,7 @@ impl<'db> LookupWalk<'db> {
     }
 
     /// Visit the shared lexical prefix, then each reachable path in full.
-    pub(crate) fn run(&self, visit: &mut impl Visit<'db>) {
+    pub(crate) fn run<P: StepPackage<'db>>(&self, visit: &mut impl Visit<'db, P>) {
         if !self.lexical(visit) {
             self.fork(visit);
         }
@@ -318,7 +342,7 @@ impl<'db> LookupWalk<'db> {
 
     /// Stop before building loader or sourcing contexts if a lexical
     /// frame settles the lookup. A skipped frame still has an enclosure.
-    fn lexical<V: Visit<'db>>(&self, visit: &mut V) -> bool {
+    fn lexical<P: StepPackage<'db>>(&self, visit: &mut impl Visit<'db, P>) -> bool {
         for environment in self.lookup.lexical() {
             let mut frame = Frame::default();
             let steps = environment.bindings.into_iter().map(|bindings| {
@@ -341,7 +365,7 @@ impl<'db> LookupWalk<'db> {
     /// The own path reads the top level at its load position. A sourcing
     /// path shares that step, not the surrounding loader siblings. Build
     /// only the tails that the two kinds of path can reach.
-    fn fork<V: Visit<'db>>(&self, visit: &mut V) {
+    fn fork<P: StepPackage<'db>>(&self, visit: &mut impl Visit<'db, P>) {
         visit.path(None);
         let mut own_top_level = None;
         let mut own_falls_through = false;
@@ -379,7 +403,7 @@ impl<'db> LookupWalk<'db> {
                 .map(|position| self.evaluate(Segment::Alternative, position).shared());
         }
         let chains = if !ended || !own_bound {
-            self.chains::<V>(!ended, !own_bound)
+            self.chains(!ended, !own_bound)
         } else {
             Chains::default()
         };
@@ -402,9 +426,9 @@ impl<'db> LookupWalk<'db> {
     /// A top-level caller's end-of-file binding includes this file's writes
     /// and can overwrite them. Read it first for a lazy use. Build no call
     /// views or search-path tails unless a non-function actually reaches us.
-    fn bound_sourcing_paths<V: Visit<'db>>(
+    fn bound_sourcing_paths<P: StepPackage<'db>, V: Visit<'db, P>>(
         &self,
-        own: Step<'db>,
+        own: Step<'db, P>,
         include_others: bool,
         visit: &mut V,
     ) {
@@ -442,7 +466,7 @@ impl<'db> LookupWalk<'db> {
             }
             let tails = tails.get_or_insert_with(|| {
                 let mut tails = FxHashMap::<File, Vec<_>>::default();
-                for (file, layers) in self.chains::<V>(false, true).sourcing {
+                for (file, layers) in self.chains(false, true).sourcing {
                     tails.entry(file).or_default().push(layers);
                 }
                 tails
@@ -487,12 +511,9 @@ impl<'db> LookupWalk<'db> {
 
     /// The fallback chain of the file's own context when `own_fallback`, and
     /// the chain of each sourcing context when `sourcing`, built together.
-    fn chains<V: Visit<'db>>(&self, own_fallback: bool, sourcing: bool) -> Chains {
+    fn chains(&self, own_fallback: bool, sourcing: bool) -> Chains<'db> {
         let mut chains = Chains::default();
-        for (sourcing_file, layers) in
-            self.lookup
-                .alternatives(own_fallback, sourcing, V::UNPLACED_ATTACHES)
-        {
+        for (sourcing_file, layers) in self.lookup.alternatives(own_fallback, sourcing) {
             match sourcing_file {
                 None => chains.own = Some(layers),
                 Some(sourcing_file) => chains.sourcing.push((sourcing_file, layers)),
@@ -503,13 +524,13 @@ impl<'db> LookupWalk<'db> {
 
     /// Sourced files share the caller's frame. On a covered path skip the
     /// remaining file writes, not the caller's imports and attaches.
-    fn path<V: Visit<'db>>(
+    fn path<P: StepPackage<'db>>(
         &self,
-        layers: Vec<LookupLayer>,
+        layers: impl IntoIterator<Item = LookupLayer<'db>>,
         read: FileRead,
         mut shared: Frame,
-        visit: &mut V,
-    ) {
+        visit: &mut impl Visit<'db, P>,
+    ) -> bool {
         let mut parents = FxHashMap::default();
         for layer in layers {
             let (key, layer) = match layer {
@@ -518,15 +539,26 @@ impl<'db> LookupWalk<'db> {
                     certain,
                     frame,
                 } => (frame, StepLayer::Import { layer, certain }),
-                LookupLayer::PossibleAttach(package) => {
-                    (LookupFrame::Independent, StepLayer::PossibleAttach(package))
+                LookupLayer::OpaqueImport(package) => {
+                    (LookupFrame::Independent, StepLayer::OpaqueImport(package))
                 },
+                LookupLayer::Replay(context) => {
+                    count_work!(AttachReplay);
+                    let layers = self.lookup.attach_layers(context);
+                    if self.path(layers.iter().cloned(), read, Frame::default(), visit) {
+                        return true;
+                    }
+                    continue;
+                },
+                LookupLayer::PossibleAttach(position) => (
+                    LookupFrame::Independent,
+                    StepLayer::PossibleAttach(position),
+                ),
                 LookupLayer::MissingBase { certain } => {
                     (LookupFrame::Independent, StepLayer::MissingBase { certain })
                 },
-                LookupLayer::UnplacedAttach => {
-                    count_work!(StepEvaluation);
-                    visit.unplaced_attach();
+                LookupLayer::Consulted(slot) => {
+                    visit.consulted(|| slot.package(self.db));
                     continue;
                 },
                 LookupLayer::UnknownAttaches => {
@@ -545,9 +577,10 @@ impl<'db> LookupWalk<'db> {
             });
             self.walk_frame(frame, step, visit);
             if frame.ends_path() {
-                break;
+                return true;
             }
         }
+        false
     }
 
     /// How the file layers of a sourcing path describe the value. An eager
@@ -565,11 +598,11 @@ impl<'db> LookupWalk<'db> {
     /// the first step. Only a non-function keeps the next frame reachable
     /// past a definite write. Return that answer for the own top level
     /// separately: sourcing paths do not share its loader siblings.
-    fn walk_frame(
+    fn walk_frame<P: StepPackage<'db>>(
         &self,
         frame: &mut Frame,
-        mut steps: impl Iterator<Item = Step<'db>>,
-        visit: &mut impl Visit<'db>,
+        mut steps: impl Iterator<Item = Step<'db, P>>,
+        visit: &mut impl Visit<'db, P>,
     ) -> Option<bool> {
         let mut own = None;
         while !frame.covered {
@@ -592,7 +625,11 @@ impl<'db> LookupWalk<'db> {
     }
 
     /// A position's step. `path()` handles attach gaps directly.
-    fn evaluate(&self, segment: Segment, position: Position<'db>) -> Step<'db> {
+    fn evaluate<P: StepPackage<'db>>(
+        &self,
+        segment: Segment,
+        position: Position<'db>,
+    ) -> Step<'db, P> {
         let (scope, bindings) = match position {
             Position::Bindings { scope, bindings } => (scope, bindings),
             Position::Layer { layer, read } => {
@@ -610,13 +647,13 @@ impl<'db> LookupWalk<'db> {
     }
 
     /// Apply layer certainty once, after classifying the binding.
-    fn new_step(
+    fn new_step<P>(
         &self,
         segment: Segment,
-        source: StepSource<'db, PackageResolution<'db>>,
+        source: StepSource<'db, P>,
         certain: bool,
         binding: Binding,
-    ) -> Step<'db> {
+    ) -> Step<'db, P> {
         count_work!(StepEvaluation);
         let coverage = Coverage::of(certain, binding, self.lookup.kind());
         Step {
@@ -632,26 +669,63 @@ impl<'db> LookupWalk<'db> {
         }
     }
 
-    fn evaluate_layer(
+    fn evaluate_layer<P: StepPackage<'db>>(
         &self,
         segment: Segment,
-        lookup_layer: StepLayer,
+        lookup_layer: StepLayer<'db>,
         read: FileRead,
-    ) -> Step<'db> {
+    ) -> Step<'db, P> {
         #[cfg(feature = "testing")]
         let layer_label = LayerLabel::of(&lookup_layer);
         let db = self.db;
         let name = self.lookup.name();
         let (layer, certain, possible_attach) = match lookup_layer {
             StepLayer::Import { layer, certain } => (layer, certain, false),
-            StepLayer::PossibleAttach(package) => (ImportLayer::Package(package), false, true),
+            StepLayer::PossibleAttach(PossibleSupplier::Known(package)) => {
+                (ImportLayer::Package(package), false, true)
+            },
+            StepLayer::PossibleAttach(PossibleSupplier::Dropped(supplier)) => {
+                // Values need not read the individual package identities.
+                count_work!(StepEvaluation);
+                return Step {
+                    segment,
+                    name,
+                    coverage: supplier.binds(db).then_some(Coverage::Possible),
+                    certain: false,
+                    possible_attach: true,
+                    source: StepSource::Package(P::opaque(|| {
+                        supplier.package(db).attached_binding(db, name, true)
+                    })),
+                    shared: None,
+                    #[cfg(feature = "testing")]
+                    layer: Some(layer_label),
+                };
+            },
+            StepLayer::OpaqueImport(package) => {
+                let resolution = package.attached_binding(db, name, false);
+                return Step {
+                    #[cfg(feature = "testing")]
+                    layer: Some(layer_label),
+                    ..self.new_step(
+                        segment,
+                        StepSource::Package(P::opaque(|| resolution)),
+                        true,
+                        resolution.binding(),
+                    )
+                };
+            },
             StepLayer::MissingBase { certain } => {
                 let resolution = PackageResolution::missing_base(db, name);
                 let binding = resolution.binding();
                 return Step {
                     #[cfg(feature = "testing")]
                     layer: Some(layer_label),
-                    ..self.new_step(segment, StepSource::Package(resolution), certain, binding)
+                    ..self.new_step(
+                        segment,
+                        StepSource::Package(P::resolved(db, resolution)),
+                        certain,
+                        binding,
+                    )
                 };
             },
         };
@@ -685,7 +759,10 @@ impl<'db> LookupWalk<'db> {
             ImportLayer::Package(package) => package.attached_binding(db, name, possible_attach),
             ImportLayer::From(importer) => importer.named_import(db, name),
         };
-        step(StepSource::Package(resolution), resolution.binding())
+        step(
+            StepSource::Package(P::resolved(db, resolution)),
+            resolution.binding(),
+        )
     }
 
     fn own_position(&self) -> Option<Position<'db>> {

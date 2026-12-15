@@ -49,7 +49,7 @@ pub(crate) enum Observation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ObservedReport {
     pub(crate) paths: Vec<ObservedPath>,
-    pub(crate) uncertain_eager_attach: bool,
+    pub(crate) uncertain_attach: bool,
     /// Description paths of the consulted packages, in first-encounter order.
     pub(crate) packages: Vec<String>,
 }
@@ -245,7 +245,7 @@ fn observe_report<'db>(db: &'db dyn Db, report: &SupplierReport<'db>) -> Observe
                     .collect(),
             })
             .collect(),
-        uncertain_eager_attach: report.uncertain_eager_attach,
+        uncertain_attach: report.uncertain_attach,
         packages: report
             .packages
             .iter()

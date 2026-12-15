@@ -869,3 +869,19 @@ evalq(requireNamespace("two"), e)"#,
     assert_eq!(files[0].package_argument_hints(&db), &["one", "two"]);
     assert_eq!(package_fetch_demand_names(&db), vec!["base", "one", "two"]);
 }
+
+#[test]
+fn a_possible_deferred_mask_withholds_the_argument_domain_and_fetch_hint() {
+    let mut db = TestDb::new();
+    register_library(&mut db, &["base", "mask", "hint"]);
+    set_namespace(&mut db, "mask", "export(loadNamespace)");
+    let file = workspace_with_scripts(&mut db, &[(
+        "main.R",
+        "if (flag) library(mask); run <- function() loadNamespace('hint')",
+    )])[0];
+    assert_eq!(file.package_argument_hints(&db), &["mask"]);
+    assert_eq!(package_fetch_demand_names(&db), ["base", "mask"]);
+    set_namespace(&mut db, "mask", "export(other)");
+    assert_eq!(file.package_argument_hints(&db), &["hint", "mask"]);
+    assert_eq!(package_fetch_demand_names(&db), ["base", "hint", "mask"]);
+}

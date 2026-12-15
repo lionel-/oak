@@ -928,7 +928,7 @@ fn test_compares_lazy_suppliers_through_a_sourced_file() {
                 sourcing_file: None,
                 suppliers: vec![supplier],
             }],
-            uncertain_eager_attach: false,
+            uncertain_attach: false,
             packages: vec![],
         }
     ))]);
@@ -976,7 +976,7 @@ fn test_compares_supplier_evidence_without_a_definition() {
                 sourcing_file: None,
                 suppliers: vec![supplier],
             }],
-            uncertain_eager_attach: false,
+            uncertain_attach: false,
             packages: vec![base],
         })),
         Observation::Suppliers(None),

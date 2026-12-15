@@ -898,8 +898,8 @@ fn eager_join_missing_depends_is_not_a_supplier_or_a_miss() {
         let report = file.suppliers_at(&db, offset).unwrap();
         assert!(file.resolve_at(&db, offset).is_empty());
         assert!(!report.has_evidence());
-        assert_eq!(report.uncertain_eager_attach, uncertain);
-        assert_eq!(file.name_may_be_in_scope(&db, offset, "mystery"), uncertain);
+        assert_eq!(report.uncertain_attach, uncertain);
+        assert_eq!(file.name_may_be_in_scope(&db, offset), uncertain);
         if uncertain {
             assert_eq!(report.supplying_package(&db), None);
         }
@@ -1349,7 +1349,7 @@ fn test_later_files_unresolved_attach_leaves_the_deferred_band_incomplete() {
 /// complete, per [`CollationView`].
 fn inherited_complete(db: &TestDb, file: File) -> [Vec<bool>; 2] {
     [CollationView::Eager, CollationView::Deferred].map(|view| {
-        file.inherited_layers(db, view)
+        file.listed_layers(db, view)
             .iter()
             .map(|site| site.attaches.is_complete())
             .collect()

@@ -17,6 +17,7 @@ use camino::Utf8PathBuf;
 use oak_package_metadata::namespace::Namespace;
 use rustc_hash::FxHashMap;
 use salsa::plumbing::AsId;
+use salsa::Database;
 use salsa::Setter;
 
 use crate::test_path::file_path;
@@ -149,6 +150,19 @@ impl TestDb {
     pub(super) fn executions_for(&self, name: &str, file: File) -> usize {
         let id = file.as_id();
         self.count_executions(|key| key.key_index() == id && format!("{key:?}").contains(name))
+    }
+
+    pub(super) fn reused_slot(&self, ingredient: &str) -> bool {
+        self.events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|event| match event.kind {
+                salsa::EventKind::DidReuseInternedValue { key, .. } => {
+                    self.ingredient_debug_name(key.ingredient_index()) == ingredient
+                },
+                _ => false,
+            })
     }
 
     /// [`salsa::attach()`] lets the key's `Debug` formatter resolve query names

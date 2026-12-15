@@ -10,6 +10,7 @@ use oak_semantic::UseId;
 use crate::file_imports::same_attach_view;
 use crate::file_imports::CollationView;
 use crate::file_imports::LookupLayer;
+use crate::file_imports::ReplayContext;
 use crate::Db;
 use crate::File;
 use crate::Name;
@@ -52,7 +53,6 @@ pub struct UseLookup<'db> {
     kind: UseKind,
     name: Name<'db>,
     top_level: OnceCell<Option<&'db Bindings>>,
-    unplaced: OnceCell<bool>,
 }
 
 /// A lexical environment can supply a name even without a snapshot of a
@@ -108,7 +108,6 @@ impl File {
             kind: site.kind(),
             name,
             top_level: OnceCell::new(),
-            unplaced: OnceCell::new(),
         }
     }
 }
@@ -198,6 +197,12 @@ impl<'db> UseLookup<'db> {
         })
     }
 
+    /// The positions for this name, once the walk reaches the attach band.
+    pub(crate) fn attach_layers(&self, context: ReplayContext) -> &'db [LookupLayer<'db>] {
+        self.file
+            .attach_layers(self.db, self.scope, self.use_id, context)
+    }
+
     /// One chain of [`LookupLayer`]s per context, each paired with the
     /// sourcing file that gives it (`None` for the file's own context).
     /// A sourcing file can supply multiple chains for distinct calls and
@@ -207,15 +212,13 @@ impl<'db> UseLookup<'db> {
         &self,
         own_fallback: bool,
         sourcing: bool,
-        unplaced: bool,
-    ) -> Vec<(Option<File>, Vec<LookupLayer>)> {
+    ) -> Vec<(Option<File>, Vec<LookupLayer<'db>>)> {
         self.file.lookup_alternatives_in_scope(
             self.db,
             self.scope,
             self.use_id,
             own_fallback,
             sourcing,
-            unplaced.then_some((self.name, &self.unplaced)),
         )
     }
 

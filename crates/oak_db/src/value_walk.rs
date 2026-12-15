@@ -5,11 +5,14 @@ use crate::lookup_walk::Coverage;
 use crate::lookup_walk::LookupWalk;
 use crate::lookup_walk::Segment;
 use crate::lookup_walk::Step;
+use crate::lookup_walk::StepPackage;
 use crate::lookup_walk::StepSource;
 use crate::lookup_walk::Visit;
+use crate::package_resolve::PackageResolution;
 use crate::use_lookup::UseLookup;
 use crate::Db;
 use crate::File;
+use crate::PackageValue;
 
 /// One step of a use's lookup, as a reader of values sees it.
 pub struct ValueStep<'db> {
@@ -56,23 +59,30 @@ pub trait ValueVisit<'db> {
 impl<'db> UseLookup<'db> {
     /// Walk this use's lookup for a reader of values.
     pub fn walk_values(self, visit: &mut impl ValueVisit<'db>) {
-        let db = self.db();
-        LookupWalk::at_use(self).run(&mut ValueProjection(visit, db));
+        LookupWalk::at_use(self).run(&mut ValueProjection(visit));
+    }
+}
+
+impl<'db> StepPackage<'db> for PackageValue<'db> {
+    fn resolved(db: &'db dyn Db, resolution: PackageResolution<'db>) -> Self {
+        resolution.value(db)
+    }
+
+    fn opaque(_: impl FnOnce() -> PackageResolution<'db>) -> Self {
+        PackageValue::unknown()
     }
 }
 
 /// Include possible bindings even when they have no definitions.
-struct ValueProjection<'a, 'db, V>(&'a mut V, &'db dyn Db);
+struct ValueProjection<'a, V>(&'a mut V);
 
-impl<'db, V: ValueVisit<'db>> Visit<'db> for ValueProjection<'_, 'db, V> {
-    const UNPLACED_ATTACHES: bool = true;
-
-    fn step(&mut self, step: Step<'db>) {
-        self.0.step(ValueStep::new(self.1, step));
+impl<'db, V: ValueVisit<'db>> Visit<'db, PackageValue<'db>> for ValueProjection<'_, V> {
+    fn step(&mut self, step: Step<'db, PackageValue<'db>>) {
+        self.0.step(ValueStep::new(step));
     }
 
-    fn callee_step(&mut self, step: Step<'db>) -> bool {
-        self.0.callee_step(ValueStep::new(self.1, step))
+    fn callee_step(&mut self, step: Step<'db, PackageValue<'db>>) -> bool {
+        self.0.callee_step(ValueStep::new(step))
     }
 
     fn path(&mut self, sourcing_file: Option<File>) {
@@ -82,35 +92,14 @@ impl<'db, V: ValueVisit<'db>> Visit<'db> for ValueProjection<'_, 'db, V> {
     fn gap(&mut self, segment: Segment) {
         self.0.gap(segment);
     }
-
-    fn unplaced_attach(&mut self) {
-        self.0.gap(Segment::Alternative);
-    }
 }
 
 impl<'db> ValueStep<'db> {
-    fn new(db: &'db dyn Db, step: Step<'db>) -> Self {
+    fn new(step: Step<'db, PackageValue<'db>>) -> Self {
         #[cfg(feature = "testing")]
         let label = StepLabel::of(&step);
-        // Coverage already accounts for the binding. Read only the value,
-        // so inference does not depend on navigation sites.
-        let source = match step.source {
-            StepSource::Bindings {
-                file,
-                scope,
-                bindings,
-            } => StepSource::Bindings {
-                file,
-                scope,
-                bindings,
-            },
-            StepSource::EndOfFile(file) => StepSource::EndOfFile(file),
-            StepSource::EagerFile(file) => StepSource::EagerFile(file),
-            StepSource::SourceCall(view) => StepSource::SourceCall(view),
-            StepSource::Package(resolution) => StepSource::Package(resolution.value(db)),
-        };
         Self {
-            source,
+            source: step.source,
             coverage: step.coverage,
             #[cfg(feature = "testing")]
             label,
@@ -132,6 +121,7 @@ mod testing {
     use oak_semantic::ScopeId;
     use oak_semantic::UseId;
 
+    use crate::file_imports::PossibleSupplier;
     use crate::file_resolve::Lookup;
     use crate::file_resolve::SupplierProjection;
     use crate::lookup_walk::Coverage;
@@ -154,7 +144,7 @@ mod testing {
     }
 
     impl StepLabel {
-        pub(crate) fn of(step: &Step) -> Self {
+        pub(crate) fn of<P>(step: &Step<'_, P>) -> Self {
             Self {
                 segment: step.segment,
                 layer: step.layer,
@@ -163,8 +153,11 @@ mod testing {
 
         /// The step as `<kind> <file or package>`: `lexical` for a non-file
         /// scope, `top level` for this file's own top level, `file`,
-        /// `sourcing`, `importFrom of`, `import`, `package` or `possible
-        /// attach` for a layer, with ` (uncertain)` for a layer that might
+        /// `sourcing`, `importFrom of`, `import`, `package`, `possible
+        /// attach`, `opaque attach` or `opaque import` for a layer. Omitting
+        /// the package name keeps value traces independent of the opaque
+        /// supplier's identity. Navigation and reports read it for sites.
+        /// The suffix ` (uncertain)` marks a layer that might
         /// not be in front of the use. A loader sibling is a `file`.
         pub(crate) fn render(self, db: &dyn Db) -> String {
             let Some(LayerLabel { kind, certain }) = self.layer else {
@@ -180,6 +173,8 @@ mod testing {
                 LayerKind::ImportFrom(package) => format!("importFrom of {}", package.name(db)),
                 LayerKind::Import(package) => format!("import {}", package.name(db)),
                 LayerKind::Package(package) => format!("package {}", package.name(db)),
+                LayerKind::OpaqueImport(package) => format!("opaque import {}", package.name(db)),
+                LayerKind::Opaque => return String::from("opaque attach"),
                 LayerKind::PossibleAttach(package) => {
                     return format!("possible attach {}", package.name(db));
                 },
@@ -208,6 +203,8 @@ mod testing {
         Import(Package),
         Package(Package),
         PossibleAttach(Package),
+        OpaqueImport(Package),
+        Opaque,
     }
 
     impl LayerLabel {
@@ -224,7 +221,13 @@ mod testing {
                     (kind, *certain)
                 },
                 StepLayer::MissingBase { certain } => (LayerKind::BaseStub, *certain),
-                StepLayer::PossibleAttach(package) => (LayerKind::PossibleAttach(*package), false),
+                StepLayer::OpaqueImport(package) => (LayerKind::OpaqueImport(*package), true),
+                StepLayer::PossibleAttach(PossibleSupplier::Known(package)) => {
+                    (LayerKind::PossibleAttach(*package), false)
+                },
+                StepLayer::PossibleAttach(PossibleSupplier::Dropped(_)) => {
+                    (LayerKind::Opaque, false)
+                },
             };
             Self { kind, certain }
         }
@@ -298,8 +301,6 @@ mod testing {
     }
 
     impl<'db, V: Visit<'db>> Visit<'db> for Recording<'_, 'db, V> {
-        const UNPLACED_ATTACHES: bool = V::UNPLACED_ATTACHES;
-
         fn step(&mut self, step: Step<'db>) {
             self.record(&step);
             self.inner.step(step);
@@ -310,11 +311,6 @@ mod testing {
             self.inner.callee_step(step)
         }
 
-        fn unplaced_attach(&mut self) {
-            self.labels.push(String::from("unplaced attach"));
-            self.inner.unplaced_attach();
-        }
-
         fn path(&mut self, sourcing_file: Option<File>) {
             let label = match sourcing_file {
                 Some(file) => format!("from {}", file_name(self.db, file)),
@@ -322,6 +318,10 @@ mod testing {
             };
             self.labels.push(label);
             self.inner.path(sourcing_file);
+        }
+
+        fn consulted(&mut self, package: impl FnOnce() -> Package) {
+            self.inner.consulted(package);
         }
 
         fn gap(&mut self, segment: Segment) {

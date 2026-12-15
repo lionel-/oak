@@ -101,6 +101,8 @@ pub struct SemanticIndex {
     // Cross-file call sites recorded during indexing, such as `library()`
     // attachments or `source()` injections.
     semantic_calls: Vec<SemanticCall>,
+    has_attaches: bool,
+    partial_attach_slots: Option<Vec<usize>>,
     attach_candidates: AttachCandidates,
     has_dynamic_attach: bool,
     has_dynamic_source: bool,
@@ -158,7 +160,29 @@ impl SemanticIndex {
         export_values: FxHashMap<String, Value>,
         source_calls: SourceCallBindings,
     ) -> Self {
+        let has_attaches = semantic_calls
+            .iter()
+            .any(|call| matches!(call.kind, SemanticCallKind::Attach { .. }));
+        let partial_attach_slots = (has_attaches &&
+            (!attach_candidates.is_empty() ||
+                semantic_calls.iter().any(|call| {
+                    matches!(call.kind, SemanticCallKind::Attach {
+                        region: AttachRegion::Unknown | AttachRegion::Conditional { .. },
+                        ..
+                    })
+                })))
+        .then(|| {
+            semantic_calls
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, call)| {
+                    matches!(call.kind, SemanticCallKind::Attach { .. }).then_some(slot)
+                })
+                .collect()
+        });
         Self {
+            has_attaches,
+            partial_attach_slots,
             scopes,
             symbol_tables,
             definitions,
@@ -417,6 +441,49 @@ impl SemanticIndex {
             .find(|&id| self.scope(id).kind.is_lazy())
     }
 
+    /// Whether this file records any attach, including forwards and lazy bodies.
+    pub fn has_attaches(&self) -> bool {
+        self.has_attaches
+    }
+
+    /// Whether a position-specific lookup can need more than the visible attaches.
+    pub fn has_partial_attaches(&self) -> bool {
+        self.partial_attach_slots.is_some()
+    }
+
+    /// Replaying many pinned views must not scan all the source calls for
+    /// each rank. Only files with partial attaches need the sparse index.
+    pub fn attach_calls(&self) -> impl Iterator<Item = (usize, &SemanticCall)> {
+        let sparse = self.partial_attach_slots.as_deref();
+        let calls = if sparse.is_some() {
+            &[][..]
+        } else {
+            self.semantic_calls()
+        };
+        sparse
+            .into_iter()
+            .flatten()
+            .map(|&slot| (slot, &self.semantic_calls[slot]))
+            .chain(
+                calls
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, call)| matches!(call.kind, SemanticCallKind::Attach { .. })),
+            )
+    }
+
+    /// Candidates reaching this exact use or source-call start. A sibling
+    /// arm's attaches do not reach the call even when they precede it in text.
+    pub fn attach_candidates_at_start(
+        &self,
+        start: TextSize,
+    ) -> impl Iterator<Item = (&str, TextRange)> {
+        self.attach_candidates
+            .get(&start)
+            .into_iter()
+            .flat_map(|sites| sites.iter().map(|site| (site.package.as_str(), site.range)))
+    }
+
     /// Cross-file call sites (`library()`, `source()`, …) recorded
     /// during indexing.
     pub fn semantic_calls(&self) -> &[SemanticCall] {
@@ -503,18 +570,6 @@ impl SemanticIndex {
         let (scope, _) = self.scope_at(offset);
         let (id, use_site) = self.uses(scope).contains(offset)?;
         Some((scope, id, use_site))
-    }
-
-    /// Reaching eager attach sites whose presence or precedence is not settled
-    /// by the ordinary search path. A site is not proof its package wins lookup.
-    pub fn eager_attach_candidates_at(
-        &self,
-        offset: TextSize,
-    ) -> impl Iterator<Item = (&str, TextRange)> {
-        self.use_at(offset)
-            .and_then(|(_, _, site)| self.attach_candidates.get(&site.range().start()))
-            .into_iter()
-            .flat_map(|sites| sites.iter().map(|site| (site.package.as_str(), site.range)))
     }
 
     /// Compare the reaching attach sets of two known uses. Looking each
