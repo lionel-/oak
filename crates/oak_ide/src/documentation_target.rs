@@ -8,6 +8,7 @@ use oak_db::Definition;
 use oak_db::Environment;
 use oak_db::EnvironmentStatus;
 use oak_db::File;
+use oak_db::Name;
 use oak_db::NamespaceVisibility;
 use oak_db::Package;
 use oak_db::VisibleBinding;
@@ -99,7 +100,7 @@ pub enum BindingOwner {
     /// package comes first. Their help documents the binding.
     Packages(Vec<String>),
     /// Static analysis cannot identify an owner because the name is
-    /// unresolved, its possible suppliers disagree or are unknown, or it has
+    /// unresolved, its suppliers are unknown, or it has
     /// only a guessed `base` target ([`DocumentationLookup::page_target()`]).
     /// The function may be defined in an R session, outside static analysis.
     #[default]
@@ -117,11 +118,8 @@ pub struct DocumentationTarget {
 
 impl DocumentationTarget {
     /// The packages to search for the name's help topic, in priority order.
-    /// Never empty. When a definition is available, re-exports list its
-    /// package first, then the re-exporters back to the written or attached
-    /// package. This prefers the function's own page over roxygen's `reexports`
-    /// page, which has no usage or arguments. Without definitions, the full
-    /// `NAMESPACE` chain is listed in reverse resolution lookup order.
+    /// Never empty. Each owner in navigation order is followed by its
+    /// re-exporters, donor first. Each package appears only once.
     pub fn packages(&self) -> &[DocumentingPackage] {
         &self.packages
     }
@@ -190,60 +188,22 @@ impl DocumentingPackage {
 /// `expression` in `file`, such as `f` or `pkg::f`, using the supplier evidence
 /// signature help also uses ([`callee_description()`]).
 ///
-/// - For `pkg::f` and `pkg:::f`, `pkg` is a candidate whether or not `f` has
-///   a definition. When `pkg::f` is a re-export (`pkg`'s `NAMESPACE` exports
-///   a name it imports), candidates run from the defining package back to
-///   `pkg`, as described by [`DocumentationTarget::packages()`]. Without
-///   definitions, they use the reversed `NAMESPACE` re-export chain instead.
-///   If `pkg` imports the name without exporting it, or for `pkg:::f`, only
-///   `pkg` is a candidate.
-/// - A bare name uses the possible suppliers from the untyped supplier report.
-///   A definition in a package's namespace files, including fetched sources
-///   and generated stubs, identifies that package. An explicit export can
-///   identify a supplier even without a definition. After `library(dplyr)`
-///   without dplyr's sources, `filter()` therefore gets dplyr's page rather
-///   than the `stats::filter()` definition lookup finds. A re-export lists
-///   the supplying package first, then the re-exporters back to the attached
-///   or imported package.
-/// - Bare names are treated as callees because hover and signature help
-///   only look them up in calls and at the names of function definitions.
-///   Lazy data is ignored because R's callee lookup skips non-functions.
-/// - When no other candidate exists in any context, a consulted `base` is
-///   the target while its exports are unknown, with neither fetched sources
-///   nor export names ([`Package::exports_known()`]). Generated primitive
-///   stubs don't make them known. Unless a stub defines the name, the target
-///   is a guess, available only as [`DocumentationLookup::page_target()`],
-///   and the owner is [`BindingOwner::Unknown`]. Once `base`'s exports are
-///   known, it is the target only for a name it exports.
+/// At a use, try the packages owning the navigation targets in lookup
+/// order, each followed by any re-exporters. A conditional definition
+/// counts even when a later binding ends
+/// lookup. A local or script binding makes the owner [`BindingOwner::UserCode`]
+/// and rules out package documentation. An alias keeps its own topic.
+/// When a package's own definition competes with an import and one
+/// declaration covers both, try the declaring package alone.
 ///
-/// The target is `None` when the range doesn't span exactly a name or a
-/// namespace access, as with `obj$f` or `-f`, or when the expression names
-/// a package the file's environment doesn't know. The owner is then
-/// [`BindingOwner::Unknown`]. For a bare name, the target is also `None`
-/// under any of these conditions, with the owner given for each. They
-/// concern the help candidates: a known binding that may not be in effect,
-/// such as a conditional definition, is passed over when a definite binding
-/// is behind it on the same lookup path.
+/// Without a real site, an explicit export or a written namespace can
+/// still identify a package. For example, before dplyr's sources arrive,
+/// `library(dplyr); filter()` stops at its export, not at `stats::filter`.
+/// With no such evidence, unindexed base is only a guess, available through
+/// [`DocumentationLookup::page_target()`] but not as a binding owner.
 ///
-/// - A definition is local to a function, including a parameter. It wins
-///   over same-named package functions, and its documentation, if any, isn't
-///   in a package. The owner is [`BindingOwner::UserCode`].
-/// - A definition is outside any package's namespace files, such as in a
-///   script. The owner is [`BindingOwner::UserCode`].
-/// - Possible suppliers disagree across definitions or lookup contexts,
-///   including layers visible at only some merged `source()` calls.
-///   Choosing one could show the wrong documentation. Two packages
-///   re-exporting the same donor count as one supplier. The owner is
-///   [`BindingOwner::Unknown`], unless a disagreeing candidate is a
-///   definition of the two kinds above, which makes it
-///   [`BindingOwner::UserCode`].
-/// - A possible supplier is unknown. This includes a package with a matching
-///   `exportPattern()` but no fetched sources, or an `importFrom()` entry
-///   naming a package its importer's environment doesn't know. The owner is
-///   [`BindingOwner::Unknown`], unless another candidate is a definition of
-///   the first two kinds.
-/// - Nothing supplies the name, and `base` is either not consulted or its
-///   exports are known. The owner is [`BindingOwner::Unknown`].
+/// Only exact bare names and namespace accesses are recognized. A bare call
+/// skips non-functions. A value read or definition site does not.
 ///
 /// [`callee_description()`]: crate::callee_description()
 pub fn documentation_target(db: &dyn Db, file: File, expression: TextRange) -> DocumentationLookup {
@@ -258,8 +218,6 @@ pub(crate) fn lookup_resolution(
     file: File,
     resolved: &NameResolution,
 ) -> DocumentationLookup {
-    // `documenting_packages()` returns no target if any candidate is a
-    // non-package definition, so `UserCode` cannot discard a package target.
     let target = resolved
         .documentation
         .clone()
@@ -290,9 +248,9 @@ pub(crate) fn lookup_resolution(
 
 /// Find documentation candidates for `package::name` or `package:::name`
 /// without requiring the expression in `file`, such as for a completion
-/// candidate after `package::`. Uses [`documentation_target()`]'s rules for
-/// qualified names. The target takes `file`'s environment. A mixed
-/// re-export has no unique supplier and gives `None`.
+/// candidate after `package::`. Without a use, try the supplying route
+/// donor first. A mixed re-export uses the real owners or the one package
+/// whose declaration covers them. The target takes `file`'s environment.
 pub fn namespace_documentation_target(
     db: &dyn Db,
     file: File,
@@ -430,26 +388,61 @@ fn visible_definition_package<'db>(db: &'db dyn Db, name: &VisibleName<'db>) -> 
     definitions.iter().all(in_package).then_some(package)
 }
 
-/// A mixed re-export has no single package to document it.
-pub(crate) fn qualified_packages(
+/// A declaration can identify a page when the real route is ambiguous.
+fn qualified_packages(
     db: &dyn Db,
     package: Package,
     name: &str,
     visibility: NamespaceVisibility,
 ) -> Option<Vec<DocumentingPackage>> {
-    let route = package.supplying_route(db, name, visibility)?;
-    Some(reversed_route(db, &route))
+    if let Some(route) = package.supplying_route(db, name, visibility) {
+        return site_packages(db, &[], Some(&route), None);
+    }
+    let definitions = package.resolve(db, Name::new(db, name), visibility);
+    site_packages(
+        db,
+        &definitions,
+        None,
+        package.declaring_package(db, name, visibility),
+    )
 }
 
-/// Convert a supplier route to help priority order, with the supplying
-/// package first. [`Package::reexport_chain()`] stops before a package
-/// repeats, so no deduplication is needed.
-pub(crate) fn reversed_route(db: &dyn Db, route: &[Package]) -> Vec<DocumentingPackage> {
-    route
-        .iter()
-        .rev()
-        .map(|package| DocumentingPackage::new(db, *package))
-        .collect()
+/// The package decision gives a single route (wrapper to donor), no
+/// single route for a mixed re-export, or an empty route for file and
+/// scope bindings. Search the donor first, then its wrappers. This also
+/// handles a known export whose sources haven't arrived.
+pub(crate) fn site_packages(
+    db: &dyn Db,
+    definitions: &[Definition],
+    route: Option<&[Package]>,
+    declared: Option<Package>,
+) -> Option<Vec<DocumentingPackage>> {
+    match route {
+        Some([]) => {},
+        Some(route) => {
+            return Some(
+                route
+                    .iter()
+                    .rev()
+                    .map(|&package| DocumentingPackage::new(db, package))
+                    .collect(),
+            )
+        },
+        None => {
+            if let Some(package) = declared {
+                return Some(vec![DocumentingPackage::new(db, package)]);
+            }
+        },
+    }
+    let mut pages = Vec::new();
+    for &definition in definitions {
+        let owner = namespace_definition_package(db, definition)?;
+        let page = DocumentingPackage::new(db, owner);
+        if !pages.contains(&page) {
+            pages.push(page);
+        }
+    }
+    (!pages.is_empty()).then_some(pages)
 }
 
 /// The package whose namespace `definition` binds in: a top-level definition

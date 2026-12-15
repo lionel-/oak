@@ -1,4 +1,4 @@
-//! References and rename from a shared definition in a workspace of scripts.
+//! Signature help, references and rename from a shared definition in a workspace of scripts.
 //! Measure repeated requests after the workspace has been indexed.
 
 use aether_path::FilePath;
@@ -7,6 +7,7 @@ use criterion::Criterion;
 use oak_db::OakDatabase;
 use oak_ide::find_references;
 use oak_ide::rename;
+use oak_ide::static_signature_help;
 use oak_lsp::tests::utils::default_package;
 use oak_lsp::tests::utils::write_sources;
 use oak_lsp::tests::utils::DescriptionWriter;
@@ -77,6 +78,22 @@ fn main() -> anyhow::Result<()> {
         });
         group.bench_function(format!("rename.{case}"), |bencher| bencher.iter(edits));
     }
+    let mut db = OakDatabase::new();
+    let prelude = "f <- function(x, y = 1) x + y\nrun <- function() { f <- 1; f(";
+    let file = db.upsert_editor(path("signature.R"), format!("{prelude}) }}"));
+    let cursor = TextSize::of(prelude);
+    let signature = || static_signature_help(&db, file, cursor);
+    let parameters = signature()
+        .and_then(|help| help.parameters)
+        .unwrap_or_default();
+    assert_eq!(
+        parameters
+            .iter()
+            .map(|parameter| parameter.label.as_str())
+            .collect::<Vec<_>>(),
+        ["x", "y = 1"]
+    );
+    group.bench_function("signature.shadow", |bencher| bencher.iter(signature));
     group.finish();
     criterion.final_summary();
     Ok(())

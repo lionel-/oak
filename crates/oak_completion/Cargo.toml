@@ -28,6 +28,7 @@ tower-lsp-server.workspace = true
 
 [dev-dependencies]
 aether_path.workspace = true
+oak_db = { workspace = true, features = ["testing"] }
 oak_scan.workspace = true
 tempfile.workspace = true
 url.workspace = true

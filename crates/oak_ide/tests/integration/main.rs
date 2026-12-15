@@ -4,6 +4,7 @@ mod argument_values;
 mod base_sources;
 mod call_site;
 mod callee_description;
+mod callee_help;
 mod callee_navigation;
 mod document_symbols;
 mod documentation_target;

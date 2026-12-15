@@ -9,19 +9,29 @@ use oak_db::Definition;
 use oak_db::File;
 use oak_db::Identifier;
 use oak_db::Name;
+use oak_db::NamespaceVisibility;
+use oak_db::Package;
+use oak_db::PackageResolution;
 use oak_db::Resolution;
 #[cfg(feature = "testing")]
 use oak_db::Scope;
-use oak_db::SupplierReport;
+use oak_db::SupplierOutcome;
+use oak_db::TypedSupplierReport;
 use oak_db::UseLookup;
 use oak_semantic::semantic_index::UseKind;
 use oak_semantic::ScopedUseId;
 #[cfg(feature = "testing")]
 use oak_semantic::UseId;
 
+use crate::place_load::classify_supplier;
 use crate::place_load::classify_writes;
 #[cfg(feature = "testing")]
 use crate::place_load::fold_lookup;
+use crate::place_load::load_supplier;
+use crate::place_load::lookup_value;
+use crate::place_load::qualified_value;
+use crate::union::UnionBuilder;
+use crate::Type;
 
 pub struct ResolvedVariable<'db> {
     pub name: Name<'db>,
@@ -50,6 +60,22 @@ pub struct ResolvedUse<'db> {
     pub range: TextRange,
     pub resolution: Resolution<'db>,
     pub replacement: Option<Definition<'db>>,
+}
+
+/// A bare name has a path per sourcing context. A qualified name has one
+/// package decision, even when only a declaration supplies its value.
+pub enum ResolvedName<'db> {
+    Bare {
+        report: TypedSupplierReport<'db, Type<'db>>,
+        value: Type<'db>,
+    },
+    Qualified {
+        package: Option<Package>,
+        name: Name<'db>,
+        visibility: NamespaceVisibility,
+        resolution: PackageResolution<'db>,
+        value: Type<'db>,
+    },
 }
 
 pub struct Resolver<'db> {
@@ -164,9 +190,51 @@ impl<'db> Resolver<'db> {
         lookup.resolve_with(classify_writes(self.db))
     }
 
-    pub fn suppliers_at(&self, file: File, offset: TextSize) -> Option<SupplierReport<'db>> {
+    /// Resolve exactly the name spanning `expression`. Reject members and
+    /// larger expressions that happen to end in a name, such as `-pkg::f`.
+    pub fn resolve_name(&self, file: File, expression: TextRange) -> Option<ResolvedName<'db>> {
+        let db = self.db;
+        match Identifier::classify(db, file, expression.end())? {
+            Identifier::Variable { range, .. } if range == expression => {
+                let report = self.suppliers_at(file, range.start())?;
+                let mut types = UnionBuilder::new(db);
+                for supplier in report.paths.iter().flat_map(|path| &path.suppliers) {
+                    if supplier.outcome != SupplierOutcome::NonBinding {
+                        types.add_in_place(supplier.value);
+                    }
+                }
+                Some(ResolvedName::Bare {
+                    report,
+                    value: lookup_value(types),
+                })
+            },
+            Identifier::NamespaceAccess {
+                package,
+                name,
+                visibility,
+                range,
+            } if range == expression => {
+                let (package, resolution, value) =
+                    qualified_value(db, file, package, name, visibility);
+                Some(ResolvedName::Qualified {
+                    package,
+                    name,
+                    visibility,
+                    resolution,
+                    value,
+                })
+            },
+            _ => None,
+        }
+    }
+
+    pub fn suppliers_at(
+        &self,
+        file: File,
+        offset: TextSize,
+    ) -> Option<TypedSupplierReport<'db, Type<'db>>> {
         let cursor = file.cursor_lookup(self.db, offset)?;
-        Some(cursor.suppliers_with(classify_writes(self.db)))
+        Some(cursor.suppliers_with(classify_supplier(self.db), load_supplier(self.db)))
     }
 }
 
@@ -185,6 +253,6 @@ pub fn assert_lookup_paths<'db>(db: &'db dyn Db, scope: Scope<'db>, id: UseId) {
     assert_eq!(site_trace, value_trace);
     let mut suppliers = lookup();
     let supplier_trace = suppliers.trace();
-    CursorLookup::Use(suppliers).suppliers_with(classify_writes(db));
+    CursorLookup::Use(suppliers).suppliers_with(classify_supplier(db), load_supplier(db));
     assert_eq!(supplier_trace, value_trace);
 }

@@ -413,8 +413,8 @@ async fn test_hover_without_help_shows_the_inferred_type() {
         assert!(matches!(hover, LspResponse::Hover(None)));
     }
 
-    // The function keyword and the alias both show the inferred header.
-    for (line, column) in [(4, 5), (6, 0)] {
+    // The keyword shows the type. The alias keeps its own topic.
+    for (line, column, label) in [(4, 5, "function"), (6, 0, "alias")] {
         let hover = answer(&mut state, LspRequest::Hover(hover_params(line, column))).await;
         let LspResponse::Hover(Some(hover)) = hover else {
             panic!("Expected hover, got {hover:?}");
@@ -423,7 +423,7 @@ async fn test_hover_without_help_shows_the_inferred_type() {
             hover.contents,
             HoverContents::Markup(MarkupContent {
                 kind: MarkupKind::Markdown,
-                value: String::from("``` r\nfunction(x, y = 1, ...)\n```\n"),
+                value: format!("``` r\n{label}(x, y = 1, ...)\n```\n"),
             })
         );
     }

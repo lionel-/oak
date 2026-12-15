@@ -3,11 +3,13 @@ use oak_db::Db;
 use oak_db::Definition;
 use oak_db::File;
 use oak_db::Formal;
+use oak_db::FunctionId;
 use oak_db::Package;
 
 use crate::documentation_target::lookup_resolution;
 use crate::name_resolution::resolve_name;
 use crate::name_resolution::NameResolution;
+use crate::CallSite;
 use crate::DocumentationLookup;
 
 /// What [`callee_description()`] finds for a callee.
@@ -19,26 +21,25 @@ pub struct CalleeLookup<'db> {
     /// The installed packages resolution consulted
     /// ([`Package::is_installed()`]), in lookup order, whether or not they
     /// supplied a definition. For bare names, this includes each stopping
-    /// layer and its full re-export chain (the untyped supplier report). Pending
+    /// layer and its full re-export chain (the typed supplier report). Pending
     /// sources can change the callee or its formals, so hosts need this list
     /// even when `description` is `None`.
     pub packages: Vec<Package>,
 }
 
-/// A callee's formal parameters from its source definition, without R
+/// Formal parameters from the callable function literals, without R
 /// evaluation. Defaults retain their source spelling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CalleeDescription<'db> {
     pub formals: Vec<Formal>,
-    /// The definitions the callee resolves to, in lookup order. Each has
-    /// these formals.
+    /// Real bindings in lookup order. This list can be empty or partial
+    /// when a candidate has no site. An alias gives the alias binding,
+    /// and a declaration can give different formals from a real site.
     pub definitions: Vec<Definition<'db>>,
-    /// The package whose files hold the first definition, telling a package
-    /// function from one defined outside any package, such as in a script
-    /// (`None`), for example to rank completions by origin. For a re-export,
-    /// this is the package that defines the function, not the one the callee
-    /// names. It doesn't identify the documentation: use
-    /// [`documentation_target()`](crate::documentation_target()) for that.
+    /// The first binding's package, or the declaring package without a
+    /// real site. A script alias or an absent package gives `None`.
+    /// For a re-export this can be the donor, not the written package.
+    /// For documentation use [`documentation_target()`](crate::documentation_target()).
     pub package: Option<Package>,
 }
 
@@ -47,34 +48,15 @@ pub struct CalleeDescription<'db> {
 /// [`documentation_target()`], so signature help and documentation lookup
 /// derive their results from the same lookup.
 ///
-/// For a bare name, the untyped supplier report lists possible suppliers.
-/// Lazy data is ignored because R skips non-functions when looking up a
-/// callee. A known binding that may not be in effect is passed over when a
-/// definite binding is behind it on the same lookup path, and the conditions
-/// below concern the remaining candidates. Qualified names use
-/// [`Package::resolve()`], respecting `::` export
-/// visibility, and consult the named package's re-export chain
-/// ([`Package::reexport_chain()`]). Primitives with function-definition
-/// stubs in `base`'s files are described like other functions.
+/// Bare calls skip non-functions. Possible writes count for agreement.
+/// When a write can hold a function or a non-function, both its callable
+/// members and the outer candidates count.
+/// Qualified calls respect `::` export visibility. Aliases and declarations
+/// give the formals of their function literal, not the binding's source.
 ///
-/// The description is `None` under any of these conditions.
-///
-/// - The callee is another kind of expression, such as `obj$f` or `f()`.
-/// - Nothing reachable binds the name, or the package's sources aren't
-///   available.
-/// - For a bare name, a candidate supplier has no definition, even when a
-///   later layer does. After `library(dplyr)` without dplyr's sources,
-///   formals from `stats::filter()` would describe the wrong function.
-///   Matching export patterns without sources and `importFrom()` entries
-///   naming unknown packages also prevent formals from being shown.
-/// - A definition isn't a function definition. This includes `.Primitive()`
-///   stubs, aliases such as `f <- g`, and wrapped functions such as
-///   `f <- memoise(g)`.
-/// - A replacement write reaches the call. Oak does not infer formals
-///   through replacement writes, since writes such as `formals(f) <- v`
-///   can change them.
-/// - Several candidate definitions reach the call and their formals differ,
-///   including their defaults' source text. Choosing one could show the wrong formals.
+/// A description needs a name and at least one function in the head type.
+/// All function members must agree on the displayed formals, including
+/// the spelling of defaults. Unknown supplies no competing signature.
 ///
 /// [`documentation_target()`]: crate::documentation_target()
 pub fn callee_description<'db>(
@@ -109,6 +91,56 @@ pub fn callee_help<'db>(db: &'db dyn Db, file: File, callee: TextRange) -> Calle
     let Some(resolved) = resolve_name(db, file, callee) else {
         return CalleeHelp::default();
     };
+    help_from_resolution(db, file, resolved)
+}
+
+/// One enclosing call lookup for argument values, formals and their page.
+pub struct ResolvedCall<'site, 'db> {
+    pub(crate) site: &'site CallSite,
+    pub(crate) db: &'db dyn Db,
+    pub(crate) file: File,
+    pub(crate) resolved: Option<NameResolution<'db>>,
+}
+
+impl CallSite {
+    pub fn resolve<'site, 'db>(
+        &'site self,
+        db: &'db dyn Db,
+        file: File,
+    ) -> ResolvedCall<'site, 'db> {
+        ResolvedCall {
+            site: self,
+            db,
+            file,
+            resolved: resolve_name(db, file, self.callee_range),
+        }
+    }
+}
+
+impl<'site, 'db> ResolvedCall<'site, 'db> {
+    pub fn site(&self) -> &'site CallSite {
+        self.site
+    }
+
+    pub fn documentation(&self) -> DocumentationLookup {
+        self.resolved
+            .as_ref()
+            .map(|resolved| lookup_resolution(self.db, self.file, resolved))
+            .unwrap_or_default()
+    }
+
+    pub fn help(self) -> CalleeHelp<'db> {
+        self.resolved
+            .map(|resolved| help_from_resolution(self.db, self.file, resolved))
+            .unwrap_or_default()
+    }
+}
+
+fn help_from_resolution<'db>(
+    db: &'db dyn Db,
+    file: File,
+    resolved: NameResolution<'db>,
+) -> CalleeHelp<'db> {
     let documentation = lookup_resolution(db, file, &resolved);
     CalleeHelp {
         callee: describe_resolution(db, resolved),
@@ -118,15 +150,18 @@ pub fn callee_help<'db>(db: &'db dyn Db, file: File, callee: TextRange) -> Calle
 
 fn describe_resolution<'db>(db: &'db dyn Db, resolved: NameResolution<'db>) -> CalleeLookup<'db> {
     let NameResolution {
+        functions,
         definitions,
+        declaring_package,
         packages,
         ..
     } = resolved;
-    let description = agreed_formals(db, &definitions).map(|formals| CalleeDescription {
+    let description = agreed_formals(db, &functions).map(|formals| CalleeDescription {
         formals,
-        package: definitions
-            .first()
-            .and_then(|definition| definition.file(db).package(db)),
+        package: match definitions.first() {
+            Some(definition) => definition.file(db).package(db),
+            None => declaring_package,
+        },
         definitions,
     });
 
@@ -136,12 +171,12 @@ fn describe_resolution<'db>(db: &'db dyn Db, resolved: NameResolution<'db>) -> C
     }
 }
 
-fn agreed_formals(db: &dyn Db, definitions: &[Definition]) -> Option<Vec<Formal>> {
-    let (first, rest) = definitions.split_first()?;
-    let formals = first.function(db)?.formals(db)?;
+fn agreed_formals(db: &dyn Db, functions: &[FunctionId]) -> Option<Vec<Formal>> {
+    let (first, rest) = functions.split_first()?;
+    let formals = first.formals(db)?;
 
-    for definition in rest {
-        if definition.function(db)?.formals(db)? != formals {
+    for function in rest {
+        if function.formals(db)? != formals {
             return None;
         }
     }

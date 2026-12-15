@@ -6,15 +6,18 @@ use std::sync::Mutex;
 
 use biome_rowan::TextRange;
 use oak_db::lookup_counts;
+use oak_db::package_fetch_demand;
 use oak_db::reset_lookup_counts;
 use oak_db::File;
 use oak_db::Name;
 use oak_db::NoSite;
 use oak_db::OakDatabase;
+use oak_db::SupplierOutcome;
 use oak_ide::find_references;
 use oak_ide::goto_definition;
 use oak_ide::prepare_rename;
 use oak_ide::rename;
+use oak_ide::static_signature_help;
 use oak_package_metadata::namespace::Namespace;
 use oak_types::Resolver;
 use oak_types::SemanticModel;
@@ -254,9 +257,9 @@ fn mixed_frame_keeps_only_the_functions_and_refuses_to_split_the_writes() {
             report.paths[0]
                 .suppliers
                 .iter()
-                .map(|supplier| supplier.ends_path())
+                .map(|supplier| supplier.outcome)
                 .collect::<Vec<_>>(),
-            [false, true]
+            [SupplierOutcome::Mixed, SupplierOutcome::EndsPath]
         );
     }
 }
@@ -546,6 +549,33 @@ fn one_walk_including_the_cursor_and_no_library_inference() {
             0
         );
     }
+}
+
+#[test]
+fn one_walk_supplies_help_and_only_interactive_lookup_infers() {
+    let (mut db, executions) = counting_db();
+    install_library_package_files(&mut db, "hint", &[], &[]);
+    let file = upsert(
+        &mut db,
+        "main.R",
+        "requireNamespace <- 1; requireNamespace('hint')",
+    );
+    place_in_workspace_scripts(&mut db, vec![file]);
+    let head = offset_of(&db, file, "requireNamespace(");
+    assert!(file.name_may_be_in_scope(&db, head));
+    assert_eq!(package_fetch_demand(&db), &[]);
+    assert_eq!(executions(&db, "infer_definition_types"), 0);
+    assert_eq!(executions(&db, "infer_scope_types"), 0);
+
+    reset_lookup_counts();
+    let help = static_signature_help(&db, file, offset_of(&db, file, "'hint'")).unwrap();
+    assert_eq!(help.parameters.unwrap()[0].name, "package");
+    // The local scalar and the missing-base declaration. The page and
+    // parameters use the same two steps, with no second head lookup.
+    assert_eq!(lookup_counts().step_evaluations, 2);
+    assert_eq!(executions(&db, "infer_definition_types"), 1);
+    assert_eq!(executions(&db, "infer_scope_types"), 0);
+    assert_eq!(executions(&db, "callee_type"), 0);
 }
 
 fn file_definition(db: &OakDatabase, file: File) -> salsa::Id {

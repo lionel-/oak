@@ -9,8 +9,9 @@ use oak_db::FileRevision;
 use oak_db::NamespaceVisibility;
 use oak_db::OakDatabase;
 use oak_db::Package;
-use oak_db::Supplier;
 use oak_db::SupplierEvidence;
+use oak_db::SupplierOutcome;
+use oak_db::TypedSupplier;
 use oak_ide::callee_description;
 use oak_ide::callee_help;
 use oak_ide::documentation_target;
@@ -27,6 +28,8 @@ use oak_package_metadata::namespace::Namespace;
 use oak_package_metadata::tests::temp_palmerpenguin;
 use oak_scan::DbScan;
 use oak_types::Resolver;
+use oak_types::SemanticModel;
+use oak_types::Type;
 use salsa::Setter;
 
 use crate::support::default_package;
@@ -257,14 +260,11 @@ fn test_definition_in_script_has_no_target() {
     assert_eq!(target(&db, file, "g"), None);
 }
 
-/// A conditional script definition in front of `pkg`'s `f` is a possible
-/// binding, and `pkg`'s `f` ends the lookup whichever way `cond` goes, so
-/// help answers from `pkg`. Goto still lists both.
+/// Both sites reach the call. A script binding rules out package ownership.
 #[test]
-fn test_conditional_script_definition_in_front_of_a_package_defers_to_the_package() {
+fn test_conditional_script_definition_in_front_of_a_package_includes_user_code() {
     let mut db = OakDatabase::new();
     install_library_package(&mut db, "pkg", &["f"], "f.R", "f <- function(a) NULL\n");
-    let pkg = package(&db, "pkg");
     let file = upsert(
         &mut db,
         "test.R",
@@ -272,14 +272,8 @@ fn test_conditional_script_definition_in_front_of_a_package_defers_to_the_packag
     );
 
     assert_eq!(definition_count(&db, file, "f"), 2);
-    assert_eq!(
-        target(&db, file, "f"),
-        Some(vec![DocumentingPackage::Installed(pkg)])
-    );
-    assert_eq!(
-        callee_formals(&db, file, "f"),
-        Some(vec![String::from("a")])
-    );
+    assert_eq!(target(&db, file, "f"), None);
+    assert_eq!(callee_formals(&db, file, "f"), None);
 }
 
 #[test]
@@ -463,12 +457,7 @@ fn test_user_code_owns_local_and_script_definitions() {
     assert_eq!(owner("callback"), BindingOwner::UserCode);
     assert_eq!(owner("helper"), BindingOwner::UserCode);
     assert_eq!(owner("adder"), BindingOwner::UserCode);
-    // A conditional script definition in front of `pkg`'s `f()` is a possible
-    // binding, so help answers from `pkg`, which ends the lookup.
-    assert_eq!(
-        owner("f"),
-        BindingOwner::Packages(vec![String::from("pkg")])
-    );
+    assert_eq!(owner("f"), BindingOwner::UserCode);
     assert_eq!(
         owner("pkg::f"),
         BindingOwner::Packages(vec![String::from("pkg")])
@@ -521,7 +510,7 @@ fn test_unknown_name_with_base_sources_has_no_target() {
 }
 
 #[test]
-fn test_packages_from_conditional_attaches_have_no_target() {
+fn test_packages_from_conditional_attaches_list_both_targets() {
     let mut db = OakDatabase::new();
     install_library_package(&mut db, "a", &["f"], "f.R", "f <- function(a) NULL\n");
     install_library_package(&mut db, "b", &["f"], "f.R", "f <- function(b) NULL\n");
@@ -541,7 +530,13 @@ fn test_packages_from_conditional_attaches_have_no_target() {
     place_in_workspace_scripts(&mut db, vec![main_a, main_b, helpers]);
 
     assert_eq!(definition_count(&db, helpers, "f"), 2);
-    assert_eq!(target(&db, helpers, "f"), None);
+    assert_eq!(
+        target(&db, helpers, "f"),
+        Some(vec![
+            DocumentingPackage::Installed(package(&db, "a")),
+            DocumentingPackage::Installed(package(&db, "b"))
+        ])
+    );
 }
 
 /// Places `a.R`, `b.R`, `mid.R` and `leaf.R` in the workspace, where `a.R`
@@ -556,19 +551,12 @@ fn grandparent_fixture(db: &mut OakDatabase, a_text: &str, b_text: &str) -> File
     leaf
 }
 
-/// Wrong on every run, and accepted: both grandparents define `f` before
-/// sourcing `mid.R`, so no run reaches `pkg`'s `f`. Each grandparent's `f` is
-/// only possible from `leaf.R`, because `mid.R` runs under one or the other,
-/// and help passes over possible bindings to the definite `pkg` behind them.
-/// Recognising that the possible bindings cover every run would need a
-/// coverage analysis across sourcing contexts. The same holds for any name
-/// defined above a fan-in, as in
-/// `test_definition_above_a_fan_in_defers_to_the_package()`.
+/// The index cannot tell that the two grandparents cover all runs. Goto
+/// also lists the package, but both script definitions count for ownership.
 #[test]
-fn test_grandparent_definitions_in_front_of_a_package_defer_to_the_package() {
+fn test_grandparent_definitions_in_front_of_a_package_include_user_code() {
     let mut db = OakDatabase::new();
     install_library_package(&mut db, "pkg", &["f"], "f.R", "f <- function(a) NULL\n");
-    let pkg = package(&db, "pkg");
     let leaf = grandparent_fixture(
         &mut db,
         "library(pkg)\nf <- function(b) NULL\nsource(\"mid.R\")\n",
@@ -576,22 +564,14 @@ fn test_grandparent_definitions_in_front_of_a_package_defer_to_the_package() {
     );
 
     assert_eq!(definition_count(&db, leaf, "f"), 3);
-    assert_eq!(
-        target(&db, leaf, "f"),
-        Some(vec![DocumentingPackage::Installed(pkg)])
-    );
+    assert_eq!(target(&db, leaf, "f"), None);
 }
 
-/// Wrong on every run, and accepted: `top.R`'s `f` binds before `mid.R` runs
-/// under either `a.R` or `b.R`. Lifted through two contexts it is only
-/// possible from `leaf.R`, so goto adds `pkg`'s `f` and help answers from
-/// `pkg`. Seeing that both arrivals are the same binding would need lookup
-/// to follow each sourcing route separately.
+/// Goto lists both the script binding above the fan-in and the package.
 #[test]
-fn test_definition_above_a_fan_in_defers_to_the_package() {
+fn test_definition_above_a_fan_in_includes_user_code() {
     let mut db = OakDatabase::new();
     install_library_package(&mut db, "pkg", &["f"], "f.R", "f <- function(a) NULL\n");
-    let pkg = package(&db, "pkg");
     let top = upsert(
         &mut db,
         "top.R",
@@ -604,10 +584,7 @@ fn test_definition_above_a_fan_in_defers_to_the_package() {
     place_in_workspace_scripts(&mut db, vec![top, a, b, mid, leaf]);
 
     assert_eq!(definition_count(&db, leaf, "f"), 2);
-    assert_eq!(
-        target(&db, leaf, "f"),
-        Some(vec![DocumentingPackage::Installed(pkg)])
-    );
+    assert_eq!(target(&db, leaf, "f"), None);
 }
 
 #[test]
@@ -624,12 +601,11 @@ fn test_grandparent_definitions_without_a_package_are_user_code() {
     assert_eq!(lookup(&db, leaf, "f").owner(), &BindingOwner::UserCode);
 }
 
-/// On `b.R`'s runs `f` is `pkg`'s, so help answers from `pkg`.
+/// One grandparent defines the name and the other reaches the package.
 #[test]
-fn test_one_grandparent_definition_in_front_of_a_package_defers_to_the_package() {
+fn test_one_grandparent_definition_in_front_of_a_package_includes_user_code() {
     let mut db = OakDatabase::new();
     install_library_package(&mut db, "pkg", &["f"], "f.R", "f <- function(a) NULL\n");
-    let pkg = package(&db, "pkg");
     let leaf = grandparent_fixture(
         &mut db,
         "library(pkg)\nf <- function(b) NULL\nsource(\"mid.R\")\n",
@@ -637,19 +613,14 @@ fn test_one_grandparent_definition_in_front_of_a_package_defers_to_the_package()
     );
 
     assert_eq!(definition_count(&db, leaf, "f"), 2);
-    assert_eq!(
-        target(&db, leaf, "f"),
-        Some(vec![DocumentingPackage::Installed(pkg)])
-    );
+    assert_eq!(target(&db, leaf, "f"), None);
 }
 
-/// `a.R` may source `mid.R` before defining `f`, so its `f` is possible from
-/// `leaf.R` and help answers from `pkg`.
+/// The grandparent can define `f` before or after sourcing `mid.R`.
 #[test]
-fn test_lazily_sourcing_grandparent_definition_defers_to_the_package() {
+fn test_lazily_sourcing_grandparent_definition_includes_user_code() {
     let mut db = OakDatabase::new();
     install_library_package(&mut db, "pkg", &["f"], "f.R", "f <- function(a) NULL\n");
-    let pkg = package(&db, "pkg");
     let a = upsert(
         &mut db,
         "a.R",
@@ -660,10 +631,7 @@ fn test_lazily_sourcing_grandparent_definition_defers_to_the_package() {
     place_in_workspace_scripts(&mut db, vec![a, mid, leaf]);
 
     assert_eq!(definition_count(&db, leaf, "f"), 2);
-    assert_eq!(
-        target(&db, leaf, "f"),
-        Some(vec![DocumentingPackage::Installed(pkg)])
-    );
+    assert_eq!(target(&db, leaf, "f"), None);
 }
 
 /// The package grandparent's load context lifts `base` possible into
@@ -701,10 +669,18 @@ fn test_possible_base_from_a_package_grandparent_keeps_the_definite_base() {
     let definite: Vec<bool> = report
         .paths
         .iter()
-        .map(|path| path.suppliers.iter().any(|supplier| supplier.definite))
+        .map(|path| {
+            path.suppliers
+                .iter()
+                .any(|supplier| supplier.outcome == SupplierOutcome::EndsPath)
+        })
         .collect();
     assert_eq!(definite, vec![true, true, true]);
-    assert_eq!(report.supplying_package(&db), Some("base"));
+    assert_eq!(
+        leaf.untyped_supplying_package_at(&db, TextSize::from(0))
+            .as_deref(),
+        Some("base")
+    );
 }
 
 /// Known limit: grandparent attaches are lifted as certain, so `pkg` answers
@@ -771,7 +747,7 @@ fn test_namespace_reexport_lists_defining_then_written_package() {
 }
 
 #[test]
-fn optional_eager_attach_is_not_an_exact_help_target() {
+fn optional_eager_attach_supplies_the_only_site() {
     let mut db = OakDatabase::new();
     install_library_package(
         &mut db,
@@ -781,7 +757,10 @@ fn optional_eager_attach_is_not_an_exact_help_target() {
         "foo <- function(x) NULL\n",
     );
     let file = upsert(&mut db, "test.R", "if (flag) library(pkg)\nfoo()\n");
-    assert_eq!(target(&db, file, "foo"), None);
+    assert_eq!(
+        target(&db, file, "foo"),
+        Some(vec![DocumentingPackage::Installed(package(&db, "pkg"))])
+    );
 }
 
 #[test]
@@ -837,15 +816,14 @@ fn a_declared_reexport_keeps_the_real_help_route_and_fetch_dependencies() {
         Some(String::from("other <- 1")),
         Some(front),
     );
-    for (write, pages, formal) in [
-        (None, Some(&reexport[..]), Some("old")),
-        (Some("other <- 1"), Some(&reexport[..]), Some("old")),
-        (Some("if (flag) current_env <- function(x) x"), None, None),
+    for (write, pages) in [
+        (None, &reexport[..]),
+        (Some("other <- 1"), &reexport[..]),
         (
-            Some("current_env <- function(x) x"),
-            Some(&reexport[1..]),
-            Some("x"),
+            Some("if (flag) current_env <- function(x) x"),
+            &reexport[1..],
         ),
+        (Some("current_env <- function(x) x"), &reexport[1..]),
     ] {
         if let Some(write) = write {
             source
@@ -856,17 +834,14 @@ fn a_declared_reexport_keeps_the_real_help_route_and_fetch_dependencies() {
         assert_eq!(package_fetch_demand(&db), &[donor, front]);
         for expression in ["current_env", "rlang::current_env"] {
             assert_eq!(lookup(&db, file, expression).packages(), [front, donor]);
-            assert_eq!(target(&db, file, expression).as_deref(), pages);
-            assert_eq!(
-                callee_formals(&db, file, expression),
-                formal.map(|name| vec![name.to_string()])
-            );
+            assert_eq!(target(&db, file, expression).as_deref(), Some(pages));
+            assert_eq!(callee_formals(&db, file, expression), Some(Vec::new()));
         }
     }
 }
 
 #[test]
-fn mixed_reexport_has_no_unique_documentation_target() {
+fn mixed_reexport_lists_both_owners() {
     let mut db = OakDatabase::new();
     install_library_package(&mut db, "donor", &["f"], "f.R", "f <- function(x) x");
     install_library_package(
@@ -878,18 +853,21 @@ fn mixed_reexport_has_no_unique_documentation_target() {
     );
     set_package_namespace(&mut db, "wrapper", "importFrom(donor, f)\nexport(f)");
     let file = upsert(&mut db, "test.R", "library(wrapper)\nf()\nwrapper::f()");
-    assert_eq!(target(&db, file, "f"), None);
-    assert_eq!(target(&db, file, "wrapper::f"), None);
-    assert_eq!(
-        namespace_documentation_target(
-            &db,
-            file,
-            package(&db, "wrapper"),
-            "f",
-            NamespaceVisibility::Exported
-        ),
-        None
-    );
+    let pages = Some(vec![
+        DocumentingPackage::Installed(package(&db, "wrapper")),
+        DocumentingPackage::Installed(package(&db, "donor")),
+    ]);
+    assert_eq!(target(&db, file, "f"), pages);
+    assert_eq!(target(&db, file, "wrapper::f"), pages);
+    let target = namespace_documentation_target(
+        &db,
+        file,
+        package(&db, "wrapper"),
+        "f",
+        NamespaceVisibility::Exported,
+    )
+    .unwrap();
+    assert_eq!(Some(target.packages()), pages.as_deref());
     let visible = file.visible_names_at(&db, last_unqualified_offset(&db, file, "f"));
     let Some(entry) = visible
         .entries
@@ -898,7 +876,14 @@ fn mixed_reexport_has_no_unique_documentation_target() {
     else {
         panic!("Missing visible f")
     };
-    assert_eq!(visible_name_documentation(&db, file, entry), None);
+    assert_eq!(
+        visible_name_documentation(&db, file, entry),
+        Some(VisibleNameDocumentation::Package {
+            package: package(&db, "wrapper"),
+            visibility: NamespaceVisibility::Exported,
+            target
+        })
+    );
 }
 
 #[test]
@@ -1279,7 +1264,7 @@ fn test_export_without_definition_keeps_help() {
 }
 
 #[test]
-fn test_pattern_package_without_sources_declines() {
+fn test_pattern_package_without_sources_has_no_site() {
     // `pattern` ranks before `stats`. Its pattern matches `filter`, but
     // without sources there is no way to check whether it binds that name.
     let mut db = OakDatabase::new();
@@ -1297,9 +1282,15 @@ fn test_pattern_package_without_sources_declines() {
 
     let lookup = lookup(&db, file, "filter");
     assert_eq!(definition_count(&db, file, "filter"), 1);
-    assert_eq!(lookup.page_target().cloned(), None);
+    assert_eq!(
+        target(&db, file, "filter"),
+        Some(vec![DocumentingPackage::Installed(package(&db, "stats"))])
+    );
     assert!(lookup.packages().contains(&pattern));
-    assert_eq!(callee_formals(&db, file, "filter"), None);
+    assert_eq!(
+        callee_formals(&db, file, "filter"),
+        Some(vec![String::from("x")])
+    );
 }
 
 #[test]
@@ -1337,15 +1328,20 @@ fn test_broad_pattern_package_with_known_names() {
     );
     assert_eq!(callee_formals(&db, file, "filter"), None);
 
-    // Unknown names, as after a failed read, leave a pattern export that
-    // help declines on.
+    // An unknown pattern contributes Unknown but no navigation site.
     pattern.set_export_names(&mut db, None);
-    assert_eq!(target(&db, file, "filter"), None);
-    assert_eq!(callee_formals(&db, file, "filter"), None);
+    assert_eq!(
+        target(&db, file, "filter"),
+        Some(vec![DocumentingPackage::Installed(stats)])
+    );
+    assert_eq!(
+        callee_formals(&db, file, "filter"),
+        Some(vec![String::from("x")])
+    );
 }
 
 #[test]
-fn test_pattern_export_before_a_definite_supplier_declines_help_where_goto_navigates() {
+fn test_pattern_export_before_a_definite_supplier_keeps_the_page_and_formals() {
     for namespace in [
         "exportPattern(\"^[[:alpha:]]+\")\n",
         "exportPattern('.')\nif (unix) export(filter)",
@@ -1377,18 +1373,20 @@ fn test_pattern_export_before_a_definite_supplier_declines_help_where_goto_navig
         };
         assert_eq!(report.paths.len(), 1);
         assert_eq!(report.paths[0].suppliers, vec![
-            Supplier {
+            TypedSupplier {
                 declared_by: None,
+                outcome: SupplierOutcome::Possible,
+                value: Type::Unknown,
                 evidence: SupplierEvidence::PatternExport { package: pattern },
-                definite: true,
             },
-            Supplier {
+            TypedSupplier {
                 declared_by: None,
+                outcome: SupplierOutcome::EndsPath,
+                value: Type::Function(definitions[0].function(&db).unwrap()),
                 evidence: SupplierEvidence::Definitions {
                     definitions,
                     route: vec![stats],
                 },
-                definite: true,
             },
         ]);
         assert!(!report.uncertain_attach);
@@ -1396,13 +1394,22 @@ fn test_pattern_export_before_a_definite_supplier_declines_help_where_goto_navig
         assert_eq!(report.packages, vec![pattern, stats]);
 
         // Effect resolution skips the pattern export.
-        assert_eq!(report.supplying_package(&db), Some("stats"));
+        assert_eq!(
+            file.untyped_supplying_package_at(&db, offset).as_deref(),
+            Some("stats")
+        );
 
-        // Help can't check the pattern export's binding, so it declines.
+        // The known site supplies the page but the type includes Unknown.
         let lookup_filter = lookup(&db, file, "filter");
-        assert_eq!(lookup_filter.page_target(), None);
+        assert_eq!(
+            target(&db, file, "filter"),
+            Some(vec![DocumentingPackage::Installed(package(&db, "stats"))])
+        );
         assert_eq!(lookup_filter.packages(), vec![pattern, stats]);
-        assert_eq!(callee_formals(&db, file, "filter"), None);
+        assert_eq!(
+            callee_formals(&db, file, "filter"),
+            Some(vec![String::from("x")])
+        );
     }
 }
 
@@ -1548,7 +1555,7 @@ fn test_lazy_data_through_import_does_not_hide_base() {
 }
 
 #[test]
-fn test_sourcing_files_attaching_different_exporters_have_no_target() {
+fn test_sourcing_files_attaching_different_exporters_list_both_targets() {
     // Without sources, each sourcing file's attach supplies `f` through an
     // export alone.
     let mut db = OakDatabase::new();
@@ -1562,13 +1569,19 @@ fn test_sourcing_files_attaching_different_exporters_have_no_target() {
     place_in_workspace_scripts(&mut db, vec![main_a, main_b, helpers]);
 
     let lookup = lookup(&db, helpers, "f");
-    assert_eq!(lookup.page_target().cloned(), None);
+    assert_eq!(
+        target(&db, helpers, "f"),
+        Some(vec![
+            DocumentingPackage::Installed(package(&db, "a")),
+            DocumentingPackage::Installed(package(&db, "b"))
+        ])
+    );
     assert_eq!(lookup.packages(), vec![a, b]);
     assert_eq!(callee_formals(&db, helpers, "f"), None);
 }
 
 #[test]
-fn test_file_sourced_from_two_sites_with_different_attaches_has_no_target() {
+fn test_file_sourced_from_two_sites_with_different_attaches_lists_both_targets() {
     let mut db = OakDatabase::new();
     let a_file = install_library_package(&mut db, "a", &["f"], "f.R", "f <- function(a) NULL\n");
     let b_file = install_library_package(&mut db, "b", &["f"], "f.R", "f <- function(b) NULL\n");
@@ -1580,7 +1593,13 @@ fn test_file_sourced_from_two_sites_with_different_attaches_has_no_target() {
     let helpers = upsert(&mut db, "helpers.R", "f()\n");
     place_in_workspace_scripts(&mut db, vec![main, helpers]);
 
-    assert_eq!(target(&db, helpers, "f"), None);
+    assert_eq!(
+        target(&db, helpers, "f"),
+        Some(vec![
+            DocumentingPackage::Installed(package(&db, "a")),
+            DocumentingPackage::Installed(package(&db, "b"))
+        ])
+    );
     assert_eq!(callee_formals(&db, helpers, "f"), None);
 
     let targets = goto_definition(&db, helpers, TextSize::from(0));
@@ -1641,7 +1660,8 @@ fn test_partial_attach_with_known_base_names() {
         Some(vec!["x".to_owned()])
     );
 
-    // The two calls now have different suppliers.
+    // The first call reaches a known export without a site. Its page comes
+    // first, but only the second call supplies formals.
     base.set_export_names(
         &mut db,
         Some(vec![
@@ -1650,12 +1670,21 @@ fn test_partial_attach_with_known_base_names() {
             String::from("source"),
         ]),
     );
-    assert_eq!(target(&db, helpers, "f"), None);
-    assert_eq!(callee_formals(&db, helpers, "f"), None);
+    assert_eq!(
+        target(&db, helpers, "f"),
+        Some(vec![
+            DocumentingPackage::Installed(base),
+            DocumentingPackage::Installed(overlay),
+        ])
+    );
+    assert_eq!(
+        callee_formals(&db, helpers, "f"),
+        Some(vec![String::from("x")])
+    );
 }
 
 #[test]
-fn test_two_wrappers_reexporting_one_donor_are_one_supplier() {
+fn test_two_wrappers_reexporting_one_donor_share_its_site() {
     for sources in [false, true] {
         let mut db = OakDatabase::new();
         if sources {
@@ -1677,6 +1706,7 @@ fn test_two_wrappers_reexporting_one_donor_are_one_supplier() {
             Some(vec![
                 DocumentingPackage::Installed(package(&db, "donor")),
                 DocumentingPackage::Installed(package(&db, "w1")),
+                DocumentingPackage::Installed(package(&db, "w2")),
             ])
         );
         let formals = sources.then(|| vec![String::from("x")]);
@@ -1753,9 +1783,8 @@ fn test_workspace_definition_beside_import_from_of_the_same_name() {
 /// `f()` in `a.R`, the own path holds `b.R`'s `f` and then unindexed `base`,
 /// and the sourcing path holds unindexed `base` only.
 ///
-/// No signature is offered. When `flag` is false, the call on the own path
-/// reaches unindexed `base`, which may define an `f` with other formals, so
-/// `b.R`'s `(x)` can't be offered as the callee's formals.
+/// The only known function is `b.R`'s `f`. Unindexed base adds Unknown,
+/// not a competing signature.
 #[test]
 fn test_shiny_conditional_sibling_in_front_of_unindexed_base() {
     let mut db = OakDatabase::new();
@@ -1768,12 +1797,12 @@ fn test_shiny_conditional_sibling_in_front_of_unindexed_base() {
 
     let callee = last_unqualified_offset(&db, a, "f(");
     let report = Resolver::new(&db).suppliers_at(a, callee).unwrap();
-    assert_eq!(report.supplying_package(&db), None);
-    assert!(report.has_evidence());
-    assert_eq!(target(&db, a, "f"), None);
-    assert_eq!(callee_formals(&db, a, "f"), None);
-    let help = static_signature_help(&db, a, callee + TextSize::from(2)).unwrap();
-    assert_eq!(help.parameters, None);
+    assert_eq!(a.untyped_supplying_package_at(&db, callee).as_deref(), None);
+    assert!(report.paths.iter().any(|path| !path.suppliers.is_empty()));
+    assert_eq!(
+        help_at(&db, a, callee),
+        (None, Some(vec![String::from("x")]))
+    );
 }
 
 /// With no definite binding behind it, a conditional definition is the only
@@ -1791,14 +1820,11 @@ fn test_sole_conditional_definition_offers_its_formals() {
     );
 }
 
-/// A conditional local definition in a function body is a possible binding
-/// in front of `pkg`'s `f`, which ends the lookup, so help answers from
-/// `pkg`.
+/// The local definition is a candidate for both formals and ownership.
 #[test]
-fn test_conditional_local_definition_in_front_of_a_package_defers_to_the_package() {
+fn test_conditional_local_definition_in_front_of_a_package_includes_user_code() {
     let mut db = OakDatabase::new();
     install_library_package(&mut db, "pkg", &["f"], "f.R", "f <- function(a) NULL\n");
-    let pkg = package(&db, "pkg");
     let file = upsert(
         &mut db,
         "test.R",
@@ -1806,19 +1832,11 @@ fn test_conditional_local_definition_in_front_of_a_package_defers_to_the_package
     );
 
     assert_eq!(definition_count(&db, file, "f"), 2);
-    assert_eq!(
-        target(&db, file, "f"),
-        Some(vec![DocumentingPackage::Installed(pkg)])
-    );
-    assert_eq!(
-        callee_formals(&db, file, "f"),
-        Some(vec![String::from("a")])
-    );
+    assert_eq!(target(&db, file, "f"), None);
+    assert_eq!(callee_formals(&db, file, "f"), None);
 }
 
-/// Inside the branch that defines it, the local `f` binds the call
-/// definitely, so help answers from it. After the branch it is a possible
-/// binding in front of `pkg`'s `f`, so help answers from `pkg`.
+/// Outside the branch both functions can run. Inside only the local one can.
 #[test]
 fn test_conditional_local_definition_answers_help_inside_its_branch() {
     let mut db = OakDatabase::new();
@@ -1829,7 +1847,6 @@ fn test_conditional_local_definition_answers_help_inside_its_branch() {
         "f.R",
         "f <- function(package_arg) NULL\n",
     );
-    let pkg = package(&db, "pkg");
     let file = upsert(
         &mut db,
         "test.R",
@@ -1842,20 +1859,12 @@ fn test_conditional_local_definition_answers_help_inside_its_branch() {
         help_at(&db, file, inside),
         (None, Some(vec![String::from("local_arg")]))
     );
-    assert_eq!(
-        help_at(&db, file, outside),
-        (
-            Some(vec![DocumentingPackage::Installed(pkg)]),
-            Some(vec![String::from("package_arg")])
-        )
-    );
+    assert_eq!(help_at(&db, file, outside), (None, None));
 }
 
-/// A conditional definition in the inner function is a possible binding in
-/// front of the outer function's definite one, so help answers from the
-/// outer definition.
+/// The conditional inner definition and the outer definition disagree.
 #[test]
-fn test_conditional_inner_definition_in_front_of_a_definite_outer_one_defers_to_it() {
+fn test_conditional_inner_definition_must_agree_with_the_outer_one() {
     let mut db = OakDatabase::new();
     let file = upsert(
         &mut db,
@@ -1865,10 +1874,7 @@ fn test_conditional_inner_definition_in_front_of_a_definite_outer_one_defers_to_
 
     assert_eq!(definition_count(&db, file, "f"), 2);
     assert_eq!(target(&db, file, "f"), None);
-    assert_eq!(
-        callee_formals(&db, file, "f"),
-        Some(vec![String::from("outer")])
-    );
+    assert_eq!(callee_formals(&db, file, "f"), None);
 }
 
 /// The documentation target and formals for the callee named at `offset`,
@@ -1906,7 +1912,7 @@ fn help_at(
 /// A package file's conditional `f` is a possible binding in front of the
 /// `importFrom()` of `other`'s `f`, which ends the lookup.
 #[test]
-fn test_conditional_package_sibling_in_front_of_an_import_defers_to_the_import() {
+fn test_conditional_package_sibling_in_front_of_an_import_precedes_the_import() {
     let mut db = OakDatabase::new();
     install_library_package(&mut db, "other", &["f"], "f.R", "f <- function(x) NULL\n");
     let other = package(&db, "other");
@@ -1919,18 +1925,16 @@ fn test_conditional_package_sibling_in_front_of_an_import_defers_to_the_import()
     assert_eq!(definition_count(&db, files[1], "f"), 2);
     assert_eq!(
         target(&db, files[1], "f"),
-        Some(vec![DocumentingPackage::Installed(other)])
+        Some(vec![
+            DocumentingPackage::Workspace(files[1].package(&db).unwrap()),
+            DocumentingPackage::Installed(other)
+        ])
     );
-    assert_eq!(
-        callee_formals(&db, files[1], "f"),
-        Some(vec![String::from("x")])
-    );
+    assert_eq!(callee_formals(&db, files[1], "f"), None);
 }
 
-/// The function body possibly binds `f` to `a.R`'s definition, and the top
-/// level definitely binds it to `a.R`'s or `b.R`'s. Help answers from the top
-/// level, whose two definitions disagree, so it offers no formals even though
-/// the body already listed `a.R`'s.
+/// `a.R` reaches the use both through the function body and at top level.
+/// Its signature disagrees with `b.R`'s, so there are no formals.
 #[test]
 fn test_definite_binding_keeps_a_definition_an_earlier_possible_binding_lists() {
     let mut db = OakDatabase::new();
@@ -1948,23 +1952,52 @@ fn test_definite_binding_keeps_a_definition_an_earlier_possible_binding_lists() 
     assert_eq!(callee_formals(&db, main, "f"), None);
 }
 
-/// An attach that may not run in front of an attached package's `foo` still
-/// withholds help. The unconditional reading would document `base2`, but the
-/// report's possible package steps also cover attaches that certainly run at
-/// an uncertain position (see the re-attach tests below), so help can't drop
-/// them.
-///
-/// Both packages declare their `Depends`, so the walk places `base2`
-/// definitely behind the possible `pkg` rather than behind a gap.
 #[test]
-fn test_possible_attach_in_front_of_a_definite_attach_withholds_help() {
+fn exports_without_sites_keep_their_place_in_documentation_order() {
+    let mut db = OakDatabase::new();
+    install_library_package(&mut db, "a", &["f"], "a.R", "f <- function(x) x");
+    install_library_package_files(&mut db, "b", &["f"], &[]);
+    for (first, later) in [("a", "b"), ("b", "a")] {
+        let file = upsert(
+            &mut db,
+            "test.R",
+            &format!("library({later}); if (flag) library({first}); f()"),
+        );
+        assert_eq!(definition_count(&db, file, "f"), 1);
+        assert_eq!(
+            callee_formals(&db, file, "f"),
+            Some(vec![String::from("x")])
+        );
+        assert_eq!(
+            target(&db, file, "f"),
+            Some(vec![
+                DocumentingPackage::Installed(package(&db, first)),
+                DocumentingPackage::Installed(package(&db, later)),
+            ])
+        );
+    }
+}
+
+/// The possible package comes first for both goto and documentation.
+/// Both packages declare their `Depends`, so no gap separates them.
+#[test]
+fn test_possible_attach_in_front_of_a_definite_attach_lists_all_targets() {
     let mut db = OakDatabase::new();
     let dir = tempfile::tempdir().unwrap();
     install_described_library_packages(&mut db, dir.path(), &[
         ("pkg", "", "foo <- function(x) NULL\n"),
         ("base2", "", "foo <- function(y) NULL\n"),
     ]);
-    for call in ["foo()", "run <- function() foo()"] {
+    // The lazy replay knows the site but not the function behind the
+    // possible attach. Only the eager call has two known signatures.
+    for (call, head, formals) in [
+        ("foo()", "function(x) | function(y)", None),
+        (
+            "run <- function() foo()",
+            "Unknown | function(y)",
+            Some(vec![String::from("y")]),
+        ),
+    ] {
         let file = upsert(
             &mut db,
             "test.R",
@@ -1972,14 +2005,22 @@ fn test_possible_attach_in_front_of_a_definite_attach_withholds_help() {
         );
         assert_eq!(attach_fallback(&db, file, "foo"), vec!["base2"]);
         assert_eq!(definition_count(&db, file, "foo"), 2);
-        assert_eq!(target(&db, file, "foo"), None);
-        assert_eq!(callee_formals(&db, file, "foo"), None);
+        assert_eq!(
+            target(&db, file, "foo"),
+            Some(vec![
+                DocumentingPackage::Installed(package(&db, "pkg")),
+                DocumentingPackage::Installed(package(&db, "base2"))
+            ])
+        );
+        let cursor = last_unqualified_offset(&db, file, "foo(");
+        let ty = SemanticModel::new(&db, file).type_at(cursor).unwrap();
+        assert_eq!(ty.display(&db).to_string(), head);
+        assert_eq!(callee_formals(&db, file, "foo"), formals);
     }
 }
 
 /// The packages that definitely supply `callee` in its supplier report,
-/// asserting that a possible attach makes the report uncertain. Help is
-/// withheld although one of these ends the lookup.
+/// asserting that a possible attach makes the report uncertain.
 fn attach_fallback(db: &OakDatabase, file: File, callee: &str) -> Vec<String> {
     let offset = last_unqualified_offset(db, file, &format!("{callee}("));
     let report = Resolver::new(db).suppliers_at(file, offset).unwrap();
@@ -1988,7 +2029,7 @@ fn attach_fallback(db: &OakDatabase, file: File, callee: &str) -> Vec<String> {
         .paths
         .iter()
         .flat_map(|path| &path.suppliers)
-        .filter(|supplier| supplier.definite)
+        .filter(|supplier| supplier.outcome == SupplierOutcome::EndsPath)
         .filter_map(|supplier| match &supplier.evidence {
             SupplierEvidence::Definitions { route, .. } | SupplierEvidence::Exported { route } => {
                 route.first().map(|package| package.name(db).clone())
@@ -2006,7 +2047,7 @@ fn attach_fallback(db: &OakDatabase, file: File, callee: &str) -> Vec<String> {
 /// possible because their positions are uncertain, not because they may not
 /// run.
 #[test]
-fn test_reattach_after_a_branch_attach_withholds_help() {
+fn test_reattach_after_a_branch_attach_lists_all_targets() {
     let mut db = OakDatabase::new();
     let dir = tempfile::tempdir().unwrap();
     install_described_library_packages(&mut db, dir.path(), &[
@@ -2021,7 +2062,14 @@ fn test_reattach_after_a_branch_attach_withholds_help() {
     );
 
     assert_eq!(attach_fallback(&db, file, "foo"), vec!["shiny"]);
-    assert_eq!(target(&db, file, "foo"), None);
+    assert_eq!(
+        target(&db, file, "foo"),
+        Some(vec![
+            DocumentingPackage::Installed(package(&db, "maskB")),
+            DocumentingPackage::Installed(package(&db, "maskA")),
+            DocumentingPackage::Installed(package(&db, "shiny"))
+        ])
+    );
     assert_eq!(callee_formals(&db, file, "foo"), None);
 }
 
@@ -2030,7 +2078,7 @@ fn test_reattach_after_a_branch_attach_withholds_help() {
 /// Otherwise `p` attaches last and is in front. Answering `q` from the
 /// report would be wrong whenever the branch doesn't run.
 #[test]
-fn test_reattach_of_a_depends_after_a_branch_attach_withholds_help() {
+fn test_reattach_of_a_depends_after_a_branch_attach_lists_all_targets() {
     let mut db = OakDatabase::new();
     let dir = tempfile::tempdir().unwrap();
     install_described_library_packages(&mut db, dir.path(), &[
@@ -2045,7 +2093,13 @@ fn test_reattach_of_a_depends_after_a_branch_attach_withholds_help() {
     );
 
     assert_eq!(attach_fallback(&db, file, "foo"), vec!["q"]);
-    assert_eq!(target(&db, file, "foo"), None);
+    assert_eq!(
+        target(&db, file, "foo"),
+        Some(vec![
+            DocumentingPackage::Installed(package(&db, "p")),
+            DocumentingPackage::Installed(package(&db, "q"))
+        ])
+    );
     assert_eq!(callee_formals(&db, file, "foo"), None);
 }
 
@@ -2065,11 +2119,9 @@ fn test_unconditional_and_conditional_definitions_in_one_scope_need_agreeing_for
     assert_eq!(callee_formals(&db, file, "f"), None);
 }
 
-/// `front` conditionally exports a `filter` its sources define, in front of
-/// `stats`. Goto lists both; help answers from `stats`, which ends the lookup
-/// whichever way the condition goes.
+/// The conditional export and the later package both have real sites.
 #[test]
-fn test_conditional_export_in_front_of_a_package_defers_to_the_package() {
+fn test_conditional_export_precedes_the_package() {
     let mut db = OakDatabase::new();
     install_library_package(
         &mut db,
@@ -2096,12 +2148,12 @@ fn test_conditional_export_in_front_of_a_package_defers_to_the_package() {
     assert_eq!(definition_count(&db, file, "filter"), 2);
     assert_eq!(
         target(&db, file, "filter"),
-        Some(vec![DocumentingPackage::Installed(stats)])
+        Some(vec![
+            DocumentingPackage::Installed(package(&db, "front")),
+            DocumentingPackage::Installed(stats)
+        ])
     );
-    assert_eq!(
-        callee_formals(&db, file, "filter"),
-        Some(vec![String::from("x")])
-    );
+    assert_eq!(callee_formals(&db, file, "filter"), None);
 }
 
 /// With nothing definite behind it, a conditional export whose sources define
@@ -2131,11 +2183,10 @@ fn test_sole_conditional_export_offers_its_definition() {
     );
 }
 
-/// When the conditional export doesn't apply, lookup reaches `base`, whose
-/// exports are unknown without sources. Neither the page nor the formals of
-/// `front`'s `filter` are then certainly the callee's.
+/// Missing base adds no type. Unindexed base adds Unknown, which neither
+/// competes with the known function nor contributes a navigation site.
 #[test]
-fn test_conditional_export_in_front_of_unindexed_base_withholds_help() {
+fn test_conditional_export_in_front_of_unindexed_base_lists_all_targets() {
     let mut db = OakDatabase::new();
     install_library_package(
         &mut db,
@@ -2146,12 +2197,24 @@ fn test_conditional_export_in_front_of_unindexed_base_withholds_help() {
     );
     set_package_namespace(&mut db, "front", "if (unix) export(filter)\n");
     let file = upsert(&mut db, "test.R", "library(front)\nfilter()\n");
-    assert_eq!(target(&db, file, "filter"), None);
-    assert_eq!(callee_formals(&db, file, "filter"), None);
+    assert_eq!(
+        target(&db, file, "filter"),
+        Some(vec![DocumentingPackage::Installed(package(&db, "front"))])
+    );
+    assert_eq!(
+        callee_formals(&db, file, "filter"),
+        Some(vec![String::from("own")])
+    );
 
     install_base_without_sources(&mut db);
-    assert_eq!(target(&db, file, "filter"), None);
-    assert_eq!(callee_formals(&db, file, "filter"), None);
+    assert_eq!(
+        target(&db, file, "filter"),
+        Some(vec![DocumentingPackage::Installed(package(&db, "front"))])
+    );
+    assert_eq!(
+        callee_formals(&db, file, "filter"),
+        Some(vec![String::from("own")])
+    );
 }
 
 #[test]

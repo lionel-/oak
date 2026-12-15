@@ -189,7 +189,7 @@ impl<'db> StepPackage<'db> for PackageResolution<'db> {
     }
 
     fn opaque(resolve: impl FnOnce() -> Self) -> Self {
-        resolve()
+        resolve().opaque()
     }
 }
 

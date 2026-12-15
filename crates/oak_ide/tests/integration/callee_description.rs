@@ -166,7 +166,7 @@ fn test_primitive_stubs() {
 }
 
 #[test]
-fn test_unresolvable_callees() {
+fn test_only_the_alias_has_a_known_signature() {
     let mut db = OakDatabase::new();
     let file = upsert(
         &mut db,
@@ -185,7 +185,7 @@ nopkg::g()
     );
 
     assert_eq!(describe(&db, file, "unknown"), None);
-    assert_eq!(describe(&db, file, "h"), None);
+    assert_eq!(describe(&db, file, "h"), Some(vec![formal("x", None)]));
     assert_eq!(describe(&db, file, "v"), None);
     assert_eq!(describe(&db, file, "obj$g"), None);
     assert_eq!(describe(&db, file, "g()"), None);
@@ -218,7 +218,7 @@ h()
 
     assert_eq!(describe(&db, file, "f"), Some(vec![formal("a", None)]));
     assert_eq!(describe(&db, file, "g"), None);
-    assert_eq!(describe(&db, file, "h"), None);
+    assert_eq!(describe(&db, file, "h"), Some(vec![formal("a", None)]));
 }
 
 #[test]

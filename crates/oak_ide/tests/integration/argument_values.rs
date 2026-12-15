@@ -6,7 +6,10 @@ use oak_db::OakDatabase;
 use oak_db::RootKind;
 use oak_db::SourceDb;
 use oak_ide::argument_values;
+use oak_ide::static_signature_help;
+use oak_ide::ActiveFormal;
 use oak_ide::ArgumentValues;
+use oak_ide::Signature;
 use oak_ide::ValueSyntax;
 use oak_package_metadata::namespace::Namespace;
 use oak_semantic::effects::Domain;
@@ -64,6 +67,30 @@ fn packages(syntax: ValueSyntax, quoted: bool) -> Option<ArgumentValues> {
         values: vec!["base".to_string(), "dplyr".to_string(), "tidyr".to_string()],
         incomplete: false,
     })
+}
+
+#[test]
+fn a_scalar_and_an_alias_reach_the_declared_package_formal() {
+    let mut db = db_with_libraries();
+    for code in [
+        "library <- 1; library(lib.loc = NULL, pac = dp<|>)",
+        "load <- library; load(lib.loc = NULL, pac = dp<|>)",
+        "load <- base::library; load(lib.loc = NULL, pac = dp<|>)",
+    ] {
+        let (file, cursor) = upsert_at_cursor(&mut db, code);
+        let help = static_signature_help(&db, file, cursor).unwrap();
+        let parameters = help.parameters.unwrap();
+        let signature = Signature::from_names(parameters.iter().map(|parameter| &parameter.name));
+        assert_eq!(parameters[0].name, "package");
+        assert_eq!(
+            help.call.active_formal(&signature),
+            Some(ActiveFormal::Matched(0))
+        );
+        assert_eq!(
+            argument_values(&db, file, cursor),
+            packages(ValueSyntax::Name, true)
+        );
+    }
 }
 
 #[test]
@@ -261,14 +288,22 @@ fn test_attached_package_shadowing_loader_takes_nothing() {
 
 #[test]
 fn test_attached_pattern_package_does_not_hide_base_loader() {
-    // `pkg` might export `library()` through its pattern, but effect resolution
-    // skips a package that doesn't certainly bind the name and reaches `base`.
+    // The pattern adds Unknown, not another function.
     let mut db = db_with_libraries();
     install_library_package_files(&mut db, "pkg", &[], &[]);
     set_package_namespace(&mut db, "pkg", "exportPattern(\"^[^.]\")\n");
 
-    let answer = values_at(&mut db, "library(pkg)\nlibrary(<|>)").unwrap();
+    let (file, cursor) = upsert_at_cursor(&mut db, "library(pkg)\nlibrary(<|>)");
+    let answer = argument_values(&db, file, cursor).unwrap();
     assert_eq!(answer.values, vec!["base", "dplyr", "pkg", "tidyr"]);
+    assert_eq!(
+        static_signature_help(&db, file, cursor)
+            .unwrap()
+            .parameters
+            .unwrap()[0]
+            .name,
+        "package"
+    );
 }
 
 #[test]
@@ -290,6 +325,14 @@ fn test_imported_pattern_package_does_not_hide_base_loader() {
     assert_eq!(answer.values, vec![
         "base", "dplyr", "mypkg", "patpkg", "tidyr"
     ]);
+    assert_eq!(
+        static_signature_help(&db, file, cursor)
+            .unwrap()
+            .parameters
+            .unwrap()[0]
+            .name,
+        "package"
+    );
 }
 
 #[test]

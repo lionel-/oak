@@ -8,8 +8,7 @@ use oak_db::File;
 use oak_db::Package;
 use oak_ide::BindingOwner;
 use oak_ide::CallSite;
-use oak_ide::callee_help;
-use oak_ide::documentation_target;
+use oak_ide::ResolvedCall;
 use stdext::result::ResultExt;
 
 use crate::answer::Candidate;
@@ -67,14 +66,13 @@ impl EnclosingCall {
     pub(crate) fn new(
         db: &dyn Db,
         file: File,
-        site: &CallSite,
+        call: ResolvedCall<'_, '_>,
         accepts_formals: bool,
         retry: &mut RetryReasons,
     ) -> Self {
+        let site = call.site();
         if !accepts_formals {
-            // `documentation_target()` resolves the owner without reading
-            // the definitions' formals, which `callee_help()` parses.
-            let lookup = documentation_target(db, file, site.callee_range);
+            let lookup = call.documentation();
             retry.packages_unsettled |= any_pending(db, lookup.packages());
             return Self {
                 site: site.clone(),
@@ -84,7 +82,7 @@ impl EnclosingCall {
             };
         }
 
-        let help = callee_help(db, file, site.callee_range);
+        let help = call.help();
         retry.packages_unsettled |= any_pending(db, &help.callee.packages);
         let owner = help.documentation.owner().clone();
 
@@ -95,9 +93,10 @@ impl EnclosingCall {
                     .iter()
                     .map(|formal| formal.name.clone())
                     .collect(),
-                origin: match description.package {
-                    Some(_) => Origin::Package,
-                    None => Origin::File,
+                origin: if description.package.is_some() || description.definitions.is_empty() {
+                    Origin::Package
+                } else {
+                    Origin::File
                 },
             },
             None => Formals::Unknown,

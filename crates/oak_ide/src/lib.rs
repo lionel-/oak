@@ -30,6 +30,7 @@ pub use callee_description::callee_help;
 pub use callee_description::CalleeDescription;
 pub use callee_description::CalleeHelp;
 pub use callee_description::CalleeLookup;
+pub use callee_description::ResolvedCall;
 pub use document_symbols::document_symbols;
 pub use document_symbols::DocumentSymbol;
 pub use document_symbols::DocumentSymbolKind;

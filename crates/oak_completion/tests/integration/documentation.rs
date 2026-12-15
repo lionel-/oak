@@ -184,7 +184,7 @@ fn test_reexport_lists_defining_package_first() {
 }
 
 #[test]
-fn mixed_reexport_completions_have_no_package_target() {
+fn mixed_reexport_completions_list_both_owners() {
     let mut fixture = Fixture::with_library(&[
         LibraryPackage {
             name: "donor",
@@ -203,7 +203,11 @@ fn mixed_reexport_completions_have_no_package_target() {
         ("relay::<|>", Source::Namespace),
         ("library(relay)\nhel<|>", Source::Names),
     ] {
-        assert_eq!(documentation(&mut fixture, code, source, "helper"), None);
+        let owners = [fixture.package("relay"), fixture.package("donor")];
+        assert_eq!(
+            packages(documentation(&mut fixture, code, source, "helper")),
+            installed(&owners)
+        );
     }
 }
 

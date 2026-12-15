@@ -239,8 +239,7 @@ fn test_reexport_resolves_defining_package() {
 
 #[test]
 fn test_call_to_masked_name_resolves_attached_package() {
-    // `dplyr` has no sources, so resolution reaches `stats::filter()`, but R
-    // calls `dplyr::filter()`.
+    // The explicit export masks `stats::filter()` even without sources.
     let mut db = OakDatabase::new();
     install_library_package(
         &mut db,
@@ -300,12 +299,12 @@ fn test_namespace_outside_call_is_described() {
 }
 
 #[test]
-fn test_undescribed_callee_has_no_parameters() {
+fn test_unknown_callee_has_no_parameters_but_a_known_alias_does() {
     let hover = static_hover_at_cursor("unde<|>fined()").unwrap();
     assert_eq!(hover.parameters, None);
 
     let hover = static_hover_at_cursor("g <- function(x) NULL\nf <- g\nf<|>()").unwrap();
-    assert_eq!(hover.parameters, None);
+    assert_eq!(parameter_labels(&hover), Some(vec!["x"]));
 }
 
 #[test]
@@ -435,10 +434,8 @@ fn incomplete_function_without_parameters_has_no_hover() {
 #[test]
 fn test_definition_without_function_value_is_none() {
     assert_eq!(static_hover_at_cursor("x<|> <- 1"), None);
-    assert_eq!(
-        static_hover_at_cursor("g <- function(x) NULL\nf<|> <- g"),
-        None
-    );
+    let alias = static_hover_at_cursor("g <- function(x) NULL\nf<|> <- g").unwrap();
+    assert_eq!(parameter_labels(&alias), Some(vec!["x"]));
     assert_eq!(static_hover_at_cursor("f <- function(x<|>) x"), None);
     assert_eq!(static_hover_at_cursor("for (i<|> in 1:2) NULL"), None);
 }

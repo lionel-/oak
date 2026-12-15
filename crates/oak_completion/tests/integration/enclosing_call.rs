@@ -74,12 +74,10 @@ fn test_supplied_formals_are_ignored_when_static_formals_are_empty() {
     }
 }
 
-/// Static formals win over a host's, so with an unknown owner no fallback
-/// may document them: a session function of the same name may be another.
-/// `helpers.R` runs with either `one` or `two` attached, whose `shared()`
-/// functions have the same formals but disagree on the owner.
+/// Both packages supply the same formals. Their documentation follows
+/// the same order as the definitions in the sourced helper.
 #[test]
-fn test_static_formals_of_an_unknown_owner_are_undocumented() {
+fn test_static_formals_list_both_owners() {
     let sources: &[(&str, &str)] = &[("f.R", "shared <- function(x) x\n")];
     let mut fixture = Fixture::with_library(&[
         LibraryPackage {
@@ -109,15 +107,24 @@ fn test_static_formals_of_an_unknown_owner_are_undocumented() {
     let candidates = fixture.candidates("helpers.R", "shared(<|>)\n");
     assert_eq!(
         candidates.call().map(|call| call.owner.clone()),
-        Some(BindingOwner::Unknown)
+        Some(packages(&["one", "two"]))
     );
     let formals: Vec<_> = candidates
         .candidates()
         .iter()
         .filter(|candidate| candidate.source == Source::Formals)
-        .map(|candidate| (parameter_name(candidate), candidate.documentation.clone()))
+        .map(|candidate| {
+            (
+                parameter_name(candidate),
+                candidate.documentation.package().unwrap().target.packages(),
+            )
+        })
         .collect();
-    assert_eq!(formals, vec![("x", ItemDocumentation::Undocumented)]);
+    let owners = [
+        DocumentingPackage::Installed(fixture.package("one")),
+        DocumentingPackage::Installed(fixture.package("two")),
+    ];
+    assert_eq!(formals, vec![("x", owners.as_slice())]);
 }
 
 /// The owner decides whether a host may answer for the call, as with a

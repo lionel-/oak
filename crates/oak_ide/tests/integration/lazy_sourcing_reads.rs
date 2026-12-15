@@ -17,6 +17,7 @@ use oak_db::Definition;
 use oak_db::File;
 use oak_db::OakDatabase;
 use oak_db::SupplierEvidence;
+use oak_db::SupplierOutcome;
 use oak_ide::callee_help;
 use oak_ide::goto_definition;
 use oak_types::Resolver;
@@ -216,8 +217,7 @@ fn test_conditional_caller_never_writing_the_name() {
 }
 
 /// `main.R` sources `defs.R` under a condition, then rebinds the names
-/// under another. Help answers from `defs.R`'s own definition: it takes each
-/// path's last definite binding and drops the possible one in front of it.
+/// under another. The possible rebinding disagrees on the signature.
 #[test]
 fn test_conditional_caller_with_a_conditional_rebinding() {
     let main =
@@ -228,7 +228,7 @@ fn test_conditional_caller_with_a_conditional_rebinding() {
             "own: defs.R:1 (definite)",
             "from main.R: defs.R:1 main.R:3 (possible), defs.R:1 (definite)",
         ]),
-        help: (Some(strings(&["own"])), String::from("UserCode")),
+        help: (None, String::from("UserCode")),
         ty: Some(String::from("1L | \"after\"")),
     });
 }
@@ -620,7 +620,7 @@ fn readers_entered_by(db: &OakDatabase, file: File, entry: Entry) -> Readers {
                             .join(" "),
                         other => format!("{other:?}"),
                     };
-                    let coverage = if supplier.definite {
+                    let coverage = if supplier.outcome == SupplierOutcome::EndsPath {
                         "definite"
                     } else {
                         "possible"

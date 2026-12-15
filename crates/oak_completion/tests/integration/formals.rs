@@ -1,6 +1,8 @@
 use oak_completion::CalleeTopic;
 use oak_completion::CompletionData;
 use oak_completion::ResolveRequest;
+use oak_db::lookup_counts;
+use oak_db::reset_lookup_counts;
 use oak_ide::DocumentingPackage;
 use tower_lsp_server::ls_types::CompletionItemKind;
 use tower_lsp_server::ls_types::CompletionTextEdit;
@@ -97,10 +99,12 @@ fn test_undescribed_callee_has_no_formals() {
     fixture.open("other.R", "my_fun <- function(y, x) x + y\n");
     let answer = fixture.complete("test.R", "my_fun(<|>)");
     assert_eq!(labels(&answer), Vec::<&str>::new());
+}
 
-    // Callee descriptions do not follow aliases.
+#[test]
+fn test_alias_offers_the_functions_formals() {
     let answer = complete("my_fun <- function(y, x) x + y\nother <- my_fun\nother(<|>)");
-    assert_eq!(labels(&answer), Vec::<&str>::new());
+    assert_eq!(labels(&answer), ["y = ", "x = "]);
 }
 
 const PKG_NAMESPACE: &str = "export(adist)\n";
@@ -302,4 +306,13 @@ fn test_formal_data_round_trips() {
             written_package: None,
         }),
     });
+}
+
+#[test]
+fn one_lookup_for_argument_values_and_formals() {
+    let mut fixture = Fixture::new();
+    reset_lookup_counts();
+    let answer = fixture.complete("test.R", "my_fun <- function(x) x; my_fun(<|>)");
+    assert_eq!(labels(&answer), ["x = "]);
+    assert_eq!(lookup_counts().step_evaluations, 1);
 }

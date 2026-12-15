@@ -8,7 +8,6 @@ use oak_db::Db;
 use oak_db::File;
 use oak_db::libraries_pending;
 use oak_ide::ArgumentPosition;
-use oak_ide::CallSite;
 use tower_lsp_server::ls_types::CompletionItemKind;
 
 use crate::answer::Candidates;
@@ -17,7 +16,6 @@ use crate::answer::DocumentedItem;
 use crate::context::CompletionContext;
 use crate::context::ContextKind;
 use crate::context::GeneralContext;
-use crate::context::StringContext;
 use crate::context::StringSite;
 use crate::enclosing_call::EnclosingCall;
 use crate::item::ItemBuilder;
@@ -164,12 +162,6 @@ fn collect_candidates(
     );
 
     match &context.kind {
-        ContextKind::General(GeneralContext { call: Some(_), .. }) |
-        ContextKind::String(StringContext {
-            site: StringSite::Other { call: Some(_) },
-            trigger: None,
-            ..
-        }) if argument_values::add(db, file, &items, &mut out) => out.argument_values = true,
         ContextKind::Roxygen { typed_tag } => {
             if typed_tag.is_some() {
                 roxygen::add_tags(db, file, &items, &mut out);
@@ -180,7 +172,14 @@ fn collect_candidates(
             // Suppress automatic suggestions for trigger characters that are
             // ordinary string text (posit-dev/positron#1884).
             StringSite::Other { .. } if string.trigger.is_some() => {},
-            StringSite::Other { .. } => {
+            StringSite::Other { call } => {
+                if let Some(values) = call
+                    .as_ref()
+                    .and_then(|site| site.resolve(db, file).argument_values(items.cursor.offset))
+                {
+                    argument_values::add(db, file, &items, &mut out, values);
+                    return out;
+                }
                 file_paths::add_entries(
                     db,
                     file,
@@ -197,9 +196,9 @@ fn collect_candidates(
         } => namespace::add_names(db, file, package, *visibility, &items, &mut out),
         ContextKind::Extract { .. } if extraction_call == ExtractionCall::Skip => {},
         ContextKind::Extract { call, .. } => {
-            out.call = call
-                .as_ref()
-                .map(|call| EnclosingCall::new(db, file, call, false, &mut out.retry));
+            out.call = call.as_ref().map(|call| {
+                EnclosingCall::new(db, file, call.resolve(db, file), false, &mut out.retry)
+            });
         },
         ContextKind::General(general) => add_general(db, file, general, &items, &mut out),
     }
@@ -215,7 +214,15 @@ fn add_general(
     out: &mut Candidates,
 ) {
     if let Some(call) = &general.call {
-        add_call(db, file, call, items, out);
+        let resolved = call.resolve(db, file);
+        if let Some(values) = resolved.argument_values(items.cursor.offset) {
+            argument_values::add(db, file, items, out, values);
+            return;
+        }
+        let at_name = call.position == ArgumentPosition::Name;
+        let call = EnclosingCall::new(db, file, resolved, at_name, &mut out.retry);
+        call.add_formals(items, out);
+        out.call = Some(call);
     }
 
     if general.names {
@@ -224,14 +231,4 @@ fn add_general(
         names::add_visible(db, file, &visible, items, out);
         names::add_workspace(db, file, &visible, items, out);
     }
-}
-
-/// The enclosing call adds its static formals, so
-/// [`Candidates::supply_formals()`] can tell whether static formals exist.
-/// Static and supplied formals share the call's topic and documentation.
-fn add_call(db: &dyn Db, file: File, call: &CallSite, items: &ItemBuilder, out: &mut Candidates) {
-    let at_name = call.position == ArgumentPosition::Name;
-    let call = EnclosingCall::new(db, file, call, at_name, &mut out.retry);
-    call.add_formals(items, out);
-    out.call = Some(call);
 }

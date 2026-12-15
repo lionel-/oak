@@ -267,8 +267,8 @@ impl SupplierEvidence<'_> {
 /// layer, the route starts at the imported package.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SupplierEvidence<'db> {
-    /// An unidentified environment may supply the name. It provides no
-    /// definition and never ends the path.
+    /// An unidentified environment may supply the name. In typed reports
+    /// this includes an unread attach or Depends list. It provides no site.
     UnidentifiedEnvironment,
     /// Definitions reached in a scope or file layer (empty `route`) or
     /// through a package's exports, including conditional directives.
@@ -362,6 +362,15 @@ impl<'db> File {
         use_id: UseId,
     ) -> Vec<Definition<'db>> {
         resolve_lookup(self.use_lookup(db, scope, use_id))
+    }
+
+    /// Test the fetch-hint rule alongside the typed readers, without
+    /// exposing untyped lookup to the IDE.
+    #[cfg(feature = "testing")]
+    pub fn untyped_supplying_package_at(self, db: &'db dyn Db, offset: TextSize) -> Option<String> {
+        self.suppliers_at(db, offset)?
+            .supplying_package(db)
+            .map(str::to_owned)
     }
 
     /// Untyped evidence for name existence and fetch demand. Neither
@@ -623,12 +632,12 @@ impl<'db> UseLookup<'db> {
     /// Project sites, asking the type layer to classify reaching writes.
     pub fn resolve_with(
         self,
-        classify: impl FnMut(CalleeStep<'_, 'db>) -> CalleeWrites<'db>,
+        mut classify: impl FnMut(CalleeStep<'_, 'db>) -> CalleeWrites<'db>,
     ) -> Resolution<'db> {
         let db = self.db();
         let mut reader = Classified {
             db,
-            classify,
+            classify: move |step: CalleeStep<'_, 'db>| (classify(step), ()),
             inner: Lookup::new(db),
         };
         LookupWalk::at_use(self).run(&mut reader);
@@ -639,34 +648,164 @@ impl<'db> UseLookup<'db> {
 impl<'db> CursorLookup<'db> {
     /// Evidence for readers that treat any binding as a candidate, even
     /// a non-function in callee position.
-    pub fn suppliers_without_skipping(self) -> SupplierReport<'db> {
-        let lookup = match self {
-            Self::Use(lookup) => lookup,
-            Self::DefinitionSite(definition) => return SupplierReport::definition(definition),
-        };
-        let mut projection = SupplierProjection::new(lookup.db(), lookup.name());
-        LookupWalk::at_use(lookup).run(&mut projection);
-        projection.into_report()
-    }
-
-    /// Project supplier paths with the same classification as site lookup.
-    pub fn suppliers_with(
-        self,
-        classify: impl FnMut(CalleeStep<'_, 'db>) -> CalleeWrites<'db>,
-    ) -> SupplierReport<'db> {
+    fn suppliers_without_skipping(self) -> SupplierReport<'db> {
         let lookup = match self {
             Self::Use(lookup) => lookup,
             Self::DefinitionSite(definition) => return SupplierReport::definition(definition),
         };
         let db = lookup.db();
+        let name = lookup.name();
+        let mut projection = SupplierProjection::new(db, name, step_supplier, |segment| {
+            (segment == Segment::Lexical).then_some(Supplier {
+                declared_by: None,
+                evidence: SupplierEvidence::UnidentifiedEnvironment,
+                definite: false,
+            })
+        });
+        LookupWalk::at_use(lookup).run(&mut projection);
+        let paths = projection.paths(|sourcing_file, suppliers| SupplierPath {
+            sourcing_file,
+            suppliers,
+        });
+        SupplierReport {
+            paths: SupplierPaths(paths),
+            uncertain_attach: projection.uncertain_attach,
+            packages: projection.consulted,
+        }
+    }
+
+    /// The classifier loads every supplier. Only a non-package callee step
+    /// also partitions the writes, as for navigation. A package value already
+    /// consists of functions and unknowns.
+    pub fn suppliers_with<T: Clone + PartialEq>(
+        self,
+        classify: impl FnMut(CalleeStep<'_, 'db>) -> (CalleeWrites<'db>, T),
+        mut load: impl FnMut(SupplierSource<'_, 'db>) -> T,
+    ) -> TypedSupplierReport<'db, T> {
+        let lookup = match self {
+            Self::Use(lookup) => lookup,
+            Self::DefinitionSite(definition) => {
+                let supplier = TypedSupplier {
+                    value: load(SupplierSource::Definition(definition)),
+                    declared_by: None,
+                    outcome: SupplierOutcome::EndsPath,
+                    evidence: SupplierEvidence::Definitions {
+                        definitions: definition.into_iter().collect(),
+                        route: Vec::new(),
+                    },
+                };
+                return TypedSupplierReport {
+                    paths: vec![TypedSupplierPath {
+                        sourcing_file: None,
+                        suppliers: vec![supplier],
+                    }],
+                    uncertain_attach: false,
+                    packages: Vec::new(),
+                };
+            },
+        };
+        let db = lookup.db();
+        let unknown = load(SupplierSource::Unknown);
+        let gap = move |_| {
+            Some(TypedSupplier {
+                declared_by: None,
+                evidence: SupplierEvidence::UnidentifiedEnvironment,
+                outcome: SupplierOutcome::Possible,
+                value: unknown.clone(),
+            })
+        };
+        let project =
+            move |db: &'db dyn Db, name, step: Step<'db>, consulted: &mut Vec<Package>| {
+                let value = load(if step.coverage.is_some() {
+                    SupplierSource::Value {
+                        name,
+                        source: &step.source,
+                    }
+                } else {
+                    SupplierSource::Unknown
+                });
+                let outcome = match step.coverage {
+                    Some(Coverage::Definite) => SupplierOutcome::EndsPath,
+                    Some(Coverage::Possible) => SupplierOutcome::Possible,
+                    None => SupplierOutcome::NonBinding,
+                };
+                let Some(supplier) = step_supplier(db, name, step, consulted) else {
+                    // A covered step without site evidence still contributes a
+                    // value, e.g. an attach with unread export directives.
+                    return (outcome != SupplierOutcome::NonBinding).then_some(TypedSupplier {
+                        declared_by: None,
+                        evidence: SupplierEvidence::UnidentifiedEnvironment,
+                        outcome,
+                        value,
+                    });
+                };
+                Some(TypedSupplier {
+                    declared_by: supplier.declared_by,
+                    evidence: supplier.evidence,
+                    outcome,
+                    value,
+                })
+            };
         let mut reader = Classified {
             db,
             classify,
-            inner: SupplierProjection::new(db, lookup.name()),
+            inner: SupplierProjection::new(db, lookup.name(), project, gap),
         };
         LookupWalk::at_use(lookup).run(&mut reader);
-        reader.inner.into_report()
+        let mut projection = reader.inner;
+        TypedSupplierReport {
+            paths: projection.paths(|sourcing_file, suppliers| TypedSupplierPath {
+                sourcing_file,
+                suppliers,
+            }),
+            uncertain_attach: projection.uncertain_attach,
+            packages: projection.consulted,
+        }
     }
+}
+
+/// The inputs to value loading outside a callee binding step.
+pub enum SupplierSource<'a, 'db> {
+    Definition(Option<Definition<'db>>),
+    Value {
+        name: Name<'db>,
+        source: &'a StepSource<'db, PackageResolution<'db>>,
+    },
+    Unknown,
+}
+
+/// Supplier paths after classifying the writes at a use. Unlike fetch
+/// hints, a single package name cannot describe the callable alternatives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedSupplierReport<'db, T> {
+    pub paths: Vec<TypedSupplierPath<'db, T>>,
+    pub uncertain_attach: bool,
+    pub packages: Vec<Package>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedSupplierPath<'db, T> {
+    pub sourcing_file: Option<File>,
+    pub suppliers: Vec<TypedSupplier<'db, T>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedSupplier<'db, T> {
+    pub declared_by: Option<Package>,
+    pub evidence: SupplierEvidence<'db>,
+    pub outcome: SupplierOutcome,
+    pub value: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupplierOutcome {
+    EndsPath,
+    /// A definite binding in a frame with a non-function alternative.
+    Mixed,
+    /// Contributes a value but need not bind, including an unknown gap.
+    Possible,
+    /// Evidence only: no contribution to the type of this use.
+    NonBinding,
 }
 
 /// Package values contain only function identities and uncertainty. They
@@ -688,6 +827,8 @@ struct FrameWrites<'db> {
 }
 
 trait SiteVisit<'db>: Visit<'db> {
+    type Value;
+
     fn classify_step(
         &mut self,
         _step: &Step<'db>,
@@ -696,12 +837,18 @@ trait SiteVisit<'db>: Visit<'db> {
     ) {
     }
 
-    fn writes(&mut self, segment: Segment, definitions: Vec<Definition<'db>>, ends_path: bool);
+    fn writes(
+        &mut self,
+        step: &Step<'db>,
+        definitions: Vec<Definition<'db>>,
+        ends_path: bool,
+        value: Self::Value,
+    );
 }
 
 impl<'db, C, V> Visit<'db> for Classified<'db, C, V>
 where
-    C: FnMut(CalleeStep<'_, 'db>) -> CalleeWrites<'db>,
+    C: FnMut(CalleeStep<'_, 'db>) -> (CalleeWrites<'db>, V::Value),
     V: SiteVisit<'db>,
 {
     type State = FrameWrites<'db>;
@@ -719,7 +866,7 @@ where
             return false;
         }
         let mut definitions = step.candidates(self.db);
-        let writes = (self.classify)(CalleeStep {
+        let (writes, value) = (self.classify)(CalleeStep {
             name: step.name,
             source: &step.source,
             definitions: &mut definitions,
@@ -727,7 +874,7 @@ where
         self.inner.classify_step(&step, &mut frame.state, &writes);
         let ends_path = frame.ends_path() && !writes.falls_through;
         if writes.callable || ends_path {
-            self.inner.writes(step.segment, definitions, ends_path);
+            self.inner.writes(&step, definitions, ends_path, value);
         }
         writes.falls_through
     }
@@ -798,9 +945,9 @@ impl<'db> Visit<'db> for Lookup<'db> {
                 .result
                 .without_site
                 .or_else(|| sites.without_site().first().copied());
-            self.writes(step.segment, sites.definitions().to_vec(), false);
+            self.add(step.segment, sites.definitions().to_vec());
         } else {
-            self.writes(step.segment, step.candidates(self.db), false);
+            self.add(step.segment, step.candidates(self.db));
         }
     }
 
@@ -832,6 +979,8 @@ impl<'db> Visit<'db> for Lookup<'db> {
 }
 
 impl<'db> SiteVisit<'db> for Lookup<'db> {
+    type Value = ();
+
     fn classify_step(
         &mut self,
         step: &Step<'db>,
@@ -865,9 +1014,15 @@ impl<'db> SiteVisit<'db> for Lookup<'db> {
         }
     }
 
+    fn writes(&mut self, step: &Step<'db>, definitions: Vec<Definition<'db>>, _: bool, _: ()) {
+        self.add(step.segment, definitions);
+    }
+}
+
+impl<'db> Lookup<'db> {
     /// Keep a lexical scope's candidates as given, including duplicate
     /// forwards. Later steps skip definitions already listed.
-    fn writes(&mut self, segment: Segment, definitions: Vec<Definition<'db>>, _: bool) {
+    fn add(&mut self, segment: Segment, definitions: Vec<Definition<'db>>) {
         let targets = &mut self.result.definitions;
         match segment {
             Segment::Lexical => targets.extend(definitions),
@@ -882,59 +1037,72 @@ impl<'db> SiteVisit<'db> for Lookup<'db> {
     }
 }
 
-/// The supplier report's projection of a use's [`LookupWalk`]. Each path
-/// gives one [`SupplierPath`], which starts with the lexical scopes'
-/// evidence and stays empty when no step on it has evidence. A walk that
-/// ends in the lexical scopes gives the file's own context alone.
-struct SupplierProjection<'db> {
+/// Both readers add evidence to the same paths. Only the step projection
+/// differs. In particular a possible attach can be uncertain even when it
+/// adds no new evidence to the path.
+struct SupplierProjection<'db, S, F, G> {
     db: &'db dyn Db,
     name: Name<'db>,
-    /// The lexical scopes' evidence, which starts every path.
-    lexical: Vec<Supplier<'db>>,
-    /// The paths after the lexical scopes, without their evidence.
-    paths: Vec<SupplierPath<'db>>,
+    project: F,
+    gap: G,
+    lexical: Vec<S>,
+    paths: Vec<(Option<File>, Vec<S>)>,
     uncertain_attach: bool,
-    /// The installed packages ([`Package::is_installed()`]) on the re-export
-    /// chains of the package steps visited so far, in first-encounter order.
     consulted: Vec<Package>,
 }
 
-impl<'db> SiteVisit<'db> for SupplierProjection<'db> {
-    fn writes(&mut self, segment: Segment, definitions: Vec<Definition<'db>>, ends_path: bool) {
-        let supplier = Supplier {
+impl<'db, T: Clone + PartialEq, F, G: Fn(Segment) -> Option<TypedSupplier<'db, T>>> SiteVisit<'db>
+    for SupplierProjection<'db, TypedSupplier<'db, T>, F, G>
+where
+    F: FnMut(&'db dyn Db, Name<'db>, Step<'db>, &mut Vec<Package>) -> Option<TypedSupplier<'db, T>>,
+{
+    type Value = T;
+
+    fn writes(
+        &mut self,
+        step: &Step<'db>,
+        definitions: Vec<Definition<'db>>,
+        ends_path: bool,
+        value: T,
+    ) {
+        let outcome = if ends_path {
+            SupplierOutcome::EndsPath
+        } else if step.coverage == Some(Coverage::Definite) {
+            SupplierOutcome::Mixed
+        } else {
+            SupplierOutcome::Possible
+        };
+        self.push(step.segment, false, TypedSupplier {
             declared_by: None,
             evidence: SupplierEvidence::Definitions {
                 definitions,
                 route: Vec::new(),
             },
-            definite: ends_path,
-        };
-        match segment {
-            Segment::Lexical => self.lexical.push(supplier),
-            Segment::Alternative => {
-                if let Some(path) = self.paths.last_mut() {
-                    path.suppliers.push(supplier);
-                }
-            },
-        }
+            outcome,
+            value,
+        });
     }
 }
 
-impl<'db> Visit<'db> for SupplierProjection<'db> {
+impl<'db, S: Clone + PartialEq, F, G: Fn(Segment) -> Option<S>> Visit<'db>
+    for SupplierProjection<'db, S, F, G>
+where
+    F: FnMut(&'db dyn Db, Name<'db>, Step<'db>, &mut Vec<Package>) -> Option<S>,
+{
     type State = ();
 
     fn step(&mut self, step: Step<'db>) {
-        match step.segment {
-            Segment::Lexical => self.add_lexical(step),
-            Segment::Alternative => self.add_supplier(step),
+        let possible_attach = step.possible_attach;
+        self.uncertain_attach |= possible_attach && step.coverage.is_some();
+        let segment = step.segment;
+        if let Some(supplier) = (self.project)(self.db, self.name, step, &mut self.consulted) {
+            self.push(segment, possible_attach, supplier);
         }
     }
 
     fn path(&mut self, sourcing: Option<SourcingPath>) {
-        self.paths.push(SupplierPath {
-            sourcing_file: sourcing.map(|path| path.file),
-            suppliers: Vec::new(),
-        });
+        self.paths
+            .push((sourcing.map(|path| path.file), Vec::new()));
     }
 
     fn consulted(&mut self, package: impl FnOnce() -> Package) {
@@ -947,22 +1115,20 @@ impl<'db> Visit<'db> for SupplierProjection<'db> {
     }
 
     fn gap(&mut self, segment: Segment) {
-        match segment {
-            Segment::Lexical => self.lexical.push(Supplier {
-                declared_by: None,
-                evidence: SupplierEvidence::UnidentifiedEnvironment,
-                definite: false,
-            }),
-            Segment::Alternative => self.uncertain_attach = true,
+        self.uncertain_attach |= segment == Segment::Alternative;
+        if let Some(gap) = (self.gap)(segment) {
+            self.push(segment, false, gap);
         }
     }
 }
 
-impl<'db> SupplierProjection<'db> {
-    fn new(db: &'db dyn Db, name: Name<'db>) -> Self {
+impl<'db, S: Clone + PartialEq, F, G: Fn(Segment) -> Option<S>> SupplierProjection<'db, S, F, G> {
+    fn new(db: &'db dyn Db, name: Name<'db>, project: F, gap: G) -> Self {
         Self {
             db,
             name,
+            project,
+            gap,
             lexical: Vec::new(),
             paths: Vec::new(),
             uncertain_attach: false,
@@ -970,54 +1136,34 @@ impl<'db> SupplierProjection<'db> {
         }
     }
 
-    fn add_lexical(&mut self, step: Step<'db>) {
-        if let Some(supplier) = step_supplier(self.db, self.name, step, &mut self.consulted) {
-            self.lexical.push(supplier);
+    fn push(&mut self, segment: Segment, possible_attach: bool, supplier: S) {
+        match segment {
+            Segment::Lexical => self.lexical.push(supplier),
+            Segment::Alternative => {
+                let Some((_, suppliers)) = self.paths.last_mut() else {
+                    return;
+                };
+                if !possible_attach || !suppliers.contains(&supplier) {
+                    suppliers.push(supplier);
+                }
+            },
         }
     }
 
-    /// Add the evidence of a step of the current path. A possible attach
-    /// adds its evidence like any step, without repeating evidence the path
-    /// already lists, and makes the attach uncertain when its package
-    /// supplies or may supply the name.
-    fn add_supplier(&mut self, step: Step<'db>) {
-        let possible_attach = step.possible_attach;
-        self.uncertain_attach |= possible_attach && step.coverage.is_some();
-        let supplier = step_supplier(self.db, self.name, step, &mut self.consulted);
-        let Some(supplier) = supplier else {
-            return;
-        };
-        let Some(path) = self.paths.last_mut() else {
-            return;
-        };
-        if !possible_attach || !path.suppliers.contains(&supplier) {
-            path.suppliers.push(supplier);
+    /// A walk ending in a lexical frame gives the own path alone.
+    fn paths<P>(&mut self, make: impl Fn(Option<File>, Vec<S>) -> P) -> Vec<P> {
+        if self.paths.is_empty() {
+            return vec![make(None, std::mem::take(&mut self.lexical))];
         }
-    }
-
-    /// The report, with the lexical scopes' evidence in front of each path.
-    fn into_report(self) -> SupplierReport<'db> {
-        let lexical = self.lexical;
-        let with_lexical = |path: SupplierPath<'db>| SupplierPath {
-            sourcing_file: path.sourcing_file,
-            suppliers: lexical.iter().cloned().chain(path.suppliers).collect(),
-        };
-        let mut rest = self.paths.into_iter();
-        let paths = match rest.next() {
-            None => SupplierPaths::new(
-                SupplierPath {
-                    sourcing_file: None,
-                    suppliers: lexical,
-                },
-                Vec::new(),
-            ),
-            Some(first) => SupplierPaths::new(with_lexical(first), rest.map(with_lexical)),
-        };
-        SupplierReport {
-            paths,
-            uncertain_attach: self.uncertain_attach,
-            packages: self.consulted,
-        }
+        std::mem::take(&mut self.paths)
+            .into_iter()
+            .map(|(file, suppliers)| {
+                make(
+                    file,
+                    self.lexical.iter().cloned().chain(suppliers).collect(),
+                )
+            })
+            .collect()
     }
 }
 

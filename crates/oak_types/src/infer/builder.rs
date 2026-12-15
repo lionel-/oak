@@ -44,8 +44,8 @@ use crate::events::Event;
 use crate::events::EventKind;
 use crate::length::Length;
 use crate::place_load::callee_type;
-use crate::place_load::package_value_type;
 use crate::place_load::place_load;
+use crate::place_load::qualified_value;
 use crate::types::AtomicKind;
 use crate::types::AtomicType;
 use crate::union::UnionBuilder;
@@ -206,13 +206,14 @@ impl<'db> InferenceBuilder<'db> {
                 let Some((package, name, visibility)) = namespace_selectors(namespace) else {
                     return Type::Unknown;
                 };
-                let (_, resolution) = self.file.resolve_qualified_name(
+                let (_, _, value) = qualified_value(
                     self.db,
+                    self.file,
                     Name::new(self.db, package.as_str()),
                     Name::new(self.db, name.as_str()),
                     visibility,
                 );
-                package_value_type(self.db, &resolution.value(self.db))
+                value
             },
 
             AnyRExpression::RParenthesizedExpression(parenthesized) => match parenthesized.body() {

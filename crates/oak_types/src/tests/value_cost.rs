@@ -2162,7 +2162,7 @@ fn a_possible_supplier_switch_backdates_the_head() {
             };
             assert_eq!(report.packages, [*package]);
             assert!(report.uncertain_attach);
-            assert_eq!(report.supplying_package(db), None);
+            assert_eq!(helper.untyped_supplying_package_at(db, offset), None);
         }
         let Ok(namespace) = Namespace::parse("export(other)") else {
             panic!("Invalid namespace")

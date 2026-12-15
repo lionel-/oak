@@ -63,8 +63,8 @@ pub struct StaticHover {
     pub documentation: DocumentationLookup,
 }
 
-/// Recognizes a namespace-qualified name, a call's callee, or the name bound
-/// by a function definition, at or beside `offset`. A definition's name, `f`
+/// Recognizes a namespace-qualified name, a call's callee, or a name with
+/// known formals in value or definition position. A definition's name, `f`
 /// in `f <- function(x) x`, resolves to that definition, so a package
 /// function gets its package's help and a script or function-local one gets
 /// its signature.
@@ -85,9 +85,13 @@ pub fn static_hover(db: &dyn Db, file: File, offset: TextSize) -> Option<StaticH
     }
     let expression = AnyRExpression::cast(node)?;
 
-    if !is_call_function(&expression) &&
-        !matches!(expression, AnyRExpression::RNamespaceExpression(_)) &&
-        !is_function_definition_name(db, file, &expression)
+    let needs_signature = !is_call_function(&expression) &&
+        !matches!(expression, AnyRExpression::RNamespaceExpression(_));
+    if needs_signature &&
+        !matches!(
+            expression,
+            AnyRExpression::RIdentifier(_) | AnyRExpression::AnyRValue(AnyRValue::RStringValue(_))
+        )
     {
         return None;
     }
@@ -97,6 +101,9 @@ pub fn static_hover(db: &dyn Db, file: File, offset: TextSize) -> Option<StaticH
         parameters,
         documentation,
     } = static_callee(db, file, &expression);
+    if needs_signature && parameters.is_none() {
+        return None;
+    }
     let (topic, range) = topic?;
 
     Some(StaticHover {
@@ -178,7 +185,11 @@ pub fn help_topic_range(db: &dyn Db, file: File, offset: TextSize) -> Option<Tex
     Some(node.text_trimmed_range())
 }
 
-fn syntax_tree_containing(db: &dyn Db, file: File, offset: TextSize) -> Option<RSyntaxNode> {
+pub(crate) fn syntax_tree_containing(
+    db: &dyn Db,
+    file: File,
+    offset: TextSize,
+) -> Option<RSyntaxNode> {
     let root = file.syntax_tree(db);
     (offset <= root.text_range_with_trivia().end()).then_some(root)
 }
@@ -436,25 +447,6 @@ fn is_call_function(expression: &AnyRExpression) -> bool {
     };
     call.function()
         .is_ok_and(|function| function.syntax() == expression.syntax())
-}
-
-/// Whether `expression` is the name a function definition binds, as `f` in
-/// `f <- function(x) x` or `"f" = \(x) x`.
-///
-/// Asks the semantic index rather than matching assignment syntax, so the
-/// rules for what binds a name stay in one place. Parameters and
-/// non-function values have no function literal.
-/// A bare `f <- function` has no parameter list to describe.
-fn is_function_definition_name(db: &dyn Db, file: File, expression: &AnyRExpression) -> bool {
-    let range = expression.syntax().text_trimmed_range();
-    file.definition_at(db, range.start())
-        .is_some_and(|definition| {
-            definition.name_range(db) == Some(range) &&
-                definition
-                    .function(db)
-                    .and_then(|function| function.formals(db))
-                    .is_some()
-        })
 }
 
 fn single_token(node: &RSyntaxNode) -> Option<RSyntaxToken> {

@@ -35,7 +35,7 @@ impl File {
                     continue;
                 }
             }
-            let Some(callee) = self.callee_domains(db, &call) else {
+            let Some(callee) = self.untyped_callee_domains(db, &call) else {
                 continue;
             };
             let matched = match_arguments(callee.signature(), &call);
@@ -53,7 +53,7 @@ impl File {
     /// and package definitions. Neither those queries nor this lookup may
     /// check pending sources: that would call back into fetch demand.
     /// Fetch demand uses untyped lookup and does not depend on inference.
-    pub fn callee_domains(self, db: &dyn Db, call: &RCall) -> Option<CalleeDomains> {
+    fn untyped_callee_domains(self, db: &dyn Db, call: &RCall) -> Option<CalleeDomains> {
         let declarations = stub_declaration_table(db);
         match call.function().ok()? {
             AnyRExpression::RIdentifier(identifier) => {

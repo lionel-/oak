@@ -1,6 +1,6 @@
 use oak_db::Db;
 use oak_db::File;
-use oak_ide::argument_values;
+use oak_ide::ArgumentValues;
 use oak_semantic::effects::Domain;
 use stdext::result::ResultExt;
 
@@ -16,10 +16,14 @@ use crate::documentation::package_name_documentation;
 use crate::item::ItemBuilder;
 
 /// A recognized domain owns the argument even when its package list is empty.
-pub(crate) fn add(db: &dyn Db, file: File, items: &ItemBuilder, out: &mut Candidates) -> bool {
-    let Some(values) = argument_values(db, file, items.cursor.offset) else {
-        return false;
-    };
+pub(crate) fn add(
+    db: &dyn Db,
+    file: File,
+    items: &ItemBuilder,
+    out: &mut Candidates,
+    values: ArgumentValues,
+) {
+    out.argument_values = true;
     for name in values.values {
         let (item, documentation) = match values.domain {
             Domain::Package { .. } => (
@@ -39,5 +43,4 @@ pub(crate) fn add(db: &dyn Db, file: File, items: &ItemBuilder, out: &mut Candid
         };
         out.push_with_documentation(Source::ArgumentValues, relevance, item, documentation);
     }
-    true
 }

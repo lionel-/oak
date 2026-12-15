@@ -189,7 +189,16 @@ pub struct PackageResolution<'db> {
     name: Name<'db>,
     pub(crate) origin: Origin<'db>,
     binding: Binding,
-    possible_dataset: bool,
+    uncertainty: Option<ValueUncertainty>,
+}
+
+/// Neither case changes which real sites navigation can offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, salsa::SalsaValue)]
+enum ValueUncertainty {
+    /// A dataset may mask the export. Include both the value and Unknown.
+    PossibleDataset,
+    /// An attach replay supplies sites but only Unknown for the value.
+    Opaque,
 }
 
 impl<'db> PackageResolution<'db> {
@@ -198,7 +207,7 @@ impl<'db> PackageResolution<'db> {
             name,
             origin,
             binding,
-            possible_dataset: false,
+            uncertainty: None,
         }
     }
 
@@ -217,7 +226,7 @@ impl<'db> PackageResolution<'db> {
 
     /// The first declaration reached before any own write. A conditional
     /// write leaves no unique supplier unless a declaration covers it too.
-    pub(crate) fn declared_by(self, db: &'db dyn Db) -> Option<Package> {
+    pub fn declared_by(self, db: &'db dyn Db) -> Option<Package> {
         let Origin::Namespace(package, visibility) = self.origin else {
             return None;
         };
@@ -231,8 +240,19 @@ impl<'db> PackageResolution<'db> {
             .map(|(supplier, _)| supplier)
     }
 
+    /// A replay can identify a package for sites without trusting its value.
+    pub(crate) fn opaque(self) -> Self {
+        Self {
+            uncertainty: Some(ValueUncertainty::Opaque),
+            ..self
+        }
+    }
+
     /// The functions that can supply this value, plus any independent unknown.
     pub fn value(self, db: &'db dyn Db) -> PackageValue<'db> {
+        if self.uncertainty == Some(ValueUncertainty::Opaque) {
+            return PackageValue::unknown();
+        }
         match self.binding {
             Binding::Unresolved => return PackageValue::default(),
             Binding::LazyData | Binding::Incomplete(_) => return PackageValue::unknown(),
@@ -246,7 +266,7 @@ impl<'db> PackageResolution<'db> {
             Origin::MissingBase => missing_value(db, "base", self.name),
             Origin::NotImported => return PackageValue::default(),
         };
-        value.has_unknown |= self.possible_dataset;
+        value.has_unknown |= self.uncertainty == Some(ValueUncertainty::PossibleDataset);
         value
     }
 
@@ -398,6 +418,17 @@ impl<'db> Package {
             return Binding::Definite;
         }
         self.namespace_decision(db, name, visibility).binding
+    }
+
+    /// The package whose shipped declaration supplies this name, if any.
+    pub fn declaring_package(
+        self,
+        db: &'db dyn Db,
+        name: &str,
+        visibility: NamespaceVisibility,
+    ) -> Option<Package> {
+        self.namespace_binding(db, Name::new(db, name), visibility)
+            .declared_by(db)
     }
 
     /// The walked binding excludes the details of how it was established.
@@ -617,7 +648,9 @@ impl<'db> Package {
         };
         PackageResolution {
             binding,
-            possible_dataset: dataset.is_none(),
+            uncertainty: dataset
+                .is_none()
+                .then_some(ValueUncertainty::PossibleDataset),
             origin: Origin::Namespace(self, visibility),
             name,
         }

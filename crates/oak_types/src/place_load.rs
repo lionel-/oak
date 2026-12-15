@@ -9,11 +9,15 @@ use oak_db::File;
 #[cfg(feature = "testing")]
 use oak_db::LookupWork;
 use oak_db::Name;
+use oak_db::NamespaceVisibility;
+use oak_db::Package;
+use oak_db::PackageResolution;
 use oak_db::PackageValue;
 use oak_db::Scope;
 use oak_db::Segment;
 use oak_db::SourceCallView;
 use oak_db::StepSource;
+use oak_db::SupplierSource;
 use oak_db::UseLookup;
 use oak_db::ValueStep;
 use oak_db::ValueVisit;
@@ -83,7 +87,12 @@ pub(crate) fn fold_lookup<'db>(db: &'db dyn Db, lookup: UseLookup<'db>) -> Type<
         types: UnionBuilder::new(db),
     };
     lookup.walk_values(&mut fold);
-    match fold.types.build() {
+    lookup_value(fold.types)
+}
+
+/// An empty lookup means an unresolved name, not a non-returning expression.
+pub(crate) fn lookup_value(types: UnionBuilder<'_>) -> Type<'_> {
+    match types.build() {
         Type::Never => Type::Unknown,
         ty => ty,
     }
@@ -221,19 +230,56 @@ impl Members {
     }
 }
 
-/// Classify a step for a site reader. In particular an eager file read
-/// loads Unknown, so all its sites remain possible without inferring them.
+/// Classify reaching writes for navigation without building a callable union.
 pub(crate) fn classify_writes<'db>(
     db: &'db dyn Db,
 ) -> impl FnMut(CalleeStep<'_, 'db>) -> CalleeWrites<'db> {
-    let mut top_level = None;
+    let mut load = load_supplier(db);
     move |step| {
-        let ty = load_step(db, step.name, step.source, &mut top_level, |_| {
-            unreachable!("package steps never skip")
+        let ty = load(SupplierSource::Value {
+            name: step.name,
+            source: step.source,
         });
-        ty.map(|ty| Members::classify(db, ty, |_| {}))
-            .unwrap_or_default()
-            .writes(db, step.definitions)
+        Members::classify(db, ty, |_| {}).writes(db, step.definitions)
+    }
+}
+
+/// The same partition for help, keeping the callable type as well as sites.
+pub(crate) fn classify_supplier<'db>(
+    db: &'db dyn Db,
+) -> impl FnMut(CalleeStep<'_, 'db>) -> (CalleeWrites<'db>, Type<'db>) {
+    let mut load = load_supplier(db);
+    move |step| {
+        let ty = load(SupplierSource::Value {
+            name: step.name,
+            source: step.source,
+        });
+        let mut callable = UnionBuilder::new(db);
+        let members = Members::classify(db, ty, |member| callable.add_in_place(member));
+        let value = if members.falls_through {
+            callable.build()
+        } else {
+            ty
+        };
+        (members.writes(db, step.definitions), value)
+    }
+}
+
+/// Load the binding at the walk's time, including in value position and
+/// at definition sites. No resolved write means Unknown, not Never.
+pub(crate) fn load_supplier<'db>(
+    db: &'db dyn Db,
+) -> impl FnMut(SupplierSource<'_, 'db>) -> Type<'db> {
+    let mut top_level = None;
+    move |source| match source {
+        SupplierSource::Definition(Some(definition)) => binding_type(db, definition),
+        SupplierSource::Definition(None) | SupplierSource::Unknown => Type::Unknown,
+        SupplierSource::Value { name, source } => {
+            load_step(db, name, source, &mut top_level, |package| {
+                package_value_type(db, &package.value(db))
+            })
+            .unwrap_or(Type::Unknown)
+        },
     }
 }
 
@@ -266,9 +312,22 @@ fn load_step<'db, P>(
     })
 }
 
+/// Resolve a qualified name once, keeping the binding as well as its type.
+pub(crate) fn qualified_value<'db>(
+    db: &'db dyn Db,
+    file: File,
+    package: Name<'db>,
+    name: Name<'db>,
+    visibility: NamespaceVisibility,
+) -> (Option<Package>, PackageResolution<'db>, Type<'db>) {
+    let (package, resolution) = file.resolve_qualified_name(db, package, name, visibility);
+    let value = package_value_type(db, &resolution.value(db));
+    (package, resolution, value)
+}
+
 /// Only a literal identifies a package function. Do not infer the package's
 /// scopes to follow aliases or evaluate other definitions.
-pub(crate) fn package_value_type<'db>(db: &'db dyn Db, value: &PackageValue<'db>) -> Type<'db> {
+fn package_value_type<'db>(db: &'db dyn Db, value: &PackageValue<'db>) -> Type<'db> {
     let mut builder = UnionBuilder::new(db);
     for &function in value.functions() {
         builder.add_in_place(Type::Function(function));

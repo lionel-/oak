@@ -25,8 +25,8 @@
 //! cold entry into the nine queries with `cycle_result` handlers, including
 //! `Package::resolve()`.
 //!
-//! `File::callee_domains()`, behind argument value completions, has no
-//! `Query` variant and is not covered. The type inference readers in
+//! `File::untyped_callee_domains()` runs through fetch demand, not as a
+//! separate `Query`. The type inference readers in
 //! `oak_types` cannot be `Query` variants, since `oak_types` depends on `oak_db`.
 //! `oak_types` probes them itself at every checkpoint through [`probe`].
 //!

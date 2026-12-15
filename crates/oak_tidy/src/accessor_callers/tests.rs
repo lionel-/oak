@@ -46,8 +46,7 @@ fn inference_does_not_read_package_sites() {
     );
 }
 
-/// The resolver supplies the classifier. Inference prepares value walks,
-/// and help explicitly asks for a supplier report without skipping scalars.
+/// Only the resolver supplies a classifier. Inference prepares value walks.
 #[test]
 fn lookup_boundaries() {
     const LOOKUP: CallerReport = CallerReport {
@@ -70,8 +69,6 @@ fn lookup_boundaries() {
         render_report(&files, &LOOKUP),
         "\
 == lookup outside oak_db ==
-oak_ide/src/name_resolution.rs: resolve_name -> cursor_lookup
-oak_ide/src/name_resolution.rs: resolve_name -> suppliers_without_skipping
 oak_types/src/place_load.rs: fold_lookup -> walk_values
 oak_types/src/place_load.rs: place_load -> use_lookup
 oak_types/src/resolver.rs: Resolver::resolve -> resolve_with

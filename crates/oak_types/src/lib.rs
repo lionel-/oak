@@ -28,6 +28,7 @@ pub use printer::print_types;
 #[cfg(feature = "testing")]
 pub use resolver::assert_lookup_paths;
 pub use resolver::ResolvedCursor;
+pub use resolver::ResolvedName;
 pub use resolver::ResolvedUse;
 pub use resolver::ResolvedVariable;
 pub use resolver::Resolver;

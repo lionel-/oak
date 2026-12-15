@@ -1,6 +1,8 @@
 //! Completion candidates from a function's registered argument domains
 //! ([`oak_semantic::effects::CalleeDomains`]).
 
+use std::sync::Arc;
+
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRValue;
 use aether_syntax::RCall;
@@ -12,6 +14,7 @@ use oak_core::syntax_ext::last_token_before;
 use oak_core::syntax_ext::RCallExt;
 use oak_db::Db;
 use oak_db::File;
+use oak_semantic::effects::CalleeDomains;
 use oak_semantic::effects::Domain;
 use oak_semantic::signature::match_arguments;
 use oak_semantic::signature::Formal;
@@ -19,7 +22,9 @@ use oak_semantic::signature::MatchedArguments;
 
 use crate::call_site;
 use crate::enclosing_call;
+use crate::help_topic::syntax_tree_containing;
 use crate::ActiveFormal;
+use crate::ResolvedCall;
 
 /// Completion candidates and insertion syntax from [`argument_values()`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,17 +53,8 @@ pub enum ValueSyntax {
 /// List completion candidates for the argument at `offset`, using the
 /// [`Domain`] registered for the callee and formal parameter.
 ///
-/// - A bare callee uses the stub declaration of the package that effect
-///   resolution would pick ([`oak_db::SupplierReport::supplying_package()`]).
-///   A local binding that shadows `library()` gets no candidates, while a
-///   package that may export `library()` through `exportPattern()` does not
-///   hide `base`'s declaration. Re-exports use the supplying function's
-///   declaration.
-/// - A qualified callee such as `base::library()` uses the named package's
-///   declaration, as effect resolution does. Without one, a package in the
-///   environment that re-exports the function uses the declaration of a
-///   package on its re-export chain ([`oak_db::Package::reexport_chain()`]),
-///   unless a definition earlier on that chain stops lookup.
+/// - The head type must identify a single function with a declaration.
+///   Aliases can identify it too. Unknown adds no competing function.
 /// - [`CallSite::active_formal()`](crate::CallSite::active_formal()) matches
 ///   the argument against the formals of the declaration's signature, with
 ///   partial names and `...` as R matches them. An argument R would reject
@@ -76,40 +72,67 @@ pub enum ValueSyntax {
 /// For [`Domain::Package`], the values are the packages the file's
 /// environment can load ([`oak_db::Environment::loadable_packages()`]).
 pub fn argument_values(db: &dyn Db, file: File, offset: TextSize) -> Option<ArgumentValues> {
-    let root = file.syntax_tree(db);
-    if offset > root.text_range_with_trivia().end() {
-        return None;
-    }
-    let last = last_token_before(&root, offset)?;
-    let call = enclosing_call(&last, offset)?;
+    let call = call_at(db, file, offset)?;
     let site = call_site(&call, offset)?;
-    let syntax = value_syntax(&call, site.active, offset)?;
-    if call.is_piped() {
-        return None;
+    let resolved = site.resolve(db, file);
+    resolved.values_for(&call, offset, resolved.domains()?)
+}
+
+fn call_at(db: &dyn Db, file: File, offset: TextSize) -> Option<RCall> {
+    let root = syntax_tree_containing(db, file, offset)?;
+    let last = last_token_before(&root, offset)?;
+    enclosing_call(&last, offset)
+}
+
+impl ResolvedCall<'_, '_> {
+    /// Reuse the recognized site and its resolution. Only a function with
+    /// registered domains needs the argument syntax for matching flags.
+    pub fn argument_values(&self, offset: TextSize) -> Option<ArgumentValues> {
+        let domains = self.domains()?;
+        let call = call_at(self.db, self.file, offset)?;
+        self.values_for(&call, offset, domains)
     }
 
-    let callee = file.callee_domains(db, &call)?;
-    let signature = callee.signature();
-    let formals: Vec<&str> = signature.formals().iter().map(Formal::name).collect();
-    let ActiveFormal::Matched(index) = site.active_formal(signature)? else {
-        return None;
-    };
-    let formal = formals.get(index)?;
-    let argument = callee.get(formal)?;
-    let evaluated = argument
-        .disabled_by
-        .is_some_and(|flag| !flag_is_false(&match_arguments(signature, &call), flag));
-    if !accepts(argument.domain, syntax, evaluated) {
-        return None;
+    fn domains(&self) -> Option<CalleeDomains> {
+        let [function] = self.resolved.as_ref()?.functions.as_slice() else {
+            return None;
+        };
+        CalleeDomains::new(Arc::clone(function.declaration(self.db).as_ref()?))
     }
 
-    let (values, incomplete) = expand(db, file, argument.domain);
-    Some(ArgumentValues {
-        domain: argument.domain,
-        syntax,
-        values,
-        incomplete,
-    })
+    fn values_for(
+        &self,
+        call: &RCall,
+        offset: TextSize,
+        callee: CalleeDomains,
+    ) -> Option<ArgumentValues> {
+        let site = self.site;
+        let syntax = value_syntax(call, site.active, offset)?;
+        if call.is_piped() {
+            return None;
+        }
+        let signature = callee.signature();
+        let formals: Vec<&str> = signature.formals().iter().map(Formal::name).collect();
+        let ActiveFormal::Matched(index) = site.active_formal(signature)? else {
+            return None;
+        };
+        let formal = formals.get(index)?;
+        let argument = callee.get(formal)?;
+        let evaluated = argument
+            .disabled_by
+            .is_some_and(|flag| !flag_is_false(&match_arguments(signature, call), flag));
+        if !accepts(argument.domain, syntax, evaluated) {
+            return None;
+        }
+
+        let (values, incomplete) = expand(self.db, self.file, argument.domain);
+        Some(ArgumentValues {
+            domain: argument.domain,
+            syntax,
+            values,
+            incomplete,
+        })
+    }
 }
 
 /// Returns `None` for argument names, whitespace past a bare name, or

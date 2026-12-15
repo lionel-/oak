@@ -25,8 +25,9 @@ use oak_db::Package;
 use oak_db::PackageFiles;
 use oak_db::Root;
 use oak_db::RootKind;
-use oak_db::Supplier;
 use oak_db::SupplierEvidence;
+use oak_db::SupplierOutcome;
+use oak_db::TypedSupplier;
 use oak_package_metadata::namespace::Namespace;
 use oak_types::value_steps;
 use oak_types::Resolver;
@@ -226,6 +227,19 @@ fn check_readers(
     targets: &[Package],
     supplier: Option<&str>,
 ) {
+    let suppliers = checked_suppliers(db, file, needle, ty, targets, supplier);
+    assert_eq!(suppliers.len(), 1);
+    assert_eq!(suppliers[0].outcome, SupplierOutcome::EndsPath);
+}
+
+fn checked_suppliers<'db>(
+    db: &'db OakDatabase,
+    file: File,
+    needle: &str,
+    ty: &str,
+    targets: &[Package],
+    supplier: Option<&str>,
+) -> Vec<TypedSupplier<'db, Type<'db>>> {
     assert_eq!(checked_type_at(db, file, needle), shown(ty));
     let offset = last(db, file, needle);
     let files: Vec<_> = Resolver::new(db)
@@ -245,13 +259,11 @@ fn check_readers(
         panic!("Missing supplier report")
     };
     assert_eq!(report.paths.len(), 1);
-    let endings: Vec<_> = report.paths[0]
-        .suppliers
-        .iter()
-        .map(Supplier::ends_path)
-        .collect();
-    assert_eq!(endings, [true]);
-    assert_eq!(report.supplying_package(db), supplier);
+    assert_eq!(
+        file.untyped_supplying_package_at(db, offset).as_deref(),
+        supplier
+    );
+    report.paths.into_iter().next().unwrap().suppliers
 }
 
 fn steps(steps: &[&str]) -> Vec<String> {
@@ -566,10 +578,10 @@ fn test_lazy_data() {
             .into_definitions(),
         []
     );
-    let Some(report) = Resolver::new(&db).suppliers_at(file, offset) else {
-        panic!("Missing supplier report")
-    };
-    assert_eq!(report.supplying_package(&db), Some("pkg"));
+    assert_eq!(
+        file.untyped_supplying_package_at(&db, offset).as_deref(),
+        Some("pkg")
+    );
     assert_eq!(type_at(&db, file, "filter"), shown("Unknown"));
     assert_eq!(
         value_steps_at(&db, file, "filter"),
@@ -603,7 +615,7 @@ fn test_unread_lazy_data_can_mask_an_export_or_a_later_function() {
         &packages[..1],
         Some("p"),
     );
-    check_readers(
+    let suppliers = checked_suppliers(
         &db,
         file,
         "filter",
@@ -611,6 +623,13 @@ fn test_unread_lazy_data_can_mask_an_export_or_a_later_function() {
         &packages[1..],
         Some("stats"),
     );
+    assert_eq!(suppliers.len(), 2);
+    assert_eq!(
+        suppliers[0].evidence,
+        SupplierEvidence::UnidentifiedEnvironment
+    );
+    assert_eq!(suppliers[0].outcome, SupplierOutcome::Possible);
+    assert_eq!(suppliers[1].outcome, SupplierOutcome::EndsPath);
     package.set_lazy_data(&mut db, vec![]);
     assert_eq!(type_at(&db, file, "f\n"), shown("function()"));
     assert_eq!(type_at(&db, file, "filter"), shown("function(x)"));
@@ -910,10 +929,11 @@ const QUOTE_READS: &str = "y <- 'a'\nquote(y <- 1)\ny\nquote";
 fn check_quote(db: &OakDatabase, file: File, package: &str, value: &str, signature: &str) {
     assert_eq!(type_at(db, file, "quote"), shown(signature));
     assert_eq!(type_at(db, file, "y\n"), shown(value));
-    let Some(report) = Resolver::new(db).suppliers_at(file, last(db, file, "quote(")) else {
-        panic!("Missing quote report")
-    };
-    assert_eq!(report.supplying_package(db), Some(package));
+    assert_eq!(
+        file.untyped_supplying_package_at(db, last(db, file, "quote("))
+            .as_deref(),
+        Some(package)
+    );
 }
 
 #[test]
@@ -1052,7 +1072,7 @@ fn all_readers_see_the_same_base_alternative_to_a_local_stop() {
         assert_eq!(
             suppliers
                 .iter()
-                .map(Supplier::ends_path)
+                .map(|supplier| supplier.outcome == SupplierOutcome::EndsPath)
                 .collect::<Vec<_>>(),
             if excluded {
                 vec![false]
@@ -1380,7 +1400,10 @@ fn test_attached_lazy_data_masks_even_a_conditional_export() {
             panic!("Missing report")
         };
         assert_eq!(report.packages, packages);
-        assert_eq!(report.supplying_package(&db), Some("stats"));
+        assert_eq!(
+            file.untyped_supplying_package_at(&db, offset).as_deref(),
+            Some("stats")
+        );
         if !conditional {
             assert_eq!(type_at(&db, file, "pkg::filter"), shown("function(y)"));
         }
@@ -1417,19 +1440,28 @@ fn test_conditional_package_write_keeps_the_next_package() {
             panic!("Missing supplier report")
         };
         assert_eq!(report.packages, packages);
-        assert_eq!(report.supplying_package(db), Some("stats"));
+        assert_eq!(
+            file.untyped_supplying_package_at(db, last(db, file, "filter"))
+                .as_deref(),
+            Some("stats")
+        );
         assert_eq!(
             report.paths[0].suppliers,
             packages
                 .iter()
                 .zip(definitions)
-                .map(|(&package, definition)| Supplier {
+                .map(|(&package, definition)| TypedSupplier {
                     declared_by: None,
+                    outcome: if package == packages[1] {
+                        SupplierOutcome::EndsPath
+                    } else {
+                        SupplierOutcome::Possible
+                    },
+                    value: Type::Function(definition.function(db).unwrap()),
                     evidence: SupplierEvidence::Definitions {
                         definitions: vec![definition],
                         route: vec![package]
                     },
-                    definite: package == packages[1],
                 })
                 .collect::<Vec<_>>()
         );
@@ -1540,10 +1572,11 @@ fn a_self_import_with_a_conditional_write_keeps_the_cycle_fallback() {
     };
     assert_eq!(report.packages, packages);
     assert_eq!(report.paths.len(), 1);
-    assert_eq!(report.paths[0].suppliers, [Supplier {
+    assert_eq!(report.paths[0].suppliers, [TypedSupplier {
         declared_by: None,
+        outcome: SupplierOutcome::NonBinding,
+        value: Type::Unknown,
         evidence: SupplierEvidence::Unindexed { package: None },
-        definite: false,
     }]);
     assert!(Resolver::new(&db)
         .resolve_at(file, offset)
@@ -1624,14 +1657,15 @@ fn test_conditional_package_write_keeps_the_reexport() {
             panic!("Missing supplier report")
         };
         assert_eq!(report.packages, packages);
-        assert_eq!(report.paths[0].suppliers, [Supplier {
+        assert_eq!(report.paths[0].suppliers, [TypedSupplier {
             declared_by: None,
+            outcome: SupplierOutcome::EndsPath,
+            value: SemanticModel::new(&db, file).type_at(offset).unwrap(),
             evidence: SupplierEvidence::MixedReexport {
                 definitions: Resolver::new(&db)
                     .resolve_at(file, offset)
                     .into_definitions()
             },
-            definite: true,
         }]);
         assert_eq!(type_at(&db, file, "front::f"), shown(expected));
         assert_eq!(type_at(&db, file, "front:::f"), shown("function(y)"));
@@ -1710,10 +1744,11 @@ fn named_import_without_targets_still_names_the_donor() {
                 };
                 SupplierEvidence::Exported { route }
             };
-            assert_eq!(report.paths[0].suppliers, [Supplier {
+            assert_eq!(report.paths[0].suppliers, [TypedSupplier {
                 declared_by: None,
+                outcome: SupplierOutcome::EndsPath,
+                value: Type::Unknown,
                 evidence: expected,
-                definite: true
             }]);
         }
     }
@@ -1903,10 +1938,11 @@ fn an_uncertain_mixed_reexport_can_shadow_a_base_call() {
         ("helper.R", "c(1)"),
     ]);
     let file = files[1];
-    let Some(report) = Resolver::new(&db).suppliers_at(file, last(&db, file, "c")) else {
-        panic!("Missing report")
-    };
-    assert_eq!(report.supplying_package(&db), Some("base"));
+    assert_eq!(
+        file.untyped_supplying_package_at(&db, last(&db, file, "c"))
+            .as_deref(),
+        Some("base")
+    );
     assert_eq!(type_at(&db, file, "(1)"), shown("1 | Unknown"));
 }
 
@@ -1947,10 +1983,11 @@ fn a_dataset_masks_a_declared_export_even_when_the_callee_skips_the_dataset() {
         shown("function(old)")
     );
     let call = last(&db, file, "current_env()");
-    let Some(report) = resolver.suppliers_at(file, call) else {
-        panic!("Missing supplier report")
-    };
-    assert_eq!(report.supplying_package(&db), Some("older"));
+    let report = resolver.suppliers_at(file, call).unwrap();
+    assert_eq!(
+        file.untyped_supplying_package_at(&db, call).as_deref(),
+        Some("older")
+    );
     assert_eq!(
         report.paths[0].suppliers[0].evidence,
         SupplierEvidence::LazyData {
@@ -2112,9 +2149,7 @@ fn a_dataset_over_a_reexport_cannot_make_a_returning_call_never() {
         packages[0].source_files(&db)
     );
     assert_eq!(
-        Resolver::new(&db)
-            .suppliers_at(file, offset)
-            .and_then(|report| report.supplying_package(&db).map(str::to_owned)),
+        file.untyped_supplying_package_at(&db, offset),
         shown("safe")
     );
 }
@@ -2268,29 +2303,63 @@ fn a_conditional_repeat_of_a_dependency_cannot_mask_again() {
 }
 
 /// The two packages define visibly different functions. Each row gives the
-/// type, goto targets and selected supplier, for a value and a call head.
+/// type, goto targets, untyped supplier and ordered typed evidence for a
+/// value and a call head. A skipped dataset is evidence, not a binding.
 #[test]
 fn attached_dataset_matrix() {
     let stats: &[usize] = &[1];
     let front: &[usize] = &[0];
     let both: &[usize] = &[0, 1];
-    let later = ("function(x)", stats, Some("stats"));
-    let data = ("Unknown", &[][..], Some("front"));
-    let possible_data = ("Unknown | function(x)", stats, None);
-    let export = ("function(y) | Unknown", front, Some("front"));
-    let possible_export = ("function(y) | Unknown | function(x)", both, None);
-    let conditional = (possible_export.0, both, Some("stats"));
+    let stats_step = ("stats", SupplierOutcome::EndsPath);
+    let later = ("function(x)", stats, Some("stats"), &[stats_step][..]);
+    let skipped = (
+        later.0,
+        stats,
+        later.2,
+        &[("data", SupplierOutcome::NonBinding), stats_step][..],
+    );
+    let data = (
+        "Unknown",
+        &[][..],
+        Some("front"),
+        &[("data", SupplierOutcome::EndsPath)][..],
+    );
+    let possible_data = (
+        "Unknown | function(x)",
+        stats,
+        None,
+        &[("data", SupplierOutcome::Possible), stats_step][..],
+    );
+    let unread = (
+        possible_data.0,
+        stats,
+        None,
+        &[("gap", SupplierOutcome::Possible), stats_step][..],
+    );
+    let export = (
+        "function(y) | Unknown",
+        front,
+        Some("front"),
+        &[("front", SupplierOutcome::EndsPath)][..],
+    );
+    let possible_export = (
+        "function(y) | Unknown | function(x)",
+        both,
+        None,
+        &[("front", SupplierOutcome::Possible), stats_step][..],
+    );
+    let conditional = (possible_export.0, both, Some("stats"), possible_export.3);
     for (known, namespace, certain, possible) in [
-        (true, "", [data, later], [possible_data, later]),
-        (true, "export(filter)", [data, later], [
+        (true, "", [data, skipped], [possible_data, skipped]),
+        (true, "export(filter)", [data, skipped], [
             possible_data,
-            later,
+            skipped,
         ]),
         (
             false,
             "",
-            [(possible_data.0, stats, Some("stats")), later],
-            [possible_data, later],
+            [(unread.0, stats, Some("stats"), unread.3), later],
+            [unread, later],
         ),
         (false, "export(filter)", [export; 2], [possible_export; 2]),
         (
@@ -2311,26 +2380,34 @@ fn attached_dataset_matrix() {
         for (prefix, expected) in [("", certain), ("if (flag) ", possible)] {
             let code = format!("{prefix}library(front)\nfilter\nfilter()");
             let file = workspace_scripts(&mut db, &[("main.R", &code)])[0];
-            for (needle, (ty, targets, supplier)) in
+            for (needle, (ty, targets, supplier, expected_steps)) in
                 ["filter\n", "filter()"].into_iter().zip(expected)
             {
-                let offset = last(&db, file, needle);
-                assert_eq!(checked_type_at(&db, file, needle), shown(ty));
-                let files = Resolver::new(&db)
-                    .resolve_at(file, offset)
-                    .into_definitions()
-                    .into_iter()
-                    .map(|def| def.file(&db))
-                    .collect::<Vec<_>>();
-                let expected_files = targets
+                let targets = targets
                     .iter()
-                    .map(|&index| packages[index].source_files(&db)[0])
+                    .map(|&index| packages[index])
                     .collect::<Vec<_>>();
-                assert_eq!(files, expected_files);
-                let Some(report) = Resolver::new(&db).suppliers_at(file, offset) else {
-                    panic!("Missing report")
-                };
-                assert_eq!(report.supplying_package(&db), supplier);
+                let suppliers = checked_suppliers(&db, file, needle, ty, &targets, supplier);
+                let steps = suppliers
+                    .iter()
+                    .map(|step| {
+                        let label = match &step.evidence {
+                            SupplierEvidence::LazyData { package, binds } => {
+                                assert_eq!(*package, packages[0]);
+                                assert_eq!(*binds, needle == "filter\n");
+                                "data"
+                            },
+                            SupplierEvidence::UnidentifiedEnvironment => "gap",
+                            SupplierEvidence::Definitions { route, .. } => {
+                                assert_eq!(route.len(), 1);
+                                route[0].name(&db).as_str()
+                            },
+                            other => panic!("Unexpected supplier: {other:?}"),
+                        };
+                        (label, step.outcome)
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(steps, expected_steps);
             }
         }
     }
@@ -2554,7 +2631,10 @@ fn check_attach(
     assert_eq!(report.uncertain_attach, uncertain);
     assert!(file.name_may_be_in_scope(db, offset));
     if uncertain {
-        assert_eq!(report.supplying_package(db), None);
+        assert_eq!(
+            file.untyped_supplying_package_at(db, offset).as_deref(),
+            None
+        );
     }
     let routes = report
         .paths
@@ -2584,10 +2664,11 @@ fn check_attach(
                             binds: false,
                         } => format!("data {}", package.name(db)),
                         SupplierEvidence::Unindexed { package: None } => String::from("unindexed"),
+                        SupplierEvidence::UnidentifiedEnvironment => String::from("gap"),
                         SupplierEvidence::UnknownPackage { name } => name.clone(),
                         other => panic!("Unexpected supplier: {other:?}"),
                     };
-                    if !supplier.ends_path() {
+                    if supplier.outcome != SupplierOutcome::EndsPath {
                         label.push('?');
                     }
                     label
@@ -2703,7 +2784,7 @@ fn unread_dependencies_keep_the_known_donor_and_the_unread_remainder() {
         "f()",
         "Unknown | function(front)",
         &["mask.R", "front.R"],
-        &[&["relay>mask?", "front"]],
+        &[&["relay>mask?", "gap?", "front"]],
         true,
     );
     assert_eq!(steps_at(&db, file, "f()"), [
@@ -2812,10 +2893,14 @@ fn a_dependency_already_attached_and_unreachable_attaches_do_not_compete() {
             &[&["front"]],
             false,
         );
-        let Some(report) = Resolver::new(&db).suppliers_at(file, last(&db, file, "f()")) else {
-            panic!("Missing report")
-        };
-        assert_eq!(report.supplying_package(&db), Some("front"));
+        assert!(Resolver::new(&db)
+            .suppliers_at(file, last(&db, file, "f()"))
+            .is_some());
+        assert_eq!(
+            file.untyped_supplying_package_at(&db, last(&db, file, "f()"))
+                .as_deref(),
+            Some("front")
+        );
     }
     let file = workspace_scripts(&mut db, &[(
         "main.R",
@@ -2849,10 +2934,11 @@ fn check_mask_wins(db: &OakDatabase, file: File, needle: &str, paths: &[&[&str]]
 }
 
 fn check_unique_supplier(db: &OakDatabase, file: File, needle: &str, package: &str) {
-    let Some(report) = Resolver::new(db).suppliers_at(file, last(db, file, needle)) else {
-        panic!("Missing report")
-    };
-    assert_eq!(report.supplying_package(db), Some(package));
+    assert_eq!(
+        file.untyped_supplying_package_at(db, last(db, file, needle))
+            .as_deref(),
+        Some(package)
+    );
 }
 
 #[test]
@@ -3048,8 +3134,8 @@ fn a_pinned_call_excludes_the_other_arm() {
         let Some(report) = Resolver::new(&db).suppliers_at(file, offset) else {
             panic!("Missing report")
         };
-        assert_eq!(report.paths.iter().count(), 2);
-        assert!(!report.has_evidence());
+        assert_eq!(report.paths.len(), 2);
+        assert!(report.paths.iter().all(|path| path.suppliers.is_empty()));
         assert!(!report.uncertain_attach);
         assert!(!file.name_may_be_in_scope(&db, offset));
     }
@@ -3260,7 +3346,7 @@ fn an_unread_dependency_can_have_attached_a_later_package_first() {
             needle,
             "function(mask) | function(front) | Unknown",
             &["mask.R", "front.R"],
-            &[&["mask?", "front?", "unindexed?"]],
+            &[&["mask?", "front?", "gap?", "unindexed?"]],
             true,
         );
     }
@@ -3362,7 +3448,7 @@ fn check_attach_trees(
                     .into_definitions(),
                 paths,
                 report.uncertain_attach,
-                report.supplying_package(&db).map(str::to_string),
+                file.untyped_supplying_package_at(&db, offset),
                 report.packages,
                 file.name_may_be_in_scope(&db, offset),
             )
