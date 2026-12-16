@@ -10,6 +10,7 @@ use aether_syntax::RArgumentList;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
 use aether_syntax::RForStatement;
+use aether_syntax::RIfStatement;
 use aether_syntax::RParameters;
 use aether_syntax::RStatementList;
 use aether_syntax::RSyntaxNode;
@@ -32,7 +33,6 @@ use super::assignment_name;
 use super::assignment_root;
 use super::attaches::FlowAttaches;
 use super::body_names::BodyNames;
-use super::call_head;
 use super::callee::attach_search_path;
 use super::control::ActualPlacement;
 use super::control::Cursor;
@@ -57,6 +57,8 @@ use crate::effects::AssignBinding;
 use crate::effects::CallContext;
 use crate::effects::CallEnv;
 use crate::effects::CalleeResolution;
+use crate::effects::DeclarationTable;
+use crate::effects::EffectSite;
 use crate::effects::Effects;
 use crate::effects::Lookups;
 use crate::effects::ResolvedArgumentEffect;
@@ -71,15 +73,16 @@ use crate::resolver::ImportsResolver;
 use crate::resolver::SourceResolution;
 use crate::semantic_index::AmbiguityReason;
 use crate::semantic_index::AttachSite;
+use crate::semantic_index::CalleeKind;
 use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
+use crate::semantic_index::FrameCoverage;
 use crate::semantic_index::PathCoverage;
 use crate::semantic_index::ScopeId;
 use crate::semantic_index::ScopeKind;
 use crate::semantic_index::SemanticDiagnostic;
 use crate::semantic_index::SymbolFlags;
 use crate::semantic_index::UseKind;
-#[cfg(feature = "testing")]
 use crate::value::Value;
 use crate::value_eval::literal_value;
 use crate::value_eval::within_budget;
@@ -129,7 +132,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 attached_inherited,
                 attached_on_entry,
             }) => {
-                self.scan.bound_so_far = FlowState::from_seed(seed);
+                self.scan.bound_so_far = FlowState::from_seed(seed, self.resolver.declarations());
                 self.scan.attached_inherited = attached_inherited;
                 self.scan.attached_on_entry = attached_on_entry;
             },
@@ -137,9 +140,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
         for (_id, symbol) in self.walk.symbol_tables[self.current_scope].iter() {
             if symbol.flags().contains(SymbolFlags::IS_BOUND) {
-                self.scan
-                    .bound_so_far
-                    .write(symbol.name().to_string(), FlowValue::unknown());
+                self.scan.bound_so_far.bind(
+                    symbol.name().to_string(),
+                    FlowValue::unknown(),
+                    EffectSite::Unconfirmed,
+                    self.resolver.declarations(),
+                );
             }
         }
 
@@ -181,6 +187,20 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 Vec::new()
             } else {
                 self.scan.bound_so_far.static_values().collect()
+            },
+            callees: if self.scan.import_dependent_write {
+                FxHashMap::default()
+            } else {
+                self.scan
+                    .bound_so_far
+                    .callees
+                    .bindings
+                    .iter()
+                    .filter(|(_, binding)| {
+                        binding.kind != CalleeKind::Unknown && binding.producers.is_empty()
+                    })
+                    .map(|(name, binding)| (name.clone(), binding.kind))
+                    .collect()
             },
             lazy_targets: self.scan.bound_so_far.lazy_targets().clone(),
         };
@@ -306,18 +326,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             },
 
             AnyRExpression::RIfStatement(stmt) => {
-                if let Ok(condition) = stmt.condition() {
-                    self.scan_expression(&condition);
-                }
-
-                let alternative = stmt
-                    .else_clause()
-                    .and_then(|else_clause| else_clause.alternative().ok());
-                self.scan_branch(
-                    stmt.consequence().ok(),
-                    alternative,
-                    stmt.syntax().text_trimmed_range(),
-                );
+                self.scan_if(stmt, false);
             },
 
             _ => {
@@ -346,16 +355,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
         let value = if right { bin.left() } else { bin.right() };
         let value = value.ok().map(strip_parentheses);
-        let chained = match &value {
-            Some(AnyRExpression::RBinaryExpression(inner)) if inner.is_assignment() => {
-                Some(self.scan_assignment(inner))
-            },
-            Some(value) => {
-                self.scan_expression(value);
-                None
-            },
-            None => None,
-        };
+        let chained = value.as_ref().and_then(|value| self.scan_rhs(value));
 
         let target = if right { bin.right() } else { bin.left() };
         let Ok(target) = target else {
@@ -370,15 +370,27 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.invalidate_value(&name);
                 FlowValue::unknown()
             },
-            Some((name, range)) => self.record_binding(name, range, |this| {
-                if let Some(chained) = chained {
-                    return chained;
-                }
-                let Some(value) = &value else {
-                    return FlowValue::unknown();
-                };
-                this.assignment_value(value)
-            }),
+            Some((name, range)) => {
+                let assigned = self.record_binding(name, range, |this| {
+                    if this.scan.order == ScanOrder::Unordered {
+                        // A literal cannot supply a callable, even where we
+                        // cannot retain an exact value across iterations.
+                        return if value.as_ref().and_then(literal_value).is_some() {
+                            FlowValue::Other(CalleeKind::NonFunction, Lookups::default())
+                        } else {
+                            FlowValue::unknown()
+                        };
+                    }
+                    if let Some(chained) = chained {
+                        return chained;
+                    }
+                    let Some(value) = &value else {
+                        return FlowValue::unknown();
+                    };
+                    this.assignment_value(value)
+                });
+                assigned
+            },
             // Target calls such as `quote()` can hide the root from lookup.
             // Scan them first so `replacement_root()` has their argument effects.
             None => {
@@ -387,6 +399,47 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 FlowValue::unknown()
             },
         }
+    }
+
+    /// A branch result belongs to the arm's state, not the joined state.
+    /// Leave simple operands for `record_binding()` to evaluate only if the
+    /// target can hold a value.
+    fn scan_rhs(&mut self, value: &AnyRExpression) -> Option<FlowValue> {
+        match value {
+            AnyRExpression::RBinaryExpression(inner) if inner.is_assignment() => {
+                Some(self.scan_assignment(inner))
+            },
+            AnyRExpression::RIfStatement(stmt) => Some(self.scan_if(stmt, true)),
+            AnyRExpression::RBracedStatements(block) => {
+                let mut expressions = block
+                    .statements()
+                    .iter()
+                    .filter_map(|stmt| stmt.expression())
+                    .peekable();
+                while let Some(expr) = expressions.next() {
+                    if expressions.peek().is_none() {
+                        return Some(self.scan_result(expr));
+                    }
+                    self.scan_expression(&expr);
+                }
+                None
+            },
+            _ => {
+                self.scan_expression(value);
+                None
+            },
+        }
+    }
+
+    fn scan_result(&mut self, value: AnyRExpression) -> FlowValue {
+        let value = strip_parentheses(value);
+        if let Some(result) = self.scan_rhs(&value) {
+            return result;
+        }
+        if self.scan.cursor.dead || self.scan.order != ScanOrder::AtSite {
+            return FlowValue::unknown();
+        }
+        self.assignment_value(&value)
     }
 
     /// An alias shares the binding's value and lookups. For a call, resolve
@@ -401,7 +454,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     ScanBindings { builder: self }
                         .record_static_read(identifier.syntax().text_trimmed_range(), data.value());
                     if !within_budget(data.value()) {
-                        return FlowValue::Dynamic(value.into_lookups());
+                        return FlowValue::Other(CalleeKind::NonFunction, value.into_lookups());
                     }
                 }
                 value
@@ -416,7 +469,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     return match result {
                         CallEnv::Caller => FlowValue::Environment(ScanEnv::Frame(frame), lookups),
                         CallEnv::Global => FlowValue::Environment(ScanEnv::Global, lookups),
-                        CallEnv::NewUnderCaller | CallEnv::Unknown => FlowValue::Dynamic(lookups),
+                        CallEnv::NewUnderCaller | CallEnv::Unknown => {
+                            FlowValue::Other(CalleeKind::Unknown, lookups)
+                        },
                     };
                 }
                 let value = ctx.static_call_value(call, &resolution);
@@ -486,32 +541,57 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 .any(|scope| scope.kind.is_lazy())
     }
 
+    fn scan_if(&mut self, stmt: &RIfStatement, result: bool) -> FlowValue {
+        if let Ok(condition) = stmt.condition() {
+            self.scan_expression(&condition);
+        }
+        let alternative = stmt.else_clause();
+        let omitted = alternative.is_none();
+        self.scan_branch(
+            stmt.consequence().ok(),
+            alternative.and_then(|clause| clause.alternative().ok()),
+            omitted,
+            stmt.syntax().text_trimmed_range(),
+            result,
+        )
+    }
+
     fn scan_branch(
         &mut self,
         consequence: Option<AnyRExpression>,
         alternative: Option<AnyRExpression>,
+        omitted: bool,
         range: TextRange,
-    ) {
+        result: bool,
+    ) -> FlowValue {
         let was_dead = self.scan.cursor.dead;
         let entry = LoopVisitor::<Scan>::snapshot(self);
         let watermark = entry.attaches.len();
-        let consequence_end = self.scan_conditional(consequence.as_ref());
+        let (consequence_end, left_value) = self.scan_conditional(consequence, result);
 
         let first_dead = std::mem::replace(&mut self.scan.cursor.dead, was_dead);
         let mut first = ScanPredecessor {
             bindings: std::mem::replace(&mut self.scan.bound_so_far, entry.bindings),
             attaches: std::mem::replace(&mut self.scan.attached_so_far, entry.attaches),
         };
-        let alternative_end = self.scan_conditional(alternative.as_ref());
+        let (alternative_end, right_value) = if result && omitted {
+            (
+                None,
+                FlowValue::Static(StaticValue::without_lookups(Value::Null)),
+            )
+        } else {
+            self.scan_conditional(alternative, result)
+        };
         if first_dead {
             self.end_attach_effects(first.attaches.split_off(watermark), consequence_end);
-            return;
+            return right_value;
         }
-        if self.scan.cursor.dead {
+        let value = if self.scan.cursor.dead {
             // Live control returns to the first arm's state. Its lexical attach
             // intervals cannot span the sibling that was indexed in between.
             let sites = first.attaches.sites_since(watermark).collect();
             self.end_attach_effects(sites, consequence_end);
+            left_value
         } else {
             // Both arms fall through. Preserve the existing package-wise join
             // (including its order diagnostic) rather than requiring identical sites.
@@ -530,16 +610,28 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 (&right, &self.scan.bound_so_far),
             ]);
             first.attaches = self.scan.attached_so_far.clone();
-        }
+            left_value.join(right_value)
+        };
         LoopVisitor::<Scan>::join_arm(self, Some(first), range.end());
+        value
     }
 
-    /// Scan a region that may not run (a branch arm, a loop body) and return
-    /// where it ends, the point past which its effects like attaches no longer hold.
-    fn scan_conditional(&mut self, region: Option<&AnyRExpression>) -> Option<TextSize> {
-        let region = region?;
-        self.scan_expression(region);
-        Some(region.syntax().text_trimmed_range().end())
+    fn scan_conditional(
+        &mut self,
+        region: Option<AnyRExpression>,
+        result: bool,
+    ) -> (Option<TextSize>, FlowValue) {
+        let Some(region) = region else {
+            return (None, FlowValue::unknown());
+        };
+        let end = region.syntax().text_trimmed_range().end();
+        let value = if result {
+            self.scan_result(region)
+        } else {
+            self.scan_expression(&region);
+            FlowValue::unknown()
+        };
+        (Some(end), value)
     }
 
     /// Rejoin the two `if` arms' attaches. An attach in only one of the arms
@@ -730,15 +822,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // a binding. The walk uses it for navigation within the dead code.
         if let Some(bindings) = assign {
             let range = call.syntax().text_trimmed_range();
-            for binding in bindings {
-                self.record_binding(binding.name.clone(), range, |_| FlowValue::unknown());
-                self.scan
-                    .call_resolutions
-                    .entry(range)
-                    .or_default()
-                    .assign
-                    .push(binding);
-            }
+            self.record_assignments(range, bindings, selection == EffectSelection::Disputed);
         }
 
         if self.scan.cursor.dead {
@@ -941,9 +1025,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         arguments: Option<Vec<ArgumentEffect>>,
         selection: EffectSelection,
     ) {
-        if let Some(arguments) = &arguments {
-            self.record_conditional_shadow_ambiguity(call, arguments);
-        }
         let Ok(args) = call.arguments() else { return };
         let items = args.items();
         let uncertain_callee = selection != EffectSelection::Settled;
@@ -1135,6 +1216,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // Invalidate every name it may write when leaving it.
                 (EvalEnv::Nested, EvalTiming::Eager) => {
                     let outer = self.scan.bound_so_far.snapshot();
+                    self.scan.bound_so_far.callees.enter();
                     self.scan.write_summaries.push(NameSet::default());
 
                     let range = value.syntax().text_trimmed_range();
@@ -1158,20 +1240,19 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     );
 
                     self.scan.frames.current = owner;
+                    self.leave_region(outer, actual.placement == ActualPlacement::Unidentified);
                     if let Some(scope) = self.scan.open_scopes.pop() {
                         // A block whose environment Oak doesn't identify may
                         // run in the caller's frame, so each name it binds is
                         // a possible binding of the caller, with its site as
                         // evidence for ambiguity diagnostics.
                         if actual.placement == ActualPlacement::Unidentified {
-                            for (name, site) in scope.bindings.sites() {
-                                self.record_binding_site(name.clone(), site);
+                            for (name, site, competitor) in scope.bindings.sites() {
+                                self.record_sites(name.clone(), site, competitor);
                             }
                         }
                         self.scan.eager_bindings.insert(range, scope.bindings);
                     }
-
-                    self.leave_region(outer);
                 },
 
                 // Calls like `reactive()`. Its body runs at an unknown
@@ -1195,78 +1276,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 package,
                 range: call_range,
             });
-    }
-
-    /// Flag an NSE call whose scope only exists on some branches, because a
-    /// *conditional* binding earlier in this scope shadows its callee.
-    ///
-    /// Take `if (cond) local <- identity` then `local({ y <- 1 })`. On the
-    /// branch where the shadow held, `local` is the user's own standard
-    /// evaluation function. The scope shape ambiguously depends on `cond`,
-    /// which we record here.
-    ///
-    /// A conditional shadow is a binding on some path through this scope but not
-    /// on every path, so we test both halves directly: bound somewhere in the
-    /// scope, and not bound on every path. A binding on every path is a definite
-    /// shadow that suppresses the effect, so that call is a plain local one and
-    /// never reaches here.
-    ///
-    /// Two things narrow what fires. The effect must actually build a scope, so
-    /// we skip `evalq()` (the `Current + Eager` quadrant, which builds none).
-    /// And we check only the current scan scope, so a conditional shadow in an
-    /// enclosing scope slips through. In
-    ///
-    /// ```r
-    /// if (cond) local <- identity
-    /// with(d, {
-    ///     local({ y <- 1 })
-    /// })
-    /// ```
-    ///
-    /// the `local({...})` call sits in the `with()` scope, which never bound
-    /// `local`, so nothing flags it even though the shape still depends on
-    /// `cond`. The `with()` body must be eager for this to go silent: a lazy
-    /// body (a function, `reactive()`) instead trips the lazy-shadow diagnostic,
-    /// which resolves against the ancestor union. Reachability constraints will
-    /// close the eager gap by matching the binding's guard against the call's,
-    /// rather than tracking a coarse per-scope set.
-    ///
-    /// The bindings of `on_load()` or `on.exit()` are not visible yet because
-    /// their bodies are scanned after this call. That lazy-timed shadow is left
-    /// to the lazy-shadow diagnostic.
-    fn record_conditional_shadow_ambiguity(&mut self, call: &RCall, arguments: &[ArgumentEffect]) {
-        if self.scan.cursor.dead {
-            return;
-        }
-        let creates_scope = arguments.iter().any(|argument| {
-            matches!(
-                argument.effect,
-                Some(ResolvedArgumentEffect::EvalQ { env, timing })
-                    if !matches!((env, timing), (EvalEnv::Current, EvalTiming::Eager))
-            )
-        });
-        if !creates_scope {
-            return;
-        }
-
-        let CallHead::Bare { name, .. } = call_head(call) else {
-            return;
-        };
-
-        // A conditional shadow is a binding on some path but not all: present in
-        // this scope's union (`scan_scope_binding_range()`) yet absent from
-        // `bound_so_far`.
-        let Some(binding_range) = self.scan_scope_binding_range(&name) else {
-            return;
-        };
-        if self.scan.bound_so_far.is_bound(&name) {
-            return;
-        }
-
-        let call_range = call.syntax().text_trimmed_range();
-        self.record_scope_ambiguity(&name, call_range, AmbiguityReason::ConditionalShadow {
-            binding_range,
-        });
     }
 
     /// Scan the `Current + Lazy` bodies queued since `watermark`, now that the
@@ -1319,8 +1328,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 attached_on_entry,
             } in batch
             {
-                let owner =
-                    std::mem::replace(&mut self.scan.bound_so_far, FlowState::from_seed(seed));
+                let owner = std::mem::replace(
+                    &mut self.scan.bound_so_far,
+                    FlowState::from_seed(seed, self.resolver.declarations()),
+                );
                 let old_selection =
                     std::mem::replace(&mut self.scan.enclosing_selection, enclosing_selection);
                 let old_order = std::mem::replace(&mut self.scan.order, order);
@@ -1332,7 +1343,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 let old_entry = std::mem::replace(&mut self.scan.attach_entry, attached_len);
                 let old_on_entry =
                     std::mem::replace(&mut self.scan.attached_on_entry, attached_on_entry);
-                self.scan.bound_so_far.inherit_restrictions(&owner);
+                self.scan
+                    .bound_so_far
+                    .inherit_restrictions(&owner, self.resolver.declarations());
                 if several {
                     self.scan.bound_so_far.mark_unordered_hooks();
                 }
@@ -1352,7 +1365,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.scan.order = old_order;
                 self.scan.write_timing = old_timing;
                 self.scan.enclosing_selection = old_selection;
-                self.leave_region(owner);
+                self.leave_region(owner, true);
                 // The body's attaches run only when the hook fires, after the
                 // enclosing unit's code, so a later join or branch-order check
                 // in that unit must not count them. Its attach calls stay in
@@ -1367,7 +1380,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
     /// Scan a binary operator for an assign effect (e.g. magrittr's `x %<>% f()`)
     fn scan_operator_assign(&mut self, bin: &RBinaryExpression) {
-        let bindings = match self.resolve_operator_assign(bin) {
+        let (bindings, disputed) = match self.resolve_operator_assign(bin) {
             None => return,
             Some(AssignOutcome::Unplaced) => {
                 self.unknown_write();
@@ -1377,17 +1390,35 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.invalidate_target(bin.left().ok().as_ref());
                 return;
             },
-            Some(AssignOutcome::Placed(bindings)) => bindings,
+            Some(AssignOutcome::Placed(bindings, disputed)) => (bindings, disputed),
         };
-        let range = bin.syntax().text_trimmed_range();
+        self.record_assignments(bin.syntax().text_trimmed_range(), bindings, disputed);
+    }
+
+    /// A competing callee can leave the entry binding intact. Keep the
+    /// assignment for navigation without making it a definite overwrite.
+    fn record_assignments(
+        &mut self,
+        range: TextRange,
+        bindings: Vec<AssignBinding>,
+        disputed: bool,
+    ) {
+        let coverage = (!disputed).then_some(PathCoverage::Full);
         for binding in bindings {
-            self.record_binding(binding.name.clone(), range, |_| FlowValue::unknown());
+            if disputed {
+                self.invalidate_value(&binding.name);
+                if !self.scan.cursor.dead {
+                    self.record_binding_site(binding.name.clone(), EffectSite::Unconfirmed);
+                }
+            } else {
+                self.record_binding(binding.name.clone(), range, |_| FlowValue::unknown());
+            }
             self.scan
                 .call_resolutions
                 .entry(range)
                 .or_default()
                 .assign
-                .push(binding);
+                .push((binding, coverage));
         }
     }
 
@@ -1544,21 +1575,47 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // here. Anchor the overwrite range at the `source()` call instead.
         // Cache caller-relative coverage so the walk uses the same decision.
         for (name, export_coverage) in &mut resolution.exports {
+            let kind = if matches!(destination, SourceDestination::CurrentFrame) &&
+                !self.is_vetoed(name) &&
+                self.scan.order == ScanOrder::AtSite &&
+                self.scan.write_timing == EvalTiming::Eager
+            {
+                resolution.callees.get(name).copied().unwrap_or_default()
+            } else {
+                CalleeKind::Unknown
+            };
+            if matches!(destination, SourceDestination::GlobalFromChild) &&
+                self.resolver.declarations().annotates(name)
+            {
+                self.scan.bound_so_far.callees.untracked_writes.insert(name);
+            }
             *export_coverage = compose_source_coverage(coverage, *export_coverage);
             if *export_coverage != Some(PathCoverage::Full) {
                 let site = EffectSite::from_coverage(*export_coverage, source_range);
-                self.invalidate_value(name);
-                self.record_binding_site(name.clone(), site);
+                self.note_write(name);
+                self.scan.bound_so_far.possible_write(
+                    name,
+                    kind,
+                    site,
+                    self.resolver.declarations(),
+                );
+                self.record_sites(
+                    name.clone(),
+                    site,
+                    kind.competes(UseKind::Callee).then_some(site),
+                );
                 continue;
             }
-            let constant = if matches!(destination, SourceDestination::CurrentFrame) {
+            let constant = if matches!(destination, SourceDestination::CurrentFrame) &&
+                self.scan.order == ScanOrder::AtSite
+            {
                 resolution.constants.get(name)
             } else {
                 None
             };
             let value = match constant {
                 Some(value) => FlowValue::Static(StaticValue::sourced(value.clone())),
-                None => FlowValue::unknown(),
+                None => FlowValue::Other(kind, Lookups::default()),
             };
             self.record_binding(name.clone(), source_range, |_| value);
         }
@@ -1590,12 +1647,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
-    /// A possible incoming binding in this frame, as distinct from the value
-    /// veto left by a write in the child of `local({ library <- quote })`.
-    pub(super) fn has_possible_local_binding(&self, name: &str) -> bool {
-        self.scan.bound_so_far.may_be_bound(name) && self.scan_scope_binds(name)
-    }
-
     /// Whether the current evaluation frame binds `name` (see [`scan_scope`]).
     /// For a scope, delegates to [`scope_binds_anywhere`]. For a `local()`
     /// descent body, the names collected into it so far.
@@ -1607,15 +1658,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             ScanScope::Open(scope) => scope.binds(name),
             ScanScope::Arena(scope) => self.scope_binds_anywhere(scope, name),
         }
-    }
-
-    /// A witnessed binding in the current evaluation frame, if there is one.
-    fn scan_scope_binding_range(&self, name: &str) -> Option<TextRange> {
-        match self.scan_scope() {
-            ScanScope::Open(scope) => scope.site(name),
-            ScanScope::Arena(scope) => self.scope_binding_site(scope, name),
-        }
-        .and_then(EffectSite::witness)
     }
 
     pub(super) fn scan_scope_is_global(&self) -> bool {
@@ -1700,32 +1742,40 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // Register any outstanding write first. Assignment and source imports
         // then use the same rule; neither needs a separate write permission.
         self.note_write(&name);
-        let value = if self.scan.order == ScanOrder::AtSite && !self.is_vetoed(&name) && !undecoded
-        {
+        let value = if !self.is_vetoed(&name) && !undecoded {
             evaluate(self)
         } else {
             FlowValue::unknown()
         };
-        self.scan.bound_so_far.write(name.clone(), value.clone());
-        self.record_binding_site(
-            name,
-            if self.scan.enclosing_selection == EffectSelection::Disputed {
-                EffectSite::Unconfirmed
-            } else {
-                EffectSite::Witness(range)
-            },
+        let site = if self.scan.enclosing_selection == EffectSelection::Disputed {
+            EffectSite::Unconfirmed
+        } else {
+            EffectSite::Witness(range)
+        };
+        self.scan.bound_so_far.bind(
+            name.clone(),
+            value.clone(),
+            site,
+            self.resolver.declarations(),
         );
+        let competitor =
+            (value.kind().competes(UseKind::Callee) || !value.lookups().is_empty()).then_some(site);
+        self.record_sites(name, site, competitor);
         value
     }
 
     fn record_binding_site(&mut self, name: String, site: EffectSite) {
+        self.record_sites(name, site, Some(site));
+    }
+
+    fn record_sites(&mut self, name: String, site: EffectSite, competitor: Option<EffectSite>) {
         for frame in self.scan.open_scopes.iter_mut().rev() {
             if frame.kind.owns_bindings() {
-                frame.bindings.add(name, site);
+                frame.bindings.add(name, site, competitor);
                 return;
             }
         }
-        self.scan.bound_anywhere[self.current_scope].add(name, site);
+        self.scan.bound_anywhere[self.current_scope].add(name, site, competitor);
     }
 
     /// Invalidate `name`'s value without making it definitely bound. Used for
@@ -1739,8 +1789,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.unknown_write();
         }
         self.note_write(name);
-        self.scan.bound_so_far.mark_maybe_bound(name);
-        self.scan.bound_so_far.invalidate(name);
+        self.scan.bound_so_far.possible_write(
+            name,
+            CalleeKind::Unknown,
+            EffectSite::Unconfirmed,
+            self.resolver.declarations(),
+        );
+        if self.resolver.declarations().annotates(name) {
+            self.scan.bound_so_far.callees.untracked_writes.insert(name);
+        }
     }
 
     /// Invalidate the values of `names`, each as `invalidate_value()` does,
@@ -1816,9 +1873,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///
     /// Keep vetoes, possibly bound names and the hook-order uncertainty.
     /// Propagate invalidations to the enclosing region's write summary.
-    fn leave_region(&mut self, outer: FlowState) {
+    fn leave_region(&mut self, outer: FlowState, may_share_frame: bool) {
         let summary = self.scan.write_summaries.pop().unwrap_or_default();
-        let inner = std::mem::replace(&mut self.scan.bound_so_far, outer);
+        let mut inner = std::mem::replace(&mut self.scan.bound_so_far, outer);
+        let mut callees = std::mem::take(&mut inner.callees);
         self.scan.bound_so_far.absorb(inner);
 
         // The hook-order uncertainty, if the region set it, came back through
@@ -1827,7 +1885,19 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.unknown_write();
         }
         for name in summary.names() {
-            self.invalidate_value(name);
+            // Preserve the ordinary value veto, but a private assignment
+            // cannot change the callee in the parent frame.
+            if callees.untracked_writes.has_named_target(name) || self.is_vetoed(name) {
+                self.invalidate_value(name);
+                continue;
+            }
+            self.note_write(name);
+            self.scan.bound_so_far.invalidate(name);
+            if may_share_frame {
+                if let Some(binding) = callees.bindings.remove(name) {
+                    self.scan.bound_so_far.callees.include(name, binding);
+                }
+            }
         }
     }
 
@@ -1841,10 +1911,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// prevent trusting the imported function, and so does a region whose
     /// code may run again after a rebinding or in an environment the scan
     /// can't identify.
-    pub(super) fn callee_may_be_rebound(&self, sym: &str) -> bool {
+    pub(super) fn callee_may_be_rebound(&self, sym: &str, competing: bool) -> bool {
         let state = &self.scan.bound_so_far;
         self.scan.order != ScanOrder::AtSite ||
-            state.may_be_bound(sym) ||
+            competing ||
+            state.is_vetoed(sym) ||
             state.has_unordered_hooks() ||
             self.scan.super_targets.has_named_target(sym)
     }
@@ -1874,7 +1945,7 @@ pub(super) struct CallResolution {
     pub(super) arguments: ArgumentEffects,
     pub(super) attach: Option<(String, Option<PathCoverage>)>,
     pub(super) source: Vec<SourcedFile>,
-    pub(super) assign: Vec<AssignBinding>,
+    pub(super) assign: Vec<(AssignBinding, Option<PathCoverage>)>,
 }
 
 /// A second visit must not mistake a consumed decision for ordinary evaluation.
@@ -1912,6 +1983,7 @@ pub(super) struct FileExit {
     /// The names bound on every path that hold a value static evaluation
     /// found exactly, with that value.
     pub(super) values: Vec<(String, StaticValue)>,
+    pub(super) callees: FxHashMap<String, CalleeKind>,
     /// The names a delayed write may assign after the file ends.
     pub(super) lazy_targets: NameSet,
 }
@@ -2023,6 +2095,10 @@ fn search_order<'a>(sites: &'a [AttachSite], packages: &FxHashSet<&str>) -> Vec<
 #[derive(Clone, Default)]
 pub(super) struct FlowState {
     names: NameBoundness,
+    /// Annotations need per-frame evidence in addition to `names`. Ordinary
+    /// reads use the visible value across all frames, including a value
+    /// shared by an inherited binding and a conditional local write.
+    callees: CalleeFrame,
     /// What definitely bound names hold, for those whose value is more than
     /// [`FlowValue::unknown()`]. A definitely bound name without an entry
     /// holds an unknown value, so clearing the table forgets every value
@@ -2186,9 +2262,159 @@ pub(super) struct InheritedBindings {
     unordered_hooks: bool,
 }
 
+/// Reaching alternatives for an annotated name in one owning frame.
+/// `definite` describes presence, not the kinds of the values when present.
+#[derive(Clone)]
+struct CalleeBinding {
+    definite: bool,
+    kind: CalleeKind,
+    site: EffectSite,
+    /// The last definite write, only if every path agrees on its site.
+    last_write: Option<TextRange>,
+    competitor: Option<EffectSite>,
+    producers: Lookups,
+}
+
+impl CalleeBinding {
+    fn new(kind: CalleeKind, site: EffectSite) -> Self {
+        Self {
+            definite: true,
+            kind,
+            site,
+            last_write: None,
+            competitor: kind.competes(UseKind::Callee).then_some(site),
+            producers: Lookups::default(),
+        }
+    }
+
+    fn join(&mut self, other: Self) {
+        self.competitor = EffectSite::prefer_witness(self.competitor, other.competitor);
+        if self.site.witness().is_none() {
+            self.site = other.site;
+        }
+        if self.last_write != other.last_write {
+            self.last_write = None;
+        }
+        self.definite &= other.definite;
+        self.kind = self.kind.join(other.kind);
+        self.producers = std::mem::take(&mut self.producers).join(other.producers);
+    }
+}
+
+#[derive(Clone, Default)]
+struct CalleeFrame {
+    bindings: FxHashMap<String, CalleeBinding>,
+    parent: Option<Rc<CalleeFrame>>,
+    depth: usize,
+    /// Writes without a tracked destination, plus writes to the global frame.
+    /// Invalidate the parent even on exit from a private frame: a disputed
+    /// write may be local, but the scan cannot rely on that here.
+    untracked_writes: NameSet,
+}
+
+impl CalleeFrame {
+    fn enter(&mut self) {
+        let parent = std::mem::take(self);
+        self.depth = parent.depth + 1;
+        self.parent = Some(Rc::new(parent));
+    }
+
+    fn frames(&self) -> impl Iterator<Item = &Self> {
+        std::iter::successors(Some(self), |frame| frame.parent.as_deref())
+    }
+
+    fn inherited(names: &NameBoundness, declarations: &DeclarationTable) -> Self {
+        let mut frame = Self::default();
+        for (name, status) in &names.entries {
+            if declarations.annotates(name) {
+                let mut binding = CalleeBinding::new(CalleeKind::Unknown, EffectSite::Unconfirmed);
+                binding.definite = *status == BindingStatus::DefinitelyBound;
+                frame.bindings.insert(name.clone(), binding);
+            }
+        }
+        frame.enter();
+        frame
+    }
+
+    /// Join a possible overwrite with the previous alternatives. It cannot
+    /// make a previously absent name definite or unbind an existing one.
+    fn include(&mut self, name: &str, mut binding: CalleeBinding) {
+        binding.last_write = None;
+        if let Some(previous) = self.bindings.get_mut(name) {
+            binding.definite = true;
+            previous.join(binding);
+        } else {
+            binding.definite = false;
+            self.bindings.insert(name.to_string(), binding);
+        }
+    }
+
+    fn join(&mut self, mut other: Self) {
+        self.untracked_writes.extend(other.untracked_writes);
+        for (name, binding) in &mut self.bindings {
+            if let Some(right) = other.bindings.remove(name) {
+                binding.join(right);
+            } else {
+                binding.definite = false;
+                binding.last_write = None;
+            }
+        }
+        for (name, mut binding) in other.bindings {
+            binding.definite = false;
+            binding.last_write = None;
+            self.bindings.insert(name, binding);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LocalLookup {
+    pub(super) coverage: FrameCoverage,
+    pub(super) competitor: Option<EffectSite>,
+    pub(super) producers: Lookups,
+}
+
 impl FlowState {
-    fn from_seed(seed: InheritedBindings) -> FlowState {
+    pub(super) fn lookup(&self, name: &str, kind: UseKind) -> LocalLookup {
+        let mut lookup = LocalLookup::default();
+        if !self.may_be_bound(name) {
+            return lookup;
+        }
+        if !self.names.entries.contains_key(name) {
+            // The restricted seed cannot rule out names outside its domain.
+            lookup.competitor = Some(EffectSite::Unconfirmed);
+            return lookup;
+        }
+        let mut frame = &self.callees;
+        loop {
+            let binding = frame.bindings.get(name);
+            let coverage = if let Some(binding) = binding {
+                let skip = binding.kind.skips(kind);
+                if skip {
+                    lookup.producers = lookup.producers.join(binding.producers.clone());
+                }
+                let competitor = match kind {
+                    UseKind::Callee => binding.competitor,
+                    UseKind::Value => Some(binding.site),
+                };
+                lookup.competitor = EffectSite::prefer_witness(lookup.competitor, competitor);
+                FrameCoverage::default().advance(binding.definite, skip)
+            } else {
+                FrameCoverage::default()
+            };
+            if coverage.ends_path() || frame.parent.is_none() {
+                lookup.coverage = coverage;
+                break;
+            }
+            let Some(parent) = &frame.parent else { break };
+            frame = parent;
+        }
+        lookup
+    }
+
+    fn from_seed(seed: InheritedBindings, declarations: &DeclarationTable) -> FlowState {
         FlowState {
+            callees: CalleeFrame::inherited(&seed.names, declarations),
             names: seed.names,
             values: FxHashMap::default(),
             lazy_targets: NameSet::default(),
@@ -2237,7 +2463,7 @@ impl FlowState {
         }
         match self.values.get(name) {
             Some(FlowValue::Static(value)) => Some(Ok(value)),
-            Some(FlowValue::Dynamic(lookups) | FlowValue::Environment(_, lookups)) => {
+            Some(FlowValue::Other(_, lookups) | FlowValue::Environment(_, lookups)) => {
                 Some(Err(lookups))
             },
             None => Some(Err(Lookups::empty())),
@@ -2249,7 +2475,7 @@ impl FlowState {
     fn static_values(&self) -> impl Iterator<Item = (String, StaticValue)> + '_ {
         self.values.iter().filter_map(|(name, value)| match value {
             FlowValue::Static(value) => Some((name.clone(), value.clone())),
-            FlowValue::Dynamic(_) | FlowValue::Environment(..) => None,
+            FlowValue::Other(..) | FlowValue::Environment(..) => None,
         })
     }
 
@@ -2258,6 +2484,15 @@ impl FlowState {
             .entries
             .keys()
             .all(|name| names.has_named_target(name))
+    }
+
+    pub(super) fn possible_competitors(&self) -> NameSet {
+        self.callees
+            .frames()
+            .flat_map(|frame| frame.bindings.keys())
+            .filter(|name| self.lookup(name, UseKind::Callee).competitor.is_some())
+            .map(String::as_str)
+            .collect()
     }
 
     pub(super) fn possible_binding_names(&self) -> NameSet {
@@ -2278,7 +2513,15 @@ impl FlowState {
 
     /// Inherit the owner's vetoes and hook-order uncertainty, and mark its names
     /// as possibly bound. Do not copy its values or definite boundness.
-    fn inherit_restrictions(&mut self, owner: &FlowState) {
+    fn inherit_restrictions(&mut self, owner: &FlowState, declarations: &DeclarationTable) {
+        for name in owner.names.entries.keys() {
+            if !self.names.entries.contains_key(name) && declarations.annotates(name) {
+                self.callees.include(
+                    name,
+                    CalleeBinding::new(CalleeKind::Unknown, EffectSite::Unconfirmed),
+                );
+            }
+        }
         self.names.inherit_possible(&owner.names);
         self.lazy_targets.extend(owner.lazy_targets.clone());
         self.unordered_hooks |= owner.unordered_hooks;
@@ -2291,11 +2534,13 @@ impl FlowState {
     fn merge(&mut self, other: FlowState) {
         let FlowState {
             names: other_names,
+            callees,
             values: other_values,
             lazy_targets,
             unordered_hooks,
         } = other;
 
+        self.callees.join(callees);
         self.names.join(other_names);
         self.merge_values(other_values);
         self.lazy_targets.extend(lazy_targets);
@@ -2340,6 +2585,38 @@ impl FlowState {
         self.unordered_hooks |= inner.unordered_hooks;
     }
 
+    fn bind(
+        &mut self,
+        name: String,
+        value: FlowValue,
+        site: EffectSite,
+        declarations: &DeclarationTable,
+    ) {
+        if declarations.annotates(&name) {
+            let mut binding = CalleeBinding::new(value.kind(), site);
+            binding.last_write = site.witness();
+            if binding.kind.skips(UseKind::Callee) {
+                binding.producers = value.lookups().clone();
+            }
+            self.callees.bindings.insert(name.clone(), binding);
+        }
+        self.write(name, value);
+    }
+
+    fn possible_write(
+        &mut self,
+        name: &str,
+        kind: CalleeKind,
+        site: EffectSite,
+        declarations: &DeclarationTable,
+    ) {
+        self.names.mark_possible(name);
+        self.invalidate(name);
+        if declarations.annotates(name) {
+            self.callees.include(name, CalleeBinding::new(kind, site));
+        }
+    }
+
     fn write(&mut self, name: String, value: FlowValue) {
         if value.is_unknown() {
             self.values.remove(&name);
@@ -2351,10 +2628,6 @@ impl FlowState {
 
     fn invalidate(&mut self, name: &str) {
         self.values.remove(name);
-    }
-
-    fn mark_maybe_bound(&mut self, name: &str) {
-        self.names.mark_possible(name);
     }
 
     fn veto(&mut self, name: &str) {
@@ -2414,36 +2687,56 @@ enum FlowValue {
     /// Bound without a single statically known value, not necessarily an
     /// unknown type. Keep evaluation lookups so an effect reading the binding
     /// records the same dependencies as evaluating its expression directly.
-    Dynamic(Lookups),
+    Other(CalleeKind, Lookups),
 }
 
 impl FlowValue {
     /// No evaluation determines the binding's current value, so earlier
     /// evaluation lookups no longer apply.
     fn unknown() -> FlowValue {
-        FlowValue::Dynamic(Lookups::default())
+        FlowValue::Other(CalleeKind::Unknown, Lookups::default())
     }
 
     fn is_unknown(&self) -> bool {
-        matches!(self, FlowValue::Dynamic(lookups) if lookups.is_empty())
+        matches!(self, FlowValue::Other(CalleeKind::Unknown, lookups) if lookups.is_empty())
+    }
+
+    fn kind(&self) -> CalleeKind {
+        match self {
+            Self::Static(_) | Self::Environment(..) => CalleeKind::NonFunction,
+            Self::Other(kind, _) => *kind,
+        }
     }
 
     fn join(self, other: FlowValue) -> FlowValue {
         match (self, other) {
-            (FlowValue::Static(value), FlowValue::Static(other)) => value.join(other).into(),
+            (FlowValue::Static(value), FlowValue::Static(other)) => match value.join(other) {
+                Ok(value) => Self::Static(value),
+                Err(lookups) => Self::Other(CalleeKind::NonFunction, lookups),
+            },
             (FlowValue::Environment(env, lookups), FlowValue::Environment(other, more))
                 if env == other =>
             {
                 FlowValue::Environment(env, lookups.join(more))
             },
-            (left, right) => FlowValue::Dynamic(left.into_lookups().join(right.into_lookups())),
+            (left, right) => Self::Other(
+                left.kind().join(right.kind()),
+                left.into_lookups().join(right.into_lookups()),
+            ),
+        }
+    }
+
+    fn lookups(&self) -> &Lookups {
+        match self {
+            Self::Static(value) => value.lookups(),
+            Self::Other(_, lookups) | Self::Environment(_, lookups) => lookups,
         }
     }
 
     fn into_lookups(self) -> Lookups {
         match self {
             Self::Static(value) => value.into_lookups(),
-            Self::Dynamic(lookups) | Self::Environment(_, lookups) => lookups,
+            Self::Other(_, lookups) | Self::Environment(_, lookups) => lookups,
         }
     }
 }
@@ -2452,7 +2745,7 @@ impl From<Result<StaticValue, Lookups>> for FlowValue {
     fn from(evaluation: Result<StaticValue, Lookups>) -> Self {
         match evaluation {
             Ok(value) => FlowValue::Static(value),
-            Err(lookups) => FlowValue::Dynamic(lookups),
+            Err(lookups) => FlowValue::Other(CalleeKind::Unknown, lookups),
         }
     }
 }
@@ -2551,7 +2844,12 @@ pub(super) struct DeferredBody {
 /// Keeps the earliest witnessed binding site. An unconfirmed import still
 /// registers lazy watchers and prevents trusting a later invocation.
 pub(super) struct BindingSites {
-    by_name: FxHashMap<String, EffectSite>,
+    by_name: FxHashMap<String, BindingEvidence>,
+}
+
+struct BindingEvidence {
+    site: EffectSite,
+    competitor: Option<EffectSite>,
 }
 
 impl BindingSites {
@@ -2565,43 +2863,29 @@ impl BindingSites {
         self.by_name.contains_key(name)
     }
 
-    pub(super) fn site(&self, name: &str) -> Option<EffectSite> {
-        self.by_name.get(name).copied()
-    }
-
-    fn sites(&self) -> impl Iterator<Item = (&String, EffectSite)> {
-        self.by_name.iter().map(|(name, site)| (name, *site))
-    }
-
-    fn add(&mut self, name: String, site: EffectSite) {
-        let entry = self.by_name.entry(name).or_insert(site);
-        if matches!(entry, EffectSite::Unconfirmed) {
-            *entry = site;
-        }
-    }
-}
-
-/// A possible binding or attach can affect lookup even when it cannot supply
-/// a source location as evidence for a diagnostic.
-#[derive(Clone, Copy)]
-pub(super) enum EffectSite {
-    Unconfirmed,
-    Witness(TextRange),
-}
-
-impl EffectSite {
-    fn from_coverage(coverage: Option<PathCoverage>, range: TextRange) -> Self {
-        match coverage {
-            Some(PathCoverage::Full | PathCoverage::Partial) => Self::Witness(range),
-            None => Self::Unconfirmed,
+    pub(super) fn site(&self, name: &str, kind: UseKind) -> Option<EffectSite> {
+        let evidence = self.by_name.get(name)?;
+        match kind {
+            UseKind::Value => Some(evidence.site),
+            UseKind::Callee => evidence.competitor,
         }
     }
 
-    pub(super) fn witness(self) -> Option<TextRange> {
-        match self {
-            Self::Unconfirmed => None,
-            Self::Witness(range) => Some(range),
+    fn sites(&self) -> impl Iterator<Item = (&String, EffectSite, Option<EffectSite>)> {
+        self.by_name
+            .iter()
+            .map(|(name, evidence)| (name, evidence.site, evidence.competitor))
+    }
+
+    fn add(&mut self, name: String, site: EffectSite, competitor: Option<EffectSite>) {
+        let entry = self
+            .by_name
+            .entry(name)
+            .or_insert(BindingEvidence { site, competitor });
+        if matches!(entry.site, EffectSite::Unconfirmed) {
+            entry.site = site;
         }
+        entry.competitor = EffectSite::prefer_witness(entry.competitor, competitor);
     }
 }
 
@@ -2656,6 +2940,33 @@ impl Snapshot for ScanPredecessor {
     }
 }
 
+/// A named write can dispute a call before the first traversal reaches
+/// the write. Only the actual back edge can supply a diagnostic witness.
+pub(super) struct BackEdge {
+    writes: NameSet,
+    range: TextRange,
+    depth: usize,
+    pub(super) calls: Vec<(String, TextRange)>,
+}
+
+impl BackEdge {
+    pub(super) fn reaches(&self, name: &str, state: &FlowState) -> bool {
+        if !self.writes.has_named_target(name) {
+            return false;
+        }
+        // A definite write earlier in this iteration kills the back edge
+        // only in the frame that owns the loop, not in an eager child.
+        let frame = state
+            .callees
+            .frames()
+            .find(|frame| frame.depth == self.depth);
+        frame
+            .and_then(|frame| frame.bindings.get(name))
+            .and_then(|binding| binding.last_write)
+            .is_none_or(|site| !self.range.contains_range(site))
+    }
+}
+
 impl<R: ImportsResolver> LoopVisitor<Scan> for SemanticIndexBuilder<R> {
     type State = ScanPredecessor;
     type Mark = bool;
@@ -2696,6 +3007,12 @@ impl<R: ImportsResolver> LoopVisitor<Scan> for SemanticIndexBuilder<R> {
         }
     }
     fn enter_loop(&mut self, expr: &AnyRExpression) -> bool {
+        self.scan.back_edges.push(BackEdge {
+            writes: frame_writes(expr, &self.resolver),
+            range: expr.syntax().text_trimmed_range(),
+            depth: self.scan.bound_so_far.callees.depth,
+            calls: Vec::new(),
+        });
         matches!(expr, AnyRExpression::RForStatement(_))
     }
     fn leave_loop(
@@ -2704,6 +3021,20 @@ impl<R: ImportsResolver> LoopVisitor<Scan> for SemanticIndexBuilder<R> {
         header: Option<Self::State>,
         exit: Option<&mut Self::State>,
     ) {
+        if let (Some(edge), Some(back)) = (self.scan.back_edges.pop(), &header) {
+            for (name, range) in edge.calls {
+                if let Some(binding_range) = back
+                    .bindings
+                    .lookup(&name, UseKind::Callee)
+                    .competitor
+                    .and_then(EffectSite::witness)
+                {
+                    self.record_scope_ambiguity(&name, range, AmbiguityReason::ConditionalShadow {
+                        binding_range,
+                    });
+                }
+            }
+        }
         // No fixed point: a write on a previous iteration can veto an exit value.
         if let (Some(exit), Some(header)) = (exit, header) {
             let prefix = exit.attaches.common_prefix(&header.attaches);
@@ -2737,7 +3068,9 @@ mod tests {
     use super::ScanEnv;
     use super::ScanOrder;
     use super::StaticValue;
+    use super::UseKind;
     use crate::builder::body_names::tests::first_function;
+    use crate::stubs::bundled_declarations;
     use crate::value::Value;
 
     #[test]
@@ -2798,7 +3131,10 @@ mod tests {
     fn test_body_seed_answers_possibly_bound_outside_its_names() {
         // Three entries are too many to copy for this short body.
         let outer = state_binding(&["x", "y", "w"]);
-        let body = FlowState::from_seed(outer.body_seed(&first_function("function() x + u")));
+        let body = FlowState::from_seed(
+            outer.body_seed(&first_function("function() x + u")),
+            bundled_declarations(),
+        );
 
         assert!(body.is_bound("x"));
         assert!(!body.may_be_bound("u"));
@@ -2811,7 +3147,10 @@ mod tests {
     #[test]
     fn test_body_seed_copies_few_entries() {
         let outer = state_binding(&["y"]);
-        let body = FlowState::from_seed(outer.body_seed(&first_function("function() x + u")));
+        let body = FlowState::from_seed(
+            outer.body_seed(&first_function("function() x + u")),
+            bundled_declarations(),
+        );
 
         assert!(body.is_bound("y"));
         assert!(!body.may_be_bound("z"));
@@ -2870,5 +3209,24 @@ mod tests {
         post_body.merge(pre_body);
         assert!(post_body.is_bound("i"));
         assert!(!post_body.is_bound("z"));
+    }
+    #[test]
+    fn test_restricted_seed_and_owner_changes() {
+        let owner = state_binding(&["assign", "c", "x", "y", "z"]);
+        let body = FlowState::from_seed(
+            owner.body_seed(&first_function("function() x")),
+            bundled_declarations(),
+        );
+        assert!(body.may_be_bound("assign"));
+        let mut hook = FlowState::default();
+        hook.inherit_restrictions(&owner, bundled_declarations());
+        assert!(hook.may_be_bound("c"));
+        assert_eq!(
+            (
+                body.lookup("assign", UseKind::Callee).competitor.is_some(),
+                hook.lookup("c", UseKind::Callee).competitor.is_some()
+            ),
+            (true, true)
+        );
     }
 }

@@ -599,3 +599,15 @@ fn test_exports_classified_replacement_of_an_import_has_no_symbol() {
 
     assert_eq!(classified(&db, files[0]), vec![]);
 }
+
+#[test]
+fn test_listing_heuristic_is_not_a_literal() {
+    let source = "(function(x) x) -> right; left <- ((function() 1)); prim <- .Primitive('c')";
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[("w/a.R", source)]);
+    assert_eq!(classified(&db, files[0]), [
+        function("right", first(source, "right")),
+        function("left", first(source, "left")),
+        variable("prim", first(source, "prim")),
+    ]);
+}

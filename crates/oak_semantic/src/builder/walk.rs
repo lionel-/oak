@@ -45,11 +45,11 @@ use super::namespace_access_kind;
 use super::replacement_root;
 use super::scan::Actual;
 use super::scan::ArgumentEffects;
-use super::scan::EffectSite;
 use super::scan::SourcedFile;
 use super::CallHead;
 use super::SemanticIndexBuilder;
 use crate::effects::AssignBinding;
+use crate::effects::EffectSite;
 use crate::effects::QuoteHole;
 use crate::effects::ResolvedArgumentEffect;
 use crate::effects::TargetAccess;
@@ -137,7 +137,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                             resolution
                                 .assign
                                 .iter()
-                                .any(|binding| binding.target == TargetAccess::ReadWrite)
+                                .any(|(binding, _)| binding.target == TargetAccess::ReadWrite)
                         },
                         _ => true,
                     };
@@ -1140,14 +1140,18 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.walk.use_def_maps[target_scope].record_super_definition(target_symbol, target_def_id);
     }
 
-    fn add_assign_definitions(&mut self, node: &AnyRExpression, bindings: Vec<AssignBinding>) {
-        for binding in bindings {
+    fn add_assign_definitions(
+        &mut self,
+        node: &AnyRExpression,
+        bindings: Vec<(AssignBinding, Option<PathCoverage>)>,
+    ) {
+        for (binding, coverage) in bindings {
             // The def's own range is the name token, captured at scan time, so a
             // cursor on the name at the definition site hit-tests to it, the same
             // as a syntactic `<-` binding.
             let name_range = binding.name_expr.text_trimmed_range();
             let name = binding.name_expr.as_ptr().clone();
-            self.add_definition(
+            self.add_definition_with_coverage(
                 &binding.name,
                 SymbolFlags::IS_BOUND,
                 DefinitionKind::Assign {
@@ -1156,6 +1160,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     value: binding.value_expr,
                 },
                 name_range,
+                coverage,
             );
         }
     }
@@ -1205,7 +1210,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
         if timing_dependent {
             if let Some(binding_range) = self
-                .scope_binding_site(target, name)
+                .scope_binding_site(target, name, UseKind::Value)
                 .and_then(EffectSite::witness)
             {
                 self.diagnostics

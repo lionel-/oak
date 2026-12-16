@@ -391,3 +391,17 @@ fn identity_and_signature_stop_invalidation() {
     assert_eq!(function.scope_id(&db), ScopeId::from(2));
     assert_eq!(db.executions_of("named_function"), 2);
 }
+
+#[test]
+fn test_definition_requires_a_literal_scope() {
+    let db = TestDb::new();
+    let file = new_file(&db, "(function(x) x) -> f");
+    assert_eq!(
+        require_named_function(&db, file).signature(&db),
+        &Signature::from_names(["x"])
+    );
+    assert_eq!(
+        named_function(&db, new_file(&db, "f <- .Primitive('c')")),
+        None
+    );
+}

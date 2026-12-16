@@ -9,6 +9,7 @@ crates/oak_db/src/file_exports.rs: export_definitions -> exports
 crates/oak_db/src/file_resolve.rs: File::collect_exports -> exports
 crates/oak_db/src/file_visible_names.rs: VisibleNamesBuilder::add_layer -> exports
 crates/oak_db/src/fuzz/run/world.rs: World::query -> exports
+crates/oak_db/src/imports.rs: SalsaImportsResolver::resolve_effects_uncached -> exports
 crates/oak_db/src/imports.rs: SalsaImportsResolver::source_resolution -> exports
 crates/oak_db/src/imports.rs: base_binds -> exports
 crates/oak_db/src/imports.rs: layer_binding -> exports

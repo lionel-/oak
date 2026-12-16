@@ -8,6 +8,8 @@ use crate::declaration::Declaration;
 use crate::effects::DeclarationTable;
 use crate::effects::DirWalk;
 use crate::name_set::NameSet;
+use crate::semantic_index::CalleeKind;
+use crate::semantic_index::FrameCoverage;
 use crate::semantic_index::PathCoverage;
 use crate::semantic_index::UseKind;
 use crate::value::Value;
@@ -36,6 +38,8 @@ pub struct SourceResolution {
     /// Values computed through import lookups are excluded because callees
     /// may resolve differently in the sourcing file.
     pub constants: FxHashMap<String, Value>,
+    /// Lookup-independent kinds when bound, including non-constant scalars.
+    pub callees: FxHashMap<String, CalleeKind>,
 }
 
 /// Writes other than exported bindings, reported by the sourced file's
@@ -190,6 +194,18 @@ pub trait ImportsResolver {
         _attached: &[String],
     ) -> ImportedEffects {
         ImportedEffects::Settled(None)
+    }
+
+    /// Continue after the file's own contribution. A resolver with no
+    /// loader siblings starts in the enclosing frame.
+    fn resolve_after_local(
+        &mut self,
+        name: &str,
+        kind: UseKind,
+        attached: &[String],
+        _coverage: FrameCoverage,
+    ) -> ImportedEffects {
+        self.resolve_effects(name, kind, attached)
     }
 
     /// Resolve an exported callee `pkg::fn` to its declaration.

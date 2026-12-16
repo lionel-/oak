@@ -163,3 +163,28 @@ fn test_compound_assignment_binding_masks_later_callee() {
     let index = index_with_attached("local %<>% f()\nlocal({ x <- 1 })", &["magrittr"]);
     assert_eq!(index.scope_ids().count(), 1);
 }
+
+#[test]
+fn test_binding_operator_mask() {
+    for (binding, definite) in [
+        ("`%<>%` <- 1", true),
+        ("if (k) `%<>%` <- 1 else `%<>%` <- identity", false),
+    ] {
+        let index = index_with_attached(&format!("{binding}; x %<>% f()"), &["magrittr"]);
+        assert_eq!(index.export("x").count(), 1);
+        assert_eq!(index.export_is_bound("x"), definite);
+    }
+}
+
+#[test]
+fn test_operator_conditional_and_mixed() {
+    for binding in [
+        "if (k) `%<>%` <- identity",
+        "if (k) `%<>%` <- 1 else `%<>%` <- identity",
+    ] {
+        let index = index_with_attached(&format!("{binding}; x %<>% f()"), &["magrittr"]);
+        assert_eq!(index.diagnostics(), []);
+        assert_eq!(index.export("x").count(), 1);
+        assert!(!index.export_is_bound("x"));
+    }
+}

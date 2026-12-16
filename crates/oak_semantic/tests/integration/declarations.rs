@@ -608,11 +608,19 @@ fn test_supplied_environment_operation_is_recognized_through_its_callee() {
 }
 
 #[test]
-fn test_rebound_frame_producers_decline_silently() {
+fn test_frame_producers_skip_scalars_but_not_callable_competitors() {
+    let index =
+        index_with_base("if (is_dev) environment <- 'dev'; e <- environment(); evalq(x <- 1, e)");
+    assert_eq!(nse_scopes(&index), []);
+    assert!(bound_in(&index, ScopeId::from(0), "x"));
+    assert_eq!(index.diagnostics(), []);
+    let index =
+        index_with_base("f <- function() evalq(x <- 1, environment()); environment <- 'prod'");
+    assert_eq!(nse_scopes(&index), []);
+    assert!(bound_in(&index, ScopeId::from(1), "x"));
+    assert_eq!(index.diagnostics(), []);
     for code in [
-        "f <- function() evalq(x <- 1, environment()); environment <- 'prod'",
         "f <- function() { e <- environment(); a <- e; local(x <- 1, a) }; environment <- function() globalenv()",
-        "if (is_dev) environment <- 'dev'; e <- environment(); evalq(x <- 1, e)",
         "if (flag) environment <- identity; e <- environment(); a <- e; source('a.R', local = e); evalq(x <- 1, a)",
     ] {
         let index = index_with_base(code);
@@ -627,7 +635,7 @@ fn test_rebound_frame_producers_decline_silently() {
         let index = index_with_base(&format!(
             "f <- function() {{ e <- environment(); {reader} }}; environment <- 'prod'"
         ));
-        assert!(!bound_in(&index, ScopeId::from(1), "x"));
+        assert!(bound_in(&index, ScopeId::from(1), "x"));
         assert_eq!(index.diagnostics(), []);
     }
 }

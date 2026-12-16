@@ -20,6 +20,7 @@ use crate::resolver::ImportedEffects;
 use crate::semantic_index::AmbiguityReason;
 use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
+use crate::semantic_index::PathCoverage;
 use crate::stubs;
 use crate::stubs::ParsedStub;
 #[cfg(feature = "testing")]
@@ -230,6 +231,8 @@ pub enum CalleeOrigin {
 pub struct CalleeResolution {
     pub origin: CalleeOrigin,
     effects: ImportedEffects,
+    pub(crate) local_competitor: Option<EffectSite>,
+    pub(crate) skip_producers: Lookups,
     uncertainty: Option<CalleeUncertainty>,
     /// Conditional bindings, unknown writes, file-wide `<<-` targets, a
     /// dropped attach binding the name, or a region where the call can run
@@ -237,6 +240,37 @@ pub struct CalleeResolution {
     /// function than lookup found. Unlike `uncertainty`, this flag produces
     /// no diagnostic.
     may_be_rebound: bool,
+}
+
+/// A possible binding or attach can affect lookup even when it cannot supply
+/// a source location as evidence for a diagnostic.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum EffectSite {
+    Unconfirmed,
+    Witness(TextRange),
+}
+
+impl EffectSite {
+    pub(crate) fn prefer_witness(first: Option<Self>, second: Option<Self>) -> Option<Self> {
+        match first {
+            Some(Self::Witness(_)) => first,
+            _ => second.or(first),
+        }
+    }
+
+    pub(crate) fn from_coverage(coverage: Option<PathCoverage>, range: TextRange) -> Self {
+        match coverage {
+            Some(PathCoverage::Full | PathCoverage::Partial) => Self::Witness(range),
+            None => Self::Unconfirmed,
+        }
+    }
+
+    pub(crate) fn witness(self) -> Option<TextRange> {
+        match self {
+            Self::Unconfirmed => None,
+            Self::Witness(range) => Some(range),
+        }
+    }
 }
 
 /// Keep deferred lookup's historical candidates separate from witnessed
@@ -274,6 +308,8 @@ impl CalleeResolution {
         Self {
             origin,
             effects,
+            local_competitor: None,
+            skip_producers: Lookups::default(),
             uncertainty,
             may_be_rebound: false,
         }
@@ -293,7 +329,7 @@ impl CalleeResolution {
     /// A competing treatment is possible on this execution, not just on
     /// a later loop iteration.
     pub(crate) fn disputed(&self) -> bool {
-        !matches!(self.effects, ImportedEffects::Settled(_))
+        self.local_competitor.is_some() || !matches!(self.effects, ImportedEffects::Settled(_))
     }
 
     pub(crate) fn has_possible_attach(&self) -> bool {

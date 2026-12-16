@@ -231,14 +231,8 @@ test_that(\"d\", { x <- 1 })
 }
 
 #[test]
-fn test_diagnostic_gap_conditional_shadow_enclosing_scope() {
-    // Known gap, silent. `local` is conditionally shadowed at file scope,
-    // and the inner `local({ y <- 1 })` runs inside `with()`'s eager nested
-    // scope, so the shadow really can reach it. But
-    // `record_conditional_shadow_ambiguity()` in
-    // `crates/oak_semantic/src/builder/scan.rs` only checks the current
-    // scan scope, which is `with()`'s body, not the file scope where the
-    // conditional assignment actually lives, so it misses this case.
+fn test_diagnostic_conditional_shadow_enclosing_scope() {
+    // The eager body can reach the conditional assignment in the file.
     let db = TestDb::new();
     let source = "\
 if (cond) local <- identity

@@ -83,6 +83,7 @@ fn helper_resolution() -> SourceResolution {
         packages: vec![],
         writes: ExportWrites::default(),
         constants: Default::default(),
+        callees: Default::default(),
     }
 }
 
@@ -4421,6 +4422,7 @@ fn test_source_resolver_packages_become_attach_calls() {
             packages: vec!["dplyr".into()],
             writes: ExportWrites::default(),
             constants: Default::default(),
+            callees: Default::default(),
         }),
     );
 
@@ -4452,6 +4454,7 @@ fn test_source_resolver_later_shadows_earlier() {
         packages: Vec::new(),
         writes: ExportWrites::default(),
         constants: Default::default(),
+        callees: Default::default(),
     });
     resolutions.insert("b.R".to_string(), SourceResolution {
         url: b_url.clone(),
@@ -4459,6 +4462,7 @@ fn test_source_resolver_later_shadows_earlier() {
         packages: Vec::new(),
         writes: ExportWrites::default(),
         constants: Default::default(),
+        callees: Default::default(),
     });
 
     let index = build_test_index(code, MapResolver(resolutions));
@@ -4514,6 +4518,7 @@ fn test_source_resolver_local_true_shadows_local_def() {
             packages: vec![],
             writes: ExportWrites::default(),
             constants: Default::default(),
+            callees: Default::default(),
         }),
     );
     let fun = ScopeId::from(1);
@@ -4539,6 +4544,7 @@ fn test_source_resolver_local_false_does_not_shadow_local_def() {
             packages: vec![],
             writes: ExportWrites::default(),
             constants: Default::default(),
+            callees: Default::default(),
         }),
     );
     let fun = ScopeId::from(1);
@@ -4580,6 +4586,7 @@ fn test_source_resolver_multiple_files_each_emitted_and_injected() {
             packages: vec!["pkgA".into()],
             writes: ExportWrites::default(),
             constants: Default::default(),
+            callees: Default::default(),
         }),
         ("b.R".to_string(), SourceResolution {
             url: Url::parse("file:///b.R").unwrap(),
@@ -4587,6 +4594,7 @@ fn test_source_resolver_multiple_files_each_emitted_and_injected() {
             packages: vec![],
             writes: ExportWrites::default(),
             constants: Default::default(),
+            callees: Default::default(),
         }),
     ]);
     let code = "source(c(\"a.R\", \"b.R\"))\na_name\nb_name\n";
@@ -4632,6 +4640,7 @@ fn test_source_dir_expands_to_one_call_per_file() {
             packages: vec!["pkgA".into()],
             writes: ExportWrites::default(),
             constants: Default::default(),
+            callees: Default::default(),
         },
         SourceResolution {
             url: Url::parse("file:///R/b.R").unwrap(),
@@ -4639,6 +4648,7 @@ fn test_source_dir_expands_to_one_call_per_file() {
             packages: vec![],
             writes: ExportWrites::default(),
             constants: Default::default(),
+            callees: Default::default(),
         },
     ];
     let code = "sourceDir(\"R\")\na_name\nb_name\n";
@@ -4683,6 +4693,7 @@ fn test_source_dir_recognized_despite_a_local_definition() {
         packages: vec![],
         writes: ExportWrites::default(),
         constants: Default::default(),
+        callees: Default::default(),
     }];
     let code = "sourceDir <- function(path) NULL\nsourceDir(\"R\")\na_name\n";
     let index = build_test_index(code, DirResolver { files });
@@ -5022,16 +5033,7 @@ local({
 }
 
 #[test]
-#[ignore = "known blind spot: an eager-nested ancestor conditional shadow is \
-            unflagged until reachability constraints land"]
-fn test_conditional_shadow_ancestor_eager_blind_spot() {
-    // `local` is conditionally shadowed in an ENCLOSING scope and the call sits
-    // in a nested EAGER scope (a `with()` body) that never binds `local`. This
-    // is the genuine zero-coverage case: same-scope detection can't see the
-    // ancestor's binding, and the eager body means the lazy-shadow diagnostic
-    // doesn't apply either, so today no diagnostic fires. Reachability
-    // constraints should flag the inner call, matching the binding's `cond`
-    // guard against the call's.
+fn test_conditional_shadow_in_eager_ancestor() {
     let source = "\
 if (cond) local <- identity
 with(d, {
@@ -5042,8 +5044,6 @@ with(d, {
 ";
     let index = index_with_base(source);
 
-    // The NSE scope is still built (we settle on the effectful reading), so the
-    // only thing missing today is the ambiguity diagnostic.
     let inner = ScopeId::from(2);
     assert_eq!(
         index.scope(inner).kind(),
@@ -5060,9 +5060,10 @@ with(d, {
         SemanticDiagnostic::AmbiguousCalleeResolution {
             name,
             call_range,
-            reason: AmbiguityReason::ConditionalShadow { .. },
+            reason: AmbiguityReason::ConditionalShadow { binding_range },
         } => {
             assert_eq!(name, "local");
+            assert_eq!(Range::<usize>::from(*binding_range), 10..15);
             let start = u32::from(call_range.start()) as usize;
             let end = u32::from(call_range.end()) as usize;
             assert_eq!(&source[start..end], "local({\n        y <- 1\n    })");
@@ -7415,4 +7416,558 @@ fn test_only_decoded_heads_have_attach_candidates() {
         )
     });
     assert_eq!(answers, [(0, 0), (1, 1)]);
+}
+
+#[test]
+fn test_masked_heads() {
+    for mask in [false, true] {
+        let prefix = if mask {
+            "quote <- 1; local <- 1; c <- 1;"
+        } else {
+            ""
+        };
+        let outcomes = [
+            "NAME",
+            r#""NAME""#,
+            "(NAME)",
+            r#"("NAME")"#,
+            "base::NAME",
+            "(base::NAME)",
+        ]
+        .map(|form| {
+            let quote = form.replace("NAME", "quote");
+            let local = form.replace("NAME", "local");
+            let combine = form.replace("NAME", "c");
+            let index = index_with_base(&format!("{prefix} {quote}(x <- 1); {local}(y <- 1)"));
+            let caller = index.symbols(ScopeId::from(0));
+            let nested = index
+                .scope_ids()
+                .nth(1)
+                .is_some_and(|scope| index.symbols(scope).get("y").is_some());
+            assert_eq!(caller.get("y").is_none(), nested);
+            let paths = sourced_paths(&format!("{prefix} source({combine}('a.R'))"));
+            (caller.get("x").is_none(), nested, paths)
+        });
+        let base = || (true, true, vec![String::from("a.R")]);
+        let ordinary = || (false, false, vec![]);
+        assert_eq!(outcomes, [
+            base(),
+            base(),
+            if mask { ordinary() } else { base() },
+            ordinary(),
+            base(),
+            base()
+        ]);
+    }
+}
+
+#[test]
+fn test_reaching_members() {
+    let masks = [
+        "",
+        "quote <- function(x) x;",
+        "quote <- 1;",
+        "quote <- g();",
+        "if (k) quote <- function(x) x;",
+        "if (k) quote <- 1;",
+        "quote <- if (k) 1 else function(x) x;",
+        "quote <- if (k) 1 else g();",
+        "quote <- if (k) function(x) x else g();",
+        "quote <- stop();",
+        "quote <- function(x) x; quote <- 1;",
+        "quote <- if (k) 1 else 2;",
+        "if (k) quote <- 1 else quote <- 2;",
+        "quote <- if (k) {a <- 1; a} else {a <- 2; a};",
+        "if (k) quote <- 1 else quote <- identity;",
+        "if (k) quote <- identity;",
+        "quote <- function(x) x; if (k) quote <- 1;",
+    ];
+    let results = masks.map(|prefix| {
+        let index = index_with_base(&format!("{prefix} quote(y <- 1)"));
+        (
+            index.symbols(ScopeId::from(0)).get("y").is_none(),
+            shadow_sites(&index).len(),
+        )
+    });
+    let capture = (true, 0);
+    let disputed = (true, 1);
+    let ordinary = (false, 0);
+    assert_eq!(results, [
+        capture, ordinary, capture, ordinary, disputed, capture, disputed, disputed, ordinary,
+        ordinary, capture, capture, capture, capture, disputed, disputed, disputed
+    ]);
+}
+
+#[test]
+fn test_competitor_site() {
+    for prefix in [
+        "if (k) quote <- 1; if (j) quote <- identity",
+        "if (k) quote <- 1 else quote <- identity",
+        "quote <- identity; if (k) quote <- 1",
+    ] {
+        let code = format!("{prefix}; quote(y <- 1)");
+        let index = index_with_base(&code);
+        let [SemanticDiagnostic::AmbiguousCalleeResolution {
+            call_range,
+            reason: AmbiguityReason::ConditionalShadow { binding_range },
+            ..
+        }] = index.diagnostics()
+        else {
+            panic!("Expected one conditional shadow")
+        };
+        assert_eq!(&code[Range::<usize>::from(*call_range)], "quote(y <- 1)");
+        assert_eq!(
+            usize::from(binding_range.start()),
+            prefix.find("quote <- identity").unwrap_or_default()
+        );
+        assert_eq!(u32::from(binding_range.len()), 5);
+    }
+}
+
+#[test]
+fn test_c_path_certainty() {
+    let paths = [
+        "c <- 1",
+        "if (k) c <- 1",
+        "c <- if (k) 1 else 2",
+        "if (k) c <- 1 else c <- identity",
+        "if (k) c <- identity",
+        "c <- identity; if (k) c <- 1",
+        "c <- g()",
+        "c <- stop()",
+        "c <- if (k) 1 else g()",
+        "c <- if (k) function(x) x else g()",
+    ]
+    .map(|prefix| sourced_paths(&format!("{prefix}; source(c('a.R'))")));
+    let exact = || vec![String::from("a.R")];
+    assert_eq!(paths, [
+        exact(),
+        exact(),
+        exact(),
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![]
+    ]);
+}
+
+#[test]
+fn test_only_in_the_owning_frame() {
+    let outcomes = [
+        "quote <- function(x) x; local({ quote <- 1; quote(y <- 1) })",
+        "quote <- 1; local({ quote <- 1; quote(y <- 1) })",
+        "quote <- function(x) x; function() { quote <- 1; quote(y <- 1) }",
+        "function(quote) { quote <- 1; quote(y <- 1) }",
+        "function(quote) quote(y <- 1)",
+        "quote <- 1; f <- function() quote(y <- 1); quote <- identity",
+        "quote <- 1; f <- function(arg = quote(y <- 1)) NULL",
+    ]
+    .map(|code| {
+        let index = index_with_base(code);
+        let owners = index
+            .scope_ids()
+            .filter(|scope| index.symbols(*scope).get("y").is_some())
+            .collect::<Vec<_>>();
+        (owners, index.diagnostics().len())
+    });
+    let inner = |id| (vec![ScopeId::from(id)], 0);
+    let absent = || (vec![], 0);
+    assert_eq!(outcomes, [
+        inner(2),
+        absent(),
+        inner(2),
+        absent(),
+        inner(1),
+        inner(1),
+        inner(1)
+    ]);
+}
+
+#[test]
+fn test_requires_stable_evidence() {
+    let paths = [
+        "quote <- 1",
+        "quote <- environment()",
+        "quote <- if (k) environment() else globalenv()",
+        "quote <- g()",
+        "quote <- 1; f <- function() quote <<- identity",
+        "quote <- 1; if (k) quote <- identity",
+        "if (k) quote <- 1 else quote <- identity",
+    ]
+    .map(|prefix| {
+        sourced_paths(&format!(
+            "{prefix}; p <- 'a.R'; quote(p <- 'b.R'); source(p)"
+        ))
+    });
+    let exact = || vec![String::from("a.R")];
+    assert_eq!(paths, [
+        exact(),
+        exact(),
+        exact(),
+        vec![],
+        vec![],
+        vec![],
+        vec![]
+    ]);
+    assert_eq!(
+        sourced_paths("p <- 'a.R'; assign <- g(); assign('p', v); source(p)"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        sourced_paths("c <- 1; for (i in xs) {source(c('a.R')); c <- identity}"),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn test_eager_and_lazy_competitors() {
+    for (name, call) in [
+        ("local", "local({ y <- 1 })"),
+        ("quote", "quote(y <- 1)"),
+        ("c", "c('a.R')"),
+    ] {
+        let expression = if name == "c" {
+            format!("source({call})")
+        } else {
+            call.to_string()
+        };
+        for (outer, lazy) in [
+            ("with(d, { BODY })", false),
+            ("base::local({ BODY })", false),
+            ("f <- function() { BODY }", true),
+        ] {
+            let code = format!(
+                "if (cond) {name} <- identity; {}",
+                outer.replace("BODY", &expression)
+            );
+            let index = index_with_base(&code);
+            let [SemanticDiagnostic::AmbiguousCalleeResolution {
+                name: found,
+                call_range,
+                reason,
+            }] = index.diagnostics()
+            else {
+                panic!("Expected a single competitor for {code}")
+            };
+            assert_eq!(found, name);
+            assert_eq!(&code[Range::<usize>::from(*call_range)], call);
+            let witness = match reason {
+                AmbiguityReason::ConditionalShadow { binding_range } if !lazy => binding_range,
+                AmbiguityReason::LazyShadow { overwrite_range } if lazy => overwrite_range,
+                _ => panic!("Unexpected witness: {reason:?}"),
+            };
+            assert_eq!(Range::<usize>::from(*witness), 10..10 + name.len());
+            assert!(index.semantic_calls().is_empty());
+        }
+        for (prefix, ordinary) in [
+            (format!("{name} <- identity"), true),
+            (format!("if (k) {name} <- 1"), false),
+            (format!("{name} <- 1"), false),
+        ] {
+            let index = index_with_base(&format!("{prefix}; with(d, {{ {expression} }})"));
+            assert_eq!(index.diagnostics(), []);
+            if name != "c" {
+                assert_eq!(index.symbols(ScopeId::from(1)).get("y").is_some(), ordinary);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_disputed_writers_have_possible_coverage() {
+    for head in ["assign", "'assign'", "base::assign", "(base::assign)"] {
+        let index = index_with_base(&format!("assign <- 1; {head}('x', 1)"));
+        assert!(index.export_is_bound("x"));
+    }
+    for head in ["(assign)", "('assign')"] {
+        let index = index_with_base(&format!("assign <- 1; {head}('x', 1)"));
+        assert_eq!(index.export("x").count(), 0);
+    }
+    let index = index_with_base("if (k) assign <- 1 else assign <- identity; p <- 'a.R'; assign('p', v); assign('x', v); source(p)");
+    assert_eq!(index.export("p").count(), 2);
+    assert_eq!(index.export("x").count(), 1);
+    assert!(!index.export_is_bound("x"));
+    assert!(index.semantic_calls().is_empty());
+    let index = index_with_base("if (k) library <- 1 else library <- identity; library(shiny)");
+    assert_eq!(index.attached_packages_anywhere(), ["shiny"]);
+    assert!(index.attached_packages().is_empty());
+}
+
+#[test]
+fn test_nested_disputed_local() {
+    let source = "if (cond) local <- identity; local({ local({ y <- 1 }) })";
+    let index = index_with_base(source);
+    let sites = index
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| {
+            let SemanticDiagnostic::AmbiguousCalleeResolution {
+                call_range,
+                reason: AmbiguityReason::ConditionalShadow { binding_range },
+                ..
+            } = diagnostic
+            else {
+                panic!("Expected a conditional shadow")
+            };
+            assert_eq!(Range::<usize>::from(*binding_range), 10..15);
+            &source[Range::<usize>::from(*call_range)]
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sites, ["local({ local({ y <- 1 }) })", "local({ y <- 1 })"]);
+    assert!(index.symbols(ScopeId::from(2)).get("y").is_some());
+}
+
+#[test]
+fn test_local_helpers_keep_exports() {
+    for use_site in [
+        "source(helper('a.R'))",
+        "assign(helper('q'), v)",
+        "evalq(x <- 1, helper_env())",
+    ] {
+        let name = if use_site.starts_with("evalq") {
+            "helper_env"
+        } else {
+            "helper"
+        };
+        let source = format!("root <- 'x'; {name} <- function(p) p; {use_site}");
+        let index = index_with_base(&source);
+        assert_eq!(
+            (
+                index.export_values().get("root"),
+                callee_dependencies(&index, &source)
+            ),
+            (Some(&path_value("x")), vec![])
+        );
+    }
+}
+
+fn shadow_sites(index: &SemanticIndex) -> Vec<(Range<usize>, Range<usize>)> {
+    index
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| {
+            let SemanticDiagnostic::AmbiguousCalleeResolution {
+                call_range,
+                reason: AmbiguityReason::ConditionalShadow { binding_range },
+                ..
+            } = diagnostic
+            else {
+                panic!("Expected a conditional shadow: {diagnostic:?}")
+            };
+            (Range::from(*call_range), Range::from(*binding_range))
+        })
+        .collect()
+}
+
+#[test]
+fn test_loop_carries_a_competitor() {
+    let source = "quote <- 1; for (i in xs) { quote(y <- 1); quote <- identity }";
+    let index = index_with_base(source);
+    assert_eq!(
+        (index.export("y").count(), shadow_sites(&index)),
+        (0, vec![(28..41, 43..48)])
+    );
+}
+
+#[test]
+fn test_disputed_effects_without_new_warnings() {
+    for prefix in [
+        "if (k) NAME <- identity",
+        "if (k) NAME <- 1 else NAME <- identity",
+    ] {
+        let index = index_with_base(&format!(
+            "{}; library(shiny)",
+            prefix.replace("NAME", "library")
+        ));
+        assert_eq!(index.attached_packages_anywhere(), ["shiny"]);
+        assert!(index.attached_packages().is_empty());
+        assert_eq!(index.diagnostics(), []);
+        let code = format!("{}; source('a.R')", prefix.replace("NAME", "source"));
+        let index = build_test_index(&code, ConstResolver(helper_resolution()));
+        assert_eq!(index.diagnostics(), []);
+        assert_eq!(index.export("helper").count(), 1);
+        assert!(!index.export_is_bound("helper"));
+        let code = format!(
+            "{}; assign('x', 1)",
+            prefix
+                .replace("NAME", "assign")
+                .replace("identity", "function(...) NULL")
+        );
+        let index = index_with_base(&code);
+        assert_eq!(index.export("x").count(), 1);
+        assert!(!index.export_is_bound("x"));
+        assert_eq!(index.diagnostics(), []);
+    }
+}
+
+#[test]
+fn test_lazy_scalar_is_not_a_witness() {
+    let index = index_with_base("f <- function() quote(y <- 1); quote <- 1");
+    assert_eq!(index.diagnostics(), []);
+    let index = index_with_base("f <- function() quote(y <- 1); quote <- identity");
+    assert!(matches!(index.diagnostics(), [
+        SemanticDiagnostic::AmbiguousCalleeResolution {
+            reason: AmbiguityReason::LazyShadow { .. },
+            ..
+        }
+    ]));
+}
+
+#[test]
+fn test_private_writes_preserve_outer_scalar() {
+    let results = [
+        "local({ quote <- 2 })",
+        "local({ quote <- identity })",
+        "with(d, { quote <- 2 })",
+    ]
+    .map(|block| {
+        let index = index_with_base(&format!("quote <- 1; {block}; quote(y <- 1)"));
+        (index.export("y").count(), shadow_sites(&index))
+    });
+    assert_eq!(results, [(0, vec![]), (0, vec![]), (0, vec![])]);
+}
+
+#[test]
+fn test_unidentified_scalar_is_not_a_witness() {
+    let results = [
+        "local({ quote <- 1 }, envir = e)",
+        "evalq({ quote <- 1 }, unknown_env)",
+    ]
+    .map(|block| {
+        let index = index_with_base(&format!("{block}; quote(y <- 1)"));
+        (index.export("y").count(), shadow_sites(&index))
+    });
+    assert_eq!(results, [(0, vec![]), (0, vec![])]);
+}
+
+#[test]
+fn test_unidentified_scalar_keeps_real_witness() {
+    let source = "if (k) quote <- identity; evalq({ quote <- 1 }, unknown_env); quote(y <- 1)";
+    let index = index_with_base(source);
+    assert_eq!(shadow_sites(&index), [(
+        source.len() - 13..source.len(),
+        7..12
+    )]);
+}
+
+#[test]
+fn test_unconfirmed_inner_does_not_hide_witness() {
+    let source = r#"if (k) local <- identity; with(d, { assign("local", f(), envir = e); local({ y <- 1 }) })"#;
+    let index = index_with_base(source);
+    assert_eq!(shadow_sites(&index), [(69..86, 7..12)]);
+}
+
+#[test]
+fn test_current_evalq_same_and_enclosing_frame() {
+    let results = ["evalq(y <- 1); y", "with(d, { evalq(y <- 1); y })"].map(|body| {
+        let index = index_with_base(&format!("if (cond) evalq <- identity; {body}"));
+        let [(scope, site, _)] = index.uses_of("y")[..] else {
+            panic!("Expected a read of y")
+        };
+        (index.use_is_bound(scope, site), shadow_sites(&index))
+    });
+    assert_eq!(results, [(true, vec![]), (true, vec![])]);
+}
+
+#[test]
+fn test_conditional_shadow_argument_treatment() {
+    for (name, call, warn) in [
+        ("quote", "quote(x)", false),
+        ("quote", "quote(y <- 1)", true),
+        ("local", "local({ y <- 1 })", true),
+        ("evalq", "evalq(y <- 1)", false),
+        ("evalq", "evalq(y <- 1, new.env())", true),
+    ] {
+        for prefix in [
+            format!("if (k) {name} <- identity"),
+            format!("if (k) {name} <- 1 else {name} <- identity"),
+        ] {
+            let Some(witness) = prefix.find(&format!("{name} <- identity")) else {
+                panic!("Missing callable")
+            };
+            let columns = [call.to_string(), format!("with(d, {{ {call} }})")].map(|body| {
+                let code = format!("{prefix}; {body}");
+                let index = index_with_base(&code);
+                let sites = shadow_sites(&index);
+                for (range, binding) in &sites {
+                    assert_eq!(&code[range.clone()], call);
+                    assert_eq!(*binding, witness..witness + name.len());
+                }
+                sites.len()
+            });
+            assert_eq!((call, columns), (call, [usize::from(warn); 2]));
+        }
+    }
+}
+
+#[test]
+fn test_omitted_else_supplies_null() {
+    let index = index_with_base("quote <- if (k) 1; quote(y <- 1)");
+    assert_eq!(
+        (index.export("y").count(), shadow_sites(&index)),
+        (0, vec![])
+    );
+}
+
+#[test]
+fn test_restricted_string_writer() {
+    let source = "assign <- identity; f <- function() {p <- 'a.R'; do.call('assign', list('p', 'b.R')); source(p)}";
+    let padded = with_many_file_bindings(source);
+    assert_eq!([sourced_paths(source), sourced_paths(&padded)], [
+        vec![String::from("a.R")],
+        vec![String::from("a.R")]
+    ]);
+}
+
+#[test]
+fn test_source_dir_scalar() {
+    let index = build_test_index("sourceDir <- 1; sourceDir('R')", DirResolver {
+        files: vec![helper_resolution()],
+    });
+    assert_eq!(recorded_source_paths(&index).len(), 1);
+}
+
+#[test]
+fn test_loop_witness_requires_a_reaching_callable() {
+    let index = index_with_base("for (i in xs) { quote <- 1; quote(y <- 1); quote <- identity }");
+    assert_eq!(index.diagnostics(), []);
+
+    for suffix in [
+        "quote <- 2",
+        "quote <- identity; break",
+        "quote <- identity; quote <- 2",
+    ] {
+        let index = index_with_base(&format!(
+            "quote <- 1; for (i in xs) {{ quote(y <- 1); {suffix} }}"
+        ));
+        assert_eq!(index.diagnostics(), []);
+    }
+    let index =
+        index_with_base("assign <- 1; for (i in xs) { assign('x', 1); x; assign <- identity }");
+    let [(scope, site, _)] = index.uses_of("x")[..] else {
+        panic!("Missing read")
+    };
+    let bindings = index.use_def_map(scope).bindings_at_use(site);
+    assert_eq!(
+        (bindings.definition_count(), bindings.may_be_unbound()),
+        (1, true)
+    );
+}
+
+#[test]
+fn test_loop_back_edge_survives_either_conditional_arm() {
+    let results = ["if (k) quote <- 2", "if (k) NULL else quote <- 2"].map(|branch| {
+        let code = format!(
+            "quote <- 1\nfor (i in xs) {{\n  {branch}\n  quote(y <- 1)\n  quote <- identity\n}}"
+        );
+        let index = index_with_base(&code);
+        (index.export("y").count(), shadow_sites(&index))
+    });
+    assert_eq!(results, [
+        (0, vec![(49..62, 65..70)]),
+        (0, vec![(59..72, 75..80)]),
+    ]);
 }

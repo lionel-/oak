@@ -4,7 +4,6 @@ use std::sync::Arc;
 use aether_syntax::RCall;
 
 use super::call_head;
-use super::scan::EffectSite;
 use super::CallHead;
 use super::SemanticIndexBuilder;
 use crate::declaration::Declaration;
@@ -13,9 +12,11 @@ use crate::effects::CalleeOrigin;
 use crate::effects::CalleeResolution;
 use crate::effects::CalleeUncertainty;
 use crate::effects::DroppedAttach;
+use crate::effects::EffectSite;
 use crate::resolver::AttachLookup;
 use crate::resolver::ImportedEffects;
 use crate::resolver::ImportsResolver;
+use crate::semantic_index::FrameCoverage;
 use crate::semantic_index::NamespaceAccessKind;
 use crate::semantic_index::ScopeId;
 use crate::semantic_index::UseKind;
@@ -79,29 +80,36 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Local bindings take precedence over both dropped attaches and lazy
     /// ancestor bindings. Calls and binding operators share this lookup.
     pub(super) fn resolve_symbol(&mut self, sym: &str, kind: UseKind) -> CalleeResolution {
-        // First check for a local definition (which in the future may
-        // carry declared effects that we resolve here).
-        if self.scan.bound_so_far.is_bound(sym) {
+        // `names` tracks presence for every name. Only annotated names
+        // need the richer lookup to decide whether to use a handler.
+        if !self.resolver.declarations().annotates(sym) {
+            let origin = if self.scan.bound_so_far.is_bound(sym) {
+                CalleeOrigin::Local
+            } else {
+                CalleeOrigin::Import
+            };
+            return CalleeResolution::settled(origin, None);
+        }
+        let mut local = self.scan.bound_so_far.lookup(sym, kind);
+        if local.coverage.ends_path() {
             return CalleeResolution::settled(CalleeOrigin::Local, self.resolve_local_effects(sym));
         }
 
-        // Bail early if it is known that no package annotates this name
-        // with effects. This speeds up the common case of no known annotations.
-        if !self.resolver.declarations().annotates(sym) {
-            return CalleeResolution::settled(CalleeOrigin::Import, None);
+        if self
+            .scan
+            .back_edges
+            .iter()
+            .any(|edge| edge.reaches(sym, &self.scan.bound_so_far))
+        {
+            local.competitor.get_or_insert(EffectSite::Unconfirmed);
         }
-
-        // Now check imports since the symbol is locally unbound
-        let effects = self.resolve_attached_effects(sym, kind);
-        if self.in_eager_attach_flow() {
+        let effects = self.resolve_after_local(sym, kind, local.coverage);
+        let (uncertainty, masked) = if self.in_eager_attach_flow() {
             let uncertainty = self.eager_attach_uncertainty(sym, kind);
             let masked = uncertainty.is_some();
-            return CalleeResolution::new(CalleeOrigin::Import, effects, uncertainty)
-                .with_may_be_rebound(masked || self.callee_may_be_rebound(sym));
-        }
-
-        let (uncertainty, masked) = if effects.handler().is_some() {
-            let shadow = self.is_lazily_shadowed(sym);
+            (uncertainty, masked)
+        } else if effects.handler().is_some() {
+            let shadow = self.is_lazily_shadowed(sym, kind);
             let uncertainty = shadow
                 .and_then(EffectSite::witness)
                 .map(|overwrite_range| CalleeUncertainty::LazyShadow { overwrite_range });
@@ -114,8 +122,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             (self.conditional_attach_uncertainty(sym, kind), false)
         };
 
-        CalleeResolution::new(CalleeOrigin::Import, effects, uncertainty)
-            .with_may_be_rebound(masked || self.callee_may_be_rebound(sym))
+        let mut resolution = CalleeResolution::new(CalleeOrigin::Import, effects, uncertainty)
+            .with_may_be_rebound(
+                masked || self.callee_may_be_rebound(sym, local.competitor.is_some()),
+            );
+        resolution.skip_producers = local.producers;
+        resolution.local_competitor = local.competitor;
+        resolution
     }
 
     /// One possible attach is enough to veto exactness, even if it is in
@@ -130,7 +143,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             return None;
         }
         let alternatives = attaches
-            .alternatives(sym)
+            .alternatives(sym, kind)
             .filter_map(|(path, start, sites, single_insertion)| {
                 // A single extra first attach can make a later reattach a
                 // no-op. Then the winner is in the common suffix, but the
@@ -176,11 +189,21 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// path, ignoring local bindings. A writer can remain possible even
     /// when the lookup cannot select a handler.
     pub(super) fn resolve_attached_effects(&mut self, sym: &str, kind: UseKind) -> ImportedEffects {
+        self.resolve_after_local(sym, kind, FrameCoverage::default())
+    }
+
+    fn resolve_after_local(
+        &mut self,
+        sym: &str,
+        kind: UseKind,
+        coverage: FrameCoverage,
+    ) -> ImportedEffects {
         let attached = attach_search_path(
             &self.scan.attached_inherited,
             self.scan.attached_so_far.packages(),
         );
-        self.resolver.resolve_effects(sym, kind, &attached)
+        self.resolver
+            .resolve_after_local(sym, kind, &attached, coverage)
     }
 
     /// Local resolver for declared effects, mirroring the imports resolver's
@@ -206,7 +229,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// linted.
     ///
     /// Returns the site of the shadowing binding.
-    fn is_lazily_shadowed(&self, name: &str) -> Option<EffectSite> {
+    fn is_lazily_shadowed(&self, name: &str, kind: UseKind) -> Option<EffectSite> {
         let mut open_scopes = self.scan.open_scopes.iter().rev();
         match open_scopes.next() {
             // Search the body's ancestors from the inside out for a binding of
@@ -221,7 +244,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 let mut crossed_lazy = body.kind.is_lazy();
                 for scope in open_scopes {
                     if crossed_lazy {
-                        if let Some(site) = scope.bindings.site(name) {
+                        if let Some(site) = scope.bindings.site(name, kind) {
                             return Some(site);
                         }
                     }
@@ -230,7 +253,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     }
                 }
 
-                self.lazy_shadow_in_arena(name, Some(self.current_scope), crossed_lazy)
+                self.lazy_shadow_in_arena(name, kind, Some(self.current_scope), crossed_lazy)
             },
 
             // No frames: the body is `current_scope` itself (a function or
@@ -238,6 +261,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             // its ancestors start at its parent.
             None => self.lazy_shadow_in_arena(
                 name,
+                kind,
                 self.scopes[self.current_scope].parent,
                 self.scopes[self.current_scope].kind.is_lazy(),
             ),
@@ -249,6 +273,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     fn lazy_shadow_in_arena(
         &self,
         name: &str,
+        kind: UseKind,
         start: Option<ScopeId>,
         mut crossed_lazy: bool,
     ) -> Option<EffectSite> {
@@ -256,7 +281,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
         while let Some(s) = scope {
             if crossed_lazy {
-                if let Some(site) = self.scope_binding_site(s, name) {
+                if let Some(site) = self.scope_binding_site(s, name, kind) {
                     return Some(site);
                 }
             }

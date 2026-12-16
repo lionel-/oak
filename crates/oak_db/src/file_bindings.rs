@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use aether_syntax::AnyRExpression;
 use aether_syntax::RSyntaxNode;
+use oak_core::syntax_ext::function_literal;
 use oak_core::syntax_ext::RIdentifierExt;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::SemanticIndex;
@@ -194,11 +195,10 @@ fn definition_kind(kind: &DefinitionKind, root: &RSyntaxNode) -> BindingKind {
 
 fn is_function_value(value: &AnyRExpression) -> bool {
     match value {
-        AnyRExpression::RFunctionDefinition(_) => true,
         AnyRExpression::RCall(call) => matches!(
             call.function(),
             Ok(AnyRExpression::RIdentifier(ident)) if ident.name_text() == ".Primitive"
         ),
-        _ => false,
+        _ => function_literal(value.clone()).is_some(),
     }
 }

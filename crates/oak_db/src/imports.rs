@@ -9,6 +9,8 @@ use oak_semantic::effects::DeclarationTable;
 use oak_semantic::effects::DirWalk;
 use oak_semantic::resolver::AttachLookup;
 use oak_semantic::resolver::ImportedEffects;
+use oak_semantic::semantic_index::CalleeKind;
+use oak_semantic::semantic_index::FrameCoverage;
 use oak_semantic::semantic_index::PathCoverage;
 use oak_semantic::semantic_index::UseKind;
 use oak_semantic::Declaration;
@@ -92,9 +94,8 @@ impl<'db> SalsaImportsResolver<'db> {
         // Sort to prevent an unrelated export from renumbering `Import`
         // definitions. `record_binding()` anchors every name at the same
         // `source()` call, so the original order has no semantic meaning.
-        let mut exports: Vec<_> = self
-            .db
-            .exports(file)
+        let summary = self.db.exports(file);
+        let mut exports: Vec<_> = summary
             .names_with_boundness()
             .map(|(name, bound)| (name.to_string(), bound.then_some(PathCoverage::Full)))
             .collect();
@@ -109,6 +110,13 @@ impl<'db> SalsaImportsResolver<'db> {
             packages: self.db.attached_package_names(file),
             writes,
             constants,
+            callees: summary
+                .names_with_boundness()
+                .filter_map(|(name, _)| {
+                    let (_, kind) = summary.callee(name)?;
+                    (kind != CalleeKind::Unknown).then(|| (name.to_string(), kind))
+                })
+                .collect(),
         }
     }
 }
@@ -151,18 +159,20 @@ pub(crate) fn source_dir_scripts(
 /// point in the search path. The file and database are fixed per build.
 #[derive(Default)]
 struct EffectsCache {
-    callees: EffectsByPath,
-    values: EffectsByPath,
+    callees: FxHashMap<FrameCoverage, EffectsByPath>,
+    values: FxHashMap<FrameCoverage, EffectsByPath>,
 }
 
 type EffectsByPath = FxHashMap<Vec<String>, FxHashMap<String, ImportedEffects>>;
 
 impl EffectsCache {
-    fn for_kind(&mut self, kind: UseKind) -> &mut EffectsByPath {
+    fn for_kind(&mut self, kind: UseKind, coverage: FrameCoverage) -> &mut EffectsByPath {
         match kind {
             UseKind::Callee => &mut self.callees,
             UseKind::Value => &mut self.values,
         }
+        .entry(coverage)
+        .or_default()
     }
 }
 
@@ -202,17 +212,27 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
         kind: UseKind,
         attached: &[String],
     ) -> ImportedEffects {
+        self.resolve_after_local(name, kind, attached, FrameCoverage::default())
+    }
+
+    fn resolve_after_local(
+        &mut self,
+        name: &str,
+        kind: UseKind,
+        attached: &[String],
+        coverage: FrameCoverage,
+    ) -> ImportedEffects {
         if let Some(effects) = self
             .cache
-            .for_kind(kind)
+            .for_kind(kind, coverage)
             .get(attached)
             .and_then(|names| names.get(name))
         {
             return effects.clone();
         }
-        let effects = self.resolve_effects_uncached(name, kind, attached);
+        let effects = self.resolve_effects_uncached(name, kind, attached, coverage);
         self.cache
-            .for_kind(kind)
+            .for_kind(kind, coverage)
             .entry(attached.to_vec())
             .or_default()
             .insert(name.to_string(), effects.clone());
@@ -436,26 +456,48 @@ impl<'db> SalsaImportsResolver<'db> {
         name: &str,
         kind: UseKind,
         attached: &[String],
+        own: FrameCoverage,
     ) -> ImportedEffects {
         let layers = self.db.cross_file_layers(self.file, CollationView::Eager);
         let source_db = self.db.as_source_db();
-
-        // `FileLoadLayers::resolution_order()` chooses the seed for this walk,
-        // as it does for post-index own-context lookup. The builder has
-        // already filtered `attached` for eager/lazy visibility.
-        let own = OwnAttaches::from_builder(self.file, attached);
-
-        // The resolver builds this file's index without inherited sourcing
-        // layers, so this callback is never used.
-        let sourcing_binds = |_: &SourceCallView| false;
-        effect_in_layers(
+        let mut competing = false;
+        for members in layers.environments.lookup_frames() {
+            let mut frame = FrameCoverage::default();
+            for file in members {
+                if frame.covered() {
+                    break;
+                }
+                if file == self.file {
+                    // Eager lookup excludes successors. The scan has already
+                    // accounted for competitors in its own step.
+                    frame = own;
+                    continue;
+                }
+                let Some((definite, binding)) = self.db.exports(file).callee(name) else {
+                    continue;
+                };
+                competing |= binding.competes(kind);
+                frame = frame.advance(definite, binding.skips(kind));
+            }
+            if frame.ends_path() {
+                return ImportedEffects::Settled(None);
+            }
+        }
+        let attaches = OwnAttaches::from_builder(self.file, attached);
+        let effects = effect_in_layers(
             self.db,
-            &layers.resolution_order(source_db, &own),
+            &layers.after_environments(source_db, &attaches),
             name,
             kind,
-            sourcing_binds,
+            |_| false,
         )
-        .map_or(ImportedEffects::Settled(None), |(effects, _)| effects)
+        .map_or(ImportedEffects::Settled(None), |(effects, _)| effects);
+        match effects {
+            ImportedEffects::Settled(Some(handler)) if competing => {
+                ImportedEffects::Disputed(handler)
+            },
+            _ => effects,
+        }
     }
 
     /// Check base's source bindings for locks even when they have no

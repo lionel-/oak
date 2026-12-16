@@ -4,6 +4,7 @@ use biome_rowan::TextSize;
 use oak_package_metadata::namespace::Import;
 use oak_package_metadata::namespace::Namespace;
 use oak_semantic::semantic_index::AmbiguityReason;
+use oak_semantic::semantic_index::CalleeKind;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::EvalEnv;
 use oak_semantic::semantic_index::EvalTiming;
@@ -2354,4 +2355,222 @@ fn test_undeclared_donor_depth_does_not_invalidate_clients() {
         .to(Some(relay("quote", "missing")));
     assert_eq!(file.semantic_index(&db).export("y").count(), 1);
     assert_eq!(db.executions_for(SEMANTIC_INDEX, file), 1);
+}
+
+#[test]
+fn test_loader_frames_and_cache() {
+    for (write, paths) in [
+        ("c <- 1", vec!["a.R"]),
+        ("if (k) c <- 1", vec![]),
+        ("if (k) c <- 1 else c <- 2", vec!["a.R"]),
+        ("c <- c(1)", vec![]),
+    ] {
+        let mut db = TestDb::new();
+        let files = setup_package(&mut db, &[
+            ("pkg/R/a.R", "c <- function(...) 'old'"),
+            ("pkg/R/b.R", write),
+            (
+                "pkg/R/reader.R",
+                "source(c('a.R')); c <- 1; source(c('b.R'))",
+            ),
+        ]);
+        let mut expected = paths;
+        expected.push("b.R");
+        assert_eq!(source_paths(&db, files[2]), expected);
+    }
+}
+
+#[test]
+fn test_sourced_proof_and_revalidate() {
+    let mut db = TestDb::new();
+    let (_, files) = setup_workspace(&mut db, &[
+        ("main.R", "source('helper.R'); source(c('a.R'))"),
+        ("helper.R", "if (k) c <- 1 else c <- 2"),
+    ]);
+    assert_eq!(source_paths(&db, files[0]), ["helper.R", "a.R"]);
+    for (code, paths) in [
+        ("c <- c(1)", vec!["helper.R"]),
+        ("c <- 1", vec!["helper.R", "a.R"]),
+        ("c <- function(x) x", vec!["helper.R"]),
+    ] {
+        files[1]
+            .set_source_text_override(&mut db)
+            .to(Some(code.to_string()));
+        assert_eq!(source_paths(&db, files[0]), paths);
+    }
+}
+
+#[test]
+fn test_guarded_attach_witness() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[("front", "export(quote)", None, "")]);
+    let file = make_script(
+        &mut db,
+        "main.R",
+        "if (k) { library(front); quote <- 1 }; quote(y <- 1)",
+    );
+    let index = file.semantic_index(&db);
+    assert!(index.symbols(ScopeId::from(0)).get("y").is_none());
+    assert!(
+        matches!(index.diagnostics(), [SemanticDiagnostic::AmbiguousCalleeResolution {reason: AmbiguityReason::ConditionalAttach { package, .. }, ..}] if package == "front")
+    );
+}
+
+#[test]
+fn test_recovery_withholds_a_sourced_scalar_proof() {
+    for first in [0, 1] {
+        let mut db = TestDb::new();
+        let (_, files) = setup_workspace(&mut db, &[
+            ("a.R", "source('b.R'); c <- 1"),
+            ("b.R", "source('a.R'); c <- 2"),
+        ]);
+        files[first].semantic_index(&db);
+        for file in files {
+            let index = file.semantic_index(&db);
+            assert!(index.export_is_bound("c"));
+            assert_eq!(index.export_callee("c"), CalleeKind::Unknown);
+        }
+    }
+}
+
+#[test]
+fn test_helper_export_path() {
+    let mut db = TestDb::new();
+    let (_, files) = setup_workspace(&mut db, &[
+        (
+            "helpers.R",
+            "make_path <- function() 'a.R'; p <- make_path(); source(p); x <- 'keep.R'",
+        ),
+        ("main.R", "source('helpers.R'); source(x)"),
+        ("keep.R", "value <- 1"),
+    ]);
+    let index = files[0].semantic_index(&db);
+    let names = index
+        .callee_dependencies()
+        .iter()
+        .map(|dependency| dependency.name())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        (
+            files[0].export_values(&db).contains_key("x"),
+            names,
+            source_paths(&db, files[1])
+        ),
+        (true, vec![], vec!["helpers.R", "keep.R"])
+    );
+}
+
+#[test]
+fn test_sibling_keeps_private_scalar_proof() {
+    let mut db = TestDb::new();
+    let files = setup_package(&mut db, &[
+        ("pkg/R/a.R", "quote <- 1; local({ quote <- 2 })"),
+        ("pkg/R/b.R", "quote(y <- 1)"),
+    ]);
+    assert_eq!(files[1].semantic_index(&db).export("y").count(), 0);
+}
+
+#[test]
+fn test_skip_cannot_export_conditional_constant() {
+    let mut db = TestDb::new();
+    let (_, files) = setup_workspace(&mut db, &[
+        ("helpers3.R", "quote <- c(1); x <- 'a.R'; quote(x <- 'b.R')"),
+        (
+            "main3.R",
+            "c <- function(...) identity; source('helpers3.R'); source(x)",
+        ),
+    ]);
+    assert_eq!(
+        (
+            files[0].export_values(&db).contains_key("x"),
+            source_paths(&db, files[1])
+        ),
+        (false, vec!["helpers3.R"])
+    );
+}
+
+#[test]
+fn test_unconfirmed_masks_dispute_writes_and_attaches() {
+    let mut db = TestDb::new();
+    install_packages(&mut db, &["shiny", "magrittr"]);
+    let (_, files) = setup_workspace(&mut db, &[
+        ("a.R", "`%<>%` <- identity; assign <- identity; library <- identity"),
+        ("main.R", "library(magrittr); if (k) source <- identity; source('a.R'); x %<>% f(); with(d, { assign('y', 1); library(shiny); y })")]);
+    let index = files[1].semantic_index(&db);
+    let [(scope, site, _)] = index.uses_of("y")[..] else {
+        panic!("Expected a read of y")
+    };
+    assert_eq!(scope, ScopeId::from(1));
+    assert_eq!(
+        (
+            index.export("x").count(),
+            index.export_is_bound("x"),
+            index.symbols(scope).get("y").is_some(),
+            index
+                .use_def_map(scope)
+                .bindings_at_use(site)
+                .may_be_unbound(),
+            index.attached_packages_anywhere(),
+            index.attached_packages()
+        ),
+        (1, false, true, true, vec!["magrittr", "shiny"], vec![
+            "magrittr"
+        ])
+    );
+}
+
+#[test]
+fn test_lazy_unconfirmed_mask_disputes_write() {
+    let mut db = TestDb::new();
+    let (_, files) = setup_workspace(&mut db, &[(
+        "h.R",
+        "if (k) assign <- identity; f <- function() {assign('y', 1); y}",
+    )]);
+    let index = files[0].semantic_index(&db);
+    let [(scope, site, _)] = index.uses_of("y")[..] else {
+        panic!("Expected a read of y")
+    };
+    let binding = index.use_def_map(scope).bindings_at_use(site);
+    assert_eq!(
+        (binding.definition_count(), binding.may_be_unbound()),
+        (1, true)
+    );
+}
+
+#[test]
+fn test_owner_write_after_registration() {
+    let mut db = TestDb::new();
+    let (_, files) = setup_workspace(&mut db, &[("h.R", "on.exit({ p <- c('a.R'); source(p) }); if (k) source <- identity; source('defines_c.R')"), ("defines_c.R", "c <- identity")]);
+    assert_eq!(source_paths(&db, files[0]), ["defines_c.R"]);
+}
+
+#[test]
+fn test_skip_withholds_exports_only_for_writes() {
+    for (body, paths, attaches) in [
+        ("quote <- c(1); quote(x)", vec!["defs.R", "a.R"], vec![]),
+        (
+            "library <- c('dplyr'); library(dplyr); p <- c('b.R')",
+            vec!["defs.R", "a.R"],
+            vec!["dplyr"],
+        ),
+        ("quote <- c(1); quote(x <- 'b.R')", vec!["defs.R"], vec![]),
+    ] {
+        let mut db = TestDb::new();
+        install_packages(&mut db, &["dplyr"]);
+        let (_, files) = setup_workspace(&mut db, &[
+            ("defs.R", &format!("root <- \"a.R\"\n{body}")),
+            ("main.R", "source('defs.R'); source(root)"),
+            ("a.R", "y <- 1"),
+        ]);
+        let index = files[0].semantic_index(&db);
+        let calls = index
+            .callee_dependencies()
+            .iter()
+            .filter(|dep| dep.name() == "c")
+            .count();
+        assert_eq!(calls, 1);
+        assert_eq!(source_paths(&db, files[1]), paths);
+        assert_eq!(index.attached_packages(), attaches);
+        assert!(!files[0].export_values(&db).contains_key("p"));
+    }
 }

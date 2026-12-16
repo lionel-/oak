@@ -436,19 +436,28 @@ impl FileLoadLayers {
         db: &dyn SourceDb,
         own: &OwnAttaches,
     ) -> Vec<ResolutionLayer> {
-        let attaches = self.own_attach_layers(db, own);
         self.environments
             .lookup_files()
             .filter(|file| *file != self.current_file)
             .map(|file| ResolutionLayer::Import(ImportLayer::File(file)))
-            .chain(lookup_order_with_tail(
-                &self.enclosing,
-                attaches.into_iter().map(ResolutionLayer::Import),
-                self.earlier.layers(),
-                self.tail.expand(db),
-                |layer| layer,
-            ))
+            .chain(self.after_environments(db, own))
             .collect()
+    }
+
+    pub(crate) fn after_environments(
+        &self,
+        db: &dyn SourceDb,
+        own: &OwnAttaches,
+    ) -> Vec<ResolutionLayer> {
+        let attaches = self.own_attach_layers(db, own);
+        lookup_order_with_tail(
+            &self.enclosing,
+            attaches.into_iter().map(ResolutionLayer::Import),
+            self.earlier.layers(),
+            self.tail.expand(db),
+            |layer| layer,
+        )
+        .collect()
     }
 
     /// The file's own context and its sourcing contexts `sites`, flattened

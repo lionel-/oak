@@ -220,3 +220,17 @@ environment(f) <- e
         BindingKind::Unknown
     )]);
 }
+
+#[test]
+fn test_parentheses_for_function_listing() {
+    let mut db = TestDb::new();
+    let files = setup_workspace(&mut db, &[(
+        "w/a.R",
+        "(function(x) x) -> f; g <- ((function() 1)); p <- .Primitive('c')",
+    )]);
+    assert_eq!(kinds(files[0].bindings(&db)), [
+        ("f", BindingKind::Function),
+        ("g", BindingKind::Function),
+        ("p", BindingKind::Function)
+    ]);
+}

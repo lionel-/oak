@@ -216,6 +216,7 @@ pub fn source_report(
             .collect(),
         packages: vec![],
         writes,
+        callees: Default::default(),
         constants: constants
             .iter()
             .map(|(name, value)| (name.to_string(), value.clone()))

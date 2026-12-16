@@ -3878,3 +3878,66 @@ fn unrelated_attach_preserves_dataset_evidence() {
         "f",
     );
 }
+
+#[test]
+fn test_loader_suppliers_and_effects() {
+    for (write, global, target) in [
+        ("quote <- 1", "", None),
+        ("if (k) quote <- 1", "", Some(1)),
+        ("quote <- 1", "quote <- function(parent) 0", Some(4)),
+    ] {
+        let mut db = OakDatabase::new();
+        let files = workspace_scripts(&mut db, &[
+            ("app.R", "shinyApp(ui, server)"),
+            ("R/a.R", "quote <- function(old) 0"),
+            ("R/b.R", write),
+            ("R/reader.R", "quote(y <- 1)"),
+            ("global.R", global),
+        ]);
+        let file = files[3];
+        let sites = Resolver::new(&db)
+            .resolve_at(file, last(&db, file, "quote"))
+            .into_definitions();
+        let ty = checked_type_at(&db, file, "quote");
+        let steps = value_steps_at(&db, file, "quote");
+        let (expected, path, writes) = match target {
+            None => (
+                "function(expr) -> .(substitute(expr))",
+                vec![
+                    "file b.R: definite",
+                    "file global.R: undefined",
+                    "base stub: definite",
+                ],
+                0,
+            ),
+            Some(1) => (
+                "function(old) | (function(expr) -> .(substitute(expr)))",
+                vec![
+                    "file b.R: possible",
+                    "file a.R: definite",
+                    "file global.R: undefined",
+                    "base stub: definite",
+                ],
+                0,
+            ),
+            Some(_) => (
+                "function(parent)",
+                vec!["file b.R: definite", "file global.R: definite"],
+                1,
+            ),
+        };
+        assert_eq!(ty, shown(expected));
+        assert_eq!(
+            steps,
+            [vec!["own chain", "top level: undefined"], path].concat()
+        );
+        assert_eq!(file.scopes(&db)[0].definitions(&db).len(), writes);
+        assert_eq!(
+            sites.iter().map(|def| def.file(&db)).collect::<Vec<_>>(),
+            target
+                .into_iter()
+                .map(|index| files[index])
+                .collect::<Vec<_>>()
+        );
+    }
+}

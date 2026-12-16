@@ -2,6 +2,7 @@ use aether_path::FilePath;
 use aether_syntax::RSyntaxNode;
 use biome_rowan::TextRange;
 use oak_core::syntax_ext::function_literal;
+use oak_semantic::semantic_index::CalleeKind;
 use oak_semantic::semantic_index::Definition as SemanticDefinition;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::SemanticIndex;
@@ -63,6 +64,7 @@ pub struct FileExports {
 struct ExportedName {
     definitions: Vec<ExportEntry>,
     is_bound: bool,
+    callee: CalleeKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +97,11 @@ impl FileExports {
         self.entries
             .iter()
             .map(|(name, entry)| (name.as_str(), entry.is_bound))
+    }
+
+    pub(crate) fn callee(&self, name: &str) -> Option<(bool, CalleeKind)> {
+        let entry = self.entries.get(name)?;
+        Some((entry.is_bound, entry.callee))
     }
 
     pub fn len(&self) -> usize {
@@ -145,6 +152,7 @@ impl File {
                 .or_insert_with(|| ExportedName {
                     definitions: Vec::new(),
                     is_bound: index.export_is_bound(name),
+                    callee: index.export_callee(name),
                 });
 
             // Several live definitions can map to the same entry, such as

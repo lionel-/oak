@@ -12,6 +12,7 @@ use super::scan::FlowState;
 use crate::name_set::NameSet;
 use crate::semantic_index::AttachCandidates;
 use crate::semantic_index::AttachSite;
+use crate::semantic_index::UseKind;
 
 #[derive(Clone, Default)]
 pub(super) struct FlowAttaches {
@@ -32,6 +33,7 @@ struct DirectArm {
     replaced: Range<usize>,
     sites: Vec<AttachSite>,
     bindings: NameSet,
+    competitors: NameSet,
 }
 
 impl FlowAttaches {
@@ -97,10 +99,14 @@ impl FlowAttaches {
     pub(super) fn alternatives<'a>(
         &'a self,
         name: &'a str,
+        kind: UseKind,
     ) -> impl Iterator<Item = (Vec<String>, usize, &'a [AttachSite], bool)> + 'a {
         self.arms
             .iter()
-            .filter(move |arm| !arm.bindings.has_named_target(name))
+            .filter(move |arm| match kind {
+                UseKind::Callee => !arm.competitors.has_named_target(name),
+                UseKind::Value => !arm.bindings.has_named_target(name),
+            })
             .map(|arm| {
                 let names = self.packages[..arm.replaced.start]
                     .iter()
@@ -204,6 +210,7 @@ impl FlowAttaches {
                     replaced: prefix..self.packages.len(),
                     sites,
                     bindings: bindings.possible_binding_names(),
+                    competitors: bindings.possible_competitors(),
                 }));
             }
         }
@@ -216,6 +223,13 @@ impl FlowAttaches {
                 .bindings
                 .extend(bindings.possible_binding_names());
         }
+        let competitors = bindings.possible_competitors();
+        if competitors
+            .names()
+            .any(|name| !path.competitors.has_named_target(name))
+        {
+            Arc::make_mut(&mut path).competitors.extend(competitors);
+        }
         // Both predecessors can carry the same attach order. A name masks
         // that witness only if neither predecessor can supply it unshadowed.
         for existing in &mut self.arms {
@@ -226,6 +240,9 @@ impl FlowAttaches {
                 Arc::make_mut(existing)
                     .bindings
                     .retain(|name| path.bindings.has_named_target(name));
+                Arc::make_mut(existing)
+                    .competitors
+                    .retain(|name| path.competitors.has_named_target(name));
                 return;
             }
         }

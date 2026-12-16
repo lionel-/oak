@@ -129,6 +129,7 @@ pub struct SemanticIndex {
     // `export_writes()` and `export_values()`.
     export_writes: ExportWrites,
     export_values: FxHashMap<String, Value>,
+    export_callees: FxHashMap<String, CalleeKind>,
 
     source_calls: SourceCallBindings,
 
@@ -158,6 +159,7 @@ impl SemanticIndex {
         final_bindings: IndexVec<SymbolId, Bindings>,
         export_writes: ExportWrites,
         export_values: FxHashMap<String, Value>,
+        export_callees: FxHashMap<String, CalleeKind>,
         source_calls: SourceCallBindings,
     ) -> Self {
         let has_attaches = semantic_calls
@@ -199,6 +201,7 @@ impl SemanticIndex {
             final_bindings,
             export_writes,
             export_values,
+            export_callees,
             source_calls,
             #[cfg(feature = "testing")]
             static_reads: Vec::new(),
@@ -236,6 +239,7 @@ impl SemanticIndex {
         let mut index = self.with_diagnostic(SemanticDiagnostic::SourceCycle);
         index.export_writes = ExportWrites::unknown();
         index.export_values = FxHashMap::default();
+        index.export_callees.clear();
         index
     }
 
@@ -354,6 +358,12 @@ impl SemanticIndex {
     /// reassign it after the file ends.
     pub fn export_values(&self) -> &FxHashMap<String, Value> {
         &self.export_values
+    }
+
+    /// Exit evidence for an annotated name. A producer whose lookup depends
+    /// on the sourcing context cannot establish a skip in another file.
+    pub fn export_callee(&self, name: &str) -> CalleeKind {
+        self.export_callees.get(name).copied().unwrap_or_default()
     }
 
     /// Returns file-scope definitions bound to `name` without building
@@ -1255,6 +1265,36 @@ impl Ranged for Definition {
 pub enum UseKind {
     Value,
     Callee,
+}
+
+/// What a binding can supply when present. An unknown value remains a
+/// candidate, but only evidence of a non-function permits a skip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CalleeKind {
+    #[default]
+    Unknown,
+    NonFunction,
+    Mixed,
+}
+
+impl CalleeKind {
+    pub fn skips(self, kind: UseKind) -> bool {
+        kind == UseKind::Callee && matches!(self, Self::NonFunction | Self::Mixed)
+    }
+
+    pub fn competes(self, kind: UseKind) -> bool {
+        kind == UseKind::Value || self != Self::NonFunction
+    }
+
+    pub fn join(self, other: Self) -> Self {
+        if self == other {
+            self
+        } else if self.skips(UseKind::Callee) || other.skips(UseKind::Callee) {
+            Self::Mixed
+        } else {
+            Self::Unknown
+        }
+    }
 }
 
 /// A definite step hides older writes in this frame. For a callee, a

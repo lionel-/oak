@@ -650,3 +650,44 @@ fn combine_respects_the_folding_budget() {
     let source = format!("x <- '{}'; c(x, x)", "a".repeat(32 * 1024 + 1));
     assert_eq!(type_in(&source, "(x,"), shown("character[2]"));
 }
+
+#[test]
+fn test_scalar_effect_heads() {
+    let mut effects = vec![];
+    for (name, argument) in [("quote", "y <- 1"), ("local", "y <- 1"), ("c", "'a.R'")] {
+        let base = type_in(&format!("{name}({argument})"), name);
+        assert_ne!(base, shown("Unknown"));
+        for form in ["NAME", r#""NAME""#, "(NAME)", r#"("NAME")"#] {
+            let head = form.replace("NAME", name);
+            let call = format!("{head}({argument})");
+            let statement = if name == "c" {
+                format!("source({call})")
+            } else {
+                call
+            };
+            let needle = head.trim_matches(['(', ')']);
+            let code = format!("{name} <- 1; {statement}");
+            let expected = match form {
+                "(NAME)" => shown("1"),
+                r#"("NAME")"# => shown(needle),
+                _ => base.clone(),
+            };
+            let mut db = OakDatabase::new();
+            let file = upsert(&mut db, "test.R", &code);
+            assert_eq!(
+                type_at(
+                    &db,
+                    file,
+                    &format!("{needle}{}", if head.starts_with('(') { ")" } else { "(" })
+                ),
+                expected
+            );
+            effects.push(match name {
+                "quote" => file.scopes(&db)[0].definitions(&db).len() == 1,
+                "local" => file.scopes(&db).len() == 2,
+                _ => file.source_sites(&db).len() == 1,
+            });
+        }
+    }
+    assert_eq!(effects, [true, true, false, false].repeat(3));
+}

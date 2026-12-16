@@ -13,6 +13,8 @@ use oak_core::string::decode_string;
 use oak_core::syntax_ext::RIdentifierExt;
 use rustc_hash::FxHashSet;
 
+use crate::builder::call_head;
+use crate::builder::CallHead;
 use crate::declaration::Declaration;
 use crate::effects::CallEnv;
 use crate::effects::CallMatch;
@@ -24,7 +26,7 @@ use crate::value::Double;
 use crate::value::Value;
 
 /// A callee that static evaluation resolved through the imports resolver
-/// because no local binding was visible at the call site. The resolver's
+/// after the local search left a path open. The resolver's
 /// answer depends on the imports the file sees, which differ between sourcing
 /// contexts, so the evaluated value holds only under the imports used here. A
 /// failed lookup counts too: in another context the name could resolve to a
@@ -57,9 +59,9 @@ pub struct StaticValue {
     lookups: Lookups,
 }
 
-/// Import lookups from an evaluation, with at most one record per call site.
+/// Import lookups from an evaluation, keyed by call.
 /// Effects that read a binding record its lookups as dependencies. If no
-/// effect reads the binding, its lookups create no dependencies.
+/// effect or skip reads the binding, its lookups create no dependencies.
 ///
 /// Shared on clone like [`StaticValue`]. An empty set allocates nothing,
 /// since most bindings carry no lookups.
@@ -125,7 +127,7 @@ impl StaticValue {
         &self.value
     }
 
-    fn lookups(&self) -> &Lookups {
+    pub(crate) fn lookups(&self) -> &Lookups {
         &self.lookups
     }
 
@@ -150,6 +152,10 @@ impl StaticValue {
 }
 
 impl Lookups {
+    pub(crate) fn imports(&self) -> impl Iterator<Item = &CalleeImport> {
+        self.0.iter().flat_map(|set| &set.imports)
+    }
+
     /// A shared empty set, for readers that must hand out a reference to the
     /// lookups of a binding that records none.
     pub(crate) fn empty() -> &'static Lookups {
@@ -356,11 +362,15 @@ impl CallContext<'_> {
             AnyRExpression::RIdentifier(_) => true,
             AnyRExpression::RCall(call) => {
                 let resolution = self.scope.resolve_callee(call);
+                let Some(declaration) = resolution
+                    .declaration()
+                    .filter(|decl| decl.produces_environment())
+                else {
+                    return false;
+                };
+                self.consume_skip(&resolution);
                 !resolution.is_uncertain(Declaration::produces_environment) &&
-                    resolution.declaration().is_some_and(|declaration| {
-                        declaration.produces_environment() &&
-                            self.inert_arguments(&CallMatch::new(declaration, call))
-                    })
+                    self.inert_arguments(&CallMatch::new(declaration, call))
             },
             _ => literal_value(value).is_some(),
         }
@@ -390,6 +400,7 @@ impl CallContext<'_> {
         if !declaration.produces_environment() {
             return None;
         }
+        self.consume_skip(resolution);
         let imported = resolution.origin == CalleeOrigin::Import;
         self.callee_imports.imported_frame |= imported;
         if resolution.is_uncertain(Declaration::produces_environment) {
@@ -410,6 +421,12 @@ impl CallContext<'_> {
         Some(env)
     }
 
+    fn consume_skip(&mut self, resolution: &CalleeResolution) {
+        if let Some(set) = &resolution.skip_producers.0 {
+            self.callee_imports.extend(set);
+        }
+    }
+
     /// Record `call` if its callee was resolved through imports.
     ///
     /// Keep only the first ambiguity record per call site. Several words of
@@ -421,13 +438,20 @@ impl CallContext<'_> {
         if resolution.origin != CalleeOrigin::Import {
             return;
         }
-        let Ok(AnyRExpression::RIdentifier(ident)) = call.function() else {
+        let CallHead::Bare { name, .. } = call_head(call) else {
             return;
         };
+        self.consume_skip(resolution);
         self.callee_imports.push(CalleeImport {
-            name: ident.name_text(),
+            name: name.to_string(),
             call_range: call.syntax().text_trimmed_range(),
-            ambiguity: resolution.ambiguity(Declaration::has_value),
+            ambiguity: resolution.ambiguity(Declaration::has_value).or_else(|| {
+                let binding_range = resolution.local_competitor?.witness()?;
+                resolution
+                    .declaration()?
+                    .has_value()
+                    .then_some(AmbiguityReason::ConditionalShadow { binding_range })
+            }),
         });
     }
 }

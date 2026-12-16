@@ -70,7 +70,6 @@ use scan::BindingSites;
 use scan::BodyScan;
 use scan::CallResolution;
 use scan::DeferredBody;
-use scan::EffectSite;
 use scan::FileExit;
 use scan::FlowState;
 use scan::OpenScope;
@@ -81,6 +80,7 @@ use crate::declaration::Declaration;
 use crate::effects::source_dir_idiom;
 use crate::effects::CallMatch;
 use crate::effects::DeclarationTable;
+use crate::effects::EffectSite;
 use crate::effects::EnclosingWrite;
 use crate::effects::ResolvedArgumentEffect;
 use crate::name_set::NameSet;
@@ -88,6 +88,7 @@ use crate::resolver::ExportWrites;
 use crate::resolver::ImportsResolver;
 use crate::semantic_index::AttachCandidates;
 use crate::semantic_index::CalleeDependency;
+use crate::semantic_index::CalleeKind;
 use crate::semantic_index::CapturedRegion;
 use crate::semantic_index::CapturedRegions;
 use crate::semantic_index::Definition;
@@ -158,7 +159,7 @@ struct SemanticIndexBuilder<R: ImportsResolver> {
     // callees of the attach and source calls it emits. Sorted on `finish()`.
     callee_dependencies: Vec<CalleeDependency>,
     // Several effects can read one binding's lookups. Deduplicate their
-    // `CalleeUsage::Value` dependencies by call range, but keep effect
+    // `CalleeUsage::Value` dependencies by call range. Keep effect
     // dependencies at the same range separate.
     value_lookup_ranges: FxHashSet<TextRange>,
     scan: ScanState,
@@ -244,6 +245,7 @@ struct ScanState {
     attach_effect_ends: FxHashMap<TextSize, Vec<(String, TextSize)>>,
     attach_candidates: AttachCandidates,
     ambiguous_calls: FxHashSet<TextRange>,
+    back_edges: Vec<scan::BackEdge>,
     // Attaches that were live where the current scan unit was defined, cleared
     // and reseeded by `begin_scan()`. A lazy body inherits them, e.g. in
     // `if (cond) { library(shiny); f <- function() reactive({ ... }) }`. Empty
@@ -364,6 +366,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 attach_effect_ends: FxHashMap::default(),
                 attach_candidates: Default::default(),
                 ambiguous_calls: FxHashSet::default(),
+                back_edges: Vec::new(),
                 attached_inherited: Vec::new(),
                 attach_entry: 0,
                 attached_on_entry: Vec::new(),
@@ -463,9 +466,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// by [`scope_binds_anywhere()`](Self::scope_binds_anywhere), prefer the
     /// scan-collected site in `bound_anywhere`, falling back to a `<<-` target
     /// whose scope the walk has resolved.
-    fn scope_binding_site(&self, scope: ScopeId, name: &str) -> Option<EffectSite> {
-        if let Some(site) = self.scan.bound_anywhere[scope].site(name) {
-            return Some(site);
+    fn scope_binding_site(&self, scope: ScopeId, name: &str, kind: UseKind) -> Option<EffectSite> {
+        if self.scan.bound_anywhere[scope].binds(name) {
+            return self.scan.bound_anywhere[scope].site(name, kind);
         }
 
         let def = self.walked_binding(scope, name)?;
@@ -498,7 +501,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let file_final_bindings = self.walk.use_def_maps[ScopeId::from(0)]
             .final_bindings()
             .clone();
-        let (export_writes, export_values) = self.sourced_report(&file_final_bindings);
+        let (export_writes, export_values, export_callees) =
+            self.sourced_report(&file_final_bindings);
 
         let symbol_tables = self
             .walk
@@ -542,6 +546,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             file_final_bindings,
             export_writes,
             export_values,
+            export_callees,
             source_calls,
         );
         #[cfg(feature = "testing")]
@@ -560,10 +565,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     fn sourced_report(
         &mut self,
         final_bindings: &IndexVec<SymbolId, Bindings>,
-    ) -> (ExportWrites, FxHashMap<String, Value>) {
+    ) -> (
+        ExportWrites,
+        FxHashMap<String, Value>,
+        FxHashMap<String, CalleeKind>,
+    ) {
         let FileExit {
             writes: mut non_exported_targets,
             values,
+            mut callees,
             lazy_targets,
         } = std::mem::take(&mut self.scan.file_exit);
         let symbols = &self.walk.symbol_tables[ScopeId::from(0)];
@@ -587,7 +597,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             })
             .filter_map(|(name, value)| Some((name, value.into_lookup_free_value()?)))
             .collect();
-        (writes, export_values)
+        callees.retain(|name, _| {
+            !writes.super_targets.has_named_target(name) &&
+                !writes.lazy_targets.has_named_target(name)
+        });
+        (writes, export_values, callees)
     }
 }
 
@@ -880,7 +894,7 @@ impl AssignmentOperator {
 }
 
 /// How a call or function-valued argument names a function.
-pub(super) enum CallHead {
+pub(crate) enum CallHead {
     /// `f()` and `"f"()` look for a function. `(f)()` reads the value of
     /// `f` at the inner identifier.
     Bare {
@@ -915,7 +929,7 @@ impl CallHead {
 
 /// A decoded callee name. It borrows the token's text when the spelling
 /// needs no decoding, so recognizing a call's head doesn't allocate.
-pub(super) enum HeadName {
+pub(crate) enum HeadName {
     Token(TokenText),
     Decoded(String),
 }
@@ -937,7 +951,7 @@ enum Spelling {
     Undecodable,
 }
 
-pub(super) fn call_head(call: &RCall) -> CallHead {
+pub(crate) fn call_head(call: &RCall) -> CallHead {
     match call.function() {
         Ok(func) => function_head(func),
         Err(_) => CallHead::Dynamic,
@@ -1060,4 +1074,29 @@ fn is_super_assignment(bin: &RBinaryExpression) -> bool {
         op.kind(),
         RSyntaxKind::SUPER_ASSIGN | RSyntaxKind::SUPER_ASSIGN_RIGHT
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use aether_parser::parse;
+    use aether_parser::RParserOptions;
+    use biome_rowan::AstNode;
+
+    use super::SemanticIndexBuilder;
+    use crate::stubs::bundled_declarations;
+    use crate::NoopImportsResolver;
+    #[test]
+    fn test_helper_import_flag() {
+        let flags = ["helper <- function(p) p; ", ""].map(|prefix| {
+            let code = format!("root <- 'x'; {prefix}base::source(helper('a.R'))");
+            let tree = parse(&code, RParserOptions::default()).tree();
+            let mut builder = SemanticIndexBuilder::new(
+                tree.syntax().text_trimmed_range(),
+                NoopImportsResolver::new(bundled_declarations()),
+            );
+            builder.scan_file(&tree.statements());
+            builder.scan.import_dependent_write
+        });
+        assert_eq!(flags, [false, true]);
+    }
 }
