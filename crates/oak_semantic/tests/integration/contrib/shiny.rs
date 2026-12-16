@@ -718,3 +718,39 @@ fn assert_locked_reactive_diagnostic(index: &SemanticIndex) {
             if name == "reactive" && package == "shiny"
     ));
 }
+
+#[test]
+fn test_lazy_head_inherits_guarded_attach_in_eager_argument() {
+    for argument in [
+        "{ function() reactive({ x <- 1 }) }",
+        "function() reactive({ x <- 1 })",
+    ] {
+        let index = index(&format!("if (k) {{ library(shiny); local({argument}) }}"));
+        let scopes: Vec<_> = index
+            .scope_ids()
+            .map(|id| {
+                let scope = index.scope(id);
+                (
+                    scope.kind(),
+                    scope.parent(),
+                    index.symbols(id).get("x").map(|symbol| symbol.flags()),
+                )
+            })
+            .collect();
+        assert_eq!(scopes, [
+            (ScopeKind::File, None, None),
+            (
+                ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Eager),
+                Some(ScopeId::from(0)),
+                None
+            ),
+            (ScopeKind::Function, Some(ScopeId::from(1)), None),
+            (
+                ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Lazy),
+                Some(ScopeId::from(2)),
+                Some(SymbolFlags::IS_BOUND)
+            ),
+        ]);
+        assert!(index.diagnostics().is_empty());
+    }
+}

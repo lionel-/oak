@@ -92,7 +92,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Seeds it with two things:
     ///
     /// - The names inherited from enclosing scopes, captured when this scope was
-    ///   entered (its `BodyScan::Deferred` snapshot). The parent's own scan was
+    ///   entered (its `BodyScan` snapshot). The parent's own scan was
     ///   seeded the same way, so this is transitively complete: it holds the
     ///   boundness, at this scope's definition point, of every name the scope
     ///   can ask about (see [`InheritedBindings`]).
@@ -124,7 +124,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.scan.attached_inherited.clear();
                 self.scan.attached_on_entry.clear();
             },
-            Some(BodyScan::Deferred {
+            Some(BodyScan {
                 seed,
                 attached_inherited,
                 attached_on_entry,
@@ -132,14 +132,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.scan.bound_so_far = FlowState::from_seed(seed);
                 self.scan.attached_inherited = attached_inherited;
                 self.scan.attached_on_entry = attached_on_entry;
-            },
-            Some(BodyScan::Scanned(_)) => {
-                // A body scanned inline by an eager descent is installed by the
-                // walk without a re-scan, so `begin_scan()` should never meet one.
-                stdext::debug_panic!("`begin_scan()` on an already-scanned body at {range:?}");
-                self.scan.bound_so_far.clear();
-                self.scan.attached_inherited.clear();
-                self.scan.attached_on_entry.clear();
             },
         }
 
@@ -225,7 +217,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///   scope's direct level and is scanned through transparently.
     /// - A `Nested + Eager` body is descended into with a save/restore of
     ///   `bound_so_far`, and the names it binds are staged as
-    ///   `BodyScan::Scanned` for the walk to install without re-scanning.
+    ///   `eager_bindings` for the walk to install without re-scanning.
     /// - A `Current + Lazy` body (`on_load()`) binds into the owner scope but
     ///   runs later, so it is queued and scanned at the end of this unit, once
     ///   the owner's `bound_anywhere` is complete (see `scan_deferred_bodies()`).
@@ -1127,7 +1119,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
                 // Calls like `local()`. Its body runs eagerly at the call
                 // site, so its environment IS the current `bound_so_far`.
-                // Descend now, staging the names it binds as `Scanned` so the
+                // Descend now and save the names in `eager_bindings` so the
                 // walk has access to them. No `bound_so_far` reset: the child
                 // sees exactly what `begin_scan()` would have seeded.
                 // No `record_enclosing_flow()`: eager `Nested` bodies are
@@ -1175,9 +1167,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                                 self.record_binding_site(name.clone(), site);
                             }
                         }
-                        self.scan
-                            .body_scans
-                            .insert(range, BodyScan::Scanned(scope.bindings));
+                        self.scan.eager_bindings.insert(range, scope.bindings);
                     }
 
                     self.leave_region(outer);
@@ -1673,7 +1663,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         .into_owned();
         self.scan
             .body_scans
-            .insert(body.text_trimmed_range(), BodyScan::Deferred {
+            .insert(body.text_trimmed_range(), BodyScan {
                 seed: self.scan.bound_so_far.body_seed(body),
                 attached_inherited,
                 attached_on_entry: self.attached_before_here().cloned().collect(),
@@ -2519,7 +2509,7 @@ impl Actual {
 ///
 /// `record_binding()` routes a binding to the innermost owning frame so names
 /// land on the body that owns them. A `local()` descent finishes by moving its
-/// `bindings` into `body_scans` as [`BodyScan::Scanned`], keyed by the body's
+/// `bindings` into `eager_bindings`, keyed by the body's
 /// range, its pre-arena identity until the walk pushes its scope. An `on_load()`
 /// body owns no names (they route to the owner), so its frame is discarded.
 pub(super) struct OpenScope {
@@ -2527,18 +2517,12 @@ pub(super) struct OpenScope {
     pub(super) bindings: BindingSites,
 }
 
-/// Scan state for a child body, keyed by the body's text range (the body's
-/// identity until the walk pushes its arena scope).
-pub(super) enum BodyScan {
-    /// A walk-time scan unit (function body, `Nested + Lazy` like `reactive()`).
-    /// The walk seeds `begin_scan()` from this snapshot.
-    Deferred {
-        seed: InheritedBindings,
-        attached_inherited: Vec<String>,
-        attached_on_entry: Vec<String>,
-    },
-    /// Already scanned inline by an eager `Nested` descent (e.g. `local()`).
-    Scanned(BindingSites),
+/// The walk seeds `begin_scan()` from this snapshot for functions and
+/// `Nested + Lazy` bodies such as `reactive()`.
+pub(super) struct BodyScan {
+    seed: InheritedBindings,
+    attached_inherited: Vec<String>,
+    attached_on_entry: Vec<String>,
 }
 
 /// A `Current + Lazy` body queued at its call site, scanned once its

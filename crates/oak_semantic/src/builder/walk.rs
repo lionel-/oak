@@ -45,7 +45,6 @@ use super::namespace_access_kind;
 use super::replacement_root;
 use super::scan::Actual;
 use super::scan::ArgumentEffects;
-use super::scan::BodyScan;
 use super::scan::EffectSite;
 use super::scan::SourcedFile;
 use super::string_spelling;
@@ -811,9 +810,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // Install the scanned names the descent recorded for this body,
                 // before collecting so lazy children inside can see them via
                 // `scope_binds_anywhere()`.
-                match self.scan.body_scans.remove(&range) {
-                    Some(BodyScan::Scanned(bound)) => self.scan.bound_anywhere[scope] = bound,
-                    _ => {
+                match self.scan.eager_bindings.remove(&range) {
+                    Some(bound) => self.scan.bound_anywhere[scope] = bound,
+                    None => {
                         // An eager NSE scope is reachable only through the scan
                         // unit that descended into it, so its scanned entry must
                         // exist. If not this is a builder bug. In release

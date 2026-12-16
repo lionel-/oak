@@ -221,8 +221,9 @@ struct ScanState {
     // Scopes the scan has entered that are not yet allocated in the arena,
     // innermost last.
     open_scopes: Vec<OpenScope>,
-    // What the scan prepared for each child body, keyed by the body's range.
-    // See [`BodyScan`].
+    // In `local(function() x)` the eager argument and the lazy literal
+    // have the same range. The walk consumes their entries separately.
+    eager_bindings: FxHashMap<TextRange, BindingSites>,
     body_scans: FxHashMap<TextRange, BodyScan>,
     // Packages attached on every path so far, the attach analog of
     // `bound_so_far` (file level and eager NSE descents, appended only when
@@ -355,6 +356,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 file_exit: FileExit::default(),
                 import_dependent_write: false,
                 frames_with_unordered_hooks: FxHashSet::default(),
+                eager_bindings: FxHashMap::default(),
                 body_scans: FxHashMap::default(),
                 attached_so_far: FlowAttaches::default(),
                 attach_effect_ends: FxHashMap::default(),

@@ -3,17 +3,17 @@
 
 use aether_syntax::RSyntaxKind;
 use aether_syntax::RSyntaxNode;
+use oak_core::string::decode_string;
 use rustc_hash::FxHashSet;
 
-/// The names a lazy body's scan can look up in the boundness it inherits:
-/// each identifier in the body, including the bodies nested in it, and each
-/// `%op%` or `:=` operator, which callee resolution looks up by its text.
+/// The names for which a lazy body inherits precise boundness: identifiers,
+/// decoded string heads and binding operators (`%op%` and `:=`). Include
+/// descendants because each nested body takes its seed from its parent.
 ///
-/// Every inherited-boundness query of the scan takes its name from the
-/// syntax it scans: a bare callee, a binding operator, or an identifier
-/// read by static evaluation. A nested body is scanned with a seed captured
-/// from the enclosing body's state, so the enclosing body must carry the
-/// nested body's names too.
+/// Ordinary string arguments are not collected. A writer probe such as
+/// `do.call("assign", args)` can still consult such a name. Outside the
+/// seed the name is possibly bound, and even a known local binding cannot
+/// rule out an imported writer. Neither case authorizes an exact value.
 pub(super) struct BodyNames {
     names: FxHashSet<String>,
 }
@@ -24,13 +24,25 @@ impl BodyNames {
 
         // Borrowed tokens allocate no cursor per token, unlike a preorder
         // walk, which matters because this visits every token of the body.
-        for token in body.borrowed_tokens() {
+        let mut tokens = body.borrowed_tokens().peekable();
+        while let Some(token) = tokens.next() {
             let kind = token.kind();
-            if !matches!(
-                kind,
-                RSyntaxKind::IDENT | RSyntaxKind::SPECIAL | RSyntaxKind::WALRUS
-            ) {
-                continue;
+            match kind {
+                RSyntaxKind::IDENT | RSyntaxKind::SPECIAL | RSyntaxKind::WALRUS => {},
+                RSyntaxKind::R_SINGLE_QUOTED_STRING_LITERAL |
+                RSyntaxKind::R_DOUBLE_QUOTED_STRING_LITERAL |
+                RSyntaxKind::R_RAW_STRING_LITERAL
+                    if tokens
+                        .peek()
+                        .is_some_and(|next| next.kind() == RSyntaxKind::L_PAREN) =>
+                {
+                    let trimmed = token.text_trimmed_range() - token.text_range().start();
+                    if let Some(name) = decode_string(&token.text()[trimmed]) {
+                        names.insert(name);
+                    }
+                    continue;
+                },
+                _ => continue,
             }
 
             let range = token.text_range();
@@ -84,6 +96,15 @@ pub(super) mod tests {
             Some(function) => function,
             None => panic!("no function definition in {source:?}"),
         }
+    }
+
+    #[test]
+    fn test_body_names_decode_string_heads_only() {
+        let function = first_function(r#"function(x = '\x71uote'(1)) function() "f"('data')"#);
+        let names = BodyNames::collect(&function);
+        let mut names: Vec<_> = names.iter().collect();
+        names.sort();
+        assert_eq!(names, ["f", "quote", "x"]);
     }
 
     #[test]

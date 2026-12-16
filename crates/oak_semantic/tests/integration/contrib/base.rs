@@ -5803,6 +5803,100 @@ fn with_many_file_bindings(source: &str) -> String {
 }
 
 #[test]
+fn test_on_load_inherits_decoded_heads() {
+    for mask in ["", "quote <- identity;"] {
+        let source = format!(r#"{mask} rlang::on_load({{ function() "\x71uote"(y <- 1) }})"#);
+        for program in [&source, &with_many_file_bindings(&source)] {
+            let index = check_lazy_quote(program, 2, mask.is_empty());
+            assert_eq!(
+                index.scope(ScopeId::from(1)).kind(),
+                ScopeKind::Nse(EvalEnv::Current, EvalTiming::Lazy)
+            );
+        }
+    }
+}
+
+#[test]
+fn test_lazy_writer_argument_strings_do_not_depend_on_seed_size() {
+    // The hook inherits a restricted seed in the padded program. Its write
+    // summary reaches the file even when the writer's target is unknown.
+    for (call, writer) in [
+        ("do.call('assign', args)", true),
+        ("match.fun('assign')", true),
+        ("do.call('print', args)", false),
+        ("match.fun('print')", false),
+    ] {
+        let source = format!("assign <- identity; rlang::on_load({call})");
+        for program in [&source, &with_many_file_bindings(&source)] {
+            let index = index_with_base(program);
+            assert_eq!(index.export_writes().has_dynamic_exports(), writer);
+        }
+    }
+}
+
+#[test]
+fn test_lazy_head_inherits_mask_in_restricted_seed() {
+    check_lazy_quote(
+        &with_many_file_bindings(r#"quote <- identity; f <- function(x = "quote"(y <- 1)) x"#),
+        1,
+        false,
+    );
+    for head in ["quote", r#""quote""#, r#""\x71uote""#] {
+        for (prefix, depth) in [("function() ", 1), ("function() function() ", 2)] {
+            for mask in ["", "quote <- identity; "] {
+                let source = format!("{mask}f <- {prefix}{head}(y <- 1)");
+                for program in [&source, &with_many_file_bindings(&source)] {
+                    check_lazy_quote(program, depth, mask.is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_lazy_head_inherits_mask_in_eager_argument() {
+    for argument in ["{ function() quote(y <- 1) }", "function() quote(y <- 1)"] {
+        let source = format!("quote <- identity; local({argument})");
+        let index = check_lazy_quote(&source, 2, false);
+        assert_eq!(
+            index.scope(ScopeId::from(1)).kind(),
+            ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Eager)
+        );
+    }
+}
+
+fn check_lazy_quote(source: &str, depth: u32, captured: bool) -> SemanticIndex {
+    let index = index_with_base(source);
+    let function = ScopeId::from(depth);
+    assert_eq!(index.scope_ids().count(), depth as usize + 1);
+    assert_eq!(index.scope(function).kind(), ScopeKind::Function);
+    for level in 1..=depth {
+        assert_eq!(
+            index.scope(ScopeId::from(level)).parent(),
+            Some(ScopeId::from(level - 1))
+        );
+    }
+    let bindings: Vec<_> = index
+        .scope_ids()
+        .filter(|&scope| index.symbols(scope).get("y").is_some())
+        .collect();
+    let scope = index.scope(function);
+    let offset = source
+        .find("y <- 1")
+        .unwrap_or_else(|| panic!("Missing assignment"));
+    let skipped = scope
+        .captured_regions()
+        .analysis_range_at(scope.range(), (offset as u32).into())
+        .is_none();
+    let expected = (!captured).then_some(function);
+    assert_eq!(
+        (bindings.as_slice(), skipped, index.diagnostics().len()),
+        (expected.as_slice(), captured, 0)
+    );
+    index
+}
+
+#[test]
 fn test_nested_body_inherits_binding_named_by_string() {
     for binding in ["assign(\"local\", identity)", "\"local\" <- identity"] {
         let source = with_many_file_bindings(&format!(
