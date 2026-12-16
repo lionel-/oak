@@ -1,12 +1,18 @@
 //! Snapshot tests for diagnostics rendering. Each test is one case, with a
 //! comment explaining whether it's correct-by-design or a known gap.
 
+use std::ops::Range;
+
 use oak_package_metadata::namespace::Import;
 use oak_package_metadata::namespace::Namespace;
+use oak_semantic::semantic_index::CalleeSite;
 use salsa::Setter;
 use stdext::SortedVec;
 
 use crate::file_diagnostics::inherited_shadow_diagnostics;
+use crate::file_imports::CollationView;
+use crate::file_imports::LookupFrame;
+use crate::file_imports::LookupLayer;
 use crate::test_path::file_path;
 use crate::tests::diagnostic_render::render;
 use crate::tests::file_imports::shape;
@@ -14,6 +20,7 @@ use crate::tests::lookup_readers::install_library;
 use crate::tests::lookup_readers::workspace_scripts;
 use crate::tests::resolver::install_packages;
 use crate::tests::test_db::library_root;
+use crate::tests::test_db::make_package;
 use crate::tests::test_db::set_library_roots;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
@@ -1677,4 +1684,402 @@ fn unproved_metadata_cannot_establish_an_inherited_conflict() {
         inherited_shadow_diagnostics(&db, files[0]).len()
     });
     assert_eq!(counts, [0; 4]);
+}
+
+#[test]
+fn test_continuation_in_sourcing_contexts() {
+    let direct = "source('donor.R')";
+    let mask = "source <- identity; base::source('h.R')";
+    for (helper, caller, expected) in [
+        ("(source)('donor.R'); source <- identity", mask, vec![
+            "(source)('donor.R')",
+        ]),
+        (
+            "function() (source)('donor.R'); source <- identity",
+            mask,
+            vec![],
+        ),
+        ("source <- 1; source('donor.R')", mask, vec![]),
+        (
+            "source <- 1; source('donor.R')",
+            "library(front); base::source('h.R')",
+            vec![direct],
+        ),
+        (direct, "base::source('h.R'); library(front)", vec![]),
+        (
+            direct,
+            "base::source('h.R'); library(front); base::source('h.R')",
+            vec![direct],
+        ),
+        (direct, "if (k) library(front); base::source('h.R')", vec![]),
+        ("if (k) library(front); source('donor.R')", mask, vec![]),
+        ("if (k) source <- 1; source('donor.R')", mask, vec![direct]),
+        ("local({source <- 1; source('donor.R')})", mask, vec![
+            direct,
+        ]),
+        (
+            direct,
+            "if (k) source <- identity; base::source('h.R')",
+            vec![direct],
+        ),
+        (
+            direct,
+            "base::source('h.R'); if (k) source <- identity",
+            vec![],
+        ),
+        (
+            direct,
+            "base::source('h.R'); source <- identity; base::source('h.R')",
+            vec![direct],
+        ),
+        (
+            direct,
+            "source <- 1; base::source('h.R'); source <- identity",
+            vec![],
+        ),
+        (
+            "(source)('donor.R')",
+            "source <- 1; base::source('h.R')",
+            vec!["(source)('donor.R')"],
+        ),
+        (
+            "quote(y <- 1); local(x <- 1); assign('a', 1)",
+            "quote <- local <- assign <- identity; base::source('h.R')",
+            vec![],
+        ),
+    ] {
+        let mut db = TestDb::new();
+        install_library(&mut db, &[(
+            "front",
+            "export(source)",
+            Some("source <- identity"),
+            "",
+        )]);
+        let files = workspace_scripts(&mut db, &[
+            ("h.R", helper),
+            ("main.R", caller),
+            ("donor.R", "x <- 1"),
+        ]);
+        let diagnostics = inherited_shadow_diagnostics(&db, files[0]);
+        let calls = diagnostics
+            .iter()
+            .map(|diagnostic| &helper[Range::<usize>::from(diagnostic.range())])
+            .collect::<Vec<_>>();
+        assert_eq!(calls, expected);
+        let supplier = if caller.contains("library(front)") {
+            "package `front`"
+        } else {
+            "a binding in `main.R`"
+        };
+        for diagnostic in diagnostics {
+            assert_eq!(diagnostic.message(), format!("This `source` call has an ambiguous effect.\nIt resolves through package `base` when the file is sourced on its own, and to {supplier} when sourced by `main.R`."));
+        }
+    }
+}
+
+#[test]
+fn test_only_consumed_value_producers_warn() {
+    for (helper, expected) in [
+        ("p <- c('a.R'); source(p)", vec!["c('a.R')"]),
+        ("p <- 'c'('a.R'); source(p)", vec!["'c'('a.R')"]),
+        ("p <- (c)('a.R'); source(p)", vec!["(c)('a.R')"]),
+        ("p <- (c)(path); q <- p; source(q)", vec!["(c)(path)"]),
+        ("p <- 'c'(path); q <- p; source(q)", vec!["'c'(path)"]),
+        ("quote <- c(1); quote(y <- 1)", vec!["c(1)"]),
+        ("x <- c(1); quote <- x; quote(y <- 1); quote(z)", vec![
+            "c(1)",
+        ]),
+        ("quote <- if (k) c(1) else c(2); quote(y <- 1)", vec![
+            "c(1)", "c(2)",
+        ]),
+        ("quote <- c(1); quote <- 2; quote(y <- 1)", vec![]),
+        ("quote <- c(1); (quote)(y <- 1)", vec![]),
+        ("quote <- c(1)", vec![]),
+        ("source(p)", vec![]),
+    ] {
+        let mut db = TestDb::new();
+        let files = workspace_scripts(&mut db, &[
+            ("helpers.R", helper),
+            ("main.R", "c <- function(...) 'b.R'; source('helpers.R')"),
+            ("a.R", "x <- 1"),
+            ("b.R", "x <- 2"),
+        ]);
+        let diagnostics = inherited_shadow_diagnostics(&db, files[0]);
+        let calls = diagnostics
+            .iter()
+            .map(|diagnostic| &helper[Range::<usize>::from(diagnostic.range())])
+            .collect::<Vec<_>>();
+        assert_eq!(calls, expected);
+        let exports = files[0].export_values(&db);
+        assert!(!exports.contains_key("p"));
+        assert_eq!(exports.contains_key("quote"), helper.contains("quote <- 2"));
+    }
+}
+
+fn inherited_calls(helper: &str, caller: &str, defs: &str) -> Vec<String> {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[
+        ("front", "export(source)", Some("source <- identity"), ""),
+        ("magrittr", "export(`%<>%`)", None, ""),
+    ]);
+    let files = workspace_scripts(&mut db, &[
+        ("helpers.R", helper),
+        ("main.R", caller),
+        ("defs.R", defs),
+        ("a.R", defs),
+        ("donor.R", "x <- 1"),
+    ]);
+    inherited_shadow_diagnostics(&db, files[0])
+        .iter()
+        .map(|diagnostic| helper[Range::<usize>::from(diagnostic.range())].to_string())
+        .collect()
+}
+
+#[test]
+fn test_skip_producers_in_evaluation() {
+    let cases = [
+        "quote <- c(1); eval(quote(p <- 'a.R')); source(p)",
+        "environment <- c(1); evalq(p <- 'a.R', environment()); source(p)",
+        "parent.frame <- c(1); evalq(p <- 'a.R', environment(), parent.frame()); source(p)",
+    ];
+    let results = cases.map(|helper| {
+        inherited_calls(
+            helper,
+            "c <- function(...) identity; source('helpers.R')",
+            "",
+        )
+    });
+    assert_eq!(results, [["c(1)"], ["c(1)"], ["c(1)"]]);
+}
+
+#[test]
+fn test_operator_consumes_only_on_use() {
+    let caller = "c <- function(...) identity; source('helpers.R')";
+    let sites = [
+        "`%<>%` <- c(1); x %<>% f()",
+        "library(magrittr); `%<>%` <- c(1); x %<>% f()",
+    ]
+    .map(|helper| inherited_calls(helper, caller, ""));
+    assert_eq!(sites, [vec![], vec!["c(1)"]]);
+}
+
+#[test]
+fn test_imported_scalar_and_callable_in_one_call() {
+    let results = [
+        (
+            "p <- c('a.R'); source(p)",
+            "source('defs.R'); source('helpers.R')",
+            "c <- 1",
+        ),
+        (
+            "p <- c('a.R'); source(p)",
+            "c <- 1; source('helpers.R')",
+            "",
+        ),
+        (
+            "source('donor.R')",
+            "base::source('a.R'); base::source('helpers.R')",
+            "source <- 1",
+        ),
+        (
+            "source(c('x.R'))",
+            "base::source('a.R'); base::source('helpers.R')",
+            "source <- 1; c <- function(...) 'y.R'",
+        ),
+    ]
+    .map(|(helper, caller, defs)| inherited_calls(helper, caller, defs));
+    assert_eq!(results, [vec![], vec![], vec![], vec!["c('x.R')"]]);
+}
+
+#[test]
+fn test_own_competition_on_both_paths() {
+    let results = [
+        (
+            "if (k) source <- identity; source('donor.R')",
+            "source <- identity; base::source('helpers.R')",
+        ),
+        (
+            "if (k) source <- 1 else source <- identity; source('donor.R')",
+            "library(front); base::source('helpers.R')",
+        ),
+        (
+            "f <- function() { if (k) source <- identity; source('donor.R') }",
+            "source <- identity; base::source('helpers.R')",
+        ),
+        (
+            "if (k) library <- identity; library(shiny)",
+            "library <- identity; base::source('helpers.R')",
+        ),
+        (
+            "source <- identity; source('donor.R')",
+            "base::source('helpers.R')",
+        ),
+        (
+            "if (k) source <- identity else source <- function(...) NULL; source('donor.R')",
+            "base::source('helpers.R')",
+        ),
+    ]
+    .map(|(helper, caller)| inherited_calls(helper, caller, ""));
+    assert_eq!(results, [
+        vec!["source('donor.R')"],
+        vec!["source('donor.R')"],
+        vec!["source('donor.R')"],
+        vec!["library(shiny)"],
+        vec![],
+        vec![]
+    ]);
+}
+
+#[test]
+fn test_lazy_local_skip_and_caller_attach() {
+    let results = [
+        (
+            "f <- function() {source <- c(1); source('donor.R')}",
+            "source <- identity; base::source('helpers.R')",
+        ),
+        (
+            "source('donor.R')",
+            "library(front); run <- function() base::source('helpers.R')",
+        ),
+    ]
+    .map(|(helper, caller)| inherited_calls(helper, caller, ""));
+    assert_eq!(results, [["source('donor.R')"], ["source('donor.R')"]]);
+}
+
+#[test]
+fn test_shiny_loader_and_sourcing_frames() {
+    let mut db = TestDb::new();
+    let files = workspace_scripts(&mut db, &[
+        ("app.R", "source('mid.R'); shinyApp(ui, server)"),
+        ("global.R", "x <- 1"),
+        ("R/a.R", "x <- 2"),
+        ("R/b.R", "x <- 3"),
+        ("mid.R", "source('helper.R'); source('helper.R')"),
+        ("helper.R", "source('donor.R')"),
+    ]);
+    let [app, global, first, last, _, helper] = files[..] else {
+        panic!("Expected six scripts")
+    };
+    for file in [app, global, first, last] {
+        for view in [CollationView::Eager, CollationView::Deferred] {
+            let layers = file.cross_file_layers(&db, view);
+            assert_eq!(
+                layers
+                    .environments
+                    .lookup_files()
+                    .filter(|member| *member == file)
+                    .count(),
+                1
+            );
+        }
+    }
+    // Both calls replace the direct prefix but keep the Shiny parents together.
+    let paths = helper.lookup_alternatives_at(&db, 0.into(), false, true);
+    assert_eq!(paths.len(), 2);
+    for (_, layers) in paths {
+        let frames: Vec<_> = layers
+            .into_iter()
+            .filter_map(|layer| match layer {
+                LookupLayer::Import { frame, .. } if frame != LookupFrame::Independent => {
+                    Some(frame)
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(frames, [
+            LookupFrame::Shared,
+            LookupFrame::Shared,
+            LookupFrame::Parent(last),
+            LookupFrame::Parent(last),
+            LookupFrame::Parent(global)
+        ]);
+    }
+}
+
+#[test]
+fn test_later_scalar_precedes_own_binding() {
+    let mut db = TestDb::new();
+    let files = workspace_scripts(&mut db, &[
+        ("app.R", "shinyApp(ui, server)"),
+        (
+            "R/helpers.R",
+            "f <- function() source('donor.R'); source <- identity",
+        ),
+        ("R/zzz.R", "source <- 1"),
+        ("main.R", "base::source('R/helpers.R')"),
+        ("donor.R", "y <- 1"),
+    ]);
+    let diagnostics = inherited_shadow_diagnostics(&db, files[1]);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].message(), "This `source` call has an ambiguous effect.\nIt resolves through package `base` when the file is sourced on its own, and to a binding in `helpers.R` when sourced by `main.R`.");
+}
+
+#[test]
+fn test_lookup_in_evaluated_quote() {
+    let helper = "eval(quote(source(c('a.R'))))";
+    let mut db = TestDb::new();
+    let files = workspace_scripts(&mut db, &[
+        ("helpers.R", helper),
+        ("main.R", "c <- identity; source('helpers.R')"),
+        ("a.R", "x <- 1"),
+    ]);
+    let index = files[0].semantic_index(&db);
+    let Some(value) = index
+        .callee_dependencies()
+        .iter()
+        .find(|dep| dep.name() == "c")
+    else {
+        panic!("Missing value dependency")
+    };
+    assert!(matches!(value.site(), CalleeSite::Indexed(_)));
+    let diagnostics = inherited_shadow_diagnostics(&db, files[0]);
+    let [diagnostic] = &diagnostics[..] else {
+        panic!("Expected a single conflict")
+    };
+    assert_eq!(
+        &helper[Range::<usize>::from(diagnostic.range())],
+        "c('a.R')"
+    );
+    assert_eq!(diagnostic.message(), "This `c()` call resolves differently depending on the sourcing context.\nIt resolves through package `base` when the file is sourced on its own, and to a binding in `main.R` when sourced by `main.R`.");
+}
+
+#[test]
+fn test_shared_frame_across_namespace_and_script_callers() {
+    let warning = "This `source` call has an ambiguous effect.\nIt resolves through package `base` when the file is sourced on its own, and to a binding in `z.R` when sourced by `mid.R`.";
+    for (code, expected) in [
+        ("source('donor.R')", vec![warning]),
+        ("source <- 1; source('donor.R')", vec![]),
+    ] {
+        let mut db = TestDb::new();
+        install_package_binding(&mut db, "base", &["source"]);
+        let root = workspace_root(&db, "ws/pkg");
+        let (pkg, mains) = make_package(&mut db, "pkg", Namespace::default(), &[(
+            "ws/pkg/R/main.R",
+            "source('mid.R')",
+        )]);
+        root.set_packages(&mut db).to(vec![pkg]);
+        let script = new_file(
+            &db,
+            "ws/pkg/z.R",
+            "source <- identity; base::source('mid.R')",
+        );
+        let mid = new_file(&db, "ws/pkg/mid.R", "base::source('h.R')");
+        let helper = new_file(&db, "ws/pkg/h.R", code);
+        let donor = new_file(&db, "ws/pkg/donor.R", "x <- 1");
+        root.set_scripts(&mut db)
+            .to(vec![script, mid, helper, donor]);
+        db.workspace_roots().set_roots(&mut db).to(vec![root]);
+        assert_eq!(mid.sourced_by(&db).as_slice(), [mains[0], script]);
+        assert_eq!(helper.sourced_by(&db).as_slice(), [mid]);
+        assert_eq!(donor.sourced_by(&db).as_slice(), [helper]);
+
+        let diagnostics = inherited_shadow_diagnostics(&db, helper);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.message())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
 }

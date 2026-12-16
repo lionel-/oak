@@ -118,15 +118,32 @@ impl<'db> File {
     ) -> Arc<[LookupLayer<'db>]> {
         let index = self.semantic_index(db);
         let site = &index.uses(scope)[use_id];
-        let view = ImportView::in_scope(index, scope, site.range().start());
+        let name = Name::new(db, index.symbols(scope).symbol(site.symbol()).name());
+        self.attach_layers_at(db, scope, site.range().start(), name, site.kind(), context)
+    }
+}
+
+impl File {
+    /// A declaration can evaluate a head without publishing a use. Project
+    /// exactly the same replay for that head's scope, position and use kind.
+    pub(crate) fn attach_layers_at<'db>(
+        self,
+        db: &'db dyn Db,
+        scope: ScopeId,
+        offset: TextSize,
+        name: Name<'db>,
+        kind: UseKind,
+        context: ReplayContext,
+    ) -> Arc<[LookupLayer<'db>]> {
+        let index = self.semantic_index(db);
+        let view = ImportView::in_scope(index, scope, offset);
         let calls = eligible(index, view.attaches);
         let caller = match context {
             ReplayContext::Loader => None,
             ReplayContext::Caller(file, view) => Some((file, file.caller_attach_view(db, view))),
         };
         let key = ReplayKey::new(db, self, caller, view.collation, calls);
-        let name = Name::new(db, index.symbols(scope).symbol(site.symbol()).name());
-        Arc::clone(attach_suppliers(db, key, name, site.kind()))
+        Arc::clone(attach_suppliers(db, key, name, kind))
     }
 }
 

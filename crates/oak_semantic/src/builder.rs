@@ -87,6 +87,7 @@ use crate::name_set::NameSet;
 use crate::resolver::ExportWrites;
 use crate::resolver::ImportsResolver;
 use crate::semantic_index::AttachCandidates;
+use crate::semantic_index::CalleeContinuation;
 use crate::semantic_index::CalleeDependency;
 use crate::semantic_index::CalleeKind;
 use crate::semantic_index::CapturedRegion;
@@ -159,9 +160,9 @@ struct SemanticIndexBuilder<R: ImportsResolver> {
     // callees of the attach and source calls it emits. Sorted on `finish()`.
     callee_dependencies: Vec<CalleeDependency>,
     // Several effects can read one binding's lookups. Deduplicate their
-    // `CalleeUsage::Value` dependencies by call range. Keep effect
+    // `CalleeUsage::Value` dependencies by call range and continuation. Keep effect
     // dependencies at the same range separate.
-    value_lookup_ranges: FxHashSet<TextRange>,
+    value_lookups: FxHashSet<(TextRange, CalleeContinuation)>,
     scan: ScanState,
     walk: WalkState,
 }
@@ -210,6 +211,7 @@ struct ScanState {
     super_targets: NameSet,
     // What the file's top-level scan leaves, for a file sourcing this one.
     file_exit: FileExit,
+    independent_skips: FxHashMap<TextRange, CalleeKind>,
     // A source path, assigned name or evaluation frame depends on imports,
     // as in `nm <- c("q"); assign(nm, v)` or `evalq(x <- 1, environment())`.
     // A sourcing file may resolve the call differently and make the write
@@ -291,6 +293,7 @@ struct ScanState {
 /// carried into the final [`SemanticIndex`]. Note that the scan reads some of
 /// this data mid-flight, which is why we keep both states in a single builder.
 struct WalkState {
+    independent_skips: FxHashMap<(ScopeId, DefinitionId), CalleeKind>,
     captures: FxHashMap<ScopeId, Vec<CapturedRegion>>,
     cursor: control::Cursor<crate::use_def_map::FlowSnapshot>,
     symbol_tables: IndexVec<ScopeId, SymbolTableBuilder>,
@@ -341,7 +344,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             current_scope: file_scope,
             diagnostics: Vec::new(),
             callee_dependencies: Vec::new(),
-            value_lookup_ranges: FxHashSet::default(),
+            value_lookups: FxHashSet::default(),
             resolver,
             scan: ScanState {
                 cursor: Default::default(),
@@ -358,6 +361,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 write_summaries: Vec::new(),
                 super_targets: NameSet::default(),
                 file_exit: FileExit::default(),
+                independent_skips: FxHashMap::default(),
                 import_dependent_write: false,
                 frames_with_unordered_hooks: FxHashSet::default(),
                 eager_bindings: FxHashMap::default(),
@@ -377,6 +381,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 static_reads: Vec::new(),
             },
             walk: WalkState {
+                independent_skips: FxHashMap::default(),
                 captures: FxHashMap::default(),
                 cursor: Default::default(),
                 symbol_tables,
@@ -518,10 +523,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .map(|b| Arc::new(b.finish()))
             .collect();
 
-        // Value entries arrive in scan order and effect entries in walk order.
-        // Sort into source order so the output doesn't depend on which pass
-        // produced an entry. `sort_by_key()` is stable, so entries sharing a
-        // range keep their recording order.
+        // The scan saves slots in this vector. Keep it append-only until the
+        // walk finishes linking uses. A stable sort then puts value and effect
+        // entries in source order, preserving recording order at equal ranges.
         self.callee_dependencies
             .sort_by_key(|dependency| (dependency.range.start(), dependency.range.end()));
 
@@ -547,6 +551,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             export_writes,
             export_values,
             export_callees,
+            self.walk.independent_skips,
             source_calls,
         );
         #[cfg(feature = "testing")]
@@ -1078,13 +1083,45 @@ fn is_super_assignment(bin: &RBinaryExpression) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
     use aether_parser::parse;
     use aether_parser::RParserOptions;
     use biome_rowan::AstNode;
 
     use super::SemanticIndexBuilder;
+    use crate::semantic_index::CalleeSite;
+    use crate::semantic_index::ScopeId;
+    use crate::semantic_index::UseKind;
     use crate::stubs::bundled_declarations;
     use crate::NoopImportsResolver;
+
+    #[test]
+    fn test_scan_only_site() {
+        // Finish without a walk to exercise an evaluation for which the
+        // builder never receives a use. A failed fold is still consumed.
+        let source = "base::source((c)('a.R')); c <- identity";
+        let tree = parse(source, RParserOptions::default()).tree();
+        let mut builder = SemanticIndexBuilder::new(
+            tree.syntax().text_trimmed_range(),
+            NoopImportsResolver::new(bundled_declarations()),
+        );
+        builder.scan_file(&tree.statements());
+        let index = builder.finish();
+        let [value] = index.callee_dependencies() else {
+            panic!("Expected a lookup")
+        };
+        let CalleeSite::ScanOnly { head, kind } = value.site() else {
+            panic!("Expected a scan-only site")
+        };
+        assert_eq!(index.scope_at(head.start()).0, ScopeId::from(0));
+        assert_eq!(kind, UseKind::Value);
+        assert_eq!(Range::<usize>::from(head), 14..15);
+        assert_eq!(&source[Range::<usize>::from(value.range())], "(c)('a.R')");
+        assert_eq!(value.name(), "c");
+        assert!(!value.continuation().shared().covered());
+    }
+
     #[test]
     fn test_helper_import_flag() {
         let flags = ["helper <- function(p) p; ", ""].map(|prefix| {

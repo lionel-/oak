@@ -605,20 +605,25 @@ fn base_binds_cycle_result<'db>(
     false
 }
 
-/// Resolves a bare `name` call to its NSE effect through `layers`.
+#[cfg(test)]
 pub(crate) fn resolve_effect<'layers>(
     db: &dyn Db,
     layers: &'layers [ResolutionLayer],
     name: &str,
 ) -> Option<ResolvedEffect<'layers>> {
+    resolve_usage_effect(db, layers, name, UseKind::Callee)
+}
+
+/// The settled treatment of a lookup, including ordinary treatment.
+pub(crate) fn resolve_usage_effect<'layers>(
+    db: &dyn Db,
+    layers: &'layers [ResolutionLayer],
+    name: &str,
+    kind: UseKind,
+) -> Option<ResolvedEffect<'layers>> {
     let sourcing_binds = |view: &SourceCallView| view.binding(db, Name::new(db, name)).is_bound();
-    let (effects, layer) = effect_in_layers(
-        ResolverDb::new(db),
-        layers,
-        name,
-        UseKind::Callee,
-        sourcing_binds,
-    )?;
+    let (effects, layer) =
+        effect_in_layers(ResolverDb::new(db), layers, name, kind, sourcing_binds)?;
     // A competing treatment is not evidence that the treatments differ.
     let ImportedEffects::Settled(declaration) = effects else {
         return None;

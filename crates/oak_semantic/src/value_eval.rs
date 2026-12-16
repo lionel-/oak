@@ -22,6 +22,8 @@ use crate::effects::CalleeOrigin;
 use crate::effects::CalleeResolution;
 use crate::effects::ScopeContext;
 use crate::semantic_index::AmbiguityReason;
+use crate::semantic_index::CalleeContinuation;
+use crate::semantic_index::UseKind;
 use crate::value::Double;
 use crate::value::Value;
 
@@ -39,6 +41,9 @@ use crate::value::Value;
 pub struct CalleeImport {
     pub name: String,
     pub call_range: TextRange,
+    pub(crate) head: TextRange,
+    pub(crate) kind: UseKind,
+    pub(crate) continuation: CalleeContinuation,
     /// Flow uncertainty relevant to the callee's declared value, for the
     /// consumer to report.
     pub ambiguity: Option<AmbiguityReason>,
@@ -59,7 +64,7 @@ pub struct StaticValue {
     lookups: Lookups,
 }
 
-/// Import lookups from an evaluation, keyed by call.
+/// Import lookups from an evaluation, keyed by call and continuation.
 /// Effects that read a binding record its lookups as dependencies. If no
 /// effect or skip reads the binding, its lookups create no dependencies.
 ///
@@ -78,7 +83,7 @@ struct LookupSet {
     /// constants, but no diagnostic needs the producer's name or call site.
     imported_frame: bool,
     imports: Vec<CalleeImport>,
-    call_ranges: FxHashSet<TextRange>,
+    calls: FxHashSet<(TextRange, CalleeContinuation)>,
 }
 
 impl StaticValue {
@@ -189,7 +194,7 @@ impl Lookups {
 
 impl LookupSet {
     pub(crate) fn push(&mut self, import: CalleeImport) {
-        if self.call_ranges.insert(import.call_range) {
+        if self.calls.insert((import.call_range, import.continuation)) {
             self.imports.push(import);
         }
     }
@@ -199,7 +204,7 @@ impl LookupSet {
     fn extend(&mut self, other: &LookupSet) {
         self.imported_frame |= other.imported_frame;
         for import in &other.imports {
-            if self.call_ranges.insert(import.call_range) {
+            if self.calls.insert((import.call_range, import.continuation)) {
                 self.imports.push(import.clone());
             }
         }
@@ -438,12 +443,15 @@ impl CallContext<'_> {
         if resolution.origin != CalleeOrigin::Import {
             return;
         }
-        let CallHead::Bare { name, .. } = call_head(call) else {
+        let CallHead::Bare { name, range, kind } = call_head(call) else {
             return;
         };
         self.consume_skip(resolution);
         self.callee_imports.push(CalleeImport {
             name: name.to_string(),
+            head: range,
+            kind,
+            continuation: resolution.continuation,
             call_range: call.syntax().text_trimmed_range(),
             ambiguity: resolution.ambiguity(Declaration::has_value).or_else(|| {
                 let binding_range = resolution.local_competitor?.witness()?;

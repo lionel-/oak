@@ -2,18 +2,28 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use biome_rowan::TextSize;
+use oak_semantic::semantic_index::CalleeDependency;
+use oak_semantic::semantic_index::CalleeSite;
 use oak_semantic::semantic_index::CalleeUsage;
+use oak_semantic::semantic_index::FrameCoverage;
+use oak_semantic::semantic_index::ScopeId;
+use oak_semantic::semantic_index::SymbolFlags;
+use oak_semantic::semantic_index::UseKind;
 use oak_semantic::Declaration;
+use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
 use crate::diagnostic::Diagnostic;
 use crate::diagnostic::DiagnosticKind;
 use crate::file_imports::CollationView;
+use crate::file_imports::ContextLookups;
 use crate::file_imports::ContextLookupsAt;
 use crate::file_imports::ImportLayer;
+use crate::file_imports::LookupFrame;
+use crate::file_imports::LookupLayer;
+use crate::file_imports::PossibleSupplier;
 use crate::file_imports::ResolutionLayer;
-use crate::imports::resolve_effect;
-use crate::imports::ResolvedEffect;
+use crate::imports::resolve_usage_effect;
 use crate::stub_declaration_table;
 use crate::Db;
 use crate::File;
@@ -65,27 +75,15 @@ pub(crate) fn inherited_shadow_diagnostics(db: &dyn Db, file: File) -> Vec<Diagn
         }
 
         let callee = dependency.name();
-        let name = Name::new(db, callee);
         let usage = dependency.usage();
-
-        // A binding of this file that wins at the call wins in every context,
-        // so its effect cannot differ.
-        let offset = dependency.range().start();
-        if own_binding_wins_at(db, file, name, offset) {
-            continue;
-        }
-
-        let lookups = lookups_at.at(db, offset);
-        let Some(standalone) = resolve_usage(db, &lookups.own, callee, usage) else {
+        let Some(point) = CalleePoint::new(db, file, dependency) else {
             continue;
         };
-        let clauses = sourcing_context_conflict_clauses(
-            db,
-            &lookups.sourcing,
-            standalone.declaration.as_ref(),
-            callee,
-            usage,
-        );
+        let lookups = lookups_at.at(db, point.scope, point.offset);
+        let Some(standalone) = point.standalone(lookups) else {
+            continue;
+        };
+        let clauses = point.conflicts(lookups, &standalone);
         if clauses.is_empty() {
             continue;
         }
@@ -114,79 +112,277 @@ pub(crate) fn inherited_shadow_diagnostics(db: &dyn Db, file: File) -> Vec<Diagn
     diagnostics
 }
 
-/// Whether `file`'s own bindings decide the callee `name` of the call starting
-/// at `offset` in every context, so no sourcing context can change its effect.
-///
-/// A call in a lazy scope, such as a function body, reads the file's top-level
-/// bindings at the end of the file, so any export of `name` wins.
-///
-/// A call in an eager scope runs while the file loads, so only bindings that
-/// definitely reach the callee win: in `source("a.R"); source <- 2`, the call
-/// runs the inherited `source`. This needs the callee's use, which is indexed
-/// at `offset` for both identifier and string heads. A parenthesized
-/// `(source)("a.R")` falls back to the export test of lazy scopes.
-fn own_binding_wins_at(db: &dyn Db, file: File, name: Name, offset: TextSize) -> bool {
-    let index = file.semantic_index(db);
-    let (scope, _) = index.scope_at(offset);
-    if index.scope_is_eager(scope) {
-        if let Some((use_scope, use_id, _)) = index.use_at(offset) {
-            return index.use_is_bound(use_scope, use_id);
-        }
-    }
-    !file.resolve_export(db, name).is_empty()
+/// A consumed lookup, before the loader and sourcing alternatives fork.
+struct CalleePoint<'db> {
+    db: &'db dyn Db,
+    file: File,
+    name: Name<'db>,
+    usage: CalleeUsage,
+    scope: ScopeId,
+    offset: TextSize,
+    kind: UseKind,
+    shared: FrameCoverage,
 }
 
-/// Treat declarations without a value as `None` for value lookups.
-/// Contexts that both lack a value agree for static evaluation, even if
-/// their effects differ.
-fn resolve_usage<'layers>(
-    db: &dyn Db,
-    layers: &'layers [ResolutionLayer],
-    name: &str,
-    usage: CalleeUsage,
-) -> Option<ResolvedEffect<'layers>> {
-    let mut resolved = resolve_effect(db, layers, name)?;
-    if let CalleeUsage::Value = usage {
-        resolved.declaration = resolved
-            .declaration
-            .filter(|declaration| declaration.has_value());
-    }
-    Some(resolved)
+/// The ordinary treatment supplied by a file, or the relevant part of a
+/// package declaration. Keep the deciding layer for the diagnostic.
+struct Treatment {
+    declaration: Option<Arc<Declaration>>,
+    layer: Option<ResolutionLayer>,
 }
 
-/// Builds one message clause for each sourcing context whose effect differs from
-/// `standalone_effect`.
-///
-/// Sourcing contexts are alternative runtimes, not lookup-priority bands.
-/// Combining them could let a matching context hide a differing one.
-fn sourcing_context_conflict_clauses(
-    db: &dyn Db,
-    contexts: &[(File, Vec<ResolutionLayer>)],
-    standalone_effect: Option<&Arc<Declaration>>,
-    callee: &str,
-    usage: CalleeUsage,
-) -> Vec<String> {
-    let mut clauses: Vec<String> = Vec::new();
-    for (sourcing, layers) in contexts {
-        let Some(resolved) = resolve_usage(db, layers, callee, usage) else {
-            continue;
+impl<'db> CalleePoint<'db> {
+    fn new(db: &'db dyn Db, file: File, dependency: &CalleeDependency) -> Option<Self> {
+        let index = file.semantic_index(db);
+        let (scope, offset, kind) = match dependency.site() {
+            CalleeSite::Indexed(id) => {
+                let site = match index.uses(id.scope).get(id.use_id) {
+                    Some(site) => site,
+                    None => panic!("Missing indexed callee use {id:?}"),
+                };
+                (id.scope, site.range().start(), site.kind())
+            },
+            CalleeSite::ScanOnly { head, kind } => {
+                (index.scope_at(head.start()).0, head.start(), kind)
+            },
         };
-        if same_effect(resolved.declaration.as_ref(), standalone_effect) {
-            continue;
+        let name = dependency.name();
+        let mut shared = dependency.continuation().shared();
+        if let Some(lazy) = index.enclosing_lazy_scope(scope) {
+            // A lazy body can see later enclosing bindings. Do not give the
+            // scan's entry seed precedence over the finished file.
+            if let CalleeSite::Indexed(id) = dependency.site() {
+                for (owner, bindings) in index.binding_snapshots(scope, id.use_id) {
+                    // The scan already used any local proof in the body,
+                    // including one obtained from a consumed import.
+                    if owner != ScopeId::from(0) &&
+                        index
+                            .ancestor_scope_ids(lazy)
+                            .skip(1)
+                            .any(|ancestor| ancestor == owner) &&
+                        !bindings.may_be_unbound() &&
+                        !index.binding_kind(owner, bindings).skips(kind)
+                    {
+                        return None;
+                    }
+                }
+            } else if index.ancestor_scope_ids(lazy).skip(1).any(|owner| {
+                owner != ScopeId::from(0) &&
+                    index
+                        .symbols(owner)
+                        .get(name)
+                        .is_some_and(|symbol| symbol.flags().contains(SymbolFlags::IS_BOUND))
+            }) {
+                // No use means no enclosing snapshots to rule out a local mask.
+                return None;
+            }
+            shared = FrameCoverage::default().advance(
+                index.export_is_bound(name),
+                index.export_callee(name).skips(kind),
+            );
         }
-        let clause = format!(
-            "to {resolution} when sourced by `{sourcing}`",
-            resolution = describe_resolution(db, &resolved),
-            sourcing = file_name(db, *sourcing),
-        );
-        // A sourcing file run under several search-path tails contributes one
-        // context per tail. Contexts that differ only in a tail the callee
-        // doesn't reach describe the same resolution.
-        if !clauses.contains(&clause) {
-            clauses.push(clause);
-        }
+        Some(Self {
+            db,
+            file,
+            name: Name::new(db, name),
+            usage: dependency.usage(),
+            scope,
+            offset,
+            kind,
+            shared,
+        })
     }
-    clauses
+
+    /// Compare the finished standalone view on paths left open by the
+    /// file. Later loader siblings can win in lazy bodies only.
+    fn standalone(&self, lookups: &ContextLookups<'db>) -> Option<Treatment> {
+        let answers = self.resolve_layers(&lookups.own, FrameCoverage::default());
+        let mut answers = answers.into_iter();
+        let first = answers.next()?;
+        // No single baseline if both an ordinary binding and a different
+        // package treatment are reachable in the standalone view.
+        answers
+            .all(|other| other.declaration == first.declaration)
+            .then_some(first)
+    }
+
+    fn conflicts(&self, lookups: &ContextLookups<'db>, standalone: &Treatment) -> Vec<String> {
+        let mut clauses = Vec::new();
+        for (sourcing, layers) in &lookups.sourcing {
+            for resolved in self.resolve_layers(layers, self.shared) {
+                if same_effect(
+                    resolved.declaration.as_ref(),
+                    standalone.declaration.as_ref(),
+                ) {
+                    continue;
+                }
+                let clause = format!(
+                    "to {resolution} when sourced by `{sourcing}`",
+                    resolution = describe_resolution(self.db, &resolved),
+                    sourcing = file_name(self.db, *sourcing)
+                );
+                if !clauses.contains(&clause) {
+                    clauses.push(clause);
+                }
+            }
+        }
+        clauses
+    }
+
+    fn add_file(
+        &self,
+        answers: &mut Vec<Treatment>,
+        coverage: &mut FrameCoverage,
+        layer: &ImportLayer,
+        certain: bool,
+    ) {
+        let db = self.db;
+        let name = self.name.text(db);
+        let (definite, evidence) = match layer {
+            ImportLayer::File(file) if *file == self.file => {
+                *coverage = coverage.combine(self.shared);
+                return;
+            },
+            ImportLayer::File(file) => {
+                let Some(binding) = file.exports(db).callee(name) else {
+                    return;
+                };
+                binding
+            },
+            ImportLayer::SourcingFile(view) => {
+                let Some(binding) = view.callee(db, name) else {
+                    return;
+                };
+                binding
+            },
+            _ => return,
+        };
+        if evidence.competes(self.kind) && answers.is_empty() {
+            answers.push(Treatment {
+                declaration: None,
+                layer: Some(ResolutionLayer::Import(layer.clone())),
+            });
+        }
+        *coverage = coverage.advance(certain && definite, evidence.skips(self.kind));
+    }
+
+    /// A namespace layer from one caller can precede a shared-frame write
+    /// from another. Track coverage by frame, not by contiguous runs, and
+    /// leave only independent layers for package lookup.
+    fn resolve_layers(
+        &self,
+        layers: &[LookupLayer<'db>],
+        mut shared: FrameCoverage,
+    ) -> Vec<Treatment> {
+        // A later loader sibling can mask the file's own binding in the
+        // standalone lazy view. A sourcing path begins with the file itself.
+        if shared.ends_path() {
+            return vec![Treatment {
+                declaration: None,
+                layer: Some(ResolutionLayer::Import(ImportLayer::File(self.file))),
+            }];
+        }
+        let mut answers = Vec::new();
+        let mut parents = FxHashMap::default();
+        for layer in layers {
+            let LookupLayer::Import {
+                layer,
+                certain,
+                frame,
+            } = layer
+            else {
+                continue;
+            };
+            let coverage = match frame {
+                LookupFrame::Shared => &mut shared,
+                LookupFrame::Parent(owner) => parents.entry(*owner).or_default(),
+                LookupFrame::Independent => continue,
+            };
+            if coverage.covered() {
+                continue;
+            }
+            self.add_file(&mut answers, coverage, layer, *certain);
+            if coverage.ends_path() {
+                return answers;
+            }
+        }
+        self.package_treatments(layers, &mut answers);
+        answers
+    }
+
+    /// An opaque supplier is not a witness. A settled supplier ahead of it
+    /// can still decide the call, so resolve the prefix up to the first gap.
+    fn package_treatments(&self, layers: &[LookupLayer<'db>], answers: &mut Vec<Treatment>) {
+        let mut packages = Vec::new();
+        let complete = layers.iter().all(|layer| {
+            if let LookupLayer::Replay(context) = layer {
+                let replay = self.file.attach_layers_at(
+                    self.db,
+                    self.scope,
+                    self.offset,
+                    self.name,
+                    self.kind,
+                    *context,
+                );
+                replay
+                    .iter()
+                    .all(|supplier| self.add_package(&mut packages, supplier, answers))
+            } else {
+                self.add_package(&mut packages, layer, answers)
+            }
+        });
+        answers.extend(self.package_treatment(&packages, complete));
+    }
+
+    fn package_treatment(&self, packages: &[ResolutionLayer], complete: bool) -> Option<Treatment> {
+        let resolved = resolve_usage_effect(self.db, packages, self.name.text(self.db), self.kind)?;
+        if !complete && resolved.layer.is_none() {
+            return None;
+        }
+        let declaration = resolved.declaration.filter(|declaration| match self.usage {
+            CalleeUsage::Value => declaration.has_value(),
+            CalleeUsage::Effects => declaration.has_source() || declaration.has_attach(),
+        });
+        Some(Treatment {
+            declaration,
+            layer: resolved.layer.cloned(),
+        })
+    }
+
+    fn add_package(
+        &self,
+        packages: &mut Vec<ResolutionLayer>,
+        layer: &LookupLayer<'db>,
+        answers: &mut Vec<Treatment>,
+    ) -> bool {
+        match layer {
+            LookupLayer::Import {
+                frame: LookupFrame::Shared | LookupFrame::Parent(_),
+                ..
+            } => {},
+            LookupLayer::Import {
+                layer,
+                certain,
+                frame: LookupFrame::Independent,
+            } => {
+                packages.push(ResolutionLayer::Import(layer.clone()));
+                // A whole-file caller can supply this package, but cannot
+                // hide the remaining search path on every invocation.
+                if !certain {
+                    answers.extend(self.package_treatment(packages, false));
+                    packages.pop();
+                }
+            },
+            LookupLayer::MissingBase { certain: true } => {
+                packages.push(ResolutionLayer::Base(None))
+            },
+            LookupLayer::Consulted(_) => {},
+            LookupLayer::PossibleAttach(PossibleSupplier::Dropped(supplier))
+                if !supplier.binds(self.db) => {},
+            _ => return false,
+        }
+        true
+    }
 }
 
 fn join_clauses(clauses: &[String]) -> String {
@@ -218,8 +414,8 @@ fn same_effect(left: Option<&Arc<Declaration>>, right: Option<&Arc<Declaration>>
 
 /// Describes the binding that decided `resolved`, so the message names the
 /// same binding the effect comparison used.
-fn describe_resolution(db: &dyn Db, resolved: &ResolvedEffect) -> String {
-    match resolved.layer {
+fn describe_resolution(db: &dyn Db, resolved: &Treatment) -> String {
+    match &resolved.layer {
         Some(ResolutionLayer::Import(layer)) => describe_source(db, layer),
         Some(ResolutionLayer::Base(_)) => "package `base`".to_string(),
         None => "no known binding".to_string(),

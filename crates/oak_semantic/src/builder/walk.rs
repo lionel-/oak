@@ -31,7 +31,6 @@ use oak_core::syntax_ext::RIdentifierExt;
 use smallvec::SmallVec;
 
 use super::assignment_name;
-use super::call_head;
 use super::control::ActualPlacement;
 use super::control::Cursor;
 use super::control::Evaluation;
@@ -56,9 +55,11 @@ use crate::effects::TargetAccess;
 use crate::resolver::ImportsResolver;
 use crate::semantic_index::AttachRegion;
 use crate::semantic_index::CalleeDependency;
+use crate::semantic_index::CalleeSite;
 use crate::semantic_index::CalleeUsage;
 use crate::semantic_index::CapturedRegion;
 use crate::semantic_index::Definition;
+use crate::semantic_index::DefinitionId;
 use crate::semantic_index::DefinitionKind;
 use crate::semantic_index::EnclosingSnapshotId;
 use crate::semantic_index::EnclosingSnapshotKey;
@@ -163,7 +164,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // Record the callee as a use (a no-op for `pkg::fn`) before
                 // handling NSE.
                 if let Ok(func) = call.function() {
-                    self.walk_call_head(&func);
+                    self.walk_call_head(&func, call.syntax().text_trimmed_range());
                 }
 
                 match self.take_argument_effects(call) {
@@ -249,9 +250,30 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
-    fn walk_call_head(&mut self, head: &AnyRExpression) {
+    fn walk_call_head(&mut self, head: &AnyRExpression, call: TextRange) {
         match (function_head(head.clone()), head) {
-            (CallHead::Bare { name, range, kind }, _) => self.add_use(&name, range, kind),
+            (CallHead::Bare { name, range, kind }, _) => {
+                let id = self.add_use(&name, range, kind);
+                let Some(resolution) = self.scan.call_resolutions.get(&call) else {
+                    return;
+                };
+                for &slot in &resolution.value_dependencies {
+                    let dependency = match self.callee_dependencies.get_mut(slot) {
+                        Some(dependency) => dependency,
+                        None => panic!("Missing callee dependency at slot {slot}"),
+                    };
+                    dependency.site = CalleeSite::Indexed(id);
+                }
+                if resolution.attach.is_some() || !resolution.source.is_empty() {
+                    self.callee_dependencies.push(CalleeDependency {
+                        name: name.to_string(),
+                        site: CalleeSite::Indexed(id),
+                        continuation: resolution.continuation,
+                        range: call,
+                        usage: CalleeUsage::Effects,
+                    });
+                }
+            },
             // An escaped identifier still has a use even when the scan
             // cannot resolve its spelling to a declaration.
             (CallHead::Undecodable, AnyRExpression::RIdentifier(ident)) => {
@@ -564,7 +586,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             range,
             scope: self.current_scope,
         });
-        self.record_effects_callee(call, range);
     }
 
     /// An interval can only describe a known effect. The scan records both
@@ -614,7 +635,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             Some(resolution) => resolution.source.clone(),
             None => return,
         };
-        self.record_effects_callee(call, range);
 
         // Only a call that runs at load time pins down what the sourced
         // file's top level can see. One inside a function body might never
@@ -655,7 +675,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // There's no text span to assign to these definitions.
                 let name_range = TextRange::empty(call_offset);
 
-                self.add_definition_with_coverage(
+                let id = self.add_definition_with_coverage(
                     &name,
                     SymbolFlags::IS_BOUND,
                     DefinitionKind::Import {
@@ -666,6 +686,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     name_range,
                     export_coverage,
                 );
+                if let (Some(id), Some(proof)) = (id, resolution.callees.get(&name)) {
+                    self.walk
+                        .independent_skips
+                        .insert((self.current_scope, id), *proof);
+                }
             }
 
             // A sourced `library()` attaches to R's global search path. Model it
@@ -683,19 +708,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 });
             }
         }
-    }
-
-    /// Record the bare callee of an attach or source call. A qualified callee
-    /// like `base::source()` can't be shadowed, so there's nothing to record.
-    fn record_effects_callee(&mut self, call: &aether_syntax::RCall, range: TextRange) {
-        let Some(name) = bare_callee_name(call) else {
-            return;
-        };
-        self.callee_dependencies.push(CalleeDependency {
-            name,
-            range,
-            usage: CalleeUsage::Effects,
-        });
     }
 
     // `assign("x", value)` binds `x` in the current scope, the same as `x <-
@@ -900,7 +912,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         kind: DefinitionKind,
         range: TextRange,
         coverage: Option<PathCoverage>,
-    ) {
+    ) -> Option<DefinitionId> {
         // A scope that doesn't own its bindings routes its definitions to the
         // enclosing owner scope. Only `Nse(Current, Lazy)` (`on_load`) reaches
         // here as such: `Current + Eager` pushes no scope, so it never does.
@@ -908,7 +920,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // live writes would normally be routed to an enclosing owner.
         if !self.walk.cursor.dead && !self.scopes[self.current_scope].kind.owns_bindings() {
             self.add_definition_to_owner(name, flags, kind, range);
-            return;
+            return None;
         }
 
         let symbol_id = self.walk.symbol_tables[self.current_scope].intern(name, flags);
@@ -936,6 +948,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.add_possible_caller_definition(self.current_scope, name, kind, range, false);
             }
         }
+        if let Some(proof) = self.scan.independent_skips.get(&range) {
+            self.walk
+                .independent_skips
+                .insert((self.current_scope, def_id), *proof);
+        }
+        Some(def_id)
     }
 
     /// Record the definitions that reach the end of `scope`, an eager block
@@ -1247,7 +1265,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         true
     }
 
-    fn add_use(&mut self, name: &str, range: TextRange, kind: UseKind) {
+    fn add_use(&mut self, name: &str, range: TextRange, kind: UseKind) -> ScopedUseId {
         let symbol_id =
             self.walk.symbol_tables[self.current_scope].intern(name, SymbolFlags::IS_USED);
         let use_id = self.walk.uses[self.current_scope].push(Use {
@@ -1263,6 +1281,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.walk.use_def_maps[self.current_scope].is_may_be_unbound(symbol_id)
         {
             self.register_enclosing_snapshot(name, symbol_id, use_id);
+        }
+        ScopedUseId {
+            scope: self.current_scope,
+            use_id,
         }
     }
 
@@ -1359,15 +1381,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             };
             self.walk.enclosing_snapshots.insert(use_key, chain);
         }
-    }
-}
-
-/// Only bare callees can be shadowed by bindings. Qualified callees such as
-/// `pkg::fn` name the package explicitly and are excluded.
-fn bare_callee_name(call: &RCall) -> Option<String> {
-    match call_head(call) {
-        CallHead::Bare { name, .. } => Some(name.to_string()),
-        CallHead::Qualified { .. } | CallHead::Undecodable | CallHead::Dynamic => None,
     }
 }
 

@@ -3941,3 +3941,17 @@ fn test_loader_suppliers_and_effects() {
         );
     }
 }
+
+#[test]
+fn test_sourcing_keeps_both_typed_results() {
+    let mut db = OakDatabase::new();
+    let files = workspace_scripts(&mut db, &[
+        ("main.R", "c <- function(...) 'b.R'; source('helpers.R')"),
+        ("helpers.R", "p <- c('a.R'); source(p); x"),
+        ("a.R", "x <- 1"),
+        ("b.R", "x <- 2"),
+    ]);
+    assert_eq!(type_at(&db, files[1], "p)"), shown("\"a.R\" | Unknown"));
+    assert_eq!(type_at(&db, files[1], "x"), shown("1"));
+    assert_eq!(files[1].source_sites(&db).len(), 1);
+}

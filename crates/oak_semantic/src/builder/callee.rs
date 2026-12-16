@@ -16,6 +16,7 @@ use crate::effects::EffectSite;
 use crate::resolver::AttachLookup;
 use crate::resolver::ImportedEffects;
 use crate::resolver::ImportsResolver;
+use crate::semantic_index::CalleeContinuation;
 use crate::semantic_index::FrameCoverage;
 use crate::semantic_index::NamespaceAccessKind;
 use crate::semantic_index::ScopeId;
@@ -126,6 +127,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .with_may_be_rebound(
                 masked || self.callee_may_be_rebound(sym, local.competitor.is_some()),
             );
+        resolution.continuation = CalleeContinuation(local.coverage);
         resolution.skip_producers = local.producers;
         resolution.local_competitor = local.competitor;
         resolution

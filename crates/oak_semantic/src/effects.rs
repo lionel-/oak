@@ -18,6 +18,7 @@ use rustc_hash::FxHashMap;
 use crate::declaration::Declaration;
 use crate::resolver::ImportedEffects;
 use crate::semantic_index::AmbiguityReason;
+use crate::semantic_index::CalleeContinuation;
 use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
 use crate::semantic_index::PathCoverage;
@@ -232,6 +233,7 @@ pub struct CalleeResolution {
     pub origin: CalleeOrigin,
     effects: ImportedEffects,
     pub(crate) local_competitor: Option<EffectSite>,
+    pub(crate) continuation: CalleeContinuation,
     pub(crate) skip_producers: Lookups,
     uncertainty: Option<CalleeUncertainty>,
     /// Conditional bindings, unknown writes, file-wide `<<-` targets, a
@@ -309,6 +311,7 @@ impl CalleeResolution {
             origin,
             effects,
             local_competitor: None,
+            continuation: CalleeContinuation::default(),
             skip_producers: Lookups::default(),
             uncertainty,
             may_be_rebound: false,

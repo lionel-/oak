@@ -28,7 +28,9 @@ use crate::effects::Effects;
 use crate::effects::ResolvedArgumentEffect;
 use crate::resolver::ImportsResolver;
 use crate::semantic_index::AmbiguityReason;
+use crate::semantic_index::CalleeContinuation;
 use crate::semantic_index::CalleeDependency;
+use crate::semantic_index::CalleeSite;
 use crate::semantic_index::CalleeUsage;
 use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
@@ -41,6 +43,7 @@ use crate::signature::prefix_signature;
 #[derive(Default)]
 pub(super) struct CallEffects {
     pub(super) effects: Effects,
+    pub(super) continuation: CalleeContinuation,
     pub(super) dynamic_source: bool,
     pub(super) dynamic_attach: bool,
     /// Packages a dynamic attach may attach (see [`AttachTarget::Dynamic`]).
@@ -112,6 +115,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         };
         let Some(declaration) = resolution.declaration() else {
             let mut effects = CallEffects {
+                continuation: resolution.continuation,
                 unknown_write: self.may_write_unknown_names(call, head, &resolution),
                 selection,
                 ..CallEffects::default()
@@ -257,6 +261,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let eval_placement =
             eval_lookups && matches!(evaluated_expr, Some(EvaluatedExpr::InCaller { .. }));
         CallEffects {
+            continuation: resolution.continuation,
             dynamic_source,
             dynamic_attach,
             attach_candidates,
@@ -303,7 +308,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     fn consume_effect_skip(&mut self, resolution: &CalleeResolution, controls_writes: bool) {
         if !self.scan.cursor.dead && !resolution.skip_producers.is_empty() {
             self.scan.import_dependent_write |= controls_writes;
-            self.record_callee_imports(resolution.skip_producers.imports().cloned().collect());
+            self.record_callee_imports(resolution.skip_producers.imports().cloned());
         }
     }
 
@@ -425,29 +430,39 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// evaluation consulted, and record them as `Value` dependencies for the
     /// post-index inherited-shadow check.
     ///
-    /// A record is complete once collected, so it goes straight into the
-    /// index rather than through `CallResolution` to the walk. That keeps
-    /// records whose call the walk never visits after the scan, and records
-    /// of effects that produced nothing: `source(c(path))` consults `c()`
-    /// despite its unknown path.
-    ///
-    /// Several effects can read one binding's lookups. Deduplicate them by
-    /// call site so each produces only one dependency and ambiguity report.
-    fn record_callee_imports(&mut self, callee_imports: Vec<CalleeImport>) {
+    /// Record even failed evaluations such as `source(c(path))` and calls
+    /// the walk never visits. The walk links the heads it does visit.
+    /// Several effects can consume one lookup. Keep one dependency per call
+    /// range and continuation, but report ambiguity only once per call.
+    fn record_callee_imports(&mut self, callee_imports: impl IntoIterator<Item = CalleeImport>) {
         if self.scan.cursor.dead {
             return;
         }
         for import in callee_imports {
-            if !self.value_lookup_ranges.insert(import.call_range) {
+            if !self
+                .value_lookups
+                .insert((import.call_range, import.continuation))
+            {
                 continue;
             }
             if let Some(reason) = import.ambiguity {
                 self.record_scope_ambiguity(&import.name, import.call_range, reason);
             }
+            self.scan
+                .call_resolutions
+                .entry(import.call_range)
+                .or_default()
+                .value_dependencies
+                .push(self.callee_dependencies.len());
             self.callee_dependencies.push(CalleeDependency {
                 name: import.name,
                 range: import.call_range,
                 usage: CalleeUsage::Value,
+                site: CalleeSite::ScanOnly {
+                    head: import.head,
+                    kind: import.kind,
+                },
+                continuation: import.continuation,
             });
         }
     }

@@ -130,6 +130,7 @@ pub struct SemanticIndex {
     export_writes: ExportWrites,
     export_values: FxHashMap<String, Value>,
     export_callees: FxHashMap<String, CalleeKind>,
+    independent_skips: FxHashMap<(ScopeId, DefinitionId), CalleeKind>,
 
     source_calls: SourceCallBindings,
 
@@ -160,6 +161,7 @@ impl SemanticIndex {
         export_writes: ExportWrites,
         export_values: FxHashMap<String, Value>,
         export_callees: FxHashMap<String, CalleeKind>,
+        independent_skips: FxHashMap<(ScopeId, DefinitionId), CalleeKind>,
         source_calls: SourceCallBindings,
     ) -> Self {
         let has_attaches = semantic_calls
@@ -202,10 +204,27 @@ impl SemanticIndex {
             export_writes,
             export_values,
             export_callees,
+            independent_skips,
             source_calls,
             #[cfg(feature = "testing")]
             static_reads: Vec::new(),
         }
+    }
+
+    /// Only assignment proofs independent of imports can be reused at a
+    /// caller snapshot. Other reaching definitions remain competitors.
+    pub fn binding_kind(&self, scope: ScopeId, bindings: &Bindings) -> CalleeKind {
+        bindings
+            .definitions()
+            .iter()
+            .map(|id| {
+                self.independent_skips
+                    .get(&(scope, *id))
+                    .copied()
+                    .unwrap_or_default()
+            })
+            .reduce(CalleeKind::join)
+            .unwrap_or_default()
     }
 
     #[cfg(feature = "testing")]
@@ -240,6 +259,7 @@ impl SemanticIndex {
         index.export_writes = ExportWrites::unknown();
         index.export_values = FxHashMap::default();
         index.export_callees.clear();
+        index.independent_skips.clear();
         index
     }
 
@@ -1315,6 +1335,12 @@ impl FrameCoverage {
         }
     }
 
+    /// Append the separately recorded own step after later loader members.
+    #[must_use]
+    pub fn combine(self, own: Self) -> Self {
+        self.advance(own.covered, own.skipped)
+    }
+
     pub fn covered(self) -> bool {
         self.covered
     }
@@ -1471,6 +1497,30 @@ pub struct CalleeDependency {
     pub(crate) name: String,
     pub(crate) range: TextRange,
     pub(crate) usage: CalleeUsage,
+    pub(crate) site: CalleeSite,
+    pub(crate) continuation: CalleeContinuation,
+}
+
+/// The exact lookup occurrence. A scan-only head selects the enclosing
+/// scope and attach snapshot in the finished index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalleeSite {
+    Indexed(ScopedUseId),
+    ScanOnly { head: TextRange, kind: UseKind },
+}
+
+/// What remains after the file's own step, before any loader siblings.
+/// Even an open shared frame can already have an outward path. This is
+/// coverage, not a list of own competitors: a path won by a local binding
+/// agrees in both contexts. The lint compares the remaining paths only;
+/// it cannot describe every standalone alternative from this summary.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CalleeContinuation(pub(crate) FrameCoverage);
+
+impl CalleeContinuation {
+    pub fn shared(self) -> FrameCoverage {
+        self.0
+    }
 }
 
 /// Which part of the callee's handlers the indexing decision used.
@@ -1484,6 +1534,13 @@ pub enum CalleeUsage {
 }
 
 impl CalleeDependency {
+    pub fn site(&self) -> CalleeSite {
+        self.site
+    }
+    pub fn continuation(&self) -> CalleeContinuation {
+        self.continuation
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }

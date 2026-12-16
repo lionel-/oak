@@ -2,6 +2,7 @@
 
 use std::iter;
 
+use oak_semantic::semantic_index::CalleeKind;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::SourceRank;
 
@@ -60,6 +61,23 @@ impl SourceCallView {
     /// across an edit can name a different call.
     pub fn ranks(&self) -> &[SourceRank] {
         &self.ranks
+    }
+
+    /// The inherited-shadow lint needs only presence and independent skip
+    /// evidence at these ranks, never the caller's final value or a type.
+    pub(crate) fn callee(&self, db: &dyn Db, name: &str) -> Option<(bool, CalleeKind)> {
+        let index = self.file.semantic_index(db);
+        let mut definite = true;
+        let kind = self
+            .ranks
+            .iter()
+            .filter_map(|&rank| {
+                let bindings = index.bindings_at_source(rank, name);
+                definite &= bindings.is_some_and(|bindings| !bindings.may_be_unbound());
+                bindings.map(|bindings| index.binding_kind(ScopeId::from(0), bindings))
+            })
+            .reduce(CalleeKind::join)?;
+        Some((definite, kind))
     }
 
     /// Whether `name` is bound at the view's calls as a lookup walk covers

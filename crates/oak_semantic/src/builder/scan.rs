@@ -73,6 +73,7 @@ use crate::resolver::ImportsResolver;
 use crate::resolver::SourceResolution;
 use crate::semantic_index::AmbiguityReason;
 use crate::semantic_index::AttachSite;
+use crate::semantic_index::CalleeContinuation;
 use crate::semantic_index::CalleeKind;
 use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
@@ -371,6 +372,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 FlowValue::unknown()
             },
             Some((name, range)) => {
+                let annotated = self.resolver.declarations().annotates(&name);
                 let assigned = self.record_binding(name, range, |this| {
                     if this.scan.order == ScanOrder::Unordered {
                         // A literal cannot supply a callable, even where we
@@ -389,6 +391,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     };
                     this.assignment_value(value)
                 });
+                if annotated &&
+                    assigned.kind().skips(UseKind::Callee) &&
+                    assigned.lookups().is_empty()
+                {
+                    self.scan.independent_skips.insert(range, assigned.kind());
+                }
                 assigned
             },
             // Target calls such as `quote()` can hide the root from lookup.
@@ -789,7 +797,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             possible_write,
             selection,
             target_lookups,
+            continuation,
         } = self.resolve_effects(call, head);
+        if source.is_some() || attach.is_some() {
+            self.scan
+                .call_resolutions
+                .entry(call.syntax().text_trimmed_range())
+                .or_default()
+                .continuation = continuation;
+        }
         // A placed `eval(quote(...))` returns before ordinary call effects.
         if !self.scan.cursor.dead {
             self.scan.import_dependent_write |= target_lookups;
@@ -1589,6 +1605,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             {
                 self.scan.bound_so_far.callees.untracked_writes.insert(name);
             }
+            if !kind.skips(UseKind::Callee) {
+                resolution.callees.remove(name);
+            }
             *export_coverage = compose_source_coverage(coverage, *export_coverage);
             if *export_coverage != Some(PathCoverage::Full) {
                 let site = EffectSite::from_coverage(*export_coverage, source_range);
@@ -1942,6 +1961,8 @@ fn names_unknown_binding(name: &str) -> bool {
 /// - `assign`: the bindings `assign()`-like calls create in the current scope.
 #[derive(Default)]
 pub(super) struct CallResolution {
+    pub(super) value_dependencies: Vec<usize>,
+    pub(super) continuation: CalleeContinuation,
     pub(super) arguments: ArgumentEffects,
     pub(super) attach: Option<(String, Option<PathCoverage>)>,
     pub(super) source: Vec<SourcedFile>,

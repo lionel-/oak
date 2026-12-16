@@ -392,6 +392,20 @@ impl FileLoadLayers {
     /// `source()` edge. The first file in lookup order identifies the frame
     /// even if a duplicate layer is omitted when several paths merge.
     fn definition_layers(&self) -> impl Iterator<Item = InheritedLayer> + '_ {
+        self.environment_layers()
+            .filter(|entry| {
+                entry.layer != ResolutionLayer::Import(ImportLayer::File(self.current_file))
+            })
+            .chain(self.enclosing.iter().cloned().map(|layer| InheritedLayer {
+                layer,
+                frame: LookupFrame::Independent,
+                certain: true,
+            }))
+    }
+
+    /// Keep the file's own position for consumers that insert a point
+    /// snapshot there, rather than looking at its exports.
+    fn environment_layers(&self) -> impl Iterator<Item = InheritedLayer> + '_ {
         self.environments
             .lookup_frames()
             .enumerate()
@@ -401,19 +415,12 @@ impl FileLoadLayers {
                     (0, _) | (_, None) => LookupFrame::Shared,
                     (_, Some(&owner)) => LookupFrame::Parent(owner),
                 };
-                files
-                    .filter(|&file| file != self.current_file)
-                    .map(move |file| InheritedLayer {
-                        layer: ResolutionLayer::Import(ImportLayer::File(file)),
-                        frame,
-                        certain: true,
-                    })
+                files.map(move |file| InheritedLayer {
+                    layer: ResolutionLayer::Import(ImportLayer::File(file)),
+                    frame,
+                    certain: true,
+                })
             })
-            .chain(self.enclosing.iter().cloned().map(|layer| InheritedLayer {
-                layer,
-                frame: LookupFrame::Independent,
-                certain: true,
-            }))
     }
 
     /// The file's own context as an import listing, without stub-only layers.
@@ -462,7 +469,7 @@ impl FileLoadLayers {
 
     /// The file's own context and its sourcing contexts `sites`, flattened
     /// into one lookup order ending in this context's tail. Walks `own` as
-    /// [`InheritedLayers::lookup_orders()`] does. `direct` picks each site's
+    /// [`InheritedLayers::alternatives()`] does. `direct` picks each site's
     /// own definition layers.
     fn flattened_lookup_order(
         &self,
@@ -890,29 +897,6 @@ impl InheritedLayers {
             .chain(rest.iter().map(|inherited| inherited.layer.clone()))
     }
 
-    /// One lookup order per tail from [`Self::tails()`], including the sourced
-    /// file's `own` attaches.
-    ///
-    /// The walk over `own` is seeded with only the sourced file's own tail.
-    /// Sourcing paths share these names, but an attach from one path may not
-    /// have run in another, so sourcing-file attaches do not seed the walk.
-    fn lookup_orders(&self, db: &dyn SourceDb, own: &OwnAttaches) -> Vec<Vec<ResolutionLayer>> {
-        let own = own.band_after_tail(db).layers();
-        let enclosing: Vec<ResolutionLayer> = self.enclosing_layers().cloned().collect();
-        self.tails()
-            .map(|tail| {
-                lookup_order_with_tail(
-                    &enclosing,
-                    own.iter().cloned().map(ResolutionLayer::Import),
-                    self.attaches.layers(),
-                    tail.expand(db),
-                    |layer| layer,
-                )
-                .collect()
-            })
-            .collect()
-    }
-
     /// Lookup alternatives per tail and `source()` call, with each layer
     /// paired with whether it is certain. Eager calls have separate lookup
     /// orders. A function-body call can run before the parent's definitions
@@ -1116,22 +1100,19 @@ pub(crate) fn same_attach_view(
     })
 }
 
-/// A file's own context and each of its sourcing contexts in lookup order,
-/// as seen from one position. Comparing a call's resolution across them finds
-/// calls whose effect depends on how the file runs.
-pub(crate) struct ContextLookups {
-    pub own: Vec<ResolutionLayer>,
-    /// One entry per sourcing file and search-path tail it runs under.
-    pub sourcing: Vec<(File, Vec<ResolutionLayer>)>,
+/// Keep the loader and each caller rank and search-path tail separate.
+/// Replay slots are expanded for the actual head, not the first use that
+/// happened to populate this cache.
+pub(crate) struct ContextLookups<'db> {
+    pub own: Vec<LookupLayer<'db>>,
+    pub sourcing: Vec<(File, Vec<LookupLayer<'db>>)>,
 }
 
-/// [`ContextLookups`] for positions in one file, memoized by what decides
-/// them: the collation view and the own attaches the position sees. Calls in
-/// one scope share both, and each computation runs one attach walk per
-/// context.
+/// Cache one file's lookup layers by collation view and the ordered lists of
+/// visible top-level and body attaches.
 pub(crate) struct ContextLookupsAt<'db> {
     file: File,
-    entries: FxHashMap<(CollationView, Vec<&'db str>, Vec<&'db str>), ContextLookups>,
+    entries: FxHashMap<(CollationView, Vec<&'db str>, Vec<&'db str>), ContextLookups<'db>>,
 }
 
 impl<'db> ContextLookupsAt<'db> {
@@ -1142,16 +1123,39 @@ impl<'db> ContextLookupsAt<'db> {
         }
     }
 
-    /// A call at `offset` sees what [`File::imports_at()`] sees, but with the
-    /// own and sourcing contexts kept apart.
-    pub(crate) fn at(&mut self, db: &'db dyn Db, offset: TextSize) -> &ContextLookups {
+    /// Calls in one scope share a collation view and can reuse the same layers
+    /// until the visible attaches change. Replay still uses each head's offset.
+    pub(crate) fn at(
+        &mut self,
+        db: &'db dyn Db,
+        scope: ScopeId,
+        offset: TextSize,
+    ) -> &ContextLookups<'db> {
         let file = self.file;
-        let view = ImportView::at(db, file, offset);
+        let index = file.semantic_index(db);
+        let view = ImportView::in_scope(index, scope, offset);
         let own = file.own_attaches(db, view.attaches);
-        let key = (view.collation, own.top_level.clone(), own.in_bodies.clone());
-        self.entries
-            .entry(key)
-            .or_insert_with(|| file.context_lookups(db, view.collation, &own))
+        let key = (view.collation, own.top_level, own.in_bodies);
+        self.entries.entry(key).or_insert_with(|| {
+            let mut contexts = ContextLookups {
+                own: Vec::new(),
+                sourcing: Vec::new(),
+            };
+            for (path, layers) in file.lookup_alternatives_in(db, view, true, true, Some(index)) {
+                match path {
+                    None => {
+                        let loader = file.cross_file_layers(db, view.collation);
+                        contexts.own = loader
+                            .environment_layers()
+                            .map(|entry| entry.lookup_layer())
+                            .chain(layers)
+                            .collect();
+                    },
+                    Some(path) => contexts.sourcing.push((path.file, layers)),
+                }
+            }
+            contexts
+        })
     }
 }
 
@@ -1478,32 +1482,6 @@ impl File {
     /// workspace file.
     fn can_be_sourced(self, db: &dyn Db) -> bool {
         self.path(db).is_file() && !load_kind(db, self).fixes_load_order()
-    }
-
-    /// The file's own context and each sourcing context, both as seen by a
-    /// call in the view `collation` that sees the `own` attaches.
-    fn context_lookups(
-        self,
-        db: &dyn Db,
-        collation: CollationView,
-        own: &OwnAttaches,
-    ) -> ContextLookups {
-        let own_lookup = self
-            .cross_file_layers(db, collation)
-            .resolution_order(db, own);
-        let sourcing = self
-            .listed_layers(db, collation)
-            .iter()
-            .flat_map(|site| {
-                site.lookup_orders(db, own)
-                    .into_iter()
-                    .map(|layers| (site.file, layers))
-            })
-            .collect();
-        ContextLookups {
-            own: own_lookup,
-            sourcing,
-        }
     }
 
     /// The `library()` and `require()` calls visible to `view`, in call

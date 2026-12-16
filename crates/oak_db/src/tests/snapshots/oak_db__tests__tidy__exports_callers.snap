@@ -5,6 +5,7 @@ expression: "oak_tidy::exports_callers(&workspace_root)"
 ---
 == end-of-file exports callers ==
 crates/oak_db/src/file_bindings.rs: File::bindings -> exports
+crates/oak_db/src/file_diagnostics.rs: CalleePoint::add_file -> exports
 crates/oak_db/src/file_exports.rs: export_definitions -> exports
 crates/oak_db/src/file_resolve.rs: File::collect_exports -> exports
 crates/oak_db/src/file_visible_names.rs: VisibleNamesBuilder::add_layer -> exports
