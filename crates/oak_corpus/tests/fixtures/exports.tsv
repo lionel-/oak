@@ -1,0 +1,6 @@
+base	assign
+base	identity
+base	local
+base	quote
+base	source
+base	library

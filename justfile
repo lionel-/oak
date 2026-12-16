@@ -49,6 +49,19 @@ fuzz-corpus:
 fuzz-explore: fuzz-corpus
   cd crates/oak_db/fuzz && cargo +nightly fuzz run -s none scenario corpus/scenario -- -runs=100000 -max_len=32768 -timeout=20
 
+# Analyze prepared projects with the current Oak build.
+[no-cd]
+[positional-arguments]
+corpus-run *ARGS:
+  @cd {{quote(justfile_directory())}} && cargo build --quiet --release -p oak_corpus
+  @{{quote(justfile_directory() / "target/release/oak_corpus")}} run "$@"
+
+# Compare two completed corpus runs.
+[no-cd]
+corpus-compare BEFORE AFTER:
+  @cd {{quote(justfile_directory())}} && cargo build --quiet --release -p oak_corpus
+  @{{quote(justfile_directory() / "target/release/oak_corpus")}} compare {{quote(BEFORE)}} {{quote(AFTER)}}
+
 # The benchmarks drive `oak_lsp::harness`, which requires the `testing` feature.
 # Run diagnostics, navigation, type_hover and workspace_symbols without retaining a
 # Criterion baseline.

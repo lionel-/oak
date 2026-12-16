@@ -1729,6 +1729,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "oak_corpus"
+version = "0.1.0"
+dependencies = [
+ "aether_path",
+ "anyhow",
+ "clap",
+ "futures",
+ "hex",
+ "oak_db",
+ "oak_package_metadata",
+ "oak_scan",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "walkdir",
+]
+
+[[package]]
 name = "oak_db"
 version = "0.1.0"
 dependencies = [

@@ -99,6 +99,7 @@ The workspace's crates:
 - **oak_package_metadata**: Readers for `DESCRIPTION`, `NAMESPACE` and `INDEX`.
 - **oak_source**, **oak_srcref**, **oak_sidecar**: Recover package sources (CRAN and base R archives, srcrefs of installed packages) and package facts from R subprocesses.
 - **oak_cache**: The on-disk directory cache these crates share.
+- **oak_corpus**: Development binary for running Oak diagnostics on prepared R projects and comparing result files. Nothing depends on it.
 - **oak_tidy**: Test-support checks: Salsa query inventory and accessor-caller snapshots, and the crate-graph check.
 - **aether_lsp_utils**, **aether_path**, **aether_r_process**, **oak_core**, **oak_index_vec**, **stdext**: Support crates for LSP conversions, file identities, R subprocesses and extensions to the standard library.
 

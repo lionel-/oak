@@ -1,0 +1,33 @@
+[package]
+name = "oak_corpus"
+version = "0.1.0"
+description = "Run Oak diagnostics on prepared script projects and compare results"
+publish = false
+
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aether_path.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+futures.workspace = true
+hex.workspace = true
+oak_db.workspace = true
+oak_package_metadata.workspace = true
+oak_scan.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+walkdir.workspace = true
+
+[build-dependencies]
+hex.workspace = true
+sha2.workspace = true
