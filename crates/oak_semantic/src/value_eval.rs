@@ -28,6 +28,26 @@ use crate::semantic_index::UseKind;
 use crate::value::Double;
 use crate::value::Value;
 
+/// The result of a call to a declared environment producer.
+#[derive(Clone, Copy)]
+pub(crate) enum Produced {
+    /// The callee is uncertain, the match failed, or the selected branch
+    /// doesn't promise an environment.
+    Unsettled,
+    /// The result is an environment. Callee lookup skips a binding that
+    /// holds it even when the scan can't identify its frame.
+    Environment(CallEnv),
+}
+
+impl Produced {
+    fn frame(self) -> CallEnv {
+        match self {
+            Self::Unsettled => CallEnv::Unknown,
+            Self::Environment(env) => env,
+        }
+    }
+}
+
 /// A callee that static evaluation resolved through the imports resolver
 /// after the local search left a path open. The resolver's
 /// answer depends on the imports the file sees, which differ between sourcing
@@ -395,16 +415,18 @@ impl CallContext<'_> {
         self.scope.may_write(value, name)
     }
 
-    pub(crate) fn resolve_producer(&mut self, call: &RCall) -> Option<CallEnv> {
+    pub(crate) fn resolve_producer(&mut self, call: &RCall) -> CallEnv {
         let resolution = self.scope.resolve_callee(call);
         self.produced_environment(call, &resolution)
+            .map_or(CallEnv::Unknown, Produced::frame)
     }
 
+    /// `None` if the callee has no declaration that produces an environment.
     pub(crate) fn produced_environment(
         &mut self,
         call: &RCall,
         resolution: &CalleeResolution,
-    ) -> Option<CallEnv> {
+    ) -> Option<Produced> {
         let declaration = resolution.declaration()?;
         if !declaration.produces_environment() {
             return None;
@@ -413,21 +435,25 @@ impl CallContext<'_> {
         let imported = resolution.origin == CalleeOrigin::Import;
         self.callee_imports.imported_frame |= imported;
         if resolution.is_uncertain(Declaration::produces_environment) {
-            return Some(CallEnv::Unknown);
+            return Some(Produced::Unsettled);
         }
+        let previous = self.used_imported_frame;
         let matched = CallMatch::new(declaration, call);
-        if !self.inert_arguments(&matched) {
-            return Some(CallEnv::Unknown);
-        }
+        let produced = match matched.returned_environment(self) {
+            None => Produced::Unsettled,
+            // The only `Returns` condition in the bundled producers is
+            // `missing()`, which reads the match, not argument values. An
+            // argument can still change the frame another argument names.
+            Some(_) if !self.inert_arguments(&matched) => Produced::Environment(CallEnv::Unknown),
+            Some(operand) => Produced::Environment(matched.environment_frame(operand, self)),
+        };
         // A fresh frame doesn't write through its parent, even when the
         // parent was imported, as in `new.env(parent = environment())`.
-        let previous = self.used_imported_frame;
-        let env = matched.produced_environment(self);
-        match env {
+        match produced.frame() {
             CallEnv::Caller | CallEnv::Global => self.used_imported_frame |= imported,
             CallEnv::NewUnderCaller | CallEnv::Unknown => self.used_imported_frame = previous,
         }
-        Some(env)
+        Some(produced)
     }
 
     fn consume_skip(&mut self, resolution: &CalleeResolution) {

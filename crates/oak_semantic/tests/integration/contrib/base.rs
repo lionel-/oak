@@ -7625,6 +7625,95 @@ fn test_requires_stable_evidence() {
 }
 
 #[test]
+fn test_environment_without_usable_frame_is_skipped() {
+    assert_eq!(sourced_paths("source <- base::new.env(); source('a.R')"), [
+        "a.R"
+    ]);
+    assert_eq!(
+        sourced_paths("if (k) new.env <- function() identity; source <- new.env(); source('a.R')"),
+        Vec::<String>::new()
+    );
+    let paths = |prefix: &str| {
+        sourced_paths(&format!(
+            "{prefix}; p <- 'a.R'; quote(p <- 'b.R'); source(p)"
+        ))
+    };
+    for prefix in [
+        "quote <- new.env()",
+        "quote <- base::new.env()",
+        "quote <- new.env(parent = globalenv())",
+        "quote <- new.env(parent = g())",
+        "quote <- parent.frame(1)",
+        "quote <- if (k) new.env() else 1",
+        "quote <- if (k) new.env(parent = g()) else environment()",
+        "e <- new.env(); quote <- e",
+        // Both paths reach base `quote()`: one skips the environment and
+        // the other has no local binding.
+        "if (k) quote <- new.env()",
+    ] {
+        assert_eq!(paths(prefix), ["a.R"]);
+    }
+    // A direct `Environment` result needs no argument placement.
+    assert_eq!(
+        sourced_paths(
+            "f <- function(...) { quote <- new.env(...); p <- 'a.R'; quote(p <- 'b.R'); source(p) }"
+        ),
+        ["a.R"]
+    );
+    assert_eq!(
+        sourced_paths(
+            "local({ quote <- new.env(parent = g()); p <- 'a.R'; quote(p <- 'b.R'); source(p) })"
+        ),
+        ["a.R"]
+    );
+    // The producer may be disputed, the match rejected, or the selected
+    // branch missing. None establishes a non-function.
+    for prefix in [
+        "if (k) new.env <- function() identity; quote <- new.env()",
+        "quote <- new.env(bad = 1)",
+        "quote <- environment(sum)",
+        // Another write or branch can supply a callable even when the
+        // producer itself is settled.
+        "quote <- if (k) new.env() else g()",
+        "quote <- new.env(); f <- function() quote <<- identity",
+    ] {
+        assert_eq!(paths(prefix), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn test_later_binding_can_mask_an_environment_producer_in_a_function() {
+    let code = "f <- function() { p <- 'a.R'; quote <- new.env(); quote(p <- 'b.R'); source(p) }; new.env <- function() identity; f()";
+    assert_eq!(sourced_paths(code), Vec::<String>::new());
+}
+
+#[test]
+fn test_conditional_attach_can_mask_an_environment_producer() {
+    let paths = |code: &str| {
+        sourced_paths_with(
+            code,
+            TestImportsResolver::with_base().with_exports("mask", &["new.env"]),
+        )
+    };
+    let code = "if (k) library(mask); p <- 'a.R'; quote <- new.env(); quote(p <- 'b.R'); source(p)";
+    assert_eq!(paths(code), Vec::<String>::new());
+    assert_eq!(
+        paths(&format!("f <- function() {{ {code} }}; f()")),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn test_environment_skip_on_a_loop_back_edge() {
+    // The first iteration skips the environment. Only the write on the
+    // back edge can supply a function to a later iteration.
+    let index =
+        index_with_base("quote <- new.env(); while (k) { quote(y <- 1); quote <- identity }");
+    assert_eq!(index.export("y").count(), 0);
+    assert_eq!(shadow_sites(&index), [(32..45, 47..52)]);
+}
+
+#[test]
 fn test_eager_and_lazy_competitors() {
     for (name, call) in [
         ("local", "local({ y <- 1 })"),

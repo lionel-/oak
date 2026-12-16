@@ -2734,6 +2734,63 @@ fn test_skip_cannot_export_conditional_constant() {
     );
 }
 
+/// A sourcing file can mask an unqualified producer. Whether the scan can
+/// identify the frame, as it can for `environment()`, makes no difference.
+#[test]
+fn test_environment_skip_is_exported_only_for_a_qualified_producer() {
+    for (producer, main_paths) in [
+        ("environment()", vec!["defs.R"]),
+        ("new.env()", vec!["defs.R"]),
+        ("base::environment()", vec!["defs.R", "a.R"]),
+        ("base::new.env()", vec!["defs.R", "a.R"]),
+        ("base::parent.frame(1)", vec!["defs.R", "a.R"]),
+    ] {
+        let mut db = TestDb::new();
+        let binding = format!("source <- {producer}");
+        let (_, files) = setup_workspace(&mut db, &[
+            ("defs.R", &binding),
+            ("main.R", "source('defs.R'); source('a.R')"),
+            ("direct.R", &format!("{binding}; source('a.R')")),
+            ("a.R", "x <- 1"),
+        ]);
+        assert_eq!(source_paths(&db, files[1]), main_paths);
+        assert_eq!(source_paths(&db, files[2]), ["a.R"]);
+    }
+}
+
+/// The mask can make `quote()` run `identity()` instead, so the helper
+/// cannot export `x` as exact unless the producer is qualified.
+#[test]
+fn test_masked_producer_withholds_exports_of_a_skip() {
+    for (producer, mask, exported) in [
+        ("environment()", "environment", false),
+        ("new.env()", "new.env", false),
+        ("new.env(parent = g())", "new.env", false),
+        ("parent.frame(1)", "parent.frame", false),
+        ("base::new.env()", "new.env", true),
+    ] {
+        let mut db = TestDb::new();
+        let (_, files) = setup_workspace(&mut db, &[
+            (
+                "helpers.R",
+                &format!("quote <- {producer}; x <- 'a.R'; quote(x <- 'b.R')"),
+            ),
+            (
+                "main.R",
+                &format!("{mask} <- function(...) identity; source('helpers.R'); source(x)"),
+            ),
+            ("a.R", "y <- 1"),
+        ]);
+        assert_eq!(files[0].export_values(&db).contains_key("x"), exported);
+        let paths = if exported {
+            vec!["helpers.R", "a.R"]
+        } else {
+            vec!["helpers.R"]
+        };
+        assert_eq!(source_paths(&db, files[1]), paths);
+    }
+}
+
 #[test]
 fn test_unconfirmed_masks_dispute_writes_and_attaches() {
     let mut db = TestDb::new();

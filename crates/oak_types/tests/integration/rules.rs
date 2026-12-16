@@ -97,6 +97,37 @@ fn test_declared_environment_results() {
     );
 }
 
+/// A skipped producer result must have environment type here. The call
+/// head then names base `quote()`, and the scan records no write to `p`.
+#[test]
+fn test_environment_binding_is_skipped_by_scan_and_types() {
+    let code = |call: &str| format!("p <- 'a.R'\nquote <- {call}\nquote\nquote(p <- 'b.R')\np\n");
+    for code in [
+        code("environment()"),
+        code("globalenv()"),
+        code("new.env()"),
+        code("new.env(hash = FALSE)"),
+        code("new.env(parent = g())"),
+        code("parent.frame()"),
+        code("parent.frame(1)"),
+        code("rlang::current_env()"),
+        code("rlang::caller_env(2)"),
+        format!("f <- function(...) {{\n{}}}", code("new.env(...)")),
+    ] {
+        assert_eq!(type_in(&code, "quote\n"), shown("environment"));
+        assert_eq!(
+            type_in(&code, "quote("),
+            shown("function(expr) -> .(substitute(expr))")
+        );
+        assert_eq!(type_in(&code, "p\n"), shown("\"a.R\""));
+    }
+    for call in ["environment(sum)", "new.env(bad = 1)"] {
+        let code = code(call);
+        assert_eq!(type_in(&code, "quote("), shown("Unknown"));
+        assert_eq!(type_in(&code, "p\n"), shown("\"b.R\""));
+    }
+}
+
 #[test]
 fn test_environment_argument_precedes_the_block() {
     for call in [

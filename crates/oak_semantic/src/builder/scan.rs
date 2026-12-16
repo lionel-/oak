@@ -88,6 +88,7 @@ use crate::semantic_index::UseKind;
 use crate::value::Value;
 use crate::value_eval::literal_value;
 use crate::value_eval::within_budget;
+use crate::value_eval::Produced;
 
 // Traversal
 
@@ -483,11 +484,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 if let Some(result) = ctx.produced_environment(call, &resolution) {
                     let lookups = ctx.into_lookups();
                     return match result {
-                        CallEnv::Caller => FlowValue::Environment(ScanEnv::Frame(frame), lookups),
-                        CallEnv::Global => FlowValue::Environment(ScanEnv::Global, lookups),
-                        CallEnv::NewUnderCaller | CallEnv::Unknown => {
-                            FlowValue::Other(CalleeKind::Unknown, lookups)
+                        Produced::Environment(CallEnv::Caller) => {
+                            FlowValue::Environment(ScanEnv::Frame(frame), lookups)
                         },
+                        Produced::Environment(CallEnv::Global) => {
+                            FlowValue::Environment(ScanEnv::Global, lookups)
+                        },
+                        Produced::Environment(CallEnv::NewUnderCaller | CallEnv::Unknown) => {
+                            FlowValue::Other(CalleeKind::NonFunction, lookups)
+                        },
+                        Produced::Unsettled => FlowValue::Other(CalleeKind::Unknown, lookups),
                     };
                 }
                 let value = ctx.static_call_value(call, &resolution);

@@ -60,6 +60,8 @@ pub(crate) enum CallEnv {
     /// A new environment whose parent is the scope containing the call.
     NewUnderCaller,
     /// An environment Oak doesn't identify, such as an uninterpreted default.
+    /// From [`ArgumentReader::environment()`] it also covers a value that
+    /// may not be an environment.
     Unknown,
 }
 
@@ -104,8 +106,8 @@ impl Declaration {
         })
     }
 
-    /// A bare result kind is for inference alone. Only an operand can
-    /// identify the frame in which another call runs.
+    /// The scan resolves a producer only if at least one branch can name
+    /// a frame. Other branches may still guarantee an environment.
     pub fn produces_environment(&self) -> bool {
         self.return_operand().is_some_and(environment_result)
     }
@@ -141,37 +143,60 @@ impl CallMatch<'_> {
         &self,
         constant: impl Fn(&AnyRExpression) -> Option<Value>,
     ) -> DeclaredResult<'_> {
+        self.selected_result(&mut InferredValues(constant))
+    }
+
+    /// Select the result as `declared_result()` does and return the frame
+    /// operand if the selected type is an environment.
+    ///
+    /// `None` means the result isn't known to be an environment. `Some(None)`
+    /// means it is one, but the declaration gives no frame operand.
+    pub(crate) fn returned_environment(
+        &self,
+        reader: &mut dyn ArgumentReader,
+    ) -> Option<Option<&Operand>> {
+        match self.selected_result(reader) {
+            DeclaredResult::Type(TypeExpr::Environment(operand)) => Some(operand.as_deref()),
+            _ => None,
+        }
+    }
+
+    /// The frame `operand` names at this call. Only a certain placement
+    /// says which argument the operand's formal reads.
+    pub(crate) fn environment_frame(
+        &self,
+        operand: Option<&Operand>,
+        reader: &mut dyn ArgumentReader,
+    ) -> CallEnv {
+        match operand {
+            Some(operand) if self.placement() == Placement::Certain => {
+                self.operands().raw_environment(Some(operand), reader)
+            },
+            _ => CallEnv::Unknown,
+        }
+    }
+
+    fn selected_result(&self, reader: &mut dyn ArgumentReader) -> DeclaredResult<'_> {
         let Some(operand) = self.declaration.return_operand() else {
             return self.combine_result();
         };
         if self.matched.is_rejected() {
             return DeclaredResult::Withheld;
         }
-        match operand {
-            Operand::Type(ty) => DeclaredResult::Type(ty),
-            Operand::If { .. } => self
-                .return_type(&mut InferredValues(constant))
-                .map_or(DeclaredResult::Withheld, DeclaredResult::Type),
-            Operand::Hole(_) => DeclaredResult::Withheld,
+        if matches!(operand, Operand::If { .. }) && self.placement() != Placement::Certain {
+            return DeclaredResult::Withheld;
+        }
+        match self.operands().select(operand, reader) {
+            Some(Operand::Type(ty)) => DeclaredResult::Type(ty),
+            _ => DeclaredResult::Withheld,
         }
     }
 
-    fn return_type(&self, reader: &mut dyn ArgumentReader) -> Option<&TypeExpr> {
-        if self.placement() != Placement::Certain {
-            return None;
+    fn produced_environment(&self, reader: &mut dyn ArgumentReader) -> CallEnv {
+        match self.returned_environment(reader) {
+            Some(operand) => self.environment_frame(operand, reader),
+            None => CallEnv::Unknown,
         }
-        let operand = self.declaration.return_operand()?;
-        let Operand::Type(ty) = self.operands().select(operand, reader)? else {
-            return None;
-        };
-        Some(ty)
-    }
-
-    pub(crate) fn produced_environment(&self, reader: &mut dyn ArgumentReader) -> CallEnv {
-        let Some(TypeExpr::Environment(Some(operand))) = self.return_type(reader) else {
-            return CallEnv::Unknown;
-        };
-        self.operands().raw_environment(Some(operand), reader)
     }
 }
 
@@ -344,7 +369,7 @@ impl ArgumentReader for CallContext<'_> {
             AnyRExpression::RIdentifier(identifier) => {
                 self.environment_binding(&identifier.name_text())
             },
-            AnyRExpression::RCall(call) => self.resolve_producer(call).unwrap_or(CallEnv::Unknown),
+            AnyRExpression::RCall(call) => self.resolve_producer(call),
             _ => CallEnv::Unknown,
         }
     }

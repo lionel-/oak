@@ -208,6 +208,7 @@ fn test_new_environment_uses_the_matched_parent() {
     }
     for producer in [
         "new.env(FALSE, other)",
+        "new.env(parent = g())",
         "new.env(parent = parent.frame())",
         "new.env(size = { p <- 'b.R'; 10L })",
     ] {
@@ -247,6 +248,9 @@ fn test_environment_and_logical_source_destinations() {
             "a.R"
         ]);
     }
+    let index = index_with_base("source('a.R', local = new.env(parent = g()))");
+    assert!(index.has_dynamic_source());
+    assert_eq!(index.semantic_calls(), []);
     for local in [
         "new.env()",
         "unknown",
