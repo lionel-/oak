@@ -1,5 +1,4 @@
 use std::ops::Range;
-use std::sync::Arc;
 
 use aether_parser::parse;
 use aether_parser::RParserOptions;
@@ -21,6 +20,7 @@ use oak_semantic::effects::ScopeContext;
 use oak_semantic::effects::StaticValue;
 use oak_semantic::name_set::NameSet;
 use oak_semantic::resolver::AttachLookup;
+use oak_semantic::resolver::ImportedEffects;
 use oak_semantic::semantic_index::AmbiguityReason;
 use oak_semantic::semantic_index::AttachRegion;
 use oak_semantic::semantic_index::CalleeUsage;
@@ -41,7 +41,6 @@ use oak_semantic::semantic_index::UseKind;
 use oak_semantic::stubs::bundled_declarations;
 use oak_semantic::value::Double;
 use oak_semantic::value::Value;
-use oak_semantic::Declaration;
 use oak_semantic::ExportWrites;
 use oak_semantic::ImportsResolver;
 use oak_semantic::NoopImportsResolver;
@@ -95,10 +94,10 @@ impl ImportsResolver for ConstResolver {
         Some(self.0.clone())
     }
 
-    fn resolve_effects(&mut self, name: &str, _: &[String]) -> Option<Arc<Declaration>> {
+    fn resolve_effects(&mut self, name: &str, _: UseKind, _: &[String]) -> ImportedEffects {
         // `source()` recognition runs on the resolve path, so a source-only
         // resolver still has to resolve base effects for `source` to be seen.
-        bundled_declarations().lookup("base", name)
+        ImportedEffects::Settled(bundled_declarations().lookup("base", name))
     }
 
     fn declarations(&self) -> &DeclarationTable {
@@ -114,8 +113,8 @@ impl ImportsResolver for MapResolver {
         self.0.get(path).cloned()
     }
 
-    fn resolve_effects(&mut self, name: &str, _: &[String]) -> Option<Arc<Declaration>> {
-        bundled_declarations().lookup("base", name)
+    fn resolve_effects(&mut self, name: &str, _: UseKind, _: &[String]) -> ImportedEffects {
+        ImportedEffects::Settled(bundled_declarations().lookup("base", name))
     }
 
     fn declarations(&self) -> &DeclarationTable {
@@ -156,15 +155,15 @@ impl ImportsResolver for MultiFileResolver {
         self.sources.get(path).cloned()
     }
 
-    fn resolve_effects(&mut self, name: &str, _: &[String]) -> Option<Arc<Declaration>> {
+    fn resolve_effects(&mut self, name: &str, _: UseKind, _: &[String]) -> ImportedEffects {
         if name == "source" {
-            return Some(test_declaration(
+            return ImportedEffects::Settled(Some(test_declaration(
                 r#"source <- function(files) {
                     declare(oak(Source(.(files), envir = .(parent.frame()), target = "file_or_dir")))
                 }"#,
-            ));
+            )));
         }
-        bundled_declarations().lookup("base", name)
+        ImportedEffects::Settled(bundled_declarations().lookup("base", name))
     }
 
     fn declarations(&self) -> &DeclarationTable {
@@ -180,13 +179,13 @@ impl ImportsResolver for PositionResolver {
         None
     }
 
-    fn resolve_effects(&mut self, name: &str, _: &[String]) -> Option<Arc<Declaration>> {
+    fn resolve_effects(&mut self, name: &str, _: UseKind, _: &[String]) -> ImportedEffects {
         if name == "source" {
-            return Some(test_declaration(
+            return ImportedEffects::Settled(Some(test_declaration(
                 "source <- function(ignored, file) declare(oak(Source(.(file), envir = .(globalenv()))))",
-            ));
+            )));
         }
-        None
+        ImportedEffects::Settled(None)
     }
 
     fn declarations(&self) -> &DeclarationTable {
@@ -3396,28 +3395,33 @@ impl ImportsResolver for ConditionalValueResolver {
     fn attach_lookup(
         &mut self,
         name: &str,
+        kind: UseKind,
         attached: &[String],
         changed: Range<usize>,
     ) -> AttachLookup {
         if name == "c" && changed.end == attached.len() && !changed.is_empty() {
+            let ImportedEffects::Settled(declaration) = self.resolve_effects(name, kind, attached)
+            else {
+                panic!("Expected a settled lookup")
+            };
             AttachLookup::Supplier {
                 site: changed.end - 1,
-                declaration: self.resolve_effects(name, attached),
+                declaration,
             }
         } else {
             AttachLookup::NotSupplier
         }
     }
 
-    fn resolve_effects(&mut self, name: &str, attached: &[String]) -> Option<Arc<Declaration>> {
+    fn resolve_effects(&mut self, name: &str, _: UseKind, attached: &[String]) -> ImportedEffects {
         if name == "c" {
-            return match attached.last().map(String::as_str) {
+            return ImportedEffects::Settled(match attached.last().map(String::as_str) {
                 Some("testthat") => Some(test_declaration("c <- function(...) declare(oak())")),
                 Some("shiny") => bundled_declarations().lookup("base", "c"),
                 _ => None,
-            };
+            });
         }
-        bundled_declarations().lookup("base", name)
+        ImportedEffects::Settled(bundled_declarations().lookup("base", name))
     }
 
     fn declarations(&self) -> &DeclarationTable {

@@ -164,7 +164,6 @@ function.rs: fn FunctionId<'db>::declaration(self, db: &'db dyn Db) -> Option<Ar
 function.rs: fn FunctionId<'db>::signature(self, db: &'db dyn Db) -> Signature [returns(ref)]
 imports.rs: fn base_binds(db: &'db dyn Db, base: Package, name: Name<'db>) -> bool [cycle_result = base_binds_cycle_result]
 imports.rs: fn lazy_data_contains(db: &'db dyn SourceDb, package: Package, name: Name<'db>) -> Option<bool> [returns(copy)]
-imports.rs: fn package_layer_binds(db: &'db dyn SourceDb, package: Package, name: Name<'db>) -> bool
 imports.rs: fn source_dir_scripts(db: &dyn SourceDb, file: File, path: String, walk: DirWalk) -> Vec<File> [returns(ref)]
 load_context.rs: fn load_kind(db: &dyn SourceDb, file: File) -> LoadKind [returns(copy)]
 load_context/contrib/shiny.rs: fn is_shiny_entry_file(db: &dyn SourceDb, file: File) -> bool [returns(copy)]
@@ -185,6 +184,7 @@ package_rd.rs: fn Package::rd_alias_index(self, db: &dyn SourceDb) -> FxHashMap<
 package_rd.rs: fn rd_bytes(db: &'db dyn SourceDb, rd: RdKey<'db>) -> Option<Arc<[u8]>> [lru = 128]
 package_rd.rs: fn rd_contents(db: &'db dyn SourceDb, rd: RdKey<'db>) -> Option<RdContents> [returns(ref)]
 package_resolve.rs: fn Package::attached_binding(self, db: &'db dyn Db, name: Name<'db>, possible_attach: bool) -> PackageResolution<'db> [returns(copy)]
+package_resolve.rs: fn Package::declared_binding(self, db: &'db dyn SourceDb, name: Name<'db>, visibility: NamespaceVisibility) -> DeclaredBinding<'db> [returns(copy)]
 package_resolve.rs: fn Package::export_in_list(self, db: &'db dyn SourceDb, name: Name<'db>) -> Option<bool> [returns(copy)]
 package_resolve.rs: fn Package::has_conditional_export(self, db: &'db dyn SourceDb, name: Name<'db>) -> bool [returns(copy)]
 package_resolve.rs: fn Package::namespace_binding(self, db: &'db dyn Db, name: Name<'db>, visibility: NamespaceVisibility) -> PackageResolution<'db> [returns(copy)]

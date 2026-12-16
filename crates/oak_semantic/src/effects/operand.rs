@@ -6,6 +6,7 @@ use aether_syntax::AnyRExpression;
 use oak_core::syntax_ext::RIdentifierExt;
 
 use crate::builder::call_head;
+use crate::builder::resolve_qualified_effects;
 use crate::builder::CallHead;
 use crate::declaration::Condition;
 use crate::declaration::Declaration;
@@ -22,6 +23,8 @@ use crate::effects::CombineOperands;
 use crate::effects::DeclarationTable;
 use crate::effects::Placement;
 use crate::effects::SelectedEnv;
+use crate::resolver::ImportedEffects;
+use crate::resolver::ImportsResolver;
 use crate::signature::EnvOperation;
 use crate::signature::FormalDefault;
 use crate::signature::MatchedArguments;
@@ -365,7 +368,7 @@ impl<F: Fn(&AnyRExpression) -> Option<Value>> ArgumentReader for InferredValues<
 /// producer can rule out a write to an enclosing frame. For comparing two
 /// declarations, read a bare call by spelling as well.
 pub(crate) enum SyntaxReader<'a> {
-    Prepass(&'a DeclarationTable),
+    Prepass(&'a dyn ImportsResolver),
     Comparison(&'a DeclarationTable),
 }
 
@@ -378,9 +381,30 @@ impl ArgumentReader for SyntaxReader<'_> {
         let AnyRExpression::RCall(call) = value else {
             return CallEnv::Unknown;
         };
+        let qualified;
         let declaration = match (&*self, call_head(call)) {
             (
-                Self::Prepass(declarations) | Self::Comparison(declarations),
+                Self::Prepass(resolver),
+                CallHead::Qualified {
+                    package,
+                    function,
+                    access,
+                },
+            ) => {
+                qualified = resolve_qualified_effects(
+                    *resolver,
+                    &package,
+                    &function,
+                    access,
+                    Declaration::produces_environment,
+                );
+                let ImportedEffects::Settled(declaration) = &qualified else {
+                    return CallEnv::Unknown;
+                };
+                declaration.as_deref()
+            },
+            (
+                Self::Comparison(declarations),
                 CallHead::Qualified {
                     package, function, ..
                 },

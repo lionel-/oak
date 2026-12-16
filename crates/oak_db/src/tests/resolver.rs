@@ -15,7 +15,11 @@ use oak_semantic::semantic_index::SemanticIndex;
 use salsa::Setter;
 use stdext::SortedVec;
 
+use crate::package_resolve::Binding;
+use crate::package_resolve::Condition;
+use crate::stub_file;
 use crate::test_path::file_path;
+use crate::tests::lookup_readers::install_library;
 use crate::tests::test_db::library_root;
 use crate::tests::test_db::make_package;
 use crate::tests::test_db::set_library_roots;
@@ -25,6 +29,8 @@ use crate::DbInputs;
 use crate::DiagnosticKind;
 use crate::File;
 use crate::FileRevision;
+use crate::Name;
+use crate::NamespaceVisibility;
 use crate::Package;
 use crate::PackageFiles;
 use crate::Root;
@@ -1622,4 +1628,730 @@ fn test_direct_attach_scope_decision() {
     let source = "if (flag) library <- identity\nif (a) library(shiny)\nreactive(x)";
     let file = make_script(&mut db, "a.R", source);
     assert!(!file.semantic_index(&db).diagnostics().iter().any(|diagnostic| matches!(diagnostic, SemanticDiagnostic::AmbiguousCalleeResolution {name, ..} if name == "reactive")));
+}
+
+#[test]
+fn test_attached_dataset_masks_export_for_both_head_orders() {
+    let mut db = TestDb::new();
+    let (front, _) = make_package(&mut db, "front", exporting(&["quote"]), &[(
+        "front/R/quote.R",
+        "quote <- function(x) x",
+    )]);
+    install(&mut db, &[front]);
+    let files = [
+        r#"library(front); quote(y <- 1); "quote"(z <- 1); (quote)(v <- 1); front::quote(q <- 1)"#,
+        r#"library(front); (quote)(v <- 1); "quote"(z <- 1); quote(y <- 1); front::quote(q <- 1)"#,
+    ]
+    .map(|source| make_script(&mut db, "main.R", source));
+    for masked in [false, true, false] {
+        front.set_lazy_data(
+            &mut db,
+            if masked {
+                vec!["quote".to_string()]
+            } else {
+                vec![]
+            },
+        );
+        let answers = files.map(|file| {
+            let index = file.semantic_index(&db);
+            let symbols = index.symbols(ScopeId::from(0));
+            ["y", "z", "v", "q"].map(|name| symbols.get(name).is_some())
+        });
+        assert_eq!(answers, [[!masked, !masked, true, true]; 2]);
+    }
+    front.set_export_names(
+        &mut db,
+        Some(vec!["quote".to_string(), "other".to_string()]),
+    );
+    for file in files {
+        let _ = file.semantic_index(&db);
+        assert_eq!(db.executions_for(SEMANTIC_INDEX, file), 3);
+    }
+}
+
+#[test]
+fn test_guarded_dataset_cannot_dispute_a_direct_call() {
+    let mut db = TestDb::new();
+    let front = install_library(&mut db, &[("front", "export(c)", None, "")])[0];
+    let file = make_script(
+        &mut db,
+        "main.R",
+        "if (k) library(front); source(c('a.R')); source((c)('b.R'))",
+    );
+    front.set_lazy_data(&mut db, vec!["c".to_string()]);
+    assert_eq!(source_paths(&db, file), ["a.R"]);
+    assert!(file.semantic_index(&db).diagnostics().is_empty());
+}
+
+fn source_paths(db: &TestDb, file: File) -> Vec<&str> {
+    file.source_sites(db)
+        .iter()
+        .map(|site| site.path())
+        .collect()
+}
+
+#[test]
+fn unread_data_disputes_a_direct_call_only_over_an_export() {
+    for (namespace, exact) in [("", true), ("export(c)", false)] {
+        let mut db = TestDb::new();
+        let front = install_library(&mut db, &[("front", namespace, None, "")])[0];
+        front.set_has_lazy_data_index(&mut db).to(true);
+        for guard in ["", "if (k) "] {
+            let source = format!("{guard}library(front); source(c('a.R')); source((c)('b.R'))");
+            let file = make_script(&mut db, "main.R", &source);
+            assert_eq!(source_paths(&db, file), exact.then_some("a.R").as_slice());
+            assert!(file.semantic_index(&db).diagnostics().is_empty());
+        }
+    }
+}
+
+#[test]
+fn function_arguments_distinguish_value_reads_from_function_lookup() {
+    let mut db = TestDb::new();
+    let front = install_library(&mut db, &[("front", "export(assign)", None, "")])[0];
+    front.set_lazy_data(&mut db, vec!["assign".to_string()]);
+    for (call, writer) in [
+        ("g(assign)", false),
+        ("g('assign')", false),
+        ("do.call(assign, args)", false),
+        ("do.call((assign), args)", false),
+        ("do.call('assign', args)", true),
+        ("do.call(('assign'), args)", true),
+        ("match.fun(assign)", true),
+        ("match.fun('assign')", true),
+        ("lapply(xs, assign)", true),
+        ("sapply(xs, assign)", true),
+        ("Map(assign, xs)", true),
+        ("Reduce(assign, xs)", true),
+        ("Filter(assign, xs)", true),
+        ("lapply(xs, 'assign')", true),
+        ("lapply(assign, print)", false),
+        ("lapply(xs, (assign))", false),
+        ("base::lapply(FUN = assign, X = xs)", true),
+    ] {
+        let file = make_script(&mut db, "main.R", &format!("library(front); {call}"));
+        let writes = file.semantic_index(&db).export_writes();
+        assert_eq!((call, writes.has_dynamic_exports()), (call, writer));
+    }
+}
+
+#[test]
+fn unread_data_may_let_a_call_reach_a_deeper_writer() {
+    let mut db = TestDb::new();
+    let front = install_library(&mut db, &[(
+        "front",
+        "export(assign)",
+        Some("assign <- function(...) NULL"),
+        "",
+    )])[0];
+    front.set_has_lazy_data_index(&mut db).to(true);
+    let file = make_script(
+        &mut db,
+        "main.R",
+        "library(front); p <- 'a.R'; assign('p', v); source(p)",
+    );
+    assert!(file.source_sites(&db).is_empty());
+    assert_eq!(
+        file.semantic_index(&db).definitions(ScopeId::from(0)).len(),
+        1
+    );
+    front.set_lazy_data(&mut db, vec![]);
+    assert_eq!(source_paths(&db, file), ["a.R"]);
+    front.set_lazy_data(&mut db, vec!["assign".to_string()]);
+    assert!(file.source_sites(&db).is_empty());
+    assert_eq!(
+        file.semantic_index(&db).definitions(ScopeId::from(0)).len(),
+        2
+    );
+}
+
+#[test]
+fn guarded_dataset_does_not_hide_a_dependency_witness() {
+    let mut db = TestDb::new();
+    let front = install_library(&mut db, &[
+        ("front", "export(quote)", None, "other"),
+        ("other", "export(quote)", Some("quote <- function(x) x"), ""),
+    ])[0];
+    front.set_lazy_data(&mut db, vec!["quote".to_string()]);
+    let source = "if (k) library(front); quote(y <- 1)";
+    let file = make_script(&mut db, "main.R", source);
+    let index = file.semantic_index(&db);
+    assert_eq!(index.export("y").count(), 0);
+    let [SemanticDiagnostic::AmbiguousCalleeResolution {
+        name,
+        reason:
+            AmbiguityReason::ConditionalAttach {
+                package,
+                attach_range,
+            },
+        ..
+    }] = index.diagnostics()
+    else {
+        panic!("Expected a conditional attach")
+    };
+    assert_eq!(
+        (
+            name.as_str(),
+            package.as_str(),
+            &source[usize::from(attach_range.start())..usize::from(attach_range.end())]
+        ),
+        ("quote", "front", "library(front)")
+    );
+}
+
+#[test]
+fn an_effect_free_declaration_masks_base_until_the_stub_changes() {
+    for workspace in [false, true] {
+        let mut db = TestDb::new();
+        let Some(stub) = stub_file(&db, "shiny") else {
+            panic!("Missing shiny stub")
+        };
+        let (shiny, _) = make_package(
+            &mut db,
+            "shiny",
+            Namespace::parse("exportPattern('^quote$')")
+                .unwrap_or_else(|_| panic!("Invalid namespace")),
+            &[],
+        );
+        if workspace {
+            attach_to_workspace(&mut db, shiny);
+        } else {
+            install(&mut db, &[shiny]);
+        }
+        let file = make_script(&mut db, "main.R", "library(shiny); quote(y <- 1)");
+        for (text, count) in [
+            ("", 0),
+            ("quote <- function(x) declare(oak(Returns(Never)))", 1),
+            ("", 0),
+        ] {
+            stub.set_source_text_override(&mut db)
+                .to(Some(text.to_string()));
+            assert_eq!(file.semantic_index(&db).export("y").count(), count);
+        }
+    }
+}
+
+#[test]
+fn a_guarded_relay_is_not_a_witness() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[(
+        "wrapper",
+        "export(quote)\nimportFrom(base, quote)",
+        None,
+        "",
+    )]);
+    let file = make_script(
+        &mut db,
+        "main.R",
+        "if (flag) library(wrapper); quote(y <- 1)",
+    );
+    let index = file.semantic_index(&db);
+    assert_eq!(index.export("y").count(), 0);
+    assert!(index.diagnostics().is_empty());
+}
+
+fn relay(name: &str, donor: &str) -> Namespace {
+    Namespace {
+        imports: vec![Import {
+            name: name.to_string(),
+            package: donor.to_string(),
+        }],
+        ..exporting(&[name])
+    }
+}
+
+#[test]
+fn a_possible_qualified_writer_vetoes_only_its_targets() {
+    let mut db = TestDb::new();
+    let (wrapper, _) = make_package(&mut db, "wrapper", relay("assign", "base"), &[]);
+    let (outer, _) = make_package(&mut db, "outer", relay("assign", "wrapper"), &[]);
+    let (other, _) = make_package(&mut db, "other", exporting(&["assign"]), &[]);
+    let (producer, _) = make_package(&mut db, "producer", relay("environment", "base"), &[]);
+    let (evaluator, _) = make_package(&mut db, "evaluator", relay("eval", "base"), &[]);
+    install(&mut db, &[wrapper, outer, other, producer, evaluator]);
+    for (code, exact) in [
+        (
+            "f <- function() wrapper::assign('p', v, inherits = TRUE)",
+            false,
+        ),
+        (
+            "f <- function() outer::assign('p', v, inherits = TRUE)",
+            false,
+        ),
+        (
+            "f <- function() wrapper:::assign('p', v, inherits = TRUE)",
+            true,
+        ),
+        (
+            "f <- function() other::assign('p', v, inherits = TRUE)",
+            true,
+        ),
+        (
+            "f <- function() wrapper::assign('q', v, inherits = TRUE)",
+            true,
+        ),
+        (
+            "f <- function() wrapper::assign('p', v, envir = base::environment())",
+            true,
+        ),
+        (
+            "f <- function() base::assign('p', v, envir = producer::environment())",
+            false,
+        ),
+        (
+            "f <- function() base::assign('p', v, envir = base::environment())",
+            true,
+        ),
+        ("evaluator::eval(quote(p <- 1))", false),
+        ("evaluator::eval(quote(q <- 1))", true),
+        ("wrapper::assign('p', v)", false),
+        ("nm <- 'p'; wrapper::assign(nm, v)", false),
+        ("nm <- 'q'; wrapper::assign(nm, v)", true),
+        ("wrapper::assign('q', v)", true),
+        ("other::assign('p', v)", true),
+        ("g(p, wrapper::assign('p', v))", false),
+        ("g(p, other::assign('p', v))", true),
+    ] {
+        let source = format!("p <- 'a.R'; {code}; base::source(p)");
+        let file = make_script(&mut db, "main.R", &source);
+        assert_eq!(
+            (code, source_paths(&db, file).as_slice()),
+            (code, exact.then_some("a.R").as_slice())
+        );
+        assert_eq!(file.semantic_index(&db).export("p").count(), 1);
+    }
+}
+
+#[test]
+fn a_possible_writer_can_change_the_frame_in_a_sibling_argument() {
+    let mut db = TestDb::new();
+    let (wrapper, _) = make_package(&mut db, "wrapper", relay("assign", "base"), &[]);
+    let (other, _) = make_package(&mut db, "other", exporting(&["assign"]), &[]);
+    install(&mut db, &[wrapper, other]);
+    for (writer, count) in [
+        ("wrapper::assign('p', v)", 0),
+        ("other::assign('p', v)", 1),
+        ("wrapper::assign('q', v)", 1),
+    ] {
+        let source = format!("p <- environment(); base::assign('x', {writer}, envir = p)");
+        let file = make_script(&mut db, "main.R", &source);
+        assert_eq!(file.semantic_index(&db).export("x").count(), count);
+    }
+}
+
+#[test]
+fn a_relay_cannot_supply_a_constant_or_a_definite_writer() {
+    for own in ["", "c <- identity", "if (flag) c <- identity"] {
+        let mut db = TestDb::new();
+        let (wrapper, _) = make_package(&mut db, "wrapper", relay("c", "base"), &[(
+            "ws/wrapper/R/a.R",
+            own,
+        )]);
+        let (outer, _) = make_package(&mut db, "outer", relay("c", "wrapper"), &[]);
+        let (writer, _) = make_package(&mut db, "writer", relay("assign", "base"), &[]);
+        install(&mut db, &[wrapper, outer, writer]);
+        for package in ["wrapper", "outer"] {
+            let file = make_script(
+                &mut db,
+                "main.R",
+                &format!("library({package}); source(c('a.R')); source({package}::c('b.R'))"),
+            );
+            assert!(file.source_sites(&db).is_empty());
+            assert!(file.semantic_index(&db).diagnostics().is_empty());
+        }
+        let file = make_script(
+            &mut db,
+            "main.R",
+            "library(writer); p <- 'a.R'; assign('p', v); source(p)",
+        );
+        assert!(file.source_sites(&db).is_empty());
+        assert_eq!(file.semantic_index(&db).export("p").count(), 1);
+        assert_eq!(
+            file.semantic_index(&db).definitions(ScopeId::from(0)).len(),
+            1
+        );
+    }
+}
+
+#[test]
+fn test_lazy_writer_without_a_witness() {
+    let mut db = TestDb::new();
+    let packages = install_library(&mut db, &[
+        ("magrittr", "export('%<>%')", None, ""),
+        (
+            "relay",
+            "export('%<>%')\nimportFrom(magrittr, '%<>%')",
+            None,
+            "",
+        ),
+    ]);
+    let results =
+        [("magrittr", false), ("relay", false), ("magrittr", true)].map(|(pkg, unread)| {
+            packages[0].set_has_lazy_data_index(&mut db).to(unread);
+            let attach = format!("if (k) library({pkg})");
+            let body = "p <- 'a.R'; p %<>% paste0('x'); source(p)";
+            [
+                format!("{attach}; {body}"),
+                format!("{attach}; f <- function() {{ {body} }}"),
+                format!("f <- function() {{ {attach}; {body} }}"),
+            ]
+            .map(|code| {
+                let file = make_script(&mut db, "main.R", &code);
+                (
+                    file.source_sites(&db).len(),
+                    file.semantic_index(&db).diagnostics().len(),
+                )
+            })
+        });
+    assert_eq!(results, [
+        [(0, 1), (0, 1), (0, 0)],
+        [(0, 0); 3],
+        [(0, 0); 3]
+    ]);
+}
+
+#[test]
+fn test_pattern_without_a_binding_preserves_base_effects() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[(
+        "mypkg",
+        "exportPattern('^[[:alpha:]]+')",
+        None,
+        "",
+    )]);
+    let (_, files) = setup_workspace(&mut db, &[
+        ("assign.R", "library(mypkg); assign('x', 1); x"),
+        ("eval.R", "library(mypkg); eval(quote(x <- 1))"),
+        ("main.R", "library(mypkg); source('helper.R')"),
+        ("helper.R", "x <- 1"),
+        ("path.R", "library(mypkg); source(c('a.R'))"),
+    ]);
+    assert_eq!(
+        (
+            files[0]
+                .semantic_index(&db)
+                .definitions(ScopeId::from(0))
+                .len(),
+            files[1].semantic_index(&db).export("x").count(),
+            files[2].semantic_index(&db).export_is_bound("x"),
+            source_paths(&db, files[4])
+        ),
+        (1, 1, true, vec!["a.R"])
+    );
+}
+
+#[test]
+fn only_a_guarded_attach_checks_unconfirmed_exports() {
+    for namespace in [
+        "if (getRversion() >= '4.0.0') export(c)",
+        "if (cond) export(c)",
+        "{ export(c) }",
+        "",
+        "exportPattern('^c$')",
+    ] {
+        let mut db = TestDb::new();
+        let front = install_library(&mut db, &[(
+            "front",
+            namespace,
+            Some("c <- function(...) 'b.R'"),
+            "",
+        )])[0];
+        if namespace.is_empty() {
+            front.set_namespace_override(&mut db).to(None);
+        }
+        let files = ["if (k) ", ""].map(|prefix| {
+            make_script(
+                &mut db,
+                "main.R",
+                &format!("{prefix}library(front); source(c('a.R'))"),
+            )
+        });
+        let actual = files.map(|file| source_paths(&db, file));
+        assert_eq!((namespace, actual), (namespace, [vec![], vec!["a.R"]]));
+    }
+}
+
+#[test]
+fn an_unconditional_attach_currently_needs_a_confirmed_export_to_select_quote() {
+    let mut db = TestDb::new();
+    let front = install_library(&mut db, &[(
+        "pkg",
+        "if (getRversion() >= '3.0.0') export(quote)",
+        Some("quote <- function(x) x"),
+        "",
+    )])[0];
+    let file = make_script(&mut db, "main.R", "library(pkg); quote(y <- 1)");
+    let index = file.semantic_index(&db);
+    let binding =
+        front.namespace_binding(&db, Name::new(&db, "quote"), NamespaceVisibility::Exported);
+    assert_eq!(binding.binding(), Binding::Conditional(Condition::Export));
+    assert_eq!(
+        (index.export("y").count(), index.diagnostics().len()),
+        (0, 0)
+    );
+    let file = make_script(
+        &mut db,
+        "main.R",
+        "library(pkg); p <- 'a.R'; quote(p <- 'b.R'); source(p)",
+    );
+    assert_eq!(source_paths(&db, file), ["a.R"]);
+}
+
+#[test]
+fn unread_data_can_expose_a_writer_even_below_a_declared_non_writer() {
+    let mut db = TestDb::new();
+    let Some(stub) = stub_file(&db, "shiny") else {
+        panic!("Missing shiny stub")
+    };
+    stub.set_source_text_override(&mut db).to(Some(
+        "assign <- function(x, value) declare(oak(value = Quote))".to_string(),
+    ));
+    let front = install_library(&mut db, &[("shiny", "export(assign)", None, "")])[0];
+    let file = make_script(
+        &mut db,
+        "main.R",
+        "library(shiny); p <- 'a.R'; assign('p', v); source(p)",
+    );
+    assert_eq!(source_paths(&db, file), ["a.R"]);
+    front.set_has_lazy_data_index(&mut db).to(true);
+    assert!(file.source_sites(&db).is_empty());
+    assert_eq!(file.semantic_index(&db).export("p").count(), 1);
+    front.set_lazy_data(&mut db, vec![]);
+    assert_eq!(source_paths(&db, file), ["a.R"]);
+}
+
+#[test]
+fn a_dropped_attach_cannot_claim_a_fallback_to_base() {
+    for (namespace, depends) in [
+        ("if (cond) export(quote)", ""),
+        ("export(foo)", "missing_dep"),
+        ("", ""),
+        ("export(quote)", ""),
+        ("unreadable", ""),
+        ("uninstalled", ""),
+    ] {
+        let mut db = TestDb::new();
+        let mut libraries = vec![("other", "export(quote)", Some("quote <- function(x) x"), "")];
+        if namespace != "uninstalled" {
+            libraries.push(("front", namespace, None, depends));
+        }
+        let packages = install_library(&mut db, &libraries);
+        match namespace {
+            "" | "export(quote)" => packages[1].set_lazy_data(&mut db, vec!["quote".to_string()]),
+            "unreadable" => {
+                packages[1].set_namespace_override(&mut db).to(None);
+            },
+            _ => {},
+        }
+        let file = make_script(
+            &mut db,
+            "main.R",
+            "library(other); if (k) library(front); f <- function() quote(y <- 1)",
+        );
+        let index = file.semantic_index(&db);
+        assert!(index.symbols(ScopeId::from(1)).get("y").is_some());
+        let ambiguous = index.diagnostics().iter().any(|diagnostic| {
+            matches!(
+                diagnostic,
+                SemanticDiagnostic::AmbiguousCalleeResolution { .. }
+            )
+        });
+        assert_eq!((namespace, ambiguous), (namespace, false));
+    }
+}
+
+#[test]
+fn test_relay_preserves_entry_bindings() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[(
+        "relay",
+        "export(evalq)\nimportFrom(base, evalq)",
+        Some("evalq <- function(expr) NULL"),
+        "",
+    )]);
+    let code = "library(relay); x <- 'old'; evalq({ x <- 'new' }); x";
+    let file = make_script(&mut db, "main.R", code);
+    let count = file
+        .resolve_at(&db, TextSize::from((code.len() - 1) as u32))
+        .len();
+    let shadow = make_script(
+        &mut db,
+        "other.R",
+        "library(relay); evalq({ quote <- identity }); f <- function() quote(y <- 1)",
+    );
+    assert_eq!(
+        (count, shadow.semantic_index(&db).diagnostics().len()),
+        (2, 0)
+    );
+}
+
+#[test]
+fn test_relay_attach_coverage() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[
+        (
+            "relay",
+            "export(local)\nimportFrom(base, local)",
+            Some("local <- function(expr) NULL"),
+            "",
+        ),
+        ("shiny", "", None, ""),
+        (
+            "front",
+            "exportPattern('^library$')",
+            Some("library <- function(x) NULL"),
+            "",
+        ),
+    ]);
+    let relay = make_script(
+        &mut db,
+        "relay.R",
+        "library(relay); local({ library(shiny) })",
+    );
+    let pattern = make_script(&mut db, "pattern.R", "library(front); library(shiny)");
+    assert_eq!(
+        (
+            relay.semantic_index(&db).attached_packages(),
+            pattern.semantic_index(&db).attached_packages()
+        ),
+        (vec!["relay"], vec!["front", "shiny"])
+    );
+}
+
+#[test]
+fn a_possible_source_invalidates_only_names_the_file_can_write() {
+    for package in ["relay", "front"] {
+        let mut db = TestDb::new();
+        let packages = install_library(&mut db, &[
+            (
+                "relay",
+                "export(source)\nimportFrom(base, source)",
+                None,
+                "",
+            ),
+            (
+                "front",
+                "export(source)",
+                Some("source <- function(...) NULL"),
+                "",
+            ),
+        ]);
+        packages[1].set_has_lazy_data_index(&mut db).to(true);
+        let code = format!("library({package}); p <- 'a.R'; source('b.R'); base::source(p); p");
+        let (_, files) = setup_workspace(&mut db, &[
+            ("main.R", &code),
+            ("b.R", "p <- 'z.R'; added <- 1"),
+            (
+                "control.R",
+                &format!("library({package}); q <- 'a.R'; source('b.R'); base::source(q)"),
+            ),
+        ]);
+        let main = files[0];
+        assert_eq!(source_paths(&db, main), ["b.R"]);
+        assert_eq!(
+            main.resolve_at(&db, TextSize::from((code.len() - 1) as u32))
+                .len(),
+            2
+        );
+        let index = main.semantic_index(&db);
+        assert_eq!(index.export("added").count(), 1);
+        assert!(!index.export_is_bound("added"));
+        assert_eq!(source_paths(&db, files[2]), ["b.R", "a.R"]);
+    }
+}
+
+#[test]
+fn a_relayed_library_is_a_possible_attach_without_a_witness() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[
+        (
+            "relay",
+            "export(library)\nimportFrom(base, library)",
+            None,
+            "",
+        ),
+        ("shiny", "export(reactive)", None, ""),
+    ]);
+    let code = "library(relay); library(shiny); reactive({ x <- 1 }); f <- function() reactive({ y <- 1 })";
+    let file = make_script(&mut db, "main.R", code);
+    let index = file.semantic_index(&db);
+    assert_eq!(index.attached_packages_anywhere(), ["relay", "shiny"]);
+    assert_eq!(index.attached_packages(), ["relay"]);
+    assert!(index.diagnostics().is_empty());
+}
+
+#[test]
+fn test_unread_data_can_expose_source() {
+    let mut db = TestDb::new();
+    let front = install_library(&mut db, &[(
+        "front",
+        "export(source)",
+        Some("source <- function(...) NULL"),
+        "",
+    )])[0];
+    front.set_has_lazy_data_index(&mut db).to(true);
+    let outcomes = [
+        "library(front); source('b.R')",
+        "library(front); do.call('source', list('b.R'))",
+        "library(front); p <- 'a.R'; do.call('source', list('b.R')); base::source(p)",
+        "on.exit({ library(front); p <- 'a.R'; source('b.R'); base::source(p) })",
+    ]
+    .map(|source| {
+        let file = make_script(&mut db, "main.R", source);
+        (
+            file.semantic_index(&db)
+                .export_writes()
+                .has_dynamic_exports(),
+            file.source_sites(&db).len(),
+        )
+    });
+    // The direct call records a possible path. With no indexed `b.R`,
+    // there is no named write to invalidate `p`, even in the hook.
+    assert_eq!(outcomes, [(true, 1), (true, 0), (true, 1), (true, 2)]);
+}
+
+#[test]
+fn test_negative_export_list_is_not_an_internal_filter() {
+    let mut db = TestDb::new();
+    let shiny = install_library(&mut db, &[("shiny", "export(reactive)", None, "")])[0];
+    shiny.set_export_names(&mut db, Some(vec![]));
+    let file = make_script(
+        &mut db,
+        "main.R",
+        "shiny::reactive({ x <- 1 }); shiny:::reactive({ y <- 1 })",
+    );
+    let index = file.semantic_index(&db);
+    assert_eq!(
+        (
+            index.export("x").count(),
+            index.export("y").count(),
+            index.scope_ids().count()
+        ),
+        (1, 0, 2)
+    );
+}
+
+#[test]
+fn test_quoted_non_writers_skip_qualified_metadata() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[("shiny", "export(reactive)", None, "")]);
+    let file = make_script(&mut db, "main.R", "quote(shiny::reactive(1))");
+    let _ = file.semantic_index(&db);
+    assert_eq!(db.executions_of("Package::declared_binding"), 0);
+}
+
+#[test]
+fn test_undeclared_donor_depth_does_not_invalidate_clients() {
+    let mut db = TestDb::new();
+    let packages = install_library(&mut db, &[
+        ("front", "export(quote)\nimportFrom(other, quote)", None, ""),
+        ("other", "export(quote)", None, ""),
+    ]);
+    let file = make_script(&mut db, "main.R", "library(front); quote(y <- 1)");
+    assert_eq!(file.semantic_index(&db).export("y").count(), 1);
+    packages[1]
+        .set_namespace_override(&mut db)
+        .to(Some(relay("quote", "missing")));
+    assert_eq!(file.semantic_index(&db).export("y").count(), 1);
+    assert_eq!(db.executions_for(SEMANTIC_INDEX, file), 1);
 }

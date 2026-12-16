@@ -76,7 +76,9 @@ pub(crate) fn inherited_shadow_diagnostics(db: &dyn Db, file: File) -> Vec<Diagn
         }
 
         let lookups = lookups_at.at(db, offset);
-        let standalone = resolve_usage(db, &lookups.own, callee, usage);
+        let Some(standalone) = resolve_usage(db, &lookups.own, callee, usage) else {
+            continue;
+        };
         let clauses = sourcing_context_conflict_clauses(
             db,
             &lookups.sourcing,
@@ -142,14 +144,14 @@ fn resolve_usage<'layers>(
     layers: &'layers [ResolutionLayer],
     name: &str,
     usage: CalleeUsage,
-) -> ResolvedEffect<'layers> {
-    let mut resolved = resolve_effect(db, layers, name);
+) -> Option<ResolvedEffect<'layers>> {
+    let mut resolved = resolve_effect(db, layers, name)?;
     if let CalleeUsage::Value = usage {
         resolved.declaration = resolved
             .declaration
             .filter(|declaration| declaration.has_value());
     }
-    resolved
+    Some(resolved)
 }
 
 /// Builds one message clause for each sourcing context whose effect differs from
@@ -166,7 +168,9 @@ fn sourcing_context_conflict_clauses(
 ) -> Vec<String> {
     let mut clauses: Vec<String> = Vec::new();
     for (sourcing, layers) in contexts {
-        let resolved = resolve_usage(db, layers, callee, usage);
+        let Some(resolved) = resolve_usage(db, layers, callee, usage) else {
+            continue;
+        };
         if same_effect(resolved.declaration.as_ref(), standalone_effect) {
             continue;
         }

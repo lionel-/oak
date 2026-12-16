@@ -16,6 +16,7 @@ use oak_core::syntax_ext::RIdentifierExt;
 use rustc_hash::FxHashMap;
 
 use crate::declaration::Declaration;
+use crate::resolver::ImportedEffects;
 use crate::semantic_index::AmbiguityReason;
 use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
@@ -228,7 +229,7 @@ pub enum CalleeOrigin {
 #[derive(Debug, Clone)]
 pub struct CalleeResolution {
     pub origin: CalleeOrigin,
-    pub declaration: Option<Arc<Declaration>>,
+    effects: ImportedEffects,
     uncertainty: Option<CalleeUncertainty>,
     /// Conditional bindings, unknown writes, file-wide `<<-` targets, a
     /// dropped attach binding the name, or a region where the call can run
@@ -249,7 +250,8 @@ pub(crate) enum CalleeUncertainty {
     /// declaration. Candidates are in reverse attach order, not a
     /// reconstructed runtime search path. Each consumer reports the first
     /// candidate whose declaration has what it needs, even if a newer
-    /// candidate binds the name without it.
+    /// candidate binds the name without it. An empty vector retains a
+    /// writer veto when no attach can witness a diagnostic.
     ConditionalAttach(Vec<DroppedAttach>),
     /// An eager candidate may affect lookup. The vector contains only proven
     /// winners; it is empty when there is a veto but no diagnostic witness.
@@ -266,15 +268,39 @@ pub(crate) struct DroppedAttach {
 impl CalleeResolution {
     pub(crate) fn new(
         origin: CalleeOrigin,
-        declaration: Option<Arc<Declaration>>,
+        effects: ImportedEffects,
         uncertainty: Option<CalleeUncertainty>,
     ) -> Self {
         Self {
             origin,
-            declaration,
+            effects,
             uncertainty,
             may_be_rebound: false,
         }
+    }
+
+    pub fn declaration(&self) -> Option<&Declaration> {
+        self.effects.handler()
+    }
+
+    pub(crate) fn possible_writer(&self) -> Option<&Declaration> {
+        match &self.effects {
+            ImportedEffects::PossibleWriter(writer) => Some(writer),
+            ImportedEffects::Settled(_) | ImportedEffects::Disputed(_) => None,
+        }
+    }
+
+    /// A competing treatment is possible on this execution, not just on
+    /// a later loop iteration.
+    pub(crate) fn disputed(&self) -> bool {
+        !matches!(self.effects, ImportedEffects::Settled(_))
+    }
+
+    pub(crate) fn has_possible_attach(&self) -> bool {
+        matches!(
+            self.uncertainty,
+            Some(CalleeUncertainty::EagerAttach(_) | CalleeUncertainty::ConditionalAttach(_))
+        )
     }
 
     pub(crate) fn with_may_be_rebound(mut self, may_be_rebound: bool) -> Self {
@@ -282,8 +308,8 @@ impl CalleeResolution {
         self
     }
 
-    /// Whether a bare call may reach a different function than lookup found,
-    /// with no diagnostic to report. Qualified callees are unaffected.
+    /// Whether a call may reach a different function than lookup found,
+    /// with no diagnostic to report.
     pub fn may_be_rebound(&self) -> bool {
         self.may_be_rebound
     }
@@ -294,14 +320,14 @@ impl CalleeResolution {
     /// static value, and its argument rules that suppress or defer
     /// evaluation imply an unknown write. The ambiguity is still reported.
     pub fn is_uncertain(&self, uses: fn(&Declaration) -> bool) -> bool {
-        self.may_be_rebound || self.ambiguity(uses).is_some()
+        self.disputed() || self.may_be_rebound || self.ambiguity(uses).is_some()
     }
 
     /// Construct a resolution with no recorded flow uncertainty. This lets
     /// [`ScopeContext`] implementations outside the scan return a resolution
     /// without access to the scanner's uncertainty tracking.
     pub fn settled(origin: CalleeOrigin, declaration: Option<Arc<Declaration>>) -> Self {
-        Self::new(origin, declaration, None)
+        Self::new(origin, ImportedEffects::Settled(declaration), None)
     }
 
     pub(crate) fn eager_alternatives(&self) -> Option<&[DroppedAttach]> {
@@ -317,14 +343,13 @@ impl CalleeResolution {
     /// not cause a static-value diagnostic.
     pub fn ambiguity(&self, uses: fn(&Declaration) -> bool) -> Option<AmbiguityReason> {
         match self.uncertainty.as_ref()? {
-            CalleeUncertainty::LazyShadow { overwrite_range } => {
-                self.declaration.as_deref().is_some_and(uses).then_some(
-                    AmbiguityReason::LazyShadow {
-                        overwrite_range: *overwrite_range,
-                    },
-                )
-            },
-            CalleeUncertainty::EagerAttach(_) if self.declaration.is_some() => None,
+            CalleeUncertainty::LazyShadow { overwrite_range } => self
+                .declaration()
+                .is_some_and(uses)
+                .then_some(AmbiguityReason::LazyShadow {
+                    overwrite_range: *overwrite_range,
+                }),
+            CalleeUncertainty::EagerAttach(_) if self.declaration().is_some() => None,
             CalleeUncertainty::ConditionalAttach(dropped) |
             CalleeUncertainty::EagerAttach(dropped) => dropped
                 .iter()

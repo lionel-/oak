@@ -8,7 +8,9 @@ use camino::Utf8PathBuf;
 use oak_semantic::effects::DeclarationTable;
 use oak_semantic::effects::DirWalk;
 use oak_semantic::resolver::AttachLookup;
+use oak_semantic::resolver::ImportedEffects;
 use oak_semantic::semantic_index::PathCoverage;
+use oak_semantic::semantic_index::UseKind;
 use oak_semantic::Declaration;
 use oak_semantic::ImportsResolver;
 use oak_semantic::SourceResolution;
@@ -22,6 +24,7 @@ use crate::file_imports::ImportLayer;
 use crate::file_imports::OwnAttaches;
 use crate::file_imports::ResolutionLayer;
 use crate::file_imports::SourceCallView;
+use crate::package_resolve::DeclaredBinding;
 use crate::recovery::record;
 use crate::recovery::Recovery;
 use crate::resolver_db::ResolverDb;
@@ -144,25 +147,22 @@ pub(crate) fn source_dir_scripts(
     }
 }
 
-/// Per-build memo for `resolve_effects`, keyed on `(name, attached)`.
-/// Sound because the answer only depends on the frozen db, and a
-/// `SalsaImportsResolver` lives exactly as long as one `File::semantic_index`
-/// build.
+/// A dataset can stop a value read and let a call through at the same
+/// point in the search path. The file and database are fixed per build.
 #[derive(Default)]
 struct EffectsCache {
-    entries: FxHashMap<Vec<String>, FxHashMap<String, Option<Arc<Declaration>>>>,
+    callees: EffectsByPath,
+    values: EffectsByPath,
 }
 
-impl EffectsCache {
-    fn get(&self, name: &str, attached: &[String]) -> Option<Option<Arc<Declaration>>> {
-        self.entries.get(attached)?.get(name).cloned()
-    }
+type EffectsByPath = FxHashMap<Vec<String>, FxHashMap<String, ImportedEffects>>;
 
-    fn insert(&mut self, name: &str, attached: &[String], effects: Option<Arc<Declaration>>) {
-        self.entries
-            .entry(attached.to_vec())
-            .or_default()
-            .insert(name.to_string(), effects);
+impl EffectsCache {
+    fn for_kind(&mut self, kind: UseKind) -> &mut EffectsByPath {
+        match kind {
+            UseKind::Callee => &mut self.callees,
+            UseKind::Value => &mut self.values,
+        }
     }
 }
 
@@ -196,20 +196,34 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
             .collect()
     }
 
-    fn resolve_effects(&mut self, name: &str, attached: &[String]) -> Option<Arc<Declaration>> {
-        if let Some(effects) = self.cache.get(name, attached) {
-            return effects;
+    fn resolve_effects(
+        &mut self,
+        name: &str,
+        kind: UseKind,
+        attached: &[String],
+    ) -> ImportedEffects {
+        if let Some(effects) = self
+            .cache
+            .for_kind(kind)
+            .get(attached)
+            .and_then(|names| names.get(name))
+        {
+            return effects.clone();
         }
-        let effects = self.resolve_effects_uncached(name, attached);
-        self.cache.insert(name, attached, effects.clone());
+        let effects = self.resolve_effects_uncached(name, kind, attached);
+        self.cache
+            .for_kind(kind)
+            .entry(attached.to_vec())
+            .or_default()
+            .insert(name.to_string(), effects.clone());
         effects
     }
 
-    fn resolve_qualified_effects(&mut self, package: &str, name: &str) -> Option<Arc<Declaration>> {
+    fn resolve_qualified_effects(&self, package: &str, name: &str) -> ImportedEffects {
         self.qualified_effect(package, name, NamespaceVisibility::Exported)
     }
 
-    fn resolve_internal_effects(&mut self, package: &str, name: &str) -> Option<Arc<Declaration>> {
+    fn resolve_internal_effects(&self, package: &str, name: &str) -> ImportedEffects {
         self.qualified_effect(package, name, NamespaceVisibility::Internal)
     }
 
@@ -233,14 +247,33 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
             if let ResolutionLayer::Base(package) = layer {
                 base = package;
             }
-            let Some(binding) = effect_binding(self.db, &layer, name, |_| false) else {
-                continue;
+            // A domain-only declaration can stop callee lookup without
+            // establishing a lock. For `<<-`, require a listed export or
+            // an eligible semantic declaration on a package layer.
+            let package = match layer {
+                ResolutionLayer::Base(Some(package)) |
+                ResolutionLayer::Import(
+                    ImportLayer::Package(package) | ImportLayer::Import(package),
+                ) => {
+                    let listed = package.export_in_list(source_db, Name::new(source_db, name));
+                    if listed == Some(false) ||
+                        (listed.is_none() &&
+                            self.declarations
+                                .lookup(package.name(source_db), name)
+                                .is_none())
+                    {
+                        continue;
+                    }
+                    package.name(source_db).as_str()
+                },
+                _ => match effect_binding(self.db, &layer, name, UseKind::Value, |_| false) {
+                    Some(LayerBinding::Package { package, .. }) => package,
+                    Some(LayerBinding::File) => return None,
+                    Some(LayerBinding::Gap | LayerBinding::MaybeMasked(_)) | None => continue,
+                },
             };
             // A stub binds the name but does not establish a lock. Base's
             // own namespace is assignable while its files are being loaded.
-            let LayerBinding::Package { package, .. } = binding else {
-                return None;
-            };
             if matches!(layer, ResolutionLayer::Base(None)) ||
                 (package == "base" && self.indexes_base())
             {
@@ -254,6 +287,7 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
     fn attach_lookup(
         &mut self,
         name: &str,
+        kind: UseKind,
         attached: &[String],
         changed: Range<usize>,
     ) -> AttachLookup {
@@ -288,7 +322,7 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
             if site < changed.start {
                 break;
             }
-            if !attached_package_may_bind(db, package, name) {
+            if !attached_package_may_bind(db, package, name, kind) {
                 continue;
             }
             // Stub fallback, export patterns and lazy data are useful for
@@ -303,7 +337,7 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
                 ns.package_imports.iter().any(|import| {
                     package
                         .dependency(db, import)
-                        .is_none_or(|source| attached_package_may_bind(db, source, name))
+                        .is_none_or(|source| source.possible_export(db, Name::new(db, name)))
                 }) ||
                 lazy_data_contains(db, package, Name::new(db, name)) != Some(false)
             {
@@ -312,35 +346,28 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
             if !changed.contains(&site) {
                 return AttachLookup::NotSupplier;
             }
-            if let Some(source) = package.imported_from(db).get(name) {
-                let Some(origin) = package.dependency(db, source) else {
-                    return AttachLookup::Incomplete;
-                };
-                if !matches!(
-                    origin.export_status(db, name),
-                    ExportStatus::Explicit | ExportStatus::Listed
-                ) || own_effect(db, origin, name).is_none()
-                {
-                    return AttachLookup::Incomplete;
-                }
-            }
-            return AttachLookup::Supplier {
-                site,
-                declaration: package_declaration(db, package, name),
+            let binding =
+                package.declared_binding(db, Name::new(db, name), NamespaceVisibility::Exported);
+            let Some(ImportedEffects::Settled(declaration)) =
+                package_declaration(db, package, name, binding)
+            else {
+                return AttachLookup::Incomplete;
             };
+            return AttachLookup::Supplier { site, declaration };
         }
         AttachLookup::NotSupplier
     }
 
-    fn attach_may_bind(&mut self, package: &str, name: &str) -> bool {
+    fn attach_may_bind(&mut self, package: &str, name: &str, kind: UseKind) -> bool {
         let db = self.db.as_source_db();
         let layers = self.db.cross_file_layers(self.file, CollationView::Eager);
         // Namespace imports outrank the search path regardless of this attach.
-        if layers
-            .enclosing()
-            .iter()
-            .any(|layer| effect_binding(self.db, layer, name, |_| false).is_some())
-        {
+        if layers.enclosing().iter().any(|layer| {
+            matches!(
+                effect_binding(self.db, layer, name, kind, |_| false),
+                Some(LayerBinding::Package { .. } | LayerBinding::File)
+            )
+        }) {
             return false;
         }
         attach_may_bind(
@@ -349,6 +376,7 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
             &layers.attached_before_own(db),
             package,
             name,
+            kind,
         )
     }
 
@@ -368,15 +396,19 @@ impl<'db> SalsaImportsResolver<'db> {
         package: &str,
         name: &str,
         visibility: NamespaceVisibility,
-    ) -> Option<Arc<Declaration>> {
+    ) -> ImportedEffects {
         let db = self.db.as_source_db();
-        let declaration = self.declarations.lookup(package, name)?;
         let Some(owner) = self.file.package_by_name(db, package) else {
-            return Some(declaration);
+            return ImportedEffects::Settled(self.declarations.lookup(package, name));
         };
-        owner
-            .allows_declaration(db, Name::new(db, name), visibility)
-            .then_some(declaration)
+        let binding = owner.declared_binding(db, Name::new(db, name), visibility);
+        match package_declaration(db, owner, name, binding) {
+            // Bare lookup keeps a direct donor's argument scopes. Do not
+            // extend them to `relay::reactive(expr)`: metadata cannot rule
+            // out the relay's own function. Possible writes still count.
+            Some(ImportedEffects::Disputed(_)) | None => ImportedEffects::Settled(None),
+            Some(effects) => effects,
+        }
     }
 
     /// Walks the same load-time layer chain as name lookup at a use, but maps
@@ -402,8 +434,9 @@ impl<'db> SalsaImportsResolver<'db> {
     fn resolve_effects_uncached(
         &self,
         name: &str,
+        kind: UseKind,
         attached: &[String],
-    ) -> Option<Arc<Declaration>> {
+    ) -> ImportedEffects {
         let layers = self.db.cross_file_layers(self.file, CollationView::Eager);
         let source_db = self.db.as_source_db();
 
@@ -419,9 +452,10 @@ impl<'db> SalsaImportsResolver<'db> {
             self.db,
             &layers.resolution_order(source_db, &own),
             name,
+            kind,
             sourcing_binds,
         )
-        .declaration
+        .map_or(ImportedEffects::Settled(None), |(effects, _)| effects)
     }
 
     /// Check base's source bindings for locks even when they have no
@@ -458,12 +492,13 @@ pub(crate) fn attach_may_bind(
     seed: &[&str],
     package: &str,
     name: &str,
+    kind: UseKind,
 ) -> bool {
     let walk = attach_closure(db, file.environment(db), seed, [package]);
     !walk.is_complete() ||
         walk.packages
             .into_iter()
-            .any(|pkg| attached_package_may_bind(db, pkg, name))
+            .any(|pkg| attached_package_may_bind(db, pkg, name, kind))
 }
 
 /// `None` until the lazy-data index has been read. Track membership per
@@ -484,21 +519,13 @@ pub(crate) fn lazy_data_contains<'db>(
 }
 
 /// Whether this package layer, independently of its dependencies, may bind `name`.
-fn attached_package_may_bind(db: &dyn SourceDb, pkg: Package, name: &str) -> bool {
+fn attached_package_may_bind(db: &dyn SourceDb, pkg: Package, name: &str, kind: UseKind) -> bool {
     let binding = Name::new(db, name);
-    lazy_data_contains(db, pkg, binding) != Some(false) ||
-        attached_export_may_bind(db, pkg, binding)
-}
-
-/// Conservative export check for a possible attach. It needs no package
-/// file bindings and makes no assumption about lazy data.
-fn attached_export_may_bind(db: &dyn SourceDb, pkg: Package, binding: Name) -> bool {
-    *package_layer_binds(db, pkg, binding) || incomplete_export_directives(db, pkg, binding)
-}
-
-/// Whether the available export lists leave this name unsettled.
-pub(crate) fn incomplete_export_directives(db: &dyn SourceDb, pkg: Package, binding: Name) -> bool {
-    pkg.export_in_list(db, binding).is_none()
+    match lazy_data_contains(db, pkg, binding) {
+        Some(true) => kind == UseKind::Value,
+        None if kind == UseKind::Value => true,
+        _ => pkg.possible_export(db, binding),
+    }
 }
 
 /// Base has no `NAMESPACE`, so top-level file bindings stand in for exports.
@@ -541,9 +568,20 @@ pub(crate) fn resolve_effect<'layers>(
     db: &dyn Db,
     layers: &'layers [ResolutionLayer],
     name: &str,
-) -> ResolvedEffect<'layers> {
+) -> Option<ResolvedEffect<'layers>> {
     let sourcing_binds = |view: &SourceCallView| view.binding(db, Name::new(db, name)).is_bound();
-    effect_in_layers(ResolverDb::new(db), layers, name, sourcing_binds)
+    let (effects, layer) = effect_in_layers(
+        ResolverDb::new(db),
+        layers,
+        name,
+        UseKind::Callee,
+        sourcing_binds,
+    )?;
+    // A competing treatment is not evidence that the treatments differ.
+    let ImportedEffects::Settled(declaration) = effects else {
+        return None;
+    };
+    Some(ResolvedEffect { declaration, layer })
 }
 
 /// The effect a bare call resolves to, with the layer that decided it, so
@@ -553,38 +591,72 @@ pub(crate) struct ResolvedEffect<'layers> {
     pub layer: Option<&'layers ResolutionLayer>,
 }
 
+/// `None` means the metadata cannot establish a treatment. The scan uses
+/// ordinary arguments in that case, but the lint cannot prove a conflict.
+/// A settled lookup without a declaration is a known ordinary treatment.
+///
 /// `sourcing_binds` keeps per-call semantic-index reads outside [`ResolverDb`],
 /// which restricts the recursive queries available while building an index.
 fn effect_in_layers<'layers>(
     db: ResolverDb<'_>,
     layers: &'layers [ResolutionLayer],
     name: &str,
+    kind: UseKind,
     sourcing_binds: impl Fn(&SourceCallView) -> bool,
-) -> ResolvedEffect<'layers> {
+) -> Option<(ImportedEffects, Option<&'layers ResolutionLayer>)> {
+    let mut gap = false;
+    let mut masked = None;
     for layer in layers {
-        let Some(binding) = effect_binding(db, layer, name, &sourcing_binds) else {
+        let Some(binding) = effect_binding(db, layer, name, kind, &sourcing_binds) else {
             continue;
         };
-        let declaration = match binding {
-            LayerBinding::File => None,
-            LayerBinding::Package { declaration, .. } => declaration,
+        let effects = match binding {
+            LayerBinding::Gap => {
+                gap = true;
+                continue;
+            },
+            LayerBinding::MaybeMasked(handler) => {
+                masked.get_or_insert((handler, layer));
+                continue;
+            },
+            LayerBinding::File => Some(ImportedEffects::Settled(None)),
+            LayerBinding::Package { effects, .. } => effects,
         };
-        return ResolvedEffect {
-            declaration,
-            layer: Some(layer),
-        };
+        if masked.is_some() {
+            // A dataset could expose this writer. Prefer its veto over
+            // applying a non-writer's argument rules to the wrong call.
+            if let Some(writer) = effects.and_then(writer_candidate) {
+                return Some((ImportedEffects::PossibleWriter(writer), Some(layer)));
+            }
+            break;
+        }
+        let effects = effects?;
+        return Some((if gap { disputed(effects)? } else { effects }, Some(layer)));
     }
-    ResolvedEffect {
-        declaration: None,
-        layer: None,
+    match masked {
+        Some((handler, layer)) => Some((ImportedEffects::Disputed(handler?), Some(layer))),
+        None => Some((ImportedEffects::Settled(None), None)),
     }
 }
 
-/// A binding without a declaration still hides every later declaration.
+fn writer_candidate(effects: ImportedEffects) -> Option<Arc<Declaration>> {
+    match effects {
+        ImportedEffects::Settled(Some(writer)) | ImportedEffects::Disputed(writer)
+            if writer.writes_names() || writer.has_eval() =>
+        {
+            Some(writer)
+        },
+        ImportedEffects::PossibleWriter(writer) => Some(writer),
+        _ => None,
+    }
+}
+
+/// A definite binding stops lookup even without a declaration.
 fn effect_binding<'db>(
     db: ResolverDb<'db>,
     layer: &ResolutionLayer,
     name: &str,
+    kind: UseKind,
     sourcing_binds: impl Fn(&SourceCallView) -> bool,
 ) -> Option<LayerBinding<'db>> {
     match layer {
@@ -593,24 +665,31 @@ fn effect_binding<'db>(
             declarations.lookup_declaration("base", name)?;
             Some(LayerBinding::Package {
                 package: "base",
-                declaration: declarations.lookup("base", name),
+                effects: Some(ImportedEffects::Settled(declarations.lookup("base", name))),
             })
         },
-        ResolutionLayer::Base(Some(base)) => layer_binding(db, &ImportLayer::Package(*base), name),
+        ResolutionLayer::Base(Some(base)) => {
+            layer_binding(db, &ImportLayer::Import(*base), name, kind)
+        },
         ResolutionLayer::Import(ImportLayer::SourcingFile(view)) => {
             sourcing_binds(view).then_some(LayerBinding::File)
         },
-        ResolutionLayer::Import(layer) => layer_binding(db, layer, name),
+        ResolutionLayer::Import(layer) => layer_binding(db, layer, name, kind),
     }
 }
 
 enum LayerBinding<'db> {
     File,
+    /// An unread data index alone may mask a deeper value read.
+    Gap,
+    /// A dataset in the unread index would make a direct call skip this
+    /// non-writer. Keep its treatment unless a deeper writer can run.
+    MaybeMasked(Option<Arc<Declaration>>),
     /// For `importFrom`, `package` identifies the source package rather than
     /// the importer.
     Package {
         package: &'db str,
-        declaration: Option<Arc<Declaration>>,
+        effects: Option<ImportedEffects>,
     },
 }
 
@@ -618,6 +697,7 @@ fn layer_binding<'db>(
     db: ResolverDb<'db>,
     layer: &ImportLayer,
     name: &str,
+    kind: UseKind,
 ) -> Option<LayerBinding<'db>> {
     let source_db = db.as_source_db();
     match layer {
@@ -633,75 +713,112 @@ fn layer_binding<'db>(
         // `effect_in_layers()` handles them through its callback instead.
         ImportLayer::SourcingFile(_) => None,
         ImportLayer::Import(package) | ImportLayer::Package(package) => {
-            if !package_layer_binds(source_db, *package, Name::new(source_db, name)) {
+            let key = Name::new(source_db, name);
+            let binding = package.declared_binding(source_db, key, NamespaceVisibility::Exported);
+            // Without an export, neither a dataset nor its absence can
+            // change a direct call. Avoid a dependency on the data index.
+            if kind == UseKind::Callee && binding == DeclaredBinding::Absent {
                 return None;
+            }
+            let data = match layer {
+                ImportLayer::Package(_) => lazy_data_contains(source_db, *package, key),
+                _ => Some(false),
+            };
+            if data == Some(true) {
+                return (kind == UseKind::Value).then(|| LayerBinding::Package {
+                    package: package.name(source_db),
+                    effects: Some(ImportedEffects::Settled(None)),
+                });
+            }
+            if binding == DeclaredBinding::Absent {
+                return (data.is_none() && kind == UseKind::Value).then_some(LayerBinding::Gap);
+            }
+            let effects = package_declaration(source_db, *package, name, binding);
+            if data.is_none() && kind == UseKind::Callee {
+                match effects {
+                    None | Some(ImportedEffects::Settled(None)) => {
+                        return Some(LayerBinding::MaybeMasked(None))
+                    },
+                    Some(
+                        ImportedEffects::Settled(Some(handler)) |
+                        ImportedEffects::Disputed(handler),
+                    ) if !handler.writes_names() && !handler.has_eval() => {
+                        return Some(LayerBinding::MaybeMasked(Some(handler)))
+                    },
+                    _ => {},
+                }
             }
             Some(LayerBinding::Package {
                 package: package.name(source_db),
-                declaration: package_declaration(source_db, *package, name),
+                effects: if data.is_none() {
+                    effects.and_then(disputed)
+                } else {
+                    effects
+                },
             })
         },
         // `importFrom` shadows deeper search-path bindings even when the source
         // package is unavailable or has no declaration for `name`.
         ImportLayer::From(importer) => {
             let source = importer.imported_from(source_db).get(name)?;
-            let declaration = importer
-                .dependency(source_db, source)
-                .and_then(|package| package_declaration(source_db, package, name));
+            let effects = match importer.dependency(source_db, source) {
+                Some(package) => {
+                    let binding = package.declared_binding(
+                        source_db,
+                        Name::new(source_db, name),
+                        NamespaceVisibility::Exported,
+                    );
+                    package_declaration(source_db, package, name, binding)
+                },
+                None => Some(ImportedEffects::Settled(
+                    stub_declaration_table(source_db).lookup(source, name),
+                )),
+            };
             Some(LayerBinding::Package {
                 package: source,
-                declaration,
+                effects,
             })
         },
     }
 }
 
-/// Whether an `Import` or `Package` layer for `package` binds `name` during
-/// resolver lookup.
-///
-/// Tracked so the semantic index depends on this answer rather than on
-/// [`Package::export_names()`] as a whole. Export names arrive from the sidecar
-/// and replace the whole list, so a direct read would rebuild the index of
-/// every file that looks up an NSE callee or a `<<-` target through
-/// `package`, even when the change concerns other names. The `bool` compares
-/// equal across such changes, so Salsa backdates it and keeps the index.
-///
-/// Reads only package inputs and `SourceDb` queries over them, never the
-/// semantic queries, so it cannot take part in a cycle.
-#[salsa::tracked]
-fn package_layer_binds<'db>(db: &'db dyn SourceDb, package: Package, name: Name<'db>) -> bool {
-    // A pattern alone cannot establish a binding here. Consulting the
-    // package's file bindings would re-enter semantic indexing.
-    package.export_in_list(db, name) == Some(true) ||
-        own_effect(db, package, name.text(db)).is_some()
-}
-
-/// Follow one explicit re-export without reading either package's files.
 fn package_declaration(
     db: &dyn SourceDb,
     package: Package,
     name: &str,
-) -> Option<Arc<Declaration>> {
-    if let Some(declaration) = own_effect(db, package, name) {
-        return Some(declaration);
-    }
-    if !package.namespace(db).exports.contains_str(name) ||
-        package.export_in_list(db, Name::new(db, name)) == Some(false)
-    {
-        return None;
-    }
-    let source = package.imported_from(db).get(name)?;
-    match package.dependency(db, source) {
-        Some(donor) => own_effect(db, donor, name),
-        None => stub_declaration_table(db).lookup(source, name),
+    binding: DeclaredBinding,
+) -> Option<ImportedEffects> {
+    let declarations = stub_declaration_table(db);
+    match binding {
+        DeclaredBinding::Shipped => Some(ImportedEffects::Settled(
+            declarations.lookup(package.name(db), name),
+        )),
+        DeclaredBinding::Relay(Some(donor)) => {
+            let declaration = declarations.lookup(donor.package.text(db), name)?;
+            if declaration.writes_names() || declaration.has_eval() {
+                Some(ImportedEffects::PossibleWriter(declaration))
+            } else if donor.direct {
+                Some(ImportedEffects::Disputed(declaration))
+            } else {
+                None
+            }
+        },
+        DeclaredBinding::Relay(None) => None,
+        DeclaredBinding::Export | DeclaredBinding::Absent => Some(ImportedEffects::Settled(None)),
     }
 }
 
-fn own_effect(db: &dyn SourceDb, package: Package, name: &str) -> Option<Arc<Declaration>> {
-    let declaration = stub_declaration_table(db).lookup(package.name(db), name)?;
-    package
-        .allows_declaration(db, Name::new(db, name), NamespaceVisibility::Exported)
-        .then_some(declaration)
+/// Data may hide the selected handler. A source can be recorded with
+/// partial coverage, but an assignment or `eval()` in the caller would
+/// publish a definite binding.
+fn disputed(effects: ImportedEffects) -> Option<ImportedEffects> {
+    match effects {
+        ImportedEffects::Settled(Some(writer)) if writer.has_assign() || writer.has_eval() => {
+            Some(ImportedEffects::PossibleWriter(writer))
+        },
+        ImportedEffects::Settled(declaration) => declaration.map(ImportedEffects::Disputed),
+        effects => Some(effects),
+    }
 }
 
 /// Resolve `path` (the literal `source("path")` argument) against the anchor

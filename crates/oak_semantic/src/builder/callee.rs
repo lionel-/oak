@@ -14,9 +14,11 @@ use crate::effects::CalleeResolution;
 use crate::effects::CalleeUncertainty;
 use crate::effects::DroppedAttach;
 use crate::resolver::AttachLookup;
+use crate::resolver::ImportedEffects;
 use crate::resolver::ImportsResolver;
 use crate::semantic_index::NamespaceAccessKind;
 use crate::semantic_index::ScopeId;
+use crate::semantic_index::UseKind;
 
 impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Resolve during the scan, not the walk, because bare names depend on
@@ -32,12 +34,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.resolve_head(&call_head(call))
     }
 
-    /// Resolve a call head or function argument. The walk distinguishes
-    /// callee and value uses, but both look up the same symbol here.
+    /// Honor the lookup kind of the call head or function argument. A
+    /// value read can stop at a dataset that a direct call skips.
     pub(super) fn resolve_head(&mut self, head: &CallHead) -> CalleeResolution {
         match head {
-            CallHead::Bare { name, .. } => {
-                let resolution = self.resolve_symbol(name);
+            CallHead::Bare { name, kind, .. } => {
+                let resolution = self.resolve_symbol(name, *kind);
 
                 // Local bindings must not disable the `sourceDir()` idiom,
                 // which is usually defined in the file itself. Keep the lookup
@@ -56,9 +58,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 package,
                 function,
                 access,
-            } => CalleeResolution::settled(
+            } => CalleeResolution::new(
                 CalleeOrigin::Qualified,
-                self.resolve_qualified_effects(package, function, *access),
+                resolve_qualified_effects(
+                    &self.resolver,
+                    package,
+                    function,
+                    *access,
+                    Declaration::is_semantic,
+                ),
+                None,
             ),
 
             CallHead::Undecodable | CallHead::Dynamic => {
@@ -67,29 +76,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
-    fn resolve_qualified_effects(
-        &mut self,
-        package: &str,
-        function: &str,
-        access: NamespaceAccessKind,
-    ) -> Option<Arc<Declaration>> {
-        if !self.resolver.declarations().annotates(function) {
-            return None;
-        }
-
-        match access {
-            NamespaceAccessKind::Export => {
-                self.resolver.resolve_qualified_effects(package, function)
-            },
-            NamespaceAccessKind::Internal => {
-                self.resolver.resolve_internal_effects(package, function)
-            },
-        }
-    }
-
     /// Local bindings take precedence over both dropped attaches and lazy
     /// ancestor bindings. Calls and binding operators share this lookup.
-    pub(super) fn resolve_symbol(&mut self, sym: &str) -> CalleeResolution {
+    pub(super) fn resolve_symbol(&mut self, sym: &str, kind: UseKind) -> CalleeResolution {
         // First check for a local definition (which in the future may
         // carry declared effects that we resolve here).
         if self.scan.bound_so_far.is_bound(sym) {
@@ -103,42 +92,40 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
 
         // Now check imports since the symbol is locally unbound
-        let declaration = self.resolve_attached_effects(sym);
-
+        let effects = self.resolve_attached_effects(sym, kind);
         if self.in_eager_attach_flow() {
-            let uncertainty = self.eager_attach_uncertainty(sym);
+            let uncertainty = self.eager_attach_uncertainty(sym, kind);
             let masked = uncertainty.is_some();
-            return CalleeResolution::new(CalleeOrigin::Import, declaration, uncertainty)
+            return CalleeResolution::new(CalleeOrigin::Import, effects, uncertainty)
                 .with_may_be_rebound(masked || self.callee_may_be_rebound(sym));
         }
 
-        let (uncertainty, masked) = match declaration {
-            Some(_) => {
-                let shadow = self.is_lazily_shadowed(sym);
-                let uncertainty = shadow
-                    .and_then(EffectSite::witness)
-                    .map(|overwrite_range| CalleeUncertainty::LazyShadow { overwrite_range });
-                (
-                    uncertainty,
-                    matches!(shadow, Some(EffectSite::Unconfirmed)) ||
-                        self.dropped_attach_binds(sym),
-                )
-            },
-            None => (self.conditional_attach_uncertainty(sym), false),
+        let (uncertainty, masked) = if effects.handler().is_some() {
+            let shadow = self.is_lazily_shadowed(sym);
+            let uncertainty = shadow
+                .and_then(EffectSite::witness)
+                .map(|overwrite_range| CalleeUncertainty::LazyShadow { overwrite_range });
+            (
+                uncertainty,
+                matches!(shadow, Some(EffectSite::Unconfirmed)) ||
+                    self.dropped_attach_binds(sym, kind),
+            )
+        } else {
+            (self.conditional_attach_uncertainty(sym, kind), false)
         };
 
-        CalleeResolution::new(CalleeOrigin::Import, declaration, uncertainty)
+        CalleeResolution::new(CalleeOrigin::Import, effects, uncertainty)
             .with_may_be_rebound(masked || self.callee_may_be_rebound(sym))
     }
 
     /// One possible attach is enough to veto exactness, even if it is in
     /// the chosen path at another position. A diagnostic needs more: the
     /// package must actually supply the name in a realizable attach order.
-    fn eager_attach_uncertainty(&mut self, sym: &str) -> Option<CalleeUncertainty> {
+    fn eager_attach_uncertainty(&mut self, sym: &str, kind: UseKind) -> Option<CalleeUncertainty> {
         let attaches = &self.scan.attached_so_far;
         if !attaches
             .candidates()
-            .any(|(pkg, _)| self.resolver.attach_may_bind(pkg, sym))
+            .any(|(pkg, _)| self.resolver.attach_may_bind(pkg, sym, kind))
         {
             return None;
         }
@@ -154,7 +141,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     start + sites.len()
                 };
                 let AttachLookup::Supplier { site, declaration } =
-                    self.resolver.attach_lookup(sym, &path, start..end)
+                    self.resolver.attach_lookup(sym, kind, &path, start..end)
                 else {
                     return None;
                 };
@@ -162,8 +149,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     attach
                 } else if single_insertion &&
                     matches!(
-                        self.resolver
-                            .attach_lookup(sym, attaches.packages(), 0..attaches.len()),
+                        self.resolver.attach_lookup(
+                            sym,
+                            kind,
+                            attaches.packages(),
+                            0..attaches.len()
+                        ),
                         AttachLookup::Supplier { .. }
                     )
                 {
@@ -181,14 +172,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         Some(CalleeUncertainty::EagerAttach(alternatives))
     }
 
-    /// The declaration of the function `sym` reaches on the scan unit's
-    /// search path, ignoring local bindings.
-    pub(super) fn resolve_attached_effects(&mut self, sym: &str) -> Option<Arc<Declaration>> {
+    /// Look up the effects of a callee or value on the scan unit's search
+    /// path, ignoring local bindings. A writer can remain possible even
+    /// when the lookup cannot select a handler.
+    pub(super) fn resolve_attached_effects(&mut self, sym: &str, kind: UseKind) -> ImportedEffects {
         let attached = attach_search_path(
             &self.scan.attached_inherited,
             self.scan.attached_so_far.packages(),
         );
-        self.resolver.resolve_effects(sym, &attached)
+        self.resolver.resolve_effects(sym, kind, &attached)
     }
 
     /// Local resolver for declared effects, mirroring the imports resolver's
@@ -285,33 +277,52 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// The probe sees only attaches reachable from the callee's scan. Attaches
     /// in sibling lazy bodies are not in that set, even if those bodies could
     /// run before the callee.
-    fn conditional_attach_uncertainty(&mut self, sym: &str) -> Option<CalleeUncertainty> {
-        let candidates: Vec<DroppedAttach> = self
-            .dropped_attaches()
-            .into_iter()
-            .rev()
-            .filter_map(|(package, attach_range)| {
-                let attach_range = attach_range.witness()?;
-                let declaration = self
-                    .resolver
-                    .resolve_effects(sym, std::slice::from_ref(&package))?;
-                Some(DroppedAttach {
+    fn conditional_attach_uncertainty(
+        &mut self,
+        sym: &str,
+        kind: UseKind,
+    ) -> Option<CalleeUncertainty> {
+        let mut candidates = Vec::new();
+        // A branch inside this lazy body can expose a writer, but its
+        // attach is not evidence about the enclosing file's search path.
+        let mut possible = self
+            .scan
+            .attached_so_far
+            .candidates()
+            .any(|(package, _)| self.resolver.attach_may_bind(package, sym, kind));
+        for (package, site) in self.dropped_attaches().into_iter().rev() {
+            if !self.resolver.attach_may_bind(&package, sym, kind) {
+                continue;
+            }
+            possible = true;
+            let Some(attach_range) = site.witness() else {
+                continue;
+            };
+            // A lookup on the whole path could fall through to base. Only
+            // this attach or one of its dependencies can witness the change.
+            if let AttachLookup::Supplier {
+                declaration: Some(declaration),
+                ..
+            } = self
+                .resolver
+                .attach_lookup(sym, kind, std::slice::from_ref(&package), 0..1)
+            {
+                candidates.push(DroppedAttach {
                     package,
                     attach_range,
                     declaration: Some(declaration),
-                })
-            })
-            .collect();
-
-        (!candidates.is_empty()).then_some(CalleeUncertainty::ConditionalAttach(candidates))
+                });
+            }
+        }
+        possible.then_some(CalleeUncertainty::ConditionalAttach(candidates))
     }
 
     /// The chosen declaration is not exact if a possible attach (including
     /// its dependencies) could mask the name. No witness is needed to veto.
-    fn dropped_attach_binds(&mut self, sym: &str) -> bool {
+    fn dropped_attach_binds(&mut self, sym: &str, kind: UseKind) -> bool {
         self.dropped_attaches()
             .into_iter()
-            .any(|(package, _)| self.resolver.attach_may_bind(&package, sym))
+            .any(|(package, _)| self.resolver.attach_may_bind(&package, sym, kind))
     }
 
     /// Eager attach candidates absent from the current search path, in attach
@@ -327,6 +338,22 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .filter(|(package, _)| !search_path.contains(package))
             .cloned()
             .collect()
+    }
+}
+
+pub(crate) fn resolve_qualified_effects(
+    resolver: &dyn ImportsResolver,
+    package: &str,
+    function: &str,
+    access: NamespaceAccessKind,
+    uses: fn(&Declaration) -> bool,
+) -> ImportedEffects {
+    if !resolver.declarations().lookup_any(function).any(uses) {
+        return ImportedEffects::Settled(None);
+    }
+    match access {
+        NamespaceAccessKind::Export => resolver.resolve_qualified_effects(package, function),
+        NamespaceAccessKind::Internal => resolver.resolve_internal_effects(package, function),
     }
 }
 

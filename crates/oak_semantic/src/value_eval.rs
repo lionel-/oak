@@ -280,13 +280,9 @@ impl CallContext<'_> {
                 let resolution = self.scope.resolve_callee(call);
                 // `is.environment()` also tries the argument as ordinary data.
                 // Don't turn a declined frame into a value dependency there.
-                if resolution
-                    .declaration
-                    .as_deref()
-                    .is_some_and(|declaration| {
-                        declaration.produces_environment() && !declaration.has_value()
-                    })
-                {
+                if resolution.declaration().is_some_and(|declaration| {
+                    declaration.produces_environment() && !declaration.has_value()
+                }) {
                     return None;
                 }
                 return self.static_call_value(call, &resolution);
@@ -305,7 +301,7 @@ impl CallContext<'_> {
         if resolution.is_uncertain(Declaration::has_value) {
             return None;
         }
-        let declaration = resolution.declaration.as_deref()?;
+        let declaration = resolution.declaration()?;
         if !declaration.has_value() {
             return None;
         }
@@ -361,9 +357,9 @@ impl CallContext<'_> {
             AnyRExpression::RCall(call) => {
                 let resolution = self.scope.resolve_callee(call);
                 !resolution.is_uncertain(Declaration::produces_environment) &&
-                    resolution.declaration.is_some_and(|declaration| {
+                    resolution.declaration().is_some_and(|declaration| {
                         declaration.produces_environment() &&
-                            self.inert_arguments(&CallMatch::new(&declaration, call))
+                            self.inert_arguments(&CallMatch::new(declaration, call))
                     })
             },
             _ => literal_value(value).is_some(),
@@ -390,7 +386,7 @@ impl CallContext<'_> {
         call: &RCall,
         resolution: &CalleeResolution,
     ) -> Option<CallEnv> {
-        let declaration = resolution.declaration.as_deref()?;
+        let declaration = resolution.declaration()?;
         if !declaration.produces_environment() {
             return None;
         }

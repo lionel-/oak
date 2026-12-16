@@ -2,15 +2,15 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use oak_semantic::effects::DeclarationTable;
 use oak_semantic::effects::DirWalk;
 use oak_semantic::resolver::AttachLookup;
+use oak_semantic::resolver::ImportedEffects;
 use oak_semantic::semantic_index::PathCoverage;
+use oak_semantic::semantic_index::UseKind;
 use oak_semantic::stubs::bundled_declarations;
 use oak_semantic::value::Value;
-use oak_semantic::Declaration;
 use oak_semantic::ExportWrites;
 use oak_semantic::ImportsResolver;
 use oak_semantic::SourceResolution;
@@ -139,13 +139,15 @@ impl ImportsResolver for TestImportsResolver {
             .unwrap_or_default()
     }
 
-    fn resolve_effects(&mut self, name: &str, attached: &[String]) -> Option<Arc<Declaration>> {
+    fn resolve_effects(&mut self, name: &str, _: UseKind, attached: &[String]) -> ImportedEffects {
         self.consultations.set(self.consultations.get() + 1);
-        attached
-            .iter()
-            .rev()
-            .chain(self.always_attached.iter())
-            .find_map(|pkg| bundled_declarations().lookup(pkg, name))
+        ImportedEffects::Settled(
+            attached
+                .iter()
+                .rev()
+                .chain(self.always_attached.iter())
+                .find_map(|pkg| bundled_declarations().lookup(pkg, name)),
+        )
     }
 
     fn declarations(&self) -> &DeclarationTable {
@@ -155,13 +157,14 @@ impl ImportsResolver for TestImportsResolver {
     fn attach_lookup(
         &mut self,
         name: &str,
+        kind: UseKind,
         attached: &[String],
         changed: Range<usize>,
     ) -> AttachLookup {
         let first = attached.iter().enumerate().rev().find(|(site, package)| {
             !self.always_attached.contains(package) &&
                 !attached[..*site].contains(package) &&
-                self.attach_may_bind(package, name)
+                self.attach_may_bind(package, name, kind)
         });
         match first {
             Some((site, package)) if changed.contains(&site) => AttachLookup::Supplier {
@@ -172,7 +175,7 @@ impl ImportsResolver for TestImportsResolver {
         }
     }
 
-    fn attach_may_bind(&mut self, package: &str, name: &str) -> bool {
+    fn attach_may_bind(&mut self, package: &str, name: &str, _: UseKind) -> bool {
         self.exports
             .get(package)
             .is_some_and(|names| names.iter().any(|export| export == name)) ||
@@ -230,8 +233,8 @@ impl ImportsResolver for MissingPackageResolver {
         None
     }
 
-    fn resolve_effects(&mut self, name: &str, _: &[String]) -> Option<Arc<Declaration>> {
-        bundled_declarations().lookup("base", name)
+    fn resolve_effects(&mut self, name: &str, _: UseKind, _: &[String]) -> ImportedEffects {
+        ImportedEffects::Settled(bundled_declarations().lookup("base", name))
     }
 
     fn package_exists(&mut self, _package: &str) -> bool {

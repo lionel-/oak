@@ -2,12 +2,11 @@
 //! explicit environment arguments, and arguments matched to the complete
 //! signature as R matches them.
 
-use std::sync::Arc;
-
 use aether_parser::parse;
 use aether_parser::RParserOptions;
 use biome_rowan::TextSize;
 use oak_semantic::effects::DeclarationTable;
+use oak_semantic::resolver::ImportedEffects;
 use oak_semantic::semantic_index::AmbiguityReason;
 use oak_semantic::semantic_index::AttachRegion;
 use oak_semantic::semantic_index::EvalEnv;
@@ -18,12 +17,12 @@ use oak_semantic::semantic_index::SemanticCallKind;
 use oak_semantic::semantic_index::SemanticDiagnostic;
 use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::semantic_index::SymbolFlags;
+use oak_semantic::semantic_index::UseKind;
 use oak_semantic::stubs;
 use oak_semantic::stubs::bundled_declarations;
 use oak_semantic::stubs::parse_stub;
 use oak_semantic::stubs::ParsedStub;
 use oak_semantic::value::Value;
-use oak_semantic::Declaration;
 use oak_semantic::ImportsResolver;
 use oak_semantic::SourceResolution;
 
@@ -1199,13 +1198,15 @@ impl ImportsResolver for TableResolver<'_> {
         None
     }
 
-    fn resolve_effects(&mut self, name: &str, attached: &[String]) -> Option<Arc<Declaration>> {
-        attached
-            .iter()
-            .rev()
-            .map(String::as_str)
-            .chain(["base"])
-            .find_map(|package| self.0.lookup(package, name))
+    fn resolve_effects(&mut self, name: &str, _: UseKind, attached: &[String]) -> ImportedEffects {
+        ImportedEffects::Settled(
+            attached
+                .iter()
+                .rev()
+                .map(String::as_str)
+                .chain(["base"])
+                .find_map(|package| self.0.lookup(package, name)),
+        )
     }
 
     fn declarations(&self) -> &DeclarationTable {

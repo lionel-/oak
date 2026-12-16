@@ -21,16 +21,16 @@ use super::control::Snapshot;
 use super::insert_call_super_targets;
 use super::insert_target_root;
 use super::is_super_assignment;
-use crate::effects::DeclarationTable;
 use crate::name_set::NameSet;
+use crate::resolver::ImportsResolver;
 
 /// No callee is resolved yet, so a bare callee counts the declarations of
-/// every package in `declarations` that declares its name.
-pub(super) fn collect(root: &RRoot, declarations: &DeclarationTable) -> NameSet {
+/// every package in `resolver.declarations()` that declares its name.
+pub(super) fn collect(root: &RRoot, resolver: &dyn ImportsResolver) -> NameSet {
     let mut collector = Collector {
         cursor: Cursor::default(),
         targets: NameSet::default(),
-        declarations,
+        resolver,
     };
     for stmt in root.statements().iter() {
         if let Some(expr) = stmt.expression() {
@@ -43,7 +43,7 @@ pub(super) fn collect(root: &RRoot, declarations: &DeclarationTable) -> NameSet 
 struct Collector<'a> {
     cursor: Cursor<()>,
     targets: NameSet,
-    declarations: &'a DeclarationTable,
+    resolver: &'a dyn ImportsResolver,
 }
 
 impl Snapshot for () {
@@ -128,7 +128,7 @@ impl LoopVisitor<()> for Collector<'_> {
             },
             RCall(call) => {
                 self.possible_children(expr.syntax());
-                insert_call_super_targets(&mut self.targets, call, self.declarations);
+                insert_call_super_targets(&mut self.targets, call, self.resolver);
             },
             _ => self.possible_children(expr.syntax()),
         }

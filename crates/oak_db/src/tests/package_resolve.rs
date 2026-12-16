@@ -7,10 +7,11 @@ use salsa::Setter;
 use stdext::SortedVec;
 
 use crate::file_imports::ResolutionLayer;
-use crate::imports::incomplete_export_directives;
 use crate::imports::resolve_effect;
 use crate::lookup_counts;
 use crate::package_resolve::Binding;
+use crate::package_resolve::DeclaredBinding;
+use crate::package_resolve::DeclaredDonor;
 use crate::package_resolve::Missing;
 use crate::recovery;
 use crate::reset_lookup_counts;
@@ -264,7 +265,9 @@ fn a_workspace_package_supplies_its_shipped_effect() {
     let (package, _) = setup_package(&mut db, "shiny", &["reactive"], &[]);
     assert!(!package.is_installed(&db));
     let layers = [ResolutionLayer::Import(ImportLayer::Package(package))];
-    let effect = resolve_effect(&db, &layers, "reactive");
+    let Some(effect) = resolve_effect(&db, &layers, "reactive") else {
+        panic!("Expected a settled lookup")
+    };
     assert_eq!(effect.layer, Some(&layers[0]));
     assert!(effect.declaration.is_some());
 }
@@ -279,7 +282,9 @@ fn parsed_exports_exclude_an_omitted_binding_operator_during_the_scan() {
         "",
     )])[0];
     let layers = [ResolutionLayer::Import(ImportLayer::Package(package))];
-    let effect = resolve_effect(&db, &layers, ":=");
+    let Some(effect) = resolve_effect(&db, &layers, ":=") else {
+        panic!("Expected a settled lookup")
+    };
     assert_eq!(effect.layer, None);
     assert_eq!(effect.declaration, None);
 }
@@ -294,7 +299,7 @@ fn skipped_directives_cannot_rule_out_an_export() {
     ] {
         let mut db = TestDb::new();
         let package = install_library(&mut db, &[("pkg", namespace, None, "")])[0];
-        assert!(incomplete_export_directives(&db, package, name(&db, "f")));
+        assert_eq!(package.export_in_list(&db, name(&db, "f")), None);
     }
 }
 
@@ -685,6 +690,53 @@ fn a_declared_export_reads_package_files_only_for_sites() {
         assert_eq!(db.executions_of("Package::namespace_value"), 1);
         assert_eq!(db.executions_of("Package::namespace_sites"), 1);
     }
+}
+
+#[test]
+fn only_an_explicit_export_can_forward_a_declaration() {
+    let mut db = TestDb::new();
+    let packages = install_library(&mut db, &[
+        ("pat", "exportPattern('^c$')\nimportFrom(base, c)", None, ""),
+        ("relay", "export(c)\nimportFrom(base, c)", None, ""),
+        ("outer", "export(c)\nimportFrom(relay, c)", None, ""),
+        ("shiny", "export(reactive)", None, ""),
+    ]);
+    let exported = NamespaceVisibility::Exported;
+    let internal = NamespaceVisibility::Internal;
+    let key = name(&db, "c");
+    assert_eq!(
+        packages[0].declared_binding(&db, key, exported),
+        DeclaredBinding::Absent
+    );
+    for (relay, direct) in [(packages[1], true), (packages[2], false)] {
+        assert_eq!(
+            relay.declared_binding(&db, key, exported),
+            DeclaredBinding::Relay(Some(DeclaredDonor {
+                package: name(&db, "base"),
+                direct
+            }))
+        );
+        assert_eq!(
+            relay.declared_binding(&db, key, internal),
+            DeclaredBinding::Absent
+        );
+    }
+    packages[0].set_export_names(&mut db, Some(vec!["c".to_string()]));
+    assert_eq!(
+        packages[0].declared_binding(&db, name(&db, "c"), exported),
+        DeclaredBinding::Export
+    );
+    packages[3].set_export_names(&mut db, Some(vec![]));
+    let key = name(&db, "reactive");
+    assert_eq!(
+        packages[3].declared_binding(&db, key, exported),
+        DeclaredBinding::Absent
+    );
+    assert_eq!(
+        packages[3].declared_binding(&db, key, internal),
+        DeclaredBinding::Shipped
+    );
+    assert_eq!(db.executions_of("File::semantic_index"), 0);
 }
 
 #[test]

@@ -56,6 +56,27 @@ impl<'db> PackageValue<'db> {
     }
 }
 
+/// Namespace evidence available before any package file is indexed.
+/// A relay may have its own write, even when its donor has a declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, salsa::SalsaValue)]
+pub(crate) enum DeclaredBinding<'db> {
+    /// The package itself has an eligible shipped declaration.
+    Shipped,
+    /// A list or directive establishes the name, not a declaration.
+    Export,
+    /// An explicit re-export, with the donor if one declares the name.
+    Relay(Option<DeclaredDonor<'db>>),
+    /// Metadata does not establish a binding. A pattern alone is not one.
+    Absent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, salsa::SalsaValue)]
+pub(crate) struct DeclaredDonor<'db> {
+    pub(crate) package: Name<'db>,
+    /// The entry package imports the name from this donor itself.
+    pub(crate) direct: bool,
+}
+
 /// What establishes a binding, before the walk considers layer certainty
 /// and whether the name is used as a value or a callee.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, salsa::SalsaValue)]
@@ -390,6 +411,66 @@ impl<'db> Package {
         None
     }
 
+    /// Keep a client's index independent of unrelated changes to export
+    /// lists and directives. Only finished lookup can check `own_binding()`
+    /// before following each import. Walk the metadata iteratively: the
+    /// entry package need not belong to a ring farther down the chain.
+    #[salsa::tracked(returns(copy))]
+    pub(crate) fn declared_binding(
+        self,
+        db: &'db dyn SourceDb,
+        name: Name<'db>,
+        visibility: NamespaceVisibility,
+    ) -> DeclaredBinding<'db> {
+        if self.declaration(db, name, visibility).is_some() {
+            return DeclaredBinding::Shipped;
+        }
+        if visibility == NamespaceVisibility::Internal {
+            return DeclaredBinding::Absent;
+        }
+        let export = self.export_status(db, name.text(db));
+        if let Some(source) = self
+            .import_source_name(db, name)
+            .filter(|_| export.follows_imports())
+        {
+            let mut seen = FxHashSet::default();
+            seen.insert(self);
+            let mut donor = self.donor(db, source);
+            let mut direct = true;
+            let declared_by = loop {
+                let package = match donor {
+                    Donor::Missing(package) => {
+                        break declaration(db, package.text(db), name).map(|_| package)
+                    },
+                    Donor::Present(package) => package,
+                };
+                if !seen.insert(package) {
+                    break None;
+                }
+                if package.declaration(db, name, visibility).is_some() {
+                    break Some(Name::new(db, package.name(db).as_str()));
+                }
+                let Some(source) = package.import_source_name(db, name) else {
+                    break None;
+                };
+                if !package.export_status(db, name.text(db)).follows_imports() {
+                    break None;
+                }
+                direct = false;
+                donor = package.donor(db, source);
+            };
+            return DeclaredBinding::Relay(
+                declared_by.map(|package| DeclaredDonor { package, direct }),
+            );
+        }
+        match export {
+            ExportStatus::Explicit | ExportStatus::Listed => DeclaredBinding::Export,
+            ExportStatus::Pattern | ExportStatus::Unrestricted | ExportStatus::NotExported => {
+                DeclaredBinding::Absent
+            },
+        }
+    }
+
     /// The scan and finished lookup use the same test for shipped declarations.
     pub(crate) fn allows_declaration(
         self,
@@ -603,7 +684,7 @@ impl<'db> Package {
 
     /// The evidence a possible attach supplies even if its namespace
     /// lookup misses. An explicit export can miss after cycle recovery.
-    fn possible_export(self, db: &'db dyn SourceDb, name: Name<'db>) -> bool {
+    pub(crate) fn possible_export(self, db: &'db dyn SourceDb, name: Name<'db>) -> bool {
         self.export_in_list(db, name) != Some(false)
     }
 

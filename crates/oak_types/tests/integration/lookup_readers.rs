@@ -937,6 +937,26 @@ fn check_quote(db: &OakDatabase, file: File, package: &str, value: &str, signatu
 }
 
 #[test]
+fn attached_quote_data_masks_only_the_unqualified_value() {
+    let (mut db, _dir, packages) = library_db(&[MASK_QUOTE]);
+    let file = workspace_scripts(&mut db, &[("main.R", "library(mask); y <- 'a'; quote; (quote)(v <- 1); quote(y <- 1); 'quote'(z <- 1); mask::quote(q <- 1); y")])[0];
+    packages[0].set_lazy_data(&mut db, vec!["quote".to_string()]);
+    check_readers(&db, file, "quote;", "Unknown", &[], Some("mask"));
+    check_readers(&db, file, "quote)(", "Unknown", &[], Some("mask"));
+    for head in ["quote(y", "'quote'"] {
+        assert_eq!(
+            checked_type_at(&db, file, head),
+            shown("function(expr) -> .(substitute(expr))")
+        );
+    }
+    assert_eq!(type_at(&db, file, "mask::quote"), shown("function(x)"));
+    assert_eq!(checked_type_at(&db, file, "y"), shown("\"a\""));
+    packages[0].set_lazy_data(&mut db, vec![]);
+    check_readers(&db, file, "quote(y", "function(x)", &packages, Some("mask"));
+    assert_eq!(checked_type_at(&db, file, "y"), shown("1"));
+}
+
+#[test]
 fn test_missing_base_quote_agrees_with_scan() {
     let (db, _dir, packages) = library_db(&[MASK_QUOTE, ("client", "", Some(QUOTE_READS), "mask")]);
     check_quote(

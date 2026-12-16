@@ -6,9 +6,12 @@ use oak_package_metadata::namespace::Namespace;
 use salsa::Setter;
 use stdext::SortedVec;
 
+use crate::file_diagnostics::inherited_shadow_diagnostics;
 use crate::test_path::file_path;
 use crate::tests::diagnostic_render::render;
 use crate::tests::file_imports::shape;
+use crate::tests::lookup_readers::install_library;
+use crate::tests::lookup_readers::workspace_scripts;
 use crate::tests::resolver::install_packages;
 use crate::tests::test_db::library_root;
 use crate::tests::test_db::set_library_roots;
@@ -1647,4 +1650,37 @@ fn package_file(db: &TestDb, path: &str, contents: &str, pkg: Package) -> File {
         Some(contents.to_string()),
         Some(pkg),
     )
+}
+
+#[test]
+fn unproved_metadata_cannot_establish_an_inherited_conflict() {
+    let cases = [
+        ("relay", "source", "source('a.R')"),
+        ("relay", "library", "library(shiny)"),
+        ("outer", "c", "p <- c('a.R'); source(p)"),
+        ("front", "c", "p <- c('a.R'); source(p)"),
+    ];
+    let counts = cases.map(|(package, name, helper)| {
+        let mut db = TestDb::new();
+        let packages = install_library(&mut db, &[
+            (
+                "relay",
+                &format!("export({name})\nimportFrom(base, {name})"),
+                None,
+                "",
+            ),
+            ("outer", "export(c)\nimportFrom(relay, c)", None, ""),
+            ("front", "export(c)", None, ""),
+        ]);
+        packages[2].set_has_lazy_data_index(&mut db).to(true);
+        let files = workspace_scripts(&mut db, &[
+            ("helpers.R", helper),
+            (
+                "main.R",
+                &format!("library({package}); base::source('helpers.R')"),
+            ),
+        ]);
+        inherited_shadow_diagnostics(&db, files[0]).len()
+    });
+    assert_eq!(counts, [0; 4]);
 }

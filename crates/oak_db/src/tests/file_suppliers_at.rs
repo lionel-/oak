@@ -470,6 +470,33 @@ fn test_lazy_data_on_an_attach_stops_only_a_value_use() {
 }
 
 #[test]
+fn a_bulk_import_sees_the_export_under_a_dataset() {
+    let mut db = TestDb::new();
+    let front = install_library(&mut db, &[(
+        "front",
+        "export(quote)",
+        Some("quote <- function(x) x"),
+    )])[0];
+    let (text, offset) = cursor("|quote(y <- 1)");
+    let namespace = Namespace {
+        package_imports: vec!["front".to_string()],
+        ..Default::default()
+    };
+    let (package, files) = make_package(&mut db, "mypkg", namespace, &[("ws/mypkg/R/g.R", &text)]);
+    let root = workspace_root(&db, "ws/mypkg");
+    root.set_packages(&mut db).to(vec![package]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+    for data in [vec![], vec!["quote".to_string()]] {
+        front.set_lazy_data(&mut db, data);
+        let Some(report) = files[0].suppliers_at(&db, offset) else {
+            panic!("Missing quote supplier")
+        };
+        assert_eq!(own_alternative(&db, &report), ["definitions front"]);
+        assert_eq!(files[0].semantic_index(&db).export("y").count(), 1);
+    }
+}
+
+#[test]
 fn test_lazy_data_through_bulk_import_is_not_evidence() {
     let mut db = TestDb::new();
     let packages = install_library(&mut db, &[

@@ -732,6 +732,66 @@ fn mixed_reexport_ends_the_path_without_a_unique_route() {
 }
 
 #[test]
+fn an_absent_named_donor_can_still_declare_the_callee() {
+    for (donor, count) in [("base", 0), ("missing", 1)] {
+        let mut db = TestDb::new();
+        let file = workspace_package(
+            &mut db,
+            &format!("importFrom({donor}, quote)"),
+            "quote(y <- 1)",
+        );
+        let got = readers(&db, file, last(&db, file, "quote"));
+        assert_eq!(got.goto, Vec::<String>::new());
+        assert_eq!(got.supplying_package.as_deref(), Some(donor));
+        assert_eq!(file.semantic_index(&db).export("y").count(), count);
+    }
+}
+
+#[test]
+fn a_relay_keeps_the_argument_scope_but_only_finished_lookup_selects_own_sites() {
+    for (own, targets) in [
+        ("", vec!["shiny.R:1:1"]),
+        ("reactive <- function(x) x", vec!["relay.R:1:1"]),
+        ("if (flag) reactive <- function(x) x", vec![
+            "relay.R:1:11",
+            "shiny.R:1:1",
+        ]),
+    ] {
+        let mut db = TestDb::new();
+        let packages = install_library(&mut db, &[
+            (
+                "relay",
+                "export(reactive)\nimportFrom(shiny, reactive)",
+                Some(own),
+                "",
+            ),
+            (
+                "shiny",
+                "export(reactive)",
+                Some("reactive <- function(expr) expr"),
+                "",
+            ),
+        ]);
+        let file = workspace_scripts(&mut db, &[(
+            "a.R",
+            "library(relay); p <- 'a.R'; reactive({ p <- 1 }); source(p)",
+        )])[0];
+        assert_eq!(file.semantic_index(&db).scope_ids().count(), 2);
+        assert!(file.source_sites(&db).is_empty());
+        for package in packages {
+            assert_eq!(
+                db.executions_for("File::semantic_index", package.source_files(&db)[0]),
+                0
+            );
+        }
+        assert_eq!(
+            readers(&db, file, last(&db, file, "reactive")).goto,
+            targets
+        );
+    }
+}
+
+#[test]
 fn named_import_without_targets_reports_only_the_donor() {
     let relay = ("relay", "export(f)\nimportFrom(p, f)", None, "");
     for donor in [None, Some(("p", "if (unix) export(f)", None, ""))] {

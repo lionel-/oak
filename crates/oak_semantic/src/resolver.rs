@@ -9,6 +9,7 @@ use crate::effects::DeclarationTable;
 use crate::effects::DirWalk;
 use crate::name_set::NameSet;
 use crate::semantic_index::PathCoverage;
+use crate::semantic_index::UseKind;
 use crate::value::Value;
 
 /// The result of resolving a `source()` call. Returned by
@@ -100,6 +101,35 @@ pub enum AttachLookup {
     Incomplete,
 }
 
+/// A package can re-export a declared function or supply its own binding.
+/// Only a settled lookup authorizes an exact value. A disputed handler
+/// still determines argument scopes. A possible writer contributes possible
+/// writes, including those found by resolving a source path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportedEffects {
+    Settled(Option<Arc<Declaration>>),
+    Disputed(Arc<Declaration>),
+    PossibleWriter(Arc<Declaration>),
+}
+
+impl ImportedEffects {
+    pub(crate) fn candidate(&self) -> Option<&Declaration> {
+        match self {
+            Self::Settled(declaration) => declaration.as_deref(),
+            Self::Disputed(handler) | Self::PossibleWriter(handler) => Some(handler),
+        }
+    }
+
+    /// Only a selected handler determines the treatment of arguments.
+    pub(crate) fn handler(&self) -> Option<&Declaration> {
+        match self {
+            Self::Settled(declaration) => declaration.as_deref(),
+            Self::Disputed(handler) => Some(handler),
+            Self::PossibleWriter(_) => None,
+        }
+    }
+}
+
 /// Resolves the imports of the file currently being indexed.
 ///
 /// The builder owns local definitions (it's building them as it walks).
@@ -118,9 +148,8 @@ pub enum AttachLookup {
 /// - [`resolve_source`](ImportsResolver::resolve_source) is the bulk
 ///   query, "enumerate every name this `source("path")` brings in," used
 ///   to inject `DefinitionKind::Import` entries at each source() offset.
-/// - [`resolve_effects`](ImportsResolver::resolve_effects) resolves a bare
-///   callee against imports, e.g. the search path, and returns its
-///   declaration (effects and static evaluation).
+/// - [`resolve_effects`](ImportsResolver::resolve_effects) resolves a name
+///   against imports, distinguishing a direct call from a value read.
 /// - [`resolve_qualified_effects`](ImportsResolver::resolve_qualified_effects)
 ///   resolves the declaration of a `pkg::fn` or `pkg:::fn` callee against a
 ///   named package.
@@ -150,23 +179,27 @@ pub trait ImportsResolver {
         Vec::new()
     }
 
-    /// Resolve a bare callee `name` to its declaration. `attached` lists
+    /// Look up `name` as a callee or value. `attached` lists
     /// packages in attach order, not lookup priority order. The builder
     /// supplies it because querying the file's semantic index while building
     /// that same index would create a cycle.
-    fn resolve_effects(&mut self, name: &str, attached: &[String]) -> Option<Arc<Declaration>> {
-        let _ = (name, attached);
-        None
+    fn resolve_effects(
+        &mut self,
+        _name: &str,
+        _kind: UseKind,
+        _attached: &[String],
+    ) -> ImportedEffects {
+        ImportedEffects::Settled(None)
     }
 
     /// Resolve an exported callee `pkg::fn` to its declaration.
-    fn resolve_qualified_effects(&mut self, package: &str, name: &str) -> Option<Arc<Declaration>> {
-        self.declarations().lookup(package, name)
+    fn resolve_qualified_effects(&self, package: &str, name: &str) -> ImportedEffects {
+        ImportedEffects::Settled(self.declarations().lookup(package, name))
     }
 
     /// Resolve `pkg:::fn`. A resolver with export metadata can bypass the
     /// export list here without changing which package owns the declaration.
-    fn resolve_internal_effects(&mut self, package: &str, name: &str) -> Option<Arc<Declaration>> {
+    fn resolve_internal_effects(&self, package: &str, name: &str) -> ImportedEffects {
         self.resolve_qualified_effects(package, name)
     }
 
@@ -186,12 +219,11 @@ pub trait ImportsResolver {
     /// - It calls those methods only for a name that
     ///   [`DeclarationTable::annotates()`] reports. A declaration the resolver
     ///   returns for a name absent from the table is never asked for.
-    /// - The write prepasses read the table by spelling before any callee is
-    ///   resolved, to collect the names calls may bind in an enclosing frame
-    ///   and the names an expression may bind in its own frame. When the table
-    ///   declares a name but not the writer the resolver returns for it, the
-    ///   builder applies that writer's effects at the call, but the prepasses
-    ///   miss its writes.
+    /// - The write prepasses check bare names against every declaration
+    ///   of that name. For qualified calls they first check whether any
+    ///   declaration has the relevant effect, then ask the resolver about
+    ///   that package. A missing table entry can let a writer escape both
+    ///   the file-wide and the argument write checks.
     fn declarations(&self) -> &DeclarationTable;
 
     /// The package supplying the first cross-file binding of `name` on the
@@ -212,6 +244,7 @@ pub trait ImportsResolver {
     fn attach_lookup(
         &mut self,
         _name: &str,
+        _kind: UseKind,
         _attached: &[String],
         _changed: Range<usize>,
     ) -> AttachLookup {
@@ -221,7 +254,7 @@ pub trait ImportsResolver {
     /// Can an optional attach introduce a binding of `name`, including through
     /// dependencies? A missing answer cannot establish that lookup is unchanged.
     /// This is a veto on exactness, not evidence for a diagnostic.
-    fn attach_may_bind(&mut self, _package: &str, _name: &str) -> bool {
+    fn attach_may_bind(&mut self, _package: &str, _name: &str, _kind: UseKind) -> bool {
         true
     }
 

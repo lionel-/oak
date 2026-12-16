@@ -51,6 +51,7 @@ use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use biome_rowan::TokenText;
 use biome_rowan::WalkEvent;
+pub(crate) use callee::resolve_qualified_effects;
 use effects::writer_argument;
 use effects::writes_names;
 use effects::EffectSelection;
@@ -136,7 +137,7 @@ pub fn build_index(root: &RRoot, resolver: impl ImportsResolver) -> SemanticInde
     let range = root.syntax().text_trimmed_range();
 
     let mut builder = SemanticIndexBuilder::new(range, resolver);
-    builder.scan.super_targets = super_targets::collect(root, builder.resolver.declarations());
+    builder.scan.super_targets = super_targets::collect(root, &builder.resolver);
     builder.scan_file(&root.statements());
     builder.walk_statement_list(&root.statements());
     builder.finish()
@@ -689,7 +690,7 @@ fn evaluates_first_argument_here(
 /// Add the names `call` may bind in an enclosing frame to `targets`. A
 /// bare callee counts the assign declarations of every package that
 /// declares its name, since this prepass runs before any callee is resolved.
-fn insert_call_super_targets(targets: &mut NameSet, call: &RCall, declarations: &DeclarationTable) {
+fn insert_call_super_targets(targets: &mut NameSet, call: &RCall, resolver: &dyn ImportsResolver) {
     let head = call_head(call);
     match &head {
         CallHead::Undecodable => targets.mark_incomplete(),
@@ -698,15 +699,25 @@ fn insert_call_super_targets(targets: &mut NameSet, call: &RCall, declarations: 
             insert_target_root(targets, call.argument_value(0).as_ref());
         },
         CallHead::Bare { name: function, .. } => {
-            for declaration in declarations.lookup_any(function) {
-                insert_enclosing_write(targets, declaration, call, declarations);
+            for declaration in resolver.declarations().lookup_any(function) {
+                insert_enclosing_write(targets, declaration, call, resolver);
             }
         },
         CallHead::Qualified {
-            package, function, ..
+            package,
+            function,
+            access,
         } => {
-            if let Some(declaration) = declarations.lookup(package, function) {
-                insert_enclosing_write(targets, &declaration, call, declarations);
+            if let Some(declaration) = resolve_qualified_effects(
+                resolver,
+                package,
+                function,
+                *access,
+                Declaration::has_assign,
+            )
+            .candidate()
+            {
+                insert_enclosing_write(targets, declaration, call, resolver);
             }
         },
     }
@@ -723,12 +734,12 @@ fn insert_enclosing_write(
     targets: &mut NameSet,
     declaration: &Declaration,
     call: &RCall,
-    declarations: &DeclarationTable,
+    resolver: &dyn ImportsResolver,
 ) {
     if !declaration.has_assign() {
         return;
     }
-    match CallMatch::new(declaration, call).enclosing_write(declarations) {
+    match CallMatch::new(declaration, call).enclosing_write(resolver) {
         EnclosingWrite::None => {},
         EnclosingWrite::Name(name) => targets.insert(&name),
         EnclosingWrite::Unknown => targets.mark_incomplete(),
@@ -741,7 +752,7 @@ fn insert_enclosing_write(
 /// `%<>%`), loop variables and literal targets of annotated writers. A
 /// write without a known target covers every name.
 /// Function bodies run in frames of their own and are skipped.
-fn frame_writes(expr: &AnyRExpression, declarations: &DeclarationTable) -> NameSet {
+fn frame_writes(expr: &AnyRExpression, resolver: &dyn ImportsResolver) -> NameSet {
     let mut writes = NameSet::default();
     let mut preorder = expr.syntax().preorder();
     while let Some(event) = preorder.next() {
@@ -756,9 +767,9 @@ fn frame_writes(expr: &AnyRExpression, declarations: &DeclarationTable) -> NameS
                 None => writes.mark_incomplete(),
             }
         } else if let Some(bin) = RBinaryExpression::cast_ref(&node) {
-            insert_operator_writes(&mut writes, &bin, declarations);
+            insert_operator_writes(&mut writes, &bin, resolver.declarations());
         } else if let Some(call) = RCall::cast_ref(&node) {
-            insert_call_writes(&mut writes, &call, declarations);
+            insert_call_writes(&mut writes, &call, resolver);
         }
     }
     writes
@@ -790,7 +801,7 @@ fn insert_operator_writes(
     }
 }
 
-fn insert_call_writes(writes: &mut NameSet, call: &RCall, declarations: &DeclarationTable) {
+fn insert_call_writes(writes: &mut NameSet, call: &RCall, resolver: &dyn ImportsResolver) {
     let head = call_head(call);
     if head.assignment_operator().is_some() {
         insert_target_root(writes, call.argument_value(0).as_ref());
@@ -808,28 +819,40 @@ fn insert_call_writes(writes: &mut NameSet, call: &RCall, declarations: &Declara
     };
     match &head {
         CallHead::Bare { name, .. } => {
-            declarations.lookup_any(name).for_each(&mut declared_write);
+            resolver
+                .declarations()
+                .lookup_any(name)
+                .for_each(&mut declared_write);
             if let Some(idiom) = source_dir_idiom(name) {
                 declared_write(&idiom);
             }
         },
         CallHead::Qualified {
-            package, function, ..
+            package,
+            function,
+            access,
         } => {
-            if let Some(declaration) = declarations.lookup(package, function) {
-                declared_write(&declaration);
+            if let Some(declaration) =
+                resolve_qualified_effects(resolver, package, function, *access, |declaration| {
+                    declaration.writes_names() || declaration.has_eval()
+                })
+                .candidate()
+            {
+                declared_write(declaration);
             }
         },
         CallHead::Undecodable => writes.mark_incomplete(),
         CallHead::Dynamic => {},
     }
     if writer_argument(call, &head, |head| match head {
-        CallHead::Bare { name, .. } => declarations.lookup_any(&name).any(writes_names),
+        CallHead::Bare { name, .. } => resolver.declarations().lookup_any(&name).any(writes_names),
         CallHead::Qualified {
-            package, function, ..
-        } => declarations
-            .lookup(&package, &function)
-            .is_some_and(|declaration| writes_names(&declaration)),
+            package,
+            function,
+            access,
+        } => resolve_qualified_effects(resolver, &package, &function, access, writes_names)
+            .candidate()
+            .is_some_and(writes_names),
         CallHead::Undecodable => true,
         CallHead::Dynamic => false,
     }) {

@@ -12,6 +12,7 @@ use stdext::SortedVec;
 
 use crate::file_imports::CollationView;
 use crate::package_resolve::Binding;
+use crate::package_resolve::DeclaredBinding;
 use crate::recovery;
 use crate::test_path::file_path;
 use crate::test_path::path_name;
@@ -177,6 +178,24 @@ fn test_cross_file_layers_fires_on_cold_entry() {
         "semantic_index(ws/mypkg/R/a.R)",
         "semantic_index(ws/mypkg/R/b.R)",
     ]);
+}
+
+#[test]
+fn a_metadata_route_entering_a_ring_has_no_declared_donor() {
+    let mut db = TestDb::new();
+    let a = disk_package(&mut db, "a", "export(c)\nimportFrom(b, c)", "");
+    let b = disk_package(&mut db, "b", "export(c)\nimportFrom(a, c)", "");
+    let outer = disk_package(&mut db, "outer", "export(c)\nimportFrom(a, c)", "");
+    let root = workspace_root(&db, "ws");
+    root.set_packages(&mut db).to(vec![a, b, outer]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+    recovery::reset();
+    assert_eq!(
+        outer.declared_binding(&db, Name::new(&db, "c"), NamespaceVisibility::Exported),
+        DeclaredBinding::Relay(None)
+    );
+    assert_eq!(db.executions_of("File::semantic_index"), 0);
+    assert_fired(&[]);
 }
 
 #[test]

@@ -524,12 +524,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 alternative_end,
                 range,
             );
-            if self.in_eager_attach_flow() {
-                self.scan.attached_so_far.join_candidates(watermark, [
-                    (&first.attaches, &first.bindings),
-                    (&right, &self.scan.bound_so_far),
-                ]);
-            }
+            // The lazy scan also needs possible attaches for writer vetoes.
+            self.scan.attached_so_far.join_candidates(watermark, [
+                (&first.attaches, &first.bindings),
+                (&right, &self.scan.bound_so_far),
+            ]);
             first.attaches = self.scan.attached_so_far.clone();
         }
         LoopVisitor::<Scan>::join_arm(self, Some(first), range.end());
@@ -712,9 +711,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.scan_evaluated_in_caller(call, &quoted, &expr, argument);
                 return;
             },
-            Some(EvaluatedExpr::Possible(expr)) => {
-                Some(frame_writes(&expr, self.resolver.declarations()))
-            },
+            Some(EvaluatedExpr::Possible(expr)) => Some(frame_writes(&expr, &self.resolver)),
             None => None,
         };
 
@@ -835,7 +832,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             // Arguments were already scanned with their evaluation rules.
             // In particular, a write inside base::quote() did not run.
             let mut writes = NameSet::default();
-            insert_call_writes(&mut writes, call, self.resolver.declarations());
+            insert_call_writes(&mut writes, call, &self.resolver);
             if let Some(name) = &possible_write {
                 writes.insert(name);
             }
@@ -1777,7 +1774,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if self.scan.cursor.dead {
             return;
         }
-        let mut writes = frame_writes(value, self.resolver.declarations());
+        let mut writes = frame_writes(value, &self.resolver);
         if writes.names().any(names_unknown_binding) {
             writes.mark_incomplete();
         }
@@ -1796,7 +1793,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if self.scan.cursor.dead {
             return;
         }
-        for name in frame_writes(value, self.resolver.declarations()).names() {
+        for name in frame_writes(value, &self.resolver).names() {
             self.record_binding_site(name.to_string(), EffectSite::Unconfirmed);
         }
     }
@@ -1975,7 +1972,7 @@ impl<R: ImportsResolver> ScopeContext for ScanBindings<'_, R> {
     fn may_write(&self, expr: &AnyRExpression, name: &str) -> bool {
         // A sibling such as `source()` can replace the destination before
         // the reader forces it, even if its writes aren't visible here.
-        let writes = frame_writes(expr, self.builder.resolver.declarations());
+        let writes = frame_writes(expr, &self.builder.resolver);
         writes.is_incomplete() || writes.has_named_target(name)
     }
 

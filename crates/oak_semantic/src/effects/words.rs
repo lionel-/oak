@@ -49,6 +49,7 @@ use crate::effects::SourceEffect;
 use crate::effects::SourcePath;
 use crate::effects::SourceTarget;
 use crate::effects::TargetAccess;
+use crate::resolver::ImportsResolver;
 use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
 use crate::signature::EnvOperation;
@@ -631,7 +632,7 @@ impl CallMatch<'_> {
     /// Anything but an absent or literal `FALSE` `inherits` may search
     /// enclosing frames. The name must be a literal string, decoded, since no
     /// binding is tracked yet to read a value from.
-    pub fn enclosing_write(&self, declarations: &DeclarationTable) -> EnclosingWrite {
+    pub fn enclosing_write(&self, resolver: &dyn ImportsResolver) -> EnclosingWrite {
         let Some(assign) = self.declaration.assign_entry() else {
             return EnclosingWrite::None;
         };
@@ -649,7 +650,7 @@ impl CallMatch<'_> {
             .supplied_expression(inherits)
             .is_some_and(|value| !matches!(value, AnyRExpression::RFalseExpression(_)));
         let elsewhere = operands
-            .raw_environment(Some(assign.envir), &mut SyntaxReader::Prepass(declarations)) !=
+            .raw_environment(Some(assign.envir), &mut SyntaxReader::Prepass(resolver)) !=
             CallEnv::Caller;
         if !searches && !elsewhere {
             return EnclosingWrite::None;

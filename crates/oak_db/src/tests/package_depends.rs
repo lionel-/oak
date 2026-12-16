@@ -4,12 +4,14 @@
 use biome_rowan::TextSize;
 use oak_package_metadata::namespace::Namespace;
 use oak_semantic::resolver::AttachLookup;
+use oak_semantic::resolver::ImportedEffects;
 use oak_semantic::semantic_index::AmbiguityReason;
 use oak_semantic::semantic_index::EvalEnv;
 use oak_semantic::semantic_index::EvalTiming;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::ScopeKind;
 use oak_semantic::semantic_index::SemanticDiagnostic;
+use oak_semantic::semantic_index::UseKind;
 use oak_semantic::ImportsResolver;
 use salsa::Setter;
 
@@ -544,11 +546,15 @@ fn test_missing_base_quote_precedes_depends_during_scan() {
     install_library(&mut db, &[MASK_QUOTE]);
     let file = workspace_package(&mut db, "mask", &[("R/a.R", "quote(y <- 1)")])[0];
     let mut resolver = SalsaImportsResolver::new(&db, file);
-    let Some(quote) = resolver.resolve_qualified_effects("base", "quote") else {
+    let ImportedEffects::Settled(Some(quote)) = resolver.resolve_qualified_effects("base", "quote")
+    else {
         panic!("Missing base::quote declaration")
     };
     assert_eq!(file.semantic_index(&db).export("y").count(), 0);
-    assert_eq!(resolver.resolve_effects("quote", &[]), Some(quote));
+    assert_eq!(
+        resolver.resolve_effects("quote", UseKind::Callee, &[]),
+        ImportedEffects::Settled(Some(quote))
+    );
 }
 
 #[test]
@@ -659,7 +665,9 @@ fn test_missing_base_binds_domain_only_declarations() {
     let layers = file
         .cross_file_layers(&db, CollationView::Eager)
         .resolution_order(&db, &OwnAttaches::from_builder(file, &[]));
-    let effect = resolve_effect(&db, &layers, "requireNamespace");
+    let Some(effect) = resolve_effect(&db, &layers, "requireNamespace") else {
+        panic!("Expected a settled lookup")
+    };
     assert_eq!(effect.declaration, None);
     assert_eq!(effect.layer, Some(&ResolutionLayer::Base(None)));
     let offset = TextSize::from(0);
@@ -679,10 +687,10 @@ fn test_missing_base_outranks_an_optional_attach_in_package_code() {
         "if (flag) library(mask)\nquote(y <- 1)",
     )])[0];
     let mut resolver = SalsaImportsResolver::new(&db, file);
-    assert!(!resolver.attach_may_bind("mask", "quote"));
+    assert!(!resolver.attach_may_bind("mask", "quote", UseKind::Callee));
     assert_eq!(file.semantic_index(&db).diagnostics(), []);
     assert!(matches!(
-        resolver.attach_lookup("quote", &[], 0..0),
+        resolver.attach_lookup("quote", UseKind::Callee, &[], 0..0),
         AttachLookup::Incomplete
     ));
 }

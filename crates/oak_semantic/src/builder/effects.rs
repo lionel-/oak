@@ -64,7 +64,7 @@ pub(super) enum EffectSelection {
     /// Value lookup cannot fix the callee (e.g. on a later loop iteration).
     /// This alone does not change ordinary attach indexing.
     Unfixed,
-    /// A reaching attach or a possible local binding disputes eager lookup.
+    /// A competing package or local binding can change this call.
     /// Do not publish even a direct attach as certain.
     Disputed,
 }
@@ -86,7 +86,7 @@ pub(super) enum EvaluatedExpr {
 impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Resolve `call`'s effects, including whether it may write unknown names
     /// or call a function other than the one the declaration describes.
-    /// A call without a declaration has empty effects.
+    /// A possible writer can invalidate a value but cannot establish a binding.
     pub(super) fn resolve_effects(&mut self, call: &RCall, head: &CallHead) -> CallEffects {
         let resolution = self.resolve_head(head);
         let is_global = self.scan_scope_is_global();
@@ -100,22 +100,44 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let uncertain_callee = resolution.is_uncertain(Declaration::has_effects);
         let selection = if !uncertain_callee {
             EffectSelection::Settled
-        } else if self.in_eager_attach_flow() &&
-            (resolution.eager_alternatives().is_some() ||
-                matches!(head, CallHead::Bare { name, .. } if self.has_possible_local_binding(name)))
+        } else if resolution.disputed() ||
+            (self.in_eager_attach_flow() &&
+                (resolution.eager_alternatives().is_some() ||
+                    matches!(head, CallHead::Bare { name, .. } if self.has_possible_local_binding(name))))
         {
             EffectSelection::Disputed
         } else {
             EffectSelection::Unfixed
         };
-        let Some(declaration) = resolution.declaration else {
-            return CallEffects {
+        let Some(declaration) = resolution.declaration() else {
+            let mut effects = CallEffects {
                 unknown_write: self.may_write_unknown_names(call, head, &resolution),
                 selection,
                 ..CallEffects::default()
             };
+            if let Some(writer) = resolution.possible_writer() {
+                let call_match = CallMatch::new(writer, call);
+                let mut bindings = ScanBindings { builder: self };
+                let mut ctx = CallContext::new(&mut bindings);
+                effects.possible_write = call_match.assigned_name(&mut ctx);
+                // Disputed coverage lets the scan invalidate the sourced
+                // file's writes without making its exports definite.
+                effects.effects.source = call_match.source(&mut ctx);
+                if effects.effects.source.is_some() {
+                    effects.unknown_write = writer.has_assign() || writer.has_eval();
+                    effects.target_lookups = ctx.uses_imported_frame();
+                }
+                let imports = ctx.into_callee_imports();
+                effects.target_lookups |= !imports.is_empty();
+                self.record_callee_imports(imports);
+                effects.evaluated_expr = call_match
+                    .eval_expr()
+                    .cloned()
+                    .and_then(|expr| self.resolve_evaluated_expr(expr, false));
+            }
+            return effects;
         };
-        let call_match = CallMatch::new(&declaration, call);
+        let call_match = CallMatch::new(declaration, call);
 
         let mut bindings = ScanBindings { builder: self };
         let mut ctx = CallContext::new(&mut bindings);
@@ -244,7 +266,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             return None;
         };
         let resolution = self.resolve_callee(&call);
-        let declaration = resolution.declaration.as_ref()?;
+        let declaration = resolution.declaration()?;
         if resolution.is_uncertain(|declaration| declaration.returns_quoted_formal().is_some()) {
             return None;
         }
@@ -276,21 +298,21 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.may_reach_writer(head, resolution) || self.passes_writer(call, head)
     }
 
-    /// Whether a function named `head`, whose `resolution` found no
-    /// declaration that writes names, may still be one that does: through a dropped
-    /// attach, a local binding that shadows an annotated writer, or a
-    /// spelling the scan can't decode (see `may_write_unknown_names()`).
+    /// A relay or unread data index can expose a writer without selecting
+    /// it as the handler. A dropped attach, a local binding that R might
+    /// skip or an undecodable head can also leave a writer reachable.
     fn may_reach_writer(&mut self, head: &CallHead, resolution: &CalleeResolution) -> bool {
-        if resolution.ambiguity(writes_names).is_some() {
+        if resolution.possible_writer().is_some() || resolution.ambiguity(writes_names).is_some() {
             return true;
         }
         match (head, resolution.origin) {
             (CallHead::Bare { name, .. }, CalleeOrigin::Import) => {
-                eager_attach_may_write(name, resolution, self.resolver.declarations())
+                attach_may_write(name, resolution, self.resolver.declarations())
             },
-            (CallHead::Bare { name, .. }, CalleeOrigin::Local) => {
+            (CallHead::Bare { name, kind, .. }, CalleeOrigin::Local) => {
                 self.resolver.declarations().annotates(name) &&
-                    self.resolve_attached_effects(name)
+                    self.resolve_attached_effects(name, *kind)
+                        .candidate()
                         .is_some_and(|declaration| declaration.writes_names())
             },
             (CallHead::Undecodable, _) => true,
@@ -309,8 +331,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         writer_argument(call, head, |head| {
             let resolution = self.resolve_head(&head);
             resolution
-                .declaration
-                .as_ref()
+                .declaration()
                 .is_some_and(|declaration| declaration.writes_names()) ||
                 self.may_reach_writer(&head, &resolution)
         })
@@ -385,12 +406,7 @@ fn call_effect_ambiguity(
     let Some(alternatives) = resolution.eager_alternatives() else {
         return resolution.ambiguity(Declaration::has_effects);
     };
-    let chosen = argument_treatment(
-        call,
-        resolution.declaration.as_deref(),
-        is_global,
-        declarations,
-    );
+    let chosen = argument_treatment(call, resolution.declaration(), is_global, declarations);
     for alternative in alternatives {
         let changes_arguments = chosen
             .as_ref()
@@ -404,7 +420,7 @@ fn call_effect_ambiguity(
                 .as_ref(),
             )
             .is_some_and(|(chosen, alternative)| chosen != alternative);
-        let missing_effect = resolution.declaration.is_none() &&
+        let missing_effect = resolution.declaration().is_none() &&
             alternative.declaration.as_ref().is_some_and(|declaration| {
                 declaration.has_attach() ||
                     declaration.has_source() ||
@@ -438,13 +454,12 @@ fn argument_treatment(
 }
 
 /// Without a complete witness, a possible writer still invalidates values.
-fn eager_attach_may_write(
+fn attach_may_write(
     name: &str,
     resolution: &CalleeResolution,
     declarations: &DeclarationTable,
 ) -> bool {
-    resolution.eager_alternatives().is_some() &&
-        declarations.lookup_any(name).any(Declaration::writes_names)
+    resolution.has_possible_attach() && declarations.lookup_any(name).any(Declaration::writes_names)
 }
 
 /// Whether a `BindingOperator` declaration identifies a binding operator's
@@ -483,15 +498,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             return None;
         }
 
-        let resolution = self.resolve_symbol(op_text);
+        let resolution = self.resolve_symbol(op_text, UseKind::Callee);
         if let Some(reason) = resolution.ambiguity(Declaration::has_effects) {
             self.record_ambiguity(op_text, bin.syntax().text_trimmed_range(), reason);
         }
         // A dropped attach may supply a binding operator, as with
         // `if (k) library(magrittr)` before `p %<>% f()`.
-        let Some(declaration) = resolution.declaration.as_ref() else {
-            return (resolution.ambiguity(writes_names).is_some() ||
-                eager_attach_may_write(op_text, &resolution, self.resolver.declarations()))
+        let Some(declaration) = resolution.declaration() else {
+            return (resolution.possible_writer().is_some() ||
+                resolution.ambiguity(writes_names).is_some() ||
+                attach_may_write(op_text, &resolution, self.resolver.declarations()))
             .then_some(AssignOutcome::MaybeTarget);
         };
 

@@ -93,7 +93,7 @@ pub fn stub_declarations(db: &dyn SourceDb, file: File) -> ParsedStub {
 ///
 /// Every reader depends on the whole table, and so on every stub file: each
 /// `File::semantic_index()` (through `SalsaImportsResolver` and the cycle
-/// fallback), `package_layer_binds()`, `File::untyped_callee_domains()` and the
+/// fallback), `package_declaration()`, `File::untyped_callee_domains()` and the
 /// inherited-shadow diagnostics. Package lookup and call binding read
 /// individual declarations. The whole-table
 /// dependency costs nothing because [`StubFiles`] is created once and its
