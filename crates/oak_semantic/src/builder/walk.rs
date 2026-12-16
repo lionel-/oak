@@ -336,9 +336,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let watermark = self.scan.deferred_bodies.len();
         let scope = self.push_scope(ScopeKind::Function, fun.syntax().text_trimmed_range());
 
-        // Keep track of attaches made in the function context. We'll discard
-        // them upon leaving the lazy context.
-        let attached = self.scan.attached_so_far.len();
+        let parent_attaches = self.scan.attached_so_far.enter_lazy();
 
         let params = fun.parameters().ok();
         let body = fun.body().ok();
@@ -367,8 +365,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.walk_expression(body);
         }
 
-        // Discard attaches made in the lazy context.
-        self.scan.attached_so_far.truncate(attached);
+        // Restore possible masks too. A conditional attach here must not
+        // turn a binding operator in a sibling function into a writer.
+        self.scan.attached_so_far.leave_lazy(parent_attaches);
         self.pop_scope(scope);
     }
 
@@ -844,12 +843,20 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             },
 
             // Calls like `on_load()`. The deferred drain already scanned this
-            // body (its names are in the owner, its NSE decisions cached), so we
-            // only push the scope and walk.
+            // body. File hooks keep their own masks; a lazy owner has
+            // already merged its hooks' masks for all its children.
             (EvalEnv::Current, EvalTiming::Lazy) => {
                 let kind = ScopeKind::Nse(EvalEnv::Current, EvalTiming::Lazy);
-                let scope = self.push_scope(kind, value.syntax().text_trimmed_range());
-                self.walk_expression(value);
+                let range = value.syntax().text_trimmed_range();
+                let scope = self.push_scope(kind, range);
+                if let Some(masks) = self.scan.deferred_masks.remove(&range) {
+                    let parent = self.scan.attached_so_far.enter_lazy();
+                    self.scan.attached_so_far.inherit_possible(&masks);
+                    self.walk_expression(value);
+                    self.scan.attached_so_far.leave_lazy(parent);
+                } else {
+                    self.walk_expression(value);
+                }
                 self.pop_scope(scope);
             },
 
@@ -862,9 +869,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 let kind = placement.nested_scope(timing);
                 let scope = self.push_scope(kind, value.syntax().text_trimmed_range());
 
-                // Keep track of attach state. We discard any attaches made in
-                // the lazy context upon leaving it.
-                let attached = self.scan.attached_so_far.len();
+                let parent_attaches = self.scan.attached_so_far.enter_lazy();
 
                 self.begin_scan();
                 let watermark = self.scan.deferred_bodies.len();
@@ -874,7 +879,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.walk_expression(value);
 
                 // Discard attaches made in the lazy context.
-                self.scan.attached_so_far.truncate(attached);
+                self.scan.attached_so_far.leave_lazy(parent_attaches);
                 self.pop_scope(scope);
             },
         }

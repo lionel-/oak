@@ -1,4 +1,4 @@
-//! Eager package lookup at direct joins. Preserve the scanner's one indexing
+//! Package lookup at direct joins. Preserve the scanner's one indexing
 //! order, and keep may-sites separately from evidence for a different winner.
 
 use std::ops::Range;
@@ -10,19 +10,35 @@ use rustc_hash::FxHashSet;
 
 use super::scan::FlowState;
 use crate::name_set::NameSet;
+use crate::resolver::ImportsResolver;
 use crate::semantic_index::AttachCandidates;
 use crate::semantic_index::AttachSite;
 use crate::semantic_index::UseKind;
+
+pub(super) type PossibleAttaches = Arc<FxHashSet<AttachSite>>;
 
 #[derive(Clone, Default)]
 pub(super) struct FlowAttaches {
     // Parallel so the imports resolver can borrow the chosen package order.
     packages: Vec<String>,
     ranges: Vec<TextRange>,
-    possible: Arc<FxHashSet<AttachSite>>,
+    possible: PossibleAttaches,
+    // The possible sites at entry to this scan unit. Only sites added
+    // since then belong to this unit for diagnostic purposes.
+    inherited: Option<PossibleAttaches>,
     arms: Vec<Arc<DirectArm>>,
     // An intersection need not be either arm's order. It can still index a
     // call, but cannot be used as the known prefix of a new witness.
+    chosen_unwitnessed: bool,
+}
+
+/// A child can append packages but cannot change the parent's prefix.
+/// Save the rest of the flow state, not a copy of the package order.
+pub(super) struct LazyParent {
+    len: usize,
+    possible: PossibleAttaches,
+    inherited: Option<PossibleAttaches>,
+    arms: Vec<Arc<DirectArm>>,
     chosen_unwitnessed: bool,
 }
 
@@ -37,9 +53,56 @@ struct DirectArm {
 }
 
 impl FlowAttaches {
+    /// A possible attach in the parent can mask a callee in the body, but
+    /// the parent's branches don't tell us when the body runs. Only joins
+    /// in the body itself can witness a different lookup order there.
+    /// An unwitnessed parent order still cannot prove a winner in the body.
+    #[must_use]
+    pub(super) fn enter_lazy(&mut self) -> LazyParent {
+        LazyParent {
+            len: self.len(),
+            possible: Arc::clone(&self.possible),
+            inherited: self.inherited.take(),
+            arms: std::mem::take(&mut self.arms),
+            chosen_unwitnessed: self.chosen_unwitnessed,
+        }
+    }
+
+    /// Return the hook's final masks only if they can add to the owner's.
+    /// A site inherited at registration may have left the owner's flow.
+    pub(super) fn changed_masks(&self, parent: &LazyParent) -> Option<&PossibleAttaches> {
+        (!self.possible.is_empty() && !Arc::ptr_eq(&self.possible, &parent.possible))
+            .then_some(&self.possible)
+    }
+
+    pub(super) fn inherit_on_entry(&mut self, possible: Option<&PossibleAttaches>) {
+        if let Some(possible) = possible {
+            self.inherit_possible(possible);
+        }
+        self.inherited = self.possible();
+    }
+
+    pub(super) fn leave_lazy(&mut self, parent: LazyParent) {
+        stdext::soft_assert!(self.len() >= parent.len);
+        self.packages.truncate(parent.len);
+        self.ranges.truncate(parent.len);
+        self.possible = parent.possible;
+        self.inherited = parent.inherited;
+        self.arms = parent.arms;
+        self.chosen_unwitnessed = parent.chosen_unwitnessed;
+    }
+
     pub(super) fn packages(&self) -> &[String] {
         &self.packages
     }
+
+    pub(super) fn packages_since(&self, mark: usize) -> impl Iterator<Item = (&String, TextRange)> {
+        self.packages
+            .iter()
+            .zip(self.ranges.iter().copied())
+            .skip(mark)
+    }
+
     pub(super) fn len(&self) -> usize {
         self.packages.len()
     }
@@ -62,6 +125,7 @@ impl FlowAttaches {
         Self {
             packages: self.packages[..end].to_vec(),
             ranges: self.ranges[..end].to_vec(),
+            inherited: self.inherited.as_ref().map(Arc::clone),
             ..Default::default()
         }
     }
@@ -90,10 +154,48 @@ impl FlowAttaches {
             .collect()
     }
 
-    pub(super) fn candidates(&self) -> impl Iterator<Item = (&str, TextRange)> {
-        self.possible
-            .iter()
-            .map(|site| (site.package.as_str(), site.range))
+    pub(super) fn possible(&self) -> Option<PossibleAttaches> {
+        (!self.possible.is_empty()).then(|| Arc::clone(&self.possible))
+    }
+
+    pub(super) fn inherit_possible(&mut self, possible: &PossibleAttaches) {
+        if Arc::ptr_eq(&self.possible, possible) || possible.is_empty() {
+            return;
+        }
+        if self.possible.is_empty() {
+            self.possible = Arc::clone(possible);
+        } else {
+            for site in possible.iter() {
+                if !self.possible.contains(site) {
+                    Arc::make_mut(&mut self.possible).insert(site.clone());
+                }
+            }
+        }
+    }
+
+    /// Can any possible site supply the name, ignoring packages in `exclude`?
+    pub(super) fn may_bind(
+        &self,
+        resolver: &mut impl ImportsResolver,
+        name: &str,
+        kind: UseKind,
+        exclude: &[String],
+    ) -> bool {
+        self.possible.iter().any(|site| {
+            !exclude.contains(&site.package) && resolver.attach_may_bind(&site.package, name, kind)
+        })
+    }
+
+    /// File hooks also record their own sites in the file-wide list. A
+    /// branch that cannot witness a warning here cannot do so via that list.
+    pub(super) fn is_local_mask(&self, range: TextRange) -> bool {
+        self.possible.iter().any(|site| {
+            site.range == range &&
+                !self
+                    .inherited
+                    .as_ref()
+                    .is_some_and(|sites| sites.contains(site))
+        })
     }
 
     pub(super) fn alternatives<'a>(
@@ -126,12 +228,12 @@ impl FlowAttaches {
     }
 
     pub(super) fn record_candidates(&self, offset: TextSize, uses: &mut AttachCandidates) {
-        if !self.possible.is_empty() {
-            uses.insert(offset, Arc::clone(&self.possible));
+        if let Some(possible) = self.possible() {
+            uses.insert(offset, possible);
         }
     }
 
-    fn include(&mut self, site: AttachSite) {
+    pub(super) fn include(&mut self, site: AttachSite) {
         if !self.possible.contains(&site) {
             Arc::make_mut(&mut self.possible).insert(site);
         }
@@ -151,11 +253,7 @@ impl FlowAttaches {
     }
 
     pub(super) fn include_unordered(&mut self, other: &Self, prefix: usize) {
-        if !Arc::ptr_eq(&self.possible, &other.possible) {
-            for site in other.possible.iter() {
-                self.include(site.clone());
-            }
-        }
+        self.inherit_possible(&other.possible);
         if other.len() != prefix || self.len() != prefix {
             for site in other.sites_since(prefix) {
                 self.include(site);
@@ -189,11 +287,7 @@ impl FlowAttaches {
             &second.possible
         });
         for (arm, bindings) in arms {
-            if !Arc::ptr_eq(&self.possible, &arm.possible) {
-                for site in arm.possible.iter() {
-                    self.include(site.clone());
-                }
-            }
+            self.inherit_possible(&arm.possible);
             if arm.packages[prefix..] == self.packages[prefix..] {
                 self.chosen_unwitnessed &= arm.chosen_unwitnessed;
                 for witness in &arm.arms {

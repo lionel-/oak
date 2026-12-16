@@ -1,0 +1,1236 @@
+//! Each row runs at file scope, in a function, and in a nested function.
+//! `before` stays in the enclosing function for the nested run. `after`
+//! runs at file scope in all three, so a later binding can shadow a call.
+//! Add a `row` with the exports of `mask`, the fragment, the three expected
+//! answers and the attach coverage in source order. Use `[answer; 3]` unless
+//! an `Exception` permits the differing fields. A `KnownGap` states the
+//! correct answer even when all runs agree on the wrong one. Neither can
+//! allow a lazy run more certainty than the file run.
+//!
+//! Pin the reads under test. Other reads must agree with the file run in
+//! order, use kind and boundness, but have no fixed expectations.
+
+use std::ops::Range;
+
+use biome_rowan::TextRange;
+use oak_semantic::semantic_index::AmbiguityReason;
+use oak_semantic::semantic_index::SemanticDiagnostic;
+
+use self::Boundness::Bound;
+use self::Boundness::Possible;
+use self::Boundness::Unbound;
+use self::Coverage::Branch;
+use self::Coverage::Full;
+use self::Coverage::Unknown;
+use self::Exception::*;
+use self::Warning::Attach;
+use self::Warning::Shadow;
+use super::install_library;
+use super::setup_workspace;
+use super::source_paths;
+use super::AttachRegion;
+use super::SemanticCallKind;
+use super::TestDb;
+use crate::DiagnosticKind;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Warning<'a> {
+    Attach(&'a str, &'a str, Witness<'a>),
+    Shadow(&'a str, Witness<'a>),
+}
+
+/// The reported text and its zero-based occurrence in the program.
+/// For a shadow, the overwrite range covers the target name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Witness<'a>(&'a str, usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Boundness {
+    Bound,
+    Possible,
+    Unbound,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Answer<'a> {
+    paths: &'a [&'a str],
+    reads: &'a [(&'a str, Boundness)],
+    warnings: &'a [Warning<'a>],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Coverage<'a> {
+    Full(&'a str),
+    Branch(&'a str),
+    Unknown(&'a str),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Exception {
+    /// With a selected handler, only a branch in the same unit can witness a warning.
+    SameUnitWitness,
+    /// A later binding can shadow a lazy call but not an earlier eager one.
+    LazyShadow,
+    /// A lazy source can mask a declaration but cannot supply a new one.
+    /// Losing the handler can also remove the warning about its argument treatment.
+    MaskOnlySource,
+    /// With no selected handler, a branch across a boundary can witness a warning
+    /// only if the file scan saw it, not just an enclosing function.
+    FileWitness,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum KnownGap {
+    /// A hook's own earlier write to `quote` should not warn about a lazy shadow.
+    FileHookShadow,
+    /// `on.exit()` fires on return from `local()`, so `mask` should block `a.R`.
+    LocalExit,
+    /// Reattaching an attached package cannot change the winner. The path should be `a.R`.
+    Reattach,
+}
+
+#[test]
+fn test_conditional_attach_parity() {
+    const MASK_SITE: Witness<'static> = Witness("library(mask)", 0);
+    const SHINY_SITE: Witness<'static> = Witness("library(shiny)", 0);
+    const OPERATOR_SITE: Witness<'static> = Witness("library(magrittr)", 0);
+
+    let none = Answer::default();
+    let source_a = Answer {
+        paths: &["a.R"],
+        ..none
+    };
+    let bound_p = Answer {
+        reads: &[("p", Bound)],
+        ..none
+    };
+    let exact = Answer {
+        paths: source_a.paths,
+        ..bound_p
+    };
+    let operator = Answer {
+        reads: &[("p", Bound), ("p", Bound)],
+        ..none
+    };
+    let sibling = Answer {
+        paths: source_a.paths,
+        ..operator
+    };
+    let helper = Answer {
+        reads: &[("helper", Possible)],
+        ..source_a
+    };
+    let possible_x = Answer {
+        reads: &[("x", Possible)],
+        ..none
+    };
+    let local = Answer {
+        warnings: &[Attach("local", "mask", MASK_SITE)],
+        ..none
+    };
+    let evalq = Answer {
+        warnings: &[Attach("evalq", "mask", MASK_SITE)],
+        ..possible_x
+    };
+    let reactive = Answer {
+        warnings: &[Attach("reactive", "shiny", SHINY_SITE)],
+        ..none
+    };
+    let second_shiny = Answer {
+        warnings: &[Attach("reactive", "shiny", Witness("library(shiny)", 1))],
+        ..none
+    };
+    let sourced_shiny = Answer {
+        warnings: &[Attach("reactive", "shiny", Witness("source('shiny.R')", 0))],
+        ..none
+    };
+    let attached = Answer {
+        paths: &["attach.R"],
+        ..none
+    };
+    let shiny = Answer {
+        paths: &["shiny.R"],
+        ..none
+    };
+    let rlang = Answer {
+        paths: &["rlang.R"],
+        ..bound_p
+    };
+    let hook_source = Answer {
+        reads: &[("p", Possible)],
+        ..rlang
+    };
+    let supplied = Answer {
+        paths: &["rlang.R", "a.R"],
+        ..bound_p
+    };
+    let bound_y = Answer {
+        reads: &[("y", Bound)],
+        ..none
+    };
+    let producer = "quote <- current_env(); p <- 'a.R'; quote(p <- 'b.R'); source(p)";
+    let library_call = format!("library(rlang); {producer}");
+    let later_library = lazy(
+        Answer {
+            reads: &[("library", Unbound), ("library", Unbound), ("p", Bound)],
+            ..none
+        },
+        Answer {
+            reads: &[("library", Possible), ("library", Possible), ("p", Bound)],
+            warnings: &[
+                Shadow("library", Witness("library", 2)),
+                Shadow("library", Witness("library", 2)),
+            ],
+            ..none
+        },
+    );
+    let later_qualified = lazy(
+        Answer {
+            reads: &[("library", Unbound), ("p", Bound)],
+            ..none
+        },
+        Answer {
+            reads: &[("library", Possible), ("p", Bound)],
+            warnings: &[Shadow("library", Witness("library", 2))],
+            ..none
+        },
+    );
+    let later_assign = lazy(
+        Answer {
+            reads: &[("assign", Unbound), ("x", Possible)],
+            ..none
+        },
+        Answer {
+            reads: &[("assign", Possible), ("x", Possible)],
+            warnings: &[Shadow("assign", Witness("assign", 1))],
+            ..none
+        },
+    );
+    let later_evalq = lazy(
+        Answer {
+            reads: &[("evalq", Unbound), ("x", Possible)],
+            ..evalq
+        },
+        Answer {
+            reads: &[("evalq", Possible), ("x", Possible)],
+            warnings: &[Shadow("evalq", Witness("evalq", 1))],
+            ..none
+        },
+    );
+    let guard = "if (k) library(mask); ";
+    let environment = "p <- 'a.R'; quote <- environment(); quote(p <- 'b.R'); source(p)";
+    let writer = "p <- 'a.R'; p %<>% toupper; source(p)";
+    let repeat = "if (m) library(mask); y <- 'a.R'; reactive({ y <- 'b.R' }); \
+                base::source(y)";
+    let later = "; library(mask); library(shiny)";
+    let operator_warning = Answer {
+        warnings: &[Attach("%<>%", "magrittr", OPERATOR_SITE)],
+        ..operator
+    };
+    let disputed_reactive = Answer {
+        warnings: reactive.warnings,
+        ..bound_p
+    };
+    let disputed_helper = Answer {
+        warnings: reactive.warnings,
+        ..helper
+    };
+    let masked =
+        |export, body, answers, attaches| row(export, body, answers, attaches).preceded_by(guard);
+    let mut rows = vec![
+        masked("local", "local({ x <- 1 })", [local, local, none], &[
+            Branch("mask"),
+        ])
+        .exception(SameUnitWitness),
+        masked("source", "source('a.R'); helper", [helper; 3], &[Branch(
+            "mask",
+        )]),
+        masked(
+            "source",
+            "source('a.R', local = TRUE); base::source(helper)",
+            [helper; 3],
+            &[Branch("mask")],
+        ),
+        masked("c", "source(c('a.R'))", [none; 3], &[Branch("mask")]),
+        masked("environment", environment, [bound_p; 3], &[Branch("mask")]),
+        masked("library", "library(other); source(c('a.R'))", [none; 3], &[
+            Branch("mask"),
+            Unknown("other"),
+        ]),
+        masked(
+            "source",
+            "source('attach.R', local = TRUE); base::source(c('a.R'))",
+            [attached; 3],
+            &[Branch("mask"), Unknown("other")],
+        ),
+        row("environment", environment, [bound_p; 3], &[Full("mask")])
+            .preceded_by("library(mask); "),
+        row(
+            "c",
+            "while (k) library(mask); source(c('a.R'))",
+            [none; 3],
+            &[Branch("mask")],
+        ),
+        row(
+            "c",
+            "while (k) library(mask); base::source(c('a.R'))",
+            [none; 3],
+            &[Branch("mask")],
+        ),
+        row(
+            "c",
+            "if (k) library(mask); f <- function() source(c('a.R'))",
+            [none; 3],
+            &[Branch("mask")],
+        ),
+        row(
+            "c",
+            "f <- function() source(c('a.R')); f(); if (k) library(mask)",
+            [none; 3],
+            &[Branch("mask")],
+        ),
+        row(
+            "c",
+            "shiny::reactive({ if (k) library(mask); source(c('a.R')) })",
+            [none; 3],
+            &[Branch("mask")],
+        ),
+        row(
+            "c",
+            "f <- function() { if (k) library(magrittr) }; \
+                g <- function() { p <- 'a.R'; p %<>% toupper; source(p) }",
+            [sibling; 3],
+            &[Branch("magrittr")],
+        ),
+        row(
+            "c",
+            "f <- function() { library(magrittr) }; \
+                g <- function() { p <- 'a.R'; p %<>% toupper; source(p) }",
+            [sibling; 3],
+            &[Full("magrittr")],
+        ),
+        masked("library", &library_call, [bound_p; 3], &[
+            Branch("mask"),
+            Unknown("rlang"),
+        ]),
+        masked("assign", "assign('x', 1); x", [possible_x; 3], &[Branch(
+            "mask",
+        )]),
+        masked("evalq", "evalq(x <- 1); x", [evalq, evalq, possible_x], &[
+            Branch("mask"),
+        ])
+        .exception(SameUnitWitness),
+        masked("library", &library_call, later_library, &[
+            Branch("mask"),
+            Unknown("rlang"),
+        ])
+        .followed_by("; library <- identity")
+        .exception(LazyShadow),
+        row("library", &library_call, later_qualified, &[
+            Branch("mask"),
+            Unknown("rlang"),
+        ])
+        .preceded_by("if (k) base::library(mask); ")
+        .followed_by("; library <- identity")
+        .exception(LazyShadow),
+        masked("assign", "assign('x', 1); x", later_assign, &[Branch(
+            "mask",
+        )])
+        .followed_by("; assign <- identity")
+        .exception(LazyShadow),
+        masked("evalq", "evalq(x <- 1); x", later_evalq, &[Branch("mask")])
+            .followed_by("; evalq <- identity")
+            .exception(LazyShadow),
+        row(
+            "c",
+            "source('attach.R'); source(c('a.R'))",
+            [attached; 3],
+            &[Full("other")],
+        ),
+        row(
+            "c",
+            "if (k) source('attach.R'); source(c('a.R'))",
+            [attached; 3],
+            &[Branch("other")],
+        ),
+        row(
+            "c",
+            "source('attach.R', local = TRUE); base::source(c('a.R'))",
+            [attached; 3],
+            &[Full("other")],
+        ),
+        row(
+            "c",
+            "if (k) source('attach.R', local = TRUE); base::source(c('a.R'))",
+            [attached; 3],
+            &[Branch("other")],
+        ),
+        row(
+            "c",
+            "if (k) source('attach.R') else library(other); \
+                base::source(c('a.R'))",
+            [attached; 3],
+            &[Branch("other"), Full("other")],
+        ),
+        row("c", producer, lazy(supplied, rlang), &[Full("rlang")])
+            .preceded_by("source('rlang.R'); ")
+            .exception(MaskOnlySource),
+        row(
+            "c",
+            &format!("source('rlang.R'); f <- function() {{ {producer} }}"),
+            lazy(supplied, rlang),
+            &[Full("rlang")],
+        )
+        .exception(MaskOnlySource),
+        row(
+            "c",
+            "if (k) library(shiny); source('shiny.R'); reactive({ x <- 1 })",
+            [shiny; 3],
+            &[Branch("shiny"), Full("shiny")],
+        ),
+        row(
+            "'%<>%'",
+            &format!("if (k) {{ library(mask); f <- function() {{ {writer} }} }}"),
+            [operator; 3],
+            &[Branch("mask")],
+        ),
+        row(
+            "c",
+            &format!(
+                "if (k) source('rlang.R') else library(rlang); \
+                f <- function() {{ {producer} }}"
+            ),
+            [supplied, rlang, rlang],
+            &[Branch("rlang"), Full("rlang")],
+        )
+        .exception(MaskOnlySource),
+        row(
+            "c",
+            &format!(
+                "if (k) library(rlang) else source('rlang.R'); \
+                f <- function() {{ {producer} }}"
+            ),
+            [supplied, rlang, rlang],
+            &[Branch("rlang"), Full("rlang")],
+        )
+        .exception(MaskOnlySource),
+        row(
+            "c",
+            "if (k) library(shiny); f <- function() { source('shiny.R'); \
+                reactive({ x <- 1 }) }",
+            lazy(
+                Answer {
+                    warnings: reactive.warnings,
+                    ..shiny
+                },
+                shiny,
+            ),
+            &[Branch("shiny"), Full("shiny")],
+        )
+        .exception(FileWitness),
+        row(
+            "c",
+            "source('shiny.R'); if (k) library(other); reactive({ x <- 1 })",
+            lazy(
+                Answer {
+                    warnings: &[Attach("reactive", "other", Witness("library(other)", 0))],
+                    ..shiny
+                },
+                shiny,
+            ),
+            &[Full("shiny"), Branch("other")],
+        )
+        .exception(MaskOnlySource),
+        masked(
+            "local",
+            &format!("local({{ library(rlang) }}); {producer}"),
+            [
+                Answer {
+                    warnings: local.warnings,
+                    ..bound_p
+                },
+                Answer {
+                    warnings: local.warnings,
+                    ..bound_p
+                },
+                bound_p,
+            ],
+            &[Branch("mask"), Unknown("rlang")],
+        )
+        .exception(SameUnitWitness),
+        masked(
+            "local",
+            "local({ source('a.R', local = TRUE); base::source(helper) })",
+            [
+                Answer {
+                    warnings: local.warnings,
+                    ..helper
+                },
+                Answer {
+                    warnings: local.warnings,
+                    ..helper
+                },
+                helper,
+            ],
+            &[Branch("mask")],
+        )
+        .exception(SameUnitWitness),
+        masked(
+            "local",
+            "local({ library(other) }); source(c('a.R'))",
+            [local, local, none],
+            &[Branch("mask"), Unknown("other")],
+        )
+        .exception(SameUnitWitness),
+        row(
+            "local",
+            "if (k) library(mask); local({ if (z) local <- identity; \
+                local({x <- 1}) })",
+            [Answer {
+                warnings: &[
+                    Attach("local", "mask", MASK_SITE),
+                    Attach("local", "mask", MASK_SITE),
+                ],
+                ..none
+            }; 3],
+            &[Branch("mask")],
+        ),
+        row(
+            "reactive",
+            &format!("library(mask); library(shiny); {repeat}"),
+            [bound_y; 3],
+            &[Full("mask"), Full("shiny"), Branch("mask")],
+        )
+        .known_gap(KnownGap::Reattach),
+        row(
+            "reactive",
+            &format!("library(mask); library(shiny); f <- function() {{ {repeat} }}"),
+            [Answer {
+                paths: source_a.paths,
+                ..bound_y
+            }; 3],
+            &[Full("mask"), Full("shiny"), Branch("mask")],
+        ),
+        row("reactive", repeat, [bound_y; 3], &[
+            Branch("mask"),
+            Full("mask"),
+            Full("shiny"),
+        ])
+        .followed_by(later),
+        row(
+            "reactive",
+            &format!("g <- function() {{ {repeat} }}; g()"),
+            [bound_y; 3],
+            &[Branch("mask"), Full("mask"), Full("shiny")],
+        )
+        .followed_by(later),
+        row(
+            "reactive",
+            &format!("g <- function() {{ {repeat} }}; g()"),
+            [bound_y; 3],
+            &[Branch("mask"), Full("mask"), Full("shiny")],
+        )
+        .followed_by("; outer(); library(mask); library(shiny)"),
+        row(
+            "reactive",
+            &format!("if (k) {{ library(rlang); g <- function() {{ {producer} }} }}"),
+            [exact; 3],
+            &[Branch("rlang")],
+        ),
+        row(
+            "reactive",
+            &format!(
+                "if (k) {{ library(rlang); \
+                g <- function() {{ h <- function() {{ {producer} }} }} }}"
+            ),
+            [exact; 3],
+            &[Branch("rlang")],
+        ),
+        row(
+            "reactive",
+            "reactive({ x <- 1 })",
+            [reactive, reactive, none],
+            &[Branch("shiny")],
+        )
+        .preceded_by("if (k) library(shiny); ")
+        .exception(FileWitness),
+        row(
+            "reactive",
+            "library(mask); if (k) library(shiny); reactive({ x <- 1 })",
+            [reactive; 3],
+            &[Full("mask"), Branch("shiny")],
+        ),
+        row(
+            "reactive",
+            "if (k) library(shiny); f <- function() reactive({ x <- 1 })",
+            lazy(reactive, none),
+            &[Branch("shiny")],
+        )
+        .exception(FileWitness),
+        row(
+            "c",
+            "if (k) library(magrittr); x %<>% identity()",
+            [Answer {
+                warnings: &[Attach("%<>%", "magrittr", OPERATOR_SITE)],
+                reads: &[("x", Unbound)],
+                ..none
+            }; 3],
+            &[Branch("magrittr")],
+        ),
+        row(
+            "c",
+            writer,
+            [operator_warning, operator_warning, operator],
+            &[Branch("magrittr")],
+        )
+        .preceded_by("if (k) library(magrittr); ")
+        .exception(FileWitness),
+        row(
+            "reactive",
+            &format!("if (k) library(shiny); reactive({{ library(rlang) }}); {producer}"),
+            [disputed_reactive; 3],
+            &[Branch("shiny"), Unknown("rlang")],
+        ),
+        row(
+            "reactive",
+            "if (k) library(shiny); reactive({ source('a.R', local = TRUE); \
+                base::source(helper) })",
+            [disputed_helper; 3],
+            &[Branch("shiny")],
+        ),
+        row(
+            "c",
+            &format!("on.exit({{ source('rlang.R'); {producer} }})"),
+            lazy(
+                Answer {
+                    warnings: &[Shadow("quote", Witness("quote", 0))],
+                    ..hook_source
+                },
+                hook_source,
+            ),
+            &[Full("rlang")],
+        )
+        .known_gap(KnownGap::FileHookShadow),
+        row(
+            "c",
+            "on.exit({ if (k) library(shiny) }); \
+                f <- function() reactive({x <- 1})",
+            lazy(reactive, none),
+            &[Branch("shiny")],
+        )
+        .exception(FileWitness),
+        row(
+            "local",
+            "if (k) source('mask.R'); local({ x <- 1 })",
+            [Answer {
+                paths: &["mask.R"],
+                warnings: &[Attach("local", "mask", Witness("source('mask.R')", 0))],
+                ..none
+            }; 3],
+            &[Branch("mask")],
+        ),
+        row(
+            "reactive",
+            "if (k) library(shiny); reactive({ x <- 1 })",
+            [reactive; 3],
+            &[Branch("shiny")],
+        ),
+        row(
+            "reactive",
+            "if (k) source('shiny.R'); reactive({ x <- 1 })",
+            [Answer {
+                warnings: sourced_shiny.warnings,
+                ..shiny
+            }; 3],
+            &[Branch("shiny")],
+        ),
+        row(
+            "reactive",
+            &format!(
+                "while (k) library(shiny); reactive({{ library(rlang) }}); \
+                {producer}"
+            ),
+            [bound_p; 3],
+            &[Branch("shiny"), Unknown("rlang")],
+        ),
+        row(
+            "reactive",
+            &format!(
+                "if (k) library(shiny); \
+                f <- function() {{ reactive({{ library(rlang) }}); {producer} }}"
+            ),
+            lazy(disputed_reactive, bound_p),
+            &[Branch("shiny"), Unknown("rlang")],
+        )
+        .exception(FileWitness),
+        row(
+            "reactive",
+            "if (k) library(shiny); \
+                f <- function() { reactive({ source('a.R', local = TRUE); \
+                base::source(helper) }) }",
+            lazy(disputed_helper, helper),
+            &[Branch("shiny")],
+        )
+        .exception(FileWitness),
+        row(
+            "reactive",
+            "if (k) library(shiny); f <- function() { if (m) library(mask); \
+                reactive({ x <- 1 }) }",
+            lazy(reactive, none),
+            &[Branch("shiny"), Branch("mask")],
+        )
+        .exception(FileWitness),
+        row(
+            "reactive",
+            "on.exit({ if (k) library(shiny); reactive({ x <- 1 }) })",
+            [reactive; 3],
+            &[Branch("shiny")],
+        ),
+        row(
+            "c",
+            "if (k) library(magrittr); p <- 'a.R'; p %<>% paste0('x'); source(p)",
+            [operator_warning; 3],
+            &[Branch("magrittr")],
+        ),
+        row(
+            "reactive",
+            "while (k) library(shiny); reactive({ source('a.R', local = TRUE); \
+                base::source(helper) })",
+            [helper; 3],
+            &[Branch("shiny")],
+        ),
+        row(
+            "reactive",
+            &format!("if (k) source('shiny.R'); reactive({{ library(rlang) }}); {producer}"),
+            [Answer {
+                paths: shiny.paths,
+                warnings: sourced_shiny.warnings,
+                ..bound_p
+            }; 3],
+            &[Branch("shiny"), Unknown("rlang")],
+        ),
+        row(
+            "reactive",
+            "if (k) source('shiny.R'); reactive({ source('a.R', local = TRUE); \
+                base::source(helper) })",
+            [Answer {
+                paths: &["shiny.R", "a.R"],
+                warnings: sourced_shiny.warnings,
+                ..helper
+            }; 3],
+            &[Branch("shiny")],
+        ),
+        row(
+            "reactive",
+            "if (k) library(shiny); f <- function() { if (m) library(shiny); \
+                reactive({ x <- 1 }) }",
+            [second_shiny; 3],
+            &[Branch("shiny"), Branch("shiny")],
+        ),
+    ];
+    for (hook, local_exit) in [
+        ("on.exit", Some(KnownGap::LocalExit)),
+        ("rlang::on_load", None),
+    ] {
+        for inner in [
+            "f <- function() source(c('a.R'))",
+            "shiny::reactive({ source(c('a.R')) })",
+        ] {
+            for (attach, coverage) in [
+                ("if (k) library(mask)", &[Branch("mask")]),
+                ("library(mask)", &[Full("mask")]),
+            ] {
+                for body in [
+                    format!("{hook}({{ {attach}; {inner} }})"),
+                    format!("{hook}({{ {inner}; {attach} }})"),
+                    format!("{hook}({{ {attach} }}); {inner}"),
+                    format!("{inner}; {hook}({{ {attach} }})"),
+                ] {
+                    rows.push(row("c", &body, [none; 3], coverage));
+                }
+            }
+        }
+        for inner in ["source(c('a.R'))", "on.exit(source(c('a.R')))"] {
+            rows.push(row(
+                "c",
+                &format!("{hook}({{ if (k) library(mask); {inner} }})"),
+                [none; 3],
+                &[Branch("mask")],
+            ));
+        }
+        rows.push(row(
+            "library",
+            &format!(
+                "{hook}({{ if (k) library(mask); library(other); \
+                f <- function() source(c('a.R')) }})"
+            ),
+            [none; 3],
+            &[Branch("mask"), Unknown("other")],
+        ));
+        rows.push(row(
+            "c",
+            &format!("{hook}({{ library(mask) }}); source(c('a.R'))"),
+            [source_a; 3],
+            &[Full("mask")],
+        ));
+        let mut after_local = row(
+            "c",
+            &format!("local({{ {hook}({{ library(mask) }}) }}); source(c('a.R'))"),
+            [source_a; 3],
+            &[Full("mask")],
+        );
+        after_local.gap = local_exit;
+        rows.push(after_local);
+        rows.push(row(
+            "c",
+            &format!(
+                "local({{ {hook}({{ library(mask) }}) }}); \
+                f <- function() source(c('a.R'))"
+            ),
+            [none; 3],
+            &[Full("mask")],
+        ));
+        rows.push(row(
+            "c",
+            &format!(
+                "f <- function() {{ {hook}({{ library(mask) }}) }}; \
+                g <- function() source(c('a.R'))"
+            ),
+            [source_a; 3],
+            &[Full("mask")],
+        ));
+    }
+    let read_x = Answer {
+        reads: &[("x", Bound)],
+        ..none
+    };
+    for (body, expected, unmasked) in [
+        ("local({ x <- 1 })", none, none),
+        ("local({ x <- 'a.R'; source(x) })", read_x, Answer {
+            paths: source_a.paths,
+            ..read_x
+        }),
+        ("source(c('a.R'))", none, source_a),
+    ] {
+        let definition = format!("f <- function() {{ {body} }}");
+        rows.push(row(
+            "local, c",
+            &format!("{guard}{definition}"),
+            [expected; 3],
+            &[Branch("mask")],
+        ));
+        rows.push(row(
+            "local, c",
+            &format!("{definition}; f(); if (k) library(mask)"),
+            [expected; 3],
+            &[Branch("mask")],
+        ));
+        rows.push(row("local, c", &definition, [unmasked; 3], &[]));
+    }
+    for call in ["", "f(); "] {
+        for body in [
+            "local({ x <- 1 }); source(c('a.R'))",
+            "g <- function() { local({ x <- 1 }); source(c('a.R')) }",
+        ] {
+            rows.push(row(
+                "local, c",
+                &format!("f <- function() {{ if (k) library(mask) }}; {call}{body}"),
+                [source_a; 3],
+                &[Branch("mask")],
+            ));
+        }
+    }
+    let shiny_branch = &[Branch("shiny")];
+    let both_branches = &[Branch("shiny"), Branch("shiny")];
+    let guarded_source = "reactive({ source('a.R', local = TRUE); base::source(helper) })";
+    let guarded_library = format!("reactive({{ library(rlang) }}); {producer}");
+    let possible_write = lazy(
+        Answer {
+            warnings: reactive.warnings,
+            ..possible_x
+        },
+        possible_x,
+    );
+    rows.extend([
+        row(
+            "reactive",
+            &format!("on.exit(if (k) library(shiny)); f <- function() {guarded_source}"),
+            lazy(disputed_helper, helper),
+            shiny_branch,
+        )
+        .exception(FileWitness),
+        row(
+            "reactive",
+            "if (k) library(shiny); local({ if (m) library(shiny); \
+            reactive({ x <- 1 }) })",
+            [second_shiny; 3],
+            both_branches,
+        ),
+        row(
+            "reactive",
+            "library(shiny); if (m) library(shiny); y <- 'a.R'; \
+            reactive({ y <- 'b.R' }); base::source(y)",
+            [bound_y; 3],
+            &[Full("shiny"), Branch("shiny")],
+        )
+        .known_gap(KnownGap::Reattach),
+        row(
+            "c",
+            "local({ on.exit(library(mask)) }); source(c('a.R'))",
+            [source_a; 3],
+            &[Full("mask")],
+        )
+        .known_gap(KnownGap::LocalExit),
+        row(
+            "reactive",
+            &format!(
+                "if (k) library(shiny); f <- function() {{ if (m) library(mask); \
+                    {guarded_source} }}"
+            ),
+            lazy(disputed_helper, helper),
+            &[Branch("shiny"), Branch("mask")],
+        )
+        .exception(FileWitness),
+        row(
+            "reactive",
+            &format!(
+                "if (k) library(shiny); f <- function() {{ while (m) library(shiny); \
+                    {guarded_source} }}"
+            ),
+            lazy(disputed_helper, helper),
+            both_branches,
+        )
+        .exception(FileWitness),
+        row(
+            "reactive",
+            &format!(
+                "if (k) library(shiny); f <- function() {{ if (m) source('shiny.R'); \
+                    {guarded_source} }}"
+            ),
+            [Answer {
+                paths: &["shiny.R", "a.R"],
+                warnings: sourced_shiny.warnings,
+                ..helper
+            }; 3],
+            both_branches,
+        ),
+        row(
+            "reactive",
+            &format!("f <- function() {{ {guarded_source} }}; if (k) library(shiny)"),
+            lazy(disputed_helper, helper),
+            shiny_branch,
+        )
+        .exception(FileWitness),
+        row(
+            "reactive",
+            "if (k) library(shiny); f <- function() { reactive({ x <- 1 }); x }",
+            possible_write,
+            shiny_branch,
+        )
+        .exception(FileWitness),
+        row(
+            "reactive",
+            "if (k) library(shiny); f <- function() { reactive({ assign('x', 1) }); x }",
+            possible_write,
+            shiny_branch,
+        )
+        .exception(FileWitness),
+        row(
+            "reactive",
+            "if (k) library(shiny); on.exit({ if (m) library(shiny); reactive({x <- 1}) })",
+            [second_shiny; 3],
+            both_branches,
+        ),
+        row(
+            "reactive",
+            "if (k) library(shiny); f <- function() { if (m) library(shiny); reactive({}) }",
+            [second_shiny; 3],
+            both_branches,
+        ),
+        // With no actual argument, the local branch cannot change its treatment.
+        row(
+            "reactive",
+            "if (k) library(shiny); f <- function() { if (m) library(shiny); reactive() }",
+            lazy(reactive, none),
+            both_branches,
+        )
+        .exception(FileWitness),
+        row(
+            "reactive",
+            &guarded_library,
+            [disputed_reactive, disputed_reactive, bound_p],
+            &[Branch("shiny"), Unknown("rlang")],
+        )
+        .preceded_by("if (k) library(shiny); ")
+        .exception(FileWitness),
+        row(
+            "reactive",
+            guarded_source,
+            [disputed_helper, disputed_helper, helper],
+            shiny_branch,
+        )
+        .preceded_by("if (k) library(shiny); ")
+        .exception(FileWitness),
+        row(
+            "reactive",
+            "on.exit({ if (k) library(shiny); reactive() })",
+            [none; 3],
+            shiny_branch,
+        ),
+        row(
+            "reactive",
+            "on.exit({ while (k) library(shiny); reactive({ x <- 1 }) })",
+            [none; 3],
+            shiny_branch,
+        ),
+        row(
+            "reactive",
+            &format!("on.exit({{ if (k) library(shiny); f <- function() {guarded_source} }})"),
+            lazy(disputed_helper, helper),
+            shiny_branch,
+        )
+        .exception(FileWitness),
+        row(
+            "reactive",
+            &format!("on.exit(if (k) library(shiny)); f <- function() {{ {guarded_library} }}"),
+            lazy(disputed_reactive, bound_p),
+            &[Branch("shiny"), Unknown("rlang")],
+        )
+        .exception(FileWitness),
+    ]);
+    for case in rows {
+        case.check();
+    }
+}
+
+struct Case<'a> {
+    exports: &'a str,
+    before: &'a str,
+    body: String,
+    after: &'a str,
+    answers: [Answer<'a>; 3],
+    attaches: &'a [Coverage<'a>],
+    exception: Option<Exception>,
+    gap: Option<KnownGap>,
+}
+
+fn row<'a>(
+    exports: &'a str,
+    body: &str,
+    answers: [Answer<'a>; 3],
+    attaches: &'a [Coverage<'a>],
+) -> Case<'a> {
+    Case {
+        exports,
+        body: body.to_string(),
+        before: "",
+        after: "",
+        answers,
+        attaches,
+        exception: None,
+        gap: None,
+    }
+}
+
+fn lazy<'a>(file: Answer<'a>, function: Answer<'a>) -> [Answer<'a>; 3] {
+    [file, function, function]
+}
+
+impl<'a> Case<'a> {
+    fn exception(mut self, rule: Exception) -> Self {
+        self.exception = Some(rule);
+        self
+    }
+
+    fn known_gap(mut self, gap: KnownGap) -> Self {
+        self.gap = Some(gap);
+        self
+    }
+
+    fn preceded_by(mut self, before: &'a str) -> Self {
+        self.before = before;
+        self
+    }
+
+    fn followed_by(mut self, after: &'a str) -> Self {
+        self.after = after;
+        self
+    }
+
+    fn check(self) {
+        self.check_contract();
+        let Self {
+            exports,
+            before,
+            body,
+            after,
+            answers,
+            attaches,
+            ..
+        } = self;
+        let programs = [
+            format!("{before}{body}{after}"),
+            format!("outer <- function() {{ {before}{body} }}{after}"),
+            format!("outer <- function() {{ {before}inner <- function() {{ {body} }} }}{after}"),
+        ];
+        let mut file_reads = None;
+        for (code, expected) in programs.into_iter().zip(answers) {
+            let mut db = TestDb::new();
+            install_library(&mut db, &[
+                ("mask", &format!("export({exports})"), None, ""),
+                ("other", "export(c, reactive)", None, ""),
+                ("rlang", "export(current_env, on_load)", None, ""),
+                ("shiny", "export(reactive)", None, ""),
+                ("magrittr", "export('%<>%')", None, ""),
+            ]);
+            let (_, files) = setup_workspace(&mut db, &[
+                ("main.R", &code),
+                ("a.R", "helper <- 'b.R'"),
+                ("b.R", "v <- 1"),
+                ("attach.R", "library(other)"),
+                ("rlang.R", "library(rlang)"),
+                ("shiny.R", "library(shiny)"),
+                ("mask.R", "library(mask)"),
+            ]);
+            let file = files[0];
+            let index = file.semantic_index(&db);
+            let mut uses = Vec::new();
+            for scope in index.scope_ids() {
+                for (site, read) in index.uses(scope).iter() {
+                    let name = index.symbols(scope).symbol(read.symbol()).name();
+                    // The wrapper call has no counterpart in the file fragment.
+                    if name == "outer" {
+                        continue;
+                    }
+                    let binding = if index.use_is_bound(scope, site) {
+                        Bound
+                    } else if index
+                        .reaching_bindings(scope, site)
+                        .any(|(_, bindings)| bindings.definition_count() > 0)
+                    {
+                        Possible
+                    } else {
+                        Unbound
+                    };
+                    uses.push((read.range().start(), read.kind(), name, binding));
+                }
+            }
+            uses.sort_by_key(|(start, ..)| *start);
+            let mut reads = Vec::new();
+            let mut other_reads = Vec::new();
+            for (_, kind, name, binding) in uses {
+                if expected.reads.iter().any(|(target, _)| *target == name) {
+                    reads.push((name, binding));
+                } else {
+                    other_reads.push((name.to_string(), kind, binding));
+                }
+            }
+            if let Some(top) = &file_reads {
+                assert_eq!((&code, &other_reads), (&code, top));
+            } else {
+                file_reads = Some(other_reads);
+            }
+            let warnings: Vec<_> = index
+                .diagnostics()
+                .iter()
+                .map(|diagnostic| match diagnostic {
+                    SemanticDiagnostic::AmbiguousCalleeResolution {
+                        name,
+                        reason:
+                            AmbiguityReason::ConditionalAttach {
+                                package,
+                                attach_range,
+                            },
+                        ..
+                    } => Attach(name, package, witness(&code, *attach_range)),
+                    SemanticDiagnostic::AmbiguousCalleeResolution {
+                        name,
+                        reason: AmbiguityReason::LazyShadow { overwrite_range },
+                        ..
+                    } => Shadow(name, witness(&code, *overwrite_range)),
+                    _ => panic!("Unexpected diagnostic: {diagnostic:?} for {code}"),
+                })
+                .collect();
+            let coverage: Vec<_> = index
+                .semantic_calls()
+                .iter()
+                .filter_map(|call| {
+                    let SemanticCallKind::Attach { package, region } = call.kind() else {
+                        return None;
+                    };
+                    Some(match region {
+                        AttachRegion::Unconditional => Full(package),
+                        AttachRegion::Conditional { .. } => Branch(package),
+                        AttachRegion::Unknown => Unknown(package),
+                    })
+                })
+                .collect();
+            assert_eq!((&code, coverage.as_slice()), (&code, attaches));
+            let paths = source_paths(&db, file);
+            let actual = Answer {
+                paths: &paths,
+                reads: &reads,
+                warnings: &warnings,
+            };
+            assert_eq!((&code, actual), (&code, expected));
+            let kinds: Vec<_> = file
+                .diagnostics(&db)
+                .iter()
+                .map(|diag| diag.kind())
+                .collect();
+            assert_eq!(kinds, vec![
+                DiagnosticKind::AmbiguousCalleeResolution;
+                warnings.len()
+            ]);
+        }
+    }
+
+    fn check_contract(&self) {
+        let file = self.answers[0];
+        let file_hook_shadow = matches!(self.gap, Some(KnownGap::FileHookShadow));
+        assert_eq!(
+            self.answers != [file; 3],
+            self.exception.is_some() || file_hook_shadow
+        );
+        for lazy in &self.answers[1..] {
+            // A tag cannot justify extra paths or more definite bindings.
+            let mut paths = file.paths.iter();
+            for path in lazy.paths {
+                assert!(paths.any(|candidate| candidate == path));
+            }
+            assert_eq!(lazy.reads.len(), file.reads.len());
+            for ((name, binding), (top_name, top_binding)) in lazy.reads.iter().zip(file.reads) {
+                assert_eq!(name, top_name);
+                assert!(*binding != Bound || *top_binding == Bound);
+            }
+            let permitted = match self.exception {
+                Some(SameUnitWitness | FileWitness) => Answer {
+                    warnings: lazy.warnings,
+                    ..file
+                },
+                Some(LazyShadow) => Answer {
+                    reads: lazy.reads,
+                    warnings: lazy.warnings,
+                    ..file
+                },
+                Some(MaskOnlySource) => Answer {
+                    paths: lazy.paths,
+                    warnings: lazy.warnings,
+                    ..file
+                },
+                None if file_hook_shadow => Answer {
+                    warnings: lazy.warnings,
+                    ..file
+                },
+                None => file,
+            };
+            assert_eq!((&self.body, *lazy), (&self.body, permitted));
+        }
+    }
+}
+
+fn witness(code: &str, range: TextRange) -> Witness<'_> {
+    let range = Range::<usize>::from(range);
+    let text = &code[range.clone()];
+    Witness(text, code[..range.start].matches(text).count())
+}

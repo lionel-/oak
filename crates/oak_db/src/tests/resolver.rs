@@ -1,10 +1,12 @@
 use std::collections::HashSet;
+use std::ops::Range;
 
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_package_metadata::namespace::Import;
 use oak_package_metadata::namespace::Namespace;
 use oak_semantic::semantic_index::AmbiguityReason;
+use oak_semantic::semantic_index::AttachRegion;
 use oak_semantic::semantic_index::CalleeKind;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::EvalEnv;
@@ -38,6 +40,8 @@ use crate::PackageFiles;
 use crate::Root;
 
 const SEMANTIC_INDEX: &str = "File::semantic_index";
+
+mod attach_parity;
 
 fn make_script(db: &mut TestDb, name: &str, contents: &str) -> File {
     File::new(
@@ -1633,6 +1637,204 @@ fn test_direct_attach_scope_decision() {
 }
 
 #[test]
+fn test_conditional_attach_disputes_local_scope() {
+    for code in at_file_and_function_scope("if (k) library(mask); local({ x <- 1 })") {
+        let mut db = TestDb::new();
+        install_library(&mut db, &[("mask", "export(local)", None, "")]);
+        let file = make_script(&mut db, "main.R", &code);
+        let index = file.semantic_index(&db);
+        let [SemanticDiagnostic::AmbiguousCalleeResolution {
+            name,
+            call_range,
+            reason:
+                AmbiguityReason::ConditionalAttach {
+                    package,
+                    attach_range,
+                },
+        }] = index.diagnostics()
+        else {
+            panic!("Expected one conditional attach for {code}")
+        };
+        assert_eq!(name, "local");
+        assert_eq!(package, "mask");
+        assert_eq!(
+            &code[Range::<usize>::from(*call_range)],
+            "local({ x <- 1 })"
+        );
+        assert_eq!(&code[Range::<usize>::from(*attach_range)], "library(mask)");
+        let (scope, _) = index.scope_at(call_range.start());
+        let children = index.child_scope_ids(scope).collect::<Vec<_>>();
+        let [nested] = children[..] else {
+            panic!("Expected the local scope")
+        };
+        assert_eq!(
+            index.scope(nested).kind(),
+            ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Eager)
+        );
+        assert!(index.symbols(nested).get("x").is_some());
+    }
+}
+
+#[test]
+fn test_conditional_attach_disputes_sourced_bindings() {
+    for code in with_conditional_attach("mask", "source('a.R'); helper") {
+        let mut db = TestDb::new();
+        install_library(&mut db, &[("mask", "export(source)", None, "")]);
+        let (_, files) = setup_workspace(&mut db, &[("main.R", &code), ("a.R", "helper <- 1")]);
+        let index = files[0].semantic_index(&db);
+        assert_eq!(index.diagnostics(), []);
+        let [(scope, site, _)] = index.uses_of("helper")[..] else {
+            panic!("Expected one helper read")
+        };
+        let bindings = index.use_def_map(scope).bindings_at_use(site);
+        assert_eq!(
+            (bindings.definition_count(), bindings.may_be_unbound()),
+            (1, true)
+        );
+    }
+}
+
+/// A branch in an enclosing scan can mask the callee, but neither an
+/// earlier nor a later attach proves which path reaches a call to `f`.
+#[test]
+fn test_enclosing_conditional_attach_vetoes_without_a_witness() {
+    for (block, dynamic) in [
+        ("local({ x <- 1 })", false),
+        ("local({ x <- 'a.R'; source(x) })", true),
+    ] {
+        let definition = format!("f <- function() {{ {block} }}");
+        for body in [
+            format!("if (k) library(mask); {definition}"),
+            format!("{definition}; f(); if (k) library(mask)"),
+        ] {
+            for code in at_file_and_function_scope(&body) {
+                let mut db = TestDb::new();
+                install_library(&mut db, &[("mask", "export(local)", None, "")]);
+                let file = make_script(&mut db, "main.R", &code);
+                let index = file.semantic_index(&db);
+                assert_eq!(index.diagnostics(), []);
+                assert!(file.diagnostics(&db).is_empty());
+                assert_eq!(
+                    index
+                        .scope_ids()
+                        .filter(|&scope| index.scope(scope).kind() ==
+                            ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Eager))
+                        .count(),
+                    1
+                );
+                assert_eq!(index.has_dynamic_source(), dynamic);
+                assert!(source_paths(&db, file).is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn test_disputed_library_keeps_a_possible_mask() {
+    for code in with_conditional_attach("first", "library(mask); source(c('a.R'))") {
+        let mut db = TestDb::new();
+        install_library(&mut db, &[
+            ("first", "export(library)", None, ""),
+            ("mask", "export(c)", None, ""),
+        ]);
+        let file = make_script(&mut db, "main.R", &code);
+        let index = file.semantic_index(&db);
+        let [first, mask] = index.semantic_calls() else {
+            panic!("Expected two attaches")
+        };
+        assert_eq!(first.kind(), &SemanticCallKind::Attach {
+            package: "first".into(),
+            region: AttachRegion::Conditional {
+                end: first.range().end()
+            }
+        });
+        assert_eq!(mask.kind(), &SemanticCallKind::Attach {
+            package: "mask".into(),
+            region: AttachRegion::Unknown
+        });
+        assert!(!index.has_dynamic_attach());
+        assert!(index.has_dynamic_source());
+        assert!(source_paths(&db, file).is_empty());
+        assert_eq!(index.diagnostics(), []);
+        assert!(file.diagnostics(&db).is_empty());
+    }
+}
+
+#[test]
+fn test_forwarded_attach_ends_with_the_source_arm() {
+    for guard in ["", "if (k) "] {
+        let body = format!("{guard}source('attach.R', local = TRUE); base::source(c('a.R'))");
+        for code in at_file_and_function_scope(&body) {
+            let mut db = TestDb::new();
+            install_library(&mut db, &[("other", "export(c)", None, "")]);
+            let (_, files) = setup_workspace(&mut db, &[
+                ("main.R", &code),
+                ("attach.R", "library(other)"),
+            ]);
+            let [source, attach] = files[0].semantic_index(&db).semantic_calls() else {
+                panic!("Expected a source and its attach")
+            };
+            let region = if guard.is_empty() {
+                AttachRegion::Unconditional
+            } else {
+                AttachRegion::Conditional {
+                    end: source.range().end(),
+                }
+            };
+            assert_eq!(attach.kind(), &SemanticCallKind::Attach {
+                package: "other".into(),
+                region
+            });
+        }
+    }
+}
+
+#[test]
+fn test_disputed_library_coverage_survives_a_lazy_shadow_or_an_enclosing_call() {
+    for (export, code) in [
+        (
+            "library",
+            "f <- function() { if (k) library(mask); library(rlang) }; library <- identity",
+        ),
+        (
+            "local",
+            "f <- function() { if (k) library(mask); local({ library(rlang) }) }",
+        ),
+    ] {
+        let mut db = TestDb::new();
+        install_library(&mut db, &[
+            ("mask", &format!("export({export})"), None, ""),
+            ("rlang", "export(current_env)", None, ""),
+        ]);
+        let file = make_script(&mut db, "main.R", code);
+        let [_, attach] = file.semantic_index(&db).semantic_calls() else {
+            panic!("Expected two attaches")
+        };
+        assert_eq!(attach.kind(), &SemanticCallKind::Attach {
+            package: "rlang".into(),
+            region: AttachRegion::Unknown
+        });
+    }
+}
+
+fn with_conditional_attach(package: &str, body: &str) -> [String; 3] {
+    let attach = format!("if (k) library({package})");
+    let [file, function] = at_file_and_function_scope(&format!("{attach}; {body}"));
+    [
+        file,
+        function,
+        format!("f <- function() {{ {attach}; g <- function() {{ {body} }} }}"),
+    ]
+}
+
+fn at_file_and_function_scope(body: &str) -> [String; 2] {
+    [
+        body.to_string(),
+        format!("outer <- function() {{ {body} }}"),
+    ]
+}
+
+#[test]
 fn test_attached_dataset_masks_export_for_both_head_orders() {
     let mut db = TestDb::new();
     let (front, _) = make_package(&mut db, "front", exporting(&["quote"]), &[(
@@ -2005,11 +2207,7 @@ fn test_lazy_writer_without_a_witness() {
                 )
             })
         });
-    assert_eq!(results, [
-        [(0, 1), (0, 1), (0, 0)],
-        [(0, 0); 3],
-        [(0, 0); 3]
-    ]);
+    assert_eq!(results, [[(0, 1); 3], [(0, 0); 3], [(0, 0); 3]]);
 }
 
 #[test]

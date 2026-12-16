@@ -168,7 +168,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let uncertain_callee = resolution.is_uncertain(Declaration::has_effects);
         let mut selection = if !uncertain_callee {
             EffectSelection::Settled
-        } else if resolution.disputed() || resolution.eager_alternatives().is_some() {
+        } else if resolution.call_is_disputed() {
             EffectSelection::Disputed
         } else {
             EffectSelection::Unfixed
@@ -588,38 +588,34 @@ fn call_effect_ambiguity(
     is_global: bool,
     declarations: &DeclarationTable,
 ) -> Option<AmbiguityReason> {
-    let Some(alternatives) = resolution.eager_alternatives() else {
-        return resolution.ambiguity(Declaration::has_effects);
-    };
-    let chosen = argument_treatment(call, resolution.declaration(), is_global, declarations);
-    for alternative in alternatives {
-        let changes_arguments = chosen
-            .as_ref()
-            .zip(
-                argument_treatment(
-                    call,
-                    alternative.declaration.as_deref(),
-                    is_global,
-                    declarations,
-                )
-                .as_ref(),
-            )
-            .is_some_and(|(chosen, alternative)| chosen != alternative);
-        let missing_effect = resolution.declaration().is_none() &&
-            alternative.declaration.as_ref().is_some_and(|declaration| {
-                declaration.has_attach() ||
-                    declaration.has_source() ||
-                    declaration.has_assign() ||
-                    declaration.has_eval()
-            });
-        if changes_arguments || missing_effect {
-            return Some(AmbiguityReason::ConditionalAttach {
-                package: alternative.package.clone(),
-                attach_range: alternative.attach_range,
-            });
+    resolution.ambiguity_with(Declaration::has_effects, |alternatives| {
+        if alternatives.is_empty() {
+            return None;
         }
-    }
-    None
+        let chosen = argument_treatment(call, resolution.declaration(), is_global, declarations);
+        alternatives.iter().find(|alternative| {
+            let changes_arguments = chosen
+                .as_ref()
+                .zip(
+                    argument_treatment(
+                        call,
+                        alternative.declaration.as_deref(),
+                        is_global,
+                        declarations,
+                    )
+                    .as_ref(),
+                )
+                .is_some_and(|(chosen, alternative)| chosen != alternative);
+            let missing_effect = resolution.declaration().is_none() &&
+                alternative.declaration.as_ref().is_some_and(|declaration| {
+                    declaration.has_attach() ||
+                        declaration.has_source() ||
+                        declaration.has_assign() ||
+                        declaration.has_eval()
+                });
+            changes_arguments || missing_effect
+        })
+    })
 }
 
 /// Compare declarations after matching the actual arguments. Ignore omitted

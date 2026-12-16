@@ -3,6 +3,7 @@
 //! for the scan/walk split.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRParameterName;
@@ -32,8 +33,8 @@ use rustc_hash::FxHashSet;
 use super::assignment_name;
 use super::assignment_root;
 use super::attaches::FlowAttaches;
+use super::attaches::PossibleAttaches;
 use super::body_names::BodyNames;
-use super::callee::attach_search_path;
 use super::control::ActualPlacement;
 use super::control::Cursor;
 use super::control::Evaluation;
@@ -132,7 +133,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 seed,
                 attached_inherited,
                 attached_on_entry,
+                possible,
             }) => {
+                self.scan
+                    .attached_so_far
+                    .inherit_on_entry(possible.as_ref());
                 self.scan.bound_so_far = FlowState::from_seed(seed, self.resolver.declarations());
                 self.scan.attached_inherited = attached_inherited;
                 self.scan.attached_on_entry = attached_on_entry;
@@ -163,6 +168,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Preserve the hook-order uncertainty for lazy descendants to inherit in
     /// `begin_scan()`. Drain deferred bodies first so their ordering is known.
     pub(super) fn end_scan(&mut self) {
+        for site in self.scan.hook_masks.drain() {
+            self.scan.attached_so_far.include(site);
+        }
         if self.scan.bound_so_far.has_unordered_hooks() {
             self.scan
                 .frames_with_unordered_hooks
@@ -540,6 +548,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         result
     }
 
+    /// Only file-level eager flow publishes point-specific candidates.
+    /// Lazy lookup must also consider later writes in enclosing scans.
     pub(super) fn in_eager_attach_flow(&self) -> bool {
         self.current_scope == ScopeId::from(0) &&
             !self
@@ -612,7 +622,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 alternative_end,
                 range,
             );
-            // The lazy scan also needs possible attaches for writer vetoes.
             self.scan.attached_so_far.join_candidates(watermark, [
                 (&first.attaches, &first.bindings),
                 (&right, &self.scan.bound_so_far),
@@ -666,6 +675,21 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             alternative.into_iter().partition(attached_in_consequence);
 
         self.record_attach_order_ambiguity(&consequence, &rejoined, range);
+
+        // A lazy source on one arm and a direct attach on the other
+        // cover the join, but only the direct attach can select a handler.
+        // Keeping the else site for coverage must not promote it to a
+        // supplier when the other arm only contributes a mask.
+        if !self.scan.mask_only_attaches.is_empty() {
+            for site in &rejoined {
+                if !consequence.iter().any(|other| {
+                    other.package == site.package &&
+                        !self.scan.mask_only_attaches.contains(&other.range)
+                }) {
+                    self.scan.mask_only_attaches.insert(site.range);
+                }
+            }
+        }
 
         self.end_attach_effects(consequence, consequence_end);
         self.end_attach_effects(dropped, alternative_end);
@@ -728,18 +752,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             });
     }
 
-    /// Packages certainly attached at the scan's current point, as seen by
-    /// the branch-order diagnostic: the unit's `attached_on_entry` and its own
-    /// attaches so far. `attached_so_far` below `attach_entry` comes from the
-    /// enclosing unit's whole scan, which includes attaches made after this
-    /// body runs, so it's excluded.
+    /// Packages that can supply declarations on every path so far:
+    /// the unit's `attached_on_entry` and its own attaches. Earlier entries
+    /// in `attached_so_far` can include attaches made after this body runs.
     fn attached_before_here(&self) -> impl Iterator<Item = &String> {
-        let own = self
-            .scan
-            .attached_so_far
-            .packages()
-            .get(self.scan.attach_entry..)
-            .unwrap_or_default();
+        let own = self.scan.lookup_packages_since(self.scan.attach_entry);
         self.scan.attached_on_entry.iter().chain(own)
     }
 
@@ -828,9 +845,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // `assign("local", local({ ... }))` resolves before the new binding.
         let enclosing = self.scan.enclosing_selection;
         let effect_selection = selection.max(enclosing);
-        if self.in_eager_attach_flow() {
-            self.scan.enclosing_selection = effect_selection;
-        }
+        self.scan.enclosing_selection = effect_selection;
         self.scan_call_arguments(call, arg_effects, selection);
         self.scan.enclosing_selection = enclosing;
 
@@ -1198,20 +1213,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // Withhold inherited values because names may be rebound
                 // before execution. Preserve the call site's evaluation order.
                 (EvalEnv::Current, EvalTiming::Lazy) => {
-                    let attached_inherited = attach_search_path(
-                        &self.scan.attached_inherited,
-                        self.scan.attached_so_far.packages(),
-                    )
-                    .into_owned();
+                    let entry = self.body_scan(value.syntax());
                     self.scan.deferred_bodies.push(DeferredBody {
                         dead: self.scan.cursor.dead,
                         body: value.clone(),
-                        seed: self.scan.bound_so_far.body_seed(value.syntax()),
+                        entry,
                         order: self.scan.order,
                         write_timing: self.scan.write_timing,
                         enclosing_selection: self.scan.enclosing_selection,
-                        attached_inherited,
-                        attached_on_entry: self.attached_before_here().cloned().collect(),
                     });
                 },
 
@@ -1336,12 +1345,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             for DeferredBody {
                 dead,
                 body,
-                seed,
+                entry:
+                    BodyScan {
+                        seed,
+                        attached_inherited,
+                        attached_on_entry,
+                        possible,
+                    },
                 order,
                 write_timing,
                 enclosing_selection,
-                attached_inherited,
-                attached_on_entry,
             } in batch
             {
                 let owner = std::mem::replace(
@@ -1354,8 +1367,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 let old_timing = std::mem::replace(&mut self.scan.write_timing, write_timing);
                 let old_attached =
                     std::mem::replace(&mut self.scan.attached_inherited, attached_inherited);
-                let owner_attaches = self.scan.attached_so_far.clone();
-                let attached_len = owner_attaches.len();
+                let owner_attaches = self.scan.attached_so_far.enter_lazy();
+                self.scan
+                    .attached_so_far
+                    .inherit_on_entry(possible.as_ref());
+                let attached_len = self.scan.attached_so_far.len();
                 let old_entry = std::mem::replace(&mut self.scan.attach_entry, attached_len);
                 let old_on_entry =
                     std::mem::replace(&mut self.scan.attached_on_entry, attached_on_entry);
@@ -1382,11 +1398,26 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.scan.write_timing = old_timing;
                 self.scan.enclosing_selection = old_selection;
                 self.leave_region(owner, true);
-                // The body's attaches run only when the hook fires, after the
-                // enclosing unit's code, so a later join or branch-order check
-                // in that unit must not count them. Its attach calls stay in
-                // `call_resolutions` for the walk.
-                self.scan.attached_so_far = owner_attaches;
+                // Lazy descendants can run after a hook even if they were
+                // defined before its attach. Keep masks for their walk.
+                // This leaves a gap after `local()`: its `on.exit()` runs
+                // on return, but later statements still see the old order.
+                let attaches = &mut self.scan.attached_so_far;
+                let masks = attaches.changed_masks(&owner_attaches);
+                if self.scopes[self.current_scope].kind.is_lazy() {
+                    if let Some(masks) = masks {
+                        self.scan.hook_masks.extend(masks.iter().cloned());
+                    }
+                    self.scan
+                        .hook_masks
+                        .extend(attaches.sites_since(attached_len));
+                } else if let Some(masks) = masks {
+                    // File-wide lookup already sees unconditional hook sites.
+                    self.scan
+                        .deferred_masks
+                        .insert(body.syntax().text_trimmed_range(), Arc::clone(masks));
+                }
+                attaches.leave_lazy(owner_attaches);
                 self.scan.attached_inherited = old_attached;
                 self.scan.attach_entry = old_entry;
                 self.scan.attached_on_entry = old_on_entry;
@@ -1447,10 +1478,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// answer when no lexical target is found. Which ancestor binding is the
     /// target is only decided in the walk.
     fn scan_super_binding_package(&mut self, name: &str, range: TextRange) {
-        let attached = attach_search_path(
-            &self.scan.attached_inherited,
-            self.scan.attached_so_far.packages(),
-        );
+        let attached = self.scan.attach_search_path();
         if let Some(package) = self.resolver.binding_package(name, &attached) {
             self.scan.super_binding_packages.insert(range, package);
         }
@@ -1643,15 +1671,27 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.unknown_write();
         }
 
-        if !self.scopes[self.current_scope].kind.is_lazy() {
-            for package in &resolution.packages {
-                self.record_attach(package, source_range, coverage);
+        for package in &resolution.packages {
+            // A function or lazy NSE scope has no pinned caller. Its
+            // forwarded packages can mask a callee but cannot establish a
+            // new declaration. File hooks share the file's arena scope.
+            if coverage == Some(PathCoverage::Full) &&
+                self.scopes[self.current_scope].kind.is_lazy()
+            {
+                self.scan.mask_only_attaches.insert(source_range);
+                self.scan.attached_so_far.include(AttachSite {
+                    package: package.clone(),
+                    range: source_range,
+                });
             }
+            // Even a fully covered source needs an interval: the call can
+            // be inside one arm of an `if`.
+            self.record_attach(package, source_range, coverage);
         }
     }
 
-    /// Keep a possible attach for lookup without making it part of the known
-    /// order or a witness for an ambiguity diagnostic.
+    /// Only a fully covered attach joins the current order. An unconfirmed
+    /// attach can still mask a callee but cannot witness a diagnostic.
     fn record_attach(&mut self, package: &str, range: TextRange, coverage: Option<PathCoverage>) {
         if !self.scopes[self.current_scope].kind.is_lazy() {
             self.scan.attached_anywhere.push((
@@ -1661,7 +1701,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
         if coverage == Some(PathCoverage::Full) {
             self.scan.attached_so_far.push(package.to_owned(), range);
-        } else if self.in_eager_attach_flow() {
+        } else {
             self.scan.attached_so_far.unconfirmed(package, range);
         }
     }
@@ -1714,22 +1754,22 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///
     /// The attaches are captured as the parent's whole search path, so a nested
     /// body inherits a branch-local attach through however many levels of
-    /// definition sit between them. The branch-order diagnostic's entry state
-    /// is captured separately, without the part of `attached_so_far` the
-    /// parent's own scan doesn't own (see `ScanState::attached_on_entry`).
+    /// definition sit between them. Only attaches known to precede the
+    /// definition can rule out a mask (see `ScanState::attached_on_entry`).
     fn record_enclosing_flow(&mut self, body: &RSyntaxNode) {
-        let attached_inherited = attach_search_path(
-            &self.scan.attached_inherited,
-            self.scan.attached_so_far.packages(),
-        )
-        .into_owned();
+        let entry = self.body_scan(body);
         self.scan
             .body_scans
-            .insert(body.text_trimmed_range(), BodyScan {
-                seed: self.scan.bound_so_far.body_seed(body),
-                attached_inherited,
-                attached_on_entry: self.attached_before_here().cloned().collect(),
-            });
+            .insert(body.text_trimmed_range(), entry);
+    }
+
+    fn body_scan(&self, body: &RSyntaxNode) -> BodyScan {
+        BodyScan {
+            seed: self.scan.bound_so_far.body_seed(body),
+            attached_inherited: self.scan.attach_search_path().into_owned(),
+            attached_on_entry: self.attached_before_here().cloned().collect(),
+            possible: self.scan.attached_so_far.possible(),
+        }
     }
 
     /// Record a definite binding on the paths reaching this statement.
@@ -2832,10 +2872,11 @@ pub(super) struct OpenScope {
     pub(super) bindings: BindingSites,
 }
 
-/// The walk seeds `begin_scan()` from this snapshot for functions and
-/// `Nested + Lazy` bodies such as `reactive()`.
+/// Definition-site state for a function, lazy NSE body or deferred hook.
+/// The enclosing scan can lose these masks before the body is scanned.
 pub(super) struct BodyScan {
     seed: InheritedBindings,
+    possible: Option<PossibleAttaches>,
     attached_inherited: Vec<String>,
     attached_on_entry: Vec<String>,
 }
@@ -2847,16 +2888,11 @@ pub(super) struct DeferredBody {
     pub(super) body: AnyRExpression,
     /// Call-site boundness. The drain adds the owner's final restrictions
     /// (see `scan_deferred_bodies()`).
-    pub(super) seed: InheritedBindings,
+    entry: BodyScan,
     /// Call-site restrictions still apply to the body's own statements.
     order: ScanOrder,
     write_timing: EvalTiming,
     enclosing_selection: EffectSelection,
-    /// The attach search path at the call site, the body's inherited attaches.
-    pub(super) attached_inherited: Vec<String>,
-    /// The branch-order diagnostic's entry state at the call site (see
-    /// `ScanState::attached_on_entry`).
-    pub(super) attached_on_entry: Vec<String>,
 }
 
 /// All definitions in a scope, collected by the scan pass before the

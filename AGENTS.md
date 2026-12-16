@@ -76,6 +76,12 @@ These principles are still open to revision. If a rule is vague or only lists ca
 
 - **Never rename a use separately from a binding it may read.** From the cursor, follow each binding to its workspace uses and each use to all its possible bindings. If any of them lacks a site Oak can rewrite, refuse the whole edit. Even if all sites are editable, refuse when the rename would change which function a call selects. This happens when a call skips a non-function write to the name, and the rename would leave that write behind.
 
+## Contract tests
+
+Some analysis rules are pinned by a table-driven test. When a review or a bug report shows a program that breaks such a rule, add the program as a row first, then fix the code until the table passes. Don't patch the place the program goes through without adding the row. A deliberate exception is a row tagged with the rule that allows it; a difference that no stated rule allows is a bug or a decision for the human, not a new tag. A known bug that is pinned until it is fixed is marked as a known gap, with the right answer stated.
+
+- A lazy body gets what top level gets for the same code: `test_conditional_attach_parity` in `crates/oak_db/src/tests/resolver/attach_parity.rs` runs each row at file scope, in a function and in a nested function.
+
 ## Repository Structure
 
 The workspace's crates:

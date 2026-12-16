@@ -254,14 +254,12 @@ with(d, {
 
 #[test]
 fn test_diagnostic_gap_lazy_sibling_attach() {
-    // Known gap, silent. `g`'s `library(shiny)` never runs, since nothing
-    // calls `g`. Even if it did, `conditional_attach_uncertainty()`'s
-    // call-site probe only sees attaches reachable from its own scan, so it
-    // can't tell that `f`'s `reactive()` might one day run after `g`.
-    // Catching this needs a whole-file post-pass over lazy contexts, not a
-    // call-site probe (see the doc comment on
-    // `conditional_attach_uncertainty()` in
-    // `crates/oak_semantic/src/builder/effects.rs`).
+    // Known gap, silent. Nothing calls `g()` here, so its `library(shiny)`
+    // never runs. Even if something called `g()`, the scan of `f()` sees
+    // only attaches that reach its own scan. It could not tell that
+    // `reactive()` might run after `g()`. Catching this requires a pass
+    // over the file's lazy contexts to find calls to `g()`, not a probe
+    // at the call site in `f()`.
     let mut db = TestDb::new();
     install_packages(&mut db, &["shiny"]);
     let source = "\

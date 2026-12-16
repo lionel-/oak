@@ -5,12 +5,13 @@ use aether_syntax::RCall;
 
 use super::call_head;
 use super::CallHead;
+use super::ScanState;
 use super::SemanticIndexBuilder;
 use crate::declaration::Declaration;
 use crate::effects;
+use crate::effects::AttachUncertainty;
 use crate::effects::CalleeOrigin;
 use crate::effects::CalleeResolution;
-use crate::effects::CalleeUncertainty;
 use crate::effects::DroppedAttach;
 use crate::effects::EffectSite;
 use crate::resolver::AttachLookup;
@@ -105,48 +106,81 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             local.competitor.get_or_insert(EffectSite::Unconfirmed);
         }
         let effects = self.resolve_after_local(sym, kind, local.coverage);
-        let (uncertainty, masked) = if self.in_eager_attach_flow() {
-            let uncertainty = self.eager_attach_uncertainty(sym, kind);
-            let masked = uncertainty.is_some();
-            (uncertainty, masked)
-        } else if effects.handler().is_some() {
-            let shadow = self.is_lazily_shadowed(sym, kind);
-            let uncertainty = shadow
-                .and_then(EffectSite::witness)
-                .map(|overwrite_range| CalleeUncertainty::LazyShadow { overwrite_range });
-            (
-                uncertainty,
-                matches!(shadow, Some(EffectSite::Unconfirmed)) ||
-                    self.dropped_attach_binds(sym, kind),
-            )
+        let lazy = !self.in_eager_attach_flow();
+        let lazy_with_handler = lazy && effects.handler().is_some();
+        let shadow = if lazy_with_handler {
+            self.is_lazily_shadowed(sym, kind)
         } else {
-            (self.conditional_attach_uncertainty(sym, kind), false)
+            None
         };
-
+        let uncertainty =
+            self.flow_attach_uncertainty(sym, kind, lazy && effects.handler().is_none());
+        let masked =
+            uncertainty.is_some() || (lazy_with_handler && self.dropped_attach_binds(sym, kind));
         let mut resolution = CalleeResolution::new(CalleeOrigin::Import, effects, uncertainty)
             .with_may_be_rebound(
-                masked || self.callee_may_be_rebound(sym, local.competitor.is_some()),
+                masked ||
+                    matches!(shadow, Some(EffectSite::Unconfirmed)) ||
+                    self.callee_may_be_rebound(sym, local.competitor.is_some()),
             );
+        resolution.lazy_shadow = shadow.and_then(EffectSite::witness);
         resolution.continuation = CalleeContinuation(local.coverage);
         resolution.skip_producers = local.producers;
         resolution.local_competitor = local.competitor;
         resolution
     }
 
-    /// One possible attach is enough to veto exactness, even if it is in
-    /// the chosen path at another position. A diagnostic needs more: the
-    /// package must actually supply the name in a realizable attach order.
-    fn eager_attach_uncertainty(&mut self, sym: &str, kind: UseKind) -> Option<CalleeUncertainty> {
-        let attaches = &self.scan.attached_so_far;
-        if !attaches
-            .candidates()
-            .any(|(pkg, _)| self.resolver.attach_may_bind(pkg, sym, kind))
-        {
+    /// Return a dispute whenever a possible attach can change lookup, even
+    /// if no branch can explain it. With no handler in a lazy body, every
+    /// possible supplier counts, including file sites outside the current flow.
+    /// `test_conditional_attach_parity` pins lazy lookup to the file-level answers.
+    fn flow_attach_uncertainty(
+        &mut self,
+        sym: &str,
+        kind: UseKind,
+        lazy_without_handler: bool,
+    ) -> Option<AttachUncertainty> {
+        // Reaching `f` in `if (k) { library(pkg); f <- function() ... }`
+        // requires the attach. Only packages on entry can be excluded:
+        // an ancestor's final search path can include later ones.
+        let exclude: &[String] = if lazy_without_handler {
+            &[]
+        } else {
+            &self.scan.attached_on_entry
+        };
+        let possible = self
+            .scan
+            .attached_so_far
+            .may_bind(&mut self.resolver, sym, kind, exclude);
+        if !(possible || (lazy_without_handler && self.dropped_attach_binds(sym, kind))) {
             return None;
         }
-        let alternatives = attaches
+
+        let flow = self.flow_attach_witnesses(sym, kind, lazy_without_handler);
+        let file = if lazy_without_handler {
+            self.file_attach_witnesses(sym, kind)
+        } else {
+            Vec::new()
+        };
+        Some(AttachUncertainty { flow, file })
+    }
+
+    /// Only a winner on a path through this unit's own branches can witness
+    /// a change. Without a selected handler, compare forwarded declarations
+    /// too: both paths may supply the same one.
+    fn flow_attach_witnesses(
+        &mut self,
+        sym: &str,
+        kind: UseKind,
+        lazy_without_handler: bool,
+    ) -> Vec<DroppedAttach> {
+        let attaches = &self.scan.attached_so_far;
+        let inherited = &self.scan.attached_inherited;
+        attaches
             .alternatives(sym, kind)
             .filter_map(|(path, start, sites, single_insertion)| {
+                let path = attach_search_path(inherited, &path);
+                let start = inherited.len() + start;
                 // A single extra first attach can make a later reattach a
                 // no-op. Then the winner is in the common suffix, but the
                 // optional site is what changed its precedence.
@@ -160,31 +194,36 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 else {
                     return None;
                 };
-                let attach = if let Some(attach) = sites.get(site.checked_sub(start)?) {
-                    attach
-                } else if single_insertion &&
-                    matches!(
-                        self.resolver.attach_lookup(
-                            sym,
-                            kind,
-                            attaches.packages(),
-                            0..attaches.len()
-                        ),
-                        AttachLookup::Supplier { .. }
-                    )
-                {
-                    &sites[0]
-                } else {
-                    return None;
-                };
+                let direct = sites.get(site.checked_sub(start)?);
+                // Include mask-only packages on both paths. They can witness
+                // a different winner but cannot supply the indexed handler.
+                let compare = lazy_without_handler &&
+                    declaration.is_some() &&
+                    self.scan.has_mask_only_attach();
+                if compare || direct.is_none() {
+                    match self.resolver.attach_lookup(
+                        sym,
+                        kind,
+                        &attach_search_path(inherited, attaches.packages()),
+                        inherited.len()..inherited.len() + attaches.len(),
+                    ) {
+                        AttachLookup::Supplier {
+                            declaration: chosen,
+                            ..
+                        } if compare && chosen == declaration => return None,
+                        AttachLookup::Supplier { .. } => {},
+                        _ if direct.is_none() => return None,
+                        _ => {},
+                    }
+                }
+                let attach = direct.or_else(|| single_insertion.then(|| &sites[0]))?;
                 Some(DroppedAttach {
                     package: attach.package.clone(),
                     attach_range: attach.range,
                     declaration,
                 })
             })
-            .collect();
-        Some(CalleeUncertainty::EagerAttach(alternatives))
+            .collect()
     }
 
     /// Look up the effects of a callee or value on the scan unit's search
@@ -200,10 +239,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         kind: UseKind,
         coverage: FrameCoverage,
     ) -> ImportedEffects {
-        let attached = attach_search_path(
-            &self.scan.attached_inherited,
-            self.scan.attached_so_far.packages(),
-        );
+        let attached = self.scan.attach_search_path();
         self.resolver
             .resolve_after_local(sym, kind, &attached, coverage)
     }
@@ -296,35 +332,20 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         None
     }
 
-    /// Probe dropped attaches independently, in reverse attach order, so each
-    /// consumer can report the most recent candidate with the declaration it
-    /// needs.
-    /// This does not reconstruct the runtime search path.
-    ///
-    /// The probe sees only attaches reachable from the callee's scan. Attaches
-    /// in sibling lazy bodies are not in that set, even if those bodies could
-    /// run before the callee.
-    fn conditional_attach_uncertainty(
-        &mut self,
-        sym: &str,
-        kind: UseKind,
-    ) -> Option<CalleeUncertainty> {
+    /// File-wide candidates are a fallback for a missing handler when no
+    /// witness in this unit explains the decision. Probe each separately,
+    /// most recent first, without assuming a runtime order across units.
+    fn file_attach_witnesses(&mut self, sym: &str, kind: UseKind) -> Vec<DroppedAttach> {
         let mut candidates = Vec::new();
-        // A branch inside this lazy body can expose a writer, but its
-        // attach is not evidence about the enclosing file's search path.
-        let mut possible = self
-            .scan
-            .attached_so_far
-            .candidates()
-            .any(|(package, _)| self.resolver.attach_may_bind(package, sym, kind));
-        for (package, site) in self.dropped_attaches().into_iter().rev() {
-            if !self.resolver.attach_may_bind(&package, sym, kind) {
-                continue;
-            }
-            possible = true;
+        for (package, site) in self.scan.dropped_attaches().rev() {
             let Some(attach_range) = site.witness() else {
                 continue;
             };
+            if self.scan.attached_so_far.is_local_mask(attach_range) ||
+                !self.resolver.attach_may_bind(package, sym, kind)
+            {
+                continue;
+            }
             // A lookup on the whole path could fall through to base. Only
             // this attach or one of its dependencies can witness the change.
             if let AttachLookup::Supplier {
@@ -332,39 +353,24 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 ..
             } = self
                 .resolver
-                .attach_lookup(sym, kind, std::slice::from_ref(&package), 0..1)
+                .attach_lookup(sym, kind, std::slice::from_ref(package), 0..1)
             {
                 candidates.push(DroppedAttach {
-                    package,
+                    package: package.clone(),
                     attach_range,
                     declaration: Some(declaration),
                 });
             }
         }
-        possible.then_some(CalleeUncertainty::ConditionalAttach(candidates))
+        candidates
     }
 
-    /// The chosen declaration is not exact if a possible attach (including
-    /// its dependencies) could mask the name. No witness is needed to veto.
+    /// A file branch dropped at a join, an unconfirmed source effect or a
+    /// file hook can mask a lazy lookup even when absent from its path.
     fn dropped_attach_binds(&mut self, sym: &str, kind: UseKind) -> bool {
-        self.dropped_attaches()
-            .into_iter()
-            .any(|(package, _)| self.resolver.attach_may_bind(&package, sym, kind))
-    }
-
-    /// Eager attach candidates absent from the current search path, in attach
-    /// order: both dropped branch effects and unconfirmed source effects.
-    fn dropped_attaches(&self) -> Vec<(String, EffectSite)> {
-        let search_path = attach_search_path(
-            &self.scan.attached_inherited,
-            self.scan.attached_so_far.packages(),
-        );
         self.scan
-            .attached_anywhere
-            .iter()
-            .filter(|(package, _)| !search_path.contains(package))
-            .cloned()
-            .collect()
+            .dropped_attaches()
+            .any(|(package, _)| self.resolver.attach_may_bind(package, sym, kind))
     }
 }
 
@@ -384,16 +390,57 @@ pub(crate) fn resolve_qualified_effects(
     }
 }
 
-/// The search path for effect annotations: packages inherited at the unit’s
-/// definition point, followed by those still attached at the call site.
-///
-/// The two halves only differ for a lazy body defined inside a branch that
-/// attached: the join dropped that package from `attached_so_far`, and the
-/// inherited half is what keeps it reachable.
-pub(super) fn attach_search_path<'a>(
-    inherited: &'a [String],
-    so_far: &'a [String],
-) -> Cow<'a, [String]> {
+impl ScanState {
+    /// File-wide sites absent from the current path, including sites from
+    /// deferred hooks whose flow is no longer active.
+    fn dropped_attaches(&self) -> impl DoubleEndedIterator<Item = &(String, EffectSite)> {
+        self.attached_anywhere.iter().filter(|(package, _)| {
+            !self.attached_inherited.contains(package) &&
+                !self.lookup_packages_since(0).any(|name| name == package)
+        })
+    }
+
+    /// Mask-only packages can witness a diagnostic but cannot supply a
+    /// declaration on the chosen path.
+    pub(super) fn attach_search_path(&self) -> Cow<'_, [String]> {
+        let packages = self.attached_so_far.packages();
+        let inherited = &self.attached_inherited;
+        if packages.is_empty() {
+            return Cow::Borrowed(inherited);
+        }
+        if !self.has_mask_only_attach() {
+            // Reattaching the identical prefix does not move any package.
+            if packages.starts_with(inherited) {
+                return Cow::Borrowed(packages);
+            }
+            return attach_search_path(inherited, packages);
+        }
+        Cow::Owned(
+            self.attached_inherited
+                .iter()
+                .chain(self.lookup_packages_since(0))
+                .cloned()
+                .collect(),
+        )
+    }
+
+    fn has_mask_only_attach(&self) -> bool {
+        !self.mask_only_attaches.is_empty() &&
+            self.attached_so_far
+                .packages_since(0)
+                .any(|(_, range)| self.mask_only_attaches.contains(&range))
+    }
+
+    pub(super) fn lookup_packages_since(&self, mark: usize) -> impl Iterator<Item = &String> {
+        self.attached_so_far
+            .packages_since(mark)
+            .filter_map(|(package, range)| {
+                (!self.mask_only_attaches.contains(&range)).then_some(package)
+            })
+    }
+}
+
+fn attach_search_path<'a>(inherited: &'a [String], so_far: &'a [String]) -> Cow<'a, [String]> {
     if inherited.is_empty() {
         return Cow::Borrowed(so_far);
     }

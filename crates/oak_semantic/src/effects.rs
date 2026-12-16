@@ -235,7 +235,10 @@ pub struct CalleeResolution {
     pub(crate) local_competitor: Option<EffectSite>,
     pub(crate) continuation: CalleeContinuation,
     pub(crate) skip_producers: Lookups,
-    uncertainty: Option<CalleeUncertainty>,
+    uncertainty: Option<AttachUncertainty>,
+    // An enclosing binding takes priority in diagnostics, but does not
+    // cancel an attach dispute about this call's effects.
+    pub(crate) lazy_shadow: Option<TextRange>,
     /// Conditional bindings, unknown writes, file-wide `<<-` targets, a
     /// dropped attach binding the name, or a region where the call can run
     /// more than once or in another environment may make R call a different
@@ -275,23 +278,12 @@ impl EffectSite {
     }
 }
 
-/// Keep deferred lookup's historical candidates separate from witnessed
-/// suppliers on realizable eager attach paths.
+/// A possible attach disputes the call even when neither list has a
+/// witness. Try winners from this unit's branches before file-wide candidates.
 #[derive(Debug, Clone)]
-pub(crate) enum CalleeUncertainty {
-    /// A binding in an enclosing scope, whose timing relative to this lazy
-    /// body is unknown, could shadow the declaration that was found.
-    LazyShadow { overwrite_range: TextRange },
-    /// Attaches dropped at a branch or loop join could supply a missing
-    /// declaration. Candidates are in reverse attach order, not a
-    /// reconstructed runtime search path. Each consumer reports the first
-    /// candidate whose declaration has what it needs, even if a newer
-    /// candidate binds the name without it. An empty vector retains a
-    /// writer veto when no attach can witness a diagnostic.
-    ConditionalAttach(Vec<DroppedAttach>),
-    /// An eager candidate may affect lookup. The vector contains only proven
-    /// winners; it is empty when there is a veto but no diagnostic witness.
-    EagerAttach(Vec<DroppedAttach>),
+pub(crate) struct AttachUncertainty {
+    pub(crate) flow: Vec<DroppedAttach>,
+    pub(crate) file: Vec<DroppedAttach>,
 }
 
 #[derive(Debug, Clone)]
@@ -305,7 +297,7 @@ impl CalleeResolution {
     pub(crate) fn new(
         origin: CalleeOrigin,
         effects: ImportedEffects,
-        uncertainty: Option<CalleeUncertainty>,
+        uncertainty: Option<AttachUncertainty>,
     ) -> Self {
         Self {
             origin,
@@ -314,6 +306,7 @@ impl CalleeResolution {
             continuation: CalleeContinuation::default(),
             skip_producers: Lookups::default(),
             uncertainty,
+            lazy_shadow: None,
             may_be_rebound: false,
         }
     }
@@ -336,10 +329,7 @@ impl CalleeResolution {
     }
 
     pub(crate) fn has_possible_attach(&self) -> bool {
-        matches!(
-            self.uncertainty,
-            Some(CalleeUncertainty::EagerAttach(_) | CalleeUncertainty::ConditionalAttach(_))
-        )
+        self.uncertainty.is_some()
     }
 
     pub(crate) fn with_may_be_rebound(mut self, may_be_rebound: bool) -> Self {
@@ -359,7 +349,9 @@ impl CalleeResolution {
     /// static value, and its argument rules that suppress or defer
     /// evaluation imply an unknown write. The ambiguity is still reported.
     pub fn is_uncertain(&self, uses: fn(&Declaration) -> bool) -> bool {
-        self.disputed() || self.may_be_rebound || self.ambiguity(uses).is_some()
+        self.call_is_disputed() ||
+            self.may_be_rebound ||
+            (self.lazy_shadow.is_some() && self.declaration().is_some_and(uses))
     }
 
     /// Construct a resolution with no recorded flow uncertainty. This lets
@@ -369,11 +361,10 @@ impl CalleeResolution {
         Self::new(origin, ImportedEffects::Settled(declaration), None)
     }
 
-    pub(crate) fn eager_alternatives(&self) -> Option<&[DroppedAttach]> {
-        match &self.uncertainty {
-            Some(CalleeUncertainty::EagerAttach(alternatives)) => Some(alternatives),
-            _ => None,
-        }
+    /// A competing attach disputes argument placement and call effects
+    /// even when another witness takes precedence in the diagnostic.
+    pub(crate) fn call_is_disputed(&self) -> bool {
+        self.disputed() || self.has_possible_attach()
     }
 
     /// Report only uncertainty involving declarations accepted by `uses`,
@@ -381,23 +372,40 @@ impl CalleeResolution {
     /// not cause an effect diagnostic, and an effect-only declaration should
     /// not cause a static-value diagnostic.
     pub fn ambiguity(&self, uses: fn(&Declaration) -> bool) -> Option<AmbiguityReason> {
-        match self.uncertainty.as_ref()? {
-            CalleeUncertainty::LazyShadow { overwrite_range } => self
-                .declaration()
-                .is_some_and(uses)
-                .then_some(AmbiguityReason::LazyShadow {
-                    overwrite_range: *overwrite_range,
-                }),
-            CalleeUncertainty::EagerAttach(_) if self.declaration().is_some() => None,
-            CalleeUncertainty::ConditionalAttach(dropped) |
-            CalleeUncertainty::EagerAttach(dropped) => dropped
+        self.ambiguity_with(uses, |alternatives| {
+            if self.declaration().is_some() {
+                return None;
+            }
+            alternatives
                 .iter()
                 .find(|attach| attach.declaration.as_deref().is_some_and(uses))
-                .map(|attach| AmbiguityReason::ConditionalAttach {
-                    package: attach.package.clone(),
-                    attach_range: attach.attach_range,
-                }),
+        })
+    }
+
+    /// A call can compare argument treatments on this unit's paths. Across
+    /// a lazy boundary only the file candidate's declaration is available.
+    pub(crate) fn ambiguity_with(
+        &self,
+        uses: fn(&Declaration) -> bool,
+        flow_witness: impl FnOnce(&[DroppedAttach]) -> Option<&DroppedAttach>,
+    ) -> Option<AmbiguityReason> {
+        if let Some(overwrite_range) = self.lazy_shadow {
+            return self
+                .declaration()
+                .is_some_and(uses)
+                .then_some(AmbiguityReason::LazyShadow { overwrite_range });
         }
+        let attaches = self.uncertainty.as_ref()?;
+        let witness = flow_witness(&attaches.flow).or_else(|| {
+            attaches
+                .file
+                .iter()
+                .find(|attach| attach.declaration.as_deref().is_some_and(uses))
+        })?;
+        Some(AmbiguityReason::ConditionalAttach {
+            package: witness.package.clone(),
+            attach_range: witness.attach_range,
+        })
     }
 }
 

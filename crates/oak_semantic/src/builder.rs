@@ -46,6 +46,7 @@ use aether_syntax::RRoot;
 use aether_syntax::RStringValue;
 use aether_syntax::RSyntaxKind;
 use attaches::FlowAttaches;
+use attaches::PossibleAttaches;
 use biome_rowan::AstNode;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
@@ -87,6 +88,7 @@ use crate::name_set::NameSet;
 use crate::resolver::ExportWrites;
 use crate::resolver::ImportsResolver;
 use crate::semantic_index::AttachCandidates;
+use crate::semantic_index::AttachSite;
 use crate::semantic_index::CalleeContinuation;
 use crate::semantic_index::CalleeDependency;
 use crate::semantic_index::CalleeKind;
@@ -230,14 +232,20 @@ struct ScanState {
     // have the same range. The walk consumes their entries separately.
     eager_bindings: FxHashMap<TextRange, BindingSites>,
     body_scans: FxHashMap<TextRange, BodyScan>,
-    // Packages attached on every path so far, the attach analog of
-    // `bound_so_far` (file level and eager NSE descents, appended only when
-    // `!is_lazy()`). A `library()` on only one branch, or in a loop body that
-    // may not run, drops at the join. An eager callee reads the flow-precise
-    // prefix during the file scan. A lazy callee reads the end-of-file value
-    // during the walk, paired with `attached_inherited` for what was live where
-    // that body was defined.
+    // Package order on every path so far, possible sites and direct branch
+    // witnesses. A lazy body inherits masks but not the parent's witnesses.
     attached_so_far: FlowAttaches,
+    // Attach sites from hooks in a lazy owner. `end_scan()` merges them
+    // for nested bodies, which may run after the hooks. This misses an
+    // `on.exit()` that runs when an eager `local()` returns.
+    hook_masks: FxHashSet<AttachSite>,
+    // File hooks keep their final possible sites by body range until the
+    // walk visits that hook. Unvisited entries expire with the file scan.
+    deferred_masks: FxHashMap<TextRange, PossibleAttaches>,
+    // Attach ranges forwarded by a lazy source, including direct attaches
+    // kept at a join with such a source. Each range identifies one site
+    // throughout the file, so these marks need no restoration on scope exit.
+    mask_only_attaches: FxHashSet<TextRange>,
     // Where a conditional attach stops holding, keyed by the attaching call's
     // offset, holding the (package, end) pairs recorded at that offset (almost
     // always one; a `source()` forwarding several packages can produce
@@ -248,10 +256,9 @@ struct ScanState {
     attach_candidates: AttachCandidates,
     ambiguous_calls: FxHashSet<TextRange>,
     back_edges: Vec<scan::BackEdge>,
-    // Attaches that were live where the current scan unit was defined, cleared
-    // and reseeded by `begin_scan()`. A lazy body inherits them, e.g. in
-    // `if (cond) { library(shiny); f <- function() reactive({ ... }) }`. Empty
-    // for the file scope and for any unit defined outside a branch.
+    // The parent's lookup path at the definition. It includes packages
+    // attached in a guarding branch, but can also include later attaches
+    // from earlier scans of ancestors. Empty for the file scope.
     attached_inherited: Vec<String>,
     // Length of `attached_so_far` when the current scan unit started, set by
     // `begin_scan()` and for each deferred body. A function body is scanned
@@ -260,17 +267,17 @@ struct ScanState {
     // defined or called. Entries above it are the current unit's own.
     attach_entry: usize,
     // Packages certainly attached when the current scan unit starts running,
-    // for the branch-order diagnostic: the enclosing unit's own entry state
+    // for lookup and branch-order diagnostics: the enclosing unit's entry state
     // plus its attaches above its `attach_entry`, up to this unit's
     // definition point. `attached_inherited` instead copies the enclosing
-    // unit's whole `attached_so_far`, so NSE resolution in a body sees
+    // unit's whole lookup path, so NSE resolution in a body sees
     // attaches its ancestors make after defining it. Those must not count
     // here: an attach an ancestor makes after calling the body would hide a
     // disagreement, through any number of nested definitions.
     attached_on_entry: Vec<String>,
-    // Possible eager attaches, including unconfirmed source effects. Unlike
-    // `attached_so_far`, these survive joins. Any can prevent an exact lookup;
-    // only a witnessed site can explain a competing effect to the user.
+    // File-wide sites, including deferred hooks and unconfirmed source
+    // effects. These survive even when the hook's flow is restored. Only
+    // a witnessed site can explain a competing effect to the user.
     attached_anywhere: Vec<(String, EffectSite)>,
     // Per-call facts resolved by the scanner in flow order, keyed by the call's
     // range. See `CallResolution`.
@@ -367,6 +374,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 eager_bindings: FxHashMap::default(),
                 body_scans: FxHashMap::default(),
                 attached_so_far: FlowAttaches::default(),
+                hook_masks: FxHashSet::default(),
+                deferred_masks: FxHashMap::default(),
+                mask_only_attaches: FxHashSet::default(),
                 attach_effect_ends: FxHashMap::default(),
                 attach_candidates: Default::default(),
                 ambiguous_calls: FxHashSet::default(),
