@@ -1,6 +1,7 @@
 //! Each row runs at file scope, in a function, and in a nested function.
-//! `before` stays in the enclosing function for the nested run. `after`
-//! runs at file scope in all three, so a later binding can shadow a call.
+//! The file-scope program also runs as a sourced file with the same expected
+//! answer. `before` stays in the enclosing function for the nested run.
+//! `after` always runs at file scope, so a later binding can shadow a call.
 //! Add a `row` with the exports of `mask`, the fragment, the three expected
 //! answers and the attach coverage in source order. Use `[answer; 3]` unless
 //! an `Exception` permits the differing fields. A `KnownGap` states the
@@ -1064,17 +1065,28 @@ impl<'a> Case<'a> {
             before,
             body,
             after,
-            answers,
+            answers: [file_answer, function_answer, nested_answer],
             attaches,
             ..
         } = self;
+        let top = format!("{before}{body}{after}");
+        let function = format!("outer <- function() {{ {before}{body} }}{after}");
+        let nested =
+            format!("outer <- function() {{ {before}inner <- function() {{ {body} }} }}{after}");
+        let prior = "oak_before_source";
+        let later = "oak_after_source";
+        assert!(!top.contains(prior));
+        assert!(!top.contains(later));
+        let loader = format!("{prior} <- 1; source('main.R'); {later} <- 2");
         let programs = [
-            format!("{before}{body}{after}"),
-            format!("outer <- function() {{ {before}{body} }}{after}"),
-            format!("outer <- function() {{ {before}inner <- function() {{ {body} }} }}{after}"),
+            (&top, file_answer, None),
+            (&function, function_answer, None),
+            (&nested, nested_answer, None),
+            (&top, file_answer, Some(loader.as_str())),
         ];
         let mut file_reads = None;
-        for (code, expected) in programs.into_iter().zip(answers) {
+        for (code, expected, loader) in programs {
+            let context = (code, loader);
             let mut db = TestDb::new();
             install_library(&mut db, &[
                 ("mask", &format!("export({exports})"), None, ""),
@@ -1083,16 +1095,22 @@ impl<'a> Case<'a> {
                 ("shiny", "export(reactive)", None, ""),
                 ("magrittr", "export('%<>%')", None, ""),
             ]);
-            let (_, files) = setup_workspace(&mut db, &[
-                ("main.R", &code),
+            let mut scripts = vec![
+                ("main.R", code.as_str()),
                 ("a.R", "helper <- 'b.R'"),
                 ("b.R", "v <- 1"),
                 ("attach.R", "library(other)"),
                 ("rlang.R", "library(rlang)"),
                 ("shiny.R", "library(shiny)"),
                 ("mask.R", "library(mask)"),
-            ]);
+            ];
+            let loader_index = scripts.len();
+            if let Some(loader) = loader {
+                scripts.push(("loader.R", loader));
+            }
+            let (_, files) = setup_workspace(&mut db, &scripts);
             let file = files[0];
+            assert_eq!(file.sourced_by(&db), &files[loader_index..]);
             let index = file.semantic_index(&db);
             let mut uses = Vec::new();
             for scope in index.scope_ids() {
@@ -1126,7 +1144,7 @@ impl<'a> Case<'a> {
                 }
             }
             if let Some(top) = &file_reads {
-                assert_eq!((&code, &other_reads), (&code, top));
+                assert_eq!((context, &other_reads), (context, top));
             } else {
                 file_reads = Some(other_reads);
             }
@@ -1142,12 +1160,12 @@ impl<'a> Case<'a> {
                                 attach_range,
                             },
                         ..
-                    } => Attach(name, package, witness(&code, *attach_range)),
+                    } => Attach(name, package, witness(code, *attach_range)),
                     SemanticDiagnostic::AmbiguousCalleeResolution {
                         name,
                         reason: AmbiguityReason::LazyShadow { overwrite_range },
                         ..
-                    } => Shadow(name, witness(&code, *overwrite_range)),
+                    } => Shadow(name, witness(code, *overwrite_range)),
                     _ => panic!("Unexpected diagnostic: {diagnostic:?} for {code}"),
                 })
                 .collect();
@@ -1165,23 +1183,21 @@ impl<'a> Case<'a> {
                     })
                 })
                 .collect();
-            assert_eq!((&code, coverage.as_slice()), (&code, attaches));
+            assert_eq!((context, coverage.as_slice()), (context, attaches));
             let paths = source_paths(&db, file);
             let actual = Answer {
                 paths: &paths,
                 reads: &reads,
                 warnings: &warnings,
             };
-            assert_eq!((&code, actual), (&code, expected));
+            assert_eq!((context, actual), (context, expected));
             let kinds: Vec<_> = file
                 .diagnostics(&db)
                 .iter()
                 .map(|diag| diag.kind())
                 .collect();
-            assert_eq!(kinds, vec![
-                DiagnosticKind::AmbiguousCalleeResolution;
-                warnings.len()
-            ]);
+            let expected_kinds = vec![DiagnosticKind::AmbiguousCalleeResolution; warnings.len()];
+            assert_eq!((context, kinds), (context, expected_kinds));
         }
     }
 
