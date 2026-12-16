@@ -1939,6 +1939,95 @@ fn function_arguments_distinguish_value_reads_from_function_lookup() {
     }
 }
 
+// Known gap: R reads the local `1` in both calls and calls no writer, so the
+// file's writes are complete. Oak reports a dynamic export because the writer
+// check reaches past a local binding to an attached writer in
+// `may_reach_writer()`.
+#[test]
+fn local_value_masks_stay_cautious_in_the_writer_check() {
+    let mut db = TestDb::new();
+    for call in ["g(source)", "get(\"source\")"] {
+        let file = make_script(&mut db, "main.R", &format!("source <- 1; {call}"));
+        let writes = file.semantic_index(&db).export_writes();
+        assert_eq!((call, writes.has_dynamic_exports()), (call, true));
+    }
+}
+
+#[test]
+fn writer_arguments_follow_the_full_signature() {
+    let mut db = TestDb::new();
+    for (call, writer) in [
+        // R matches the partial name to FUN and calls source.
+        (r#"lapply(xs, FU = "source")"#, true),
+        // R decodes the name as FUN and calls source.
+        (r#"lapply(xs, "\x46UN" = "source")"#, true),
+        // R refills the empty FUN by position and calls source.
+        (r#"lapply(FUN = , xs, "source")"#, true),
+        // R pipes files into X and calls source.
+        (r#"files |> lapply("source")"#, true),
+        // R gives FUN to paste and passes "source" to it as data.
+        (r#"lapply(1, "source", FU = paste)"#, false),
+        // In `function(...) lapply(xs, print, "source", ...)`, R passes
+        // "source" as data. Oak can't prove placement with forwarded dots.
+        // Scan the body at file scope to observe its write summary.
+        (r#"lapply(xs, print, "source", ...)"#, true),
+        // R passes "source" to attr as data. Oak doesn't shift positions.
+        (r#"xs |> lapply(attr, "source")"#, true),
+        // R rejects the extra argument before calling assign.
+        (r#"do.call("assign", list(), extra = 1)"#, false),
+    ] {
+        let file = make_script(&mut db, "main.R", call);
+        let writes = file.semantic_index(&db).export_writes();
+        assert_eq!((call, writes.has_dynamic_exports()), (call, writer));
+    }
+}
+
+#[test]
+fn lookup_words_add_to_the_ordinary_writer_check() {
+    let mut db = TestDb::new();
+    for (call, writer) in [
+        ("g(base::source)", true),
+        (r#"match.fun("assign")"#, true),
+        (r#"get("source")"#, true),
+        (r#"get0("source")"#, true),
+        (r#"p <- 1; get("p")"#, false),
+        (r#"lapply(1, function(x, cb) cb("a.R"), source)"#, true),
+        // A local function can accept arguments the declared signature rejects.
+        (
+            "do.call <- function(what, args, extra) NULL; do.call(base::source, list(), extra = 1)",
+            true,
+        ),
+        // Known gap: the local `lapply()` runs and never looks up "source", so
+        // the file's writes are complete. Oak suspects a writer because it
+        // finds declarations by the callee's spelling, which also reaches
+        // base's `lapply()`.
+        (
+            r#"lapply <- function(X, FUN) FUN; lapply(xs, "source")"#,
+            true,
+        ),
+    ] {
+        let file = make_script(&mut db, "main.R", call);
+        let writes = file.semantic_index(&db).export_writes();
+        assert_eq!((call, writes.has_dynamic_exports()), (call, writer));
+    }
+}
+
+#[test]
+fn get_reads_the_value_behind_a_name_not_the_function() {
+    let mut db = TestDb::new();
+    let front = install_library(&mut db, &[("front", "export(assign)", None, "")])[0];
+    front.set_lazy_data(&mut db, vec!["assign".to_string()]);
+    let file = make_script(
+        &mut db,
+        "main.R",
+        "library(front); get('assign'); get0('assign')",
+    );
+    assert!(!file
+        .semantic_index(&db)
+        .export_writes()
+        .has_dynamic_exports());
+}
+
 #[test]
 fn unread_data_may_let_a_call_reach_a_deeper_writer() {
     let mut db = TestDb::new();

@@ -56,13 +56,47 @@ pub struct Declaration {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FormalRef(usize);
 
-/// A named entry, `formal = Evaluation + Type`. At least one of the two
+/// A named entry, `formal = Rule + Type`. At least one of the two
 /// parts is present.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ArgumentEntry {
     formal: FormalRef,
-    evaluation: Option<Evaluation>,
+    rule: Option<ArgumentRule>,
     ty: Option<TypeExpr>,
+}
+
+/// A lookup adds uses to an ordinary argument, never to a captured one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ArgumentRule {
+    Evaluation(Evaluation),
+    Lookup(Lookup),
+}
+
+/// How the callee uses a name written in an argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Lookup {
+    /// A string names a value.
+    Get,
+    /// A string names a function.
+    GetFunction,
+    /// A string or a bare symbol names a function.
+    MatchFun,
+}
+
+impl Lookup {
+    fn from_word(name: &str) -> Option<Self> {
+        [Self::Get, Self::GetFunction, Self::MatchFun]
+            .into_iter()
+            .find(|lookup| lookup.word() == name)
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Self::Get => "Get",
+            Self::GetFunction => "GetFunction",
+            Self::MatchFun => "MatchFun",
+        }
+    }
 }
 
 /// How the callee evaluates an argument.
@@ -345,7 +379,17 @@ impl ArgumentEntry {
     }
 
     pub fn evaluation(&self) -> Option<&Evaluation> {
-        self.evaluation.as_ref()
+        match &self.rule {
+            Some(ArgumentRule::Evaluation(evaluation)) => Some(evaluation),
+            _ => None,
+        }
+    }
+
+    pub fn lookup(&self) -> Option<Lookup> {
+        match self.rule {
+            Some(ArgumentRule::Lookup(lookup)) => Some(lookup),
+            _ => None,
+        }
     }
 
     pub fn ty(&self) -> Option<&TypeExpr> {

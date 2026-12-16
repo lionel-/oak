@@ -505,6 +505,77 @@ fn test_incomplete_sibling_writes_decline_the_environment() {
 }
 
 #[test]
+fn lookup_words_alone_do_not_select_handlers_or_report_shadows() {
+    let table = bundled_declarations();
+    for name in [
+        "do.call",
+        "match.fun",
+        "lapply",
+        "sapply",
+        "Map",
+        "Reduce",
+        "Filter",
+        "get",
+        "get0",
+    ] {
+        let Some(declaration) = table.lookup_declaration("base", name) else {
+            panic!("Missing declaration for {name}")
+        };
+        assert!(!declaration.is_semantic());
+        assert!(!table.annotates(name));
+        assert!(table.lookup("base", name).is_none());
+    }
+    for code in [
+        "lapply(xs, print)",
+        "if (flag) lapply <- mine; lapply(xs, print)",
+    ] {
+        let index = index_with_base(code);
+        assert!(index.semantic_calls().is_empty());
+        assert!(index.callee_dependencies().is_empty());
+        assert!(index.diagnostics().is_empty());
+        assert!(!index.export_writes().has_dynamic_exports());
+    }
+}
+
+#[test]
+fn both_write_checks_follow_lookup_words_by_spelling() {
+    let Some(base) = stubs::text("base") else {
+        panic!("Missing base stub")
+    };
+    let base = parse_stub(&parse(base, RParserOptions::default()).tree());
+    let custom = "dispatch <- function(data, callback, ...) declare(oak(callback = MatchFun))";
+    let custom = parse_stub(&parse(custom, RParserOptions::default()).tree());
+    assert_eq!(custom.diagnostics(), []);
+    let table = DeclarationTable::new([("base", &base), ("other", &custom)]);
+    for (call, writer) in [
+        (r#"base::lapply(FUN = "assign", X = xs)"#, true),
+        (r#"base::lapply(FUN = print, X = "assign")"#, false),
+        (r#"dispatch(xs, "assign")"#, true),
+        (r#"dispatch("assign", print)"#, false),
+        (r#"other::dispatch(cb = print, callback = "assign")"#, true),
+        (r#"other:::dispatch(xs, "assign")"#, true),
+        (r#"base::dispatch(xs, "assign")"#, false),
+        (r#"other::lapply(xs, "assign")"#, false),
+    ] {
+        let index = build_with(call, TableResolver(&table));
+        assert_eq!(
+            (call, index.export_writes().has_dynamic_exports()),
+            (call, writer)
+        );
+
+        // The syntax-only check withholds e as the target environment if a
+        // sibling might write an unknown name.
+        let code =
+            format!("function() {{ e <- environment(); assign('x', {{ {call}; 1 }}, envir = e) }}");
+        let index = build_with(&code, TableResolver(&table));
+        assert_eq!(
+            (call, bound_in(&index, ScopeId::from(1), "x")),
+            (call, !writer)
+        );
+    }
+}
+
+#[test]
 fn test_assign_value_may_change_the_environment_but_captured_code_cannot() {
     for call in [
         "assign('x', { e <- b; 1 }, envir = e)",

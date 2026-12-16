@@ -273,6 +273,30 @@ fn test_value_lookup_uses_the_base_stub_without_a_library() {
     assert_eq!(definition.file(&db), file);
 }
 
+#[test]
+fn lookup_word_stubs_are_definite_without_a_base_library() {
+    let mut db = TestDb::new();
+    for name in [
+        "do.call",
+        "match.fun",
+        "lapply",
+        "sapply",
+        "Map",
+        "Reduce",
+        "Filter",
+        "get",
+        "get0",
+    ] {
+        let (file, offset) = script(&mut db, &format!("|{name}"));
+        let Some((scope, use_id, _)) = file.semantic_index(&db).use_at(offset) else {
+            panic!("Missing use of `{name}`")
+        };
+        let mut steps = PackageSteps::default();
+        file.use_lookup(&db, scope, use_id).walk_values(&mut steps);
+        assert_eq!(steps.definite, [true]);
+    }
+}
+
 /// Whether each package step of a value walk that binds the name is
 /// definite, in lookup order.
 #[derive(Default)]

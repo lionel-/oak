@@ -153,9 +153,9 @@ impl Declaration {
             )
     }
 
-    /// Whether the scan consumes anything in the declaration. Argument
-    /// domains and the return type alone don't count: `requireNamespace()`,
-    /// `loadNamespace()` and `stop()` are not semantic.
+    /// Whether the scan selects this declaration as a handler. Argument
+    /// domains, lookup words and a type alone don't count. Calls with a
+    /// handler skip the ordinary writer check on their arguments.
     pub fn is_semantic(&self) -> bool {
         self.has_effects() ||
             self.has_value() ||

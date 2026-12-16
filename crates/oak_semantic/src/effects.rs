@@ -33,6 +33,8 @@ mod operand;
 mod words;
 
 pub use call_match::ArgumentEffect;
+pub use call_match::ArgumentUse;
+pub use call_match::ArgumentUses;
 pub use call_match::CallMatch;
 pub use call_match::Placement;
 pub use domain::ArgumentDomain;
@@ -105,11 +107,12 @@ impl DeclarationTable {
     /// Look up the declaration of a `(package, function)` pair for semantic
     /// analysis.
     ///
-    /// Declarations the scan consumes nothing from
-    /// ([`Declaration::is_semantic()`]) are excluded. Semantic consumers
-    /// treat a declaration as evidence that the package binds the function,
-    /// and argument domains alone say nothing about semantics. Use
-    /// [`Self::lookup_domains()`] for argument domains.
+    /// Only declarations with handlers ([`Declaration::is_semantic()`])
+    /// qualify. Semantic consumers treat a declaration as evidence that the
+    /// package binds the function, and argument domains or lookup words alone
+    /// say nothing about what the call does. Use [`Self::lookup_domains()`]
+    /// for argument domains and [`Self::lookup_argument_uses()`] for lookup
+    /// words.
     pub fn lookup(&self, package: &str, function: &str) -> Option<Arc<Declaration>> {
         self.lookup_entry(package, function)
             .filter(|declaration| declaration.is_semantic())
@@ -138,10 +141,28 @@ impl DeclarationTable {
             .filter(|declaration| declaration.is_semantic())
     }
 
-    /// Whether any package declares something the scan consumes for `name`
+    /// Declarations that add uses of names written in arguments. They are
+    /// not handlers, so neither `lookup()` nor `lookup_any()` returns them.
+    pub(crate) fn lookup_argument_uses(
+        &self,
+        function: &str,
+    ) -> impl Iterator<Item = (&str, &Arc<Declaration>)> {
+        self.named(function)
+            .iter()
+            .filter(|entry| {
+                entry
+                    .declaration
+                    .arguments()
+                    .iter()
+                    .any(|arg| arg.lookup().is_some())
+            })
+            .map(|entry| (entry.package.as_str(), &entry.declaration))
+    }
+
+    /// Whether any package declares a handler for `name`
     /// ([`Declaration::is_semantic()`]). A `false` result skips package
-    /// lookup during semantic callee resolution, so domain-only declarations
-    /// do not trigger semantic resolution or inherited-shadow diagnostics.
+    /// lookup during semantic callee resolution, so argument domains and
+    /// lookup words alone do not trigger inherited-shadow diagnostics.
     pub fn annotates(&self, name: &str) -> bool {
         self.named(name)
             .iter()

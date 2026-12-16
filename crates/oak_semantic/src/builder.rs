@@ -29,6 +29,7 @@
 //! values it may overwrite. The walk builds the precise structures, such as
 //! the use-def map, where conditionality is recorded as `may_be_unbound`.
 
+use std::borrow::Cow;
 use std::iter;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -79,6 +80,7 @@ use smallvec::SmallVec;
 
 use crate::declaration::Declaration;
 use crate::effects::source_dir_idiom;
+use crate::effects::ArgumentUse;
 use crate::effects::CallMatch;
 use crate::effects::DeclarationTable;
 use crate::effects::EffectSite;
@@ -850,12 +852,8 @@ fn insert_call_writes(writes: &mut NameSet, call: &RCall, resolver: &dyn Imports
     };
     match &head {
         CallHead::Bare { name, .. } => {
-            resolver
-                .declarations()
-                .lookup_any(name)
-                .for_each(&mut declared_write);
-            if let Some(idiom) = source_dir_idiom(name) {
-                declared_write(&idiom);
+            for declaration in bare_declarations(resolver, name) {
+                declared_write(&declaration);
             }
         },
         CallHead::Qualified {
@@ -875,8 +873,11 @@ fn insert_call_writes(writes: &mut NameSet, call: &RCall, resolver: &dyn Imports
         CallHead::Undecodable => writes.mark_incomplete(),
         CallHead::Dynamic => {},
     }
-    if writer_argument(call, &head, |head| match head {
-        CallHead::Bare { name, .. } => resolver.declarations().lookup_any(&name).any(writes_names),
+    let declarations = head.argument_declarations(resolver.declarations());
+    if writer_argument(call, declarations, |head| match head {
+        CallHead::Bare { name, .. } => {
+            bare_declarations(resolver, &name).any(|declaration| writes_names(&declaration))
+        },
         CallHead::Qualified {
             package,
             function,
@@ -889,6 +890,19 @@ fn insert_call_writes(writes: &mut NameSet, call: &RCall, resolver: &dyn Imports
     }) {
         writes.mark_incomplete();
     }
+}
+
+/// The declarations the syntax-only pass considers for a bare name.
+fn bare_declarations<'a>(
+    resolver: &'a dyn ImportsResolver,
+    name: &str,
+) -> impl Iterator<Item = Cow<'a, Declaration>> {
+    let idiom = source_dir_idiom(name).map(|idiom| Cow::Owned(Declaration::clone(&idiom)));
+    resolver
+        .declarations()
+        .lookup_any(name)
+        .map(Cow::Borrowed)
+        .chain(idiom)
 }
 
 /// An assignment operator called directly as a function.
@@ -933,6 +947,23 @@ pub(crate) enum CallHead {
 }
 
 impl CallHead {
+    /// Both write checks go by the spelling of the callee. A bare name
+    /// can reach any package's declaration; a namespace names just one.
+    fn argument_declarations(&self, table: &DeclarationTable) -> SmallVec<[Arc<Declaration>; 1]> {
+        let (function, package) = match self {
+            Self::Bare { name, .. } => (name, None),
+            Self::Qualified {
+                package, function, ..
+            } => (function, Some(&**package)),
+            Self::Undecodable | Self::Dynamic => return SmallVec::new(),
+        };
+        table
+            .lookup_argument_uses(function)
+            .filter(|(owner, _)| package.is_none_or(|package| package == *owner))
+            .map(|(_, declaration)| Arc::clone(declaration))
+            .collect()
+    }
+
     /// R evaluates `` `<<-`(x, v) `` as `x <<- v`.
     fn assignment_operator(&self) -> Option<AssignmentOperator> {
         match self {
@@ -985,12 +1016,26 @@ pub(super) fn function_head(expr: AnyRExpression) -> CallHead {
 }
 
 fn named_head(expr: AnyRExpression, kind: UseKind) -> CallHead {
-    let spelling = match &expr {
-        AnyRExpression::RIdentifier(ident) => identifier_spelling(ident),
-        AnyRExpression::AnyRValue(AnyRValue::RStringValue(string)) if kind == UseKind::Callee => {
-            string_spelling(string)
+    match &expr {
+        AnyRExpression::RNamespaceExpression(namespace) => qualified_head(namespace),
+        AnyRExpression::AnyRValue(AnyRValue::RStringValue(_)) if kind == UseKind::Value => {
+            CallHead::Dynamic
         },
-        AnyRExpression::RNamespaceExpression(namespace) => return qualified_head(namespace),
+        _ => bare_head(&expr, kind),
+    }
+}
+
+impl From<ArgumentUse> for CallHead {
+    fn from(usage: ArgumentUse) -> Self {
+        // Unlike an ordinary value read, `Get` reads the name in a string.
+        bare_head(&usage.site, usage.kind)
+    }
+}
+
+fn bare_head(expr: &AnyRExpression, kind: UseKind) -> CallHead {
+    let spelling = match expr {
+        AnyRExpression::RIdentifier(ident) => identifier_spelling(ident),
+        AnyRExpression::AnyRValue(AnyRValue::RStringValue(string)) => string_spelling(string),
         _ => None,
     };
     match spelling {
@@ -1099,14 +1144,59 @@ mod tests {
 
     use aether_parser::parse;
     use aether_parser::RParserOptions;
+    use aether_syntax::AnyRExpression;
+    use aether_syntax::RCall;
     use biome_rowan::AstNode;
 
+    use super::call_head;
+    use super::frame_writes;
+    use super::writer_argument;
+    use super::CallHead;
     use super::SemanticIndexBuilder;
+    use crate::effects::DeclarationTable;
     use crate::semantic_index::CalleeSite;
     use crate::semantic_index::ScopeId;
     use crate::semantic_index::UseKind;
     use crate::stubs::bundled_declarations;
+    use crate::stubs::parse_stub;
     use crate::NoopImportsResolver;
+
+    #[test]
+    fn writer_probe_visits_each_use_once() {
+        let stub = |entries: &str| {
+            let code = format!("probe <- function(x, y, z) declare(oak({entries}))");
+            let stub = parse_stub(&parse(&code, RParserOptions::default()).tree());
+            assert!(stub.diagnostics().is_empty());
+            stub
+        };
+        let first = stub("x = Get, y = MatchFun");
+        let second = stub("x = GetFunction, y = MatchFun, z = Get");
+        let table = DeclarationTable::new([("a", &first), ("b", &second)]);
+        let parsed = parse(
+            r#"probe(z = "last", y = sym, x = "first")"#,
+            RParserOptions::default(),
+        );
+        let Some(call) = parsed.tree().syntax().descendants().find_map(RCall::cast) else {
+            panic!("Missing call")
+        };
+        let mut probes = Vec::new();
+        let declarations = call_head(&call).argument_declarations(&table);
+        assert!(!writer_argument(&call, declarations, |head| {
+            let CallHead::Bare { name, kind, .. } = head else {
+                panic!("Expected a bare name")
+            };
+            probes.push((name.to_string(), kind));
+            false
+        }));
+        probes.sort_by_key(|(name, kind)| (name.clone(), *kind == UseKind::Callee));
+        assert_eq!(probes, [
+            (String::from("first"), UseKind::Value),
+            (String::from("first"), UseKind::Callee),
+            (String::from("last"), UseKind::Value),
+            (String::from("sym"), UseKind::Value),
+            (String::from("sym"), UseKind::Callee),
+        ]);
+    }
 
     #[test]
     fn test_scan_only_site() {
@@ -1132,6 +1222,19 @@ mod tests {
         assert_eq!(&source[Range::<usize>::from(value.range())], "(c)('a.R')");
         assert_eq!(value.name(), "c");
         assert!(!value.continuation().shared().covered());
+    }
+
+    #[test]
+    fn test_frame_writes_suspect_the_source_dir_idiom_as_an_argument() {
+        for call in ["lapply(dirs, sourceDir)", r#"lapply(dirs, "sourceDir")"#] {
+            let tree = parse(call, RParserOptions::default()).tree();
+            let Some(node) = tree.syntax().descendants().find_map(RCall::cast) else {
+                panic!("Missing call")
+            };
+            let expr = AnyRExpression::RCall(node);
+            let resolver = NoopImportsResolver::new(bundled_declarations());
+            assert!(frame_writes(&expr, &resolver).is_incomplete(), "{call}");
+        }
     }
 
     #[test]

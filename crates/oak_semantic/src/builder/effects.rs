@@ -1,5 +1,6 @@
+use std::sync::Arc;
+
 use aether_syntax::AnyRExpression;
-use aether_syntax::AnyRValue;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
 use aether_syntax::RSyntaxKind;
@@ -18,6 +19,7 @@ use super::SemanticIndexBuilder;
 use crate::declaration::Declaration;
 use crate::effects::ArgumentEffect;
 use crate::effects::ArgumentTreatment;
+use crate::effects::ArgumentUse;
 use crate::effects::AssignBinding;
 use crate::effects::AttachTarget;
 use crate::effects::CallContext;
@@ -40,8 +42,6 @@ use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
 use crate::semantic_index::SemanticDiagnostic;
 use crate::semantic_index::UseKind;
-use crate::signature::match_arguments;
-use crate::signature::prefix_signature;
 
 /// What the scan needs from a call's declaration.
 #[derive(Default)]
@@ -456,7 +456,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         Some((call, expr))
     }
 
-    /// Whether a call without a declaration may still reach a function that
+    /// Whether a call without a handler may still reach a function that
     /// binds names the scan can't identify:
     ///
     /// - A dropped attach may supply a function with a source or assign effect.
@@ -505,12 +505,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Whether an argument of `call` names a function whose declaration writes
     /// names, as `source` does in `lapply(files, source)` and `"assign"`
     /// in `do.call("assign", args)`. A function argument is normally a value.
-    /// A string is data unless the callee looks up the function by name.
+    /// A string is data unless a lookup word makes it a name.
     ///
-    /// Only asked for a call without a declaration: a call whose declaration models
-    /// its arguments, such as `assign("source", f)`, doesn't call them.
+    /// Only asked for calls without handlers. A handler describes all the
+    /// effects of its call, including what happens to its arguments.
     fn passes_writer(&mut self, call: &RCall, head: &CallHead) -> bool {
-        writer_argument(call, head, |head| {
+        let declarations = head.argument_declarations(self.resolver.declarations());
+        writer_argument(call, declarations, |head| {
             let resolution = self.resolve_head(&head);
             resolution
                 .declaration()
@@ -722,50 +723,30 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 /// Test function-valued arguments using the caller's name resolution rule.
 pub(super) fn writer_argument(
     call: &RCall,
-    head: &CallHead,
+    declarations: impl IntoIterator<Item = Arc<Declaration>>,
     mut is_writer: impl FnMut(CallHead) -> bool,
 ) -> bool {
     let Ok(args) = call.arguments() else {
         return false;
     };
-    // `match.fun()` can look up a bare symbol again in function mode
-    // when its value is not a function. `do.call()` only does this for
-    // a string. Match the function argument, not the input data.
-    let name = match head {
-        CallHead::Bare { name, .. } => Some(&**name),
-        CallHead::Qualified {
-            package, function, ..
-        } if &**package == "base" => Some(&**function),
-        _ => None,
-    };
-    let lookup = match name {
-        Some("do.call") => Some((prefix_signature!("what"), "what")),
-        Some("match.fun") => Some((prefix_signature!("FUN"), "FUN")),
-        Some("lapply" | "sapply") => Some((prefix_signature!("X", "FUN"), "FUN")),
-        Some("Map" | "Reduce" | "Filter") => Some((prefix_signature!("f"), "f")),
-        _ => None,
-    };
-    let function = lookup
-        .and_then(|(signature, formal)| match_arguments(signature, call).get(formal).cloned());
-    args.items()
-        .iter()
-        .flatten()
-        .filter_map(|arg| arg.value())
-        .any(|value| {
-            let by_name = function.as_ref() == Some(&value);
-            let symbol = matches!(value, AnyRExpression::RIdentifier(_)) && name != Some("do.call");
-            let value = strip_parentheses(value);
-            let kind = if by_name &&
-                (symbol ||
-                    matches!(value, AnyRExpression::AnyRValue(AnyRValue::RStringValue(_))))
-            {
-                UseKind::Callee
-            } else {
-                UseKind::Value
-            };
-            let head = named_head(value, kind);
-            !matches!(head, CallHead::Dynamic) && is_writer(head)
-        })
+    let mut added = Vec::<ArgumentUse>::new();
+    for declaration in declarations {
+        for usage in CallMatch::new(&declaration, call).argument_uses().flatten() {
+            if !added.contains(&usage) {
+                added.push(usage);
+            }
+        }
+    }
+
+    // Even a rejected match leaves the ordinary probe in place. A local
+    // function of the same name may accept the call.
+    args.items().iter().any(|arg| {
+        let Some(value) = arg.ok().and_then(|arg| arg.value()) else {
+            return false;
+        };
+        let head = named_head(strip_parentheses(value), UseKind::Value);
+        !matches!(head, CallHead::Dynamic) && is_writer(head)
+    }) || added.into_iter().map(CallHead::from).any(is_writer)
 }
 
 /// Whether `declaration` describes a function that may bind names.

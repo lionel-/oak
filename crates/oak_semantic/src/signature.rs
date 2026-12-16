@@ -110,7 +110,6 @@ impl Signature {
     }
 
     /// A signature listing a prefix of the function's formals, by name.
-    /// Built in statics with `prefix_signature!`.
     pub const fn prefix(formals: &'static [Formal]) -> Self {
         Self {
             formals: Cow::Borrowed(formals),
@@ -187,23 +186,6 @@ pub fn map_formals<T>(
     let complete = parameters.l_paren_token().is_ok() && parameters.r_paren_token().is_ok();
     (formals, complete)
 }
-
-/// An incomplete [`Signature`] in a `'static`, from formal names. Each formal
-/// is listed by name only ([`Formal::name_only()`]).
-///
-/// The formals go in a `static` of their own because a `const` expression
-/// can't borrow a temporary whose type has a destructor, as `Formal` does.
-macro_rules! prefix_signature {
-    ($($formal:literal),* $(,)?) => {{
-        static FORMALS: [$crate::signature::Formal; <[&str]>::len(&[$($formal),*])] =
-            [$($crate::signature::Formal::name_only($formal)),*];
-        static SIGNATURE: $crate::signature::Signature =
-            $crate::signature::Signature::prefix(&FORMALS);
-        &SIGNATURE
-    }};
-}
-
-pub(crate) use prefix_signature;
 
 impl Formal {
     pub fn new(name: String, default: Option<FormalDefault>) -> Self {
@@ -825,6 +807,21 @@ mod tests {
     use super::MatchKind;
     use super::Signature;
     use crate::value::Value;
+
+    /// An incomplete [`Signature`] in a `'static`, from formal names. Each formal
+    /// is listed by name only ([`Formal::name_only()`]).
+    ///
+    /// The formals go in a `static` of their own because a `const` expression
+    /// can't borrow a temporary whose type has a destructor, as `Formal` does.
+    macro_rules! prefix_signature {
+        ($($formal:literal),* $(,)?) => {{
+            static FORMALS: [$crate::signature::Formal; <[&str]>::len(&[$($formal),*])] =
+                [$($crate::signature::Formal::name_only($formal)),*];
+            static SIGNATURE: $crate::signature::Signature =
+                $crate::signature::Signature::prefix(&FORMALS);
+            &SIGNATURE
+        }};
+    }
 
     fn call(source: &str) -> RCall {
         let parsed = parse(source, RParserOptions::default());

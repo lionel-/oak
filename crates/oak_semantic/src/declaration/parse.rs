@@ -20,6 +20,7 @@ use oak_core::syntax_ext::AnyRStatementExt;
 use oak_core::syntax_ext::RIdentifierExt;
 
 use crate::declaration::ArgumentEntry;
+use crate::declaration::ArgumentRule;
 use crate::declaration::AtomicKind;
 use crate::declaration::Condition;
 use crate::declaration::Declaration;
@@ -28,6 +29,7 @@ use crate::declaration::EnvOperand;
 use crate::declaration::Evaluation;
 use crate::declaration::FormalRef;
 use crate::declaration::Hole;
+use crate::declaration::Lookup;
 use crate::declaration::Operand;
 use crate::declaration::QualifiedWord;
 use crate::declaration::TypeExpr;
@@ -78,7 +80,7 @@ const EFFECT_WORDS: &[&str] = &[
 ];
 
 const EXPECTED_EVALUATION: &str =
-    "A named entry takes `Quote`, `EvalQ()`, `Bquote`, `Substitute`, a type word, or an evaluation word and a type word joined by `+`.";
+    "A named entry takes `Quote`, `EvalQ()`, `Bquote`, `Substitute`, `Get`, `GetFunction`, `MatchFun`, a type word, or one of these words followed by `+` and a type word.";
 const EXPECTED_TYPE: &str =
     "A type is `Never`, `Environment` or an atomic type name such as `Character`.";
 const EXPECTED_EFFECT: &str = "An unnamed entry takes `Attach()`, `Source()`, `Assign()`, `BindingOperator`, `Eval()`, `PackageName()`, `Combine` or `Returns()`.";
@@ -106,6 +108,7 @@ pub fn parse_declaration(function: &RFunctionDefinition) -> Option<ParsedDeclara
         diagnostics,
         arguments: Vec::new(),
         effects: Vec::new(),
+        lookup_ranges: Vec::new(),
         held: Vec::new(),
         forced: Vec::new(),
         entry_forced: Vec::new(),
@@ -117,20 +120,29 @@ pub fn parse_declaration(function: &RFunctionDefinition) -> Option<ParsedDeclara
     }
     parser.check_forced_captures();
 
-    let Parser {
-        signature,
-        diagnostics,
-        arguments,
-        effects,
-        ..
-    } = parser;
+    let mut declaration = Declaration {
+        signature: parser.signature,
+        arguments: parser.arguments,
+        effects: parser.effects,
+    };
+    // Calls with handlers skip the writer check, so a lookup on any
+    // parameter would be ignored. The handler may follow the lookup.
+    if !parser.lookup_ranges.is_empty() && declaration.is_semantic() {
+        declaration
+            .arguments
+            .retain(|entry| entry.lookup().is_none());
+        for range in parser.lookup_ranges {
+            parser.diagnostics.push(DeclarationDiagnostic {
+                range,
+                message: String::from(
+                    "A lookup word can't be used in a declaration with handlers.",
+                ),
+            });
+        }
+    }
     Some(ParsedDeclaration {
-        declaration: Declaration {
-            signature,
-            arguments,
-            effects,
-        },
-        diagnostics,
+        declaration,
+        diagnostics: parser.diagnostics,
     })
 }
 
@@ -172,6 +184,8 @@ struct Parser {
     diagnostics: Vec<DeclarationDiagnostic>,
     arguments: Vec<ArgumentEntry>,
     effects: Vec<EffectEntry>,
+    /// Accepted lookup entries, for the check against handlers.
+    lookup_ranges: Vec<TextRange>,
     /// The kinds held once that an accepted entry already has.
     held: Vec<HeldOnce>,
     /// The formals that accepted entries force, with where and how.
@@ -244,7 +258,7 @@ impl Parser {
         }
     }
 
-    /// `formal = Evaluation`, `formal = Type` or `formal = Evaluation + Type`.
+    /// `formal = Rule`, `formal = Type` or `formal = Rule + Type`.
     fn argument_entry(
         &mut self,
         clause: &RArgumentNameClause,
@@ -266,48 +280,66 @@ impl Parser {
 
         let parts = match value {
             AnyRExpression::RBinaryExpression(binary) if is_plus(binary) => {
-                self.evaluation_and_type(binary)
+                self.rule_and_type(binary)
             },
             _ if core_name(value).is_some_and(|name| is_type_word(&name)) => {
                 self.type_word(value, Slot::Type).map(|ty| (None, Some(ty)))
             },
-            _ => self
-                .evaluation(value)
-                .map(|evaluation| (Some(evaluation), None)),
+            _ => self.argument_rule(value).map(|rule| (Some(rule), None)),
         };
-        let Some((evaluation, ty)) = parts else {
+        let Some((rule, ty)) = parts else {
             return;
         };
-
+        let entry = ArgumentEntry { formal, rule, ty };
+        if entry.lookup().is_some() {
+            if self.signature.dots() == Some(formal.index()) {
+                self.error(range, "A lookup word needs a single formal, not `...`.");
+                return;
+            }
+            self.lookup_ranges.push(range);
+        }
         if matches!(
-            evaluation,
+            entry.evaluation(),
             Some(Evaluation::Bquote { .. } | Evaluation::Substitute { .. })
         ) && !self.hold(HeldOnce::ArgumentHandler, range)
         {
             return;
         }
-        self.arguments.push(ArgumentEntry {
-            formal,
-            evaluation,
-            ty,
-        });
+        self.arguments.push(entry);
         self.accept_forced();
     }
 
-    fn evaluation_and_type(
+    fn rule_and_type(
         &mut self,
         binary: &RBinaryExpression,
-    ) -> Option<(Option<Evaluation>, Option<TypeExpr>)> {
+    ) -> Option<(Option<ArgumentRule>, Option<TypeExpr>)> {
         let left = binary.left().ok()?;
         let right = binary.right().ok()?;
-        let evaluation = self.evaluation(&left)?;
+        let rule = self.argument_rule(&left)?;
         let ty = self.type_word(&right, Slot::Type)?;
-        Some((Some(evaluation), Some(ty)))
+        Some((Some(rule), Some(ty)))
     }
 
-    fn evaluation(&mut self, expr: &AnyRExpression) -> Option<Evaluation> {
+    fn argument_rule(&mut self, expr: &AnyRExpression) -> Option<ArgumentRule> {
         let range = expr.syntax().text_trimmed_range();
-        match self.head(expr) {
+        let head = self.head(expr);
+        let lookup = match &head {
+            Head::Core { name, .. } => Lookup::from_word(name),
+            _ => None,
+        };
+        let Some(lookup) = lookup else {
+            return self.evaluation(head, range).map(ArgumentRule::Evaluation);
+        };
+        if matches!(expr, AnyRExpression::RCall(_)) {
+            let name = lookup.word();
+            self.error(range, format!("Write `{name}` without parentheses."));
+            return None;
+        }
+        Some(ArgumentRule::Lookup(lookup))
+    }
+
+    fn evaluation(&mut self, head: Head, range: TextRange) -> Option<Evaluation> {
+        match head {
             Head::Core { name, call } => match name.as_str() {
                 "Quote" => {
                     self.word_arguments(&name, range, call.as_ref(), &[], &[])?;
@@ -1037,7 +1069,7 @@ impl Parser {
                 continue;
             };
             let captures = matches!(
-                entry.evaluation,
+                entry.evaluation(),
                 Some(
                     Evaluation::Quote |
                         Evaluation::EvalQ { .. } |
@@ -1064,8 +1096,10 @@ impl Parser {
     }
 
     fn word_error(&mut self, name: &str, range: TextRange, expected: &str) {
-        let known =
-            EVALUATION_WORDS.contains(&name) || EFFECT_WORDS.contains(&name) || is_type_word(name);
+        let known = EVALUATION_WORDS.contains(&name) ||
+            Lookup::from_word(name).is_some() ||
+            EFFECT_WORDS.contains(&name) ||
+            is_type_word(name);
         let message = match known {
             true => format!("`{name}` can't be used here. {expected}"),
             false => format!(

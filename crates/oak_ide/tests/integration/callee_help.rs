@@ -14,6 +14,7 @@ use oak_ide::static_hover;
 use oak_ide::static_signature_help;
 use oak_ide::BindingOwner;
 use oak_package_metadata::namespace::Namespace;
+use oak_semantic::semantic_index::UseKind;
 use oak_types::ResolvedName;
 use oak_types::Resolver;
 use oak_types::SemanticModel;
@@ -438,6 +439,92 @@ fn missing_base_has_a_signature_but_no_documentation_package() {
             BindingOwner::Unknown,
         );
     }
+}
+
+#[test]
+fn lookup_word_stubs_supply_signatures_without_a_base_library() {
+    let mut db = OakDatabase::new();
+    for (name, formals) in [
+        (
+            "do.call",
+            "what, args, quote = FALSE, envir = parent.frame()",
+        ),
+        ("lapply", "X, FUN, ..."),
+        (
+            "get",
+            r#"x, pos = -1L, envir = as.environment(pos), mode = "any", inherits = TRUE"#,
+        ),
+    ] {
+        let file = upsert(&mut db, "main.R", &format!("{name}(x)"));
+        check_readers(
+            &db,
+            file,
+            name,
+            &format!("function({formals})"),
+            &[],
+            Some(&format!("{name}({formals})")),
+            BindingOwner::Unknown,
+        );
+    }
+    let file = upsert(&mut db, "main.R", "g <- lapply; g(xs, print)");
+    check_readers(
+        &db,
+        file,
+        "g",
+        "function(X, FUN, ...)",
+        &[(file, "g <-")],
+        Some("g(X, FUN, ...)"),
+        BindingOwner::UserCode,
+    );
+}
+
+#[test]
+fn lookup_words_leave_navigation_on_the_written_uses() {
+    let mut db = OakDatabase::new();
+    let base = install_library_package(
+        &mut db,
+        "base",
+        &["lapply", "assign"],
+        "base.R",
+        "lapply <- function(X, FUN, ...) NULL\nassign <- function(...) NULL",
+    );
+    install_library_package(&mut db, "front", &[], "front.R", "");
+    let Some(front) = default_package(&db, "front") else {
+        panic!("Missing front package")
+    };
+    front.set_lazy_data(&mut db, vec![String::from("assign")]);
+    let file = upsert(
+        &mut db,
+        "main.R",
+        "library(front); lapply(xs, assign); assign('x', 1)",
+    );
+    check_readers(
+        &db,
+        file,
+        "lapply",
+        "function(X, FUN, ...)",
+        &[(base, "lapply <-")],
+        Some("lapply(X, FUN, ...)"),
+        packages(&["base"]),
+    );
+    // The writer check sees base::assign. The indexed use is a value read
+    // of the dataset, which has no source definition.
+    let argument = offset_of(&db, file, "assign)");
+    let uses = file.scope_at(&db, argument).use_sites(&db);
+    let kinds: Vec<_> = uses
+        .iter()
+        .filter(|(_, site)| site.range().start() == argument)
+        .map(|(_, site)| site.kind())
+        .collect();
+    assert_eq!(kinds, [UseKind::Value]);
+    assert!(goto_definition(&db, file, argument).is_empty());
+    let targets = goto_definition(&db, file, offset_of(&db, file, "assign("));
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].file, base);
+    assert_eq!(
+        targets[0].focus_range.start(),
+        offset_of(&db, base, "assign <-")
+    );
 }
 
 #[test]

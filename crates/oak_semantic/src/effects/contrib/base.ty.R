@@ -7,7 +7,8 @@
 #
 # Checked against every release from R 4.2.0 to 4.6.2. The formals the
 # declarations read have the same names, positions and defaults in all of them.
-# `source()` gained `catch.aborts` in R 4.4.0, after the formals read here.
+# In R 4.4.0, `source()` gained `catch.aborts` and `Reduce()` gained
+# `simplify`, both after the formals read here.
 
 environment <- function(fun = NULL) {
     declare(oak(Returns(if (.(missing(fun))) Environment(.(parent.frame())))))
@@ -110,6 +111,61 @@ substitute <- function(expr, env) {
             env = if (.(missing(env))) .(parent.frame()) else .(env)
         )
     ))
+}
+
+get <- function(
+    x,
+    pos = -1L,
+    envir = as.environment(pos),
+    mode = "any",
+    inherits = TRUE
+) {
+    declare(oak(x = Get))
+}
+
+get0 <- function(
+    x,
+    envir = pos.to.env(-1L),
+    mode = "any",
+    inherits = TRUE,
+    ifnotfound = NULL
+) {
+    declare(oak(x = Get))
+}
+
+do.call <- function(what, args, quote = FALSE, envir = parent.frame()) {
+    declare(oak(what = GetFunction))
+}
+
+match.fun <- function(FUN, descend = TRUE) {
+    declare(oak(FUN = MatchFun))
+}
+
+lapply <- function(X, FUN, ...) {
+    declare(oak(FUN = MatchFun))
+}
+
+sapply <- function(X, FUN, ..., simplify = TRUE, USE.NAMES = TRUE) {
+    declare(oak(FUN = MatchFun))
+}
+
+Map <- function(f, ...) {
+    declare(oak(f = MatchFun))
+}
+
+Reduce <- function(
+    f,
+    x,
+    init,
+    right = FALSE,
+    accumulate = FALSE,
+    simplify = TRUE
+) {
+    declare(oak(f = MatchFun))
+}
+
+Filter <- function(f, x) {
+    declare(oak(f = MatchFun))
 }
 
 library <- function(

@@ -4,6 +4,7 @@ use oak_core::identifier::is_dot_dot_n;
 use oak_core::identifier::is_valid_symbol;
 
 use crate::declaration::ArgumentEntry;
+use crate::declaration::ArgumentRule;
 use crate::declaration::Condition;
 use crate::declaration::Declaration;
 use crate::declaration::EffectEntry;
@@ -86,8 +87,11 @@ impl Declaration {
 
     fn write_argument(&self, f: &mut fmt::Formatter<'_>, entry: &ArgumentEntry) -> fmt::Result {
         write!(f, "{} = ", self.formal_text(entry.formal))?;
-        if let Some(evaluation) = &entry.evaluation {
-            self.write_evaluation(f, evaluation)?;
+        if let Some(rule) = &entry.rule {
+            match rule {
+                ArgumentRule::Evaluation(evaluation) => self.write_evaluation(f, evaluation)?,
+                ArgumentRule::Lookup(lookup) => f.write_str(lookup.word())?,
+            }
             if entry.ty.is_some() {
                 f.write_str(" + ")?;
             }

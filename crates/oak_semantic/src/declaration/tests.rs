@@ -92,7 +92,7 @@ fn if_missing(formal: usize, then: Operand, otherwise: Operand) -> Operand {
 fn argument(index: usize, evaluation: Option<Evaluation>, ty: Option<TypeExpr>) -> ArgumentEntry {
     ArgumentEntry {
         formal: FormalRef(index),
-        evaluation,
+        rule: evaluation.map(ArgumentRule::Evaluation),
         ty,
     }
 }
@@ -605,6 +605,101 @@ fn test_evaluation_and_type() {
 }
 
 #[test]
+fn lookup_words_round_trip_without_changing_evaluation() {
+    let source = "function(x, y, z, f) declare(oak(x = Get, y = GetFunction, z = MatchFun, f = MatchFun + Character))";
+    let declaration = parse_clean(source);
+    assert!(!declaration.is_semantic());
+    assert!(declaration
+        .arguments()
+        .iter()
+        .all(|entry| entry.evaluation().is_none()));
+    assert_eq!(
+        declaration
+            .arguments()
+            .iter()
+            .map(ArgumentEntry::lookup)
+            .collect::<Vec<_>>(),
+        [
+            Some(Lookup::Get),
+            Some(Lookup::GetFunction),
+            Some(Lookup::MatchFun),
+            Some(Lookup::MatchFun),
+        ]
+    );
+    assert_eq!(
+        declaration.arguments()[3].ty(),
+        Some(&TypeExpr::Atomic(AtomicKind::Character))
+    );
+    assert_eq!(declaration.to_string(), source);
+    assert_round_trip(source);
+}
+
+#[test]
+fn lookup_words_take_no_parentheses_or_operands() {
+    for word in ["Get", "GetFunction", "MatchFun"] {
+        for operand in ["", ".(x)"] {
+            let source = format!("function(x) declare(oak(x = {word}({operand})))");
+            assert_eq!(messages(&source), [format!(
+                "Write `{word}` without parentheses."
+            )]);
+        }
+    }
+}
+
+#[test]
+fn lookup_words_need_a_single_formal() {
+    let source = "function(...) declare(oak(... = MatchFun))";
+    let parsed = parse_source(source);
+    assert!(parsed.declaration.arguments().is_empty());
+    assert_eq!(parsed.diagnostics, vec![DeclarationDiagnostic {
+        range: range_of(source, "... = MatchFun"),
+        message: String::from("A lookup word needs a single formal, not `...`."),
+    }]);
+}
+
+#[test]
+fn lookup_words_are_rejected_with_handlers_in_either_order() {
+    for (entries, entry) in [
+        ("f = MatchFun, x = Quote", "f = MatchFun"),
+        ("Attach(.(x)), f = Get", "f = Get"),
+        ("f = GetFunction, Combine", "f = GetFunction"),
+        (
+            "Returns(Environment(.(globalenv()))), f = MatchFun",
+            "f = MatchFun",
+        ),
+        ("f = Get, Returns(.(substitute(x)))", "f = Get"),
+    ] {
+        let source = format!("function(x, f) declare(oak({entries}))");
+        let parsed = parse_source(&source);
+        assert!(parsed.declaration.is_semantic());
+        assert!(parsed
+            .declaration
+            .arguments()
+            .iter()
+            .all(|entry| entry.lookup().is_none()));
+        assert_eq!(parsed.diagnostics, vec![DeclarationDiagnostic {
+            range: range_of(&source, entry),
+            message: String::from("A lookup word can't be used in a declaration with handlers."),
+        }]);
+    }
+    parse_clean("function(f) declare(oak(f = MatchFun, Returns(Never)))");
+}
+
+#[test]
+fn misplaced_lookup_words_are_known_words() {
+    assert_eq!(messages("function() declare(oak(MatchFun))"), [
+        "`MatchFun` can't be used here. An unnamed entry takes `Attach()`, `Source()`, `Assign()`, `BindingOperator`, `Eval()`, `PackageName()`, `Combine` or `Returns()`.",
+    ]);
+    for word in ["Get", "GetFunction", "MatchFun"] {
+        for entry in [format!("x = Quote + {word}"), format!("Returns({word})")] {
+            assert_eq!(messages(&format!("function(x) declare(oak({entry}))")), [
+                format!("`{word}` can't be used here. A type is `Never`, `Environment` or an atomic type name such as `Character`."),
+            ]);
+        }
+    }
+}
+
+#[test]
 fn test_every_atomic_word() {
     let declaration = parse_clean(
         "function(a, b, c, d, e, f) declare(oak(a = Raw, b = Logical, c = Integer, d = Double, e = Complex, f = Character))",
@@ -625,7 +720,7 @@ fn test_every_atomic_word() {
 fn test_type_then_evaluation_is_invalid() {
     assert_eq!(messages("function(x) declare(oak(x = Character + Quote))"), vec![
         String::from(
-            "`Character` can't be used here. A named entry takes `Quote`, `EvalQ()`, `Bquote`, `Substitute`, a type word, or an evaluation word and a type word joined by `+`."
+            "`Character` can't be used here. A named entry takes `Quote`, `EvalQ()`, `Bquote`, `Substitute`, `Get`, `GetFunction`, `MatchFun`, a type word, or one of these words followed by `+` and a type word."
         )
     ]);
 }
@@ -635,7 +730,7 @@ fn test_three_terms_are_invalid() {
     assert_eq!(
         messages("function(x) declare(oak(x = Quote + Character + Integer))"),
         vec![String::from(
-            "A named entry takes `Quote`, `EvalQ()`, `Bquote`, `Substitute`, a type word, or an evaluation word and a type word joined by `+`."
+            "A named entry takes `Quote`, `EvalQ()`, `Bquote`, `Substitute`, `Get`, `GetFunction`, `MatchFun`, a type word, or one of these words followed by `+` and a type word."
         )]
     );
 }
@@ -1386,7 +1481,7 @@ fn test_unknown_bare_words_are_diagnostics() {
 fn test_word_in_wrong_position_is_a_diagnostic() {
     assert_eq!(messages("function(x) declare(oak(x = Attach(.(x))))"), vec![
         String::from(
-            "`Attach` can't be used here. A named entry takes `Quote`, `EvalQ()`, `Bquote`, `Substitute`, a type word, or an evaluation word and a type word joined by `+`."
+            "`Attach` can't be used here. A named entry takes `Quote`, `EvalQ()`, `Bquote`, `Substitute`, `Get`, `GetFunction`, `MatchFun`, a type word, or one of these words followed by `+` and a type word."
         )
     ]);
     assert_eq!(messages("function(x) declare(oak(Quote))"), vec![String::from(

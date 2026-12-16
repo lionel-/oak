@@ -38,8 +38,25 @@ hand_written <- "base::c"
 # The files of `src/library/base/R` that define the stubbed base functions.
 # Listing that directory needs the rate-limited GitHub API, so a newly stubbed
 # function that none of them defines is an error: add its file here.
-base_files <- c("assign", "backquote", "delay", "eval", "library", "namespace")
-base_files <- paste0(c(base_files, "source", "stop", "zzz"), ".R")
+base_files <- c(
+    "assign",
+    "backquote",
+    "delay",
+    "environment",
+    "eval",
+    "funprog",
+    "get",
+    "lapply",
+    "library",
+    "match.fun",
+    "namespace",
+    "New-Internal",
+    "sapply",
+    "source",
+    "stop",
+    "zzz"
+)
+base_files <- paste0(base_files, ".R")
 
 download <- function(url, dest) {
     part <- paste0(dest, ".part")
