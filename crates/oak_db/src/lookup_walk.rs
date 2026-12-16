@@ -9,6 +9,7 @@ use std::iter;
 use std::rc::Rc;
 
 use biome_rowan::TextSize;
+use oak_semantic::semantic_index::FrameCoverage;
 use oak_semantic::semantic_index::UseKind;
 use oak_semantic::use_def_map::Bindings;
 use oak_semantic::ScopeId;
@@ -227,10 +228,15 @@ pub(crate) trait Visit<'db, P = PackageResolution<'db>> {
 
     /// Project a callee binding and report whether it has a non-function
     /// member. Readers without type evidence treat every binding as a
-    /// candidate and skip none.
-    fn callee_step(&mut self, step: Step<'db, P>, _frame: &mut Frame<Self::State>) -> bool {
+    /// candidate and skip none. The walk returns the completed coverage to
+    /// the reader after advancing the frame.
+    fn callee_step(
+        &mut self,
+        step: Step<'db, P>,
+        _state: &mut Self::State,
+    ) -> (bool, impl FnOnce(FrameCoverage)) {
         self.step(step);
-        false
+        (false, |_| {})
     }
 
     /// The caller-first paths may have reached this binding through a
@@ -321,16 +327,9 @@ enum FileRead {
 /// Accumulate the reaching writes of one frame. A covered frame can
 /// still be skipped, but never consults another write in that frame.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Frame<S> {
-    covered: bool,
-    falls_through: bool,
-    pub(crate) state: S,
-}
-
-impl<S> Frame<S> {
-    pub(crate) fn ends_path(&self) -> bool {
-        self.covered && !self.falls_through
-    }
+struct Frame<S> {
+    coverage: FrameCoverage,
+    state: S,
 }
 
 impl<'db> LookupWalk<'db> {
@@ -360,7 +359,7 @@ impl<'db> LookupWalk<'db> {
                 })
             });
             self.walk_frame(&mut frame, steps, visit);
-            if frame.ends_path() {
+            if frame.coverage.ends_path() {
                 return true;
             }
             if environment.unidentified {
@@ -401,7 +400,7 @@ impl<'db> LookupWalk<'db> {
             if let Some(skipped) = self.walk_frame(&mut frame, steps, visit) {
                 own_falls_through = skipped;
             }
-            if frame.ends_path() {
+            if frame.coverage.ends_path() {
                 ended = true;
                 break;
             }
@@ -486,7 +485,7 @@ impl<'db> LookupWalk<'db> {
                 frame
             };
             let mut frame = prefix(visit);
-            if frame.ends_path() {
+            if frame.coverage.ends_path() {
                 continue;
             }
             let tails = tails.get_or_insert_with(|| {
@@ -604,7 +603,7 @@ impl<'db> LookupWalk<'db> {
                 self.evaluate(Segment::Alternative, Position::Layer { layer, read })
             });
             self.walk_frame(frame, step, visit);
-            if frame.ends_path() {
+            if frame.coverage.ends_path() {
                 return true;
             }
         }
@@ -633,20 +632,25 @@ impl<'db> LookupWalk<'db> {
         visit: &mut V,
     ) -> Option<bool> {
         let mut own = None;
-        while !frame.covered {
+        while !frame.coverage.covered() {
             let Some(step) = steps.next() else { break };
             let top_level = matches!(step.source, StepSource::Bindings { scope, .. } if scope == ScopeId::from(0));
             #[cfg(feature = "testing")]
             self.lookup.trace.step(&step);
-            frame.covered |= step.coverage == Some(Coverage::Definite);
+            let definite = step.coverage == Some(Coverage::Definite);
             let skipped = match self.lookup.kind() {
                 UseKind::Value => {
                     visit.step(step);
+                    frame.coverage = frame.coverage.advance(definite, false);
                     false
                 },
-                UseKind::Callee => visit.callee_step(step, frame),
+                UseKind::Callee => {
+                    let (skipped, finish) = visit.callee_step(step, &mut frame.state);
+                    frame.coverage = frame.coverage.advance(definite, skipped);
+                    finish(frame.coverage);
+                    skipped
+                },
             };
-            frame.falls_through |= skipped;
             #[cfg(feature = "testing")]
             self.lookup.trace.exit(skipped, frame);
             if top_level {
@@ -955,8 +959,8 @@ mod tracing {
         pub(super) fn exit<S>(&self, skipped: bool, frame: &Frame<S>) {
             self.push(|| Event::Exit {
                 skipped,
-                covered: frame.covered,
-                ends_path: frame.ends_path(),
+                covered: frame.coverage.covered(),
+                ends_path: frame.coverage.ends_path(),
             });
         }
         fn push(&self, event: impl FnOnce() -> Event) {

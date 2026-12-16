@@ -1,13 +1,12 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use aether_syntax::AnyRExpression;
 use aether_syntax::RFunctionDefinition;
 use aether_syntax::RParameter;
 use aether_syntax::RSyntaxNode;
 use biome_rowan::AstNode;
 use biome_rowan::Direction;
-use oak_core::syntax_ext::strip_parentheses;
+use oak_core::syntax_ext::function_literal;
 use oak_semantic::declaration::Declaration;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::ScopeKind;
@@ -68,11 +67,7 @@ impl<'db> Definition<'db> {
     pub fn function(self, db: &'db dyn Db) -> Option<FunctionId<'db>> {
         let file = self.file(db);
         let root = file.parse(db).syntax();
-        // Right assignment requires parentheses: `(function(x) x) -> f`.
-        let value = strip_parentheses(value_node(self.kind(db), &root)?);
-        let AnyRExpression::RFunctionDefinition(literal) = value else {
-            return None;
-        };
+        let literal = function_literal(value_node(self.kind(db), &root)?)?;
         let range = literal.syntax().text_trimmed_range();
         let (scope_id, scope) = file.semantic_index(db).scope_at(range.start());
         // A literal in captured code need not open a scope. Don't mistake

@@ -3,6 +3,7 @@ use aether_syntax::AnyRSelector;
 use aether_syntax::AnyRStatement;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
+use aether_syntax::RFunctionDefinition;
 use aether_syntax::RIdentifier;
 use aether_syntax::RSyntaxKind;
 use aether_syntax::RSyntaxNode;
@@ -182,6 +183,14 @@ pub fn strip_parentheses(mut expr: AnyRExpression) -> AnyRExpression {
         expr = body;
     }
     expr
+}
+
+/// Right assignment requires parentheses around the literal: `(function(x) x) -> f`.
+pub fn function_literal(expr: AnyRExpression) -> Option<RFunctionDefinition> {
+    match strip_parentheses(expr) {
+        AnyRExpression::RFunctionDefinition(literal) => Some(literal),
+        _ => None,
+    }
 }
 
 /// The last token that starts before `offset`, ignoring trivia.

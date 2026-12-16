@@ -1257,6 +1257,33 @@ pub enum UseKind {
     Callee,
 }
 
+/// A definite step hides older writes in this frame. For a callee, a
+/// non-function in any reaching step leaves the enclosing frame reachable.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FrameCoverage {
+    covered: bool,
+    skipped: bool,
+}
+
+impl FrameCoverage {
+    #[must_use]
+    pub fn advance(self, definite: bool, skipped: bool) -> Self {
+        stdext::soft_assert!(!self.covered);
+        Self {
+            covered: self.covered || definite,
+            skipped: self.skipped || skipped,
+        }
+    }
+
+    pub fn covered(self) -> bool {
+        self.covered
+    }
+
+    pub fn ends_path(self) -> bool {
+        self.covered && !self.skipped
+    }
+}
+
 // A site where a symbol is referenced by name. In ty, use sites are tracked
 // via `ScopedUseId` indices in a per-scope `AstIds` structure (mapping AST
 // node positions to use IDs). Our flat list serves the same purpose: the

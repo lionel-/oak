@@ -1,9 +1,10 @@
 //! Name lookup at a use for a reader of values, projected from the
 //! [`LookupWalk`].
 
+use oak_semantic::semantic_index::FrameCoverage;
+
 use crate::file_imports::SourcingPath;
 use crate::lookup_walk::Coverage;
-use crate::lookup_walk::Frame;
 use crate::lookup_walk::LookupWalk;
 use crate::lookup_walk::Segment;
 use crate::lookup_walk::Step;
@@ -85,8 +86,12 @@ impl<'db, V: ValueVisit<'db>> Visit<'db, PackageValue<'db>> for ValueProjection<
         self.0.step(ValueStep::new(step));
     }
 
-    fn callee_step(&mut self, step: Step<'db, PackageValue<'db>>, _frame: &mut Frame<()>) -> bool {
-        self.0.callee_step(ValueStep::new(step))
+    fn callee_step(
+        &mut self,
+        step: Step<'db, PackageValue<'db>>,
+        _state: &mut (),
+    ) -> (bool, impl FnOnce(FrameCoverage)) {
+        (self.0.callee_step(ValueStep::new(step)), |_| {})
     }
 
     fn path(&mut self, sourcing: Option<SourcingPath>) {

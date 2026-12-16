@@ -7,6 +7,7 @@ use std::slice;
 use aether_path::FilePath;
 use biome_rowan::TextSize;
 use oak_semantic::semantic_index::DefinitionKind;
+use oak_semantic::semantic_index::FrameCoverage;
 use oak_semantic::semantic_index::SourceRank;
 use oak_semantic::DefinitionId;
 use oak_semantic::ScopeId;
@@ -16,7 +17,6 @@ use crate::file_imports::SourcingPath;
 use crate::lookup_counts::count_work;
 use crate::lookup_walk::Coverage;
 use crate::lookup_walk::CursorLookup;
-use crate::lookup_walk::Frame;
 use crate::lookup_walk::LookupWalk;
 use crate::lookup_walk::Segment;
 use crate::lookup_walk::Step;
@@ -857,26 +857,37 @@ where
         self.inner.step(step);
     }
 
-    fn callee_step(&mut self, step: Step<'db>, frame: &mut Frame<Self::State>) -> bool {
-        if matches!(step.source, StepSource::Package(_)) {
+    fn callee_step(
+        &mut self,
+        step: Step<'db>,
+        state: &mut Self::State,
+    ) -> (bool, impl FnOnce(FrameCoverage)) {
+        let classified = if matches!(step.source, StepSource::Package(_)) {
             self.inner.step(step);
-            return false;
-        }
-        if step.coverage.is_none() {
-            return false;
-        }
-        let mut definitions = step.candidates(self.db);
-        let (writes, value) = (self.classify)(CalleeStep {
-            name: step.name,
-            source: &step.source,
-            definitions: &mut definitions,
-        });
-        self.inner.classify_step(&step, &mut frame.state, &writes);
-        let ends_path = frame.ends_path() && !writes.falls_through;
-        if writes.callable || ends_path {
-            self.inner.writes(&step, definitions, ends_path, value);
-        }
-        writes.falls_through
+            None
+        } else if step.coverage.is_none() {
+            None
+        } else {
+            let mut definitions = step.candidates(self.db);
+            let (writes, value) = (self.classify)(CalleeStep {
+                name: step.name,
+                source: &step.source,
+                definitions: &mut definitions,
+            });
+            self.inner.classify_step(&step, state, &writes);
+            Some((step, definitions, writes, value))
+        };
+        let skipped = classified
+            .as_ref()
+            .is_some_and(|(_, _, writes, _)| writes.falls_through);
+        (skipped, move |coverage: FrameCoverage| {
+            if let Some((step, definitions, writes, value)) = classified {
+                if writes.callable || coverage.ends_path() {
+                    self.inner
+                        .writes(&step, definitions, coverage.ends_path(), value);
+                }
+            }
+        })
     }
 
     fn after_callers(&mut self, own: &Step<'db>) {
