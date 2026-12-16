@@ -1,6 +1,7 @@
 //! Cold and warm lookup work as the number of source calls or files grows.
 
 use biome_rowan::TextSize;
+use salsa::Setter;
 
 use super::lookup_cost::measure;
 use super::lookup_cost::Cost;
@@ -28,7 +29,7 @@ fn test_repeated_calls() {
                 step_evaluations: if between == "f <- 1\n" { 1 } else { 2 },
                 alternative_chains: 1,
                 source_call_bindings: 1,
-                source_call_candidates: 1,
+                source_call_candidates: usize::from(between == "f <- 1\n"),
                 file_layer_bindings: 1,
                 ..LookupCounts::default()
             };
@@ -81,7 +82,7 @@ fn test_repeated_calls_share_search_path_tail() {
 }
 
 /// Each caller adds a file layer and a package layer. Eager reads see the
-/// bindings at the call; function bodies see the caller's end-of-file exports.
+/// bindings at the call; function bodies also check for later writes.
 /// A definite binding in the target ends lookup before either kind of chain.
 #[test]
 fn test_fan_in() {
@@ -111,15 +112,13 @@ fn test_fan_in() {
             if own {
                 return [Cost::default(), Cost::default()];
             }
-            let eager = usize::from(!lazy);
             let report = usize::from(matches!(reader, Reader::Report));
             let warm = LookupCounts {
                 step_evaluations: 2,
                 alternative_chains: 1,
                 tail_expansions: 1,
-                source_call_bindings: eager,
-                source_call_candidates: eager,
-                file_layer_bindings: 1,
+                source_call_bindings: 1,
+                file_layer_bindings: 1 + usize::from(lazy),
                 reexport_chains: report,
                 defining_routes: report,
                 ..LookupCounts::default()
@@ -128,14 +127,14 @@ fn test_fan_in() {
                 Cost {
                     work: LookupCounts {
                         tail_expansions: 3,
-                        source_call_views: eager,
+                        source_call_views: 1,
                         load_contexts: 3 + usize::from(lazy),
                         ..warm
                     },
                     cross_file_layers: 1 + usize::from(lazy),
                     inherited_layers: 1,
-                    binding_at_source_call: eager,
-                    resolve_export: usize::from(lazy),
+                    binding_at_source_call: 1,
+                    resolve_export: 0,
                 },
                 Cost {
                     work: warm,
@@ -143,6 +142,40 @@ fn test_fan_in() {
                 },
             ]
         });
+    }
+}
+
+/// Each child asks for its own deferred view. A caller edit that moves all
+/// sites without changing their ranks should not rebuild those views.
+#[test]
+fn test_fan_out_lazy_reads() {
+    for size in [4, 8, 16] {
+        let mut db = TestDb::new();
+        let names: Vec<_> = (0..size).map(|index| format!("h{index}.R")).collect();
+        let main: String = names
+            .iter()
+            .map(|name| format!("source('{name}')\n"))
+            .collect();
+        let mut scripts = vec![("main.R", main.as_str())];
+        let child = "f <- function() x";
+        scripts.extend(names.iter().map(|name| (name.as_str(), child)));
+        let files = workspace_scripts(&mut db, &scripts);
+        for edit in [false, true] {
+            if edit {
+                files[0]
+                    .set_source_text_override(&mut db)
+                    .to(Some(format!("# moved\n{main}")));
+            }
+            for file in &files[1..] {
+                let read = TextSize::from((child.len() - 1) as u32);
+                assert!(file.resolve_at(&db, read).is_empty());
+            }
+            assert_eq!(
+                db.executions_of("File::sourcing_edges"),
+                1 + usize::from(edit)
+            );
+            assert_eq!(db.executions_of("File::lazy_source_calls"), size);
+        }
     }
 }
 
@@ -171,7 +204,6 @@ fn test_chain() {
             let warm = LookupCounts {
                 step_evaluations: 1,
                 source_call_bindings: 1,
-                source_call_candidates: 1,
                 file_layer_bindings: 1,
                 ..LookupCounts::default()
             };
@@ -223,7 +255,12 @@ fn test_lattice() {
                     alternative_chains: width + 1,
                     tail_expansions: width + 1,
                     source_call_bindings: visits,
-                    source_call_candidates: visits,
+                    // Only calls from a root that binds f have candidates.
+                    source_call_candidates: if root_binding.is_empty() {
+                        0
+                    } else {
+                        width.pow(depth.min(3) as u32)
+                    },
                     file_layer_bindings: visits,
                     load_contexts: 1,
                     ..LookupCounts::default()

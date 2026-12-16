@@ -1,10 +1,11 @@
 //! A top-level read in a sourced file depends on the bindings of its name at
-//! the `source()` call, not on the whole sourcing file.
+//! the `source()` call, not on the whole sourcing file. A lazy read also
+//! depends on the later writes of that name.
 //!
 //! [`File::resolve_at()`] is untracked, so these tests use a tracked wrapper
-//! to count eager lookup executions across edits. They separately count
-//! [`File::binding_at_source_call()`], which reads the sourcing file's `no_eq`
-//! index and recomputes after edits even when its result stays equal.
+//! to count lookup executions across edits. They separately count the
+//! projections that read the sourcing file's `no_eq` index and recompute
+//! after edits even when their results stay equal.
 
 use biome_rowan::TextSize;
 use salsa::Setter;
@@ -65,6 +66,40 @@ fn targets(db: &TestDb, helpers: File) -> Vec<String> {
         .iter()
         .map(|definition| definition_line(db, *definition))
         .collect()
+}
+
+/// Count navigation independently of inference. The read is at the same
+/// offset across edits to the sourcing file.
+#[salsa::tracked(returns(clone))]
+fn lazy_resolve<'db>(db: &'db dyn Db, file: File, offset: TextSize) -> Vec<Definition<'db>> {
+    file.resolve_at(db, offset)
+}
+
+#[test]
+fn later_writes_backdate_across_unrelated_edits() {
+    let (mut db, main, helper) = setup("source('helpers.R')\nx <- 2\nx <- 3\n");
+    let child = "x <- 1\nf <- function() x\n";
+    edit(&mut db, helper, child);
+    let offset = TextSize::from(child.rfind('x').unwrap() as u32);
+    let read = |db: &TestDb| {
+        lazy_resolve(db, helper, offset)
+            .into_iter()
+            .map(|definition| definition_line(db, definition))
+            .collect::<Vec<_>>()
+    };
+    let expected = ["helpers.R: x <- 1", "main.R: x <- 2", "main.R: x <- 3"];
+    assert_eq!(read(&db), expected);
+    edit(
+        &mut db,
+        main,
+        "# moved\nsource('helpers.R')\nz <- 0\nx <- 2\nx <- 3\n",
+    );
+    assert_eq!(read(&db), expected);
+    assert_eq!(db.executions("File::writes_after_source_call"), 2);
+    assert_eq!(db.executions("lazy_resolve"), 1);
+    edit(&mut db, main, "x <- 2\nsource('helpers.R')\nx <- 3\n");
+    assert_eq!(read(&db), ["helpers.R: x <- 1", "main.R: x <- 3"]);
+    assert_eq!(db.executions("lazy_resolve"), 2);
 }
 
 #[test]

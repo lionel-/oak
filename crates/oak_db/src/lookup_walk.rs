@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 use biome_rowan::TextSize;
 use oak_semantic::semantic_index::FrameCoverage;
+use oak_semantic::semantic_index::SourceRank;
 use oak_semantic::semantic_index::UseKind;
 use oak_semantic::use_def_map::Bindings;
 use oak_semantic::ScopeId;
@@ -77,10 +78,9 @@ pub enum Segment {
     /// A step of one path, after `Visit::path()` begins it: the file's own
     /// context, which walks the loader environment and then its fallback
     /// chain, or one sourcing context. A sourcing context walks this file's
-    /// own top level and then its chain. When that top level binds the name
-    /// on every path, a lazy read walks, for a file that sources this one at
-    /// its top level, that file's end-of-file binding and then this file's
-    /// own top level. A step that more than one path walks, such as this
+    /// own top level and then its chain. A lazy read also visits possible
+    /// overwrites by the direct caller before this file's own top level.
+    /// A step that more than one path walks, such as this
     /// file's own top level, is visited once on each.
     Alternative,
 }
@@ -125,6 +125,14 @@ impl<'db> Step<'db> {
     /// on those definition identities. Package steps read sites separately
     /// from the value.
     pub(crate) fn candidates(&self, db: &'db dyn Db) -> Vec<Definition<'db>> {
+        // `coverage` is `None` only when the step resolves no definition.
+        // Scope and file steps check the same definitions that
+        // `StepSource::candidates()` reads. Package bindings with sites
+        // always have coverage. A dataset skipped by a callee lookup has
+        // no sites. Returning here avoids reading the definitions again.
+        if self.coverage.is_none() {
+            return Vec::new();
+        }
         let (source, name) = (&self.source, self.name);
         match &self.shared {
             Some(shared) => shared.get_or_init(|| source.candidates(db, name)).clone(),
@@ -170,6 +178,9 @@ pub enum StepSource<'db, P = PackageValue<'db>> {
     EagerFile(File),
     /// A sourcing file seen at its `source()` calls.
     SourceCall(SourceCallView),
+    /// Writes the caller publishes after its direct call. They can replace
+    /// the sourced file's bindings, but need not have run yet.
+    AfterSource(File, SourceRank),
     /// A package layer, with the result for this reader.
     Package(P),
 }
@@ -208,6 +219,9 @@ impl<'db> StepSource<'db, PackageResolution<'db>> {
                 file.resolve_export(db, name)
             },
             StepSource::SourceCall(view) => view.definitions(db, name),
+            StepSource::AfterSource(file, rank) => {
+                file.writes_after_source_call(db, *rank, name).clone()
+            },
             StepSource::Package(package) => match package.binding() {
                 Binding::Definite | Binding::Conditional(_) => {
                     package.sites(db).definitions().to_vec()
@@ -422,15 +436,30 @@ impl<'db> LookupWalk<'db> {
             self.path(layers, FileRead::EndOfFile, Frame::default(), visit);
         }
         for (path, layers) in chains.sourcing {
-            let mut frame = self.sourcing_frame(path, visit);
-            self.walk_frame(&mut frame, own_top_level.iter().cloned(), visit);
-            self.path(layers, self.sourcing_read(), frame, visit);
+            self.inherited_path(path, layers, own_top_level.as_ref(), visit);
         }
         if own_bound {
             if let Some(step) = own_top_level {
                 self.bound_sourcing_paths(step, skipped || own_falls_through, visit);
             }
         }
+    }
+
+    /// On a deferred path, only the direct caller's shared layer changes.
+    /// Loader parents and lifted grandparents keep their own views.
+    fn inherited_path<P: StepPackage<'db>, V: Visit<'db, P>>(
+        &self,
+        path: SourcingPath,
+        layers: Vec<LookupLayer<'db>>,
+        own: Option<&Step<'db, P>>,
+        visit: &mut V,
+    ) {
+        let mut frame = self.sourcing_frame(path, visit);
+        let later = path
+            .after_rank()
+            .and_then(|rank| self.later_writes(path.file, rank));
+        self.walk_frame(&mut frame, later.into_iter().chain(own.cloned()), visit);
+        self.path(layers, self.sourcing_read(), frame, visit);
     }
 
     fn sourcing_frame<P: StepPackage<'db>, V: Visit<'db, P>>(
@@ -446,9 +475,8 @@ impl<'db> LookupWalk<'db> {
         }
     }
 
-    /// A top-level caller's end-of-file binding includes this file's writes
-    /// and can overwrite them. Read it first for a lazy use. Build no call
-    /// views or search-path tails unless a non-function actually reaches us.
+    /// The child's snapshot covers the shared frame. Only later writes
+    /// can precede it, and only a non-function needs the search-path tail.
     fn bound_sourcing_paths<P: StepPackage<'db>, V: Visit<'db, P>>(
         &self,
         own: Step<'db, P>,
@@ -469,17 +497,28 @@ impl<'db> LookupWalk<'db> {
         let paths = others
             .iter()
             .filter(|file| !caller_set.contains(*file))
-            .map(|&file| (file, false))
-            .chain(callers.iter().map(|&file| (file, true)));
+            .map(|&file| (SourcingPath::deferred(file, None), None))
+            .chain(callers.iter().flat_map(|&file| {
+                file.lazy_source_calls(self.db, self.lookup.file())
+                    .views()
+                    .map(move |direct| {
+                        let path = SourcingPath::deferred(file, direct);
+                        let caller = match path.after_rank() {
+                            Some(rank) => self.later_writes(file, rank),
+                            None => {
+                                let step = self.evaluate(Segment::Alternative, sibling(file));
+                                step.coverage.is_some().then_some(step)
+                            },
+                        };
+                        (path, caller)
+                    })
+            }));
         let mut tails = None;
-        for (file, caller_first) in paths {
-            let caller = caller_first
-                .then(|| self.evaluate(Segment::Alternative, self.caller_state(file)))
-                .filter(|step| step.coverage.is_some());
+        for (path, caller) in paths {
             let prefix = |visit: &mut V| {
                 // This prefix covers the shared frame before any pinned
                 // layer. Only the search-path tails can vary by call.
-                let mut frame = self.sourcing_frame(SourcingPath { file, rank: None }, visit);
+                let mut frame = self.sourcing_frame(path, visit);
                 let steps = caller.iter().chain(iter::once(&own)).cloned();
                 self.walk_frame(&mut frame, steps, visit);
                 frame
@@ -489,42 +528,46 @@ impl<'db> LookupWalk<'db> {
                 continue;
             }
             let tails = tails.get_or_insert_with(|| {
-                let mut tails = FxHashMap::<File, Vec<_>>::default();
+                let mut tails = FxHashMap::<_, Vec<_>>::default();
                 for (path, layers) in self.chains(false, true).sourcing {
-                    tails.entry(path.file).or_default().push(layers);
+                    tails
+                        .entry((path.file, path.after_rank()))
+                        .or_default()
+                        .push(layers);
                 }
                 tails
             });
-            if let Some(chains) = tails.remove(&file) {
-                for (index, layers) in chains.into_iter().enumerate() {
+            if let Some(chains) = tails.get(&(path.file, path.after_rank())) {
+                for (index, layers) in chains.iter().enumerate() {
                     if index != 0 {
                         frame = prefix(visit);
                     }
-                    self.path(layers, self.sourcing_read(), frame, visit);
+                    self.path(layers.iter().cloned(), self.sourcing_read(), frame, visit);
                 }
             }
         }
         visit.after_callers(&own);
     }
 
-    /// Where a lazy read reads `caller`'s state of the top-level environment
-    /// it shares with this file: `caller`'s end of file, an export read
-    /// through [`File::export_binding()`], never a lookup in `caller`'s
-    /// context. The binding there already includes this
-    /// file's writes, through the import the `source()` call injects. This
-    /// is the one place that picks the point at which that state is read.
-    fn caller_state(&self, caller: File) -> Position<'db> {
-        Position::Layer {
-            layer: StepLayer::Import {
-                layer: ImportLayer::File(caller),
-                certain: true,
-            },
-            read: FileRead::EndOfFile,
+    fn later_writes<P>(&self, file: File, rank: SourceRank) -> Option<Step<'db, P>> {
+        count_work!(FileLayerBinding);
+        if !file.has_writes_after_source(self.db, rank, self.lookup.name()) {
+            return None;
         }
+        Some(Step {
+            #[cfg(feature = "testing")]
+            layer: Some(LayerLabel::after_source(file)),
+            ..self.new_step(
+                Segment::Alternative,
+                StepSource::AfterSource(file, rank),
+                true,
+                writes(true, false),
+            )
+        })
     }
 
-    /// The files that source this one at their top level, whose end-of-file
-    /// state a lazy read sees. Empty for an eager use, which runs while the
+    /// The files that source this one at their top level, whose later
+    /// writes a lazy read sees. Empty for an eager use, which runs while the
     /// `source()` call runs and so before the caller's later writes, without
     /// reading a reverse map.
     fn top_level_callers(&self) -> &'db [File] {
@@ -887,6 +930,7 @@ mod tracing {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    use oak_semantic::semantic_index::SourceRank;
     use oak_semantic::use_def_map::Bindings;
     use oak_semantic::ScopeId;
 
@@ -923,6 +967,7 @@ mod tracing {
         EndOfFile(File),
         EagerFile(File),
         AtCall(SourceCallView),
+        AfterCall(File, SourceRank),
         Package(Option<LayerLabel>),
     }
 
@@ -951,6 +996,7 @@ mod tracing {
                     StepSource::EndOfFile(file) => Source::EndOfFile(*file),
                     StepSource::EagerFile(file) => Source::EagerFile(*file),
                     StepSource::SourceCall(view) => Source::AtCall(view.clone()),
+                    StepSource::AfterSource(file, rank) => Source::AfterCall(*file, *rank),
                     StepSource::Package(_) => Source::Package(step.layer),
                 };
                 Event::Step(step.segment, source, step.coverage)

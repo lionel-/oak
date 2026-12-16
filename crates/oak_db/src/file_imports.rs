@@ -45,6 +45,7 @@ use replay::CallerView;
 pub(crate) use replay::PossibleSupplier;
 pub(crate) use replay::ReplayContext;
 pub use source_call_view::BindingAtSourceCall;
+pub(crate) use source_call_view::LazySourceCalls;
 pub use source_call_view::SourceCallView;
 use sourcing_edges::PinnedCalls;
 use sourcing_edges::Unpinned;
@@ -162,16 +163,45 @@ pub enum LookupFrame {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SourcingPath {
     pub(crate) file: File,
-    pub(crate) rank: Option<SourceRank>,
+    time: SourcingTime,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourcingTime {
+    Pinned(SourceRank),
+    After(SourceRank),
+    Unpinned,
 }
 
 impl SourcingPath {
     fn new(file: File, view: CallerView) -> Self {
-        let rank = match view {
-            CallerView::Pinned(rank) => Some(rank),
-            CallerView::Deferred(_) | CallerView::Whole => None,
+        let time = match view {
+            CallerView::Pinned(rank) => SourcingTime::Pinned(rank),
+            CallerView::Deferred(_) | CallerView::Whole => SourcingTime::Unpinned,
         };
-        Self { file, rank }
+        Self { file, time }
+    }
+
+    pub(crate) fn deferred(file: File, direct: Option<&SourceCallView>) -> Self {
+        // Every later call of this target has a subset of the first suffix.
+        let time = direct.map_or(SourcingTime::Unpinned, |view| {
+            SourcingTime::After(view.first_rank())
+        });
+        Self { file, time }
+    }
+
+    pub(crate) fn pinned_rank(self) -> Option<SourceRank> {
+        match self.time {
+            SourcingTime::Pinned(rank) => Some(rank),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn after_rank(self) -> Option<SourceRank> {
+        match self.time {
+            SourcingTime::After(rank) => Some(rank),
+            _ => None,
+        }
     }
 }
 
@@ -908,6 +938,7 @@ impl InheritedLayers {
         db: &dyn SourceDb,
         own: &[LookupLayer<'db>],
         replay: bool,
+        direct: Option<&SourceCallView>,
     ) -> Vec<(SourcingPath, Vec<LookupLayer<'db>>)> {
         // A possible namespace layer cannot replace a certain tail. Keep
         // repeated real packages in per-call paths, which report each visit.
@@ -944,13 +975,28 @@ impl InheritedLayers {
             } else {
                 own
             };
+            // Only a deferred lookup of this child uses the direct call
+            // snapshot. Listings and lifted grandparents retain the merged
+            // enclosing layers, including the caller's end-of-file layer.
+            let (path, rest) = match direct {
+                Some(view) => (
+                    SourcingPath::deferred(self.file, Some(view)),
+                    &self.enclosing[self.shared_enclosing..],
+                ),
+                None => (
+                    SourcingPath::new(self.file, self.caller_view),
+                    &self.enclosing[..],
+                ),
+            };
             return self
                 .tails()
                 .map(|tail| {
-                    let layers = self
-                        .enclosing
-                        .iter()
-                        .map(InheritedLayer::lookup_layer)
+                    let layers = direct
+                        .map(|view| {
+                            LookupLayer::import(ImportLayer::SourcingFile(view.clone()), true)
+                        })
+                        .into_iter()
+                        .chain(rest.iter().map(InheritedLayer::lookup_layer))
                         .chain(own.iter().cloned())
                         .chain(
                             attaches
@@ -959,7 +1005,7 @@ impl InheritedLayers {
                         )
                         .chain(tail_layers(tail))
                         .collect();
-                    (SourcingPath::new(self.file, self.caller_view), layers)
+                    (path, layers)
                 })
                 .collect();
         }
@@ -1386,11 +1432,20 @@ impl File {
                 };
                 for site in sites {
                     let replay = replay || site.replay;
-                    alternatives.extend(
-                        site.alternatives(db, &local, replay)
-                            .into_iter()
-                            .map(|(path, layers)| (Some(path), layers)),
-                    );
+                    let mut add = |direct| {
+                        alternatives.extend(
+                            site.alternatives(db, &local, replay, direct)
+                                .into_iter()
+                                .map(|(path, layers)| (Some(path), layers)),
+                        );
+                    };
+                    if use_index.is_some() && view.collation == CollationView::Deferred {
+                        for direct in site.file.lazy_source_calls(db, self).views() {
+                            add(direct);
+                        }
+                    } else {
+                        add(None);
+                    }
                 }
             }
         }

@@ -1021,7 +1021,29 @@ fn an_older_scalar_does_not_mask_a_conditional_function_at_the_first_call() {
 }
 
 #[test]
-fn a_lazy_snapshot_cannot_order_the_scalar_and_conditional_import() {
+fn a_deferred_scalar_can_mask_the_childs_conditional_function() {
+    let mut db = OakDatabase::new();
+    let main = upsert(
+        &mut db,
+        "main.R",
+        "break_f <- function() f <<- 1; source('h.R'); break_f(); run()",
+    );
+    let child = upsert(
+        &mut db,
+        "h.R",
+        "if (p) f <- function(x) x; run <- function() f(2)",
+    );
+    place_in_workspace_scripts(&mut db, vec![main, child]);
+    let function = at(&db, child, "f <-");
+    let call = at(&db, child, "f(2)");
+    head(&db, call, "function(x)");
+    for cursor in [function, call] {
+        check(&db, cursor, &[function], &[function, call], Err("Can't rename: `f` is reassigned to a non-function at main.R:1:23, so renaming would change which function `f()` calls."));
+    }
+}
+
+#[test]
+fn a_pre_call_scalar_cannot_mask_the_childs_conditional_function() {
     let mut db = OakDatabase::new();
     upsert(&mut db, "main.R", "f <- 1; source('h.R')");
     let child = upsert(
@@ -1031,10 +1053,12 @@ fn a_lazy_snapshot_cannot_order_the_scalar_and_conditional_import() {
     );
     let function = at(&db, child, "f <-");
     let call = at(&db, child, "f(2)");
-    let message = "Can't rename: `f` is reassigned to a non-function at main.R:1:1, so renaming would change which function `f()` calls.";
+    // The scalar precedes the call, so it cannot hide the function.
     head(&db, call, "function(x)");
-    check(&db, function, &[function], &[function, call], Err(message));
-    refuse(&db, call, message);
+    let sites = [function, call];
+    for cursor in sites {
+        check(&db, cursor, &[function], &sites, Ok(&sites));
+    }
 }
 
 #[test]

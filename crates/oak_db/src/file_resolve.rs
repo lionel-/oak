@@ -897,7 +897,7 @@ where
     fn path(&mut self, sourcing: Option<SourcingPath>) -> Self::State {
         self.inner.path(sourcing);
         FrameWrites {
-            rank: sourcing.and_then(|path| path.rank),
+            rank: sourcing.and_then(SourcingPath::pinned_rank),
             skipped: None,
         }
     }

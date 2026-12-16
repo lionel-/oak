@@ -662,12 +662,8 @@ fn test_sourced_file_read_bound_by_its_own_top_level() {
     ]);
 }
 
-/// `helper.R`, which `main.R` sources, binds `x` at its top level and reads
-/// it in a function body. The own path ends at that top level. The path
-/// from `main.R` reads `main.R`'s end-of-file `x`, the import from the call,
-/// which ends it: one more step, file layer binding and end-of-file read.
-/// Cold, reading it indexes `main.R`, whose `source()` call resolves through
-/// `main.R`'s layers and search-path tail.
+/// The call view has no later writes, so lookup reuses the child's own
+/// step and infers no end-of-file or sourcing-call place.
 #[test]
 fn test_sourced_file_lazy_read_bound_by_its_own_top_level() {
     let mut cost = CostDb::new();
@@ -679,9 +675,8 @@ fn test_sourced_file_lazy_read_bound_by_its_own_top_level() {
     let read = *offsets(&cost.db, helper, "x\n").last().unwrap();
     let reads = [0, 1].map(|_| cost.measured_read(helper, read));
     let work = LookupCounts {
-        step_evaluations: 3,
+        step_evaluations: 2,
         file_layer_bindings: 1,
-        end_of_file_reads: 1,
         ..LookupCounts::default()
     };
     assert_eq!(reads, [
@@ -689,11 +684,10 @@ fn test_sourced_file_lazy_read_bound_by_its_own_top_level() {
             Cost {
                 work: LookupCounts {
                     tail_expansions: 1,
+                    source_call_views: 1,
                     ..work
                 },
                 cross_file_layers: 2,
-                resolve_export: 1,
-                end_of_file_place: 1,
                 infer_definition_types: 1,
                 ..Cost::default()
             },
@@ -707,6 +701,49 @@ fn test_sourced_file_lazy_read_bound_by_its_own_top_level() {
             String::from("1L")
         ),
     ]);
+}
+
+/// The later writes are shared across reads. Changing an unrelated write
+/// or replacing one write by two of the same type does not reinfer `y`.
+#[test]
+fn lazy_reads_after_source_depend_on_the_demanded_value() {
+    for prefix in ["x <- 1\n", ""] {
+        let mut cost = CostDb::new();
+        let main = "source('h.R')\nx <- 2\nz <- 0\nx <- 3\n";
+        let files = workspace_scripts(&mut cost, &[
+            ("main.R", main),
+            (
+                "h.R",
+                &format!("{prefix}f <- function() {{ y <- x; x; y\n}}"),
+            ),
+        ]);
+        let reader = files[1];
+        let y = definition_of_y(&cost.db, reader);
+        for (edit, expected, reads) in [
+            (main.to_string(), "2 | 3", 1),
+            (main.replace("z <- 0", "z <- 100"), "2 | 3", 1),
+            (
+                main.replace("x <- 2", "if (k) x <- 2 else x <- 2"),
+                "2 | 3",
+                1,
+            ),
+            (main.replace("x <- 2", "x <- 4"), "4 | 3", 2),
+        ] {
+            files[0]
+                .set_source_text_override(&mut cost.db)
+                .to(Some(edit));
+            let expected = if prefix.is_empty() {
+                expected.to_string()
+            } else {
+                format!("1 | {expected}")
+            };
+            for needle in ["y\n", "x;"] {
+                let ty = place_load_at(&cost.db, reader, needle, place_load);
+                assert_eq!(ty.display(&cost.db).to_string(), expected);
+            }
+            assert_eq!(cost.inferences_of(y), reads);
+        }
+    }
 }
 
 /// A function in `main.R` sources `helper.R`, so `helper.R`'s top-level read
@@ -1122,7 +1159,7 @@ fn test_sibling_edits_reinfer_the_reader_only_when_the_value_changes() {
 }
 
 /// `helper.R` binds `y` to `x` in a function body, which reads `main.R`, the
-/// file that sources it, at its end. An edit to `main.R` that changes its
+/// file that sources it, at the call. An edit to `main.R` that changes its
 /// definitions of `x` but not their type or definedness leaves `y`'s
 /// inference as it was.
 #[test]
@@ -1143,7 +1180,7 @@ fn test_lazy_file_layer_edit_that_keeps_the_value_does_not_reinfer_the_reader() 
                 "own chain",
                 "base stub: undefined",
                 "chain from main.R",
-                "file main.R: definite"
+                "sourcing main.R: definite"
             ])
         )
     );
@@ -1601,7 +1638,6 @@ fn test_fan_in() {
                 assert_eq!(read, ([cold, warm], String::from("1")));
                 continue;
             }
-            let eager = usize::from(!lazy);
             let lazy = usize::from(lazy);
             let cold = Cost {
                 work: LookupCounts {
@@ -1609,16 +1645,16 @@ fn test_fan_in() {
                     alternative_builds: 1,
                     alternative_chains: size + 1,
                     tail_expansions: 3 * size + 1,
-                    source_call_views: eager * size,
-                    source_call_bindings: eager * size,
-                    file_layer_bindings: size,
+                    source_call_views: size,
+                    source_call_bindings: size,
+                    file_layer_bindings: (1 + lazy) * size,
                     ..LookupCounts::default()
                 },
                 cross_file_layers: size + 1 + lazy * size,
                 inherited_layers: size + 1,
-                binding_at_source_call: eager * size,
-                source_call_binds: eager * size,
-                resolve_export: 1 + lazy * size,
+                binding_at_source_call: size,
+                source_call_binds: size,
+                resolve_export: 1,
                 ..Cost::default()
             };
             let warm = Cost {
@@ -1627,8 +1663,8 @@ fn test_fan_in() {
                     alternative_builds: 1,
                     alternative_chains: size + 1,
                     tail_expansions: size + 1,
-                    source_call_bindings: eager * size,
-                    file_layer_bindings: size,
+                    source_call_bindings: size,
+                    file_layer_bindings: (1 + lazy) * size,
                     ..LookupCounts::default()
                 },
                 ..Cost::default()
@@ -1979,16 +2015,19 @@ fn a_covered_callee_builds_caller_tails_only_for_non_functions() {
             ("helper.R", "f <- function(own) 0; h <- function() f()"),
         ])[1];
         let read = offsets(&cost.db, helper, "f()")[0];
-        for _ in 0..2 {
+        for cold in [1, 0] {
             let (counts, ty) = cost.measured_read(helper, read);
             assert_eq!(ty, expected);
             assert_eq!(counts.work.alternative_builds, tails);
             assert_eq!(counts.work.alternative_chains, tails);
-            assert_eq!(counts.work.end_of_file_reads, 1);
+            assert_eq!(counts.work.end_of_file_reads, 0);
             assert_eq!(counts.work.file_layer_bindings, 1);
-            assert_eq!(counts.source_call_place, 0);
+            assert_eq!(counts.source_call_place, cold);
         }
-        assert_eq!(cost.executions("end_of_file_place"), 1);
+        assert_eq!(cost.executions("writes_after_source_call"), 1);
+        assert_eq!(cost.executions("has_writes_after_source"), 1);
+        assert_eq!(cost.executions("binding_at_source_call"), 0);
+        assert_eq!(cost.executions("end_of_file_place"), 0);
     }
 }
 

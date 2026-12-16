@@ -49,6 +49,8 @@ pub struct ArgumentEffect {
     /// Whether R may evaluate the argument in an environment other than the
     /// caller's frame. Such an argument reads no tracked value.
     pub elsewhere: bool,
+    /// A captured assignment value can run when the binding is forced.
+    pub(crate) delayed_value: bool,
     /// Read this inert environment before the code it places.
     pub(crate) before_code: bool,
 }

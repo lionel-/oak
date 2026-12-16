@@ -320,6 +320,7 @@ impl CallMatch<'_> {
                 effect,
                 elsewhere,
                 before_code,
+                delayed_value: delayed.is_some_and(|(value, _)| argument.formal == Some(value)),
             });
         }
         Some(arguments)
@@ -989,6 +990,7 @@ fn inert_arguments(count: usize) -> Vec<ArgumentEffect> {
         effect: Some(ResolvedArgumentEffect::Quote { holes: Vec::new() }),
         elsewhere: false,
         before_code: false,
+        delayed_value: false,
     };
     vec![inert; count]
 }

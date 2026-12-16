@@ -66,9 +66,8 @@ fn test_case_folded_collation_tie_locates_self_exactly() {
 
 #[test]
 fn test_deferred_successor_hit_still_unions_inherited_contexts() {
-    // `b.R` wins in the Shiny environment. The sourcing path starts at
-    // `a.R`'s own top level, whose conditional `x` contributes, then
-    // `main.R`'s assignment after `source()` wins there.
+    // `b.R` wins in the Shiny environment. The sourcing path sees
+    // `main.R`'s possible overwrite before `a.R`'s conditional `x`.
     let mut db = TestDb::new();
     let (_, files) = script_workspace(&mut db, &[
         ("ws/app.R", "shinyApp(ui, server)\n"),
@@ -84,8 +83,8 @@ fn test_deferred_successor_hit_still_unions_inherited_contexts() {
 
     assert_eq!(defs.len(), 3);
     assert_eq!(defs[0].file(&db), b);
-    assert_eq!(defs[1].file(&db), a);
-    assert_eq!(defs[2].file(&db), main);
+    assert_eq!(defs[1].file(&db), main);
+    assert_eq!(defs[2].file(&db), a);
 }
 
 #[test]
@@ -109,8 +108,7 @@ fn test_conditional_successors_keep_parent_and_inherited_candidates() {
 fn test_deferred_successor_and_inherited_converge_and_dedupe() {
     // The successor and the inherited context both reach `shared.R`'s `x`
     // through different forwards. The converging definition is reported once.
-    // The sourcing path also starts at `a.R`'s own top level, whose
-    // conditional `x` follows.
+    // The sourcing path then reaches `a.R`'s conditional `x`.
     let mut db = TestDb::new();
     let (_, files) = script_workspace(&mut db, &[
         ("ws/app.R", "shinyApp(ui, server)\n"),
@@ -700,11 +698,10 @@ fn test_sourced_shiny_r_file_sees_sibling_and_sourcing_file() {
 
 /// `app.R` sources `R/a.R`, whose own top level binds `x` on every path
 /// behind the sibling `R/b.R`'s conditional `x`. The own path ends at that
-/// top level. `app.R` sources `a.R` at its top level, so its path holds the
-/// lexical scope and `app.R`'s end-of-file `x`, the import from the call,
-/// which resolves to `a.R`'s own `x` and ends the path.
+/// top level. `app.R` publishes no later `x`, so its sourcing path holds
+/// the lexical scope and `a.R`'s own `x`, which ends the path.
 #[test]
-fn test_definite_own_top_level_behind_a_possible_sibling_reads_the_caller_end_of_file() {
+fn test_definite_own_top_level_behind_a_possible_sibling_ends_the_sourcing_path() {
     let mut db = TestDb::new();
     let (_, files) = script_workspace(&mut db, &[
         ("ws/app.R", "source(\"R/a.R\")\nshinyApp(ui, server)\n"),
@@ -764,10 +761,9 @@ fn test_definite_own_top_level_behind_a_possible_sibling_reads_the_caller_end_of
 /// `app.R` sources `R/a.R`, which the app also autoloads before `R/b.R`.
 /// Both bind `x` definitely. A lazy use in `a.R` gets `b.R`'s `x`
 /// on the loader path, and `a.R`'s own `x` on the sourcing path, though
-/// `b.R` hides it on the loader path: the path starts with `app.R`'s
-/// end-of-file `x`, the import from the call, which forwards to `a.R`'s.
+/// `b.R` hides it on the loader path. `app.R` has no later write.
 #[test]
-fn test_end_of_file_sourcing_path_keeps_a_definite_own_binding_behind_a_sibling() {
+fn test_sourcing_path_keeps_a_definite_own_binding_behind_a_sibling() {
     let mut db = TestDb::new();
     let (_, files) = script_workspace(&mut db, &[
         ("ws/app.R", "source(\"R/a.R\")\nshinyApp(ui, server)\n"),

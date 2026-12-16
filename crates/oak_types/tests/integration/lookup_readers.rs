@@ -696,7 +696,7 @@ fn test_function_body_read_under_a_pinned_source_call() {
                 "own chain",
                 "package stats: definite",
                 "chain from main.R",
-                "file main.R: definite"
+                "sourcing main.R: definite"
             ])
         )
     );
@@ -751,14 +751,15 @@ fn test_reads_under_two_pinned_source_calls_with_distinct_writes() {
     assert_eq!(
         sourced_case(main, helper, "x\n"),
         (
-            shown("TRUE"),
+            shown("\"two\" | TRUE | 1L"),
             steps(&[
                 "lexical: undefined",
                 "own chain",
                 "package stats: undefined",
                 "base stub: undefined",
                 "chain from main.R",
-                "file main.R: definite"
+                "after source in main.R: possible",
+                "sourcing main.R: definite"
             ])
         )
     );
@@ -793,14 +794,17 @@ fn test_reads_under_two_pinned_source_calls_with_a_write_between_them() {
     assert_eq!(
         sourced_case(main, helper, "x\n"),
         (
-            shown("\"two\""),
+            shown("1L | \"two\""),
             steps(&[
                 "lexical: undefined",
                 "own chain",
                 "package stats: undefined",
                 "base stub: undefined",
                 "chain from main.R",
-                "file main.R: definite"
+                "after source in main.R: possible",
+                "sourcing main.R: possible",
+                "package stats: undefined",
+                "base stub: undefined"
             ])
         )
     );
@@ -2118,7 +2122,7 @@ fn a_sourced_callee_skips_the_shared_frame_before_the_callers_attaches() {
         (
             "library(front); source('helper.R'); f <- function(later) 0",
             "f <- 1; h <- function() f(1)",
-            "function(later)",
+            "function(later) | function(attached)",
         ),
     ] {
         let files = workspace_scripts(&mut db, &[("main.R", main), ("helper.R", helper)]);
@@ -2592,7 +2596,7 @@ fn a_shared_grandparent_precedes_the_loader_parent() {
         "own chain",
         "base stub: undefined",
         "chain from app.R",
-        "file app.R: possible",
+        "sourcing app.R: possible",
         "file gp.R: definite",
         "file global.R: definite",
     ]);

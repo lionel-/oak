@@ -48,6 +48,9 @@ impl<'db> ValueVisit<'db> for Views<'_> {
             StepSource::Bindings { .. } => String::from("bindings"),
             StepSource::EndOfFile(file) => format!("end of file {}", file_name(self.db, *file)),
             StepSource::EagerFile(file) => format!("eager file {}", file_name(self.db, *file)),
+            StepSource::AfterSource(file, _) => {
+                format!("after source in {}", file_name(self.db, *file))
+            },
             StepSource::SourceCall(view) => {
                 format!("source call {}", file_name(self.db, view.file()))
             },
@@ -100,7 +103,7 @@ fn test_lexical_scope_and_own_top_level_read_their_bindings() {
 /// A loader sibling, and a sourcing file read from a function body, are read
 /// at the end of the file.
 #[test]
-fn test_loader_sibling_and_lazy_file_layer_read_at_end_of_file() {
+fn test_loader_sibling_at_end_of_file_and_lazy_caller_at_source() {
     let mut db = OakDatabase::new();
     let files = workspace_package(&mut db, "mypkg", &[
         ("a.R", "f <- function() x\n"),
@@ -123,7 +126,24 @@ fn test_loader_sibling_and_lazy_file_layer_read_at_end_of_file() {
             "own",
             "package: unbound",
             "from main.R",
-            "end of file main.R: definite"
+            "source call main.R: definite"
+        ])
+    );
+
+    let mut db = OakDatabase::new();
+    let files = workspace_scripts(&mut db, &[
+        ("main.R", "source('helper.R')\nx <- 2\n"),
+        ("helper.R", "x <- 1\ng <- function() x\n"),
+    ]);
+    assert_eq!(
+        views_at(&db, files[1], "x\n"),
+        lines(&[
+            "bindings: unbound",
+            "own",
+            "bindings: definite",
+            "from main.R",
+            "after source in main.R: possible",
+            "bindings: definite"
         ])
     );
 }

@@ -166,6 +166,7 @@ mod testing {
             let label = match kind {
                 LayerKind::BaseStub => String::from("base stub"),
                 LayerKind::File(file) => format!("file {}", file_name(db, file)),
+                LayerKind::AfterSource(file) => format!("after source in {}", file_name(db, file)),
                 LayerKind::Sourcing(file) => format!("sourcing {}", file_name(db, file)),
                 LayerKind::ImportFrom(package) => format!("importFrom of {}", package.name(db)),
                 LayerKind::Import(package) => format!("import {}", package.name(db)),
@@ -196,6 +197,7 @@ mod testing {
         BaseStub,
         File(File),
         Sourcing(File),
+        AfterSource(File),
         ImportFrom(Package),
         Import(Package),
         Package(Package),
@@ -205,6 +207,13 @@ mod testing {
     }
 
     impl LayerLabel {
+        pub(crate) fn after_source(file: File) -> Self {
+            Self {
+                kind: LayerKind::AfterSource(file),
+                certain: true,
+            }
+        }
+
         pub(crate) fn of(layer: &StepLayer) -> Self {
             let (kind, certain) = match layer {
                 StepLayer::Import { layer, certain } => {

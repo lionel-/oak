@@ -148,6 +148,27 @@ fn test_rename_from_either_arm_renames_both_arms() {
 }
 
 #[test]
+fn test_rename_from_super_assignment_in_a_body() {
+    // Renaming only the super-assignment would make k() return 0 instead of 1.
+    let mut db = OakDatabase::new();
+    let source = "x <- 0\ng <- function() x <<- 1\nx\nk <- function() x\ng()\nk()\n";
+    let file = upsert(&mut db, "test.R", source);
+    let cursor = offset_of(&db, file, "x <<-");
+    assert_eq!(pairs(&find_references(&db, file, cursor, true)), [
+        (file, range(23, 24)),
+        (file, range(31, 32)),
+        (file, range(49, 50)),
+    ]);
+    let edits = rename(&db, file, cursor, "renamed").unwrap();
+    assert_eq!(edit_ranges(&edits), [
+        range(0, 1),
+        range(23, 24),
+        range(31, 32),
+        range(49, 50),
+    ]);
+}
+
+#[test]
 fn test_rename_links_successive_replacements() {
     // Each write's root reads the write before it, which links the chain
     // back to `x <- 1`.
@@ -290,6 +311,17 @@ fn test_rename_assign_call_keeps_quotes() {
         (range(7, 12), "\"bar\""),
         (range(17, 20), "bar"),
     ]);
+}
+
+#[test]
+fn test_rename_refuses_global_assign_in_a_body() {
+    // Editing just the name string would leave print(x) unbound.
+    let mut db = OakDatabase::new();
+    let source = "g <- function() assign(\"x\", 2, envir = globalenv())\ng()\nprint(x)\n";
+    let file = upsert(&mut db, "test.R", source);
+    let cursor = offset_of(&db, file, "x\"");
+    let err = rename(&db, file, cursor, "renamed").unwrap_err();
+    assert_eq!(err.to_string(), "Can't rename identifier at cursor.");
 }
 
 #[test]

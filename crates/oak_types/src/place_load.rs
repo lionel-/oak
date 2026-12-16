@@ -307,6 +307,9 @@ fn load_step<'db, P>(
         },
         StepSource::EndOfFile(file) => read_end_of_file_place(db, *file, name).chain_type()?,
         StepSource::SourceCall(view) => source_call_view_type(db, view, name)?,
+        StepSource::AfterSource(file, rank) => {
+            source_call_place(db, *file, SourcePoint::After(*rank), name).chain_type()?
+        },
         StepSource::EagerFile(_) => Type::Unknown,
         StepSource::Package(package) => package_type(package),
     })
@@ -390,6 +393,14 @@ fn end_of_file_place_cycle_recover<'db>(
     place.cycle_normalized(db, *previous, cycle)
 }
 
+/// Keep the two sets of definitions in separate memos. Both can take
+/// part in the same inference cycle through the sourced file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum SourcePoint {
+    At(SourceRank),
+    After(SourceRank),
+}
+
 /// The union of the types of `name` at each call of `view`
 /// ([`source_call_place()`]), or `None` when it reaches none of them.
 ///
@@ -404,8 +415,10 @@ fn source_call_view_type<'db>(
 ) -> Option<Type<'db>> {
     let mut builder = UnionBuilder::new(db);
     let mut reached = false;
-    for &rank in view.ranks() {
-        if let Place::Defined { ty, .. } = source_call_place(db, view.file(), rank, name) {
+    for rank in view.ranks() {
+        if let Place::Defined { ty, .. } =
+            source_call_place(db, view.file(), SourcePoint::At(rank), name)
+        {
             reached = true;
             builder.add_in_place(ty);
         }
@@ -413,22 +426,23 @@ fn source_call_view_type<'db>(
     reached.then(|| builder.build())
 }
 
-/// The type and definedness of `name` at load-time `source()` call `rank` of
-/// `file`: the union of the types of the definitions that reach the call,
-/// definite when the name is bound on every path to the call. `Undefined`
-/// when no write reaches the call.
+/// At a load-time call, join the definitions reaching the call, definite
+/// when the name is bound on every path. After a direct call, join the
+/// later writes as possible: a function may run before any one of them.
 ///
 /// Keyed by the call rather than the reading use, so every read in the
 /// sourced file, and every file the call view reaches, shares one result.
-/// Reads [`File::binding_at_source_call()`], so it depends on the definitions
-/// at the call, not on the sourcing file's semantic index.
+/// Reads [`File::binding_at_source_call()`] or [`File::writes_after_source_call()`],
+/// not the sourcing file's semantic index.
 ///
 /// Needs the same cycle recovery as [`end_of_file_place()`]: a definition
 /// at the call can read the sourced file, whose read goes back through this
 /// call, as in `main.R` `source("a.R"); x <- y; source("a.R")` with `a.R`
 /// `y <- x`. The inference of `x <- y` reads `y` at the first call's view,
 /// and the read of `x` in `a.R` reaches this query for the second call,
-/// whose definition of `x` is that same `x <- y`.
+/// whose definition of `x` is that same `x <- y`. A later write can also
+/// read an import whose definition reads back through the later writes,
+/// as in `source("a.R"); x <- y` with `y <- 2; f <- function() y <<- x`.
 #[salsa::tracked(
     returns(copy),
     cycle_initial = source_call_place_cycle_initial,
@@ -437,23 +451,37 @@ fn source_call_view_type<'db>(
 pub(crate) fn source_call_place<'db>(
     db: &'db dyn Db,
     file: File,
-    rank: SourceRank,
+    point: SourcePoint,
     name: Name<'db>,
 ) -> Place<'db> {
-    let Some(at_call) = file.binding_at_source_call(db, rank, name) else {
-        return Place::Undefined;
+    let (definitions, definedness) = match point {
+        SourcePoint::At(rank) => {
+            let Some(at_call) = file.binding_at_source_call(db, rank, name) else {
+                return Place::Undefined;
+            };
+            (
+                at_call.definitions(),
+                Definedness::from_definite(at_call.is_definite()),
+            )
+        },
+        SourcePoint::After(rank) => {
+            let writes = file.writes_after_source_call(db, rank, name);
+            if writes.is_empty() {
+                return Place::Undefined;
+            }
+            (writes.as_slice(), Definedness::PossiblyUndefined)
+        },
     };
-    let definedness = Definedness::from_definite(at_call.is_definite());
     // `binding_at_source_call()` keeps only the definitions that resolve.
     // When none does, which the resolver doesn't produce today, the empty
     // union would be `Never` and mark the code after the read unreachable.
     // Type it `Unknown`, as `bindings_type()` types bindings without
     // definitions.
-    if at_call.definitions().is_empty() {
+    if definitions.is_empty() {
         return Place::defined(Type::Unknown, definedness);
     }
     let mut builder = UnionBuilder::new(db);
-    for definition in at_call.definitions() {
+    for definition in definitions {
         builder.add_in_place(binding_type(db, *definition));
     }
     Place::defined(builder.build(), definedness)
@@ -463,7 +491,7 @@ fn source_call_place_cycle_initial<'db>(
     _db: &'db dyn Db,
     id: salsa::Id,
     _file: File,
-    _rank: SourceRank,
+    _point: SourcePoint,
     _name: Name<'db>,
 ) -> Place<'db> {
     Place::defined(Type::divergent(id), Definedness::AlwaysDefined)
@@ -475,7 +503,7 @@ fn source_call_place_cycle_recover<'db>(
     previous: &Place<'db>,
     place: Place<'db>,
     _file: File,
-    _rank: SourceRank,
+    _point: SourcePoint,
     _name: Name<'db>,
 ) -> Place<'db> {
     place.cycle_normalized(db, *previous, cycle)

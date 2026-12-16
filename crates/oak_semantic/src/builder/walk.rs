@@ -80,6 +80,7 @@ use crate::semantic_index::Use;
 use crate::semantic_index::UseId;
 use crate::semantic_index::UseKind;
 use crate::use_def_map::FlowSnapshot;
+use crate::use_def_map::WriteTiming;
 
 // Traversal
 
@@ -630,8 +631,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // Read back what the scan cached: the sourced files, each with its
         // resolution. The scan is the single point that extracts the paths and
         // consults `resolve_source`, so the walk never re-parses or re-resolves.
-        let sourced = match self.scan.call_resolutions.get(&range) {
-            Some(resolution) => resolution.source.clone(),
+        let (sourced, single_file) = match self.scan.call_resolutions.get(&range) {
+            Some(resolution) => (resolution.source.clone(), resolution.single_file),
             None => return,
         };
 
@@ -641,9 +642,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // nothing there and let the sourced file fall back to whole-file
         // exports. Record before adding imports so the snapshot excludes
         // writes from this execution of the call.
-        if self.enclosing_lazy_scope(self.current_scope).is_none() {
-            self.walk.use_def_maps[ScopeId::from(0)].record_source_call(call_offset);
-        }
+        let rank = self
+            .enclosing_lazy_scope(self.current_scope)
+            .is_none()
+            .then(|| self.walk.use_def_maps[ScopeId::from(0)].record_source_call(call_offset));
+        let direct = rank.filter(|_| {
+            single_file &&
+                self.current_scope == ScopeId::from(0) &&
+                !self.walk.cursor.in_loop &&
+                !self.walk.cursor.dead
+        });
 
         for SourcedFile {
             path,
@@ -706,6 +714,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     scope: self.current_scope,
                 });
             }
+            // The call's own imports aren't later writes. Start the suffix
+            // only after publishing them. A loop has no single cut.
+            if let Some(rank) = direct {
+                self.walk.use_def_maps[self.current_scope].finish_direct_source(rank, file);
+            }
         }
     }
 
@@ -754,7 +767,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         for (value, actual) in Actual::in_order(&items, &effects) {
             LoopVisitor::<Walk>::in_actual(self, actual.placement, &value, |this| {
                 let Some(effect) = &actual.effect else {
+                    // A delayed value has no scope of its own. Preserve the
+                    // ordinary argument walk, but not its publication time.
+                    let outer = this.walk.in_delayed_value;
+                    this.walk.in_delayed_value |= actual.delayed_value;
                     this.walk_ordinary_argument(&value);
+                    this.walk.in_delayed_value = outer;
                     return;
                 };
                 match effect {
@@ -910,6 +928,19 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.add_definition_with_coverage(name, flags, kind, range, Some(PathCoverage::Full));
     }
 
+    fn write_timing(&self, owner: ScopeId) -> WriteTiming {
+        // Only file-scope writes enter a source suffix. Do not retain
+        // nested locals just because their body runs at an unknown time.
+        if owner == ScopeId::from(0) &&
+            (self.walk.in_delayed_value ||
+                self.enclosing_lazy_scope(self.current_scope).is_some())
+        {
+            WriteTiming::Deferred
+        } else {
+            WriteTiming::Ordered
+        }
+    }
+
     fn add_definition_with_coverage(
         &mut self,
         name: &str,
@@ -939,8 +970,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.walk.use_def_maps[self.current_scope]
                 .record_index_only_definition(symbol_id, def_id);
         } else {
+            let timing = self.write_timing(self.current_scope);
             self.walk.use_def_maps[self.current_scope]
-                .record_definition(symbol_id, def_id, coverage);
+                .record_definition(symbol_id, def_id, coverage, timing);
             // A lazy block runs at an unknown time, so each of its
             // definitions is possible in the caller. An eager block's are
             // recorded when it ends (see
@@ -1039,7 +1071,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if lazy {
             self.walk.use_def_maps[owner].record_lazy_definition(symbol_id, def_id);
         } else {
-            self.walk.use_def_maps[owner].record_super_definition(symbol_id, def_id);
+            let timing = self.write_timing(owner);
+            self.walk.use_def_maps[owner].record_super_definition(symbol_id, def_id, timing);
         }
 
         let reaches_end = !lazy && !self.scopes[owner].kind.is_lazy();
@@ -1131,8 +1164,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 kind,
                 range,
             });
+            let timing = self.write_timing(frame);
             self.walk.use_def_maps[frame].ensure_symbol(symbol_id);
-            self.walk.use_def_maps[frame].record_super_definition(symbol_id, def_id);
+            self.walk.use_def_maps[frame].record_super_definition(symbol_id, def_id, timing);
             return;
         };
 
@@ -1159,8 +1193,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             kind,
             range,
         });
+        let timing = self.write_timing(target_scope);
         self.walk.use_def_maps[target_scope].ensure_symbol(target_symbol);
-        self.walk.use_def_maps[target_scope].record_super_definition(target_symbol, target_def_id);
+        self.walk.use_def_maps[target_scope].record_super_definition(
+            target_symbol,
+            target_def_id,
+            timing,
+        );
     }
 
     fn add_assign_definitions(

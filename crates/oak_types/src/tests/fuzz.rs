@@ -58,6 +58,7 @@ use crate::place_load::callee_type;
 use crate::place_load::end_of_file_place;
 use crate::place_load::place_load;
 use crate::place_load::source_call_place;
+use crate::place_load::SourcePoint;
 use crate::Length;
 use crate::Resolver;
 use crate::SemanticModel;
@@ -517,7 +518,7 @@ impl TypeProbe {
 }
 
 /// The groups of answers [`Probe::probe()`] gives, in this order: types at
-/// sites and lazy uses, end-of-file places, and places at `source()` calls.
+/// sites and lazy uses, end-of-file places, and places at and after `source()` calls.
 const GROUPS: usize = 3;
 
 impl Probe for TypeProbe {
@@ -776,16 +777,15 @@ fn source_call_places(
         // A rank past the last call answers `Undefined` on both sides.
         for rank in 0..file.source_rank_bound() {
             for name in names {
-                let place = source_call_place(
-                    db,
-                    file.file(),
-                    SourceRank::from(rank),
-                    Name::new(db, name.as_str()),
-                );
-                answers.push(format!(
-                    "{path} source call {rank} {name}: {}",
-                    render_place(db, place)
-                ));
+                let rank = SourceRank::from(rank);
+                for point in [SourcePoint::At(rank), SourcePoint::After(rank)] {
+                    let place =
+                        source_call_place(db, file.file(), point, Name::new(db, name.as_str()));
+                    answers.push(format!(
+                        "{path} source call {point:?} {name}: {}",
+                        render_place(db, place)
+                    ));
+                }
             }
         }
     }

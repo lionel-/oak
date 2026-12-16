@@ -547,6 +547,35 @@ impl SemanticIndex {
         self.source_calls.rank(offset)
     }
 
+    /// A single-file call at file scope, outside loops and dead code.
+    pub fn direct_source_rank(&self, offset: TextSize) -> Option<SourceRank> {
+        self.source_rank(offset)
+            .filter(|&rank| self.source_calls.direct_target(rank).is_some())
+    }
+
+    /// Possible file-scope writes after a direct call, ordered writes
+    /// first, then deferred writes in registration order. Repeating the
+    /// same import adds nothing to the child's own snapshot.
+    pub fn writes_after_source(
+        &self,
+        rank: SourceRank,
+        name: &str,
+    ) -> impl Iterator<Item = DefinitionId> + '_ {
+        let scope = ScopeId::from(0);
+        let target = self.source_calls.direct_target(rank);
+        self.symbol_tables[scope]
+            .id(name)
+            .filter(move |_| target.is_some())
+            .into_iter()
+            .flat_map(move |symbol| self.source_calls.writes_after(rank, symbol))
+            .filter(move |&id| {
+                !matches!(
+                    self.definitions[scope][id].kind(),
+                    DefinitionKind::Import { file, .. } if Some(file) == target
+                )
+            })
+    }
+
     /// Definitions of `name` that reach load-time `source()` call `rank`, and
     /// whether `name` may be unbound there. Includes loop-carried definitions.
     ///
@@ -591,8 +620,21 @@ impl SemanticIndex {
 
         // Definitions with empty ranges (e.g. imports) are naturally excluded
         // here since they can't contain the offset
-        let (id, def) = self.definitions(scope).contains(offset)?;
-        Some((scope, id, def))
+        let local = self.definitions(scope).contains(offset);
+        // A super-assignment can have a marker in the body or, in a
+        // delayed handler, no marker at all. Start references at the
+        // binding in the owner when there is one.
+        if local.is_none_or(|(_, def)| matches!(def.kind(), DefinitionKind::SuperAssignment(_))) {
+            for owner in self.ancestor_scope_ids(scope).skip(1) {
+                let Some((id, def)) = self.definitions(owner).contains(offset) else {
+                    continue;
+                };
+                if matches!(def.kind(), DefinitionKind::SuperAssignment(_)) {
+                    return Some((owner, id, def));
+                }
+            }
+        }
+        local.map(|(id, def)| (scope, id, def))
     }
 
     /// Find the use site at `offset`, if any.

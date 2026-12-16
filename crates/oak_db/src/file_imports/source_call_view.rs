@@ -5,6 +5,8 @@ use std::iter;
 use oak_semantic::semantic_index::CalleeKind;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::SourceRank;
+use oak_semantic::DefinitionId;
+use rustc_hash::FxHashSet;
 
 use crate::definition::trace_replacements_locally;
 use crate::definition::LocalReplacementTrace;
@@ -18,9 +20,8 @@ use crate::File;
 use crate::Name;
 
 /// A sourcing file's bindings at one or more load-time `source()` calls of the
-/// same target. Lookup in the target uses definitions that reach these calls,
-/// not the sourcing file's end-of-file definitions, because later assignments
-/// have not run yet.
+/// same target. Eager reads in the target see only the definitions that
+/// reach these calls. Lazy reads can also see later writes.
 ///
 /// Stores call ranks rather than names, definitions or offsets. Edits that
 /// preserve these ranks leave the view equal, even if bindings or offsets
@@ -28,13 +29,13 @@ use crate::Name;
 /// separately for each name at each call. Completions read
 /// [`File::listing_at_source_calls()`], tracked once for the whole view.
 ///
-/// Built only by `PinnedCalls::call_view()`, for
-/// [`build_inherited_layers()`](super::build_inherited_layers).
+/// Built by `PinnedCalls::call_view()` for eager reads and by
+/// [`File::lazy_source_calls()`] for deferred reads.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SourceCallView {
     file: File,
-    // Sorted, deduplicated and non-empty.
-    ranks: Vec<SourceRank>,
+    first: SourceRank,
+    rest: Vec<SourceRank>,
 }
 
 impl SourceCallView {
@@ -44,11 +45,14 @@ impl SourceCallView {
         first: SourceRank,
         rest: impl IntoIterator<Item = SourceRank>,
     ) -> Self {
-        let mut ranks: Vec<SourceRank> = iter::once(first).chain(rest).collect();
-        ranks.sort_unstable();
-        ranks.dedup();
+        // SourcingEdges groups the sites in walk order and keeps only
+        // the first occurrence of a target within one call.
+        let rest: Vec<_> = rest.into_iter().collect();
+        stdext::soft_assert!(iter::once(&first)
+            .chain(&rest)
+            .is_sorted_by(|left, right| left < right));
         count_work!(SourceCallView);
-        Self { file, ranks }
+        Self { file, first, rest }
     }
 
     /// The file holding the `source()` calls.
@@ -59,8 +63,12 @@ impl SourceCallView {
     /// The ranks of the `source()` calls, sorted. A rank is a position among
     /// the load-time calls in the current version of the file, so a rank kept
     /// across an edit can name a different call.
-    pub fn ranks(&self) -> &[SourceRank] {
-        &self.ranks
+    pub fn ranks(&self) -> impl Iterator<Item = SourceRank> + '_ {
+        iter::once(self.first).chain(self.rest.iter().copied())
+    }
+
+    pub(crate) fn first_rank(&self) -> SourceRank {
+        self.first
     }
 
     /// The inherited-shadow lint needs only presence and independent skip
@@ -69,9 +77,8 @@ impl SourceCallView {
         let index = self.file.semantic_index(db);
         let mut definite = true;
         let kind = self
-            .ranks
-            .iter()
-            .filter_map(|&rank| {
+            .ranks()
+            .filter_map(|rank| {
                 let bindings = index.bindings_at_source(rank, name);
                 definite &= bindings.is_some_and(|bindings| !bindings.may_be_unbound());
                 bindings.map(|bindings| index.binding_kind(ScopeId::from(0), bindings))
@@ -87,7 +94,7 @@ impl SourceCallView {
     pub(crate) fn binds(&self, db: &dyn Db, name: Name<'_>) -> SourceCallBinds {
         let mut binds = false;
         let mut bound = true;
-        for &rank in &self.ranks {
+        for rank in self.ranks() {
             count_work!(SourceCallBinding);
             let at_call = self.file.source_call_binds(db, rank, name);
             binds |= at_call.binds;
@@ -103,14 +110,14 @@ impl SourceCallView {
         db: &'db dyn Db,
         name: Name<'db>,
     ) -> Vec<Definition<'db>> {
-        count_work!(SourceCallCandidates, self.ranks.len());
+        count_work!(SourceCallCandidates, 1 + self.rest.len());
         self.join(db, name).definitions
     }
 
     /// Joins `name`'s definitions and boundness across the view's calls in
     /// rank order.
     pub(crate) fn binding<'db>(&self, db: &'db dyn Db, name: Name<'db>) -> SourceCallBinding<'db> {
-        count_work!(SourceCallBinding, self.ranks.len());
+        count_work!(SourceCallBinding, 1 + self.rest.len());
         self.join(db, name)
     }
 
@@ -118,7 +125,7 @@ impl SourceCallView {
         let mut definitions: Vec<Definition<'db>> = Vec::new();
         let mut bound_somewhere = false;
         let mut bound_everywhere = true;
-        for &rank in &self.ranks {
+        for rank in self.ranks() {
             let Some(at_call) = self.file.binding_at_source_call(db, rank, name) else {
                 bound_everywhere = false;
                 continue;
@@ -146,7 +153,30 @@ impl SourceCallView {
     /// definitions and kinds, for completions. See
     /// [`File::listing_at_source_calls()`].
     pub(crate) fn listing<'db>(&self, db: &'db dyn Db) -> &'db [ListedName<'db>] {
-        self.file.listing_at_source_calls(db, self.ranks.clone())
+        self.file
+            .listing_at_source_calls(db, self.ranks().collect())
+    }
+}
+
+/// Direct calls share a suffix starting at the earliest call. A caller
+/// can also load the same file from a loop or a nested scope, where we
+/// only know its end-of-file state.
+#[derive(Debug, PartialEq, Eq, salsa::SalsaValue)]
+pub(crate) enum LazySourceCalls {
+    Direct(SourceCallView),
+    EndOfFile,
+    Both(SourceCallView),
+}
+
+impl LazySourceCalls {
+    /// A direct view comes first, then the end-of-file alternative, if any.
+    pub(crate) fn views(&self) -> impl Iterator<Item = Option<&SourceCallView>> {
+        let direct = match self {
+            Self::Direct(view) | Self::Both(view) => Some(view),
+            Self::EndOfFile => None,
+        };
+        let end = !matches!(self, Self::Direct(_));
+        direct.into_iter().map(Some).chain(end.then_some(None))
     }
 }
 
@@ -242,6 +272,41 @@ impl<'db> BindingAtSourceCall<'db> {
 
 #[salsa::tracked]
 impl<'db> File {
+    /// Keep offsets and the caller's index out of the lazy reader's
+    /// dependencies. Neither index construction nor source-site resolution
+    /// consults the lookup walk, so this query cannot re-enter itself.
+    #[salsa::tracked(returns(ref))]
+    pub(crate) fn lazy_source_calls(self, db: &'db dyn Db, child: File) -> LazySourceCalls {
+        self.sourcing_edges(db).lazy_calls(child)
+    }
+
+    /// Possible writes after a direct call, ordered then deferred. A later
+    /// source contributes its exports, not the writes inside that file.
+    /// Like `binding_at_source_call`, this only follows definitions through
+    /// exports, never through use lookup, so it needs no cycle handler.
+    #[salsa::tracked(returns(ref))]
+    pub fn writes_after_source_call(
+        self,
+        db: &'db dyn Db,
+        rank: SourceRank,
+        name: Name<'db>,
+    ) -> Vec<Definition<'db>> {
+        let index = self.semantic_index(db);
+        self.resolve_call_writes(db, index.writes_after_source(rank, name.text(db)))
+    }
+
+    /// Only presence affects coverage. Backdate changes of definition
+    /// identity here, as at `source_call_binds`. No use lookup is involved.
+    #[salsa::tracked(returns(copy))]
+    pub(crate) fn has_writes_after_source(
+        self,
+        db: &'db dyn Db,
+        rank: SourceRank,
+        name: Name<'db>,
+    ) -> bool {
+        !self.writes_after_source_call(db, rank, name).is_empty()
+    }
+
     /// The file-scope bindings of `name` at load-time `source()` call `rank`,
     /// as [`Definition`] entities. Imports resolve through their target's
     /// exports. Returns `None` if no definition reaches the call.
@@ -268,18 +333,25 @@ impl<'db> File {
     ) -> Option<BindingAtSourceCall<'db>> {
         let index = self.semantic_index(db);
         let bindings = index.bindings_at_source(rank, name.text(db))?;
-        let mut definitions: Vec<Definition<'db>> = Vec::new();
-        for &def_id in bindings.definitions() {
-            for definition in self.resolve_definition(db, ScopeId::from(0), def_id) {
-                if !definitions.contains(&definition) {
-                    definitions.push(definition);
-                }
-            }
-        }
+        let definitions = self.resolve_call_writes(db, bindings.definitions().iter().copied());
         Some(BindingAtSourceCall {
             definitions,
             definite: !bindings.may_be_unbound(),
         })
+    }
+
+    /// Imports can forward the same site more than once. Keep its first
+    /// position in the index's order.
+    fn resolve_call_writes(
+        self,
+        db: &'db dyn Db,
+        writes: impl Iterator<Item = DefinitionId>,
+    ) -> Vec<Definition<'db>> {
+        let mut seen = FxHashSet::default();
+        writes
+            .flat_map(|id| self.resolve_definition(db, ScopeId::from(0), id))
+            .filter(|&definition| seen.insert(definition))
+            .collect()
     }
 
     /// Whether `name` is bound at load-time `source()` call `rank`, as a

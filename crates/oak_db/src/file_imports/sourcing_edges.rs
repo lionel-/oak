@@ -9,6 +9,7 @@ use rustc_hash::FxHashMap;
 use super::attach_calls;
 use super::AttachView;
 use super::CollationView;
+use super::LazySourceCalls;
 use super::OwnAttaches;
 use super::SourceCallView;
 use crate::Db;
@@ -67,6 +68,7 @@ struct SourceCall {
     /// The call's place among the load-time calls whose bindings the index
     /// records. Every eager call has one.
     rank: SourceRank,
+    direct: bool,
     /// The attaches visible at the call.
     sees: AttachSet,
     /// The call's resolved workspace targets in load order: one for
@@ -138,6 +140,7 @@ impl File {
                     let call_index = index.source_rank(offset).map(|rank| {
                         calls.push(SourceCall {
                             rank,
+                            direct: index.direct_source_rank(offset).is_some(),
                             sees: attach_set(AttachView::Eager(offset)),
                             targets: Vec::new(),
                         });
@@ -349,6 +352,27 @@ impl<'a> Unpinned<'a> {
 }
 
 impl SourcingEdges {
+    /// Classify only the entries grouped under this target. The per-child
+    /// query backdates when another target's calls or attaches change.
+    pub(super) fn lazy_calls(&self, child: File) -> LazySourceCalls {
+        let Some(calls) = self.by_target.get(&child) else {
+            return LazySourceCalls::EndOfFile;
+        };
+        let mut direct = calls.eager.iter().filter_map(|entry| {
+            let call = self.call(entry.call);
+            call.direct.then_some(call.rank)
+        });
+        let Some(first) = direct.next() else {
+            return LazySourceCalls::EndOfFile;
+        };
+        let view = SourceCallView::at_calls(self.file, first, direct);
+        if calls.lazy || view.ranks().count() != calls.eager.len() {
+            LazySourceCalls::Both(view)
+        } else {
+            LazySourceCalls::Direct(view)
+        }
+    }
+
     pub(super) fn has_attaches(&self) -> bool {
         !self.attaches.is_empty()
     }

@@ -916,9 +916,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     .attached_so_far
                     .record_candidates(range.start(), &mut self.scan.attach_candidates);
             }
+            let single_path = paths.len() == 1;
             for sourced in paths {
-                let resolutions = self.scan_source_call(&sourced, range, destination, coverage);
-                let entries = &mut self.scan.call_resolutions.entry(range).or_default().source;
+                let (resolutions, is_file) =
+                    self.scan_source_call(&sourced, range, destination, coverage);
+                let call = self.scan.call_resolutions.entry(range).or_default();
+                call.single_file = single_path && is_file;
+                let entries = &mut call.source;
 
                 // Nothing resolved, so keep the path as written for a consumer
                 // to report. A directory that holds no scanned R files lands
@@ -991,6 +995,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let actuals: Vec<_> = items
             .iter()
             .map(|item| Actual {
+                delayed_value: false,
                 effect: None,
                 placement: ActualPlacement::Selected,
                 before_code: item
@@ -1030,6 +1035,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     .and_then(|arg| arg.value())
                     .is_some_and(|value| value.syntax().text_trimmed_range() == block);
                 ArgumentEffect {
+                    delayed_value: false,
                     effect: is_block.then_some(ResolvedArgumentEffect::EvalQ {
                         env: EvalEnv::Current,
                         timing: EvalTiming::Eager,
@@ -1090,6 +1096,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     ActualPlacement::Selected
                 };
                 Actual {
+                    delayed_value: argument.delayed_value,
                     effect: argument.effect,
                     placement,
                     before_code: !uncertain_callee && argument.before_code,
@@ -1539,7 +1546,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     /// Resolve one `sourced` path, bind the names it brings in, and return its
-    /// resolutions for the caller to cache. A directory yields one per R file
+    /// resolutions and whether it names a file. A directory yields one per R file
     /// in it, in load order; a file yields at most one. Empty when the resolver
     /// can't locate the target.
     ///
@@ -1550,25 +1557,30 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         source_range: TextRange,
         destination: SourceDestination,
         coverage: Option<PathCoverage>,
-    ) -> Vec<SourceResolution> {
-        let mut resolutions = match sourced.target {
-            SourceTarget::File => self
-                .resolver
-                .resolve_source(&sourced.path)
-                .into_iter()
-                .collect(),
-            SourceTarget::Dir(walk) => self.resolver.resolve_source_dir(&sourced.path, walk),
-            // A file has precedence over a directory of the same name.
+    ) -> (Vec<SourceResolution>, bool) {
+        // FileOrDir prefers a file. A directory with only one entry is
+        // still a directory, not a direct call of that file.
+        let (mut resolutions, is_file) = match sourced.target {
+            SourceTarget::File => (
+                self.resolver
+                    .resolve_source(&sourced.path)
+                    .into_iter()
+                    .collect(),
+                true,
+            ),
+            SourceTarget::Dir(walk) => {
+                (self.resolver.resolve_source_dir(&sourced.path, walk), false)
+            },
             SourceTarget::FileOrDir(walk) => match self.resolver.resolve_source(&sourced.path) {
-                Some(resolution) => vec![resolution],
-                None => self.resolver.resolve_source_dir(&sourced.path, walk),
+                Some(resolution) => (vec![resolution], true),
+                None => (self.resolver.resolve_source_dir(&sourced.path, walk), false),
             },
         };
 
         for resolution in &mut resolutions {
             self.record_source_resolution(resolution, source_range, destination, coverage);
         }
-        resolutions
+        (resolutions, is_file)
     }
 
     /// Where the selected environment is relative to the frame being scanned.
@@ -2012,6 +2024,7 @@ pub(super) struct CallResolution {
     pub(super) arguments: ArgumentEffects,
     pub(super) attach: Option<(String, Option<PathCoverage>)>,
     pub(super) source: Vec<SourcedFile>,
+    pub(super) single_file: bool,
     pub(super) assign: Vec<(AssignBinding, Option<PathCoverage>)>,
 }
 
@@ -2829,6 +2842,7 @@ pub(super) enum ScanOrder {
 /// The selected treatment for one actual, including whether the evaluation
 /// could take place outside the frame selected for indexing.
 pub(super) struct Actual {
+    pub(super) delayed_value: bool,
     /// Visit this inert argument before the code it places.
     before_code: bool,
     pub(super) effect: Option<ResolvedArgumentEffect>,

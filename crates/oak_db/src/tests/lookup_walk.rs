@@ -24,29 +24,27 @@ type Row<'a> = (&'a [(&'a str, &'a str)], usize, &'a [&'a str]);
 
 /// From the lazy read of `x` in `g()`, each path that the sourced file's
 /// caller begins ends at a definite step, and only its last step is definite,
-/// whichever of the caller's end-of-file binding and the sourced file's own
-/// top level comes last.
+/// at the sourced file's own top level.
 #[test]
 fn test_only_the_last_step_of_each_path_is_definite() {
     let after = "source(\"defs.R\")\nx <- \"after\"\n";
     let rows: &[Row] = &[
-        // The caller's later write ends its path.
+        // A caller's later write may not have run yet.
         (&[("defs.R", DEFS), ("main.R", after)], 0, &[
             "own: defs.R:1",
-            "main.R: main.R:2",
+            "main.R: main.R:2?, defs.R:1",
         ]),
-        // The caller's end-of-file binding is the import of `defs.R`.
+        // The caller has no later write.
         (
             &[("defs.R", DEFS), ("main.R", "source(\"defs.R\")\n")],
             0,
             &["own: defs.R:1", "main.R: defs.R:1"],
         ),
-        // A conditional call leaves the caller's binding possible, so its path
-        // goes on to the own top level.
+        // On the sourcing path, even a conditional call has run.
         (
             &[("defs.R", DEFS), ("main.R", "if (c) source(\"defs.R\")\n")],
             0,
-            &["own: defs.R:1", "main.R: defs.R:1?, defs.R:1"],
+            &["own: defs.R:1", "main.R: defs.R:1"],
         ),
         (
             &[
@@ -57,11 +55,9 @@ fn test_only_the_last_step_of_each_path_is_definite() {
                 ),
             ],
             0,
-            &["own: defs.R:1", "main.R: defs.R:1 main.R:2?, defs.R:1"],
+            &["own: defs.R:1", "main.R: main.R:2?, defs.R:1"],
         ),
-        // The import and the conditional write bind `x` on every path at
-        // `main.R`'s end of file, so `top.R`, which sources `main.R`, is not
-        // reached.
+        // The child's own write ends the path before `top.R`.
         (
             &[
                 ("defs.R", DEFS),
@@ -69,7 +65,7 @@ fn test_only_the_last_step_of_each_path_is_definite() {
                 ("top.R", "source(\"main.R\")\nx <- \"top\"\n"),
             ],
             0,
-            &["own: defs.R:1", "main.R: defs.R:1 main.R:2"],
+            &["own: defs.R:1", "main.R: main.R:2?, defs.R:1"],
         ),
         // The later loader sibling `R/b.R` ends the own path.
         (
@@ -80,7 +76,7 @@ fn test_only_the_last_step_of_each_path_is_definite() {
                 ("main.R", "source(\"R/a.R\")\nx <- \"after\"\n"),
             ],
             1,
-            &["own: b.R:1", "main.R: main.R:2"],
+            &["own: b.R:1", "main.R: main.R:2?, a.R:1"],
         ),
     ];
     for &(scripts, reader, expected) in rows {

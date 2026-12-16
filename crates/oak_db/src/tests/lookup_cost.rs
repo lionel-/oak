@@ -515,7 +515,6 @@ fn test_sourced_file_unbound_read() {
                         tail_expansions: 8,
                         source_call_views: 4,
                         source_call_bindings: 3,
-                        source_call_candidates: 3,
                         file_layer_bindings: 3,
                         ..LookupCounts::default()
                     },
@@ -531,7 +530,6 @@ fn test_sourced_file_unbound_read() {
                         alternative_chains: 4,
                         tail_expansions: 3,
                         source_call_bindings: 3,
-                        source_call_candidates: 3,
                         file_layer_bindings: 3,
                         ..LookupCounts::default()
                     },
@@ -547,7 +545,6 @@ fn test_sourced_file_unbound_read() {
                         tail_expansions: 8,
                         source_call_views: 4,
                         source_call_bindings: 3,
-                        source_call_candidates: 3,
                         file_layer_bindings: 3,
                         reexport_chains: 4,
                         defining_routes: 2,
@@ -565,7 +562,6 @@ fn test_sourced_file_unbound_read() {
                         alternative_chains: 4,
                         tail_expansions: 3,
                         source_call_bindings: 3,
-                        source_call_candidates: 3,
                         file_layer_bindings: 3,
                         reexport_chains: 4,
                         defining_routes: 2,
@@ -592,7 +588,7 @@ fn test_sourced_file_conditionally_bound_read() {
                         tail_expansions: 8,
                         source_call_views: 4,
                         source_call_bindings: 3,
-                        source_call_candidates: 3,
+                        source_call_candidates: 2,
                         file_layer_bindings: 3,
                         ..LookupCounts::default()
                     },
@@ -608,7 +604,7 @@ fn test_sourced_file_conditionally_bound_read() {
                         alternative_chains: 4,
                         tail_expansions: 3,
                         source_call_bindings: 3,
-                        source_call_candidates: 3,
+                        source_call_candidates: 2,
                         file_layer_bindings: 3,
                         ..LookupCounts::default()
                     },
@@ -624,7 +620,7 @@ fn test_sourced_file_conditionally_bound_read() {
                         tail_expansions: 8,
                         source_call_views: 4,
                         source_call_bindings: 3,
-                        source_call_candidates: 3,
+                        source_call_candidates: 2,
                         file_layer_bindings: 3,
                         reexport_chains: 6,
                         ..LookupCounts::default()
@@ -641,7 +637,7 @@ fn test_sourced_file_conditionally_bound_read() {
                         alternative_chains: 4,
                         tail_expansions: 3,
                         source_call_bindings: 3,
-                        source_call_candidates: 3,
+                        source_call_candidates: 2,
                         file_layer_bindings: 3,
                         reexport_chains: 6,
                         ..LookupCounts::default()
@@ -755,27 +751,25 @@ fn shiny_possible_fixture(db: &mut TestDb) -> (File, Vec<TextSize>) {
 }
 
 #[test]
-fn test_shiny_sourcing_path_that_ends_at_the_caller_end_of_file() {
-    // The loader path ends at `b.R` before `a.R`'s top level, which is one
-    // more step. The sourcing files come from `File::sourced_by()`, which
-    // cold indexes `app.R` (its `cross_file_layers()` and tail). `app.R`
-    // sources `a.R` at its top level, so its path starts with `app.R`'s
-    // end-of-file `x`, one more step and file layer binding, which ends it.
-    // No chain is built.
+fn test_shiny_sourcing_path_that_ends_at_the_child_snapshot() {
+    // The loader path ends at `b.R` before `a.R`'s top level. `app.R`
+    // sources `a.R` but publishes no later `x`, so lookup checks for
+    // later writes and reuses `a.R`'s own step without resolving an export.
     let cold = Cost {
         work: LookupCounts {
-            step_evaluations: 4,
+            step_evaluations: 3,
             tail_expansions: 1,
+            source_call_views: 1,
             file_layer_bindings: 2,
             ..LookupCounts::default()
         },
         cross_file_layers: 2,
-        resolve_export: 2,
+        resolve_export: 1,
         ..Cost::default()
     };
     let warm = Cost {
         work: LookupCounts {
-            step_evaluations: 4,
+            step_evaluations: 3,
             file_layer_bindings: 2,
             ..LookupCounts::default()
         },
@@ -798,13 +792,15 @@ fn test_shiny_sourcing_path_past_a_possible_own_top_level() {
             alternative_builds: 1,
             alternative_chains: 1,
             tail_expansions: 2,
-            file_layer_bindings: 3,
+            source_call_views: 1,
+            file_layer_bindings: 4,
+            source_call_bindings: 1,
             ..LookupCounts::default()
         },
         cross_file_layers: 3,
         inherited_layers: 2,
-        resolve_export: 2,
-        ..Cost::default()
+        resolve_export: 1,
+        binding_at_source_call: 1,
     };
     let warm = Cost {
         work: LookupCounts {
@@ -812,7 +808,8 @@ fn test_shiny_sourcing_path_past_a_possible_own_top_level() {
             alternative_builds: 1,
             alternative_chains: 1,
             tail_expansions: 1,
-            file_layer_bindings: 3,
+            file_layer_bindings: 4,
+            source_call_bindings: 1,
             ..LookupCounts::default()
         },
         ..Cost::default()
@@ -1021,25 +1018,22 @@ fn test_conditional_export_with_sources() {
     );
 }
 
-/// The own path ends at `helper.R`'s top level. The path from `main.R` reads
-/// `main.R`'s end-of-file `x`, the import from the call, which ends it: one
-/// more step and file layer binding. Cold, reading it indexes `main.R`,
-/// whose `source()` call resolves through `main.R`'s layers and search-path
-/// tail.
+/// The caller has no later write. Checking the suffix costs a file layer
+/// binding, but the child's own step needs no second evaluation or export.
 #[test]
 fn test_sourced_file_lazy_read_bound_by_its_own_top_level() {
     let work = LookupCounts {
-        step_evaluations: 3,
+        step_evaluations: 2,
         file_layer_bindings: 1,
         ..LookupCounts::default()
     };
     let cold = || Cost {
         work: LookupCounts {
             tail_expansions: 1,
+            source_call_views: 1,
             ..work
         },
         cross_file_layers: 2,
-        resolve_export: 1,
         ..Cost::default()
     };
     let warm = || Cost {
@@ -1086,8 +1080,8 @@ fn gate_workspace(db: &mut TestDb) -> Vec<File> {
 /// The read reads the files that source `s0.R` at their top level, so a cold
 /// read indexes every script to build that reverse map, and after any
 /// workspace edit the edited script is indexed again to revalidate it. While
-/// `s1.R` sources `s0.R`, the path from `s1.R` adds one step and one file
-/// layer binding, `s1.R`'s end-of-file `x`, which ends it. Indexing `s1.R`
+/// `s1.R` sources `s0.R`, its call view adds one file layer check for
+/// later writes, but no step because there are none. Indexing `s1.R`
 /// expands its search-path tail, through which its `source()` call resolves.
 #[test]
 fn test_lazy_read_bound_by_its_own_top_level_across_workspace_edits() {
@@ -1096,7 +1090,6 @@ fn test_lazy_read_bound_by_its_own_top_level_across_workspace_edits() {
         ..LookupCounts::default()
     };
     let sourced = LookupCounts {
-        step_evaluations: 3,
         tail_expansions: 1,
         file_layer_bindings: 1,
         ..work
@@ -1125,6 +1118,7 @@ fn test_lazy_read_bound_by_its_own_top_level_across_workspace_edits() {
         GateCost {
             work: LookupCounts {
                 load_contexts: 1,
+                source_call_views: 1,
                 ..sourced
             },
             semantic_index: 1,
@@ -1160,7 +1154,8 @@ fn test_unbound_lazy_read_across_workspace_edits() {
         step_evaluations: 4,
         alternative_chains: 2,
         tail_expansions: 3,
-        file_layer_bindings: 1,
+        file_layer_bindings: 2,
+        source_call_bindings: 1,
         ..work
     };
     let reindexed = GateCost {
@@ -1187,6 +1182,7 @@ fn test_unbound_lazy_read_across_workspace_edits() {
         GateCost {
             work: LookupCounts {
                 load_contexts: 5,
+                source_call_views: 1,
                 ..sourced
             },
             semantic_index: 1,

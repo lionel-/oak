@@ -5,6 +5,7 @@ use oak_index_vec::Idx;
 use oak_index_vec::IndexVec;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
+use url::Url;
 
 use crate::semantic_index::DefinitionId;
 use crate::semantic_index::EnclosingSnapshotId;
@@ -348,6 +349,46 @@ pub(crate) struct SourceCallBindings {
     runs: Vec<BindingsRun>,
     /// The rank of the recorded call starting at each offset.
     ranks: FxHashMap<TextSize, SourceRank>,
+    later: LaterWrites,
+}
+
+/// A body can run after any call, including calls after its definition.
+/// Only ordered writes have a cut in the sequence of direct calls.
+/// Deferred writes and exit handlers share a bucket: both can run after
+/// every direct call.
+#[derive(Clone, Copy)]
+pub(crate) enum WriteTiming {
+    Ordered,
+    Deferred,
+    AtExit,
+}
+
+/// Store each write once. Ordered writes form a suffix per call; writes
+/// without a known execution point belong to every suffix.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LaterWrites {
+    targets: FxHashMap<SourceRank, Url>,
+    last: Option<SourceRank>,
+    ordered: FxHashMap<SymbolId, Vec<(SourceRank, DefinitionId)>>,
+    deferred: FxHashMap<SymbolId, Vec<DefinitionId>>,
+}
+
+impl LaterWrites {
+    fn publish(&mut self, symbol: SymbolId, definition: DefinitionId, timing: WriteTiming) {
+        match timing {
+            WriteTiming::Ordered => {
+                if let Some(rank) = self.last {
+                    self.ordered
+                        .entry(symbol)
+                        .or_default()
+                        .push((rank, definition));
+                }
+            },
+            WriteTiming::Deferred | WriteTiming::AtExit => {
+                self.deferred.entry(symbol).or_default().push(definition);
+            },
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -412,12 +453,41 @@ impl SourceCallBindings {
             symbols,
             runs,
             ranks,
+            later: LaterWrites::default(),
         }
     }
 
     /// The rank of the recorded call starting at `offset`.
     pub(crate) fn rank(&self, offset: TextSize) -> Option<SourceRank> {
         self.ranks.get(&offset).copied()
+    }
+
+    pub(crate) fn direct_target(&self, rank: SourceRank) -> Option<&Url> {
+        self.later.targets.get(&rank)
+    }
+
+    pub(crate) fn writes_after(
+        &self,
+        rank: SourceRank,
+        symbol: SymbolId,
+    ) -> impl Iterator<Item = DefinitionId> + '_ {
+        let writes = self
+            .later
+            .ordered
+            .get(&symbol)
+            .map_or(&[][..], Vec::as_slice);
+        let start = writes.partition_point(|&(call, _)| call < rank);
+        let deferred = self
+            .later
+            .deferred
+            .get(&symbol)
+            .into_iter()
+            .flatten()
+            .copied();
+        writes[start..]
+            .iter()
+            .map(|&(_, definition)| definition)
+            .chain(deferred)
     }
 
     /// Returns `None` if `symbol_id` is unbound on every path to the call, or
@@ -510,6 +580,7 @@ pub(crate) struct UseDefMapBuilder {
     // Only the file scope's builder records calls.
     source_calls: IndexVec<SourceRank, CallBindings>,
     source_ranks: FxHashMap<TextSize, SourceRank>,
+    later: LaterWrites,
     /// `Current + Lazy` assignments. They reach lazy snapshots and final
     /// bindings, but not the eager `symbol_states` or `bindings_by_use`.
     lazy_defs: FxHashMap<SymbolId, SmallVec<[DefinitionId; 2]>>,
@@ -529,6 +600,7 @@ impl UseDefMapBuilder {
             bindings_by_use: IndexVec::new(),
             source_calls: IndexVec::new(),
             source_ranks: FxHashMap::default(),
+            later: LaterWrites::default(),
             lazy_defs: FxHashMap::default(),
             enclosing_snapshots: IndexVec::new(),
             lazy_watchers: FxHashMap::default(),
@@ -554,8 +626,10 @@ impl UseDefMapBuilder {
         symbol_id: SymbolId,
         def_id: DefinitionId,
         coverage: Option<PathCoverage>,
+        timing: WriteTiming,
     ) {
         self.first_published[symbol_id].get_or_insert(def_id);
+        self.later.publish(symbol_id, def_id, timing);
         if coverage == Some(PathCoverage::Full) {
             self.symbol_states[symbol_id].record_definition(def_id);
         } else {
@@ -691,8 +765,14 @@ impl UseDefMapBuilder {
     ///
     /// Also used for an assignment in a block that may run in this frame, as
     /// `evalq(x <- 1, e)` does when `e` is this frame.
-    pub(crate) fn record_super_definition(&mut self, symbol_id: SymbolId, def_id: DefinitionId) {
+    pub(crate) fn record_super_definition(
+        &mut self,
+        symbol_id: SymbolId,
+        def_id: DefinitionId,
+        timing: WriteTiming,
+    ) {
         self.first_published[symbol_id].get_or_insert(def_id);
+        self.later.publish(symbol_id, def_id, timing);
         self.symbol_states[symbol_id].add_definition(def_id);
         // The watcher adds `<<-` assignments to lazy snapshots. Eager snapshots
         // see only assignments that precede their point-in-time capture.
@@ -714,6 +794,7 @@ impl UseDefMapBuilder {
             symbol_id,
             def_id,
         );
+        self.later.publish(symbol_id, def_id, WriteTiming::AtExit);
         self.lazy_defs.entry(symbol_id).or_default().push(def_id);
     }
 
@@ -731,7 +812,7 @@ impl UseDefMapBuilder {
     /// Reads the eager flow state, so `<<-` assignments recorded so far are
     /// included and `Current + Lazy` assignments are not (see
     /// [`Self::fold_lazy_defs()`]).
-    pub(crate) fn record_source_call(&mut self, offset: TextSize) {
+    pub(crate) fn record_source_call(&mut self, offset: TextSize) -> SourceRank {
         let bindings = self
             .symbol_states
             .iter()
@@ -740,6 +821,12 @@ impl UseDefMapBuilder {
             .collect();
         let rank = self.source_calls.push(CallBindings(bindings));
         self.source_ranks.insert(offset, rank);
+        rank
+    }
+
+    pub(crate) fn finish_direct_source(&mut self, rank: SourceRank, target: Url) {
+        self.later.targets.insert(rank, target);
+        self.later.last = Some(rank);
     }
 
     pub(crate) fn next_source_call(&self) -> SourceRank {
@@ -748,10 +835,12 @@ impl UseDefMapBuilder {
 
     /// Call after the walk so the stored bindings include all loop repairs.
     pub(crate) fn take_source_calls(&mut self) -> SourceCallBindings {
-        SourceCallBindings::from_calls(
+        let mut calls = SourceCallBindings::from_calls(
             std::mem::take(&mut self.source_calls),
             std::mem::take(&mut self.source_ranks),
-        )
+        );
+        calls.later = std::mem::take(&mut self.later);
+        calls
     }
 
     /// Take a snapshot of the current symbol states.

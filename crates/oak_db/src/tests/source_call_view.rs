@@ -82,6 +82,66 @@ fn views_at(db: &TestDb, file: File, offset: TextSize) -> Vec<SourceCallView> {
         .collect()
 }
 
+/// The body can run after either call. The ordinary write can only run
+/// after the first. Neither suffix includes the child's own import.
+#[test]
+fn deferred_writes_reach_every_suffix() {
+    let mut db = TestDb::new();
+    let main = "change <- function() x <<- 3\nsource('h.R')\nx <- 5\nsource('h.R')\n";
+    let files = scripts(&mut db, &[
+        ("w/main.R", main),
+        ("w/h.R", "x <- 1\nf <- function() x\n"),
+    ]);
+    let caller = files[0];
+    let suffix = |nth| {
+        let rank = caller
+            .semantic_index(&db)
+            .source_rank(offset_of(main, "source", nth))
+            .unwrap();
+        // Unlike x, f is only imported, even on the first suffix.
+        assert!(!caller.has_writes_after_source(&db, rank, Name::new(&db, "f")));
+        caller
+            .writes_after_source_call(&db, rank, Name::new(&db, "x"))
+            .iter()
+            .map(|&def| definition_line(&db, def))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(suffix(0), [
+        "main.R: x <- 5",
+        "main.R: change <- function() x <<- 3"
+    ]);
+    assert_eq!(suffix(1), ["main.R: change <- function() x <<- 3"]);
+}
+
+#[test]
+fn a_global_assign_in_a_body_does_not_change_eager_reads() {
+    let mut db = TestDb::new();
+    let main =
+        "x <- 0\nchange <- function() assign('x', 7, envir = globalenv())\nx\nsource('h.R')\n";
+    let files = scripts(&mut db, &[("w/main.R", main), ("w/h.R", "x\n")]);
+    assert_eq!(goto(&db, files[0], offset_of(main, "x\n", 0)), [
+        "main.R: x <- 0"
+    ]);
+    assert_eq!(goto(&db, files[1], TextSize::from(0)), ["main.R: x <- 0"]);
+}
+
+#[test]
+fn a_single_directory_entry_is_not_a_direct_call() {
+    let mut db = TestDb::new();
+    let main = "targets::tar_source('helpers')\nx <- 2\n";
+    let files = scripts(&mut db, &[
+        ("w/main.R", main),
+        ("w/helpers/h.R", "f <- function() x\n"),
+    ]);
+    assert_eq!(files[0].source_sites(&db)[0].target(), Some(files[1]));
+    assert_eq!(
+        files[0]
+            .semantic_index(&db)
+            .direct_source_rank(TextSize::from(0)),
+        None
+    );
+}
+
 // == Coverage ==
 
 #[test]
@@ -160,7 +220,7 @@ fn test_call_in_a_loop_sees_the_definition_carried_around_the_loop() {
 }
 
 #[test]
-fn test_function_body_read_keeps_the_end_of_file_view() {
+fn test_function_body_read_sees_the_later_write_and_the_binding_at_the_call() {
     let mut db = TestDb::new();
     let helpers = "f <- function() x\n";
     let files = scripts(&mut db, &[
@@ -168,7 +228,8 @@ fn test_function_body_read_keeps_the_end_of_file_view() {
         ("w/helpers.R", helpers),
     ]);
     assert_eq!(goto(&db, files[1], offset_of(helpers, "x", 0)), vec![
-        "main.R: x <- 2"
+        "main.R: x <- 2",
+        "main.R: x <- 1"
     ]);
 }
 

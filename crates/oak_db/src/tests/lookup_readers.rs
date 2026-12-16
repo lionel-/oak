@@ -366,8 +366,7 @@ fn test_function_scope_with_a_local_write_and_an_unresolved_source() {
 /// A conditional write in a function and a conditional write at the top
 /// level of a sourced file. Both are on every path, in lookup order, in
 /// front of each context's own layers; goto lists each definition once. The
-/// use runs lazily, so `main.R`'s layer is its end-of-file state, which
-/// forwards `helper.R`'s top-level write again.
+/// call's own import does not count as a later write by `main.R`.
 #[test]
 fn test_lexical_and_own_top_level_evidence_start_every_path() {
     let readers = sourced_readers(
@@ -385,7 +384,6 @@ fn test_lexical_and_own_top_level_evidence_start_every_path() {
             ]),
             ("main.R", &[
                 "definitions helper.R:3:13?",
-                "definitions helper.R:1:11?",
                 "definitions helper.R:1:11?",
                 "definitions stats stats.R:1:1",
             ]),
@@ -1146,10 +1144,13 @@ fn test_function_body_read_under_a_pinned_source_call() {
         "filter",
     );
     assert_eq!(readers, Readers {
-        goto: strings(&["stats.R:1:1", "main.R:3:1"]),
+        goto: strings(&["stats.R:1:1", "main.R:3:1", "main.R:1:1"]),
         paths: paths(&[
             ("own", &["definitions stats stats.R:1:1"]),
-            ("main.R", &["definitions main.R:3:1"])
+            ("main.R", &[
+                "definitions main.R:3:1?",
+                "definitions main.R:1:1"
+            ])
         ]),
         uncertain_attach: false,
         packages: strings(&["stats"]),

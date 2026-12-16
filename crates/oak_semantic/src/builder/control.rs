@@ -75,7 +75,7 @@ fn include<S: Snapshot>(into: &mut Option<S>, state: S) {
 pub(super) struct Cursor<S> {
     pub(super) dead: bool,
     jumped: bool,
-    in_loop: bool,
+    pub(super) in_loop: bool,
     repeat_free: Option<TextRange>,
     header: Option<S>,
     exit: Option<S>,

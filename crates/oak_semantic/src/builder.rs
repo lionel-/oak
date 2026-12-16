@@ -300,6 +300,7 @@ struct ScanState {
 /// carried into the final [`SemanticIndex`]. Note that the scan reads some of
 /// this data mid-flight, which is why we keep both states in a single builder.
 struct WalkState {
+    in_delayed_value: bool,
     independent_skips: FxHashMap<(ScopeId, DefinitionId), CalleeKind>,
     captures: FxHashMap<ScopeId, Vec<CapturedRegion>>,
     cursor: control::Cursor<crate::use_def_map::FlowSnapshot>,
@@ -391,6 +392,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 static_reads: Vec::new(),
             },
             walk: WalkState {
+                in_delayed_value: false,
                 independent_skips: FxHashMap::default(),
                 captures: FxHashMap::default(),
                 cursor: Default::default(),

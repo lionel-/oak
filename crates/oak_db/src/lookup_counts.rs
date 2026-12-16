@@ -93,7 +93,7 @@ mod counting {
     ///   `tail_expansions` those chains need. Tracked queries it reads, such
     ///   as `File::inherited_layers()`, add `tail_expansions` and
     ///   `source_call_views` only when they execute.
-    /// - Each file layer binding of a sourcing file adds its
+    /// - Each check of the bindings at a sourcing call adds its
     ///   `source_call_bindings`, and each read of its candidates its
     ///   `source_call_candidates`.
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -121,7 +121,7 @@ mod counting {
         /// tail into its package layers, wherever a chain is assembled.
         pub tail_expansions: usize,
         /// `SourceCallView`s built for the `source()` calls of a sourcing
-        /// file, by the tracked `File::inherited_layers()`.
+        /// file by `File::inherited_layers()` or `File::lazy_source_calls()`.
         pub source_call_views: usize,
         /// Reads of a `SourceCallView`'s bindings at each of its calls, one
         /// per call of the view, counted whether or not Salsa answers from
@@ -135,9 +135,9 @@ mod counting {
         /// of the view, by a reader that asks for candidates: goto and the
         /// report.
         pub source_call_candidates: usize,
-        /// File layer steps the walk evaluates: a file's end-of-file exports
-        /// through `File::export_binding()`, or a sourcing file's bindings at
-        /// its calls. Package layers are not counted.
+        /// File layer checks: end-of-file exports, bindings at a sourcing
+        /// call, or the presence of later writes. An empty suffix costs a
+        /// check but no step. Package layers are not counted.
         pub file_layer_bindings: usize,
         /// Calls to `Package::reexport_chain()`, from any caller.
         pub reexport_chains: usize,
