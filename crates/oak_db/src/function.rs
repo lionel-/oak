@@ -12,7 +12,9 @@ use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::ScopeKind;
 use oak_semantic::signature::map_formals;
 use oak_semantic::signature::Formal as SignatureFormal;
+use oak_semantic::signature::FormalDefault;
 use oak_semantic::signature::Signature;
+use oak_semantic::value::Value;
 
 use crate::definition::value_node;
 use crate::stub_declarations;
@@ -119,12 +121,47 @@ impl<'db> FunctionId<'db> {
             .map(Arc::clone)
     }
 
-    /// The formals for display. Defaults need their source spelling, which
-    /// the signature omits: `1e3` and `1000` have the same value.
+    /// The known prefix of one function's parameters for display. Reads the
+    /// literal rather than `signature()`, which keeps default values without
+    /// their spelling and backdates when only a spelling changes.
     pub fn formals(self, db: &'db dyn Db) -> Option<Vec<Formal>> {
+        let (prefix, _) = self.parameters(db)?;
+        Some(prefix.into_iter().map(Parameter::into_display).collect())
+    }
+
+    /// Show the first function's spelling if all functions have the same
+    /// parameter names in the same order. Defaults must have the same
+    /// one-line text or be known constants of the same type and value.
+    /// A single function can show a prefix while the user is typing, but
+    /// agreement across functions requires complete parameter lists.
+    pub fn agreed_formals(db: &'db dyn Db, functions: &[Self]) -> Option<Vec<Formal>> {
+        let (first, rest) = functions.split_first()?;
+        if rest.is_empty() {
+            return first.formals(db);
+        }
+        let first = first.complete_parameters(db)?;
+        for function in rest {
+            let other = function.complete_parameters(db)?;
+            if first.len() != other.len() {
+                return None;
+            }
+            for (left, right) in first.iter().zip(&other) {
+                if !left.agrees_with(right) {
+                    return None;
+                }
+            }
+        }
+        Some(first.into_iter().map(Parameter::into_display).collect())
+    }
+
+    fn complete_parameters(self, db: &'db dyn Db) -> Option<Vec<Parameter>> {
+        let (parameters, complete) = self.parameters(db)?;
+        complete.then_some(parameters)
+    }
+
+    fn parameters(self, db: &'db dyn Db) -> Option<(Vec<Parameter>, bool)> {
         let parameters = self.literal(db)?.parameters().ok()?;
-        let (formals, _) = map_formals(&parameters, formal);
-        Some(formals)
+        Some(map_formals(&parameters, Parameter::new))
     }
 
     fn literal(self, db: &'db dyn Db) -> Option<RFunctionDefinition> {
@@ -144,6 +181,8 @@ impl<'db> FunctionId<'db> {
 
 /// A function parameter for display. The displayed names follow the same
 /// prefix as the matcher, even when the parameter list is malformed.
+/// For signature agreement use [`FunctionId::agreed_formals()`], since
+/// equal literals can have different display text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Formal {
     /// The parameter name without backticks, `...` for dots.
@@ -169,17 +208,56 @@ impl Formal {
     }
 }
 
-fn formal(formal: SignatureFormal, parameter: &RParameter) -> Formal {
-    let name = formal.name().to_string();
+// Keep a parameter's spelling together with its default as the matcher reads
+// it, so `agrees_with()` can compare values while the display keeps the
+// spelling.
+struct Parameter {
+    name: String,
+    default: Option<ParameterDefault>,
+}
 
-    // While the user is typing `function(x = )`, keep the parameter even
-    // though its default is missing and R would reject the definition.
-    let default = parameter
-        .default()
-        .and_then(|default| default.value().ok())
-        .map(|value| one_line_text(value.syntax()));
+struct ParameterDefault {
+    text: String,
+    value: Option<Value>,
+}
 
-    Formal { name, default }
+impl Parameter {
+    fn new(formal: SignatureFormal, parameter: &RParameter) -> Self {
+        let (name, interpretation) = formal.into_parts();
+        // While the user is typing `function(x = )`, show `x` without a
+        // default even though R would reject the definition.
+        let default = parameter
+            .default()
+            .and_then(|default| default.value().ok())
+            .map(|expression| ParameterDefault {
+                text: one_line_text(expression.syntax()),
+                value: match interpretation {
+                    Some(FormalDefault::Value(value)) => Some(value),
+                    _ => None,
+                },
+            });
+        Self { name, default }
+    }
+
+    fn agrees_with(&self, other: &Self) -> bool {
+        if self.name != other.name {
+            return false;
+        }
+        match (&self.default, &other.default) {
+            (None, None) => true,
+            (Some(left), Some(right)) => {
+                left.text == right.text || (left.value.is_some() && left.value == right.value)
+            },
+            _ => false,
+        }
+    }
+
+    fn into_display(self) -> Formal {
+        Formal {
+            name: self.name,
+            default: self.default.map(|default| default.text),
+        }
+    }
 }
 
 /// The tokens of `node` separated by one space wherever the source has trivia

@@ -253,6 +253,10 @@ impl Formal {
         self.default.as_ref()
     }
 
+    pub fn into_parts(self) -> (String, Option<FormalDefault>) {
+        (self.name.into_owned(), self.default)
+    }
+
     pub fn is_dots(&self) -> bool {
         self.name == "..."
     }

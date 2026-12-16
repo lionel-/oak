@@ -314,6 +314,78 @@ fn signature_distinguishes_defaults_and_dots() {
 }
 
 #[test]
+fn agreed_formals_keep_the_first_spelling() {
+    let db = TestDb::new();
+    let function = |parameters: &str| {
+        let file = new_file(&db, &format!("f <- function({parameters}) NULL"));
+        require_named_function(&db, file)
+    };
+    let displayed = |text: &str| {
+        Some(vec![DisplayFormal {
+            name: "x".to_string(),
+            default: Some(text.to_string()),
+        }])
+    };
+    assert_eq!(FunctionId::agreed_formals(&db, &[]), None);
+    for (first, other, expected) in [
+        ("x = 1e3", "x = 1000", displayed("1e3")),
+        ("x = 1000", "x = 1e3", displayed("1000")),
+        ("x = 1", "x = 2", None),
+        ("x = 1L", "x = 1", None),
+        ("x = 1e3L", "x = 1000L", displayed("1e3L")),
+        ("x = 1L", "x = 1.0L", displayed("1L")),
+        (r#"x = "a""#, "x = 'a'", displayed(r#""a""#)),
+        (r#"x = "\x41""#, r#"x = "A""#, displayed(r#""\x41""#)),
+        ("x = TRUE", "x = T", None),
+        ("x = -1", "x = - 1", displayed("-1")),
+        ("x = 0", "x = -0", None),
+        ("x = NaN", "x = -NaN", displayed("NaN")),
+        ("x = NA_real_", "x = NaN", None),
+        ("x = Inf", "x = 1e400", None),
+        ("x = NULL", "x = NULL", displayed("NULL")),
+        ("x = NULL", "x", None),
+        ("x = NA", "x = NA_character_", None),
+        ("x = 0x10", "x = 16", None),
+        ("x = get(a)", "x = get(a)", displayed("get(a)")),
+        ("x = get(a)", "x = get(b)", None),
+        (
+            "x = c(1,\n # note\n 2)",
+            "x = c(1, 2)",
+            displayed("c(1, 2)"),
+        ),
+        ("x = c(1, 2)", "x = c(1,2)", None),
+        ("x = parent.frame()", "x = parent.frame(1)", None),
+        ("x = 1", "y = 1", None),
+        ("x, y", "y, x", None),
+        ("x", "x, y", None),
+        ("x, 1, y", "x", None),
+        ("x = ", "x", None),
+        ("x = , y", "x", None),
+        ("x = 1, 2", "x = 1.0", None),
+        ("x = , y", "x = , z", None),
+        ("x", "x y", None),
+    ] {
+        let functions = [function(first), function(other)];
+        assert_eq!(FunctionId::agreed_formals(&db, &functions), expected);
+    }
+
+    let first = function("x = 1e3");
+    let second = function("x = 1000");
+    for (last, expected) in [("x = 1000.0", displayed("1e3")), ("x = 2", None)] {
+        assert_eq!(
+            FunctionId::agreed_formals(&db, &[first, second, function(last)]),
+            expected
+        );
+    }
+
+    let missing_close = require_named_function(&db, new_file(&db, "f <- function(x"));
+    assert_eq!(
+        FunctionId::agreed_formals(&db, &[missing_close, function("x")]),
+        None
+    );
+}
+
+#[test]
 fn display_reads_the_current_spelling_of_an_equal_default() {
     let mut db = TestDb::new();
     let file = new_file(&db, "");

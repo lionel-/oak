@@ -3,6 +3,7 @@
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_db::File;
+use oak_db::FunctionId;
 use oak_db::OakDatabase;
 use oak_db::SupplierOutcome;
 use oak_ide::argument_values;
@@ -67,26 +68,23 @@ fn check_readers(
     assert_eq!(Some(hover.topic), help.call.topic);
     assert_eq!(hover.parameters, help.parameters);
     assert_eq!(hover.documentation, help.documentation);
-    // Derive the answer independently, directly from the head's identities.
+    // Compare resolution's formals with those from the head's function members in type order.
     let members = match head {
         Type::Union(union) => union.elements(db),
         _ => std::slice::from_ref(&head),
     };
-    let signatures = members
+    let functions: Vec<_> = members
         .iter()
         .filter_map(|member| match member {
-            Type::Function(function) => Some(function.formals(db)),
+            Type::Function(function) => Some(*function),
             _ => None,
         })
-        .collect::<Option<Vec<_>>>();
-    let agreed = signatures.as_ref().and_then(|all| {
-        let (first, rest) = all.split_first()?;
-        rest.iter().all(|other| other == first).then_some(first)
-    });
+        .collect();
+    let agreed = FunctionId::agreed_formals(db, &functions);
     let description = callee_description(db, file, help.call.callee_range).description;
     assert_eq!(
         description.as_ref().map(|description| &description.formals),
-        agreed
+        agreed.as_ref()
     );
     let expected = agreed.map(|formals| {
         formals
@@ -365,7 +363,11 @@ fn a_mixed_reexport_can_agree_on_formals_and_list_both_owners() {
 #[test]
 fn a_single_alias_of_a_union_needs_agreement_including_defaults() {
     let mut db = OakDatabase::new();
-    for (default, signature) in [("1e3", Some("g(x = 1e3)")), ("1000", None)] {
+    for (default, signature) in [
+        ("1e3", Some("g(x = 1e3)")),
+        ("1000", Some("g(x = 1e3)")),
+        ("1001", None),
+    ] {
         let code = format!(
             "f <- if (flag) function(x = 1e3) x else function(x = {default}) x; g <- f; g(2)"
         );
@@ -376,6 +378,45 @@ fn a_single_alias_of_a_union_needs_agreement_including_defaults() {
             "g",
             &format!("function(x = 1e3) | function(x = {default})"),
             &[(file, "g <-")],
+            signature,
+            BindingOwner::UserCode,
+        );
+    }
+}
+
+#[test]
+fn only_a_single_function_can_show_an_incomplete_parameter_list() {
+    let mut db = OakDatabase::new();
+    for (rhs, ty, signature) in [
+        ("function(x = ) x", "function", Some("f(x)")),
+        (
+            "if (flag) function(x = ) x else g()",
+            "function | Unknown",
+            Some("f(x)"),
+        ),
+        (
+            "if (flag) function(x, 1, y) x else function(x) x",
+            "function | function(x)",
+            None,
+        ),
+        (
+            "if (flag) function(x = , y) x else function(x) x",
+            "function | function(x)",
+            None,
+        ),
+        (
+            "if (flag) function(x = 1, 2) x else function(x = 1.0) x",
+            "function | function(x = 1.0)",
+            None,
+        ),
+    ] {
+        let file = upsert(&mut db, "main.R", &format!("f <- {rhs}; f(1)"));
+        check_readers(
+            &db,
+            file,
+            "f",
+            ty,
+            &[(file, "f <-")],
             signature,
             BindingOwner::UserCode,
         );

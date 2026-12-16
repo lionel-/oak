@@ -55,8 +55,11 @@ pub struct CalleeDescription<'db> {
 /// give the formals of their function literal, not the binding's source.
 ///
 /// A description needs a name and at least one function in the head type.
-/// All function members must agree on the displayed formals, including
-/// the spelling of defaults. Unknown supplies no competing signature.
+/// All functions must supply the same parameter names in the same order.
+/// Defaults agree if their one-line text matches or both are known constants
+/// of the same type and value. With more than one function, every parameter
+/// list must be complete. The signature shows the first function's spelling.
+/// Unknown supplies no competing signature.
 ///
 /// [`documentation_target()`]: crate::documentation_target()
 pub fn callee_description<'db>(
@@ -156,7 +159,7 @@ fn describe_resolution<'db>(db: &'db dyn Db, resolved: NameResolution<'db>) -> C
         packages,
         ..
     } = resolved;
-    let description = agreed_formals(db, &functions).map(|formals| CalleeDescription {
+    let description = FunctionId::agreed_formals(db, &functions).map(|formals| CalleeDescription {
         formals,
         package: match definitions.first() {
             Some(definition) => definition.file(db).package(db),
@@ -169,17 +172,4 @@ fn describe_resolution<'db>(db: &'db dyn Db, resolved: NameResolution<'db>) -> C
         description,
         packages,
     }
-}
-
-fn agreed_formals(db: &dyn Db, functions: &[FunctionId]) -> Option<Vec<Formal>> {
-    let (first, rest) = functions.split_first()?;
-    let formals = first.formals(db)?;
-
-    for function in rest {
-        if function.formals(db)? != formals {
-            return None;
-        }
-    }
-
-    Some(formals)
 }
