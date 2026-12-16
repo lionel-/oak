@@ -6,7 +6,6 @@ use std::rc::Rc;
 
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRParameterName;
-use aether_syntax::AnyRValue;
 use aether_syntax::RArgumentList;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
@@ -79,6 +78,7 @@ use crate::semantic_index::ScopeId;
 use crate::semantic_index::ScopeKind;
 use crate::semantic_index::SemanticDiagnostic;
 use crate::semantic_index::SymbolFlags;
+use crate::semantic_index::UseKind;
 #[cfg(feature = "testing")]
 use crate::value::Value;
 use crate::value_eval::literal_value;
@@ -282,12 +282,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             AnyRExpression::RCall(call) => {
                 let head = match call.function() {
                     Ok(func) => {
-                        // A string is a use only as a direct call head.
-                        if matches!(func, AnyRExpression::AnyRValue(AnyRValue::RStringValue(_))) {
+                        let head = function_head(func.clone());
+                        if matches!(head, CallHead::Bare {
+                            kind: UseKind::Callee,
+                            ..
+                        }) {
                             self.record_attach_candidates(func.syntax());
+                        } else {
+                            self.scan_expression(&func);
                         }
-                        self.scan_expression(&func);
-                        function_head(func)
+                        head
                     },
                     Err(_) => CallHead::Dynamic,
                 };
@@ -1248,7 +1252,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             return;
         }
 
-        let CallHead::Bare(name) = call_head(call) else {
+        let CallHead::Bare { name, .. } = call_head(call) else {
             return;
         };
 

@@ -6,7 +6,6 @@ use std::mem;
 
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRParameterName;
-use aether_syntax::AnyRValue;
 use aether_syntax::RArgumentList;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
@@ -40,6 +39,7 @@ use super::control::LoopVisitor;
 use super::control::Snapshot;
 use super::control::Walk;
 use super::for_variable_name;
+use super::function_head;
 use super::is_super_assignment;
 use super::namespace_access_kind;
 use super::replacement_root;
@@ -47,10 +47,8 @@ use super::scan::Actual;
 use super::scan::ArgumentEffects;
 use super::scan::EffectSite;
 use super::scan::SourcedFile;
-use super::string_spelling;
 use super::CallHead;
 use super::SemanticIndexBuilder;
-use super::Spelling;
 use crate::effects::AssignBinding;
 use crate::effects::QuoteHole;
 use crate::effects::ResolvedArgumentEffect;
@@ -252,18 +250,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     fn walk_call_head(&mut self, head: &AnyRExpression) {
-        match head {
-            AnyRExpression::RIdentifier(ident) => {
+        match (function_head(head.clone()), head) {
+            (CallHead::Bare { name, range, kind }, _) => self.add_use(&name, range, kind),
+            // An escaped identifier still has a use even when the scan
+            // cannot resolve its spelling to a declaration.
+            (CallHead::Undecodable, AnyRExpression::RIdentifier(ident)) => {
                 self.add_use(
                     &ident.name_text(),
                     ident.syntax().text_trimmed_range(),
                     UseKind::Callee,
                 );
-            },
-            AnyRExpression::AnyRValue(AnyRValue::RStringValue(string)) => {
-                if let Some(Spelling::Name(name)) = string_spelling(string) {
-                    self.add_use(&name, string.syntax().text_trimmed_range(), UseKind::Callee);
-                }
             },
             _ => self.walk_expression(head),
         }
@@ -1365,7 +1361,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 /// `pkg::fn` name the package explicitly and are excluded.
 fn bare_callee_name(call: &RCall) -> Option<String> {
     match call_head(call) {
-        CallHead::Bare(name) => Some(name.to_string()),
+        CallHead::Bare { name, .. } => Some(name.to_string()),
         CallHead::Qualified { .. } | CallHead::Undecodable | CallHead::Dynamic => None,
     }
 }

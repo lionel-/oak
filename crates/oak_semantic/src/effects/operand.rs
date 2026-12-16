@@ -385,7 +385,7 @@ impl ArgumentReader for SyntaxReader<'_> {
                     package, function, ..
                 },
             ) => declarations.lookup_declaration(&package, &function),
-            (Self::Comparison(declarations), CallHead::Bare(name)) => declarations
+            (Self::Comparison(declarations), CallHead::Bare { name, .. }) => declarations
                 .lookup_any(&name)
                 .find(|declaration| declaration.produces_environment()),
             _ => None,

@@ -32,14 +32,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.resolve_head(&call_head(call))
     }
 
-    /// Resolve a function named `head` as [`resolve_callee()`] resolves a
-    /// callee, whether `head` comes from a call or names a function passed
-    /// as a value.
-    ///
-    /// [`resolve_callee()`]: Self::resolve_callee
+    /// Resolve a call head or function argument. The walk distinguishes
+    /// callee and value uses, but both look up the same symbol here.
     pub(super) fn resolve_head(&mut self, head: &CallHead) -> CalleeResolution {
         match head {
-            CallHead::Bare(name) => {
+            CallHead::Bare { name, .. } => {
                 let resolution = self.resolve_symbol(name);
 
                 // Local bindings must not disable the `sourceDir()` idiom,

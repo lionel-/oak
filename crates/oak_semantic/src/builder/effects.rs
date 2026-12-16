@@ -1,4 +1,5 @@
 use aether_syntax::AnyRExpression;
+use aether_syntax::AnyRValue;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
 use aether_syntax::RSyntaxKind;
@@ -7,8 +8,7 @@ use biome_rowan::AstSeparatedList;
 use biome_rowan::TextRange;
 use oak_core::syntax_ext::strip_parentheses;
 
-use super::function_head;
-use super::is_string_literal;
+use super::named_head;
 use super::scan::ScanBindings;
 use super::CallHead;
 use super::SemanticIndexBuilder;
@@ -28,6 +28,9 @@ use crate::semantic_index::AmbiguityReason;
 use crate::semantic_index::CalleeDependency;
 use crate::semantic_index::CalleeUsage;
 use crate::semantic_index::SemanticDiagnostic;
+use crate::semantic_index::UseKind;
+use crate::signature::match_arguments;
+use crate::signature::prefix_signature;
 
 /// What the scan needs from a call's declaration.
 #[derive(Default)]
@@ -90,7 +93,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if let Some(reason) =
             call_effect_ambiguity(call, &resolution, is_global, self.resolver.declarations())
         {
-            if let CallHead::Bare(name) = head {
+            if let CallHead::Bare { name, .. } = head {
                 self.record_scope_ambiguity(name, call.syntax().text_trimmed_range(), reason);
             }
         }
@@ -99,7 +102,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             EffectSelection::Settled
         } else if self.in_eager_attach_flow() &&
             (resolution.eager_alternatives().is_some() ||
-                matches!(head, CallHead::Bare(name) if self.has_possible_local_binding(name)))
+                matches!(head, CallHead::Bare { name, .. } if self.has_possible_local_binding(name)))
         {
             EffectSelection::Disputed
         } else {
@@ -282,10 +285,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             return true;
         }
         match (head, resolution.origin) {
-            (CallHead::Bare(name), CalleeOrigin::Import) => {
+            (CallHead::Bare { name, .. }, CalleeOrigin::Import) => {
                 eager_attach_may_write(name, resolution, self.resolver.declarations())
             },
-            (CallHead::Bare(name), CalleeOrigin::Local) => {
+            (CallHead::Bare { name, .. }, CalleeOrigin::Local) => {
                 self.resolver.declarations().annotates(name) &&
                     self.resolve_attached_effects(name)
                         .is_some_and(|declaration| declaration.writes_names())
@@ -297,14 +300,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
     /// Whether an argument of `call` names a function whose declaration writes
     /// names, as `source` does in `lapply(files, source)` and `"assign"`
-    /// in `do.call("assign", args)`. The argument is a name, possibly
-    /// qualified or parenthesized, and resolves as a callee at this point
-    /// would. The scan doesn't know whether or how `call` calls it, so the
-    /// call may write any name.
-    ///
-    /// A string names a function only for `do.call()` and `match.fun()`,
-    /// which look it up. Elsewhere a string is data, as in
-    /// `message("source")`.
+    /// in `do.call("assign", args)`. A function argument is normally a value.
+    /// A string is data unless the callee looks up the function by name.
     ///
     /// Only asked for a call without a declaration: a call whose declaration models
     /// its arguments, such as `assign("source", f)`, doesn't call them.
@@ -518,24 +515,43 @@ pub(super) fn writer_argument(
     let Ok(args) = call.arguments() else {
         return false;
     };
-    let looks_up_strings = match head {
-        CallHead::Bare(name) => matches!(&**name, "do.call" | "match.fun"),
-        head @ CallHead::Qualified { .. } => {
-            head.is_base_qualified("do.call") || head.is_base_qualified("match.fun")
-        },
-        CallHead::Undecodable | CallHead::Dynamic => false,
+    // `match.fun()` can look up a bare symbol again in function mode
+    // when its value is not a function. `do.call()` only does this for
+    // a string. Match the function argument, not the input data.
+    let name = match head {
+        CallHead::Bare { name, .. } => Some(&**name),
+        CallHead::Qualified {
+            package, function, ..
+        } if &**package == "base" => Some(&**function),
+        _ => None,
     };
+    let lookup = match name {
+        Some("do.call") => Some((prefix_signature!("what"), "what")),
+        Some("match.fun") => Some((prefix_signature!("FUN"), "FUN")),
+        Some("lapply" | "sapply") => Some((prefix_signature!("X", "FUN"), "FUN")),
+        Some("Map" | "Reduce" | "Filter") => Some((prefix_signature!("f"), "f")),
+        _ => None,
+    };
+    let function = lookup
+        .and_then(|(signature, formal)| match_arguments(signature, call).get(formal).cloned());
     args.items()
         .iter()
         .flatten()
         .filter_map(|arg| arg.value())
-        .filter(|value| looks_up_strings || !is_string_literal(value))
         .any(|value| {
-            let head = function_head(value);
-            if matches!(head, CallHead::Dynamic) {
-                return false;
-            }
-            is_writer(head)
+            let by_name = function.as_ref() == Some(&value);
+            let symbol = matches!(value, AnyRExpression::RIdentifier(_)) && name != Some("do.call");
+            let value = strip_parentheses(value);
+            let kind = if by_name &&
+                (symbol ||
+                    matches!(value, AnyRExpression::AnyRValue(AnyRValue::RStringValue(_))))
+            {
+                UseKind::Callee
+            } else {
+                UseKind::Value
+            };
+            let head = named_head(value, kind);
+            !matches!(head, CallHead::Dynamic) && is_writer(head)
         })
 }
 

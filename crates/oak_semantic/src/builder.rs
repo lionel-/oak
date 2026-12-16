@@ -108,6 +108,7 @@ use crate::semantic_index::SymbolId;
 use crate::semantic_index::SymbolTableBuilder;
 use crate::semantic_index::Use;
 use crate::semantic_index::UseId;
+use crate::semantic_index::UseKind;
 use crate::use_def_map::Bindings;
 use crate::use_def_map::UseDefMapBuilder;
 use crate::value::Value;
@@ -696,7 +697,7 @@ fn insert_call_super_targets(targets: &mut NameSet, call: &RCall, declarations: 
         _ if head.assignment_operator() == Some(AssignmentOperator::Super) => {
             insert_target_root(targets, call.argument_value(0).as_ref());
         },
-        CallHead::Bare(function) => {
+        CallHead::Bare { name: function, .. } => {
             for declaration in declarations.lookup_any(function) {
                 insert_enclosing_write(targets, declaration, call, declarations);
             }
@@ -806,7 +807,7 @@ fn insert_call_writes(writes: &mut NameSet, call: &RCall, declarations: &Declara
         }
     };
     match &head {
-        CallHead::Bare(name) => {
+        CallHead::Bare { name, .. } => {
             declarations.lookup_any(name).for_each(&mut declared_write);
             if let Some(idiom) = source_dir_idiom(name) {
                 declared_write(&idiom);
@@ -823,7 +824,7 @@ fn insert_call_writes(writes: &mut NameSet, call: &RCall, declarations: &Declara
         CallHead::Dynamic => {},
     }
     if writer_argument(call, &head, |head| match head {
-        CallHead::Bare(name) => declarations.lookup_any(&name).any(writes_names),
+        CallHead::Bare { name, .. } => declarations.lookup_any(&name).any(writes_names),
         CallHead::Qualified {
             package, function, ..
         } => declarations
@@ -855,23 +856,15 @@ impl AssignmentOperator {
     }
 }
 
-/// Whether `expr` is a string literal, possibly in parentheses.
-pub(super) fn is_string_literal(expr: &AnyRExpression) -> bool {
-    matches!(
-        strip_parentheses(expr.clone()),
-        AnyRExpression::AnyRValue(AnyRValue::RStringValue(_))
-    )
-}
-
-/// How a call names its callee, or an expression names a function (see
-/// [`function_head()`]), with the spellings R treats alike merged. R calls
-/// the function a string in call position names, and the function a
-/// parenthesized name evaluates to, so `"assign"("p", v)`,
-/// `(assign)("p", v)` and `assign("p", v)` all call `assign()`.
+/// How a call or function-valued argument names a function.
 pub(super) enum CallHead {
-    /// A bare name, written as an identifier or a string, possibly in
-    /// parentheses.
-    Bare(HeadName),
+    /// `f()` and `"f"()` look for a function. `(f)()` reads the value of
+    /// `f` at the inner identifier.
+    Bare {
+        name: HeadName,
+        range: TextRange,
+        kind: UseKind,
+    },
     /// `pkg::name` or `pkg:::name`, possibly in parentheses.
     Qualified {
         package: HeadName,
@@ -889,19 +882,11 @@ impl CallHead {
     /// R evaluates `` `<<-`(x, v) `` as `x <<- v`.
     fn assignment_operator(&self) -> Option<AssignmentOperator> {
         match self {
-            CallHead::Bare(function) | CallHead::Qualified { function, .. } => {
+            CallHead::Bare { name: function, .. } | CallHead::Qualified { function, .. } => {
                 AssignmentOperator::from_name(function)
             },
             CallHead::Undecodable | CallHead::Dynamic => None,
         }
-    }
-
-    /// Whether the head is `base::name` or `base:::name`.
-    pub(super) fn is_base_qualified(&self, name: &str) -> bool {
-        matches!(
-            self,
-            CallHead::Qualified { package, function, .. } if &**package == "base" && &**function == name
-        )
     }
 }
 
@@ -936,18 +921,30 @@ pub(super) fn call_head(call: &RCall) -> CallHead {
     }
 }
 
-/// How `expr` names a function, read as a callee would be. For a function
-/// passed as a value, as in `lapply(files, source)`, a string is still read
-/// as the name `match.fun()` and `do.call()` look up.
+/// Only a direct identifier or string names a callee. Parentheses turn
+/// an identifier into a value read and a string into data.
 pub(super) fn function_head(expr: AnyRExpression) -> CallHead {
-    let spelling = match strip_parentheses(expr) {
-        AnyRExpression::RIdentifier(ident) => identifier_spelling(&ident),
-        AnyRExpression::AnyRValue(AnyRValue::RStringValue(s)) => string_spelling(&s),
-        AnyRExpression::RNamespaceExpression(ns_expr) => return qualified_head(&ns_expr),
+    if matches!(expr, AnyRExpression::RParenthesizedExpression(_)) {
+        return named_head(strip_parentheses(expr), UseKind::Value);
+    }
+    named_head(expr, UseKind::Callee)
+}
+
+fn named_head(expr: AnyRExpression, kind: UseKind) -> CallHead {
+    let spelling = match &expr {
+        AnyRExpression::RIdentifier(ident) => identifier_spelling(ident),
+        AnyRExpression::AnyRValue(AnyRValue::RStringValue(string)) if kind == UseKind::Callee => {
+            string_spelling(string)
+        },
+        AnyRExpression::RNamespaceExpression(namespace) => return qualified_head(namespace),
         _ => None,
     };
     match spelling {
-        Some(Spelling::Name(name)) => CallHead::Bare(name),
+        Some(Spelling::Name(name)) => CallHead::Bare {
+            name,
+            range: expr.syntax().text_trimmed_range(),
+            kind,
+        },
         Some(Spelling::Undecodable) => CallHead::Undecodable,
         None => CallHead::Dynamic,
     }

@@ -571,7 +571,7 @@ impl CallMatch<'_> {
         let name = match value {
             AnyRExpression::RIdentifier(identifier) => identifier.name_text(),
             AnyRExpression::RCall(call) => match call_head(call) {
-                CallHead::Bare(name) => name.to_string(),
+                CallHead::Bare { name, .. } => name.to_string(),
                 _ => return false,
             },
             _ => return false,

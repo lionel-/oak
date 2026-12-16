@@ -110,7 +110,7 @@ impl Signature {
     }
 
     /// A signature listing a prefix of the function's formals, by name.
-    /// Built in statics with `prefix_signature!` in tests.
+    /// Built in statics with `prefix_signature!`.
     pub const fn prefix(formals: &'static [Formal]) -> Self {
         Self {
             formals: Cow::Borrowed(formals),
@@ -193,7 +193,6 @@ pub fn map_formals<T>(
 ///
 /// The formals go in a `static` of their own because a `const` expression
 /// can't borrow a temporary whose type has a destructor, as `Formal` does.
-#[cfg(test)]
 macro_rules! prefix_signature {
     ($($formal:literal),* $(,)?) => {{
         static FORMALS: [$crate::signature::Formal; <[&str]>::len(&[$($formal),*])] =
@@ -203,6 +202,8 @@ macro_rules! prefix_signature {
         &SIGNATURE
     }};
 }
+
+pub(crate) use prefix_signature;
 
 impl Formal {
     pub fn new(name: String, default: Option<FormalDefault>) -> Self {

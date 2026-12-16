@@ -28,6 +28,7 @@ use oak_semantic::semantic_index::DefinitionId;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::EvalEnv;
 use oak_semantic::semantic_index::EvalTiming;
+use oak_semantic::semantic_index::NamespaceAccessKind;
 use oak_semantic::semantic_index::PathCoverage;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::ScopeKind;
@@ -36,6 +37,7 @@ use oak_semantic::semantic_index::SemanticDiagnostic;
 use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::semantic_index::SymbolFlags;
 use oak_semantic::semantic_index::UseId;
+use oak_semantic::semantic_index::UseKind;
 use oak_semantic::stubs::bundled_declarations;
 use oak_semantic::value::Double;
 use oak_semantic::value::Value;
@@ -1352,6 +1354,50 @@ fn test_value_direct_assignment_call_ends_target_value() {
         sourced_paths("p <- \"a.R\"\n`<-`(q, \"b.R\")\nsource(p)\n"),
         ["a.R"]
     );
+}
+
+#[test]
+fn test_call_head_use_and_capture() {
+    for (head, expected) in [
+        ("quote", Some((UseKind::Callee, 0..5))),
+        (r#""quote""#, Some((UseKind::Callee, 0..7))),
+        (r#""\x71uote""#, Some((UseKind::Callee, 0..10))),
+        ("((quote))", Some((UseKind::Value, 2..7))),
+        (r#"("quote")"#, None),
+    ] {
+        let index = index_with_base(&format!("{head}(y <- 1)"));
+        let uses: Vec<_> = index
+            .uses_of("quote")
+            .into_iter()
+            .map(|(_, _, site)| {
+                (
+                    site.kind(),
+                    usize::from(site.range().start())..usize::from(site.range().end()),
+                )
+            })
+            .collect();
+        assert_eq!(uses, expected.as_slice());
+        assert_eq!(
+            index.symbols(ScopeId::from(0)).get("y").is_some(),
+            expected.is_none()
+        );
+    }
+
+    for (head, kind) in [
+        ("(base::quote)", NamespaceAccessKind::Export),
+        ("(base:::quote)", NamespaceAccessKind::Internal),
+    ] {
+        let index = index_with_base(&format!("quote <- identity; {head}(y <- 1)"));
+        assert!(index.symbols(ScopeId::from(0)).get("y").is_none());
+        assert!(index.uses_of("quote").is_empty());
+        let [access] = index.namespace_accesses() else {
+            panic!("Expected one access")
+        };
+        assert_eq!(
+            (access.package(), access.symbol(), access.kind()),
+            ("base", Some("quote"), kind)
+        );
+    }
 }
 
 #[test]
@@ -3000,6 +3046,7 @@ fn test_value_writer_passed_as_function_value_is_unknown_write() {
         "lapply(files, base::source)",
         "lapply(files, (source))",
         "do.call(\"assign\", list(\"p\", \"b.R\"))",
+        "do.call((\"assign\"), list(\"p\", \"b.R\"))",
         "do.call(source, list(\"x.R\"))",
         "Map(assign, nms, values)",
     ] {
@@ -7328,4 +7375,40 @@ loadNamespace <- identity
     assert_eq!(semantic_call_kinds(&index), Vec::<&SemanticCallKind>::new());
     assert_eq!(index.diagnostics(), Vec::<SemanticDiagnostic>::new());
     assert_eq!(index.callee_dependencies(), &[]);
+}
+
+#[test]
+fn test_parenthesized_string_is_not_a_writer() {
+    for head in ["('<-')", "('assign')"] {
+        let first = if head == "('<-')" { "p" } else { "'p'" };
+        let source = format!("p <- 'a.R'; {head}({first}, 'b.R'); source(p)");
+        assert_eq!(sourced_paths(&source), ["a.R"]);
+    }
+}
+
+#[test]
+fn test_source_dir_head_kinds() {
+    let counts = ["sourceDir", "(sourceDir)", "'sourceDir'", "('sourceDir')"].map(|head| {
+        let source = format!("sourceDir <- identity; {head}('R')");
+        let index = build_test_index(&source, DirResolver {
+            files: vec![helper_resolution()],
+        });
+        recorded_source_paths(&index).len()
+    });
+    assert_eq!(counts, [1, 1, 1, 0]);
+}
+
+#[test]
+fn test_only_decoded_heads_have_attach_candidates() {
+    let prefix = "if (flag) library(shiny); ";
+    let answers = [r#""\z""#, r#""reactive""#].map(|head| {
+        let source = format!("{prefix}{head}(1)");
+        let index = index_with_base(&source);
+        let start = (prefix.len() as u32).into();
+        (
+            index.attach_candidates_at_start(start).count(),
+            index.uses_of("reactive").len(),
+        )
+    });
+    assert_eq!(answers, [(0, 0), (1, 1)]);
 }
