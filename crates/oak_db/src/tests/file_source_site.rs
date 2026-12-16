@@ -1,4 +1,7 @@
+use biome_rowan::TextRange;
 use oak_package_metadata::namespace::Namespace;
+use oak_semantic::semantic_index::AmbiguityReason;
+use oak_semantic::semantic_index::SemanticDiagnostic;
 use oak_semantic::ScopeId;
 use salsa::Setter;
 use stdext::SortedVec;
@@ -607,7 +610,15 @@ fn test_disputed_source_coverage_in_later_invocation() {
         ("w/main.R", "f <- function() base::source(c('next.R'))\nif (flag) source <- identity\nsource('helpers.R')\nf()\n"),
     ]);
     assert_eq!(sourced_paths(&db, files[1]), ["helpers.R"]);
-    assert!(files[1].semantic_index(&db).diagnostics().is_empty());
+    assert_eq!(files[1].semantic_index(&db).diagnostics(), [
+        SemanticDiagnostic::AmbiguousCalleeResolution {
+            name: "source".into(),
+            call_range: TextRange::new(71.into(), 90.into()),
+            reason: AmbiguityReason::ConditionalShadow {
+                binding_range: TextRange::new(52.into(), 58.into()),
+            },
+        }
+    ]);
 }
 
 #[test]

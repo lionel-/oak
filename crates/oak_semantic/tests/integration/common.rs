@@ -1,11 +1,14 @@
+use std::ops::Range;
 use std::sync::Arc;
 
 use aether_parser::parse;
 use aether_parser::RParserOptions;
 use oak_semantic::build_index;
+use oak_semantic::semantic_index::AmbiguityReason;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::SemanticCallKind;
+use oak_semantic::semantic_index::SemanticDiagnostic;
 use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::stubs::bundled_declarations;
 use oak_semantic::stubs::parse_stub;
@@ -62,6 +65,24 @@ pub(crate) fn build_with(source: &str, resolver: impl ImportsResolver) -> Semant
 
 pub(crate) fn semantic_call_kinds(index: &SemanticIndex) -> Vec<&SemanticCallKind> {
     index.semantic_calls().iter().map(|c| c.kind()).collect()
+}
+
+pub(crate) fn shadow_sites(index: &SemanticIndex) -> Vec<(Range<usize>, Range<usize>)> {
+    index
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| {
+            let SemanticDiagnostic::AmbiguousCalleeResolution {
+                call_range,
+                reason: AmbiguityReason::ConditionalShadow { binding_range },
+                ..
+            } = diagnostic
+            else {
+                panic!("Expected a conditional shadow: {diagnostic:?}")
+            };
+            (Range::from(*call_range), Range::from(*binding_range))
+        })
+        .collect()
 }
 
 /// The single `DefinitionKind::Assign` def in a file, or `None`.

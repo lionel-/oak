@@ -1,15 +1,19 @@
 use aether_parser::parse;
 use aether_parser::RParserOptions;
 use biome_rowan::AstNode;
+use biome_rowan::TextRange;
 use oak_semantic::build_index;
+use oak_semantic::semantic_index::AmbiguityReason;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::ScopeId;
+use oak_semantic::semantic_index::SemanticDiagnostic;
 use oak_semantic::semantic_index::SymbolFlags;
 use oak_semantic::semantic_index::UseId;
 
 use crate::common::index_with_attached;
 use crate::common::index_with_base;
 use crate::common::only_assign_def;
+use crate::common::shadow_sites;
 use crate::resolvers::TestImportsResolver;
 
 #[test]
@@ -178,13 +182,68 @@ fn test_binding_operator_mask() {
 
 #[test]
 fn test_operator_conditional_and_mixed() {
-    for binding in [
-        "if (k) `%<>%` <- identity",
-        "if (k) `%<>%` <- 1 else `%<>%` <- identity",
+    for (code, sites) in [
+        ("if (k) `%<>%` <- identity; x %<>% f()", vec![(
+            27..37,
+            7..13,
+        )]),
+        (
+            "if (k) `%<>%` <- 1 else `%<>%` <- identity; x %<>% f()",
+            vec![(44..54, 24..30)],
+        ),
+        ("for (i in xs) { x %<>% f(); `%<>%` <- identity }", vec![(
+            16..26,
+            28..34,
+        )]),
+        (
+            "for (i in xs) { x %<>% f(); `%<>%` <- identity; break }",
+            vec![],
+        ),
     ] {
-        let index = index_with_attached(&format!("{binding}; x %<>% f()"), &["magrittr"]);
-        assert_eq!(index.diagnostics(), []);
+        let index = index_with_attached(code, &["magrittr"]);
+        assert_eq!(shadow_sites(&index), sites);
         assert_eq!(index.export("x").count(), 1);
         assert!(!index.export_is_bound("x"));
     }
+}
+
+#[test]
+fn test_disputed_operator_without_named_target() {
+    let index = index_with_attached("if (k) `%<>%` <- identity; x$y %<>% f()", &["magrittr"]);
+    assert_eq!(index.export("x").count(), 0);
+    assert_eq!(index.diagnostics(), []);
+}
+
+#[test]
+fn test_disputed_operator_with_conditional_attach() {
+    let index = index_with_base("if (a) library(magrittr); if (k) `%<>%` <- identity; x %<>% f()");
+    assert_eq!(index.export("x").count(), 0);
+    assert_eq!(index.diagnostics(), [
+        SemanticDiagnostic::AmbiguousCalleeResolution {
+            name: "%<>%".into(),
+            call_range: TextRange::new(53.into(), 63.into()),
+            reason: AmbiguityReason::ConditionalAttach {
+                package: "magrittr".into(),
+                attach_range: TextRange::new(7.into(), 24.into())
+            },
+        }
+    ]);
+}
+
+#[test]
+fn test_operator_lazy_shadow_wins_over_local_competitor() {
+    let index = index_with_attached(
+        "if (k) `%<>%` <- identity; f <- function() { if (b) `%<>%` <- identity; x %<>% f() }",
+        &["magrittr"],
+    );
+    assert!(index.symbols(ScopeId::from(1)).get("x").is_some());
+    assert_eq!(index.diagnostics(), [
+        SemanticDiagnostic::AmbiguousCalleeResolution {
+            name: "%<>%".into(),
+            call_range: TextRange::new(72.into(), 82.into()),
+            reason: AmbiguityReason::LazyShadow {
+                overwrite_range: TextRange::new(7.into(), 13.into())
+            },
+        }
+    ]);
 }

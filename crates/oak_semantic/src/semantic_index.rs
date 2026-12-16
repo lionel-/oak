@@ -1609,13 +1609,10 @@ pub enum NamespaceAccessKind {
 /// consumers to turn into user-facing diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SemanticDiagnostic {
-    /// The index chose one interpretation of the call, but another binding
-    /// could change that interpretation. The callee is consulted either for its
-    /// effects (NSE scope or attach) or for its static value (a nested `c()`
-    /// in `source(c("a.R"))`). `call_range` points at the call we decided
-    /// about, which may or may not have come out effectful or statically
-    /// evaluated; `reason` says what made it ambiguous and where the competing
-    /// site is.
+    /// Another binding or attach could change a call's effects or its static value,
+    /// as for the nested `c()` in `source(c("a.R"))`. `call_range` points
+    /// at the call even if evaluation failed. `reason` identifies the
+    /// competing site.
     AmbiguousCalleeResolution {
         name: String,
         call_range: TextRange,
@@ -1683,11 +1680,10 @@ pub enum AmbiguityReason {
     /// deferred body that could run before or after us. `overwrite_range`
     /// points at that ancestor binding.
     LazyShadow { overwrite_range: TextRange },
-    /// The callee is shadowed by a *conditional* local binding in the same
-    /// scope (`if (cond) local <- identity; local({...})`). The scan uses the
-    /// annotated function to build the scope. If the assignment ran, the
-    /// call uses the local binding instead. `binding_range` points at the
-    /// conditional binding.
+    /// A local binding can replace the annotated function on some paths.
+    /// In function lookup, `binding_range` points at a reaching callable or
+    /// unknown, never at a non-function the call skips. A parenthesized head
+    /// reads a value, so any reaching binding can be the witness.
     ConditionalShadow { binding_range: TextRange },
     /// A reachable attach could change the callee and the analysis of this
     /// call. `attach_range` identifies the attach site, including when a

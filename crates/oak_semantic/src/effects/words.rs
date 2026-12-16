@@ -542,7 +542,9 @@ impl CallMatch<'_> {
         }
 
         let name_expr = operands.supplied_expression(assign.name)?;
-        let name = self.assigned_name(ctx)?;
+        let Some(name) = self.assigned_name(ctx) else {
+            return unresolved("the target name is not a static string");
+        };
         if self.environment_may_change(envir, ctx) ||
             operands.environment(Some(envir), ctx, is_global) != CallEnv::Caller
         {

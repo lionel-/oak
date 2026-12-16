@@ -10,6 +10,8 @@ use oak_core::syntax_ext::strip_parentheses;
 
 use super::frame_writes;
 use super::named_head;
+use super::scan::BackEdge;
+use super::scan::FlowState;
 use super::scan::ScanBindings;
 use super::CallHead;
 use super::SemanticIndexBuilder;
@@ -24,8 +26,10 @@ use crate::effects::CalleeImport;
 use crate::effects::CalleeOrigin;
 use crate::effects::CalleeResolution;
 use crate::effects::DeclarationTable;
+use crate::effects::EffectSite;
 use crate::effects::Effects;
 use crate::effects::ResolvedArgumentEffect;
+use crate::name_set::NameSet;
 use crate::resolver::ImportsResolver;
 use crate::semantic_index::AmbiguityReason;
 use crate::semantic_index::CalleeContinuation;
@@ -62,6 +66,32 @@ pub(super) struct CallEffects {
     pub(super) target_lookups: bool,
 }
 
+impl CallEffects {
+    /// A disputed attach, source or write warns only for an identified
+    /// target: a static package or an attach candidate, a recorded source
+    /// path, or a name written by a placed or possible assignment or by a
+    /// recovered expression. Dynamic flags and an incomplete write summary
+    /// alone do not count. `resolve_operator_assign()` applies the same rule
+    /// to a binding operator's left operand.
+    fn has_identified_target(&self) -> bool {
+        let source = self
+            .effects
+            .source
+            .as_ref()
+            .is_some_and(|source| !source.paths.is_empty());
+        let evaluated_write = matches!(
+            &self.evaluated_expr,
+            Some(EvaluatedExpr::Possible(writes)) if writes.names().next().is_some()
+        );
+        self.effects.attach.is_some() ||
+            !self.attach_candidates.is_empty() ||
+            source ||
+            self.effects.assign.is_some() ||
+            self.possible_write.is_some() ||
+            evaluated_write
+    }
+}
+
 /// How far to trust the selected declaration. The strongest restriction from
 /// an enclosing eager actual also applies to the calls indexed inside it.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -88,7 +118,13 @@ pub(super) enum EvaluatedExpr {
         argument: TextRange,
     },
     /// Invalidate just the names the expression could write.
-    Possible(AnyRExpression),
+    Possible(NameSet),
+}
+
+pub(super) struct DeferredCall {
+    name: String,
+    kind: UseKind,
+    range: TextRange,
 }
 
 impl<R: ImportsResolver> SemanticIndexBuilder<R> {
@@ -102,9 +138,33 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             call_effect_ambiguity(call, &resolution, is_global, self.resolver.declarations())
         {
             if let CallHead::Bare { name, .. } = head {
-                self.record_scope_ambiguity(name, call.syntax().text_trimmed_range(), reason);
+                self.record_ambiguity(name, call.syntax().text_trimmed_range(), reason);
             }
         }
+        let (effects, changes_arguments) = self.match_call_effects(call, head, &resolution);
+        if let (CallHead::Bare { name, kind, .. }, Some(competitor)) =
+            (head, resolution.local_competitor)
+        {
+            if changes_arguments || effects.has_identified_target() {
+                self.report_local_competitor(
+                    name,
+                    *kind,
+                    call.syntax().text_trimmed_range(),
+                    competitor,
+                );
+            }
+        }
+        effects
+    }
+
+    /// The effects resolved for this call and whether the handler changes
+    /// argument placement compared with ordinary evaluation.
+    fn match_call_effects(
+        &mut self,
+        call: &RCall,
+        head: &CallHead,
+        resolution: &CalleeResolution,
+    ) -> (CallEffects, bool) {
         let uncertain_callee = resolution.is_uncertain(Declaration::has_effects);
         let mut selection = if !uncertain_callee {
             EffectSelection::Settled
@@ -116,7 +176,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let Some(declaration) = resolution.declaration() else {
             let mut effects = CallEffects {
                 continuation: resolution.continuation,
-                unknown_write: self.may_write_unknown_names(call, head, &resolution),
+                unknown_write: self.may_write_unknown_names(call, head, resolution),
                 selection,
                 ..CallEffects::default()
             };
@@ -140,7 +200,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     .cloned()
                     .and_then(|expr| self.resolve_evaluated_expr(expr, false));
             }
-            return effects;
+            return (effects, false);
         };
         let uses_skip = !resolution.skip_producers.is_empty() && declaration.has_effects();
         let call_match = CallMatch::new(declaration, call);
@@ -157,13 +217,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 let captures_write = arguments
                     .as_deref()
                     .is_some_and(|args| self.changes_argument_index(call, args));
-                self.consume_effect_skip(&resolution, captures_write);
+                self.consume_effect_skip(resolution, captures_write);
             }
             log::trace!(
                 "Call at {:?} has no effect: R rejects its arguments",
                 call.syntax().text_trimmed_range()
             );
-            return CallEffects {
+            let effects = CallEffects {
                 effects: Effects {
                     arguments,
                     ..Effects::default()
@@ -171,6 +231,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 selection,
                 ..CallEffects::default()
             };
+            return (effects, false);
         }
 
         // When R may place the arguments differently than the match, a placed
@@ -205,28 +266,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 .is_some_and(|args| self.changes_argument_index(call, args));
         let writer = declaration.writes_names() || declaration.has_eval();
         if uses_skip {
-            self.consume_effect_skip(&resolution, writer || changes_arguments);
+            self.consume_effect_skip(resolution, writer || changes_arguments);
         }
-        if let (CallHead::Bare { name, .. }, Some(competitor)) = (head, resolution.local_competitor)
+        if resolution.local_competitor.is_some() &&
+            !changes_arguments &&
+            arguments.is_some() &&
+            !writer &&
+            !declaration.has_attach()
         {
-            if changes_arguments {
-                let range = call.syntax().text_trimmed_range();
-                if let Some(binding_range) = competitor.witness() {
-                    self.record_scope_ambiguity(name, range, AmbiguityReason::ConditionalShadow {
-                        binding_range,
-                    });
-                } else if !self.scan.cursor.dead {
-                    for back_edge in &mut self.scan.back_edges {
-                        if back_edge.reaches(name, &self.scan.bound_so_far) {
-                            back_edge.calls.push((name.to_string(), range));
-                        }
-                    }
-                }
-            } else if arguments.is_some() && !writer && !declaration.has_attach() {
-                // Both readings place the arguments alike. Keep the value
-                // uncertainty without joining a skipped execution of the body.
-                selection = EffectSelection::Unfixed;
-            }
+            // Both readings place the arguments alike. Keep the value
+            // uncertainty without joining a skipped execution of the body.
+            selection = EffectSelection::Unfixed;
         }
 
         let (attach, dynamic_attach, attach_candidates) = match attach {
@@ -260,7 +310,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // to scan, as in `eval(quote(x <- 1), e)`.
         let eval_placement =
             eval_lookups && matches!(evaluated_expr, Some(EvaluatedExpr::InCaller { .. }));
-        CallEffects {
+        let effects = CallEffects {
             continuation: resolution.continuation,
             dynamic_source,
             dynamic_attach,
@@ -276,7 +326,56 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             possible_write,
             selection,
             target_lookups: target_lookups || argument_lookups || eval_placement,
+        };
+        (effects, changes_arguments)
+    }
+
+    fn report_local_competitor(
+        &mut self,
+        name: &str,
+        kind: UseKind,
+        range: TextRange,
+        competitor: EffectSite,
+    ) {
+        if let Some(binding_range) = competitor.witness() {
+            self.record_conditional_shadow(name, range, binding_range);
+            return;
         }
+        if self.scan.cursor.dead {
+            return;
+        }
+        for edge in &mut self.scan.back_edges {
+            if edge.contains(range) && edge.reaches(name, &self.scan.bound_so_far) {
+                edge.calls.push(DeferredCall {
+                    name: name.to_string(),
+                    kind,
+                    range,
+                });
+            }
+        }
+    }
+
+    pub(super) fn flush_loop_disputes(&mut self, edge: BackEdge, header: &FlowState) {
+        for call in edge.calls {
+            if let Some(binding_range) = header
+                .lookup(&call.name, call.kind)
+                .competitor
+                .and_then(EffectSite::witness)
+            {
+                self.record_conditional_shadow(&call.name, call.range, binding_range);
+            }
+        }
+    }
+
+    fn record_conditional_shadow(
+        &mut self,
+        name: &str,
+        range: TextRange,
+        binding_range: TextRange,
+    ) {
+        self.record_ambiguity(name, range, AmbiguityReason::ConditionalShadow {
+            binding_range,
+        });
     }
 
     /// Compared with ordinary evaluation, does the handler introduce a
@@ -321,7 +420,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         in_caller: bool,
     ) -> Option<EvaluatedExpr> {
         let range = argument.syntax().text_trimmed_range();
-        let (quoted, expr) = self.directly_returned_expr(argument)?;
+        let Some((quoted, expr)) = self.directly_returned_expr(argument) else {
+            log::trace!("Eval argument at {range:?}: no directly returned expression to scan");
+            return None;
+        };
         Some(if in_caller {
             EvaluatedExpr::InCaller {
                 quoted,
@@ -329,7 +431,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 argument: range,
             }
         } else {
-            EvaluatedExpr::Possible(expr)
+            EvaluatedExpr::Possible(frame_writes(&expr, &self.resolver))
         })
     }
 
@@ -413,17 +515,19 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         })
     }
 
-    /// A conditional attach and a conditional local binding can both
-    /// challenge the same scope. Report that indexing choice only once.
-    pub(super) fn record_scope_ambiguity(
-        &mut self,
-        name: &str,
-        call_range: TextRange,
-        reason: AmbiguityReason,
-    ) {
-        if !self.scan.cursor.dead && self.scan.ambiguous_calls.insert(call_range) {
-            self.record_ambiguity(name, call_range, reason);
+    /// Report each call range once. The first reason recorded wins: within
+    /// one call, attach and lazy reasons are recorded before local ones, and
+    /// a witness from a loop's back edge comes last.
+    fn record_ambiguity(&mut self, name: &str, call_range: TextRange, reason: AmbiguityReason) {
+        if self.scan.cursor.dead || !self.scan.ambiguous_calls.insert(call_range) {
+            return;
         }
+        self.diagnostics
+            .push(SemanticDiagnostic::AmbiguousCalleeResolution {
+                name: name.to_string(),
+                call_range,
+                reason,
+            });
     }
 
     /// Report the immediate ambiguity of the callees a declaration's static
@@ -446,7 +550,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 continue;
             }
             if let Some(reason) = import.ambiguity {
-                self.record_scope_ambiguity(&import.name, import.call_range, reason);
+                self.record_ambiguity(&import.name, import.call_range, reason);
+            } else if let Some(competitor) = import.local_competitor {
+                self.report_local_competitor(
+                    &import.name,
+                    import.kind,
+                    import.call_range,
+                    competitor,
+                );
             }
             self.scan
                 .call_resolutions
@@ -465,18 +576,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 continuation: import.continuation,
             });
         }
-    }
-
-    fn record_ambiguity(&mut self, name: &str, call_range: TextRange, reason: AmbiguityReason) {
-        if self.scan.cursor.dead {
-            return;
-        }
-        self.diagnostics
-            .push(SemanticDiagnostic::AmbiguousCalleeResolution {
-                name: name.to_string(),
-                call_range,
-                reason,
-            });
     }
 }
 
@@ -588,23 +687,34 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if let Some(reason) = resolution.ambiguity(Declaration::has_effects) {
             self.record_ambiguity(op_text, bin.syntax().text_trimmed_range(), reason);
         }
-        // A dropped attach may supply a binding operator, as with
-        // `if (k) library(magrittr)` before `p %<>% f()`.
-        let Some(declaration) = resolution.declaration() else {
-            return (resolution.possible_writer().is_some() ||
-                resolution.ambiguity(writes_names).is_some() ||
+        let selected = resolution.declaration();
+        let Some(writer) = selected.or_else(|| resolution.possible_writer()) else {
+            // A dropped attach may supply a binding operator, as with
+            // `if (k) library(magrittr)` before `p %<>% f()`.
+            return (resolution.ambiguity(writes_names).is_some() ||
                 attach_may_write(op_text, &resolution, self.resolver.declarations()))
             .then_some(AssignOutcome::MaybeTarget);
         };
-
-        if !declaration.has_assign() {
-            return None;
+        if let Some(declaration) = selected {
+            if !declaration.has_assign() {
+                return None;
+            }
+            self.consume_effect_skip(&resolution, true);
         }
-        self.consume_effect_skip(&resolution, true);
 
-        Some(match declaration.assign_operator(bin) {
-            Some(bindings) => AssignOutcome::Placed(bindings, resolution.disputed()),
-            None => AssignOutcome::Unplaced,
+        let bindings = writer.assign_operator(bin);
+        if let (Some(_), Some(competitor)) = (&bindings, resolution.local_competitor) {
+            self.report_local_competitor(
+                op_text,
+                UseKind::Callee,
+                bin.syntax().text_trimmed_range(),
+                competitor,
+            );
+        }
+        Some(match (selected, bindings) {
+            (None, _) => AssignOutcome::MaybeTarget,
+            (Some(_), None) => AssignOutcome::Unplaced,
+            (Some(_), Some(bindings)) => AssignOutcome::Placed(bindings, resolution.disputed()),
         })
     }
 }

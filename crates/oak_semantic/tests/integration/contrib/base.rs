@@ -6,6 +6,7 @@ use aether_syntax::AnyRExpression;
 use aether_syntax::RCall;
 use biome_rowan::AstNode;
 use biome_rowan::AstNodeList;
+use biome_rowan::TextRange;
 use oak_core::syntax_ext::AnyRStatementExt;
 use oak_core::syntax_ext::RIdentifierExt;
 use oak_semantic::build_index;
@@ -52,6 +53,7 @@ use crate::common::index_with_base;
 use crate::common::index_with_base_exporting_local;
 use crate::common::only_assign_def;
 use crate::common::semantic_call_kinds;
+use crate::common::shadow_sites;
 use crate::common::test_declaration;
 use crate::resolvers::source_report;
 use crate::resolvers::TestImportsResolver;
@@ -7744,24 +7746,6 @@ fn test_local_helpers_keep_exports() {
     }
 }
 
-fn shadow_sites(index: &SemanticIndex) -> Vec<(Range<usize>, Range<usize>)> {
-    index
-        .diagnostics()
-        .iter()
-        .map(|diagnostic| {
-            let SemanticDiagnostic::AmbiguousCalleeResolution {
-                call_range,
-                reason: AmbiguityReason::ConditionalShadow { binding_range },
-                ..
-            } = diagnostic
-            else {
-                panic!("Expected a conditional shadow: {diagnostic:?}")
-            };
-            (Range::from(*call_range), Range::from(*binding_range))
-        })
-        .collect()
-}
-
 #[test]
 fn test_loop_carries_a_competitor() {
     let source = "quote <- 1; for (i in xs) { quote(y <- 1); quote <- identity }";
@@ -7773,34 +7757,353 @@ fn test_loop_carries_a_competitor() {
 }
 
 #[test]
-fn test_disputed_effects_without_new_warnings() {
-    for prefix in [
-        "if (k) NAME <- identity",
-        "if (k) NAME <- 1 else NAME <- identity",
+fn test_disputed_attach() {
+    for (code, sites) in [
+        ("if (k) library <- identity; library(shiny)", vec![(
+            28..42,
+            7..14,
+        )]),
+        (
+            "if (k) library <- 1 else library <- identity; library(shiny)",
+            vec![(46..60, 25..32)],
+        ),
+        (
+            "for (i in xs) { library(shiny); library <- identity }",
+            vec![(16..30, 32..39)],
+        ),
+        (
+            "for (i in xs) { library(shiny); library <- identity; break }",
+            vec![],
+        ),
+        ("assign('library', f(), envir = e); library(shiny)", vec![]),
+        (
+            "if (k) library <- identity; local({ library(shiny) })",
+            vec![(36..50, 7..14)],
+        ),
+        (
+            "f <- function() { if (k) library <- identity; library(shiny) }",
+            vec![(46..60, 25..32)],
+        ),
     ] {
-        let index = index_with_base(&format!(
-            "{}; library(shiny)",
-            prefix.replace("NAME", "library")
-        ));
+        let index = index_with_base(code);
         assert_eq!(index.attached_packages_anywhere(), ["shiny"]);
         assert!(index.attached_packages().is_empty());
-        assert_eq!(index.diagnostics(), []);
-        let code = format!("{}; source('a.R')", prefix.replace("NAME", "source"));
-        let index = build_test_index(&code, ConstResolver(helper_resolution()));
-        assert_eq!(index.diagnostics(), []);
-        assert_eq!(index.export("helper").count(), 1);
-        assert!(!index.export_is_bound("helper"));
-        let code = format!(
-            "{}; assign('x', 1)",
-            prefix
-                .replace("NAME", "assign")
-                .replace("identity", "function(...) NULL")
-        );
-        let index = index_with_base(&code);
-        assert_eq!(index.export("x").count(), 1);
-        assert!(!index.export_is_bound("x"));
+        assert_eq!(semantic_call_kinds(&index), [&SemanticCallKind::Attach {
+            package: "shiny".into(),
+            region: AttachRegion::Unknown,
+        }]);
+        assert_eq!(shadow_sites(&index), sites);
+    }
+
+    let index =
+        index_with_base("if (k) library <- identity; library(shiny, character.only = flag)");
+    assert!(index.has_dynamic_attach());
+    assert!(index.semantic_calls().is_empty());
+    assert_eq!(shadow_sites(&index), [(28..65, 7..14)]);
+}
+
+#[test]
+fn test_disputed_attach_without_candidates() {
+    for code in [
+        "if (k) library <- identity; 'shiny' |> library()",
+        "f <- function(...) { if (k) library <- identity; library(...) }",
+        "if (k) library <- identity; library(pkg, character.only = TRUE)",
+    ] {
+        let index = index_with_base(code);
+        assert!(index.has_dynamic_attach());
+        assert!(index.semantic_calls().is_empty());
         assert_eq!(index.diagnostics(), []);
     }
+}
+
+#[test]
+fn test_disputed_attach_in_lazy_body() {
+    let index = index_with_base("if (k) library <- identity; f <- function() library(shiny)");
+    assert_eq!(index.attached_packages_anywhere(), ["shiny"]);
+    assert!(index.attached_packages().is_empty());
+    assert_eq!(index.diagnostics(), [
+        SemanticDiagnostic::AmbiguousCalleeResolution {
+            name: "library".into(),
+            call_range: TextRange::new(44.into(), 58.into()),
+            reason: AmbiguityReason::LazyShadow {
+                overwrite_range: TextRange::new(7.into(), 14.into())
+            },
+        }
+    ]);
+}
+
+#[test]
+fn test_lazy_shadow_wins_over_local_competitor_in_lazy_body() {
+    let index = index_with_base(
+        "if (k) library <- identity; f <- function() { if (b) library <- identity; library(shiny) }",
+    );
+    assert_eq!(index.attached_packages_anywhere(), ["shiny"]);
+    assert!(index.attached_packages().is_empty());
+    assert_eq!(index.diagnostics(), [
+        SemanticDiagnostic::AmbiguousCalleeResolution {
+            name: "library".into(),
+            call_range: TextRange::new(74.into(), 88.into()),
+            reason: AmbiguityReason::LazyShadow {
+                overwrite_range: TextRange::new(7.into(), 14.into())
+            },
+        }
+    ]);
+}
+
+#[test]
+fn test_local_competitor_cannot_dispute_qualified_attach() {
+    let index = index_with_base("if (k) library <- identity; base::library(shiny)");
+    assert_eq!(index.attached_packages(), ["shiny"]);
+    assert_eq!(index.diagnostics(), []);
+}
+
+#[test]
+fn test_disputed_source() {
+    for (code, sites) in [
+        ("if (k) source <- identity; source('a.R')", vec![(
+            27..40,
+            7..13,
+        )]),
+        (
+            "if (k) source <- 1 else source <- identity; source('a.R')",
+            vec![(44..57, 24..30)],
+        ),
+        ("for (i in xs) { source('a.R'); source <- identity }", vec![
+            (16..29, 31..37),
+        ]),
+        (
+            "for (i in xs) { source('a.R'); source <- identity; break }",
+            vec![],
+        ),
+        ("if (k) source <- 1; (source)('a.R')", vec![(20..35, 7..13)]),
+        ("if (k) source <- identity; (source)('a.R')", vec![(
+            27..42,
+            7..13,
+        )]),
+    ] {
+        let index = build_test_index(code, ConstResolver(helper_resolution()));
+        assert_eq!(recorded_source_paths(&index), ["a.R"]);
+        assert_eq!(index.export("helper").count(), 1);
+        assert!(!index.export_is_bound("helper"));
+        assert_eq!(shadow_sites(&index), sites);
+    }
+
+    let index = index_with_base("if (k) source <- read_config(); source('missing.R')");
+    assert_eq!(semantic_call_kinds(&index), [&SemanticCallKind::Source {
+        path: "missing.R".into(),
+        resolved: None,
+    }]);
+    assert_eq!(shadow_sites(&index), [(32..51, 7..13)]);
+}
+
+#[test]
+fn test_disputed_source_without_a_site() {
+    let index = index_with_base("if (k) source <- identity; source('a.R', local = e)");
+    assert!(index.has_dynamic_source());
+    assert!(index.semantic_calls().is_empty());
+    assert_eq!(index.diagnostics(), []);
+}
+
+#[test]
+fn test_disputed_parenthesized_head_on_back_edge() {
+    for (code, sites) in [
+        ("for (i in xs) { (quote)(y <- 1); quote <- 1 }", vec![(
+            16..31,
+            33..38,
+        )]),
+        (
+            "for (i in xs) { (quote)(y <- 1); quote <- 1; break }",
+            vec![],
+        ),
+        ("for (i in xs) { quote(y <- 1); quote <- 1 }", vec![]),
+    ] {
+        let index = index_with_base(code);
+        assert_eq!(index.export("y").count(), 0);
+        assert_eq!(shadow_sites(&index), sites);
+    }
+}
+
+#[test]
+fn test_disputed_consumed_value_on_back_edge() {
+    for (code, sites) in [
+        ("for (i in xs) { source(c('a.R')); c <- identity }", vec![(
+            23..31,
+            34..35,
+        )]),
+        (
+            "for (i in xs) { source(c('a.R')); c <- identity; break }",
+            vec![],
+        ),
+        ("for (i in xs) { source((c)('a.R')); c <- 1 }", vec![(
+            23..33,
+            36..37,
+        )]),
+    ] {
+        let index = index_with_base(code);
+        assert!(index.has_dynamic_source());
+        assert!(index.semantic_calls().is_empty());
+        assert_eq!(shadow_sites(&index), sites);
+    }
+}
+
+#[test]
+fn test_disputed_assign() {
+    for (code, sites) in [
+        ("if (k) assign <- function(...) NULL; assign('x', 1)", vec![
+            (37..51, 7..13),
+        ]),
+        (
+            "if (k) assign <- 1 else assign <- function(...) NULL; assign('x', 1)",
+            vec![(54..68, 24..30)],
+        ),
+        (
+            "for (i in xs) { assign('x', 1); assign <- function(...) NULL }",
+            vec![(16..30, 32..38)],
+        ),
+        (
+            "for (i in xs) { assign('x', 1); assign <- function(...) NULL; break }",
+            vec![],
+        ),
+    ] {
+        let index = index_with_base(code);
+        assert_eq!(index.export("x").count(), 1);
+        assert!(!index.export_is_bound("x"));
+        assert_eq!(shadow_sites(&index), sites);
+    }
+
+    let index = index_with_base(
+        "if (k) assign <- identity; p <- 'a.R'; assign('p', 1, envir = e); source(p)",
+    );
+    assert_eq!(index.export("p").count(), 1);
+    assert!(index.export_is_bound("p"));
+    assert!(index.has_dynamic_source());
+    assert_eq!(shadow_sites(&index), [(39..64, 7..13)]);
+}
+
+#[test]
+fn test_disputed_eval() {
+    let index =
+        index_with_base("if (k) eval <- identity; y <- 'a.R'; eval(quote(y <- 1)); source(y)");
+    assert_eq!(index.export("y").count(), 1);
+    assert!(index.export_is_bound("y"));
+    assert!(index.has_dynamic_source());
+    assert_eq!(shadow_sites(&index), [(37..56, 7..11)]);
+
+    for (code, sites) in [
+        (
+            "if (k) eval <- 1 else eval <- identity; eval(quote(y <- 1))",
+            vec![(40..59, 22..26)],
+        ),
+        // The write summary of the nested `eval()` names `y`.
+        (
+            "if (k) eval <- identity; eval(quote(eval(quote(y <- 1))))",
+            vec![(25..57, 7..11)],
+        ),
+        // A loop body is scanned without a lookup point, so a bare `quote()`
+        // may be rebound. `base::quote()` lets `eval()` recover the write.
+        (
+            "for (i in xs) { eval(quote(y <- 1)); eval <- identity }",
+            vec![],
+        ),
+        (
+            "for (i in xs) { eval(base::quote(y <- 1)); eval <- identity }",
+            vec![(16..41, 43..47)],
+        ),
+        (
+            "for (i in xs) { eval(base::quote(y <- 1)); eval <- identity; break }",
+            vec![],
+        ),
+    ] {
+        let index = index_with_base(code);
+        assert_eq!(index.export("y").count(), 0);
+        assert_eq!(shadow_sites(&index), sites);
+    }
+}
+
+#[test]
+fn test_disputed_eval_without_a_named_write() {
+    for code in [
+        "if (k) eval <- identity; eval(quote(source('a.R')))",
+        "if (k) eval <- identity; eval(quote(assign(nm, 1)))",
+    ] {
+        let index = index_with_base(code);
+        assert!(index.export_writes().has_dynamic_exports());
+        assert!(index.semantic_calls().is_empty());
+        assert_eq!(index.diagnostics(), []);
+    }
+}
+
+#[test]
+fn test_disputed_rejected_assign() {
+    let index = index_with_base("if (k) assign <- identity; assign('x', 1, nope = y <- 2)");
+    assert_eq!(index.export("x").count(), 0);
+    assert_eq!(index.export("y").count(), 0);
+    assert!(!index.export_writes().has_dynamic_exports());
+    assert_eq!(index.diagnostics(), []);
+}
+
+#[test]
+fn test_disputed_calls_without_a_resolved_effect() {
+    for code in [
+        "if (k) library <- identity; library()",
+        "if (k) source <- identity; source(path)",
+        "if (k) assign <- identity; assign(nm, 1)",
+        "if (k) quote <- identity; quote(y <- 1, 2)",
+        "if (k) eval <- identity; eval(expr)",
+        "if (k) eval <- identity; eval(quote(y))",
+    ] {
+        let index = index_with_base(code);
+        assert!(index.semantic_calls().is_empty());
+        assert!(!index.has_dynamic_attach());
+        assert_eq!(index.export("y").count(), 0);
+        assert_eq!(index.diagnostics(), []);
+    }
+}
+
+#[test]
+fn test_disputed_source_with_conditional_attach() {
+    let code = "if (a) library(mask); if (k) source <- identity; source('a.R')";
+    let index = build_with(
+        code,
+        TestImportsResolver::with_base()
+            .with_exports("mask", &["source"])
+            .with_source("a.R", &["helper"]),
+    );
+    assert_eq!(recorded_source_paths(&index), ["a.R"]);
+    assert_eq!(index.attached_packages_anywhere(), ["mask"]);
+    assert_eq!(
+        Range::<usize>::from(index.semantic_calls()[0].range()),
+        7..20
+    );
+    assert_eq!(index.export("helper").count(), 1);
+    assert!(!index.export_is_bound("helper"));
+    assert_eq!(shadow_sites(&index), [(49..62, 29..35)]);
+}
+
+#[test]
+fn test_conditional_attach_wins_over_local_argument_placement() {
+    let code = "if (a) library(mask); if (k) quote <- identity; quote(y <- 1)";
+    let index = build_with(
+        code,
+        TestImportsResolver::with_base().with_exports("mask", &["quote"]),
+    );
+    assert_eq!(index.export("y").count(), 0);
+    let [SemanticDiagnostic::AmbiguousCalleeResolution {
+        name,
+        call_range,
+        reason:
+            AmbiguityReason::ConditionalAttach {
+                package,
+                attach_range,
+            },
+    }] = index.diagnostics()
+    else {
+        panic!("Expected one conditional attach: {:?}", index.diagnostics())
+    };
+    assert_eq!(name, "quote");
+    assert_eq!(Range::<usize>::from(*call_range), 48..61);
+    assert_eq!(package, "mask");
+    assert_eq!(Range::<usize>::from(*attach_range), 7..20);
 }
 
 #[test]

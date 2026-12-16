@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_package_metadata::namespace::Import;
 use oak_package_metadata::namespace::Namespace;
@@ -2159,6 +2160,52 @@ fn a_dropped_attach_cannot_claim_a_fallback_to_base() {
         });
         assert_eq!((namespace, ambiguous), (namespace, false));
     }
+}
+
+#[test]
+fn test_disputed_relayed_writers() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[
+        ("magrittr", r#"export("%<>%")"#, None, ""),
+        (
+            "relay",
+            r#"importFrom(magrittr, "%<>%")
+export("%<>%")
+importFrom(base, assign)
+export(assign)"#,
+            None,
+            "",
+        ),
+    ]);
+    for (name, call, end) in [
+        ("assign", "assign('x', 1)", 69),
+        ("`%<>%`", "x %<>% f()", 65),
+    ] {
+        let code =
+            format!("library(relay); if (k) {name} <- identity; x <- 'a.R'; {call}; source(x)");
+        let file = make_script(&mut db, "main.R", &code);
+        let index = file.semantic_index(&db);
+        assert_eq!(index.export("x").count(), 1);
+        assert!(index.export_is_bound("x"));
+        assert!(index.has_dynamic_source());
+        assert_eq!(index.diagnostics(), [
+            SemanticDiagnostic::AmbiguousCalleeResolution {
+                name: name.trim_matches('`').into(),
+                call_range: TextRange::new(55.into(), end.into()),
+                reason: AmbiguityReason::ConditionalShadow {
+                    binding_range: TextRange::new(23.into(), 29.into())
+                },
+            }
+        ]);
+    }
+    let file = make_script(
+        &mut db,
+        "field.R",
+        "library(relay); if (k) `%<>%` <- identity; x$y %<>% f()",
+    );
+    let index = file.semantic_index(&db);
+    assert_eq!(index.export("x").count(), 0);
+    assert_eq!(index.diagnostics(), []);
 }
 
 #[test]

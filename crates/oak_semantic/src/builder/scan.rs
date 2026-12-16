@@ -42,6 +42,7 @@ use super::control::Scan;
 use super::control::Snapshot;
 use super::effects::AssignOutcome;
 use super::effects::CallEffects;
+use super::effects::DeferredCall;
 use super::effects::EffectSelection;
 use super::effects::EvaluatedExpr;
 use super::for_variable_name;
@@ -71,7 +72,6 @@ use crate::effects::StaticValue;
 use crate::name_set::NameSet;
 use crate::resolver::ImportsResolver;
 use crate::resolver::SourceResolution;
-use crate::semantic_index::AmbiguityReason;
 use crate::semantic_index::AttachSite;
 use crate::semantic_index::CalleeContinuation;
 use crate::semantic_index::CalleeKind;
@@ -819,7 +819,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.scan_evaluated_in_caller(call, &quoted, &expr, argument);
                 return;
             },
-            Some(EvaluatedExpr::Possible(expr)) => Some(frame_writes(&expr, &self.resolver)),
+            Some(EvaluatedExpr::Possible(writes)) => Some(writes),
             None => None,
         };
 
@@ -2967,10 +2967,17 @@ pub(super) struct BackEdge {
     writes: NameSet,
     range: TextRange,
     depth: usize,
-    pub(super) calls: Vec<(String, TextRange)>,
+    pub(super) calls: Vec<DeferredCall>,
 }
 
 impl BackEdge {
+    /// Is the call at `call_range` inside this loop? The back edge can only
+    /// supply a witness for such a call. A lookup replayed from a stored
+    /// value may belong to a call outside the loop that is open at replay.
+    pub(super) fn contains(&self, call_range: TextRange) -> bool {
+        self.range.contains_range(call_range)
+    }
+
     pub(super) fn reaches(&self, name: &str, state: &FlowState) -> bool {
         if !self.writes.has_named_target(name) {
             return false;
@@ -3043,18 +3050,7 @@ impl<R: ImportsResolver> LoopVisitor<Scan> for SemanticIndexBuilder<R> {
         exit: Option<&mut Self::State>,
     ) {
         if let (Some(edge), Some(back)) = (self.scan.back_edges.pop(), &header) {
-            for (name, range) in edge.calls {
-                if let Some(binding_range) = back
-                    .bindings
-                    .lookup(&name, UseKind::Callee)
-                    .competitor
-                    .and_then(EffectSite::witness)
-                {
-                    self.record_scope_ambiguity(&name, range, AmbiguityReason::ConditionalShadow {
-                        binding_range,
-                    });
-                }
-            }
+            self.flush_loop_disputes(edge, &back.bindings);
         }
         // No fixed point: a write on a previous iteration can veto an exit value.
         if let (Some(exit), Some(header)) = (exit, header) {

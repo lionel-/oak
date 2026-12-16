@@ -20,6 +20,7 @@ use crate::effects::CallEnv;
 use crate::effects::CallMatch;
 use crate::effects::CalleeOrigin;
 use crate::effects::CalleeResolution;
+use crate::effects::EffectSite;
 use crate::effects::ScopeContext;
 use crate::semantic_index::AmbiguityReason;
 use crate::semantic_index::CalleeContinuation;
@@ -44,9 +45,12 @@ pub struct CalleeImport {
     pub(crate) head: TextRange,
     pub(crate) kind: UseKind,
     pub(crate) continuation: CalleeContinuation,
-    /// Flow uncertainty relevant to the callee's declared value, for the
-    /// consumer to report.
+    /// An attach or lazy binding that can change the callee's value.
     pub ambiguity: Option<AmbiguityReason>,
+    /// A local binding that may replace a callee with a value rule. The scan
+    /// reports it when `ambiguity` is `None`. An `EffectSite::Unconfirmed`
+    /// site needs a witness from a loop's back edge.
+    pub(crate) local_competitor: Option<EffectSite>,
 }
 
 /// An exactly evaluated value paired with the import lookups that produced it.
@@ -453,13 +457,10 @@ impl CallContext<'_> {
             kind,
             continuation: resolution.continuation,
             call_range: call.syntax().text_trimmed_range(),
-            ambiguity: resolution.ambiguity(Declaration::has_value).or_else(|| {
-                let binding_range = resolution.local_competitor?.witness()?;
-                resolution
-                    .declaration()?
-                    .has_value()
-                    .then_some(AmbiguityReason::ConditionalShadow { binding_range })
-            }),
+            ambiguity: resolution.ambiguity(Declaration::has_value),
+            local_competitor: resolution
+                .local_competitor
+                .filter(|_| resolution.declaration().is_some_and(Declaration::has_value)),
         });
     }
 }

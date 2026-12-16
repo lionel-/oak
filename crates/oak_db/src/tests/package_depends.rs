@@ -1,6 +1,7 @@
 //! Search-path lookup for package `Depends` and testthat's default session
 //! packages.
 
+use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_package_metadata::namespace::Namespace;
 use oak_semantic::resolver::AttachLookup;
@@ -227,7 +228,15 @@ fn forwarded_attach_mask_incomplete_metadata() {
         .map(|site| site.path())
         .collect();
     assert_eq!(paths, ["helpers.R", "ok.R"]);
-    assert!(files[1].semantic_index(&db).diagnostics().is_empty());
+    assert_eq!(files[1].semantic_index(&db).diagnostics(), [
+        SemanticDiagnostic::AmbiguousCalleeResolution {
+            name: "source".into(),
+            call_range: TextRange::new(29.into(), 48.into()),
+            reason: AmbiguityReason::ConditionalShadow {
+                binding_range: TextRange::new(10.into(), 16.into()),
+            },
+        }
+    ]);
 }
 
 #[test]
