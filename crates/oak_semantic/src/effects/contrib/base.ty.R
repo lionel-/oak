@@ -149,6 +149,50 @@ sapply <- function(X, FUN, ..., simplify = TRUE, USE.NAMES = TRUE) {
     declare(oak(FUN = MatchFun))
 }
 
+vapply <- function(X, FUN, FUN.VALUE, ..., USE.NAMES = TRUE) {
+    declare(oak(FUN = MatchFun))
+}
+
+mapply <- function(
+    FUN,
+    ...,
+    MoreArgs = NULL,
+    SIMPLIFY = TRUE,
+    USE.NAMES = TRUE
+) {
+    declare(oak(FUN = MatchFun))
+}
+
+.mapply <- function(FUN, dots, MoreArgs) {
+    declare(oak(FUN = MatchFun))
+}
+
+apply <- function(X, MARGIN, FUN, ..., simplify = TRUE) {
+    declare(oak(FUN = MatchFun))
+}
+
+outer <- function(X, Y, FUN = "*", ...) {
+    declare(oak(FUN = MatchFun))
+}
+
+# `match.fun()` runs in `outer()`, two calls down, where the symbol it recovers
+# is `FUN`, not the one written at the call. Only a string names a function.
+kronecker <- function(X, Y, FUN = "*", make.dimnames = FALSE, ...) {
+    declare(oak(FUN = GetFunction))
+}
+
+tapply <- function(X, INDEX, FUN = NULL, ..., default = NA, simplify = TRUE) {
+    declare(oak(FUN = MatchFun))
+}
+
+sweep <- function(x, MARGIN, STATS, FUN = "-", check.margin = TRUE, ...) {
+    declare(oak(FUN = MatchFun))
+}
+
+eapply <- function(env, FUN, ..., all.names = FALSE, USE.NAMES = TRUE) {
+    declare(oak(FUN = MatchFun))
+}
+
 Map <- function(f, ...) {
     declare(oak(f = MatchFun))
 }
@@ -166,6 +210,35 @@ Reduce <- function(
 
 Filter <- function(f, x) {
     declare(oak(f = MatchFun))
+}
+
+Find <- function(f, x, right = FALSE, nomatch = NULL) {
+    declare(oak(f = MatchFun))
+}
+
+Position <- function(f, x, right = FALSE, nomatch = NA_integer_) {
+    declare(oak(f = MatchFun))
+}
+
+Negate <- function(f) {
+    declare(oak(f = MatchFun))
+}
+
+# `Vectorize()` never hands `FUN` to `match.fun()`. `formals(FUN)` looks a
+# string up as a function and finds no formals for any other non-function, and
+# the wrapper passes the value to `mapply()` through `do.call()`. Only a string
+# names a function.
+Vectorize <- function(
+    FUN,
+    vectorize.args = arg.names,
+    SIMPLIFY = TRUE,
+    USE.NAMES = TRUE
+) {
+    declare(oak(FUN = GetFunction))
+}
+
+.S3method <- function(generic, class, method) {
+    declare(oak(method = MatchFun))
 }
 
 library <- function(

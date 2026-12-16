@@ -1939,6 +1939,40 @@ fn function_arguments_distinguish_value_reads_from_function_lookup() {
     }
 }
 
+// The dataset `assign` is a value, so a symbol reaches base `assign()` only
+// where R's `match.fun()` recovers the symbol written at the call and looks it
+// up as a function.
+#[test]
+fn bare_symbols_are_function_lookups_only_where_match_fun_sees_them() {
+    let mut db = TestDb::new();
+    let front = install_library(&mut db, &[("front", "export(assign)", None, "")])[0];
+    front.set_lazy_data(&mut db, vec!["assign".to_string()]);
+    for (call, writer) in [
+        ("vapply(xs, assign, '')", true),
+        ("mapply(assign, xs, ys)", true),
+        (".mapply(assign, list(xs, ys), NULL)", true),
+        ("apply(m, 1, assign)", true),
+        ("outer(xs, ys, assign)", true),
+        ("tapply(xs, groups, assign)", true),
+        ("sweep(m, 1, s, assign)", true),
+        ("eapply(env, assign)", true),
+        ("Find(assign, xs)", true),
+        ("Position(assign, xs)", true),
+        ("Negate(assign)", true),
+        (".S3method('print', 'example', assign)", true),
+        // `outer()` calls `match.fun()` on its own `FUN`, which holds the
+        // dataset.
+        ("kronecker(xs, ys, assign)", false),
+        // `Vectorize()` finds no formals for the dataset and returns it
+        // unchanged; `match.fun()` never runs.
+        ("Vectorize(assign)", false),
+    ] {
+        let file = make_script(&mut db, "main.R", &format!("library(front); {call}"));
+        let writes = file.semantic_index(&db).export_writes();
+        assert_eq!((call, writes.has_dynamic_exports()), (call, writer));
+    }
+}
+
 // Known gap: R reads the local `1` in both calls and calls no writer, so the
 // file's writes are complete. Oak reports a dynamic export because the writer
 // check reaches past a local binding to an attached writer in
@@ -1975,6 +2009,71 @@ fn writer_arguments_follow_the_full_signature() {
         (r#"xs |> lapply(attr, "source")"#, true),
         // R rejects the extra argument before calling assign.
         (r#"do.call("assign", list(), extra = 1)"#, false),
+    ] {
+        let file = make_script(&mut db, "main.R", call);
+        let writes = file.semantic_index(&db).export_writes();
+        assert_eq!((call, writes.has_dynamic_exports()), (call, writer));
+    }
+}
+
+#[test]
+fn match_fun_callers_look_up_the_function_but_not_the_data() {
+    let mut db = TestDb::new();
+    for (call, writer) in [
+        // R calls source before checking its result against FUN.VALUE.
+        (r#"vapply(files, "source", "")"#, true),
+        // R uses "assign" as the result template, not the function.
+        (r#"vapply(xs, f, "assign")"#, false),
+        // R calls assign once for each name and value.
+        (r#"mapply("assign", c("a", "b"), 1:2)"#, true),
+        // R passes "source" through the dots to identity.
+        (r#"mapply(identity, "source")"#, false),
+        // R calls source with the file names in the `dots` list.
+        (r#".mapply("source", list(files), NULL)"#, true),
+        // R coerces `dots` to a list and passes "source" to identity.
+        (r#".mapply(identity, "source", NULL)"#, false),
+        // R calls source on each row.
+        (r#"apply(m, 1, "source")"#, true),
+        // R looks for a dimension named "source".
+        (r#"apply(m, "source", length)"#, false),
+        // R calls assign with "x" and 1.
+        (r#"outer("x", 1, "assign")"#, true),
+        // R passes "source" and 1 to paste.
+        (r#"outer("source", 1, paste)"#, false),
+        // R calls assign through outer() with "x" and 1.
+        (r#"kronecker("x", 1, "assign")"#, true),
+        // R passes "source" and 1 to paste through outer().
+        (r#"kronecker("source", 1, paste)"#, false),
+        // R calls source on each nonempty group.
+        (r#"tapply(files, groups, "source")"#, true),
+        // R uses "source" as a group label.
+        (r#"tapply(1, "source", f)"#, false),
+        // R calls assign with the matrix and the expanded STATS.
+        (r#"sweep(m, 1, 1, "assign")"#, true),
+        // R tries to subtract the string in STATS, not call source.
+        (r#"sweep(m, 1, "source")"#, false),
+        // R calls source on the values in the environment.
+        (r#"eapply(env, "source")"#, true),
+        // R passes "source" to paste after each value.
+        (r#"eapply(env, paste, "source")"#, false),
+        // R calls source before Find rejects its result as a predicate.
+        (r#"Find("source", files)"#, true),
+        // R tests the string "source" with is.character.
+        (r#"Find(is.character, "source")"#, false),
+        // R calls source before Position rejects its result as a predicate.
+        (r#"Position("source", files)"#, true),
+        // R returns "source" if no element matches.
+        (r#"Position(is.null, xs, nomatch = "source")"#, false),
+        // R looks up source now but calls it only when the wrapper runs.
+        (r#"Negate("source")"#, true),
+        // R looks up assign now but calls it only when the wrapper runs.
+        (r#"Vectorize("assign")"#, true),
+        // R rejects "source" as a name of paste()'s arguments.
+        (r#"Vectorize(paste, "source")"#, false),
+        // R registers source as the method without calling it.
+        (r#".S3method("print", "example", "source")"#, true),
+        // R registers identity for the class named "source".
+        (r#".S3method("print", "source", identity)"#, false),
     ] {
         let file = make_script(&mut db, "main.R", call);
         let writes = file.semantic_index(&db).export_writes();

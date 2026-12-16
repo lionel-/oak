@@ -39,21 +39,28 @@ hand_written <- "base::c"
 # Listing that directory needs the rate-limited GitHub API, so a newly stubbed
 # function that none of them defines is an error: add its file here.
 base_files <- c(
+    "apply",
     "assign",
     "backquote",
     "delay",
+    "eapply",
     "environment",
     "eval",
     "funprog",
     "get",
+    "kronecker",
     "lapply",
     "library",
+    "mapply",
     "match.fun",
     "namespace",
     "New-Internal",
+    "outer",
     "sapply",
     "source",
     "stop",
+    "sweep",
+    "tapply",
     "zzz"
 )
 base_files <- paste0(base_files, ".R")
