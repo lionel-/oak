@@ -29,6 +29,7 @@ use oak_semantic::SourceResolution;
 use crate::common::build_with;
 use crate::common::index_with_base;
 use crate::common::semantic_call_kinds;
+use crate::common::shadow_sites;
 use crate::resolvers::TestImportsResolver;
 
 const NESTED_EAGER: ScopeKind = ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Eager);
@@ -189,6 +190,139 @@ fn test_frame_mutation_and_timing_limits() {
     // Delayed values read the frame at registration, not forcing.
     let code = "e <- environment(); p <- 'a.R'; delayedAssign('x', source(p), eval.env = e); p <- 'b.R'; x";
     assert_eq!(sourced_paths(code), ["a.R"]);
+}
+
+#[test]
+fn test_call_head_precedes_its_argument_writes() {
+    // In R each producer returns an environment despite the rebinding.
+    // The bare call skips it and base::quote leaves `x` unbound.
+    for code in [
+        "e <- new.env(size = { new.env <- identity; 29L }); quote <- e; quote(x <- 1)",
+        "quote <- { new.env(size = { new.env <- identity; 29L }) }; quote(x <- 1)",
+        "e <- new.env(parent = { source('n.R'); globalenv() }); quote <- e; quote(x <- 1)",
+        "g <- function(arg) { force(arg); environment() }; quote <- new.env(parent = g(new.env <- identity)); quote(x <- 1)",
+        "f <- function() { quote <- parent.frame(n = { parent.frame <- identity; 1L }); quote(x <- 1) }; f()",
+    ] {
+        let resolver = TestImportsResolver::with_base().with_source("n.R", &["new.env"]);
+        let index = build_with(code, resolver);
+        assert!(!index.scope_ids().any(|scope| bound_in(&index, scope, "x")));
+    }
+}
+
+#[test]
+fn test_call_head_result_skipped_by_nested_readers() {
+    // In R the environment bound to each name is skipped in call position.
+    // base::c, base::environment and base::quote all lead to x = 1.
+    for (name, read) in [
+        ("c", "p <- c('x')"),
+        ("environment", "evalq(p <- 'x', environment())"),
+        ("quote", "eval(quote(p <- 'x'))"),
+    ] {
+        let code = format!(
+            "{name} <- new.env(size = {{ new.env <- identity; 29L }}); {read}; assign(p, 1)"
+        );
+        assert!(bound_in(&index_with_base(&code), ScopeId::from(0), "x"));
+    }
+}
+
+#[test]
+fn test_call_head_of_failed_fold_precedes_its_argument_write() {
+    // R calls base::c, gets "x" and assigns x = 1. Known gap: the fold
+    // cannot evaluate a block. Its own write is not a competing callee.
+    for code in [
+        "p <- c({ c <- identity; 'x' }); assign(p, 1)",
+        "p <- c({ if (k) c <- identity; 'x' }); assign(p, 1)",
+    ] {
+        let index = index_with_base(code);
+        assert!(!bound_in(&index, ScopeId::from(0), "x"));
+        assert_eq!(index.diagnostics(), []);
+        let dependencies: Vec<_> = index
+            .callee_dependencies()
+            .iter()
+            .map(|call| call.name())
+            .collect();
+        assert_eq!(dependencies, ["c"]);
+    }
+}
+
+#[test]
+fn test_call_head_consultations() {
+    // One lookup for c and one for assign. R binds x = 1.
+    let resolver = TestImportsResolver::with_base();
+    let consultations = resolver.consultations();
+    let index = build_with("p <- c('x'); assign(p, 1)", resolver);
+    assert!(bound_in(&index, ScopeId::from(0), "x"));
+    assert_eq!(consultations.get(), 2);
+}
+
+#[test]
+fn test_call_head_discarded_result() {
+    // R attaches grid and replaces x[1] with "a". Visit both calls to c
+    // and the attach, but don't probe the inner c again after the attach.
+    let resolver = TestImportsResolver::with_base();
+    let consultations = resolver.consultations();
+    let code = "x <- 'old'; x[1] <- c(c('a'), { library(grid); 'b' })";
+    let index = build_with(code, resolver);
+    assert_eq!(index.attached_packages(), ["grid"]);
+    assert_eq!(consultations.get(), 3);
+}
+
+#[test]
+fn test_call_head_discarded_result_does_not_read_operands() {
+    for code in [
+        "x$a <- c(p)",
+        "x <<- c(p)",
+        r#""\x78" <- c(p)"#,
+        "g <- function() x <<- 1; x <- c(p)",
+        "f(x <- c(p))",
+        "repeat { break; x <- c(p) }",
+        "for (i in 1:2) x <- c(p)",
+        "x <- c(p, { x <- 1; 'b' })",
+        "x$a <- { c(p) }",
+        "x <<- if (TRUE) c(p) else 1",
+        "x <- if (TRUE) { c(p, { x <- 1; 'b' }) } else 'c'",
+    ] {
+        let index = index_with_base(&format!("p <- 'a'; {code}"));
+        assert_eq!(index.static_reads(), []);
+    }
+}
+
+#[test]
+fn test_call_head_after_a_sibling_write() {
+    // R forces `value` before `inherits`, so the local function runs and
+    // grid is not attached.
+    let code = "assign('p', { library <- function(...) FALSE; 1 }, inherits = library(grid))";
+    let index = index_with_base(code);
+    assert_eq!(index.semantic_calls(), []);
+}
+
+#[test]
+fn test_call_head_of_fold_after_a_sibling_write() {
+    // R forces `value` first. The new `c` returns TRUE, so assign updates
+    // the outer p to 1 without creating a local p. Known gap: the scan
+    // folds inherits against base::c before visiting the write in value.
+    let code = "p <- 0; f <- function() { assign('p', { c <- function(...) TRUE; 1 }, envir = environment(), inherits = c(FALSE)); exists('p', inherits = FALSE) }; f()";
+    let index = index_with_base(code);
+    assert!(bound_in(&index, ScopeId::from(1), "p"));
+}
+
+#[test]
+fn test_inherits_after_a_sibling_write() {
+    // R reads k after forcing value, so f() returns FALSE and outer p is 1.
+    // Known gap: the scan reads the old FALSE and records a local p.
+    let code = "p <- 0; f <- function() { k <- FALSE; assign('p', { k <- TRUE; 1 }, envir = environment(), inherits = k); exists('p', inherits = FALSE) }; f()";
+    let index = index_with_base(code);
+    assert!(bound_in(&index, ScopeId::from(1), "p"));
+}
+
+#[test]
+fn test_call_head_before_a_sibling_write() {
+    // R calls base::c for both heads, gets c("a", "b") and assigns a = 1
+    // with a warning. Known gap: the fold probes the inner c after the
+    // second argument's write and reports a shadow that cannot reach it.
+    let code = "p <- c(c('a'), { if (k) c <- identity; 'b' }); assign(p, 1)";
+    let index = index_with_base(code);
+    assert_eq!(shadow_sites(&index), [(7..13, 24..25)]);
 }
 
 #[test]

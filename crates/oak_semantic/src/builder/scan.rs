@@ -310,33 +310,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             },
 
             AnyRExpression::RCall(call) => {
-                let head = match call.function() {
-                    Ok(func) => {
-                        let head = function_head(func.clone());
-                        if matches!(head, CallHead::Bare {
-                            kind: UseKind::Callee,
-                            ..
-                        }) {
-                            self.record_attach_candidates(func.syntax());
-                        } else {
-                            self.scan_expression(&func);
-                        }
-                        head
-                    },
-                    Err(_) => CallHead::Dynamic,
-                };
-                self.scan_call(call, &head);
-
-                // `` `<-`(p, v) `` writes `p` like `p <- v`, but the scan
-                // records no definition for it. Invalidate the target's value
-                // without treating it as definitely bound.
-                if head.assignment_operator().is_some() {
-                    self.invalidate_target(call.argument_value(0).as_ref());
-                }
+                self.scan_call(call, None);
             },
 
             AnyRExpression::RIfStatement(stmt) => {
-                self.scan_if(stmt, false);
+                self.scan_if(stmt, None);
             },
 
             _ => {
@@ -365,14 +343,21 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
         let value = if right { bin.left() } else { bin.right() };
         let value = value.ok().map(strip_parentheses);
-        let chained = value.as_ref().and_then(|value| self.scan_rhs(value));
-
         let target = if right { bin.right() } else { bin.left() };
+        let binding = target.as_ref().ok().and_then(assignment_name);
+        let chained = value.as_ref().and_then(|value| match &binding {
+            Some((name, _)) if !is_super_assignment(bin) => self.scan_rhs(value, name),
+            _ => {
+                self.scan_expression(value);
+                None
+            },
+        });
+
         let Ok(target) = target else {
             return FlowValue::unknown();
         };
 
-        match assignment_name(&target) {
+        match binding {
             // Do not record `<<-` as a local binding. Still invalidate the
             // value, since at top level it may overwrite this global binding.
             Some((name, range)) if is_super_assignment(bin) => {
@@ -421,12 +406,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// A branch result belongs to the arm's state, not the joined state.
     /// Leave simple operands for `record_binding()` to evaluate only if the
     /// target can hold a value.
-    fn scan_rhs(&mut self, value: &AnyRExpression) -> Option<FlowValue> {
+    fn scan_rhs(&mut self, value: &AnyRExpression, target: &str) -> Option<FlowValue> {
         match value {
             AnyRExpression::RBinaryExpression(inner) if inner.is_assignment() => {
                 Some(self.scan_assignment(inner))
             },
-            AnyRExpression::RIfStatement(stmt) => Some(self.scan_if(stmt, true)),
+            AnyRExpression::RCall(call) => Some(self.scan_call(call, Some(target))),
+            AnyRExpression::RIfStatement(stmt) => Some(self.scan_if(stmt, Some(target))),
             AnyRExpression::RBracedStatements(block) => {
                 let mut expressions = block
                     .statements()
@@ -435,7 +421,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     .peekable();
                 while let Some(expr) = expressions.next() {
                     if expressions.peek().is_none() {
-                        return Some(self.scan_result(expr));
+                        return Some(self.scan_result(expr, target));
                     }
                     self.scan_expression(&expr);
                 }
@@ -448,19 +434,36 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
-    fn scan_result(&mut self, value: AnyRExpression) -> FlowValue {
+    fn scan_result(&mut self, value: AnyRExpression, target: &str) -> FlowValue {
         let value = strip_parentheses(value);
-        if let Some(result) = self.scan_rhs(&value) {
+        if let Some(result) = self.scan_rhs(&value, target) {
             return result;
         }
-        if self.scan.cursor.dead || self.scan.order != ScanOrder::AtSite {
+        if !self.can_store_result(target) {
             return FlowValue::unknown();
         }
         self.assignment_value(&value)
     }
 
-    /// An alias shares the binding's value and lookups. For a call, resolve
-    /// the callee once at the assignment, whether it returns a frame or data.
+    /// Check after scanning the expression: an argument can veto its own
+    /// assignment target, as in `x <- c(p, { x <- 1; 'b' })`.
+    fn can_store_result(&self, name: &str) -> bool {
+        !self.scan.cursor.dead &&
+            self.scan.order == ScanOrder::AtSite &&
+            self.binding_accepts_value(name)
+    }
+
+    /// `record_binding()` and `can_store_result()` both require an eager write
+    /// to a known, unvetoed name to keep a value. Only `can_store_result()`
+    /// checks scan order: at an unordered point, `record_binding()` can still
+    /// record that a literal is not a function.
+    fn binding_accepts_value(&self, name: &str) -> bool {
+        self.scan.write_timing == EvalTiming::Eager &&
+            !names_unknown_binding(name) &&
+            !self.is_vetoed(name)
+    }
+
+    /// An alias shares the binding's value and lookups.
     fn assignment_value(&mut self, value: &AnyRExpression) -> FlowValue {
         match value {
             AnyRExpression::RIdentifier(identifier) => {
@@ -475,29 +478,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     }
                 }
                 value
-            },
-            AnyRExpression::RCall(call) => {
-                let resolution = self.resolve_callee(call);
-                let frame = self.scan.frames.current;
-                let mut bindings = ScanBindings { builder: self };
-                let mut ctx = CallContext::new(&mut bindings);
-                if let Some(result) = ctx.produced_environment(call, &resolution) {
-                    let lookups = ctx.into_lookups();
-                    return match result {
-                        Produced::Environment(CallEnv::Caller) => {
-                            FlowValue::Environment(ScanEnv::Frame(frame), lookups)
-                        },
-                        Produced::Environment(CallEnv::Global) => {
-                            FlowValue::Environment(ScanEnv::Global, lookups)
-                        },
-                        Produced::Environment(CallEnv::NewUnderCaller | CallEnv::Unknown) => {
-                            FlowValue::Other(CalleeKind::NonFunction, lookups)
-                        },
-                        Produced::Unsettled => FlowValue::Other(CalleeKind::Unknown, lookups),
-                    };
-                }
-                let value = ctx.static_call_value(call, &resolution);
-                StaticValue::from_evaluation(value, ctx.into_lookups()).into()
             },
             _ => match literal_value(value).filter(within_budget) {
                 Some(value) => FlowValue::Static(StaticValue::without_lookups(value)),
@@ -565,7 +545,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 .any(|scope| scope.kind.is_lazy())
     }
 
-    fn scan_if(&mut self, stmt: &RIfStatement, result: bool) -> FlowValue {
+    fn scan_if(&mut self, stmt: &RIfStatement, target: Option<&str>) -> FlowValue {
         if let Ok(condition) = stmt.condition() {
             self.scan_expression(&condition);
         }
@@ -576,7 +556,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             alternative.and_then(|clause| clause.alternative().ok()),
             omitted,
             stmt.syntax().text_trimmed_range(),
-            result,
+            target,
         )
     }
 
@@ -586,25 +566,25 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         alternative: Option<AnyRExpression>,
         omitted: bool,
         range: TextRange,
-        result: bool,
+        target: Option<&str>,
     ) -> FlowValue {
         let was_dead = self.scan.cursor.dead;
         let entry = LoopVisitor::<Scan>::snapshot(self);
         let watermark = entry.attaches.len();
-        let (consequence_end, left_value) = self.scan_conditional(consequence, result);
+        let (consequence_end, left_value) = self.scan_conditional(consequence, target);
 
         let first_dead = std::mem::replace(&mut self.scan.cursor.dead, was_dead);
         let mut first = ScanPredecessor {
             bindings: std::mem::replace(&mut self.scan.bound_so_far, entry.bindings),
             attaches: std::mem::replace(&mut self.scan.attached_so_far, entry.attaches),
         };
-        let (alternative_end, right_value) = if result && omitted {
+        let (alternative_end, right_value) = if target.is_some() && omitted {
             (
                 None,
                 FlowValue::Static(StaticValue::without_lookups(Value::Null)),
             )
         } else {
-            self.scan_conditional(alternative, result)
+            self.scan_conditional(alternative, target)
         };
         if first_dead {
             self.end_attach_effects(first.attaches.split_off(watermark), consequence_end);
@@ -642,14 +622,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     fn scan_conditional(
         &mut self,
         region: Option<AnyRExpression>,
-        result: bool,
+        target: Option<&str>,
     ) -> (Option<TextSize>, FlowValue) {
         let Some(region) = region else {
             return (None, FlowValue::unknown());
         };
         let end = region.syntax().text_trimmed_range().end();
-        let value = if result {
-            self.scan_result(region)
+        let value = if let Some(target) = target {
+            self.scan_result(region, target)
         } else {
             self.scan_expression(&region);
             FlowValue::unknown()
@@ -800,10 +780,68 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
-    /// Scan a call for effects (NSE scopes, attaches, sources, assigns) and
-    /// record its decisions for the walk to reuse. The callee is resolved once
-    /// through [`resolve_effects`].
-    fn scan_call(&mut self, call: &RCall, head: &CallHead) {
+    /// R chooses the function before an argument can rebind it. That choice
+    /// determines both the effects and the result. The fold reads operands
+    /// after all arguments have been scanned. It relies on writes preventing
+    /// a fold: an operand that writes a name has no static value.
+    fn scan_call(&mut self, call: &RCall, target: Option<&str>) -> FlowValue {
+        let head = match call.function() {
+            Ok(func) => {
+                let head = function_head(func.clone());
+                if matches!(head, CallHead::Bare {
+                    kind: UseKind::Callee,
+                    ..
+                }) {
+                    self.record_attach_candidates(func.syntax());
+                } else {
+                    self.scan_expression(&func);
+                }
+                head
+            },
+            Err(_) => CallHead::Dynamic,
+        };
+        let resolution = self.resolve_head(&head);
+        let effects = self.resolve_effects(call, &head, &resolution);
+        self.scan_call_effects(call, effects);
+
+        // `` `<-`(p, v) `` writes `p` like `p <- v`, but the scan
+        // records no definition for it. Invalidate the target's value
+        // without treating it as definitely bound.
+        if head.assignment_operator().is_some() {
+            self.invalidate_target(call.argument_value(0).as_ref());
+        }
+
+        if !target.is_some_and(|name| self.can_store_result(name)) {
+            return FlowValue::unknown();
+        }
+        self.call_result(call, &resolution)
+    }
+
+    fn call_result(&mut self, call: &RCall, resolution: &CalleeResolution) -> FlowValue {
+        let frame = self.scan.frames.current;
+        let mut bindings = ScanBindings { builder: self };
+        let mut ctx = CallContext::new(&mut bindings);
+        if let Some(result) = ctx.produced_environment(call, resolution) {
+            let lookups = ctx.into_lookups();
+            return match result {
+                Produced::Environment(CallEnv::Caller) => {
+                    FlowValue::Environment(ScanEnv::Frame(frame), lookups)
+                },
+                Produced::Environment(CallEnv::Global) => {
+                    FlowValue::Environment(ScanEnv::Global, lookups)
+                },
+                Produced::Environment(CallEnv::NewUnderCaller | CallEnv::Unknown) => {
+                    FlowValue::Other(CalleeKind::NonFunction, lookups)
+                },
+                Produced::Unsettled => FlowValue::Other(CalleeKind::Unknown, lookups),
+            };
+        }
+        let value = ctx.static_call_value(call, resolution);
+        StaticValue::from_evaluation(value, ctx.into_lookups()).into()
+    }
+
+    /// Apply the effects and record the decisions for the walk to reuse.
+    fn scan_call_effects(&mut self, call: &RCall, effects: CallEffects) {
         let CallEffects {
             effects:
                 Effects {
@@ -821,7 +859,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             selection,
             target_lookups,
             continuation,
-        } = self.resolve_effects(call, head);
+        } = effects;
         if source.is_some() || attach.is_some() {
             self.scan
                 .call_resolutions
@@ -1549,8 +1587,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// resolutions and whether it names a file. A directory yields one per R file
     /// in it, in load order; a file yields at most one. Empty when the resolver
     /// can't locate the target.
-    ///
-    /// [`scan_call`]: Self::scan_call
     fn scan_source_call(
         &mut self,
         sourced: &SourcePath,
@@ -1812,14 +1848,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if self.scan.cursor.dead {
             return FlowValue::unknown();
         }
-        let undecoded = names_unknown_binding(&name);
-        if undecoded {
+        if names_unknown_binding(&name) {
             self.unknown_write();
         }
         // Register any outstanding write first. Assignment and source imports
         // then use the same rule; neither needs a separate write permission.
         self.note_write(&name);
-        let value = if !self.is_vetoed(&name) && !undecoded {
+        let value = if self.binding_accepts_value(&name) {
             evaluate(self)
         } else {
             FlowValue::unknown()

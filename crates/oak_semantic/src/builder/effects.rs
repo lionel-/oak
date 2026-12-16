@@ -131,17 +131,21 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Resolve `call`'s effects, including whether it may write unknown names
     /// or call a function other than the one the declaration describes.
     /// A possible writer can invalidate a value but cannot establish a binding.
-    pub(super) fn resolve_effects(&mut self, call: &RCall, head: &CallHead) -> CallEffects {
-        let resolution = self.resolve_head(head);
+    pub(super) fn resolve_effects(
+        &mut self,
+        call: &RCall,
+        head: &CallHead,
+        resolution: &CalleeResolution,
+    ) -> CallEffects {
         let is_global = self.scan_scope_is_global();
         if let Some(reason) =
-            call_effect_ambiguity(call, &resolution, is_global, self.resolver.declarations())
+            call_effect_ambiguity(call, resolution, is_global, self.resolver.declarations())
         {
             if let CallHead::Bare { name, .. } = head {
                 self.record_ambiguity(name, call.syntax().text_trimmed_range(), reason);
             }
         }
-        let (effects, changes_arguments) = self.match_call_effects(call, head, &resolution);
+        let (effects, changes_arguments) = self.match_call_effects(call, head, resolution);
         if let (CallHead::Bare { name, kind, .. }, Some(competitor)) =
             (head, resolution.local_competitor)
         {
@@ -296,7 +300,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // any tracked binding, and so may an expression evaluated in an
         // environment other than the caller's frame. A `source()` with known
         // paths is left to the scan, which knows whether each path resolved
-        // (see `scan_call()`).
+        // (see `scan_call_effects()`).
         let unknown_write = misplaced ||
             (declaration.has_eval() && !in_caller) ||
             dynamic_source ||
