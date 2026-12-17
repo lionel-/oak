@@ -49,6 +49,7 @@ type Events = Arc<Mutex<Vec<salsa::Event>>>;
 pub(super) struct TestDb {
     storage: salsa::Storage<Self>,
     events: Events,
+    full_package_lookup: bool,
     files: FxHashMap<Utf8PathBuf, String>,
     workspace_roots: Arc<OnceLock<WorkspaceRoots>>,
     library_roots: Arc<OnceLock<LibraryRoots>>,
@@ -74,6 +75,7 @@ impl TestDb {
         Self {
             storage,
             events,
+            full_package_lookup: false,
             files: FxHashMap::default(),
             workspace_roots: Arc::new(OnceLock::new()),
             library_roots: Arc::new(OnceLock::new()),
@@ -85,6 +87,15 @@ impl TestDb {
             open_notebooks: Arc::new(OnceLock::new()),
             stub_files: Arc::new(OnceLock::new()),
             editor_buffers: EditorBuffers::default(),
+        }
+    }
+
+    /// Salsa does not track the lookup mode. A fresh database keeps the scan
+    /// from reusing a declaration table built with the shortcuts enabled.
+    pub(super) fn with_full_package_lookup() -> Self {
+        Self {
+            full_package_lookup: true,
+            ..Self::new()
         }
     }
 
@@ -236,6 +247,10 @@ impl DbInputs for TestDb {
         *self
             .open_notebooks
             .get_or_init(|| OpenNotebooks::empty(self))
+    }
+
+    fn full_package_lookup(&self) -> bool {
+        self.full_package_lookup
     }
 
     fn stub_files(&self) -> StubFiles {

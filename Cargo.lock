@@ -1761,6 +1761,7 @@ dependencies = [
  "biome_rowan",
  "camino",
  "compact_str",
+ "etcetera",
  "filetime",
  "indexmap",
  "insta",
@@ -1781,8 +1782,10 @@ dependencies = [
  "serde_json",
  "stacker",
  "stdext",
+ "syn 3.0.10",
  "tempfile",
  "url",
+ "walkdir",
  "yaml-rust2",
 ]
 

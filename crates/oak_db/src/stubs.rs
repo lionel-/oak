@@ -114,11 +114,16 @@ pub fn stub_declarations(db: &dyn SourceDb, file: File) -> ParsedStub {
 #[salsa::tracked(returns(ref))]
 pub fn stub_declaration_table(db: &dyn SourceDb) -> DeclarationTable {
     let files = db.stub_files().files(db);
-    DeclarationTable::new(
+    let table = DeclarationTable::new(
         files
             .iter()
             .map(|(package, file)| (package.as_str(), stub_declarations(db, *file))),
-    )
+    );
+    #[cfg(test)]
+    if db.full_package_lookup() {
+        return table.with_full_package_lookup();
+    }
+    table
 }
 
 /// The names of the functions every stub declares. Parses each stub once.

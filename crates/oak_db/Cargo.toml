@@ -52,7 +52,10 @@ yaml-rust2.workspace = true
 [dev-dependencies]
 annotate-snippets.workspace = true
 anyhow.workspace = true
+etcetera.workspace = true
 insta.workspace = true
 oak_db = { workspace = true, features = ["fuzz"] }
 oak_tidy.workspace = true
+syn = { workspace = true, features = ["visit"] }
 tempfile.workspace = true
+walkdir.workspace = true

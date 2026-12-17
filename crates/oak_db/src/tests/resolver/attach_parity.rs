@@ -1184,41 +1184,44 @@ impl<'a> Case<'a> {
         let mut file_reads = None;
         for (code, expected, loader) in programs {
             let context = (code, loader);
-            let mut db = TestDb::new();
-            if same_evalq {
-                // The package exports evalq with base's treatment of expr.
-                let stubs = db.stub_files();
-                let mut files = stubs.files(&db).clone();
-                let Some((_, base)) = files.iter().find(|(name, _)| name == "base") else {
-                    panic!("Missing base stub")
-                };
-                files.push(("same".into(), *base));
-                stubs.set_files(&mut db).to(files);
-            }
-            install_library(&mut db, &[
-                ("mask", &format!("export({exports})"), None, ""),
-                ("same", "export(evalq)", None, ""),
-                ("other", "export(c, reactive)", None, ""),
-                ("rlang", "export(current_env, on_load)", None, ""),
-                ("shiny", "export(reactive)", None, ""),
-                ("magrittr", "export('%<>%')", None, ""),
-            ]);
-            let mut scripts = vec![
-                ("main.R", code.as_str()),
-                ("a.R", "helper <- 'b.R'"),
-                ("b.R", "v <- 1"),
-                ("attach.R", "library(other)"),
-                ("rlang.R", "library(rlang)"),
-                ("shiny.R", "library(shiny)"),
-                ("mask.R", "library(mask)"),
-            ];
-            let loader_index = scripts.len();
-            if let Some(loader) = loader {
-                scripts.push(("loader.R", loader));
-            }
-            let (_, files) = setup_workspace(&mut db, &scripts);
-            let file = files[0];
-            assert_eq!(file.sourced_by(&db), &files[loader_index..]);
+            let setup = |mut db: TestDb| {
+                if same_evalq {
+                    // The package exports evalq with base's treatment of expr.
+                    let stubs = db.stub_files();
+                    let mut files = stubs.files(&db).clone();
+                    let Some((_, base)) = files.iter().find(|(name, _)| name == "base") else {
+                        panic!("Missing base stub")
+                    };
+                    files.push(("same".into(), *base));
+                    stubs.set_files(&mut db).to(files);
+                }
+                install_library(&mut db, &[
+                    ("mask", &format!("export({exports})"), None, ""),
+                    ("same", "export(evalq)", None, ""),
+                    ("other", "export(c, reactive)", None, ""),
+                    ("rlang", "export(current_env, on_load)", None, ""),
+                    ("shiny", "export(reactive)", None, ""),
+                    ("magrittr", "export('%<>%')", None, ""),
+                ]);
+                let mut scripts = vec![
+                    ("main.R", code.as_str()),
+                    ("a.R", "helper <- 'b.R'"),
+                    ("b.R", "v <- 1"),
+                    ("attach.R", "library(other)"),
+                    ("rlang.R", "library(rlang)"),
+                    ("shiny.R", "library(shiny)"),
+                    ("mask.R", "library(mask)"),
+                ];
+                let loader_index = scripts.len();
+                if let Some(loader) = loader {
+                    scripts.push(("loader.R", loader));
+                }
+                let (_, files) = setup_workspace(&mut db, &scripts);
+                let file = files[0];
+                assert_eq!(file.sourced_by(&db), &files[loader_index..]);
+                (db, file)
+            };
+            let (db, file) = setup(TestDb::new());
             let index = file.semantic_index(&db);
             let mut uses = Vec::new();
             for scope in index.scope_ids() {
@@ -1311,6 +1314,9 @@ impl<'a> Case<'a> {
                 .collect();
             let expected_kinds = vec![DiagnosticKind::AmbiguousCalleeResolution; warnings.len()];
             assert_eq!((context, kinds), (context, expected_kinds));
+
+            let (full, other) = setup(TestDb::with_full_package_lookup());
+            super::package_lookup::assert_same_index(&db, file, &full, other);
         }
     }
 

@@ -67,6 +67,8 @@ pub mod fuzz;
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct DeclarationTable {
     by_name: FxHashMap<String, Vec<PackageDeclaration>>,
+    #[cfg(feature = "testing")]
+    pub(crate) full_package_lookup: bool,
 }
 
 /// A declaration with the package whose stub declares it.
@@ -100,7 +102,19 @@ impl DeclarationTable {
                     });
             }
         }
-        Self { by_name }
+        Self {
+            by_name,
+            #[cfg(feature = "testing")]
+            full_package_lookup: false,
+        }
+    }
+
+    /// Disable the scan's package search shortcuts for undeclared names and
+    /// names with only argument lookups.
+    #[cfg(feature = "testing")]
+    pub fn with_full_package_lookup(mut self) -> Self {
+        self.full_package_lookup = true;
+        self
     }
 
     /// Return the package's declaration for `function` if it supplies a

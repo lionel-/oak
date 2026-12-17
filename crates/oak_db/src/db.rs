@@ -76,6 +76,11 @@ pub trait DbInputs: salsa::Database {
     /// Oak's bundled stubs as files. See [`StubFiles`].
     fn stub_files(&self) -> StubFiles;
 
+    #[cfg(test)]
+    fn full_package_lookup(&self) -> bool {
+        false
+    }
+
     /// Write-side buffer registry, excluded from Salsa queries. See [`EditorBuffers`].
     fn editor_buffers_mut(&mut self) -> &mut EditorBuffers;
 

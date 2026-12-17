@@ -42,6 +42,7 @@ use crate::Root;
 const SEMANTIC_INDEX: &str = "File::semantic_index";
 
 mod attach_parity;
+mod package_lookup;
 
 fn make_script(db: &mut TestDb, name: &str, contents: &str) -> File {
     File::new(
@@ -2613,6 +2614,26 @@ fn a_possible_qualified_writer_vetoes_only_its_targets() {
         );
         assert_eq!(file.semantic_index(&db).export("p").count(), 1);
     }
+}
+
+#[test]
+fn qualified_reexport_can_hide_a_writer_from_the_syntax_only_check() {
+    let mut db = TestDb::new();
+    let (package, _) = make_package(&mut db, "relay", relay("lapply", "base"), &[]);
+    install(&mut db, &[package]);
+    let call = r#"relay::lapply(files, "source")"#;
+    let file = make_script(&mut db, "main.R", call);
+    assert!(file
+        .semantic_index(&db)
+        .export_writes()
+        .has_dynamic_exports());
+
+    // Known gap: the syntax-only check sees only relay's own declarations.
+    // It should suspect the writer too and withhold e as the target of
+    // assign(). The fix awaits a decision on how to handle re-exports.
+    let code = format!("e <- environment(); assign('x', {{ {call}; 1 }}, envir = e)");
+    let file = make_script(&mut db, "main.R", &code);
+    assert_eq!(file.semantic_index(&db).export("x").count(), 1);
 }
 
 #[test]

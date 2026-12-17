@@ -316,6 +316,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         lookup: impl FnOnce(&mut Self) -> ImportedEffects,
     ) -> Option<ImportedEffects> {
         let table = self.resolver.declarations();
+        #[cfg(feature = "testing")]
+        if table.full_package_lookup {
+            return Some(lookup(self));
+        }
         if !table.declares(name) ||
             (table.only_argument_lookups(name) &&
                 !call.is_some_and(|call| self.spells_writer(call)))
