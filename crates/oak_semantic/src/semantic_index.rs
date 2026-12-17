@@ -380,8 +380,10 @@ impl SemanticIndex {
         &self.export_values
     }
 
-    /// Exit evidence for an annotated name. A producer whose lookup depends
-    /// on the sourcing context cannot establish a skip in another file.
+    /// What `name` can supply as a callee at the end of the file. If the
+    /// value depends on a lookup that the sourcing file can change, the kind
+    /// is [`CalleeKind::Unknown`], so a bare call in the sourcing file does
+    /// not skip the binding.
     pub fn export_callee(&self, name: &str) -> CalleeKind {
         self.export_callees.get(name).copied().unwrap_or_default()
     }

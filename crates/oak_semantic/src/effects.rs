@@ -56,10 +56,8 @@ pub use crate::value_eval::StaticValue;
 #[cfg(feature = "testing")]
 pub mod fuzz;
 
-/// The declarations of a set of stubs by function name, each with its
-/// package. Entries for a name declared by several packages are in the order
-/// the stubs were given, so `lookup_any()` and `annotates()` see every
-/// package's declaration.
+/// Stub declarations grouped by function name. Each entry identifies its
+/// package, and entries for the same name follow the input order of the stubs.
 ///
 /// The builder reaches a table through [`ImportsResolver::declarations()`],
 /// and the scan asks it at every call, so lookups are a hash probe and hand
@@ -160,14 +158,10 @@ impl DeclarationTable {
             .map(|entry| (entry.package.as_str(), &entry.declaration))
     }
 
-    /// Whether any package declares a handler for `name`
-    /// ([`Declaration::is_semantic()`]). A `false` result skips package
-    /// lookup during semantic callee resolution, so argument domains and
-    /// lookup words alone do not trigger inherited-shadow diagnostics.
-    pub fn annotates(&self, name: &str) -> bool {
-        self.named(name)
-            .iter()
-            .any(|entry| entry.declaration.is_semantic())
+    /// Unlike [`Self::lookup_any()`], this includes declarations without
+    /// a handler, such as an argument domain alone.
+    pub(crate) fn declares(&self, name: &str) -> bool {
+        self.by_name.contains_key(name)
     }
 
     /// Include type-only returns, which the scan's `lookup()` skips.
@@ -310,17 +304,20 @@ pub(crate) struct AttachUncertainty {
     pub(crate) suppliers: PossibleSuppliers,
 }
 
-/// `Known` lists at least one supplier and requires a lookup for every
-/// possible attach that may bind the name, including sites outside this
-/// unit. A `None` entry is an undeclared export with ordinary arguments.
+/// `Known` lists at least one supplier and accounts for every possible
+/// attach that may bind the name, even outside this unit. A `None` entry
+/// means the supplier has no handler. It may still have a declaration.
 ///
-/// An incomplete lookup leaves the suppliers `Unknown`. So does an empty
-/// list: if an attach may bind the name but every lookup says it does not,
-/// the scan cannot tell which supplier to count.
+/// If any lookup is incomplete or none identifies a supplier, the scan
+/// uses `Unknown` unless the declaration table rules out every handler.
 #[derive(Debug, Clone, Default)]
 pub(crate) enum PossibleSuppliers {
     #[default]
     Unknown,
+    /// No package declares a handler for this name, so the scan treats
+    /// arguments as ordinary even if it cannot identify the supplier.
+    /// A package may still declare a result type or an argument domain.
+    Ordinary,
     Known(Vec<Option<Arc<Declaration>>>),
 }
 
@@ -342,7 +339,8 @@ pub(crate) struct DroppedAttach {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CalleeCandidate<'a> {
     Named(Option<&'a Declaration>),
-    /// No declaration applies to a rebinding. It takes ordinary arguments.
+    /// No handler applies to this candidate. The scan treats its arguments
+    /// as ordinary expressions in the caller's frame.
     Rebinding,
     /// A possible package supplier whose declaration the scan cannot
     /// establish. Unlike a local rebinding, it may capture arguments.
@@ -404,6 +402,7 @@ impl CalleeResolution {
         let (known, unknown) = match self.uncertainty.as_ref().map(|attach| &attach.suppliers) {
             None => (&[][..], None),
             Some(PossibleSuppliers::Unknown) => (&[][..], Some(CalleeCandidate::Unconfirmed)),
+            Some(PossibleSuppliers::Ordinary) => (&[][..], Some(CalleeCandidate::Rebinding)),
             Some(PossibleSuppliers::Known(declarations)) => (declarations.as_slice(), None),
         };
         let attaches = known
@@ -824,6 +823,7 @@ mod tests {
         };
         for (flow, file, suppliers, candidate) in [
             (vec![], vec![], PossibleSuppliers::Unknown, unconfirmed),
+            (vec![], vec![], PossibleSuppliers::Ordinary, rebinding),
             (vec![], vec![], PossibleSuppliers::Known(vec![None]), named),
             (
                 vec![witness.clone()],

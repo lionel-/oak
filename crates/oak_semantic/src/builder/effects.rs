@@ -516,12 +516,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             (CallHead::Bare { name, .. }, CalleeOrigin::Import) => {
                 attach_may_write(name, resolution, self.resolver.declarations())
             },
-            (CallHead::Bare { name, kind, .. }, CalleeOrigin::Local) => {
-                self.resolver.declarations().annotates(name) &&
-                    self.resolve_attached_effects(name, *kind)
-                        .candidate()
-                        .is_some_and(|declaration| declaration.writes_names())
-            },
+            (CallHead::Bare { name, kind, .. }, CalleeOrigin::Local) => self
+                .resolve_attached_effects(name, *kind)
+                .candidate()
+                .is_some_and(|declaration| declaration.writes_names()),
             (CallHead::Undecodable, _) => true,
             _ => false,
         }
@@ -769,11 +767,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             return None;
         }
         let op_text = op.text_trimmed();
-
-        // Bail early if this operator is not known to have effects annotations
-        if !self.resolver.declarations().annotates(op_text) {
-            return None;
-        }
 
         let resolution = self.resolve_symbol(op_text, UseKind::Callee);
         if let Some(reason) = resolution.ambiguity(Declaration::has_effects) {

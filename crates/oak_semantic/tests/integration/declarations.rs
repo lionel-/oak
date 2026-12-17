@@ -13,6 +13,7 @@ use oak_semantic::resolver::AttachLookup;
 use oak_semantic::resolver::ImportedEffects;
 use oak_semantic::semantic_index::AmbiguityReason;
 use oak_semantic::semantic_index::AttachRegion;
+use oak_semantic::semantic_index::CalleeKind;
 use oak_semantic::semantic_index::CalleeUsage;
 use oak_semantic::semantic_index::EvalEnv;
 use oak_semantic::semantic_index::EvalTiming;
@@ -530,6 +531,64 @@ fn test_candidate_fold_dependencies() {
     }
 }
 
+#[test]
+fn test_undeclared_export_kind() {
+    let index = index_with_base("identity <- 1");
+    assert_eq!(index.export_callee("identity"), CalleeKind::NonFunction);
+}
+
+#[test]
+fn test_undeclared_local_kind() {
+    // Both uses see the same local binding. Only `identity(2)` skips it.
+    let kinds = call_contexts("identity <- 1; identity(2); (identity)(2)").map(|code| {
+        let index = index_with_base(&code);
+        let [(scope, bare, _), (_, value, _)] = index.uses_of("identity")[..] else {
+            panic!("Expected two uses of identity")
+        };
+        [bare, value]
+            .map(|site| index.binding_kind(scope, index.use_def_map(scope).bindings_at_use(site)))
+    });
+    assert_eq!(kinds, [[CalleeKind::NonFunction; 2]; 3]);
+}
+
+#[test]
+fn test_package_lookup_includes_non_handlers() {
+    // The stubs declare only an argument domain for `loadNamespace()`,
+    // an argument lookup for `lapply()` and a return type for `stop()`.
+    // Each declaration can identify a binding without supplying a handler.
+    for code in call_contexts("loadNamespace('base'); lapply(1, identity); stop('bad')") {
+        let resolver = TestImportsResolver::with_base();
+        let consultations = resolver.consultations();
+        build_with(&code, resolver);
+        assert_eq!(consultations.get(), 3);
+    }
+}
+
+#[test]
+fn test_possible_attach_without_a_handler() {
+    // `identity()` has no declaration. `loadNamespace()` has only an
+    // argument domain. Neither name has a handler that could quote the
+    // assignment, so `y` is definitely bound even if `mask` supplies the function.
+    let reads = ["identity", "loadNamespace"].map(|name| {
+        let body = format!("if (k) library(mask); {name}(y <- 'p'); y");
+        call_contexts(&body)
+            .map(|code| read_binding(&build_with(&code, MissingPackageResolver), "y"))
+    });
+    assert_eq!(reads, [[(true, true); 3]; 2]);
+}
+
+#[test]
+fn test_domain_only_lazy_shadow() {
+    // After the assignment, `run()` calls `identity()`. Since the stub for
+    // `loadNamespace()` declares only an argument domain, the rebinding
+    // changes no indexing decision.
+    for code in call_contexts("run <- function() loadNamespace('p'); loadNamespace <- identity") {
+        let index = index_with_base(&code);
+        assert!(index.diagnostics().is_empty());
+        assert!(index.callee_dependencies().is_empty());
+    }
+}
+
 fn call_contexts(body: &str) -> [String; 3] {
     [
         body.to_string(),
@@ -887,7 +946,7 @@ fn lookup_words_alone_do_not_select_handlers_or_report_shadows() {
             panic!("Missing declaration for {name}")
         };
         assert!(!declaration.is_semantic());
-        assert!(!table.annotates(name));
+        assert!(stubs::packages().all(|package| table.lookup(package, name).is_none()));
         assert!(table.lookup("base", name).is_none());
     }
     for code in [

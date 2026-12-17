@@ -65,13 +65,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 access,
             } => CalleeResolution::new(
                 CalleeOrigin::Qualified,
-                resolve_qualified_effects(
-                    &self.resolver,
-                    package,
-                    function,
-                    *access,
-                    Declaration::is_semantic,
-                ),
+                self.resolve_package(function, |this| {
+                    qualified_effects(&this.resolver, package, function, *access)
+                })
+                .unwrap_or(ImportedEffects::Settled(None)),
                 None,
             ),
 
@@ -84,16 +81,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Local bindings take precedence over both dropped attaches and lazy
     /// ancestor bindings. Calls and binding operators share this lookup.
     pub(super) fn resolve_symbol(&mut self, sym: &str, kind: UseKind) -> CalleeResolution {
-        // `names` tracks presence for every name. Only annotated names
-        // need the richer lookup to decide whether to use a handler.
-        if !self.resolver.declarations().annotates(sym) {
-            let origin = if self.scan.bound_so_far.is_bound(sym) {
-                CalleeOrigin::Local
-            } else {
-                CalleeOrigin::Import
-            };
-            return CalleeResolution::settled(origin, None);
-        }
         let mut local = self.scan.bound_so_far.lookup(sym, kind);
         if local.coverage.ends_path() {
             return CalleeResolution::settled(CalleeOrigin::Local, self.resolve_local_effects(sym));
@@ -107,30 +94,45 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         {
             local.competitor.get_or_insert(EffectSite::Unconfirmed);
         }
-        let effects = self.resolve_after_local(sym, kind, local.coverage);
         let lazy = !self.in_eager_attach_flow();
-        let lazy_with_handler = lazy && effects.handler().is_some();
-        let shadow = if lazy_with_handler {
+        let mut resolution = self.resolve_import(sym, kind, local.coverage, lazy);
+        let shadow = if lazy && resolution.declaration().is_some() {
             self.is_lazily_shadowed(sym, kind)
         } else {
             None
         };
-        let dropped = lazy && self.dropped_attach_binds(sym, kind);
-        let masked = lazy_with_handler && dropped;
-        let uncertainty =
-            self.flow_attach_uncertainty(sym, kind, lazy && !lazy_with_handler, dropped);
-        let mut resolution = CalleeResolution::new(CalleeOrigin::Import, effects, uncertainty)
-            .with_ordinary_rebinding(
-                matches!(shadow, Some(EffectSite::Unconfirmed)) || self.callee_may_be_rebound(sym),
-            );
-        // A dropped file attach can mask a lazy handler even when there
-        // is no alternative in this unit. Its arguments may be quoted;
-        // an ordinary rebinding would still evaluate them in the caller.
-        resolution.masked = masked;
         resolution.lazy_shadow = shadow.and_then(EffectSite::witness);
         resolution.continuation = CalleeContinuation(local.coverage);
         resolution.skip_producers = local.producers;
         resolution.local_competitor = local.competitor;
+        resolution.with_ordinary_rebinding(
+            matches!(shadow, Some(EffectSite::Unconfirmed)) || self.callee_may_be_rebound(sym),
+        )
+    }
+
+    fn resolve_import(
+        &mut self,
+        sym: &str,
+        kind: UseKind,
+        coverage: FrameCoverage,
+        lazy: bool,
+    ) -> CalleeResolution {
+        let Some(effects) = self.resolve_after_local(sym, kind, coverage) else {
+            return CalleeResolution::new(
+                CalleeOrigin::Import,
+                ImportedEffects::Settled(None),
+                None,
+            );
+        };
+        let lazy_with_handler = lazy && effects.handler().is_some();
+        let dropped = lazy && self.dropped_attach_binds(sym, kind);
+        let uncertainty =
+            self.flow_attach_uncertainty(sym, kind, lazy && !lazy_with_handler, dropped);
+        let mut resolution = CalleeResolution::new(CalleeOrigin::Import, effects, uncertainty);
+        // A dropped file attach can mask a lazy handler even when there
+        // is no alternative in this unit. Its arguments may be quoted;
+        // an ordinary rebinding would still evaluate them in the caller.
+        resolution.masked = lazy_with_handler && dropped;
         resolution
     }
 
@@ -252,8 +254,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         } else {
             Vec::new()
         };
-        if !complete || matches!(&suppliers, PossibleSuppliers::Known(sites) if sites.is_empty()) {
-            suppliers = PossibleSuppliers::Unknown;
+        let identified = matches!(&suppliers, PossibleSuppliers::Known(sites) if !sites.is_empty());
+        if !complete || !identified {
+            suppliers = match self.resolver.declarations().lookup_any(sym).next() {
+                Some(_) => PossibleSuppliers::Unknown,
+                None => PossibleSuppliers::Ordinary,
+            };
         }
         Some(AttachUncertainty {
             witnesses: AttachWitnesses { flow, file },
@@ -266,6 +272,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// when the lookup cannot select a handler.
     pub(super) fn resolve_attached_effects(&mut self, sym: &str, kind: UseKind) -> ImportedEffects {
         self.resolve_after_local(sym, kind, FrameCoverage::default())
+            .unwrap_or(ImportedEffects::Settled(None))
     }
 
     fn resolve_after_local(
@@ -273,10 +280,27 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         sym: &str,
         kind: UseKind,
         coverage: FrameCoverage,
-    ) -> ImportedEffects {
-        let attached = self.scan.attach_search_path();
+    ) -> Option<ImportedEffects> {
+        self.resolve_package(sym, |this| {
+            let attached = this.scan.attach_search_path();
+            this.resolver
+                .resolve_after_local(sym, kind, &attached, coverage)
+        })
+    }
+
+    /// Return `None` if no package declares `name`. In that case even a
+    /// possible attach cannot supply a handler, so the scan skips the search.
+    /// `Some(ImportedEffects::Settled(None))` means the search ran and
+    /// found no handler.
+    fn resolve_package(
+        &mut self,
+        name: &str,
+        lookup: impl FnOnce(&mut Self) -> ImportedEffects,
+    ) -> Option<ImportedEffects> {
         self.resolver
-            .resolve_after_local(sym, kind, &attached, coverage)
+            .declarations()
+            .declares(name)
+            .then(|| lookup(self))
     }
 
     /// Local resolver for declared effects, mirroring the imports resolver's
@@ -291,17 +315,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         None
     }
 
-    /// Detect ambiguities caused by laziness.
-    ///
-    /// We've recognized an effect for `name` (NSE scope or attach) because it
-    /// was locally unbound at the current flow cursor and eager-flow resolution
-    /// found an effect. If we're in a lazy context, that decision could be
-    /// wrong: an enclosing scope may bind `name` with a timing we can't pin
-    /// down, either a later assignment, or one from another deferred body that
-    /// could run before or after us. We detect this ambiguity here so it can be
-    /// linted.
-    ///
-    /// Returns the site of the shadowing binding.
+    /// An enclosing scope can bind `name` after a lazy body is defined
+    /// but before it runs. The scan checks for this shadow only when it
+    /// has selected a handler for the call.
     fn is_lazily_shadowed(&self, name: &str, kind: UseKind) -> Option<EffectSite> {
         let mut open_scopes = self.scan.open_scopes.iter().rev();
         match open_scopes.next() {
@@ -430,6 +446,8 @@ impl PossibleSuppliers {
     }
 }
 
+/// A syntax-only prepass can skip package lookup if no handler for
+/// `function` matches `uses`, for example when checking for assignments.
 pub(crate) fn resolve_qualified_effects(
     resolver: &dyn ImportsResolver,
     package: &str,
@@ -440,6 +458,15 @@ pub(crate) fn resolve_qualified_effects(
     if !resolver.declarations().lookup_any(function).any(uses) {
         return ImportedEffects::Settled(None);
     }
+    qualified_effects(resolver, package, function, access)
+}
+
+fn qualified_effects(
+    resolver: &dyn ImportsResolver,
+    package: &str,
+    function: &str,
+    access: NamespaceAccessKind,
+) -> ImportedEffects {
     match access {
         NamespaceAccessKind::Export => resolver.resolve_qualified_effects(package, function),
         NamespaceAccessKind::Internal => resolver.resolve_internal_effects(package, function),

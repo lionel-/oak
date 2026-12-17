@@ -254,8 +254,6 @@ fn test_conditional_attach_parity() {
     // Both definitions of identity force x in R, as does mask's export.
     // The assignment binds x, library attaches rlang, and source binds
     // helper in the caller's frame, regardless of k.
-    // `identity` has no declaration, so the name gate settles it before
-    // the join. These rows exercise the join once every name is resolved.
     for (guard, reads, attaches, with_rlang) in [
         (
             "if (k) identity <- function(x) x",

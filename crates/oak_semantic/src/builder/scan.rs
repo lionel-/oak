@@ -60,7 +60,6 @@ use crate::effects::AssignBinding;
 use crate::effects::CallContext;
 use crate::effects::CallEnv;
 use crate::effects::CalleeResolution;
-use crate::effects::DeclarationTable;
 use crate::effects::EffectSite;
 use crate::effects::Effects;
 use crate::effects::Lookups;
@@ -140,7 +139,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.scan
                     .attached_so_far
                     .inherit_on_entry(possible.as_ref());
-                self.scan.bound_so_far = FlowState::from_seed(seed, self.resolver.declarations());
+                self.scan.bound_so_far = FlowState::from_seed(seed);
                 self.scan.attached_inherited = attached_inherited;
                 self.scan.attached_on_entry = attached_on_entry;
             },
@@ -152,7 +151,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     symbol.name().to_string(),
                     FlowValue::unknown(),
                     EffectSite::Unconfirmed,
-                    self.resolver.declarations(),
                 );
             }
         }
@@ -367,7 +365,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 FlowValue::unknown()
             },
             Some((name, range)) => {
-                let annotated = self.resolver.declarations().annotates(&name);
                 let assigned = self.record_binding(name, range, |this| {
                     if this.scan.order == ScanOrder::Unordered {
                         // A literal cannot supply a callable, even where we
@@ -386,10 +383,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     };
                     this.assignment_value(value)
                 });
-                if annotated &&
-                    assigned.kind().skips(UseKind::Callee) &&
-                    assigned.lookups().is_empty()
-                {
+                if assigned.kind().skips(UseKind::Callee) && assigned.lookups().is_empty() {
                     self.scan.independent_skips.insert(range, assigned.kind());
                 }
                 assigned
@@ -1401,10 +1395,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 enclosing_selection,
             } in batch
             {
-                let owner = std::mem::replace(
-                    &mut self.scan.bound_so_far,
-                    FlowState::from_seed(seed, self.resolver.declarations()),
-                );
+                let owner =
+                    std::mem::replace(&mut self.scan.bound_so_far, FlowState::from_seed(seed));
                 let old_selection =
                     std::mem::replace(&mut self.scan.enclosing_selection, enclosing_selection);
                 let old_order = std::mem::replace(&mut self.scan.order, order);
@@ -1419,9 +1411,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 let old_entry = std::mem::replace(&mut self.scan.attach_entry, attached_len);
                 let old_on_entry =
                     std::mem::replace(&mut self.scan.attached_on_entry, attached_on_entry);
-                self.scan
-                    .bound_so_far
-                    .inherit_restrictions(&owner, self.resolver.declarations());
+                self.scan.bound_so_far.inherit_restrictions(&owner);
                 if several {
                     self.scan.bound_so_far.mark_unordered_hooks();
                 }
@@ -1675,9 +1665,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             } else {
                 CalleeKind::Unknown
             };
-            if matches!(destination, SourceDestination::GlobalFromChild) &&
-                self.resolver.declarations().annotates(name)
-            {
+            if matches!(destination, SourceDestination::GlobalFromChild) {
                 self.scan.bound_so_far.callees.untracked_writes.insert(name);
             }
             if !kind.skips(UseKind::Callee) {
@@ -1687,12 +1675,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             if *export_coverage != Some(PathCoverage::Full) {
                 let site = EffectSite::from_coverage(*export_coverage, source_range);
                 self.note_write(name);
-                self.scan.bound_so_far.possible_write(
-                    name,
-                    kind,
-                    site,
-                    self.resolver.declarations(),
-                );
+                self.scan.bound_so_far.possible_write(name, kind, site);
                 self.record_sites(
                     name.clone(),
                     site,
@@ -1857,12 +1840,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         } else {
             EffectSite::Witness(range)
         };
-        self.scan.bound_so_far.bind(
-            name.clone(),
-            value.clone(),
-            site,
-            self.resolver.declarations(),
-        );
+        self.scan
+            .bound_so_far
+            .bind(name.clone(), value.clone(), site);
         let competitor =
             (value.kind().competes(UseKind::Callee) || !value.lookups().is_empty()).then_some(site);
         self.record_sites(name, site, competitor);
@@ -1894,15 +1874,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.unknown_write();
         }
         self.note_write(name);
-        self.scan.bound_so_far.possible_write(
-            name,
-            CalleeKind::Unknown,
-            EffectSite::Unconfirmed,
-            self.resolver.declarations(),
-        );
-        if self.resolver.declarations().annotates(name) {
-            self.scan.bound_so_far.callees.untracked_writes.insert(name);
-        }
+        self.scan
+            .bound_so_far
+            .possible_write(name, CalleeKind::Unknown, EffectSite::Unconfirmed);
+        self.scan.bound_so_far.callees.untracked_writes.insert(name);
     }
 
     /// Invalidate the values of `names`, each as `invalidate_value()` does,
@@ -2364,7 +2339,7 @@ pub(super) struct InheritedBindings {
     unordered_hooks: bool,
 }
 
-/// Reaching alternatives for an annotated name in one owning frame.
+/// The bindings of one name that can reach this point in a single frame.
 /// `definite` describes presence, not the kinds of the values when present.
 #[derive(Clone)]
 struct CalleeBinding {
@@ -2425,14 +2400,12 @@ impl CalleeFrame {
         std::iter::successors(Some(self), |frame| frame.parent.as_deref())
     }
 
-    fn inherited(names: &NameBoundness, declarations: &DeclarationTable) -> Self {
+    fn inherited(names: &NameBoundness) -> Self {
         let mut frame = Self::default();
         for (name, status) in &names.entries {
-            if declarations.annotates(name) {
-                let mut binding = CalleeBinding::new(CalleeKind::Unknown, EffectSite::Unconfirmed);
-                binding.definite = *status == BindingStatus::DefinitelyBound;
-                frame.bindings.insert(name.clone(), binding);
-            }
+            let mut binding = CalleeBinding::new(CalleeKind::Unknown, EffectSite::Unconfirmed);
+            binding.definite = *status == BindingStatus::DefinitelyBound;
+            frame.bindings.insert(name.clone(), binding);
         }
         frame.enter();
         frame
@@ -2514,9 +2487,9 @@ impl FlowState {
         lookup
     }
 
-    fn from_seed(seed: InheritedBindings, declarations: &DeclarationTable) -> FlowState {
+    fn from_seed(seed: InheritedBindings) -> FlowState {
         FlowState {
-            callees: CalleeFrame::inherited(&seed.names, declarations),
+            callees: CalleeFrame::inherited(&seed.names),
             names: seed.names,
             values: FxHashMap::default(),
             lazy_targets: NameSet::default(),
@@ -2615,9 +2588,9 @@ impl FlowState {
 
     /// Inherit the owner's vetoes and hook-order uncertainty, and mark its names
     /// as possibly bound. Do not copy its values or definite boundness.
-    fn inherit_restrictions(&mut self, owner: &FlowState, declarations: &DeclarationTable) {
+    fn inherit_restrictions(&mut self, owner: &FlowState) {
         for name in owner.names.entries.keys() {
-            if !self.names.entries.contains_key(name) && declarations.annotates(name) {
+            if !self.names.entries.contains_key(name) {
                 self.callees.include(
                     name,
                     CalleeBinding::new(CalleeKind::Unknown, EffectSite::Unconfirmed),
@@ -2687,36 +2660,20 @@ impl FlowState {
         self.unordered_hooks |= inner.unordered_hooks;
     }
 
-    fn bind(
-        &mut self,
-        name: String,
-        value: FlowValue,
-        site: EffectSite,
-        declarations: &DeclarationTable,
-    ) {
-        if declarations.annotates(&name) {
-            let mut binding = CalleeBinding::new(value.kind(), site);
-            binding.last_write = site.witness();
-            if binding.kind.skips(UseKind::Callee) {
-                binding.producers = value.lookups().clone();
-            }
-            self.callees.bindings.insert(name.clone(), binding);
+    fn bind(&mut self, name: String, value: FlowValue, site: EffectSite) {
+        let mut binding = CalleeBinding::new(value.kind(), site);
+        binding.last_write = site.witness();
+        if binding.kind.skips(UseKind::Callee) {
+            binding.producers = value.lookups().clone();
         }
+        self.callees.bindings.insert(name.clone(), binding);
         self.write(name, value);
     }
 
-    fn possible_write(
-        &mut self,
-        name: &str,
-        kind: CalleeKind,
-        site: EffectSite,
-        declarations: &DeclarationTable,
-    ) {
+    fn possible_write(&mut self, name: &str, kind: CalleeKind, site: EffectSite) {
         self.names.mark_possible(name);
         self.invalidate(name);
-        if declarations.annotates(name) {
-            self.callees.include(name, CalleeBinding::new(kind, site));
-        }
+        self.callees.include(name, CalleeBinding::new(kind, site));
     }
 
     fn write(&mut self, name: String, value: FlowValue) {
@@ -3170,7 +3127,6 @@ mod tests {
     use super::StaticValue;
     use super::UseKind;
     use crate::builder::body_names::tests::first_function;
-    use crate::stubs::bundled_declarations;
     use crate::value::Value;
 
     #[test]
@@ -3231,10 +3187,7 @@ mod tests {
     fn test_body_seed_answers_possibly_bound_outside_its_names() {
         // Three entries are too many to copy for this short body.
         let outer = state_binding(&["x", "y", "w"]);
-        let body = FlowState::from_seed(
-            outer.body_seed(&first_function("function() x + u")),
-            bundled_declarations(),
-        );
+        let body = FlowState::from_seed(outer.body_seed(&first_function("function() x + u")));
 
         assert!(body.is_bound("x"));
         assert!(!body.may_be_bound("u"));
@@ -3247,10 +3200,7 @@ mod tests {
     #[test]
     fn test_body_seed_copies_few_entries() {
         let outer = state_binding(&["y"]);
-        let body = FlowState::from_seed(
-            outer.body_seed(&first_function("function() x + u")),
-            bundled_declarations(),
-        );
+        let body = FlowState::from_seed(outer.body_seed(&first_function("function() x + u")));
 
         assert!(body.is_bound("y"));
         assert!(!body.may_be_bound("z"));
@@ -3313,13 +3263,10 @@ mod tests {
     #[test]
     fn test_restricted_seed_and_owner_changes() {
         let owner = state_binding(&["assign", "c", "x", "y", "z"]);
-        let body = FlowState::from_seed(
-            owner.body_seed(&first_function("function() x")),
-            bundled_declarations(),
-        );
+        let body = FlowState::from_seed(owner.body_seed(&first_function("function() x")));
         assert!(body.may_be_bound("assign"));
         let mut hook = FlowState::default();
-        hook.inherit_restrictions(&owner, bundled_declarations());
+        hook.inherit_restrictions(&owner);
         assert!(hook.may_be_bound("c"));
         assert_eq!(
             (

@@ -107,7 +107,7 @@ pub fn stub_declarations(db: &dyn SourceDb, file: File) -> ParsedStub {
 ///   alone. `DeclarationTable::lookup()` and `lookup_domains()` callers,
 ///   such as `package_declaration()` and `effect_in_layers()`, would use it.
 /// - The declarations of a name in every package, keyed by name, backdated
-///   when they are equal. The scan's spelling-only questions (`annotates()`,
+///   when they are equal. The scan's spelling-only questions (`declares()`,
 ///   `lookup_any()`) would use it, so `ImportsResolver::declarations()` would
 ///   answer per name rather than hand out one table that
 ///   `SalsaImportsResolver` fetches once per build.

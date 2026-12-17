@@ -1480,9 +1480,18 @@ fn test_super_assignment_to_domain_only_base_function_is_not_locked() {
     let (_, scripts) = setup_workspace(&mut db, &[
         ("a.R", "loadNamespace <<- identity\n"),
         ("b.R", "library <<- identity\n"),
+        ("c.R", "outer <- function() loadNamespace <<- identity"),
+        (
+            "d.R",
+            "outer <- function() { inner <- function() loadNamespace <<- identity }",
+        ),
     ]);
 
-    assert!(scripts[0].semantic_index(&db).diagnostics().is_empty());
+    // In all three scopes, `<<-` can reach the locked `base::loadNamespace`
+    // binding in R. Oak needs more than an argument domain to report the lock.
+    for script in [scripts[0], scripts[2], scripts[3]] {
+        assert!(script.semantic_index(&db).diagnostics().is_empty());
+    }
     assert_locked_super_assignment(scripts[1].semantic_index(&db), "library", "base");
 }
 

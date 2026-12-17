@@ -220,10 +220,6 @@ pub trait ImportsResolver {
     }
 
     /// The declarations of every package the host knows, by function name.
-    /// Besides answering a callee's lookup, the table serves the builder's
-    /// questions that only have a spelling to go on: the prepasses that run
-    /// before any callee is resolved, and the gates that skip lookup for
-    /// names no package declares.
     ///
     /// The table must contain every declaration that
     /// [`resolve_effects()`](ImportsResolver::resolve_effects),
@@ -232,9 +228,10 @@ pub trait ImportsResolver {
     /// can return, under the callee name it is returned for. The builder
     /// relies on this in two ways:
     ///
-    /// - It calls those methods only for a name that
-    ///   [`DeclarationTable::annotates()`] reports. A declaration the resolver
-    ///   returns for a name absent from the table is never asked for.
+    /// - The scan skips package lookup only if no package declares the name.
+    ///   If packages declare the name but none declares a handler, the scan
+    ///   treats arguments as ordinary even if it cannot tell which package
+    ///   supplies the function.
     /// - The write prepasses check bare names against every declaration
     ///   of that name. For qualified calls they first check whether any
     ///   declaration has the relevant effect, then ask the resolver about

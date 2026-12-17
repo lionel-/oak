@@ -26,8 +26,7 @@ pub struct TestImportsResolver {
     /// Packages always on the search path, base last. These stand in for the
     /// non-flow layers (base, default search path) the salsa resolver derives.
     always_attached: Vec<String>,
-    /// Count of `resolve_effects` consultations, so tests can assert the front
-    /// gate keeps unannotated names off the resolver.
+    /// Number of calls to [`ImportsResolver::resolve_effects()`] for bare names.
     consultations: Rc<Cell<usize>>,
     /// `source()` paths this resolver knows, mapped to the names they export.
     sources: HashMap<String, SourceResolution>,

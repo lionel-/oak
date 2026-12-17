@@ -24,7 +24,6 @@ use crate::file_imports::LookupLayer;
 use crate::file_imports::PossibleSupplier;
 use crate::file_imports::ResolutionLayer;
 use crate::imports::resolve_usage_effect;
-use crate::stub_declaration_table;
 use crate::Db;
 use crate::File;
 use crate::Name;
@@ -53,7 +52,6 @@ pub(crate) fn inherited_shadow_diagnostics(db: &dyn Db, file: File) -> Vec<Diagn
         return Vec::new();
     }
 
-    let declarations = stub_declaration_table(db);
     let mut lookups_at = ContextLookupsAt::new(file);
     let mut reported = FxHashSet::default();
     let mut diagnostics = Vec::new();
@@ -65,12 +63,6 @@ pub(crate) fn inherited_shadow_diagnostics(db: &dyn Db, file: File) -> Vec<Diagn
         // and its value usage can agree across contexts while its effect
         // usage doesn't.
         if reported.contains(&dependency.range()) {
-            continue;
-        }
-
-        // No stub declares this name, so no context can resolve it to a
-        // declaration.
-        if !declarations.annotates(dependency.name()) {
             continue;
         }
 

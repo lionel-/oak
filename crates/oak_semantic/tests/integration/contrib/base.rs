@@ -39,6 +39,7 @@ use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::semantic_index::SymbolFlags;
 use oak_semantic::semantic_index::UseId;
 use oak_semantic::semantic_index::UseKind;
+use oak_semantic::stubs;
 use oak_semantic::stubs::bundled_declarations;
 use oak_semantic::value::Double;
 use oak_semantic::value::Value;
@@ -5692,9 +5693,7 @@ base::local({
 }
 
 #[test]
-fn test_nse_front_gate_skips_resolver_for_unannotated_name() {
-    // A bare callee whose name no package annotates never reaches the resolver:
-    // the `annotates()` gate short-circuits before consultation.
+fn test_package_lookup_skips_undeclared_name() {
     let resolver = TestImportsResolver::with_base();
     let consultations = resolver.consultations();
 
@@ -5704,9 +5703,7 @@ fn test_nse_front_gate_skips_resolver_for_unannotated_name() {
 }
 
 #[test]
-fn test_nse_front_gate_consults_resolver_for_annotated_name() {
-    // An annotated bare callee does reach the resolver (contrast with the gate
-    // test above).
+fn test_package_lookup_checks_declared_name() {
     let resolver = TestImportsResolver::with_base();
     let consultations = resolver.consultations();
 
@@ -7359,7 +7356,8 @@ fn test_domain_only_entries_are_hidden_from_semantic_lookup() {
         assert!(bundled_declarations()
             .lookup_domains("base", function)
             .is_some());
-        assert!(!bundled_declarations().annotates(function));
+        assert!(stubs::packages()
+            .all(|package| bundled_declarations().lookup(package, function).is_none()));
     }
 }
 

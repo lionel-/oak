@@ -1153,6 +1153,7 @@ mod tests {
     use super::writer_argument;
     use super::CallHead;
     use super::SemanticIndexBuilder;
+    use crate::effects::CalleeOrigin;
     use crate::effects::DeclarationTable;
     use crate::resolver::ImportedEffects;
     use crate::semantic_index::CalleeSite;
@@ -1199,6 +1200,19 @@ mod tests {
             (String::from("sym"), UseKind::Value),
             (String::from("sym"), UseKind::Callee),
         ]);
+    }
+
+    #[test]
+    fn test_undeclared_local_lookup() {
+        // R skips `1` in `identity(2)` and calls `base::identity()`,
+        // but `(identity)(2)` tries to call `1`.
+        let tree = parse("identity <- 1", RParserOptions::default()).tree();
+        let mut builder =
+            SemanticIndexBuilder::new(tree.syntax().text_trimmed_range(), BaseImports);
+        builder.scan_file(&tree.statements());
+        let origins = [UseKind::Callee, UseKind::Value]
+            .map(|kind| builder.resolve_symbol("identity", kind).origin);
+        assert_eq!(origins, [CalleeOrigin::Import, CalleeOrigin::Local]);
     }
 
     #[test]
