@@ -892,7 +892,8 @@ fn insert_call_writes(writes: &mut NameSet, call: &RCall, resolver: &dyn Imports
     }
 }
 
-/// The declarations the syntax-only pass considers for a bare name.
+/// Without a resolved binding, consider every package's handler for this
+/// name and the `sourceDir()` idiom.
 fn bare_declarations<'a>(
     resolver: &'a dyn ImportsResolver,
     name: &str,
@@ -947,9 +948,13 @@ pub(crate) enum CallHead {
 }
 
 impl CallHead {
-    /// Both write checks go by the spelling of the callee. A bare name
-    /// can reach any package's declaration; a namespace names just one.
-    fn argument_declarations(&self, table: &DeclarationTable) -> SmallVec<[Arc<Declaration>; 1]> {
+    /// The syntax-only writer check has no search path, so it considers all
+    /// packages for a bare name. For a qualified name it checks only the
+    /// named package's declarations, without following re-exports.
+    fn argument_declarations<'a>(
+        &self,
+        table: &'a DeclarationTable,
+    ) -> SmallVec<[&'a Declaration; 1]> {
         let (function, package) = match self {
             Self::Bare { name, .. } => (name, None),
             Self::Qualified {
@@ -960,7 +965,7 @@ impl CallHead {
         table
             .lookup_argument_uses(function)
             .filter(|(owner, _)| package.is_none_or(|package| package == *owner))
-            .map(|(_, declaration)| Arc::clone(declaration))
+            .map(|(_, declaration)| declaration.as_ref())
             .collect()
     }
 
@@ -1211,7 +1216,7 @@ mod tests {
             SemanticIndexBuilder::new(tree.syntax().text_trimmed_range(), BaseImports);
         builder.scan_file(&tree.statements());
         let origins = [UseKind::Callee, UseKind::Value]
-            .map(|kind| builder.resolve_symbol("identity", kind).origin);
+            .map(|kind| builder.resolve_symbol("identity", kind, None).origin);
         assert_eq!(origins, [CalleeOrigin::Import, CalleeOrigin::Local]);
     }
 

@@ -126,11 +126,11 @@ impl ImportedEffects {
 
     /// Only a selected handler determines the treatment of arguments.
     pub(crate) fn handler(&self) -> Option<&Declaration> {
-        match self {
-            Self::Settled(declaration) => declaration.as_deref(),
-            Self::Disputed(handler) => Some(handler),
-            Self::PossibleWriter(_) => None,
+        if matches!(self, Self::PossibleWriter(_)) {
+            return None;
         }
+        self.candidate()
+            .filter(|declaration| declaration.is_semantic())
     }
 }
 
@@ -228,7 +228,9 @@ pub trait ImportsResolver {
     /// can return, under the callee name it is returned for. The builder
     /// relies on this in two ways:
     ///
-    /// - The scan skips package lookup only if no package declares the name.
+    /// - The scan skips package lookup if no package declares the name.
+    ///   If every declaration adds argument lookups and has no effect entries,
+    ///   the scan searches only when an argument might name a writer.
     ///   If packages declare the name but none declares a handler, the scan
     ///   treats arguments as ordinary even if it cannot tell which package
     ///   supplies the function.

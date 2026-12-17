@@ -267,7 +267,7 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
             if let ResolutionLayer::Base(package) = layer {
                 base = package;
             }
-            // A domain-only declaration can stop callee lookup without
+            // A domain or lookup operation can stop callee lookup without
             // establishing a lock. For `<<-`, require a listed export or
             // an eligible semantic declaration on a package layer.
             let package = match layer {
@@ -279,8 +279,8 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
                     if listed == Some(false) ||
                         (listed.is_none() &&
                             self.declarations
-                                .lookup(package.name(source_db), name)
-                                .is_none())
+                                .lookup_declaration(package.name(source_db), name)
+                                .is_none_or(|declaration| !declaration.is_semantic()))
                     {
                         continue;
                     }
@@ -426,7 +426,10 @@ impl<'db> SalsaImportsResolver<'db> {
             // Bare lookup keeps a direct donor's argument scopes. Do not
             // extend them to `relay::reactive(expr)`: metadata cannot rule
             // out the relay's own function. Possible writes still count.
-            Some(ImportedEffects::Disputed(_)) | None => ImportedEffects::Settled(None),
+            Some(ImportedEffects::Disputed(declaration)) if declaration.is_semantic() => {
+                ImportedEffects::Settled(None)
+            },
+            None => ImportedEffects::Settled(None),
             Some(effects) => effects,
         }
     }
@@ -662,18 +665,18 @@ fn effect_in_layers<'layers>(
                 gap = true;
                 continue;
             },
-            LayerBinding::MaybeMasked(handler) => {
-                masked.get_or_insert((handler, layer));
+            LayerBinding::MaybeMasked(candidate) => {
+                masked.get_or_insert((candidate, layer));
                 continue;
             },
             LayerBinding::File => Some(ImportedEffects::Settled(None)),
             LayerBinding::Package { effects, .. } => effects,
         };
-        if masked.is_some() {
-            // A dataset could expose this writer. Prefer its veto over
-            // applying a non-writer's argument rules to the wrong call.
-            if let Some(writer) = effects.and_then(writer_candidate) {
-                return Some((ImportedEffects::PossibleWriter(writer), Some(layer)));
+        if let Some((candidate, _)) = &masked {
+            // A dataset can expose a deeper writer. A lookup alone must
+            // not displace the first declaration: it may quote arguments.
+            if let Some(possible) = possible_write(effects, candidate.as_deref()) {
+                return Some((possible, Some(layer)));
             }
             break;
         }
@@ -681,20 +684,27 @@ fn effect_in_layers<'layers>(
         return Some((if gap { disputed(effects)? } else { effects }, Some(layer)));
     }
     match masked {
-        Some((handler, layer)) => Some((ImportedEffects::Disputed(handler?), Some(layer))),
+        Some((candidate, layer)) => Some((ImportedEffects::Disputed(candidate?), Some(layer))),
         None => Some((ImportedEffects::Settled(None), None)),
     }
 }
 
-fn writer_candidate(effects: ImportedEffects) -> Option<Arc<Declaration>> {
-    match effects {
-        ImportedEffects::Settled(Some(writer)) | ImportedEffects::Disputed(writer)
-            if writer.writes_names() || writer.has_eval() =>
-        {
-            Some(writer)
+fn possible_write(
+    effects: Option<ImportedEffects>,
+    masked: Option<&Declaration>,
+) -> Option<ImportedEffects> {
+    match effects? {
+        ImportedEffects::Settled(Some(declaration)) | ImportedEffects::Disputed(declaration) => {
+            if declaration.may_write_through_reexport_or_mask() {
+                Some(ImportedEffects::PossibleWriter(declaration))
+            } else if masked.is_none() && declaration.has_argument_lookups() {
+                Some(ImportedEffects::Disputed(declaration))
+            } else {
+                None
+            }
         },
-        ImportedEffects::PossibleWriter(writer) => Some(writer),
-        _ => None,
+        possible @ ImportedEffects::PossibleWriter(_) => Some(possible),
+        ImportedEffects::Settled(None) => None,
     }
 }
 
@@ -730,7 +740,9 @@ enum LayerBinding<'db> {
     /// An unread data index alone may mask a deeper value read.
     Gap,
     /// A dataset in the unread index would make a direct call skip this
-    /// non-writer. Keep its treatment unless a deeper writer can run.
+    /// non-writer. Keep its treatment unless a deeper writer can run. When
+    /// the masked export has no declaration, a deeper declaration with
+    /// lookup operations is kept instead.
     MaybeMasked(Option<Arc<Declaration>>),
     /// For `importFrom`, `package` identifies the source package rather than
     /// the importer.
@@ -789,7 +801,7 @@ fn layer_binding<'db>(
                     Some(
                         ImportedEffects::Settled(Some(handler)) |
                         ImportedEffects::Disputed(handler),
-                    ) if !handler.writes_names() && !handler.has_eval() => {
+                    ) if !handler.may_write_through_reexport_or_mask() => {
                         return Some(LayerBinding::MaybeMasked(Some(handler)))
                     },
                     _ => {},
@@ -842,9 +854,11 @@ fn package_declaration(
         )),
         DeclaredBinding::Relay(Some(donor)) => {
             let declaration = declarations.lookup(donor.package.text(db), name)?;
-            if declaration.writes_names() || declaration.has_eval() {
+            if declaration.may_write_through_reexport_or_mask() {
                 Some(ImportedEffects::PossibleWriter(declaration))
-            } else if donor.direct {
+            } else if donor.direct || declaration.has_argument_lookups() {
+                // Keep lookup operations even through a chain of re-exports.
+                // They can reveal a writer without changing argument scopes.
                 Some(ImportedEffects::Disputed(declaration))
             } else {
                 None

@@ -2105,13 +2105,10 @@ fn lookup_words_add_to_the_ordinary_writer_check() {
             "do.call <- function(what, args, extra) NULL; do.call(base::source, list(), extra = 1)",
             true,
         ),
-        // Known gap: the local `lapply()` runs and never looks up "source", so
-        // the file's writes are complete. Oak suspects a writer because it
-        // finds declarations by the callee's spelling, which also reaches
-        // base's `lapply()`.
+        // The local `lapply()` returns `"source"` without a lookup.
         (
             r#"lapply <- function(X, FUN) FUN; lapply(xs, "source")"#,
-            true,
+            false,
         ),
     ] {
         let file = make_script(&mut db, "main.R", call);
@@ -2131,6 +2128,96 @@ fn get_reads_the_value_behind_a_name_not_the_function() {
         "library(front); get('assign'); get0('assign')",
     );
     assert!(!file
+        .semantic_index(&db)
+        .export_writes()
+        .has_dynamic_exports());
+}
+
+const QUOTING_LAPPLY: &str = "lapply <- function(X, FUN, ...) declare(oak(X = Quote))";
+const REVERSED_LAPPLY: &str = "lapply <- function(FUN, X, ...) declare(oak(FUN = MatchFun))";
+
+#[test]
+fn unread_data_keeps_the_first_masked_handler() {
+    // When front supplies lapply, R returns the assignment without running
+    // it, so y remains unbound. Neither base nor another unread package
+    // behind front can make the assignment definite.
+    let mut db = TestDb::new();
+    add_stub(&mut db, "front", QUOTING_LAPPLY);
+    add_stub(&mut db, "middle", REVERSED_LAPPLY);
+    let packages = install_library(&mut db, &[
+        (
+            "front",
+            "export(lapply)",
+            Some("lapply <- function(X, FUN, ...) substitute(X)"),
+            "",
+        ),
+        ("middle", "export(lapply)", None, ""),
+        ("mask", "export(lapply)", None, ""),
+    ]);
+    for package in &packages[..2] {
+        package.set_has_lazy_data_index(&mut db).to(true);
+    }
+    for code in [
+        r#"library(front); lapply(y <- 1, "source"); y"#,
+        r#"library(mask); library(middle); library(front); lapply(y <- 1, "source"); y"#,
+    ] {
+        let file = make_script(&mut db, "main.R", code);
+        let index = file.semantic_index(&db);
+        let [(scope, site, _)] = index.uses_of("y")[..] else {
+            panic!("Expected one read of y")
+        };
+        assert!(!index.use_is_bound(scope, site));
+        assert!(!index.export_is_bound("y"));
+    }
+}
+
+#[test]
+fn unread_data_keeps_the_first_masked_lookup() {
+    // R looks up the first argument when front supplies lapply. If a dataset
+    // masks it, R calls base::lapply and looks up the second argument.
+    // Known gap: both calls should suspect source. Oak needs to keep the
+    // selected handler separate from the other possible callees to check both.
+    let mut db = TestDb::new();
+    add_stub(&mut db, "front", REVERSED_LAPPLY);
+    let front = install_library(&mut db, &[("front", "export(lapply)", None, "")])[0];
+    front.set_has_lazy_data_index(&mut db).to(true);
+    let dynamic = [
+        r#"library(front); lapply("source", files)"#,
+        r#"library(front); lapply(files, "source")"#,
+    ]
+    .map(|code| {
+        let file = make_script(&mut db, "main.R", code);
+        file.semantic_index(&db)
+            .export_writes()
+            .has_dynamic_exports()
+    });
+    assert_eq!(dynamic, [true, false]);
+}
+
+#[test]
+fn unread_data_may_expose_a_lookup_operation() {
+    // If a dataset masks `front::lapply()`, the bare call skips the dataset
+    // and reaches `base::lapply()`, which looks up `source()`.
+    let mut db = TestDb::new();
+    let front = install_library(&mut db, &[(
+        "front",
+        "export(lapply)",
+        Some("lapply <- function(X, FUN) NULL"),
+        "",
+    )])[0];
+    front.set_has_lazy_data_index(&mut db).to(true);
+    let file = make_script(&mut db, "main.R", "library(front); lapply(files, 'source')");
+    assert!(file
+        .semantic_index(&db)
+        .export_writes()
+        .has_dynamic_exports());
+    front.set_lazy_data(&mut db, vec![]);
+    assert!(!file
+        .semantic_index(&db)
+        .export_writes()
+        .has_dynamic_exports());
+    front.set_lazy_data(&mut db, vec!["lapply".to_string()]);
+    assert!(file
         .semantic_index(&db)
         .export_writes()
         .has_dynamic_exports());
@@ -2258,6 +2345,211 @@ fn relay(name: &str, donor: &str) -> Namespace {
             package: donor.to_string(),
         }],
         ..exporting(&[name])
+    }
+}
+
+#[test]
+fn lookup_operations_alone_do_not_establish_a_lock() {
+    // In R, `<<-` can reach the locked `lapply` binding in `base`. Without
+    // sources or an export list, `FUN = MatchFun` alone cannot tell Oak
+    // that the binding is locked.
+    let mut db = TestDb::new();
+    let (base, _) = make_package(&mut db, "base", Namespace::default(), &[]);
+    install(&mut db, &[base]);
+    for code in [
+        "lapply <<- identity",
+        "function() lapply <<- identity",
+        "function() function() lapply <<- identity",
+    ] {
+        let file = make_script(&mut db, "main.R", code);
+        assert!(file.semantic_index(&db).diagnostics().is_empty());
+    }
+}
+
+#[test]
+fn qualified_lookup_operations_skip_metadata_without_a_writer() {
+    // Neither argument names a writer, so following the re-export to
+    // `base::lapply()` cannot change the write summary.
+    let mut db = TestDb::new();
+    let (wrapper, _) = make_package(&mut db, "wrapper", relay("lapply", "base"), &[]);
+    install(&mut db, &[wrapper]);
+    let file = make_script(&mut db, "main.R", "wrapper::lapply(xs, function(x) x + 1)");
+    assert!(!file
+        .semantic_index(&db)
+        .export_writes()
+        .has_dynamic_exports());
+    assert_eq!(db.executions_of("Package::declared_binding"), 0);
+}
+
+#[test]
+fn possible_reexport_can_add_a_lookup_operation() {
+    // Attaching `wrapper` after `mask` selects `base::lapply()` instead
+    // of `mask::lapply()`. Both force `X` and bind `y`, but only
+    // `base::lapply()` looks up `source()`.
+    let mut db = TestDb::new();
+    install_library(&mut db, &[
+        (
+            "mask",
+            "export(lapply)",
+            Some("lapply <- function(X, FUN) X"),
+            "",
+        ),
+        (
+            "wrapper",
+            "export(lapply)\nimportFrom(base, lapply)",
+            None,
+            "",
+        ),
+    ]);
+    let body = "library(mask); if (k) library(wrapper); lapply(y <- files, 'source'); y";
+    check_lookup_writer(&mut db, body, true);
+}
+
+#[test]
+fn selected_handler_hides_a_lookup_through_a_possible_reexport() {
+    // When k is true, R calls base::lapply() through baseish, so source()
+    // runs on each file. Known gap: has_dynamic_exports() should be true.
+    // Oak skips passes_writer() when it selects front's handler. The fix
+    // waits for the follow-up that separates the selected handler from the
+    // other possible callees: a handler describes only its own callee.
+    let mut db = TestDb::new();
+    add_stub(&mut db, "front", QUOTING_LAPPLY);
+    install_library(&mut db, &[
+        (
+            "front",
+            "export(lapply)",
+            Some("lapply <- function(X, FUN, ...) substitute(X)"),
+            "",
+        ),
+        (
+            "baseish",
+            "export(lapply)\nimportFrom(base, lapply)",
+            None,
+            "",
+        ),
+    ]);
+    let file = make_script(
+        &mut db,
+        "main.R",
+        r#"library(front); if (k) library(baseish); lapply(files, "source")"#,
+    );
+    assert!(!file
+        .semantic_index(&db)
+        .export_writes()
+        .has_dynamic_exports());
+}
+
+#[test]
+fn sole_handler_skips_the_writer_check() {
+    // In R, front::lapply() quotes X and never calls source(), so exports
+    // are not dynamic. The writer check must not run when the handler is
+    // the only candidate.
+    let mut db = TestDb::new();
+    add_stub(&mut db, "front", QUOTING_LAPPLY);
+    install_library(&mut db, &[(
+        "front",
+        "export(lapply)",
+        Some("lapply <- function(X, FUN, ...) substitute(X)"),
+        "",
+    )]);
+    let file = make_script(
+        &mut db,
+        "main.R",
+        r#"library(front); lapply(files, "source")"#,
+    );
+    assert!(!file
+        .semantic_index(&db)
+        .export_writes()
+        .has_dynamic_exports());
+}
+
+#[test]
+fn unidentified_supplier_keeps_lookups_with_an_unrelated_handler() {
+    // In R, k selects between mask's function and base::lapply through
+    // relay. Only the latter calls source. Both force X, but Oak cannot
+    // rule out a quoted argument when it cannot identify the supplier and
+    // another package declares a handler.
+    for handler in [false, true] {
+        let mut db = TestDb::new();
+        if handler {
+            add_stub(&mut db, "other", QUOTING_LAPPLY);
+        }
+        install_library(&mut db, &[
+            (
+                "mask",
+                "export(lapply)",
+                Some("lapply <- function(X, FUN) X"),
+                "",
+            ),
+            (
+                "relay",
+                "export(lapply)\nimportFrom(base, lapply)",
+                None,
+                "",
+            ),
+        ]);
+        let results = [
+            r#"library(mask); if (k) library(relay); lapply(files, "source")"#,
+            r#"library(mask); if (k) library(relay); lapply(y <- files, "source"); y"#,
+        ]
+        .map(|code| {
+            let file = make_script(&mut db, "main.R", code);
+            let index = file.semantic_index(&db);
+            assert!(index.diagnostics().is_empty());
+            (
+                index.export_writes().has_dynamic_exports(),
+                index.export_is_bound("y"),
+            )
+        });
+        assert_eq!(results, [(true, false), (true, !handler)]);
+    }
+}
+
+fn add_stub(db: &mut TestDb, package: &str, code: &str) {
+    let stubs = db.stub_files();
+    let mut files = stubs.files(db).clone();
+    let file = make_script(db, &format!("{package}.ty.R"), code);
+    files.push((package.to_string(), file));
+    stubs.set_files(db).to(files);
+}
+
+#[test]
+fn qualified_reexports_keep_argument_lookups() {
+    let mut db = TestDb::new();
+    let (wrapper, _) = make_package(&mut db, "wrapper", relay("lapply", "base"), &[]);
+    let (outer, _) = make_package(&mut db, "outer", relay("lapply", "wrapper"), &[]);
+    install(&mut db, &[wrapper, outer]);
+
+    // Both re-exports reach `base::lapply()`, which forces `X` and binds
+    // `y` in both calls. It treats `"source"` as a function name in `FUN`
+    // and as data in `X`.
+    for package in ["wrapper", "outer"] {
+        for (args, writer) in [
+            ("y <- files, 'source'", true),
+            ("y <- 'source', print", false),
+        ] {
+            let body = format!("{package}::lapply({args}); y");
+            check_lookup_writer(&mut db, &body, writer);
+        }
+    }
+}
+
+fn check_lookup_writer(db: &mut TestDb, body: &str, writer: bool) {
+    let function = format!("function() {{ {body} }}");
+    let nested = format!("function() {function}");
+    for code in [body, &function, &nested] {
+        let file = make_script(db, "main.R", code);
+        let index = file.semantic_index(db);
+        let [(scope, site, _)] = index.uses_of("y")[..] else {
+            panic!("Expected one read of y")
+        };
+        assert!(index.use_is_bound(scope, site));
+        assert!(index.diagnostics().is_empty());
+        // A possible call to `source()` inside a function does not count
+        // as a write made when the file is sourced.
+        if scope == ScopeId::from(0) {
+            assert_eq!(index.export_writes().has_dynamic_exports(), writer);
+        }
     }
 }
 

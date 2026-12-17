@@ -795,7 +795,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             },
             Err(_) => CallHead::Dynamic,
         };
-        let resolution = self.resolve_head(&head);
+        let resolution = self.resolve_head(&head, Some(call));
         let effects = self.resolve_effects(call, &head, &resolution);
         self.scan_call_effects(call, effects);
 

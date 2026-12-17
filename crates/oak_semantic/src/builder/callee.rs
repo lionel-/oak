@@ -2,7 +2,11 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use aether_syntax::RCall;
+use biome_rowan::AstSeparatedList;
+use oak_core::syntax_ext::strip_parentheses;
 
+use super::bare_declarations;
+use super::bare_head;
 use super::call_head;
 use super::CallHead;
 use super::ScanState;
@@ -13,6 +17,7 @@ use crate::effects::AttachUncertainty;
 use crate::effects::AttachWitnesses;
 use crate::effects::CalleeOrigin;
 use crate::effects::CalleeResolution;
+use crate::effects::DeclarationTable;
 use crate::effects::DroppedAttach;
 use crate::effects::EffectSite;
 use crate::effects::PossibleSuppliers;
@@ -36,15 +41,24 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// report only uncertainty relevant to the part of the declaration they
     /// need.
     pub(super) fn resolve_callee(&mut self, call: &RCall) -> CalleeResolution {
-        self.resolve_head(&call_head(call))
+        self.resolve_head(&call_head(call), None)
     }
 
     /// Honor the lookup kind of the call head or function argument. A
     /// value read can stop at a dataset that a direct call skips.
-    pub(super) fn resolve_head(&mut self, head: &CallHead) -> CalleeResolution {
+    ///
+    /// Without the call, a name whose declarations only add argument lookups
+    /// is not searched. That is safe for readers of a handler, a value or a
+    /// result, because such declarations have no effect entries. The scan
+    /// passes the call so that its writer check sees the lookups.
+    pub(super) fn resolve_head(
+        &mut self,
+        head: &CallHead,
+        call: Option<&RCall>,
+    ) -> CalleeResolution {
         match head {
             CallHead::Bare { name, kind, .. } => {
-                let resolution = self.resolve_symbol(name, *kind);
+                let resolution = self.resolve_symbol(name, *kind, call);
 
                 // Local bindings must not disable the `sourceDir()` idiom,
                 // which is usually defined in the file itself. Keep the lookup
@@ -65,7 +79,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 access,
             } => CalleeResolution::new(
                 CalleeOrigin::Qualified,
-                self.resolve_package(function, |this| {
+                self.resolve_package(function, call, |this| {
                     qualified_effects(&this.resolver, package, function, *access)
                 })
                 .unwrap_or(ImportedEffects::Settled(None)),
@@ -80,7 +94,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
     /// Local bindings take precedence over both dropped attaches and lazy
     /// ancestor bindings. Calls and binding operators share this lookup.
-    pub(super) fn resolve_symbol(&mut self, sym: &str, kind: UseKind) -> CalleeResolution {
+    pub(super) fn resolve_symbol(
+        &mut self,
+        sym: &str,
+        kind: UseKind,
+        call: Option<&RCall>,
+    ) -> CalleeResolution {
         let mut local = self.scan.bound_so_far.lookup(sym, kind);
         if local.coverage.ends_path() {
             return CalleeResolution::settled(CalleeOrigin::Local, self.resolve_local_effects(sym));
@@ -95,7 +114,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             local.competitor.get_or_insert(EffectSite::Unconfirmed);
         }
         let lazy = !self.in_eager_attach_flow();
-        let mut resolution = self.resolve_import(sym, kind, local.coverage, lazy);
+        let mut resolution = self.resolve_import(sym, kind, local.coverage, lazy, call);
         let shadow = if lazy && resolution.declaration().is_some() {
             self.is_lazily_shadowed(sym, kind)
         } else {
@@ -116,8 +135,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         kind: UseKind,
         coverage: FrameCoverage,
         lazy: bool,
+        call: Option<&RCall>,
     ) -> CalleeResolution {
-        let Some(effects) = self.resolve_after_local(sym, kind, coverage) else {
+        let Some(effects) = self.resolve_after_local(sym, kind, coverage, call) else {
             return CalleeResolution::new(
                 CalleeOrigin::Import,
                 ImportedEffects::Settled(None),
@@ -184,7 +204,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         AttachLookup::Supplier { site, declaration } => (site, declaration),
                         AttachLookup::NotSupplier => return None,
                         AttachLookup::Incomplete => {
-                            suppliers = PossibleSuppliers::Unknown;
+                            suppliers = PossibleSuppliers::Unknown(Vec::new());
                             return None;
                         },
                     };
@@ -193,7 +213,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     unchecked.retain(|pending| *pending != attach);
                     suppliers.record(declaration.as_ref());
                 } else {
-                    suppliers = PossibleSuppliers::Unknown;
+                    suppliers = PossibleSuppliers::Unknown(Vec::new());
                 }
                 // Include mask-only packages on both paths. They can witness
                 // a different winner but cannot supply the indexed handler.
@@ -256,10 +276,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         };
         let identified = matches!(&suppliers, PossibleSuppliers::Known(sites) if !sites.is_empty());
         if !complete || !identified {
-            suppliers = match self.resolver.declarations().lookup_any(sym).next() {
-                Some(_) => PossibleSuppliers::Unknown,
-                None => PossibleSuppliers::Ordinary,
-            };
+            suppliers = PossibleSuppliers::unidentified(self.resolver.declarations(), sym);
         }
         Some(AttachUncertainty {
             witnesses: AttachWitnesses { flow, file },
@@ -271,7 +288,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// path, ignoring local bindings. A writer can remain possible even
     /// when the lookup cannot select a handler.
     pub(super) fn resolve_attached_effects(&mut self, sym: &str, kind: UseKind) -> ImportedEffects {
-        self.resolve_after_local(sym, kind, FrameCoverage::default())
+        self.resolve_after_local(sym, kind, FrameCoverage::default(), None)
             .unwrap_or(ImportedEffects::Settled(None))
     }
 
@@ -280,27 +297,53 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         sym: &str,
         kind: UseKind,
         coverage: FrameCoverage,
+        call: Option<&RCall>,
     ) -> Option<ImportedEffects> {
-        self.resolve_package(sym, |this| {
+        self.resolve_package(sym, call, |this| {
             let attached = this.scan.attach_search_path();
             this.resolver
                 .resolve_after_local(sym, kind, &attached, coverage)
         })
     }
 
-    /// Return `None` if no package declares `name`. In that case even a
-    /// possible attach cannot supply a handler, so the scan skips the search.
-    /// `Some(ImportedEffects::Settled(None))` means the search ran and
-    /// found no handler.
+    /// `None` means the scan skipped the search, not that the search found
+    /// no declaration. Besides undeclared names, the scan can skip names
+    /// with only argument lookups unless an argument might name a writer.
     fn resolve_package(
         &mut self,
         name: &str,
+        call: Option<&RCall>,
         lookup: impl FnOnce(&mut Self) -> ImportedEffects,
     ) -> Option<ImportedEffects> {
-        self.resolver
-            .declarations()
-            .declares(name)
-            .then(|| lookup(self))
+        let table = self.resolver.declarations();
+        if !table.declares(name) ||
+            (table.only_argument_lookups(name) &&
+                !call.is_some_and(|call| self.spells_writer(call)))
+        {
+            return None;
+        }
+        Some(lookup(self))
+    }
+
+    // Skip the search only if no declaration for the spelling can trigger
+    // the writer check, including through a re-export or mask. Only bare
+    // symbols and strings add lookups. The value check covers `base::source`.
+    fn spells_writer(&self, call: &RCall) -> bool {
+        let Ok(args) = call.arguments() else {
+            return false;
+        };
+        args.items()
+            .iter()
+            .flatten()
+            .filter_map(|arg| arg.value())
+            .any(
+                |value| match bare_head(&strip_parentheses(value), UseKind::Callee) {
+                    CallHead::Bare { name, .. } => bare_declarations(&self.resolver, &name)
+                        .any(|declaration| declaration.may_write_through_reexport_or_mask()),
+                    CallHead::Undecodable => true,
+                    CallHead::Dynamic | CallHead::Qualified { .. } => false,
+                },
+            )
     }
 
     /// Local resolver for declared effects, mirroring the imports resolver's
@@ -398,7 +441,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 continue;
             }
             let Some(attach_range) = site.witness() else {
-                *suppliers = PossibleSuppliers::Unknown;
+                *suppliers = PossibleSuppliers::Unknown(Vec::new());
                 continue;
             };
             if self.scan.attached_so_far.is_local_mask(attach_range) {
@@ -422,7 +465,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     }
                 },
                 AttachLookup::NotSupplier => {},
-                AttachLookup::Incomplete => *suppliers = PossibleSuppliers::Unknown,
+                AttachLookup::Incomplete => *suppliers = PossibleSuppliers::Unknown(Vec::new()),
             }
         }
         candidates
@@ -438,6 +481,24 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 }
 
 impl PossibleSuppliers {
+    fn unidentified(table: &DeclarationTable, name: &str) -> Self {
+        // A re-export can supply any of these lookups. A handler for the
+        // same name makes argument evaluation uncertain but does not rule
+        // out a lookup by another function.
+        let mut lookups: Vec<_> = table
+            .lookup_argument_uses(name)
+            .map(|(_, declaration)| Some(Arc::clone(declaration)))
+            .collect();
+        if table.lookup_any(name).next().is_some() {
+            return Self::Unknown(lookups);
+        }
+        if lookups.is_empty() {
+            return Self::Ordinary;
+        }
+        lookups.push(None);
+        Self::Known(lookups)
+    }
+
     // A later winner cannot restore completeness after an incomplete lookup.
     fn record(&mut self, declaration: Option<&Arc<Declaration>>) {
         if let Self::Known(suppliers) = self {

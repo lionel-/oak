@@ -553,14 +553,21 @@ fn test_undeclared_local_kind() {
 
 #[test]
 fn test_package_lookup_includes_non_handlers() {
-    // The stubs declare only an argument domain for `loadNamespace()`,
-    // an argument lookup for `lapply()` and a return type for `stop()`.
-    // Each declaration can identify a binding without supplying a handler.
-    for code in call_contexts("loadNamespace('base'); lapply(1, identity); stop('bad')") {
-        let resolver = TestImportsResolver::with_base();
-        let consultations = resolver.consultations();
-        build_with(&code, resolver);
-        assert_eq!(consultations.get(), 3);
+    // No argument names a writer, so the scan can skip the search for
+    // `lapply()` and `sapply()`. The shortcut does not apply to a domain
+    // alone (`loadNamespace()`) or a return type alone (`stop()`).
+    for (body, expected) in [
+        ("loadNamespace('base'); stop('bad')", 2),
+        ("lapply(xs, function(x) x + 1)", 0),
+        ("lapply(xs, identity); sapply(xs, 'print')", 0),
+        ("lapply <- function(X, FUN) NULL; lapply(xs, print)", 0),
+    ] {
+        for code in call_contexts(body) {
+            let resolver = TestImportsResolver::with_base();
+            let consultations = resolver.consultations();
+            build_with(&code, resolver);
+            assert_eq!((body, consultations.get()), (body, expected));
+        }
     }
 }
 
@@ -946,8 +953,7 @@ fn lookup_words_alone_do_not_select_handlers_or_report_shadows() {
             panic!("Missing declaration for {name}")
         };
         assert!(!declaration.is_semantic());
-        assert!(stubs::packages().all(|package| table.lookup(package, name).is_none()));
-        assert!(table.lookup("base", name).is_none());
+        assert_eq!(table.lookup("base", name).as_deref(), Some(declaration));
     }
     for code in [
         "lapply(xs, print)",
@@ -962,7 +968,67 @@ fn lookup_words_alone_do_not_select_handlers_or_report_shadows() {
 }
 
 #[test]
-fn both_write_checks_follow_lookup_words_by_spelling() {
+fn lookup_operations_follow_the_resolved_callee() {
+    // These calls affect the file's write summary only at top level. Inside
+    // functions, the lookup count tells us whether the scan checked `source()`
+    // as well as `lapply()`.
+    for (body, writer, bare_lookups) in [
+        // The local `lapply()` has no lookup operation for `FUN`.
+        (
+            r#"lapply <- function(X, FUN) NULL; lapply(files, "source")"#,
+            false,
+            0,
+        ),
+        // Only the path where `k` is false reaches `base::lapply()`.
+        (
+            r#"if (k) lapply <- function(X, FUN) NULL; lapply(files, "source")"#,
+            true,
+            2,
+        ),
+        // A bare call skips the number and reaches `base::lapply()`.
+        (r#"lapply <- 1; lapply(files, "source")"#, true, 2),
+        // R matches `FUN` by name and finds `assign()` even though calling
+        // it on an element of `xs` would fail without a `value` argument.
+        (r#"base::lapply(FUN = "assign", X = xs)"#, true, 1),
+        // `source` reaches `cb` through `...`, so the ordinary value check
+        // must still run even though `FUN` has a lookup operation.
+        (r#"lapply(1, function(x, cb) cb("a.R"), source)"#, true, 2),
+        // The parenthesized string still decodes to `"source"`.
+        (r#"lapply(files, ("\x73ource"))"#, true, 2),
+        // R calls the `sourceDir()` function named by the string. Oak
+        // recognizes that idiom without a package lookup.
+        (r#"lapply(dirs, "sourceDir")"#, true, 1),
+    ] {
+        for (depth, code) in call_contexts(body).into_iter().enumerate() {
+            let resolver = TestImportsResolver::with_base();
+            let consultations = resolver.consultations();
+            let index = build_with(&code, resolver);
+            assert_eq!((body, consultations.get()), (body, bare_lookups));
+            assert!(index.diagnostics().is_empty());
+            if depth == 0 {
+                assert_eq!(
+                    (body, index.export_writes().has_dynamic_exports()),
+                    (body, writer)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn lookup_operations_do_not_dispute_argument_evaluation() {
+    // Only `base::lapply()` looks up `source()`, but both functions force
+    // `X` and bind `y`.
+    let body = r#"if (k) lapply <- function(X, FUN) X; lapply(y <- files, "source"); y"#;
+    for code in call_contexts(body) {
+        let index = index_with_base(&code);
+        assert_eq!(read_binding(&index, "y"), (true, true));
+        assert!(index.diagnostics().is_empty());
+    }
+}
+
+#[test]
+fn both_write_checks_follow_lookup_operations() {
     let Some(base) = stubs::text("base") else {
         panic!("Missing base stub")
     };
@@ -971,15 +1037,28 @@ fn both_write_checks_follow_lookup_words_by_spelling() {
     let custom = parse_stub(&parse(custom, RParserOptions::default()).tree());
     assert_eq!(custom.diagnostics(), []);
     let table = DeclarationTable::new([("base", &base), ("other", &custom)]);
-    for (call, writer) in [
-        (r#"base::lapply(FUN = "assign", X = xs)"#, true),
-        (r#"base::lapply(FUN = print, X = "assign")"#, false),
-        (r#"dispatch(xs, "assign")"#, true),
-        (r#"dispatch("assign", print)"#, false),
-        (r#"other::dispatch(cb = print, callback = "assign")"#, true),
-        (r#"other:::dispatch(xs, "assign")"#, true),
-        (r#"base::dispatch(xs, "assign")"#, false),
-        (r#"other::lapply(xs, "assign")"#, false),
+    for (call, writer, syntax_writer) in [
+        (r#"base::lapply(FUN = "assign", X = xs)"#, true, true),
+        (r#"base::lapply(FUN = print, X = "assign")"#, false, false),
+        // The scan can rule out `other::dispatch()` before `other` is
+        // attached. The syntax-only check has no search path, so it cannot.
+        (r#"dispatch(xs, "assign")"#, false, true),
+        (r#"library(other); dispatch(xs, "assign")"#, true, true),
+        // In R the other package supplies dispatch only when k is true.
+        (
+            r#"if (k) library(other); dispatch(xs, "assign")"#,
+            true,
+            true,
+        ),
+        (r#"library(other); dispatch("assign", print)"#, false, false),
+        (
+            r#"other::dispatch(cb = print, callback = "assign")"#,
+            true,
+            true,
+        ),
+        (r#"other:::dispatch(xs, "assign")"#, true, true),
+        (r#"base::dispatch(xs, "assign")"#, false, false),
+        (r#"other::lapply(xs, "assign")"#, false, false),
     ] {
         let index = build_with(call, TableResolver(&table));
         assert_eq!(
@@ -994,7 +1073,7 @@ fn both_write_checks_follow_lookup_words_by_spelling() {
         let index = build_with(&code, TableResolver(&table));
         assert_eq!(
             (call, bound_in(&index, ScopeId::from(1), "x")),
-            (call, !writer)
+            (call, !syntax_writer)
         );
     }
 }

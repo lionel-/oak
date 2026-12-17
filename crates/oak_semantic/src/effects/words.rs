@@ -170,6 +170,12 @@ impl Declaration {
         self.has_source() || self.has_assign()
     }
 
+    /// A re-export or dataset mask can leave the callee uncertain. Without
+    /// a selected handler, even `eval()` may run code that binds names.
+    pub fn may_write_through_reexport_or_mask(&self) -> bool {
+        self.writes_names() || self.has_eval()
+    }
+
     pub fn has_attach(&self) -> bool {
         self.attach_entry().is_some()
     }
@@ -185,6 +191,10 @@ impl Declaration {
 
     pub fn has_eval(&self) -> bool {
         self.eval_entry().is_some()
+    }
+
+    pub fn has_argument_lookups(&self) -> bool {
+        self.arguments().iter().any(|arg| arg.lookup().is_some())
     }
 
     pub fn has_domains(&self) -> bool {

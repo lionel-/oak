@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use aether_syntax::AnyRExpression;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
@@ -502,7 +500,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         head: &CallHead,
         resolution: &CalleeResolution,
     ) -> bool {
-        self.may_reach_writer(head, resolution) || self.passes_writer(call, head)
+        self.may_reach_writer(head, resolution) || self.passes_writer(call, resolution)
     }
 
     /// A relay or unread data index can expose a writer without selecting
@@ -532,10 +530,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///
     /// Only asked for calls without handlers. A handler describes all the
     /// effects of its call, including what happens to its arguments.
-    fn passes_writer(&mut self, call: &RCall, head: &CallHead) -> bool {
-        let declarations = head.argument_declarations(self.resolver.declarations());
+    fn passes_writer(&mut self, call: &RCall, resolution: &CalleeResolution) -> bool {
+        let declarations = resolution
+            .candidates()
+            .filter_map(CalleeCandidate::declaration)
+            .filter(|declaration| declaration.has_argument_lookups());
         writer_argument(call, declarations, |head| {
-            let resolution = self.resolve_head(&head);
+            let resolution = self.resolve_head(&head, None);
             resolution
                 .declaration()
                 .is_some_and(|declaration| declaration.writes_names()) ||
@@ -642,6 +643,7 @@ fn joined_arguments(
         }
         let matched = candidate
             .declaration()
+            .filter(|declaration| declaration.is_semantic())
             .map(|declaration| CallMatch::new(declaration, call));
         let rejects = matched.as_ref().is_some_and(CallMatch::is_rejected);
         if rejected && rejects {
@@ -722,7 +724,7 @@ fn argument_treatment(
     is_global: bool,
     declarations: &DeclarationTable,
 ) -> Option<Vec<(usize, ArgumentTreatment)>> {
-    let Some(declaration) = declaration else {
+    let Some(declaration) = declaration.filter(|declaration| declaration.is_semantic()) else {
         return Some(Vec::new());
     };
     CallMatch::new(declaration, call).argument_treatment(is_global, declarations)
@@ -768,7 +770,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
         let op_text = op.text_trimmed();
 
-        let resolution = self.resolve_symbol(op_text, UseKind::Callee);
+        let resolution = self.resolve_symbol(op_text, UseKind::Callee, None);
         if let Some(reason) = resolution.ambiguity(Declaration::has_effects) {
             self.record_ambiguity(op_text, bin.syntax().text_trimmed_range(), reason);
         }
@@ -805,9 +807,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 }
 
 /// Test function-valued arguments using the caller's name resolution rule.
-pub(super) fn writer_argument(
+pub(super) fn writer_argument<'a>(
     call: &RCall,
-    declarations: impl IntoIterator<Item = Arc<Declaration>>,
+    declarations: impl IntoIterator<Item = &'a Declaration>,
     mut is_writer: impl FnMut(CallHead) -> bool,
 ) -> bool {
     let Ok(args) = call.arguments() else {
@@ -815,7 +817,7 @@ pub(super) fn writer_argument(
     };
     let mut added = Vec::<ArgumentUse>::new();
     for declaration in declarations {
-        for usage in CallMatch::new(&declaration, call).argument_uses().flatten() {
+        for usage in CallMatch::new(declaration, call).argument_uses().flatten() {
             if !added.contains(&usage) {
                 added.push(usage);
             }

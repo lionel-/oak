@@ -103,18 +103,12 @@ impl DeclarationTable {
         Self { by_name }
     }
 
-    /// Look up the declaration of a `(package, function)` pair for semantic
-    /// analysis.
-    ///
-    /// Only declarations with handlers ([`Declaration::is_semantic()`])
-    /// qualify. Semantic consumers treat a declaration as evidence that the
-    /// package binds the function, and argument domains or lookup words alone
-    /// say nothing about what the call does. Use [`Self::lookup_domains()`]
-    /// for argument domains and [`Self::lookup_argument_uses()`] for lookup
-    /// words.
+    /// Return the package's declaration for `function` if it supplies a
+    /// handler or an argument lookup. With a lookup alone, the scan checks
+    /// for writers but still evaluates arguments as ordinary expressions.
     pub fn lookup(&self, package: &str, function: &str) -> Option<Arc<Declaration>> {
         self.lookup_entry(package, function)
-            .filter(|declaration| declaration.is_semantic())
+            .filter(|declaration| declaration.is_semantic() || declaration.has_argument_lookups())
             .cloned()
     }
 
@@ -131,8 +125,8 @@ impl DeclarationTable {
             .any(|entry| entry.declaration.has_domains())
     }
 
-    /// The semantic declarations of every package for `function`, for a
-    /// consumer that can't tell which package a bare name reaches.
+    /// Return handlers for `function` across all packages. Unlike
+    /// [`Self::lookup()`], this excludes argument lookups.
     pub(crate) fn lookup_any(&self, function: &str) -> impl Iterator<Item = &Declaration> {
         self.named(function)
             .iter()
@@ -140,21 +134,15 @@ impl DeclarationTable {
             .filter(|declaration| declaration.is_semantic())
     }
 
-    /// Declarations that add uses of names written in arguments. They are
-    /// not handlers, so neither `lookup()` nor `lookup_any()` returns them.
+    /// Return declarations that add argument lookups, such as `FUN = MatchFun`
+    /// for `lapply()`, paired with the package that declares them.
     pub(crate) fn lookup_argument_uses(
         &self,
         function: &str,
     ) -> impl Iterator<Item = (&str, &Arc<Declaration>)> {
         self.named(function)
             .iter()
-            .filter(|entry| {
-                entry
-                    .declaration
-                    .arguments()
-                    .iter()
-                    .any(|arg| arg.lookup().is_some())
-            })
+            .filter(|entry| entry.declaration.has_argument_lookups())
             .map(|entry| (entry.package.as_str(), &entry.declaration))
     }
 
@@ -162,6 +150,12 @@ impl DeclarationTable {
     /// a handler, such as an argument domain alone.
     pub(crate) fn declares(&self, name: &str) -> bool {
         self.by_name.contains_key(name)
+    }
+
+    pub(crate) fn only_argument_lookups(&self, name: &str) -> bool {
+        self.named(name).iter().all(|entry| {
+            entry.declaration.effects().is_empty() && entry.declaration.has_argument_lookups()
+        })
     }
 
     /// Include type-only returns, which the scan's `lookup()` skips.
@@ -304,16 +298,14 @@ pub(crate) struct AttachUncertainty {
     pub(crate) suppliers: PossibleSuppliers,
 }
 
-/// `Known` lists at least one supplier and accounts for every possible
-/// attach that may bind the name, even outside this unit. A `None` entry
-/// means the supplier has no handler. It may still have a declaration.
-///
-/// If any lookup is incomplete or none identifies a supplier, the scan
-/// uses `Unknown` unless the declaration table rules out every handler.
-#[derive(Debug, Clone, Default)]
+/// `Known` covers all possible suppliers, including attaches outside this
+/// scan unit. A `None` entry represents a function with neither a handler
+/// nor argument lookups.
+#[derive(Debug, Clone)]
 pub(crate) enum PossibleSuppliers {
-    #[default]
-    Unknown,
+    /// A missing handler may quote arguments. Keep possible argument
+    /// lookups too, since they can reveal a writer.
+    Unknown(Vec<Option<Arc<Declaration>>>),
     /// No package declares a handler for this name, so the scan treats
     /// arguments as ordinary even if it cannot identify the supplier.
     /// A package may still declare a result type or an argument domain.
@@ -375,6 +367,9 @@ impl CalleeResolution {
         }
     }
 
+    /// Return the selected handler, if any. Argument lookups belong to the
+    /// candidates, not the handler. They add to the ordinary check for
+    /// writers passed as values rather than replacing it.
     pub fn declaration(&self) -> Option<&Declaration> {
         self.effects.handler()
     }
@@ -387,10 +382,18 @@ impl CalleeResolution {
         } else if self.origin == CalleeOrigin::Dynamic {
             CalleeCandidate::Rebinding
         } else {
-            CalleeCandidate::Named(self.declaration())
+            CalleeCandidate::Named(self.effects.candidate())
         };
         let imported = match &self.effects {
             ImportedEffects::Settled(_) => None,
+            // The competing function is treated as one with ordinary
+            // arguments: `effect_in_layers()` stops at a mask unless the
+            // deeper function writes, so a deeper quoting handler is never
+            // the competitor here (a known gap). `Unconfirmed` would make
+            // even ordinary arguments uncertain.
+            ImportedEffects::Disputed(declaration) if declaration.has_argument_lookups() => {
+                Some(CalleeCandidate::Rebinding)
+            },
             ImportedEffects::Disputed(_) => Some(CalleeCandidate::Unconfirmed),
             ImportedEffects::PossibleWriter(writer) => Some(CalleeCandidate::Named(Some(writer))),
         };
@@ -401,7 +404,9 @@ impl CalleeResolution {
         let lazy = self.lazy_shadow.map(|_| CalleeCandidate::Named(None));
         let (known, unknown) = match self.uncertainty.as_ref().map(|attach| &attach.suppliers) {
             None => (&[][..], None),
-            Some(PossibleSuppliers::Unknown) => (&[][..], Some(CalleeCandidate::Unconfirmed)),
+            Some(PossibleSuppliers::Unknown(lookups)) => {
+                (lookups.as_slice(), Some(CalleeCandidate::Unconfirmed))
+            },
             Some(PossibleSuppliers::Ordinary) => (&[][..], Some(CalleeCandidate::Rebinding)),
             Some(PossibleSuppliers::Known(declarations)) => (declarations.as_slice(), None),
         };
@@ -412,8 +417,10 @@ impl CalleeResolution {
             .chain(imported)
             .chain(local)
             .chain(lazy)
-            .chain(attaches)
+            // Stop the argument join at the missing handler. The writer
+            // check still needs the lookups that follow it.
             .chain(unknown)
+            .chain(attaches)
             .chain(self.masked.then_some(CalleeCandidate::Unconfirmed))
             .chain(
                 self.ordinary_rebinding
@@ -822,19 +829,24 @@ mod tests {
             declaration: Some(Arc::clone(&writer)),
         };
         for (flow, file, suppliers, candidate) in [
-            (vec![], vec![], PossibleSuppliers::Unknown, unconfirmed),
+            (
+                vec![],
+                vec![],
+                PossibleSuppliers::Unknown(Vec::new()),
+                unconfirmed,
+            ),
             (vec![], vec![], PossibleSuppliers::Ordinary, rebinding),
             (vec![], vec![], PossibleSuppliers::Known(vec![None]), named),
             (
                 vec![witness.clone()],
                 vec![],
-                PossibleSuppliers::Unknown,
+                PossibleSuppliers::Unknown(Vec::new()),
                 unconfirmed,
             ),
             (
                 vec![],
                 vec![witness],
-                PossibleSuppliers::Unknown,
+                PossibleSuppliers::Unknown(Vec::new()),
                 unconfirmed,
             ),
             (
