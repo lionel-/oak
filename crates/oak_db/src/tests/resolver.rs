@@ -2515,6 +2515,94 @@ fn add_stub(db: &mut TestDb, package: &str, code: &str) {
 }
 
 #[test]
+fn test_reattach_through_dependency_and_source() {
+    let body = "library(quoter); library(same); f(a <- 'a.R', b <- 1); source(a); b";
+    let lazy =
+        |prefix: &str, suffix: &str| format!("run <- function() {{ {prefix}{body} }}; {suffix}");
+    let possible = (false, true);
+    let bound = (true, true);
+    let unbound = (false, false);
+    // wrapper attaches same through Depends. A source inside run() can
+    // mask a handler but cannot supply the selected handler.
+    // Known gap: both functions evaluate y, so b should always be bound,
+    // even when there is no diagnostic site for the change in precedence.
+    for (code, expected, paths, witness) in [
+        (
+            format!("if (k) library(wrapper); {body}"),
+            [possible, possible],
+            &[][..],
+            Some("library(wrapper)"),
+        ),
+        (
+            lazy("", "if (k) library(wrapper); run()"),
+            [possible, possible],
+            &[],
+            None,
+        ),
+        (
+            lazy("", "library(wrapper); run()"),
+            [unbound, bound],
+            &[],
+            None,
+        ),
+        (
+            lazy("source('attach.R'); ", "run()"),
+            [possible, possible],
+            &["attach.R"],
+            None,
+        ),
+        (
+            lazy("if (k) source('attach.R'); ", "run()"),
+            [possible, possible],
+            &["attach.R"],
+            Some("source('attach.R')"),
+        ),
+    ] {
+        let mut db = TestDb::new();
+        add_stub(
+            &mut db,
+            "same",
+            "f <- function(x, y) declare(oak(x = EvalQ(.(parent.frame()))))",
+        );
+        add_stub(
+            &mut db,
+            "quoter",
+            "f <- function(x, y) declare(oak(x = Quote))",
+        );
+        install_library(&mut db, &[
+            ("same", "export(f)", None, ""),
+            ("quoter", "export(f)", None, ""),
+            ("wrapper", "", None, "same"),
+        ]);
+        let (_, files) =
+            setup_workspace(&mut db, &[("main.R", &code), ("attach.R", "library(same)")]);
+        let index = files[0].semantic_index(&db);
+        let bindings = ["a", "b"].map(|name| {
+            let [(scope, site, _)] = index.uses_of(name)[..] else {
+                panic!("Expected one read of {name}")
+            };
+            (
+                index.use_is_bound(scope, site),
+                index.reaching_definitions(scope, site).next().is_some(),
+            )
+        });
+        assert_eq!((&code, bindings), (&code, expected));
+        assert!(index.has_dynamic_source());
+        assert_eq!(source_paths(&db, files[0]), paths);
+        let site = match index.diagnostics() {
+            [] => None,
+            [SemanticDiagnostic::AmbiguousCalleeResolution {
+                name,
+                reason: AmbiguityReason::ConditionalAttach { attach_range, .. },
+                ..
+            }] if name == "f" => Some(&code[Range::<usize>::from(*attach_range)]),
+            diagnostics => panic!("Unexpected diagnostics: {diagnostics:?}"),
+        };
+        assert_eq!(site, witness);
+    }
+}
+
+#[test]
 fn qualified_reexports_keep_argument_lookups() {
     let mut db = TestDb::new();
     let (wrapper, _) = make_package(&mut db, "wrapper", relay("lapply", "base"), &[]);

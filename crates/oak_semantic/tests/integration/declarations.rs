@@ -332,17 +332,30 @@ fn test_candidate_undeclared_export() {
 }
 
 fn evalq_table() -> DeclarationTable {
+    candidate_table("")
+}
+
+fn candidate_table(unattached: &str) -> DeclarationTable {
     let Some(base) = stubs::text("base") else {
         panic!("Missing base stub")
     };
     let base = parse_stub(&parse(base, RParserOptions::default()).tree());
-    let source = "evalq <- function(expr) declare(oak(expr = Quote))";
+    let source = "evalq <- function(expr) declare(oak(expr = Quote))
+                  f <- function(x, y) declare(oak(x = Quote))";
     let quoter = parse_stub(&parse(source, RParserOptions::default()).tree());
     assert_eq!(quoter.diagnostics(), []);
-    let source = "evalq <- function(expr) declare(oak(expr = EvalQ(.(parent.frame()))))";
+    let source = "evalq <- function(expr) declare(oak(expr = EvalQ(.(parent.frame()))))
+                  f <- function(x, y) declare(oak(x = EvalQ(.(parent.frame()))))";
     let same = parse_stub(&parse(source, RParserOptions::default()).tree());
     assert_eq!(same.diagnostics(), []);
-    DeclarationTable::new([("base", &base), ("quoter", &quoter), ("same", &same)])
+    let third = parse_stub(&parse(unattached, RParserOptions::default()).tree());
+    assert_eq!(third.diagnostics(), []);
+    DeclarationTable::new([
+        ("base", &base),
+        ("quoter", &quoter),
+        ("same", &same),
+        ("third", &third),
+    ])
 }
 
 #[test]
@@ -361,6 +374,135 @@ fn test_candidate_reattach_order() {
         panic!("Missing evalq supplier")
     };
     assert_eq!((site, declaration), (1, quoter));
+}
+
+const REATTACH_BODY: &str = "library(quoter); library(same); f(a <- 'a.R', b <- 1); source(a); b";
+
+#[test]
+fn test_candidate_reattach_scan() {
+    let table = evalq_table();
+    // The first attach fixes same's position. Attaching it again cannot
+    // move it ahead of quoter, so only the first program assigns a.
+    for (prefix, a, path) in [
+        ("", (true, true), Some("a.R")),
+        ("library(same); ", (false, false), None),
+    ] {
+        let code = format!("{prefix}{REATTACH_BODY}");
+        let index = build_with(&code, TableResolver(&table));
+        assert_eq!(read_binding(&index, "a"), a);
+        assert_eq!(read_binding(&index, "b"), (true, true));
+        assert_source_path(&index, path);
+        assert!(index.diagnostics().is_empty());
+    }
+}
+
+#[test]
+fn test_candidate_reattach_precision() {
+    // Only the unattached third package quotes y. Even a real choice
+    // between same and quoter should leave b definitely bound.
+    let table = candidate_table("f <- function(x, y) declare(oak(y = Quote))");
+    let bound = (true, true);
+    let possible = (false, true);
+    for (prefix, a, b, path) in [
+        (
+            "library(same); if (k) library(other)",
+            bound,
+            bound,
+            Some("a.R"),
+        ),
+        (
+            "library(same); while (k) library(other)",
+            bound,
+            bound,
+            Some("a.R"),
+        ),
+        (
+            "library(same); if (k) library(quoter)",
+            possible,
+            bound,
+            None,
+        ),
+        // Known gap: these repeats cannot move an already attached package.
+        // Both reads should be definite and the path should be a.R.
+        (
+            "library(same); if (k) library(same)",
+            possible,
+            possible,
+            None,
+        ),
+        (
+            "library(quoter); library(same); if (k) library(quoter)",
+            possible,
+            possible,
+            None,
+        ),
+    ] {
+        let code = format!("{prefix}; f(a <- 'a.R', b <- 1); source(a); b");
+        let index = build_with(&code, TableResolver(&table));
+        assert_eq!((prefix, read_binding(&index, "a")), (prefix, a));
+        assert_eq!((prefix, read_binding(&index, "b")), (prefix, b));
+        assert_source_path(&index, path);
+    }
+}
+
+#[test]
+fn test_candidate_conditional_reattach() {
+    let table = evalq_table();
+    for (prefix, witness) in [
+        ("if (k) library(same); ", true),
+        ("if (k) { library(same); library(other) }; ", false),
+        ("if (k) library(other) else library(same); ", false),
+        ("while (k) library(same); ", false),
+    ] {
+        let code = format!("{prefix}{REATTACH_BODY}");
+        let index = build_with(&code, TableResolver(&table));
+        assert_eq!(read_binding(&index, "a"), (false, true));
+        assert_source_path(&index, None);
+        // Known gap: both functions evaluate y, so b should be definite.
+        assert_eq!(read_binding(&index, "b"), (false, true));
+
+        if !witness {
+            assert!(index.diagnostics().is_empty());
+            continue;
+        }
+        // The first attach changes the winner even though quoter supplies f.
+        assert_eq!(index.diagnostics(), [
+            SemanticDiagnostic::AmbiguousCalleeResolution {
+                name: "f".into(),
+                call_range: TextRange::new(54.into(), 75.into()),
+                reason: AmbiguityReason::ConditionalAttach {
+                    package: "same".into(),
+                    attach_range: TextRange::new(7.into(), 20.into()),
+                },
+            }
+        ]);
+    }
+}
+
+#[test]
+fn test_candidate_reattach_in_lazy_body() {
+    let table = evalq_table();
+    for (suffix, a, path) in [
+        ("run()", (true, true), Some("a.R")),
+        ("library(same); run()", (false, false), None),
+        // The scan uses the file's final search path, not the path at run().
+        ("run(); library(same)", (false, false), None),
+        // Known gap: when k is true, quoter wins. The assignment to a
+        // should be possible, not definite, and the source path dynamic.
+        ("if (k) library(same); run()", (true, true), Some("a.R")),
+    ] {
+        let code = format!("run <- function() {{ {REATTACH_BODY} }}; {suffix}");
+        let index = build_with(&code, TableResolver(&table));
+        assert_eq!(read_binding(&index, "a"), a);
+        assert_eq!(read_binding(&index, "b"), (true, true));
+        assert_source_path(&index, path);
+        assert!(index.diagnostics().is_empty());
+    }
+}
+
+fn assert_source_path(index: &SemanticIndex, path: Option<&str>) {
+    assert_eq!(sourced_paths_in(index), path.as_slice());
+    assert_eq!(index.has_dynamic_source(), path.is_none());
 }
 
 #[test]
@@ -2017,7 +2159,11 @@ fn candidate_files() -> TestImportsResolver {
 }
 
 fn sourced_paths(code: &str) -> Vec<String> {
-    build_with(code, candidate_files())
+    sourced_paths_in(&build_with(code, candidate_files()))
+}
+
+fn sourced_paths_in(index: &SemanticIndex) -> Vec<String> {
+    index
         .semantic_calls()
         .iter()
         .filter_map(|call| match call.kind() {
