@@ -214,7 +214,7 @@ impl Declaration {
 
     /// Whether the effects place evaluated bodies, source paths or assigned
     /// names through the matched arguments. When R may place the arguments
-    /// differently than the matcher does (a native pipe's left-hand side, a
+    /// differently than the matcher does (a pipe's left-hand side, a
     /// forwarded `...`), the scan withholds values in every argument and
     /// drops the source and assign effects.
     ///
@@ -758,7 +758,7 @@ impl CallMatch<'_> {
     /// vectors, ignoring `NULL`. Elements are coerced to the highest storage
     /// type among them in that order. No value if double-to-character
     /// conversion is unsupported (see [`Value::coerce_up()`]), or if R may
-    /// place the arguments differently than the match, as when a native pipe
+    /// place the arguments differently than the match, as when a pipe
     /// adds an element. The value must fit the folding budget after coercion.
     ///
     /// Named elements are rejected conservatively because [`Value`] cannot

@@ -7,7 +7,6 @@ use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRValue;
 use aether_syntax::RCall;
 use oak_core::syntax_ext::strip_parentheses;
-use oak_core::syntax_ext::Pipe;
 use oak_core::syntax_ext::RCallExt;
 use smallvec::SmallVec;
 
@@ -38,7 +37,7 @@ pub struct CallMatch<'a> {
 pub enum Placement {
     /// R places every argument as the match does.
     Certain,
-    /// R may place the arguments differently: a native pipe splices its
+    /// R may place the arguments differently: a pipe splices its
     /// left-hand side in as the first argument (`d |> with(body)` is
     /// `with(d, body)`), a forwarded `...` holds arguments the match doesn't
     /// see (`assign("b.R", ...)` writes `p` when `...` holds `x = "p"`), or
@@ -133,7 +132,7 @@ impl<'a> CallMatch<'a> {
         let placement = if rejected && !declaration.matches_after_evaluation() {
             Placement::Rejected
         } else if rejected ||
-            call.pipe() == Some(Pipe::Native) ||
+            call.is_piped() ||
             matched.forwards_dots() ||
             matched.has_unplaced_name()
         {
