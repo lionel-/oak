@@ -5,7 +5,9 @@ use std::rc::Rc;
 
 use oak_semantic::effects::DeclarationTable;
 use oak_semantic::effects::DirWalk;
+use oak_semantic::resolver::AttachBinder;
 use oak_semantic::resolver::AttachLookup;
+use oak_semantic::resolver::BinderDeclaration;
 use oak_semantic::resolver::ImportedEffects;
 use oak_semantic::semantic_index::PathCoverage;
 use oak_semantic::semantic_index::UseKind;
@@ -172,6 +174,31 @@ impl ImportsResolver for TestImportsResolver {
             },
             _ => AttachLookup::NotSupplier,
         }
+    }
+
+    fn attach_binders(
+        &mut self,
+        name: &str,
+        kind: UseKind,
+        attached: &[String],
+    ) -> Option<Vec<AttachBinder>> {
+        let mut binders = Vec::new();
+        for (site, package) in attached.iter().enumerate().rev() {
+            if self.always_attached.contains(package) ||
+                attached[..site].contains(package) ||
+                !self.attach_may_bind(package, name, kind)
+            {
+                continue;
+            }
+            binders.push(AttachBinder {
+                package: package.clone(),
+                declaration: match bundled_declarations().lookup(package, name) {
+                    Some(declaration) => BinderDeclaration::Declared(declaration),
+                    None => BinderDeclaration::Ordinary,
+                },
+            });
+        }
+        Some(binders)
     }
 
     fn attach_may_bind(&mut self, package: &str, name: &str, _: UseKind) -> bool {

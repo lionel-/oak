@@ -122,7 +122,7 @@ impl DeclarationTable {
     /// for writers but still evaluates arguments as ordinary expressions.
     pub fn lookup(&self, package: &str, function: &str) -> Option<Arc<Declaration>> {
         self.lookup_entry(package, function)
-            .filter(|declaration| declaration.is_semantic() || declaration.has_argument_lookups())
+            .filter(|declaration| shapes_lookup(declaration))
             .cloned()
     }
 
@@ -146,6 +146,15 @@ impl DeclarationTable {
             .iter()
             .map(|entry| &*entry.declaration)
             .filter(|declaration| declaration.is_semantic())
+    }
+
+    /// Return every declaration [`Self::lookup()`] can return for
+    /// `function`, across all packages.
+    pub(crate) fn lookup_all(&self, function: &str) -> impl Iterator<Item = &Arc<Declaration>> {
+        self.named(function)
+            .iter()
+            .map(|entry| &entry.declaration)
+            .filter(|declaration| shapes_lookup(declaration))
     }
 
     /// Return declarations that add argument lookups, such as `FUN = MatchFun`
@@ -187,6 +196,12 @@ impl DeclarationTable {
     fn named(&self, function: &str) -> &[PackageDeclaration] {
         self.by_name.get(function).map_or(&[], Vec::as_slice)
     }
+}
+
+/// Whether the scan reads a declaration when it looks up a callee: it
+/// supplies a handler or an argument lookup.
+fn shapes_lookup(declaration: &Declaration) -> bool {
+    declaration.is_semantic() || declaration.has_argument_lookups()
 }
 
 /// Effects of a call, resolved against the call site.
@@ -263,9 +278,6 @@ pub struct CalleeResolution {
     // An enclosing binding takes priority in diagnostics, but does not
     // cancel an attach dispute about this call's effects.
     pub(crate) lazy_shadow: Option<TextRange>,
-    /// A file attach can mask a lazy handler without disputing this unit's
-    /// attach order. It rules out a fixed callee but has no diagnostic site.
-    pub(crate) masked: bool,
     /// Rebinding risks independent of the recorded competitors: an
     /// unconfirmed lazy shadow, unordered evaluation or hooks, a write
     /// that vetoes this name, or a file-wide `<<-` target. Each adds an
@@ -305,26 +317,15 @@ impl EffectSite {
 }
 
 /// A possible attach disputes the call even when neither list has a
-/// witness. Try winners from this unit's branches before file-wide candidates.
+/// witness. Try winners from this unit's branches before file-wide witnesses.
 #[derive(Debug, Clone)]
 pub(crate) struct AttachUncertainty {
     pub(crate) witnesses: AttachWitnesses,
-    pub(crate) suppliers: PossibleSuppliers,
-}
-
-/// `Known` covers all possible suppliers, including attaches outside this
-/// scan unit. A `None` entry represents a function with neither a handler
-/// nor argument lookups.
-#[derive(Debug, Clone)]
-pub(crate) enum PossibleSuppliers {
-    /// A missing handler may quote arguments. Keep possible argument
-    /// lookups too, since they can reveal a writer.
-    Unknown(Vec<Option<Arc<Declaration>>>),
-    /// No package declares a handler for this name, so the scan treats
-    /// arguments as ordinary even if it cannot identify the supplier.
-    /// A package may still declare a result type or an argument domain.
-    Ordinary,
-    Known(Vec<Option<Arc<Declaration>>>),
+    /// Every function a possible attach may supply instead of the indexed
+    /// one, including attaches outside this scan unit, whether or not a
+    /// witness explains it. Never empty. A `None` entry is a function with
+    /// neither a handler nor argument lookups.
+    pub(crate) suppliers: Vec<Option<Arc<Declaration>>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -376,7 +377,6 @@ impl CalleeResolution {
             skip_producers: Lookups::default(),
             uncertainty,
             lazy_shadow: None,
-            masked: false,
             ordinary_rebinding: false,
         }
     }
@@ -416,26 +416,16 @@ impl CalleeResolution {
             EffectSite::Unconfirmed => CalleeCandidate::Rebinding,
         });
         let lazy = self.lazy_shadow.map(|_| CalleeCandidate::Named(None));
-        let (known, unknown) = match self.uncertainty.as_ref().map(|attach| &attach.suppliers) {
-            None => (&[][..], None),
-            Some(PossibleSuppliers::Unknown(lookups)) => {
-                (lookups.as_slice(), Some(CalleeCandidate::Unconfirmed))
-            },
-            Some(PossibleSuppliers::Ordinary) => (&[][..], Some(CalleeCandidate::Rebinding)),
-            Some(PossibleSuppliers::Known(declarations)) => (declarations.as_slice(), None),
-        };
-        let attaches = known
+        let attaches = self
+            .uncertainty
             .iter()
+            .flat_map(|attach| &attach.suppliers)
             .map(|declaration| CalleeCandidate::Named(declaration.as_deref()));
         std::iter::once(selected)
             .chain(imported)
             .chain(local)
             .chain(lazy)
-            // Stop the argument join at the missing handler. The writer
-            // check still needs the lookups that follow it.
-            .chain(unknown)
             .chain(attaches)
-            .chain(self.masked.then_some(CalleeCandidate::Unconfirmed))
             .chain(
                 self.ordinary_rebinding
                     .then_some(CalleeCandidate::Rebinding),
@@ -466,10 +456,7 @@ impl CalleeResolution {
 
     /// Whether local flow or a possible attach can change lookup.
     pub fn lookup_may_change(&self) -> bool {
-        self.ordinary_rebinding ||
-            self.masked ||
-            self.local_competitor.is_some() ||
-            self.has_possible_attach()
+        self.ordinary_rebinding || self.local_competitor.is_some() || self.has_possible_attach()
     }
 
     /// Whether R may call a function other than the one whose declaration
@@ -754,7 +741,6 @@ mod tests {
     use super::CalleeResolution;
     use super::DroppedAttach;
     use super::EffectSite;
-    use super::PossibleSuppliers;
     use crate::resolver::ImportedEffects;
     use crate::stubs::bundled_declarations;
 
@@ -803,13 +789,6 @@ mod tests {
             ),
             &[unconfirmed, declared],
         );
-        let masked = CalleeResolution {
-            masked: true,
-            ..ordinary.clone()
-        };
-        assert!(masked.lookup_may_change());
-        assert!(!masked.has_possible_attach());
-        check(masked, &[named, unconfirmed]);
         let site = TextRange::default();
         check(
             CalleeResolution {
@@ -835,40 +814,18 @@ mod tests {
             },
             &[named, rebinding],
         );
-        // A witness can survive an incomplete lookup. Conversely a known
-        // supplier need not have a site suitable for a diagnostic.
+        // Candidates do not depend on witnesses: a known supplier need not
+        // have a site suitable for a diagnostic, and a witness adds none.
         let witness = DroppedAttach {
             package: "mask".to_string(),
             attach_range: site,
             declaration: Some(Arc::clone(&writer)),
         };
         for (flow, file, suppliers, candidate) in [
-            (
-                vec![],
-                vec![],
-                PossibleSuppliers::Unknown(Vec::new()),
-                unconfirmed,
-            ),
-            (vec![], vec![], PossibleSuppliers::Ordinary, rebinding),
-            (vec![], vec![], PossibleSuppliers::Known(vec![None]), named),
-            (
-                vec![witness.clone()],
-                vec![],
-                PossibleSuppliers::Unknown(Vec::new()),
-                unconfirmed,
-            ),
-            (
-                vec![],
-                vec![witness],
-                PossibleSuppliers::Unknown(Vec::new()),
-                unconfirmed,
-            ),
-            (
-                vec![],
-                vec![],
-                PossibleSuppliers::Known(vec![Some(Arc::clone(&writer))]),
-                declared,
-            ),
+            (vec![], vec![], vec![None], named),
+            (vec![witness.clone()], vec![], vec![None], named),
+            (vec![], vec![witness], vec![None], named),
+            (vec![], vec![], vec![Some(Arc::clone(&writer))], declared),
         ] {
             check(
                 CalleeResolution {

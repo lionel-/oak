@@ -10,7 +10,6 @@ use rustc_hash::FxHashSet;
 
 use super::scan::FlowState;
 use crate::name_set::NameSet;
-use crate::resolver::ImportsResolver;
 use crate::semantic_index::AttachCandidates;
 use crate::semantic_index::AttachSite;
 use crate::semantic_index::UseKind;
@@ -173,21 +172,10 @@ impl FlowAttaches {
         }
     }
 
-    /// Sites for which a complete comparison needs a supplier lookup.
-    pub(super) fn possible_suppliers(
-        &self,
-        resolver: &mut impl ImportsResolver,
-        name: &str,
-        kind: UseKind,
-        exclude: &[String],
-    ) -> Vec<&AttachSite> {
-        self.possible
-            .iter()
-            .filter(|site| {
-                !exclude.contains(&site.package) &&
-                    resolver.attach_may_bind(&site.package, name, kind)
-            })
-            .collect()
+    /// Sites that may have attached a package on some path so far,
+    /// including sites inherited by a lazy body.
+    pub(super) fn possible_sites(&self) -> impl Iterator<Item = &AttachSite> {
+        self.possible.iter()
     }
 
     /// File hooks also record their own sites in the file-wide list. A

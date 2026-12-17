@@ -47,7 +47,6 @@ use aether_syntax::RRoot;
 use aether_syntax::RStringValue;
 use aether_syntax::RSyntaxKind;
 use attaches::FlowAttaches;
-use attaches::PossibleAttaches;
 use biome_rowan::AstNode;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
@@ -68,6 +67,7 @@ use oak_index_vec::IndexVec;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 use scan::ArgumentEffects;
+use scan::AttachStatus;
 use scan::BindingSites;
 use scan::BodyScan;
 use scan::CallResolution;
@@ -237,13 +237,12 @@ struct ScanState {
     // Package order on every path so far, possible sites and direct branch
     // witnesses. A lazy body inherits masks but not the parent's witnesses.
     attached_so_far: FlowAttaches,
-    // Attach sites from hooks in a lazy owner. `end_scan()` merges them
-    // for nested bodies, which may run after the hooks. This misses an
-    // `on.exit()` that runs when an eager `local()` returns.
+    // Attach sites from the hooks of the current scan unit, the file or a
+    // lazy owner. Each hook scanned later starts with them as possible
+    // sites, and `end_scan()` merges them for the walk of the unit's lazy
+    // bodies, which may run after the hooks. This misses an `on.exit()`
+    // that runs when an eager `local()` returns.
     hook_masks: FxHashSet<AttachSite>,
-    // File hooks keep their final possible sites by body range until the
-    // walk visits that hook. Unvisited entries expire with the file scan.
-    deferred_masks: FxHashMap<TextRange, PossibleAttaches>,
     // Attach ranges forwarded by a lazy source, including direct attaches
     // kept at a join with such a source. Each range identifies one site
     // throughout the file, so these marks need no restoration on scope exit.
@@ -276,11 +275,15 @@ struct ScanState {
     // attaches its ancestors make after defining it. Those must not count
     // here: an attach an ancestor makes after calling the body would hide a
     // disagreement, through any number of nested definitions.
-    attached_on_entry: Vec<String>,
+    attached_on_entry: Vec<AttachSite>,
     // File-wide sites, including deferred hooks and unconfirmed source
     // effects. These survive even when the hook's flow is restored. Only
     // a witnessed site can explain a competing effect to the user.
     attached_anywhere: Vec<(String, EffectSite)>,
+    // What each attach site, by range and package, establishes about the
+    // package. One range can record a package more than once, for example
+    // from an attach and a source in one call, or from a directory source.
+    attach_status: FxHashMap<TextRange, Vec<(String, AttachStatus)>>,
     // Per-call facts resolved by the scanner in flow order, keyed by the call's
     // range. See `CallResolution`.
     call_resolutions: FxHashMap<TextRange, CallResolution>,
@@ -378,7 +381,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 body_scans: FxHashMap::default(),
                 attached_so_far: FlowAttaches::default(),
                 hook_masks: FxHashSet::default(),
-                deferred_masks: FxHashMap::default(),
                 mask_only_attaches: FxHashSet::default(),
                 attach_effect_ends: FxHashMap::default(),
                 attach_candidates: Default::default(),
@@ -388,6 +390,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 attach_entry: 0,
                 attached_on_entry: Vec::new(),
                 attached_anywhere: Vec::new(),
+                attach_status: FxHashMap::default(),
                 open_scopes: Vec::new(),
                 deferred_bodies: Vec::new(),
                 #[cfg(feature = "testing")]

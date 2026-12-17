@@ -7,7 +7,9 @@ use camino::Utf8Path;
 use camino::Utf8PathBuf;
 use oak_semantic::effects::DeclarationTable;
 use oak_semantic::effects::DirWalk;
+use oak_semantic::resolver::AttachBinder;
 use oak_semantic::resolver::AttachLookup;
+use oak_semantic::resolver::BinderDeclaration;
 use oak_semantic::resolver::ImportedEffects;
 use oak_semantic::semantic_index::CalleeKind;
 use oak_semantic::semantic_index::FrameCoverage;
@@ -311,71 +313,55 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
         attached: &[String],
         changed: Range<usize>,
     ) -> AttachLookup {
+        let Some(walk) = self.own_attach_walk(attached) else {
+            return AttachLookup::Incomplete;
+        };
         let db = self.db.as_source_db();
-        let layers = self.db.cross_file_layers(self.file, CollationView::Eager);
-        // This witness describes only the local eager path. Do not interpret
-        // incomplete or competing cross-file/namespace layers as misses.
-        if layers.recovered_source_cycle() ||
-            !layers.attaches().is_complete() ||
-            !layers.enclosing().is_empty() ||
-            layers
-                .environments
-                .lookup_files()
-                .any(|file| file != self.file)
-        {
-            return AttachLookup::Incomplete;
-        }
-        let mut origins = Vec::new();
-        let walk = attach_closure_with_sites(
-            db,
-            self.file.environment(db),
-            &layers.attached_before_own(db),
-            attached.iter().map(String::as_str),
-            |site, packages| {
-                origins.extend(std::iter::repeat_n(site, packages.len()));
-            },
-        );
-        if !walk.is_complete() {
-            return AttachLookup::Incomplete;
-        }
-        for (package, site) in walk.packages.into_iter().zip(origins.into_iter().rev()) {
+        for (package, site) in walk {
             if site < changed.start {
                 break;
             }
             if !attached_package_may_bind(db, package, name, kind) {
                 continue;
             }
-            // Stub fallback, export patterns and lazy data are useful for
-            // indexing or vetoing exactness but do not establish this supplier.
-            let Ok(Some(ns)) = package.read_namespace(db) else {
-                return AttachLookup::Incomplete;
-            };
-            if !matches!(
-                package.export_status(db, name),
-                ExportStatus::Explicit | ExportStatus::Listed
-            ) || ns.has_conditional_imports ||
-                ns.package_imports.iter().any(|import| {
-                    package
-                        .dependency(db, import)
-                        .is_none_or(|source| source.possible_export(db, Name::new(db, name)))
-                }) ||
-                lazy_data_contains(db, package, Name::new(db, name)) != Some(false)
-            {
+            if !establishes_export(db, package, name) {
                 return AttachLookup::Incomplete;
             }
             if !changed.contains(&site) {
                 return AttachLookup::NotSupplier;
             }
-            let binding =
-                package.declared_binding(db, Name::new(db, name), NamespaceVisibility::Exported);
-            let Some(ImportedEffects::Settled(declaration)) =
-                package_declaration(db, package, name, binding)
-            else {
+            let Some(declaration) = settled_declaration(db, package, name) else {
                 return AttachLookup::Incomplete;
             };
             return AttachLookup::Supplier { site, declaration };
         }
         AttachLookup::NotSupplier
+    }
+
+    fn attach_binders(
+        &mut self,
+        name: &str,
+        kind: UseKind,
+        attached: &[String],
+    ) -> Option<Vec<AttachBinder>> {
+        let walk = self.own_attach_walk(attached)?;
+        let db = self.db.as_source_db();
+        let binders = walk
+            .filter(|(package, _)| attached_package_may_bind(db, *package, name, kind))
+            .map(|(package, _)| {
+                let settled = establishes_export(db, package, name)
+                    .then(|| settled_declaration(db, package, name))
+                    .flatten();
+                AttachBinder {
+                    package: package.name(db).to_string(),
+                    declaration: match settled {
+                        None => BinderDeclaration::Unsettled,
+                        Some(None) => BinderDeclaration::Ordinary,
+                        Some(Some(declaration)) => BinderDeclaration::Declared(declaration),
+                    },
+                }
+            });
+        Some(binders.collect())
     }
 
     fn attach_may_bind(&mut self, package: &str, name: &str, kind: UseKind) -> bool {
@@ -411,6 +397,42 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
 }
 
 impl<'db> SalsaImportsResolver<'db> {
+    /// The packages that attaching `attached` in order adds after the file's
+    /// inherited attaches, in lookup order, each with the index of the
+    /// attach that introduced it. `None` if the walk is incomplete or other
+    /// layers can compete: this describes only the local eager path.
+    fn own_attach_walk(
+        &self,
+        attached: &[String],
+    ) -> Option<impl Iterator<Item = (Package, usize)> + use<'db>> {
+        let db = self.db.as_source_db();
+        let layers = self.db.cross_file_layers(self.file, CollationView::Eager);
+        if layers.recovered_source_cycle() ||
+            !layers.attaches().is_complete() ||
+            !layers.enclosing().is_empty() ||
+            layers
+                .environments
+                .lookup_files()
+                .any(|file| file != self.file)
+        {
+            return None;
+        }
+        let mut origins = Vec::new();
+        let walk = attach_closure_with_sites(
+            db,
+            self.file.environment(db),
+            &layers.attached_before_own(db),
+            attached.iter().map(String::as_str),
+            |site, packages| {
+                origins.extend(std::iter::repeat_n(site, packages.len()));
+            },
+        );
+        if !walk.is_complete() {
+            return None;
+        }
+        Some(walk.packages.into_iter().zip(origins.into_iter().rev()))
+    }
+
     fn qualified_effect(
         &self,
         package: &str,
@@ -525,6 +547,39 @@ impl<'db> SalsaImportsResolver<'db> {
         self.file
             .package(source_db)
             .is_some_and(|package| package.name(source_db) == "base")
+    }
+}
+
+/// Whether the metadata establishes that an attached `package` supplies
+/// `name`. Stub fallback, export patterns and lazy data are useful for
+/// indexing or vetoing exactness but do not establish a supplier.
+fn establishes_export(db: &dyn SourceDb, package: Package, name: &str) -> bool {
+    let Ok(Some(ns)) = package.read_namespace(db) else {
+        return false;
+    };
+    matches!(
+        package.export_status(db, name),
+        ExportStatus::Explicit | ExportStatus::Listed
+    ) && !ns.has_conditional_imports &&
+        !ns.package_imports.iter().any(|import| {
+            package
+                .dependency(db, import)
+                .is_none_or(|source| source.possible_export(db, Name::new(db, name)))
+        }) &&
+        lazy_data_contains(db, package, Name::new(db, name)) == Some(false)
+}
+
+/// The declaration of a supplier's export of `name`, `Some(None)` for an
+/// undeclared export. `None` if a relay leaves the declaration in doubt.
+fn settled_declaration(
+    db: &dyn SourceDb,
+    package: Package,
+    name: &str,
+) -> Option<Option<Arc<Declaration>>> {
+    let binding = package.declared_binding(db, Name::new(db, name), NamespaceVisibility::Exported);
+    match package_declaration(db, package, name, binding) {
+        Some(ImportedEffects::Settled(declaration)) => Some(declaration),
+        _ => None,
     }
 }
 

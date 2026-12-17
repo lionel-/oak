@@ -3,7 +3,6 @@
 //! for the scan/walk split.
 
 use std::rc::Rc;
-use std::sync::Arc;
 
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRParameterName;
@@ -705,7 +704,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // `join_attaches()` adds `rejoined` to `attached_so_far` after this
         // check, so `attached_before_here()` holds only attaches before the
         // `if`.
-        let before_if: FxHashSet<&str> = self.attached_before_here().map(String::as_str).collect();
+        let before_if: FxHashSet<&str> = self
+            .attached_before_here()
+            .map(|(package, _)| package.as_str())
+            .collect();
 
         // `File::diagnostics()` excludes packages attached before the file runs
         // to avoid an indexing cycle (see `SemanticDiagnostic::AmbiguousAttachOrder`).
@@ -736,9 +738,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Packages that can supply declarations on every path so far:
     /// the unit's `attached_on_entry` and its own attaches. Earlier entries
     /// in `attached_so_far` can include attaches made after this body runs.
-    fn attached_before_here(&self) -> impl Iterator<Item = &String> {
-        let own = self.scan.lookup_packages_since(self.scan.attach_entry);
-        self.scan.attached_on_entry.iter().chain(own)
+    fn attached_before_here(&self) -> impl Iterator<Item = (&String, TextRange)> {
+        let own = self.scan.lookup_sites_since(self.scan.attach_entry);
+        self.scan
+            .attached_on_entry
+            .iter()
+            .map(|site| (&site.package, site.range))
+            .chain(own)
     }
 
     /// End the effect of each attach in `sites` at `end`, the close of the
@@ -1363,7 +1369,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// puts a hook first, and an `on_load()` body may register further hooks.
     /// When a batch contains several bodies, or earlier bodies have already
     /// been drained, each body starts with uncertain callee bindings to
-    /// account for callees a sibling may rebind.
+    /// account for callees a sibling may rebind. Each body also starts with
+    /// the attach sites of the bodies drained before it as possible sites.
     pub(super) fn scan_deferred_bodies(&mut self, watermark: usize) {
         // Take the queued bodies above `watermark` and scan them by value.
         // Scanning a deferred body can enqueue nested `on_load()` bodies, which
@@ -1403,7 +1410,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 let old_timing = std::mem::replace(&mut self.scan.write_timing, write_timing);
                 let old_attached =
                     std::mem::replace(&mut self.scan.attached_inherited, attached_inherited);
+                // An earlier hook's sites are possible here, never definite.
+                // They stay out of the owner's eager flow.
                 let owner_attaches = self.scan.attached_so_far.enter_lazy();
+                for site in &self.scan.hook_masks {
+                    self.scan.attached_so_far.include(site.clone());
+                }
                 self.scan
                     .attached_so_far
                     .inherit_on_entry(possible.as_ref());
@@ -1433,24 +1445,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.scan.enclosing_selection = old_selection;
                 self.leave_region(owner, true);
                 // Lazy descendants can run after a hook even if they were
-                // defined before its attach. Keep masks for their walk.
-                // This leaves a gap after `local()`: its `on.exit()` runs
-                // on return, but later statements still see the old order.
+                // defined before its attach. Keep masks for their walk,
+                // which includes the walk of the hook's own body. This
+                // leaves a gap after `local()`: its `on.exit()` runs on
+                // return, but later statements still see the old order.
                 let attaches = &mut self.scan.attached_so_far;
-                let masks = attaches.changed_masks(&owner_attaches);
-                if self.scopes[self.current_scope].kind.is_lazy() {
-                    if let Some(masks) = masks {
-                        self.scan.hook_masks.extend(masks.iter().cloned());
-                    }
-                    self.scan
-                        .hook_masks
-                        .extend(attaches.sites_since(attached_len));
-                } else if let Some(masks) = masks {
-                    // File-wide lookup already sees unconditional hook sites.
-                    self.scan
-                        .deferred_masks
-                        .insert(body.syntax().text_trimmed_range(), Arc::clone(masks));
+                if let Some(masks) = attaches.changed_masks(&owner_attaches) {
+                    self.scan.hook_masks.extend(masks.iter().cloned());
                 }
+                self.scan
+                    .hook_masks
+                    .extend(attaches.sites_since(attached_len));
                 attaches.leave_lazy(owner_attaches);
                 self.scan.attached_inherited = old_attached;
                 self.scan.attach_entry = old_entry;
@@ -1721,8 +1726,26 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     /// Only a fully covered attach joins the current order. An unconfirmed
-    /// attach can still mask a callee but cannot witness a diagnostic.
+    /// attach can still mask a callee but cannot witness a diagnostic, and
+    /// it may attach a package other than `package`. An attach of a package
+    /// already attached on every path leaves it in place, so it cannot
+    /// change which function a later call finds.
     fn record_attach(&mut self, package: &str, range: TextRange, coverage: Option<PathCoverage>) {
+        let status = if coverage.is_none() {
+            AttachStatus::Unconfirmed
+        } else if self
+            .attached_before_here()
+            .any(|(attached, _)| attached == package)
+        {
+            AttachStatus::Noop
+        } else {
+            AttachStatus::Confirmed
+        };
+        let sites = self.scan.attach_status.entry(range).or_default();
+        match sites.iter_mut().find(|(site, _)| site == package) {
+            Some((_, recorded)) => *recorded = (*recorded).max(status),
+            None => sites.push((package.to_owned(), status)),
+        }
         if !self.scopes[self.current_scope].kind.is_lazy() {
             self.scan.attached_anywhere.push((
                 package.to_owned(),
@@ -1797,7 +1820,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         BodyScan {
             seed: self.scan.bound_so_far.body_seed(body),
             attached_inherited: self.scan.attach_search_path().into_owned(),
-            attached_on_entry: self.attached_before_here().cloned().collect(),
+            attached_on_entry: self
+                .attached_before_here()
+                .map(|(package, range)| AttachSite {
+                    package: package.clone(),
+                    range,
+                })
+                .collect(),
             possible: self.scan.attached_so_far.possible(),
         }
     }
@@ -2876,13 +2905,28 @@ pub(super) struct OpenScope {
     pub(super) bindings: BindingSites,
 }
 
+/// What the records of a package at one attach site establish, from most
+/// to least certain. Several records keep the least certain status,
+/// whatever their order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum AttachStatus {
+    /// The package was already attached on every path that reached the
+    /// site, so the site cannot move it.
+    Noop,
+    /// The site attaches the package.
+    Confirmed,
+    /// The site may not attach the package, or may attach a package other
+    /// than the one it names.
+    Unconfirmed,
+}
+
 /// Definition-site state for a function, lazy NSE body or deferred hook.
 /// The enclosing scan can lose these masks before the body is scanned.
 pub(super) struct BodyScan {
     seed: InheritedBindings,
     possible: Option<PossibleAttaches>,
     attached_inherited: Vec<String>,
-    attached_on_entry: Vec<String>,
+    attached_on_entry: Vec<AttachSite>,
 }
 
 /// A `Current + Lazy` body queued at its call site, scanned once its

@@ -105,6 +105,27 @@ pub enum AttachLookup {
     Incomplete,
 }
 
+/// A package that an attach brings onto the search path and that may bind
+/// a name.
+#[derive(Debug, Clone)]
+pub struct AttachBinder {
+    pub package: String,
+    pub declaration: BinderDeclaration,
+}
+
+/// What the metadata establishes about the function an [`AttachBinder`]
+/// binds.
+#[derive(Debug, Clone)]
+pub enum BinderDeclaration {
+    /// Oak cannot establish that the package binds the name, or cannot
+    /// settle its declaration.
+    Unsettled,
+    /// A binding without a declaration, which evaluates its arguments as
+    /// usual.
+    Ordinary,
+    Declared(Arc<Declaration>),
+}
+
 /// A package can re-export a declared function or supply its own binding.
 /// Only a settled lookup authorizes an exact value. A disputed handler
 /// still determines argument scopes. A possible writer contributes possible
@@ -231,9 +252,9 @@ pub trait ImportsResolver {
     /// - The scan skips package lookup if no package declares the name.
     ///   If every declaration adds argument lookups and has no effect entries,
     ///   the scan searches only when an argument might name a writer.
-    ///   If packages declare the name but none declares a handler, the scan
-    ///   treats arguments as ordinary even if it cannot tell which package
-    ///   supplies the function.
+    ///   If the scan cannot tell which package an attach supplies, it takes
+    ///   every declaration of the name and an ordinary function as the
+    ///   possible callees.
     /// - The write prepasses check bare names against every declaration
     ///   of that name. For qualified calls they first check whether any
     ///   declaration has the relevant effect, then ask the resolver about
@@ -264,6 +285,21 @@ pub trait ImportsResolver {
         _changed: Range<usize>,
     ) -> AttachLookup {
         AttachLookup::Incomplete
+    }
+
+    /// Every package that attaching `attached` in order brings in, including
+    /// dependencies, and that may bind `name`, in lookup order. Packages
+    /// attached before the file are not brought in. Unlike
+    /// [`attach_lookup()`](ImportsResolver::attach_lookup), this continues
+    /// past the first binder, and a binder Oak cannot establish keeps its
+    /// place. `None` if the walk cannot list the packages.
+    fn attach_binders(
+        &mut self,
+        _name: &str,
+        _kind: UseKind,
+        _attached: &[String],
+    ) -> Option<Vec<AttachBinder>> {
+        None
     }
 
     /// Can an optional attach introduce a binding of `name`, including through

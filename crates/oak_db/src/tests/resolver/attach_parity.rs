@@ -90,8 +90,6 @@ enum KnownGap {
     FileHookShadow,
     /// `on.exit()` fires on return from `local()`, so `mask` should block `a.R`.
     LocalExit,
-    /// Reattaching an attached package cannot change the winner. The path should be `a.R`.
-    Reattach,
 }
 
 #[test]
@@ -175,6 +173,10 @@ fn test_conditional_attach_parity() {
     };
     let bound_y = Answer {
         reads: &[("y", Bound)],
+        ..none
+    };
+    let possible_x_bound_y = Answer {
+        reads: &[("x", Possible), ("y", Bound)],
         ..none
     };
     let producer = "quote <- current_env(); p <- 'a.R'; quote(p <- 'b.R'); source(p)";
@@ -328,6 +330,38 @@ fn test_conditional_attach_parity() {
             }; 3],
             &[Full("other"), Branch("shiny")],
         ),
+        // front attaches shiny, then its own ordinary reactive, which wins.
+        // relay attaches shiny, then other, whose ordinary reactive wins.
+        row(
+            "reactive",
+            "library(other); if (k) library(front); reactive(x <- 1); x",
+            [bound_x; 3],
+            &[Full("other"), Branch("front")],
+        ),
+        row(
+            "reactive",
+            "library(mask); if (k) library(relay); reactive(x <- 1); x",
+            [bound_x; 3],
+            &[Full("mask"), Branch("relay")],
+        ),
+        // With flag true, the call attaches the package named by the value
+        // of mask, which Oak cannot fold, so shiny's reactive may run.
+        // There is no site to cite for that reading.
+        row(
+            "reactive",
+            "library(other); mask <- paste0('shi', 'ny'); \
+                library(mask, character.only = flag); reactive(x <- 1); x",
+            [possible_x; 3],
+            &[Full("other")],
+        ),
+        // Attaching mask again proves nothing about the other reading.
+        row(
+            "reactive",
+            "library(mask); mask <- paste0('shi', 'ny'); \
+                library(mask, character.only = flag); reactive(x <- 1); x",
+            [possible_x; 3],
+            &[Full("mask")],
+        ),
         masked("local", "local({ x <- 1 })", [local, local, none], &[
             Branch("mask"),
         ])
@@ -478,10 +512,12 @@ fn test_conditional_attach_parity() {
             [shiny; 3],
             &[Branch("shiny"), Full("shiny")],
         ),
+        // The body exists only after the attach in its defining branch,
+        // which cannot move mask. Its undeclared operator writes nothing.
         row(
             "'%<>%'",
             &format!("if (k) {{ library(mask); f <- function() {{ {writer} }} }}"),
-            [operator; 3],
+            [sibling; 3],
             &[Branch("mask")],
         ),
         row(
@@ -585,13 +621,49 @@ fn test_conditional_attach_parity() {
             }; 3],
             &[Branch("mask")],
         ),
+        // Reattaching an attached package cannot change the winner.
         row(
             "reactive",
             &format!("library(mask); library(shiny); {repeat}"),
-            [bound_y; 3],
+            [Answer {
+                paths: source_a.paths,
+                ..bound_y
+            }; 3],
             &[Full("mask"), Full("shiny"), Branch("mask")],
-        )
-        .known_gap(KnownGap::Reattach),
+        ),
+        // When k is true, the second attach of mask does not move it, so
+        // shiny's reactive wins. Both functions evaluate y in the caller.
+        row(
+            "reactive",
+            "if (k) library(mask); library(shiny); library(mask); \
+                reactive(x <- 1, y <- 2); x; y",
+            [Answer {
+                reads: &[("x", Possible), ("y", Bound)],
+                warnings: &[Attach("reactive", "mask", MASK_SITE)],
+                ..none
+            }; 3],
+            &[Branch("mask"), Full("shiny"), Full("mask")],
+        ),
+        // pattern may bind reactive, but Oak cannot establish it, so it
+        // establishes no winner. When k is true, shiny's reactive may win
+        // below it.
+        row(
+            "reactive",
+            "if (k) library(mask); library(shiny); library(mask); library(pattern); \
+                reactive(x <- 1); x",
+            [possible_x; 3],
+            &[Branch("mask"), Full("shiny"), Full("mask"), Full("pattern")],
+        ),
+        row(
+            "reactive",
+            "while (k) library(mask); library(shiny); library(mask); \
+                reactive(x <- 1, y <- 2); x; y",
+            [Answer {
+                reads: &[("x", Possible), ("y", Bound)],
+                ..none
+            }; 3],
+            &[Branch("mask"), Full("shiny"), Full("mask")],
+        ),
         row(
             "reactive",
             &format!("library(mask); library(shiny); f <- function() {{ {repeat} }}"),
@@ -960,10 +1032,12 @@ fn test_conditional_attach_parity() {
             "reactive",
             "library(shiny); if (m) library(shiny); y <- 'a.R'; \
             reactive({ y <- 'b.R' }); base::source(y)",
-            [bound_y; 3],
+            [Answer {
+                paths: source_a.paths,
+                ..bound_y
+            }; 3],
             &[Full("shiny"), Branch("shiny")],
-        )
-        .known_gap(KnownGap::Reattach),
+        ),
         row(
             "c",
             "local({ on.exit(library(mask)) }); source(c('a.R'))",
@@ -1087,6 +1161,119 @@ fn test_conditional_attach_parity() {
             &[Branch("shiny"), Unknown("rlang")],
         )
         .exception(FileWitness),
+        // Both arms attach shiny in the same place, so mask wins either way.
+        row(
+            "reactive",
+            "run <- function() { reactive(x <- 1); x }; \
+                if (k) library(shiny) else library(shiny); library(mask); run()",
+            [bound_x; 3],
+            &[Branch("shiny"), Full("shiny"), Full("mask")],
+        ),
+        row(
+            "reactive",
+            "run <- function() { reactive(x <- 1); x }; library(shiny); library(mask); run()",
+            [bound_x; 3],
+            &[Full("shiny"), Full("mask")],
+        ),
+        // Both arms attach mask before the body's attaches, so shiny wins.
+        row(
+            "reactive",
+            "run <- function() { library(shiny); library(mask); reactive(x <- 1, y <- 2); x; y }; \
+                if (k) library(mask) else library(mask); run()",
+            [Answer {
+                reads: &[("x", Unbound), ("y", Bound)],
+                ..none
+            }; 3],
+            &[Full("shiny"), Full("mask"), Branch("mask"), Full("mask")],
+        ),
+        // When k is true, the later attach of mask does not move it, so
+        // shiny wins.
+        row(
+            "reactive",
+            "run <- function() { reactive(x <- 1, y <- 2); x; y }; \
+                if (k) library(mask); library(shiny); library(mask); run()",
+            [possible_x_bound_y; 3],
+            &[Branch("mask"), Full("shiny"), Full("mask")],
+        ),
+        // When k is true, the body's attach of mask does not move it.
+        row(
+            "reactive",
+            "run <- function() { library(shiny); library(mask); reactive(x <- 1, y <- 2); x; y }; \
+                if (k) library(mask); run()",
+            [possible_x_bound_y; 3],
+            &[Full("shiny"), Full("mask"), Branch("mask")],
+        ),
+        // With flag true, the call may attach shiny above mask.
+        row(
+            "reactive",
+            "run <- function() { reactive(x <- 1); x }; library(mask); \
+                m <- paste0('shi', 'ny'); library(m, character.only = flag); run()",
+            [possible_x; 3],
+            &[Full("mask")],
+        ),
+        row(
+            "reactive",
+            "run <- function() { reactive(x <- 1); x }; library(mask); \
+                on.exit(if (k) library(shiny)); run()",
+            lazy(
+                Answer {
+                    warnings: &[Attach("reactive", "shiny", SHINY_SITE)],
+                    ..possible_x
+                },
+                possible_x,
+            ),
+            &[Full("mask"), Branch("shiny")],
+        )
+        .exception(FileWitness),
+        // The first hook can change which library the second one calls.
+        row(
+            "library",
+            "on.exit(if (k) base::library(mask), add = TRUE); \
+                on.exit(library(other), add = TRUE, after = TRUE)",
+            [none; 3],
+            &[Branch("mask"), Unknown("other")],
+        ),
+        row(
+            "library",
+            "on.exit(library(other), add = TRUE); \
+                on.exit(if (k) base::library(mask), add = TRUE)",
+            [none; 3],
+            &[Full("other"), Branch("mask")],
+        ),
+        // Hooks are scanned in registration order, which need not be the
+        // order they run in. R runs the second hook first here, so other
+        // is attached on every path, but Oak treats the first hook's attach
+        // as possible.
+        row(
+            "library",
+            "on.exit(if (k) base::library(mask), add = TRUE); \
+                on.exit(library(other), add = TRUE, after = FALSE)",
+            [none; 3],
+            &[Branch("mask"), Unknown("other")],
+        ),
+        // Known limit: R runs the second hook first here, so mask may supply
+        // library to the first. Oak does not model `after = FALSE`.
+        row(
+            "library",
+            "on.exit(library(other), add = TRUE); \
+                on.exit(if (k) base::library(mask), add = TRUE, after = FALSE)",
+            [none; 3],
+            &[Full("other"), Branch("mask")],
+        ),
+        // shiny does not export library.
+        row(
+            "library",
+            "on.exit(if (k) library(shiny), add = TRUE); on.exit(library(other), add = TRUE)",
+            [none; 3],
+            &[Branch("shiny"), Full("other")],
+        ),
+        // The hook runs after the eager attach.
+        row(
+            "library",
+            "on.exit(if (k) base::library(mask), add = TRUE); library(other)",
+            [none; 3],
+            &[Branch("mask"), Full("other")],
+        ),
     ]);
     for case in rows {
         case.check();
@@ -1202,6 +1389,9 @@ impl<'a> Case<'a> {
                     ("rlang", "export(current_env, on_load)", None, ""),
                     ("shiny", "export(reactive)", None, ""),
                     ("magrittr", "export('%<>%')", None, ""),
+                    ("front", "export(reactive)", None, "shiny"),
+                    ("relay", "", None, "shiny, other"),
+                    ("pattern", "exportPattern('^reactive$')", None, ""),
                 ]);
                 let mut scripts = vec![
                     ("main.R", code.as_str()),

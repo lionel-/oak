@@ -2514,69 +2514,75 @@ fn add_stub(db: &mut TestDb, package: &str, code: &str) {
     stubs.set_files(db).to(files);
 }
 
-#[test]
-fn test_reattach_through_dependency_and_source() {
-    let body = "library(quoter); library(same); f(a <- 'a.R', b <- 1); source(a); b";
-    let lazy =
-        |prefix: &str, suffix: &str| format!("run <- function() {{ {prefix}{body} }}; {suffix}");
-    let possible = (false, true);
-    let bound = (true, true);
-    let unbound = (false, false);
-    // wrapper attaches same through Depends. A source inside run() can
-    // mask a handler but cannot supply the selected handler.
-    // Known gap: both functions evaluate y, so b should always be bound,
-    // even when there is no diagnostic site for the change in precedence.
-    for (code, expected, paths, witness) in [
-        (
-            format!("if (k) library(wrapper); {body}"),
-            [possible, possible],
-            &[][..],
-            Some("library(wrapper)"),
-        ),
-        (
-            lazy("", "if (k) library(wrapper); run()"),
-            [possible, possible],
-            &[],
-            None,
-        ),
-        (
-            lazy("", "library(wrapper); run()"),
-            [unbound, bound],
-            &[],
-            None,
-        ),
-        (
-            lazy("source('attach.R'); ", "run()"),
-            [possible, possible],
-            &["attach.R"],
-            None,
-        ),
-        (
-            lazy("if (k) source('attach.R'); ", "run()"),
-            [possible, possible],
-            &["attach.R"],
-            Some("source('attach.R')"),
-        ),
-    ] {
-        let mut db = TestDb::new();
-        add_stub(
-            &mut db,
-            "same",
-            "f <- function(x, y) declare(oak(x = EvalQ(.(parent.frame()))))",
-        );
-        add_stub(
-            &mut db,
-            "quoter",
-            "f <- function(x, y) declare(oak(x = Quote))",
-        );
-        install_library(&mut db, &[
-            ("same", "export(f)", None, ""),
-            ("quoter", "export(f)", None, ""),
-            ("wrapper", "", None, "same"),
-        ]);
-        let (_, files) =
-            setup_workspace(&mut db, &[("main.R", &code), ("attach.R", "library(same)")]);
-        let index = files[0].semantic_index(&db);
+const BOUND: (bool, bool) = (true, true);
+const POSSIBLE: (bool, bool) = (false, true);
+const UNBOUND: (bool, bool) = (false, false);
+const CANDIDATE_BODY: &str = "f(a <- 'a.R', b <- 1); source(a); b";
+
+/// same evaluates x in the caller and quoter quotes it. third quotes y but
+/// is never attached, so its declaration must not make y uncertain. Each
+/// of `packages` has a name, a NAMESPACE and Depends. Those in `unread`
+/// have a lazy-data index Oak has not read.
+fn candidate_db(packages: &[(&str, &str, &str)], unread: &[&str]) -> TestDb {
+    let mut db = TestDb::new();
+    add_stub(
+        &mut db,
+        "same",
+        "f <- function(x, y) declare(oak(x = EvalQ(.(parent.frame()))))",
+    );
+    add_stub(
+        &mut db,
+        "quoter",
+        "f <- function(x, y) declare(oak(x = Quote))",
+    );
+    add_stub(
+        &mut db,
+        "third",
+        "f <- function(x, y) declare(oak(y = Quote))",
+    );
+    let libraries: Vec<_> = [
+        ("same", "export(f)", ""),
+        ("quoter", "export(f)", ""),
+        ("third", "export(f)", ""),
+    ]
+    .iter()
+    .chain(packages)
+    .map(|&(name, namespace, depends)| (name, namespace, None, depends))
+    .collect();
+    for package in install_library(&mut db, &libraries) {
+        if unread.contains(&package.name(&db).as_str()) {
+            package.set_has_lazy_data_index(&mut db).to(true);
+        }
+    }
+    db
+}
+
+/// The answers for the reads of `a` and `b` in `main.R`.
+#[derive(Debug, PartialEq, Eq)]
+struct CandidateAnswers {
+    bindings: [(bool, bool); 2],
+    paths: Vec<String>,
+    dynamic_source: bool,
+    /// The attach that the warning about `f` cites.
+    witness: Option<String>,
+}
+
+impl CandidateAnswers {
+    /// The source is dynamic unless `paths` include `a.R`.
+    fn new(bindings: [(bool, bool); 2], paths: &[&str], witness: Option<&str>) -> Self {
+        Self {
+            bindings,
+            paths: paths.iter().copied().map(String::from).collect(),
+            dynamic_source: !paths.contains(&"a.R"),
+            witness: witness.map(String::from),
+        }
+    }
+
+    fn read(db: &mut TestDb, code: &str, scripts: &[(&str, &str)]) -> Self {
+        let mut all = vec![("main.R", code)];
+        all.extend_from_slice(scripts);
+        let (_, files) = setup_workspace(db, &all);
+        let index = files[0].semantic_index(db);
         let bindings = ["a", "b"].map(|name| {
             let [(scope, site, _)] = index.uses_of(name)[..] else {
                 panic!("Expected one read of {name}")
@@ -2586,19 +2592,337 @@ fn test_reattach_through_dependency_and_source() {
                 index.reaching_definitions(scope, site).next().is_some(),
             )
         });
-        assert_eq!((&code, bindings), (&code, expected));
-        assert!(index.has_dynamic_source());
-        assert_eq!(source_paths(&db, files[0]), paths);
-        let site = match index.diagnostics() {
+        let witness = match index.diagnostics() {
             [] => None,
             [SemanticDiagnostic::AmbiguousCalleeResolution {
                 name,
                 reason: AmbiguityReason::ConditionalAttach { attach_range, .. },
                 ..
-            }] if name == "f" => Some(&code[Range::<usize>::from(*attach_range)]),
+            }] if name == "f" => Some(code[Range::<usize>::from(*attach_range)].to_string()),
             diagnostics => panic!("Unexpected diagnostics: {diagnostics:?}"),
         };
-        assert_eq!(site, witness);
+        Self {
+            bindings,
+            paths: source_paths(db, files[0])
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            dynamic_source: index.has_dynamic_source(),
+            witness,
+        }
+    }
+}
+
+#[test]
+fn test_reattach_through_dependency_and_source() {
+    let body = format!("library(quoter); library(same); {CANDIDATE_BODY}");
+    let lazy =
+        |prefix: &str, suffix: &str| format!("run <- function() {{ {prefix}{body} }}; {suffix}");
+    // wrapper attaches same through Depends. A source inside run() can
+    // mask a handler but cannot supply the selected handler. Both
+    // functions evaluate y, so b is bound even when there is no
+    // diagnostic site for the change in precedence.
+    for (code, bindings, paths, witness) in [
+        (
+            format!("if (k) library(wrapper); {body}"),
+            [POSSIBLE, BOUND],
+            &[][..],
+            Some("library(wrapper)"),
+        ),
+        (
+            format!("while (k) library(wrapper); {body}"),
+            [POSSIBLE, BOUND],
+            &[][..],
+            None,
+        ),
+        (
+            lazy("", "if (k) library(wrapper); run()"),
+            [POSSIBLE, BOUND],
+            &[],
+            None,
+        ),
+        (
+            lazy("", "library(wrapper); run()"),
+            [UNBOUND, BOUND],
+            &[],
+            None,
+        ),
+        (
+            lazy("source('attach.R'); ", "run()"),
+            [POSSIBLE, BOUND],
+            &["attach.R"],
+            None,
+        ),
+        (
+            lazy("if (k) source('attach.R'); ", "run()"),
+            [POSSIBLE, BOUND],
+            &["attach.R"],
+            Some("source('attach.R')"),
+        ),
+    ] {
+        let mut db = candidate_db(&[("wrapper", "", "same")], &[]);
+        let actual = CandidateAnswers::read(&mut db, &code, &[("attach.R", "library(same)")]);
+        let expected = CandidateAnswers::new(bindings, paths, witness);
+        assert_eq!((&code, actual), (&code, expected));
+    }
+}
+
+#[test]
+fn test_shared_dependency_can_expose_a_later_binder() {
+    // first attaches same. second attaches quoter, then same, so on its
+    // own same wins. After first, same keeps its earlier place and quoter
+    // wins. Both evaluate y, so b stays bound.
+    let lazy = |suffix: &str| {
+        format!("run <- function() {{ library(second); {CANDIDATE_BODY} }}; {suffix}")
+    };
+    for (code, a, witness) in [
+        (format!("library(second); {CANDIDATE_BODY}"), BOUND, None),
+        (
+            format!("library(first); library(second); {CANDIDATE_BODY}"),
+            UNBOUND,
+            None,
+        ),
+        (
+            format!("if (k) library(first); library(second); {CANDIDATE_BODY}"),
+            POSSIBLE,
+            Some("library(first)"),
+        ),
+        (
+            format!("library(first); if (k) library(second); {CANDIDATE_BODY}"),
+            POSSIBLE,
+            Some("library(second)"),
+        ),
+        // second alone supplies same, which neither site alone changes.
+        (
+            format!("if (k) library(first); if (j) library(second); {CANDIDATE_BODY}"),
+            POSSIBLE,
+            Some("library(second)"),
+        ),
+        (
+            format!("while (k) library(first); library(second); {CANDIDATE_BODY}"),
+            POSSIBLE,
+            None,
+        ),
+        (lazy("run()"), BOUND, None),
+        (lazy("if (k) library(first); run()"), POSSIBLE, None),
+    ] {
+        let mut db = candidate_db(&[("first", "", "same"), ("second", "", "quoter, same")], &[
+        ]);
+        let actual = CandidateAnswers::read(&mut db, &code, &[]);
+        let paths: &[&str] = if a == BOUND { &["a.R"] } else { &[] };
+        let expected = CandidateAnswers::new([a, BOUND], paths, witness);
+        assert_eq!((&code, actual), (&code, expected));
+    }
+}
+
+#[test]
+fn test_own_binder_shields_a_dependency() {
+    // front attaches quoter, then its own ordinary f, which wins. relay
+    // attaches quoter, then plain, whose ordinary f wins. No other attach
+    // brings in front or plain, so quoter cannot win.
+    let lazy = |suffix: &str| {
+        format!("run <- function() {{ library(other); {CANDIDATE_BODY} }}; {suffix}")
+    };
+    for code in [
+        format!("library(other); if (k) library(front); {CANDIDATE_BODY}"),
+        format!("library(other); if (k) library(relay); {CANDIDATE_BODY}"),
+        format!("library(other); while (k) library(front); {CANDIDATE_BODY}"),
+        lazy("if (k) library(front); run()"),
+    ] {
+        let mut db = candidate_db(
+            &[
+                ("other", "export(f)", ""),
+                ("plain", "export(f)", ""),
+                ("front", "export(f)", "quoter"),
+                ("relay", "", "quoter, plain"),
+            ],
+            &[],
+        );
+        let actual = CandidateAnswers::read(&mut db, &code, &[]);
+        // The possible attach still rules out an exact path.
+        let expected = CandidateAnswers::new([BOUND, BOUND], &[], None);
+        assert_eq!((&code, actual), (&code, expected));
+    }
+}
+
+#[test]
+fn test_unread_binder_below_a_settled_winner() {
+    // Oak cannot tell whether rear and tail bind f: their lazy data may
+    // hold a dataset named f. mixed attaches tail, then same. Where same
+    // may win over the ordinary f of other, both evaluate a, but the
+    // handlers differ, so the path is not exact.
+    for (code, bindings, witness) in [
+        // other wins ahead of rear, and no possible attach brings in other.
+        (
+            format!("library(other); if (k) library(same); {CANDIDATE_BODY}"),
+            [BOUND, BOUND],
+            Some("library(same)"),
+        ),
+        (
+            format!("library(rear); library(other); if (k) library(same); {CANDIDATE_BODY}"),
+            [BOUND, BOUND],
+            Some("library(same)"),
+        ),
+        (
+            format!("library(rear); library(same); if (k) library(quoter); {CANDIDATE_BODY}"),
+            [POSSIBLE, BOUND],
+            Some("library(quoter)"),
+        ),
+        // Nothing else brings in same, so tail cannot win.
+        (
+            format!("library(other); if (k) library(mixed); {CANDIDATE_BODY}"),
+            [BOUND, BOUND],
+            Some("library(mixed)"),
+        ),
+        // first can attach same earlier, so that rear or tail can win.
+        // Oak cannot tell what either supplies.
+        (
+            format!("if (k) library(first); library(rear); library(same); {CANDIDATE_BODY}"),
+            [POSSIBLE, POSSIBLE],
+            None,
+        ),
+        (
+            format!("library(first); if (k) library(mixed); {CANDIDATE_BODY}"),
+            [POSSIBLE, POSSIBLE],
+            None,
+        ),
+    ] {
+        let mut db = candidate_db(
+            &[
+                ("other", "export(f)", ""),
+                ("rear", "export(f)", ""),
+                ("tail", "export(f)", ""),
+                ("first", "", "same"),
+                ("mixed", "", "tail, same"),
+            ],
+            &["rear", "tail"],
+        );
+        let actual = CandidateAnswers::read(&mut db, &code, &[]);
+        let expected = CandidateAnswers::new(bindings, &[], witness);
+        assert_eq!((&code, actual), (&code, expected));
+    }
+}
+
+#[test]
+fn test_unsettled_first_binder_on_the_chosen_path() {
+    // pattern's export pattern admits f but Oak cannot establish that it
+    // binds f, so the indexed lookup passes over it. When k is true, the
+    // second attach of same does not move it and quoter wins below pattern.
+    // pattern does not establish a winner, so Oak cannot tell which
+    // functions may run.
+    let tail = format!("library(quoter); library(same); library(pattern); {CANDIDATE_BODY}");
+    for (code, bindings, paths) in [
+        (tail.clone(), [BOUND, BOUND], &["a.R"][..]),
+        (format!("library(same); {tail}"), [UNBOUND, BOUND], &[]),
+        (
+            format!("if (k) library(same); {tail}"),
+            [POSSIBLE, POSSIBLE],
+            &[],
+        ),
+        (
+            format!("while (k) library(same); {tail}"),
+            [POSSIBLE, POSSIBLE],
+            &[],
+        ),
+    ] {
+        let mut db = candidate_db(&[("pattern", "exportPattern('^f$')", "")], &[]);
+        let actual = CandidateAnswers::read(&mut db, &code, &[]);
+        let expected = CandidateAnswers::new(bindings, paths, None);
+        assert_eq!((&code, actual), (&code, expected));
+    }
+}
+
+#[test]
+fn test_attach_and_source_at_one_range() {
+    // combo attaches a package Oak may not name, then sources a file. q.R
+    // attaches quoter, so quoter may win over same. Neither other nor
+    // unrelated exports f. combo2 attaches the package it names. In a
+    // loop, its call may run after a rebinding: its attach stays
+    // confirmed, but its source does not.
+    let combo = "combo <- function(pkg, file, flag) declare(oak(\
+        Attach(if (.(flag)) .(pkg) else .(substitute(pkg))), \
+        Source(.(file), envir = .(globalenv()))))\n\
+        combo2 <- function(pkg, file) declare(oak(\
+        Attach(.(substitute(pkg))), Source(.(file), envir = .(globalenv()))))";
+    let prefix = "library(mix); library(same);";
+    for (code, b, source) in [
+        // Two calls with the same readings and source.
+        (
+            format!(
+                "{prefix} other <- 'unrelated'; \
+                    if (k) {{ library(other, character.only = flag); source('q.R') }}; \
+                    {CANDIDATE_BODY}"
+            ),
+            BOUND,
+            "q.R",
+        ),
+        // The source confirms quoter. The readings concern other packages.
+        (
+            format!("{prefix} other <- 'unrelated'; if (k) combo(other, 'q.R', flag); {CANDIDATE_BODY}"),
+            BOUND,
+            "q.R",
+        ),
+        // One reading may attach quoter or another package, so the source
+        // does not confirm quoter, whichever operation records it first.
+        (
+            format!("{prefix} quoter <- 'unrelated'; if (k) combo(quoter, 'q.R', flag); {CANDIDATE_BODY}"),
+            POSSIBLE,
+            "q.R",
+        ),
+        (
+            format!("{prefix} while (k) combo2(quoter, 'q.R'); {CANDIDATE_BODY}"),
+            POSSIBLE,
+            "q.R",
+        ),
+        (
+            format!("{prefix} while (k) combo2(quoter, 'empty.R'); {CANDIDATE_BODY}"),
+            BOUND,
+            "empty.R",
+        ),
+    ] {
+        let mut db = candidate_db(
+            &[
+                ("mix", "export(combo, combo2)", ""),
+                ("other", "", ""),
+                ("unrelated", "", ""),
+            ],
+            &[],
+        );
+        add_stub(&mut db, "mix", combo);
+        let actual = CandidateAnswers::read(&mut db, &code, &[
+            ("q.R", "library(quoter)"),
+            ("empty.R", ""),
+        ]);
+        let expected = CandidateAnswers::new([POSSIBLE, b], &[source], None);
+        assert_eq!((&code, actual), (&code, expected));
+    }
+}
+
+#[test]
+fn test_dependency_attached_before_the_site() {
+    // quoter is attached before wrapper on every path, so wrapper cannot
+    // move it, and other wins either way.
+    // Known gap: a should be bound, the path a.R, with no warning. The
+    // scan proves that a site cannot move its own package, not its
+    // dependencies.
+    for (code, witness) in [
+        (
+            format!("library(quoter); library(other); if (k) library(wrapper); {CANDIDATE_BODY}"),
+            None,
+        ),
+        (
+            format!(
+                "library(quoter); library(other); run <- function() {{ {CANDIDATE_BODY} }}; \
+                    if (k) library(wrapper); run()"
+            ),
+            Some("library(wrapper)"),
+        ),
+    ] {
+        let mut db = candidate_db(&[("other", "export(f)", ""), ("wrapper", "", "quoter")], &[
+        ]);
+        let actual = CandidateAnswers::read(&mut db, &code, &[]);
+        let expected = CandidateAnswers::new([POSSIBLE, BOUND], &[], witness);
+        assert_eq!((&code, actual), (&code, expected));
     }
 }
 

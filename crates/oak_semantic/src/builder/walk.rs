@@ -858,20 +858,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             },
 
             // Calls like `on_load()`. The deferred drain already scanned this
-            // body. File hooks keep their own masks; a lazy owner has
-            // already merged its hooks' masks for all its children.
+            // body. Its owner, the file or a lazy unit, has already merged
+            // its hooks' masks for all its children.
             (EvalEnv::Current, EvalTiming::Lazy) => {
                 let kind = ScopeKind::Nse(EvalEnv::Current, EvalTiming::Lazy);
                 let range = value.syntax().text_trimmed_range();
                 let scope = self.push_scope(kind, range);
-                if let Some(masks) = self.scan.deferred_masks.remove(&range) {
-                    let parent = self.scan.attached_so_far.enter_lazy();
-                    self.scan.attached_so_far.inherit_possible(&masks);
-                    self.walk_expression(value);
-                    self.scan.attached_so_far.leave_lazy(parent);
-                } else {
-                    self.walk_expression(value);
-                }
+                self.walk_expression(value);
                 self.pop_scope(scope);
             },
 

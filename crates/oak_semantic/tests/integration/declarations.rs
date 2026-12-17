@@ -9,7 +9,9 @@ use aether_parser::RParserOptions;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_semantic::effects::DeclarationTable;
+use oak_semantic::resolver::AttachBinder;
 use oak_semantic::resolver::AttachLookup;
+use oak_semantic::resolver::BinderDeclaration;
 use oak_semantic::resolver::ImportedEffects;
 use oak_semantic::semantic_index::AmbiguityReason;
 use oak_semantic::semantic_index::AttachRegion;
@@ -396,45 +398,66 @@ fn test_candidate_reattach_scan() {
     }
 }
 
+const QUOTES_Y: &str = "f <- function(x, y) declare(oak(y = Quote))";
+
 #[test]
 fn test_candidate_reattach_precision() {
     // Only the unattached third package quotes y. Even a real choice
     // between same and quoter should leave b definitely bound.
-    let table = candidate_table("f <- function(x, y) declare(oak(y = Quote))");
+    let table = candidate_table(QUOTES_Y);
     let bound = (true, true);
     let possible = (false, true);
-    for (prefix, a, b, path) in [
+    for (prefix, a, b, path, quiet) in [
         (
             "library(same); if (k) library(other)",
             bound,
             bound,
             Some("a.R"),
+            true,
         ),
         (
             "library(same); while (k) library(other)",
             bound,
             bound,
             Some("a.R"),
+            true,
         ),
         (
             "library(same); if (k) library(quoter)",
             possible,
             bound,
             None,
+            false,
         ),
-        // Known gap: these repeats cannot move an already attached package.
-        // Both reads should be definite and the path should be a.R.
+        (
+            "library(same); while (k) library(quoter)",
+            possible,
+            bound,
+            None,
+            true,
+        ),
+        // These repeats cannot move an already attached package, so the
+        // answers are those of the program without them.
         (
             "library(same); if (k) library(same)",
-            possible,
-            possible,
-            None,
+            bound,
+            bound,
+            Some("a.R"),
+            true,
         ),
         (
             "library(quoter); library(same); if (k) library(quoter)",
-            possible,
-            possible,
-            None,
+            bound,
+            bound,
+            Some("a.R"),
+            true,
+        ),
+        (
+            "library(quoter); library(same); while (k) library(quoter)",
+            bound,
+            bound,
+            Some("a.R"),
+            true,
         ),
     ] {
         let code = format!("{prefix}; f(a <- 'a.R', b <- 1); source(a); b");
@@ -442,24 +465,28 @@ fn test_candidate_reattach_precision() {
         assert_eq!((prefix, read_binding(&index, "a")), (prefix, a));
         assert_eq!((prefix, read_binding(&index, "b")), (prefix, b));
         assert_source_path(&index, path);
+        assert_eq!((prefix, index.diagnostics().is_empty()), (prefix, quiet));
     }
 }
 
 #[test]
 fn test_candidate_conditional_reattach() {
-    let table = evalq_table();
+    // The unattached third package quotes y. Losing the order must not
+    // bring in its declaration.
+    let table = candidate_table(QUOTES_Y);
     for (prefix, witness) in [
         ("if (k) library(same); ", true),
         ("if (k) { library(same); library(other) }; ", false),
         ("if (k) library(other) else library(same); ", false),
         ("while (k) library(same); ", false),
+        ("while (k) { library(other); library(same) }; ", false),
     ] {
         let code = format!("{prefix}{REATTACH_BODY}");
         let index = build_with(&code, TableResolver(&table));
-        assert_eq!(read_binding(&index, "a"), (false, true));
+        assert_eq!((prefix, read_binding(&index, "a")), (prefix, (false, true)));
         assert_source_path(&index, None);
-        // Known gap: both functions evaluate y, so b should be definite.
-        assert_eq!(read_binding(&index, "b"), (false, true));
+        // Both functions evaluate y in the caller.
+        assert_eq!((prefix, read_binding(&index, "b")), (prefix, (true, true)));
 
         if !witness {
             assert!(index.diagnostics().is_empty());
@@ -487,16 +514,295 @@ fn test_candidate_reattach_in_lazy_body() {
         ("library(same); run()", (false, false), None),
         // The scan uses the file's final search path, not the path at run().
         ("run(); library(same)", (false, false), None),
-        // Known gap: when k is true, quoter wins. The assignment to a
-        // should be possible, not definite, and the source path dynamic.
-        ("if (k) library(same); run()", (true, true), Some("a.R")),
+        // When k is true, quoter wins: the body's second attach does not
+        // move same. The file attach has no witness in the body.
+        ("if (k) library(same); run()", (false, true), None),
+        ("while (k) library(same); run()", (false, true), None),
     ] {
         let code = format!("run <- function() {{ {REATTACH_BODY} }}; {suffix}");
         let index = build_with(&code, TableResolver(&table));
-        assert_eq!(read_binding(&index, "a"), a);
-        assert_eq!(read_binding(&index, "b"), (true, true));
+        assert_eq!((suffix, read_binding(&index, "a")), (suffix, a));
+        assert_eq!((suffix, read_binding(&index, "b")), (suffix, (true, true)));
         assert_source_path(&index, path);
         assert!(index.diagnostics().is_empty());
+    }
+}
+
+#[test]
+fn test_candidate_inherited_reattach() {
+    // The body inherits the conditional site with the file's order. When k
+    // is true, quoter wins, although same is attached on entry.
+    let table = candidate_table(QUOTES_Y);
+    let body = "f(a <- 'a.R', b <- 1); source(a); b";
+    for (prefix, a, path) in [
+        (
+            "library(quoter); library(same); ",
+            (true, true),
+            Some("a.R"),
+        ),
+        (
+            "if (k) library(same); library(quoter); library(same); ",
+            (false, true),
+            None,
+        ),
+        (
+            "library(same); library(quoter); if (k) library(same); ",
+            (false, false),
+            None,
+        ),
+    ] {
+        let code = format!("{prefix}run <- function() {{ {body} }}; run()");
+        let index = build_with(&code, TableResolver(&table));
+        assert_eq!((prefix, read_binding(&index, "a")), (prefix, a));
+        assert_eq!((prefix, read_binding(&index, "b")), (prefix, (true, true)));
+        assert_source_path(&index, path);
+        assert!(index.diagnostics().is_empty());
+    }
+}
+
+#[test]
+fn test_candidate_earlier_hook() {
+    // When k is true, the hook attaches same before quoter, and the later
+    // library(same) does not move it, so quoter wins. The site of same that
+    // the body requires on entry cannot rule out that earlier attach.
+    let table = candidate_table(QUOTES_Y);
+    let body = "f(a <- 'a.R', b <- 1); source(a); b";
+    let hook = "if (k) local({ on.exit(library(same)) }); ";
+    let attaches = "library(quoter); library(same); ";
+    let possible = (false, true);
+    let bound = (true, true);
+    let earlier = format!("{hook}{attaches}run <- function() {{ {body} }}; run()");
+    for (code, a, path) in [
+        (
+            format!("{attaches}run <- function() {{ {body} }}; run()"),
+            bound,
+            Some("a.R"),
+        ),
+        // The body requires same on entry, yet the hook's earlier site
+        // still reaches it.
+        (earlier.clone(), possible, None),
+        (
+            format!("outer <- function() {{ {earlier} }}"),
+            possible,
+            None,
+        ),
+        (
+            format!("{hook}run <- function() {{ {attaches}{body} }}; run()"),
+            possible,
+            None,
+        ),
+        // After the required site, the hook's attach is a proven no-op.
+        (
+            format!("{attaches}{hook}run <- function() {{ {body} }}; run()"),
+            bound,
+            Some("a.R"),
+        ),
+        (
+            format!(
+                "outer <- function() {{ {attaches}{hook}run <- function() {{ {body} }}; run() }}"
+            ),
+            bound,
+            Some("a.R"),
+        ),
+    ] {
+        let index = build_with(&code, TableResolver(&table));
+        assert_eq!((&code, read_binding(&index, "a")), (&code, a));
+        assert_eq!((&code, read_binding(&index, "b")), (&code, bound));
+        assert_source_path(&index, path);
+        assert!(index.diagnostics().is_empty());
+    }
+}
+
+#[test]
+fn test_candidate_unconfirmed_attach() {
+    // With flag true, the call attaches the package named by the value of
+    // the variable. When a reading Oak can name may supply evalq, the
+    // callee may be any function the table declares for the name. There is
+    // no site to cite for the other reading.
+    let table = evalq_table();
+    let possible = (false, true);
+    let bound = (true, true);
+    let dynamic = "same <- paste0('quo', 'ter'); library(same, character.only = flag)";
+    for (prefix, a, path) in [
+        (dynamic.to_string(), possible, None),
+        // Attaching same again proves nothing about the other reading.
+        (format!("library(same); {dynamic}"), possible, None),
+        // Both readings are named, and quoter may supply evalq even though
+        // other cannot.
+        (
+            "other <- 'quoter'; library(other, character.only = flag)".to_string(),
+            possible,
+            None,
+        ),
+        // Known limitation, from before: with flag true, the call attaches
+        // quoter, so a should be possible and the source dynamic. Oak cannot
+        // read the value of paste0(), so it names only other, which cannot
+        // supply evalq. An unnamed reading counts for no name.
+        (
+            "other <- paste0('quo', 'ter'); library(other, character.only = flag)".to_string(),
+            bound,
+            Some("a.R"),
+        ),
+    ] {
+        for code in call_contexts(&format!("{prefix}; evalq(a <- 'a.R'); source(a)")) {
+            let index = build_with(&code, TableResolver(&table));
+            assert_eq!((&code, read_binding(&index, "a")), (&code, a));
+            assert_source_path(&index, path);
+            assert!(index.diagnostics().is_empty());
+        }
+    }
+    // The filter lets other through, but its lookup finds no evalq. That
+    // miss on the named reading adds nothing.
+    for code in call_contexts("library(other, character.only = flag); evalq(a <- 'a.R'); source(a)")
+    {
+        let index = build_with(&code, LooseFilter(TableResolver(&table)));
+        assert_eq!((&code, read_binding(&index, "a")), (&code, bound));
+        assert_source_path(&index, Some("a.R"));
+    }
+    // third quotes y. Only the reading Oak cannot name can supply it.
+    let table = candidate_table(QUOTES_Y);
+    for code in call_contexts(
+        "library(same); library(quoter, character.only = flag); \
+            f(a <- 'a.R', b <- 1); source(a); b",
+    ) {
+        let index = build_with(&code, TableResolver(&table));
+        assert_eq!((&code, read_binding(&index, "a")), (&code, possible));
+        assert_eq!((&code, read_binding(&index, "b")), (&code, possible));
+        assert_source_path(&index, None);
+    }
+}
+
+#[test]
+fn test_candidate_singleton_witness_reuses_the_lookup() {
+    // The lookup of quoter on its own already finds the winner of the path
+    // the arm adds, so the witness needs no second package walk.
+    let table = evalq_table();
+    let code = "if (k) library(quoter); f(a <- 'a.R', b <- 1); source(a); b";
+    let index = build_with(code, WithoutAttachLookup(TableResolver(&table)));
+    assert_eq!(read_binding(&index, "a"), (false, true));
+    assert_eq!(read_binding(&index, "b"), (true, true));
+    assert_source_path(&index, None);
+    let [SemanticDiagnostic::AmbiguousCalleeResolution {
+        reason: AmbiguityReason::ConditionalAttach { attach_range, .. },
+        ..
+    }] = index.diagnostics()
+    else {
+        panic!("Expected one attach warning")
+    };
+    assert_eq!(
+        &code[Range::<usize>::from(*attach_range)],
+        "library(quoter)"
+    );
+}
+
+#[test]
+fn test_candidate_equal_declarations_keep_fold_caution() {
+    // third declares c as base does. A possible attach of third rules out
+    // folding the call, even when every path then calls third's c, as in
+    // the second program: only a proven no-op reattach has no competitor.
+    let table = candidate_table(
+        "c <- function(..., recursive = FALSE, use.names = TRUE) {
+            declare(oak(Combine(..., recursive = .(recursive), use.names = .(use.names))))
+        }",
+    );
+    for (prefix, path) in [
+        ("if (k) library(third)", None),
+        ("if (k) library(third); library(third)", None),
+        ("library(third); if (k) library(third)", Some("a.R")),
+    ] {
+        let code = format!("{prefix}; source(c('a.R'))");
+        let index = build_with(&code, TableResolver(&table));
+        assert_eq!(
+            (prefix, sourced_paths_in(&index)),
+            (prefix, Vec::from_iter(path.map(String::from)))
+        );
+        assert!(index.diagnostics().is_empty());
+    }
+}
+
+#[test]
+fn test_candidate_noop_witness() {
+    // Only the first attach can change the winner, even when the lazy
+    // body searches the file's sites most recent first.
+    let table = evalq_table();
+    let body = "f(a <- 'a.R', b <- 1); source(a); b";
+    let attaches = "if (j) { library(quoter); library(quoter) }";
+    for code in [
+        format!("{attaches}; {body}"),
+        format!("run <- function() {{ {body} }}; {attaches}; run()"),
+    ] {
+        let index = build_with(&code, TableResolver(&table));
+        assert_eq!(read_binding(&index, "a"), (false, true));
+        assert_eq!(read_binding(&index, "b"), (true, true));
+        assert_source_path(&index, None);
+        let [SemanticDiagnostic::AmbiguousCalleeResolution {
+            reason: AmbiguityReason::ConditionalAttach { attach_range, .. },
+            ..
+        }] = index.diagnostics()
+        else {
+            panic!("Expected one attach warning for {code}")
+        };
+        assert_eq!(
+            &code[Range::<usize>::from(*attach_range)],
+            "library(quoter)"
+        );
+        assert_eq!(
+            Some(usize::from(attach_range.start())),
+            code.find("library(quoter)")
+        );
+    }
+}
+
+#[test]
+fn test_candidate_precise_miss() {
+    // The filter says that other may bind f, but its lookup finds no
+    // binder. The call keeps the answers of the program without it.
+    let table = candidate_table(QUOTES_Y);
+    for prefix in [
+        "library(same); if (k) library(other)",
+        "library(same); while (k) library(other)",
+    ] {
+        let code = format!("{prefix}; f(a <- 'a.R', b <- 1); source(a); b");
+        let index = build_with(&code, LooseFilter(TableResolver(&table)));
+        assert_eq!(read_binding(&index, "a"), (true, true));
+        assert_eq!(read_binding(&index, "b"), (true, true));
+        assert_source_path(&index, Some("a.R"));
+        assert!(index.diagnostics().is_empty());
+    }
+}
+
+#[test]
+fn test_candidate_incomplete_attach_lookup() {
+    // Without a lookup, the possible function is one of the table's
+    // declarations for the name or an ordinary function.
+    let code = "if (k) library(missing); evalq(a <- 1); a";
+    // The bundled table declares only base's evalq, which evaluates in
+    // the caller like an ordinary function.
+    let declaring: Vec<_> = stubs::packages()
+        .filter(|package| bundled_declarations().lookup(package, "evalq").is_some())
+        .collect();
+    assert_eq!(declaring, ["base"]);
+    for code in call_contexts(code) {
+        let index = build_with(&code, MissingPackageResolver);
+        assert_eq!(read_binding(&index, "a"), (true, true));
+    }
+    // A table that also holds a quoting declaration makes it possible.
+    let table = evalq_table();
+    for code in call_contexts(code) {
+        let index = build_with(&code, IncompleteResolver(TableResolver(&table)));
+        assert_eq!(read_binding(&index, "a"), (false, true));
+    }
+    // Arguments that all of the table's declarations treat alike stay
+    // definite. The unattached third package's declaration enters only here.
+    for (table, b) in [
+        (evalq_table(), (true, true)),
+        (candidate_table(QUOTES_Y), (false, true)),
+    ] {
+        let code = "library(same); if (k) library(missing); f(a <- 'a.R', b <- 1); source(a); b";
+        let index = build_with(code, IncompleteResolver(TableResolver(&table)));
+        assert_eq!(read_binding(&index, "a"), (false, true));
+        assert_eq!(read_binding(&index, "b"), b);
+        assert_source_path(&index, None);
     }
 }
 
@@ -545,10 +851,9 @@ fn test_candidate_later_attach_in_lazy_body() {
     for (guard, bound, dynamic) in [
         ("", true, false),
         ("if (k) library(quoter); ", false, true),
-        // Known gap: in R the hook attaches quoter before run() when k is
-        // true. Its evalq quotes expr, so a is only possibly bound. The
-        // hook masks the handler without disputing the body's attach order.
-        ("if (k) local({ on.exit(library(quoter)) }); ", true, true),
+        // In R the hook attaches quoter before run() when k is true. Its
+        // evalq quotes expr, so a is only possibly bound.
+        ("if (k) local({ on.exit(library(quoter)) }); ", false, true),
     ] {
         let code = format!("run <- function() {{ evalq(a <- 'a.R'); source(a) }}; {guard}run()");
         let index = build_with(&code, TableResolver(&table));
@@ -615,7 +920,8 @@ fn read_binding(index: &SemanticIndex, name: &str) -> (bool, bool) {
 #[test]
 fn test_candidate_unconfirmed_fold_dependency() {
     // Base evalq has no value rule. A known undeclared export has none
-    // either, but an incomplete lookup cannot rule out a value rule.
+    // either. An incomplete lookup can supply only what the table declares
+    // for the name, and no declaration of evalq has a value rule.
     let dependencies = |index: &SemanticIndex| {
         index
             .callee_dependencies()
@@ -626,12 +932,18 @@ fn test_candidate_unconfirmed_fold_dependency() {
     };
     for code in call_contexts("if (k) library(mask); source(evalq('a.R'))") {
         let incomplete = build_with(&code, MissingPackageResolver);
-        assert_eq!(dependencies(&incomplete), ["evalq"]);
+        assert_eq!(dependencies(&incomplete), Vec::<String>::new());
         let resolver = TestImportsResolver::with_base().with_exports("mask", &["evalq"]);
         assert_eq!(
             dependencies(&build_with(&code, resolver)),
             Vec::<String>::new()
         );
+    }
+    // Base c has a value rule, so the unidentified supplier may have one.
+    for code in call_contexts("if (k) library(mask); source(c('a.R'))") {
+        let incomplete = build_with(&code, MissingPackageResolver);
+        assert_eq!(dependencies(&incomplete), ["c"]);
+        assert!(incomplete.has_dynamic_source());
     }
 }
 
@@ -2094,8 +2406,127 @@ impl ImportsResolver for TableResolver<'_> {
         AttachLookup::NotSupplier
     }
 
+    fn attach_binders(
+        &mut self,
+        name: &str,
+        _: UseKind,
+        attached: &[String],
+    ) -> Option<Vec<AttachBinder>> {
+        Some(
+            attach_order(attached)
+                .filter_map(|(_, package)| {
+                    Some(AttachBinder {
+                        package: package.to_string(),
+                        declaration: BinderDeclaration::Declared(self.0.lookup(package, name)?),
+                    })
+                })
+                .collect(),
+        )
+    }
+
     fn declarations(&self) -> &DeclarationTable {
         self.0
+    }
+}
+
+/// A [`TableResolver`] whose filter lets every package through, so the
+/// precise lookups alone decide which packages supply a name.
+struct LooseFilter<'a>(TableResolver<'a>);
+
+impl ImportsResolver for LooseFilter<'_> {
+    fn resolve_source(&mut self, path: &str) -> Option<SourceResolution> {
+        self.0.resolve_source(path)
+    }
+
+    fn resolve_effects(
+        &mut self,
+        name: &str,
+        kind: UseKind,
+        attached: &[String],
+    ) -> ImportedEffects {
+        self.0.resolve_effects(name, kind, attached)
+    }
+
+    fn attach_lookup(
+        &mut self,
+        name: &str,
+        kind: UseKind,
+        attached: &[String],
+        changed: Range<usize>,
+    ) -> AttachLookup {
+        self.0.attach_lookup(name, kind, attached, changed)
+    }
+
+    fn attach_binders(
+        &mut self,
+        name: &str,
+        kind: UseKind,
+        attached: &[String],
+    ) -> Option<Vec<AttachBinder>> {
+        self.0.attach_binders(name, kind, attached)
+    }
+
+    fn declarations(&self) -> &DeclarationTable {
+        self.0.declarations()
+    }
+}
+
+/// A [`TableResolver`] that finds no witness through a lookup of the
+/// changed path, so a witness must reuse a package's own lookup.
+struct WithoutAttachLookup<'a>(TableResolver<'a>);
+
+impl ImportsResolver for WithoutAttachLookup<'_> {
+    fn resolve_source(&mut self, path: &str) -> Option<SourceResolution> {
+        self.0.resolve_source(path)
+    }
+
+    fn resolve_effects(
+        &mut self,
+        name: &str,
+        kind: UseKind,
+        attached: &[String],
+    ) -> ImportedEffects {
+        self.0.resolve_effects(name, kind, attached)
+    }
+
+    fn attach_may_bind(&mut self, package: &str, name: &str, kind: UseKind) -> bool {
+        self.0.attach_may_bind(package, name, kind)
+    }
+
+    fn attach_binders(
+        &mut self,
+        name: &str,
+        kind: UseKind,
+        attached: &[String],
+    ) -> Option<Vec<AttachBinder>> {
+        self.0.attach_binders(name, kind, attached)
+    }
+
+    fn declarations(&self) -> &DeclarationTable {
+        self.0.declarations()
+    }
+}
+
+/// A [`TableResolver`] that selects handlers but cannot look up which
+/// package an attach supplies.
+struct IncompleteResolver<'a>(TableResolver<'a>);
+
+impl ImportsResolver for IncompleteResolver<'_> {
+    fn resolve_source(&mut self, path: &str) -> Option<SourceResolution> {
+        self.0.resolve_source(path)
+    }
+
+    fn resolve_effects(
+        &mut self,
+        name: &str,
+        kind: UseKind,
+        attached: &[String],
+    ) -> ImportedEffects {
+        self.0.resolve_effects(name, kind, attached)
+    }
+
+    fn declarations(&self) -> &DeclarationTable {
+        self.0.declarations()
     }
 }
 

@@ -3,11 +3,13 @@ use std::sync::Arc;
 
 use aether_syntax::RCall;
 use biome_rowan::AstSeparatedList;
+use biome_rowan::TextRange;
 use oak_core::syntax_ext::strip_parentheses;
 
 use super::bare_declarations;
 use super::bare_head;
 use super::call_head;
+use super::AttachStatus;
 use super::CallHead;
 use super::ScanState;
 use super::SemanticIndexBuilder;
@@ -17,11 +19,11 @@ use crate::effects::AttachUncertainty;
 use crate::effects::AttachWitnesses;
 use crate::effects::CalleeOrigin;
 use crate::effects::CalleeResolution;
-use crate::effects::DeclarationTable;
 use crate::effects::DroppedAttach;
 use crate::effects::EffectSite;
-use crate::effects::PossibleSuppliers;
+use crate::resolver::AttachBinder;
 use crate::resolver::AttachLookup;
+use crate::resolver::BinderDeclaration;
 use crate::resolver::ImportedEffects;
 use crate::resolver::ImportsResolver;
 use crate::semantic_index::CalleeContinuation;
@@ -144,49 +146,191 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 None,
             );
         };
-        let lazy_with_handler = lazy && effects.handler().is_some();
-        let dropped = lazy && self.dropped_attach_binds(sym, kind);
-        let uncertainty =
-            self.flow_attach_uncertainty(sym, kind, lazy && !lazy_with_handler, dropped);
-        let mut resolution = CalleeResolution::new(CalleeOrigin::Import, effects, uncertainty);
-        // A dropped file attach can mask a lazy handler even when there
-        // is no alternative in this unit. Its arguments may be quoted;
-        // an ordinary rebinding would still evaluate them in the caller.
-        resolution.masked = lazy_with_handler && dropped;
-        resolution
+        let lazy_without_handler = lazy && effects.handler().is_none();
+        let uncertainty = self.attach_uncertainty(sym, kind, lazy, lazy_without_handler);
+        CalleeResolution::new(CalleeOrigin::Import, effects, uncertainty)
     }
 
     /// Return a dispute whenever a possible attach can change lookup, even
-    /// if no branch can explain it. With no handler in a lazy body, every
-    /// possible supplier counts, including file sites outside the current flow.
+    /// if no branch can explain it. The suppliers decide the candidates. The
+    /// witnesses only explain a difference, so a missing witness never
+    /// removes a candidate. With no handler in a lazy body, file sites
+    /// outside the current flow can witness too.
     /// `test_conditional_attach_parity` pins lazy lookup to the file-level answers.
-    fn flow_attach_uncertainty(
+    fn attach_uncertainty(
+        &mut self,
+        sym: &str,
+        kind: UseKind,
+        lazy: bool,
+        lazy_without_handler: bool,
+    ) -> Option<AttachUncertainty> {
+        let mut isolated = Vec::new();
+        let suppliers = self.attach_suppliers(sym, kind, lazy, &mut isolated)?;
+        let flow = self.flow_attach_witnesses(sym, kind, lazy_without_handler, &isolated);
+        let file = if lazy_without_handler {
+            self.file_attach_witnesses(sym, kind, &isolated)
+        } else {
+            Vec::new()
+        };
+        Some(AttachUncertainty {
+            witnesses: AttachWitnesses { flow, file },
+            suppliers,
+        })
+    }
+
+    /// The functions that possible attaches may supply besides the indexed
+    /// one, or `None` if no possible attach can change it. A known function
+    /// without a declaration is an ordinary candidate (`None` in the list).
+    ///
+    /// The order of the sites is not recovered. A site may supply the first
+    /// binder it brings in, dependencies included. See [`Self::known_suppliers()`]
+    /// for when a later binder may win instead.
+    ///
+    /// An unconfirmed site may not attach the package it names, so a lookup
+    /// of that package does not bound what it supplies. It counts only if
+    /// the named package may supply the name. Only then does a reading at
+    /// that site that Oak cannot name count, as a supplier Oak cannot
+    /// identify.
+    ///
+    /// `isolated` receives each package's lookup on its own.
+    fn attach_suppliers(
+        &mut self,
+        sym: &str,
+        kind: UseKind,
+        lazy: bool,
+        isolated: &mut Vec<(String, Vec<AttachBinder>)>,
+    ) -> Option<Vec<Option<Arc<Declaration>>>> {
+        let mut sites: Vec<(String, bool)> = self
+            .scan
+            .attached_so_far
+            .possible_sites()
+            .filter(|site| {
+                !self.scan.is_noop_attach(&site.package, site.range) &&
+                    !self.scan.attached_on_entry.contains(site)
+            })
+            .map(|site| {
+                let confirmed = self.scan.attach_status(&site.package, site.range) !=
+                    Some(AttachStatus::Unconfirmed);
+                (site.package.clone(), confirmed)
+            })
+            .collect();
+        if lazy {
+            sites.extend(
+                self.scan
+                    .lazy_file_attaches()
+                    .map(|(package, site)| (package.clone(), site.witness().is_some())),
+            );
+        }
+        sites.sort_unstable();
+        sites.dedup();
+        let mut packages = Vec::new();
+        for (package, confirmed) in sites {
+            if !self.resolver.attach_may_bind(&package, sym, kind) {
+                continue;
+            }
+            if confirmed {
+                packages.push(package);
+                continue;
+            }
+            let named = std::slice::from_ref(&package);
+            if !self
+                .resolver
+                .attach_binders(sym, kind, named)
+                .is_some_and(|binders| binders.is_empty())
+            {
+                return Some(self.unidentified_suppliers(sym));
+            }
+        }
+        if packages.is_empty() {
+            return None;
+        }
+        match self.known_suppliers(sym, kind, packages, isolated) {
+            Some(suppliers) => (!suppliers.is_empty()).then_some(suppliers),
+            None => Some(self.unidentified_suppliers(sym)),
+        }
+    }
+
+    /// Each walk, of a possible site's package or of the chosen path, lists
+    /// its binders in lookup order. Its first binder wins, unless another
+    /// walk brings in the same package: that attach may come first, so that
+    /// this walk leaves the package in place and any of its later binders
+    /// may win. The first binder of the chosen path is the indexed callee.
+    ///
+    /// `None` if a walk cannot list its packages, or if a binder that may
+    /// win has no established declaration. A first binder without one does
+    /// not establish a winner either, so it cannot stand for the indexed
+    /// callee. The walks completed before that stay in `isolated`.
+    fn known_suppliers(
+        &mut self,
+        sym: &str,
+        kind: UseKind,
+        packages: Vec<String>,
+        isolated: &mut Vec<(String, Vec<AttachBinder>)>,
+    ) -> Option<Vec<Option<Arc<Declaration>>>> {
+        for package in packages {
+            let binders =
+                self.resolver
+                    .attach_binders(sym, kind, std::slice::from_ref(&package))?;
+            isolated.push((package, binders));
+        }
+        if isolated.iter().all(|(_, binders)| binders.is_empty()) {
+            return Some(Vec::new());
+        }
+        let path = self.scan.attach_search_path();
+        let chosen = self.resolver.attach_binders(sym, kind, &path)?;
+        let walks: Vec<&[AttachBinder]> = isolated
+            .iter()
+            .map(|(_, binders)| binders.as_slice())
+            .chain([chosen.as_slice()])
+            .collect();
+        let mut suppliers = Vec::new();
+        for (index, walk) in walks.iter().enumerate() {
+            let Some(first) = walk.first() else {
+                continue;
+            };
+            let preempted = walks.iter().enumerate().any(|(other, binders)| {
+                other != index && binders.iter().any(|binder| binder.package == first.package)
+            });
+            let on_chosen_path = index == isolated.len();
+            let may_win = if preempted { walk.len() } else { 1 };
+            for (position, binder) in walk.iter().take(may_win).enumerate() {
+                let declaration = match &binder.declaration {
+                    BinderDeclaration::Unsettled => return None,
+                    BinderDeclaration::Ordinary => None,
+                    BinderDeclaration::Declared(declaration) => Some(Arc::clone(declaration)),
+                };
+                if !(on_chosen_path && position == 0) {
+                    suppliers.push(declaration);
+                }
+            }
+        }
+        Some(suppliers)
+    }
+
+    /// Without a lookup, the supplier is one of the table's declarations
+    /// for the name or a function the table does not describe.
+    fn unidentified_suppliers(&self, sym: &str) -> Vec<Option<Arc<Declaration>>> {
+        self.resolver
+            .declarations()
+            .lookup_all(sym)
+            .map(|declaration| Some(Arc::clone(declaration)))
+            .chain([None])
+            .collect()
+    }
+
+    /// The alternatives describe direct predecessors only. A loop or an
+    /// enclosing unit can leave other sites in the possible set without a
+    /// witness here.
+    fn flow_attach_witnesses(
         &mut self,
         sym: &str,
         kind: UseKind,
         lazy_without_handler: bool,
-        dropped: bool,
-    ) -> Option<AttachUncertainty> {
-        // Reaching `f` in `if (k) { library(pkg); f <- function() ... }`
-        // requires the attach. Only packages on entry can be excluded:
-        // an ancestor's final search path can include later ones.
-        let exclude: &[String] = if lazy_without_handler {
-            &[]
-        } else {
-            &self.scan.attached_on_entry
-        };
+        isolated: &[(String, Vec<AttachBinder>)],
+    ) -> Vec<DroppedAttach> {
         let attaches = &self.scan.attached_so_far;
-        let mut unchecked = attaches.possible_suppliers(&mut self.resolver, sym, kind, exclude);
-        if unchecked.is_empty() && !(lazy_without_handler && dropped) {
-            return None;
-        }
-
-        // The alternatives describe direct predecessors only. A loop or
-        // an enclosing unit can leave other sites in the possible set.
-        // Account for a winner before deciding whether it can be cited.
-        let mut suppliers = PossibleSuppliers::Known(Vec::new());
         let inherited = &self.scan.attached_inherited;
-        let flow = attaches
+        attaches
             .alternatives(sym, kind)
             .filter_map(|(path, start, sites, single_insertion)| {
                 let path = attach_search_path(inherited, &path);
@@ -199,22 +343,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 } else {
                     start + sites.len()
                 };
-                let (site, declaration) =
-                    match self.resolver.attach_lookup(sym, kind, &path, start..end) {
-                        AttachLookup::Supplier { site, declaration } => (site, declaration),
-                        AttachLookup::NotSupplier => return None,
-                        AttachLookup::Incomplete => {
-                            suppliers = PossibleSuppliers::Unknown(Vec::new());
-                            return None;
-                        },
-                    };
+                // A path of one package is that package's own walk.
+                let lookup = match &path[..] {
+                    [package] => isolated_lookup(isolated, package),
+                    _ => None,
+                };
+                let AttachLookup::Supplier { site, declaration } = lookup
+                    .unwrap_or_else(|| self.resolver.attach_lookup(sym, kind, &path, start..end))
+                else {
+                    return None;
+                };
                 let direct = site.checked_sub(start).and_then(|index| sites.get(index));
-                if let Some(attach) = direct {
-                    unchecked.retain(|pending| *pending != attach);
-                    suppliers.record(declaration.as_ref());
-                } else {
-                    suppliers = PossibleSuppliers::Unknown(Vec::new());
-                }
                 // Include mask-only packages on both paths. They can witness
                 // a different winner but cannot supply the indexed handler.
                 let compare = lazy_without_handler &&
@@ -243,45 +382,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     declaration,
                 })
             })
-            .collect();
-        // A branch in an enclosing function cannot witness a warning in
-        // this body. Its attach can still supply the callee. Probe inherited
-        // sites separately because their relative order is unknown here.
-        let can_account_for_dropped_attaches = lazy_without_handler || !dropped;
-        if can_account_for_dropped_attaches {
-            unchecked.retain(|site| {
-                if attaches.is_local_mask(site.range) {
-                    return true;
-                }
-                match self.resolver.attach_lookup(
-                    sym,
-                    kind,
-                    std::slice::from_ref(&site.package),
-                    0..1,
-                ) {
-                    AttachLookup::Supplier { declaration, .. } => {
-                        suppliers.record(declaration.as_ref())
-                    },
-                    AttachLookup::NotSupplier => {},
-                    AttachLookup::Incomplete => return true,
-                }
-                false
-            });
-        }
-        let complete = unchecked.is_empty() && can_account_for_dropped_attaches;
-        let file = if lazy_without_handler {
-            self.file_attach_witnesses(sym, kind, &mut suppliers)
-        } else {
-            Vec::new()
-        };
-        let identified = matches!(&suppliers, PossibleSuppliers::Known(sites) if !sites.is_empty());
-        if !complete || !identified {
-            suppliers = PossibleSuppliers::unidentified(self.resolver.declarations(), sym);
-        }
-        Some(AttachUncertainty {
-            witnesses: AttachWitnesses { flow, file },
-            suppliers,
-        })
+            .collect()
     }
 
     /// Look up the effects of a callee or value on the scan unit's search
@@ -430,85 +531,75 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         None
     }
 
-    /// File-wide candidates are a fallback for a missing handler when no
-    /// witness in this unit explains the decision. Probe each separately,
-    /// most recent first, without assuming a runtime order across units.
+    /// File-wide witnesses explain a missing handler when no witness in this
+    /// unit does. Probe each separately, most recent first, without assuming
+    /// a runtime order across units. A package's lookup in `isolated` is the
+    /// same walk, so its first binder is reused.
     fn file_attach_witnesses(
         &mut self,
         sym: &str,
         kind: UseKind,
-        suppliers: &mut PossibleSuppliers,
+        isolated: &[(String, Vec<AttachBinder>)],
     ) -> Vec<DroppedAttach> {
-        let mut candidates = Vec::new();
+        let mut witnesses = Vec::new();
         for (package, site) in self.scan.dropped_attaches().rev() {
-            if !self.resolver.attach_may_bind(package, sym, kind) {
-                continue;
-            }
             let Some(attach_range) = site.witness() else {
-                *suppliers = PossibleSuppliers::Unknown(Vec::new());
                 continue;
             };
+            if self.scan.is_noop_attach(package, attach_range) {
+                continue;
+            }
             if self.scan.attached_so_far.is_local_mask(attach_range) {
                 // The flow pass already accounts for this site.
                 continue;
             }
             // A lookup on the whole path could fall through to base. Only
             // this attach or one of its dependencies can witness the change.
-            match self
-                .resolver
-                .attach_lookup(sym, kind, std::slice::from_ref(package), 0..1)
+            // The first binder needs no proof about the later ones.
+            let lookup = match isolated_lookup(isolated, package) {
+                Some(lookup) => lookup,
+                None if !self.resolver.attach_may_bind(package, sym, kind) => continue,
+                None => self
+                    .resolver
+                    .attach_lookup(sym, kind, std::slice::from_ref(package), 0..1),
+            };
+            if let AttachLookup::Supplier {
+                declaration: Some(declaration),
+                ..
+            } = lookup
             {
-                AttachLookup::Supplier { declaration, .. } => {
-                    suppliers.record(declaration.as_ref());
-                    if declaration.is_some() {
-                        candidates.push(DroppedAttach {
-                            package: package.clone(),
-                            attach_range,
-                            declaration,
-                        });
-                    }
-                },
-                AttachLookup::NotSupplier => {},
-                AttachLookup::Incomplete => *suppliers = PossibleSuppliers::Unknown(Vec::new()),
+                witnesses.push(DroppedAttach {
+                    package: package.clone(),
+                    attach_range,
+                    declaration: Some(declaration),
+                });
             }
         }
-        candidates
-    }
-
-    /// A file branch dropped at a join, an unconfirmed source effect or a
-    /// file hook can mask a lazy lookup even when absent from its path.
-    fn dropped_attach_binds(&mut self, sym: &str, kind: UseKind) -> bool {
-        self.scan
-            .dropped_attaches()
-            .any(|(package, _)| self.resolver.attach_may_bind(package, sym, kind))
+        witnesses
     }
 }
 
-impl PossibleSuppliers {
-    fn unidentified(table: &DeclarationTable, name: &str) -> Self {
-        // A re-export can supply any of these lookups. A handler for the
-        // same name makes argument evaluation uncertain but does not rule
-        // out a lookup by another function.
-        let mut lookups: Vec<_> = table
-            .lookup_argument_uses(name)
-            .map(|(_, declaration)| Some(Arc::clone(declaration)))
-            .collect();
-        if table.lookup_any(name).next().is_some() {
-            return Self::Unknown(lookups);
-        }
-        if lookups.is_empty() {
-            return Self::Ordinary;
-        }
-        lookups.push(None);
-        Self::Known(lookups)
-    }
-
-    // A later winner cannot restore completeness after an incomplete lookup.
-    fn record(&mut self, declaration: Option<&Arc<Declaration>>) {
-        if let Self::Known(suppliers) = self {
-            suppliers.push(declaration.map(Arc::clone));
-        }
-    }
+/// The lookup of `package` attached on its own, if `isolated` holds its
+/// walk. Its first binder is the winner.
+fn isolated_lookup(
+    isolated: &[(String, Vec<AttachBinder>)],
+    package: &str,
+) -> Option<AttachLookup> {
+    let (_, binders) = isolated
+        .iter()
+        .find(|(looked_up, _)| looked_up == package)?;
+    let Some(first) = binders.first() else {
+        return Some(AttachLookup::NotSupplier);
+    };
+    let declaration = match &first.declaration {
+        BinderDeclaration::Unsettled => return Some(AttachLookup::Incomplete),
+        BinderDeclaration::Ordinary => None,
+        BinderDeclaration::Declared(declaration) => Some(Arc::clone(declaration)),
+    };
+    Some(AttachLookup::Supplier {
+        site: 0,
+        declaration,
+    })
 }
 
 /// A syntax-only prepass can skip package lookup if no handler for
@@ -540,12 +631,58 @@ fn qualified_effects(
 
 impl ScanState {
     /// File-wide sites absent from the current path, including sites from
-    /// deferred hooks whose flow is no longer active.
+    /// deferred hooks whose flow is no longer active. Filtered by name, so
+    /// only fit to find witnesses.
     fn dropped_attaches(&self) -> impl DoubleEndedIterator<Item = &(String, EffectSite)> {
         self.attached_anywhere.iter().filter(|(package, _)| {
             !self.attached_inherited.contains(package) &&
                 !self.lookup_packages_since(0).any(|name| name == package)
         })
+    }
+
+    /// File-wide sites that may run before a lazy body and move a package
+    /// on its path. This skips packages attached on entry: a later site
+    /// cannot move them, and their earlier file sites, including those in
+    /// hooks, reach the body as possible sites. It also skips packages that
+    /// a file site places on the path. The file's flow owns their other
+    /// sites, as possible sites or as sites a join proved equivalent, as
+    /// both arms of an `if` can be. A file site can still attach a package
+    /// that only the body attaches earlier than the body does.
+    fn lazy_file_attaches(&self) -> impl Iterator<Item = (&String, EffectSite)> {
+        self.attached_anywhere
+            .iter()
+            .filter(|(package, site)| {
+                !self
+                    .attached_on_entry
+                    .iter()
+                    .any(|entry| entry.package == *package) &&
+                    site.witness().is_none_or(|range| {
+                        !self.is_noop_attach(package, range) && !self.file_order_places(package)
+                    })
+            })
+            .map(|(package, site)| (package, *site))
+    }
+
+    /// Whether a file site of `package` is on the current path.
+    fn file_order_places(&self, package: &str) -> bool {
+        self.attached_so_far
+            .packages_since(0)
+            .any(|(chosen, range)| {
+                chosen == package &&
+                    self.attached_anywhere
+                        .iter()
+                        .any(|(file, site)| file == package && site.witness() == Some(range))
+            })
+    }
+
+    fn is_noop_attach(&self, package: &str, range: TextRange) -> bool {
+        self.attach_status(package, range) == Some(AttachStatus::Noop)
+    }
+
+    fn attach_status(&self, package: &str, range: TextRange) -> Option<AttachStatus> {
+        let sites = self.attach_status.get(&range)?;
+        let (_, status) = sites.iter().find(|(site, _)| site == package)?;
+        Some(*status)
     }
 
     /// Mask-only packages can witness a diagnostic but cannot supply a
@@ -580,11 +717,16 @@ impl ScanState {
     }
 
     pub(super) fn lookup_packages_since(&self, mark: usize) -> impl Iterator<Item = &String> {
+        self.lookup_sites_since(mark).map(|(package, _)| package)
+    }
+
+    pub(super) fn lookup_sites_since(
+        &self,
+        mark: usize,
+    ) -> impl Iterator<Item = (&String, TextRange)> {
         self.attached_so_far
             .packages_since(mark)
-            .filter_map(|(package, range)| {
-                (!self.mask_only_attaches.contains(&range)).then_some(package)
-            })
+            .filter(|(_, range)| !self.mask_only_attaches.contains(range))
     }
 }
 
