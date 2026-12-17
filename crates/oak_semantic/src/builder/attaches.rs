@@ -173,17 +173,21 @@ impl FlowAttaches {
         }
     }
 
-    /// Can any possible site supply the name, ignoring packages in `exclude`?
-    pub(super) fn may_bind(
+    /// Sites for which a complete comparison needs a supplier lookup.
+    pub(super) fn possible_suppliers(
         &self,
         resolver: &mut impl ImportsResolver,
         name: &str,
         kind: UseKind,
         exclude: &[String],
-    ) -> bool {
-        self.possible.iter().any(|site| {
-            !exclude.contains(&site.package) && resolver.attach_may_bind(&site.package, name, kind)
-        })
+    ) -> Vec<&AttachSite> {
+        self.possible
+            .iter()
+            .filter(|site| {
+                !exclude.contains(&site.package) &&
+                    resolver.attach_may_bind(&site.package, name, kind)
+            })
+            .collect()
     }
 
     /// File hooks also record their own sites in the file-wide list. A

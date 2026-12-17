@@ -16,6 +16,7 @@ use std::ops::Range;
 use biome_rowan::TextRange;
 use oak_semantic::semantic_index::AmbiguityReason;
 use oak_semantic::semantic_index::SemanticDiagnostic;
+use salsa::Setter;
 
 use self::Boundness::Bound;
 use self::Boundness::Possible;
@@ -25,6 +26,7 @@ use self::Coverage::Full;
 use self::Coverage::Unknown;
 use self::Exception::*;
 use self::Warning::Attach;
+use self::Warning::Conditional;
 use self::Warning::Shadow;
 use super::install_library;
 use super::setup_workspace;
@@ -32,12 +34,14 @@ use super::source_paths;
 use super::AttachRegion;
 use super::SemanticCallKind;
 use super::TestDb;
+use crate::DbInputs;
 use crate::DiagnosticKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Warning<'a> {
     Attach(&'a str, &'a str, Witness<'a>),
     Shadow(&'a str, Witness<'a>),
+    Conditional(&'a str, Witness<'a>),
 }
 
 /// The reported text and its zero-based occurrence in the program.
@@ -129,9 +133,13 @@ fn test_conditional_attach_parity() {
         warnings: &[Attach("local", "mask", MASK_SITE)],
         ..none
     };
+    let bound_x = Answer {
+        reads: &[("x", Bound)],
+        ..none
+    };
     let evalq = Answer {
         warnings: &[Attach("evalq", "mask", MASK_SITE)],
-        ..possible_x
+        ..bound_x
     };
     let reactive = Answer {
         warnings: &[Attach("reactive", "shiny", SHINY_SITE)],
@@ -207,13 +215,17 @@ fn test_conditional_attach_parity() {
             ..none
         },
     );
+    // Base `evalq`, the undeclared export and the later `identity` all
+    // evaluate `x <- 1` in the caller, so `x` is bound in every context.
+    // The lazy warning remains on a call whose answer is certain. When the
+    // ambiguity warning should fire in that case is an open question.
     let later_evalq = lazy(
         Answer {
-            reads: &[("evalq", Unbound), ("x", Possible)],
+            reads: &[("evalq", Unbound), ("x", Bound)],
             ..evalq
         },
         Answer {
-            reads: &[("evalq", Possible), ("x", Possible)],
+            reads: &[("evalq", Possible), ("x", Bound)],
             warnings: &[Shadow("evalq", Witness("evalq", 1))],
             ..none
         },
@@ -238,7 +250,86 @@ fn test_conditional_attach_parity() {
     };
     let masked =
         |export, body, answers, attaches| row(export, body, answers, attaches).preceded_by(guard);
-    let mut rows = vec![
+    let mut rows = Vec::new();
+    // Both definitions of identity force x in R, as does mask's export.
+    // The assignment binds x, library attaches rlang, and source binds
+    // helper in the caller's frame, regardless of k.
+    // `identity` has no declaration, so the name gate settles it before
+    // the join. These rows exercise the join once every name is resolved.
+    for (guard, reads, attaches, with_rlang) in [
+        (
+            "if (k) identity <- function(x) x",
+            &[("x", Bound), ("x", Bound)][..],
+            &[][..],
+            &[Full("rlang")][..],
+        ),
+        (
+            "if (k) library(mask)",
+            &[("x", Bound)][..],
+            &[Branch("mask")][..],
+            &[Branch("mask"), Full("rlang")][..],
+        ),
+    ] {
+        rows.extend([
+            row(
+                "identity",
+                &format!("{guard}; identity(x <- 1); x"),
+                [Answer { reads, ..none }; 3],
+                attaches,
+            ),
+            row(
+                "identity",
+                &format!("{guard}; identity(base::library(rlang))"),
+                [none; 3],
+                with_rlang,
+            ),
+            row(
+                "identity",
+                &format!("{guard}; identity(source('a.R', local = TRUE)); helper"),
+                [Answer {
+                    reads: &[("helper", Bound)],
+                    ..source_a
+                }; 3],
+                attaches,
+            ),
+        ]);
+    }
+    rows.extend([
+        row(
+            "evalq",
+            "if (k) library(same); evalq(y <- 1); y",
+            [bound_y; 3],
+            &[Branch("same")],
+        )
+        .with_same_evalq(),
+        // In R only base::source runs a.R. The local identity returns the path.
+        row(
+            "source",
+            "if (k) source <- identity; source('a.R'); helper",
+            [Answer {
+                warnings: &[Conditional("source", Witness("source", 0))],
+                ..helper
+            }; 3],
+            &[],
+        ),
+        // Both packages export an undeclared reactive, so either winner
+        // evaluates the assignment in the caller.
+        row("reactive", "reactive(x <- 1); x", [bound_x; 3], &[
+            Full("other"),
+            Branch("mask"),
+        ])
+        .preceded_by("library(other); if (k) library(mask); "),
+        // The ordinary reactive forces x in the caller. Shiny captures it
+        // for a different frame, so R binds x here only without the attach.
+        row(
+            "reactive",
+            "library(other); if (k) library(shiny); reactive(x <- 1); x",
+            [Answer {
+                warnings: reactive.warnings,
+                ..possible_x
+            }; 3],
+            &[Full("other"), Branch("shiny")],
+        ),
         masked("local", "local({ x <- 1 })", [local, local, none], &[
             Branch("mask"),
         ])
@@ -317,7 +408,7 @@ fn test_conditional_attach_parity() {
         masked("assign", "assign('x', 1); x", [possible_x; 3], &[Branch(
             "mask",
         )]),
-        masked("evalq", "evalq(x <- 1); x", [evalq, evalq, possible_x], &[
+        masked("evalq", "evalq(x <- 1); x", [evalq, evalq, bound_x], &[
             Branch("mask"),
         ])
         .exception(SameUnitWitness),
@@ -728,7 +819,7 @@ fn test_conditional_attach_parity() {
             [second_shiny; 3],
             &[Branch("shiny"), Branch("shiny")],
         ),
-    ];
+    ]);
     for (hook, local_exit) in [
         ("on.exit", Some(KnownGap::LocalExit)),
         ("rlang::on_load", None),
@@ -1006,6 +1097,7 @@ fn test_conditional_attach_parity() {
 
 struct Case<'a> {
     exports: &'a str,
+    same_evalq: bool,
     before: &'a str,
     body: String,
     after: &'a str,
@@ -1023,6 +1115,7 @@ fn row<'a>(
 ) -> Case<'a> {
     Case {
         exports,
+        same_evalq: false,
         body: body.to_string(),
         before: "",
         after: "",
@@ -1038,6 +1131,11 @@ fn lazy<'a>(file: Answer<'a>, function: Answer<'a>) -> [Answer<'a>; 3] {
 }
 
 impl<'a> Case<'a> {
+    fn with_same_evalq(mut self) -> Self {
+        self.same_evalq = true;
+        self
+    }
+
     fn exception(mut self, rule: Exception) -> Self {
         self.exception = Some(rule);
         self
@@ -1062,6 +1160,7 @@ impl<'a> Case<'a> {
         self.check_contract();
         let Self {
             exports,
+            same_evalq,
             before,
             body,
             after,
@@ -1088,8 +1187,19 @@ impl<'a> Case<'a> {
         for (code, expected, loader) in programs {
             let context = (code, loader);
             let mut db = TestDb::new();
+            if same_evalq {
+                // The package exports evalq with base's treatment of expr.
+                let stubs = db.stub_files();
+                let mut files = stubs.files(&db).clone();
+                let Some((_, base)) = files.iter().find(|(name, _)| name == "base") else {
+                    panic!("Missing base stub")
+                };
+                files.push(("same".into(), *base));
+                stubs.set_files(&mut db).to(files);
+            }
             install_library(&mut db, &[
                 ("mask", &format!("export({exports})"), None, ""),
+                ("same", "export(evalq)", None, ""),
                 ("other", "export(c, reactive)", None, ""),
                 ("rlang", "export(current_env, on_load)", None, ""),
                 ("shiny", "export(reactive)", None, ""),
@@ -1166,6 +1276,11 @@ impl<'a> Case<'a> {
                         reason: AmbiguityReason::LazyShadow { overwrite_range },
                         ..
                     } => Shadow(name, witness(code, *overwrite_range)),
+                    SemanticDiagnostic::AmbiguousCalleeResolution {
+                        name,
+                        reason: AmbiguityReason::ConditionalShadow { binding_range },
+                        ..
+                    } => Conditional(name, witness(code, *binding_range)),
                     _ => panic!("Unexpected diagnostic: {diagnostic:?} for {code}"),
                 })
                 .collect();

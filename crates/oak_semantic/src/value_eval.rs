@@ -18,6 +18,7 @@ use crate::builder::CallHead;
 use crate::declaration::Declaration;
 use crate::effects::CallEnv;
 use crate::effects::CallMatch;
+use crate::effects::CalleeCandidate;
 use crate::effects::CalleeOrigin;
 use crate::effects::CalleeResolution;
 use crate::effects::EffectSite;
@@ -313,13 +314,6 @@ impl CallContext<'_> {
             },
             AnyRExpression::RCall(call) => {
                 let resolution = self.scope.resolve_callee(call);
-                // `is.environment()` also tries the argument as ordinary data.
-                // Don't turn a declined frame into a value dependency there.
-                if resolution.declaration().is_some_and(|declaration| {
-                    declaration.produces_environment() && !declaration.has_value()
-                }) {
-                    return None;
-                }
                 return self.static_call_value(call, &resolution);
             },
             _ => return literal_constant(value),
@@ -332,14 +326,20 @@ impl CallContext<'_> {
         call: &RCall,
         resolution: &CalleeResolution,
     ) -> Option<Value> {
+        // An unconfirmed supplier may have a value rule even though we
+        // cannot read it. An ordinary rebinding has no such rule.
+        if !resolution.candidates().any(|candidate| match candidate {
+            CalleeCandidate::Unconfirmed => true,
+            CalleeCandidate::Named(Some(declaration)) => declaration.has_value(),
+            CalleeCandidate::Named(None) | CalleeCandidate::Rebinding => false,
+        }) {
+            return None;
+        }
         self.record_callee_import(call, resolution);
         if resolution.is_uncertain(Declaration::has_value) {
             return None;
         }
         let declaration = resolution.declaration()?;
-        if !declaration.has_value() {
-            return None;
-        }
         CallMatch::new(declaration, call).value(self)
     }
 

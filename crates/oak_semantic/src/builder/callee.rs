@@ -10,10 +10,12 @@ use super::SemanticIndexBuilder;
 use crate::declaration::Declaration;
 use crate::effects;
 use crate::effects::AttachUncertainty;
+use crate::effects::AttachWitnesses;
 use crate::effects::CalleeOrigin;
 use crate::effects::CalleeResolution;
 use crate::effects::DroppedAttach;
 use crate::effects::EffectSite;
+use crate::effects::PossibleSuppliers;
 use crate::resolver::AttachLookup;
 use crate::resolver::ImportedEffects;
 use crate::resolver::ImportsResolver;
@@ -113,16 +115,18 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         } else {
             None
         };
+        let dropped = lazy && self.dropped_attach_binds(sym, kind);
+        let masked = lazy_with_handler && dropped;
         let uncertainty =
-            self.flow_attach_uncertainty(sym, kind, lazy && effects.handler().is_none());
-        let masked =
-            uncertainty.is_some() || (lazy_with_handler && self.dropped_attach_binds(sym, kind));
+            self.flow_attach_uncertainty(sym, kind, lazy && !lazy_with_handler, dropped);
         let mut resolution = CalleeResolution::new(CalleeOrigin::Import, effects, uncertainty)
-            .with_may_be_rebound(
-                masked ||
-                    matches!(shadow, Some(EffectSite::Unconfirmed)) ||
-                    self.callee_may_be_rebound(sym, local.competitor.is_some()),
+            .with_ordinary_rebinding(
+                matches!(shadow, Some(EffectSite::Unconfirmed)) || self.callee_may_be_rebound(sym),
             );
+        // A dropped file attach can mask a lazy handler even when there
+        // is no alternative in this unit. Its arguments may be quoted;
+        // an ordinary rebinding would still evaluate them in the caller.
+        resolution.masked = masked;
         resolution.lazy_shadow = shadow.and_then(EffectSite::witness);
         resolution.continuation = CalleeContinuation(local.coverage);
         resolution.skip_producers = local.producers;
@@ -139,6 +143,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         sym: &str,
         kind: UseKind,
         lazy_without_handler: bool,
+        dropped: bool,
     ) -> Option<AttachUncertainty> {
         // Reaching `f` in `if (k) { library(pkg); f <- function() ... }`
         // requires the attach. Only packages on entry can be excluded:
@@ -148,35 +153,18 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         } else {
             &self.scan.attached_on_entry
         };
-        let possible = self
-            .scan
-            .attached_so_far
-            .may_bind(&mut self.resolver, sym, kind, exclude);
-        if !(possible || (lazy_without_handler && self.dropped_attach_binds(sym, kind))) {
+        let attaches = &self.scan.attached_so_far;
+        let mut unchecked = attaches.possible_suppliers(&mut self.resolver, sym, kind, exclude);
+        if unchecked.is_empty() && !(lazy_without_handler && dropped) {
             return None;
         }
 
-        let flow = self.flow_attach_witnesses(sym, kind, lazy_without_handler);
-        let file = if lazy_without_handler {
-            self.file_attach_witnesses(sym, kind)
-        } else {
-            Vec::new()
-        };
-        Some(AttachUncertainty { flow, file })
-    }
-
-    /// Only a winner on a path through this unit's own branches can witness
-    /// a change. Without a selected handler, compare forwarded declarations
-    /// too: both paths may supply the same one.
-    fn flow_attach_witnesses(
-        &mut self,
-        sym: &str,
-        kind: UseKind,
-        lazy_without_handler: bool,
-    ) -> Vec<DroppedAttach> {
-        let attaches = &self.scan.attached_so_far;
+        // The alternatives describe direct predecessors only. A loop or
+        // an enclosing unit can leave other sites in the possible set.
+        // Account for a winner before deciding whether it can be cited.
+        let mut suppliers = PossibleSuppliers::Known(Vec::new());
         let inherited = &self.scan.attached_inherited;
-        attaches
+        let flow = attaches
             .alternatives(sym, kind)
             .filter_map(|(path, start, sites, single_insertion)| {
                 let path = attach_search_path(inherited, &path);
@@ -189,12 +177,22 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 } else {
                     start + sites.len()
                 };
-                let AttachLookup::Supplier { site, declaration } =
-                    self.resolver.attach_lookup(sym, kind, &path, start..end)
-                else {
-                    return None;
-                };
-                let direct = sites.get(site.checked_sub(start)?);
+                let (site, declaration) =
+                    match self.resolver.attach_lookup(sym, kind, &path, start..end) {
+                        AttachLookup::Supplier { site, declaration } => (site, declaration),
+                        AttachLookup::NotSupplier => return None,
+                        AttachLookup::Incomplete => {
+                            suppliers = PossibleSuppliers::Unknown;
+                            return None;
+                        },
+                    };
+                let direct = site.checked_sub(start).and_then(|index| sites.get(index));
+                if let Some(attach) = direct {
+                    unchecked.retain(|pending| *pending != attach);
+                    suppliers.record(declaration.as_ref());
+                } else {
+                    suppliers = PossibleSuppliers::Unknown;
+                }
                 // Include mask-only packages on both paths. They can witness
                 // a different winner but cannot supply the indexed handler.
                 let compare = lazy_without_handler &&
@@ -223,7 +221,44 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     declaration,
                 })
             })
-            .collect()
+            .collect();
+        // A branch in an enclosing function cannot witness a warning in
+        // this body. Its attach can still supply the callee. Probe inherited
+        // sites separately because their relative order is unknown here.
+        let can_account_for_dropped_attaches = lazy_without_handler || !dropped;
+        if can_account_for_dropped_attaches {
+            unchecked.retain(|site| {
+                if attaches.is_local_mask(site.range) {
+                    return true;
+                }
+                match self.resolver.attach_lookup(
+                    sym,
+                    kind,
+                    std::slice::from_ref(&site.package),
+                    0..1,
+                ) {
+                    AttachLookup::Supplier { declaration, .. } => {
+                        suppliers.record(declaration.as_ref())
+                    },
+                    AttachLookup::NotSupplier => {},
+                    AttachLookup::Incomplete => return true,
+                }
+                false
+            });
+        }
+        let complete = unchecked.is_empty() && can_account_for_dropped_attaches;
+        let file = if lazy_without_handler {
+            self.file_attach_witnesses(sym, kind, &mut suppliers)
+        } else {
+            Vec::new()
+        };
+        if !complete || matches!(&suppliers, PossibleSuppliers::Known(sites) if sites.is_empty()) {
+            suppliers = PossibleSuppliers::Unknown;
+        }
+        Some(AttachUncertainty {
+            witnesses: AttachWitnesses { flow, file },
+            suppliers,
+        })
     }
 
     /// Look up the effects of a callee or value on the scan unit's search
@@ -335,31 +370,43 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// File-wide candidates are a fallback for a missing handler when no
     /// witness in this unit explains the decision. Probe each separately,
     /// most recent first, without assuming a runtime order across units.
-    fn file_attach_witnesses(&mut self, sym: &str, kind: UseKind) -> Vec<DroppedAttach> {
+    fn file_attach_witnesses(
+        &mut self,
+        sym: &str,
+        kind: UseKind,
+        suppliers: &mut PossibleSuppliers,
+    ) -> Vec<DroppedAttach> {
         let mut candidates = Vec::new();
         for (package, site) in self.scan.dropped_attaches().rev() {
+            if !self.resolver.attach_may_bind(package, sym, kind) {
+                continue;
+            }
             let Some(attach_range) = site.witness() else {
+                *suppliers = PossibleSuppliers::Unknown;
                 continue;
             };
-            if self.scan.attached_so_far.is_local_mask(attach_range) ||
-                !self.resolver.attach_may_bind(package, sym, kind)
-            {
+            if self.scan.attached_so_far.is_local_mask(attach_range) {
+                // The flow pass already accounts for this site.
                 continue;
             }
             // A lookup on the whole path could fall through to base. Only
             // this attach or one of its dependencies can witness the change.
-            if let AttachLookup::Supplier {
-                declaration: Some(declaration),
-                ..
-            } = self
+            match self
                 .resolver
                 .attach_lookup(sym, kind, std::slice::from_ref(package), 0..1)
             {
-                candidates.push(DroppedAttach {
-                    package: package.clone(),
-                    attach_range,
-                    declaration: Some(declaration),
-                });
+                AttachLookup::Supplier { declaration, .. } => {
+                    suppliers.record(declaration.as_ref());
+                    if declaration.is_some() {
+                        candidates.push(DroppedAttach {
+                            package: package.clone(),
+                            attach_range,
+                            declaration,
+                        });
+                    }
+                },
+                AttachLookup::NotSupplier => {},
+                AttachLookup::Incomplete => *suppliers = PossibleSuppliers::Unknown,
             }
         }
         candidates
@@ -371,6 +418,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.scan
             .dropped_attaches()
             .any(|(package, _)| self.resolver.attach_may_bind(package, sym, kind))
+    }
+}
+
+impl PossibleSuppliers {
+    // A later winner cannot restore completeness after an incomplete lookup.
+    fn record(&mut self, declaration: Option<&Arc<Declaration>>) {
+        if let Self::Known(suppliers) = self {
+            suppliers.push(declaration.map(Arc::clone));
+        }
     }
 }
 

@@ -2,13 +2,18 @@
 //! explicit environment arguments, and arguments matched to the complete
 //! signature as R matches them.
 
+use std::ops::Range;
+
 use aether_parser::parse;
 use aether_parser::RParserOptions;
+use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_semantic::effects::DeclarationTable;
+use oak_semantic::resolver::AttachLookup;
 use oak_semantic::resolver::ImportedEffects;
 use oak_semantic::semantic_index::AmbiguityReason;
 use oak_semantic::semantic_index::AttachRegion;
+use oak_semantic::semantic_index::CalleeUsage;
 use oak_semantic::semantic_index::EvalEnv;
 use oak_semantic::semantic_index::EvalTiming;
 use oak_semantic::semantic_index::ScopeId;
@@ -30,6 +35,7 @@ use crate::common::build_with;
 use crate::common::index_with_base;
 use crate::common::semantic_call_kinds;
 use crate::common::shadow_sites;
+use crate::resolvers::MissingPackageResolver;
 use crate::resolvers::TestImportsResolver;
 
 const NESTED_EAGER: ScopeKind = ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Eager);
@@ -190,6 +196,346 @@ fn test_frame_mutation_and_timing_limits() {
     // Delayed values read the frame at registration, not forcing.
     let code = "e <- environment(); p <- 'a.R'; delayedAssign('x', source(p), eval.env = e); p <- 'b.R'; x";
     assert_eq!(sourced_paths(code), ["a.R"]);
+}
+
+#[test]
+fn test_candidate_argument_treatments() {
+    let parse_declaration = |source| {
+        let stub = parse_stub(&parse(source, RParserOptions::default()).tree());
+        assert_eq!(stub.diagnostics(), []);
+        stub
+    };
+    let Some(base) = stubs::text("base") else {
+        panic!("Missing base stub")
+    };
+    let base = parse_declaration(base);
+    let first = parse_declaration("f <- function(x, y) declare(oak(y = Quote))");
+    let second = parse_declaration("f <- function(y, x) declare(oak(y = Quote))");
+    let table = DeclarationTable::new([("base", &base), ("base", &first), ("mask", &second)]);
+    // In R both callees force x. Only the local function forces y. Test
+    // the captured write by asking whether the old path is still exact.
+    let local = "if (k) f <- function(x, y) x + y";
+    let attach = "if (k) library(mask)";
+    for (guard, call, bound, dynamic) in [
+        (local, "f(a <- 1, b <- 2)", true, true),
+        (local, "f(y = b <- 2, x = a <- 1)", true, true),
+        ("NULL", "f(a <- 1, b <- 2)", true, false),
+        // Both package functions quote y. They disagree on which actual
+        // that is unless R can match the arguments by name.
+        (attach, "f(a <- 1, b <- 2)", false, true),
+        (attach, "f(y = b <- 2, x = a <- 1)", true, false),
+    ] {
+        let body = format!("{guard}; b <- 'keep.R'; {call}; source(b); a");
+        for code in call_contexts(&body) {
+            let index = build_with(&code, TableResolver(&table));
+            assert_eq!(read_binding(&index, "a"), (bound, true));
+            assert_eq!(index.has_dynamic_source(), dynamic);
+        }
+    }
+
+    // In R the local function accepts extra and forces x. Both package
+    // functions reject the call before forcing any argument.
+    for (guard, possible) in [("if (k) f <- function(x, extra) x", true), (attach, false)] {
+        let body = format!("{guard}; f(a <- 1, extra = 2); a");
+        for code in call_contexts(&body) {
+            let index = build_with(&code, TableResolver(&table));
+            assert_eq!(read_binding(&index, "a"), (false, possible));
+        }
+    }
+}
+
+#[test]
+fn test_candidate_caller_evaluation() {
+    // In R both evalq and identity bind a in the caller. An ordinary
+    // argument establishes a definition but not an exact source path.
+    for (guard, dynamic) in [("if (k) evalq <- identity; ", true), ("", false)] {
+        let body = format!("{guard}evalq(a <- 'a.R'); source(a)");
+        for code in call_contexts(&body) {
+            let index = index_with_base(&code);
+            assert_eq!(read_binding(&index, "a"), (true, true));
+            assert_eq!(index.has_dynamic_source(), dynamic);
+        }
+    }
+}
+
+#[test]
+fn test_candidate_explicit_caller_first() {
+    let body = "if (k) evalq <- function(expr, envir) expr; evalq(envir = base::environment(), expr = a <- 1); a";
+    for code in call_contexts(body) {
+        assert_eq!(read_binding(&index_with_base(&code), "a"), (true, true));
+    }
+}
+
+#[test]
+fn test_candidate_loop_rebinding() {
+    // Both callees evaluate y <- 1 in the caller on every iteration.
+    for code in call_contexts("for (i in 1:2) { evalq(y <- 1); y; evalq <- identity }") {
+        assert_eq!(read_binding(&index_with_base(&code), "y"), (true, true));
+    }
+    // Known gap: 1:2 is nonempty, so y is bound after the loop in R.
+    // Oak keeps a zero-iteration path for every for loop.
+    for code in call_contexts("for (i in 1:2) { evalq(y <- 1); evalq <- identity }; y") {
+        assert_eq!(read_binding(&index_with_base(&code), "y"), (false, true));
+    }
+}
+
+#[test]
+fn test_candidate_quoted_write() {
+    // Known gap: R binds y on the path where quote is identity. Oak
+    // indexes the quoted argument without the possible definition that
+    // navigation needs, including when identity wins on a later iteration.
+    for body in [
+        "if (k) quote <- identity; quote(y <- 1); y",
+        "for (i in 1:2) { quote(y <- 1); quote <- identity }; y",
+    ] {
+        for code in call_contexts(body) {
+            assert_eq!(read_binding(&index_with_base(&code), "y"), (false, false));
+        }
+    }
+}
+
+#[test]
+fn test_candidate_rejection_with_quoted_argument() {
+    let Some(base) = stubs::text("base") else {
+        panic!("Missing base stub")
+    };
+    let base = parse_stub(&parse(base, RParserOptions::default()).tree());
+    let source = "quote <- function(x) declare(oak(x = Quote))";
+    let mask = parse_stub(&parse(source, RParserOptions::default()).tree());
+    assert_eq!(mask.diagnostics(), []);
+    let table = DeclarationTable::new([("base", &base), ("mask", &mask)]);
+
+    // Known gap: R sources a.R on both paths. Base quotes the assignment
+    // and mask rejects the unmatched expr before evaluating it. Oak treats
+    // the argument as uncertain when only one candidate rejects the call.
+    let body = "if (k) library(mask); p <- 'a.R'; tryCatch(quote(expr = p <- 'b.R'), error = function(e) NULL); source(p)";
+    for code in call_contexts(body) {
+        let index = build_with(&code, TableResolver(&table));
+        assert!(index.has_dynamic_source());
+        assert!(!index
+            .semantic_calls()
+            .iter()
+            .any(|call| matches!(call.kind(), SemanticCallKind::Source { .. })));
+    }
+}
+
+#[test]
+fn test_candidate_undeclared_export() {
+    for code in call_contexts("if (k) library(mask); evalq(y <- 1); y") {
+        let resolver = TestImportsResolver::with_base().with_exports("mask", &["evalq"]);
+        assert_eq!(
+            read_binding(&build_with(&code, resolver), "y"),
+            (true, true)
+        );
+    }
+}
+
+fn evalq_table() -> DeclarationTable {
+    let Some(base) = stubs::text("base") else {
+        panic!("Missing base stub")
+    };
+    let base = parse_stub(&parse(base, RParserOptions::default()).tree());
+    let source = "evalq <- function(expr) declare(oak(expr = Quote))";
+    let quoter = parse_stub(&parse(source, RParserOptions::default()).tree());
+    assert_eq!(quoter.diagnostics(), []);
+    let source = "evalq <- function(expr) declare(oak(expr = EvalQ(.(parent.frame()))))";
+    let same = parse_stub(&parse(source, RParserOptions::default()).tree());
+    assert_eq!(same.diagnostics(), []);
+    DeclarationTable::new([("base", &base), ("quoter", &quoter), ("same", &same)])
+}
+
+#[test]
+fn test_candidate_reattach_order() {
+    let table = evalq_table();
+    let mut resolver = TableResolver(&table);
+    let attached = ["same".into(), "quoter".into(), "same".into()];
+    let quoter = table.lookup("quoter", "evalq");
+    assert_eq!(
+        resolver.resolve_effects("evalq", UseKind::Callee, &attached),
+        ImportedEffects::Settled(quoter.clone())
+    );
+    let AttachLookup::Supplier { site, declaration } =
+        resolver.attach_lookup("evalq", UseKind::Callee, &attached, 0..3)
+    else {
+        panic!("Missing evalq supplier")
+    };
+    assert_eq!((site, declaration), (1, quoter));
+}
+
+#[test]
+fn test_candidate_attach_suppliers() {
+    let table = evalq_table();
+    // An agreeing winner on one branch cannot rule out a quoting
+    // supplier from outside the body or from a loop.
+    for (before, inside, after) in [
+        ("if (k) library(quoter); ", "if (j) library(same); ", ""),
+        (
+            "",
+            "while (k) if (m) library(quoter); if (j) library(same); ",
+            "",
+        ),
+        ("if (k) library(quoter); ", "", ""),
+        ("", "", "if (k) library(quoter); "),
+    ] {
+        let code = format!(
+            "{before}run <- function() {{ {inside}evalq(a <- 'a.R'); source(a); a }}; {after}run()"
+        );
+        let index = build_with(&code, TableResolver(&table));
+        let reads: Vec<_> = index
+            .uses_of("a")
+            .iter()
+            .map(|&(scope, site, _)| {
+                (
+                    index.use_is_bound(scope, site),
+                    index.reaching_definitions(scope, site).next().is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(reads, [(false, true); 2]);
+        assert!(index.has_dynamic_source());
+    }
+}
+
+#[test]
+fn test_candidate_later_attach_in_lazy_body() {
+    let table = evalq_table();
+    for (guard, bound, dynamic) in [
+        ("", true, false),
+        ("if (k) library(quoter); ", false, true),
+        // Known gap: in R the hook attaches quoter before run() when k is
+        // true. Its evalq quotes expr, so a is only possibly bound. The
+        // hook masks the handler without disputing the body's attach order.
+        ("if (k) local({ on.exit(library(quoter)) }); ", true, true),
+    ] {
+        let code = format!("run <- function() {{ evalq(a <- 'a.R'); source(a) }}; {guard}run()");
+        let index = build_with(&code, TableResolver(&table));
+        assert_eq!(read_binding(&index, "a"), (bound, true));
+        assert_eq!(index.has_dynamic_source(), dynamic);
+    }
+}
+
+#[test]
+fn test_candidate_effect_warnings() {
+    let code = "run <- function() evalq(base::library(grid)); if (k) evalq <- identity; run()";
+    let index = index_with_base(code);
+    assert_eq!(semantic_call_kinds(&index), [&SemanticCallKind::Attach {
+        package: "grid".into(),
+        region: AttachRegion::Unconditional,
+    }]);
+    // Known gap: neither callee warrants a warning because both evaluate
+    // the argument in the caller. Closing this gap needs a single rule for
+    // when to warn about an ambiguous callee. That rule is still open.
+    assert_eq!(index.diagnostics(), [
+        SemanticDiagnostic::AmbiguousCalleeResolution {
+            name: "evalq".into(),
+            call_range: TextRange::new(18.into(), 44.into()),
+            reason: AmbiguityReason::LazyShadow {
+                overwrite_range: TextRange::new(53.into(), 58.into()),
+            },
+        }
+    ]);
+}
+
+#[test]
+fn test_candidate_default_hook() {
+    // Forcing x registers the hook in R. The time of forcing alone does
+    // not dispute the attach. A competing on.exit can skip the body.
+    for (guard, region) in [
+        ("", AttachRegion::Unconditional),
+        (
+            "if (k) on.exit <- function(expr) NULL; ",
+            AttachRegion::Unknown,
+        ),
+    ] {
+        let body = format!("f <- function(x = {{ {guard}on.exit(library(dplyr)) }}) x");
+        let expected = SemanticCallKind::Attach {
+            package: "dplyr".into(),
+            region,
+        };
+        for code in call_contexts(&body) {
+            let index = index_with_base(&code);
+            assert_eq!(semantic_call_kinds(&index), [&expected]);
+        }
+    }
+}
+
+fn read_binding(index: &SemanticIndex, name: &str) -> (bool, bool) {
+    let [(scope, site, _)] = index.uses_of(name)[..] else {
+        panic!("Expected one read of {name}")
+    };
+    (
+        index.use_is_bound(scope, site),
+        index.reaching_definitions(scope, site).next().is_some(),
+    )
+}
+
+#[test]
+fn test_candidate_unconfirmed_fold_dependency() {
+    // Base evalq has no value rule. A known undeclared export has none
+    // either, but an incomplete lookup cannot rule out a value rule.
+    let dependencies = |index: &SemanticIndex| {
+        index
+            .callee_dependencies()
+            .iter()
+            .filter(|dependency| dependency.usage() == CalleeUsage::Value)
+            .map(|dependency| dependency.name().to_owned())
+            .collect::<Vec<_>>()
+    };
+    for code in call_contexts("if (k) library(mask); source(evalq('a.R'))") {
+        let incomplete = build_with(&code, MissingPackageResolver);
+        assert_eq!(dependencies(&incomplete), ["evalq"]);
+        let resolver = TestImportsResolver::with_base().with_exports("mask", &["evalq"]);
+        assert_eq!(
+            dependencies(&build_with(&code, resolver)),
+            Vec::<String>::new()
+        );
+    }
+}
+
+#[test]
+fn test_candidate_fold_dependencies() {
+    // R uses base::c unless mine masks it. A user function may return a
+    // path too, but without a value rule Oak cannot fold that call.
+    for (body, expected) in [
+        ("source(c('a.R'))", &["c"][..]),
+        ("if (k) c <- mine; source(c('a.R'))", &["c"][..]),
+        ("source(my_path('a.R'))", &[][..]),
+        // A bare call skips the scalar in R. The parenthesized call tries
+        // to call it and fails. Neither changes root before sourcing.
+        (
+            "root <- 'keep.R'; identity <- 1; base::source(identity('a.R'))",
+            &[][..],
+        ),
+        (
+            "root <- 'keep.R'; identity <- 1; base::source((identity)('a.R'))",
+            &[][..],
+        ),
+    ] {
+        for code in call_contexts(body) {
+            let index = index_with_base(&code);
+            let values: Vec<_> = index
+                .callee_dependencies()
+                .iter()
+                .filter(|dependency| dependency.usage() == CalleeUsage::Value)
+                .map(|dependency| dependency.name())
+                .collect();
+            assert_eq!(values, expected);
+            if code == body && body.starts_with("root") {
+                assert_eq!(
+                    index.export_values().get("root"),
+                    Some(&Value::Character(vec![Some("keep.R".to_string())]))
+                );
+            }
+        }
+    }
+}
+
+fn call_contexts(body: &str) -> [String; 3] {
+    [
+        body.to_string(),
+        format!("outer <- function() {{ {body} }}"),
+        format!("outer <- function() {{ inner <- function() {{ {body} }} }}"),
+    ]
 }
 
 #[test]
@@ -472,17 +818,36 @@ fn test_environment_use_precedes_the_code_it_places() {
     ]);
 }
 
+const CAPTURED_WRITES: [(&str, &str); 2] = [
+    ("delayedAssign", "delayedAssign('x', e <- 3, eval.env = e)"),
+    ("bquote", "bquote(.(e <- 3), where = e)"),
+];
+
 #[test]
 fn test_conditional_reader_keeps_written_order() {
-    let code = "e <- environment()\nif (flag) evalq <- function(expr, envir) { expr; envir }\nevalq(e <- 3, e)";
-    assert_eq!(reaching_lines(code, "e)"), [
-        "e <- environment()",
-        "evalq(e <- 3, e)"
-    ]);
+    for (name, call) in CAPTURED_WRITES {
+        let code = format!("g <- function() {{ {name} <<- h }}\ne <- environment()\n{call}");
+        assert_eq!(reaching_lines(&code, "e)"), [call, "e <- environment()"]);
+    }
+    for implementation in ["expr", "{ expr; envir }"] {
+        let body = format!("\ne <- environment()\nif (flag) evalq <- function(expr, envir) {implementation}\nevalq(e <- 3, e)\n");
+        for code in call_contexts(&body) {
+            assert_eq!(reaching_lines(&code, "e)"), [
+                "e <- environment()",
+                "evalq(e <- 3, e)"
+            ]);
+        }
+    }
 }
 
 #[test]
 fn test_lazily_shadowed_reader_keeps_written_order() {
+    for (name, call) in CAPTURED_WRITES {
+        let code = format!(
+            "f <- function() {{\ne <- environment()\n{call}\n}}\n{name} <- function(...) NULL"
+        );
+        assert_eq!(reaching_lines(&code, "e)"), [call, "e <- environment()"]);
+    }
     let code = "f <- function() {\ne <- environment()\nevalq(e <- 3, e)\n}\nevalq <- function(expr, envir) { expr; envir }";
     assert_eq!(reaching_lines(code, "e)"), [
         "e <- environment()",
@@ -1417,18 +1782,52 @@ impl ImportsResolver for TableResolver<'_> {
 
     fn resolve_effects(&mut self, name: &str, _: UseKind, attached: &[String]) -> ImportedEffects {
         ImportedEffects::Settled(
-            attached
-                .iter()
-                .rev()
-                .map(String::as_str)
+            attach_order(attached)
+                .map(|(_, package)| package)
                 .chain(["base"])
                 .find_map(|package| self.0.lookup(package, name)),
         )
     }
 
+    fn attach_may_bind(&mut self, package: &str, name: &str, _: UseKind) -> bool {
+        self.0.lookup(package, name).is_some()
+    }
+
+    fn attach_lookup(
+        &mut self,
+        name: &str,
+        _: UseKind,
+        attached: &[String],
+        changed: Range<usize>,
+    ) -> AttachLookup {
+        for (site, package) in attach_order(attached) {
+            if let Some(declaration) = self.0.lookup(package, name) {
+                if changed.contains(&site) {
+                    return AttachLookup::Supplier {
+                        site,
+                        declaration: Some(declaration),
+                    };
+                }
+                break;
+            }
+        }
+        AttachLookup::NotSupplier
+    }
+
     fn declarations(&self) -> &DeclarationTable {
         self.0
     }
+}
+
+// A re-attach doesn't move a package up the search path. The first
+// library() both fixes its position and supplies its diagnostic site.
+fn attach_order(attached: &[String]) -> impl Iterator<Item = (usize, &str)> {
+    attached
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(site, package)| !attached[..*site].contains(package))
+        .map(|(site, package)| (site, package.as_str()))
 }
 
 /// The lines of the definitions that reach the use at the last occurrence of

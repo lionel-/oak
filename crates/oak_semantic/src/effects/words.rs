@@ -26,6 +26,7 @@ use crate::declaration::Hole;
 use crate::declaration::Operand;
 use crate::declaration::TypeExpr;
 use crate::effects::call_match::ArgumentEffect;
+use crate::effects::call_match::ArgumentOrder;
 use crate::effects::call_match::CallMatch;
 use crate::effects::call_match::Placement;
 use crate::effects::literal_string;
@@ -270,17 +271,28 @@ impl CallMatch<'_> {
         // Siblings cannot change a frame fixed by the declaration. A supplied
         // environment can move ahead of captured code only if it crosses no
         // effects. In particular `delayedAssign()` forces `x` before `assign.env`.
-        let supplied = self.matched.arguments().any(|arg| {
-            arg.value.is_some() &&
-                arg.formal
-                    .is_some_and(|name| declaration.environment_argument(name))
-        });
         let captured = |name: &str| {
             !matches!(
                 declaration.evaluation_of(name),
                 None | Some(Evaluation::Qualified(_))
             ) || delayed.is_some_and(|(value, _)| value == name)
         };
+        // A handler agrees with written order unless an environment read
+        // must cross captured code. The same code is exempt from the
+        // inertness check because it runs after the environment is read.
+        let mut supplied = false;
+        let mut saw_code = false;
+        let mut reorder = false;
+        for argument in self.matched.arguments() {
+            let (Some(name), Some(_)) = (argument.formal, argument.value) else {
+                continue;
+            };
+            if declaration.environment_argument(name) {
+                supplied = true;
+                reorder |= saw_code;
+            }
+            saw_code |= captured(name);
+        }
         let in_order = !misplaced && (!supplied || self.other_arguments_inert(captured, ctx));
         let value_elsewhere = delayed.and_then(|(name, env)| {
             // A literal reads no bindings in `eval.env`.
@@ -311,15 +323,23 @@ impl CallMatch<'_> {
                 argument
                     .formal
                     .is_some_and(|formal| value_elsewhere == Some(formal));
-            let before_code = supplied &&
-                in_order &&
-                argument
-                    .formal
-                    .is_some_and(|name| declaration.environment_argument(name));
+            let order = if !reorder || !in_order {
+                ArgumentOrder::Written
+            } else if argument.formal.is_some_and(captured) {
+                ArgumentOrder::AfterEnvironment
+            } else if argument
+                .formal
+                .is_some_and(|name| declaration.environment_argument(name))
+            {
+                ArgumentOrder::BeforeCode
+            } else {
+                ArgumentOrder::Written
+            };
             arguments.push(ArgumentEffect {
+                uncertain: false,
                 effect,
                 elsewhere,
-                before_code,
+                order,
                 delayed_value: delayed.is_some_and(|(value, _)| argument.formal == Some(value)),
             });
         }
@@ -987,9 +1007,10 @@ struct AssignOperands<'d> {
 /// run, as in `library(source("a.R"), nonexistent = TRUE)`.
 fn inert_arguments(count: usize) -> Vec<ArgumentEffect> {
     let inert = ArgumentEffect {
+        uncertain: false,
         effect: Some(ResolvedArgumentEffect::Quote { holes: Vec::new() }),
         elsewhere: false,
-        before_code: false,
+        order: ArgumentOrder::Written,
         delayed_value: false,
     };
     vec![inert; count]

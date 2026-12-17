@@ -704,7 +704,7 @@ fn evaluates_first_argument_here(
         .get(&call.syntax().text_trimmed_range())
         .and_then(|resolution| match &resolution.arguments {
             ArgumentEffects::Ordinary => None,
-            ArgumentEffects::Scanned { actuals, .. } => actuals.first(),
+            ArgumentEffects::Scanned(actuals) => actuals.first(),
             ArgumentEffects::Walked => {
                 stdext::debug_panic!("Replacement target inspected after the walk");
                 None
@@ -1154,12 +1154,15 @@ mod tests {
     use super::CallHead;
     use super::SemanticIndexBuilder;
     use crate::effects::DeclarationTable;
+    use crate::resolver::ImportedEffects;
     use crate::semantic_index::CalleeSite;
     use crate::semantic_index::ScopeId;
     use crate::semantic_index::UseKind;
     use crate::stubs::bundled_declarations;
     use crate::stubs::parse_stub;
+    use crate::ImportsResolver;
     use crate::NoopImportsResolver;
+    use crate::SourceResolution;
 
     #[test]
     fn writer_probe_visits_each_use_once() {
@@ -1201,13 +1204,11 @@ mod tests {
     #[test]
     fn test_scan_only_site() {
         // Finish without a walk to exercise an evaluation for which the
-        // builder never receives a use. A failed fold is still consumed.
+        // builder never receives a use. The path depends on base::c.
         let source = "base::source((c)('a.R')); c <- identity";
         let tree = parse(source, RParserOptions::default()).tree();
-        let mut builder = SemanticIndexBuilder::new(
-            tree.syntax().text_trimmed_range(),
-            NoopImportsResolver::new(bundled_declarations()),
-        );
+        let mut builder =
+            SemanticIndexBuilder::new(tree.syntax().text_trimmed_range(), BaseImports);
         builder.scan_file(&tree.statements());
         let index = builder.finish();
         let [value] = index.callee_dependencies() else {
@@ -1239,16 +1240,34 @@ mod tests {
 
     #[test]
     fn test_helper_import_flag() {
-        let flags = ["helper <- function(p) p; ", ""].map(|prefix| {
-            let code = format!("root <- 'x'; {prefix}base::source(helper('a.R'))");
-            let tree = parse(&code, RParserOptions::default()).tree();
-            let mut builder = SemanticIndexBuilder::new(
-                tree.syntax().text_trimmed_range(),
-                NoopImportsResolver::new(bundled_declarations()),
-            );
-            builder.scan_file(&tree.statements());
-            builder.scan.import_dependent_write
-        });
-        assert_eq!(flags, [false, true]);
+        // A failed fold depends on import lookup only if a candidate has a
+        // value rule. Base::c does; neither definition of helper does.
+        for (head, expected) in [("c", [false, true]), ("helper", [false, false])] {
+            let flags = [format!("{head} <- function(p) p; "), String::new()].map(|prefix| {
+                let code = format!("root <- 'x'; {prefix}base::source({head}('a.R'))");
+                let tree = parse(&code, RParserOptions::default()).tree();
+                let mut builder =
+                    SemanticIndexBuilder::new(tree.syntax().text_trimmed_range(), BaseImports);
+                builder.scan_file(&tree.statements());
+                builder.scan.import_dependent_write
+            });
+            assert_eq!(flags, expected);
+        }
+    }
+
+    struct BaseImports;
+
+    impl ImportsResolver for BaseImports {
+        fn resolve_source(&mut self, _path: &str) -> Option<SourceResolution> {
+            None
+        }
+
+        fn resolve_effects(&mut self, name: &str, _: UseKind, _: &[String]) -> ImportedEffects {
+            ImportedEffects::Settled(self.declarations().lookup("base", name))
+        }
+
+        fn declarations(&self) -> &DeclarationTable {
+            bundled_declarations()
+        }
     }
 }

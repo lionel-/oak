@@ -55,6 +55,7 @@ use super::replacement_root;
 use super::CallHead;
 use super::SemanticIndexBuilder;
 use crate::effects::ArgumentEffect;
+use crate::effects::ArgumentOrder;
 use crate::effects::AssignBinding;
 use crate::effects::CallContext;
 use crate::effects::CallEnv;
@@ -889,9 +890,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // `assign("local", local({ ... }))` resolves before the new binding.
         let enclosing = self.scan.enclosing_selection;
         let effect_selection = selection.max(enclosing);
-        self.scan.enclosing_selection = effect_selection;
         self.scan_call_arguments(call, arg_effects, selection);
-        self.scan.enclosing_selection = enclosing;
 
         // Keep the assignment-site marker even when the call cannot publish
         // a binding. The walk uses it for navigation within the dead code.
@@ -1033,6 +1032,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let actuals: Vec<_> = items
             .iter()
             .map(|item| Actual {
+                uncertain: false,
                 delayed_value: false,
                 effect: None,
                 placement: ActualPlacement::Selected,
@@ -1053,10 +1053,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .call_resolutions
             .entry(call.syntax().text_trimmed_range())
             .or_default()
-            .arguments = ArgumentEffects::Scanned {
-            actuals,
-            uncertain_callee: false,
-        };
+            .arguments = ArgumentEffects::Scanned(actuals);
     }
 
     fn scan_quoted_block_in_caller(&mut self, quoted: &RCall, expr: &AnyRExpression) {
@@ -1073,13 +1070,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     .and_then(|arg| arg.value())
                     .is_some_and(|value| value.syntax().text_trimmed_range() == block);
                 ArgumentEffect {
+                    uncertain: false,
                     delayed_value: false,
                     effect: is_block.then_some(ResolvedArgumentEffect::EvalQ {
                         env: EvalEnv::Current,
                         timing: EvalTiming::Eager,
                     }),
                     elsewhere: false,
-                    before_code: false,
+                    order: ArgumentOrder::Written,
                 }
             })
             .collect();
@@ -1097,9 +1095,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Arguments evaluated elsewhere (see [`ArgumentEffect::elsewhere`]) read
     /// no values.
     ///
-    /// If the callee is uncertain, its argument annotations may not apply.
-    /// Treat eager bodies as ordinary arguments. Quoted or deferred bodies
-    /// may instead execute at an unknown time, so veto the names they may write.
+    /// Where candidates disagree, treat eager bodies as ordinary arguments.
+    /// Quoted or deferred bodies may instead execute at an unknown time, so
+    /// veto the names they may write.
     fn scan_call_arguments(
         &mut self,
         call: &RCall,
@@ -1108,40 +1106,44 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ) {
         let Ok(args) = call.arguments() else { return };
         let items = args.items();
-        let uncertain_callee = selection != EffectSelection::Settled;
-        // When the reader is uncertain, either argument order is possible.
-        // Keep the entry bindings as well as the block's writes at the
-        // environment use, even for a reader shadowed in a lazy body.
-        let disputed = selection == EffectSelection::Disputed ||
-            (uncertain_callee && arguments.iter().flatten().any(|arg| arg.before_code));
-        if arguments.is_none() && !disputed {
+        let Some(arguments) = arguments else {
             for arg in items.iter().flatten() {
                 if let Some(value) = arg.value() {
                     self.scan_ordinary_argument(&value);
                 }
             }
             return;
-        }
-        let arguments = arguments.unwrap_or_else(|| vec![ArgumentEffect::default(); items.len()]);
+        };
         let actuals: Vec<_> = arguments
             .into_iter()
             .map(|argument| {
                 let placement = if argument.elsewhere {
                     ActualPlacement::Unidentified
-                } else if disputed {
+                } else if argument.uncertain &&
+                    (selection == EffectSelection::Disputed ||
+                        argument.order == ArgumentOrder::AfterEnvironment)
+                {
                     ActualPlacement::Disputed
                 } else {
                     ActualPlacement::Selected
                 };
                 Actual {
+                    uncertain: argument.uncertain,
                     delayed_value: argument.delayed_value,
                     effect: argument.effect,
                     placement,
-                    before_code: !uncertain_callee && argument.before_code,
+                    before_code: !argument.uncertain && argument.order == ArgumentOrder::BeforeCode,
                 }
             })
             .collect();
         for (value, actual) in Actual::in_order(&items, &actuals) {
+            let enclosing = self.scan.enclosing_selection;
+            if actual.uncertain {
+                // Only a disagreement about this actual can make its nested
+                // effects less certain. A dispute about another argument or
+                // the call's own effects does not change how this one runs.
+                self.scan.enclosing_selection = enclosing.max(selection);
+            }
             let elsewhere = actual.placement == ActualPlacement::Unidentified;
             let effect = &actual.effect;
             // A lazy body in an environment Oak doesn't identify is analyzed
@@ -1169,9 +1171,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 );
             LoopVisitor::<Scan>::in_actual(self, actual.placement, &value, |this| {
                 if elsewhere {
-                    this.without_lookup_point(|this| {
-                        this.scan_argument(&value, actual, uncertain_callee)
-                    });
+                    this.without_lookup_point(|this| this.scan_argument(&value, actual));
                     if unplaced_eager_body {
                         this.unknown_write();
                     }
@@ -1180,19 +1180,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         this.record_unplaced_lazy_bindings(&value);
                     }
                 } else {
-                    this.scan_argument(&value, actual, uncertain_callee);
+                    this.scan_argument(&value, actual);
                 }
             });
+            self.scan.enclosing_selection = enclosing;
         }
         let resolution = self
             .scan
             .call_resolutions
             .entry(call.syntax().text_trimmed_range())
             .or_default();
-        resolution.arguments = ArgumentEffects::Scanned {
-            actuals,
-            uncertain_callee,
-        };
+        resolution.arguments = ArgumentEffects::Scanned(actuals);
     }
 
     fn scan_ordinary_argument(&mut self, value: &AnyRExpression) {
@@ -1201,9 +1199,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         });
     }
 
-    fn scan_argument(&mut self, value: &AnyRExpression, actual: &Actual, uncertain_callee: bool) {
-        if !uncertain_callee {
-            return self.scan_chosen_argument(value, actual, false);
+    fn scan_argument(&mut self, value: &AnyRExpression, actual: &Actual) {
+        if !actual.uncertain {
+            return self.scan_chosen_argument(value, actual);
         }
         // If another callee might receive a promise, its writes can outlive
         // this call. For a selected capture or deferred body whose syntax is
@@ -1220,15 +1218,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         ) {
             self.veto_argument_writes(value);
         }
-        self.with_promise_writes(|this| this.scan_chosen_argument(value, actual, true));
+        self.with_promise_writes(|this| this.scan_chosen_argument(value, actual));
     }
 
-    fn scan_chosen_argument(
-        &mut self,
-        value: &AnyRExpression,
-        actual: &Actual,
-        uncertain_callee: bool,
-    ) {
+    fn scan_chosen_argument(&mut self, value: &AnyRExpression, actual: &Actual) {
         match &actual.effect {
             None => self.scan_ordinary_argument(value),
             // Quoted argument: only the unquoted holes are live. Scan these,
@@ -1251,7 +1244,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 (EvalEnv::Current, EvalTiming::Eager) => {
                     LoopVisitor::<Scan>::in_region(
                         self,
-                        Evaluation::evalq(*env, *timing, uncertain_callee, actual.placement),
+                        actual.evaluation(*env, *timing),
                         value,
                         |this| this.scan_expression(value),
                     );
@@ -1304,7 +1297,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     });
                     LoopVisitor::<Scan>::in_region(
                         self,
-                        Evaluation::evalq(*env, *timing, uncertain_callee, actual.placement),
+                        actual.evaluation(*env, *timing),
                         value,
                         |this| {
                             this.scan_expression(value);
@@ -2019,14 +2012,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
     /// For a name not definitely bound here, determine whether writes may
     /// make a bare call reach a different function than imports lookup finds.
-    /// Conditional bindings, unordered hooks and file-wide `<<-` targets all
-    /// prevent trusting the imported function, and so does a region whose
-    /// code may run again after a rebinding or in an environment the scan
-    /// can't identify.
-    pub(super) fn callee_may_be_rebound(&self, sym: &str, competing: bool) -> bool {
+    /// Unordered hooks and file-wide `<<-` targets prevent trusting the
+    /// imported function, as does a region whose code may run again after
+    /// a rebinding or in an environment the scan can't identify.
+    pub(super) fn callee_may_be_rebound(&self, sym: &str) -> bool {
         let state = &self.scan.bound_so_far;
         self.scan.order != ScanOrder::AtSite ||
-            competing ||
             state.is_vetoed(sym) ||
             state.has_unordered_hooks() ||
             self.scan.super_targets.has_named_target(sym)
@@ -2068,12 +2059,8 @@ pub(super) struct CallResolution {
 pub(super) enum ArgumentEffects {
     #[default]
     Ordinary,
-    /// The scan's decision for each argument, in call order. If another
-    /// callee may run, its argument rules may differ from these decisions.
-    Scanned {
-        actuals: Vec<Actual>,
-        uncertain_callee: bool,
-    },
+    /// The scan's decision for each argument, in call order.
+    Scanned(Vec<Actual>),
     Walked,
 }
 
@@ -2877,6 +2864,7 @@ pub(super) enum ScanOrder {
 /// The selected treatment for one actual, including whether the evaluation
 /// could take place outside the frame selected for indexing.
 pub(super) struct Actual {
+    uncertain: bool,
     pub(super) delayed_value: bool,
     /// Visit this inert argument before the code it places.
     before_code: bool,
@@ -2885,6 +2873,10 @@ pub(super) struct Actual {
 }
 
 impl Actual {
+    pub(super) fn evaluation(&self, env: EvalEnv, timing: EvalTiming) -> Evaluation {
+        Evaluation::evalq(env, timing, self.uncertain, self.placement)
+    }
+
     /// Keep the decisions in source order for syntax lookups. Both passes
     /// visit inert environments first: even a name must see the bindings
     /// and attached packages from before the block runs.

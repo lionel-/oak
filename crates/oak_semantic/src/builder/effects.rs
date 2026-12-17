@@ -24,6 +24,7 @@ use crate::effects::AssignBinding;
 use crate::effects::AttachTarget;
 use crate::effects::CallContext;
 use crate::effects::CallMatch;
+use crate::effects::CalleeCandidate;
 use crate::effects::CalleeImport;
 use crate::effects::CalleeOrigin;
 use crate::effects::CalleeResolution;
@@ -169,19 +170,65 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         head: &CallHead,
         resolution: &CalleeResolution,
     ) -> (CallEffects, bool) {
-        let uncertain_callee = resolution.is_uncertain(Declaration::has_effects);
-        let mut selection = if !uncertain_callee {
-            EffectSelection::Settled
-        } else if resolution.call_is_disputed() {
+        let selection = if resolution.disputed() || resolution.has_possible_attach() {
             EffectSelection::Disputed
-        } else {
+        } else if resolution.call_is_disputed() {
             EffectSelection::Unfixed
+        } else {
+            EffectSelection::Settled
         };
-        let Some(declaration) = resolution.declaration() else {
+        let selected = resolution
+            .declaration()
+            .map(|declaration| CallMatch::new(declaration, call));
+        let uses_skip = !resolution.skip_producers.is_empty() &&
+            selected
+                .as_ref()
+                .is_some_and(|matched| matched.declaration().has_effects());
+        let mut arguments = None;
+        let mut argument_lookups = false;
+        if let Some(matched) = &selected {
+            let mut bindings = ScanBindings { builder: self };
+            let mut ctx = CallContext::new(&mut bindings);
+            arguments = matched.argument_effects(&mut ctx);
+            argument_lookups = ctx.uses_imported_frame();
+            let imports = ctx.into_callee_imports();
+            self.record_callee_imports(imports);
+            if uses_skip && matched.is_rejected() {
+                // A skip that selected this handler suppressed its arguments
+                // even if another candidate would evaluate them.
+                let captures_write = arguments
+                    .as_deref()
+                    .is_some_and(|args| self.changes_argument_index(call, args));
+                self.consume_effect_skip(resolution, captures_write);
+            }
+        }
+        // An undeclared call with no competing callee must not pay for
+        // a join, including the context for the competitors' lookups.
+        if selection != EffectSelection::Settled {
+            let mut bindings = ScanBindings { builder: self };
+            let mut ctx = CallContext::new(&mut bindings);
+            arguments = joined_arguments(
+                call,
+                resolution,
+                arguments,
+                selected.as_ref().is_some_and(CallMatch::is_rejected),
+                &mut ctx,
+            );
+            argument_lookups |= ctx.uses_imported_frame();
+            let imports = ctx.into_callee_imports();
+            argument_lookups |= !imports.is_empty();
+            self.record_callee_imports(imports);
+        }
+        let Some(call_match) = selected else {
             let mut effects = CallEffects {
                 continuation: resolution.continuation,
                 unknown_write: self.may_write_unknown_names(call, head, resolution),
                 selection,
+                target_lookups: argument_lookups,
+                effects: Effects {
+                    arguments,
+                    ..Effects::default()
+                },
                 ..CallEffects::default()
             };
             if let Some(writer) = resolution.possible_writer() {
@@ -194,7 +241,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 effects.effects.source = call_match.source(&mut ctx);
                 if effects.effects.source.is_some() {
                     effects.unknown_write = writer.has_assign() || writer.has_eval();
-                    effects.target_lookups = ctx.uses_imported_frame();
+                    effects.target_lookups |= ctx.uses_imported_frame();
                 }
                 let imports = ctx.into_callee_imports();
                 effects.target_lookups |= !imports.is_empty();
@@ -206,25 +253,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             }
             return (effects, false);
         };
-        let uses_skip = !resolution.skip_producers.is_empty() && declaration.has_effects();
-        let call_match = CallMatch::new(declaration, call);
-
-        let mut bindings = ScanBindings { builder: self };
-        let mut ctx = CallContext::new(&mut bindings);
-
-        // R rejects the call before forcing any argument, so the call has no
-        // effect and its arguments are never evaluated.
-        let arguments = call_match.argument_effects(&mut ctx);
-        let argument_lookups = ctx.uses_imported_frame();
+        let declaration = call_match.declaration();
         if call_match.is_rejected() {
-            if uses_skip {
-                let captures_write = arguments
-                    .as_deref()
-                    .is_some_and(|args| self.changes_argument_index(call, args));
-                self.consume_effect_skip(resolution, captures_write);
-            }
+            // The selected handler has no effect. Another candidate may
+            // still accept the call and force its arguments.
             log::trace!(
-                "Call at {:?} has no effect: R rejects its arguments",
+                "Selected handler at {:?} rejects the arguments",
                 call.syntax().text_trimmed_range()
             );
             let effects = CallEffects {
@@ -233,6 +267,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     ..Effects::default()
                 },
                 selection,
+                target_lookups: argument_lookups,
                 ..CallEffects::default()
             };
             return (effects, false);
@@ -243,6 +278,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // are dropped and the call counts as an unknown write. The argument
         // effects are kept for the walk's scopes, but every argument counts
         // as evaluated elsewhere, so none reads or establishes values.
+        let mut bindings = ScanBindings { builder: self };
+        let mut ctx = CallContext::new(&mut bindings);
         let misplaced = call_match.is_misplaced();
         let in_caller = declaration.has_eval() && call_match.evaluates_in_caller(&mut ctx);
         let eval_lookups = in_caller && ctx.uses_imported_frame();
@@ -272,17 +309,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if uses_skip {
             self.consume_effect_skip(resolution, writer || changes_arguments);
         }
-        if resolution.local_competitor.is_some() &&
-            !changes_arguments &&
-            arguments.is_some() &&
-            !writer &&
-            !declaration.has_attach()
-        {
-            // Both readings place the arguments alike. Keep the value
-            // uncertainty without joining a skipped execution of the body.
-            selection = EffectSelection::Unfixed;
-        }
-
         let (attach, dynamic_attach, attach_candidates) = match attach {
             None => (None, false, Vec::new()),
             Some(AttachTarget::Static(name)) => (Some(name), false, Vec::new()),
@@ -306,10 +332,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             dynamic_source ||
             (declaration.has_assign() && assign.is_none());
 
-        let evaluated_expr = call_match
-            .eval_expr()
-            .cloned()
-            .and_then(|expr| self.resolve_evaluated_expr(expr, in_caller && !uncertain_callee));
+        let evaluated_expr = call_match.eval_expr().cloned().and_then(|expr| {
+            self.resolve_evaluated_expr(expr, in_caller && selection == EffectSelection::Settled)
+        });
         // `eval(expr, e)` only places code when it recovers the expression
         // to scan, as in `eval(quote(x <- 1), e)`.
         let eval_placement =
@@ -582,6 +607,72 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             });
         }
     }
+}
+
+/// Compare actuals in source order, not by formal name. The indexed
+/// reading supplies the scopes unless it rejects the call, in which case
+/// the first accepting candidate supplies them. If all candidates reject
+/// the call, no argument runs. If only some reject it, the join marks
+/// every argument uncertain, even one the other candidates quote.
+fn joined_arguments(
+    call: &RCall,
+    resolution: &CalleeResolution,
+    mut arguments: Option<Vec<ArgumentEffect>>,
+    mut rejected: bool,
+    ctx: &mut CallContext<'_>,
+) -> Option<Vec<ArgumentEffect>> {
+    for (index, candidate) in resolution.candidates().enumerate() {
+        if matches!(candidate, CalleeCandidate::Unconfirmed) {
+            // Even an ordinary actual may be quoted by the missing handler.
+            // Rejection by the selected handler does not rule out evaluation.
+            let actuals = arguments.get_or_insert_with(|| {
+                vec![
+                    ArgumentEffect::default();
+                    call.arguments().map_or(0, |args| args.items().len())
+                ]
+            });
+            for actual in actuals {
+                if rejected {
+                    *actual = ArgumentEffect::default();
+                }
+                actual.uncertain = true;
+            }
+            return arguments;
+        }
+        if index == 0 {
+            continue;
+        }
+        let matched = candidate
+            .declaration()
+            .map(|declaration| CallMatch::new(declaration, call));
+        let rejects = matched.as_ref().is_some_and(CallMatch::is_rejected);
+        if rejected && rejects {
+            continue;
+        }
+        let alternative = matched
+            .as_ref()
+            .and_then(|matched| matched.argument_effects(ctx));
+        if arguments.is_none() && alternative.is_none() {
+            continue;
+        }
+        let actuals = arguments.get_or_insert_with(|| {
+            vec![ArgumentEffect::default(); alternative.as_ref().map_or(0, Vec::len)]
+        });
+        let ordinary = ArgumentEffect::default();
+        for (index, actual) in actuals.iter_mut().enumerate() {
+            let other = alternative.as_ref().map_or(&ordinary, |args| &args[index]);
+            if rejected {
+                *actual = other.clone();
+            }
+            if rejected || rejects {
+                actual.uncertain = true;
+            } else {
+                actual.join_treatment(other);
+            }
+        }
+        rejected = false;
+    }
+    arguments
 }
 
 /// A concrete winning supplier can challenge the scope we indexed, but

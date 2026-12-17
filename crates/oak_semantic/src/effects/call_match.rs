@@ -16,6 +16,8 @@ use crate::declaration::FormalRef;
 use crate::declaration::Lookup;
 use crate::effects::operand::CallOperands;
 use crate::effects::ResolvedArgumentEffect;
+use crate::semantic_index::EvalEnv;
+use crate::semantic_index::EvalTiming;
 use crate::semantic_index::UseKind;
 use crate::signature::match_arguments;
 use crate::signature::ArgumentMatch;
@@ -65,6 +67,9 @@ pub type ArgumentUses = SmallVec<[ArgumentUse; 2]>;
 /// What a call does with one of its arguments.
 #[derive(Debug, Clone, Default)]
 pub struct ArgumentEffect {
+    /// A competing callee treats this actual differently. Keep the chosen
+    /// scope for the walk but also account for a skipped evaluation.
+    pub(crate) uncertain: bool,
     /// The argument's evaluation rule, or `None` for an ordinary argument.
     pub effect: Option<ResolvedArgumentEffect>,
     /// Whether R may evaluate the argument in an environment other than the
@@ -72,8 +77,50 @@ pub struct ArgumentEffect {
     pub elsewhere: bool,
     /// A captured assignment value can run when the binding is forced.
     pub(crate) delayed_value: bool,
-    /// Read this inert environment before the code it places.
-    pub(crate) before_code: bool,
+    pub(crate) order: ArgumentOrder,
+}
+
+/// An environment read and the code it places must agree on their order.
+/// In `evalq(e <- 3, e)` the read sees the old e, but an ordinary call
+/// can read the assignment instead.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ArgumentOrder {
+    #[default]
+    Written,
+    BeforeCode,
+    AfterEnvironment,
+}
+
+impl ArgumentEffect {
+    /// An ordinary argument and an eager block in the caller agree on
+    /// where and when the argument runs. Only the block can establish an
+    /// exact value, so keep ordinary evaluation if either candidate uses it.
+    pub(crate) fn join_treatment(&mut self, other: &Self) {
+        if self.order != other.order ||
+            self.elsewhere != other.elsewhere ||
+            self.delayed_value != other.delayed_value
+        {
+            self.uncertain = true;
+        } else if self.effect != other.effect {
+            if self.eager_in_caller() && other.eager_in_caller() {
+                self.effect = None;
+            } else {
+                self.uncertain = true;
+            }
+        }
+    }
+
+    fn eager_in_caller(&self) -> bool {
+        !self.elsewhere &&
+            !self.delayed_value &&
+            matches!(
+                self.effect,
+                None | Some(ResolvedArgumentEffect::EvalQ {
+                    env: EvalEnv::Current,
+                    timing: EvalTiming::Eager
+                })
+            )
+    }
 }
 
 impl<'a> CallMatch<'a> {

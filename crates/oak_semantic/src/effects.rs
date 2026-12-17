@@ -33,6 +33,7 @@ mod operand;
 mod words;
 
 pub use call_match::ArgumentEffect;
+pub(crate) use call_match::ArgumentOrder;
 pub use call_match::ArgumentUse;
 pub use call_match::ArgumentUses;
 pub use call_match::CallMatch;
@@ -260,12 +261,14 @@ pub struct CalleeResolution {
     // An enclosing binding takes priority in diagnostics, but does not
     // cancel an attach dispute about this call's effects.
     pub(crate) lazy_shadow: Option<TextRange>,
-    /// Conditional bindings, unknown writes, file-wide `<<-` targets, a
-    /// dropped attach binding the name, or a region where the call can run
-    /// more than once or in another environment may make R call a different
-    /// function than lookup found. Unlike `uncertainty`, this flag produces
-    /// no diagnostic.
-    may_be_rebound: bool,
+    /// A file attach can mask a lazy handler without disputing this unit's
+    /// attach order. It rules out a fixed callee but has no diagnostic site.
+    pub(crate) masked: bool,
+    /// Rebinding risks independent of the recorded competitors: an
+    /// unconfirmed lazy shadow, unordered evaluation or hooks, a write
+    /// that vetoes this name, or a file-wide `<<-` target. Each adds an
+    /// ordinary candidate without a diagnostic site.
+    ordinary_rebinding: bool,
 }
 
 /// A possible binding or attach can affect lookup even when it cannot supply
@@ -303,6 +306,26 @@ impl EffectSite {
 /// witness. Try winners from this unit's branches before file-wide candidates.
 #[derive(Debug, Clone)]
 pub(crate) struct AttachUncertainty {
+    pub(crate) witnesses: AttachWitnesses,
+    pub(crate) suppliers: PossibleSuppliers,
+}
+
+/// `Known` lists at least one supplier and requires a lookup for every
+/// possible attach that may bind the name, including sites outside this
+/// unit. A `None` entry is an undeclared export with ordinary arguments.
+///
+/// An incomplete lookup leaves the suppliers `Unknown`. So does an empty
+/// list: if an attach may bind the name but every lookup says it does not,
+/// the scan cannot tell which supplier to count.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum PossibleSuppliers {
+    #[default]
+    Unknown,
+    Known(Vec<Option<Arc<Declaration>>>),
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AttachWitnesses {
     pub(crate) flow: Vec<DroppedAttach>,
     pub(crate) file: Vec<DroppedAttach>,
 }
@@ -312,6 +335,27 @@ pub(crate) struct DroppedAttach {
     pub(crate) package: String,
     pub(crate) attach_range: TextRange,
     pub(crate) declaration: Option<Arc<Declaration>>,
+}
+
+/// A named binding can lack a declaration. An unnamed competitor has no
+/// site or declaration to consult, even if the selected binding has both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CalleeCandidate<'a> {
+    Named(Option<&'a Declaration>),
+    /// No declaration applies to a rebinding. It takes ordinary arguments.
+    Rebinding,
+    /// A possible package supplier whose declaration the scan cannot
+    /// establish. Unlike a local rebinding, it may capture arguments.
+    Unconfirmed,
+}
+
+impl<'a> CalleeCandidate<'a> {
+    pub(crate) fn declaration(self) -> Option<&'a Declaration> {
+        match self {
+            Self::Named(declaration) => declaration,
+            Self::Rebinding | Self::Unconfirmed => None,
+        }
+    }
 }
 
 impl CalleeResolution {
@@ -328,12 +372,54 @@ impl CalleeResolution {
             skip_producers: Lookups::default(),
             uncertainty,
             lazy_shadow: None,
-            may_be_rebound: false,
+            masked: false,
+            ordinary_rebinding: false,
         }
     }
 
     pub fn declaration(&self) -> Option<&Declaration> {
         self.effects.handler()
+    }
+
+    /// The indexed reading comes first. A possible writer competes with
+    /// the indexed reading but is not itself the selected handler.
+    pub(crate) fn candidates(&self) -> impl Iterator<Item = CalleeCandidate<'_>> {
+        let selected = if self.possible_writer().is_some() {
+            CalleeCandidate::Unconfirmed
+        } else if self.origin == CalleeOrigin::Dynamic {
+            CalleeCandidate::Rebinding
+        } else {
+            CalleeCandidate::Named(self.declaration())
+        };
+        let imported = match &self.effects {
+            ImportedEffects::Settled(_) => None,
+            ImportedEffects::Disputed(_) => Some(CalleeCandidate::Unconfirmed),
+            ImportedEffects::PossibleWriter(writer) => Some(CalleeCandidate::Named(Some(writer))),
+        };
+        let local = self.local_competitor.map(|site| match site {
+            EffectSite::Witness(_) => CalleeCandidate::Named(None),
+            EffectSite::Unconfirmed => CalleeCandidate::Rebinding,
+        });
+        let lazy = self.lazy_shadow.map(|_| CalleeCandidate::Named(None));
+        let (known, unknown) = match self.uncertainty.as_ref().map(|attach| &attach.suppliers) {
+            None => (&[][..], None),
+            Some(PossibleSuppliers::Unknown) => (&[][..], Some(CalleeCandidate::Unconfirmed)),
+            Some(PossibleSuppliers::Known(declarations)) => (declarations.as_slice(), None),
+        };
+        let attaches = known
+            .iter()
+            .map(|declaration| CalleeCandidate::Named(declaration.as_deref()));
+        std::iter::once(selected)
+            .chain(imported)
+            .chain(local)
+            .chain(lazy)
+            .chain(attaches)
+            .chain(unknown)
+            .chain(self.masked.then_some(CalleeCandidate::Unconfirmed))
+            .chain(
+                self.ordinary_rebinding
+                    .then_some(CalleeCandidate::Rebinding),
+            )
     }
 
     pub(crate) fn possible_writer(&self) -> Option<&Declaration> {
@@ -353,25 +439,26 @@ impl CalleeResolution {
         self.uncertainty.is_some()
     }
 
-    pub(crate) fn with_may_be_rebound(mut self, may_be_rebound: bool) -> Self {
-        self.may_be_rebound = may_be_rebound;
+    pub(crate) fn with_ordinary_rebinding(mut self, ordinary_rebinding: bool) -> Self {
+        self.ordinary_rebinding = ordinary_rebinding;
         self
     }
 
-    /// Whether a call may reach a different function than lookup found,
-    /// with no diagnostic to report.
-    pub fn may_be_rebound(&self) -> bool {
-        self.may_be_rebound
+    /// Whether local flow or a possible attach can change lookup.
+    pub fn lookup_may_change(&self) -> bool {
+        self.ordinary_rebinding ||
+            self.masked ||
+            self.local_competitor.is_some() ||
+            self.has_possible_attach()
     }
 
     /// Whether R may call a function other than the one whose declaration
-    /// `uses` accepts: the name may be rebound, or lookup recorded an
+    /// `uses` accepts: lookup may change, or lookup recorded an
     /// ambiguity relevant to that declaration. An uncertain callee gives no
-    /// static value, and its argument rules that suppress or defer
-    /// evaluation imply an unknown write. The ambiguity is still reported.
+    /// static value. Argument treatment is joined separately.
     pub fn is_uncertain(&self, uses: fn(&Declaration) -> bool) -> bool {
-        self.call_is_disputed() ||
-            self.may_be_rebound ||
+        self.disputed() ||
+            self.lookup_may_change() ||
             (self.lazy_shadow.is_some() && self.declaration().is_some_and(uses))
     }
 
@@ -382,10 +469,13 @@ impl CalleeResolution {
         Self::new(origin, ImportedEffects::Settled(declaration), None)
     }
 
-    /// A competing attach disputes argument placement and call effects
-    /// even when another witness takes precedence in the diagnostic.
+    /// Only a single named candidate settles the call head. Which facts
+    /// differ between candidates is a separate question.
     pub(crate) fn call_is_disputed(&self) -> bool {
-        self.disputed() || self.has_possible_attach()
+        self.origin == CalleeOrigin::Dynamic ||
+            self.disputed() ||
+            self.lookup_may_change() ||
+            self.lazy_shadow.is_some()
     }
 
     /// Report only uncertainty involving declarations accepted by `uses`,
@@ -416,7 +506,7 @@ impl CalleeResolution {
                 .is_some_and(uses)
                 .then_some(AmbiguityReason::LazyShadow { overwrite_range });
         }
-        let attaches = self.uncertainty.as_ref()?;
+        let attaches = &self.uncertainty.as_ref()?.witnesses;
         let witness = flow_witness(&attaches.flow).or_else(|| {
             attaches
                 .file
@@ -543,7 +633,7 @@ pub enum TargetAccess {
 pub type ResolvedArgumentEffects = Vec<Option<ResolvedArgumentEffect>>;
 
 /// The resolved, per-call effect of one argument. The builder consumes these.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedArgumentEffect {
     /// Quote the argument, then evaluate it in `env`. `timing` says whether
     /// that happens eagerly at the call site (`evalq()`, `local()`) or later
@@ -557,7 +647,7 @@ pub enum ResolvedArgumentEffect {
 
 /// A live expression inside otherwise captured syntax. A dynamic splice flag
 /// can skip a hole; it does not turn the hole into an outstanding promise.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuoteHole {
     Eager(AnyRExpression),
     Possible(AnyRExpression),
@@ -628,5 +718,142 @@ pub fn resolve_quoted_symbol_or_string(value: &AnyRExpression) -> Option<String>
         AnyRExpression::RIdentifier(ident) => Some(ident.name_text()),
         AnyRExpression::AnyRValue(AnyRValue::RStringValue(_)) => literal_string(value),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use biome_rowan::TextRange;
+
+    use super::AttachUncertainty;
+    use super::AttachWitnesses;
+    use super::CalleeCandidate;
+    use super::CalleeOrigin;
+    use super::CalleeResolution;
+    use super::DroppedAttach;
+    use super::EffectSite;
+    use super::PossibleSuppliers;
+    use crate::resolver::ImportedEffects;
+    use crate::stubs::bundled_declarations;
+
+    #[test]
+    fn candidate_disputes() {
+        // A dispute can lose its caution only where candidates agree. Two
+        // undeclared functions agree, but a package dispute with no supplier
+        // to compare must leave every argument uncertain.
+        let check = |resolution: CalleeResolution, expected: &[CalleeCandidate<'_>]| {
+            let candidates: Vec<_> = resolution.candidates().collect();
+            assert_eq!(candidates, expected);
+            assert_eq!(
+                resolution.call_is_disputed(),
+                !matches!(candidates.as_slice(), [CalleeCandidate::Named(_)])
+            );
+        };
+        let ordinary = CalleeResolution::settled(CalleeOrigin::Import, None);
+        let named = CalleeCandidate::Named(None);
+        let rebinding = CalleeCandidate::Rebinding;
+        let unconfirmed = CalleeCandidate::Unconfirmed;
+        check(ordinary.clone(), &[named]);
+        check(CalleeResolution::settled(CalleeOrigin::Dynamic, None), &[
+            rebinding,
+        ]);
+        let Some(writer) = bundled_declarations().lookup("base", "source") else {
+            panic!("Missing source")
+        };
+        let declared = CalleeCandidate::Named(Some(&writer));
+        check(
+            CalleeResolution::settled(CalleeOrigin::Import, Some(Arc::clone(&writer))),
+            &[declared],
+        );
+        check(
+            CalleeResolution::new(
+                CalleeOrigin::Import,
+                ImportedEffects::Disputed(Arc::clone(&writer)),
+                None,
+            ),
+            &[declared, unconfirmed],
+        );
+        check(
+            CalleeResolution::new(
+                CalleeOrigin::Import,
+                ImportedEffects::PossibleWriter(Arc::clone(&writer)),
+                None,
+            ),
+            &[unconfirmed, declared],
+        );
+        let masked = CalleeResolution {
+            masked: true,
+            ..ordinary.clone()
+        };
+        assert!(masked.lookup_may_change());
+        assert!(!masked.has_possible_attach());
+        check(masked, &[named, unconfirmed]);
+        let site = TextRange::default();
+        check(
+            CalleeResolution {
+                lazy_shadow: Some(site),
+                ..ordinary.clone()
+            },
+            &[named, named],
+        );
+        check(
+            CalleeResolution {
+                local_competitor: Some(EffectSite::Witness(site)),
+                ..ordinary.clone()
+            },
+            &[named, named],
+        );
+        check(ordinary.clone().with_ordinary_rebinding(true), &[
+            named, rebinding,
+        ]);
+        check(
+            CalleeResolution {
+                local_competitor: Some(EffectSite::Unconfirmed),
+                ..ordinary.clone()
+            },
+            &[named, rebinding],
+        );
+        // A witness can survive an incomplete lookup. Conversely a known
+        // supplier need not have a site suitable for a diagnostic.
+        let witness = DroppedAttach {
+            package: "mask".to_string(),
+            attach_range: site,
+            declaration: Some(Arc::clone(&writer)),
+        };
+        for (flow, file, suppliers, candidate) in [
+            (vec![], vec![], PossibleSuppliers::Unknown, unconfirmed),
+            (vec![], vec![], PossibleSuppliers::Known(vec![None]), named),
+            (
+                vec![witness.clone()],
+                vec![],
+                PossibleSuppliers::Unknown,
+                unconfirmed,
+            ),
+            (
+                vec![],
+                vec![witness],
+                PossibleSuppliers::Unknown,
+                unconfirmed,
+            ),
+            (
+                vec![],
+                vec![],
+                PossibleSuppliers::Known(vec![Some(Arc::clone(&writer))]),
+                declared,
+            ),
+        ] {
+            check(
+                CalleeResolution {
+                    uncertainty: Some(AttachUncertainty {
+                        witnesses: AttachWitnesses { flow, file },
+                        suppliers,
+                    }),
+                    ..ordinary.clone()
+                },
+                &[named, candidate],
+            );
+        }
     }
 }

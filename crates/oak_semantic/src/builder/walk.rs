@@ -174,10 +174,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                             self.walk_arguments(&args.items());
                         }
                     },
-                    ArgumentEffects::Scanned {
-                        actuals,
-                        uncertain_callee,
-                    } => self.walk_nse_call(call, actuals, uncertain_callee),
+                    ArgumentEffects::Scanned(actuals) => self.walk_nse_call(call, actuals),
                     ArgumentEffects::Walked => {
                         stdext::debug_panic!(
                             "Repeated walk of call at {:?}",
@@ -755,7 +752,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Process a call the scan pass decided is NSE, using the resolved argument
     /// scoping the scan cached. Handle each scoped argument, pushing NSE scopes
     /// inline.
-    fn walk_nse_call(&mut self, call: &RCall, effects: Vec<Actual>, uncertain: bool) {
+    fn walk_nse_call(&mut self, call: &RCall, effects: Vec<Actual>) {
         let Ok(args) = call.arguments() else {
             return;
         };
@@ -779,7 +776,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     ResolvedArgumentEffect::EvalQ { env, timing } => {
                         LoopVisitor::<Walk>::in_region(
                             this,
-                            Evaluation::evalq(*env, *timing, uncertain, actual.placement),
+                            actual.evaluation(*env, *timing),
                             &value,
                             |this| this.walk_nse_argument(*env, *timing, actual.placement, &value),
                         );
@@ -1523,6 +1520,6 @@ mod tests {
             root.syntax().text_trimmed_range(),
             NoopImportsResolver::new(bundled_declarations()),
         );
-        builder.walk_nse_call(&call, vec![], false);
+        builder.walk_nse_call(&call, vec![]);
     }
 }
