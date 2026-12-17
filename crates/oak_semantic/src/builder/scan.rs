@@ -1990,7 +1990,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Unordered hooks and file-wide `<<-` targets prevent trusting the
     /// imported function, as does a region whose code may run again after
     /// a rebinding or in an environment the scan can't identify.
-    pub(super) fn callee_may_be_rebound(&self, sym: &str) -> bool {
+    pub(super) fn has_ordinary_rebinding(&self, sym: &str) -> bool {
         let state = &self.scan.bound_so_far;
         self.scan.order != ScanOrder::AtSite ||
             state.is_vetoed(sym) ||

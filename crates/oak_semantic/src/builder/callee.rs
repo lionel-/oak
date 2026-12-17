@@ -125,7 +125,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         resolution.skip_producers = local.producers;
         resolution.local_competitor = local.competitor;
         resolution.with_ordinary_rebinding(
-            matches!(shadow, Some(EffectSite::Unconfirmed)) || self.callee_may_be_rebound(sym),
+            matches!(shadow, Some(EffectSite::Unconfirmed)) || self.has_ordinary_rebinding(sym),
         )
     }
 
