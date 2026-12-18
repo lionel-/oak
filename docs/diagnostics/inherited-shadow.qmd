@@ -1,0 +1,46 @@
+---
+title: "`inherited-shadow`"
+description: "A call in a sourced file reaches a different function when another file sources it."
+---
+
+## What Oak observed
+
+Oak analyses each file once, as if it ran on its own. Some calls change that analysis, such as `source()` and `library()`, which make names available, or `local()`, which evaluates a block in a new scope. When another file sources this one, a binding or package attach in that file can supply a different function for the same call. Oak reports the call and names each context in which it reaches a different function.
+
+Here `main.R` replaces `source` before sourcing `helpers.R` with `base::source()`:
+
+```r
+source <- identity
+base::source("helpers.R")
+```
+
+and `helpers.R` contains:
+
+```r
+source("utils.R")
+```
+
+Run on its own, `helpers.R` calls base `source()` and loads `utils.R`. Sourced by `main.R`, it calls the `source` that `main.R` defined, which does not load anything. Oak reports the call in `helpers.R`.
+
+## Why it matters
+
+Oak analysed `helpers.R` with the function it reaches on its own: it reads `utils.R` and makes its definitions available in `helpers.R`. When `main.R` runs it, R calls the other function, so navigation, completions and other diagnostics in `helpers.R` may not match what happens.
+
+This is not necessarily an error. Oak is telling you that the meaning of the call depends on who sources the file.
+
+## What to check
+
+- Avoid reusing the names of functions such as `source`, `library` or `local` in a file that sources other files.
+- If the sourced file means the base function, call it with its namespace, as in `base::source("utils.R")`.
+- If the sourced file relies on the function from the sourcing file, define or attach it in the sourced file itself, so the call means the same thing in every context.
+
+## When Oak stays quiet
+
+Oak doesn't report a call that reaches the same function in every context, for example when nothing in the sourcing file binds or attaches its name, or when the call uses a namespace, as in `base::source()`. It also stays quiet when the sourced file binds the name itself before the call:
+
+```r
+source <- base::source
+source("utils.R")
+```
+
+Oak reports only calls whose function changes its analysis. A sourcing file that replaces an ordinary function such as `paste()` doesn't lead to a report.

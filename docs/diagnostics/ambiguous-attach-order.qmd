@@ -1,0 +1,55 @@
+---
+title: "`ambiguous-attach-order`"
+description: "The branches of an `if` attach the same packages in different orders."
+---
+
+## What Oak observed
+
+Both branches of an `if` attach the same packages, but in different orders. Oak reports the whole `if`:
+
+```r
+if (cond) {
+    library(cli)
+    library(rlang)
+} else {
+    library(rlang)
+    library(cli)
+}
+```
+
+## Why it matters
+
+R searches the most recently attached package first. When two attached packages export the same name, the later one masks the earlier one. After this `if`, which package supplies a shared name depends on the branch R took.
+
+Oak has to pick one order to analyse the code after the `if`, so navigation, completions and other diagnostics follow that branch. Oak reports the order even when the packages share no names today, because a later version of either package could add one without any change to your code.
+
+## What to check
+
+Attach the packages in the same order on every branch, or attach them once before the `if`. If you rely on one package masking another, make that explicit by calling the function with its namespace, as in `rlang::abort()`.
+
+## When Oak stays quiet
+
+Oak doesn't report an `if` whose branches attach the packages in the same order:
+
+```r
+if (cond) {
+    library(cli)
+    library(rlang)
+} else {
+    library(cli)
+    library(rlang)
+}
+```
+
+It also ignores packages that are already attached when the `if` runs, because attaching a package again leaves it where it is on the search path. These include packages attached earlier in the file and packages attached before the file runs, for example by a file that sources it or by an earlier notebook cell. If fewer than two packages remain, or their orders agree, Oak stays quiet:
+
+```r
+library(cli)
+if (cond) {
+    library(cli)
+    library(rlang)
+} else {
+    library(rlang)
+    library(cli)
+}
+```

@@ -25,6 +25,10 @@ website:
       - text: "Configuration"
         href: configuration.qmd
 
+      # Links to `diagnostics/index.qmd`, then lists every diagnostic's page.
+      - section: "Diagnostics"
+        contents: "diagnostics/*"
+
 format:
   html:
     theme: cosmo

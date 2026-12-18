@@ -1,0 +1,44 @@
+---
+title: "`source-cycle`"
+description: "The file is part of a cycle in how your project's files load each other."
+---
+
+## What Oak observed
+
+Oak follows `source()` calls, and the files that a loader runs for you, to learn what each file can see. Here it found a cycle: following the loads from this file leads back to it. Oak reports every file in the cycle, at the start of the file.
+
+The simplest cycle is two files that source each other. `a.R` contains:
+
+```r
+source("b.R")
+```
+
+and `b.R` contains:
+
+```r
+source("a.R")
+```
+
+A cycle can also go through a loader. These loaders run files for you, in an order Oak knows:
+
+- A package loads its `R/` files in collation order.
+- A Shiny app loads its `global.R` and `R/` files through `shiny::loadSupport()`.
+- testthat loads `helper*.R` and `setup*.R` before your tests.
+- A notebook runs its cells in document order.
+
+If one of these files calls `source()` on a file that the same loader runs, Oak sees a cycle. For example, in a Shiny app, `R/a.R` sourcing `R/b.R` forms a cycle, because the app also loads `R/b.R` after `R/a.R`. The message names the loader when there is one.
+
+## Why it matters
+
+When two files source each other unconditionally, R never stops loading them and fails once the calls nest too deeply. When the cycle goes through a loader, R runs the sourced file twice. That works, but Oak can't put the files in one order.
+
+Either way, Oak analyses each file in the cycle without what other files supply to it, including the names that the files it sources define. Navigation, completions and other diagnostics in these files are incomplete until the cycle is removed.
+
+## What to check
+
+- Remove the `source()` call that closes the cycle. If two files both need some definitions, move them to a third file that both source.
+- In a package, Shiny app, testthat directory or notebook, don't `source()` a file that the loader already runs. Rely on the loader instead.
+
+## When Oak stays quiet
+
+Oak reports only the files in the cycle. A file that sources into a cycle without being part of it, such as a `main.R` containing `source("a.R")` in the first example, gets no report. Files in other workspace folders are not affected either.

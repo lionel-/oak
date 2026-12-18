@@ -1,0 +1,18 @@
+---
+title: "Diagnostics"
+listing:
+  contents: "*.qmd"
+  type: table
+  fields: [title, description]
+  field-display-names:
+    title: "Code"
+  sort: title
+  filter-ui: false
+  sort-ui: false
+---
+
+Oak reports what it finds while analysing how your files, functions and packages fit together. Each of these reports carries a code, which your editor shows next to the message. This reference has a page for each code. A page explains what Oak observed, why it matters, what to check or change, and when Oak stays quiet. Oak also reports syntax errors and names it can't find, without a code.
+
+Some reports describe code that fails when R runs it. Others describe a choice Oak had to make because R could run the code in more than one way. Oak then analyses the rest of your code as if R took one of them.
+
+All of these diagnostics are experimental. Oak publishes them only when [`oak.diagnostics.experimental.enabled`](../configuration.qmd#oak.diagnostics.experimental.enabled) is on. Without R, Oak checks only syntax.

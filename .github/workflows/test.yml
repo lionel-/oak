@@ -133,6 +133,26 @@ jobs:
           cargo build --locked --release --target wasm32-wasip2 --package zed_oak
           cargo clippy --locked --target wasm32-wasip2 --package zed_oak -- -D warnings
 
+  # `just test` renders the docs after the Rust tests. The `test` job calls
+  # nextest directly, so render them once here rather than installing Quarto on
+  # every OS. The Rust tests check the diagnostic pages against Oak.
+  docs:
+    name: Docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: quarto-dev/quarto-actions/setup@v2
+
+      - name: Install just
+        uses: taiki-e/install-action@v2
+        with:
+          tool: just
+
+      - name: Render
+        run: just render-docs
+
   vscode:
     name: VS Code extension
     runs-on: ubuntu-latest

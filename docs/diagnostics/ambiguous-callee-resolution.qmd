@@ -1,0 +1,58 @@
+---
+title: "`ambiguous-callee-resolution`"
+description: "A call could reach a different function than the one Oak analysed it with, and the difference changes Oak's analysis."
+---
+
+## What Oak observed
+
+Some functions change how Oak reads the code around them. `local()` and `shiny::reactive()` evaluate a block in a new scope, `source()` and `library()` make names available, and the value of `c("helpers.R")` tells Oak which file `source()` reads. When Oak meets a call to one of these functions, it needs to know which function the call reaches.
+
+Oak reports a call when another binding or package could supply the function instead, depending on when the call runs or which branch R took before it. Oak analyses the call with the function it finds first, and the report points at the binding or attach that could change that.
+
+Here `f()` may run before or after `local` is reassigned:
+
+```r
+f <- function() local({ x <- 1 })
+local <- identity
+```
+
+Here `local` is reassigned on only one branch:
+
+```r
+if (cond) local <- identity
+local({ y <- 1 })
+```
+
+And here, attaching shiny on one branch decides whether `reactive()` is shiny's:
+
+```r
+if (cond) library(shiny)
+reactive({
+    x <- 1
+})
+```
+
+## Why it matters
+
+R runs one of the functions, and Oak can't tell which. Oak chose one of them, and its analysis of the code around the call follows that choice. In the first example, Oak reads `x <- 1` as local to the block. If `local` is `identity()` when `f()` runs, `x` is assigned in the body of `f()` instead.
+
+This isn't an error in your code. The report explains why navigation, completions or other diagnostics may not match what R does on some paths.
+
+## What to check
+
+- Use another name for your own function rather than reusing the name of a function such as `local`, `source`, `library` or `c`.
+- Assign or attach unconditionally, before the call, so every path reaches the same function. Attach packages at the top of the file.
+- If you meant the original function, call it with its namespace, as in `base::local()`.
+
+## When Oak stays quiet
+
+Oak doesn't report a call when every path reaches the same function, as when the reassignment runs before the call on every path:
+
+```r
+local <- identity
+local({ x <- 1 })
+```
+
+A call with a namespace, such as `base::local()`, reaches the same function on every path, so Oak doesn't report it either.
+
+Oak also stays quiet when the competing function wouldn't change its analysis, for example when an ordinary function such as `paste()` is reassigned on one branch. A function that Oak can't analyse is not ambiguous on its own.

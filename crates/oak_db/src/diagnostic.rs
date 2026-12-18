@@ -70,7 +70,21 @@ pub enum DiagnosticKind {
 }
 
 impl DiagnosticKind {
+    /// Every kind, in declaration order. Each code has a page in
+    /// `docs/diagnostics/`. The catalogue tests in `oak_db` check the pages
+    /// against this list and this list against the enum's declared variants.
+    pub const ALL: [DiagnosticKind; 7] = [
+        DiagnosticKind::AmbiguousCalleeResolution,
+        DiagnosticKind::AmbiguousAttachOrder,
+        DiagnosticKind::AmbiguousSuperAssignment,
+        DiagnosticKind::LockedSuperAssignment,
+        DiagnosticKind::UninstalledPackage,
+        DiagnosticKind::SourceCycle,
+        DiagnosticKind::InheritedShadow,
+    ];
+
     /// The stable string an LSP consumer reports as the diagnostic `code`.
+    /// Also names the kind's page, `docs/diagnostics/<code>.qmd`.
     pub fn as_str(&self) -> &'static str {
         match self {
             DiagnosticKind::AmbiguousCalleeResolution => "ambiguous-callee-resolution",

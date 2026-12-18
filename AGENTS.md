@@ -129,8 +129,9 @@ Changes to Salsa queries may require cycle handling and an updated `salsa_invent
 
 ```sh
 cargo build
-just test          # cargo nextest run
-just test <name>
+just test          # cargo nextest run, then just render-docs
+just test <name>   # Rust tests only
+just render-docs   # render docs/ with Quarto, failing on warnings
 just clippy
 just format        # cargo +nightly fmt --all, then air format .
 just check-crate-graph
@@ -231,6 +232,8 @@ Do not hard-wrap Markdown source. Keep each paragraph and list item on one line.
 
 ## Docs
 
-`docs/` is a Quarto website. Render it with `quarto render docs` or preview it with `quarto preview docs`; the output in `docs/_site/` and `docs/.quarto/` is ignored.
+`docs/` is a Quarto website. Render it with `quarto render docs` or preview it with `quarto preview docs`; the output in `docs/_site/` and `docs/.quarto/` is ignored. A full `just test` also renders it, through `just render-docs`, so it needs [Quarto](https://quarto.org/docs/get-started/) on the `PATH`. Quarto renders nothing, without an error, when the path to `docs/` contains a hidden directory, so `just render-docs` renders a temporary copy.
+
+Each `DiagnosticKind` code has a page in `docs/diagnostics/`, named after the code. The catalogue tests in `crates/oak_db/src/tests/diagnostic_catalogue.rs` fail when a page is missing or extra, or when a marked example on a page no longer produces the report it shows. When you add a kind, add it to `DiagnosticKind::ALL` and write its page.
 
 Several places describe how the extensions find and start `oak`, their settings and their logs: the pages in `docs/`, `editors/code/README.md`, the extension sections of this file, the user-facing strings in `editors/code/package.json`, and the doc comments and error messages in `editors/code/src/` and `editors/zed/src/lib.rs`. When extension behavior or settings change, update every one of them.

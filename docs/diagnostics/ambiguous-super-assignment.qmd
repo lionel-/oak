@@ -1,0 +1,38 @@
+---
+title: "`ambiguous-super-assignment`"
+description: "The binding that a `<<-` assignment updates may not exist yet when the assignment runs."
+---
+
+## What Oak observed
+
+A `<<-` assignment updates the first binding of its name that R finds in the enclosing environments. Oak found that binding, but it is created after the function containing `<<-` is defined, and Oak can't tell whether it exists by the time the function runs. Oak reports the assigned name and points at the binding:
+
+```r
+make_counter <- function() {
+    increment <- function() count <<- count + 1
+    count <- 0
+    increment
+}
+```
+
+## Why it matters
+
+If `increment()` ran before `count <- 0`, the `<<-` would not find `count` in `make_counter()`. R would keep searching the enclosing environments and update or create a global `count` instead. In this example, `make_counter()` returns `increment` only after creating `count`, so the code is correct, but Oak doesn't analyse when functions are called.
+
+Oak assumes the `<<-` updates the binding it found. Navigation, references and rename follow that choice.
+
+## What to check
+
+Create the binding before defining the function that assigns to it with `<<-`. This makes the target certain wherever the function runs:
+
+```r
+make_counter <- function() {
+    count <- 0
+    increment <- function() count <<- count + 1
+    increment
+}
+```
+
+## When Oak stays quiet
+
+Oak doesn't report a `<<-` whose target binding is created before the function is defined, as in the corrected example above. When no enclosing environment binds the name, R creates a global binding, and Oak doesn't report that either. If a package binds the name instead, Oak reports [`locked-super-assignment`](locked-super-assignment.qmd).

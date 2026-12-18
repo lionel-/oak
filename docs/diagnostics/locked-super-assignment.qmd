@@ -1,0 +1,39 @@
+---
+title: "`locked-super-assignment`"
+description: "A `<<-` assignment would change a package's locked binding, which R refuses."
+---
+
+## What Oak observed
+
+A `<<-` assignment updates the first binding of its name that R finds in the enclosing environments, and creates a global binding if there is none. Oak found no binding of the name in your code, but an attached package binds it. Oak reports the assigned name:
+
+```r
+load_data <- function(path) {
+    data <<- read.csv(path)
+}
+```
+
+Here `data` is a function in the utils package, which R attaches at startup.
+
+## Why it matters
+
+R locks the bindings of attached packages. When `load_data()` runs, the `<<-` doesn't find `data` in the global environment and continues along the search path to the utils package. R then fails with "cannot change value of locked binding for 'data'". This is an error in the code, not a choice Oak made.
+
+## What to check
+
+- Return the value from the function and assign it where you call it: `data <- load_data(path)`. This avoids `<<-` altogether.
+- If you need a global binding, create it at the top level before the function runs, for example with `data <- NULL`. The `<<-` then finds that binding first.
+- Choose a name that no attached package uses.
+
+## When Oak stays quiet
+
+Oak doesn't report a `<<-` that finds a binding in your code first:
+
+```r
+data <- NULL
+load_data <- function(path) {
+    data <<- read.csv(path)
+}
+```
+
+Oak also stays quiet when it doesn't know which names a package exports.

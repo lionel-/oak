@@ -1,6 +1,7 @@
 mod contrib;
 mod cycle_results;
 mod db;
+mod diagnostic_catalogue;
 mod diagnostic_render;
 mod environment;
 mod environment_packages;

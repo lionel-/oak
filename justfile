@@ -1,6 +1,42 @@
-# Run the tests
+# Arguments select Rust tests and skip the docs render.
+# Run the tests, then render the docs site
 test *ARGS:
-  cargo nextest run --no-fail-fast {{ARGS}}
+  #!/usr/bin/env bash
+  set -u
+  status=0
+  cargo nextest run --no-fail-fast {{ARGS}} || status=$?
+  if {{ if ARGS == "" { "true" } else { "false" } }}; then
+    {{quote(just_executable())}} render-docs || status=$?
+  fi
+  exit "$status"
+
+# Quarto renders nothing, and still succeeds, for a project whose path contains
+# a hidden directory, such as a worktree under `.delta/`. So this renders a copy
+# in a temporary directory. It fails if Quarto fails or warns, for example about
+# a link it can't resolve, or if the site is missing.
+# Render the docs site to check it, without keeping the output
+render-docs:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  if ! command -v quarto > /dev/null; then
+    echo "Rendering the docs needs Quarto on the PATH: https://quarto.org/docs/get-started/" >&2
+    exit 1
+  fi
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+  cp -R docs "$tmp/docs"
+  rm -rf "$tmp/docs/_site" "$tmp/docs/.quarto"
+  if ! quarto render "$tmp/docs" > "$tmp/render.log" 2>&1; then
+    cat "$tmp/render.log" >&2
+    exit 1
+  fi
+  if grep "WARN" "$tmp/render.log" >&2; then
+    exit 1
+  fi
+  if [ ! -f "$tmp/docs/_site/diagnostics/index.html" ]; then
+    echo "Quarto rendered no site from docs/" >&2
+    exit 1
+  fi
 
 # Rewrite the diagnostic snapshots in place
 test-insta-diagnostics:
