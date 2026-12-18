@@ -45,7 +45,7 @@ The server also accepts `positron.r.diagnostics.enabled` and `positron.r.diagnos
 
 A boolean, default `false`.
 
-Whether to publish diagnostics that are still experimental: ambiguous effects (like Attach or Source), and uninstalled package.
+Whether to publish diagnostics that are still experimental. See [Diagnostics](diagnostics/index.qmd) for each diagnostic and whether it is experimental.
 
 ## `oak.symbols.includeAssignmentsInBlocks`
 
