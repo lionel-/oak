@@ -989,6 +989,69 @@ fn test_lookup_operands() {
 }
 
 #[test]
+fn test_get_function_takes_an_environment() {
+    let declaration = parse_clean(
+        "function(FUN) declare(oak({ if (.(is.character(FUN))) GetFunction(.(FUN), envir = .(asNamespace(\"base\"))) }))",
+    );
+    assert_eq!(declaration.lookups().collect::<Vec<_>>(), [(
+        formal(0),
+        Lookup::GetFunction
+    )]);
+    let guarded = |operation: &str| {
+        format!("function(x, e) declare(oak({{ if (.(is.character(x))) {operation} }}))")
+    };
+    for (source, message) in [
+        (
+            guarded("GetFunction(.(x), envir = .(asNamespace(e)))"),
+            "`asNamespace()` in a hole takes a string literal, as in `.(asNamespace(\"base\"))`.",
+        ),
+        (
+            guarded("GetFunction(.(x), envir = .(asNamespace()))"),
+            "`asNamespace()` in a hole takes a string literal, as in `.(asNamespace(\"base\"))`.",
+        ),
+        (
+            guarded("GetFunction(.(x), envir = .(substitute(e)))"),
+            "`GetFunction()`'s `envir` takes a formal, an environment operation such as `.(globalenv())`, or `.(asNamespace(\"pkg\"))`.",
+        ),
+        (
+            "function(x) declare(oak({ Eval(.(substitute(x)), envir = .(asNamespace(\"base\"))) }))".to_string(),
+            "`.(asNamespace(\"pkg\"))` is only allowed as the `envir` of `GetFunction()`.",
+        ),
+        (
+            "function(x) declare(oak({ Returns(.(asNamespace(\"base\"))) }))".to_string(),
+            "`.(asNamespace(\"pkg\"))` is only allowed as the `envir` of `GetFunction()`.",
+        ),
+        (
+            "function(x, e) declare(oak({ MatchFun(.(x), envir = .(e)) }))".to_string(),
+            "Only `GetFunction()` takes an `envir`.",
+        ),
+        (
+            "function(x, e) declare(oak({ Get(.(x), envir = .(e)) }))".to_string(),
+            "Only `GetFunction()` takes an `envir`.",
+        ),
+    ] {
+        assert_eq!(messages(&source), [message], "{source}");
+    }
+}
+
+/// The bundled stubs whose `GetFunction()` takes an `envir` write back as
+/// they read.
+#[test]
+fn test_lookup_environment_stubs_round_trip() {
+    let declarations = crate::stubs::bundled_declarations();
+    for function in ["do.call", "kronecker", "Vectorize"] {
+        let Some(declaration) = declarations.lookup_declaration("base", function) else {
+            panic!("Missing base::{function}")
+        };
+        let text = declaration.to_string();
+        assert!(text.contains("envir = "), "{text}");
+        let reparsed = parse_clean(&text);
+        assert_eq!(&reparsed, declaration);
+        assert_eq!(reparsed.to_string(), text);
+    }
+}
+
+#[test]
 fn test_lookups_are_rejected_with_handlers_in_either_order() {
     for (statements, lookup) in [
         (
@@ -1858,6 +1921,11 @@ fn test_round_trip_every_construct() {
         // Lookups
         "function(x, what, f) declare(oak({ Get(.(x)); if (.(is.character(what))) GetFunction(.(what)); MatchFun(.(f)) }))",
         "function(FUN) declare(oak({ Returns(MatchFun(.(FUN))) }))",
+        "function(what, envir = parent.frame()) declare(oak({ if (.(is.character(what))) GetFunction(.(what), envir = .(envir)) }))",
+        "function(what) declare(oak({ if (.(is.character(what))) GetFunction(.(what), envir = .(globalenv())) }))",
+        "function(what) declare(oak({ if (.(is.character(what))) GetFunction(.(what), envir = .(environment())) }))",
+        "function(FUN) declare(oak({ if (.(is.character(FUN))) GetFunction(.(FUN), envir = .(asNamespace(\"base\"))) }))",
+        "function(FUN) declare(oak({ if (.(is.character(FUN))) GetFunction(.(FUN), envir = .(asNamespace(\"my \\\"pkg\\\"\"))) }))",
         // Results
         "function(...) declare(oak({ Returns(Never) }))",
         "function(x) declare(oak({ Returns(.(x)) }))",

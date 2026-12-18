@@ -9,6 +9,7 @@ use super::EnvOperand;
 use super::FormalRef;
 use super::Hole;
 use super::Lookup;
+use super::LookupOperation;
 use super::Operand;
 use super::Operation;
 use super::Statement;
@@ -133,9 +134,17 @@ impl Declaration {
 
     /// The names the callee looks up, by formal, in statement order.
     pub(crate) fn lookups(&self) -> impl Iterator<Item = (FormalRef, Lookup)> + '_ {
+        self.lookup_operations()
+            .map(|(formal, lookup)| (formal, lookup.kind()))
+    }
+
+    /// The lookups with their operands, such as `GetFunction()`'s `envir`.
+    pub(crate) fn lookup_operations(
+        &self,
+    ) -> impl Iterator<Item = (FormalRef, &LookupOperation)> + '_ {
         self.operations()
             .filter_map(|(operation, _)| match operation {
-                Operation::Lookup { lookup, formal } => Some((*formal, *lookup)),
+                Operation::Lookup { lookup, formal } => Some((*formal, lookup)),
                 _ => None,
             })
     }

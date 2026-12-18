@@ -80,6 +80,11 @@ const FOLD_PACKAGE: &str = "base";
 
 const QUALIFIED_FOLD_PERCENT: u32 = 40;
 
+/// Percent of [`random_value()`]s that call a function whose declaration
+/// looks an argument up by name, so the argument is one written name with
+/// a lookup beside its ordinary read, or a string with only the lookup.
+const ARGUMENT_LOOKUP_PERCENT: u32 = 10;
+
 /// A constant or a `c()` fold of constants. Never reads a binding, so
 /// swapping one for another changes values without changing names.
 pub(super) fn random_constant(rng: &mut impl Choose) -> Expr {
@@ -94,6 +99,9 @@ pub(super) fn random_constant(rng: &mut impl Choose) -> Expr {
 /// directly or as a `c()` argument, so a value can flow from another file's
 /// exports.
 pub(super) fn random_value(rng: &mut impl Choose) -> Expr {
+    if rng.odds(ARGUMENT_LOOKUP_PERCENT) {
+        return random_argument_lookup(rng);
+    }
     if rng.odds(15) {
         return random_read(rng);
     }
@@ -110,6 +118,29 @@ pub(super) fn random_value(rng: &mut impl Choose) -> Expr {
         })
         .collect();
     random_fold(rng, args)
+}
+
+/// `lapply(1, x)`, whose `FUN` reads `x` and looks up a function `x` when
+/// the value is not one, or `do.call("x", list())`, which looks up `x`.
+fn random_argument_lookup(rng: &mut impl Choose) -> Expr {
+    let name = binding_name(rng.index(MAX_FILES));
+    if rng.odds(50) {
+        Expr::Apply {
+            package: None,
+            name: "lapply".to_string(),
+            args: vec![random_scalar(rng), Expr::Ident(name)],
+        }
+    } else {
+        Expr::Apply {
+            package: None,
+            name: "do.call".to_string(),
+            args: vec![Expr::Str(name), Expr::Apply {
+                package: None,
+                name: "list".to_string(),
+                args: Vec::new(),
+            }],
+        }
+    }
 }
 
 fn random_fold(rng: &mut impl Choose, args: Vec<Expr>) -> Expr {

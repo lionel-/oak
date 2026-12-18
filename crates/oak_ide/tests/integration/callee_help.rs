@@ -479,7 +479,7 @@ fn lookup_word_stubs_supply_signatures_without_a_base_library() {
 }
 
 #[test]
-fn lookup_words_leave_navigation_on_the_written_uses() {
+fn declared_lookups_reach_the_function_past_a_dataset() {
     let mut db = OakDatabase::new();
     let base = install_library_package(
         &mut db,
@@ -507,24 +507,60 @@ fn lookup_words_leave_navigation_on_the_written_uses() {
         Some("lapply(X, FUN, ...)"),
         packages(&["base"]),
     );
-    // The writer check sees base::assign. The indexed use is a value read
-    // of the dataset, which has no source definition.
+    let base_assign = (base, offset_of(&db, base, "assign <-"));
+    // The argument reads the dataset `assign`. A dataset is not a function,
+    // so `lapply()` also looks up the function `assign`, past the dataset,
+    // and reaches base `assign()`.
     let argument = offset_of(&db, file, "assign)");
-    let uses = file.scope_at(&db, argument).use_sites(&db);
-    let kinds: Vec<_> = uses
+    let kinds: Vec<_> = file
+        .scope_at(&db, argument)
+        .use_sites(&db)
         .iter()
         .filter(|(_, site)| site.range().start() == argument)
         .map(|(_, site)| site.kind())
         .collect();
-    assert_eq!(kinds, [UseKind::Value]);
-    assert!(goto_definition(&db, file, argument).is_empty());
-    let targets = goto_definition(&db, file, offset_of(&db, file, "assign("));
-    assert_eq!(targets.len(), 1);
-    assert_eq!(targets[0].file, base);
+    assert_eq!(kinds, [UseKind::Value, UseKind::Function]);
+    assert_eq!(goto_targets(&db, file, argument), [base_assign]);
+    // The dataset's value is unknown, so it could be a function too, and
+    // the answer keeps it beside base `assign()`.
+    let range = TextRange::at(argument, TextSize::of("assign"));
+    let Some(ResolvedName::Bare { value, .. }) = Resolver::new(&db).resolve_name(file, range)
+    else {
+        panic!("Missing resolution of the argument")
+    };
+    // Base `assign()` has the signature of its stub.
+    let assign = "function(x, value, pos = -1, envir = as.environment(pos), \
+                  inherits = FALSE, immediate = TRUE)";
     assert_eq!(
-        targets[0].focus_range.start(),
-        offset_of(&db, base, "assign <-")
+        value.display(&db).to_string(),
+        format!("Unknown | {assign}")
     );
+    let head = offset_of(&db, file, "assign(");
+    assert_eq!(goto_targets(&db, file, head), [base_assign]);
+
+    // A local number is not a function either, and base `assign()` is the
+    // only function to reach.
+    let file = upsert(&mut db, "main.R", "assign <- 5; lapply(xs, assign)");
+    let argument = offset_of(&db, file, "assign)");
+    assert_eq!(goto_targets(&db, file, argument), [base_assign]);
+    let range = TextRange::at(argument, TextSize::of("assign"));
+    let Some(ResolvedName::Bare { value, .. }) = Resolver::new(&db).resolve_name(file, range)
+    else {
+        panic!("Missing resolution of the argument")
+    };
+    assert_eq!(value.display(&db).to_string(), assign);
+    let ty = SemanticModel::new(&db, file).type_at(argument);
+    assert_eq!(
+        ty.map(|ty| ty.display(&db).to_string()).as_deref(),
+        Some("5")
+    );
+}
+
+fn goto_targets(db: &OakDatabase, file: File, offset: TextSize) -> Vec<(File, TextSize)> {
+    goto_definition(db, file, offset)
+        .into_iter()
+        .map(|target| (target.file, target.focus_range.start()))
+        .collect()
 }
 
 #[test]

@@ -6,6 +6,8 @@
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRValue;
 use aether_syntax::RCall;
+use biome_rowan::AstNode;
+use biome_rowan::TextRange;
 use oak_core::syntax_ext::strip_parentheses;
 use oak_core::syntax_ext::RCallExt;
 use smallvec::SmallVec;
@@ -13,7 +15,13 @@ use smallvec::SmallVec;
 use crate::declaration::Declaration;
 use crate::declaration::FormalRef;
 use crate::declaration::Lookup;
+use crate::declaration::LookupEnvir;
+use crate::declaration::LookupOperation;
+use crate::effects::operand::ArgumentReader;
 use crate::effects::operand::CallOperands;
+use crate::effects::operand::SyntaxReader;
+use crate::effects::CallEnv;
+use crate::effects::DeclarationTable;
 use crate::effects::ResolvedArgumentEffect;
 use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
@@ -23,6 +31,7 @@ use crate::signature::ArgumentMatch;
 use crate::signature::MatchKind;
 use crate::signature::MatchedArgument;
 use crate::signature::MatchedArguments;
+use crate::value::Value;
 
 /// A call's arguments matched to the signature of a declaration.
 pub struct CallMatch<'a> {
@@ -60,8 +69,257 @@ pub struct ArgumentUse {
     pub kind: UseKind,
 }
 
-/// One string can name both a value and a function when placement is uncertain.
-pub type ArgumentUses = SmallVec<[ArgumentUse; 2]>;
+/// One string can name both a value and a function when placement is
+/// uncertain. Each use comes with whether it is looked up from the caller's
+/// frame.
+pub type ArgumentUses = SmallVec<[(ArgumentUse, bool); 2]>;
+
+/// The uses that the candidates for a callee add, joined by actual site and
+/// kind. Each candidate is matched against its own signature. The writer
+/// check probes every use, whatever its placement and frame. The index
+/// records only the function lookups that a candidate both places as R does
+/// and looks up from the caller's frame: definite when every candidate
+/// does, possible when only some do. A candidate without a declaration adds
+/// none, and one that looks up from another frame doesn't count.
+#[derive(Default)]
+pub struct JoinedUses {
+    uses: Vec<JoinedUse>,
+    candidates: usize,
+}
+
+struct JoinedUse {
+    usage: ArgumentUse,
+    /// The candidates that place the argument as R does and add this use,
+    /// looked up from the caller's frame.
+    proven: usize,
+}
+
+/// How a join reads the environment a candidate looks a name up from, such
+/// as `GetFunction()`'s `envir`. The default is the caller's frame.
+pub struct LookupFrames<'a> {
+    reader: FrameReader<'a>,
+    is_global: bool,
+}
+
+enum FrameReader<'a> {
+    /// The scan's reader, which knows the bindings at the call. It records
+    /// each environment argument it reads.
+    Scan {
+        reader: &'a mut dyn ArgumentReader,
+        reads: FrameReads,
+    },
+    /// What the scan read, and the spelling of any argument it didn't, to
+    /// compare callees.
+    Compared {
+        declarations: &'a DeclarationTable,
+        reads: &'a FrameReads,
+    },
+    /// No reader: only the default frame is known to be the caller's.
+    Unknown,
+}
+
+/// The environment arguments the scan read at one call to decide where its
+/// candidates look names up, each keyed by the argument's range with what
+/// the scan read. An argument without an entry was never read. A read the
+/// scan couldn't identify is recorded as [`CallEnv::Unknown`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FrameReads(Vec<(TextRange, CallEnv)>);
+
+impl FrameReads {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn get(&self, argument: TextRange) -> Option<CallEnv> {
+        self.0
+            .iter()
+            .find(|(range, _)| *range == argument)
+            .map(|(_, env)| *env)
+    }
+
+    fn record(&mut self, argument: TextRange, env: CallEnv) {
+        if self.get(argument).is_none() {
+            self.0.push((argument, env));
+        }
+    }
+}
+
+/// The scan's reader, recording each environment argument it reads.
+struct Recording<'r> {
+    reader: &'r mut dyn ArgumentReader,
+    reads: &'r mut FrameReads,
+}
+
+impl ArgumentReader for Recording<'_> {
+    fn constant(&mut self, value: &AnyRExpression) -> Option<Value> {
+        self.reader.constant(value)
+    }
+
+    fn environment(&mut self, value: &AnyRExpression) -> CallEnv {
+        let env = self.reader.environment(value);
+        self.reads.record(value.syntax().text_trimmed_range(), env);
+        env
+    }
+}
+
+/// What the scan read for an environment argument, even when it couldn't
+/// identify it, and the argument's spelling otherwise.
+struct Recorded<'r> {
+    reads: &'r FrameReads,
+    spelling: SyntaxReader<'r>,
+}
+
+impl ArgumentReader for Recorded<'_> {
+    fn constant(&mut self, value: &AnyRExpression) -> Option<Value> {
+        self.spelling.constant(value)
+    }
+
+    fn environment(&mut self, value: &AnyRExpression) -> CallEnv {
+        match self.reads.get(value.syntax().text_trimmed_range()) {
+            Some(env) => env,
+            None => self.spelling.environment(value),
+        }
+    }
+}
+
+impl<'a> LookupFrames<'a> {
+    pub(crate) fn scan(reader: &'a mut dyn ArgumentReader, is_global: bool) -> Self {
+        Self {
+            reader: FrameReader::Scan {
+                reader,
+                reads: FrameReads::default(),
+            },
+            is_global,
+        }
+    }
+
+    /// Compare the treatments of callees outside the scan: an environment
+    /// argument reads as `reads` records it, and by its spelling when the
+    /// scan never read it. `is_global` tells whether the call runs at the
+    /// top level of a file.
+    pub fn compared(
+        declarations: &'a DeclarationTable,
+        reads: &'a FrameReads,
+        is_global: bool,
+    ) -> Self {
+        Self {
+            reader: FrameReader::Compared {
+                declarations,
+                reads,
+            },
+            is_global,
+        }
+    }
+
+    /// For the writer check, which reads only the probed uses: a lookup
+    /// counts from the caller's frame only by default.
+    pub fn unknown() -> Self {
+        Self {
+            reader: FrameReader::Unknown,
+            is_global: false,
+        }
+    }
+
+    /// The environment arguments the scan read.
+    pub(crate) fn into_reads(self) -> FrameReads {
+        match self.reader {
+            FrameReader::Scan { reads, .. } => reads,
+            FrameReader::Compared { .. } | FrameReader::Unknown => FrameReads::default(),
+        }
+    }
+
+    /// Whether `lookup` reads the caller's frame at the call `matched`.
+    /// `envir` is evaluated as other operations' environments are: the
+    /// default `parent.frame()`, `environment()` supplied at the call and
+    /// `globalenv()` at file scope are the caller's frame. A namespace never
+    /// is.
+    fn reads_caller(&mut self, matched: &CallMatch<'_>, lookup: &LookupOperation) -> bool {
+        let envir = match lookup {
+            LookupOperation::GetFunction {
+                envir: Some(LookupEnvir::Operand(envir)),
+            } => envir,
+            LookupOperation::GetFunction {
+                envir: Some(LookupEnvir::Namespace(_)),
+            } => return false,
+            LookupOperation::GetFunction { envir: None } |
+            LookupOperation::Get |
+            LookupOperation::MatchFun => return true,
+        };
+        let operands = matched.operands();
+        let env = match &mut self.reader {
+            FrameReader::Scan { reader, reads } => operands.environment(
+                Some(envir),
+                &mut Recording {
+                    reader: &mut **reader,
+                    reads,
+                },
+                self.is_global,
+            ),
+            FrameReader::Compared {
+                declarations,
+                reads,
+            } => operands.environment(
+                Some(envir),
+                &mut Recorded {
+                    reads,
+                    spelling: SyntaxReader::Comparison(declarations),
+                },
+                self.is_global,
+            ),
+            FrameReader::Unknown => return false,
+        };
+        env == CallEnv::Caller
+    }
+}
+
+impl JoinedUses {
+    pub fn new<'a>(
+        call: &RCall,
+        candidates: impl IntoIterator<Item = Option<&'a Declaration>>,
+        frames: &mut LookupFrames<'_>,
+    ) -> Self {
+        let mut joined = Self::default();
+        for candidate in candidates {
+            joined.candidates += 1;
+            let Some(declaration) =
+                candidate.filter(|declaration| declaration.has_argument_lookups())
+            else {
+                continue;
+            };
+            let matched = CallMatch::new(declaration, call);
+            let proven = matched.placement() == Placement::Certain;
+            let mut counted = SmallVec::<[usize; 2]>::new();
+            for (usage, from_caller) in matched.argument_uses(frames).flatten() {
+                let index = match joined.uses.iter().position(|joined| joined.usage == usage) {
+                    Some(index) => index,
+                    None => {
+                        joined.uses.push(JoinedUse { usage, proven: 0 });
+                        joined.uses.len() - 1
+                    },
+                };
+                if proven && from_caller && !counted.contains(&index) {
+                    counted.push(index);
+                    joined.uses[index].proven += 1;
+                }
+            }
+        }
+        joined
+    }
+
+    /// Every use any candidate adds, for the writer check.
+    pub fn probed(&self) -> impl Iterator<Item = &ArgumentUse> {
+        self.uses.iter().map(|joined| &joined.usage)
+    }
+
+    /// The function lookups to record in the index, each with whether only
+    /// some candidates add it. `Get` lookups are not recorded.
+    pub fn published(&self) -> impl Iterator<Item = (&ArgumentUse, bool)> {
+        self.uses
+            .iter()
+            .filter(|joined| joined.proven > 0 && joined.usage.kind == UseKind::Function)
+            .map(|joined| (&joined.usage, joined.proven < self.candidates))
+    }
+}
 
 /// What a call does with one of its arguments.
 #[derive(Debug, Clone, Default)]
@@ -172,29 +430,39 @@ impl<'a> CallMatch<'a> {
         self.placement == Placement::Uncertain && self.declaration.depends_on_placement()
     }
 
-    /// The uses this declaration adds for each argument in call order.
-    /// A rejected call adds none, but still has one entry per argument.
-    pub fn argument_uses(&self) -> impl Iterator<Item = ArgumentUses> + '_ {
+    /// The uses this declaration adds for each argument in call order,
+    /// each with whether it is looked up from the caller's frame. A rejected
+    /// call adds none, but still has one entry per argument.
+    pub fn argument_uses(
+        &self,
+        frames: &mut LookupFrames<'_>,
+    ) -> impl Iterator<Item = ArgumentUses> + '_ {
+        let lookups: SmallVec<[_; 2]> = match self.is_rejected() {
+            true => SmallVec::new(),
+            false => self
+                .declaration
+                .lookup_operations()
+                .map(|(formal, lookup)| (formal, lookup.kind(), frames.reads_caller(self, lookup)))
+                .collect(),
+        };
         self.matched
             .arguments()
             .zip(self.matched.matches())
-            .map(|(argument, matched)| {
+            .map(move |(argument, matched)| {
                 let mut uses = ArgumentUses::new();
                 let Some(value) = argument.value else {
                     return uses;
                 };
-                if self.is_rejected() {
-                    return uses;
-                }
-                for (formal, lookup) in self.declaration.lookups() {
+                for &(formal, lookup, from_caller) in &lookups {
                     if !self.could_reach(argument, *matched, formal) {
                         continue;
                     }
                     let Some(usage) = argument_use(value, lookup) else {
                         continue;
                     };
-                    if !uses.contains(&usage) {
-                        uses.push(usage);
+                    match uses.iter_mut().find(|(known, _)| *known == usage) {
+                        Some((_, known_from_caller)) => *known_from_caller |= from_caller,
+                        None => uses.push((usage, from_caller)),
                     }
                 }
                 uses
@@ -244,7 +512,7 @@ fn argument_use(value: &AnyRExpression, lookup: Lookup) -> Option<ArgumentUse> {
     if matches!(value, AnyRExpression::RIdentifier(_)) {
         return (lookup == Lookup::MatchFun).then(|| ArgumentUse {
             site: value.clone(),
-            kind: UseKind::Callee,
+            kind: UseKind::Function,
         });
     }
     let site = strip_parentheses(value.clone());
@@ -253,7 +521,7 @@ fn argument_use(value: &AnyRExpression, lookup: Lookup) -> Option<ArgumentUse> {
     }
     let kind = match lookup {
         Lookup::Get => UseKind::Value,
-        Lookup::GetFunction | Lookup::MatchFun => UseKind::Callee,
+        Lookup::GetFunction | Lookup::MatchFun => UseKind::Function,
     };
     Some(ArgumentUse { site, kind })
 }
@@ -266,10 +534,13 @@ mod tests {
     use biome_rowan::AstNode;
 
     use super::CallMatch;
+    use super::FrameReads;
+    use super::JoinedUses;
+    use super::LookupFrames;
     use crate::builder::CallHead;
     use crate::effects::DeclaredResult;
     use crate::semantic_index::UseKind;
-    use crate::semantic_index::UseKind::Callee;
+    use crate::semantic_index::UseKind::Function;
     use crate::semantic_index::UseKind::Value;
     use crate::stubs::bundled_declarations;
     use crate::stubs::parse_stub;
@@ -278,7 +549,7 @@ mod tests {
 
     #[test]
     fn argument_uses_follow_the_signature_in_call_order() {
-        let source = &[("source", Callee)][..];
+        let source = &[("source", Function)][..];
         assert_uses(APPLY, r#"lapply(FUN = "source", X = "data")"#, &[
             source,
             &[],
@@ -291,7 +562,7 @@ mod tests {
             source,
         ]);
         assert_uses(APPLY, r#"lapply(1, "source", FU = paste)"#, &[&[], &[], &[
-            ("paste", Callee),
+            ("paste", Function),
         ]]);
         assert_uses(APPLY, r#"lapply(xs, "\x46UN" = "\x73ource")"#, &[
             &[],
@@ -302,10 +573,11 @@ mod tests {
     #[test]
     fn argument_uses_distinguish_strings_and_bare_symbols() {
         let declaration = "function(x, y, z) declare(oak({ Get(.(x)); if (.(is.character(y))) GetFunction(.(y)); MatchFun(.(z)) }))";
-        let strings: &[&[(&str, UseKind)]] = &[&[("a", Value)], &[("b", Callee)], &[("c", Callee)]];
+        let strings: &[&[(&str, UseKind)]] =
+            &[&[("a", Value)], &[("b", Function)], &[("c", Function)]];
         assert_uses(declaration, r#"f("a", "b", "c")"#, strings);
         assert_uses(declaration, r#"f(("a"), ("b"), ("c"))"#, strings);
-        assert_uses(declaration, "f(a, b, c)", &[&[], &[], &[("c", Callee)]]);
+        assert_uses(declaration, "f(a, b, c)", &[&[], &[], &[("c", Function)]]);
         assert_uses(declaration, "f((a), (b), (c))", &[&[], &[], &[]]);
         assert_uses(declaration, "f(a(), b$c, pkg::fun)", &[&[], &[], &[]]);
     }
@@ -324,14 +596,14 @@ mod tests {
 
     #[test]
     fn uncertain_arguments_can_reach_only_open_formals() {
-        let source = &[("source", Callee)][..];
-        let print = &[("print", Callee)][..];
+        let source = &[("source", Function)][..];
+        let print = &[("print", Function)][..];
         assert_uses(APPLY, r#"xs |> lapply(FUN = print, "source")"#, &[
             print,
             &[],
         ]);
         assert_uses(APPLY, r#"1 |> lapply(paste, sep = "source")"#, &[
-            &[("paste", Callee)],
+            &[("paste", Function)],
             &[],
         ]);
         assert_uses(APPLY, r#"files |> lapply("source")"#, &[source]);
@@ -364,13 +636,89 @@ mod tests {
         let declaration = "function(x, y, z) declare(oak({ Get(.(x)); if (.(is.character(y))) GetFunction(.(y)); MatchFun(.(z)) }))";
         assert_uses(declaration, r#"f(..., "a")"#, &[&[], &[
             ("a", Value),
-            ("a", Callee),
+            ("a", Function),
         ]]);
         assert_uses(declaration, r#"f(..., x = "a", "b")"#, &[
             &[],
             &[("a", Value)],
-            &[("b", Callee)],
+            &[("b", Function)],
         ]);
+    }
+
+    /// The index records a subset of what the writer check probes, so a
+    /// published lookup is always probed. Placement and agreement only
+    /// decide which probed uses the index records, and how certainly.
+    #[test]
+    fn published_lookups_are_probed() {
+        let table = bundled_declarations();
+        let Some(lapply) = table.lookup_declaration("base", "lapply") else {
+            panic!("Missing lapply")
+        };
+        let Some(do_call) = table.lookup_declaration("base", "do.call") else {
+            panic!("Missing do.call")
+        };
+        let Some(get) = table.lookup_declaration("base", "get") else {
+            panic!("Missing get")
+        };
+        for (source, candidates, expected) in [
+            // (published site, possible) for one or more candidates. A
+            // candidate without a declaration adds nothing.
+            (r#"lapply(xs, "f")"#, vec![Some(lapply)], vec![(
+                "\"f\"", false,
+            )]),
+            (r#"lapply(xs, "f")"#, vec![Some(lapply), None], vec![(
+                "\"f\"", true,
+            )]),
+            (r#"lapply(xs, "f")"#, vec![None], vec![]),
+            ("lapply(xs, f)", vec![Some(lapply)], vec![("f", false)]),
+            ("lapply(xs, (f))", vec![Some(lapply)], vec![]),
+            (r#"lapply(xs, FU = "f")"#, vec![Some(lapply)], vec![(
+                "\"f\"", false,
+            )]),
+            (r#"lapply(FUN = , xs, "f")"#, vec![Some(lapply)], vec![(
+                "\"f\"", false,
+            )]),
+            (r#"lapply(1, "f", FU = paste)"#, vec![Some(lapply)], vec![(
+                "paste", false,
+            )]),
+            // Unproven placement: probed, not published.
+            (r#"files |> lapply("f")"#, vec![Some(lapply)], vec![]),
+            (r#"xs |> lapply(attr, "f")"#, vec![Some(lapply)], vec![]),
+            (r#"lapply(xs, print, "f", ...)"#, vec![Some(lapply)], vec![]),
+            // Rejected: neither probed nor published.
+            (
+                r#"do.call("f", list(), extra = 1)"#,
+                vec![Some(do_call)],
+                vec![],
+            ),
+            (r#"do.call("f", args)"#, vec![Some(do_call)], vec![(
+                "\"f\"", false,
+            )]),
+            ("do.call(f, args)", vec![Some(do_call)], vec![]),
+            // `Get` lookups are probed only.
+            (r#"get("x")"#, vec![Some(get)], vec![]),
+        ] {
+            let parsed = parse(source, RParserOptions::default());
+            let Some(call) = parsed.tree().syntax().descendants().find_map(RCall::cast) else {
+                panic!("Missing call")
+            };
+            let uses = JoinedUses::new(
+                &call,
+                candidates,
+                &mut LookupFrames::compared(bundled_declarations(), &FrameReads::default(), true),
+            );
+            let probed: Vec<_> = uses.probed().collect();
+            let mut published = Vec::new();
+            for (usage, possible) in uses.published() {
+                assert!(probed.contains(&usage));
+                published.push((usage.site.syntax().text_trimmed().to_string(), possible));
+            }
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|(site, possible)| (site.to_string(), possible))
+                .collect();
+            assert_eq!((source, published), (source, expected));
+        }
     }
 
     fn assert_uses(declaration: &str, source: &str, expected: &[&[(&str, UseKind)]]) {
@@ -386,10 +734,19 @@ mod tests {
             panic!("Missing call")
         };
         let matched = CallMatch::new(declaration, &call);
-        let arguments: Vec<_> = matched.argument_uses().collect();
+        let arguments: Vec<_> = matched
+            .argument_uses(&mut LookupFrames::compared(
+                bundled_declarations(),
+                &FrameReads::default(),
+                true,
+            ))
+            .collect();
         assert_eq!(arguments.len(), expected.len());
         for (uses, expected) in arguments.into_iter().zip(expected) {
-            let heads: Vec<_> = uses.into_iter().map(CallHead::from).collect();
+            let heads: Vec<_> = uses
+                .into_iter()
+                .map(|(usage, _)| CallHead::from(usage))
+                .collect();
             let actual: Vec<_> = heads
                 .iter()
                 .map(|head| match head {

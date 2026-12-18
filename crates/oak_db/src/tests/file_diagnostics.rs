@@ -18,6 +18,7 @@ use crate::tests::diagnostic_render::render;
 use crate::tests::file_imports::shape;
 use crate::tests::lookup_readers::install_library;
 use crate::tests::lookup_readers::workspace_scripts;
+use crate::tests::resolver::add_stub;
 use crate::tests::resolver::install_packages;
 use crate::tests::test_db::library_root;
 use crate::tests::test_db::make_package;
@@ -677,6 +678,176 @@ fn test_diagnostic_no_inherited_shadow_when_neither_binding_is_effectful() {
         helpers_source,
         helpers.diagnostics(&db)
     ));
+}
+
+/// `helpers.R` resolves `mapper()` to `utils`, whose declaration looks up
+/// `f` with `MatchFun`. Sourced by `main.R`, which attaches `other` first,
+/// the call reaches `other::mapper()`, declared by `other`. The report
+/// compares what each declaration looks up at this call's arguments.
+fn mapper_lookup_shadows(other: &str) -> usize {
+    let mut db = TestDb::new();
+    install_package_binding(&mut db, "base", &["source", "library"]);
+    install_package_binding(&mut db, "utils", &["mapper"]);
+    install_package_binding(&mut db, "other", &["mapper"]);
+    add_stub(
+        &mut db,
+        "utils",
+        "mapper <- function(f, g) declare(oak({ MatchFun(.(f)) }))",
+    );
+    add_stub(&mut db, "other", other);
+    let root = workspace_root(&db, "w");
+    let main = new_file(&db, "w/main.R", "library(other)\nsource(\"helpers.R\")\n");
+    let helpers = new_file(&db, "w/helpers.R", "mapper(a, b)\n");
+    root.set_scripts(&mut db).to(vec![main, helpers]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+    helpers
+        .diagnostics(&db)
+        .iter()
+        .filter(|diagnostic| diagnostic.kind() == DiagnosticKind::InheritedShadow)
+        .count()
+}
+
+/// `helpers.R` resolves `getter()` to `utils`, whose `GetFunction()` looks
+/// the string up from the caller. Sourced by `main.R`, which attaches `other`
+/// first, the call reaches `other::getter()`, whose declaration differs only
+/// in where it looks up. The two treat the call differently exactly when the
+/// index would record different lookups for them.
+fn getter_lookup_shadows(other_envir: &str, call: &str) -> usize {
+    let mut db = TestDb::new();
+    install_package_binding(&mut db, "base", &["source", "library"]);
+    install_package_binding(&mut db, "utils", &["getter"]);
+    install_package_binding(&mut db, "other", &["getter"]);
+    add_stub(
+        &mut db,
+        "utils",
+        "getter <- function(f, envir = parent.frame()) declare(oak({ if (.(is.character(f))) GetFunction(.(f)) }))",
+    );
+    add_stub(
+        &mut db,
+        "other",
+        &format!(
+            "getter <- function(f, envir = parent.frame()) declare(oak({{ if (.(is.character(f))) GetFunction(.(f), envir = {other_envir}) }}))"
+        ),
+    );
+    let root = workspace_root(&db, "w");
+    let main = new_file(&db, "w/main.R", "library(other)\nsource(\"helpers.R\")\n");
+    let helpers = new_file(&db, "w/helpers.R", &format!("{call}\n"));
+    root.set_scripts(&mut db).to(vec![main, helpers]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+    helpers
+        .diagnostics(&db)
+        .iter()
+        .filter(|diagnostic| diagnostic.kind() == DiagnosticKind::InheritedShadow)
+        .count()
+}
+
+#[test]
+fn test_diagnostic_inherited_shadow_for_a_lookup_from_another_frame() {
+    for (other_envir, call, shadows) in [
+        // Both look up from the caller.
+        (".(envir)", "getter(\"a\")", 0),
+        (".(parent.frame())", "getter(\"a\")", 0),
+        // At file scope the global environment is the caller's frame.
+        (".(globalenv())", "getter(\"a\")", 0),
+        (".(globalenv())", "getter(\"a\", envir = globalenv())", 0),
+        // Only `utils` looks up from the caller.
+        (".(asNamespace(\"other\"))", "getter(\"a\")", 1),
+        // `utils` ignores `envir`, while `other` looks up from a frame Oak
+        // can't identify and records nothing.
+        (".(envir)", "getter(\"a\", envir = e)", 1),
+    ] {
+        assert_eq!(
+            (other_envir, call, getter_lookup_shadows(other_envir, call)),
+            (other_envir, call, shadows)
+        );
+    }
+}
+
+/// `main.R` binds an undeclared `do.call()` and then sources `helpers.R`.
+/// Base's `do.call()` looks the string up from its `envir`, so the two
+/// callees treat the call differently exactly when base's lookup reads the
+/// caller's frame. The report reads that frame as the scan did, including
+/// through a variable holding an environment.
+fn do_call_shadows(helpers: &str) -> usize {
+    let mut db = TestDb::new();
+    install_package_binding(&mut db, "base", &[
+        "source",
+        "do.call",
+        "list",
+        "environment",
+        "globalenv",
+        "parent.frame",
+    ]);
+    let root = workspace_root(&db, "w");
+    let main = new_file(
+        &db,
+        "w/main.R",
+        "do.call <- function(...) NULL\nsource(\"helpers.R\")\n",
+    );
+    let helpers = new_file(&db, "w/helpers.R", helpers);
+    root.set_scripts(&mut db).to(vec![main, helpers]);
+    db.workspace_roots().set_roots(&mut db).to(vec![root]);
+    helpers
+        .diagnostics(&db)
+        .iter()
+        .filter(|diagnostic| diagnostic.kind() == DiagnosticKind::InheritedShadow)
+        .count()
+}
+
+#[test]
+fn test_diagnostic_inherited_shadow_for_a_do_call_environment() {
+    for (helpers, shadows) in [
+        // Written inline: R 4.5.2 looks `"g"` up from the caller's frame
+        // with base's `do.call()`, and calls nothing with `main.R`'s.
+        ("g <- function() 1\ndo.call(\"g\", list(), envir = environment())\n", 1),
+        // Through a variable, at file scope and in a lazy body. The global
+        // environment is the caller's frame at file scope.
+        ("e <- globalenv()\ng <- function() 1\ndo.call(\"g\", list(), envir = e)\n", 1),
+        ("e <- environment()\ng <- function() 1\ndo.call(\"g\", list(), envir = e)\n", 1),
+        (
+            "run <- function() {\n  e <- environment()\n  g <- function() 1\n  do.call(\"g\", list(), envir = e)\n}\n",
+            1,
+        ),
+        // In a function, the global environment is not the caller's frame:
+        // R 4.5.2 looks `"g"` up globally, the scan records no lookup, and
+        // there is nothing to compare.
+        (
+            "run <- function() {\n  e <- globalenv()\n  g <- function() 1\n  do.call(\"g\", list(), envir = e)\n}\n",
+            0,
+        ),
+        // An environment Oak can't identify records no lookup either.
+        ("g <- function() 1\ndo.call(\"g\", list(), envir = e)\n", 0),
+        (
+            "run <- function() {\n  g <- function() 1\n  do.call(\"g\", list(), envir = parent.frame())\n}\n",
+            0,
+        ),
+    ] {
+        assert_eq!((helpers, do_call_shadows(helpers)), (helpers, shadows));
+    }
+}
+
+#[test]
+fn test_diagnostic_inherited_shadow_for_lookups_of_another_argument() {
+    // Both declarations look up a function, but `other` looks up `b`.
+    let other = "mapper <- function(f, g) declare(oak({ MatchFun(.(g)) }))";
+    assert_eq!(mapper_lookup_shadows(other), 1);
+}
+
+#[test]
+fn test_diagnostic_inherited_shadow_for_a_different_lookup_of_a_symbol() {
+    // `MatchFun` looks up the bare symbol `a` as a function when its value
+    // is not one. `GetFunction` reads only a string, so it looks up nothing.
+    let other =
+        "mapper <- function(f, g) declare(oak({ if (.(is.character(f))) GetFunction(.(f)) }))";
+    assert_eq!(mapper_lookup_shadows(other), 1);
+}
+
+#[test]
+fn test_diagnostic_no_inherited_shadow_for_the_same_lookups() {
+    // The declarations differ, but look up the same argument the same way
+    // at this call.
+    let other = "mapper <- function(f, g, h = 1) declare(oak({ MatchFun(.(f)) }))";
+    assert_eq!(mapper_lookup_shadows(other), 0);
 }
 
 #[test]

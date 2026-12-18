@@ -1362,8 +1362,8 @@ fn direct_heads_share_a_lazy_snapshot_even_when_bound_locally() {
     let uses = index.uses(scope);
     let kinds: Vec<_> = uses.iter().map(|(_, site)| site.kind()).collect();
     assert_eq!(kinds, [
-        UseKind::Callee,
-        UseKind::Callee,
+        UseKind::Function,
+        UseKind::Function,
         UseKind::Value,
         UseKind::Value
     ]);

@@ -85,6 +85,8 @@ use crate::effects::CallMatch;
 use crate::effects::DeclarationTable;
 use crate::effects::EffectSite;
 use crate::effects::EnclosingWrite;
+use crate::effects::JoinedUses;
+use crate::effects::LookupFrames;
 use crate::effects::ResolvedArgumentEffect;
 use crate::name_set::NameSet;
 use crate::resolver::ExportWrites;
@@ -877,7 +879,13 @@ fn insert_call_writes(writes: &mut NameSet, call: &RCall, resolver: &dyn Imports
         CallHead::Dynamic => {},
     }
     let declarations = head.argument_declarations(resolver.declarations());
-    if writer_argument(call, declarations, |head| match head {
+    // The writer check reads only the probed uses, whatever their frame.
+    let uses = JoinedUses::new(
+        call,
+        declarations.into_iter().map(Some),
+        &mut LookupFrames::unknown(),
+    );
+    if writer_argument(call, uses.probed(), |head| match head {
         CallHead::Bare { name, .. } => {
             bare_declarations(resolver, &name).any(|declaration| writes_names(&declaration))
         },
@@ -1020,7 +1028,7 @@ pub(super) fn function_head(expr: AnyRExpression) -> CallHead {
     if matches!(expr, AnyRExpression::RParenthesizedExpression(_)) {
         return named_head(strip_parentheses(expr), UseKind::Value);
     }
-    named_head(expr, UseKind::Callee)
+    named_head(expr, UseKind::Function)
 }
 
 fn named_head(expr: AnyRExpression, kind: UseKind) -> CallHead {
@@ -1163,6 +1171,8 @@ mod tests {
     use super::SemanticIndexBuilder;
     use crate::effects::CalleeOrigin;
     use crate::effects::DeclarationTable;
+    use crate::effects::JoinedUses;
+    use crate::effects::LookupFrames;
     use crate::resolver::ImportedEffects;
     use crate::semantic_index::CalleeSite;
     use crate::semantic_index::ScopeId;
@@ -1193,20 +1203,25 @@ mod tests {
         };
         let mut probes = Vec::new();
         let declarations = call_head(&call).argument_declarations(&table);
-        assert!(!writer_argument(&call, declarations, |head| {
+        let uses = JoinedUses::new(
+            &call,
+            declarations.into_iter().map(Some),
+            &mut LookupFrames::unknown(),
+        );
+        assert!(!writer_argument(&call, uses.probed(), |head| {
             let CallHead::Bare { name, kind, .. } = head else {
                 panic!("Expected a bare name")
             };
             probes.push((name.to_string(), kind));
             false
         }));
-        probes.sort_by_key(|(name, kind)| (name.clone(), *kind == UseKind::Callee));
+        probes.sort_by_key(|(name, kind)| (name.clone(), *kind == UseKind::Function));
         assert_eq!(probes, [
             (String::from("first"), UseKind::Value),
-            (String::from("first"), UseKind::Callee),
+            (String::from("first"), UseKind::Function),
             (String::from("last"), UseKind::Value),
             (String::from("sym"), UseKind::Value),
-            (String::from("sym"), UseKind::Callee),
+            (String::from("sym"), UseKind::Function),
         ]);
     }
 
@@ -1218,7 +1233,7 @@ mod tests {
         let mut builder =
             SemanticIndexBuilder::new(tree.syntax().text_trimmed_range(), BaseImports);
         builder.scan_file(&tree.statements());
-        let origins = [UseKind::Callee, UseKind::Value]
+        let origins = [UseKind::Function, UseKind::Value]
             .map(|kind| builder.resolve_symbol("identity", kind, None).origin);
         assert_eq!(origins, [CalleeOrigin::Import, CalleeOrigin::Local]);
     }

@@ -28,6 +28,7 @@ use oak_core::syntax_ext::AnyRSelectorExt;
 use oak_core::syntax_ext::AnyRStatementExt;
 use oak_core::syntax_ext::RBinaryExpressionExt;
 use oak_core::syntax_ext::RIdentifierExt;
+use oak_index_vec::Idx;
 use smallvec::SmallVec;
 
 use super::assignment_name;
@@ -44,11 +45,13 @@ use super::namespace_access_kind;
 use super::replacement_root;
 use super::scan::Actual;
 use super::scan::ArgumentEffects;
+use super::scan::PublishedLookup;
 use super::scan::SourcedFile;
 use super::CallHead;
 use super::SemanticIndexBuilder;
 use crate::effects::AssignBinding;
 use crate::effects::EffectSite;
+use crate::effects::FrameReads;
 use crate::effects::QuoteHole;
 use crate::effects::ResolvedArgumentEffect;
 use crate::effects::TargetAccess;
@@ -79,6 +82,7 @@ use crate::semantic_index::SymbolId;
 use crate::semantic_index::Use;
 use crate::semantic_index::UseId;
 use crate::semantic_index::UseKind;
+use crate::semantic_index::UseRole;
 use crate::use_def_map::FlowSnapshot;
 use crate::use_def_map::WriteTiming;
 
@@ -168,13 +172,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     self.walk_call_head(&func, call.syntax().text_trimmed_range());
                 }
 
+                let lookups = self.take_argument_lookups(call);
                 match self.take_argument_effects(call) {
                     ArgumentEffects::Ordinary => {
                         if let Ok(args) = call.arguments() {
-                            self.walk_arguments(&args.items());
+                            self.walk_call_arguments(&args.items(), &lookups);
                         }
                     },
-                    ArgumentEffects::Scanned(actuals) => self.walk_nse_call(call, actuals),
+                    ArgumentEffects::Scanned(actuals) => {
+                        self.walk_nse_call(call, actuals, &lookups)
+                    },
                     ArgumentEffects::Walked => {
                         stdext::debug_panic!(
                             "Repeated walk of call at {:?}",
@@ -269,6 +276,19 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         continuation: resolution.continuation,
                         range: call,
                         usage: CalleeUsage::Effects,
+                        frame_reads: FrameReads::default(),
+                    });
+                }
+                // The lookups recorded at the arguments rely on the callee's
+                // declaration, which a sourcing context can shadow.
+                if !resolution.lookups.is_empty() {
+                    self.callee_dependencies.push(CalleeDependency {
+                        name: name.to_string(),
+                        site: CalleeSite::Indexed(id),
+                        continuation: resolution.continuation,
+                        range: call,
+                        usage: CalleeUsage::Lookups,
+                        frame_reads: resolution.frame_reads.clone(),
                     });
                 }
             },
@@ -278,7 +298,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.add_use(
                     &ident.name_text(),
                     ident.syntax().text_trimmed_range(),
-                    UseKind::Callee,
+                    UseKind::Function,
                 );
             },
             _ => self.walk_expression(head),
@@ -498,17 +518,29 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     fn walk_arguments(&mut self, args: &RArgumentList) {
+        self.walk_call_arguments(args, &[]);
+    }
+
+    fn walk_call_arguments(&mut self, args: &RArgumentList, lookups: &[PublishedLookup]) {
         for item in args.iter() {
             let Ok(arg) = item else { continue };
             if let Some(value) = arg.value() {
-                self.walk_ordinary_argument(&value);
+                self.walk_ordinary_argument(&value, lookups);
             }
         }
     }
 
-    fn walk_ordinary_argument(&mut self, value: &AnyRExpression) {
+    /// Record the argument's ordinary uses, then any lookup the callee adds
+    /// at it, at the same flow position.
+    fn walk_ordinary_argument(&mut self, value: &AnyRExpression, lookups: &[PublishedLookup]) {
         LoopVisitor::<Walk>::in_region(self, Evaluation::PossibleArgument, value, |this| {
-            this.walk_expression(value)
+            this.walk_expression(value);
+            let range = value.syntax().text_trimmed_range();
+            for lookup in lookups {
+                if range.contains_range(lookup.site) {
+                    this.add_argument_lookup(lookup);
+                }
+            }
         });
     }
 
@@ -752,7 +784,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Process a call the scan pass decided is NSE, using the resolved argument
     /// scoping the scan cached. Handle each scoped argument, pushing NSE scopes
     /// inline.
-    fn walk_nse_call(&mut self, call: &RCall, effects: Vec<Actual>) {
+    fn walk_nse_call(&mut self, call: &RCall, effects: Vec<Actual>, lookups: &[PublishedLookup]) {
         let Ok(args) = call.arguments() else {
             return;
         };
@@ -768,7 +800,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     // ordinary argument walk, but not its publication time.
                     let outer = this.walk.in_delayed_value;
                     this.walk.in_delayed_value |= actual.delayed_value;
-                    this.walk_ordinary_argument(&value);
+                    this.walk_ordinary_argument(&value, lookups);
                     this.walk.in_delayed_value = outer;
                     return;
                 };
@@ -891,6 +923,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.pop_scope(scope);
             },
         }
+    }
+
+    fn take_argument_lookups(&mut self, call: &RCall) -> Vec<PublishedLookup> {
+        self.scan
+            .call_resolutions
+            .get_mut(&call.syntax().text_trimmed_range())
+            .map(|resolution| mem::take(&mut resolution.lookups))
+            .unwrap_or_default()
     }
 
     fn take_argument_effects(&mut self, call: &RCall) -> ArgumentEffects {
@@ -1300,10 +1340,44 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     fn add_use(&mut self, name: &str, range: TextRange, kind: UseKind) -> ScopedUseId {
+        self.add_use_with_role(name, range, kind, UseRole::Expression)
+    }
+
+    /// The only writer of lookup uses, which are function lookups. A lookup
+    /// follows the value read at the same site, if any, directly:
+    /// `SemanticIndex::occurrence_at()` pairs them. At most one lookup is
+    /// recorded per site.
+    fn add_argument_lookup(&mut self, lookup: &PublishedLookup) {
+        let uses = &self.walk.uses[self.current_scope];
+        if let Some(previous) = uses
+            .len()
+            .checked_sub(1)
+            .and_then(|last| uses.get(UseId::new(last)))
+        {
+            stdext::soft_assert!(previous.range != lookup.site || previous.is_expression());
+        }
+        self.add_use_with_role(
+            &lookup.name,
+            lookup.site,
+            UseKind::Function,
+            UseRole::Lookup {
+                possible: lookup.possible,
+            },
+        );
+    }
+
+    fn add_use_with_role(
+        &mut self,
+        name: &str,
+        range: TextRange,
+        kind: UseKind,
+        role: UseRole,
+    ) -> ScopedUseId {
         let symbol_id =
             self.walk.symbol_tables[self.current_scope].intern(name, SymbolFlags::IS_USED);
         let use_id = self.walk.uses[self.current_scope].push(Use {
             kind,
+            role,
             symbol: symbol_id,
             range,
         });
@@ -1311,7 +1385,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.walk.use_def_maps[self.current_scope].record_use(symbol_id, use_id);
 
         // A definitely bound local can still be skipped in callee position.
-        if kind == UseKind::Callee ||
+        if kind == UseKind::Function ||
             self.walk.use_def_maps[self.current_scope].is_may_be_unbound(symbol_id)
         {
             self.register_enclosing_snapshot(name, symbol_id, use_id);
@@ -1513,6 +1587,6 @@ mod tests {
             root.syntax().text_trimmed_range(),
             NoopImportsResolver::new(bundled_declarations()),
         );
-        builder.walk_nse_call(&call, vec![]);
+        builder.walk_nse_call(&call, vec![], &[]);
     }
 }

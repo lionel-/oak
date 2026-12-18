@@ -37,6 +37,9 @@ pub(crate) use call_match::ArgumentOrder;
 pub use call_match::ArgumentUse;
 pub use call_match::ArgumentUses;
 pub use call_match::CallMatch;
+pub use call_match::FrameReads;
+pub use call_match::JoinedUses;
+pub use call_match::LookupFrames;
 pub use call_match::Placement;
 pub use domain::ArgumentDomain;
 pub use domain::CalleeDomains;
@@ -179,6 +182,14 @@ impl DeclarationTable {
         self.named(name)
             .iter()
             .all(|entry| entry.declaration.only_lookups())
+    }
+
+    /// Whether a declaration for `name` adds a lookup the index records at
+    /// an argument (see [`Declaration::publishes_argument_lookups()`]).
+    pub(crate) fn publishes_argument_lookups(&self, name: &str) -> bool {
+        self.named(name)
+            .iter()
+            .any(|entry| entry.declaration.publishes_argument_lookups())
     }
 
     /// Include type-only returns, which the scan's `lookup()` skips.
@@ -384,20 +395,21 @@ impl CalleeResolution {
     /// Return the selected handler, if any. Argument lookups belong to the
     /// candidates, not the handler. They add to the ordinary check for
     /// writers passed as values rather than replacing it.
-    pub fn declaration(&self) -> Option<&Declaration> {
+    pub fn handler(&self) -> Option<&Declaration> {
         self.effects.handler()
+    }
+
+    /// The declaration the package gate admitted for the selected
+    /// candidate: a handler or argument lookups. A possible writer selects
+    /// an unconfirmed candidate, so it has none.
+    pub(crate) fn selected_declaration(&self) -> Option<&Declaration> {
+        self.selected().declaration()
     }
 
     /// The indexed reading comes first. A possible writer competes with
     /// the indexed reading but is not itself the selected handler.
     pub(crate) fn candidates(&self) -> impl Iterator<Item = CalleeCandidate<'_>> {
-        let selected = if self.possible_writer().is_some() {
-            CalleeCandidate::Unconfirmed
-        } else if self.origin == CalleeOrigin::Dynamic {
-            CalleeCandidate::Rebinding
-        } else {
-            CalleeCandidate::Named(self.effects.candidate())
-        };
+        let selected = self.selected();
         let imported = match &self.effects {
             ImportedEffects::Settled(_) => None,
             // The competing function is treated as one with ordinary
@@ -430,6 +442,16 @@ impl CalleeResolution {
                 self.ordinary_rebinding
                     .then_some(CalleeCandidate::Rebinding),
             )
+    }
+
+    fn selected(&self) -> CalleeCandidate<'_> {
+        if self.possible_writer().is_some() {
+            CalleeCandidate::Unconfirmed
+        } else if self.origin == CalleeOrigin::Dynamic {
+            CalleeCandidate::Rebinding
+        } else {
+            CalleeCandidate::Named(self.effects.candidate())
+        }
     }
 
     pub(crate) fn possible_writer(&self) -> Option<&Declaration> {
@@ -466,7 +488,7 @@ impl CalleeResolution {
     pub fn is_uncertain(&self, uses: fn(&Declaration) -> bool) -> bool {
         self.disputed() ||
             self.lookup_may_change() ||
-            (self.lazy_shadow.is_some() && self.declaration().is_some_and(uses))
+            (self.lazy_shadow.is_some() && self.handler().is_some_and(uses))
     }
 
     /// Construct a resolution with no recorded flow uncertainty. This lets
@@ -491,7 +513,7 @@ impl CalleeResolution {
     /// not cause a static-value diagnostic.
     pub fn ambiguity(&self, uses: fn(&Declaration) -> bool) -> Option<AmbiguityReason> {
         self.ambiguity_with(uses, |alternatives| {
-            if self.declaration().is_some() {
+            if self.handler().is_some() {
                 return None;
             }
             alternatives
@@ -509,7 +531,7 @@ impl CalleeResolution {
     ) -> Option<AmbiguityReason> {
         if let Some(overwrite_range) = self.lazy_shadow {
             return self
-                .declaration()
+                .handler()
                 .is_some_and(uses)
                 .then_some(AmbiguityReason::LazyShadow { overwrite_range });
         }

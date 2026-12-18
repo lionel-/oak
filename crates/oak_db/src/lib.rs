@@ -146,6 +146,7 @@ pub use lookup_counts::LookupCounts;
 pub use lookup_counts::Work as LookupWork;
 pub use lookup_walk::Coverage;
 pub use lookup_walk::CursorLookup;
+pub use lookup_walk::OccurrenceLookups;
 pub use lookup_walk::Segment;
 pub use lookup_walk::StepSource;
 #[cfg(feature = "testing")]

@@ -485,11 +485,11 @@ fn test_candidate_reattach_order() {
     let attached = ["same".into(), "quoter".into(), "same".into()];
     let quoter = table.lookup("quoter", "evalq");
     assert_eq!(
-        resolver.resolve_effects("evalq", UseKind::Callee, &attached),
+        resolver.resolve_effects("evalq", UseKind::Function, &attached),
         ImportedEffects::Settled(quoter.clone())
     );
     let AttachLookup::Supplier { site, declaration } =
-        resolver.attach_lookup("evalq", UseKind::Callee, &attached, 0..3)
+        resolver.attach_lookup("evalq", UseKind::Function, &attached, 0..3)
     else {
         panic!("Missing evalq supplier")
     };
@@ -1126,12 +1126,16 @@ fn test_undeclared_local_kind() {
 #[test]
 fn test_package_lookup_includes_non_handlers() {
     // No argument names a writer, so the scan can skip the search for
-    // `lapply()` and `sapply()`. The shortcut does not apply to a domain
-    // alone (`loadNamespace()`) or a return type alone (`stop()`).
+    // `get()` and `get0()`, whose `Get` lookups only the writer check reads.
+    // It still searches for `lapply()` and `sapply()`: the index records
+    // their function lookups at the arguments. The shortcut does not apply
+    // to a domain alone (`loadNamespace()`) or a return type alone
+    // (`stop()`).
     for (body, expected) in [
         ("loadNamespace('base'); stop('bad')", 2),
-        ("lapply(xs, function(x) x + 1)", 0),
-        ("lapply(xs, identity); sapply(xs, 'print')", 0),
+        ("get('x'); get0('y')", 0),
+        ("lapply(xs, function(x) x + 1)", 1),
+        ("lapply(xs, identity); sapply(xs, 'print')", 2),
         ("lapply <- function(X, FUN) NULL; lapply(xs, print)", 0),
     ] {
         for code in call_contexts(body) {
@@ -1527,13 +1531,21 @@ fn lookup_words_alone_do_not_select_handlers_or_report_shadows() {
         assert!(!declaration.is_semantic());
         assert_eq!(table.lookup("base", name).as_deref(), Some(declaration));
     }
+    // The function lookup at `print` relies on the declaration of
+    // `lapply()`, so the index records that dependency for the
+    // inherited-shadow check, but no shadow.
     for code in [
         "lapply(xs, print)",
         "if (flag) lapply <- mine; lapply(xs, print)",
     ] {
         let index = index_with_base(code);
         assert!(index.semantic_calls().is_empty());
-        assert!(index.callee_dependencies().is_empty());
+        let dependencies: Vec<_> = index
+            .callee_dependencies()
+            .iter()
+            .map(|dependency| (dependency.name(), dependency.usage()))
+            .collect();
+        assert_eq!(dependencies, [("lapply", CalleeUsage::Lookups)]);
         assert!(index.diagnostics().is_empty());
         assert!(!index.export_writes().has_dynamic_exports());
     }
@@ -2196,7 +2208,7 @@ fn test_environment_lookup_precedes_block_attaches() {
             candidate_files().with_exports("mask", &["environment"]),
         );
         let offset = TextSize::from((code.len() - "environment())".len()) as u32);
-        assert!(index.use_at(offset).is_some());
+        assert!(index.occurrence_at(offset).is_some());
         assert_eq!(index.attach_candidates_at_start(offset).count(), 0);
     }
 }
@@ -2667,7 +2679,10 @@ fn reaching_lines(code: &str, needle: &str) -> Vec<String> {
     let Some(offset) = code.rfind(needle) else {
         return Vec::new();
     };
-    let Some((scope, use_id, _)) = index.use_at(TextSize::from(offset as u32)) else {
+    let Some((scope, use_id)) = index
+        .occurrence_at(TextSize::from(offset as u32))
+        .and_then(|occurrence| Some((occurrence.scope(), occurrence.expression()?)))
+    else {
         return Vec::new();
     };
     let mut lines: Vec<String> = index

@@ -49,7 +49,7 @@ pub fn find_references(
                 db,
                 file,
                 name,
-                &cursor.resolution().definitions,
+                &cursor.linked().definitions,
                 include_declaration,
                 Some(&cursor),
             )

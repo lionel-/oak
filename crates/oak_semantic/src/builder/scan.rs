@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRParameterName;
+use aether_syntax::AnyRValue;
 use aether_syntax::RArgumentList;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
@@ -61,6 +62,8 @@ use crate::effects::CallEnv;
 use crate::effects::CalleeResolution;
 use crate::effects::EffectSite;
 use crate::effects::Effects;
+use crate::effects::FrameReads;
+use crate::effects::JoinedUses;
 use crate::effects::Lookups;
 use crate::effects::ResolvedArgumentEffect;
 use crate::effects::ScopeContext;
@@ -382,7 +385,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     };
                     this.assignment_value(value)
                 });
-                if assigned.kind().skips(UseKind::Callee) && assigned.lookups().is_empty() {
+                if assigned.kind().skips(UseKind::Function) && assigned.lookups().is_empty() {
                     self.scan.independent_skips.insert(range, assigned.kind());
                 }
                 assigned
@@ -790,7 +793,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             Ok(func) => {
                 let head = function_head(func.clone());
                 if matches!(head, CallHead::Bare {
-                    kind: UseKind::Callee,
+                    kind: UseKind::Function,
                     ..
                 }) {
                     self.record_attach_candidates(func.syntax());
@@ -802,7 +805,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             Err(_) => CallHead::Dynamic,
         };
         let resolution = self.resolve_head(&head, Some(call));
-        let effects = self.resolve_effects(call, &head, &resolution);
+        let (uses, frame_reads) = self.join_argument_uses(call, &resolution);
+        self.record_argument_lookups(call, &resolution, &uses, frame_reads);
+        let effects = self.resolve_effects(call, &head, &resolution, &uses);
         self.scan_call_effects(call, effects);
 
         // `` `<-`(p, v) `` writes `p` like `p <- v`, but the scan
@@ -816,6 +821,40 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             return FlowValue::unknown();
         }
         self.call_result(call, &resolution)
+    }
+
+    /// Record the function lookups the callee's candidates add at the
+    /// arguments, for the walk to publish at the same flow position as the
+    /// argument's ordinary use. An undecodable string names nothing.
+    fn record_argument_lookups(
+        &mut self,
+        call: &RCall,
+        resolution: &CalleeResolution,
+        uses: &JoinedUses,
+        frame_reads: FrameReads,
+    ) {
+        let lookups: Vec<_> = uses
+            .published()
+            .filter_map(|(usage, possible)| match CallHead::from(usage.clone()) {
+                CallHead::Bare { name, range, .. } => Some(PublishedLookup {
+                    name: name.to_string(),
+                    site: range,
+                    possible,
+                }),
+                CallHead::Qualified { .. } | CallHead::Undecodable | CallHead::Dynamic => None,
+            })
+            .collect();
+        if lookups.is_empty() {
+            return;
+        }
+        let entry = self
+            .scan
+            .call_resolutions
+            .entry(call.syntax().text_trimmed_range())
+            .or_default();
+        entry.lookups = lookups;
+        entry.frame_reads = frame_reads;
+        entry.continuation = resolution.continuation;
     }
 
     fn call_result(&mut self, call: &RCall, resolution: &CalleeResolution) -> FlowValue {
@@ -1106,10 +1145,23 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ) {
         let Ok(args) = call.arguments() else { return };
         let items = args.items();
+        let string_sites: Vec<_> = self
+            .scan
+            .call_resolutions
+            .get(&call.syntax().text_trimmed_range())
+            .map(|resolution| {
+                resolution
+                    .lookups
+                    .iter()
+                    .map(|lookup| lookup.site)
+                    .collect()
+            })
+            .unwrap_or_default();
         let Some(arguments) = arguments else {
             for arg in items.iter().flatten() {
                 if let Some(value) = arg.value() {
                     self.scan_ordinary_argument(&value);
+                    self.record_string_lookup(&value, &string_sites);
                 }
             }
             return;
@@ -1181,6 +1233,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     }
                 } else {
                     this.scan_argument(&value, actual);
+                    // The walk records lookups only at ordinary arguments.
+                    if actual.effect.is_none() {
+                        this.record_string_lookup(&value, &string_sites);
+                    }
                 }
             });
             self.scan.enclosing_selection = enclosing;
@@ -1191,6 +1247,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .entry(call.syntax().text_trimmed_range())
             .or_default();
         resolution.arguments = ArgumentEffects::Scanned(actuals);
+    }
+
+    /// A lookup at a string needs the attach candidates at its position, as
+    /// an identifier records them when scanned.
+    fn record_string_lookup(&mut self, value: &AnyRExpression, sites: &[TextRange]) {
+        let site = strip_parentheses(value.clone());
+        if matches!(site, AnyRExpression::AnyRValue(AnyRValue::RStringValue(_))) &&
+            sites.contains(&site.syntax().text_trimmed_range())
+        {
+            self.record_attach_candidates(site.syntax());
+        }
     }
 
     fn scan_ordinary_argument(&mut self, value: &AnyRExpression) {
@@ -1673,7 +1740,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             if matches!(destination, SourceDestination::GlobalFromChild) {
                 self.scan.bound_so_far.callees.untracked_writes.insert(name);
             }
-            if !kind.skips(UseKind::Callee) {
+            if !kind.skips(UseKind::Function) {
                 resolution.callees.remove(name);
             }
             *export_coverage = compose_source_coverage(coverage, *export_coverage);
@@ -1684,7 +1751,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.record_sites(
                     name.clone(),
                     site,
-                    kind.competes(UseKind::Callee).then_some(site),
+                    kind.competes(UseKind::Function).then_some(site),
                 );
                 continue;
             }
@@ -1872,8 +1939,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.scan
             .bound_so_far
             .bind(name.clone(), value.clone(), site);
-        let competitor =
-            (value.kind().competes(UseKind::Callee) || !value.lookups().is_empty()).then_some(site);
+        let competitor = (value.kind().competes(UseKind::Function) || !value.lookups().is_empty())
+            .then_some(site);
         self.record_sites(name, site, competitor);
         value
     }
@@ -2047,6 +2114,8 @@ fn names_unknown_binding(name: &str) -> bool {
 /// - `source`: the files a recognized `source()` call brings in, each with its
 ///   resolution.
 /// - `assign`: the bindings `assign()`-like calls create in the current scope.
+/// - `lookups`: the function lookups the callee adds at its arguments, taken
+///   once by the walk.
 #[derive(Default)]
 pub(super) struct CallResolution {
     pub(super) value_dependencies: Vec<usize>,
@@ -2056,6 +2125,18 @@ pub(super) struct CallResolution {
     pub(super) source: Vec<SourcedFile>,
     pub(super) single_file: bool,
     pub(super) assign: Vec<(AssignBinding, Option<PathCoverage>)>,
+    pub(super) lookups: Vec<PublishedLookup>,
+    /// The environment arguments read to decide where the lookups read.
+    pub(super) frame_reads: FrameReads,
+}
+
+/// A function lookup at an argument with proven placement, from
+/// [`JoinedUses::published()`], for the walk to record. The site is the bare
+/// identifier or the string, without parentheses.
+pub(super) struct PublishedLookup {
+    pub(super) name: String,
+    pub(super) site: TextRange,
+    pub(super) possible: bool,
 }
 
 /// A second visit must not mistake a consumed decision for ordinary evaluation.
@@ -2388,7 +2469,7 @@ impl CalleeBinding {
             kind,
             site,
             last_write: None,
-            competitor: kind.competes(UseKind::Callee).then_some(site),
+            competitor: kind.competes(UseKind::Function).then_some(site),
             producers: Lookups::default(),
         }
     }
@@ -2498,7 +2579,7 @@ impl FlowState {
                     lookup.producers = lookup.producers.join(binding.producers.clone());
                 }
                 let competitor = match kind {
-                    UseKind::Callee => binding.competitor,
+                    UseKind::Function => binding.competitor,
                     UseKind::Value => Some(binding.site),
                 };
                 lookup.competitor = EffectSite::prefer_witness(lookup.competitor, competitor);
@@ -2594,7 +2675,7 @@ impl FlowState {
         self.callees
             .frames()
             .flat_map(|frame| frame.bindings.keys())
-            .filter(|name| self.lookup(name, UseKind::Callee).competitor.is_some())
+            .filter(|name| self.lookup(name, UseKind::Function).competitor.is_some())
             .map(String::as_str)
             .collect()
     }
@@ -2692,7 +2773,7 @@ impl FlowState {
     fn bind(&mut self, name: String, value: FlowValue, site: EffectSite) {
         let mut binding = CalleeBinding::new(value.kind(), site);
         binding.last_write = site.witness();
-        if binding.kind.skips(UseKind::Callee) {
+        if binding.kind.skips(UseKind::Function) {
             binding.producers = value.lookups().clone();
         }
         self.callees.bindings.insert(name.clone(), binding);
@@ -2972,7 +3053,7 @@ impl BindingSites {
         let evidence = self.by_name.get(name)?;
         match kind {
             UseKind::Value => Some(evidence.site),
-            UseKind::Callee => evidence.competitor,
+            UseKind::Function => evidence.competitor,
         }
     }
 
@@ -3314,8 +3395,10 @@ mod tests {
         assert!(hook.may_be_bound("c"));
         assert_eq!(
             (
-                body.lookup("assign", UseKind::Callee).competitor.is_some(),
-                hook.lookup("c", UseKind::Callee).competitor.is_some()
+                body.lookup("assign", UseKind::Function)
+                    .competitor
+                    .is_some(),
+                hook.lookup("c", UseKind::Function).competitor.is_some()
             ),
             (true, true)
         );

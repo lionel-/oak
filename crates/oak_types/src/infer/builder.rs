@@ -811,7 +811,9 @@ fn assignment_definitions<'db>(
 
 /// Map each source range to a use for looking up its type, not for
 /// identifying the occurrence. Calls can share a lookup across separate
-/// definition queries without sharing their expression ranges.
+/// definition queries without sharing their expression ranges. Only an
+/// expression use types its range: the lookup a callee adds at an argument
+/// never does, so `t` in `t <- 5; lapply(xs, t)` has the type `5`.
 #[salsa::tracked(returns(ref))]
 pub(crate) fn use_ids<'db>(db: &'db dyn Db, scope: Scope<'db>) -> FxHashMap<TextRange, UseId> {
     // A representative use is a safe query key only while all the walk's
@@ -820,10 +822,11 @@ pub(crate) fn use_ids<'db>(db: &'db dyn Db, scope: Scope<'db>) -> FxHashMap<Text
     scope
         .use_sites(db)
         .iter()
+        .filter(|(_, site)| site.is_expression())
         .map(|(id, site)| {
             let lookup = match site.kind() {
                 UseKind::Value => id,
-                UseKind::Callee => {
+                UseKind::Function => {
                     let head = heads.entry(site.symbol()).or_insert(id);
                     if *head != id && !scope.same_lookup(db, *head, id) {
                         *head = id;

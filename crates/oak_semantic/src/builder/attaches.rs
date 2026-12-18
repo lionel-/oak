@@ -198,7 +198,7 @@ impl FlowAttaches {
         self.arms
             .iter()
             .filter(move |arm| match kind {
-                UseKind::Callee => !arm.competitors.has_named_target(name),
+                UseKind::Function => !arm.competitors.has_named_target(name),
                 UseKind::Value => !arm.bindings.has_named_target(name),
             })
             .map(|arm| {

@@ -278,7 +278,8 @@ fn check_source_coverage(call: &str, definite: bool) {
             assert_eq!(origins, [helpers]);
         }
         let index = main.semantic_index(&db);
-        let (scope, usage, _) = index.use_at(offset).unwrap();
+        let occurrence = index.occurrence_at(offset).unwrap();
+        let (scope, usage) = (occurrence.scope(), occurrence.expression().unwrap());
         assert_eq!(index.use_is_bound(scope, usage), prior || definite);
         let sites = main.source_sites(&db);
         assert_eq!(sites[0].target(), Some(helpers));

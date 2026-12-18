@@ -29,6 +29,9 @@ use crate::effects::CalleeResolution;
 use crate::effects::DeclarationTable;
 use crate::effects::EffectSite;
 use crate::effects::Effects;
+use crate::effects::FrameReads;
+use crate::effects::JoinedUses;
+use crate::effects::LookupFrames;
 use crate::effects::ResolvedArgumentEffect;
 use crate::name_set::NameSet;
 use crate::resolver::ImportsResolver;
@@ -127,6 +130,32 @@ pub(super) struct DeferredCall {
 }
 
 impl<R: ImportsResolver> SemanticIndexBuilder<R> {
+    /// Join the uses the candidates for the callee add at `call`'s
+    /// arguments. Where a candidate looks a name up is read like the
+    /// environments of other operations, at the call. Also return the
+    /// environment arguments read, for the inherited-shadow check.
+    pub(super) fn join_argument_uses(
+        &mut self,
+        call: &RCall,
+        resolution: &CalleeResolution,
+    ) -> (JoinedUses, FrameReads) {
+        let is_global = self.scan_scope_is_global();
+        let mut bindings = ScanBindings { builder: self };
+        let mut ctx = CallContext::new(&mut bindings);
+        let mut frames = LookupFrames::scan(&mut ctx, is_global);
+        let uses = JoinedUses::new(
+            call,
+            resolution
+                .candidates()
+                .map(|candidate| candidate.declaration()),
+            &mut frames,
+        );
+        let reads = frames.into_reads();
+        let imports = ctx.into_callee_imports();
+        self.record_callee_imports(imports);
+        (uses, reads)
+    }
+
     /// Resolve `call`'s effects, including whether it may write unknown names
     /// or call a function other than the one the declaration describes.
     /// A possible writer can invalidate a value but cannot establish a binding.
@@ -135,6 +164,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         call: &RCall,
         head: &CallHead,
         resolution: &CalleeResolution,
+        uses: &JoinedUses,
     ) -> CallEffects {
         let is_global = self.scan_scope_is_global();
         if let Some(reason) =
@@ -144,7 +174,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.record_ambiguity(name, call.syntax().text_trimmed_range(), reason);
             }
         }
-        let (effects, changes_arguments) = self.match_call_effects(call, head, resolution);
+        let (effects, changes_arguments) = self.match_call_effects(call, head, resolution, uses);
         if let (CallHead::Bare { name, kind, .. }, Some(competitor)) =
             (head, resolution.local_competitor)
         {
@@ -167,6 +197,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         call: &RCall,
         head: &CallHead,
         resolution: &CalleeResolution,
+        uses: &JoinedUses,
     ) -> (CallEffects, bool) {
         let selection = if resolution.disputed() || resolution.has_possible_attach() {
             EffectSelection::Disputed
@@ -176,7 +207,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             EffectSelection::Settled
         };
         let selected = resolution
-            .declaration()
+            .handler()
             .map(|declaration| CallMatch::new(declaration, call));
         let uses_skip = !resolution.skip_producers.is_empty() &&
             selected
@@ -220,7 +251,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let Some(call_match) = selected else {
             let mut effects = CallEffects {
                 continuation: resolution.continuation,
-                unknown_write: self.may_write_unknown_names(call, head, resolution),
+                unknown_write: self.may_write_unknown_names(call, head, resolution, uses),
                 selection,
                 target_lookups: argument_lookups,
                 effects: Effects {
@@ -470,7 +501,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             return None;
         };
         let resolution = self.resolve_callee(&call);
-        let declaration = resolution.declaration()?;
+        let declaration = resolution.handler()?;
         if resolution.is_uncertain(|declaration| declaration.returns_quoted_formal().is_some()) {
             return None;
         }
@@ -499,8 +530,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         call: &RCall,
         head: &CallHead,
         resolution: &CalleeResolution,
+        uses: &JoinedUses,
     ) -> bool {
-        self.may_reach_writer(head, resolution) || self.passes_writer(call, resolution)
+        self.may_reach_writer(head, resolution) || self.passes_writer(call, uses)
     }
 
     /// A relay or unread data index can expose a writer without selecting
@@ -530,15 +562,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///
     /// Only asked for calls without handlers. A handler describes all the
     /// effects of its call, including what happens to its arguments.
-    fn passes_writer(&mut self, call: &RCall, resolution: &CalleeResolution) -> bool {
-        let declarations = resolution
-            .candidates()
-            .filter_map(CalleeCandidate::declaration)
-            .filter(|declaration| declaration.has_argument_lookups());
-        writer_argument(call, declarations, |head| {
+    ///
+    /// `uses` joins the lookups of the callee's candidates. The index
+    /// records the function lookups among them, so every published lookup
+    /// is probed here.
+    fn passes_writer(&mut self, call: &RCall, uses: &JoinedUses) -> bool {
+        writer_argument(call, uses.probed(), |head| {
             let resolution = self.resolve_head(&head, None);
             resolution
-                .declaration()
+                .handler()
                 .is_some_and(|declaration| declaration.writes_names()) ||
                 self.may_reach_writer(&head, &resolution)
         })
@@ -595,6 +627,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 .value_dependencies
                 .push(self.callee_dependencies.len());
             self.callee_dependencies.push(CalleeDependency {
+                frame_reads: FrameReads::default(),
                 name: import.name,
                 range: import.call_range,
                 usage: CalleeUsage::Value,
@@ -688,7 +721,7 @@ fn call_effect_ambiguity(
         if alternatives.is_empty() {
             return None;
         }
-        let chosen = argument_treatment(call, resolution.declaration(), is_global, declarations);
+        let chosen = argument_treatment(call, resolution.handler(), is_global, declarations);
         alternatives.iter().find(|alternative| {
             let changes_arguments = chosen
                 .as_ref()
@@ -702,7 +735,7 @@ fn call_effect_ambiguity(
                     .as_ref(),
                 )
                 .is_some_and(|(chosen, alternative)| chosen != alternative);
-            let missing_effect = resolution.declaration().is_none() &&
+            let missing_effect = resolution.handler().is_none() &&
                 alternative.declaration.as_ref().is_some_and(|declaration| {
                     declaration.has_attach() ||
                         declaration.has_source() ||
@@ -770,11 +803,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
         let op_text = op.text_trimmed();
 
-        let resolution = self.resolve_symbol(op_text, UseKind::Callee, None);
+        let resolution = self.resolve_symbol(op_text, UseKind::Function, None);
         if let Some(reason) = resolution.ambiguity(Declaration::has_effects) {
             self.record_ambiguity(op_text, bin.syntax().text_trimmed_range(), reason);
         }
-        let selected = resolution.declaration();
+        let selected = resolution.handler();
         let Some(writer) = selected.or_else(|| resolution.possible_writer()) else {
             // A dropped attach may supply a binding operator, as with
             // `if (k) library(magrittr)` before `p %<>% f()`.
@@ -793,7 +826,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if let (Some(_), Some(competitor)) = (&bindings, resolution.local_competitor) {
             self.report_local_competitor(
                 op_text,
-                UseKind::Callee,
+                UseKind::Function,
                 bin.syntax().text_trimmed_range(),
                 competitor,
             );
@@ -809,20 +842,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 /// Test function-valued arguments using the caller's name resolution rule.
 pub(super) fn writer_argument<'a>(
     call: &RCall,
-    declarations: impl IntoIterator<Item = &'a Declaration>,
+    added: impl IntoIterator<Item = &'a ArgumentUse>,
     mut is_writer: impl FnMut(CallHead) -> bool,
 ) -> bool {
     let Ok(args) = call.arguments() else {
         return false;
     };
-    let mut added = Vec::<ArgumentUse>::new();
-    for declaration in declarations {
-        for usage in CallMatch::new(declaration, call).argument_uses().flatten() {
-            if !added.contains(&usage) {
-                added.push(usage);
-            }
-        }
-    }
 
     // Even a rejected match leaves the ordinary probe in place. A local
     // function of the same name may accept the call.
@@ -832,7 +857,11 @@ pub(super) fn writer_argument<'a>(
         };
         let head = named_head(strip_parentheses(value), UseKind::Value);
         !matches!(head, CallHead::Dynamic) && is_writer(head)
-    }) || added.into_iter().map(CallHead::from).any(is_writer)
+    }) || added
+        .into_iter()
+        .cloned()
+        .map(CallHead::from)
+        .any(is_writer)
 }
 
 /// Whether `declaration` describes a function that may bind names.

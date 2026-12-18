@@ -117,7 +117,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
         let lazy = !self.in_eager_attach_flow();
         let mut resolution = self.resolve_import(sym, kind, local.coverage, lazy, call);
-        let shadow = if lazy && resolution.declaration().is_some() {
+        let shadow = if lazy && resolution.selected_declaration().is_some() {
             self.is_lazily_shadowed(sym, kind)
         } else {
             None
@@ -410,6 +410,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// `None` means the scan skipped the search, not that the search found
     /// no declaration. Besides undeclared names, the scan can skip names
     /// with only argument lookups unless an argument might name a writer.
+    /// The index records a function lookup at an argument, so the head of a
+    /// call whose declarations look a function up needs the search whatever
+    /// the arguments spell. `Get` lookups stay gated.
     fn resolve_package(
         &mut self,
         name: &str,
@@ -421,10 +424,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if table.full_package_lookup {
             return Some(lookup(self));
         }
-        if !table.declares(name) ||
-            (table.only_argument_lookups(name) &&
-                !call.is_some_and(|call| self.spells_writer(call)))
-        {
+        let skips_lookups = || match call {
+            Some(call) => !table.publishes_argument_lookups(name) && !self.spells_writer(call),
+            None => true,
+        };
+        if !table.declares(name) || (table.only_argument_lookups(name) && skips_lookups()) {
             return None;
         }
         Some(lookup(self))
@@ -442,7 +446,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .flatten()
             .filter_map(|arg| arg.value())
             .any(
-                |value| match bare_head(&strip_parentheses(value), UseKind::Callee) {
+                |value| match bare_head(&strip_parentheses(value), UseKind::Function) {
                     CallHead::Bare { name, .. } => bare_declarations(&self.resolver, &name)
                         .any(|declaration| declaration.may_write_through_reexport_or_mask()),
                     CallHead::Undecodable => true,
@@ -464,8 +468,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     /// An enclosing scope can bind `name` after a lazy body is defined
-    /// but before it runs. The scan checks for this shadow only when it
-    /// has selected a handler for the call.
+    /// but before it runs. The scan checks for this shadow when the
+    /// selected candidate has a declaration
+    /// ([`CalleeResolution::selected_declaration()`]).
     fn is_lazily_shadowed(&self, name: &str, kind: UseKind) -> Option<EffectSite> {
         let mut open_scopes = self.scan.open_scopes.iter().rev();
         match open_scopes.next() {

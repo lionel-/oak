@@ -348,7 +348,7 @@ impl<'db> File {
     #[cfg(any(test, feature = "fuzz"))]
     pub(crate) fn resolve_at(self, db: &'db dyn Db, offset: TextSize) -> Vec<Definition<'db>> {
         match self.cursor_lookup(db, offset) {
-            Some(CursorLookup::Use(use_lookup)) => resolve_lookup(use_lookup),
+            Some(CursorLookup::Occurrence(lookups)) => resolve_lookup(lookups.ordinary()),
             Some(CursorLookup::DefinitionSite(definition)) => definition.into_iter().collect(),
             None => Vec::new(),
         }
@@ -610,6 +610,11 @@ pub struct Resolution<'db> {
     pub without_site: Option<NoSite<'db>>,
     /// A non-function write that can hide a callable write in the same frame.
     pub masking_write: Option<Definition<'db>>,
+    /// A function lookup that applies at an argument reaches no definition
+    /// site: no supplier may bind the name, or only suppliers without a site
+    /// do. A new name could change which function it selects. Set by
+    /// `oak_types::Resolver`, never by a walk.
+    pub function_without_site: bool,
 }
 
 /// A covered scope or file step, before filtering its writes. The name
@@ -631,7 +636,7 @@ pub struct CalleeWrites<'db> {
 impl<'db> UseLookup<'db> {
     /// Project sites, asking the type layer to classify reaching writes.
     pub fn resolve_with(
-        self,
+        &self,
         mut classify: impl FnMut(CalleeStep<'_, 'db>) -> CalleeWrites<'db>,
     ) -> Resolution<'db> {
         let db = self.db();
@@ -650,7 +655,7 @@ impl<'db> CursorLookup<'db> {
     /// a non-function in callee position.
     fn suppliers_without_skipping(self) -> SupplierReport<'db> {
         let lookup = match self {
-            Self::Use(lookup) => lookup,
+            Self::Occurrence(lookups) => lookups.ordinary(),
             Self::DefinitionSite(definition) => return SupplierReport::definition(definition),
         };
         let db = lookup.db();
@@ -662,7 +667,7 @@ impl<'db> CursorLookup<'db> {
                 definite: false,
             })
         });
-        LookupWalk::at_use(lookup).run(&mut projection);
+        LookupWalk::at_use(&lookup).run(&mut projection);
         let paths = projection.paths(|sourcing_file, suppliers| SupplierPath {
             sourcing_file,
             suppliers,
@@ -677,13 +682,17 @@ impl<'db> CursorLookup<'db> {
     /// The classifier loads every supplier. Only a non-package callee step
     /// also partitions the writes, as for navigation. A package value already
     /// consists of functions and unknowns.
+    ///
+    /// An occurrence takes its ordinary lookup. A reader that decides which
+    /// of an occurrence's lookups apply calls [`UseLookup::suppliers_with()`]
+    /// on each.
     pub fn suppliers_with<T: Clone + PartialEq>(
         self,
         classify: impl FnMut(CalleeStep<'_, 'db>) -> (CalleeWrites<'db>, T),
         mut load: impl FnMut(SupplierSource<'_, 'db>) -> T,
     ) -> TypedSupplierReport<'db, T> {
-        let lookup = match self {
-            Self::Use(lookup) => lookup,
+        match self {
+            Self::Occurrence(lookups) => lookups.ordinary().suppliers_with(classify, load),
             Self::DefinitionSite(definition) => {
                 let supplier = TypedSupplier {
                     value: load(SupplierSource::Definition(definition)),
@@ -694,16 +703,29 @@ impl<'db> CursorLookup<'db> {
                         route: Vec::new(),
                     },
                 };
-                return TypedSupplierReport {
+                TypedSupplierReport {
                     paths: vec![TypedSupplierPath {
                         sourcing_file: None,
                         suppliers: vec![supplier],
                     }],
                     uncertain_attach: false,
                     packages: Vec::new(),
-                };
+                }
             },
-        };
+        }
+    }
+}
+
+impl<'db> UseLookup<'db> {
+    /// The classifier loads every supplier. Only a non-package callee step
+    /// also partitions the writes, as for navigation. A package value already
+    /// consists of functions and unknowns.
+    pub fn suppliers_with<T: Clone + PartialEq>(
+        &self,
+        classify: impl FnMut(CalleeStep<'_, 'db>) -> (CalleeWrites<'db>, T),
+        mut load: impl FnMut(SupplierSource<'_, 'db>) -> T,
+    ) -> TypedSupplierReport<'db, T> {
+        let lookup = self;
         let db = lookup.db();
         let unknown = load(SupplierSource::Unknown);
         let gap = move |_| {
@@ -912,7 +934,7 @@ where
 /// Untyped projection for a replacement root or database probe.
 fn resolve_lookup(use_lookup: UseLookup<'_>) -> Vec<Definition<'_>> {
     let mut lookup = Lookup::new(use_lookup.db());
-    LookupWalk::at_use(use_lookup).run(&mut lookup);
+    LookupWalk::at_use(&use_lookup).run(&mut lookup);
     lookup.result.definitions
 }
 

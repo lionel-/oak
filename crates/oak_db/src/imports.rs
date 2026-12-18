@@ -170,7 +170,7 @@ type EffectsByPath = FxHashMap<Vec<String>, FxHashMap<String, ImportedEffects>>;
 impl EffectsCache {
     fn for_kind(&mut self, kind: UseKind, coverage: FrameCoverage) -> &mut EffectsByPath {
         match kind {
-            UseKind::Callee => &mut self.callees,
+            UseKind::Function => &mut self.callees,
             UseKind::Value => &mut self.values,
         }
         .entry(coverage)
@@ -669,7 +669,7 @@ pub(crate) fn resolve_effect<'layers>(
     layers: &'layers [ResolutionLayer],
     name: &str,
 ) -> Option<ResolvedEffect<'layers>> {
-    resolve_usage_effect(db, layers, name, UseKind::Callee)
+    resolve_usage_effect(db, layers, name, UseKind::Function)
 }
 
 /// The settled treatment of a lookup, including ordinary treatment.
@@ -831,7 +831,7 @@ fn layer_binding<'db>(
             let binding = package.declared_binding(source_db, key, NamespaceVisibility::Exported);
             // Without an export, neither a dataset nor its absence can
             // change a direct call. Avoid a dependency on the data index.
-            if kind == UseKind::Callee && binding == DeclaredBinding::Absent {
+            if kind == UseKind::Function && binding == DeclaredBinding::Absent {
                 return None;
             }
             let data = match layer {
@@ -848,7 +848,7 @@ fn layer_binding<'db>(
                 return (data.is_none() && kind == UseKind::Value).then_some(LayerBinding::Gap);
             }
             let effects = package_declaration(source_db, *package, name, binding);
-            if data.is_none() && kind == UseKind::Callee {
+            if data.is_none() && kind == UseKind::Function {
                 match effects {
                     None | Some(ImportedEffects::Settled(None)) => {
                         return Some(LayerBinding::MaybeMasked(None))

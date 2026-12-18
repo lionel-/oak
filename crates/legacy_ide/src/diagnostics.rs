@@ -1639,6 +1639,22 @@ mod tests {
         assert_eq!(messages(code, &state), ["No symbol named 'typo' in scope."]);
     }
 
+    // Baseline: the absence check is silent on a name that only a callee's
+    // function lookup reads, at a string or at a bound non-function. It
+    // skips call arguments, as for `mean(unchecked)` above, and checks a
+    // top-level symbol. R 4.5.2 stops in both calls.
+    #[test]
+    fn absence_check_is_silent_on_function_lookups_at_arguments() {
+        let library = TempDir::new().unwrap();
+        let state = standalone_with_base(library.path(), &["lapply"]);
+        assert!(messages("lapply(1, \"nosuch\")\n", &state).is_empty());
+        assert!(messages("zz <- 5\nlapply(1, zz)\n", &state).is_empty());
+        assert!(messages("lapply(1, nosuch)\n", &state).is_empty());
+        assert_eq!(messages("nosuch\n", &state), [
+            "No symbol named 'nosuch' in scope."
+        ]);
+    }
+
     fn standalone_with_base(library: &Path, names: &[&str]) -> TestState {
         install_package(library, "base", &[]);
         let mut state = standalone_state(library);

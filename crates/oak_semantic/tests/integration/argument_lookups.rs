@@ -9,21 +9,18 @@
 //! that applies only if the value is not a function (a fallback). A string
 //! on a `MatchFun` or `GetFunction` parameter has only the function lookup.
 //! A lookup is possible when only some candidates for the callee declare it.
-//!
-//! A row with a `KnownGap` pins today's answer and states the right one.
 
 use aether_parser::parse;
 use aether_parser::RParserOptions;
 use aether_syntax::RCall;
-use aether_syntax::RSyntaxKind;
 use biome_rowan::AstNode;
-use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+use oak_semantic::semantic_index::ArgumentLookup;
+use oak_semantic::semantic_index::OccurrenceUses;
 use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::semantic_index::UseKind;
 
 use self::Expression as E;
-use self::KnownGap::DeclaredLookup;
 use self::Lookup as L;
 use crate::common::build_with;
 use crate::resolvers::TestImportsResolver;
@@ -46,39 +43,17 @@ enum Lookup {
     /// A function lookup that only some candidates declare.
     PossibleFunction,
     PossibleFallback,
-    Value,
 }
 
 type Occurrence = (Expression, Lookup);
 
-#[derive(Clone, Copy, Debug)]
-enum KnownGap {
-    /// Item 2 of the declared function lookup plan: the index records the
-    /// function lookups a `MatchFun` or `GetFunction` declaration adds at an
-    /// argument with proven placement. Today the walk records only the
-    /// ordinary reading of the argument.
-    DeclaredLookup,
-}
-
 struct Row {
     body: &'static str,
     expected: &'static [Occurrence],
-    gap: Option<(KnownGap, &'static [Occurrence])>,
 }
 
 fn row(body: &'static str, expected: &'static [Occurrence]) -> Row {
-    Row {
-        body,
-        expected,
-        gap: None,
-    }
-}
-
-impl Row {
-    fn known_gap(mut self, gap: KnownGap, today: &'static [Occurrence]) -> Self {
-        self.gap = Some((gap, today));
-        self
-    }
+    Row { body, expected }
 }
 
 #[test]
@@ -94,19 +69,12 @@ fn declared_lookups_at_argument_occurrences() {
         ]),
         // `match.fun()` looks a symbol up as a function when its value is
         // not one: `t <- 5; lapply(xs, t)` calls base `t()`.
-        row("t <- 5; lapply(xs, ^t)", &[(E::Value, L::Fallback)])
-            .known_gap(DeclaredLookup, &[(E::Value, L::None)]),
-        row("match.fun(^f)", &[(E::Value, L::Fallback)])
-            .known_gap(DeclaredLookup, &[(E::Value, L::None)]),
+        row("t <- 5; lapply(xs, ^t)", &[(E::Value, L::Fallback)]),
+        row("match.fun(^f)", &[(E::Value, L::Fallback)]),
         row("sapply(xs, ^f); Map(^g, xs); vapply(xs, ^h, '')", &[
             (E::Value, L::Fallback),
             (E::Value, L::Fallback),
             (E::Value, L::Fallback),
-        ])
-        .known_gap(DeclaredLookup, &[
-            (E::Value, L::None),
-            (E::Value, L::None),
-            (E::Value, L::None),
         ]),
         // Parentheses hide the symbol from `match.fun()`, and `do.call()`
         // and `Vectorize()` take the value of a symbol.
@@ -123,32 +91,28 @@ fn declared_lookups_at_argument_occurrences() {
         ]),
         // A string on the function parameter names a function. Parentheses
         // keep a string's value.
-        row("lapply(xs, ^\"f\")", &[(E::None, L::Function)])
-            .known_gap(DeclaredLookup, &[(E::None, L::None)]),
+        row("lapply(xs, ^\"f\")", &[(E::None, L::Function)]),
         row("do.call(^\"f\", args); do.call(^'g', args)", &[
             (E::None, L::Function),
             (E::None, L::Function),
-        ])
-        .known_gap(DeclaredLookup, &[(E::None, L::None), (E::None, L::None)]),
+        ]),
         row("lapply(xs, (^\"f\")); do.call((^\"g\"), args)", &[
             (E::None, L::Function),
             (E::None, L::Function),
-        ])
-        .known_gap(DeclaredLookup, &[(E::None, L::None), (E::None, L::None)]),
-        row("do.call(^r\"(f)\", args)", &[(E::None, L::Function)])
-            .known_gap(DeclaredLookup, &[(E::None, L::None)]),
+        ]),
+        row("do.call(^r\"(f)\", args)", &[(E::None, L::Function)]),
+        // `Vectorize()` looks a string up from base's namespace, which Oak
+        // doesn't walk, so the index records no lookup.
         row("match.fun(^\"f\"); Vectorize(^\"g\")", &[
             (E::None, L::Function),
-            (E::None, L::Function),
-        ])
-        .known_gap(DeclaredLookup, &[(E::None, L::None), (E::None, L::None)]),
+            (E::None, L::None),
+        ]),
         // R places each of these strings at `FUN`: by name, by a partial or
         // escaped name, and by position after an empty named argument.
         row("base::lapply(FUN = ^\"f\", X = xs)", &[(
             E::None,
             L::Function,
-        )])
-        .known_gap(DeclaredLookup, &[(E::None, L::None)]),
+        )]),
         row(
             "lapply(xs, FU = ^\"f\"); lapply(xs, \"\\x46UN\" = ^\"g\"); lapply(FUN = , xs, ^\"h\")",
             &[
@@ -156,12 +120,7 @@ fn declared_lookups_at_argument_occurrences() {
                 (E::None, L::Function),
                 (E::None, L::Function),
             ],
-        )
-        .known_gap(DeclaredLookup, &[
-            (E::None, L::None),
-            (E::None, L::None),
-            (E::None, L::None),
-        ]),
+        ),
         // R gives `FUN` to `paste`, so the string is data.
         row("lapply(1, ^\"f\", FU = paste)", &[(E::None, L::None)]),
         // Placement is unproven: a pipe or forwarded dots can shift the
@@ -194,14 +153,36 @@ fn declared_lookups_at_argument_occurrences() {
         row(
             "if (k) lapply <- function(X, FUN) NULL; lapply(xs, ^\"f\")",
             &[(E::None, L::PossibleFunction)],
-        )
-        .known_gap(DeclaredLookup, &[(E::None, L::None)]),
+        ),
         row("if (k) lapply <- function(X, FUN) NULL; lapply(xs, ^f)", &[
             (E::Value, L::PossibleFallback),
-        ])
-        .known_gap(DeclaredLookup, &[(E::Value, L::None)]),
-        row("lapply <- 1; lapply(xs, ^\"f\")", &[(E::None, L::Function)])
-            .known_gap(DeclaredLookup, &[(E::None, L::None)]),
+        ]),
+        row("lapply <- 1; lapply(xs, ^\"f\")", &[(E::None, L::Function)]),
+        // A later binding may replace `lapply()` before `run()` runs, so the
+        // lookup is possible.
+        row(
+            "f <- function(x) \"outer\"; run <- function() { f <- 5; lapply(1, ^f) }; \
+                if (flag) lapply <- function(X, FUN) FUN",
+            &[(E::Value, L::PossibleFallback)],
+        ),
+        // In a loop whose body reassigns `f`, the lookup still directly
+        // follows the read it pairs with. Known gap: nothing can rebind
+        // `lapply` here, so each lookup should be `L::Fallback`. Today every
+        // lookup in a loop body is possible, even without a write in the
+        // loop, so the reader joins the value with the function instead of
+        // preferring the function.
+        row(
+            "f <- function(x) x; for (i in 1:2) { lapply(xs, ^f); f <- 5 }",
+            &[(E::Value, L::PossibleFallback)],
+        ),
+        row(
+            "f <- function(x) x; repeat { lapply(xs, ^f); f <- 5; if (k) break }",
+            &[(E::Value, L::PossibleFallback)],
+        ),
+        row(
+            "f <- function(x) x; while (k) { f <- 5; lapply(xs, ^f) }",
+            &[(E::Value, L::PossibleFallback)],
+        ),
         // `Get` declarations stay gated: the index records nothing at the
         // string until item 3 settles the environment.
         row("get(^\"x\"); get0(^\"y\")", &[
@@ -217,15 +198,64 @@ fn declared_lookups_at_argument_occurrences() {
                 .iter()
                 .map(|&mark| occurrence(&index, &text, mark))
                 .collect();
-            let pinned = match row.gap {
-                Some((_, today)) => {
-                    assert_ne!((row.body, today), (row.body, row.expected));
-                    today
-                },
-                None => row.expected,
-            };
-            assert_eq!((&code, actual.as_slice()), (&code, pinned));
+            assert_eq!((&code, actual.as_slice()), (&code, row.expected));
         }
+    }
+}
+
+/// `GetFunction()` looks up from its `envir`. The index records the lookup
+/// only where that is the caller's frame: the default `parent.frame()`,
+/// `environment()` supplied at the call, and `globalenv()` at file scope.
+/// Inside a function `globalenv()` is another frame, and a namespace or an
+/// environment Oak can't identify withholds the lookup everywhere.
+#[test]
+fn get_function_publishes_only_from_the_caller_frame() {
+    let function = |body: &str| format!("run <- function() {{ {body} }}");
+    for (body, at_file, in_function) in [
+        ("do.call(^\"g\", list())", L::Function, L::Function),
+        (
+            "do.call(^\"g\", list(), envir = environment())",
+            L::Function,
+            L::Function,
+        ),
+        (
+            "do.call(^\"g\", list(), envir = globalenv())",
+            L::Function,
+            L::None,
+        ),
+        ("do.call(^\"g\", list(), envir = e)", L::None, L::None),
+        (
+            "do.call(^\"g\", list(), envir = new.env())",
+            L::None,
+            L::None,
+        ),
+        ("base::kronecker(1, 2, ^\"g\")", L::None, L::None),
+        ("base::Vectorize(^\"g\")", L::None, L::None),
+    ] {
+        for (code, expected) in [(body.to_string(), at_file), (function(body), in_function)] {
+            let (text, marks) = strip_markers(&code);
+            let index = build_with(&text, TestImportsResolver::with_attached(&["magrittr"]));
+            assert_eq!(
+                (&code, occurrence(&index, &text, marks[0])),
+                (&code, (E::None, expected))
+            );
+        }
+    }
+}
+
+/// Where a lookup reads doesn't change what the writer check probes: a
+/// string naming a writer can still reach it.
+#[test]
+fn lookup_environments_keep_the_writer_probe() {
+    for code in [
+        "do.call(\"source\", list(\"a.R\"))",
+        "do.call(\"source\", list(\"a.R\"), envir = globalenv())",
+        "do.call(\"source\", list(\"a.R\"), envir = e)",
+        "base::Vectorize(\"source\")",
+        "base::kronecker(1, 2, \"assign\")",
+    ] {
+        let index = build_with(code, TestImportsResolver::with_base());
+        assert!(index.export_writes().has_dynamic_exports(), "{code}");
     }
 }
 
@@ -280,7 +310,7 @@ fn strip_markers(code: &str) -> (String, Vec<TextSize>) {
 }
 
 /// The occurrence of the identifier or string starting at `offset`, read
-/// from the uses recorded at exactly its range. A call head is told apart
+/// through [`SemanticIndex::occurrence_at()`]. A call head is told apart
 /// from an argument by syntax only.
 fn occurrence(index: &SemanticIndex, text: &str, offset: TextSize) -> Occurrence {
     let parsed = parse(text, RParserOptions::default());
@@ -291,33 +321,39 @@ fn occurrence(index: &SemanticIndex, text: &str, offset: TextSize) -> Occurrence
     let Some(site) = token.parent() else {
         panic!("Token without a node in {text}")
     };
-    let range = site.text_trimmed_range();
-    let is_string = token.kind() != RSyntaxKind::IDENT;
     let is_head = site
         .parent()
         .and_then(RCall::cast)
         .and_then(|call| call.function().ok())
         .is_some_and(|function| function.syntax() == &site);
-    let kinds = uses_at(index, range);
-    match (is_head, is_string, kinds.as_slice()) {
-        (true, _, [UseKind::Callee]) => (E::Function, L::None),
-        (false, _, []) => (E::None, L::None),
-        (false, false, [UseKind::Value]) => (E::Value, L::None),
-        (false, false, [UseKind::Value, UseKind::Callee]) => (E::Value, L::Fallback),
-        (false, true, [UseKind::Callee]) => (E::None, L::Function),
-        (false, true, [UseKind::Value]) => (E::None, L::Value),
-        _ => panic!("Unexpected uses {kinds:?} at {range:?} in {text}"),
-    }
-}
-
-fn uses_at(index: &SemanticIndex, range: TextRange) -> Vec<UseKind> {
-    let mut kinds = Vec::new();
-    for scope in index.scope_ids() {
-        for (_, site) in index.uses(scope).iter() {
-            if site.range() == range {
-                kinds.push(site.kind());
-            }
+    let Some(found) = index
+        .occurrence_at(offset)
+        .filter(|found| found.range() == site.text_trimmed_range())
+    else {
+        return (E::None, L::None);
+    };
+    let possible = |lookup: ArgumentLookup, definite: Lookup, possible: Lookup| {
+        if lookup.is_possible() {
+            possible
+        } else {
+            definite
         }
+    };
+    match found.uses() {
+        OccurrenceUses::Expression {
+            kind: UseKind::Value,
+            ..
+        } => (E::Value, L::None),
+        OccurrenceUses::Expression {
+            kind: UseKind::Function,
+            ..
+        } if is_head => (E::Function, L::None),
+        OccurrenceUses::Expression { .. } => panic!("A function use outside a call head in {text}"),
+        OccurrenceUses::Fallback { lookup, .. } => {
+            (E::Value, possible(lookup, L::Fallback, L::PossibleFallback))
+        },
+        OccurrenceUses::Lookup(lookup) => {
+            (E::None, possible(lookup, L::Function, L::PossibleFunction))
+        },
     }
-    kinds
 }

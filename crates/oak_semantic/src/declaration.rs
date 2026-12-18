@@ -158,9 +158,12 @@ enum Operation {
         expr: FormalRef,
         env: Option<Operand>,
     },
-    /// `Get(.(x))`, `GetFunction(.(x))` or `MatchFun(.(x))`: the callee
-    /// looks up the name `x` holds.
-    Lookup { lookup: Lookup, formal: FormalRef },
+    /// `Get(.(x))`, `GetFunction(.(x), envir =)` or `MatchFun(.(x))`: the
+    /// callee looks up the name `x` holds.
+    Lookup {
+        lookup: LookupOperation,
+        formal: FormalRef,
+    },
     /// `Combine(..., recursive =, use.names =)`: `c()`'s combination of the
     /// elements of the function's `...`, with `c()`'s options. Only a result.
     /// The dots are written bare, because a hole holds the value of one
@@ -198,6 +201,39 @@ pub enum Lookup {
     GetFunction,
     /// A string or a bare symbol names a function.
     MatchFun,
+}
+
+/// A lookup operation with its operands. Only `GetFunction()` takes the
+/// environment it looks up from, so no other lookup can hold one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum LookupOperation {
+    Get,
+    /// An omitted `envir` is the caller's frame.
+    GetFunction {
+        envir: Option<LookupEnvir>,
+    },
+    MatchFun,
+}
+
+/// The environment `GetFunction()` looks up from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum LookupEnvir {
+    /// A formal's value or an environment operation, read as other
+    /// operations read their environments.
+    Operand(Operand),
+    /// `.(asNamespace("pkg"))`: the namespace of the package `pkg`. No other
+    /// operand names a namespace.
+    Namespace(String),
+}
+
+impl LookupOperation {
+    pub(crate) fn kind(&self) -> Lookup {
+        match self {
+            Self::Get => Lookup::Get,
+            Self::GetFunction { .. } => Lookup::GetFunction,
+            Self::MatchFun => Lookup::MatchFun,
+        }
+    }
 }
 
 impl Lookup {

@@ -29,9 +29,13 @@ fn range_of(source: &str, needle: &str, nth: usize) -> TextRange {
 }
 
 fn reaching(index: &SemanticIndex, range: TextRange) -> Vec<(ScopeId, &'static str)> {
-    let (scope, use_id, use_site) = index.use_at(range.start()).unwrap();
-    assert_eq!(use_site.range(), range);
-    use_reaching(index, ScopedUseId { scope, use_id })
+    let occurrence = index.occurrence_at(range.start()).unwrap();
+    assert_eq!(occurrence.range(), range);
+    let use_id = occurrence.expression().unwrap();
+    use_reaching(index, ScopedUseId {
+        scope: occurrence.scope(),
+        use_id,
+    })
 }
 
 fn kind_name(kind: &DefinitionKind) -> &'static str {

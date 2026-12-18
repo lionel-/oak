@@ -22,6 +22,7 @@ use crate::declaration::Condition;
 use crate::declaration::Declaration;
 use crate::declaration::EnvOperand;
 use crate::declaration::Hole;
+use crate::declaration::Lookup;
 use crate::declaration::Operand;
 use crate::declaration::TypeExpr;
 use crate::effects::call_match::ArgumentEffect;
@@ -190,6 +191,13 @@ impl Declaration {
 
     pub fn has_argument_lookups(&self) -> bool {
         self.lookups().next().is_some()
+    }
+
+    /// Whether a lookup looks a function up by name (`MatchFun` or
+    /// `GetFunction`), so that the index records it at the argument. A
+    /// `Get` lookup is only probed by the writer check.
+    pub fn publishes_argument_lookups(&self) -> bool {
+        self.lookups().any(|(_, lookup)| lookup != Lookup::Get)
     }
 
     pub fn has_domains(&self) -> bool {

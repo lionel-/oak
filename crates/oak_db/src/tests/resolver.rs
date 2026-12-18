@@ -11,6 +11,7 @@ use oak_semantic::semantic_index::CalleeKind;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::EvalEnv;
 use oak_semantic::semantic_index::EvalTiming;
+use oak_semantic::semantic_index::OccurrenceUses;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::ScopeKind;
 use oak_semantic::semantic_index::SemanticCallKind;
@@ -1950,15 +1951,12 @@ fn function_arguments_distinguish_value_reads_from_function_lookup() {
     }
 }
 
-// Known gap (item 2 of the declared function lookup plan). The file's own
-// scan reaches base `lapply()`, whose `FUN` looks `"f"` up as a function, so
-// `main.R`'s index should record that lookup whichever file sources it, and
-// record the callee dependency on `lapply` that the lookup relies on. The
+// The file's own scan reaches base `lapply()`, whose `FUN` looks `"f"` up as
+// a function, so `main.R`'s index records that lookup whichever file sources
+// it, with the callee dependency on `lapply` that the lookup relies on. The
 // existing inherited-shadow check then compares the callee in each context:
-// on its own `main.R` reaches base `lapply()` and its declaration, while
+// on its own `main.R` reaches base `lapply()`, which looks `"f"` up, while
 // `loader.R` supplies an undeclared function, so the check reports the call.
-// No new lint policy is involved. Today the index records nothing at the
-// string and no dependency, so nothing is reported.
 #[test]
 fn sourcing_file_that_rebinds_lapply_keeps_the_files_own_lookup() {
     let mut db = TestDb::new();
@@ -1993,12 +1991,86 @@ fn sourcing_file_that_rebinds_lapply_keeps_the_files_own_lookup() {
         .filter(|diagnostic| diagnostic.kind() == DiagnosticKind::InheritedShadow)
         .map(|diagnostic| &source[Range::<usize>::from(diagnostic.range())])
         .collect();
-    let expected = (vec![UseKind::Callee], vec!["lapply"], vec![
-        "lapply(xs, 'f')",
-    ]);
-    let today = (vec![], vec![], vec![]);
-    assert_ne!(today, expected);
-    assert_eq!((kinds, dependencies, shadows), today);
+    assert_eq!(kinds, [UseKind::Function]);
+    assert_eq!(dependencies, ["lapply"]);
+    assert_eq!(shadows, ["lapply(xs, 'f')"]);
+}
+
+// The selected `lapply()` is `mask`'s, which declares nothing, so the scan
+// doesn't look for a later shadow. A possible attach of `same` supplies a
+// declared `lapply()`, and the candidate join makes its lookup possible.
+#[test]
+fn an_undeclared_callee_with_a_possible_declared_supplier_publishes_a_possible_lookup() {
+    for code in [
+        "library(mask); if (k) library(same); lapply(xs, f)",
+        "run <- function() { library(mask); if (k) library(same); lapply(xs, f) }",
+        "library(mask); run <- function() lapply(xs, f); if (k) library(same)",
+    ] {
+        let mut db = TestDb::new();
+        let stubs = db.stub_files();
+        let mut files = stubs.files(&db).clone();
+        let Some((_, base)) = files.iter().find(|(name, _)| name == "base") else {
+            panic!("Missing base stub")
+        };
+        files.push(("same".into(), *base));
+        stubs.set_files(&mut db).to(files);
+        install_library(&mut db, &[
+            (
+                "mask",
+                "export(lapply)",
+                Some("lapply <- function(X, FUN) X\n"),
+                "",
+            ),
+            ("same", "export(lapply)", None, ""),
+        ]);
+        let (_, scripts) = setup_workspace(&mut db, &[("main.R", code)]);
+        let index = scripts[0].semantic_index(&db);
+        let Some(offset) = code.rfind(", f)") else {
+            panic!("Missing argument")
+        };
+        let Some(occurrence) = index.occurrence_at(TextSize::from(offset as u32 + 2)) else {
+            panic!("No occurrence at the argument")
+        };
+        let possible = match occurrence.uses() {
+            OccurrenceUses::Fallback { lookup, .. } => Some(lookup.is_possible()),
+            OccurrenceUses::Expression { .. } | OccurrenceUses::Lookup(_) => None,
+        };
+        assert_eq!((code, possible), (code, Some(true)));
+    }
+}
+
+// `nsdo`'s `do.call()` looks a string up from its namespace, which Oak
+// doesn't walk. A candidate that looks up from another frame can't make the
+// caller's lookup definite: with a possible attach of `nsdo` the lookup is
+// possible, and with `nsdo` attached no candidate looks up from the caller.
+#[test]
+fn a_candidate_looking_up_elsewhere_leaves_the_callers_lookup_possible() {
+    for (code, expected) in [
+        ("do.call(\"g\", list())", Some(false)),
+        ("if (k) library(nsdo); do.call(\"g\", list())", Some(true)),
+        ("library(nsdo); do.call(\"g\", list())", None),
+    ] {
+        let mut db = TestDb::new();
+        add_stub(
+            &mut db,
+            "nsdo",
+            "do.call <- function(what, args, quote = FALSE, envir = parent.frame()) declare(oak({ if (.(is.character(what))) GetFunction(.(what), envir = .(asNamespace(\"nsdo\"))) }))",
+        );
+        install_library(&mut db, &[("nsdo", "export(do.call)", None, "")]);
+        let (_, scripts) = setup_workspace(&mut db, &[("main.R", code)]);
+        let index = scripts[0].semantic_index(&db);
+        let Some(offset) = code.find("\"g\"") else {
+            panic!("Missing string")
+        };
+        // A string without a lookup has no occurrence.
+        let possible = index
+            .occurrence_at(TextSize::from(offset as u32))
+            .and_then(|occurrence| match occurrence.uses() {
+                OccurrenceUses::Lookup(lookup) => Some(lookup.is_possible()),
+                OccurrenceUses::Expression { .. } | OccurrenceUses::Fallback { .. } => None,
+            });
+        assert_eq!((code, possible), (code, expected));
+    }
 }
 
 // The dataset `assign` is a value, so a symbol reaches base `assign()` only
@@ -2421,12 +2493,13 @@ fn lookup_operations_alone_do_not_establish_a_lock() {
 
 #[test]
 fn qualified_lookup_operations_skip_metadata_without_a_writer() {
-    // Neither argument names a writer, so following the re-export to
-    // `base::lapply()` cannot change the write summary.
+    // The argument names no writer, so following the re-export to
+    // `base::get()` cannot change the write summary. A `Get` lookup isn't
+    // recorded in the index, so nothing else needs the search.
     let mut db = TestDb::new();
-    let (wrapper, _) = make_package(&mut db, "wrapper", relay("lapply", "base"), &[]);
+    let (wrapper, _) = make_package(&mut db, "wrapper", relay("get", "base"), &[]);
     install(&mut db, &[wrapper]);
-    let file = make_script(&mut db, "main.R", "wrapper::lapply(xs, function(x) x + 1)");
+    let file = make_script(&mut db, "main.R", "wrapper::get('x')");
     assert!(!file
         .semantic_index(&db)
         .export_writes()
@@ -2558,7 +2631,7 @@ fn unidentified_supplier_keeps_lookups_with_an_unrelated_handler() {
     }
 }
 
-fn add_stub(db: &mut TestDb, package: &str, code: &str) {
+pub(crate) fn add_stub(db: &mut TestDb, package: &str, code: &str) {
     let stubs = db.stub_files();
     let mut files = stubs.files(db).clone();
     let file = make_script(db, &format!("{package}.ty.R"), code);

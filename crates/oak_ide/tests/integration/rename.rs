@@ -400,7 +400,7 @@ fn test_rename_refuses_raw_string_name() {
     let err = rename(&db, file, offset(def_start), "y").unwrap_err();
     assert_eq!(
         err.to_string(),
-        "Can't rename: symbol is bound by a raw string (`r\"(x)\"`)."
+        "Can't rename: symbol is written as a raw string (`r\"(x)\"`)."
     );
 }
 

@@ -45,6 +45,7 @@ use oak_db::Name;
 use oak_db::OakDatabase;
 use oak_scan::DbScan;
 use oak_semantic::semantic_index::SourceRank;
+use oak_semantic::semantic_index::Use;
 use oak_semantic::semantic_index::UseKind;
 use salsa::EventKind;
 use salsa::Setter;
@@ -114,6 +115,8 @@ fn test_types_agree_with_a_fresh_database() {
     assert!(descendants.with_scalar > 0);
     assert!(descendants.with_function > 0);
     assert!(descendants.shared_heads > 0);
+    assert!(descendants.argument_fallbacks > 0);
+    assert!(descendants.argument_lookups > 0);
 
     let summary = probe.summary();
     eprintln!("{}", summary.render());
@@ -628,8 +631,22 @@ fn types(db: &dyn Db, files: &[FileView<'_>], functions: &mut FunctionCases) -> 
         }
         check_shared_uses(db, file.file());
         for &scope in file.file().scopes(db) {
-            for (id, site) in scope.use_sites(db).iter() {
-                if site.kind() != UseKind::Callee {
+            let uses = scope.use_sites(db);
+            let mut previous: Option<&Use> = None;
+            for (id, site) in uses.iter() {
+                // A lookup a callee adds at an argument: a fallback when it
+                // follows the argument's read at the same site.
+                if !site.is_expression() {
+                    if previous.is_some_and(|read| read.range() == site.range()) {
+                        functions.argument_fallbacks += 1;
+                    } else {
+                        functions.argument_lookups += 1;
+                    }
+                }
+                previous = Some(site);
+                // Call heads only. A function lookup at an argument types
+                // nothing.
+                if site.kind() != UseKind::Function || !site.is_expression() {
                     continue;
                 }
                 let at = site.range();
@@ -685,7 +702,7 @@ fn check_shared_uses(db: &dyn Db, file: File) {
         for (site, range) in shared.into_iter().zip(uses) {
             assert_eq!(site.range, range);
             let fresh = resolver.resolve_at(file, range.start());
-            assert_eq!(&site.resolution, fresh.resolution());
+            assert_eq!(&site.resolution, fresh.linked());
         }
     }
 }
@@ -719,9 +736,13 @@ fn end_of_file_places(
 
 /// Grouped heads, package reads, aliases and conditional rebindings of
 /// functions. A literal reaching its own binding exercises none of them.
+/// Argument lookups count the uses a declared callee adds: a fallback
+/// beside a bare argument's read, or a lookup alone at a string.
 #[derive(Debug, Default)]
 struct FunctionCases {
     shared_heads: usize,
+    argument_fallbacks: usize,
+    argument_lookups: usize,
     aliases: usize,
     package_values: usize,
     with_scalar: usize,
@@ -759,6 +780,8 @@ impl FunctionCases {
 
     fn add(&mut self, other: &Self) {
         self.shared_heads += other.shared_heads;
+        self.argument_fallbacks += other.argument_fallbacks;
+        self.argument_lookups += other.argument_lookups;
         self.aliases += other.aliases;
         self.package_values += other.package_values;
         self.with_scalar += other.with_scalar;

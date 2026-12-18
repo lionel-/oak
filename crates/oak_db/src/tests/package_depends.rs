@@ -561,7 +561,7 @@ fn test_missing_base_quote_precedes_depends_during_scan() {
     };
     assert_eq!(file.semantic_index(&db).export("y").count(), 0);
     assert_eq!(
-        resolver.resolve_effects("quote", UseKind::Callee, &[]),
+        resolver.resolve_effects("quote", UseKind::Function, &[]),
         ImportedEffects::Settled(Some(quote))
     );
 }
@@ -696,10 +696,10 @@ fn test_missing_base_outranks_an_optional_attach_in_package_code() {
         "if (flag) library(mask)\nquote(y <- 1)",
     )])[0];
     let mut resolver = SalsaImportsResolver::new(&db, file);
-    assert!(!resolver.attach_may_bind("mask", "quote", UseKind::Callee));
+    assert!(!resolver.attach_may_bind("mask", "quote", UseKind::Function));
     assert_eq!(file.semantic_index(&db).diagnostics(), []);
     assert!(matches!(
-        resolver.attach_lookup("quote", UseKind::Callee, &[], 0..0),
+        resolver.attach_lookup("quote", UseKind::Function, &[], 0..0),
         AttachLookup::Incomplete
     ));
 }
@@ -1968,7 +1968,8 @@ repeat {
         .collect();
     assert_eq!(defs, [files[1]]);
     let index = file.semantic_index(&db);
-    let (scope, usage, _) = index.use_at(offset).unwrap();
+    let occurrence = index.occurrence_at(offset).unwrap();
+    let (scope, usage) = (occurrence.scope(), occurrence.expression().unwrap());
     assert!(!index.use_is_bound(scope, usage));
 }
 

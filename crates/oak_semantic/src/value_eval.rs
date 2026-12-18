@@ -339,7 +339,7 @@ impl CallContext<'_> {
         if resolution.is_uncertain(Declaration::has_value) {
             return None;
         }
-        let declaration = resolution.declaration()?;
+        let declaration = resolution.handler()?;
         CallMatch::new(declaration, call).value(self)
     }
 
@@ -392,7 +392,7 @@ impl CallContext<'_> {
             AnyRExpression::RCall(call) => {
                 let resolution = self.scope.resolve_callee(call);
                 let Some(declaration) = resolution
-                    .declaration()
+                    .handler()
                     .filter(|decl| decl.produces_environment())
                 else {
                     return false;
@@ -427,7 +427,7 @@ impl CallContext<'_> {
         call: &RCall,
         resolution: &CalleeResolution,
     ) -> Option<Produced> {
-        let declaration = resolution.declaration()?;
+        let declaration = resolution.handler()?;
         if !declaration.produces_environment() {
             return None;
         }
@@ -486,7 +486,7 @@ impl CallContext<'_> {
             ambiguity: resolution.ambiguity(Declaration::has_value),
             local_competitor: resolution
                 .local_competitor
-                .filter(|_| resolution.declaration().is_some_and(Declaration::has_value)),
+                .filter(|_| resolution.handler().is_some_and(Declaration::has_value)),
         });
     }
 }

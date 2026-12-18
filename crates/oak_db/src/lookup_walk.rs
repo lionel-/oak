@@ -10,7 +10,9 @@ use std::rc::Rc;
 
 use biome_rowan::TextSize;
 use oak_semantic::semantic_index::FrameCoverage;
+use oak_semantic::semantic_index::Occurrence;
 use oak_semantic::semantic_index::SourceRank;
+use oak_semantic::semantic_index::UseId;
 use oak_semantic::semantic_index::UseKind;
 use oak_semantic::use_def_map::Bindings;
 use oak_semantic::ScopeId;
@@ -59,7 +61,7 @@ impl Coverage {
         match binding {
             Binding::Unresolved => None,
             Binding::LazyData | Binding::Incomplete(Missing::LazyDataIndex)
-                if kind == UseKind::Callee =>
+                if kind == UseKind::Function =>
             {
                 None
             },
@@ -294,11 +296,11 @@ struct Chains<'db> {
 /// so their caller-first paths cannot be omitted. A reader that needs the
 /// set of sourcing files, an answer per sourcing file, or a count over
 /// paths must not take it from the walk's paths.
-pub(crate) struct LookupWalk<'db> {
+pub(crate) struct LookupWalk<'a, 'db> {
     db: &'db dyn Db,
     /// The use, whose lexical scopes, environment and alternatives the walk
-    /// visits.
-    lookup: UseLookup<'db>,
+    /// visits. A lookup can be walked more than once.
+    lookup: &'a UseLookup<'db>,
 }
 
 /// What a step is evaluated from.
@@ -346,8 +348,8 @@ struct Frame<S> {
     state: S,
 }
 
-impl<'db> LookupWalk<'db> {
-    pub(crate) fn at_use(lookup: UseLookup<'db>) -> Self {
+impl<'a, 'db> LookupWalk<'a, 'db> {
+    pub(crate) fn at_use(lookup: &'a UseLookup<'db>) -> Self {
         Self {
             db: lookup.db(),
             lookup,
@@ -687,7 +689,7 @@ impl<'db> LookupWalk<'db> {
                     frame.coverage = frame.coverage.advance(definite, false);
                     false
                 },
-                UseKind::Callee => {
+                UseKind::Function => {
                     let (skipped, finish) = visit.callee_step(step, &mut frame.state);
                     frame.coverage = frame.coverage.advance(definite, skipped);
                     finish(frame.coverage);
@@ -895,12 +897,40 @@ fn writes(binds: bool, bound: bool) -> Binding {
 
 /// What a cursor at an offset looks up, from [`File::cursor_lookup()`].
 pub enum CursorLookup<'db> {
-    /// The cursor is on a use.
-    Use(UseLookup<'db>),
+    /// The cursor is on a written name, with a walk for each lookup there.
+    Occurrence(OccurrenceLookups<'db>),
     /// The cursor is on a binding's own name, a definition site rather than a
     /// use. It resolves to that binding without lookup, like rust-analyzer
     /// and ty.
     DefinitionSite(Option<Definition<'db>>),
+}
+
+/// The lookups at one written name, each with its own walk. `oak_db`
+/// supplies the paths. `oak_types::Resolver` decides which apply, as in
+/// `t <- 5; lapply(xs, t)`, where the argument reads `t` and `lapply()`
+/// also looks a function `t` up because the value is not one.
+pub struct OccurrenceLookups<'db> {
+    /// The written name and the uses recorded at it.
+    pub occurrence: Occurrence,
+    /// One walk per use, in the order of [`Occurrence::use_ids()`].
+    pub lookups: Vec<UseLookup<'db>>,
+}
+
+impl<'db> OccurrenceLookups<'db> {
+    /// The walk of the use `id`, one of [`Occurrence::use_ids()`].
+    pub fn lookup(&self, id: UseId) -> Option<&UseLookup<'db>> {
+        self.lookups.iter().find(|lookup| lookup.id().use_id == id)
+    }
+
+    /// The lookup for untyped readers, such as name existence and fetch
+    /// hints, which don't decide whether a fallback applies: the
+    /// expression's, else the argument's.
+    pub fn ordinary(self) -> UseLookup<'db> {
+        match self.lookups.into_iter().next() {
+            Some(lookup) => lookup,
+            None => panic!("An occurrence without uses"),
+        }
+    }
 }
 
 impl File {
@@ -912,13 +942,20 @@ impl File {
         offset: TextSize,
     ) -> Option<CursorLookup<'db>> {
         let index = self.semantic_index(db);
-        let Some((scope, use_id, _)) = index.use_at(offset) else {
+        let Some(occurrence) = index.occurrence_at(offset) else {
             let (scope, def_id, _) = index.definition_at(offset)?;
             return Some(CursorLookup::DefinitionSite(
                 self.definition(db, scope, def_id),
             ));
         };
-        Some(CursorLookup::Use(self.use_lookup(db, scope, use_id)))
+        let lookups = occurrence
+            .use_ids()
+            .map(|id| self.use_lookup(db, occurrence.scope(), id))
+            .collect();
+        Some(CursorLookup::Occurrence(OccurrenceLookups {
+            occurrence,
+            lookups,
+        }))
     }
 }
 
@@ -1030,7 +1067,7 @@ mod tests {
     fn coverage_by_binding_and_use_position() {
         let possible = Some(Coverage::Possible);
         let definite = Some(Coverage::Definite);
-        for kind in [UseKind::Callee, UseKind::Value] {
+        for kind in [UseKind::Function, UseKind::Value] {
             let coverage =
                 |binding| [false, true].map(|certain| Coverage::of(certain, binding, kind));
             assert_eq!(coverage(Binding::Unresolved), [None, None]);

@@ -179,9 +179,10 @@ get0 <- function(
     }))
 }
 
+# `do.call()` looks a string up in `envir`, by default the caller's frame.
 do.call <- function(what, args, quote = FALSE, envir = parent.frame()) {
     declare(oak({
-        if (.(is.character(what))) GetFunction(.(what))
+        if (.(is.character(what))) GetFunction(.(what), envir = .(envir))
     }))
 }
 
@@ -239,11 +240,17 @@ outer <- function(X, Y, FUN = "*", ...) {
     }))
 }
 
-# `match.fun()` runs in `outer()`, two calls down, where the symbol it recovers
-# is `FUN`, not the one written at the call. Only a string names a function.
+# `kronecker()` calls `.kronecker()`, which calls `outer()`. Its `match.fun()`
+# recovers the symbol `FUN`, not the one written at the call, so only a string
+# names a function. It looks the string up from `.kronecker()`'s frame,
+# enclosed by namespace:base, whose parent is the global environment: the
+# caller's local frames are never searched. Bindings inside the execution
+# frames are ignored, which is an approximation.
 kronecker <- function(X, Y, FUN = "*", make.dimnames = FALSE, ...) {
     declare(oak({
-        if (.(is.character(FUN))) GetFunction(.(FUN))
+        if (.(is.character(FUN))) {
+            GetFunction(.(FUN), envir = .(asNamespace("base")))
+        }
     }))
 }
 
@@ -311,7 +318,10 @@ Negate <- function(f) {
 # `Vectorize()` never hands `FUN` to `match.fun()`. `formals(FUN)` looks a
 # string up as a function and finds no formals for any other non-function, and
 # the wrapper passes the value to `mapply()` through `do.call()`. Only a string
-# names a function.
+# names a function. `formals()` looks it up from Vectorize's own frame,
+# enclosed by namespace:base, whose parent is the global environment: the
+# caller's local frames are never searched. Bindings inside the execution
+# frames are ignored, which is an approximation.
 Vectorize <- function(
     FUN,
     vectorize.args = arg.names,
@@ -319,7 +329,9 @@ Vectorize <- function(
     USE.NAMES = TRUE
 ) {
     declare(oak({
-        if (.(is.character(FUN))) GetFunction(.(FUN))
+        if (.(is.character(FUN))) {
+            GetFunction(.(FUN), envir = .(asNamespace("base")))
+        }
     }))
 }
 

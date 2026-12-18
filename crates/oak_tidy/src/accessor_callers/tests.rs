@@ -73,9 +73,11 @@ oak_types/src/place_load.rs: fold_lookup -> walk_values
 oak_types/src/place_load.rs: place_load -> use_lookup
 oak_types/src/resolver.rs: Resolver::resolve -> resolve_with
 oak_types/src/resolver.rs: Resolver::resolve_at -> cursor_lookup
-oak_types/src/resolver.rs: Resolver::resolve_uses_of -> use_lookup
+oak_types/src/resolver.rs: Resolver::skipped_writes -> resolve_with
+oak_types/src/resolver.rs: Resolver::suppliers -> suppliers_with
 oak_types/src/resolver.rs: Resolver::suppliers_at -> cursor_lookup
 oak_types/src/resolver.rs: Resolver::suppliers_at -> suppliers_with
+oak_types/src/resolver.rs: ScopeLookupCache::lookup -> use_lookup
 oak_types/src/resolver.rs: assert_lookup_paths -> suppliers_with
 oak_types/src/resolver.rs: assert_lookup_paths -> use_lookup"
     );

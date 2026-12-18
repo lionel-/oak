@@ -71,8 +71,22 @@
 //! - `gdep20.*` vs `gdep3.*`: 17 more sourcing ancestors in a chain.
 //! - `glat4.*` vs `glat2.*`: two more three-file levels, all-to-all between levels.
 //! - `gout50.*` vs `gout3.*`: the target sources 47 more scripts before using their names.
+//!
+//! The `lookup.*` cases are a mixed workload, not a general control. They
+//! diagnose a generated script of about 900 lines in its own workspace, with
+//! package facts and base resolved as for the `g*` cases. The script passes
+//! local functions, and a few local numbers, to `lapply()` and base's other
+//! mappers (`sapply()`, `vapply()`, `Map()`, `Reduce()`, `Filter()`) and
+//! names local functions in strings to `do.call()`, at file scope, in
+//! functions and in a nested function. No argument names a writer. Each of
+//! these calls looks its callee up in the packages, because the declaration
+//! looks a function up at an argument and the index records that lookup,
+//! which the other cases hardly exercise. `.cold` times the first pass after
+//! scanning and opening the script; `.warm` repeats the pass in the same
+//! revision.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -102,10 +116,13 @@ use criterion::Criterion;
 use criterion::SamplingMode;
 use oak_core::is_r_file;
 use oak_db::DbInputs;
+use oak_db::Name;
 use oak_db::OakDatabase;
+use oak_db::SourceDb;
 use oak_lsp::harness::LspHarness;
 use oak_lsp::harness::LspSession;
 use oak_scan::DbScan;
+use oak_semantic::semantic_index::OccurrenceUses;
 use oak_source::SourceCache;
 use tokio::runtime::Runtime;
 use tower_lsp_server::ls_types::Diagnostic;
@@ -140,6 +157,13 @@ const SCRIPT: &str = "script.R";
 
 /// Six lines each, so the script runs to about 3000 lines.
 const SCRIPT_BLOCKS: usize = 500;
+
+/// The workspace of the `lookup.*` cases under the fixtures root. Its script
+/// is [`SCRIPT`].
+const LOOKUP_WORKSPACE: &str = "lookup";
+
+/// 22 lines and 14 mapper or `do.call()` calls each.
+const LOOKUP_BLOCKS: usize = 40;
 
 /// Fixture imports the script attaches. Its blocks call one export of each.
 const SCRIPT_ATTACHES: [&str; 5] = ["cli", "glue", "rlang", "tibble", "vctrs"];
@@ -280,6 +304,13 @@ fn main() {
         );
     }
 
+    if let Err(err) = fixtures.write_lookup_fixture() {
+        panic!("Failed to write the lookup fixture: {err:?}");
+    }
+    let lookup = lookup_script_source();
+    assert_lookup_diagnostics(&fixtures, &cache, &lookup);
+    assert_published_lookups(&fixtures, &cache, &lookup);
+
     let files = match fixtures.r_files() {
         Ok(files) => files,
         Err(err) => panic!("Failed to discover the corpus R files: {err:?}"),
@@ -314,6 +345,7 @@ fn main() {
     bench_helper_cold(&mut group, &fixtures, &cache, &helper, LaterHelpers::Few);
     bench_helper_warm(&mut group, &fixtures, &cache, &helper, LaterHelpers::Few);
     source_graph::bench(&mut group, &fixtures, &cache);
+    bench_lookup(&mut group, &fixtures, &cache, &lookup);
     group.finish();
 
     let mut group = criterion.benchmark_group("diagnostics");
@@ -838,18 +870,7 @@ fn build_script_world(
     source: &str,
     check: NameCheck,
 ) -> anyhow::Result<(LspHarness, FilePath)> {
-    let mut db = OakDatabase::new();
-    db.set_library_paths(&[fixtures.library(), fixtures.default_library()]);
-    register_fixture_imports(&mut db, cache)?;
-    for (name, names) in attached_package_names() {
-        let package = db
-            .default_environment()
-            .package_by_name(&db, name)
-            .ok_or_else(|| missing_fixture(&format!("default library entry for {name}")))?;
-        package.set_export_names(&mut db, Some(names.clone()));
-    }
-    scan_workspace(&mut db, workspace.clone());
-
+    let db = script_db(fixtures, cache, &workspace)?;
     let mut world = LspHarness::new(db);
     let target = fixtures.file_path(workspace.join(SCRIPT));
     world.set_workspace_folders(vec![fixtures.absolute_dir(workspace)]);
@@ -860,6 +881,27 @@ fn build_script_world(
     world.prepare_document(&target, source.to_string())?;
 
     Ok((world, target))
+}
+
+/// A database with the fixture packages, the default attached names and the
+/// scanned `workspace`.
+fn script_db(
+    fixtures: &Fixtures,
+    cache: &SourceCache,
+    workspace: &Path,
+) -> anyhow::Result<OakDatabase> {
+    let mut db = OakDatabase::new();
+    db.set_library_paths(&[fixtures.library(), fixtures.default_library()]);
+    register_fixture_imports(&mut db, cache)?;
+    for (name, names) in attached_package_names() {
+        let package = db
+            .default_environment()
+            .package_by_name(&db, name)
+            .ok_or_else(|| missing_fixture(&format!("default library entry for {name}")))?;
+        package.set_export_names(&mut db, Some(names.clone()));
+    }
+    scan_workspace(&mut db, workspace.to_path_buf());
+    Ok(db)
 }
 
 /// Each block defines a function that mixes locals, base functions and the
@@ -880,6 +922,119 @@ fn script_source() -> String {
         ));
     }
     source
+}
+
+/// Mixed workload: the first pass and a repeated pass over a script that
+/// passes functions to base's mappers and names them to `do.call()`.
+fn bench_lookup(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    fixtures: &Fixtures,
+    cache: &SourceCache,
+    source: &str,
+) {
+    let setup = || lookup_setup(fixtures, cache, source);
+    group.bench_function("lookup.cold", |bencher| {
+        bencher.iter_batched_ref(
+            setup,
+            |(world, target)| world.diagnose(target, world.snapshot()).unwrap(),
+            BatchSize::PerIteration,
+        );
+    });
+    group.bench_function("lookup.warm", |bencher| {
+        let (world, target) = setup();
+        bencher.iter(|| world.diagnose(&target, world.snapshot()).unwrap());
+    });
+}
+
+fn lookup_setup(fixtures: &Fixtures, cache: &SourceCache, source: &str) -> (LspHarness, FilePath) {
+    let workspace = fixtures.root.join(LOOKUP_WORKSPACE);
+    match build_script_world(fixtures, cache, workspace, source, NameCheck::Facts) {
+        Ok(world) => world,
+        Err(err) => panic!("Failed to build the lookup bench world: {err:?}"),
+    }
+}
+
+/// Each block defines a function and a number, passes them to the mappers
+/// at file scope, in a function and in a nested function, and names the
+/// function in strings to `do.call()`. A final probe reads an unbound name,
+/// so the case shows that the fact-based check runs.
+fn lookup_script_source() -> String {
+    let mut source = String::from(
+        "lookup_xs <- seq_len(3)
+",
+    );
+    for i in 0..LOOKUP_BLOCKS {
+        source.push_str(&format!(
+            "lookup_fn_{i} <- function(x) x + {i}L
+             lookup_num_{i} <- {i}L
+             lapply(lookup_xs, lookup_fn_{i})
+             sapply(lookup_xs, lookup_fn_{i})
+             vapply(lookup_xs, lookup_fn_{i}, integer(1))
+             Map(lookup_fn_{i}, lookup_xs)
+             Reduce(lookup_fn_{i}, lookup_xs)
+             Filter(lookup_fn_{i}, lookup_xs)
+             do.call(\"lookup_fn_{i}\", list(1L))
+             lapply(lookup_xs, lookup_num_{i})
+             lookup_run_{i} <- function(ys) {{
+             \x20 lapply(ys, lookup_fn_{i})
+             \x20 sapply(ys, lookup_num_{i})
+             \x20 do.call(\"lookup_fn_{i}\", list(ys))
+             \x20 inner <- function(zs) {{
+             \x20   Map(lookup_fn_{i}, zs)
+             \x20   Filter(lookup_fn_{i}, zs)
+             \x20   do.call(\"lookup_fn_{i}\", list(zs))
+             \x20 }}
+             \x20 inner(ys)
+             }}
+             lookup_run_{i}(lookup_xs)
+"
+        ));
+    }
+    source.push_str(
+        "lookup_probe <- function() lookup_unbound
+",
+    );
+    source
+}
+
+/// The only diagnostic is the probe's unbound name.
+#[track_caller]
+fn assert_lookup_diagnostics(fixtures: &Fixtures, cache: &SourceCache, source: &str) {
+    let line = source.lines().count() as u32 - 1;
+    let (world, target) = lookup_setup(fixtures, cache, source);
+    let diagnostics = world.diagnose(&target, world.snapshot()).unwrap();
+    assert_eq!(key_fields(&diagnostics), [(
+        "No symbol named 'lookup_unbound' in scope.",
+        WARN,
+        (line, 27),
+        (line, 41)
+    )]);
+}
+
+/// The index records a function lookup at each of the script's 560 mapper
+/// and `do.call()` arguments, so the cases measure that work.
+#[track_caller]
+fn assert_published_lookups(fixtures: &Fixtures, cache: &SourceCache, source: &str) {
+    let workspace = fixtures.root.join(LOOKUP_WORKSPACE);
+    let db = match script_db(fixtures, cache, &workspace) {
+        Ok(db) => db,
+        Err(err) => panic!("Failed to build the lookup bench database: {err:?}"),
+    };
+    let Some(file) = db.file_by_path(&fixtures.file_path(workspace.join(SCRIPT))) else {
+        panic!("The lookup script is not in the database")
+    };
+    assert_eq!(file.source_text(&db), source);
+    // Every word of the script, so that no occurrence is missed.
+    let words: BTreeSet<_> = source
+        .split(|char: char| !(char.is_alphanumeric() || char == '_' || char == '.'))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let lookups = words
+        .into_iter()
+        .flat_map(|word| file.occurrences_with_replacements(&db, Name::new(&db, word)))
+        .filter(|(occurrence, _)| !matches!(occurrence.uses(), OccurrenceUses::Expression { .. }))
+        .count();
+    assert_eq!(lookups, 560);
 }
 
 /// A database over the helper package with `later` helpers, with
@@ -1235,6 +1390,14 @@ impl Fixtures {
 
     fn script_workspace(&self) -> PathBuf {
         self.root.join("script")
+    }
+
+    /// The `lookup.*` script is generated, so every run rewrites it.
+    fn write_lookup_fixture(&self) -> anyhow::Result<()> {
+        let workspace = self.root.join(LOOKUP_WORKSPACE);
+        std::fs::create_dir_all(&workspace)?;
+        std::fs::write(workspace.join(SCRIPT), lookup_script_source())?;
+        Ok(())
     }
 
     /// The package whose testthat helpers the `later.*` or `later3.*` cases

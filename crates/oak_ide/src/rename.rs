@@ -48,7 +48,7 @@ pub fn prepare_rename(
 /// edit) or shares a workspace use with one, when `new_name` isn't a valid R
 /// name, when nothing in the database binds the cursor's symbol, or when a
 /// site isn't a name we can rewrite in place (a computed name or a raw
-/// string binding).
+/// string).
 /// Also refuse if a linked use can read a supplier without a site or
 /// skip a write that can hide one of the functions being renamed.
 pub fn rename(
@@ -95,7 +95,7 @@ fn render(delimiter: Option<char>, new_name: &RName) -> String {
     }
 }
 
-/// The quote to keep for a string binding, or `None` for an identifier.
+/// The quote to keep for a string site, or `None` for an identifier.
 /// Errors when the site isn't a name that `render()` can rewrite in place.
 fn editable_delimiter(db: &dyn Db, file: File, range: TextRange) -> anyhow::Result<Option<char>> {
     let source = file.source_text(db);
@@ -104,9 +104,10 @@ fn editable_delimiter(db: &dyn Db, file: File, range: TextRange) -> anyhow::Resu
         Some(NameSpelling::Identifier) => Ok(None),
         Some(NameSpelling::Quoted(delimiter)) => Ok(Some(delimiter)),
         // A new name could need different dashes or brackets to delimit it,
-        // so raw string bindings are not rewritten.
+        // so raw strings are not rewritten, whether they bind the name or
+        // name it in a lookup.
         Some(NameSpelling::RawString) => Err(anyhow!(
-            "Can't rename: symbol is bound by a raw string (`{text}`)."
+            "Can't rename: symbol is written as a raw string (`{text}`)."
         )),
         None => Err(anyhow!(
             "Can't rename: symbol is bound by a computed name (`{text}`)."
@@ -130,7 +131,10 @@ fn renamable_at<'db>(
     let Some(variable) = Resolver::new(db).resolve_variable_at(file, offset) else {
         return Ok(None);
     };
-    let resolution = variable.cursor.resolution();
+    // Every lookup that applies at the cursor takes part, as in the
+    // argument of `t <- 5; lapply(xs, t)`, which reads `t <- 5` and looks
+    // up base `t()`.
+    let resolution = variable.cursor.linked();
     ensure_editable_use(db, variable.name, resolution)?;
     let trace = navigation_targets(db, resolution.definitions.iter().copied());
     ensure_editable_definitions(db, &trace.origins)?;
@@ -176,6 +180,9 @@ pub(crate) fn ensure_editable_use(
         return Err(anyhow!(
             "Can't rename: `{name}` may also be `{package}::{name}`, which can't be edited."
         ));
+    }
+    if resolution.function_without_site {
+        return Err(anyhow!("Can't rename: `{name}` is also looked up as a function with no definition Oak can edit, so a new name could select a different function."));
     }
     if let Some(write) = resolution.masking_write {
         let location = write_location(db, write);

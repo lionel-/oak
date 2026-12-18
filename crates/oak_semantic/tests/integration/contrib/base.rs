@@ -1400,9 +1400,9 @@ fn test_value_direct_assignment_call_ends_target_value() {
 #[test]
 fn test_call_head_use_and_capture() {
     for (head, expected) in [
-        ("quote", Some((UseKind::Callee, 0..5))),
-        (r#""quote""#, Some((UseKind::Callee, 0..7))),
-        (r#""\x71uote""#, Some((UseKind::Callee, 0..10))),
+        ("quote", Some((UseKind::Function, 0..5))),
+        (r#""quote""#, Some((UseKind::Function, 0..7))),
+        (r#""\x71uote""#, Some((UseKind::Function, 0..10))),
         ("((quote))", Some((UseKind::Value, 2..7))),
         (r#"("quote")"#, None),
     ] {

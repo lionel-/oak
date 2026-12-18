@@ -15,6 +15,6 @@ oak_types/src/place_load.rs: place_load -> use_lookup
 oak_types/src/printer.rs: print_types -> definitions
 oak_types/src/printer.rs: print_types -> scopes
 oak_types/src/printer.rs: print_types -> use_sites
-oak_types/src/resolver.rs: Resolver::resolve_uses_of -> use_lookup
+oak_types/src/resolver.rs: ScopeLookupCache::lookup -> use_lookup
 oak_types/src/resolver.rs: assert_lookup_paths -> use_lookup
 oak_types/src/semantic_model.rs: SemanticModel::type_at -> analysis_scope_at

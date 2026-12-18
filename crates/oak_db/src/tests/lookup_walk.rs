@@ -14,6 +14,7 @@ use crate::CalleeWrites;
 use crate::Db;
 use crate::Definition;
 use crate::File;
+use crate::UseLookup;
 
 /// `defs.R`: top-level `x`, read lazily by `g()`.
 const DEFS: &str = "x <- 1L\ng <- function() x\n";
@@ -83,17 +84,18 @@ fn test_only_the_last_step_of_each_path_is_definite() {
         let mut db = TestDb::new();
         let files = workspace_scripts(&mut db, scripts);
         let file = files[reader];
-        assert_eq!(walk_paths(&db, lazy_read_walk(&db, file)), expected);
+        assert_eq!(walk_paths(&db, &lazy_read(&db, file)), expected);
     }
 }
 
-/// The walk from the last read of `x` in `file`.
-fn lazy_read_walk(db: &TestDb, file: File) -> LookupWalk<'_> {
+/// The lookup of the last read of `x` in `file`.
+fn lazy_read(db: &TestDb, file: File) -> UseLookup<'_> {
     let offset = file.source_text(db).rfind("x\n").unwrap();
-    let Some(CursorLookup::Use(lookup)) = file.cursor_lookup(db, (offset as u32).into()) else {
+    let Some(CursorLookup::Occurrence(lookups)) = file.cursor_lookup(db, (offset as u32).into())
+    else {
         panic!("No use of `x` in {}", file_name(db, file));
     };
-    LookupWalk::at_use(lookup)
+    lookups.ordinary()
 }
 
 /// Each path the walk visits as `<sourcing file or own>: <steps>`, each step
@@ -101,12 +103,12 @@ fn lazy_read_walk(db: &TestDb, file: File) -> LookupWalk<'_> {
 /// covers the name only possibly. The lexical scopes in front of the paths
 /// must leave the name possibly unbound. Show them when they have candidates
 /// or a gap.
-fn walk_paths<'db>(db: &'db TestDb, walk: LookupWalk<'db>) -> Vec<String> {
+fn walk_paths<'db>(db: &'db TestDb, lookup: &UseLookup<'db>) -> Vec<String> {
     let mut paths = Paths {
         db,
         paths: Vec::new(),
     };
-    walk.run(&mut paths);
+    LookupWalk::at_use(lookup).run(&mut paths);
     paths
         .paths
         .into_iter()
@@ -196,7 +198,7 @@ fn environment_gap_precedes_the_enclosing_binding() {
         "main.R",
         "x <- 1\nwith(df, {\n if (flag) x <- 2\n x\n})",
     )]);
-    assert_eq!(walk_paths(&db, lazy_read_walk(&db, files[0])), [
+    assert_eq!(walk_paths(&db, &lazy_read(&db, files[0])), [
         "lexical: main.R:3?, environment gap",
         "own: main.R:1"
     ]);
@@ -207,9 +209,10 @@ fn environment_gap_precedes_the_enclosing_binding() {
 fn a_classifier_can_keep_an_unknown_member_without_a_site() {
     let mut db = TestDb::new();
     let file = workspace_scripts(&mut db, &[("main.R", "f <- 1; f(2)")])[0];
-    let Some(CursorLookup::Use(lookup)) = file.cursor_lookup(&db, 8u32.into()) else {
+    let Some(CursorLookup::Occurrence(lookups)) = file.cursor_lookup(&db, 8u32.into()) else {
         panic!("No use of f");
     };
+    let lookup = lookups.ordinary();
     let scalar = file.definition_at(&db, 0u32.into()).unwrap();
     let resolved = lookup.resolve_with(|step| {
         let skipped = step.definitions.pop();

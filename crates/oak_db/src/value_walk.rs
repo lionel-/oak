@@ -61,7 +61,7 @@ pub trait ValueVisit<'db> {
 
 impl<'db> UseLookup<'db> {
     /// Walk this use's lookup for a reader of values.
-    pub fn walk_values(self, visit: &mut impl ValueVisit<'db>) {
+    pub fn walk_values(&self, visit: &mut impl ValueVisit<'db>) {
         LookupWalk::at_use(self).run(&mut ValueProjection(visit));
     }
 }

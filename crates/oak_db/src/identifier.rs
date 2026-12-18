@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use aether_syntax::RCall;
 use aether_syntax::RExtractExpression;
 use aether_syntax::RNamespaceExpression;
 use aether_syntax::RSyntaxKind;
@@ -11,8 +12,8 @@ use biome_rowan::TextSize;
 use biome_rowan::TokenAtOffset;
 use oak_core::syntax_ext::AnyRSelectorExt;
 use oak_semantic::semantic_index::DefinitionKind;
+use oak_semantic::semantic_index::Occurrence;
 use oak_semantic::semantic_index::ScopedUseId;
-use oak_semantic::semantic_index::UseKind;
 
 use crate::Db;
 use crate::Definition;
@@ -76,11 +77,16 @@ impl<'db> Identifier<'db> {
         let token = snap_to_name_token(&root, offset)?;
         let offset = token.text_trimmed_range().start();
 
-        if let Some((scope_id, _use_id, use_site)) = index.use_at(offset) {
-            let name = index.symbols(scope_id).symbol(use_site.symbol()).name();
+        if let Some(occurrence) = index.occurrence_at(offset) {
+            let scope = occurrence.scope();
+            let Some(first) = occurrence.use_ids().next() else {
+                panic!("An occurrence without uses")
+            };
+            let symbol = index.uses(scope)[first].symbol();
+            let name = index.symbols(scope).symbol(symbol).name();
             return Some(Identifier::Variable {
                 name: Name::new(db, name),
-                range: use_site.range(),
+                range: occurrence.range(),
             });
         }
 
@@ -145,12 +151,9 @@ impl<'db> File {
             return None;
         }
         // A string call head names a function directly. Unlike a string
-        // binding in `assign()`, it can be replaced by an identifier.
-        if token.kind() == RSyntaxKind::IDENT ||
-            self.semantic_index(db)
-                .use_at(range.start())
-                .is_some_and(|(_, _, site)| site.kind() == UseKind::Callee)
-        {
+        // binding in `assign()` or a string argument a callee looks up, it
+        // can be replaced by an identifier. Only syntax tells them apart.
+        if token.kind() == RSyntaxKind::IDENT || is_call_function(&token) {
             return Some(NameSpelling::Identifier);
         }
         match token.kind() {
@@ -167,42 +170,58 @@ impl<'db> File {
         self.definition(db, scope, id)
     }
 
-    /// Occurrences in scope order, with the write linked to each replacement root.
-    pub fn uses_with_replacements(
+    /// The written occurrences of `name` in scope order, each with the write
+    /// whose replacement root is its expression use. Only an expression use
+    /// can root a replacement.
+    pub fn occurrences_with_replacements(
         self,
         db: &'db dyn Db,
         name: Name<'db>,
-    ) -> impl Iterator<Item = (ScopedUseId, UseKind, TextRange, Option<Definition<'db>>)> + 'db
-    {
+    ) -> impl Iterator<Item = (Occurrence, Option<Definition<'db>>)> + 'db {
         let roots = self.replacement_roots(db, name);
         self.semantic_index(db)
-            .uses_of(name.text(db).as_str())
+            .occurrences_of(name.text(db).as_str())
             .into_iter()
-            .map(move |(scope, use_id, site)| {
-                let id = ScopedUseId { scope, use_id };
-                (id, site.kind(), site.range(), roots.get(&id).copied())
+            .map(move |occurrence| {
+                let root = occurrence.expression().and_then(|use_id| {
+                    roots
+                        .get(&ScopedUseId {
+                            scope: occurrence.scope(),
+                            use_id,
+                        })
+                        .copied()
+                });
+                (occurrence, root)
             })
     }
 
-    /// All use-site ranges for `name` in this file, across every scope.
+    /// The range of each written occurrence of `name` in this file, across
+    /// every scope. A name with two lookups is one occurrence.
     pub fn uses_of(self, db: &'db dyn Db, name: Name<'db>) -> Vec<TextRange> {
         self.semantic_index(db)
-            .uses_of(name.text(db).as_str())
+            .occurrences_of(name.text(db).as_str())
             .into_iter()
-            .map(|(_scope_id, _use_id, use_site)| use_site.range())
+            .map(|occurrence| occurrence.range())
             .collect()
     }
 
-    /// The uses of `name` in this file, across every scope, in the order of
-    /// [`File::uses_of()`], each with the definitions it may resolve to and
-    /// the replacement write it is the root of.
+    /// The occurrences of `name` in this file, across every scope, in the
+    /// order of [`File::uses_of()`], each with the definitions its ordinary
+    /// lookup may resolve to and the replacement write it is the root of.
+    /// Like [`File::resolve_at()`], this untyped probe doesn't decide
+    /// whether a fallback applies.
     #[cfg(any(test, feature = "fuzz"))]
     pub(crate) fn resolve_uses_of(self, db: &'db dyn Db, name: Name<'db>) -> Vec<ResolvedUse<'db>> {
-        self.uses_with_replacements(db, name)
-            .map(|(id, _, range, replacement)| ResolvedUse {
-                range,
-                definitions: self.resolve_use(db, id.scope, id.use_id),
-                replacement,
+        self.occurrences_with_replacements(db, name)
+            .map(|(occurrence, replacement)| {
+                let Some(ordinary) = occurrence.use_ids().next() else {
+                    panic!("An occurrence without uses")
+                };
+                ResolvedUse {
+                    range: occurrence.range(),
+                    definitions: self.resolve_use(db, occurrence.scope(), ordinary),
+                    replacement,
+                }
             })
             .collect()
     }
@@ -215,12 +234,16 @@ impl<'db> File {
         name: Name<'db>,
         range: TextRange,
     ) -> Option<Definition<'db>> {
-        let (scope, use_id, use_site) = self.semantic_index(db).use_at(range.start())?;
-        if use_site.range() != range {
+        let occurrence = self.semantic_index(db).occurrence_at(range.start())?;
+        if occurrence.range() != range {
             return None;
         }
+        let use_id = occurrence.expression()?;
         self.replacement_roots(db, name)
-            .get(&ScopedUseId { scope, use_id })
+            .get(&ScopedUseId {
+                scope: occurrence.scope(),
+                use_id,
+            })
             .copied()
     }
 
@@ -435,6 +458,18 @@ fn snap_to_name_token(root: &RSyntaxNode, offset: TextSize) -> Option<RSyntaxTok
             }
         },
     }
+}
+
+/// Whether `token` is the whole function node of a call, as `"f"` is in
+/// `"f"()`.
+fn is_call_function(token: &RSyntaxToken) -> bool {
+    let Some(node) = token.parent() else {
+        return false;
+    };
+    node.parent()
+        .and_then(RCall::cast)
+        .and_then(|call| call.function().ok())
+        .is_some_and(|function| function.syntax() == &node)
 }
 
 fn is_name_token(token: &RSyntaxToken) -> bool {

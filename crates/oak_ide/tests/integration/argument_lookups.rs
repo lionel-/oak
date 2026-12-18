@@ -9,22 +9,38 @@
 //!
 //! A probe with a known gap pins today's answer and states the right one.
 
+use std::cmp::Reverse;
+use std::ops::Range;
+
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+use oak_db::lookup_counts;
+use oak_db::reset_lookup_counts;
 use oak_db::File;
 use oak_db::OakDatabase;
+use oak_db::SupplierEvidence;
+use oak_ide::documentation_target;
 use oak_ide::find_references;
 use oak_ide::goto_definition;
 use oak_ide::rename;
 use oak_ide::static_hover;
+use oak_ide::type_hover;
 use oak_ide::BindingOwner;
+use oak_types::ResolvedName;
+use oak_types::Resolver;
 
 use self::From::Base;
 use self::From::Mark;
 use self::From::Pkg;
-use self::KnownGap::DeclaredLookup;
+use self::KnownGap::CharacterOnlyAttach;
+use self::KnownGap::DirectMatchFun;
+use self::KnownGap::DoCallEnvir;
+use self::KnownGap::KroneckerFrame;
+use self::KnownGap::UncoveredSkipOverRefusal;
+use self::KnownGap::VectorizeFrame;
 use crate::support::default_package;
 use crate::support::install_library_package;
+use crate::support::install_library_package_files;
 use crate::support::place_in_workspace_scripts;
 use crate::support::upsert;
 
@@ -41,6 +57,11 @@ paste <- function(..., sep = \" \", collapse = NULL, recycle0 = FALSE) NULL
 attr <- function(x, which, exact = FALSE) NULL
 list <- function(...) NULL
 c <- function(...) NULL
+choose <- function(n, k) NULL
+globalenv <- function() NULL
+environment <- function(fun = NULL) NULL
+kronecker <- function(X, Y, FUN = \"*\", make.dimnames = FALSE, ...) NULL
+Vectorize <- function(FUN, vectorize.args = arg.names, SIMPLIFY = TRUE, USE.NAMES = TRUE) NULL
 ";
 
 const BASE_EXPORTS: &[&str] = &[
@@ -56,6 +77,11 @@ const BASE_EXPORTS: &[&str] = &[
     "attr",
     "list",
     "c",
+    "choose",
+    "globalenv",
+    "environment",
+    "kronecker",
+    "Vectorize",
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -75,11 +101,48 @@ enum Query {
 
 #[derive(Clone, Copy, Debug)]
 enum KnownGap {
-    /// Item 2 of the declared function lookup plan: the function lookups a
-    /// `MatchFun` or `GetFunction` declaration adds at an argument with
-    /// proven placement. Today every reader sees only the ordinary reading
-    /// of the argument: a value read of a bare name and nothing at a string.
-    DeclaredLookup,
+    /// Called directly in a function, `match.fun(f)` evaluates
+    /// `substitute(f)` in the caller's frame, which gives the value of a
+    /// local `f`. When that value is not a function or a string, R 4.5.2
+    /// stops with "'5' is not a function, character or symbol" before it
+    /// searches any frame. `MatchFun` describes `match.fun()` as called by a
+    /// mapper such as `lapply()`, so Oak looks the function up anyway.
+    DirectMatchFun,
+    /// `base::kronecker()` calls `.kronecker()`, which passes `FUN` to
+    /// `outer()`, whose `match.fun()` looks a string up from `.kronecker()`'s
+    /// frame, enclosed by namespace:base and then the global environment.
+    /// R 4.5.2 never finds a function local to the caller: it selects base's
+    /// function of that name, or a global one. Oak builds no namespace or
+    /// global lookup walk, so it records no lookup: the string links to
+    /// nothing, and renaming a global `g` leaves the string behind.
+    KroneckerFrame,
+    /// `base::Vectorize()` reads the formals of a string's function with
+    /// `formals()`, from its own frame, enclosed by namespace:base and then
+    /// the global environment. As for `KroneckerFrame`, R 4.5.2 selects base's
+    /// function or a global one, and Oak records no lookup.
+    VectorizeFrame,
+    /// `do.call()` looks a string up in its `envir`. With
+    /// `envir = globalenv()` inside a function, that is not the caller's
+    /// frame: R 4.5.2 calls a global `g` past a local one. Oak builds no
+    /// global lookup walk, so it records no lookup: the string links to
+    /// nothing, and renaming the global `g` leaves the string behind.
+    DoCallEnvir,
+    /// `library(nm, character.only = TRUE)` and its `require()` form attach a
+    /// package Oak can't name. Neither the value walk nor the function walk
+    /// records a gap for it: only the file-level checks do
+    /// (`File::unknown_names_complete()` and
+    /// `SemanticIndex::has_dynamic_attach()`). The function lookup then has
+    /// no supplier on the modeled paths, so navigation falls back to the
+    /// read. The attach may supply the function, so navigation should prefer
+    /// the function lookup and show no site.
+    CharacterOnlyAttach,
+    /// When the function lookup reports a write that can hide a function,
+    /// rename checks every write the lookup skips, in any frame, against the
+    /// argument's read, even one that can't hide a function. Leaving such a
+    /// write behind is harmless in R, so the rename should go ahead. Telling
+    /// the writes apart needs every masking write of the walk, and its
+    /// per-frame state keeps only one.
+    UncoveredSkipOverRefusal,
 }
 
 #[derive(Debug)]
@@ -131,12 +194,12 @@ fn declared_lookups_at_arguments_for_navigation_and_rename() {
         // argument is one reference of each binding. Renaming the local
         // alone would change the function `lapply()` calls.
         ("^t <- 5; lapply(xs, ^t)", vec![
-            goto(Mark(1), &["base:t"]).today(DeclaredLookup, &["^0"]),
-            hover(Mark(1), &["t base"]).today(DeclaredLookup, &[]),
+            goto(Mark(1), &["base:t"]),
+            hover(Mark(1), &["t base"]),
             refs(Mark(0), &["^0", "^1"]),
-            refs(Base("t"), &["^1", "base:t"]).today(DeclaredLookup, &["base:t"]),
-            rename_to(Mark(0), "g", REFUSED).today(DeclaredLookup, &["^0=>g", "^1=>g"]),
-            rename_to(Mark(1), "g", REFUSED).today(DeclaredLookup, &["^0=>g", "^1=>g"]),
+            refs(Base("t"), &["^1", "base:t"]),
+            rename_to(Mark(0), "g", REFUSED),
+            rename_to(Mark(1), "g", REFUSED),
         ]),
         // A scalar string is not looked up through the spelling `f`, and
         // the string `"toupper"` is not followed.
@@ -159,24 +222,22 @@ fn declared_lookups_at_arguments_for_navigation_and_rename() {
         // A string names the binding, and rename rewrites it inside its
         // quotes.
         ("^f <- function() 1; do.call(^\"f\", list())", vec![
-            goto(Mark(1), &["^0"]).today(DeclaredLookup, &[]),
-            refs(Mark(0), &["^0", "^1"]).today(DeclaredLookup, &["^0"]),
-            rename_to(Mark(0), "g", &["^0=>g", "^1=>\"g\""]).today(DeclaredLookup, &["^0=>g"]),
-            rename_to(Mark(0), "a\"b", &["^0=>`a\"b`", "^1=>\"a\\\"b\""])
-                .today(DeclaredLookup, &["^0=>`a\"b`"]),
-            rename_to(Mark(1), "g", &["^0=>g", "^1=>\"g\""]).today(DeclaredLookup, REFUSED),
+            goto(Mark(1), &["^0"]),
+            refs(Mark(0), &["^0", "^1"]),
+            rename_to(Mark(0), "g", &["^0=>g", "^1=>\"g\""]),
+            rename_to(Mark(0), "a\"b", &["^0=>`a\"b`", "^1=>\"a\\\"b\""]),
+            rename_to(Mark(1), "g", &["^0=>g", "^1=>\"g\""]),
         ]),
         ("^f <- function() 1; do.call(^'f', list())", vec![
-            rename_to(Mark(0), "g", &["^0=>g", "^1=>'g'"]).today(DeclaredLookup, &["^0=>g"]),
+            rename_to(Mark(0), "g", &["^0=>g", "^1=>'g'"]),
         ]),
         ("^f <- function(x) x; lapply(xs, (^\"f\"))", vec![goto(
             Mark(1),
             &["^0"],
-        )
-        .today(DeclaredLookup, &[])]),
+        )]),
         ("^f <- function() 1; do.call((^\"f\"), list())", vec![
-            goto(Mark(1), &["^0"]).today(DeclaredLookup, &[]),
-            rename_to(Mark(0), "g", &["^0=>g", "^1=>\"g\""]).today(DeclaredLookup, &["^0=>g"]),
+            goto(Mark(1), &["^0"]),
+            rename_to(Mark(0), "g", &["^0=>g", "^1=>\"g\""]),
         ]),
         ("^f <- function() 1; do.call(^f, list())", vec![
             goto(Mark(1), &["^0"]),
@@ -185,9 +246,9 @@ fn declared_lookups_at_arguments_for_navigation_and_rename() {
         // A raw string is a reference, but rename refuses rather than
         // leave it behind.
         ("^f <- function() 1; do.call(^r\"(f)\", list())", vec![
-            goto(Mark(1), &["^0"]).today(DeclaredLookup, &[]),
-            refs(Mark(0), &["^0", "^1"]).today(DeclaredLookup, &["^0"]),
-            rename_to(Mark(0), "g", REFUSED).today(DeclaredLookup, &["^0=>g"]),
+            goto(Mark(1), &["^0"]),
+            refs(Mark(0), &["^0", "^1"]),
+            rename_to(Mark(0), "g", REFUSED),
         ]),
         // R gives `FUN` to `paste`, so the string is data.
         ("^f <- function(x) x; lapply(1, ^\"f\", FU = paste)", vec![
@@ -196,10 +257,7 @@ fn declared_lookups_at_arguments_for_navigation_and_rename() {
         ]),
         (
             "^f <- function(x) x; base::lapply(FUN = ^\"f\", X = xs)",
-            vec![
-                goto(Mark(1), &["^0"]).today(DeclaredLookup, &[]),
-                refs(Mark(0), &["^0", "^1"]).today(DeclaredLookup, &["^0"]),
-            ],
+            vec![goto(Mark(1), &["^0"]), refs(Mark(0), &["^0", "^1"])],
         ),
         // The pipe makes placement unproven, and in R the string is data
         // for `attr()`.
@@ -221,14 +279,14 @@ fn declared_lookups_at_arguments_for_navigation_and_rename() {
         (
             "if (k) lapply <- function(X, FUN) NULL; ^f <- function(x) x; lapply(xs, ^\"f\")",
             vec![
-                goto(Mark(1), &["^0"]).today(DeclaredLookup, &[]),
-                refs(Mark(0), &["^0", "^1"]).today(DeclaredLookup, &["^0"]),
-                rename_to(Mark(0), "g", &["^0=>g", "^1=>\"g\""]).today(DeclaredLookup, &["^0=>g"]),
+                goto(Mark(1), &["^0"]),
+                refs(Mark(0), &["^0", "^1"]),
+                rename_to(Mark(0), "g", &["^0=>g", "^1=>\"g\""]),
             ],
         ),
         (
             "lapply <- 1; ^f <- function(x) x; lapply(xs, ^\"f\")",
-            vec![goto(Mark(1), &["^0"]).today(DeclaredLookup, &[])],
+            vec![goto(Mark(1), &["^0"])],
         ),
         // The fallback follows the ordinary value of the argument. A
         // function or a scalar string needs none.
@@ -243,17 +301,17 @@ fn declared_lookups_at_arguments_for_navigation_and_rename() {
             rename_to(Mark(0), "g", &["^0=>g", "^1=>g"]),
         ]),
         ("library(pkg); ^f <- 5; lapply(xs, ^f)", vec![
-            goto(Mark(1), &["pkg:f"]).today(DeclaredLookup, &["^0"]),
-            hover(Mark(1), &["f pkg"]).today(DeclaredLookup, &[]),
-            refs(Pkg, &["^1", "pkg:f"]).today(DeclaredLookup, &["pkg:f"]),
+            goto(Mark(1), &["pkg:f"]),
+            hover(Mark(1), &["f pkg"]),
+            refs(Pkg, &["^1", "pkg:f"]),
             refs(Mark(0), &["^0", "^1"]),
-            rename_to(Mark(0), "g", REFUSED).today(DeclaredLookup, &["^0=>g", "^1=>g"]),
+            rename_to(Mark(0), "g", REFUSED),
         ]),
         // A vector of two strings is not a function name, so R's
         // `match.fun()` looks up the function `f` (checked in R 4.5.2).
         ("library(pkg); ^f <- c(\"a\", \"b\"); lapply(xs, ^f)", vec![
-            goto(Mark(1), &["pkg:f"]).today(DeclaredLookup, &["^0"]),
-            refs(Pkg, &["^1", "pkg:f"]).today(DeclaredLookup, &["pkg:f"]),
+            goto(Mark(1), &["pkg:f"]),
+            refs(Pkg, &["^1", "pkg:f"]),
         ]),
         // The function is preferred only when every returning alternative
         // needs the fallback and every candidate declares the lookup. Mixed
@@ -261,17 +319,16 @@ fn declared_lookups_at_arguments_for_navigation_and_rename() {
         (
             "library(pkg); if (k) ^f <- 5 else ^f <- \"toupper\"; lapply(xs, ^f)",
             vec![
-                goto(Mark(2), &["^0", "^1", "pkg:f"]).today(DeclaredLookup, &["^0", "^1"]),
-                refs(Pkg, &["^2", "pkg:f"]).today(DeclaredLookup, &["pkg:f"]),
-                rename_to(Mark(0), "g", REFUSED)
-                    .today(DeclaredLookup, &["^0=>g", "^1=>g", "^2=>g"]),
+                goto(Mark(2), &["^0", "^1", "pkg:f"]),
+                refs(Pkg, &["^2", "pkg:f"]),
+                rename_to(Mark(0), "g", REFUSED),
             ],
         ),
         (
             "library(pkg); if (k) ^f <- 5 else ^f <- function(x) x; lapply(xs, ^f)",
             vec![
-                goto(Mark(2), &["^0", "^1", "pkg:f"]).today(DeclaredLookup, &["^0", "^1"]),
-                refs(Pkg, &["^2", "pkg:f"]).today(DeclaredLookup, &["pkg:f"]),
+                goto(Mark(2), &["^0", "^1", "pkg:f"]),
+                refs(Pkg, &["^2", "pkg:f"]),
             ],
         ),
         // A conditional binding leaves `5 | "toupper"`: R calls `toupper()`
@@ -279,10 +336,9 @@ fn declared_lookups_at_arguments_for_navigation_and_rename() {
         (
             "library(pkg); ^f <- \"toupper\"; if (k) ^f <- 5; lapply(xs, ^f)",
             vec![
-                goto(Mark(2), &["^0", "^1", "pkg:f"]).today(DeclaredLookup, &["^0", "^1"]),
-                refs(Pkg, &["^2", "pkg:f"]).today(DeclaredLookup, &["pkg:f"]),
-                rename_to(Mark(0), "g", REFUSED)
-                    .today(DeclaredLookup, &["^0=>g", "^1=>g", "^2=>g"]),
+                goto(Mark(2), &["^0", "^1", "pkg:f"]),
+                refs(Pkg, &["^2", "pkg:f"]),
+                rename_to(Mark(0), "g", REFUSED),
             ],
         ),
         // A character vector of unknown length may be scalar. In R 4.5.2,
@@ -291,8 +347,8 @@ fn declared_lookups_at_arguments_for_navigation_and_rename() {
         (
             "library(pkg); ^f <- \"toupper\"; for (i in xs) ^f <- c(f, \"a\"); lapply(xs, ^f)",
             vec![
-                goto(Mark(2), &["^0", "^1", "pkg:f"]).today(DeclaredLookup, &["^0", "^1"]),
-                refs(Pkg, &["^2", "pkg:f"]).today(DeclaredLookup, &["pkg:f"]),
+                goto(Mark(2), &["^0", "^1", "pkg:f"]),
+                refs(Pkg, &["^2", "pkg:f"]),
             ],
         ),
         // An unknown value may be a function, so the function walk stops at
@@ -312,23 +368,120 @@ fn declared_lookups_at_arguments_for_navigation_and_rename() {
         ("library(pkg); run <- function(^f) match.fun(^f)", vec![
             goto(Mark(1), &["^0"]),
         ]),
-        // Called directly in a function, `match.fun()` evaluates
-        // `substitute(f)` in the caller's frame, which gives the local value
-        // 5, and R 4.5.2 fails with "'5' is not a function, character or
-        // symbol" before looking anything up in `parent.frame(2)`. Only the
-        // ordinary read happens. Item 2 publishes the `MatchFun` fallback
-        // here all the same, which makes this a known gap to pin then: Oak
-        // will reach the outer `f()`.
+        // R reads the local 5 and fails, so only the ordinary read
+        // happens.
         (
             "^f <- function(x) \"outer\"; g <- function() { ^f <- 5; match.fun(^f) }",
-            vec![goto(Mark(2), &["^1"])],
+            vec![goto(Mark(2), &["^1"]).today(DirectMatchFun, &["^0"])],
         ),
         // Two sites share the value lookup but not the convention.
         ("library(pkg); ^f <- 5; lapply(xs, ^f); g(^f)", vec![
-            goto(Mark(1), &["pkg:f"]).today(DeclaredLookup, &["^0"]),
+            goto(Mark(1), &["pkg:f"]),
             goto(Mark(2), &["^0"]),
-            refs(Pkg, &["^1", "pkg:f"]).today(DeclaredLookup, &["pkg:f"]),
+            refs(Pkg, &["^1", "pkg:f"]),
             refs(Mark(0), &["^0", "^1", "^2"]),
+        ]),
+        // A later binding may replace `lapply()` before `run()` runs. With
+        // `flag` true R returns 5, otherwise it calls the outer `f()`: the
+        // lookup is possible, so the argument navigates to both.
+        (
+            "^f <- function(x) \"outer\"; run <- function() { ^f <- 5; lapply(1, ^f) }; \
+                if (flag) lapply <- function(X, FUN) FUN",
+            vec![
+                goto(Mark(2), &["^0", "^1"]),
+                refs(Mark(0), &["^0", "^2"]),
+                rename_to(Mark(1), "g", &["^0=>g", "^1=>g", "^2=>g"]),
+            ],
+        ),
+        // The bare-call analogue keeps D's answers: renaming either function
+        // or the call refuses, because the call skips `f <- 5` where it hides
+        // the inner function, and renaming the number alone edits only it.
+        (
+            "^f <- function(x) \"outer\"; run <- function() { \
+                if (k) ^f <- 5 else ^f <- function(x) \"inner\"; ^f(1) }",
+            vec![
+                rename_to(Mark(0), "g", REFUSED),
+                rename_to(Mark(1), "g", &["^1=>g"]),
+                rename_to(Mark(2), "g", REFUSED),
+                rename_to(Mark(3), "g", REFUSED),
+            ],
+        ),
+        // No function named `zz` exists, so the function lookup has no
+        // supplier: navigation keeps the value. R 4.5.2 stops ("object 'zz'
+        // of mode 'function' was not found"). Renaming `zz` to `t` would make
+        // the lookup find base `t()`, so rename refuses.
+        ("^zz <- 5; lapply(1, ^zz)", vec![
+            goto(Mark(1), &["^0"]),
+            hover(Mark(1), &[]),
+            refs(Mark(0), &["^0", "^1"]),
+            rename_to(Mark(0), "t", REFUSED),
+            rename_to(Mark(1), "t", REFUSED),
+        ]),
+        // Both reads of `f` share one lookup, so the bulk route shares their
+        // answer and type. Each occurrence still decides on its own: the
+        // first call's lookup is definite, so it prefers the function, and
+        // the second may call the local `lapply()`, so it joins.
+        (
+            "^f <- function(x) \"outer\"; run <- function() { ^f <- 5; lapply(1, ^f); \
+                if (k) lapply <- function(X, FUN) X; lapply(1, ^f) }",
+            vec![
+                goto(Mark(2), &["^0"]),
+                goto(Mark(3), &["^0", "^1"]),
+                refs(Mark(0), &["^0", "^2", "^3"]),
+                refs(Mark(1), &["^1", "^2", "^3"]),
+                rename_to(Mark(2), "g", &["^0=>g", "^1=>g", "^2=>g", "^3=>g"]),
+            ],
+        ),
+        // Rename refuses either way: the function lookup has no site.
+        (
+            "^zz <- 5; library(nm, character.only = TRUE); lapply(1, ^zz)",
+            vec![
+                goto(Mark(1), &[]).today(CharacterOnlyAttach, &["^0"]),
+                rename_to(Mark(1), "t", REFUSED),
+            ],
+        ),
+        (
+            "^zz <- 5; require(nm, character.only = TRUE); lapply(1, ^zz)",
+            vec![
+                goto(Mark(1), &[]).today(CharacterOnlyAttach, &["^0"]),
+                rename_to(Mark(1), "t", REFUSED),
+            ],
+        ),
+        // b1: R 4.5.2 calls the outer function when `k` is true and the
+        // inner one otherwise, before and after renaming every `f` but
+        // `f <- 1`, which `match.fun()` skips in `mid()` either way. Rename
+        // refuses today, citing `f <- 1`.
+        (
+            "^f <- function(x) \"outer\"; mid <- function() { ^f <- 1; run <- function() { \
+                if (k) ^f <- 5 else ^f <- function(x) \"inner\"; lapply(1, ^f) } }",
+            vec![
+                rename_to(Mark(4), "g", &["^0=>g", "^2=>g", "^3=>g", "^4=>g"])
+                    .today(UncoveredSkipOverRefusal, REFUSED),
+                rename_to(Mark(0), "g", &["^0=>g", "^2=>g", "^3=>g", "^4=>g"])
+                    .today(UncoveredSkipOverRefusal, REFUSED),
+                rename_to(Mark(1), "g", &["^1=>g"]),
+            ],
+        ),
+        // b5: no frame holds both a function and a non-function, so no
+        // write can hide a function and rename leaves `f <- 1` behind, which
+        // R 4.5.2 skips either way: it calls the outer function.
+        (
+            "^f <- function(x) \"outer\"; mid <- function() { ^f <- 1; \
+                run <- function() { ^f <- 5; lapply(1, ^f) } }",
+            vec![
+                rename_to(Mark(3), "g", &["^0=>g", "^2=>g", "^3=>g"]),
+                rename_to(Mark(1), "g", &["^1=>g"]),
+            ],
+        ),
+        // The bare-call counterpart keeps D's answers. The call skips the
+        // number and finds no function, so it links to no binding: renaming
+        // the number edits it alone, and the call still reads `zz`. From the
+        // call, rename refuses because nothing binds a function `zz`.
+        ("^zz <- 5; ^zz(1)", vec![
+            goto(Mark(1), &[]),
+            refs(Mark(0), &["^0"]),
+            rename_to(Mark(0), "t", &["^0=>t"]),
+            rename_to(Mark(1), "t", REFUSED),
         ]),
         // The scalar-string decision reads only the ordinary value, the
         // local 5. The function walk then skips the enclosing string, which
@@ -336,19 +489,15 @@ fn declared_lookups_at_arguments_for_navigation_and_rename() {
         (
             "^f <- function(x) \"outer\"; run <- function() { ^f <- \"toupper\"; \
                 inner <- function() { ^f <- 5; lapply(1, ^f) } }",
-            vec![
-                goto(Mark(3), &["^0"]).today(DeclaredLookup, &["^2"]),
-                refs(Mark(0), &["^0", "^3"]).today(DeclaredLookup, &["^0"]),
-            ],
+            vec![goto(Mark(3), &["^0"]), refs(Mark(0), &["^0", "^3"])],
         ),
         // R 4.5.2 calls the outer function.
         (
             "^f <- function(x) x; run <- function() { ^f <- 5; lapply(xs, ^f) }",
             vec![
-                goto(Mark(2), &["^0"]).today(DeclaredLookup, &["^1"]),
-                refs(Mark(0), &["^0", "^2"]).today(DeclaredLookup, &["^0"]),
-                rename_to(Mark(1), "g", &["^0=>g", "^1=>g", "^2=>g"])
-                    .today(DeclaredLookup, &["^1=>g", "^2=>g"]),
+                goto(Mark(2), &["^0"]),
+                refs(Mark(0), &["^0", "^2"]),
+                rename_to(Mark(1), "g", &["^0=>g", "^1=>g", "^2=>g"]),
             ],
         ),
         // The call head walks past the local number the same way. Unlike
@@ -367,19 +516,39 @@ fn declared_lookups_at_arguments_for_navigation_and_rename() {
         (
             "library(front); lapply(xs, ^assign); ^assign('x', 1)",
             vec![
-                goto(Mark(0), &["base:assign"]).today(DeclaredLookup, &[]),
-                refs(Base("assign"), &["^0", "^1", "base:assign"])
-                    .today(DeclaredLookup, &["^1", "base:assign"]),
+                goto(Mark(0), &["base:assign"]),
+                refs(Base("assign"), &["^0", "^1", "base:assign"]),
             ],
         ),
         ("^assign <- 5; lapply(xs, ^assign)", vec![
-            goto(Mark(1), &["base:assign"]).today(DeclaredLookup, &["^0"]),
-            hover(Mark(1), &["assign base"]).today(DeclaredLookup, &[]),
+            goto(Mark(1), &["base:assign"]),
+            hover(Mark(1), &["assign base"]),
         ]),
         // Call heads, with a string head spelled as an identifier.
         ("^f <- function() 1; ^f(); ^\"f\"(); (^f)()", vec![
             refs(Mark(0), &["^0", "^1", "^2", "^3"]),
             rename_to(Mark(0), "g", &["^0=>g", "^1=>g", "^2=>g", "^3=>g"]),
+        ]),
+        // R finds no `g` (R 4.5.2: "object 'g' of mode 'function' was not
+        // found"): it never searches the caller's frames. Oak records no
+        // lookup from base's namespace, so the string links to nothing.
+        (
+            "run <- function() { ^g <- function(x, y) x; base::kronecker(1, 2, ^\"g\") }",
+            vec![
+                goto(Mark(1), &[]),
+                rename_to(Mark(1), "h", REFUSED),
+                rename_to(Mark(0), "h", &["^0=>h"]),
+            ],
+        ),
+        // `formals()` looks the string up from `Vectorize()`'s frame,
+        // enclosed by namespace:base, so R 4.5.2 selects base `assign()`.
+        // Oak records no lookup from the namespace, so the string gives
+        // nothing.
+        ("base::Vectorize(^\"assign\")", vec![
+            hover(Mark(0), &["assign base"]).today(VectorizeFrame, &[]),
+            goto(Mark(0), &["base:assign"]).today(VectorizeFrame, &[]),
+            refs(Mark(0), &["^0", "base:assign"]).today(VectorizeFrame, &[]),
+            refs(Base("assign"), &["^0", "base:assign"]).today(VectorizeFrame, &["base:assign"]),
         ]),
         // `Get` declarations stay gated in item 2, so `get()` publishes
         // nothing. Item 3 decides its environment first.
@@ -393,11 +562,151 @@ fn declared_lookups_at_arguments_for_navigation_and_rename() {
     // At file scope `substitute(sum)` gives the symbol, and `match.fun()`
     // looks up the function `sum` from the global environment. Inside a
     // function it gives the local value and R fails (see above).
-    let file_scope: Vec<(&str, Vec<Probe>)> =
-        vec![("^sum <- 5; match.fun(^sum)", vec![goto(Mark(1), &[
+    // A global `choose` or `g` must be a global binding, so these programs
+    // run at file scope and sourced only.
+    let file_scope: Vec<(&str, Vec<Probe>)> = vec![
+        ("^sum <- 5; match.fun(^sum)", vec![goto(Mark(1), &[
             "base:sum",
-        ])
-        .today(DeclaredLookup, &["^0"])])];
+        ])]),
+        // With a global and a local `choose`, R 4.5.2 gives 3 from both:
+        // the string selects base `choose()`. Renaming either binding
+        // edits it alone.
+        (
+            "^choose <- function(n, k) 44; \
+                run <- function() { ^choose <- function(n, k) 66; base::kronecker(3, 2, ^\"choose\") }",
+            vec![
+                goto(Mark(2), &["base:choose"]).today(KroneckerFrame, &[]),
+                rename_to(Mark(1), "h", &["^1=>h"]),
+                rename_to(Mark(0), "h", &["^0=>h"]),
+            ],
+        ),
+        (
+            "^choose <- function(n, k) 44; \
+                run <- function() { ^choose <- function(n, k) 66; base::Vectorize(^\"choose\")(3, 2) }",
+            vec![
+                goto(Mark(2), &["base:choose"]).today(VectorizeFrame, &[]),
+                rename_to(Mark(1), "h", &["^1=>h"]),
+                rename_to(Mark(0), "h", &["^0=>h"]),
+            ],
+        ),
+        // `do.call()` looks up from its `envir`. R 4.5.2 gives 66 from the
+        // caller's frame (the default and `environment()`) and 44 from
+        // `globalenv()`. An environment Oak can't identify withholds the
+        // lookup.
+        (
+            "^choose <- function(n, k) 44; \
+                run <- function() { ^choose <- function(n, k) 66; do.call(^\"choose\", list(3, 2)) }",
+            vec![goto(Mark(2), &["^1"])],
+        ),
+        (
+            "^choose <- function(n, k) 44; \
+                run <- function() { ^choose <- function(n, k) 66; do.call(^\"choose\", list(3, 2), envir = environment()) }",
+            vec![goto(Mark(2), &["^1"])],
+        ),
+        // R reads the global `choose`. Oak withholds the lookup, so nothing
+        // links the string, and renaming the global edits it alone: R 4.5.2
+        // then continues past the global environment and silently selects
+        // base `choose()`, giving 3 instead of 44. A lookup Oak withholds may
+        // read this binding, so the rename should edit the string too (or
+        // refuse). The local is never read, so renaming it alone is right.
+        // From the string, rename should edit the global and the string; it
+        // refuses today, which is safe.
+        (
+            "^choose <- function(n, k) 44; \
+                run <- function() { ^choose <- function(n, k) 66; do.call(^\"choose\", list(3, 2), envir = globalenv()) }",
+            vec![
+                goto(Mark(2), &["^0"]).today(DoCallEnvir, &[]),
+                rename_to(Mark(0), "h", &["^0=>h", "^2=>\"h\""]).today(DoCallEnvir, &["^0=>h"]),
+                rename_to(Mark(1), "h", &["^1=>h"]),
+                rename_to(Mark(2), "h", &["^0=>h", "^2=>\"h\""]).today(DoCallEnvir, REFUSED),
+            ],
+        ),
+        (
+            "^choose <- function(n, k) 44; \
+                run <- function(e) { ^choose <- function(n, k) 66; do.call(^\"choose\", list(3, 2), envir = e) }",
+            vec![goto(Mark(2), &[])],
+        ),
+        (
+            "^choose <- function(n, k) 44; do.call(^\"choose\", list(3, 2), envir = globalenv())",
+            vec![goto(Mark(1), &["^0"])],
+        ),
+        // With a global `g`, R 4.5.2 calls it from the string, so a rename
+        // must edit both or neither. Oak records no lookup, so the string
+        // links to nothing and renaming the global `g` leaves it behind.
+        (
+            "^g <- function(x, y) \"global\"; \
+                run <- function() { ^g <- function(x, y) x; base::kronecker(1, 2, ^\"g\") }",
+            vec![
+                goto(Mark(2), &["^0"]).today(KroneckerFrame, &[]),
+                rename_to(Mark(2), "h", &["^0=>h", "^2=>\"h\""]).today(KroneckerFrame, REFUSED),
+                rename_to(Mark(1), "h", &["^1=>h"]),
+                rename_to(Mark(0), "h", &["^0=>h", "^2=>\"h\""]).today(KroneckerFrame, &["^0=>h"]),
+            ],
+        ),
+        (
+            "^g <- function(x) \"global\"; run <- function() { ^g <- function(x) \"local\"; base::Vectorize(^\"g\") }",
+            vec![
+                goto(Mark(2), &["^0"]).today(VectorizeFrame, &[]),
+                rename_to(Mark(2), "h", &["^0=>h", "^2=>\"h\""]).today(VectorizeFrame, REFUSED),
+                rename_to(Mark(1), "h", &["^1=>h"]),
+                rename_to(Mark(0), "h", &["^0=>h", "^2=>\"h\""]).today(VectorizeFrame, &["^0=>h"]),
+            ],
+        ),
+        // Only a global `g`: R 4.5.2 calls it. Renaming the global edits it
+        // alone and leaves `"g"` behind, an incomplete edit after which R
+        // finds no `g` ("object 'g' of mode 'function' was not found"). It
+        // should edit the string too (or refuse). From the string it refuses, which is
+        // safe; it should edit both.
+        (
+            "^g <- function(x, y) \"global g\"; base::Vectorize(^\"g\")",
+            vec![
+                goto(Mark(1), &["^0"]).today(VectorizeFrame, &[]),
+                rename_to(Mark(0), "h", &["^0=>h", "^1=>\"h\""]).today(VectorizeFrame, &["^0=>h"]),
+                rename_to(Mark(1), "h", &["^0=>h", "^1=>\"h\""]).today(VectorizeFrame, REFUSED),
+            ],
+        ),
+        // R 4.5.2 calls the global `g`, looked up in `envir`.
+        (
+            "^g <- function(x) \"global\"; run <- function() { ^g <- function(x) \"local\"; do.call(^\"g\", list(1), envir = globalenv()) }",
+            vec![
+                goto(Mark(2), &["^0"]).today(DoCallEnvir, &[]),
+                rename_to(Mark(2), "h", &["^0=>h", "^2=>\"h\""]).today(DoCallEnvir, REFUSED),
+                rename_to(Mark(1), "h", &["^1=>h"]),
+                rename_to(Mark(0), "h", &["^0=>h", "^2=>\"h\""]).today(DoCallEnvir, &["^0=>h"]),
+            ],
+        ),
+        // Controls: `do.call()` looks the string up in its `envir`. The
+        // default `parent.frame()` and `environment()` supplied at the call
+        // are both the caller's frame, so R 4.5.2 calls the local `g`.
+        (
+            "^g <- function(x) \"global\"; run <- function() { ^g <- function(x) \"local\"; do.call(^\"g\", list(1)) }",
+            vec![
+                goto(Mark(2), &["^1"]),
+                rename_to(Mark(2), "h", &["^1=>h", "^2=>\"h\""]),
+                rename_to(Mark(1), "h", &["^1=>h", "^2=>\"h\""]),
+                rename_to(Mark(0), "h", &["^0=>h"]),
+            ],
+        ),
+        (
+            "^g <- function(x) \"global\"; run <- function() { ^g <- function(x) \"local\"; do.call(^\"g\", list(1), envir = environment()) }",
+            vec![
+                goto(Mark(2), &["^1"]),
+                rename_to(Mark(2), "h", &["^1=>h", "^2=>\"h\""]),
+                rename_to(Mark(1), "h", &["^1=>h", "^2=>\"h\""]),
+                rename_to(Mark(0), "h", &["^0=>h"]),
+            ],
+        ),
+        // At top level the global environment is the caller's frame, and R
+        // 4.5.2 calls the global `g`.
+        (
+            "^g <- function(x) \"global\"; do.call(^\"g\", list(1), envir = globalenv())",
+            vec![
+                goto(Mark(1), &["^0"]),
+                rename_to(Mark(1), "h", &["^0=>h", "^1=>\"h\""]),
+                rename_to(Mark(0), "h", &["^0=>h", "^1=>\"h\""]),
+            ],
+        ),
+    ];
     for (code, probes) in file_scope {
         for (context, main, loader) in contexts(code) {
             if matches!(context, "file" | "sourced") {
@@ -405,6 +714,203 @@ fn declared_lookups_at_arguments_for_navigation_and_rename() {
             }
         }
     }
+}
+
+// The function lookup has no supplier when no function `zz` exists
+// anywhere, and navigation and help keep the value. A package function
+// without a definition site is still a supplier, so the argument prefers it
+// even though there is no site to navigate to.
+#[test]
+fn prefer_follows_the_function_suppliers_not_their_sites() {
+    for (code, goto_sites, help, supplier_sites, value_text) in [
+        (
+            "^zz <- 5; lapply(1, ^zz)",
+            &["^0"][..],
+            "user",
+            &["^0"][..],
+            "5",
+        ),
+        (
+            "library(bare); ^nosite <- 5; lapply(1, ^nosite)",
+            &[][..],
+            "bare",
+            &[][..],
+            "Unknown",
+        ),
+    ] {
+        for (context, main, loader) in contexts(code) {
+            let mut setup = Setup::new(&main, loader);
+            install_library_package(&mut setup.db, "bare", &["nosite"], "bare.R", "");
+            let db = &setup.db;
+            let context = format!("{code} [{context}]");
+            let argument = setup.marks[1];
+            setup.check(&goto(Mark(1), goto_sites), &context);
+            let text = setup.main.source_text(db);
+            let range = TextRange::at(argument, site_len(text, argument));
+            let owner = match documentation_target(db, setup.main, range).owner() {
+                BindingOwner::Packages(packages) => packages.join(","),
+                BindingOwner::UserCode => "user".to_string(),
+                other => format!("{other:?}"),
+            };
+            assert_eq!((&context, owner.as_str()), (&context, help));
+            let Some(ResolvedName::Bare { report, value }) =
+                Resolver::new(db).resolve_name(setup.main, range)
+            else {
+                panic!("No resolution at the argument in {context}")
+            };
+            let mut sites: Vec<_> = report
+                .paths
+                .iter()
+                .flat_map(|path| &path.suppliers)
+                .flat_map(|supplier| match &supplier.evidence {
+                    SupplierEvidence::Definitions { definitions, .. } => definitions.clone(),
+                    _ => Vec::new(),
+                })
+                .filter_map(|definition| {
+                    let range = definition.name_range(db)?;
+                    Some(setup.label(definition.file(db), range))
+                })
+                .collect();
+            sites.sort();
+            let sites: Vec<_> = sites.iter().map(String::as_str).collect();
+            assert_eq!((&context, sites.as_slice()), (&context, supplier_sites));
+            assert_eq!(
+                (&context, value.display(db).to_string()),
+                (&context, value_text.to_string())
+            );
+        }
+    }
+}
+
+// The bulk route shares a lookup's answer, its read's type and the evidence
+// from its function walk between uses whose lookups are the same: whether a
+// supplier may bind the name, and the writes the walk skips. Each use still
+// decides on its own. So more of the same uses walk no more steps.
+#[test]
+fn repeated_uses_share_their_walks() {
+    for program in [
+        // The function walk skips `f <- 5` where it can hide the inner
+        // function, so each use checks the skipped writes.
+        "^f <- function(x) \"outer\"; run <- function() { if (k) f <- 5 else f <- function(x) \"inner\"; CALLS }",
+        // The function lookup reaches only an export without sources, so
+        // each use asks whether a supplier may bind the name.
+        "library(bare); run <- function() { ^f <- 5; CALLS }",
+        // Control: one definite write, and an outer function with a site.
+        "^f <- function(x) \"outer\"; run <- function() { f <- 5; CALLS }",
+    ] {
+        let steps = |calls: usize| {
+            let code = program.replace("CALLS", &"lapply(1, f); ".repeat(calls));
+            let mut setup = Setup::new(&code, None);
+            install_library_package(&mut setup.db, "bare", &["f"], "bare.R", "");
+            let db = &setup.db;
+            find_references(db, setup.main, setup.marks[0], true);
+            reset_lookup_counts();
+            let references = find_references(db, setup.main, setup.marks[0], true);
+            (references.len(), lookup_counts().step_evaluations)
+        };
+        let (few_references, few) = steps(2);
+        let (many_references, many) = steps(20);
+        assert_eq!(many_references, few_references + 18, "{program}");
+        assert_eq!((program, many), (program, few));
+    }
+}
+
+// The function lookup reaches no site. Rename refuses in every row: a new
+// name could change which function the call selects. Navigation from the
+// argument depends on the suppliers:
+// - An export without sources and a base whose exports Oak doesn't know may
+//   supply `zz`, so navigation prefers the function lookup and shows no site.
+// - An attach of a package that isn't installed or whose exports list no
+//   `zz` supplies nothing on the modeled paths, so navigation shows the
+//   read. An attach of a package Oak can't name is a known gap
+//   (`CharacterOnlyAttach`).
+// - A data mask makes the read `Unknown`, so both lookups apply.
+#[test]
+fn function_lookups_without_a_site() {
+    type Answers = [(&'static str, Vec<&'static str>); 6];
+    let probes = |main: File, marks: &[TextSize], db: &OakDatabase| {
+        let label = |file: File, range: TextRange| match marks
+            .iter()
+            .position(|&mark| file == main && mark == range.start())
+        {
+            Some(index) => format!("^{index}"),
+            None => "other".to_string(),
+        };
+        let mut answers = Vec::new();
+        for (index, &offset) in marks.iter().enumerate() {
+            let mut goto: Vec<_> = goto_definition(db, main, offset)
+                .into_iter()
+                .map(|target| label(target.file, target.focus_range))
+                .collect();
+            goto.sort();
+            let mut references: Vec<_> = find_references(db, main, offset, true)
+                .into_iter()
+                .map(|reference| label(reference.file, reference.range))
+                .collect();
+            references.sort();
+            let rename = match rename(db, main, offset, "t") {
+                Ok(edits) => {
+                    let mut edits: Vec<_> = edits
+                        .into_iter()
+                        .map(|edit| label(edit.file, edit.range))
+                        .collect();
+                    edits.sort();
+                    edits
+                },
+                Err(_) => vec!["refused".to_string()],
+            };
+            answers.push((format!("goto ^{index}"), goto));
+            answers.push((format!("references ^{index}"), references));
+            answers.push((format!("rename ^{index}"), rename));
+        }
+        answers
+    };
+    let expected = |argument_goto: Vec<&'static str>| -> Answers {
+        [
+            ("goto ^0", vec!["^0"]),
+            ("references ^0", vec!["^0", "^1"]),
+            ("rename ^0", vec!["refused"]),
+            ("goto ^1", argument_goto),
+            ("references ^1", vec!["^0", "^1"]),
+            ("rename ^1", vec!["refused"]),
+        ]
+    };
+    let check = |db: &OakDatabase, main: File, marks: &[TextSize], context: &str, want: Answers| {
+        let actual = probes(main, marks, db);
+        let want: Vec<_> = want
+            .into_iter()
+            .map(|(query, answer)| {
+                let answer: Vec<String> = answer.into_iter().map(String::from).collect();
+                (query.to_string(), answer)
+            })
+            .collect();
+        assert_eq!((context, actual), (context, want));
+    };
+
+    for (code, argument_goto) in [
+        ("library(bare); ^zz <- 5; lapply(1, ^zz)", vec![]),
+        ("^zz <- 5; library(unknownpkg); lapply(1, ^zz)", vec!["^0"]),
+        ("^zz <- 5; library(front); lapply(1, ^zz)", vec!["^0"]),
+        ("^zz <- 5; with(df, lapply(1, ^zz))", vec!["^0"]),
+    ] {
+        let mut setup = Setup::new(code, None);
+        install_library_package(&mut setup.db, "bare", &["zz"], "bare.R", "");
+        check(
+            &setup.db,
+            setup.main,
+            &setup.marks,
+            code,
+            expected(argument_goto),
+        );
+    }
+
+    let code = "^zz <- 5; lapply(1, ^zz)";
+    let mut db = OakDatabase::new();
+    install_library_package_files(&mut db, "base", &[], &[]);
+    let (text, marks) = strip_markers(code);
+    let main = upsert(&mut db, "main.R", &text);
+    place_in_workspace_scripts(&mut db, vec![main]);
+    check(&db, main, &marks, "unindexed base", expected(vec![]));
 }
 
 // Known gap: following a name computed from a string value. R reads the
@@ -434,16 +940,278 @@ fn a_string_value_naming_a_function_is_a_known_gap() {
     }
 }
 
+// Help follows navigation: a string argument shows the help of the function
+// it names, while its type stays the string. A joined answer, where either
+// lookup can apply, takes its suppliers from both: the read's bindings and
+// the function lookup's. A local binding can then supply the name, so help
+// offers no package page.
+#[test]
+fn help_follows_the_lookups_that_apply() {
+    for (code, mark, help, suppliers, value_text, ty) in [
+        (
+            "^f <- function(x) x; do.call(^\"f\", list())",
+            1,
+            "f(x) user",
+            &["^0"][..],
+            "function(x)",
+            "\"f\"",
+        ),
+        (
+            "lapply(xs, ^\"toupper\")",
+            0,
+            "toupper(x) base",
+            &["base:toupper"][..],
+            "function(x)",
+            "\"toupper\"",
+        ),
+        (
+            "library(pkg); if (k) ^f <- 5 else ^f <- \"toupper\"; lapply(xs, ^f)",
+            2,
+            "f(x) user",
+            &["^0", "^1", "pkg:f"][..],
+            "5 | \"toupper\" | function(x)",
+            "5 | \"toupper\"",
+        ),
+        (
+            "library(pkg); if (k) ^f <- 5 else ^f <- function(x) x; lapply(xs, ^f)",
+            2,
+            "f(x) user",
+            &["^0", "^1", "pkg:f"][..],
+            "5 | function(x) | function(x)",
+            "5 | function(x)",
+        ),
+    ] {
+        for (context, main, loader) in contexts(code) {
+            let setup = Setup::new(&main, loader);
+            let db = &setup.db;
+            let offset = setup.marks[mark];
+            let context = format!("{code} [{context}]");
+            let Some(hover) = static_hover(db, setup.main, offset) else {
+                panic!("No help at the argument in {context}")
+            };
+            let parameters: Vec<_> = hover
+                .parameters
+                .into_iter()
+                .flatten()
+                .map(|parameter| parameter.label)
+                .collect();
+            let owner = match hover.documentation.owner() {
+                BindingOwner::Packages(packages) => packages.join(","),
+                BindingOwner::UserCode => "user".to_string(),
+                other => format!("{other:?}"),
+            };
+            let actual = format!("{}({}) {owner}", hover.topic.name, parameters.join(", "));
+            assert_eq!((&context, actual.as_str()), (&context, help));
+            let text = setup.main.source_text(db);
+            let range = TextRange::at(offset, site_len(text, offset));
+            let Some(ResolvedName::Bare { report, value }) =
+                Resolver::new(db).resolve_name(setup.main, range)
+            else {
+                panic!("No resolution at the argument in {context}")
+            };
+            let mut sites: Vec<_> = report
+                .paths
+                .iter()
+                .flat_map(|path| &path.suppliers)
+                .flat_map(|supplier| match &supplier.evidence {
+                    SupplierEvidence::Definitions { definitions, .. } => definitions.clone(),
+                    _ => Vec::new(),
+                })
+                .filter_map(|definition| {
+                    let range = definition.name_range(db)?;
+                    Some(setup.label(definition.file(db), range))
+                })
+                .collect();
+            sites.sort();
+            sites.dedup();
+            let sites: Vec<_> = sites.iter().map(String::as_str).collect();
+            assert_eq!((&context, sites.as_slice()), (&context, suppliers));
+            assert_eq!(
+                (&context, value.display(db).to_string()),
+                (&context, value_text.to_string())
+            );
+            let shown = type_hover(db, setup.main, offset);
+            assert_eq!((&context, shown.as_deref()), (&context, Some(ty)));
+        }
+    }
+}
+
+// Rename started at the argument or at any binding either of its lookups may
+// reach gives the same full edit or the same refusal, never a partial edit.
+#[test]
+fn rename_agrees_from_the_argument_and_every_binding() {
+    let full_three: &[&str] = &["^0=>g", "^1=>g", "^2=>g"];
+    let programs: Vec<(&str, Vec<From>, &[&str])> = vec![
+        // Prefer: only the function applies at the argument.
+        (
+            "library(pkg); ^f <- 5; lapply(xs, ^f)",
+            vec![Mark(0), Mark(1), Pkg],
+            REFUSED,
+        ),
+        (
+            "^f <- function(x) x; run <- function() { ^f <- 5; lapply(xs, ^f) }",
+            vec![Mark(0), Mark(1), Mark(2)],
+            full_three,
+        ),
+        // Join: the read and the function both apply.
+        (
+            "library(pkg); if (k) ^f <- 5 else ^f <- \"toupper\"; lapply(xs, ^f)",
+            vec![Mark(0), Mark(1), Mark(2), Pkg],
+            REFUSED,
+        ),
+        (
+            "^f <- function(x) x; run <- function() { \
+                if (k) ^f <- 5 else ^f <- \"toupper\"; lapply(xs, ^f) }",
+            vec![Mark(0), Mark(1), Mark(2), Mark(3)],
+            &["^0=>g", "^1=>g", "^2=>g", "^3=>g"],
+        ),
+        (
+            "^f <- function(x) x; run <- function() { ^f <- \"toupper\"; \
+                for (i in xs) ^f <- c(^f, \"a\"); lapply(xs, ^f) }",
+            vec![Mark(0), Mark(1), Mark(2), Mark(3), Mark(4)],
+            &["^0=>g", "^1=>g", "^2=>g", "^3=>g", "^4=>g"],
+        ),
+        // No fallback: only the read applies, so the outer function is not
+        // linked.
+        (
+            "^f <- function(x) x; run <- function() { ^f <- \"toupper\"; lapply(xs, ^f) }",
+            vec![Mark(1), Mark(2)],
+            &["^1=>g", "^2=>g"],
+        ),
+        (
+            "library(pkg); ^f <- h(); lapply(xs, ^f)",
+            vec![Mark(0), Mark(1)],
+            &["^0=>g", "^1=>g"],
+        ),
+        // The ordinary read covers every write the function lookup skips,
+        // and the rename edits them all.
+        (
+            "^f <- function(x) \"outer\"; run <- function() { \
+                if (k) ^f <- 5 else ^f <- function(x) \"inner\"; lapply(1, ^f) }",
+            vec![Mark(0), Mark(1), Mark(2), Mark(3)],
+            &["^0=>g", "^1=>g", "^2=>g", "^3=>g"],
+        ),
+        (
+            "^f <- function(x) \"outer\"; run <- function() { \
+                if (k) ^f <- 5 else if (j) ^f <- \"a\" else ^f <- function(x) \"inner\"; \
+                lapply(1, ^f) }",
+            vec![Mark(0), Mark(1), Mark(2), Mark(3), Mark(4)],
+            &["^0=>g", "^1=>g", "^2=>g", "^3=>g", "^4=>g"],
+        ),
+        (
+            "^f <- function(x) \"outer\"; run <- function() { ^f <- function(x) \"mid\"; \
+                if (j) ^f <- 6; inner <- function() { if (k) ^f <- 5; lapply(1, ^f) } }",
+            vec![Mark(0), Mark(1), Mark(2), Mark(3), Mark(4)],
+            &["^0=>g", "^1=>g", "^2=>g", "^3=>g", "^4=>g"],
+        ),
+        // The function lookup skips `f <- 6` in `run()`, where it hides
+        // `f <- function(x) "mid"`, but the argument's read stops at the
+        // local 5. Leaving `f <- 6` behind would change which function is
+        // called when `j` is true.
+        (
+            "^f <- function(x) \"outer\"; run <- function() { ^f <- function(x) \"mid\"; \
+                if (j) f <- 6; inner <- function() { ^f <- 5; lapply(1, ^f) } }",
+            vec![Mark(0), Mark(1), Mark(2), Mark(3)],
+            REFUSED,
+        ),
+        // `f <- 5` overwrites the inner function in `run()` when `k` is
+        // true, and the argument's read stops at the local 1. R 4.5.2 calls
+        // the outer function when `k` is true. Renaming every `f` but
+        // `f <- 5` would make it call the inner one, so rename refuses.
+        (
+            "^f <- function(x) \"outer\"; run <- function() { ^f <- function(x) \"inner\"; \
+                if (k) f <- 5; g <- function() { ^f <- 1; lapply(1, ^f) } }",
+            vec![Mark(0), Mark(1), Mark(2), Mark(3)],
+            REFUSED,
+        ),
+        // Strings.
+        (
+            "^f <- function() 1; do.call(^\"f\", list())",
+            vec![Mark(0), Mark(1)],
+            &["^0=>g", "^1=>\"g\""],
+        ),
+        (
+            "if (k) lapply <- function(X, FUN) NULL; ^f <- function(x) x; lapply(xs, ^\"f\")",
+            vec![Mark(0), Mark(1)],
+            &["^0=>g", "^1=>\"g\""],
+        ),
+        (
+            "^f <- function() 1; do.call(^r\"(f)\", list())",
+            vec![Mark(0), Mark(1)],
+            REFUSED,
+        ),
+        (
+            "lapply(xs, ^\"toupper\")",
+            vec![Mark(0), Base("toupper")],
+            REFUSED,
+        ),
+    ];
+    for (code, starts, expected) in programs {
+        let probes: Vec<_> = starts
+            .into_iter()
+            .map(|from| rename_to(from, "g", expected))
+            .collect();
+        for (context, main, loader) in contexts(code) {
+            check(&main, loader, &probes, &format!("{code} [{context}]"));
+        }
+    }
+
+    // Applying a full edit keeps the function each call selects: from the
+    // renamed argument or string, go-to-definition reaches the same
+    // bindings, now spelled `g`. `f` and `g` have the same length, so the
+    // marks still point at the renamed sites.
+    for (code, start, argument, expected) in [
+        (
+            "^f <- function(x) x; run <- function() { ^f <- 5; lapply(xs, ^f) }",
+            1,
+            2,
+            &["^0"][..],
+        ),
+        (
+            "^f <- function(x) x; run <- function() { \
+                if (k) ^f <- 5 else ^f <- \"toupper\"; lapply(xs, ^f) }",
+            3,
+            3,
+            &["^0", "^1", "^2"][..],
+        ),
+        (
+            "^f <- function() 1; do.call(^\"f\", list())",
+            1,
+            1,
+            &["^0"][..],
+        ),
+        (
+            "if (k) lapply <- function(X, FUN) NULL; ^f <- function(x) x; lapply(xs, ^\"f\")",
+            0,
+            1,
+            &["^0"][..],
+        ),
+    ] {
+        for (context, main, loader) in contexts(code) {
+            let context = format!("{code} [{context}]");
+            let mut setup = Setup::new(&main, loader);
+            let Ok(mut edits) = rename(&setup.db, setup.main, setup.marks[start], "g") else {
+                panic!("Rename refused in {context}")
+            };
+            assert!(edits.iter().all(|edit| edit.file == setup.main));
+            edits.sort_by_key(|edit| Reverse(edit.range.start()));
+            let mut text = setup.main.source_text(&setup.db).to_string();
+            for edit in edits {
+                text.replace_range(Range::<usize>::from(edit.range), &edit.new_text);
+            }
+            setup.main = upsert(&mut setup.db, "main.R", &text);
+            setup.check(&goto(Mark(argument), expected), &context);
+        }
+    }
+}
+
 // The file's own scan decides the lookup: base `lapply()`, not the
 // sourcing file's.
 #[test]
 fn a_sourcing_file_that_rebinds_lapply_keeps_the_files_own_lookup() {
     let code = "^f <- function(x) x; lapply(xs, ^\"f\")";
     let loader = "lapply <- function(X, FUN) NULL; source('main.R')";
-    let probes = [
-        goto(Mark(1), &["^0"]).today(DeclaredLookup, &[]),
-        refs(Mark(0), &["^0", "^1"]).today(DeclaredLookup, &["^0"]),
-    ];
+    let probes = [goto(Mark(1), &["^0"]), refs(Mark(0), &["^0", "^1"])];
     check(code, Some(loader.to_string()), &probes, code);
 }
 
@@ -452,10 +1220,7 @@ fn a_sourcing_file_that_rebinds_lapply_keeps_the_files_own_lookup() {
 #[test]
 fn editing_the_value_changes_both_routes() {
     let code = |value: &str| format!("library(pkg); ^f <- {value}; lapply(xs, ^f)");
-    let scalar = [
-        goto(Mark(1), &["pkg:f"]).today(DeclaredLookup, &["^0"]),
-        refs(Pkg, &["^1", "pkg:f"]).today(DeclaredLookup, &["pkg:f"]),
-    ];
+    let scalar = [goto(Mark(1), &["pkg:f"]), refs(Pkg, &["^1", "pkg:f"])];
     let string = [goto(Mark(1), &["^0"]), refs(Pkg, &["pkg:f"])];
     for (first, second) in [("5", "\"toupper\""), ("\"toupper\"", "5")] {
         for reversed in [false, true] {
@@ -645,6 +1410,18 @@ fn definition_offset(db: &OakDatabase, file: File, name: &str) -> Option<TextSiz
         text.find(&format!("\n{name} <- ")).map(|start| start + 1)
     };
     start.map(|start| TextSize::from(start as u32))
+}
+
+/// The length of the identifier or quoted string at `offset`.
+fn site_len(text: &str, offset: TextSize) -> TextSize {
+    let rest = &text[usize::from(offset)..];
+    let len = match rest.chars().next() {
+        Some(quote @ ('"' | '\'')) => rest[1..].find(quote).map_or(rest.len(), |end| end + 2),
+        _ => rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '.' || c == '_'))
+            .unwrap_or(rest.len()),
+    };
+    TextSize::of(&rest[..len])
 }
 
 fn strip_markers(code: &str) -> (String, Vec<TextSize>) {

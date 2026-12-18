@@ -76,10 +76,18 @@ pub(crate) fn place_load<'db>(db: &'db dyn Db, scope: Scope<'db>, use_id: UseId)
 
     let file = scope.file(db);
     let lookup = file.use_lookup(db, scope.scope_id(db), use_id);
+    fold_lookup(db, &lookup)
+}
+
+/// [`place_load()`] for a use whose lookup the caller has prepared.
+pub(crate) fn load_lookup<'db>(db: &'db dyn Db, lookup: &UseLookup<'db>) -> Type<'db> {
+    #[cfg(feature = "testing")]
+    let _lookup = value_trace::Lookup::enter();
+
     fold_lookup(db, lookup)
 }
 
-pub(crate) fn fold_lookup<'db>(db: &'db dyn Db, lookup: UseLookup<'db>) -> Type<'db> {
+pub(crate) fn fold_lookup<'db>(db: &'db dyn Db, lookup: &UseLookup<'db>) -> Type<'db> {
     let mut fold = PathFold {
         db,
         name: lookup.name(),

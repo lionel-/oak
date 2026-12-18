@@ -9,7 +9,8 @@ use crate::declaration::EnvOperand;
 use crate::declaration::EnvOperation;
 use crate::declaration::FormalRef;
 use crate::declaration::Hole;
-use crate::declaration::Lookup;
+use crate::declaration::LookupEnvir;
+use crate::declaration::LookupOperation;
 use crate::declaration::Operand;
 use crate::declaration::Operation;
 use crate::declaration::QualifiedOperation;
@@ -102,7 +103,7 @@ impl Declaration {
             },
             Statement::Operation { operation, returns } => {
                 if let Operation::Lookup {
-                    lookup: Lookup::GetFunction,
+                    lookup: LookupOperation::GetFunction { .. },
                     formal,
                 } = operation
                 {
@@ -244,7 +245,29 @@ impl Declaration {
                 ])
             },
             Operation::Lookup { lookup, formal } => {
-                write!(f, "{}(.({}))", lookup.name(), self.formal_text(*formal))
+                write!(
+                    f,
+                    "{}(.({})",
+                    lookup.kind().name(),
+                    self.formal_text(*formal)
+                )?;
+                match lookup {
+                    LookupOperation::GetFunction {
+                        envir: Some(LookupEnvir::Operand(envir)),
+                    } => {
+                        f.write_str(", envir = ")?;
+                        self.write_operand(f, envir)?;
+                    },
+                    LookupOperation::GetFunction {
+                        envir: Some(LookupEnvir::Namespace(name)),
+                    } => {
+                        write!(f, ", envir = .(asNamespace({}))", string_literal(name))?;
+                    },
+                    LookupOperation::GetFunction { envir: None } |
+                    LookupOperation::Get |
+                    LookupOperation::MatchFun => {},
+                }
+                f.write_str(")")
             },
             Operation::Combine {
                 dots,

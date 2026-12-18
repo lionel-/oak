@@ -45,11 +45,11 @@ fn full_lookup_reaches_both_skipped_names() {
     let setup = |db: &mut TestDb| {
         install_library(db, &[(
             "relay",
-            "export(identity, lapply)\nimportFrom(base, identity, lapply)",
+            "export(identity, get)\nimportFrom(base, identity, get)",
             None,
             "",
         )]);
-        make_script(db, "main.R", "relay::identity(1); relay::lapply(xs, print)")
+        make_script(db, "main.R", "relay::identity(1); relay::get('x')")
     };
     let file = setup(&mut db);
     let other = setup(&mut full);

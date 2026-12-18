@@ -90,12 +90,12 @@ enum KnownGap {
     FileHookShadow,
     /// `on.exit()` fires on return from `local()`, so `mask` should block `a.R`.
     LocalExit,
-    /// A `MatchFun` or `GetFunction` declaration should add a read of the
-    /// name it looks up: a second read of `f` at the bare argument in
-    /// `lapply(xs, f)`, and a read of `f` at the string in
-    /// `lapply(xs, 'f')`, possible when only some candidates declare it
-    /// (item 2 of the declared function lookup plan).
-    ArgumentLookup,
+    /// A lazy body inherits enclosing names with their boundness but not
+    /// what they hold, so an enclosing `lapply <- 1` counts as a possibly
+    /// callable binding that ends the lookup of `lapply()` in a nested body.
+    /// The nested run should reach base `lapply()` and read the string as
+    /// the file and function runs do. Only the nested run may drop reads.
+    LazySeedCallee,
 }
 
 #[test]
@@ -1281,65 +1281,69 @@ fn test_conditional_attach_parity() {
             &[Branch("mask"), Full("other")],
         ),
     ]);
-    // Declared function lookups at arguments. Each known gap pins the reads
-    // of today. With the lookups published, the first three read the
-    // argument twice, and the string rows read `f` at the string before the
-    // final read.
-    let one_t = Answer {
-        reads: &[("t", Bound)],
+    // Declared function lookups at arguments. A bare `MatchFun` argument
+    // reads the name twice: the value and the function lookup. A string a
+    // callee looks up reads `f` before the final read.
+    let two_t = Answer {
+        reads: &[("t", Bound), ("t", Bound)],
         ..none
     };
     let one_f = Answer {
         reads: &[("f", Bound)],
         ..none
     };
+    let two_f = Answer {
+        reads: &[("f", Bound), ("f", Bound)],
+        ..none
+    };
     let function = "f <- function(x) x; ";
     rows.extend([
-        row("lapply", "t <- 5; lapply(xs, t)", [one_t; 3], &[]).known_gap(KnownGap::ArgumentLookup),
-        row("lapply", "f <- 'toupper'; lapply('a', f)", [one_f; 3], &[])
-            .known_gap(KnownGap::ArgumentLookup),
-        row("lapply", "lapply(xs, f)", [one_f; 3], &[])
-            .preceded_by(function)
-            .known_gap(KnownGap::ArgumentLookup),
+        row("lapply", "t <- 5; lapply(xs, t)", [two_t; 3], &[]),
+        row("lapply", "f <- 'toupper'; lapply('a', f)", [two_f; 3], &[]),
+        row("lapply", "lapply(xs, f)", [two_f; 3], &[]).preceded_by(function),
         // Parentheses hide the symbol from `match.fun()`.
         row("lapply", "lapply(xs, (f))", [one_f; 3], &[]).preceded_by(function),
         row(
             "do.call",
             "f <- function() 1; do.call('f', list()); f",
-            [one_f; 3],
+            [two_f; 3],
             &[],
-        )
-        .known_gap(KnownGap::ArgumentLookup),
-        row("lapply", "lapply(xs, ('f')); f", [one_f; 3], &[])
-            .preceded_by(function)
-            .known_gap(KnownGap::ArgumentLookup),
+        ),
+        row("lapply", "lapply(xs, ('f')); f", [two_f; 3], &[]).preceded_by(function),
         row(
             "lapply",
             "base::lapply(FUN = 'f', X = xs); f",
-            [one_f; 3],
+            [two_f; 3],
             &[],
         )
-        .preceded_by(function)
-        .known_gap(KnownGap::ArgumentLookup),
+        .preceded_by(function),
         // R gives `FUN` to `paste`, and the pipe makes placement unproven.
         row("lapply", "lapply(1, 'f', FU = paste); f", [one_f; 3], &[]).preceded_by(function),
         row("lapply", "xs |> lapply(attr, 'f'); f", [one_f; 3], &[]).preceded_by(function),
         // mask's lapply declares nothing, so the read at the string is
         // possible.
-        row("lapply", "lapply(xs, 'f'); f", [one_f; 3], &[Branch(
+        row("lapply", "lapply(xs, 'f'); f", [two_f; 3], &[Branch(
             "mask",
         )])
-        .preceded_by("if (k) library(mask); f <- function(x) x; ")
-        .known_gap(KnownGap::ArgumentLookup),
+        .preceded_by("if (k) library(mask); f <- function(x) x; "),
         row("lapply", "lapply(xs, 'f'); f", [one_f; 3], &[])
             .preceded_by("lapply <- function(X, FUN) NULL; f <- function(x) x; "),
-        row("lapply", "lapply(xs, 'f'); f", [one_f; 3], &[])
-            .preceded_by("if (k) lapply <- function(X, FUN) NULL; f <- function(x) x; ")
-            .known_gap(KnownGap::ArgumentLookup),
-        // A bare call skips the number and reaches base `lapply()`.
-        row("lapply", "lapply(xs, 'f'); f", [one_f; 3], &[])
+        row("lapply", "lapply(xs, 'f'); f", [two_f; 3], &[])
+            .preceded_by("if (k) lapply <- function(X, FUN) NULL; f <- function(x) x; "),
+        // A later binding may replace `lapply()` before `run()` runs: the
+        // lookup is possible, which the reads don't tell apart.
+        row(
+            "lapply",
+            "f <- function(x) \"outer\"; run <- function() { f <- 5; lapply(1, f) }",
+            [two_f; 3],
+            &[],
+        )
+        .followed_by("; if (flag) lapply <- function(X, FUN) FUN"),
+        // A bare call skips the number and reaches base `lapply()`. In the
+        // nested run the number is in the enclosing function.
+        row("lapply", "lapply(xs, 'f'); f", [two_f, two_f, one_f], &[])
             .preceded_by("lapply <- 1; f <- function(x) x; ")
-            .known_gap(KnownGap::ArgumentLookup),
+            .known_gap(KnownGap::LazySeedCallee),
     ]);
     for case in rows {
         case.check();
@@ -1578,6 +1582,25 @@ impl<'a> Case<'a> {
 
     fn check_contract(&self) {
         let file = self.answers[0];
+        if matches!(self.gap, Some(KnownGap::LazySeedCallee)) {
+            // The function run stays strict. The nested run may only lose
+            // reads.
+            let [_, function, nested] = self.answers;
+            assert_eq!((&self.body, function), (&self.body, file));
+            let mut reads = file.reads.iter();
+            for read in nested.reads {
+                assert!(reads.any(|candidate| candidate == read));
+            }
+            assert!(nested.reads.len() < file.reads.len());
+            assert_eq!(
+                (&self.body, Answer {
+                    reads: file.reads,
+                    ..nested
+                }),
+                (&self.body, file)
+            );
+            return;
+        }
         let file_hook_shadow = matches!(self.gap, Some(KnownGap::FileHookShadow));
         assert_eq!(
             self.answers != [file; 3],

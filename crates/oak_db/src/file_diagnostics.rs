@@ -1,12 +1,21 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use aether_syntax::RCall;
+use biome_rowan::AstNode;
+use biome_rowan::NodeOrToken;
+use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+use oak_semantic::effects::FrameReads;
+use oak_semantic::effects::JoinedUses;
+use oak_semantic::effects::LookupFrames;
 use oak_semantic::semantic_index::CalleeDependency;
 use oak_semantic::semantic_index::CalleeSite;
 use oak_semantic::semantic_index::CalleeUsage;
 use oak_semantic::semantic_index::FrameCoverage;
 use oak_semantic::semantic_index::ScopeId;
+use oak_semantic::semantic_index::ScopeKind;
+use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::semantic_index::SymbolFlags;
 use oak_semantic::semantic_index::UseKind;
 use oak_semantic::Declaration;
@@ -24,6 +33,7 @@ use crate::file_imports::LookupLayer;
 use crate::file_imports::PossibleSupplier;
 use crate::file_imports::ResolutionLayer;
 use crate::imports::resolve_usage_effect;
+use crate::stubs::stub_declaration_table;
 use crate::Db;
 use crate::File;
 use crate::Name;
@@ -86,6 +96,10 @@ pub(crate) fn inherited_shadow_diagnostics(db: &dyn Db, file: File) -> Vec<Diagn
             CalleeUsage::Value => format!(
                 "This `{callee}()` call resolves differently depending on the sourcing context."
             ),
+            CalleeUsage::Lookups => format!(
+                "This `{callee}()` call looks up its arguments differently depending on the \
+                 sourcing context."
+            ),
         };
 
         diagnostics.push(Diagnostic::new(
@@ -114,6 +128,12 @@ struct CalleePoint<'db> {
     offset: TextSize,
     kind: UseKind,
     shared: FrameCoverage,
+    /// For a `Lookups` dependency, the call whose arguments the lookups are
+    /// matched against.
+    call: Option<RCall>,
+    /// For a `Lookups` dependency, the environment arguments the scan read
+    /// at the call. The comparison reads them as the scan did.
+    frame_reads: FrameReads,
 }
 
 /// The ordinary treatment supplied by a file, or the relevant part of a
@@ -173,6 +193,10 @@ impl<'db> CalleePoint<'db> {
                 index.export_callee(name).skips(kind),
             );
         }
+        let call = match dependency.usage() {
+            CalleeUsage::Lookups => Some(call_at(db, file, dependency.range())?),
+            CalleeUsage::Effects | CalleeUsage::Value => None,
+        };
         Some(Self {
             db,
             file,
@@ -182,7 +206,25 @@ impl<'db> CalleePoint<'db> {
             offset,
             kind,
             shared,
+            call,
+            frame_reads: dependency.frame_reads().clone(),
         })
+    }
+
+    /// Whether two treatments agree on what this dependency relies on. For
+    /// lookups, that is what each declaration looks up at this call's
+    /// matched arguments, not the whole declaration.
+    fn same_treatment(&self, left: &Treatment, right: &Treatment) -> bool {
+        match &self.call {
+            Some(call) => {
+                let is_global = runs_at_file_scope(self.file.semantic_index(self.db), self.scope);
+                let lookups = |treatment| {
+                    published_lookups(self.db, call, treatment, &self.frame_reads, is_global)
+                };
+                lookups(left) == lookups(right)
+            },
+            None => same_effect(left.declaration.as_ref(), right.declaration.as_ref()),
+        }
     }
 
     /// Compare the finished standalone view on paths left open by the
@@ -194,7 +236,7 @@ impl<'db> CalleePoint<'db> {
         // No single baseline if both an ordinary binding and a different
         // package treatment are reachable in the standalone view.
         answers
-            .all(|other| other.declaration == first.declaration)
+            .all(|other| self.same_treatment(&other, &first))
             .then_some(first)
     }
 
@@ -202,10 +244,7 @@ impl<'db> CalleePoint<'db> {
         let mut clauses = Vec::new();
         for (sourcing, layers) in &lookups.sourcing {
             for resolved in self.resolve_layers(layers, self.shared) {
-                if same_effect(
-                    resolved.declaration.as_ref(),
-                    standalone.declaration.as_ref(),
-                ) {
+                if self.same_treatment(&resolved, standalone) {
                     continue;
                 }
                 let clause = format!(
@@ -334,6 +373,7 @@ impl<'db> CalleePoint<'db> {
         let declaration = resolved.declaration.filter(|declaration| match self.usage {
             CalleeUsage::Value => declaration.has_value(),
             CalleeUsage::Effects => declaration.has_source() || declaration.has_attach(),
+            CalleeUsage::Lookups => declaration.publishes_argument_lookups(),
         });
         Some(Treatment {
             declaration,
@@ -402,6 +442,46 @@ fn join_clauses(clauses: &[String]) -> String {
 /// nested value lookups cannot exercise that comparison.
 fn same_effect(left: Option<&Arc<Declaration>>, right: Option<&Arc<Declaration>>) -> bool {
     left == right
+}
+
+/// The function lookups `treatment`'s declaration adds at `call`'s matched
+/// arguments, as the index would record them for that callee alone. Where it
+/// looks up is read from the call's spelling.
+fn published_lookups(
+    db: &dyn Db,
+    call: &RCall,
+    treatment: &Treatment,
+    frame_reads: &FrameReads,
+    is_global: bool,
+) -> Vec<(TextRange, UseKind)> {
+    let mut frames = LookupFrames::compared(stub_declaration_table(db), frame_reads, is_global);
+    JoinedUses::new(call, [treatment.declaration.as_deref()], &mut frames)
+        .published()
+        .map(|(usage, _)| (usage.site.syntax().text_trimmed_range(), usage.kind))
+        .collect()
+}
+
+/// Whether code in `scope` runs in the file's top-level frame, as the scan
+/// decides it: the nearest enclosing scope that owns bindings is the file's.
+fn runs_at_file_scope(index: &SemanticIndex, scope: ScopeId) -> bool {
+    index
+        .ancestor_scope_ids(scope)
+        .map(|ancestor| index.scope(ancestor).kind())
+        .find(|kind| kind.owns_bindings())
+        .is_some_and(|kind| matches!(kind, ScopeKind::File))
+}
+
+/// The call whose whole range is `range`.
+fn call_at(db: &dyn Db, file: File, range: TextRange) -> Option<RCall> {
+    let root = file.parse(db).syntax();
+    let element = root.covering_element(range);
+    let node = match element {
+        NodeOrToken::Node(node) => node,
+        NodeOrToken::Token(token) => token.parent()?,
+    };
+    node.ancestors()
+        .filter_map(RCall::cast)
+        .find(|call| call.syntax().text_trimmed_range() == range)
 }
 
 /// Describes the binding that decided `resolved`, so the message names the

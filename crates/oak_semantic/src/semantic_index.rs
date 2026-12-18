@@ -13,12 +13,14 @@ use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_core::range::Ranged;
 use oak_index_vec::define_index;
+use oak_index_vec::Idx;
 use oak_index_vec::IndexVec;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use url::Url;
 
+use crate::effects::FrameReads;
 use crate::resolver::ExportWrites;
 use crate::use_def_map::Bindings;
 use crate::use_def_map::SourceCallBindings;
@@ -639,11 +641,70 @@ impl SemanticIndex {
         local.map(|(id, def)| (scope, id, def))
     }
 
-    /// Find the use site at `offset`, if any.
-    pub fn use_at(&self, offset: TextSize) -> Option<(ScopeId, UseId, &Use)> {
+    /// The written name at `offset` with the uses recorded at it.
+    pub fn occurrence_at(&self, offset: TextSize) -> Option<Occurrence> {
         let (scope, _) = self.scope_at(offset);
-        let (id, use_site) = self.uses(scope).contains(offset)?;
-        Some((scope, id, use_site))
+        let (id, _) = self.uses(scope).contains(offset)?;
+        Some(self.occurrence(scope, id))
+    }
+
+    /// The occurrences of `name`, across every scope, in scope order.
+    pub fn occurrences_of(&self, name: &str) -> Vec<Occurrence> {
+        let mut occurrences = Vec::new();
+        for scope_id in self.scope_ids() {
+            let Some(symbol_id) = self.symbols(scope_id).id(name) else {
+                continue;
+            };
+            let mut uses = self.uses(scope_id).iter().peekable();
+            while let Some((use_id, site)) = uses.next() {
+                if site.symbol() != symbol_id {
+                    continue;
+                }
+                if site.is_expression() &&
+                    uses.peek().is_some_and(|(_, next)| pairs_with(site, next))
+                {
+                    uses.next();
+                }
+                occurrences.push(self.occurrence(scope_id, use_id));
+            }
+        }
+        occurrences
+    }
+
+    /// The occurrence starting at `first`, the first use recorded at its
+    /// range. The builder records a lookup right after the value read it
+    /// pairs with, at the same flow position.
+    fn occurrence(&self, scope: ScopeId, first: UseId) -> Occurrence {
+        let uses = self.uses(scope);
+        let site = &uses[first];
+        let lookup_of = |id: UseId, possible: bool| ArgumentLookup { id, possible };
+        let uses = match site.role {
+            UseRole::Lookup { possible } => OccurrenceUses::Lookup(lookup_of(first, possible)),
+            UseRole::Expression => {
+                let next = UseId::new(first.index() + 1);
+                match uses
+                    .get(next)
+                    .filter(|next_site| pairs_with(site, next_site))
+                {
+                    Some(Use {
+                        role: UseRole::Lookup { possible },
+                        ..
+                    }) => OccurrenceUses::Fallback {
+                        read: first,
+                        lookup: lookup_of(next, *possible),
+                    },
+                    _ => OccurrenceUses::Expression {
+                        id: first,
+                        kind: site.kind,
+                    },
+                }
+            },
+        };
+        Occurrence {
+            scope,
+            range: site.range,
+            uses,
+        }
     }
 
     /// Compare the reaching attach sets of two known uses. Looking each
@@ -653,9 +714,9 @@ impl SemanticIndex {
             self.attach_candidates.get(&right.range().start())
     }
 
-    /// All use sites for `name`, across every scope in the file. The
-    /// many-sites counterpart to [`use_at`](Self::use_at), with the same
-    /// `(ScopeId, UseId, &Use)` element.
+    /// All use sites for `name`, across every scope in the file, including
+    /// both uses of an occurrence that has two. Readers that answer per
+    /// written name use [`Self::occurrences_of()`].
     pub fn uses_of(&self, name: &str) -> Vec<(ScopeId, UseId, &Use)> {
         let mut uses = Vec::new();
         for scope_id in self.scope_ids() {
@@ -1328,7 +1389,7 @@ impl Ranged for Definition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UseKind {
     Value,
-    Callee,
+    Function,
 }
 
 /// What a binding can supply when present. An unknown value remains a
@@ -1343,7 +1404,7 @@ pub enum CalleeKind {
 
 impl CalleeKind {
     pub fn skips(self, kind: UseKind) -> bool {
-        kind == UseKind::Callee && matches!(self, Self::NonFunction | Self::Mixed)
+        kind == UseKind::Function && matches!(self, Self::NonFunction | Self::Mixed)
     }
 
     pub fn competes(self, kind: UseKind) -> bool {
@@ -1353,7 +1414,7 @@ impl CalleeKind {
     pub fn join(self, other: Self) -> Self {
         if self == other {
             self
-        } else if self.skips(UseKind::Callee) || other.skips(UseKind::Callee) {
+        } else if self.skips(UseKind::Function) || other.skips(UseKind::Function) {
             Self::Mixed
         } else {
             Self::Unknown
@@ -1399,16 +1460,38 @@ impl FrameCoverage {
 // node positions to use IDs). Our flat list serves the same purpose: the
 // `UseDefMap` will reference `UseId` indices into this list to connect each
 // use to its reaching definitions.
+//
+// One written name can carry two uses: the expression use, which types the
+// expression, and a lookup its callee adds by declaration. `occurrence_at()`
+// and `occurrences_of()` pair them.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Use {
     pub(crate) kind: UseKind,
+    pub(crate) role: UseRole,
     pub(crate) symbol: SymbolId,
     pub(crate) range: TextRange,
+}
+
+/// Whether a use types its expression or is a lookup the callee adds. It
+/// fits in the padding of `Use`, which stays 16 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UseRole {
+    Expression,
+    /// `possible` when only some candidates for the callee declare it.
+    Lookup {
+        possible: bool,
+    },
 }
 
 impl Use {
     pub fn kind(&self) -> UseKind {
         self.kind
+    }
+
+    /// Whether this use types the expression at its range: a value read or
+    /// a call head. A lookup that a callee adds at an argument is not.
+    pub fn is_expression(&self) -> bool {
+        self.role == UseRole::Expression
     }
 
     pub fn symbol(&self) -> SymbolId {
@@ -1423,6 +1506,82 @@ impl Use {
 impl Ranged for Use {
     fn range(&self) -> TextRange {
         self.range()
+    }
+}
+
+/// A written name with the uses recorded at it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Occurrence {
+    scope: ScopeId,
+    range: TextRange,
+    uses: OccurrenceUses,
+}
+
+/// The uses at one written name. Only these three shapes occur: a lookup a
+/// callee adds is recorded only at a bare argument, after its value read,
+/// or at a string, which has no expression use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OccurrenceUses {
+    /// A value read, or a call head with kind [`UseKind::Function`].
+    Expression { id: UseId, kind: UseKind },
+    /// A bare argument of a `MatchFun` parameter: the value read, and the
+    /// function lookup that applies only when the value is not a function.
+    Fallback { read: UseId, lookup: ArgumentLookup },
+    /// A string on a `MatchFun` or `GetFunction` parameter, which only the
+    /// function lookup reads.
+    Lookup(ArgumentLookup),
+}
+
+/// A function lookup a callee adds at an argument, as declared by
+/// `MatchFun` or `GetFunction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArgumentLookup {
+    id: UseId,
+    possible: bool,
+}
+
+impl Occurrence {
+    pub fn scope(&self) -> ScopeId {
+        self.scope
+    }
+
+    pub fn range(&self) -> TextRange {
+        self.range
+    }
+
+    pub fn uses(&self) -> OccurrenceUses {
+        self.uses
+    }
+
+    /// The use that types the expression, if any. A string argument has
+    /// none.
+    pub fn expression(&self) -> Option<UseId> {
+        match self.uses {
+            OccurrenceUses::Expression { id, .. } => Some(id),
+            OccurrenceUses::Fallback { read, .. } => Some(read),
+            OccurrenceUses::Lookup(_) => None,
+        }
+    }
+
+    /// Every use recorded here, the expression use first.
+    pub fn use_ids(&self) -> impl Iterator<Item = UseId> {
+        let (first, second) = match self.uses {
+            OccurrenceUses::Expression { id, .. } => (id, None),
+            OccurrenceUses::Fallback { read, lookup } => (read, Some(lookup.id)),
+            OccurrenceUses::Lookup(lookup) => (lookup.id, None),
+        };
+        iter::once(first).chain(second)
+    }
+}
+
+impl ArgumentLookup {
+    pub fn id(&self) -> UseId {
+        self.id
+    }
+
+    /// Only some candidates for the callee declare this lookup.
+    pub fn is_possible(&self) -> bool {
+        self.possible
     }
 }
 
@@ -1540,6 +1699,10 @@ impl SemanticCall {
 pub struct CalleeDependency {
     pub(crate) name: String,
     pub(crate) range: TextRange,
+    /// For [`CalleeUsage::Lookups`], the environment arguments the scan
+    /// read at the call `range` to decide where its lookups read. Empty for
+    /// the other usages.
+    pub(crate) frame_reads: FrameReads,
     pub(crate) usage: CalleeUsage,
     pub(crate) site: CalleeSite,
     pub(crate) continuation: CalleeContinuation,
@@ -1575,11 +1738,18 @@ pub enum CalleeUsage {
     /// The callee's value handler, consulted to statically evaluate an
     /// argument of an effect call (`c()` in `source(c("a.R"))`).
     Value,
+    /// The callee's declaration, whose lookups the index records at the
+    /// arguments (`"f"` in `lapply(xs, "f")`).
+    Lookups,
 }
 
 impl CalleeDependency {
     pub fn site(&self) -> CalleeSite {
         self.site
+    }
+
+    pub fn frame_reads(&self) -> &FrameReads {
+        &self.frame_reads
     }
     pub fn continuation(&self) -> CalleeContinuation {
         self.continuation
@@ -1773,4 +1943,12 @@ impl<'a> Iterator for AncestorScopeIdsIter<'a> {
         self.current = self.index.scopes[id].parent;
         Some(id)
     }
+}
+
+/// Whether `next` is the lookup recorded with the value read `site`.
+fn pairs_with(site: &Use, next: &Use) -> bool {
+    site.kind == UseKind::Value &&
+        !next.is_expression() &&
+        next.range == site.range &&
+        next.symbol == site.symbol
 }

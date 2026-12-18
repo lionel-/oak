@@ -30,6 +30,8 @@ use crate::declaration::EnvOperand;
 use crate::declaration::FormalRef;
 use crate::declaration::Hole;
 use crate::declaration::Lookup;
+use crate::declaration::LookupEnvir;
+use crate::declaration::LookupOperation;
 use crate::declaration::Operand;
 use crate::declaration::Operation;
 use crate::declaration::QualifiedArgument;
@@ -38,10 +40,12 @@ use crate::declaration::Statement;
 use crate::declaration::Tag;
 use crate::declaration::TypeExpr;
 use crate::declaration::TypePredicate;
+use crate::effects::literal_string;
 use crate::effects::DirWalk;
 use crate::effects::SourceTarget;
 use crate::effects::TargetAccess;
 use crate::semantic_index::EvalTiming;
+use crate::signature::argument_name;
 use crate::signature::env_operation;
 use crate::signature::is_generation;
 use crate::signature::match_arguments;
@@ -92,6 +96,8 @@ const OPERATION_IN_ENTRY: &str =
     "Operations go in the final block, as in `oak({ MatchFun(.(FUN)) })`, not in a named entry.";
 const EXPECTED_TYPE: &str =
     "A type is `Never`, `Environment` or an atomic type name such as `Character`.";
+const NAMESPACE_LITERAL: &str =
+    "`asNamespace()` in a hole takes a string literal, as in `.(asNamespace(\"base\"))`.";
 const EXPECTED_OPERATION: &str = "A statement is an operation such as `Attach()`, `Source()`, `Assign()`, `BindingOperator`, `Eval()`, `Bquote()`, `Substitute()`, `Get()`, `GetFunction()` or `MatchFun()`, a `.()` hole, or `Returns()`.";
 const EXPECTED_BLOCK: &str =
     "Operations go in one final block, as in `oak({ Attach(.(package)) })`, even for one operation.";
@@ -385,7 +391,7 @@ impl Parser {
             Statement::Operation {
                 operation:
                     Operation::Lookup {
-                        lookup: Lookup::GetFunction,
+                        lookup: LookupOperation::GetFunction { .. },
                         formal,
                     },
                 ..
@@ -445,9 +451,9 @@ impl Parser {
         let body = self.unwrap_operand(&guarded.consequence().ok()?)?;
         let operation = self.operation(&body, false)?;
         let Operation::Lookup {
-            lookup: Lookup::GetFunction,
+            lookup: LookupOperation::GetFunction { .. },
             formal,
-        } = operation
+        } = &operation
         else {
             self.error(
                 range,
@@ -455,7 +461,7 @@ impl Parser {
             );
             return None;
         };
-        if formal != tested {
+        if *formal != tested {
             let tested = sym_quote_invalid(self.signature.formals()[tested.index()].name());
             let looked_up = sym_quote_invalid(self.signature.formals()[formal.index()].name());
             self.error(
@@ -613,7 +619,7 @@ impl Parser {
         }
     }
 
-    /// `Get(.(x))`, `GetFunction(.(x))` or `MatchFun(.(x))`.
+    /// `Get(.(x))`, `GetFunction(.(x), envir =)` or `MatchFun(.(x))`.
     fn lookup(
         &mut self,
         lookup: Lookup,
@@ -628,7 +634,24 @@ impl Parser {
             );
             return None;
         };
-        let arguments = self.operation_arguments(name, range, Some(call), &["x"], &["x"])?;
+        let parameters: &[&str] = match lookup {
+            Lookup::GetFunction => &["x", "envir"],
+            Lookup::Get | Lookup::MatchFun => {
+                if call
+                    .arguments()
+                    .ok()?
+                    .items()
+                    .iter()
+                    .flatten()
+                    .any(|argument| argument_name(&argument).as_deref() == Some("envir"))
+                {
+                    self.error(range, "Only `GetFunction()` takes an `envir`.");
+                    return None;
+                }
+                &["x"]
+            },
+        };
+        let arguments = self.operation_arguments(name, range, Some(call), parameters, &["x"])?;
         let Operand::Hole(Hole::Force(formal)) =
             self.operand(arguments[0].as_ref()?, Slot::Value)?
         else {
@@ -638,7 +661,51 @@ impl Parser {
             );
             return None;
         };
+        let lookup = match lookup {
+            Lookup::Get => LookupOperation::Get,
+            Lookup::GetFunction => LookupOperation::GetFunction {
+                envir: match arguments.get(1).cloned().flatten() {
+                    Some(envir) => Some(self.lookup_envir(&envir)?),
+                    None => None,
+                },
+            },
+            Lookup::MatchFun => LookupOperation::MatchFun,
+        };
         Some(Operation::Lookup { lookup, formal })
+    }
+
+    /// `GetFunction()`'s `envir`: a formal, an environment operation, or
+    /// `.(asNamespace("pkg"))`, which no other operand can name.
+    fn lookup_envir(&mut self, expr: &AnyRExpression) -> Option<LookupEnvir> {
+        let expr = self.unwrap_operand(expr)?;
+        let range = expr.syntax().text_trimmed_range();
+        let namespace = hole_call(&expr)
+            .and_then(|hole| only_unnamed_argument(&hole))
+            .and_then(|content| match strip_parentheses(content) {
+                AnyRExpression::RCall(call) if is_call_to(&call, "asNamespace") => Some(call),
+                _ => None,
+            });
+        if let Some(call) = namespace {
+            let name = only_unnamed_argument(&call)
+                .and_then(|argument| literal_string(&strip_parentheses(argument)));
+            let Some(name) = name else {
+                self.error(range, NAMESPACE_LITERAL);
+                return None;
+            };
+            return Some(LookupEnvir::Namespace(name));
+        }
+        match self.operand(&expr, Slot::Value)? {
+            operand @ Operand::Hole(
+                Hole::Force(_) | Hole::Environment(EnvOperand::Operation(_)),
+            ) => Some(LookupEnvir::Operand(operand)),
+            _ => {
+                self.error(
+                    range,
+                    "`GetFunction()`'s `envir` takes a formal, an environment operation such as `.(globalenv())`, or `.(asNamespace(\"pkg\"))`.",
+                );
+                None
+            },
+        }
     }
 
     /// `Eval(expr, envir =, enclos =, eager = TRUE)`.
@@ -1218,6 +1285,13 @@ impl Parser {
                 self.error(range, MISSING_OUTSIDE_CONDITION);
                 None
             },
+            AnyRExpression::RCall(inner) if is_call_to(inner, "asNamespace") => {
+                self.error(
+                    range,
+                    "`.(asNamespace(\"pkg\"))` is only allowed as the `envir` of `GetFunction()`.",
+                );
+                None
+            },
             AnyRExpression::RIdentifier(identifier) => self
                 .forced_formal(&identifier.name_text(), range)
                 .map(Hole::Force),
@@ -1466,7 +1540,7 @@ fn statement_name(statement: &Statement) -> String {
         Operation::Eval { .. } => String::from("Eval()"),
         Operation::Bquote { .. } => String::from("Bquote()"),
         Operation::Substitute { .. } => String::from("Substitute()"),
-        Operation::Lookup { lookup, .. } => format!("{}()", lookup.name()),
+        Operation::Lookup { lookup, .. } => format!("{}()", lookup.kind().name()),
         Operation::Combine { .. } => String::from("Combine()"),
         Operation::Hole(_) => String::from(".(substitute())"),
         Operation::Qualified(qualified) => format!("{}::{}()", qualified.package, qualified.name),

@@ -1,5 +1,7 @@
 use biome_rowan::TextSize;
 use oak_package_metadata::namespace::Namespace;
+use oak_semantic::ScopeId;
+use oak_semantic::UseId;
 use salsa::Setter;
 
 use crate::test_path::file_path;
@@ -219,7 +221,7 @@ fn test_pattern_package_without_sources_is_not_a_definite_binding() {
         ("stats", "export(filter)\n", Some(FILTER_SOURCE)),
     ]);
     let (file, offset) = script(&mut db, "library(pat)\n|filter\n");
-    let (scope, use_id, _) = file.semantic_index(&db).use_at(offset).unwrap();
+    let (scope, use_id) = expression_at(&db, file, offset).unwrap();
     let mut steps = PackageSteps::default();
     file.use_lookup(&db, scope, use_id).walk_values(&mut steps);
     assert_eq!(steps.definite, vec![false, true]);
@@ -232,7 +234,7 @@ fn a_value_attach_and_a_bulk_import_share_the_export_evidence() {
     let mut db = TestDb::new();
     install_library(&mut db, &[("pkg", "export(other)", None)]);
     let (file, offset) = script(&mut db, "library(pkg)\n|mystery");
-    let Some((scope, use_id, _)) = file.semantic_index(&db).use_at(offset) else {
+    let Some((scope, use_id)) = expression_at(&db, file, offset) else {
         panic!("Missing use")
     };
     file.use_lookup(&db, scope, use_id)
@@ -261,7 +263,7 @@ fn a_value_attach_and_a_bulk_import_share_the_export_evidence() {
 fn test_value_lookup_uses_the_base_stub_without_a_library() {
     let mut db = TestDb::new();
     let (file, offset) = script(&mut db, "if (flag) stop <- 1; |stop");
-    let Some((scope, use_id, _)) = file.semantic_index(&db).use_at(offset) else {
+    let Some((scope, use_id)) = expression_at(&db, file, offset) else {
         panic!("Missing use")
     };
     let mut steps = PackageSteps::default();
@@ -302,7 +304,7 @@ fn lookup_word_stubs_are_definite_without_a_base_library() {
         "get0",
     ] {
         let (file, offset) = script(&mut db, &format!("|{name}"));
-        let Some((scope, use_id, _)) = file.semantic_index(&db).use_at(offset) else {
+        let Some((scope, use_id)) = expression_at(&db, file, offset) else {
             panic!("Missing use of `{name}`")
         };
         let mut steps = PackageSteps::default();
@@ -1331,4 +1333,10 @@ fn test_conditional_binding_before_the_only_call_keeps_the_later_supplier() {
         "definitions main.R?",
         "definitions pkga"
     ]);
+}
+
+/// The expression use of the written name at `offset`.
+fn expression_at(db: &TestDb, file: File, offset: TextSize) -> Option<(ScopeId, UseId)> {
+    let occurrence = file.semantic_index(db).occurrence_at(offset)?;
+    Some((occurrence.scope(), occurrence.expression()?))
 }
