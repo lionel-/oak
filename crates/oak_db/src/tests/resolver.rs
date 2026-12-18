@@ -16,6 +16,7 @@ use oak_semantic::semantic_index::ScopeKind;
 use oak_semantic::semantic_index::SemanticCallKind;
 use oak_semantic::semantic_index::SemanticDiagnostic;
 use oak_semantic::semantic_index::SemanticIndex;
+use oak_semantic::semantic_index::UseKind;
 use salsa::Setter;
 use stdext::SortedVec;
 
@@ -1947,6 +1948,57 @@ fn function_arguments_distinguish_value_reads_from_function_lookup() {
         let writes = file.semantic_index(&db).export_writes();
         assert_eq!((call, writes.has_dynamic_exports()), (call, writer));
     }
+}
+
+// Known gap (item 2 of the declared function lookup plan). The file's own
+// scan reaches base `lapply()`, whose `FUN` looks `"f"` up as a function, so
+// `main.R`'s index should record that lookup whichever file sources it, and
+// record the callee dependency on `lapply` that the lookup relies on. The
+// existing inherited-shadow check then compares the callee in each context:
+// on its own `main.R` reaches base `lapply()` and its declaration, while
+// `loader.R` supplies an undeclared function, so the check reports the call.
+// No new lint policy is involved. Today the index records nothing at the
+// string and no dependency, so nothing is reported.
+#[test]
+fn sourcing_file_that_rebinds_lapply_keeps_the_files_own_lookup() {
+    let mut db = TestDb::new();
+    let (_, files) = setup_workspace(&mut db, &[
+        ("main.R", "f <- function(x) x; lapply(xs, 'f')"),
+        (
+            "loader.R",
+            "lapply <- function(X, FUN) NULL; source('main.R')",
+        ),
+    ]);
+    let main = files[0];
+    assert_eq!(main.sourced_by(&db), &files[1..]);
+    let source = main.source_text(&db);
+    let Some(start) = source.find("'f'") else {
+        panic!("Missing string")
+    };
+    let index = main.semantic_index(&db);
+    let kinds: Vec<_> = index
+        .scope_ids()
+        .flat_map(|scope| index.uses(scope).iter())
+        .filter(|(_, site)| usize::from(site.range().start()) == start)
+        .map(|(_, site)| site.kind())
+        .collect();
+    let dependencies: Vec<_> = index
+        .callee_dependencies()
+        .iter()
+        .map(|dependency| dependency.name())
+        .collect();
+    let shadows: Vec<_> = main
+        .diagnostics(&db)
+        .iter()
+        .filter(|diagnostic| diagnostic.kind() == DiagnosticKind::InheritedShadow)
+        .map(|diagnostic| &source[Range::<usize>::from(diagnostic.range())])
+        .collect();
+    let expected = (vec![UseKind::Callee], vec!["lapply"], vec![
+        "lapply(xs, 'f')",
+    ]);
+    let today = (vec![], vec![], vec![]);
+    assert_ne!(today, expected);
+    assert_eq!((kinds, dependencies, shadows), today);
 }
 
 // The dataset `assign` is a value, so a symbol reaches base `assign()` only
