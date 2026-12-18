@@ -1,44 +1,41 @@
 ---
 title: "`source-cycle`"
-description: "The file is part of a cycle in how your project's files load each other."
+description: "Following the files that load one another leads back to this file."
 ---
 
-## What Oak observed
+## What forms a cycle?
 
-Oak follows `source()` calls, and the files that a loader runs for you, to learn what each file can see. Here it found a cycle: following the loads from this file leads back to it. Oak reports every file in the cycle, at the start of the file.
-
-The simplest cycle is two files that source each other. `a.R` contains:
+Suppose `analysis.R` loads some helpers:
 
 ```r
-source("b.R")
+source("helpers.R")
 ```
 
-and `b.R` contains:
+And `helpers.R` loads the analysis:
 
 ```r
-source("a.R")
+source("analysis.R")
 ```
 
-A cycle can also go through a loader. These loaders run files for you, in an order Oak knows:
+If both calls always run, each starts the other again until R runs out of stack space. Oak reports the cycle at the start of each file involved. It can't identify a single call as the cause.
 
-- A package loads its `R/` files in collation order.
-- A Shiny app loads its `global.R` and `R/` files through `shiny::loadSupport()`.
-- testthat loads `helper*.R` and `setup*.R` before your tests.
-- A notebook runs its cells in document order.
+A cycle in Oak's analysis doesn't always mean infinite recursion in R. For example, a Shiny app loads its `R/` files automatically. If `R/a.R` also sources `R/b.R`, Oak may need to analyse each file before the other. R may run `R/b.R` twice.
 
-If one of these files calls `source()` on a file that the same loader runs, Oak sees a cycle. For example, in a Shiny app, `R/a.R` sourcing `R/b.R` forms a cycle, because the app also loads `R/b.R` after `R/a.R`. The message names the loader when there is one.
-
-## Why it matters
-
-When two files source each other unconditionally, R never stops loading them and fails once the calls nest too deeply. When the cycle goes through a loader, R runs the sourced file twice. That works, but Oak can't put the files in one order.
-
-Either way, Oak analyses each file in the cycle without what other files supply to it, including the names that the files it sources define. Navigation, completions and other diagnostics in these files are incomplete until the cycle is removed.
+Oak analyses files in the cycle without relying on definitions from other files. As a result, it can miss definitions that R finds.
 
 ## What to check
 
-- Remove the `source()` call that closes the cycle. If two files both need some definitions, move them to a third file that both source.
-- In a package, Shiny app, testthat directory or notebook, don't `source()` a file that the loader already runs. Rely on the loader instead.
+Follow the `source()` calls until you return to a file you've already seen. If two files need the same definitions, consider moving those definitions into a third file.
+
+Also check which files run automatically:
+
+- A package loads its `R/` files in collation order.
+- A Shiny app loads `global.R` and its `R/` files.
+- testthat loads helper and setup files before tests.
+- Oak analyses notebook cells in document order.
+
+If you remove an explicit `source()` call, check that the definitions you need are available by the time you use them.
 
 ## When Oak stays quiet
 
-Oak reports only the files in the cycle. A file that sources into a cycle without being part of it, such as a `main.R` containing `source("a.R")` in the first example, gets no report. Files in other workspace folders are not affected either.
+Oak reports only files in the cycle. A third file that sources `analysis.R` doesn't get this warning unless the chain leads back to that file too.

@@ -2,11 +2,10 @@
 source: crates/oak_diagnostics/tests/integration/file_diagnostics.rs
 expression: "render(\"a.R\", source, file.reports(&db))"
 ---
-info[ambiguous-callee-resolution]: Ambiguous reading of `c()`.
-                                   An assignment to `c` in an enclosing scope could run before this call and change what it does.
+info[ambiguous-callee-resolution]: R may call a different function if the assignment to `c` runs first.
  --> a.R:1:24
   |
 1 | f <- function() source(c("helpers.R"))
   |                        ^^^^^^^^^^^^^^
 2 | c <- identity
-  | - could run before the call
+  | - This assignment may run before the call.

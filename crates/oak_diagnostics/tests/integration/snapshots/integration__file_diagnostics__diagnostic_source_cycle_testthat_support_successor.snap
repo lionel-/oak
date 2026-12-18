@@ -2,10 +2,9 @@
 source: crates/oak_diagnostics/tests/integration/file_diagnostics.rs
 expression: "render(\"w/pkg/tests/testthat/setup.R\", BACK_EDGE_SUCCESSOR,\nsetup.reports(&db))"
 ---
-warning[source-cycle]: This file is part of a cycle in how the project's files load each other.
-                       testthat already loads `helper*.R` and `setup*.R` before your tests.
-                       A `source()` call into a file that the loader also loads creates this cycle.
-                       Language analysis will be incomplete until the cycle is resolved.
+warning[source-cycle]: This file is part of a loading cycle.
+                       testthat already loads `helper*.R` and `setup*.R` before your tests. Check for a `source()` call that loads one of them again.
+                       Oak may miss definitions from other files.
  --> w/pkg/tests/testthat/setup.R:1:1
   |
 1 | library(pkgb)

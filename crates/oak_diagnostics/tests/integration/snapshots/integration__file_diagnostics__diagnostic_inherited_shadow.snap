@@ -2,8 +2,9 @@
 source: crates/oak_diagnostics/tests/integration/file_diagnostics.rs
 expression: "render(\"w/b.R\", b_source, b.reports(&db))"
 ---
-info[inherited-shadow]: This `source` call has an ambiguous effect.
-                        It resolves through package `base` when the file is sourced on its own, and to a binding in `a.R` when sourced by `a.R`.
+info[inherited-shadow]: What `source()` does can depend on which file sources this one.
+                        On its own: package `base`
+                        Sourced by `a.R`: a binding in `a.R`
  --> w/b.R:2:1
   |
 2 | source("c.R")

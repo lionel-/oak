@@ -2,12 +2,11 @@
 source: crates/oak_diagnostics/tests/integration/file_diagnostics.rs
 expression: "render(\"a.R\", source, file.reports(&db))"
 ---
-info[ambiguous-callee-resolution]: Ambiguous reading of effectful `local()`.
-                                   A conditional assignment could shadow `local` on some paths and change its effect.
+info[ambiguous-callee-resolution]: A conditional assignment to `local` may change which function R calls here.
  --> a.R:3:5
   |
 2 |       if (cond) local <- identity
-  |                 ----- conditional assignment to `local`
+  |                 ----- `local` is assigned on this path.
 3 | /     local({
 4 | |         y <- 1
 5 | |     })

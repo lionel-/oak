@@ -14,21 +14,19 @@ pub(crate) fn report(loader: Option<Loader>) -> Diagnostic {
         Some(loader) => {
             let (name, loads) = describe(loader);
             format!(
-                "{name} already loads {loads}.\n\
-                 A `source()` call into a file that the loader also loads creates this cycle."
+                "{name} already loads {loads}. Check for a `source()` call that loads one of them again."
             )
         },
-        None => "These files may `source()` each other, or `source()` a file that a loader such \
-                 as a Shiny app or testthat suite already loads for them."
-            .to_string(),
+        None => {
+            "Check for files that source each other or load a file that already runs automatically."
+                .to_string()
+        },
     };
 
     Diagnostic::new(
         DiagnosticKind::SourceCycle,
         format!(
-            "This file is part of a cycle in how the project's files load each other.\n\
-             {cause}\n\
-             Language analysis will be incomplete until the cycle is resolved."
+            "This file is part of a loading cycle.\n{cause}\nOak may miss definitions from other files."
         ),
         TextRange::empty(TextSize::from(0)),
         Vec::new(),

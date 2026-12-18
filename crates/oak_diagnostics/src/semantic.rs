@@ -47,35 +47,27 @@ fn ambiguous_callee_resolution(
 ) -> Diagnostic {
     let (message, annotation) = match reason {
         AmbiguityReason::LazyShadow { overwrite_range } => (
-            format!(
-                "Ambiguous reading of `{name}()`.\nAn assignment to `{name}` in an enclosing \
-                 scope could run before this call and change what it does."
-            ),
+            format!("R may call a different function if the assignment to `{name}` runs first."),
             Annotation {
                 range: *overwrite_range,
-                message: "could run before the call".to_string(),
+                message: "This assignment may run before the call.".to_string(),
             },
         ),
         AmbiguityReason::ConditionalShadow { binding_range } => (
-            format!(
-                "Ambiguous reading of effectful `{name}()`.\nA conditional assignment could shadow `{name}` \
-                 on some paths and change its effect."
-            ),
+            format!("A conditional assignment to `{name}` may change which function R calls here."),
             Annotation {
                 range: *binding_range,
-                message: format!("conditional assignment to `{name}`"),
+                message: format!("`{name}` is assigned on this path."),
             },
         ),
         AmbiguityReason::ConditionalAttach {
             package,
             attach_range,
         } => (
-            format!(
-                "Ambiguous reading of `{name}()`.\nAttaching `{package}` can change which function `{name}` refers to."
-            ),
+            format!("Attaching `{package}` may change which function R calls for `{name}()`."),
             Annotation {
                 range: *attach_range,
-                message: format!("`{package}` attached here"),
+                message: format!("This call can attach `{package}`."),
             },
         ),
     };
@@ -98,13 +90,12 @@ fn ambiguous_super_assignment(
     Diagnostic::new(
         DiagnosticKind::AmbiguousSuperAssignment,
         format!(
-            "Ambiguous target of `{name} <<-`.\nAn assignment to `{name}` in an enclosing scope \
-             could be absent when this closure runs, changing what `{name} <<-` updates."
+            "If `{name}` is not yet defined in the enclosing scope, `{name} <<-` will look farther out."
         ),
         range,
         vec![Annotation {
             range: binding_range,
-            message: format!("This binding may not exist when `{name} <<-` runs"),
+            message: format!("This assignment may run after `{name} <<-`."),
         }],
     )
 }
@@ -112,7 +103,7 @@ fn ambiguous_super_assignment(
 fn locked_super_assignment(name: &str, package: &str, range: TextRange) -> Diagnostic {
     Diagnostic::new(
         DiagnosticKind::LockedSuperAssignment,
-        format!("Cannot change value of locked binding for `{name}` in package `{package}`."),
+        format!("`{name} <<-` would change a locked binding in package `{package}`."),
         range,
         Vec::new(),
     )
@@ -122,8 +113,7 @@ fn locked_super_assignment(name: &str, package: &str, range: TextRange) -> Diagn
 /// competing site to annotate.
 fn ambiguous_attach_order(packages: &[String], range: TextRange) -> Diagnostic {
     let message = format!(
-        "Ambiguous attach order.\nThe branches attach {packages} in different orders, so which \
-         package masks the other depends on the branch taken.",
+        "These branches attach {packages} in different orders.\nFor names they share, R searches the most recently attached package first.",
         packages = packages
             .iter()
             .map(|package| format!("`{package}`"))
@@ -142,7 +132,7 @@ fn ambiguous_attach_order(packages: &[String], range: TextRange) -> Diagnostic {
 fn uninstalled_package(package: &str, range: TextRange) -> Diagnostic {
     Diagnostic::new(
         DiagnosticKind::UninstalledPackage,
-        format!("Package `{package}` is not installed.\nLanguage analysis will be incomplete."),
+        format!("Oak couldn't find `{package}` in the R libraries for this project."),
         range,
         Vec::new(),
     )

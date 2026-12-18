@@ -12,13 +12,12 @@ use crate::DiagnosticKind;
 pub(crate) fn report(db: &dyn Db, shadow: &InheritedShadow) -> Diagnostic {
     let callee = shadow.callee();
     let summary = match shadow.usage() {
-        CalleeUsage::Effects => format!("This `{callee}` call has an ambiguous effect."),
+        CalleeUsage::Effects => format!("What `{callee}()` does can depend on which file sources this one."),
         CalleeUsage::Value => format!(
-            "This `{callee}()` call resolves differently depending on the sourcing context."
+            "The value of `{callee}()` may change because another file supplies a different function."
         ),
         CalleeUsage::Lookups => format!(
-            "This `{callee}()` call looks up its arguments differently depending on the \
-             sourcing context."
+            "How `{callee}()` looks up names in its arguments can depend on which file sources this one."
         ),
     };
 
@@ -27,7 +26,7 @@ pub(crate) fn report(db: &dyn Db, shadow: &InheritedShadow) -> Diagnostic {
     let mut clauses: Vec<String> = Vec::new();
     for conflict in shadow.conflicts() {
         let clause = format!(
-            "to {resolution} when sourced by `{sourcing}`",
+            "Sourced by `{sourcing}`: {resolution}",
             resolution = describe(db, &conflict.origin),
             sourcing = file_name(db, conflict.sourcing)
         );
@@ -39,28 +38,13 @@ pub(crate) fn report(db: &dyn Db, shadow: &InheritedShadow) -> Diagnostic {
     Diagnostic::new(
         DiagnosticKind::InheritedShadow,
         format!(
-            "{summary}\nIt resolves through {alone} when the file is sourced on its own, \
-             {clauses}.",
+            "{summary}\nOn its own: {alone}\n{clauses}",
             alone = describe(db, shadow.standalone()),
-            clauses = join_clauses(&clauses),
+            clauses = clauses.join("\n"),
         ),
         shadow.range(),
         Vec::new(),
     )
-}
-
-fn join_clauses(clauses: &[String]) -> String {
-    let mut joined = String::new();
-    for (position, clause) in clauses.iter().enumerate() {
-        if position > 0 {
-            joined.push_str(", ");
-        }
-        if position + 1 == clauses.len() {
-            joined.push_str("and ");
-        }
-        joined.push_str(clause);
-    }
-    joined
 }
 
 fn describe(db: &dyn Db, origin: &ShadowOrigin) -> String {

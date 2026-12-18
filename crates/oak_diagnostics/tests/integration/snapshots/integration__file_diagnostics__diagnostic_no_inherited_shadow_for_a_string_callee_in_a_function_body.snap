@@ -2,11 +2,10 @@
 source: crates/oak_diagnostics/tests/integration/file_diagnostics.rs
 expression: "inherited_source_binding_diagnostics(\"load <- function() \\\"source\\\"(\\\"donor.R\\\")\\nsource <- identity\\n\")"
 ---
-info[ambiguous-callee-resolution]: Ambiguous reading of `source()`.
-                                   An assignment to `source` in an enclosing scope could run before this call and change what it does.
+info[ambiguous-callee-resolution]: R may call a different function if the assignment to `source` runs first.
  --> w/h.R:1:20
   |
 1 | load <- function() "source"("donor.R")
   |                    ^^^^^^^^^^^^^^^^^^^
 2 | source <- identity
-  | ------ could run before the call
+  | ------ This assignment may run before the call.

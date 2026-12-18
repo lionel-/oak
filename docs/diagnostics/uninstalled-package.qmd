@@ -1,34 +1,28 @@
 ---
 title: "`uninstalled-package`"
-description: "A `library()` or `require()` call attaches a package that isn't installed."
+description: "Oak can't find a package in the R libraries for this project."
 ---
 
-## What Oak observed
-
-A `library()` or `require()` call names a package that Oak can't find in the libraries of the R your project uses. Oak reports the call:
+## Which package did you mean?
 
 ```{.r .oak-flagged at="library(ggplto)"}
 library(ggplto)
 ```
 
-## Why it matters
-
-When R runs the call, `library()` fails with an error and `require()` returns `FALSE` with a warning. Either way, the package's functions are not available to the code that follows.
-
-Oak can't read what a package it can't find exports. Names from the package look unknown, and Oak can't apply what it knows about the package's functions, for example that `shiny::reactive()` evaluates its argument in a new scope. Navigation, completions and other diagnostics in the rest of the file are less complete as a result.
-
-## What to check
-
-- The package name may be misspelled. In the example above, `ggplto` was meant to be `ggplot2`.
-- The package may not be installed in the library your project uses. Install it with `install.packages()`, or with your project's package manager, such as renv or rv.
-- Oak may use another R or library than you expect. The server log names the R that Oak uses. See [Building Oak](../index.qmd#building-oak) for how Oak finds R and how a project can pin an R version.
-
-## When Oak stays quiet
-
-Oak doesn't report a package that is installed. With `ggplot2` installed, this is quiet:
+Check the spelling first. If you meant `ggplot2` and it's installed, this call works:
 
 ```{.r .oak-quiet}
 library(ggplot2)
 ```
 
-Oak also reports a call that runs only on some paths, such as `if (interactive()) library(ggplto)`. It stays quiet when it can't tell which package a call attaches, as in `library(pkg, character.only = TRUE)` where `pkg` is computed at run time.
+If R can't find the package, `library()` normally stops with an error. `require()` normally warns and returns `FALSE`, so the rest of the script can still run. Oak can't tell which names the missing package would supply.
+
+## What if the package is already installed?
+
+Oak and your console may be using different versions of R or searching different libraries. Check `R.version.string` and `.libPaths()` in your console and compare them with the R installation named in the server log. See [how Oak finds R](../index.qmd#building-oak).
+
+If the package is missing from the project's libraries, install it with your project's package manager or `install.packages()`.
+
+## When Oak stays quiet
+
+Oak needs a package name to check. If it can't determine the value of `pkg` in `library(pkg, character.only = TRUE)`, it won't report a missing package. It can still report a known name in a conditional call such as `if (interactive()) library(ggplto)`.

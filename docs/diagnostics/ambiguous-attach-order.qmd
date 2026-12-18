@@ -1,55 +1,32 @@
 ---
 title: "`ambiguous-attach-order`"
-description: "The branches of an `if` attach the same packages in different orders."
+description: "The order in which you attach packages depends on a condition."
 ---
 
-## What Oak observed
+## Which `select()` will R call?
 
-Both branches of an `if` attach the same packages, but in different orders. Oak reports the whole `if`:
+Both `dplyr` and `MASS` export a function called `select()`. Suppose neither package is attached yet:
 
 ```r
-if (cond) {
-    library(cli)
-    library(rlang)
+if (use_models) {
+    library(dplyr)
+    library(MASS)
 } else {
-    library(rlang)
-    library(cli)
+    library(MASS)
+    library(dplyr)
 }
+
+select(mtcars, mpg)
 ```
 
-## Why it matters
+R searches the most recently attached package first. If `use_models` is true, R finds `MASS::select()`, which doesn't select columns from a data frame. Otherwise it finds `dplyr::select()`.
 
-R searches the most recently attached package first. When two attached packages export the same name, the later one masks the earlier one. After this `if`, which package supplies a shared name depends on the branch R took.
-
-Oak has to pick one order to analyse the code after the `if`, so navigation, completions and other diagnostics follow that branch. Oak reports the order even when the packages share no names today, because a later version of either package could add one without any change to your code.
+Oak reports the `if` because it uses one search order to analyse the code that follows. The report concerns the order itself. Oak doesn't check whether you use a name the packages share.
 
 ## What to check
 
-Attach the packages in the same order on every branch, or attach them once before the `if`. If you rely on one package masking another, make that explicit by calling the function with its namespace, as in `rlang::abort()`.
+If you mean to select columns, write `dplyr::select(mtcars, mpg)`. This makes the call independent of the search order. To make the order itself predictable, move the `library()` calls before the `if` or put them in the same order on both branches.
 
 ## When Oak stays quiet
 
-Oak doesn't report an `if` whose branches attach the packages in the same order:
-
-```r
-if (cond) {
-    library(cli)
-    library(rlang)
-} else {
-    library(cli)
-    library(rlang)
-}
-```
-
-It also ignores packages that are already attached when the `if` runs, because attaching a package again leaves it where it is on the search path. These include packages attached earlier in the file and packages attached before the file runs, for example by a file that sources it or by an earlier notebook cell. If fewer than two packages remain, or their orders agree, Oak stays quiet:
-
-```r
-library(cli)
-if (cond) {
-    library(cli)
-    library(rlang)
-} else {
-    library(rlang)
-    library(cli)
-}
-```
+Attaching a package again doesn't move it on the search path. Oak leaves out packages it knows are already attached, including those attached by an earlier notebook cell or a file that sources this one. If the remaining packages appear in the same order on both branches, there's no report.

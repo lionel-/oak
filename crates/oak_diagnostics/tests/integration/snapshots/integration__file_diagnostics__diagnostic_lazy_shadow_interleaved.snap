@@ -2,20 +2,18 @@
 source: crates/oak_diagnostics/tests/integration/file_diagnostics.rs
 expression: "render(\"a.R\", source, file.reports(&db))"
 ---
-info[ambiguous-callee-resolution]: Ambiguous reading of `with()`.
-                                   An assignment to `with` in an enclosing scope could run before this call and change what it does.
+info[ambiguous-callee-resolution]: R may call a different function if the assignment to `with` runs first.
  --> a.R:1:17
   |
 1 | f <- function() with(local({ x <- 1 }), { y <- 2 })
   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 2 | local <- identity
 3 | with <- identity
-  | ---- could run before the call
-info[ambiguous-callee-resolution]: Ambiguous reading of `local()`.
-                                   An assignment to `local` in an enclosing scope could run before this call and change what it does.
+  | ---- This assignment may run before the call.
+info[ambiguous-callee-resolution]: R may call a different function if the assignment to `local` runs first.
  --> a.R:1:22
   |
 1 | f <- function() with(local({ x <- 1 }), { y <- 2 })
   |                      ^^^^^^^^^^^^^^^^^
 2 | local <- identity
-  | ----- could run before the call
+  | ----- This assignment may run before the call.

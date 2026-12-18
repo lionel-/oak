@@ -1816,7 +1816,7 @@ mod tests {
             assert!(messages(&format!("typo\n{call}"), &state).is_empty());
         }
         assert_eq!(messages("typo\nlibrary(notinstalled)", &state), [
-            "Package `notinstalled` is not installed.\nLanguage analysis will be incomplete."
+            "Oak couldn't find `notinstalled` in the R libraries for this project."
         ]);
         for call in [
             "pacman::p_load(pkg)",

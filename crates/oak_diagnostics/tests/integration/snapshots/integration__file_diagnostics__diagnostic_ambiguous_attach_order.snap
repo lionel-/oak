@@ -2,8 +2,8 @@
 source: crates/oak_diagnostics/tests/integration/file_diagnostics.rs
 expression: "render(\"a.R\", source, file.reports(&db))"
 ---
-info[ambiguous-attach-order]: Ambiguous attach order.
-                              The branches attach `rlang`, `cli` in different orders, so which package masks the other depends on the branch taken.
+info[ambiguous-attach-order]: These branches attach `rlang`, `cli` in different orders.
+                              For names they share, R searches the most recently attached package first.
  --> a.R:1:1
   |
 1 | / if (cond) {

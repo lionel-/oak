@@ -11,8 +11,8 @@ listing:
   sort-ui: false
 ---
 
-Oak reports what it finds while analysing how your files, functions and packages fit together. Each of these reports carries a code, which your editor shows next to the message. This reference has a page for each code. A page explains what Oak observed, why it matters, what to check or change, and when Oak stays quiet. Oak also reports syntax errors and names it can't find, without a code.
+Look up the code shown next to a message in your editor. Each page explains what Oak found, how it can affect your code and what to check.
 
-Some reports describe code that fails when R runs it. Others describe a choice Oak had to make because R could run the code in more than one way. Oak then analyses the rest of your code as if R took one of them.
+Some messages point to a likely error, such as a package R can't find. Others explain a choice Oak made. For example, if two packages export `select()`, Oak may need to pick one to show you its arguments even when the order in which you attach the packages depends on a condition.
 
-All of these diagnostics are experimental. Oak publishes them only when [`oak.diagnostics.experimental.enabled`](../configuration.qmd#oak.diagnostics.experimental.enabled) is on. Without R, Oak checks only syntax.
+All the diagnostics listed here are experimental. To see them, turn on [`oak.diagnostics.experimental.enabled`](../configuration.qmd#oak.diagnostics.experimental.enabled). Oak also reports syntax errors and unknown names without a diagnostic code. Without R, Oak checks only syntax.

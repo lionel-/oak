@@ -1,38 +1,34 @@
 ---
 title: "`ambiguous-super-assignment`"
-description: "The binding that a `<<-` assignment updates may not exist yet when the assignment runs."
+description: "The target of `<<-` may not exist yet when the function runs."
 ---
 
-## What Oak observed
-
-A `<<-` assignment updates the first binding of its name that R finds in the enclosing environments. Oak found that binding, but it is created after the function containing `<<-` is defined, and Oak can't tell whether it exists by the time the function runs. Oak reports the assigned name and points at the binding:
+## Which `count` changes?
 
 ```r
 make_counter <- function() {
-    increment <- function() count <<- count + 1
-    count <- 0
-    increment
+    reset <- function() count <<- 0
+    count <- 10
+    reset
 }
 ```
 
-## Why it matters
+`<<-` looks for `count` outside `reset()`, starting in the environment where you defined it. If `reset()` runs before `count <- 10`, R keeps looking farther out. If it finds no `count` at all, it creates one in the global environment.
 
-If `increment()` ran before `count <- 0`, the `<<-` would not find `count` in `make_counter()`. R would keep searching the enclosing environments and update or create a global `count` instead. In this example, `make_counter()` returns `increment` only after creating `count`, so the code is correct, but Oak doesn't analyse when functions are called.
-
-Oak assumes the `<<-` updates the binding it found. Navigation, references and rename follow that choice.
+Here `make_counter()` returns `reset` only after it creates `count`, so calling the returned function updates the intended binding. Oak links `count <<- 0` to `count <- 10` but can't establish the order of calls. That's why it points out the assignment even in this working example.
 
 ## What to check
 
-Create the binding before defining the function that assigns to it with `<<-`. This makes the target certain wherever the function runs:
+Can anything call `reset()` before you initialise `count`? If you control the order, create `count` first:
 
 ```r
 make_counter <- function() {
-    count <- 0
-    increment <- function() count <<- count + 1
-    increment
+    count <- 10
+    reset <- function() count <<- 0
+    reset
 }
 ```
 
 ## When Oak stays quiet
 
-Oak doesn't report a `<<-` whose target binding is created before the function is defined, as in the corrected example above. When no enclosing environment binds the name, R creates a global binding, and Oak doesn't report that either. If a package binds the name instead, Oak reports [`locked-super-assignment`](locked-super-assignment.qmd).
+Oak doesn't report the second example. It also doesn't report an ambiguous target if it finds no enclosing binding. If the search instead reaches a locked package binding, see [`locked-super-assignment`](locked-super-assignment.qmd).

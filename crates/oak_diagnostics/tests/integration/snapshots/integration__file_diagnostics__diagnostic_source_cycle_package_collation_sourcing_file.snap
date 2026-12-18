@@ -2,10 +2,9 @@
 source: crates/oak_diagnostics/tests/integration/file_diagnostics.rs
 expression: "render(\"w/pkg/R/a.R\", PKG_BACK_EDGE_SOURCING, a.reports(&db))"
 ---
-warning[source-cycle]: This file is part of a cycle in how the project's files load each other.
-                       The package already loads its `R/` files in collation order.
-                       A `source()` call into a file that the loader also loads creates this cycle.
-                       Language analysis will be incomplete until the cycle is resolved.
+warning[source-cycle]: This file is part of a loading cycle.
+                       The package already loads its `R/` files in collation order. Check for a `source()` call that loads one of them again.
+                       Oak may miss definitions from other files.
  --> w/pkg/R/a.R:1:1
   |
 1 | library(pkga)

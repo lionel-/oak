@@ -1,11 +1,9 @@
 ---
 title: "`locked-super-assignment`"
-description: "A `<<-` assignment would change a package's locked binding, which R refuses."
+description: "`<<-` reaches a name in an attached package that R locks against changes."
 ---
 
-## What Oak observed
-
-A `<<-` assignment updates the first binding of its name that R finds in the enclosing environments, and creates a global binding if there is none. Oak found no binding of the name in your code, but an attached package binds it. Oak reports the assigned name:
+## Why does R mention a locked binding?
 
 ```r
 load_data <- function(path) {
@@ -13,27 +11,21 @@ load_data <- function(path) {
 }
 ```
 
-Here `data` is a function in the utils package, which R attaches at startup.
+You might expect `<<-` to create a global variable called `data`. But R first searches the enclosing environments for an existing `data`. If your workspace has none, the search can reach `utils::data`, a function in a package R normally attaches at startup.
 
-## Why it matters
-
-R locks the bindings of attached packages. When `load_data()` runs, the `<<-` doesn't find `data` in the global environment and continues along the search path to the utils package. R then fails with "cannot change value of locked binding for 'data'". This is an error in the code, not a choice Oak made.
+R won't let you replace that binding. Even if `read.csv()` succeeds, the assignment fails with `cannot change value of locked binding for 'data'`.
 
 ## What to check
 
-- Return the value from the function and assign it where you call it: `data <- load_data(path)`. This avoids `<<-` altogether.
-- If you need a global binding, create it at the top level before the function runs, for example with `data <- NULL`. The `<<-` then finds that binding first.
-- Choose a name that no attached package uses.
+If you want the caller to keep the result, return it and use an ordinary assignment:
+
+```r
+load_data <- function(path) read.csv(path)
+data <- load_data("observations.csv")
+```
+
+If the function needs to update shared state, initialise `data` in the intended enclosing environment before you define `load_data()`. For example, put `data <- NULL` at the top of the script.
 
 ## When Oak stays quiet
 
-Oak doesn't report a `<<-` that finds a binding in your code first:
-
-```r
-data <- NULL
-load_data <- function(path) {
-    data <<- read.csv(path)
-}
-```
-
-Oak also stays quiet when it doesn't know which names a package exports.
+Oak doesn't report a locked binding if it finds a binding in your code first. It also needs package information to identify the locked name. A variable left over from an earlier session can make the assignment work interactively even though it fails in a clean session.

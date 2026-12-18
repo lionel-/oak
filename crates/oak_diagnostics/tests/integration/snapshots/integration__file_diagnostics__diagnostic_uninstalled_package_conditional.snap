@@ -2,8 +2,7 @@
 source: crates/oak_diagnostics/tests/integration/file_diagnostics.rs
 expression: "render(\"a.R\", source, file.reports(&db))"
 ---
-warning[uninstalled-package]: Package `shiny` is not installed.
-                              Language analysis will be incomplete.
+warning[uninstalled-package]: Oak couldn't find `shiny` in the R libraries for this project.
  --> a.R:1:11
   |
 1 | if (cond) library(shiny)

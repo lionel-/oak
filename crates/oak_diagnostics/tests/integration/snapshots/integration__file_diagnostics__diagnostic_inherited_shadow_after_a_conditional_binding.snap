@@ -2,16 +2,16 @@
 source: crates/oak_diagnostics/tests/integration/file_diagnostics.rs
 expression: "inherited_source_binding_diagnostics(\"if (flag) source <- identity\\nsource(\\\"donor.R\\\")\\n\")"
 ---
-info[ambiguous-callee-resolution]: Ambiguous reading of effectful `source()`.
-                                   A conditional assignment could shadow `source` on some paths and change its effect.
+info[ambiguous-callee-resolution]: A conditional assignment to `source` may change which function R calls here.
  --> w/h.R:2:1
   |
 1 | if (flag) source <- identity
-  |           ------ conditional assignment to `source`
+  |           ------ `source` is assigned on this path.
 2 | source("donor.R")
   | ^^^^^^^^^^^^^^^^^
-info[inherited-shadow]: This `source` call has an ambiguous effect.
-                        It resolves through package `base` when the file is sourced on its own, and to a binding in `main.R` when sourced by `main.R`.
+info[inherited-shadow]: What `source()` does can depend on which file sources this one.
+                        On its own: package `base`
+                        Sourced by `main.R`: a binding in `main.R`
  --> w/h.R:2:1
   |
 2 | source("donor.R")
