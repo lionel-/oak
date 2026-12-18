@@ -8,8 +8,10 @@ use crate::tests::lazy_use::append_lazy_use;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
 use crate::DbInputs;
+use crate::DiagnosticFinding;
 use crate::File;
 use crate::FileRevision;
+use crate::Loader;
 use crate::Package;
 use crate::PackageFiles;
 use crate::Supplier;
@@ -584,24 +586,16 @@ fn test_backward_source_into_collation_successor_cycles() {
     assert!(a.sourced_by(&db).is_empty());
     assert!(b.sourced_by(&db).is_empty());
 
-    // Both files carry a `SourceCycle` diagnostic with the same loader-specific
-    // message, even though `b.R` has no `source()` call of its own: it is
+    // Both files carry the same `SourceCycle` finding, naming the Shiny app as
+    // the loader, even though `b.R` has no `source()` call of its own: it is
     // degraded collaterally by the recovery, not because it takes part in
     // mutual sourcing.
     assert_eq!(a.diagnostics(&db).len(), 1);
     assert_eq!(b.diagnostics(&db).len(), 1);
-    assert_eq!(
-        a.diagnostics(&db)[0].message(),
-        "This file is part of a cycle in how the project's files load each other.\n\
-         This Shiny app already loads its `global.R` and `R/` files through \
-         `shiny::loadSupport()`.\n\
-         A `source()` call into a file that the loader also loads creates this cycle.\n\
-         Language analysis will be incomplete until the cycle is resolved."
-    );
-    assert_eq!(
-        a.diagnostics(&db)[0].message(),
-        b.diagnostics(&db)[0].message()
-    );
+    assert_eq!(a.diagnostics(&db)[0], DiagnosticFinding::SourceCycle {
+        loader: Some(Loader::ShinyApp),
+    });
+    assert_eq!(a.diagnostics(&db)[0], b.diagnostics(&db)[0]);
 }
 
 #[test]

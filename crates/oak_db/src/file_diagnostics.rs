@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use aether_syntax::RCall;
@@ -22,8 +21,6 @@ use oak_semantic::Declaration;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
-use crate::diagnostic::Diagnostic;
-use crate::diagnostic::DiagnosticKind;
 use crate::file_imports::CollationView;
 use crate::file_imports::ContextLookups;
 use crate::file_imports::ContextLookupsAt;
@@ -37,8 +34,72 @@ use crate::stubs::stub_declaration_table;
 use crate::Db;
 use crate::File;
 use crate::Name;
+use crate::Package;
 
-/// Diagnostics for effect ambiguities produced by source inheritance.
+/// A call that reaches a different function, or looks up its arguments
+/// differently, depending on which file sources its file. See
+/// [`inherited_shadow_diagnostics()`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InheritedShadow {
+    callee: String,
+    usage: CalleeUsage,
+    range: TextRange,
+    standalone: ShadowOrigin,
+    conflicts: Vec<ShadowConflict>,
+}
+
+impl InheritedShadow {
+    /// The name the call looks up.
+    pub fn callee(&self) -> &str {
+        &self.callee
+    }
+
+    /// Whether the scan relied on the callee's effects, its value or the
+    /// lookups it adds at its arguments.
+    pub fn usage(&self) -> CalleeUsage {
+        self.usage
+    }
+
+    /// The call.
+    pub fn range(&self) -> TextRange {
+        self.range
+    }
+
+    /// What decided the call when the file runs on its own.
+    pub fn standalone(&self) -> &ShadowOrigin {
+        &self.standalone
+    }
+
+    /// Each sourcing context that decides the call differently, in lookup
+    /// order and without repeats. Never empty.
+    pub fn conflicts(&self) -> &[ShadowConflict] {
+        &self.conflicts
+    }
+}
+
+/// A sourcing file in which the call reaches a different function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowConflict {
+    pub sourcing: File,
+    pub origin: ShadowOrigin,
+}
+
+/// The binding that decided a call, which the effect comparison used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShadowOrigin {
+    /// A binding in a file, either directly or through a view of a file that
+    /// sources it.
+    Binding(File),
+    /// A package's namespace, attached or imported whole.
+    Package(Package),
+    /// The selective imports of a package's `NAMESPACE`.
+    ImportFrom(Package),
+    Base,
+    /// No layer decided the call.
+    Unknown,
+}
+
+/// Findings for effect ambiguities produced by source inheritance.
 ///
 /// ```r
 /// # main.R                     # helpers.R
@@ -49,7 +110,7 @@ use crate::Name;
 /// `helpers.R` is analysed on its own, so its `source("more.R")` reads as base
 /// `source` and we follow it. But `main.R` binds `source` to `identity` before
 /// sourcing `helpers.R`, so at runtime that call might do nothing at all.
-/// We report this ambiguity with a diagnostic.
+/// We report this ambiguity.
 ///
 /// A call is ambiguous when any sourcing context resolves it to an effect
 /// different from the file's own context. Both are taken at the call's
@@ -57,7 +118,7 @@ use crate::Name;
 /// collation files that load after it, while a function body does. A callee
 /// consulted for its value, such as `c()` in `source(c("helpers.R"))`, is
 /// ambiguous when the contexts disagree on its value.
-pub(crate) fn inherited_shadow_diagnostics(db: &dyn Db, file: File) -> Vec<Diagnostic> {
+pub(crate) fn inherited_shadow_diagnostics(db: &dyn Db, file: File) -> Vec<InheritedShadow> {
     if file.listed_layers(db, CollationView::Deferred).is_empty() {
         return Vec::new();
     }
@@ -85,34 +146,19 @@ pub(crate) fn inherited_shadow_diagnostics(db: &dyn Db, file: File) -> Vec<Diagn
         let Some(standalone) = point.standalone(lookups) else {
             continue;
         };
-        let clauses = point.conflicts(lookups, &standalone);
-        if clauses.is_empty() {
+        let conflicts = point.conflicts(lookups, &standalone);
+        if conflicts.is_empty() {
             continue;
         }
         reported.insert(dependency.range());
 
-        let summary = match usage {
-            CalleeUsage::Effects => format!("This `{callee}` call has an ambiguous effect."),
-            CalleeUsage::Value => format!(
-                "This `{callee}()` call resolves differently depending on the sourcing context."
-            ),
-            CalleeUsage::Lookups => format!(
-                "This `{callee}()` call looks up its arguments differently depending on the \
-                 sourcing context."
-            ),
-        };
-
-        diagnostics.push(Diagnostic::new(
-            DiagnosticKind::InheritedShadow,
-            format!(
-                "{summary}\nIt resolves through {alone} when the file is sourced on its own, \
-                 {clauses}.",
-                alone = describe_resolution(db, &standalone),
-                clauses = join_clauses(&clauses),
-            ),
-            dependency.range(),
-            Vec::new(),
-        ));
+        diagnostics.push(InheritedShadow {
+            callee: callee.to_string(),
+            usage,
+            range: dependency.range(),
+            standalone: origin(&standalone),
+            conflicts,
+        });
     }
 
     diagnostics
@@ -240,24 +286,27 @@ impl<'db> CalleePoint<'db> {
             .then_some(first)
     }
 
-    fn conflicts(&self, lookups: &ContextLookups<'db>, standalone: &Treatment) -> Vec<String> {
-        let mut clauses = Vec::new();
+    fn conflicts(
+        &self,
+        lookups: &ContextLookups<'db>,
+        standalone: &Treatment,
+    ) -> Vec<ShadowConflict> {
+        let mut conflicts = Vec::new();
         for (sourcing, layers) in &lookups.sourcing {
             for resolved in self.resolve_layers(layers, self.shared) {
                 if self.same_treatment(&resolved, standalone) {
                     continue;
                 }
-                let clause = format!(
-                    "to {resolution} when sourced by `{sourcing}`",
-                    resolution = describe_resolution(self.db, &resolved),
-                    sourcing = file_name(self.db, *sourcing)
-                );
-                if !clauses.contains(&clause) {
-                    clauses.push(clause);
+                let conflict = ShadowConflict {
+                    sourcing: *sourcing,
+                    origin: origin(&resolved),
+                };
+                if !conflicts.contains(&conflict) {
+                    conflicts.push(conflict);
                 }
             }
         }
-        clauses
+        conflicts
     }
 
     fn add_file(
@@ -417,20 +466,6 @@ impl<'db> CalleePoint<'db> {
     }
 }
 
-fn join_clauses(clauses: &[String]) -> String {
-    let mut joined = String::new();
-    for (position, clause) in clauses.iter().enumerate() {
-        if position > 0 {
-            joined.push_str(", ");
-        }
-        if position + 1 == clauses.len() {
-            joined.push_str("and ");
-        }
-        joined.push_str(clause);
-    }
-    joined
-}
-
 /// Whether two layer chains resolve a bare call to the same effect.
 ///
 /// Declarations compare by value: two packages whose stubs declare the same
@@ -484,29 +519,19 @@ fn call_at(db: &dyn Db, file: File, range: TextRange) -> Option<RCall> {
         .find(|call| call.syntax().text_trimmed_range() == range)
 }
 
-/// Describes the binding that decided `resolved`, so the message names the
-/// same binding the effect comparison used.
-fn describe_resolution(db: &dyn Db, resolved: &Treatment) -> String {
+/// The binding that decided `resolved`, so a report names the same binding
+/// the effect comparison used.
+fn origin(resolved: &Treatment) -> ShadowOrigin {
     match &resolved.layer {
-        Some(ResolutionLayer::Import(layer)) => describe_source(db, layer),
-        Some(ResolutionLayer::Base(_)) => "package `base`".to_string(),
-        None => "no known binding".to_string(),
-    }
-}
-
-fn describe_source(db: &dyn Db, layer: &ImportLayer) -> String {
-    match layer {
-        ImportLayer::File(file) => format!("a binding in `{}`", file_name(db, *file)),
-        ImportLayer::SourcingFile(view) => {
-            format!("a binding in `{}`", file_name(db, view.file()))
+        Some(ResolutionLayer::Import(layer)) => match layer {
+            ImportLayer::File(file) => ShadowOrigin::Binding(*file),
+            ImportLayer::SourcingFile(view) => ShadowOrigin::Binding(view.file()),
+            ImportLayer::Import(package) | ImportLayer::Package(package) => {
+                ShadowOrigin::Package(*package)
+            },
+            ImportLayer::From(importer) => ShadowOrigin::ImportFrom(*importer),
         },
-        ImportLayer::Import(package) | ImportLayer::Package(package) => {
-            format!("package `{}`", package.name(db))
-        },
-        ImportLayer::From(importer) => format!("an import of `{}`", importer.name(db)),
+        Some(ResolutionLayer::Base(_)) => ShadowOrigin::Base,
+        None => ShadowOrigin::Unknown,
     }
-}
-
-fn file_name(db: &dyn Db, file: File) -> Cow<'_, str> {
-    file.path(db).file_name().unwrap_or_default()
 }

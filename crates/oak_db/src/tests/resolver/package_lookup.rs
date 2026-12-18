@@ -11,11 +11,11 @@ use walkdir::WalkDir;
 
 use super::attach_to_workspace;
 use super::file_path;
+use super::finding_kind;
 use super::install_library;
 use super::make_package;
 use super::make_script;
 use super::setup_workspace;
-use super::DiagnosticKind;
 use super::File;
 use super::FileRevision;
 use super::TestDb;
@@ -196,8 +196,8 @@ fn package_lookup_shortcuts_preserve_dplyr() -> anyhow::Result<()> {
         // Some scripts outside `R/` attach packages the test omits.
         for diagnostic in file.diagnostics(&db) {
             assert_eq!(
-                diagnostic.kind(),
-                DiagnosticKind::UninstalledPackage,
+                finding_kind(diagnostic),
+                "UninstalledPackage",
                 "{}",
                 file.path(&db)
             );

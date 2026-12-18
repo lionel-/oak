@@ -13,14 +13,14 @@ use oak_semantic::value::Value;
 
 use crate::db::notebook_by_cell;
 use crate::db::root_by_file;
-use crate::diagnostic::lower_semantic_diagnostic;
-use crate::diagnostic::Diagnostic;
+use crate::diagnostic::DiagnosticFinding;
 use crate::environment::file_environment;
 use crate::environment::workspace_anchor;
 use crate::file_diagnostics::inherited_shadow_diagnostics;
 use crate::file_imports::CollationView;
 use crate::file_revision::report_untracked_if_zero;
 use crate::imports::SalsaImportsResolver;
+use crate::load_context::loader;
 use crate::parse::OakParse;
 use crate::recovery::record;
 use crate::recovery::Recovery;
@@ -307,16 +307,17 @@ impl File {
         names
     }
 
-    /// Diagnostics for this file.
+    /// What this file's analysis found to report, in report order. The
+    /// findings carry facts, not wording: `oak_diagnostics` turns them into
+    /// reports and selects which ones to publish.
     ///
     /// Not keyed on user configuration, so the memo isn't duplicated per
-    /// setting combination. Consumers filter on severity and
-    /// [`crate::DiagnosticKind::is_experimental`] instead.
+    /// setting combination.
     ///
     /// Ranges shift whenever text above them changes, so unlike
     /// `attached_packages()` and friends this query can't backdate.
     #[salsa::tracked(returns(ref))]
-    pub fn diagnostics(self, db: &dyn Db) -> Vec<Diagnostic> {
+    pub fn diagnostics(self, db: &dyn Db) -> Vec<DiagnosticFinding> {
         let semantic_diagnostics = self.semantic_index(db).diagnostics();
         let layers = self.cross_file_layers(db, CollationView::Eager);
 
@@ -331,12 +332,18 @@ impl File {
         // `a.R`, which sources `b.R`. Cycle recovery then drops the definitions
         // from that `source()` call.
         let attached_before_file = layers.attached_before_own(db);
-        let mut diagnostics: Vec<Diagnostic> = semantic_diagnostics
+        let source_cycle = || DiagnosticFinding::SourceCycle {
+            loader: loader(db, self),
+        };
+        let mut diagnostics: Vec<DiagnosticFinding> = semantic_diagnostics
             .iter()
             .filter_map(|diagnostic| {
                 without_attached_before_file(diagnostic, &attached_before_file)
             })
-            .map(|diagnostic| lower_semantic_diagnostic(db, self, &diagnostic))
+            .map(|diagnostic| match diagnostic.as_ref() {
+                SemanticDiagnostic::SourceCycle => source_cycle(),
+                _ => DiagnosticFinding::Semantic(diagnostic.into_owned()),
+            })
             .collect();
 
         // `cross_file_layers()` records cycle recovery on its result because it cannot
@@ -346,14 +353,14 @@ impl File {
         if !semantic_diagnostics.contains(&SemanticDiagnostic::SourceCycle) &&
             layers.recovered_source_cycle()
         {
-            diagnostics.push(lower_semantic_diagnostic(
-                db,
-                self,
-                &SemanticDiagnostic::SourceCycle,
-            ));
+            diagnostics.push(source_cycle());
         }
 
-        diagnostics.extend(inherited_shadow_diagnostics(db, self));
+        diagnostics.extend(
+            inherited_shadow_diagnostics(db, self)
+                .into_iter()
+                .map(DiagnosticFinding::InheritedShadow),
+        );
         diagnostics
     }
 

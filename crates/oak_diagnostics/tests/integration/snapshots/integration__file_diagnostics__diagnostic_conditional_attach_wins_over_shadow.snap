@@ -1,0 +1,13 @@
+---
+source: crates/oak_diagnostics/tests/integration/file_diagnostics.rs
+expression: "render(\"a.R\", source, file.reports(&db))"
+---
+info[ambiguous-callee-resolution]: Ambiguous reading of `reactive()`.
+                                   Attaching `shiny` can change which function `reactive` refers to.
+ --> a.R:6:1
+  |
+2 |     library(shiny)
+  |     -------------- `shiny` attached here
+...
+6 | reactive(1)
+  | ^^^^^^^^^^^

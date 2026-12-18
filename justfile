@@ -40,7 +40,7 @@ render-docs:
 
 # Rewrite the diagnostic snapshots in place
 test-insta-diagnostics:
-  INSTA_UPDATE=always cargo nextest run -p oak_db test_diagnostic_
+  INSTA_UPDATE=always cargo nextest run -p oak_diagnostics test_diagnostic_
 
 # See `crates/oak_db/fuzz/README.md` for testing responsibilities and workflows.
 # Fuzz Salsa cycle handling across workspaces, entry queries, and edit histories

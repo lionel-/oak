@@ -53,6 +53,7 @@ oak_cache = { path = "crates/oak_cache" }
 oak_completion = { path = "crates/oak_completion" }
 oak_core = { path = "crates/oak_core" }
 oak_db = { path = "crates/oak_db" }
+oak_diagnostics = { path = "crates/oak_diagnostics" }
 oak_help = { path = "crates/oak_help" }
 oak_help_host = { path = "crates/oak_help_host" }
 oak_ide = { path = "crates/oak_ide" }

@@ -34,7 +34,7 @@ use crate::test_path::file_path;
 use crate::test_path::path_name;
 use crate::DbInputs;
 #[cfg(test)]
-use crate::DiagnosticKind;
+use crate::DiagnosticFinding;
 use crate::EnvironmentStatus;
 use crate::File;
 use crate::FileRevision;
@@ -571,8 +571,8 @@ impl World {
     /// Unlike [`Self::import_layers()`], this excludes random `library()` attaches
     /// and `source()` edges.
     #[cfg(test)]
-    pub(crate) fn loader_name(&self, id: FileId) -> Option<&'static str> {
-        crate::load_context::loader(&self.db, self.file(id)).map(|info| info.name)
+    pub(crate) fn loader(&self, id: FileId) -> Option<crate::Loader> {
+        crate::load_context::loader(&self.db, self.file(id))
     }
 
     /// Root-relative `source()` targets. An empty result means no edge was recognized.
@@ -613,7 +613,7 @@ impl World {
         self.file(id)
             .diagnostics(&self.db)
             .iter()
-            .any(|diagnostic| diagnostic.kind() == DiagnosticKind::SourceCycle)
+            .any(|finding| matches!(finding, DiagnosticFinding::SourceCycle { .. }))
     }
 
     #[cfg(test)]

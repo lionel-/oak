@@ -117,7 +117,7 @@ environment.rs: fn Root::home_environment(self, db: &dyn SourceDb) -> Environmen
 environment.rs: fn environments_by_dir(db: &dyn SourceDb) -> FxHashMap<FilePath, Environment> [returns(ref)]
 file.rs: fn File::attached_packages(self, db: &dyn Db) -> Vec<Name<'_>> [returns(ref), cycle_result = attached_packages_cycle_result]
 file.rs: fn File::attached_packages_anywhere(self, db: &dyn Db) -> Vec<Name<'_>> [returns(ref), cycle_result = attached_packages_anywhere_cycle_result]
-file.rs: fn File::diagnostics(self, db: &dyn Db) -> Vec<Diagnostic> [returns(ref)]
+file.rs: fn File::diagnostics(self, db: &dyn Db) -> Vec<DiagnosticFinding> [returns(ref)]
 file.rs: fn File::environment(self, db: &dyn SourceDb) -> Environment [returns(copy)]
 file.rs: fn File::line_index(self, db: &dyn Db) -> biome_line_index::LineIndex [returns(ref)]
 file.rs: fn File::namespace_accessed_packages(self, db: &dyn Db) -> Vec<Name<'_>> [returns(ref)]

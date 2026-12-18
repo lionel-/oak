@@ -12,6 +12,8 @@ use oak_db::DbInputs;
 use oak_db::File;
 use oak_db::OakDatabase;
 use oak_db::workspace_root_files;
+use oak_diagnostics::CheckSettings;
+use oak_diagnostics::check_file;
 use oak_scan::DbScan;
 use oak_scan::LibraryListing;
 use oak_scan::ScanScheduler;
@@ -33,13 +35,15 @@ pub fn worker(fixture: &Fixture, project: &Path) -> anyhow::Result<()> {
     }
     let mut files = BTreeMap::new();
     let mut diagnostics = Vec::new();
+    // Corpus runs compare every report, whatever editors publish by default.
+    let settings = CheckSettings { experimental: true };
     for &file in workspace_root_files(&db) {
         let path = file
             .path(&db)
             .as_path()
             .context("Expected a workspace path")?;
         let relative = relative_path(&fixture.corpus, path.as_std_path())?;
-        for diagnostic in file.diagnostics(&db) {
+        for diagnostic in check_file(&db, file, &settings) {
             diagnostics.push(Diagnostic {
                 site: Site {
                     file: relative.clone(),

@@ -28,6 +28,7 @@ camino.workspace = true
 log.workspace = true
 oak_core.workspace = true
 oak_db.workspace = true
+oak_diagnostics.workspace = true
 oak_ide.workspace = true
 regex.workspace = true
 rustc-hash.workspace = true

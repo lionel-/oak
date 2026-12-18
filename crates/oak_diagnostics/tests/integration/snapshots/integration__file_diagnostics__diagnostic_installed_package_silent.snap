@@ -1,0 +1,6 @@
+---
+source: crates/oak_diagnostics/tests/integration/file_diagnostics.rs
+expression: "render(\"a.R\", source, file.reports(&db))"
+---
+a.R
+(no diagnostics)

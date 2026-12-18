@@ -7,6 +7,9 @@ use salsa::Setter;
 
 use crate::navigation_targets;
 use crate::test_path::file_path;
+pub(super) use crate::testing::install_library;
+pub(super) use crate::testing::workspace_scripts;
+pub(super) use crate::testing::Library;
 use crate::tests::environment_packages::package;
 use crate::tests::environment_packages::resolved;
 use crate::tests::environment_packages::script;
@@ -14,7 +17,6 @@ use crate::tests::environment_packages::set_environments;
 use crate::tests::environment_packages::workspace;
 use crate::tests::lazy_use::append_lazy_use;
 use crate::tests::test_db::library_root;
-use crate::tests::test_db::set_library_roots;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
 use crate::DbInputs;
@@ -25,10 +27,6 @@ use crate::Package;
 use crate::PackageFiles;
 use crate::Supplier;
 use crate::SupplierEvidence;
-
-/// A library package: name, `NAMESPACE` text, source of its single `R/` file
-/// (`None` for a package without fetched sources) and `Depends` field.
-pub(super) type Library<'a> = (&'a str, &'a str, Option<&'a str>, &'a str);
 
 pub(super) const STATS: Library = (
     "stats",
@@ -166,71 +164,6 @@ fn paths(items: &[(&str, &[&str])]) -> Vec<(String, Vec<String>)> {
         .iter()
         .map(|(context, suppliers)| (context.to_string(), strings(suppliers)))
         .collect()
-}
-
-/// Replace the library roots with one root per package, each with a minimal
-/// `DESCRIPTION`.
-pub(super) fn install_library(db: &mut TestDb, libraries: &[Library]) -> Vec<Package> {
-    let mut roots = Vec::new();
-    let mut packages = Vec::new();
-    for &(name, namespace, source, depends) in libraries {
-        let description_path = file_path(&format!("libs/{name}/DESCRIPTION"));
-        db.insert_file(
-            description_path.as_path().unwrap().to_path_buf(),
-            format!("Package: {name}\nVersion: 1.0.0\nDepends: {depends}\n"),
-        );
-        let package = Package::new(
-            &*db,
-            description_path,
-            name.to_string(),
-            FileRevision::zero(),
-            FileRevision::zero(),
-            None,
-            Some(Namespace::parse(namespace).unwrap()),
-            PackageFiles::default(),
-            Vec::new(),
-        );
-        let files: Vec<File> = source
-            .map(|text| {
-                File::new(
-                    &*db,
-                    file_path(&format!("libs/{name}/R/{name}.R")),
-                    FileRevision::zero(),
-                    Some(text.to_string()),
-                    Some(package),
-                )
-            })
-            .into_iter()
-            .collect();
-        package.set_source_files(db, files);
-        let root = library_root(&*db, &format!("libs/{name}"));
-        root.set_packages(db).to(vec![package]);
-        roots.push(root);
-        packages.push(package);
-    }
-    set_library_roots(db, roots);
-    packages
-}
-
-/// Register these scripts under the workspace root `w`, replacing the
-/// workspace roots.
-pub(super) fn workspace_scripts(db: &mut TestDb, scripts: &[(&str, &str)]) -> Vec<File> {
-    let root = workspace_root(db, "w");
-    let files: Vec<File> = scripts
-        .iter()
-        .map(|(path, contents)| {
-            File::new(
-                &*db,
-                file_path(&format!("w/{path}")),
-                FileRevision::zero(),
-                Some(contents.to_string()),
-                None,
-            )
-        })
-        .collect();
-    root.set_scripts(db).to(files.clone());
-    db.workspace_roots().set_roots(db).to(vec![root]);
-    files
 }
 
 /// A workspace package `mypkg` with this `NAMESPACE` and one `R/` file.

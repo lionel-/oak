@@ -1,0 +1,10 @@
+---
+source: crates/oak_diagnostics/tests/integration/file_diagnostics.rs
+expression: "render(\"a.R\", source, file.reports(&db))"
+---
+warning[uninstalled-package]: Package `shiny` is not installed.
+                              Language analysis will be incomplete.
+ --> a.R:1:1
+  |
+1 | library(shiny)
+  | ^^^^^^^^^^^^^^

@@ -480,8 +480,5 @@ fn test_helper_backward_source_into_setup_cycles() {
 
     assert_eq!(helper.diagnostics(&db).len(), 1);
     assert_eq!(setup.diagnostics(&db).len(), 1);
-    assert_eq!(
-        helper.diagnostics(&db)[0].message(),
-        setup.diagnostics(&db)[0].message()
-    );
+    assert_eq!(helper.diagnostics(&db)[0], setup.diagnostics(&db)[0]);
 }

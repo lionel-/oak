@@ -8,16 +8,13 @@ use crate::load_context::EnvironmentChain;
 use crate::load_context::LoadContext;
 use crate::load_context::LoadEnvironment;
 use crate::load_context::LoadKind;
-use crate::load_context::LoaderInfo;
+use crate::load_context::Loader;
 use crate::load_context::SearchPathKind;
 use crate::File;
 use crate::Package;
 use crate::SourceDb;
 
-const LOADER: LoaderInfo = LoaderInfo {
-    name: "testthat",
-    loads: "`helper*.R` and `setup*.R` before your tests",
-};
+const LOADER: Loader = Loader::Testthat;
 
 /// A `tests/testthat/` file. It runs with the package loaded and `testthat`
 /// attached, after testthat has sourced the package's `helper*.R` and

@@ -19,6 +19,7 @@ clap.workspace = true
 futures.workspace = true
 hex.workspace = true
 oak_db.workspace = true
+oak_diagnostics.workspace = true
 oak_package_metadata.workspace = true
 oak_scan.workspace = true
 serde.workspace = true

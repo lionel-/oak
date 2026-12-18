@@ -36,7 +36,7 @@ pub(crate) struct LoadContext {
 
     /// Which loader produced this context. Resolution ignores it; diagnostics
     /// use it to name what already loads the file.
-    pub loader: Option<LoaderInfo>,
+    pub loader: Option<Loader>,
 }
 
 /// Environments in child-to-parent lookup order.
@@ -67,26 +67,21 @@ impl EnvironmentChain {
     }
 }
 
-/// How a loader names itself in user reports. Whichever module recognises the
-/// loader supplies it, so a new one doesn't touch this file.
+/// What runs a file as part of a larger load, along with its siblings. A
+/// `source()` call into a file that the same loader also runs forms a cycle,
+/// and `oak_diagnostics` names the loader when it reports one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LoaderInfo {
-    /// Sentence subject, e.g. `"testthat"`.
-    pub name: &'static str,
-
-    /// Completes "<name> already loads <loads>".
-    pub loads: &'static str,
+pub enum Loader {
+    /// A package loads its `R/` files in collation order.
+    Package,
+    /// A notebook runs its cells in document order.
+    Notebook,
+    /// A Shiny app loads its `global.R` and `R/` files through
+    /// `shiny::loadSupport()`.
+    ShinyApp,
+    /// testthat sources `helper*.R` and `setup*.R` before the tests.
+    Testthat,
 }
-
-const PACKAGE_LOADER: LoaderInfo = LoaderInfo {
-    name: "The package",
-    loads: "its `R/` files in collation order",
-};
-
-const NOTEBOOK_LOADER: LoaderInfo = LoaderInfo {
-    name: "This notebook",
-    loads: "its cells in document order",
-};
 
 /// The search path `file`'s loader ends with. Reads only paths and source
 /// text, so it is safe to call while a semantic index is being built.
@@ -96,7 +91,7 @@ pub(crate) fn search_path_kind(db: &dyn SourceDb, file: File) -> SearchPathKind 
 
 /// The loader that owns `file`, if one does. Reads only paths and source text,
 /// so it is safe to call while a semantic index is being built.
-pub(crate) fn loader(db: &dyn SourceDb, file: File) -> Option<LoaderInfo> {
+pub(crate) fn loader(db: &dyn SourceDb, file: File) -> Option<Loader> {
     load_context(db, file, CollationView::Deferred).loader
 }
 
@@ -257,7 +252,7 @@ fn notebook_load_context(
         environments: EnvironmentChain(vec![environment]),
         implicit_attaches: Vec::new(),
         search_path: SearchPathKind::Default,
-        loader: Some(NOTEBOOK_LOADER),
+        loader: Some(Loader::Notebook),
     })
 }
 
@@ -279,7 +274,7 @@ fn package_load_context(db: &dyn SourceDb, file: File, view: CollationView) -> O
         environments: EnvironmentChain(vec![environment]),
         implicit_attaches: Vec::new(),
         search_path: SearchPathKind::Base,
-        loader: Some(PACKAGE_LOADER),
+        loader: Some(Loader::Package),
     })
 }
 

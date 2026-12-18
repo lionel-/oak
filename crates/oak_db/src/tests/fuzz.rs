@@ -34,6 +34,7 @@ use crate::fuzz::Unobserved;
 use crate::fuzz::WorkspaceSpec;
 use crate::fuzz::World;
 use crate::recovery;
+use crate::Loader;
 
 /// Limit the default suite to a quick regression check.
 const SMOKE_ITERS: usize = 50;
@@ -164,7 +165,7 @@ fn test_nested_non_testthat_file_shape_appears() {
     );
 }
 
-/// `loader_name()` observes loader coverage even when source cycles prevent
+/// `loader()` observes loader coverage even when source cycles prevent
 /// definition resolution. Each block needs only one rotating Shiny entry.
 #[test]
 fn test_every_block_seed_corpus_reaches_the_shiny_loader() {
@@ -221,7 +222,7 @@ fn disables_autoload_for_an_r_sibling(scenario: &Scenario) -> bool {
     }
 
     let world = World::materialize(&scenario.initial);
-    world.loader_name(FileId(sibling)).is_none()
+    world.loader(FileId(sibling)).is_none()
 }
 
 #[test]
@@ -257,7 +258,7 @@ fn ui_and_server_both_reach_shiny(scenario: &Scenario) -> bool {
 /// Query loader classification directly because random `library(shiny)` and
 /// `source()` edges can make [`World::import_layers()`] look equivalent.
 fn loader_is_shiny(world: &World, file: FileId) -> bool {
-    world.loader_name(file) == Some("This Shiny app")
+    world.loader(file) == Some(Loader::ShinyApp)
 }
 
 #[test]
@@ -292,7 +293,7 @@ fn test_nested_app_file_shape_appears() {
     assert!(found, "no seed in 0..50 produced a NestedAppFile shape");
 }
 
-/// `loader_name()` cannot distinguish joining the outer app from incorrectly
+/// `loader()` cannot distinguish joining the outer app from incorrectly
 /// rooting a new one because both report the same loader. The deterministic
 /// scenario verifies the resolution result.
 fn has_nested_app_file(scenario: &Scenario) -> bool {

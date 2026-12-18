@@ -3,6 +3,7 @@
 
 use biome_rowan::TextRange;
 use oak_package_metadata::namespace::Namespace;
+use oak_semantic::semantic_index::SemanticDiagnostic;
 use salsa::Setter;
 
 use crate::file_imports::CollationView;
@@ -15,7 +16,7 @@ use crate::tests::test_db::library_root;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
 use crate::DbInputs;
-use crate::DiagnosticKind;
+use crate::DiagnosticFinding;
 use crate::Environment;
 use crate::EnvironmentStatus;
 use crate::File;
@@ -439,14 +440,11 @@ fn test_testthat_repeat_of_a_depends_missing_from_the_nested_library_is_not_unin
 #[test]
 fn test_testthat_attach_missing_from_the_nested_library_is_uninstalled() {
     let (db, test) = testthat_file_without_dep_in_nested_library("");
-    let diagnostics: Vec<(DiagnosticKind, TextRange)> = test
-        .diagnostics(&db)
-        .iter()
-        .map(|diagnostic| (diagnostic.kind(), diagnostic.range()))
-        .collect();
-    assert_eq!(diagnostics, vec![(
-        DiagnosticKind::UninstalledPackage,
-        TextRange::new(0.into(), 12.into())
+    assert_eq!(test.diagnostics(&db), &[DiagnosticFinding::Semantic(
+        SemanticDiagnostic::UninstalledPackage {
+            package: "dep".to_string(),
+            range: TextRange::new(0.into(), 12.into()),
+        }
     )]);
 }
 

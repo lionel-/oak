@@ -1,0 +1,6 @@
+---
+source: crates/oak_diagnostics/tests/integration/file_diagnostics.rs
+expression: "render(\"w/helpers.R\", helpers_source, helpers.reports(&db))"
+---
+w/helpers.R
+(no diagnostics)

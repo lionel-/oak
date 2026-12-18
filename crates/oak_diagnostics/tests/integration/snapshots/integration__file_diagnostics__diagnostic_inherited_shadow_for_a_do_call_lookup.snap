@@ -1,0 +1,10 @@
+---
+source: crates/oak_diagnostics/tests/integration/file_diagnostics.rs
+expression: "render(\"w/helpers.R\", source, helpers.reports(&db))"
+---
+info[inherited-shadow]: This `do.call()` call looks up its arguments differently depending on the sourcing context.
+                        It resolves through package `base` when the file is sourced on its own, and to a binding in `main.R` when sourced by `main.R`.
+ --> w/helpers.R:2:1
+  |
+2 | do.call("g", list(), envir = environment())
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

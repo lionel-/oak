@@ -21,7 +21,9 @@ use oak_db::File;
 use oak_db::LibraryReadiness;
 use oak_db::Package;
 use oak_db::RootKind;
-use oak_db::Severity as OakSeverity;
+use oak_diagnostics::check_file;
+use oak_diagnostics::CheckSettings;
+use oak_diagnostics::Severity as OakSeverity;
 use stdext::*;
 use tower_lsp_server::ls_types::Diagnostic;
 use tower_lsp_server::ls_types::DiagnosticRelatedInformation;
@@ -187,7 +189,7 @@ impl<'a> DiagnosticContext<'a> {
 /// `restart` completes "take effect after you ..." in the environment failure
 /// diagnostic, naming the action that reruns R startup for the default
 /// environment, such as "restart R". `source` is the label editors show next to
-/// the environment and `oak_db` diagnostics.
+/// the environment and `oak_diagnostics` reports.
 pub fn generate_diagnostics(
     db: &dyn LegacyDb,
     file: File,
@@ -307,7 +309,7 @@ pub fn generate_diagnostics(
         Err(err) => log::error!("Error while generating semantic diagnostics: {err:?}"),
     }
 
-    // Collect diagnostics from `oak_db`'s semantic index
+    // Collect the reports of `oak_diagnostics`
     match oak_diagnostics(&context, config, source) {
         Ok(mut oak_diagnostics) => diagnostics.append(&mut oak_diagnostics),
         Err(err) => log::error!("Error while generating oak diagnostics: {err:?}"),
@@ -491,7 +493,7 @@ pub(crate) fn default_environment_fixes(restart: &str) -> String {
 pub(crate) const TIMED_OUT_HINT: &str =
     "A startup file that waits, for example on a prompt or the network, is a common cause of timeouts.";
 
-/// Convert `oak_db`'s file-level diagnostics into LSP diagnostics.
+/// Convert the file's `oak_diagnostics` reports into LSP diagnostics.
 fn oak_diagnostics(
     context: &DiagnosticContext,
     config: &DiagnosticsConfig,
@@ -499,11 +501,10 @@ fn oak_diagnostics(
 ) -> anyhow::Result<Vec<Diagnostic>> {
     let mut diagnostics = Vec::new();
 
-    for diagnostic in context.file.diagnostics(context.db) {
-        if diagnostic.kind().is_experimental() && !config.experimental {
-            continue;
-        }
-
+    let settings = CheckSettings {
+        experimental: config.experimental,
+    };
+    for diagnostic in check_file(context.db, context.file, &settings) {
         let range = to_proto::range(
             diagnostic.range(),
             context.file.line_index(context.db),

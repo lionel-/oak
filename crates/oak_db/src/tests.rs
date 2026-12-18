@@ -1,8 +1,6 @@
 mod contrib;
 mod cycle_results;
 mod db;
-mod diagnostic_catalogue;
-mod diagnostic_render;
 mod environment;
 mod environment_packages;
 mod file;
@@ -45,6 +43,28 @@ mod source_call_caching;
 mod source_call_view;
 mod source_firewall;
 mod stubs;
-pub(crate) mod test_db;
+pub(crate) use crate::testing as test_db;
 mod tidy;
 mod workspace;
+
+use oak_semantic::semantic_index::SemanticDiagnostic;
+
+use crate::DiagnosticFinding;
+
+/// The variant that names a finding, for tests that assert which findings a
+/// file has rather than their facts. A semantic record goes by its own
+/// variant, so both sources of a source cycle read `"SourceCycle"`.
+pub(crate) fn finding_kind(finding: &DiagnosticFinding) -> &'static str {
+    match finding {
+        DiagnosticFinding::Semantic(diagnostic) => match diagnostic {
+            SemanticDiagnostic::AmbiguousCalleeResolution { .. } => "AmbiguousCalleeResolution",
+            SemanticDiagnostic::AmbiguousAttachOrder { .. } => "AmbiguousAttachOrder",
+            SemanticDiagnostic::AmbiguousSuperAssignment { .. } => "AmbiguousSuperAssignment",
+            SemanticDiagnostic::LockedSuperAssignment { .. } => "LockedSuperAssignment",
+            SemanticDiagnostic::UninstalledPackage { .. } => "UninstalledPackage",
+            SemanticDiagnostic::SourceCycle => "SourceCycle",
+        },
+        DiagnosticFinding::SourceCycle { .. } => "SourceCycle",
+        DiagnosticFinding::InheritedShadow(_) => "InheritedShadow",
+    }
+}

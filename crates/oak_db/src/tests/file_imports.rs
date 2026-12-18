@@ -6,13 +6,14 @@ use salsa::Setter;
 use crate::file_imports::CollationView;
 use crate::file_imports::OwnAttaches;
 use crate::test_path::file_path;
+pub(super) use crate::testing::shape;
+use crate::tests::finding_kind;
 use crate::tests::test_db::library_root;
 use crate::tests::test_db::make_package;
 use crate::tests::test_db::set_library_roots;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
 use crate::DbInputs;
-use crate::DiagnosticKind;
 use crate::File;
 use crate::FileRevision;
 use crate::ImportLayer;
@@ -319,35 +320,6 @@ fn test_package_file_includes_predecessor_attaches() {
         "Package(base)".to_string(),
         "Package(dep)".to_string(),
     ]);
-}
-
-/// Render `ImportLayer`s to a stable, assertable shape. `File` layers
-/// collapse to their basename.
-pub(super) fn shape(db: &TestDb, layers: &[ImportLayer]) -> Vec<String> {
-    layers
-        .iter()
-        .map(|layer| match layer {
-            ImportLayer::From(package) => {
-                let mut entries: Vec<(String, String)> = package
-                    .imported_from(db)
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                entries.sort();
-                format!("From({entries:?})")
-            },
-            ImportLayer::Import(p) => format!("Import({})", p.name(db)),
-            ImportLayer::Package(p) => format!("Package({})", p.name(db)),
-            ImportLayer::File(file) => {
-                let url = file.path(db).to_url();
-                format!("File({})", url.path().rsplit('/').next().unwrap_or("?"))
-            },
-            ImportLayer::SourcingFile(view) => {
-                let url = view.file().path(db).to_url();
-                format!("File({})", url.path().rsplit('/').next().unwrap_or("?"))
-            },
-        })
-        .collect()
 }
 
 #[test]
@@ -1180,7 +1152,7 @@ fn test_cold_entry_to_cross_file_layers_recovers() {
 
     let diagnostics = files[1].diagnostics(&db);
     assert_eq!(diagnostics.len(), 1);
-    assert_eq!(diagnostics[0].kind(), DiagnosticKind::SourceCycle);
+    assert_eq!(finding_kind(&diagnostics[0]), "SourceCycle");
 }
 
 #[test]
@@ -1387,10 +1359,7 @@ fn test_package_backward_source_into_collation_successor_cycles() {
 
     assert_eq!(a.diagnostics(&db).len(), 1);
     assert_eq!(b.diagnostics(&db).len(), 1);
-    assert_eq!(
-        a.diagnostics(&db)[0].message(),
-        b.diagnostics(&db)[0].message()
-    );
+    assert_eq!(a.diagnostics(&db)[0], b.diagnostics(&db)[0]);
 }
 
 #[test]

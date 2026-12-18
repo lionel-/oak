@@ -1,0 +1,10 @@
+---
+source: crates/oak_diagnostics/tests/integration/file_diagnostics.rs
+expression: "inherited_source_binding_diagnostics(\"\\\"source\\\"(\\\"donor.R\\\")\\nsource <- identity\\n\")"
+---
+info[inherited-shadow]: This `source` call has an ambiguous effect.
+                        It resolves through package `base` when the file is sourced on its own, and to a binding in `main.R` when sourced by `main.R`.
+ --> w/h.R:1:1
+  |
+1 | "source"("donor.R")
+  | ^^^^^^^^^^^^^^^^^^^

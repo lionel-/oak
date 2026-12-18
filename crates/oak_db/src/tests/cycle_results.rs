@@ -19,11 +19,11 @@ use crate::test_path::file_path;
 use crate::test_path::path_name;
 use crate::tests::file_imports::install_packages;
 use crate::tests::file_imports::shape;
+use crate::tests::finding_kind;
 use crate::tests::test_db::make_package;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
 use crate::DbInputs;
-use crate::DiagnosticKind;
 use crate::File;
 use crate::FileRevision;
 
@@ -215,7 +215,7 @@ impl Probe {
         let mut kinds: Vec<String> = file
             .diagnostics(&self.db)
             .iter()
-            .map(|diagnostic| diagnostic.kind().as_str().to_string())
+            .map(|diagnostic| finding_kind(diagnostic).to_string())
             .collect();
         kinds.sort();
         kinds
@@ -227,7 +227,7 @@ impl Probe {
             .filter(|&&file| {
                 self.diagnostics(file)
                     .iter()
-                    .any(|kind| kind == DiagnosticKind::SourceCycle.as_str())
+                    .any(|kind| kind == "SourceCycle")
             })
             .count()
     }

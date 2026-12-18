@@ -2,10 +2,11 @@
 //! fixture contents without reading these paths from the host filesystem.
 
 use aether_path::FilePath;
+#[cfg(any(test, feature = "fuzz"))]
 use camino::Utf8Component;
 use camino::Utf8Path;
 
-pub(crate) fn file_path(name: &str) -> FilePath {
+pub fn file_path(name: &str) -> FilePath {
     let root = if cfg!(windows) { "C:/" } else { "/" };
     let path = Utf8Path::new(root).join(name.trim_start_matches('/'));
     match FilePath::from_path_buf(path.into_std_path_buf()) {
@@ -15,6 +16,7 @@ pub(crate) fn file_path(name: &str) -> FilePath {
 }
 
 /// Render fixture names without a platform-specific root or URL escaping.
+#[cfg(any(test, feature = "fuzz"))]
 pub(crate) fn path_name(path: &FilePath) -> String {
     let Some(path) = path.as_path() else {
         panic!("Expected a filesystem fixture path: {path}");

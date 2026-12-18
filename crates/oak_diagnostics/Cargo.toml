@@ -1,0 +1,31 @@
+[package]
+name = "oak_diagnostics"
+version = "0.1.0"
+description = """
+Oak's diagnostic reports: their codes, wording and locations, and the check
+that selects which ones to publish for a file.
+"""
+
+authors.workspace = true
+edition = "2021"
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+biome_rowan.workspace = true
+oak_db.workspace = true
+oak_semantic.workspace = true
+
+[dev-dependencies]
+annotate-snippets.workspace = true
+anyhow.workspace = true
+insta.workspace = true
+oak_db = { workspace = true, features = ["testing"] }
+oak_package_metadata.workspace = true
+salsa.workspace = true
+stdext.workspace = true
+syn = { workspace = true, features = ["visit"] }
+yaml-rust2.workspace = true

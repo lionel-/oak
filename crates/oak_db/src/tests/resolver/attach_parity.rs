@@ -34,8 +34,8 @@ use super::source_paths;
 use super::AttachRegion;
 use super::SemanticCallKind;
 use super::TestDb;
+use crate::tests::finding_kind;
 use crate::DbInputs;
-use crate::DiagnosticKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Warning<'a> {
@@ -1567,12 +1567,8 @@ impl<'a> Case<'a> {
                 warnings: &warnings,
             };
             assert_eq!((context, actual), (context, expected));
-            let kinds: Vec<_> = file
-                .diagnostics(&db)
-                .iter()
-                .map(|diag| diag.kind())
-                .collect();
-            let expected_kinds = vec![DiagnosticKind::AmbiguousCalleeResolution; warnings.len()];
+            let kinds: Vec<_> = file.diagnostics(&db).iter().map(finding_kind).collect();
+            let expected_kinds = vec!["AmbiguousCalleeResolution"; warnings.len()];
             assert_eq!((context, kinds), (context, expected_kinds));
 
             let (full, other) = setup(TestDb::with_full_package_lookup());

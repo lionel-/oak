@@ -14,15 +14,12 @@ use crate::load_context::EnvironmentChain;
 use crate::load_context::LoadContext;
 use crate::load_context::LoadEnvironment;
 use crate::load_context::LoadKind;
-use crate::load_context::LoaderInfo;
+use crate::load_context::Loader;
 use crate::load_context::SearchPathKind;
 use crate::File;
 use crate::SourceDb;
 
-const LOADER: LoaderInfo = LoaderInfo {
-    name: "This Shiny app",
-    loads: "its `global.R` and `R/` files through `shiny::loadSupport()`",
-};
+const LOADER: Loader = Loader::ShinyApp;
 
 /// A file `shiny::runApp()` loads through `loadSupport()` or as an entry point.
 /// `None` means Shiny does not load it, including `R/` files disabled by

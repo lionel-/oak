@@ -30,7 +30,7 @@ use crate::tests::test_db::set_library_roots;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
 use crate::DbInputs;
-use crate::DiagnosticKind;
+use crate::DiagnosticFinding;
 use crate::File;
 use crate::FileRevision;
 use crate::ImportLayer;
@@ -1644,16 +1644,23 @@ const CLI: LibrarySpec = ("cli", "", "", "");
 const RLANG: LibrarySpec = ("rlang", "", "", "");
 const VCTRS: LibrarySpec = ("vctrs", "", "", "");
 
-fn attach_order_messages(db: &TestDb, file: File) -> Vec<&str> {
+/// The packages each attach-order finding names, in the order a report lists
+/// them.
+fn attach_order_packages(db: &TestDb, file: File) -> Vec<&[String]> {
     file.diagnostics(db)
         .iter()
-        .filter(|diagnostic| diagnostic.kind() == DiagnosticKind::AmbiguousAttachOrder)
-        .map(|diagnostic| diagnostic.message())
+        .filter_map(|finding| match finding {
+            DiagnosticFinding::Semantic(SemanticDiagnostic::AmbiguousAttachOrder {
+                packages,
+                ..
+            }) => Some(packages.as_slice()),
+            _ => None,
+        })
         .collect()
 }
 
 fn has_attach_order_ambiguity(db: &TestDb, file: File) -> bool {
-    !attach_order_messages(db, file).is_empty()
+    !attach_order_packages(db, file).is_empty()
 }
 
 #[test]
@@ -1717,10 +1724,7 @@ if (cond) {
 ",
     )]);
 
-    assert_eq!(attach_order_messages(&db, files[0]), vec![
-        "Ambiguous attach order.\nThe branches attach `rlang`, `cli` in different orders, so \
-         which package masks the other depends on the branch taken."
-    ]);
+    assert_eq!(attach_order_packages(&db, files[0]), vec![["rlang", "cli"]]);
 }
 
 #[test]
@@ -1744,10 +1748,9 @@ if (cond) {
 ",
     )]);
 
-    assert_eq!(attach_order_messages(&db, files[0]), vec![
-        "Ambiguous attach order.\nThe branches attach `vctrs`, `rlang` in different orders, so \
-         which package masks the other depends on the branch taken."
-    ]);
+    assert_eq!(attach_order_packages(&db, files[0]), vec![[
+        "vctrs", "rlang"
+    ]]);
 }
 
 #[test]

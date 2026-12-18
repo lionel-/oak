@@ -25,6 +25,8 @@ use crate::package_resolve::Binding;
 use crate::package_resolve::Condition;
 use crate::stub_file;
 use crate::test_path::file_path;
+pub(super) use crate::testing::install_packages;
+use crate::tests::finding_kind;
 use crate::tests::lookup_readers::install_library;
 use crate::tests::test_db::library_root;
 use crate::tests::test_db::make_package;
@@ -32,7 +34,7 @@ use crate::tests::test_db::set_library_roots;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
 use crate::DbInputs;
-use crate::DiagnosticKind;
+use crate::DiagnosticFinding;
 use crate::File;
 use crate::FileRevision;
 use crate::Name;
@@ -134,32 +136,6 @@ fn setup_testthat(db: &mut TestDb, scripts: &[(&str, &str)]) -> Vec<File> {
     root.set_packages(db).to(vec![pkg]);
     db.workspace_roots().set_roots(db).to(vec![root]);
     entities
-}
-
-/// Register bare installed packages (empty namespace) on `LibraryRoots`, one
-/// root each, so `package_by_name` finds them. Their NSE effects come from the
-/// stub declarations keyed on the name, so no namespace is needed here.
-pub(super) fn install_packages(db: &mut TestDb, names: &[&str]) {
-    let roots: Vec<Root> = names
-        .iter()
-        .map(|&name| {
-            let root = library_root(db, &format!("libs/{name}"));
-            let pkg = Package::new(
-                db,
-                file_path(&format!("libs/{name}/DESCRIPTION")),
-                name.to_string(),
-                FileRevision::zero(),
-                FileRevision::zero(),
-                None,
-                None,
-                PackageFiles::default(),
-                Vec::new(),
-            );
-            root.set_packages(db).to(vec![pkg]);
-            root
-        })
-        .collect();
-    set_library_roots(db, roots);
 }
 
 #[test]
@@ -738,18 +714,10 @@ fn test_qualified_attach_of_missing_package_in_sourced_sibling_keeps_source() {
     assert_eq!(definitions.len(), 1);
     assert_eq!(definitions[0].file(&db), b);
 
-    let a_kinds: Vec<DiagnosticKind> = a
-        .diagnostics(&db)
-        .iter()
-        .map(|diagnostic| diagnostic.kind())
-        .collect();
-    let b_kinds: Vec<DiagnosticKind> = b
-        .diagnostics(&db)
-        .iter()
-        .map(|diagnostic| diagnostic.kind())
-        .collect();
-    assert_eq!(a_kinds, vec![]);
-    assert_eq!(b_kinds, vec![DiagnosticKind::UninstalledPackage]);
+    let a_kinds: Vec<&str> = a.diagnostics(&db).iter().map(finding_kind).collect();
+    let b_kinds: Vec<&str> = b.diagnostics(&db).iter().map(finding_kind).collect();
+    assert_eq!(a_kinds, Vec::<&str>::new());
+    assert_eq!(b_kinds, vec!["UninstalledPackage"]);
 }
 
 #[test]
@@ -783,12 +751,8 @@ from_b <- 1
     assert_eq!(definitions.len(), 1);
     assert_eq!(definitions[0].file(&db), b);
 
-    let a_kinds: Vec<DiagnosticKind> = a
-        .diagnostics(&db)
-        .iter()
-        .map(|diagnostic| diagnostic.kind())
-        .collect();
-    assert_eq!(a_kinds, vec![]);
+    let a_kinds: Vec<&str> = a.diagnostics(&db).iter().map(finding_kind).collect();
+    assert_eq!(a_kinds, Vec::<&str>::new());
 }
 
 #[test]
@@ -1988,8 +1952,12 @@ fn sourcing_file_that_rebinds_lapply_keeps_the_files_own_lookup() {
     let shadows: Vec<_> = main
         .diagnostics(&db)
         .iter()
-        .filter(|diagnostic| diagnostic.kind() == DiagnosticKind::InheritedShadow)
-        .map(|diagnostic| &source[Range::<usize>::from(diagnostic.range())])
+        .filter_map(|finding| match finding {
+            DiagnosticFinding::InheritedShadow(shadow) => {
+                Some(&source[Range::<usize>::from(shadow.range())])
+            },
+            _ => None,
+        })
         .collect();
     assert_eq!(kinds, [UseKind::Function]);
     assert_eq!(dependencies, ["lapply"]);

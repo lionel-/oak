@@ -104,6 +104,7 @@ The workspace's crates:
 - **oak_help_host**: Hover, signature help and completion documentation from `oak_help`'s cache. Hosts forward requests and lifecycle callbacks from `Handlers` to `HelpHost`. Renders run in R subprocesses scheduled on the host's main loop. Each installed job carries the R build recorded by its package's library home environment, read when the job is built from a lookup or prefetch, or renders with the host's R if that build is unknown. A queued job whose home build has changed since is discarded before it starts. Workspace jobs use the host's R.
 - **oak_semantic**: Per-file semantic index for R (scopes, symbols, definitions, uses).
 - **oak_db**: The Salsa database of cross-file queries. Read-only: queries walk the input graph.
+- **oak_diagnostics**: Diagnostic reports. Gives each finding of `File::diagnostics()` its code, message and locations, and selects the reports a host publishes with `check_file()`. `oak_db` and `oak_semantic` must not depend on it, even for tests, so tests of rendered reports live here and build databases with `oak_db`'s `testing` fixtures.
 - **oak_scan**: The write side of `oak_db`: scans the filesystem and package metadata and updates the Salsa inputs.
 - **oak_package_metadata**: Readers for `DESCRIPTION`, `NAMESPACE` and `INDEX`.
 - **oak_source**, **oak_srcref**, **oak_sidecar**: Recover package sources (CRAN and base R archives, srcrefs of installed packages) and package facts from R subprocesses.
@@ -234,6 +235,6 @@ Do not hard-wrap Markdown source. Keep each paragraph and list item on one line.
 
 `docs/` is a Quarto website. Render it with `quarto render docs` or preview it with `quarto preview docs`; the output in `docs/_site/` and `docs/.quarto/` is ignored. A full `just test` also renders it, through `just render-docs`, so it needs [Quarto](https://quarto.org/docs/get-started/) on the `PATH`. Quarto renders nothing, without an error, when the path to `docs/` contains a hidden directory, so `just render-docs` renders a temporary copy.
 
-Each `DiagnosticKind` code has a page in `docs/diagnostics/`, named after the code. The catalogue tests in `crates/oak_db/src/tests/diagnostic_catalogue.rs` fail when a page is missing or extra, or when a marked example on a page no longer produces the report it shows. When you add a kind, add it to `DiagnosticKind::ALL` and write its page.
+Each `DiagnosticKind` code has a page in `docs/diagnostics/`, named after the code. The catalogue tests in `crates/oak_diagnostics/tests/integration/catalogue.rs` fail when a page is missing or extra, or when a marked example on a page no longer produces the report it shows. When you add a kind, add it to `DiagnosticKind::ALL` and write its page.
 
 Several places describe how the extensions find and start `oak`, their settings and their logs: the pages in `docs/`, `editors/code/README.md`, the extension sections of this file, the user-facing strings in `editors/code/package.json`, and the doc comments and error messages in `editors/code/src/` and `editors/zed/src/lib.rs`. When extension behavior or settings change, update every one of them.

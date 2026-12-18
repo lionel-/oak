@@ -51,12 +51,14 @@ mod scope_queries;
 mod search;
 mod storage;
 mod stubs;
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "fuzz", feature = "testing"))]
 mod test_path;
 mod use_lookup;
 mod value_walk;
 mod workspace;
 
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 #[cfg(test)]
 mod tests;
 
@@ -72,13 +74,13 @@ pub use db::SourceDb;
 pub use definition::navigation_targets;
 pub use definition::Definition;
 pub use definition::ReplacementTrace;
-pub use diagnostic::Annotation;
-pub use diagnostic::Diagnostic;
-pub use diagnostic::DiagnosticKind;
-pub use diagnostic::Severity;
+pub use diagnostic::DiagnosticFinding;
 pub use file::File;
 pub use file_bindings::BindingKind;
 pub use file_bindings::Bindings;
+pub use file_diagnostics::InheritedShadow;
+pub use file_diagnostics::ShadowConflict;
+pub use file_diagnostics::ShadowOrigin;
 pub use file_exports::ExportEntry;
 pub use file_exports::ExportedSymbol;
 pub use file_exports::ExportedSymbolKind;
@@ -134,6 +136,7 @@ pub use inputs::WorkspaceEnvironments;
 pub use inputs::WorkspaceRoots;
 pub use library_readiness::libraries_pending;
 pub use library_readiness::LibraryReadiness;
+pub use load_context::Loader;
 #[cfg(feature = "testing")]
 pub use lookup_counts::count_lookup_work;
 #[cfg(any(test, feature = "testing"))]
