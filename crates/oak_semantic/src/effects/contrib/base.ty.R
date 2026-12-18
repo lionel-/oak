@@ -11,21 +11,29 @@
 # `simplify`, both after the formals read here.
 
 environment <- function(fun = NULL) {
-    declare(oak(Returns(if (.(missing(fun))) Environment(.(parent.frame())))))
+    declare(oak({
+        Returns(if (.(missing(fun))) Environment(.(parent.frame())))
+    }))
 }
 
 globalenv <- function() {
-    declare(oak(Returns(Environment(.(globalenv())))))
+    declare(oak({
+        Returns(Environment(.(globalenv())))
+    }))
 }
 
 parent.frame <- function(n = 1) {
-    declare(oak(Returns(
-        if (.(missing(n))) Environment(.(parent.frame(2))) else Environment
-    )))
+    declare(oak({
+        Returns(
+            if (.(missing(n))) Environment(.(parent.frame(2))) else Environment
+        )
+    }))
 }
 
 new.env <- function(hash = TRUE, parent = parent.frame(), size = 29L) {
-    declare(oak(Returns(Environment(.(new.env(parent = parent))))))
+    declare(oak({
+        Returns(Environment(.(new.env(parent = parent))))
+    }))
 }
 
 evalq <- function(
@@ -37,51 +45,74 @@ evalq <- function(
         baseenv()
     }
 ) {
-    declare(oak(
-        expr = EvalQ(
-            .(envir),
+    declare(oak({
+        Returns(Eval(
+            .(substitute(expr)),
+            envir = .(envir),
             enclos = if (.(missing(enclos))) .(parent.frame()) else .(enclos)
-        )
-    ))
+        ))
+    }))
 }
 
 # `expr` runs in the frame that calls `on.exit()`, when that frame exits.
 on.exit <- function(expr = NULL, add = FALSE, after = TRUE) {
-    declare(oak(expr = EvalQ(eager = FALSE)))
+    declare(oak({
+        Eval(.(substitute(expr)), eager = FALSE)
+    }))
 }
 
 # R evaluates the default `new.env()` in the caller, so its parent is the
 # caller's frame.
 local <- function(expr, envir = new.env()) {
-    declare(oak(
-        expr = EvalQ(
-            if (.(missing(envir))) {
+    declare(oak({
+        Returns(Eval(
+            .(substitute(expr)),
+            envir = if (.(missing(envir))) {
                 .(new.env(parent = parent.frame()))
             } else {
                 .(envir)
             }
-        )
-    ))
+        ))
+    }))
 }
 
 with <- function(data, expr, ...) {
-    declare(oak(expr = EvalQ(.(data), enclos = .(parent.frame()))))
+    declare(oak({
+        Returns(Eval(
+            .(substitute(expr)),
+            envir = .(data),
+            enclos = .(parent.frame())
+        ))
+    }))
 }
 
 with.default <- function(data, expr, ...) {
-    declare(oak(expr = EvalQ(.(data), enclos = .(parent.frame()))))
+    declare(oak({
+        Returns(Eval(
+            .(substitute(expr)),
+            envir = .(data),
+            enclos = .(parent.frame())
+        ))
+    }))
 }
 
+# `within()` returns the modified data, not the value of `expr`.
 within <- function(data, expr, ...) {
-    declare(oak(expr = EvalQ(.(data), enclos = .(parent.frame()))))
+    declare(oak({
+        Eval(.(substitute(expr)), envir = .(data), enclos = .(parent.frame()))
+    }))
 }
 
 within.data.frame <- function(data, expr, ...) {
-    declare(oak(expr = EvalQ(.(data), enclos = .(parent.frame()))))
+    declare(oak({
+        Eval(.(substitute(expr)), envir = .(data), enclos = .(parent.frame()))
+    }))
 }
 
 quote <- function(expr) {
-    declare(oak(expr = Quote, Returns(.(substitute(expr)))))
+    declare(oak({
+        Returns(.(substitute(expr)))
+    }))
 }
 
 eval <- function(
@@ -93,24 +124,33 @@ eval <- function(
         baseenv()
     }
 ) {
-    declare(oak(Eval(
-        .(expr),
-        envir = .(envir),
-        enclos = if (.(missing(enclos))) .(parent.frame()) else .(enclos)
-    )))
+    declare(oak({
+        Returns(Eval(
+            .(expr),
+            envir = .(envir),
+            enclos = if (.(missing(enclos))) .(parent.frame()) else .(enclos)
+        ))
+    }))
 }
 
 bquote <- function(expr, where = parent.frame(), splice = FALSE) {
-    declare(oak(expr = Bquote(where = .(where), splice = .(splice))))
+    declare(oak({
+        Returns(Bquote(
+            .(substitute(expr)),
+            where = .(where),
+            splice = .(splice)
+        ))
+    }))
 }
 
 # `env` has no default. R reads a missing `env` as the caller's frame.
 substitute <- function(expr, env) {
-    declare(oak(
-        expr = Substitute(
+    declare(oak({
+        Returns(Substitute(
+            .(substitute(expr)),
             env = if (.(missing(env))) .(parent.frame()) else .(env)
-        )
-    ))
+        ))
+    }))
 }
 
 get <- function(
@@ -120,9 +160,13 @@ get <- function(
     mode = "any",
     inherits = TRUE
 ) {
-    declare(oak(x = Get))
+    declare(oak({
+        Returns(Get(.(x)))
+    }))
 }
 
+# `get0()` returns `ifnotfound` when the lookup finds nothing, so the
+# lookup doesn't supply its whole result.
 get0 <- function(
     x,
     envir = pos.to.env(-1L),
@@ -130,27 +174,39 @@ get0 <- function(
     inherits = TRUE,
     ifnotfound = NULL
 ) {
-    declare(oak(x = Get))
+    declare(oak({
+        Get(.(x))
+    }))
 }
 
 do.call <- function(what, args, quote = FALSE, envir = parent.frame()) {
-    declare(oak(what = GetFunction))
+    declare(oak({
+        if (.(is.character(what))) GetFunction(.(what))
+    }))
 }
 
 match.fun <- function(FUN, descend = TRUE) {
-    declare(oak(FUN = MatchFun))
+    declare(oak({
+        Returns(MatchFun(.(FUN)))
+    }))
 }
 
 lapply <- function(X, FUN, ...) {
-    declare(oak(FUN = MatchFun))
+    declare(oak({
+        MatchFun(.(FUN))
+    }))
 }
 
 sapply <- function(X, FUN, ..., simplify = TRUE, USE.NAMES = TRUE) {
-    declare(oak(FUN = MatchFun))
+    declare(oak({
+        MatchFun(.(FUN))
+    }))
 }
 
 vapply <- function(X, FUN, FUN.VALUE, ..., USE.NAMES = TRUE) {
-    declare(oak(FUN = MatchFun))
+    declare(oak({
+        MatchFun(.(FUN))
+    }))
 }
 
 mapply <- function(
@@ -160,41 +216,59 @@ mapply <- function(
     SIMPLIFY = TRUE,
     USE.NAMES = TRUE
 ) {
-    declare(oak(FUN = MatchFun))
+    declare(oak({
+        MatchFun(.(FUN))
+    }))
 }
 
 .mapply <- function(FUN, dots, MoreArgs) {
-    declare(oak(FUN = MatchFun))
+    declare(oak({
+        MatchFun(.(FUN))
+    }))
 }
 
 apply <- function(X, MARGIN, FUN, ..., simplify = TRUE) {
-    declare(oak(FUN = MatchFun))
+    declare(oak({
+        MatchFun(.(FUN))
+    }))
 }
 
 outer <- function(X, Y, FUN = "*", ...) {
-    declare(oak(FUN = MatchFun))
+    declare(oak({
+        MatchFun(.(FUN))
+    }))
 }
 
 # `match.fun()` runs in `outer()`, two calls down, where the symbol it recovers
 # is `FUN`, not the one written at the call. Only a string names a function.
 kronecker <- function(X, Y, FUN = "*", make.dimnames = FALSE, ...) {
-    declare(oak(FUN = GetFunction))
+    declare(oak({
+        if (.(is.character(FUN))) GetFunction(.(FUN))
+    }))
 }
 
 tapply <- function(X, INDEX, FUN = NULL, ..., default = NA, simplify = TRUE) {
-    declare(oak(FUN = MatchFun))
+    declare(oak({
+        MatchFun(.(FUN))
+    }))
 }
 
 sweep <- function(x, MARGIN, STATS, FUN = "-", check.margin = TRUE, ...) {
-    declare(oak(FUN = MatchFun))
+    declare(oak({
+        MatchFun(.(FUN))
+    }))
 }
 
 eapply <- function(env, FUN, ..., all.names = FALSE, USE.NAMES = TRUE) {
-    declare(oak(FUN = MatchFun))
+    declare(oak({
+        MatchFun(.(FUN))
+    }))
 }
 
 Map <- function(f, ...) {
-    declare(oak(f = MatchFun))
+    declare(oak({
+        MatchFun(.(f))
+    }))
 }
 
 Reduce <- function(
@@ -205,23 +279,33 @@ Reduce <- function(
     accumulate = FALSE,
     simplify = TRUE
 ) {
-    declare(oak(f = MatchFun))
+    declare(oak({
+        MatchFun(.(f))
+    }))
 }
 
 Filter <- function(f, x) {
-    declare(oak(f = MatchFun))
+    declare(oak({
+        MatchFun(.(f))
+    }))
 }
 
 Find <- function(f, x, right = FALSE, nomatch = NULL) {
-    declare(oak(f = MatchFun))
+    declare(oak({
+        MatchFun(.(f))
+    }))
 }
 
 Position <- function(f, x, right = FALSE, nomatch = NA_integer_) {
-    declare(oak(f = MatchFun))
+    declare(oak({
+        MatchFun(.(f))
+    }))
 }
 
 Negate <- function(f) {
-    declare(oak(f = MatchFun))
+    declare(oak({
+        MatchFun(.(f))
+    }))
 }
 
 # `Vectorize()` never hands `FUN` to `match.fun()`. `formals(FUN)` looks a
@@ -234,11 +318,15 @@ Vectorize <- function(
     SIMPLIFY = TRUE,
     USE.NAMES = TRUE
 ) {
-    declare(oak(FUN = GetFunction))
+    declare(oak({
+        if (.(is.character(FUN))) GetFunction(.(FUN))
+    }))
 }
 
 .S3method <- function(generic, class, method) {
-    declare(oak(method = MatchFun))
+    declare(oak({
+        MatchFun(.(method))
+    }))
 }
 
 library <- function(
@@ -257,10 +345,12 @@ library <- function(
     attach.required = missing(include.only)
 ) {
     declare(oak(
-        Attach(if (.(character.only)) .(package) else .(substitute(package))),
-        PackageName(
-            if (.(character.only)) .(package) else .(substitute(package))
-        )
+        package = PackageName,
+        {
+            Attach(
+                if (.(character.only)) .(package) else .(substitute(package))
+            )
+        }
     ))
 }
 
@@ -276,15 +366,17 @@ require <- function(
     attach.required = missing(include.only)
 ) {
     declare(oak(
-        Attach(if (.(character.only)) .(package) else .(substitute(package))),
-        PackageName(
-            if (.(character.only)) .(package) else .(substitute(package))
-        )
+        package = PackageName,
+        {
+            Attach(
+                if (.(character.only)) .(package) else .(substitute(package))
+            )
+        }
     ))
 }
 
 requireNamespace <- function(package, ..., quietly = FALSE) {
-    declare(oak(PackageName(.(package))))
+    declare(oak(package = PackageName))
 }
 
 loadNamespace <- function(
@@ -295,7 +387,7 @@ loadNamespace <- function(
     versionCheck = NULL,
     keep.parse.data = getOption("keep.parse.data.pkgs")
 ) {
-    declare(oak(PackageName(.(package))))
+    declare(oak(package = PackageName))
 }
 
 source <- function(
@@ -317,16 +409,18 @@ source <- function(
     skip.echo = 0,
     keep.source = getOption("keep.source")
 ) {
-    declare(oak(Source(
-        .(file),
-        envir = if (.(is.environment(local))) {
-            .(local)
-        } else if (.(local)) {
-            .(parent.frame())
-        } else {
-            .(globalenv())
-        }
-    )))
+    declare(oak({
+        Source(
+            .(file),
+            envir = if (.(is.environment(local))) {
+                .(local)
+            } else if (.(local)) {
+                .(parent.frame())
+            } else {
+                .(globalenv())
+            }
+        )
+    }))
 }
 
 # The default `envir = as.environment(pos)` is uninterpretable. With `pos`
@@ -340,16 +434,18 @@ assign <- function(
     inherits = FALSE,
     immediate = TRUE
 ) {
-    declare(oak(Assign(
-        .(x),
-        .(value),
-        envir = if (.(missing(envir))) {
-            if (.(missing(pos))) .(parent.frame()) else .(envir)
-        } else {
-            .(envir)
-        },
-        inherits = .(inherits)
-    )))
+    declare(oak({
+        Assign(
+            .(x),
+            .(value),
+            envir = if (.(missing(envir))) {
+                if (.(missing(pos))) .(parent.frame()) else .(envir)
+            } else {
+                .(envir)
+            },
+            inherits = .(inherits)
+        )
+    }))
 }
 
 delayedAssign <- function(
@@ -358,22 +454,28 @@ delayedAssign <- function(
     eval.env = parent.frame(1),
     assign.env = parent.frame(1)
 ) {
-    declare(oak(Assign(
-        .(x),
-        .(substitute(value)),
-        envir = .(assign.env),
-        value_envir = .(eval.env)
-    )))
+    declare(oak({
+        Assign(
+            .(x),
+            .(substitute(value)),
+            envir = .(assign.env),
+            value_envir = .(eval.env)
+        )
+    }))
 }
 
 c <- function(..., recursive = FALSE, use.names = TRUE) {
-    declare(oak(Combine(
-        ...,
-        recursive = .(recursive),
-        use.names = .(use.names)
-    )))
+    declare(oak({
+        Returns(Combine(
+            ...,
+            recursive = .(recursive),
+            use.names = .(use.names)
+        ))
+    }))
 }
 
 stop <- function(..., call. = TRUE, domain = NULL) {
-    declare(oak(Returns(Never)))
+    declare(oak({
+        Returns(Never)
+    }))
 }

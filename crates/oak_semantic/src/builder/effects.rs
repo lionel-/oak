@@ -526,7 +526,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Whether an argument of `call` names a function whose declaration writes
     /// names, as `source` does in `lapply(files, source)` and `"assign"`
     /// in `do.call("assign", args)`. A function argument is normally a value.
-    /// A string is data unless a lookup word makes it a name.
+    /// A string is data unless a lookup operation makes it a name.
     ///
     /// Only asked for calls without handlers. A handler describes all the
     /// effects of its call, including what happens to its arguments.
@@ -715,7 +715,7 @@ fn call_effect_ambiguity(
 }
 
 /// Compare declarations after matching the actual arguments. Ignore omitted
-/// arguments and do not replay a word that reads bindings against bindings
+/// arguments and do not replay a visit that reads bindings against bindings
 /// from the chosen arm: the other arm need not have supplied the same
 /// environment.
 fn argument_treatment(

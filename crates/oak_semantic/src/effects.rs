@@ -30,7 +30,7 @@ use crate::value::Value;
 mod call_match;
 mod domain;
 mod operand;
-mod words;
+mod operations;
 
 pub use call_match::ArgumentEffect;
 pub(crate) use call_match::ArgumentOrder;
@@ -43,10 +43,10 @@ pub use domain::CalleeDomains;
 pub use domain::Domain;
 pub(crate) use operand::CallEnv;
 pub use operand::DeclaredResult;
-pub use words::combine_values;
-pub(crate) use words::ArgumentTreatment;
-pub use words::CombineArgument;
-pub use words::CombineOperands;
+pub use operations::combine_values;
+pub(crate) use operations::ArgumentTreatment;
+pub use operations::CombineArgument;
+pub use operations::CombineOperands;
 
 pub use crate::value_eval::CallContext;
 pub use crate::value_eval::CalleeImport;
@@ -157,8 +157,8 @@ impl DeclarationTable {
             .filter(|declaration| shapes_lookup(declaration))
     }
 
-    /// Return declarations that add argument lookups, such as `FUN = MatchFun`
-    /// for `lapply()`, paired with the package that declares them.
+    /// Return declarations that add argument lookups, such as
+    /// `MatchFun(.(FUN))` for `lapply()`, paired with the package that declares them.
     pub(crate) fn lookup_argument_uses(
         &self,
         function: &str,
@@ -176,9 +176,9 @@ impl DeclarationTable {
     }
 
     pub(crate) fn only_argument_lookups(&self, name: &str) -> bool {
-        self.named(name).iter().all(|entry| {
-            entry.declaration.effects().is_empty() && entry.declaration.has_argument_lookups()
-        })
+        self.named(name)
+            .iter()
+            .all(|entry| entry.declaration.only_lookups())
     }
 
     /// Include type-only returns, which the scan's `lookup()` skips.
@@ -527,6 +527,14 @@ impl CalleeResolution {
     }
 }
 
+/// The declaration of the `sourceDir()` idiom (see [`source_dir_idiom()`]),
+/// written as a stub.
+pub(crate) const SOURCE_DIR_STUB: &str = r#"
+sourceDir <- function(path, trace = TRUE) {
+    declare(oak({ Source(.(path), envir = .(globalenv()), target = "dir") }))
+}
+"#;
+
 /// HACK: This matches a `sourceDir()` call syntactically. See `?source` for the
 /// definition of `sourceDir()` that people copy around:
 /// https://github.com/search?q=sourceDir+language%3AR&type=code
@@ -545,13 +553,8 @@ impl CalleeResolution {
 /// environment. A complete signature without the dots would instead make
 /// it a call R rejects, with no source at all.
 pub fn source_dir_idiom(name: &str) -> Option<Arc<Declaration>> {
-    const SOURCE_DIR: &str = r#"
-sourceDir <- function(path, trace = TRUE) {
-    declare(oak(Source(.(path), envir = .(globalenv()), target = "dir")))
-}
-"#;
     static DECLARATION: LazyLock<Option<Arc<Declaration>>> = LazyLock::new(|| {
-        let parsed = parse(SOURCE_DIR, RParserOptions::default());
+        let parsed = parse(SOURCE_DIR_STUB, RParserOptions::default());
         let stub = stubs::parse_stub(&parsed.tree());
         let declaration = Declaration::clone(stub.declaration("sourceDir")?);
         Some(Arc::new(declaration.with_signature_prefix()))

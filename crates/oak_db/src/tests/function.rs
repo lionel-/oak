@@ -1,8 +1,5 @@
 use aether_syntax::AnyRExpression;
 use biome_rowan::TextSize;
-use oak_semantic::declaration::EffectEntry;
-use oak_semantic::declaration::Operand;
-use oak_semantic::declaration::TypeExpr;
 use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::signature::EnvOperation;
 use oak_semantic::signature::Formal;
@@ -64,9 +61,9 @@ fn only_the_retained_stub_literal_has_a_declaration() {
     let Some(stub) = stub_file(&db, "base") else {
         panic!("Missing base stub")
     };
-    let text = "f <- function(x = function() 1) declare(oak(Returns(Never)))";
+    let text = "f <- function(x = function() 1) declare(oak({ Returns(Never) }))";
     stub.set_source_text_override(&mut db).to(Some(format!(
-        "{text}\nf <- function(a) declare(oak(Returns(Character)))"
+        "{text}\nf <- function(a) declare(oak({{ Returns(Character) }}))"
     )));
     let source = new_file(&db, text);
     assert_eq!(require_named_function(&db, source).declaration(&db), &None);
@@ -88,9 +85,10 @@ fn only_the_retained_stub_literal_has_a_declaration() {
     let Some(declaration) = retained.declaration(&db) else {
         panic!("Missing declaration")
     };
-    assert_eq!(declaration.effects(), &[EffectEntry::Returns(
-        Operand::Type(TypeExpr::Never)
-    )]);
+    assert_eq!(
+        declaration.to_string(),
+        "function(x = uninterpreted()) declare(oak({ Returns(Never) }))"
+    );
     assert_eq!(nested_default.declaration(&db), &None);
     assert_eq!(duplicate.declaration(&db), &None);
 }
@@ -201,7 +199,7 @@ fn captured_literal_is_not_the_enclosing_function() {
     let Some(stub) = stub_file(&db, "base") else {
         panic!("Missing base stub")
     };
-    let text = "capture <- function(name, value) { declare(oak(value = Quote, Assign(.(name), .(substitute(value)), envir = .(parent.frame())))) }";
+    let text = "capture <- function(name, value) { declare(oak({ .(substitute(value)); Assign(.(name), .(substitute(value)), envir = .(parent.frame())) })) }";
     stub.set_source_text_override(&mut db)
         .to(Some(text.to_string()));
     let file = new_file(&db, "f <- function() capture('x', function(a) a)");

@@ -163,7 +163,7 @@ impl ImportsResolver for MultiFileResolver {
         if name == "source" {
             return ImportedEffects::Settled(Some(test_declaration(
                 r#"source <- function(files) {
-                    declare(oak(Source(.(files), envir = .(parent.frame()), target = "file_or_dir")))
+                    declare(oak({ Source(.(files), envir = .(parent.frame()), target = "file_or_dir") }))
                 }"#,
             )));
         }
@@ -186,7 +186,7 @@ impl ImportsResolver for PositionResolver {
     fn resolve_effects(&mut self, name: &str, _: UseKind, _: &[String]) -> ImportedEffects {
         if name == "source" {
             return ImportedEffects::Settled(Some(test_declaration(
-                "source <- function(ignored, file) declare(oak(Source(.(file), envir = .(globalenv()))))",
+                "source <- function(ignored, file) declare(oak({ Source(.(file), envir = .(globalenv())) }))",
             )));
         }
         ImportedEffects::Settled(None)
@@ -574,6 +574,44 @@ fn test_directive_library_identifier() {
         package: "dplyr".into(),
         region: AttachRegion::Unconditional,
     }]);
+}
+
+/// Known gap. With `character.only` omitted or `FALSE`, R never evaluates
+/// the package argument, and the attach reads the written name. The right
+/// answer is no use of `dplyr` at the argument, so `dplyr <- "grid"` reaches
+/// nothing there. Today the scan still visits the argument as an ordinary
+/// expression and records a value read that reaches the binding. With
+/// `character.only = TRUE` the read is right.
+#[test]
+fn test_library_bare_package_is_still_a_value_read() {
+    let code = "dplyr <- 'grid'\nlibrary(dplyr)\nlibrary(dplyr, character.only = TRUE)";
+    let index = index_with_base(code);
+    assert_eq!(semantic_call_kinds(&index), [
+        &SemanticCallKind::Attach {
+            package: "dplyr".into(),
+            region: AttachRegion::Unconditional,
+        },
+        &SemanticCallKind::Attach {
+            package: "grid".into(),
+            region: AttachRegion::Unconditional,
+        },
+    ]);
+    // Each use with the start offsets of the definitions that reach it.
+    let uses: Vec<(Range<usize>, UseKind, Vec<usize>)> = index
+        .uses_of("dplyr")
+        .into_iter()
+        .map(|(scope, use_id, site)| {
+            let reaching = index
+                .reaching_definitions(scope, use_id)
+                .map(|(scope, def)| usize::from(index.definitions(scope)[def].range().start()))
+                .collect();
+            (Range::from(site.range()), site.kind(), reaching)
+        })
+        .collect();
+    assert_eq!(uses, [
+        (24..29, UseKind::Value, vec![0]),
+        (39..44, UseKind::Value, vec![0]),
+    ]);
 }
 
 #[test]

@@ -85,9 +85,9 @@ fn test_eval_block_runs_in_an_identified_environment() {
 #[test]
 fn test_frame_producers_come_from_the_resolved_declaration() {
     let source = "\
-frame <- function() declare(oak(Returns(Environment(.(parent.frame())))))
-environment <- function() declare(oak(Returns(Environment)))
-evalq <- function(expr, envir) declare(oak(expr = EvalQ(.(envir))))
+frame <- function() declare(oak({ Returns(Environment(.(parent.frame()))) }))
+environment <- function() declare(oak({ Returns(Environment) }))
+evalq <- function(expr, envir) declare(oak({ Eval(.(substitute(expr)), envir = .(envir)) }))
 ";
     let stub = parse_stub(&parse(source, RParserOptions::default()).tree());
     assert_eq!(stub.diagnostics(), []);
@@ -212,8 +212,8 @@ fn test_candidate_argument_treatments() {
         panic!("Missing base stub")
     };
     let base = parse_declaration(base);
-    let first = parse_declaration("f <- function(x, y) declare(oak(y = Quote))");
-    let second = parse_declaration("f <- function(y, x) declare(oak(y = Quote))");
+    let first = parse_declaration("f <- function(x, y) declare(oak({ .(substitute(y)) }))");
+    let second = parse_declaration("f <- function(y, x) declare(oak({ .(substitute(y)) }))");
     let table = DeclarationTable::new([("base", &base), ("base", &first), ("mask", &second)]);
     // In R both callees force x. Only the local function forces y. Test
     // the captured write by asking whether the old path is still exact.
@@ -303,7 +303,7 @@ fn test_candidate_rejection_with_quoted_argument() {
         panic!("Missing base stub")
     };
     let base = parse_stub(&parse(base, RParserOptions::default()).tree());
-    let source = "quote <- function(x) declare(oak(x = Quote))";
+    let source = "quote <- function(x) declare(oak({ .(substitute(x)) }))";
     let mask = parse_stub(&parse(source, RParserOptions::default()).tree());
     assert_eq!(mask.diagnostics(), []);
     let table = DeclarationTable::new([("base", &base), ("mask", &mask)]);
@@ -333,6 +333,124 @@ fn test_candidate_undeclared_export() {
     }
 }
 
+/// `Eval(.(substitute(expr)), envir = .(envir))` evaluates the expression
+/// the caller wrote, as `evalq()` does, so a function declared with it gets
+/// `evalq()`'s answers: the block runs in place in `envir`, `p` is "b.R"
+/// when `source(p)` reads it, and `new.env()` gives the block a nested scope.
+/// It is not an indirect evaluation of unknown code.
+#[test]
+fn test_substituted_eval_operand_runs_in_place_as_evalq() {
+    let Some(base) = stubs::text("base") else {
+        panic!("Missing base stub")
+    };
+    let base = parse_stub(&parse(base, RParserOptions::default()).tree());
+    let source = "eval_sub <- function(expr, envir = parent.frame()) {
+                      declare(oak({ Eval(.(substitute(expr)), envir = .(envir)) }))
+                  }";
+    let evaltest = parse_stub(&parse(source, RParserOptions::default()).tree());
+    assert_eq!(evaltest.diagnostics(), []);
+    let table = DeclarationTable::new([("base", &base), ("evaltest", &evaltest)]);
+    let check = |call: &str| {
+        let code = format!("library(evaltest)\np <- 'a.R'\n{call}\nsource(p)");
+        let index = build_with(&code, TableResolver(&table));
+        (
+            nse_scopes(&index),
+            sourced_paths_in(&index),
+            index.has_dynamic_source(),
+            index.export_writes().has_dynamic_exports(),
+        )
+    };
+    for arguments in ["p <- 'b.R'", "p <- 'b.R', environment()"] {
+        let evalq = check(&format!("evalq({arguments})"));
+        assert_eq!(
+            (&evalq.0, &evalq.1, evalq.2),
+            (&vec![], &vec![String::from("b.R")], false)
+        );
+        assert_eq!(check(&format!("eval_sub({arguments})")), evalq);
+    }
+    let evalq = check("evalq(p <- 'b.R', new.env())");
+    assert_eq!(evalq.0, [NESTED_EAGER]);
+    assert_eq!(check("eval_sub(p <- 'b.R', new.env())"), evalq);
+}
+
+/// Retaining the written expression in a result never replaces an
+/// evaluation of it: `delayedAssign()`-style values keep their delayed visit,
+/// and an evaluation in place still runs. Retained in every branch of a
+/// result, the expression is captured: the call reads nothing.
+#[test]
+fn test_retained_syntax_keeps_evaluations_and_captures_in_result_branches() {
+    let Some(base) = stubs::text("base") else {
+        panic!("Missing base stub")
+    };
+    let base = parse_stub(&parse(base, RParserOptions::default()).tree());
+    let source = "
+        delay_a <- function(x, value, e) declare(oak({
+            Assign(.(x), .(substitute(value)), envir = .(e), value_envir = .(e))
+        }))
+        delay_r <- function(x, value, e) declare(oak({
+            Assign(.(x), .(substitute(value)), envir = .(e), value_envir = .(e))
+            Returns(.(substitute(value)))
+        }))
+        place_a <- function(x) declare(oak({ Eval(.(substitute(x))) }))
+        place_r <- function(x) declare(oak({ Eval(.(substitute(x))); Returns(.(substitute(x))) }))
+        place_s <- function(x) declare(oak({ .(substitute(x)); Eval(.(substitute(x))) }))
+        retain_s <- function(x, flag = TRUE) declare(oak({
+            Returns(if (.(flag)) .(substitute(x)) else .(substitute(x)))
+        }))
+        retain_v <- function(x, flag = TRUE) declare(oak({
+            Returns(if (.(flag)) .(x) else .(substitute(x)))
+        }))";
+    let retaining = parse_stub(&parse(source, RParserOptions::default()).tree());
+    assert_eq!(retaining.diagnostics(), []);
+    let table = DeclarationTable::new([("base", &base), ("retaining", &retaining)]);
+    let index = |call: &str| {
+        build_with(
+            &format!("library(retaining)\n{call}"),
+            TableResolver(&table),
+        )
+    };
+
+    let delayed = definitions_of(&index("delay_a('p', y <- 1, environment())"), "y");
+    assert!(!delayed.is_empty());
+    assert_eq!(
+        definitions_of(&index("delay_r('p', y <- 1, environment())"), "y"),
+        delayed
+    );
+
+    let in_place = definitions_of(&index("place_a(y <- 1)"), "y");
+    assert_eq!(
+        in_place.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+        [ScopeKind::File]
+    );
+    for call in ["place_r(y <- 1)", "place_s(y <- 1)"] {
+        assert_eq!(definitions_of(&index(call), "y"), in_place, "{call}");
+    }
+
+    assert_eq!(index("retain_s(missing_name)").uses_of("missing_name"), []);
+    assert_eq!(
+        index("retain_v(missing_name)")
+            .uses_of("missing_name")
+            .len(),
+        1
+    );
+}
+
+/// Each definition of `name` in the index, with the kind of its scope.
+fn definitions_of(index: &SemanticIndex, name: &str) -> Vec<(ScopeKind, Range<usize>)> {
+    index
+        .scope_ids()
+        .flat_map(|scope| {
+            let symbols = index.symbols(scope);
+            index
+                .definitions(scope)
+                .iter()
+                .filter(|(_, definition)| symbols.symbol(definition.symbol()).name() == name)
+                .map(|(_, definition)| (index.scope(scope).kind(), Range::from(definition.range())))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 fn evalq_table() -> DeclarationTable {
     candidate_table("")
 }
@@ -342,12 +460,12 @@ fn candidate_table(unattached: &str) -> DeclarationTable {
         panic!("Missing base stub")
     };
     let base = parse_stub(&parse(base, RParserOptions::default()).tree());
-    let source = "evalq <- function(expr) declare(oak(expr = Quote))
-                  f <- function(x, y) declare(oak(x = Quote))";
+    let source = "evalq <- function(expr) declare(oak({ .(substitute(expr)) }))
+                  f <- function(x, y) declare(oak({ .(substitute(x)) }))";
     let quoter = parse_stub(&parse(source, RParserOptions::default()).tree());
     assert_eq!(quoter.diagnostics(), []);
-    let source = "evalq <- function(expr) declare(oak(expr = EvalQ(.(parent.frame()))))
-                  f <- function(x, y) declare(oak(x = EvalQ(.(parent.frame()))))";
+    let source = "evalq <- function(expr) declare(oak({ Eval(.(substitute(expr)), envir = .(parent.frame())) }))
+                  f <- function(x, y) declare(oak({ Eval(.(substitute(x)), envir = .(parent.frame())) }))";
     let same = parse_stub(&parse(source, RParserOptions::default()).tree());
     assert_eq!(same.diagnostics(), []);
     let third = parse_stub(&parse(unattached, RParserOptions::default()).tree());
@@ -398,7 +516,7 @@ fn test_candidate_reattach_scan() {
     }
 }
 
-const QUOTES_Y: &str = "f <- function(x, y) declare(oak(y = Quote))";
+const QUOTES_Y: &str = "f <- function(x, y) declare(oak({ .(substitute(y)) }))";
 
 #[test]
 fn test_candidate_reattach_precision() {
@@ -702,7 +820,7 @@ fn test_candidate_equal_declarations_keep_fold_caution() {
     // the second program: only a proven no-op reattach has no competitor.
     let table = candidate_table(
         "c <- function(..., recursive = FALSE, use.names = TRUE) {
-            declare(oak(Combine(..., recursive = .(recursive), use.names = .(use.names))))
+            declare(oak({ Returns(Combine(..., recursive = .(recursive), use.names = .(use.names))) }))
         }",
     );
     for (prefix, path) in [
@@ -1487,7 +1605,8 @@ fn both_write_checks_follow_lookup_operations() {
         panic!("Missing base stub")
     };
     let base = parse_stub(&parse(base, RParserOptions::default()).tree());
-    let custom = "dispatch <- function(data, callback, ...) declare(oak(callback = MatchFun))";
+    let custom =
+        "dispatch <- function(data, callback, ...) declare(oak({ MatchFun(.(callback)) }))";
     let custom = parse_stub(&parse(custom, RParserOptions::default()).tree());
     assert_eq!(custom.diagnostics(), []);
     let table = DeclarationTable::new([("base", &base), ("other", &custom)]);

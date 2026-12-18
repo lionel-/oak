@@ -3,18 +3,18 @@ use std::fmt;
 use oak_core::identifier::is_dot_dot_n;
 use oak_core::identifier::is_valid_symbol;
 
-use crate::declaration::ArgumentEntry;
-use crate::declaration::ArgumentRule;
 use crate::declaration::Condition;
 use crate::declaration::Declaration;
-use crate::declaration::EffectEntry;
 use crate::declaration::EnvOperand;
 use crate::declaration::EnvOperation;
-use crate::declaration::Evaluation;
 use crate::declaration::FormalRef;
 use crate::declaration::Hole;
+use crate::declaration::Lookup;
 use crate::declaration::Operand;
-use crate::declaration::QualifiedWord;
+use crate::declaration::Operation;
+use crate::declaration::QualifiedOperation;
+use crate::declaration::Statement;
+use crate::declaration::Tag;
 use crate::declaration::TypeExpr;
 use crate::effects::DirWalk;
 use crate::effects::SourceTarget;
@@ -31,8 +31,8 @@ const UNINTERPRETED_DEFAULT: &str = "uninterpreted()";
 
 /// Writes the declaration as a function literal that
 /// [`parse_declaration()`](super::parse_declaration()) reads back to an equal
-/// declaration. Entries take a canonical form: named entries first, optional
-/// arguments at their defaults left out.
+/// declaration. Named entries come first, then the block, on one line, with
+/// optional arguments at their defaults left out.
 impl fmt::Display for Declaration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("function(")?;
@@ -52,94 +52,83 @@ impl fmt::Display for Declaration {
         }
         f.write_str(") declare(oak(")?;
 
-        let mut first = true;
-        for entry in &self.arguments {
-            separate(f, &mut first)?;
-            self.write_argument(f, entry)?;
+        for (index, entry) in self.arguments.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{} = ", self.formal_text(entry.formal))?;
+            if let Some(Tag::PackageName) = entry.tag {
+                f.write_str("PackageName")?;
+                if entry.ty.is_some() {
+                    f.write_str(" + ")?;
+                }
+            }
+            if let Some(ty) = &entry.ty {
+                write!(f, "{ty}")?;
+            }
         }
-        for effect in &self.effects {
-            separate(f, &mut first)?;
-            self.write_effect(f, effect)?;
+        if !self.statements.is_empty() {
+            if !self.arguments.is_empty() {
+                f.write_str(", ")?;
+            }
+            f.write_str("{ ")?;
+            for (index, statement) in self.statements.iter().enumerate() {
+                if index > 0 {
+                    f.write_str("; ")?;
+                }
+                self.write_statement(f, statement)?;
+            }
+            f.write_str(" }")?;
         }
         f.write_str("))")
     }
 }
 
-fn separate(f: &mut fmt::Formatter<'_>, first: &mut bool) -> fmt::Result {
-    if !*first {
-        f.write_str(", ")?;
-    }
-    *first = false;
-    Ok(())
-}
-
 impl Declaration {
-    /// The operand of `Returns()` in declaration syntax. Holes need the
+    /// The operand of a `Returns()` that holds no operation, in declaration
+    /// syntax (see `Declaration::return_operand()`). Holes need the
     /// signature to turn their formal references back into names.
     pub fn display_return_type(&self) -> Option<impl fmt::Display + '_> {
-        self.effects.iter().find_map(|effect| match effect {
-            EffectEntry::Returns(operand) => {
-                Some(fmt::from_fn(move |f| self.write_operand(f, operand)))
-            },
-            _ => None,
-        })
+        let operand = self.return_operand()?;
+        Some(fmt::from_fn(move |f| self.write_operand(f, operand)))
     }
 
-    fn write_argument(&self, f: &mut fmt::Formatter<'_>, entry: &ArgumentEntry) -> fmt::Result {
-        write!(f, "{} = ", self.formal_text(entry.formal))?;
-        if let Some(rule) = &entry.rule {
-            match rule {
-                ArgumentRule::Evaluation(evaluation) => self.write_evaluation(f, evaluation)?,
-                ArgumentRule::Lookup(lookup) => f.write_str(lookup.word())?,
-            }
-            if entry.ty.is_some() {
-                f.write_str(" + ")?;
-            }
-        }
-        if let Some(ty) = &entry.ty {
-            write!(f, "{ty}")?;
-        }
-        Ok(())
-    }
-
-    fn write_evaluation(&self, f: &mut fmt::Formatter<'_>, evaluation: &Evaluation) -> fmt::Result {
-        match evaluation {
-            Evaluation::Quote => f.write_str("Quote"),
-            Evaluation::EvalQ {
-                envir,
-                enclos,
-                timing,
-            } => {
-                let eager = (*timing == EvalTiming::Lazy).then_some("eager = FALSE");
-                self.write_word(f, "EvalQ", &[
-                    WordPart::Operand(None, envir.as_ref()),
-                    WordPart::Operand(Some("enclos"), enclos.as_ref()),
-                    WordPart::Text(eager),
-                ])
+    fn write_statement(&self, f: &mut fmt::Formatter<'_>, statement: &Statement) -> fmt::Result {
+        match statement {
+            Statement::Returns(operand) => {
+                f.write_str("Returns(")?;
+                self.write_operand(f, operand)?;
+                f.write_str(")")
             },
-            Evaluation::Bquote { where_env, splice } => self.write_word(f, "Bquote", &[
-                WordPart::Operand(Some("where"), where_env.as_ref()),
-                WordPart::Operand(Some("splice"), splice.as_ref()),
-            ]),
-            Evaluation::Substitute { env } => {
-                self.write_word(f, "Substitute", &[WordPart::Operand(
-                    Some("env"),
-                    env.as_ref(),
-                )])
+            Statement::Operation { operation, returns } => {
+                if let Operation::Lookup {
+                    lookup: Lookup::GetFunction,
+                    formal,
+                } = operation
+                {
+                    write!(f, "if (.(is.character({}))) ", self.formal_text(*formal))?;
+                }
+                if *returns {
+                    f.write_str("Returns(")?;
+                }
+                self.write_operation(f, operation)?;
+                if *returns {
+                    f.write_str(")")?;
+                }
+                Ok(())
             },
-            Evaluation::Qualified(word) => self.write_qualified(f, word),
         }
     }
 
-    /// Writes a core word with the parts that are present, bare when none
-    /// is.
-    fn write_word(
+    /// Writes a core operation with the parts that are present, bare when
+    /// none is.
+    fn write_call(
         &self,
         f: &mut fmt::Formatter<'_>,
-        word: &str,
-        parts: &[WordPart<'_>],
+        name: &str,
+        parts: &[CallPart<'_>],
     ) -> fmt::Result {
-        f.write_str(word)?;
+        f.write_str(name)?;
         let mut first = true;
         for part in parts {
             if !part.is_present() {
@@ -148,14 +137,14 @@ impl Declaration {
             f.write_str(if first { "(" } else { ", " })?;
             first = false;
             match part {
-                WordPart::Operand(name, Some(operand)) => {
+                CallPart::Operand(name, Some(operand)) => {
                     if let Some(name) = name {
                         write!(f, "{name} = ")?;
                     }
                     self.write_operand(f, operand)?;
                 },
-                WordPart::Text(Some(text)) => f.write_str(text)?,
-                WordPart::Operand(_, None) | WordPart::Text(None) => {},
+                CallPart::Text(Some(text)) => f.write_str(text)?,
+                CallPart::Operand(_, None) | CallPart::Text(None) => {},
             }
         }
         if !first {
@@ -164,14 +153,14 @@ impl Declaration {
         Ok(())
     }
 
-    fn write_effect(&self, f: &mut fmt::Formatter<'_>, effect: &EffectEntry) -> fmt::Result {
-        match effect {
-            EffectEntry::Attach { package } => {
+    fn write_operation(&self, f: &mut fmt::Formatter<'_>, operation: &Operation) -> fmt::Result {
+        match operation {
+            Operation::Attach { package } => {
                 f.write_str("Attach(")?;
                 self.write_operand(f, package)?;
                 f.write_str(")")
             },
-            EffectEntry::Source {
+            Operation::Source {
                 path,
                 envir,
                 target,
@@ -193,7 +182,7 @@ impl Declaration {
                 }
                 f.write_str(")")
             },
-            EffectEntry::Assign {
+            Operation::Assign {
                 name,
                 value,
                 envir,
@@ -216,39 +205,58 @@ impl Declaration {
                 }
                 f.write_str(")")
             },
-            EffectEntry::BindingOperator { access } => match access {
+            Operation::BindingOperator { access } => match access {
                 TargetAccess::Write => f.write_str("BindingOperator"),
                 TargetAccess::ReadWrite => f.write_str("BindingOperator(read = TRUE)"),
             },
-            EffectEntry::Eval {
+            Operation::Eval {
                 expr,
                 envir,
                 enclos,
-            } => self.write_word(f, "Eval", &[
-                WordPart::Operand(None, Some(expr)),
-                WordPart::Operand(Some("envir"), envir.as_ref()),
-                WordPart::Operand(Some("enclos"), enclos.as_ref()),
-            ]),
-            EffectEntry::PackageName { package } => {
-                f.write_str("PackageName(")?;
-                self.write_operand(f, package)?;
-                f.write_str(")")
+                timing,
+            } => {
+                let expr = Operand::Hole(expr.clone());
+                let eager = (*timing == EvalTiming::Lazy).then_some("eager = FALSE");
+                self.write_call(f, "Eval", &[
+                    CallPart::Operand(None, Some(&expr)),
+                    CallPart::Operand(Some("envir"), envir.as_ref()),
+                    CallPart::Operand(Some("enclos"), enclos.as_ref()),
+                    CallPart::Text(eager),
+                ])
             },
-            EffectEntry::Combine {
+            Operation::Bquote {
+                expr,
+                where_env,
+                splice,
+            } => {
+                let expr = Operand::Hole(Hole::Substitute(*expr));
+                self.write_call(f, "Bquote", &[
+                    CallPart::Operand(None, Some(&expr)),
+                    CallPart::Operand(Some("where"), where_env.as_ref()),
+                    CallPart::Operand(Some("splice"), splice.as_ref()),
+                ])
+            },
+            Operation::Substitute { expr, env } => {
+                let expr = Operand::Hole(Hole::Substitute(*expr));
+                self.write_call(f, "Substitute", &[
+                    CallPart::Operand(None, Some(&expr)),
+                    CallPart::Operand(Some("env"), env.as_ref()),
+                ])
+            },
+            Operation::Lookup { lookup, formal } => {
+                write!(f, "{}(.({}))", lookup.name(), self.formal_text(*formal))
+            },
+            Operation::Combine {
                 dots,
                 recursive,
                 use_names,
-            } => self.write_word(f, "Combine", &[
-                WordPart::Text(dots.map(|_| "...")),
-                WordPart::Operand(Some("recursive"), recursive.as_ref()),
-                WordPart::Operand(Some("use.names"), use_names.as_ref()),
+            } => self.write_call(f, "Combine", &[
+                CallPart::Text(dots.map(|_| "...")),
+                CallPart::Operand(Some("recursive"), recursive.as_ref()),
+                CallPart::Operand(Some("use.names"), use_names.as_ref()),
             ]),
-            EffectEntry::Returns(ty) => {
-                f.write_str("Returns(")?;
-                self.write_operand(f, ty)?;
-                f.write_str(")")
-            },
-            EffectEntry::Qualified(word) => self.write_qualified(f, word),
+            Operation::Hole(hole) => self.write_hole(f, hole),
+            Operation::Qualified(operation) => self.write_qualified(f, operation),
         }
     }
 
@@ -290,7 +298,7 @@ impl Declaration {
                 Ok(())
             },
             Operand::Type(TypeExpr::Environment(Some(operand))) => {
-                self.write_word(f, "Environment", &[WordPart::Operand(None, Some(operand))])
+                self.write_call(f, "Environment", &[CallPart::Operand(None, Some(operand))])
             },
             Operand::Type(ty) => write!(f, "{ty}"),
         }
@@ -310,18 +318,22 @@ impl Declaration {
         }
     }
 
-    fn write_qualified(&self, f: &mut fmt::Formatter<'_>, word: &QualifiedWord) -> fmt::Result {
+    fn write_qualified(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        operation: &QualifiedOperation,
+    ) -> fmt::Result {
         write!(
             f,
             "{}::{}",
-            vocabulary_name(&word.package),
-            vocabulary_name(&word.name)
+            vocabulary_name(&operation.package),
+            vocabulary_name(&operation.name)
         )?;
-        if word.arguments.is_empty() {
+        if operation.arguments.is_empty() {
             return Ok(());
         }
         f.write_str("(")?;
-        for (index, argument) in word.arguments.iter().enumerate() {
+        for (index, argument) in operation.arguments.iter().enumerate() {
             if index > 0 {
                 f.write_str(", ")?;
             }
@@ -338,20 +350,20 @@ impl Declaration {
     }
 }
 
-/// A part of a core word's call, which [`Declaration::write_word()`] leaves
-/// out when its value is `None`.
-enum WordPart<'a> {
+/// A part of a core operation's call, which [`Declaration::write_call()`]
+/// leaves out when its value is `None`.
+enum CallPart<'a> {
     /// An operand, positional when the name is `None`.
     Operand(Option<&'static str>, Option<&'a Operand>),
     /// Text written as is, such as `eager = FALSE` or a bare `...`.
     Text(Option<&'static str>),
 }
 
-impl WordPart<'_> {
+impl CallPart<'_> {
     fn is_present(&self) -> bool {
         match self {
-            WordPart::Operand(_, value) => value.is_some(),
-            WordPart::Text(text) => text.is_some(),
+            CallPart::Operand(_, value) => value.is_some(),
+            CallPart::Text(text) => text.is_some(),
         }
     }
 }
@@ -366,7 +378,7 @@ fn formal_symbol(name: &str) -> String {
     }
 }
 
-/// A package, word or argument name, which the parser decodes when it is
+/// A package, operation or argument name, which the parser decodes when it is
 /// written as a string. A name that isn't a valid symbol is written as a
 /// string literal, which reads back to the same name whatever characters it
 /// holds.
@@ -382,7 +394,7 @@ impl fmt::Display for TypeExpr {
         match self {
             TypeExpr::Never => f.write_str("Never"),
             TypeExpr::Environment(_) => f.write_str("Environment"),
-            TypeExpr::Atomic(kind) => f.write_str(kind.word()),
+            TypeExpr::Atomic(kind) => f.write_str(kind.type_name()),
         }
     }
 }

@@ -82,7 +82,6 @@ fn write_function<'db>(
         return f.write_str("function");
     };
     let declaration = function.declaration(db).as_deref();
-    let arguments = declaration.map_or(&[][..], |declaration| declaration.arguments());
     let result = declaration.and_then(|declaration| declaration.display_return_type());
     if in_union && result.is_some() {
         f.write_str("(")?;
@@ -93,11 +92,7 @@ fn write_function<'db>(
             f.write_str(", ")?;
         }
         let mut label = formal_symbol(&formal.name);
-        if let Some(ty) = arguments
-            .iter()
-            .find(|entry| entry.formal().index() == index)
-            .and_then(|entry| entry.ty())
-        {
+        if let Some(ty) = declaration.and_then(|declaration| declaration.formal_type(index)) {
             write!(label, ": {ty}")?;
         }
         if let Some(default) = &formal.default {

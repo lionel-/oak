@@ -16,10 +16,12 @@ tar_source <- function(
     envir = targets::tar_option_get("envir"),
     change_directory = FALSE
 ) {
-    declare(oak(Source(
-        .(files),
-        envir = if (.(missing(envir))) .(globalenv()) else .(envir),
-        target = "file_or_dir",
-        recursive = TRUE
-    )))
+    declare(oak({
+        Source(
+            .(files),
+            envir = if (.(missing(envir))) .(globalenv()) else .(envir),
+            target = "file_or_dir",
+            recursive = TRUE
+        )
+    }))
 }

@@ -1,9 +1,9 @@
-//! What a declaration does at a call. Each word of the vocabulary is
+//! What a declaration does at a call. Each operation of the vocabulary is
 //! implemented once here, and reads the arguments its operands name through
 //! the call's match to the declaration's signature ([`CallMatch`]). No rule
 //! here is keyed by a function's name: `bquote()`, `substitute()`, `c()` and
 //! `library()` behave as they do because their declarations use the
-//! `Bquote`, `Substitute`, `Combine` and `Attach` words.
+//! `Bquote()`, `Substitute()`, `Combine()` and `Attach()` operations.
 
 mod bquote;
 mod combine;
@@ -17,11 +17,10 @@ use oak_core::syntax_ext::RIdentifierExt;
 
 use crate::builder::call_head;
 use crate::builder::CallHead;
+use crate::declaration::ArgumentVisit;
 use crate::declaration::Condition;
 use crate::declaration::Declaration;
-use crate::declaration::EffectEntry;
 use crate::declaration::EnvOperand;
-use crate::declaration::Evaluation;
 use crate::declaration::Hole;
 use crate::declaration::Operand;
 use crate::declaration::TypeExpr;
@@ -62,8 +61,8 @@ use crate::value_eval::within_budget;
 use crate::value_eval::ValueBudget;
 
 /// How a call treats one of its arguments, compared between the callee the
-/// scan chose and an alternative one. Only words whose treatment follows from
-/// the call's syntax have one: `Bquote` and `Substitute` read bindings.
+/// scan chose and an alternative one. Only visits that follow from the call's
+/// syntax have one: `Bquote()` and `Substitute()` read bindings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ArgumentTreatment {
     Quote,
@@ -73,7 +72,8 @@ pub(crate) enum ArgumentTreatment {
     },
 }
 
-/// Where an `EvalQ` block runs, as one of the scope kinds the index has.
+/// Where a block evaluated in place runs, as one of the scope kinds the index
+/// has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EvalQScope {
     env: EvalEnv,
@@ -88,7 +88,7 @@ pub(crate) struct EvalQScope {
 }
 
 impl EvalQScope {
-    /// The `EvalQ` environment `env` at a call in a global scope or not.
+    /// The in-place environment `env` at a call in a global scope or not.
     ///
     /// The index has three places a block can run: the scope containing the
     /// call, a nested scope under it, and, at the top level of a file, the
@@ -107,28 +107,20 @@ impl EvalQScope {
 }
 
 impl Declaration {
-    /// Whether a call has an effect the scan applies: an argument rule, an
+    /// Whether a call has an effect the scan applies: an argument visit, an
     /// attach, a source, an assign, a binding operator, or an evaluated
-    /// expression.
+    /// value.
     pub fn has_effects(&self) -> bool {
         self.has_argument_effects() ||
-            self.effects().iter().any(|effect| {
-                matches!(
-                    effect,
-                    EffectEntry::Attach { .. } |
-                        EffectEntry::Source { .. } |
-                        EffectEntry::Assign { .. } |
-                        EffectEntry::BindingOperator { .. } |
-                        EffectEntry::Eval { .. }
-                )
-            })
+            self.has_attach() ||
+            self.has_source() ||
+            self.has_assign() ||
+            self.has_eval()
     }
 
     /// Whether static evaluation can compute a call's value.
     pub fn has_value(&self) -> bool {
-        self.effects()
-            .iter()
-            .any(|effect| matches!(effect, EffectEntry::Combine { .. }))
+        self.combine().is_some()
     }
 
     /// Whether the callee evaluates its arguments before it checks them,
@@ -154,8 +146,9 @@ impl Declaration {
             )
     }
 
-    /// Whether the scan selects this declaration as a handler. Argument
-    /// domains, lookup words and a type alone don't count. Calls with a
+    /// Whether the scan selects this declaration as a handler. Tags, lookup
+    /// operations and a type alone don't count, even when a lookup supplies
+    /// the result. Calls with a
     /// handler skip the ordinary writer check on their arguments.
     pub fn is_semantic(&self) -> bool {
         self.has_effects() ||
@@ -177,24 +170,26 @@ impl Declaration {
     }
 
     pub fn has_attach(&self) -> bool {
-        self.attach_entry().is_some()
+        self.attach_operand().is_some()
     }
 
     pub fn has_source(&self) -> bool {
-        self.source_entry().is_some()
+        self.source_operands().is_some()
     }
 
-    /// Whether the declaration has an `Assign` or a `BindingOperator`.
+    /// Whether the declaration has an `Assign()` or a `BindingOperator`.
     pub fn has_assign(&self) -> bool {
-        self.assign_entry().is_some() || self.binding_operator().is_some()
+        self.assign_operands().is_some() || self.binding_operator().is_some()
     }
 
+    /// Whether the call evaluates a value as code, `Eval(.(x))`. Evaluating
+    /// the written expression in place is an argument visit, not this.
     pub fn has_eval(&self) -> bool {
-        self.eval_entry().is_some()
+        self.indirect_eval().is_some()
     }
 
     pub fn has_argument_lookups(&self) -> bool {
-        self.arguments().iter().any(|arg| arg.lookup().is_some())
+        self.lookups().next().is_some()
     }
 
     pub fn has_domains(&self) -> bool {
@@ -204,12 +199,10 @@ impl Declaration {
     /// The formal whose syntax the call returns unchanged,
     /// `Returns(.(substitute(expr)))` for `quote()`.
     pub fn returns_quoted_formal(&self) -> Option<&str> {
-        self.effects().iter().find_map(|effect| match effect {
-            EffectEntry::Returns(Operand::Hole(Hole::Substitute(formal))) => {
-                Some(self.formal(*formal).name())
-            },
+        match self.return_operand()? {
+            Operand::Hole(Hole::Substitute(formal)) => Some(self.formal(*formal).name()),
             _ => None,
-        })
+        }
     }
 
     /// Whether the effects place evaluated bodies, source paths or assigned
@@ -224,37 +217,26 @@ impl Declaration {
     pub fn depends_on_placement(&self) -> bool {
         self.has_eval() ||
             self.has_source() ||
-            self.assign_entry().is_some() ||
-            self.arguments().iter().any(|entry| {
+            self.assign_operands().is_some() ||
+            self.visits().any(|(_, visit)| {
                 matches!(
-                    entry.evaluation(),
-                    Some(
-                        Evaluation::EvalQ {
-                            timing: EvalTiming::Eager,
-                            ..
-                        } | Evaluation::Bquote { .. }
-                    )
+                    visit,
+                    ArgumentVisit::InPlace {
+                        timing: EvalTiming::Eager,
+                        ..
+                    } | ArgumentVisit::Bquote { .. }
                 )
             })
     }
 
-    /// Whether a formal has an argument rule: `Quote`, `EvalQ`, `Bquote` or
-    /// `Substitute`. Without one, every argument of a call R accepts is an
-    /// ordinary argument, though an `Assign` value may be evaluated in
-    /// another environment, and the arguments of a misplaced call may be too
-    /// (see [`CallMatch::argument_effects()`]).
+    /// Whether a formal isn't an ordinary argument: the call captures it,
+    /// evaluates it in place, or reads it as `bquote()` or `substitute()`
+    /// does. Without one, every argument of a call R accepts is an ordinary
+    /// argument, though an `Assign()` value may be evaluated in another
+    /// environment, and the arguments of a misplaced call may be too (see
+    /// [`CallMatch::argument_effects()`]).
     pub fn has_argument_effects(&self) -> bool {
-        self.arguments().iter().any(|entry| {
-            matches!(
-                entry.evaluation(),
-                Some(
-                    Evaluation::Quote |
-                        Evaluation::EvalQ { .. } |
-                        Evaluation::Bquote { .. } |
-                        Evaluation::Substitute { .. }
-                )
-            )
-        })
+        self.visits().next().is_some()
     }
 }
 
@@ -282,10 +264,7 @@ impl CallMatch<'_> {
         // environment can move ahead of captured code only if it crosses no
         // effects. In particular `delayedAssign()` forces `x` before `assign.env`.
         let captured = |name: &str| {
-            !matches!(
-                declaration.evaluation_of(name),
-                None | Some(Evaluation::Qualified(_))
-            ) || delayed.is_some_and(|(value, _)| value == name)
+            declaration.visit_of(name).is_some() || delayed.is_some_and(|(value, _)| value == name)
         };
         // A handler agrees with written order unless an environment read
         // must cross captured code. The same code is exempt from the
@@ -314,18 +293,13 @@ impl CallMatch<'_> {
         });
         let mut arguments = Vec::with_capacity(self.matched.len());
         for argument in self.matched.arguments() {
-            let evaluation = argument
+            let visit = argument
                 .formal
-                .and_then(|formal| declaration.evaluation_of(formal));
-            let (effect, elsewhere) = match evaluation {
-                Some(evaluation) => argument_effect(
-                    &operands,
-                    evaluation,
-                    argument.value,
-                    is_global,
-                    in_order,
-                    ctx,
-                ),
+                .and_then(|formal| declaration.visit_of(formal));
+            let (effect, elsewhere) = match visit {
+                Some(visit) => {
+                    argument_effect(&operands, visit, argument.value, is_global, in_order, ctx)
+                },
                 _ => (None, false),
             };
             let elsewhere = elsewhere ||
@@ -356,10 +330,10 @@ impl CallMatch<'_> {
         Some(arguments)
     }
 
-    /// The captured `Assign` value and its evaluation environment, as in
+    /// The captured `Assign()` value and its evaluation environment, as in
     /// `delayedAssign()` with `eval.env`.
     fn delayed_value(&self) -> Option<(&str, &Operand)> {
-        let assign = self.declaration.assign_entry()?;
+        let assign = self.declaration.assign_operands()?;
         let value_envir = assign.value_envir?;
         let Operand::Hole(Hole::Force(formal) | Hole::Substitute(formal)) = assign.value else {
             return None;
@@ -369,7 +343,7 @@ impl CallMatch<'_> {
     }
 
     /// How the call treats each argument it supplies, by position, read from
-    /// the call's syntax alone. `None` when a word reads bindings to decide,
+    /// the call's syntax alone. `None` when a visit reads bindings to decide,
     /// or when R may place the arguments differently or rejects the call.
     pub(crate) fn argument_treatment(
         &self,
@@ -383,10 +357,10 @@ impl CallMatch<'_> {
         if !declaration.has_argument_effects() {
             return Some(Vec::new());
         }
-        let reads_bindings = declaration.arguments().iter().any(|entry| {
+        let reads_bindings = declaration.visits().any(|(_, visit)| {
             matches!(
-                entry.evaluation(),
-                Some(Evaluation::Bquote { .. } | Evaluation::Substitute { .. })
+                visit,
+                ArgumentVisit::Bquote { .. } | ArgumentVisit::Substitute { .. }
             )
         });
         if reads_bindings {
@@ -399,17 +373,17 @@ impl CallMatch<'_> {
                 .enumerate()
                 .filter_map(|(index, argument)| {
                     argument.value?;
-                    let treatment = match declaration.evaluation_of(argument.formal?)? {
-                        Evaluation::Quote => ArgumentTreatment::Quote,
-                        Evaluation::EvalQ { envir, timing, .. } => {
+                    let treatment = match declaration.visit_of(argument.formal?)? {
+                        ArgumentVisit::Capture => ArgumentTreatment::Quote,
+                        ArgumentVisit::InPlace { envir, timing, .. } => {
                             let env = operands.environment(
-                                envir.as_ref(),
+                                envir,
                                 &mut SyntaxReader::Comparison(declarations),
                                 is_global,
                             );
                             ArgumentTreatment::EvalQ {
                                 scope: EvalQScope::new(env),
-                                timing: *timing,
+                                timing,
                             }
                         },
                         _ => return None,
@@ -420,8 +394,8 @@ impl CallMatch<'_> {
         )
     }
 
-    /// The package `Attach` attaches, or `None` when the declaration has no
-    /// `Attach`, R rejects the call, or the call names no package
+    /// The package `Attach()` attaches, or `None` when the declaration has no
+    /// `Attach()`, R rejects the call, or the call names no package
     /// (`library()`). A package Oak can't name is `Dynamic`, as is any
     /// package when R may place the arguments differently: a pipe's
     /// left-hand side or a forwarded `...` may supply the package or
@@ -435,7 +409,7 @@ impl CallMatch<'_> {
     /// named by the value of `grid`. Then the packages either reading names
     /// are the dynamic attach's candidates.
     pub fn attach(&self, ctx: &mut CallContext<'_>) -> Option<AttachTarget> {
-        let package = self.declaration.attach_entry()?;
+        let package = self.declaration.attach_operand()?;
         match self.placement() {
             Placement::Rejected => return None,
             Placement::Uncertain => {
@@ -464,7 +438,7 @@ impl CallMatch<'_> {
     /// when the declaration has no `Source`, R rejects the call, or Oak can't
     /// tell either.
     pub fn source(&self, ctx: &mut CallContext<'_>) -> Option<SourceEffect> {
-        let (path, envir, target) = self.declaration.source_entry()?;
+        let (path, envir, target) = self.declaration.source_operands()?;
         let unresolved = |reason: &str| {
             log::trace!(
                 "Source call at {:?} unresolved: {reason}",
@@ -548,7 +522,7 @@ impl CallMatch<'_> {
     /// so no binding is published. An omitted environment keeps its binding
     /// in the caller's frame.
     pub fn assign(&self, ctx: &mut CallContext<'_>) -> Option<Vec<AssignBinding>> {
-        let assign = self.declaration.assign_entry()?;
+        let assign = self.declaration.assign_operands()?;
         if self.is_rejected() || self.is_misplaced() {
             return None;
         }
@@ -612,7 +586,7 @@ impl CallMatch<'_> {
         };
         let captured = self
             .declaration
-            .assign_entry()
+            .assign_operands()
             .and_then(|assign| match assign.value {
                 Operand::Hole(Hole::Substitute(formal)) => Some(operands.formal_name(*formal)),
                 _ => None,
@@ -633,7 +607,7 @@ impl CallMatch<'_> {
     /// frame it writes it in. `None` when the name is unknown, or when the
     /// call is rejected or misplaced.
     pub fn assigned_name(&self, ctx: &mut CallContext<'_>) -> Option<String> {
-        let assign = self.declaration.assign_entry()?;
+        let assign = self.declaration.assign_operands()?;
         if self.is_rejected() || self.is_misplaced() {
             return None;
         }
@@ -645,7 +619,7 @@ impl CallMatch<'_> {
     /// the caller. `None` means the target is unknown, including when the
     /// call is rejected or misplaced.
     pub fn literal_target(&self) -> Option<String> {
-        let assign = self.declaration.assign_entry()?;
+        let assign = self.declaration.assign_operands()?;
         if self.is_rejected() || self.is_misplaced() {
             return None;
         }
@@ -666,7 +640,7 @@ impl CallMatch<'_> {
     /// enclosing frames. The name must be a literal string, decoded, since no
     /// binding is tracked yet to read a value from.
     pub fn enclosing_write(&self, resolver: &dyn ImportsResolver) -> EnclosingWrite {
-        let Some(assign) = self.declaration.assign_entry() else {
+        let Some(assign) = self.declaration.assign_operands() else {
             return EnclosingWrite::None;
         };
         let Some(inherits) = assign.inherits else {
@@ -697,29 +671,28 @@ impl CallMatch<'_> {
         }
     }
 
-    /// The expression `Eval` evaluates, as the call supplies it. `None` for
-    /// a call that is rejected or misplaced.
+    /// The expression whose value `Eval(.(x))` evaluates, as the call
+    /// supplies it. `None` for a call that is rejected or misplaced.
     pub(crate) fn eval_expr(&self) -> Option<&AnyRExpression> {
-        let (Operand::Hole(Hole::Force(formal)), _) = self.declaration.eval_entry()? else {
-            return None;
-        };
+        let eval = self.declaration.indirect_eval()?;
         if self.is_rejected() || self.is_misplaced() {
             return None;
         }
-        self.matched.get(self.declaration.formal(*formal).name())
+        self.matched.get(self.declaration.formal(eval.expr).name())
     }
 
-    /// Whether `Eval` evaluates its expression in the caller's frame. When
+    /// Whether `Eval(.(x))` evaluates its code in the caller's frame. When
     /// another argument may have an effect, the frame is not identified
     /// (see [`Self::other_arguments_inert()`]).
     pub(crate) fn evaluates_in_caller(&self, ctx: &mut CallContext<'_>) -> bool {
-        let Some((Operand::Hole(Hole::Force(expr)), envir)) = self.declaration.eval_entry() else {
+        let Some(eval) = self.declaration.indirect_eval() else {
             return false;
         };
+        let envir = eval.envir;
         if self.is_rejected() || self.is_misplaced() {
             return false;
         }
-        let code = self.declaration.formal(*expr).name();
+        let code = self.declaration.formal(eval.expr).name();
         if !self.other_arguments_inert(|name| name == code, ctx) {
             return false;
         }
@@ -777,26 +750,16 @@ impl CallMatch<'_> {
         combine_values(elements)
     }
 
-    /// The result rule of a `Combine` entry: its operands when their placement
-    /// is certain, `Withheld` when it is not, and `NoRule` for a declaration
-    /// without the entry. The scan and type inference read the same operands
-    /// but get each argument's value from different places.
+    /// The result rule of a `Returns(Combine())`: its operands when their
+    /// placement is certain, `Withheld` when it is not, and `NoRule` for a
+    /// declaration without it. The scan and type inference read the same
+    /// operands but get each argument's value from different places.
     pub(super) fn combine_result(&self) -> DeclaredResult<'_> {
         let declaration = self.declaration;
-        let Some((dots, options)) = declaration
-            .effects()
-            .iter()
-            .find_map(|effect| match effect {
-                EffectEntry::Combine {
-                    dots,
-                    recursive,
-                    use_names,
-                } => Some((dots.is_some(), [recursive.as_ref(), use_names.as_ref()])),
-                _ => None,
-            })
-        else {
+        let Some(combine) = declaration.combine() else {
             return DeclaredResult::NoRule;
         };
+        let (dots, options) = (combine.dots, [combine.recursive, combine.use_names]);
         if self.placement() != Placement::Certain {
             return DeclaredResult::Withheld;
         }
@@ -813,7 +776,7 @@ impl CallMatch<'_> {
     }
 }
 
-/// The arguments a `Combine` entry reads, matched to this call.
+/// The arguments a `Combine()` reads, matched to this call.
 pub struct CombineOperands<'a> {
     matched: &'a MatchedArguments<'a>,
     dots: bool,
@@ -870,21 +833,18 @@ impl Declaration {
     /// move inert operands: they introduce neither scopes nor definitions.
     fn environment_argument(&self, name: &str) -> bool {
         let reads = |operand: &Operand| operand.reads_formal(self, name);
-        self.arguments()
-            .iter()
-            .any(|entry| match entry.evaluation() {
-                Some(Evaluation::EvalQ { envir, enclos, .. }) => {
-                    envir.iter().chain(enclos).any(reads)
-                },
-                Some(Evaluation::Bquote { where_env, .. }) => where_env.iter().any(reads),
-                Some(Evaluation::Substitute { env }) => env.iter().any(reads),
-                _ => false,
-            }) ||
-            self.assign_entry().is_some_and(|assign| {
-                assign
-                    .value_envir
-                    .is_some_and(|eval| reads(eval) || reads(assign.envir))
-            })
+        self.visits().any(|(_, visit)| match visit {
+            ArgumentVisit::InPlace { envir, enclos, .. } => {
+                envir.into_iter().chain(enclos).any(reads)
+            },
+            ArgumentVisit::Bquote { where_env, .. } => where_env.into_iter().any(reads),
+            ArgumentVisit::Substitute { env } => env.into_iter().any(reads),
+            ArgumentVisit::Capture => false,
+        }) || self.assign_operands().is_some_and(|assign| {
+            assign
+                .value_envir
+                .is_some_and(|eval| reads(eval) || reads(assign.envir))
+        })
     }
 
     /// A read-write operator binds the result of applying its right operand
@@ -905,11 +865,21 @@ impl Declaration {
         }])
     }
 
-    /// The argument domains `PackageName` entries declare.
+    /// The argument domains of the formals tagged `PackageName`. A string
+    /// names a package. A bare name does too when the `Attach()` operand
+    /// for the formal reads its written expression, as `library()`'s does
+    /// unless `character.only` is set. Nothing else enables bare names.
     pub fn package_domains(&self) -> impl Iterator<Item = ArgumentDomain<'_>> {
-        self.effects().iter().filter_map(|effect| match effect {
-            EffectEntry::PackageName { package } => self.package_domain(package),
-            _ => None,
+        self.package_formals().map(|formal| {
+            let name = self.formal(formal).name();
+            self.attach_operand()
+                .and_then(|package| self.package_domain(package))
+                .filter(|domain| domain.name == name)
+                .unwrap_or(ArgumentDomain {
+                    name,
+                    domain: Domain::Package { quoted: false },
+                    disabled_by: None,
+                })
         })
     }
 
@@ -948,66 +918,6 @@ impl Declaration {
             _ => None,
         }
     }
-
-    fn attach_entry(&self) -> Option<&Operand> {
-        self.effects().iter().find_map(|effect| match effect {
-            EffectEntry::Attach { package } => Some(package),
-            _ => None,
-        })
-    }
-
-    fn source_entry(&self) -> Option<(&Operand, &Operand, SourceTarget)> {
-        self.effects().iter().find_map(|effect| match effect {
-            EffectEntry::Source {
-                path,
-                envir,
-                target,
-            } => Some((path, envir, *target)),
-            _ => None,
-        })
-    }
-
-    fn assign_entry(&self) -> Option<AssignOperands<'_>> {
-        self.effects().iter().find_map(|effect| match effect {
-            EffectEntry::Assign {
-                name,
-                value,
-                envir,
-                value_envir,
-                inherits,
-            } => Some(AssignOperands {
-                name,
-                value,
-                envir,
-                value_envir: value_envir.as_ref(),
-                inherits: inherits.as_ref(),
-            }),
-            _ => None,
-        })
-    }
-
-    fn binding_operator(&self) -> Option<TargetAccess> {
-        self.effects().iter().find_map(|effect| match effect {
-            EffectEntry::BindingOperator { access } => Some(*access),
-            _ => None,
-        })
-    }
-
-    fn eval_entry(&self) -> Option<(&Operand, Option<&Operand>)> {
-        self.effects().iter().find_map(|effect| match effect {
-            EffectEntry::Eval { expr, envir, .. } => Some((expr, envir.as_ref())),
-            _ => None,
-        })
-    }
-}
-
-/// The operands of an `Assign` entry.
-struct AssignOperands<'d> {
-    name: &'d Operand,
-    value: &'d Operand,
-    envir: &'d Operand,
-    value_envir: Option<&'d Operand>,
-    inherits: Option<&'d Operand>,
 }
 
 /// The arguments of a call R rejects. R evaluates none of them, so each one
@@ -1026,29 +936,29 @@ fn inert_arguments(count: usize) -> Vec<ArgumentEffect> {
     vec![inert; count]
 }
 
-/// The effect of one argument whose formal has an `evaluation`, and whether
-/// R may evaluate the argument in an environment other than the caller's
-/// frame: an `EvalQ` block whose environment Oak doesn't identify, or the
-/// holes of a `Bquote` capture whose `where` is not the caller's frame.
+/// The effect of one argument whose formal has a `visit`, and whether R may
+/// evaluate the argument in an environment other than the caller's frame: a
+/// block evaluated in place in an environment Oak doesn't identify, or the
+/// holes of a `Bquote()` capture whose `where` is not the caller's frame.
 ///
 /// When `in_order` is false, argument matching or evaluation order leaves
 /// the supplied environment unidentified (see `CallMatch::argument_effects()`).
 fn argument_effect(
     operands: &CallOperands,
-    evaluation: &Evaluation,
+    visit: ArgumentVisit<'_>,
     value: Option<&AnyRExpression>,
     is_global: bool,
     in_order: bool,
     ctx: &mut CallContext<'_>,
 ) -> (Option<ResolvedArgumentEffect>, bool) {
-    match evaluation {
-        Evaluation::Quote => (
+    match visit {
+        ArgumentVisit::Capture => (
             Some(ResolvedArgumentEffect::Quote { holes: Vec::new() }),
             false,
         ),
-        Evaluation::EvalQ { envir, timing, .. } => {
+        ArgumentVisit::InPlace { envir, timing, .. } => {
             let env = match in_order {
-                true => operands.environment(envir.as_ref(), ctx, is_global),
+                true => operands.environment(envir, ctx, is_global),
                 false => CallEnv::Unknown,
             };
             let scope = EvalQScope::new(env);
@@ -1060,11 +970,11 @@ fn argument_effect(
             }
             let effect = ResolvedArgumentEffect::EvalQ {
                 env: scope.env,
-                timing: *timing,
+                timing,
             };
             (Some(effect), !scope.identified)
         },
-        Evaluation::Bquote { where_env, splice } => {
+        ArgumentVisit::Bquote { where_env, splice } => {
             // `..()` only splices under `splice = TRUE`. A flag that isn't a
             // static logical may be `TRUE`, so its `..()` holes count as
             // evaluated, and writes inside them as possible writes.
@@ -1077,11 +987,10 @@ fn argument_effect(
                 .unwrap_or_default();
             let elsewhere = !holes.is_empty() &&
                 (!in_order ||
-                    operands.environment(where_env.as_ref(), ctx, is_global) !=
-                        CallEnv::Caller);
+                    operands.environment(where_env, ctx, is_global) != CallEnv::Caller);
             (Some(ResolvedArgumentEffect::Quote { holes }), elsewhere)
         },
-        Evaluation::Substitute { env } => {
+        ArgumentVisit::Substitute { env } => {
             // Only the caller's frame is one the scan can query. Any other
             // environment names a frame or list it can't see into, so the
             // argument stays a plain quote. Substitution is disabled in the
@@ -1090,12 +999,11 @@ fn argument_effect(
                 Some(expr) if in_order => substitute::substituted_symbols(expr, ctx),
                 _ => Vec::new(),
             };
-            if !holes.is_empty() && !operands.substitutes_in_caller(env.as_ref(), ctx, is_global) {
+            if !holes.is_empty() && !operands.substitutes_in_caller(env, ctx, is_global) {
                 holes.clear();
             }
             (Some(ResolvedArgumentEffect::Quote { holes }), false)
         },
-        Evaluation::Qualified(_) => (None, false),
     }
 }
 

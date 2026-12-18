@@ -1015,7 +1015,7 @@ fn check_declared_binding(extra: &str, literals: &[bool]) {
         panic!("Missing base stub")
     };
     stub.set_source_text_override(&mut db).to(Some(format!(
-        "f <- function(x) {{ declare(oak(Returns(Never))) }}\n{extra}"
+        "f <- function(x) {{ declare(oak({{ Returns(Never) }})) }}\n{extra}"
     )));
     assert!(stub_declarations(&db, stub).declaration("f").is_some());
     base.set_source_files(&mut db, vec![]);

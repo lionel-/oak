@@ -8,5 +8,7 @@
 # are the same in all of them.
 
 `%<>%` <- function(lhs, rhs) {
-    declare(oak(BindingOperator(read = TRUE)))
+    declare(oak({
+        BindingOperator(read = TRUE)
+    }))
 }

@@ -19,22 +19,25 @@ use oak_core::syntax_ext::strip_parentheses;
 use oak_core::syntax_ext::AnyRStatementExt;
 use oak_core::syntax_ext::RIdentifierExt;
 
+use crate::declaration::facts::derive_visits;
+use crate::declaration::facts::formal_uses;
+use crate::declaration::facts::FormalUse;
 use crate::declaration::ArgumentEntry;
-use crate::declaration::ArgumentRule;
 use crate::declaration::AtomicKind;
 use crate::declaration::Condition;
 use crate::declaration::Declaration;
-use crate::declaration::EffectEntry;
 use crate::declaration::EnvOperand;
-use crate::declaration::Evaluation;
 use crate::declaration::FormalRef;
 use crate::declaration::Hole;
 use crate::declaration::Lookup;
 use crate::declaration::Operand;
-use crate::declaration::QualifiedWord;
+use crate::declaration::Operation;
+use crate::declaration::QualifiedArgument;
+use crate::declaration::QualifiedOperation;
+use crate::declaration::Statement;
+use crate::declaration::Tag;
 use crate::declaration::TypeExpr;
 use crate::declaration::TypePredicate;
-use crate::declaration::WordArgument;
 use crate::effects::DirWalk;
 use crate::effects::SourceTarget;
 use crate::effects::TargetAccess;
@@ -44,14 +47,13 @@ use crate::signature::is_generation;
 use crate::signature::match_arguments;
 use crate::signature::supplied_name;
 use crate::signature::ArgumentMatch;
-use crate::signature::Formal;
 use crate::signature::Signature;
 use crate::value::Value;
 use crate::value_eval::literal_value;
 
-/// A [`Declaration`] and the problems found while reading it. An entry with
-/// a problem is left out of the declaration, so the declaration holds what
-/// was read without guessing.
+/// A [`Declaration`] and the problems found while reading it. An entry or
+/// statement with a problem is left out of the declaration, so the
+/// declaration holds what was read without guessing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedDeclaration {
     pub declaration: Declaration,
@@ -66,32 +68,43 @@ pub struct DeclarationDiagnostic {
     pub message: String,
 }
 
-const EVALUATION_WORDS: &[&str] = &["Quote", "EvalQ", "Bquote", "Substitute"];
-const COMBINE_PARAMETERS: &[&str] = &["...", "recursive", "use.names"];
-const EFFECT_WORDS: &[&str] = &[
+/// The operations of the core vocabulary.
+const OPERATIONS: &[&str] = &[
     "Attach",
     "Source",
     "Assign",
     "BindingOperator",
     "Eval",
-    "PackageName",
+    "Bquote",
+    "Substitute",
+    "Get",
+    "GetFunction",
+    "MatchFun",
     "Combine",
     "Returns",
 ];
+const TAGS: &[&str] = &["PackageName"];
+const COMBINE_PARAMETERS: &[&str] = &["...", "recursive", "use.names"];
 
-const EXPECTED_EVALUATION: &str =
-    "A named entry takes `Quote`, `EvalQ()`, `Bquote`, `Substitute`, `Get`, `GetFunction`, `MatchFun`, a type word, or one of these words followed by `+` and a type word.";
+const EXPECTED_ENTRY: &str =
+    "A named entry takes the tag `PackageName`, a type such as `Character`, or the tag followed by `+` and a type.";
+const OPERATION_IN_ENTRY: &str =
+    "Operations go in the final block, as in `oak({ MatchFun(.(FUN)) })`, not in a named entry.";
 const EXPECTED_TYPE: &str =
     "A type is `Never`, `Environment` or an atomic type name such as `Character`.";
-const EXPECTED_EFFECT: &str = "An unnamed entry takes `Attach()`, `Source()`, `Assign()`, `BindingOperator`, `Eval()`, `PackageName()`, `Combine` or `Returns()`.";
+const EXPECTED_OPERATION: &str = "A statement is an operation such as `Attach()`, `Source()`, `Assign()`, `BindingOperator`, `Eval()`, `Bquote()`, `Substitute()`, `Get()`, `GetFunction()` or `MatchFun()`, a `.()` hole, or `Returns()`.";
+const EXPECTED_BLOCK: &str =
+    "Operations go in one final block, as in `oak({ Attach(.(package)) })`, even for one operation.";
 const EXPECTED_HOLE_CONTENT: &str = "A `.()` hole holds a formal, `substitute()` of a formal, or one of `parent.frame()`, `globalenv()`, `environment()` and `new.env()`.";
 const EXPECTED_CONDITION: &str = "An `if` condition takes a formal in a hole, as in `.(x)`, `.(missing(x))` or `.(is.environment(x))`.";
+const EXPECTED_GUARD: &str = "A statement's `if` tests `.(is.character(x))` for the formal `x` that `GetFunction()` looks up, as in `if (.(is.character(what))) GetFunction(.(what))`.";
 const EXPECTED_MISSING: &str = "`missing()` in a hole takes one formal, as in `.(missing(envir))`.";
 const MISSING_OUTSIDE_CONDITION: &str =
     "`.(missing())` is only an `if` condition, as in `if (.(missing(envir))) .(parent.frame()) else .(envir)`.";
-const DOTS_IN_HOLE: &str = "A `.()` hole holds the value of one formal, and the dots are not one value. Write a bare `...` where a word takes the dots, as in `Combine(...)`.";
+const DOTS_IN_HOLE: &str = "A `.()` hole holds the value of one formal, and the dots are not one value. Write a bare `...` where an operation takes the dots, as in `Combine(...)`.";
 const DOTS_AS_OPERAND: &str =
-    "The dots are not one value. Only a word that takes the dots, such as `Combine(...)`, accepts a bare `...`.";
+    "The dots are not one value. Only an operation that takes the dots, such as `Combine(...)`, accepts a bare `...`.";
+const ORDER: &str = "Oak applies a call's evaluations of written arguments first, then `Assign()` or `BindingOperator`, then `Attach()`, then `Source()`.";
 
 /// Read the declaration of `function`: the `oak()` entry of a `declare()`
 /// call (or `~declare()`) that is the first statement of its body. `None`
@@ -107,43 +120,18 @@ pub fn parse_declaration(function: &RFunctionDefinition) -> Option<ParsedDeclara
         signature,
         diagnostics,
         arguments: Vec::new(),
-        effects: Vec::new(),
-        lookup_ranges: Vec::new(),
+        statements: Vec::new(),
+        ranges: Vec::new(),
         held: Vec::new(),
-        forced: Vec::new(),
-        entry_forced: Vec::new(),
     };
     if let Ok(arguments) = oak.arguments() {
+        let mut block = false;
         for argument in arguments.items().iter().flatten() {
-            parser.entry(&argument);
+            parser.entry(&argument, &mut block);
         }
     }
-    parser.check_forced_captures();
-
-    let mut declaration = Declaration {
-        signature: parser.signature,
-        arguments: parser.arguments,
-        effects: parser.effects,
-    };
-    // Calls with handlers skip the writer check, so a lookup on any
-    // parameter would be ignored. The handler may follow the lookup.
-    if !parser.lookup_ranges.is_empty() && declaration.is_semantic() {
-        declaration
-            .arguments
-            .retain(|entry| entry.lookup().is_none());
-        for range in parser.lookup_ranges {
-            parser.diagnostics.push(DeclarationDiagnostic {
-                range,
-                message: String::from(
-                    "A lookup word can't be used in a declaration with handlers.",
-                ),
-            });
-        }
-    }
-    Some(ParsedDeclaration {
-        declaration,
-        diagnostics: parser.diagnostics,
-    })
+    parser.check_visits();
+    Some(parser.finish())
 }
 
 /// The `oak(...)` call inside the `declare()` that starts `function`'s body.
@@ -183,51 +171,38 @@ struct Parser {
     signature: Signature,
     diagnostics: Vec<DeclarationDiagnostic>,
     arguments: Vec<ArgumentEntry>,
-    effects: Vec<EffectEntry>,
-    /// Accepted lookup entries, for the check against handlers.
-    lookup_ranges: Vec<TextRange>,
-    /// The kinds held once that an accepted entry already has.
+    statements: Vec<Statement>,
+    /// The range of each accepted statement, for the diagnostics that
+    /// compare statements.
+    ranges: Vec<TextRange>,
+    /// The kinds held once that an accepted statement already has.
     held: Vec<HeldOnce>,
-    /// The formals that accepted entries force, with where and how.
-    forced: Vec<(FormalRef, TextRange, Forcing)>,
-    /// The formals the entry being read forces, kept only if it is accepted.
-    entry_forced: Vec<(FormalRef, TextRange, Forcing)>,
 }
 
-/// How an entry forces a formal, for the contradiction diagnostic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Forcing {
-    /// A `.(x)` hole.
-    Hole,
-    /// `Combine(...)`, which forces the dots.
-    CombinedDots,
-}
-
-/// An entry kind that the effect backend holds once per function, so a
-/// second entry would have to replace the first.
+/// A kind of operation that a declaration holds at most once, so a second
+/// one would have to replace the first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HeldOnce {
     Attach,
     Source,
-    Eval,
+    IndirectEval,
     Assignment,
-    Result,
     ArgumentHandler,
 }
 
-/// What an expression is, as a word.
+/// What an expression is, as a name of the vocabulary.
 enum Head {
-    /// A core word, bare (`Quote`) or called (`EvalQ(...)`).
+    /// A core name, bare (`BindingOperator`) or called (`Eval(...)`).
     Core { name: String, call: Option<RCall> },
-    /// A package's word, bare (`pkg::Word`) or called (`pkg::Word(...)`).
+    /// A package's operation, bare (`pkg::Op`) or called (`pkg::Op(...)`).
     Qualified {
         package: String,
         name: String,
         call: Option<RCall>,
     },
-    /// A malformed package word, already reported.
+    /// A malformed package operation, already reported.
     Invalid,
-    /// Not a word.
+    /// Not a name of the vocabulary.
     Other,
 }
 
@@ -235,7 +210,7 @@ enum Head {
 enum Slot {
     /// A hole or an `if` between holes.
     Value,
-    /// A value slot that also takes type words.
+    /// A value slot that also takes types.
     Type,
     /// A type slot that also takes an environment operand and optional `else`.
     Return,
@@ -245,20 +220,75 @@ enum Slot {
 }
 
 impl Parser {
-    fn entry(&mut self, argument: &RArgument) {
+    fn finish(mut self) -> ParsedDeclaration {
+        let mut declaration = Declaration {
+            visits: derive_visits(&self.statements),
+            signature: self.signature,
+            arguments: self.arguments,
+            statements: self.statements,
+        };
+        // Calls with handlers skip the writer check, so a lookup would be
+        // ignored. The handler may come before or after the lookup.
+        if declaration.lookups().next().is_some() && declaration.is_semantic() {
+            let mut kept = Vec::new();
+            for (statement, range) in declaration.statements.into_iter().zip(self.ranges) {
+                if matches!(statement, Statement::Operation {
+                    operation: Operation::Lookup { .. },
+                    ..
+                }) {
+                    self.diagnostics.push(DeclarationDiagnostic {
+                        range,
+                        message: String::from(
+                            "A lookup operation can't be used in a declaration with handlers.",
+                        ),
+                    });
+                    continue;
+                }
+                kept.push(statement);
+            }
+            declaration.visits = derive_visits(&kept);
+            declaration.statements = kept;
+        }
+        ParsedDeclaration {
+            declaration,
+            diagnostics: self.diagnostics,
+        }
+    }
+
+    fn entry(&mut self, argument: &RArgument, block: &mut bool) {
         let range = argument.syntax().text_trimmed_range();
         let Some(value) = argument.value() else {
             self.error(range, "An entry needs a value.");
             return;
         };
-        self.entry_forced.clear();
         match argument.name_clause() {
-            Some(clause) => self.argument_entry(&clause, &value, range),
-            None => self.effect_entry(&value, range),
+            Some(clause) => {
+                if *block {
+                    self.error(range, "The block comes last, after the named entries.");
+                    return;
+                }
+                self.argument_entry(&clause, &value, range);
+            },
+            None => {
+                let AnyRExpression::RBracedStatements(braced) = &value else {
+                    self.error(range, EXPECTED_BLOCK);
+                    return;
+                };
+                if *block {
+                    self.error(range, "A declaration has one block.");
+                    return;
+                }
+                *block = true;
+                for statement in braced.statements().iter() {
+                    if let Some(expr) = statement.expression() {
+                        self.statement(&expr);
+                    }
+                }
+            },
         }
     }
 
-    /// `formal = Rule`, `formal = Type` or `formal = Rule + Type`.
+    /// `formal = Tag`, `formal = Type` or `formal = Tag + Type`.
     fn argument_entry(
         &mut self,
         clause: &RArgumentNameClause,
@@ -280,129 +310,524 @@ impl Parser {
 
         let parts = match value {
             AnyRExpression::RBinaryExpression(binary) if is_plus(binary) => {
-                self.rule_and_type(binary)
+                self.tag_and_type(binary)
             },
-            _ if core_name(value).is_some_and(|name| is_type_word(&name)) => {
-                self.type_word(value, Slot::Type).map(|ty| (None, Some(ty)))
+            _ if core_name(value).is_some_and(|name| is_type_name(&name)) => {
+                self.type_expr(value, Slot::Type).map(|ty| (None, Some(ty)))
             },
-            _ => self.argument_rule(value).map(|rule| (Some(rule), None)),
+            _ => self.tag(value).map(|tag| (Some(tag), None)),
         };
-        let Some((rule, ty)) = parts else {
+        let Some((tag, ty)) = parts else {
             return;
         };
-        let entry = ArgumentEntry { formal, rule, ty };
-        if entry.lookup().is_some() {
-            if self.signature.dots() == Some(formal.index()) {
-                self.error(range, "A lookup word needs a single formal, not `...`.");
-                return;
-            }
-            self.lookup_ranges.push(range);
-        }
-        if matches!(
-            entry.evaluation(),
-            Some(Evaluation::Bquote { .. } | Evaluation::Substitute { .. })
-        ) && !self.hold(HeldOnce::ArgumentHandler, range)
-        {
+        if tag.is_some() && self.signature.dots() == Some(formal.index()) {
+            self.error(range, "A tag needs a single formal, not `...`.");
             return;
         }
-        self.arguments.push(entry);
-        self.accept_forced();
+        self.arguments.push(ArgumentEntry { formal, tag, ty });
     }
 
-    fn rule_and_type(
+    fn tag_and_type(
         &mut self,
         binary: &RBinaryExpression,
-    ) -> Option<(Option<ArgumentRule>, Option<TypeExpr>)> {
+    ) -> Option<(Option<Tag>, Option<TypeExpr>)> {
         let left = binary.left().ok()?;
         let right = binary.right().ok()?;
-        let rule = self.argument_rule(&left)?;
-        let ty = self.type_word(&right, Slot::Type)?;
-        Some((Some(rule), Some(ty)))
+        let tag = self.tag(&left)?;
+        let ty = self.type_expr(&right, Slot::Type)?;
+        Some((Some(tag), Some(ty)))
     }
 
-    fn argument_rule(&mut self, expr: &AnyRExpression) -> Option<ArgumentRule> {
+    fn tag(&mut self, expr: &AnyRExpression) -> Option<Tag> {
         let range = expr.syntax().text_trimmed_range();
-        let head = self.head(expr);
-        let lookup = match &head {
-            Head::Core { name, .. } => Lookup::from_word(name),
-            _ => None,
+        let Some(name) = core_name(expr).filter(|name| name != ".") else {
+            self.error(range, EXPECTED_ENTRY);
+            return None;
         };
-        let Some(lookup) = lookup else {
-            return self.evaluation(head, range).map(ArgumentRule::Evaluation);
-        };
-        if matches!(expr, AnyRExpression::RCall(_)) {
-            let name = lookup.word();
-            self.error(range, format!("Write `{name}` without parentheses."));
+        if name == "PackageName" {
+            if matches!(expr, AnyRExpression::RCall(_)) {
+                self.error(range, "Write `PackageName` without parentheses.");
+                return None;
+            }
+            return Some(Tag::PackageName);
+        }
+        if OPERATIONS.contains(&name.as_str()) {
+            self.error(range, OPERATION_IN_ENTRY);
             return None;
         }
-        Some(ArgumentRule::Lookup(lookup))
+        self.name_error(&name, range, EXPECTED_ENTRY);
+        None
     }
 
-    fn evaluation(&mut self, head: Head, range: TextRange) -> Option<Evaluation> {
-        match head {
-            Head::Core { name, call } => match name.as_str() {
-                "Quote" => {
-                    self.word_arguments(&name, range, call.as_ref(), &[], &[])?;
-                    Some(Evaluation::Quote)
-                },
-                "Bquote" => {
-                    let arguments =
-                        self.word_arguments(&name, range, call.as_ref(), &["where", "splice"], &[
-                        ])?;
-                    let where_env = self.optional_operand(arguments[0].as_ref())?;
-                    let splice = self.optional_operand(arguments[1].as_ref())?;
-                    Some(Evaluation::Bquote { where_env, splice })
-                },
-                "Substitute" => {
-                    let arguments =
-                        self.word_arguments(&name, range, call.as_ref(), &["env"], &[])?;
-                    let env = self.optional_operand(arguments[0].as_ref())?;
-                    Some(Evaluation::Substitute { env })
-                },
-                "EvalQ" => {
-                    let arguments = self.word_arguments(
-                        &name,
-                        range,
-                        call.as_ref(),
-                        &["envir", "enclos", "eager"],
-                        &[],
-                    )?;
-                    let envir = self.optional_operand(arguments[0].as_ref())?;
-                    let enclos = self.optional_operand(arguments[1].as_ref())?;
-                    let timing = match &arguments[2] {
-                        None => EvalTiming::Eager,
-                        Some(eager) => match self.logical(eager, "eager")? {
-                            true => EvalTiming::Eager,
-                            false => EvalTiming::Lazy,
-                        },
-                    };
-                    Some(Evaluation::EvalQ {
-                        envir,
-                        enclos,
-                        timing,
-                    })
-                },
-                _ => {
-                    self.word_error(&name, range, EXPECTED_EVALUATION);
-                    None
-                },
+    /// Read one statement of the block and accept it unless it conflicts
+    /// with the statements before it.
+    fn statement(&mut self, expr: &AnyRExpression) {
+        let range = expr.syntax().text_trimmed_range();
+        let guarded = matches!(expr, AnyRExpression::RIfStatement(_));
+        let statement = match expr {
+            AnyRExpression::RIfStatement(guarded) => self.guarded(guarded, range),
+            AnyRExpression::RCall(call) if is_call_to(call, "Returns") => self.returns(call, range),
+            _ => match hole_call(expr) {
+                Some(hole) => self.hole_statement(&hole),
+                None => self
+                    .operation(expr, false)
+                    .map(|operation| Statement::Operation {
+                        operation,
+                        returns: false,
+                    }),
             },
+        };
+        let Some(statement) = statement else {
+            return;
+        };
+        if let (
+            false,
+            Statement::Operation {
+                operation:
+                    Operation::Lookup {
+                        lookup: Lookup::GetFunction,
+                        formal,
+                    },
+                ..
+            },
+        ) = (guarded, &statement)
+        {
+            let name = sym_quote_invalid(self.signature.formals()[formal.index()].name());
+            self.error(
+                range,
+                format!(
+                    "`GetFunction(.({name}))` is written under `if (.(is.character({name})))`: R looks up a string as a function and uses a function as it is."
+                ),
+            );
+            return;
+        }
+        if let Some(kind) = held_once(&statement) {
+            if !self.hold(kind, range) {
+                return;
+            }
+        }
+        if self.statements.iter().any(is_result) {
+            self.error(range, "`Returns()` comes last in the block.");
+            return;
+        }
+        if !self.check_order(&statement, range) {
+            return;
+        }
+        self.statements.push(statement);
+        self.ranges.push(range);
+    }
+
+    /// `if (.(is.character(x))) GetFunction(.(x))`.
+    fn guarded(&mut self, guarded: &RIfStatement, range: TextRange) -> Option<Statement> {
+        let condition = strip_parentheses(guarded.condition().ok()?);
+        let tested = hole_call(&condition)
+            .and_then(|hole| only_unnamed_argument(&hole))
+            .and_then(|content| match strip_parentheses(content) {
+                AnyRExpression::RCall(test) if is_call_to(&test, "is.character") => {
+                    match only_unnamed_argument(&test) {
+                        Some(AnyRExpression::RIdentifier(identifier)) => {
+                            Some(identifier.name_text())
+                        },
+                        _ => None,
+                    }
+                },
+                _ => None,
+            });
+        let Some(tested) = tested else {
+            self.error(range, EXPECTED_GUARD);
+            return None;
+        };
+        if guarded.else_clause().is_some() {
+            self.error(range, "A guarded statement has no `else`.");
+            return None;
+        }
+        let tested = self.forced_formal(&tested, condition.syntax().text_trimmed_range())?;
+        let body = self.unwrap_operand(&guarded.consequence().ok()?)?;
+        let operation = self.operation(&body, false)?;
+        let Operation::Lookup {
+            lookup: Lookup::GetFunction,
+            formal,
+        } = operation
+        else {
+            self.error(
+                range,
+                "Only `GetFunction()` takes an `is.character()` guard.",
+            );
+            return None;
+        };
+        if formal != tested {
+            let tested = sym_quote_invalid(self.signature.formals()[tested.index()].name());
+            let looked_up = sym_quote_invalid(self.signature.formals()[formal.index()].name());
+            self.error(
+                range,
+                format!("The guard tests `{tested}`, but `GetFunction()` looks up `{looked_up}`."),
+            );
+            return None;
+        }
+        Some(Statement::Operation {
+            operation,
+            returns: false,
+        })
+    }
+
+    /// `Returns(operation)` or `Returns(operand)`.
+    fn returns(&mut self, call: &RCall, range: TextRange) -> Option<Statement> {
+        let arguments =
+            self.operation_arguments("Returns", range, Some(call), &["value"], &["value"])?;
+        let value = arguments[0].as_ref()?;
+        let is_operation = match strip_parentheses(value.clone()) {
+            AnyRExpression::RCall(inner) if is_call_to(&inner, ".") => false,
+            AnyRExpression::RNamespaceExpression(_) => true,
+            expr => {
+                core_name(&expr).is_some_and(|name| OPERATIONS.contains(&name.as_str())) ||
+                    matches!(&expr, AnyRExpression::RCall(inner) if matches!(inner.function(), Ok(AnyRExpression::RNamespaceExpression(_))))
+            },
+        };
+        if is_operation {
+            let operation = self.operation(&strip_parentheses(value.clone()), true)?;
+            return Some(Statement::Operation {
+                operation,
+                returns: true,
+            });
+        }
+        self.operand(value, Slot::Return).map(Statement::Returns)
+    }
+
+    /// `.(x)` consumes a value, `.(substitute(x))` retains an expression.
+    fn hole_statement(&mut self, call: &RCall) -> Option<Statement> {
+        let hole = self.hole(call, Slot::Value)?;
+        if matches!(hole, Hole::Environment(_)) {
+            self.error(
+                call.syntax().text_trimmed_range(),
+                "A hole written as a statement holds a formal or `substitute()` of one.",
+            );
+            return None;
+        }
+        Some(Statement::Operation {
+            operation: Operation::Hole(hole),
+            returns: false,
+        })
+    }
+
+    fn operation(&mut self, value: &AnyRExpression, returns: bool) -> Option<Operation> {
+        let range = value.syntax().text_trimmed_range();
+        let (name, call) = match self.head(value) {
+            Head::Core { name, call } => (name, call),
             Head::Qualified {
                 package,
                 name,
                 call,
-            } => self
-                .qualified(package, name, call.as_ref())
-                .map(Evaluation::Qualified),
-            Head::Invalid => None,
+            } => {
+                return self
+                    .qualified(package, name, call.as_ref())
+                    .map(Operation::Qualified)
+            },
+            Head::Invalid => return None,
             Head::Other => {
-                self.error(range, EXPECTED_EVALUATION);
+                self.error(range, EXPECTED_OPERATION);
+                return None;
+            },
+        };
+        let call = call.as_ref();
+
+        if let Some(lookup) = Lookup::from_name(&name) {
+            return self.lookup(lookup, range, call);
+        }
+        match name.as_str() {
+            "Attach" => {
+                let arguments =
+                    self.operation_arguments(&name, range, call, &["package"], &["package"])?;
+                let package = self.operand(arguments[0].as_ref()?, Slot::Value)?;
+                Some(Operation::Attach { package })
+            },
+            "Source" => self.source(range, call),
+            "Assign" => {
+                let arguments = self.operation_arguments(
+                    &name,
+                    range,
+                    call,
+                    &["name", "value", "envir", "value_envir", "inherits"],
+                    &["name", "value", "envir"],
+                )?;
+                let bound_name = self.operand(arguments[0].as_ref()?, Slot::Value)?;
+                let value = self.operand(arguments[1].as_ref()?, Slot::Value)?;
+                let envir = self.operand(arguments[2].as_ref()?, Slot::Value)?;
+                let value_envir = self.optional_operand(arguments[3].as_ref())?;
+                let inherits = self.optional_operand(arguments[4].as_ref())?;
+                Some(Operation::Assign {
+                    name: bound_name,
+                    value,
+                    envir,
+                    value_envir,
+                    inherits,
+                })
+            },
+            "BindingOperator" => {
+                let arguments = self.operation_arguments(&name, range, call, &["read"], &[])?;
+                let read = match &arguments[0] {
+                    None => false,
+                    Some(read) => self.logical(read, "read")?,
+                };
+                let access = match read {
+                    true => TargetAccess::ReadWrite,
+                    false => TargetAccess::Write,
+                };
+                Some(Operation::BindingOperator { access })
+            },
+            "Eval" => self.eval(range, call),
+            "Bquote" => {
+                let arguments =
+                    self.operation_arguments(&name, range, call, &["expr", "where", "splice"], &[
+                        "expr",
+                    ])?;
+                let expr = self.written_expression("Bquote", arguments[0].as_ref()?, range)?;
+                let where_env = self.optional_operand(arguments[1].as_ref())?;
+                let splice = self.optional_operand(arguments[2].as_ref())?;
+                Some(Operation::Bquote {
+                    expr,
+                    where_env,
+                    splice,
+                })
+            },
+            "Substitute" => {
+                let arguments =
+                    self.operation_arguments(&name, range, call, &["expr", "env"], &["expr"])?;
+                let expr = self.written_expression("Substitute", arguments[0].as_ref()?, range)?;
+                let env = self.optional_operand(arguments[1].as_ref())?;
+                Some(Operation::Substitute { expr, env })
+            },
+            "Combine" => {
+                if !returns {
+                    self.error(
+                        range,
+                        "`Combine()` only describes a result: write `Returns(Combine(...))`.",
+                    );
+                    return None;
+                }
+                self.combine(range, call)
+            },
+            _ => {
+                self.name_error(&name, range, EXPECTED_OPERATION);
                 None
             },
         }
     }
 
-    fn type_word(&mut self, expr: &AnyRExpression, slot: Slot) -> Option<TypeExpr> {
+    /// `Get(.(x))`, `GetFunction(.(x))` or `MatchFun(.(x))`.
+    fn lookup(
+        &mut self,
+        lookup: Lookup,
+        range: TextRange,
+        call: Option<&RCall>,
+    ) -> Option<Operation> {
+        let name = lookup.name();
+        let Some(call) = call else {
+            self.error(
+                range,
+                format!("Write the formal `{name}()` looks up, as in `{name}(.(FUN))`."),
+            );
+            return None;
+        };
+        let arguments = self.operation_arguments(name, range, Some(call), &["x"], &["x"])?;
+        let Operand::Hole(Hole::Force(formal)) =
+            self.operand(arguments[0].as_ref()?, Slot::Value)?
+        else {
+            self.error(
+                range,
+                format!("`{name}()` takes a formal's value, as in `{name}(.(FUN))`."),
+            );
+            return None;
+        };
+        Some(Operation::Lookup { lookup, formal })
+    }
+
+    /// `Eval(expr, envir =, enclos =, eager = TRUE)`.
+    fn eval(&mut self, range: TextRange, call: Option<&RCall>) -> Option<Operation> {
+        let arguments = self.operation_arguments(
+            "Eval",
+            range,
+            call,
+            &["expr", "envir", "enclos", "eager"],
+            &["expr"],
+        )?;
+        let expr = match self.operand(arguments[0].as_ref()?, Slot::Value)? {
+            Operand::Hole(hole @ (Hole::Force(_) | Hole::Substitute(_))) => hole,
+            _ => {
+                self.error(
+                    range,
+                    "`Eval()` takes `.(x)`, a value that is code, or `.(substitute(x))`, the expression the caller wrote.",
+                );
+                return None;
+            },
+        };
+        let envir = self.optional_operand(arguments[1].as_ref())?;
+        let enclos = self.optional_operand(arguments[2].as_ref())?;
+        let timing = match &arguments[3] {
+            None => EvalTiming::Eager,
+            Some(eager) => match self.logical(eager, "eager")? {
+                true => EvalTiming::Eager,
+                false => EvalTiming::Lazy,
+            },
+        };
+        match &expr {
+            Hole::Force(_) if timing == EvalTiming::Lazy => {
+                self.error(
+                    range,
+                    "`eager = FALSE` takes the expression the caller wrote, `.(substitute(x))`: Oak can't delay evaluating a value.",
+                );
+                return None;
+            },
+            _ => {},
+        }
+        Some(Operation::Eval {
+            expr,
+            envir,
+            enclos,
+            timing,
+        })
+    }
+
+    /// The formal of `.(substitute(x))`, the written expression `operation`
+    /// reads.
+    fn written_expression(
+        &mut self,
+        operation: &'static str,
+        expr: &AnyRExpression,
+        range: TextRange,
+    ) -> Option<FormalRef> {
+        let Operand::Hole(Hole::Substitute(formal)) = self.operand(expr, Slot::Value)? else {
+            self.error(
+                range,
+                format!(
+                    "`{operation}()` takes the expression the caller wrote, as in `{operation}(.(substitute(expr)))`."
+                ),
+            );
+            return None;
+        };
+        Some(formal)
+    }
+
+    /// Statements apply in the order the scan applies a call's operations.
+    /// An `Eval()` of a value takes over the scan of the call, so it can't
+    /// be combined with operations that change the caller or how arguments
+    /// are visited, wherever it is written.
+    fn check_order(&mut self, statement: &Statement, range: TextRange) -> bool {
+        let indirect = |statement: &Statement| {
+            matches!(statement, Statement::Operation {
+                operation: Operation::Eval {
+                    expr: Hole::Force(_),
+                    ..
+                },
+                ..
+            })
+        };
+        let interacts = |statement: &Statement| {
+            rank(statement).is_some() ||
+                matches!(
+                    statement,
+                    Statement::Returns(Operand::Hole(Hole::Substitute(_))) |
+                        Statement::Operation {
+                            operation: Operation::Hole(Hole::Substitute(_)),
+                            ..
+                        }
+                )
+        };
+        let conflict = self.statements.iter().find(|earlier| {
+            (indirect(statement) && interacts(earlier)) ||
+                (interacts(statement) && indirect(earlier))
+        });
+        if let Some(earlier) = conflict {
+            let other = match indirect(statement) {
+                true => earlier,
+                false => statement,
+            };
+            self.error(
+                range,
+                format!(
+                    "An `Eval()` of a value can't be combined with `{}`: when Oak follows the evaluated code, it applies none of the call's other operations.",
+                    statement_name(other)
+                ),
+            );
+            return false;
+        }
+        let Some(own) = rank(statement) else {
+            return true;
+        };
+        let later = self
+            .statements
+            .iter()
+            .find(|earlier| rank(earlier).is_some_and(|earlier| earlier > own));
+        if let Some(earlier) = later {
+            self.error(
+                range,
+                format!(
+                    "`{}` can't come after `{}`. {ORDER}",
+                    statement_name(statement),
+                    statement_name(earlier)
+                ),
+            );
+            return false;
+        }
+        true
+    }
+
+    /// A formal's written expression is evaluated by one operation at most,
+    /// and not when the declaration also reads its value: the scan visits
+    /// each argument once. Retaining the expression alongside either is
+    /// coherent, as `function(x) { force(x); substitute(x) }` is. Each
+    /// diagnostic gives the position of the other statement, so that two
+    /// identical statements can be told apart.
+    fn check_visits(&mut self) {
+        let uses = formal_uses(&self.statements);
+        let evaluation = |formal: FormalRef, before: usize| {
+            uses[..before].iter().find_map(|other| match other.usage {
+                FormalUse::Evaluated(by) if other.formal == formal => Some((by, other.statement)),
+                _ => None,
+            })
+        };
+        let mut diagnostics = Vec::new();
+        for (index, current) in uses.iter().enumerate() {
+            let name = sym_quote_invalid(self.signature.formals()[current.formal.index()].name());
+            let range = self.ranges[current.statement];
+            let message = match current.usage {
+                FormalUse::Evaluated(by) => {
+                    let Some((first, other)) = evaluation(current.formal, index) else {
+                        continue;
+                    };
+                    format!(
+                        "`{name}` is evaluated as written here by `{}()` and at {:?} by `{}()`.",
+                        by.name(),
+                        self.ranges[other],
+                        first.name()
+                    )
+                },
+                FormalUse::Value => {
+                    let Some((by, other)) = evaluation(current.formal, uses.len()) else {
+                        continue;
+                    };
+                    let reported = uses[..index].iter().any(|earlier| {
+                        earlier.usage == FormalUse::Value &&
+                            earlier.formal == current.formal &&
+                            earlier.statement == current.statement
+                    });
+                    if reported {
+                        continue;
+                    }
+                    format!(
+                        "`{name}` is read as a value here, but `{}()` at {:?} evaluates its written expression.",
+                        by.name(),
+                        self.ranges[other]
+                    )
+                },
+                FormalUse::Retained => continue,
+            };
+            diagnostics.push(DeclarationDiagnostic { range, message });
+        }
+        diagnostics.sort_by_key(|diagnostic| diagnostic.range.start());
+        self.diagnostics.append(&mut diagnostics);
+    }
+
+    fn type_expr(&mut self, expr: &AnyRExpression, slot: Slot) -> Option<TypeExpr> {
         let range = expr.syntax().text_trimmed_range();
         match self.head(expr) {
             Head::Core { name, call } => {
@@ -412,7 +837,7 @@ impl Parser {
                     if let Some(call) = &call {
                         if slot == Slot::Return {
                             let arguments =
-                                self.word_arguments(&name, range, Some(call), &["envir"], &[
+                                self.operation_arguments(&name, range, Some(call), &["envir"], &[
                                     "envir",
                                 ])?;
                             let operand =
@@ -425,13 +850,15 @@ impl Parser {
                         }
                     }
                     TypeExpr::Environment(None)
-                } else if let Some(kind) = AtomicKind::ALL.iter().find(|kind| kind.word() == name) {
+                } else if let Some(kind) =
+                    AtomicKind::ALL.iter().find(|kind| kind.type_name() == name)
+                {
                     TypeExpr::Atomic(*kind)
                 } else {
-                    self.word_error(&name, range, EXPECTED_TYPE);
+                    self.name_error(&name, range, EXPECTED_TYPE);
                     return None;
                 };
-                self.word_arguments(&name, range, call.as_ref(), &[], &[])?;
+                self.operation_arguments(&name, range, call.as_ref(), &[], &[])?;
                 Some(ty)
             },
             Head::Invalid => None,
@@ -442,117 +869,8 @@ impl Parser {
         }
     }
 
-    fn effect_entry(&mut self, value: &AnyRExpression, range: TextRange) {
-        let Some(effect) = self.effect(value) else {
-            return;
-        };
-        if let Some(kind) = held_once(&effect) {
-            if !self.hold(kind, range) {
-                return;
-            }
-        }
-        self.effects.push(effect);
-        self.accept_forced();
-    }
-
-    fn effect(&mut self, value: &AnyRExpression) -> Option<EffectEntry> {
-        let range = value.syntax().text_trimmed_range();
-        let (name, call) = match self.head(value) {
-            Head::Core { name, call } => (name, call),
-            Head::Qualified {
-                package,
-                name,
-                call,
-            } => {
-                return self
-                    .qualified(package, name, call.as_ref())
-                    .map(EffectEntry::Qualified)
-            },
-            Head::Invalid => return None,
-            Head::Other => {
-                self.error(range, EXPECTED_EFFECT);
-                return None;
-            },
-        };
-        let call = call.as_ref();
-
-        match name.as_str() {
-            "Attach" => {
-                let arguments =
-                    self.word_arguments(&name, range, call, &["package"], &["package"])?;
-                let package = self.operand(arguments[0].as_ref()?, Slot::Value)?;
-                Some(EffectEntry::Attach { package })
-            },
-            "Source" => self.source(range, call),
-            "Assign" => {
-                let arguments = self.word_arguments(
-                    &name,
-                    range,
-                    call,
-                    &["name", "value", "envir", "value_envir", "inherits"],
-                    &["name", "value", "envir"],
-                )?;
-                let bound_name = self.operand(arguments[0].as_ref()?, Slot::Value)?;
-                let value = self.operand(arguments[1].as_ref()?, Slot::Value)?;
-                let envir = self.operand(arguments[2].as_ref()?, Slot::Value)?;
-                let value_envir = self.optional_operand(arguments[3].as_ref())?;
-                let inherits = self.optional_operand(arguments[4].as_ref())?;
-                Some(EffectEntry::Assign {
-                    name: bound_name,
-                    value,
-                    envir,
-                    value_envir,
-                    inherits,
-                })
-            },
-            "BindingOperator" => {
-                let arguments = self.word_arguments(&name, range, call, &["read"], &[])?;
-                let read = match &arguments[0] {
-                    None => false,
-                    Some(read) => self.logical(read, "read")?,
-                };
-                let access = match read {
-                    true => TargetAccess::ReadWrite,
-                    false => TargetAccess::Write,
-                };
-                Some(EffectEntry::BindingOperator { access })
-            },
-            "Eval" => {
-                let arguments =
-                    self.word_arguments(&name, range, call, &["expr", "envir", "enclos"], &[
-                        "expr",
-                    ])?;
-                let expr = self.operand(arguments[0].as_ref()?, Slot::Value)?;
-                let envir = self.optional_operand(arguments[1].as_ref())?;
-                let enclos = self.optional_operand(arguments[2].as_ref())?;
-                Some(EffectEntry::Eval {
-                    expr,
-                    envir,
-                    enclos,
-                })
-            },
-            "PackageName" => {
-                let arguments =
-                    self.word_arguments(&name, range, call, &["package"], &["package"])?;
-                let package = self.operand(arguments[0].as_ref()?, Slot::Value)?;
-                Some(EffectEntry::PackageName { package })
-            },
-            "Combine" => self.combine(range, call),
-            "Returns" => {
-                let arguments = self.word_arguments(&name, range, call, &["type"], &["type"])?;
-                let ty = self.operand(arguments[0].as_ref()?, Slot::Return)?;
-                Some(EffectEntry::Returns(ty))
-            },
-            _ => {
-                self.word_error(&name, range, EXPECTED_EFFECT);
-                None
-            },
-        }
-    }
-
-    /// `Source(path, envir, target = "file", recursive = FALSE)`.
-    fn source(&mut self, range: TextRange, call: Option<&RCall>) -> Option<EffectEntry> {
-        let arguments = self.word_arguments(
+    fn source(&mut self, range: TextRange, call: Option<&RCall>) -> Option<Operation> {
+        let arguments = self.operation_arguments(
             "Source",
             range,
             call,
@@ -605,7 +923,7 @@ impl Parser {
             "file_or_dir" => SourceTarget::FileOrDir(walk),
             _ => SourceTarget::File,
         };
-        Some(EffectEntry::Source {
+        Some(Operation::Source {
             path,
             envir,
             target,
@@ -613,15 +931,16 @@ impl Parser {
     }
 
     /// `Combine(..., recursive =, use.names =)`.
-    fn combine(&mut self, range: TextRange, call: Option<&RCall>) -> Option<EffectEntry> {
-        let arguments = self.word_arguments("Combine", range, call, COMBINE_PARAMETERS, &[])?;
+    fn combine(&mut self, range: TextRange, call: Option<&RCall>) -> Option<Operation> {
+        let arguments =
+            self.operation_arguments("Combine", range, call, COMBINE_PARAMETERS, &[])?;
         let recursive = self.optional_operand(arguments[1].as_ref())?;
         let use_names = self.optional_operand(arguments[2].as_ref())?;
         let dots = match call {
             None => None,
             Some(call) => self.combined_dots(call)?,
         };
-        Some(EffectEntry::Combine {
+        Some(Operation::Combine {
             dots,
             recursive,
             use_names,
@@ -642,7 +961,7 @@ impl Parser {
             let Some(value) = argument.value else {
                 self.error(
                     call.syntax().text_trimmed_range(),
-                    "An argument of a word needs a value.",
+                    "An argument of an operation needs a value.",
                 );
                 return None;
             };
@@ -667,23 +986,17 @@ impl Parser {
             };
             dots = Some(formal);
         }
-        // `c(...)` evaluates every element of the dots.
-        if let Some(formal) = dots {
-            let range = call.syntax().text_trimmed_range();
-            self.entry_forced
-                .push((formal, range, Forcing::CombinedDots));
-        }
         Some(dots)
     }
 
-    /// A package's word, with its arguments read as operands. Oak doesn't
-    /// know the word's parameters, so any names and positions are kept.
+    /// A package's operation, with its arguments read as operands. Oak
+    /// doesn't know the operation's parameters, so any names and positions are kept.
     fn qualified(
         &mut self,
         package: String,
         name: String,
         call: Option<&RCall>,
-    ) -> Option<QualifiedWord> {
+    ) -> Option<QualifiedOperation> {
         let mut arguments = Vec::new();
         if let Some(call) = call {
             let items = call.arguments().ok()?;
@@ -691,7 +1004,7 @@ impl Parser {
                 let Some(value) = argument.value() else {
                     self.error(
                         argument.syntax().text_trimmed_range(),
-                        "An argument of a word needs a value.",
+                        "An argument of an operation needs a value.",
                     );
                     return None;
                 };
@@ -700,22 +1013,22 @@ impl Parser {
                     None => None,
                 };
                 let value = self.operand(&value, Slot::Type)?;
-                arguments.push(WordArgument { name, value });
+                arguments.push(QualifiedArgument { name, value });
             }
         }
-        Some(QualifiedWord {
+        Some(QualifiedOperation {
             package,
             name,
             arguments,
         })
     }
 
-    /// Match the arguments of a core word written at `range` to its
+    /// Match the arguments of a core operation written at `range` to its
     /// parameters. One entry per parameter, `None` when the call doesn't
-    /// supply it. A bare word supplies none.
-    fn word_arguments(
+    /// supply it. A bare name supplies none.
+    fn operation_arguments(
         &mut self,
-        word: &str,
+        operation: &str,
         range: TextRange,
         call: Option<&RCall>,
         parameters: &[&str],
@@ -727,12 +1040,12 @@ impl Parser {
             Some(call) => {
                 let matched = match_arguments(&signature, call);
                 if matched.is_rejected() {
-                    let usage = format!("{word}({})", parameters.join(", "));
+                    let usage = format!("{operation}({})", parameters.join(", "));
                     self.error(range, format!("The arguments don't match `{usage}`."));
                     return None;
                 }
                 // The matcher reads a bare `...` as forwarded dots, which
-                // take no parameter. In a word that has no `...` of its own,
+                // take no parameter. In an operation that has no `...` of its own,
                 // it is an operand that the dots can't be.
                 let stray_dots =
                     matched
@@ -762,7 +1075,7 @@ impl Parser {
         if let Some((parameter, _)) = missing {
             self.error(
                 range,
-                format!("`{word}` needs an argument for `{parameter}`."),
+                format!("`{operation}` needs an argument for `{parameter}`."),
             );
             return None;
         }
@@ -789,7 +1102,7 @@ impl Parser {
             return None;
         }
         match slot {
-            Slot::Type | Slot::Return => self.type_word(&expr, slot).map(Operand::Type),
+            Slot::Type | Slot::Return => self.type_expr(&expr, slot).map(Operand::Type),
             Slot::Value | Slot::ReturnedEnvironment => {
                 self.error(
                     expr.syntax().text_trimmed_range(),
@@ -948,9 +1261,7 @@ impl Parser {
     }
 
     fn forced_formal(&mut self, name: &str, range: TextRange) -> Option<FormalRef> {
-        let formal = self.value_formal_in_hole(name, range)?;
-        self.entry_forced.push((formal, range, Forcing::Hole));
-        Some(formal)
+        self.value_formal_in_hole(name, range)
     }
 
     fn formal_in_hole(&mut self, name: &str, range: TextRange) -> Option<FormalRef> {
@@ -1006,7 +1317,7 @@ impl Parser {
         if operator.kind() == RSyntaxKind::COLON3 {
             self.error(
                 namespace.syntax().text_trimmed_range(),
-                "A package's word is written with `::`, not `:::`.",
+                "A package's operation is written with `::`, not `:::`.",
             );
             return Head::Invalid;
         }
@@ -1018,7 +1329,7 @@ impl Parser {
         let (Some(package), Some(name)) = (package, name) else {
             self.error(
                 namespace.syntax().text_trimmed_range(),
-                "A package's word is written `pkg::Word`, each name an identifier or a string that decodes.",
+                "A package's operation is written `pkg::Operation`, each name an identifier or a string that decodes.",
             );
             return Head::Invalid;
         };
@@ -1044,8 +1355,8 @@ impl Parser {
         self.signature.position(name).map(FormalRef)
     }
 
-    /// Record an entry of a kind held once. `false`, with a diagnostic, when
-    /// an earlier entry already holds it.
+    /// Record a statement of a kind held once. `false`, with a diagnostic,
+    /// when an earlier statement already holds it.
     fn hold(&mut self, kind: HeldOnce, range: TextRange) -> bool {
         if self.held.contains(&kind) {
             self.error(range, kind.message());
@@ -1055,55 +1366,12 @@ impl Parser {
         true
     }
 
-    fn accept_forced(&mut self) {
-        self.forced.append(&mut self.entry_forced);
-    }
-
-    /// A `.(x)` hole forces `x`, and `Combine(...)` forces the dots, which
-    /// contradicts an entry that captures them. The two can be written in
-    /// either order.
-    fn check_forced_captures(&mut self) {
-        let mut diagnostics = Vec::new();
-        for (formal, range, forcing) in &self.forced {
-            let Some(entry) = self.arguments.iter().find(|entry| entry.formal == *formal) else {
-                continue;
-            };
-            let captures = matches!(
-                entry.evaluation(),
-                Some(
-                    Evaluation::Quote |
-                        Evaluation::EvalQ { .. } |
-                        Evaluation::Bquote { .. } |
-                        Evaluation::Substitute { .. }
-                )
-            );
-            if !captures {
-                continue;
-            }
-            let Some(name) = self.signature.formals().get(formal.0).map(Formal::name) else {
-                continue;
-            };
-            let written = match forcing {
-                Forcing::Hole => format!(".({})", sym_quote_invalid(name)),
-                Forcing::CombinedDots => String::from("Combine(...)"),
-            };
-            diagnostics.push(DeclarationDiagnostic {
-                range: *range,
-                message: format!("`{written}` forces `{name}`, which its entry captures."),
-            });
-        }
-        self.diagnostics.append(&mut diagnostics);
-    }
-
-    fn word_error(&mut self, name: &str, range: TextRange, expected: &str) {
-        let known = EVALUATION_WORDS.contains(&name) ||
-            Lookup::from_word(name).is_some() ||
-            EFFECT_WORDS.contains(&name) ||
-            is_type_word(name);
+    fn name_error(&mut self, name: &str, range: TextRange, expected: &str) {
+        let known = OPERATIONS.contains(&name) || TAGS.contains(&name) || is_type_name(name);
         let message = match known {
             true => format!("`{name}` can't be used here. {expected}"),
             false => format!(
-                "Unknown word `{name}`. A word outside Oak's core vocabulary is written with its package, as in `pkg::{name}`."
+                "Unknown name `{name}`. A name outside Oak's core vocabulary is written with its package, as in `pkg::{name}`."
             ),
         };
         self.error(range, message);
@@ -1120,30 +1388,88 @@ impl Parser {
 impl HeldOnce {
     fn message(self) -> &'static str {
         match self {
-            HeldOnce::Attach => "A declaration holds at most one `Attach()` entry.",
-            HeldOnce::Source => "A declaration holds at most one `Source()` entry.",
-            HeldOnce::Eval => "A declaration holds at most one `Eval()` entry.",
+            HeldOnce::Attach => "A declaration holds at most one `Attach()`.",
+            HeldOnce::Source => "A declaration holds at most one `Source()`.",
+            HeldOnce::IndirectEval => "A declaration holds at most one `Eval()` of a value.",
             HeldOnce::Assignment => {
-                "A declaration holds at most one `Assign()` or `BindingOperator` entry."
+                "A declaration holds at most one `Assign()` or `BindingOperator`."
             },
-            HeldOnce::Result => "A declaration holds at most one `Combine` or `Returns()` entry.",
             HeldOnce::ArgumentHandler => {
-                "A declaration holds at most one `Bquote` or `Substitute` entry."
+                "A declaration holds at most one `Bquote()` or `Substitute()`."
             },
         }
     }
 }
 
-fn held_once(effect: &EffectEntry) -> Option<HeldOnce> {
-    match effect {
-        EffectEntry::Attach { .. } => Some(HeldOnce::Attach),
-        EffectEntry::Source { .. } => Some(HeldOnce::Source),
-        EffectEntry::Eval { .. } => Some(HeldOnce::Eval),
-        EffectEntry::Assign { .. } | EffectEntry::BindingOperator { .. } => {
-            Some(HeldOnce::Assignment)
-        },
-        EffectEntry::Combine { .. } | EffectEntry::Returns(_) => Some(HeldOnce::Result),
-        EffectEntry::PackageName { .. } | EffectEntry::Qualified(_) => None,
+/// The kind an operation is held once as, whether it is a statement or a
+/// result. A second result is already rejected: `Returns()` comes last.
+fn held_once(statement: &Statement) -> Option<HeldOnce> {
+    let Statement::Operation { operation, .. } = statement else {
+        return None;
+    };
+    match operation {
+        Operation::Attach { .. } => Some(HeldOnce::Attach),
+        Operation::Source { .. } => Some(HeldOnce::Source),
+        Operation::Eval {
+            expr: Hole::Force(_),
+            ..
+        } => Some(HeldOnce::IndirectEval),
+        Operation::Assign { .. } | Operation::BindingOperator { .. } => Some(HeldOnce::Assignment),
+        Operation::Bquote { .. } | Operation::Substitute { .. } => Some(HeldOnce::ArgumentHandler),
+        _ => None,
+    }
+}
+
+/// Whether a statement supplies the result. Only one does, the last.
+fn is_result(statement: &Statement) -> bool {
+    match statement {
+        Statement::Returns(_) => true,
+        Statement::Operation { returns, .. } => *returns,
+    }
+}
+
+/// When the scan applies a statement's operation, for those whose order
+/// matters: evaluations of written arguments, then the binding, then the
+/// attach, then the source.
+fn rank(statement: &Statement) -> Option<u8> {
+    let Statement::Operation { operation, .. } = statement else {
+        return None;
+    };
+    match operation {
+        Operation::Eval {
+            expr: Hole::Substitute(_),
+            ..
+        } |
+        Operation::Bquote { .. } |
+        Operation::Substitute { .. } => Some(0),
+        Operation::Assign { .. } | Operation::BindingOperator { .. } => Some(1),
+        Operation::Attach { .. } => Some(2),
+        Operation::Source { .. } => Some(3),
+        _ => None,
+    }
+}
+
+/// How a diagnostic names a statement.
+fn statement_name(statement: &Statement) -> String {
+    let Statement::Operation { operation, .. } = statement else {
+        return String::from("Returns()");
+    };
+    match operation {
+        Operation::Attach { .. } => String::from("Attach()"),
+        Operation::Source { .. } => String::from("Source()"),
+        Operation::Assign { .. } => String::from("Assign()"),
+        Operation::BindingOperator { .. } => String::from("BindingOperator"),
+        Operation::Eval {
+            expr: Hole::Substitute(_),
+            ..
+        } => String::from("Eval(.(substitute()))"),
+        Operation::Eval { .. } => String::from("Eval()"),
+        Operation::Bquote { .. } => String::from("Bquote()"),
+        Operation::Substitute { .. } => String::from("Substitute()"),
+        Operation::Lookup { lookup, .. } => format!("{}()", lookup.name()),
+        Operation::Combine { .. } => String::from("Combine()"),
+        Operation::Hole(_) => String::from(".(substitute())"),
+        Operation::Qualified(qualified) => format!("{}::{}()", qualified.package, qualified.name),
     }
 }
 
@@ -1180,8 +1506,8 @@ fn is_plus(binary: &RBinaryExpression) -> bool {
         .is_ok_and(|operator| operator.kind() == RSyntaxKind::PLUS)
 }
 
-/// A side of `pkg::Word`, as R reads it: an identifier without backticks, or
-/// a string's decoded value (`"\x57ord"` is `Word`). `None` for `...`, `..1`
+/// A side of `pkg::Operation`, as R reads it: an identifier without backticks, or
+/// a string's decoded value (`"\x45val"` is `Eval`). `None` for `...`, `..1`
 /// and a string whose escapes don't decode.
 fn selector_name(selector: &AnyRSelector) -> Option<String> {
     match selector {
@@ -1193,7 +1519,7 @@ fn selector_name(selector: &AnyRSelector) -> Option<String> {
     }
 }
 
-/// The name of a bare or called core word, without reporting anything.
+/// The name of a bare or called core name, without reporting anything.
 fn core_name(expr: &AnyRExpression) -> Option<String> {
     match expr {
         AnyRExpression::RIdentifier(identifier) => Some(identifier.name_text()),
@@ -1205,9 +1531,9 @@ fn core_name(expr: &AnyRExpression) -> Option<String> {
     }
 }
 
-fn is_type_word(name: &str) -> bool {
+fn is_type_name(name: &str) -> bool {
     matches!(name, "Never" | "Environment") ||
-        AtomicKind::ALL.iter().any(|kind| kind.word() == name)
+        AtomicKind::ALL.iter().any(|kind| kind.type_name() == name)
 }
 
 fn predicate_call(hole: &RCall) -> Option<(TypePredicate, RCall)> {

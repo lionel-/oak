@@ -190,7 +190,7 @@ fn test_package_headers_use_only_the_declaration_of_the_selected_literal() {
     let mut db = OakDatabase::new();
     let files = install_package(&mut db, "base", None, &[(
         "stop.R",
-        "stop <- function(msg) declare(oak(Returns(Integer)))",
+        "stop <- function(msg) declare(oak({ Returns(Integer) }))",
     )]);
     let Some(package) = files[0].package(&db) else {
         panic!("Missing base")
@@ -235,8 +235,8 @@ fn test_declared_type_words_follow_their_formals() {
     let Some(file) = stub_file(&db, "base") else {
         panic!("Missing base stub")
     };
-    let text = "f <- function(x, y = 1, ...) declare(oak(y = Double, x = Quote + Integer, Returns(Character)))\n\
-                g <- function(h = function() 1) declare(oak(Returns(.(h))))";
+    let text = "f <- function(x, y = 1, ...) declare(oak(y = Double, x = Integer, { .(substitute(x)); Returns(Character) }))\n\
+                g <- function(h = function() 1) declare(oak({ Returns(.(h)) }))";
     file.set_source_text_override(&mut db)
         .to(Some(text.to_string()));
     assert_eq!(
@@ -602,7 +602,7 @@ fn call_rules_follow_declarations_and_their_formal_references() {
     };
     let file = upsert(&mut db, "test.R", "flag <- FALSE; f('a', deep = flag)");
     for (body, expected) in [
-        ("Combine(..., recursive = .(deep))", r#""a""#),
+        ("Returns(Combine(..., recursive = .(deep)))", r#""a""#),
         ("Returns(Never)", "Never"),
         ("Returns(Character)", "character[?, NA?]"),
         (
@@ -611,7 +611,7 @@ fn call_rules_follow_declarations_and_their_formal_references() {
         ),
         ("Returns(.(deep))", "Unknown"),
     ] {
-        let source = format!("f <- function(..., deep = FALSE) declare(oak({body}))");
+        let source = format!("f <- function(..., deep = FALSE) declare(oak({{ {body} }}))");
         stub.set_source_text_override(&mut db).to(Some(source));
         assert_eq!(type_at(&db, file, "('a'"), shown(expected));
     }

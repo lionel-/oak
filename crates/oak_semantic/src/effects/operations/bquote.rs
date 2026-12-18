@@ -7,7 +7,7 @@ use oak_core::syntax_ext::RIdentifierExt;
 
 use crate::effects::QuoteHole;
 
-/// The unquote holes of an argument that the `Bquote` word captures, as
+/// The unquote holes of an argument that `Bquote()` reads, as
 /// `bquote()` does: the escaped argument of each `.(foo)` call, plus each
 /// `..(foo)` when `splice` is on. A `splice` flag that isn't a known logical
 /// may be `TRUE`, so its `..()` holes are possible.

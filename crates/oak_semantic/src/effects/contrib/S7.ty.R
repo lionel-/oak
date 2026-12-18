@@ -6,5 +6,7 @@
 # same signature since.
 
 `:=` <- function(lhs, rhs) {
-    declare(oak(BindingOperator))
+    declare(oak({
+        BindingOperator
+    }))
 }

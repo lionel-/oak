@@ -464,11 +464,11 @@ impl CallContext<'_> {
 
     /// Record `call` if its callee was resolved through imports.
     ///
-    /// Keep only the first ambiguity record per call site. Several words of
+    /// Keep only the first ambiguity record per call site. Several operations of
     /// a declaration can evaluate the same argument, repeating nested-call
     /// lookups and otherwise causing duplicate diagnostics. Repeated lookups
     /// return the same resolution because bindings and attaches do not change
-    /// while the words of one call are applied.
+    /// while the operations of one call are applied.
     fn record_callee_import(&mut self, call: &RCall, resolution: &CalleeResolution) {
         if resolution.origin != CalleeOrigin::Import {
             return;

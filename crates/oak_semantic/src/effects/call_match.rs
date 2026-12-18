@@ -1,7 +1,7 @@
 //! A call matched to its callee's declaration. It is the one place that
 //! decides whether R rejects the call and whether the scan can trust where
-//! the arguments go. Each word of the declaration reads its operands through
-//! it (see `words.rs`).
+//! the arguments go. Each operation of the declaration reads its operands through
+//! it (see `operations.rs`).
 
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRValue;
@@ -186,11 +186,8 @@ impl<'a> CallMatch<'a> {
                 if self.is_rejected() {
                     return uses;
                 }
-                for entry in self.declaration.arguments() {
-                    let Some(lookup) = entry.lookup() else {
-                        continue;
-                    };
-                    if !self.could_reach(argument, *matched, entry.formal()) {
+                for (formal, lookup) in self.declaration.lookups() {
+                    if !self.could_reach(argument, *matched, formal) {
                         continue;
                     }
                     let Some(usage) = argument_use(value, lookup) else {
@@ -277,7 +274,7 @@ mod tests {
     use crate::stubs::bundled_declarations;
     use crate::stubs::parse_stub;
 
-    const APPLY: &str = "function(X, FUN, ...) declare(oak(FUN = MatchFun))";
+    const APPLY: &str = "function(X, FUN, ...) declare(oak({ MatchFun(.(FUN)) }))";
 
     #[test]
     fn argument_uses_follow_the_signature_in_call_order() {
@@ -304,7 +301,7 @@ mod tests {
 
     #[test]
     fn argument_uses_distinguish_strings_and_bare_symbols() {
-        let declaration = "function(x, y, z) declare(oak(x = Get, y = GetFunction, z = MatchFun))";
+        let declaration = "function(x, y, z) declare(oak({ Get(.(x)); if (.(is.character(y))) GetFunction(.(y)); MatchFun(.(z)) }))";
         let strings: &[&[(&str, UseKind)]] = &[&[("a", Value)], &[("b", Callee)], &[("c", Callee)]];
         assert_uses(declaration, r#"f("a", "b", "c")"#, strings);
         assert_uses(declaration, r#"f(("a"), ("b"), ("c"))"#, strings);
@@ -315,7 +312,7 @@ mod tests {
 
     #[test]
     fn rejected_calls_add_no_argument_uses() {
-        let declaration = "function(f) declare(oak(f = MatchFun))";
+        let declaration = "function(f) declare(oak({ MatchFun(.(f)) }))";
         assert_uses(declaration, r#"g("source", 1)"#, &[&[], &[]]);
         assert_uses(declaration, r#"g("source", extra = 1)"#, &[&[], &[]]);
         assert_uses(declaration, "g(f = source, f = print, ...)", &[
@@ -364,7 +361,7 @@ mod tests {
 
     #[test]
     fn uncertain_argument_uses_include_each_kind_once() {
-        let declaration = "function(x, y, z) declare(oak(x = Get, y = GetFunction, z = MatchFun))";
+        let declaration = "function(x, y, z) declare(oak({ Get(.(x)); if (.(is.character(y))) GetFunction(.(y)); MatchFun(.(z)) }))";
         assert_uses(declaration, r#"f(..., "a")"#, &[&[], &[
             ("a", Value),
             ("a", Callee),

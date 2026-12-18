@@ -9,7 +9,6 @@ use oak_db::File;
 use oak_db::OakDatabase;
 use oak_db::Scope;
 use oak_scan::DbScan;
-use oak_semantic::declaration::Evaluation;
 use url::Url;
 
 use crate::infer::infer_scope_types;
@@ -113,27 +112,25 @@ fn rejected_arguments_create_no_scopes_or_types() {
     }
 }
 
+/// Every formal of every stub, probed with a `bquote()` hole (`escaped`), a
+/// symbol `substitute()` can replace (`bound`) and code neither visits
+/// (`inert`). Inference records a type exactly where the walk records a use.
+/// Only `quote()`, `bquote()` and `substitute()` leave some probe unvisited.
 #[test]
 fn stub_argument_rules_agree_with_the_walk() {
     let mut db = OakDatabase::new();
-    // `escaped` is a bquote hole, `bound` is a substitute hole, and
-    // neither word visits `inert`. An EvalQ body visits all three.
     let mut contents = String::from("function(bound) {\n");
-    let mut expected = Vec::new();
+    let mut probes = Vec::new();
     for (package, stub) in db.stub_files().files(&db) {
         for (name, declaration) in stub_declarations(&db, *stub).declarations() {
-            for entry in declaration.arguments() {
-                expected.push(match entry.evaluation() {
-                    None => continue,
-                    Some(Evaluation::Quote) => [false, false, false],
-                    Some(Evaluation::Bquote { .. }) => [true, false, false],
-                    Some(Evaluation::Substitute { .. }) => [false, true, false],
-                    Some(Evaluation::EvalQ { .. }) => [true; 3],
-                    Some(Evaluation::Qualified(_)) => panic!("unexpected qualified evaluation"),
-                });
-                let formal = declaration.formal(entry.formal()).name();
+            for formal in declaration.signature().formals() {
+                if formal.is_dots() {
+                    continue;
+                }
+                let formal = formal.name();
+                probes.push(format!("{package}::{name}({formal})"));
                 contents.push_str(&format!(
-                    "{package}::`{name}`({formal} = probe(.(escaped), bound, inert))\n"
+                    "{package}::`{name}`(`{formal}` = probe(.(escaped), bound, inert))\n"
                 ));
             }
         }
@@ -141,11 +138,12 @@ fn stub_argument_rules_agree_with_the_walk() {
     contents.push('}');
     let file = upsert(&mut db, &contents);
     let root = file.syntax_tree(&db);
-    assert_eq!(expected.len(), 20);
+    let mut unvisited = Vec::new();
+    let mut columns = vec![[false; 3]; probes.len()];
     for (column, marker) in ["escaped", "bound,", "inert"].into_iter().enumerate() {
-        let probes = contents.match_indices(marker);
-        assert_eq!(probes.clone().count(), expected.len());
-        for ((offset, _), expected) in probes.zip(&expected) {
+        let offsets = contents.match_indices(marker);
+        assert_eq!(offsets.clone().count(), probes.len());
+        for ((offset, _), visited) in offsets.zip(&mut columns) {
             let offset = TextSize::from(offset as u32);
             let scope = file.scope_at(&db, offset);
             let used = scope
@@ -161,10 +159,18 @@ fn stub_argument_rules_agree_with_the_walk() {
                 panic!("missing probe at {offset:?}")
             };
             let inferred = recorded(&db, scope, &ExpressionKey::new(&expression)).0;
-            assert_eq!(
-                (offset, used, inferred),
-                (offset, expected[column], expected[column])
-            );
+            assert_eq!((offset, used), (offset, inferred));
+            visited[column] = used;
         }
     }
+    for (probe, visited) in probes.iter().zip(&columns) {
+        if *visited != [true; 3] {
+            unvisited.push((probe.as_str(), *visited));
+        }
+    }
+    assert_eq!(unvisited, [
+        ("base::bquote(expr)", [true, false, false]),
+        ("base::quote(expr)", [false, false, false]),
+        ("base::substitute(expr)", [false, true, false]),
+    ]);
 }

@@ -8,5 +8,7 @@
 # are the same in all of them.
 
 test_that <- function(desc, code) {
-    declare(oak(code = EvalQ(.(new.env(parent = parent.frame())))))
+    declare(oak({
+        Eval(.(substitute(code)), envir = .(new.env(parent = parent.frame())))
+    }))
 }

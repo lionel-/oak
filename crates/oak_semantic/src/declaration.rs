@@ -1,30 +1,40 @@
-//! What a function declares about itself: the operators of Oak's closed
-//! vocabulary, applied to its formals.
+//! What a function declares about itself: tags and types for its arguments,
+//! and the operations of Oak's closed vocabulary it performs, in order.
 //!
 //! A declaration is written as the first statement of a function body:
 //!
 //! ```r
-//! source <- function(file, local = FALSE, echo = verbose, ...) {
-//!   declare(oak(Source(.(file), envir = if (.(local)) .(parent.frame()) else .(globalenv()))))
+//! with <- function(data, expr, ...) {
+//!   declare(oak({
+//!     Returns(Eval(.(substitute(expr)), envir = .(data), enclos = .(parent.frame())))
+//!   }))
 //! }
 //! ```
 //!
-//! Inside `oak()`, a named entry is about a formal (`expr = EvalQ(.(envir))`,
-//! `n = Integer`, `expr = Quote + Character`), and an unnamed entry is about
-//! the call (`Attach(...)`, `Returns(Never)`). A `.()` hole marks R code that
-//! reads the arguments; everything else is vocabulary. A word outside the core
-//! vocabulary is written with its package (`rlang::EvalTidy`).
+//! Inside `oak()`, a named entry describes what a formal accepts: a tag
+//! (`package = PackageName`), a type (`n = Integer`) or both
+//! (`package = PackageName + Character`). One final block, written even for
+//! one statement, lists the operations in the order the function performs
+//! them. `Returns()` says which value the call returns, and only `Returns()`
+//! does. A `.()` hole supplies R operands: `.(x)` is the value of the formal
+//! `x` and `.(substitute(x))` the expression the caller wrote for it. An
+//! operation outside the core vocabulary is written with its package
+//! (`rlang::EvalTidy()`).
 //!
 //! [`parse_declaration()`] reads a declaration from a function literal, and
-//! [`Declaration`]'s `Display` writes it back as a function literal. The IR
-//! holds no syntax and no database ids, so it compares equal across edits that
-//! keep the declaration and can be written to a stub and read back.
+//! [`Declaration`]'s `Display` writes it back as a function literal. The
+//! syntax is private to this module. Readers ask the declaration questions
+//! answered from facts derived once by the parser (see `facts.rs`). The
+//! declaration holds no syntax tree and no database ids, so it compares equal
+//! across edits that keep it and can be written to a stub and read back.
 
+mod facts;
 mod parse;
 mod print;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use facts::ArgumentVisit;
 pub use parse::parse_declaration;
 pub use parse::DeclarationDiagnostic;
 pub use parse::ParsedDeclaration;
@@ -36,8 +46,8 @@ pub use crate::signature::EnvOperation;
 use crate::signature::Formal;
 use crate::signature::Signature;
 
-/// A function's declaration: its signature and the entries of its
-/// `declare(oak(...))`.
+/// A function's declaration: its signature, its named entries and the
+/// statements of its block.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Declaration {
     /// The complete signature of the function literal, or a prefix of the
@@ -47,8 +57,11 @@ pub struct Declaration {
     signature: Signature,
     /// Named entries, one per formal at most, in source order.
     arguments: Vec<ArgumentEntry>,
-    /// Unnamed entries in source order.
-    effects: Vec<EffectEntry>,
+    /// The statements of the block, in source order.
+    statements: Vec<Statement>,
+    /// How the scan visits each formal that isn't an ordinary argument,
+    /// derived from the statements once, when the declaration is read.
+    visits: Vec<(FormalRef, VisitSource)>,
 }
 
 /// A formal of the declaration's signature, by position. Only the parser
@@ -56,20 +69,124 @@ pub struct Declaration {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FormalRef(usize);
 
-/// A named entry, `formal = Rule + Type`. At least one of the two
-/// parts is present.
+/// A named entry, `formal = Tag + Type`. At least one of the two parts is
+/// present.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ArgumentEntry {
+struct ArgumentEntry {
     formal: FormalRef,
-    rule: Option<ArgumentRule>,
+    tag: Option<Tag>,
     ty: Option<TypeExpr>,
 }
 
-/// A lookup adds uses to an ordinary argument, never to a captured one.
+/// What a formal accepts, for completions. A tag never installs a handler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Tag {
+    /// The formal names a package. A string does, and a bare name does when
+    /// the `Attach()` operand for this formal reads its written expression.
+    PackageName,
+}
+
+/// A statement of the block.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum ArgumentRule {
-    Evaluation(Evaluation),
-    Lookup(Lookup),
+enum Statement {
+    /// An operation. `returns` when it is written inside `Returns()`, so it
+    /// supplies the call's value as well as doing what it does. A
+    /// `GetFunction()` is always written under `if (.(is.character(x)))` for
+    /// its own formal `x`.
+    Operation { operation: Operation, returns: bool },
+    /// `Returns(operand)`: a type, a hole or a choice between them.
+    Returns(Operand),
+}
+
+/// One operation of the vocabulary with its operands. Each operation has
+/// this one representation whether it is a statement or a result.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Operation {
+    /// `Attach(package)`: attaches the package `package` names.
+    Attach { package: Operand },
+    /// `Source(path, envir, target = "file", recursive = FALSE)`: runs the
+    /// files `path` names in `envir`. `target` is `"file"`, `"dir"` or
+    /// `"file_or_dir"`; `recursive` applies to directories. A default path is
+    /// the default of the formal `path` reads.
+    Source {
+        path: Operand,
+        envir: Operand,
+        target: SourceTarget,
+    },
+    /// `Assign(name, value, envir, value_envir, inherits)`: binds the name
+    /// `name` holds to `value` in `envir`. `value_envir` is where a captured
+    /// value is evaluated when the binding is forced, as in
+    /// `delayedAssign()`; `inherits` makes the call bind in the nearest
+    /// enclosing frame that binds the name.
+    Assign {
+        name: Operand,
+        value: Operand,
+        envir: Operand,
+        value_envir: Option<Operand>,
+        inherits: Option<Operand>,
+    },
+    /// `BindingOperator(read = FALSE)` binds the name on the left to the
+    /// value on the right. With `read = TRUE`, the operator reads the name
+    /// and binds the computed result, as in `x %<>% f()`.
+    BindingOperator { access: TargetAccess },
+    /// `Eval(expr, envir =, enclos =, eager = TRUE)`. With
+    /// `.(substitute(x))`, the expression the caller wrote for `x` runs in
+    /// place, in `envir`, at the call or, with `eager = FALSE`, at an unknown
+    /// later time. With `.(x)`, the value of `x` is code evaluated at the
+    /// call. `enclos` has the meaning it has in `eval()`: where lookups
+    /// continue when `envir` is a list, data frame or pairlist rather than an
+    /// environment. An omitted `envir` or `enclos` is the caller's frame.
+    Eval {
+        expr: Hole,
+        envir: Option<Operand>,
+        enclos: Option<Operand>,
+        timing: EvalTiming,
+    },
+    /// `Bquote(.(substitute(expr)), where =, splice =)`: the written
+    /// expression, except for its `.()` holes, as `bquote()` reads it. The
+    /// holes are evaluated in `where`, the caller's frame when omitted, and
+    /// `..()` holes splice when `splice` is true, false when omitted.
+    Bquote {
+        expr: FormalRef,
+        where_env: Option<Operand>,
+        splice: Option<Operand>,
+    },
+    /// `Substitute(.(substitute(expr)), env =)`: the written expression with
+    /// the symbols `env` binds replaced, as `substitute()` does. An omitted
+    /// `env` is the caller's frame.
+    Substitute {
+        expr: FormalRef,
+        env: Option<Operand>,
+    },
+    /// `Get(.(x))`, `GetFunction(.(x))` or `MatchFun(.(x))`: the callee
+    /// looks up the name `x` holds.
+    Lookup { lookup: Lookup, formal: FormalRef },
+    /// `Combine(..., recursive =, use.names =)`: `c()`'s combination of the
+    /// elements of the function's `...`, with `c()`'s options. Only a result.
+    /// The dots are written bare, because a hole holds the value of one
+    /// formal and the dots are not one value. `dots` is the function's `...`
+    /// formal, `None` when the operation omits it, which combines no
+    /// elements. An omitted `recursive` is false and an omitted `use.names`
+    /// is true.
+    Combine {
+        dots: Option<FormalRef>,
+        recursive: Option<Operand>,
+        use_names: Option<Operand>,
+    },
+    /// A hole written as a statement: `.(x)` consumes the value of `x`, and
+    /// `.(substitute(x))` retains the written expression.
+    Hole(Hole),
+    /// A package's operation, which Oak stores without interpreting.
+    Qualified(QualifiedOperation),
+}
+
+/// Where a formal's visit comes from: the statement whose operation
+/// evaluates the written expression, or a retained expression that nothing
+/// evaluates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum VisitSource {
+    Capture,
+    Statement(usize),
 }
 
 /// How the callee uses a name written in an argument.
@@ -84,13 +201,14 @@ pub enum Lookup {
 }
 
 impl Lookup {
-    fn from_word(name: &str) -> Option<Self> {
-        [Self::Get, Self::GetFunction, Self::MatchFun]
-            .into_iter()
-            .find(|lookup| lookup.word() == name)
+    const ALL: [Self; 3] = [Self::Get, Self::GetFunction, Self::MatchFun];
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|lookup| lookup.name() == name)
     }
 
-    fn word(self) -> &'static str {
+    /// The operation's name in a declaration.
+    pub fn name(self) -> &'static str {
         match self {
             Self::Get => "Get",
             Self::GetFunction => "GetFunction",
@@ -99,101 +217,7 @@ impl Lookup {
     }
 }
 
-/// How the callee evaluates an argument.
-///
-/// An operand the declaration omits is `None` rather than its default, so
-/// the printer writes back what the declaration wrote. Each variant's
-/// documentation gives the meaning of an omitted operand. An omitted
-/// environment operand is read through [`Operand::environment_or_caller()`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Evaluation {
-    /// `Quote`: captured unevaluated.
-    Quote,
-    /// `EvalQ(envir, enclos =, eager = TRUE)`: captured, then evaluated in
-    /// `envir`, at the call or, with `eager = FALSE`, at an unknown later
-    /// time. `enclos` has the meaning it has in `eval()`: where lookups
-    /// continue when `envir` is a list, data frame or pairlist rather than an
-    /// environment. An omitted `envir` or `enclos` is the caller's frame, as
-    /// in `evalq(expr)`.
-    EvalQ {
-        envir: Option<Operand>,
-        enclos: Option<Operand>,
-        timing: EvalTiming,
-    },
-    /// `Bquote(where =, splice =)`: captured, except for its `.()` holes, as
-    /// `bquote()` does. The holes are evaluated in `where`, the caller's frame
-    /// when omitted, and `..()` holes splice when `splice` is true, false
-    /// when omitted.
-    Bquote {
-        where_env: Option<Operand>,
-        splice: Option<Operand>,
-    },
-    /// `Substitute(env =)`: captured, with the symbols `env` binds replaced,
-    /// as `substitute()` does. An omitted `env` is the caller's frame.
-    Substitute { env: Option<Operand> },
-    /// A package's word, which Oak stores without interpreting.
-    Qualified(QualifiedWord),
-}
-
-/// An unnamed entry: what the call does or returns.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum EffectEntry {
-    /// `Attach(package)`: attaches the package `package` names.
-    Attach { package: Operand },
-    /// `Source(path, envir, target = "file", recursive = FALSE)`: runs the
-    /// files `path` names in `envir`. `target` is `"file"`, `"dir"` or
-    /// `"file_or_dir"`; `recursive` applies to directories. A default path is
-    /// the default of the formal `path` reads.
-    Source {
-        path: Operand,
-        envir: Operand,
-        target: SourceTarget,
-    },
-    /// `Assign(name, value, envir, value_envir, inherits)`: binds the name
-    /// `name` holds to `value` in `envir`. `value_envir` is where the value
-    /// is evaluated, when that isn't the caller; `inherits` makes the call
-    /// bind in the nearest enclosing frame that binds the name.
-    Assign {
-        name: Operand,
-        value: Operand,
-        envir: Operand,
-        value_envir: Option<Operand>,
-        inherits: Option<Operand>,
-    },
-    /// `BindingOperator(read = FALSE)` binds the name on the left to the
-    /// value on the right. With `read = TRUE`, the operator reads the name
-    /// and binds the computed result, as in `x %<>% f()`.
-    BindingOperator { access: TargetAccess },
-    /// `Eval(expr, envir =, enclos =)`: evaluates the value of `expr` in
-    /// `envir`, with `envir` and `enclos` read as in
-    /// [`Evaluation::EvalQ`]. An omitted `envir` or `enclos` is the caller's
-    /// frame.
-    Eval {
-        expr: Operand,
-        envir: Option<Operand>,
-        enclos: Option<Operand>,
-    },
-    /// `PackageName(package)`: `package` names a package, for completions.
-    PackageName { package: Operand },
-    /// `Combine(..., recursive =, use.names =)`: the value is `c()`'s
-    /// combination of the elements of the function's `...`, with `c()`'s
-    /// options. The dots are written bare, because a hole holds the value of
-    /// one formal and the dots are not one value. `dots` is the function's
-    /// `...` formal, `None` when the word omits it, which combines no
-    /// elements. An omitted `recursive` is false and an omitted `use.names`
-    /// is true.
-    Combine {
-        dots: Option<FormalRef>,
-        recursive: Option<Operand>,
-        use_names: Option<Operand>,
-    },
-    /// `Returns(type)`: the type of the value the call returns.
-    Returns(Operand),
-    /// A package's word, which Oak stores without interpreting.
-    Qualified(QualifiedWord),
-}
-
-/// An operand of a word: a hole, a choice between operands, or a type.
+/// An operand of an operation: a hole, a choice between operands, or a type.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Operand {
     Hole(Hole),
@@ -201,10 +225,10 @@ pub enum Operand {
     If {
         condition: Condition,
         then: Box<Operand>,
-        /// Only a return can omit `else`, leaving the result undeclared.
+        /// Only a result can omit `else`, leaving it undeclared.
         otherwise: Option<Box<Operand>>,
     },
-    /// A type word. Only in a type position, such as `Returns()`.
+    /// A type. Only in a type position, such as `Returns()`.
     Type(TypeExpr),
 }
 
@@ -258,7 +282,7 @@ pub enum EnvOperand {
     NewWithParent(FormalRef),
 }
 
-/// Only a return type can say which environment the call returns.
+/// Only a result type can say which environment the call returns.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TypeExpr {
     Never,
@@ -277,19 +301,19 @@ pub enum AtomicKind {
     Character,
 }
 
-/// A word written with its package, `pkg::Word(...)`, with its arguments
-/// read as operands.
+/// An operation written with its package, `pkg::Operation(...)`, with its
+/// arguments read as operands.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct QualifiedWord {
-    pub package: String,
-    pub name: String,
-    pub arguments: Vec<WordArgument>,
+struct QualifiedOperation {
+    package: String,
+    name: String,
+    arguments: Vec<QualifiedArgument>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct WordArgument {
-    pub name: Option<String>,
-    pub value: Operand,
+struct QualifiedArgument {
+    name: Option<String>,
+    value: Operand,
 }
 
 impl Declaration {
@@ -313,25 +337,13 @@ impl Declaration {
         }
     }
 
-    pub fn arguments(&self) -> &[ArgumentEntry] {
-        &self.arguments
-    }
-
-    /// The named entry for `formal`, if any.
-    pub fn argument(&self, formal: FormalRef) -> Option<&ArgumentEntry> {
-        self.arguments.iter().find(|entry| entry.formal == formal)
-    }
-
-    /// How the callee evaluates the formal named `name`, if its entry says.
-    pub fn evaluation_of(&self, name: &str) -> Option<&Evaluation> {
+    /// The type a named entry declares for the formal at `index`.
+    pub fn formal_type(&self, index: usize) -> Option<&TypeExpr> {
         self.arguments
             .iter()
-            .find(|entry| self.formal(entry.formal).name() == name)?
-            .evaluation()
-    }
-
-    pub fn effects(&self) -> &[EffectEntry] {
-        &self.effects
+            .find(|entry| entry.formal.0 == index)?
+            .ty
+            .as_ref()
     }
 }
 
@@ -356,11 +368,11 @@ impl Operand {
         }
     }
 
-    /// The operand an environment operand of a core word stands for:
+    /// The operand an environment operand of a core operation stands for:
     /// `operand` when the declaration writes one, else `.(parent.frame())`,
-    /// the caller's frame. Every environment operand of the core words has
-    /// that default: `envir` and `enclos` of `EvalQ` and `Eval`, `where` of
-    /// `Bquote` and `env` of `Substitute`.
+    /// the caller's frame. Every environment operand of the core operations
+    /// has that default: `envir` and `enclos` of `Eval`, `where` of `Bquote`
+    /// and `env` of `Substitute`.
     pub fn environment_or_caller(operand: Option<&Operand>) -> &Operand {
         operand.unwrap_or(&CALLER_FRAME)
     }
@@ -370,30 +382,6 @@ impl FormalRef {
     /// The formal's position in the declaration's signature.
     pub fn index(self) -> usize {
         self.0
-    }
-}
-
-impl ArgumentEntry {
-    pub fn formal(&self) -> FormalRef {
-        self.formal
-    }
-
-    pub fn evaluation(&self) -> Option<&Evaluation> {
-        match &self.rule {
-            Some(ArgumentRule::Evaluation(evaluation)) => Some(evaluation),
-            _ => None,
-        }
-    }
-
-    pub fn lookup(&self) -> Option<Lookup> {
-        match self.rule {
-            Some(ArgumentRule::Lookup(lookup)) => Some(lookup),
-            _ => None,
-        }
-    }
-
-    pub fn ty(&self) -> Option<&TypeExpr> {
-        self.ty.as_ref()
     }
 }
 
@@ -407,8 +395,8 @@ impl AtomicKind {
         AtomicKind::Character,
     ];
 
-    /// The word for this kind in a declaration.
-    pub fn word(self) -> &'static str {
+    /// The name of this kind's type in a declaration.
+    pub fn type_name(self) -> &'static str {
         match self {
             AtomicKind::Raw => "Raw",
             AtomicKind::Logical => "Logical",

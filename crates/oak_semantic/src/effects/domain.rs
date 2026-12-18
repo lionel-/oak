@@ -16,7 +16,7 @@ use crate::signature::MatchKind;
 use crate::signature::MatchedArguments;
 use crate::signature::Signature;
 
-/// The argument domains of a callee, declared by its `PackageName` entries:
+/// The argument domains of a callee, declared by its `PackageName` tags:
 /// value categories accepted by selected arguments, used for completion
 /// candidates and package fetch hints. Domains describe accepted inputs, not
 /// effects or computed results, and don't drive semantic analysis. Arguments

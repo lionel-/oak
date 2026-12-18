@@ -22,7 +22,13 @@ observe <- function(
     autoDestroy = TRUE,
     ..stacktraceon = TRUE
 ) {
-    declare(oak(x = EvalQ(.(new.env(parent = parent.frame())), eager = FALSE)))
+    declare(oak({
+        Eval(
+            .(substitute(x)),
+            envir = .(new.env(parent = parent.frame())),
+            eager = FALSE
+        )
+    }))
 }
 
 reactive <- function(
@@ -34,7 +40,13 @@ reactive <- function(
     domain = getDefaultReactiveDomain(),
     ..stacktraceon = TRUE
 ) {
-    declare(oak(x = EvalQ(.(new.env(parent = parent.frame())), eager = FALSE)))
+    declare(oak({
+        Eval(
+            .(substitute(x)),
+            envir = .(new.env(parent = parent.frame())),
+            eager = FALSE
+        )
+    }))
 }
 
 renderPlot <- function(
@@ -49,9 +61,13 @@ renderPlot <- function(
     execOnResize = FALSE,
     outputArgs = list()
 ) {
-    declare(oak(
-        expr = EvalQ(.(new.env(parent = parent.frame())), eager = FALSE)
-    ))
+    declare(oak({
+        Eval(
+            .(substitute(expr)),
+            envir = .(new.env(parent = parent.frame())),
+            eager = FALSE
+        )
+    }))
 }
 
 renderPrint <- function(
@@ -61,9 +77,13 @@ renderPrint <- function(
     width = getOption("width"),
     outputArgs = list()
 ) {
-    declare(oak(
-        expr = EvalQ(.(new.env(parent = parent.frame())), eager = FALSE)
-    ))
+    declare(oak({
+        Eval(
+            .(substitute(expr)),
+            envir = .(new.env(parent = parent.frame())),
+            eager = FALSE
+        )
+    }))
 }
 
 renderTable <- function(
@@ -83,9 +103,13 @@ renderTable <- function(
     quoted = FALSE,
     outputArgs = list()
 ) {
-    declare(oak(
-        expr = EvalQ(.(new.env(parent = parent.frame())), eager = FALSE)
-    ))
+    declare(oak({
+        Eval(
+            .(substitute(expr)),
+            envir = .(new.env(parent = parent.frame())),
+            eager = FALSE
+        )
+    }))
 }
 
 renderText <- function(
@@ -95,9 +119,13 @@ renderText <- function(
     outputArgs = list(),
     sep = " "
 ) {
-    declare(oak(
-        expr = EvalQ(.(new.env(parent = parent.frame())), eager = FALSE)
-    ))
+    declare(oak({
+        Eval(
+            .(substitute(expr)),
+            envir = .(new.env(parent = parent.frame())),
+            eager = FALSE
+        )
+    }))
 }
 
 renderUI <- function(
@@ -106,7 +134,11 @@ renderUI <- function(
     quoted = FALSE,
     outputArgs = list()
 ) {
-    declare(oak(
-        expr = EvalQ(.(new.env(parent = parent.frame())), eager = FALSE)
-    ))
+    declare(oak({
+        Eval(
+            .(substitute(expr)),
+            envir = .(new.env(parent = parent.frame())),
+            eager = FALSE
+        )
+    }))
 }

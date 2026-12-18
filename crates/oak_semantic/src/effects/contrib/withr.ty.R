@@ -9,5 +9,7 @@
 
 # `expr` runs in `envir` when that frame exits.
 defer <- function(expr, envir = parent.frame(), priority = c("first", "last")) {
-    declare(oak(expr = EvalQ(.(envir), eager = FALSE)))
+    declare(oak({
+        Eval(.(substitute(expr)), envir = .(envir), eager = FALSE)
+    }))
 }

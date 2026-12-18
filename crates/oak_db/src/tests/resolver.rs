@@ -2134,8 +2134,8 @@ fn get_reads_the_value_behind_a_name_not_the_function() {
         .has_dynamic_exports());
 }
 
-const QUOTING_LAPPLY: &str = "lapply <- function(X, FUN, ...) declare(oak(X = Quote))";
-const REVERSED_LAPPLY: &str = "lapply <- function(FUN, X, ...) declare(oak(FUN = MatchFun))";
+const QUOTING_LAPPLY: &str = "lapply <- function(X, FUN, ...) declare(oak({ .(substitute(X)) }))";
+const REVERSED_LAPPLY: &str = "lapply <- function(FUN, X, ...) declare(oak({ MatchFun(.(FUN)) }))";
 
 #[test]
 fn unread_data_keeps_the_first_masked_handler() {
@@ -2310,7 +2310,7 @@ fn an_effect_free_declaration_masks_base_until_the_stub_changes() {
         let file = make_script(&mut db, "main.R", "library(shiny); quote(y <- 1)");
         for (text, count) in [
             ("", 0),
-            ("quote <- function(x) declare(oak(Returns(Never)))", 1),
+            ("quote <- function(x) declare(oak({ Returns(Never) }))", 1),
             ("", 0),
         ] {
             stub.set_source_text_override(&mut db)
@@ -2352,7 +2352,7 @@ fn relay(name: &str, donor: &str) -> Namespace {
 #[test]
 fn lookup_operations_alone_do_not_establish_a_lock() {
     // In R, `<<-` can reach the locked `lapply` binding in `base`. Without
-    // sources or an export list, `FUN = MatchFun` alone cannot tell Oak
+    // sources or an export list, `MatchFun(.(FUN))` alone cannot tell Oak
     // that the binding is locked.
     let mut db = TestDb::new();
     let (base, _) = make_package(&mut db, "base", Namespace::default(), &[]);
@@ -2528,17 +2528,17 @@ fn candidate_db(packages: &[(&str, &str, &str)], unread: &[&str]) -> TestDb {
     add_stub(
         &mut db,
         "same",
-        "f <- function(x, y) declare(oak(x = EvalQ(.(parent.frame()))))",
+        "f <- function(x, y) declare(oak({ Eval(.(substitute(x)), envir = .(parent.frame())) }))",
     );
     add_stub(
         &mut db,
         "quoter",
-        "f <- function(x, y) declare(oak(x = Quote))",
+        "f <- function(x, y) declare(oak({ .(substitute(x)) }))",
     );
     add_stub(
         &mut db,
         "third",
-        "f <- function(x, y) declare(oak(y = Quote))",
+        "f <- function(x, y) declare(oak({ .(substitute(y)) }))",
     );
     let libraries: Vec<_> = [
         ("same", "export(f)", ""),
@@ -2839,11 +2839,11 @@ fn test_attach_and_source_at_one_range() {
     // unrelated exports f. combo2 attaches the package it names. In a
     // loop, its call may run after a rebinding: its attach stays
     // confirmed, but its source does not.
-    let combo = "combo <- function(pkg, file, flag) declare(oak(\
-        Attach(if (.(flag)) .(pkg) else .(substitute(pkg))), \
-        Source(.(file), envir = .(globalenv()))))\n\
-        combo2 <- function(pkg, file) declare(oak(\
-        Attach(.(substitute(pkg))), Source(.(file), envir = .(globalenv()))))";
+    let combo = "combo <- function(pkg, file, flag) declare(oak({ \
+        Attach(if (.(flag)) .(pkg) else .(substitute(pkg))); \
+        Source(.(file), envir = .(globalenv())) }))\n\
+        combo2 <- function(pkg, file) declare(oak({ \
+        Attach(.(substitute(pkg))); Source(.(file), envir = .(globalenv())) }))";
     let prefix = "library(mix); library(same);";
     for (code, b, source) in [
         // Two calls with the same readings and source.
@@ -3226,7 +3226,7 @@ fn unread_data_can_expose_a_writer_even_below_a_declared_non_writer() {
         panic!("Missing shiny stub")
     };
     stub.set_source_text_override(&mut db).to(Some(
-        "assign <- function(x, value) declare(oak(value = Quote))".to_string(),
+        "assign <- function(x, value) declare(oak({ .(substitute(value)) }))".to_string(),
     ));
     let front = install_library(&mut db, &[("shiny", "export(assign)", None, "")])[0];
     let file = make_script(

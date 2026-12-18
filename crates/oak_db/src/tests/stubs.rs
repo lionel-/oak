@@ -289,7 +289,7 @@ fn declare_nested_in_base(db: &mut TestDb) -> String {
     let original = base.source_text(&*db).clone();
     assert!(!original.contains("nested <-"));
     let declared = format!(
-        "{original}\nnested <- function(code) {{\n    declare(oak(code = EvalQ(.(new.env(parent = parent.frame())))))\n}}\n"
+        "{original}\nnested <- function(code) {{\n    declare(oak({{ Eval(.(substitute(code)), envir = .(new.env(parent = parent.frame()))) }}))\n}}\n"
     );
     base.set_source_text_override(db).to(Some(declared));
     original

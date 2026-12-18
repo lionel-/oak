@@ -4,7 +4,9 @@
 //!
 //! ```r
 //! with <- function(data, expr, ...) {
-//!   declare(oak(expr = EvalQ(.(data), enclos = .(parent.frame()))))
+//!   declare(oak({
+//!     Returns(Eval(.(substitute(expr)), envir = .(data), enclos = .(parent.frame())))
+//!   }))
 //! }
 //! ```
 //!

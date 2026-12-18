@@ -10,7 +10,6 @@ use crate::builder::resolve_qualified_effects;
 use crate::builder::CallHead;
 use crate::declaration::Condition;
 use crate::declaration::Declaration;
-use crate::declaration::EffectEntry;
 use crate::declaration::EnvOperand;
 use crate::declaration::FormalRef;
 use crate::declaration::Hole;
@@ -99,13 +98,6 @@ impl SelectedEnv {
 }
 
 impl Declaration {
-    pub(super) fn return_operand(&self) -> Option<&Operand> {
-        self.effects().iter().find_map(|effect| match effect {
-            EffectEntry::Returns(operand) => Some(operand),
-            _ => None,
-        })
-    }
-
     /// The scan resolves a producer only if at least one branch can name
     /// a frame. Other branches may still guarantee an environment.
     pub fn produces_environment(&self) -> bool {
@@ -131,7 +123,7 @@ pub enum DeclaredResult<'a> {
     /// The match failed, placement or a condition is uncertain, or the
     /// selected operand isn't a type.
     Withheld,
-    /// The declaration has neither `Returns` nor `Combine`.
+    /// The declaration's result is neither a type nor a `Combine()`.
     NoRule,
 }
 

@@ -8,28 +8,40 @@
 # the same in all of them.
 
 current_env <- function() {
-    declare(oak(Returns(Environment(.(parent.frame())))))
+    declare(oak({
+        Returns(Environment(.(parent.frame())))
+    }))
 }
 
 global_env <- function() {
-    declare(oak(Returns(Environment(.(globalenv())))))
+    declare(oak({
+        Returns(Environment(.(globalenv())))
+    }))
 }
 
 caller_env <- function(n = 1) {
-    declare(oak(Returns(
-        if (.(missing(n))) Environment(.(parent.frame(2))) else Environment
-    )))
+    declare(oak({
+        Returns(
+            if (.(missing(n))) Environment(.(parent.frame(2))) else Environment
+        )
+    }))
 }
 
 env <- function(...) {
-    declare(oak(Returns(Environment)))
+    declare(oak({
+        Returns(Environment)
+    }))
 }
 
 `%<~%` <- function(lhs, rhs) {
-    declare(oak(BindingOperator))
+    declare(oak({
+        BindingOperator
+    }))
 }
 
 # `expr` runs in `env` when the package that calls `on_load()` is loaded.
 on_load <- function(expr, env = parent.frame(), ns = topenv(env)) {
-    declare(oak(expr = EvalQ(.(env), eager = FALSE)))
+    declare(oak({
+        Eval(.(substitute(expr)), envir = .(env), eager = FALSE)
+    }))
 }

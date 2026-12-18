@@ -9,7 +9,7 @@ use oak_core::syntax_ext::RIdentifierExt;
 use crate::effects::CallContext;
 use crate::effects::QuoteHole;
 
-/// The symbols of an argument that the `Substitute` word captures which name
+/// The symbols of an argument that `Substitute()` reads which name
 /// a binding in the current frame, as `substitute()` replaces them when its
 /// environment is the caller's frame. Those substituted symbols are live uses
 /// of the frame binding. The rest of the expression stays quoted and

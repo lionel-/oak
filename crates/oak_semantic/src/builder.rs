@@ -1175,14 +1175,14 @@ mod tests {
 
     #[test]
     fn writer_probe_visits_each_use_once() {
-        let stub = |entries: &str| {
-            let code = format!("probe <- function(x, y, z) declare(oak({entries}))");
+        let stub = |statements: &str| {
+            let code = format!("probe <- function(x, y, z) declare(oak({{ {statements} }}))");
             let stub = parse_stub(&parse(&code, RParserOptions::default()).tree());
             assert!(stub.diagnostics().is_empty());
             stub
         };
-        let first = stub("x = Get, y = MatchFun");
-        let second = stub("x = GetFunction, y = MatchFun, z = Get");
+        let first = stub("Get(.(x)); MatchFun(.(y))");
+        let second = stub("if (.(is.character(x))) GetFunction(.(x)); MatchFun(.(y)); Get(.(z))");
         let table = DeclarationTable::new([("a", &first), ("b", &second)]);
         let parsed = parse(
             r#"probe(z = "last", y = sym, x = "first")"#,
