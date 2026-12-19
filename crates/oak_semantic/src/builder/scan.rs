@@ -476,11 +476,29 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 }
                 value
             },
+            AnyRExpression::RFunctionDefinition(function) if self.in_eager_file_frame() => {
+                FlowValue::Function(TopLevelFunction(function.syntax().text_trimmed_range()))
+            },
             _ => match literal_value(value).filter(within_budget) {
                 Some(value) => FlowValue::Static(StaticValue::without_lookups(value)),
                 None => FlowValue::unknown(),
             },
         }
+    }
+
+    /// Whether code scanned here runs in the file's top-level frame, in the
+    /// order the scan visits it. `scan_scope_is_global()` is not enough: it
+    /// also holds in a lazy region such as an `on.exit()` hook, which binds in
+    /// the file's frame but runs at a time the scan does not order with the
+    /// file's statements. It is false in a `local()` body, which has a frame
+    /// of its own.
+    fn in_eager_file_frame(&self) -> bool {
+        self.scan_scope_is_global() &&
+            !self
+                .scan
+                .open_scopes
+                .iter()
+                .any(|scope| scope.kind.is_lazy())
     }
 
     /// Keep the scan's binding tables consistent with the definitions recorded
@@ -2651,7 +2669,7 @@ impl FlowState {
             Some(FlowValue::Other(_, lookups) | FlowValue::Environment(_, lookups)) => {
                 Some(Err(lookups))
             },
-            None => Some(Err(Lookups::empty())),
+            Some(FlowValue::Function(_)) | None => Some(Err(Lookups::empty())),
         }
     }
 
@@ -2660,7 +2678,7 @@ impl FlowState {
     fn static_values(&self) -> impl Iterator<Item = (String, StaticValue)> + '_ {
         self.values.iter().filter_map(|(name, value)| match value {
             FlowValue::Static(value) => Some((name.clone(), value.clone())),
-            FlowValue::Other(..) | FlowValue::Environment(..) => None,
+            FlowValue::Other(..) | FlowValue::Environment(..) | FlowValue::Function(_) => None,
         })
     }
 
@@ -2857,7 +2875,23 @@ enum FlowValue {
     /// unknown type. Keep evaluation lookups so an effect reading the binding
     /// records the same dependencies as evaluating its expression directly.
     Other(CalleeKind, Lookups),
+    /// Every reaching path supplies the same function literal evaluated in
+    /// this file's top-level frame. Its callee kind is `CalleeKind::Unknown`,
+    /// the same as for a function value without an identity, so losing the
+    /// identity at a join changes no callee decision.
+    Function(TopLevelFunction),
 }
+
+/// A function literal evaluated in the file's top-level frame, which is
+/// therefore its defining environment. Identified by the literal's range, so
+/// two literals with the same text are different functions. The range is
+/// valid only for the scan of the file that contains it.
+///
+/// A literal in any other frame has no such identity: `make(1)` and
+/// `make(2)` for `make <- function(x) function() x` share a literal but not
+/// a defining environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TopLevelFunction(TextRange);
 
 impl FlowValue {
     /// No evaluation determines the binding's current value, so earlier
@@ -2874,6 +2908,7 @@ impl FlowValue {
         match self {
             Self::Static(_) | Self::Environment(..) => CalleeKind::NonFunction,
             Self::Other(kind, _) => *kind,
+            Self::Function(_) => CalleeKind::Unknown,
         }
     }
 
@@ -2888,6 +2923,9 @@ impl FlowValue {
             {
                 FlowValue::Environment(env, lookups.join(more))
             },
+            (FlowValue::Function(function), FlowValue::Function(other)) if function == other => {
+                FlowValue::Function(function)
+            },
             (left, right) => Self::Other(
                 left.kind().join(right.kind()),
                 left.into_lookups().join(right.into_lookups()),
@@ -2899,6 +2937,7 @@ impl FlowValue {
         match self {
             Self::Static(value) => value.lookups(),
             Self::Other(_, lookups) | Self::Environment(_, lookups) => lookups,
+            Self::Function(_) => Lookups::empty(),
         }
     }
 
@@ -2906,6 +2945,7 @@ impl FlowValue {
         match self {
             Self::Static(value) => value.into_lookups(),
             Self::Other(_, lookups) | Self::Environment(_, lookups) => lookups,
+            Self::Function(_) => Lookups::default(),
         }
     }
 }
@@ -3241,7 +3281,14 @@ impl<R: ImportsResolver> LoopVisitor<Scan> for SemanticIndexBuilder<R> {
 
 #[cfg(test)]
 mod tests {
+    use aether_parser::parse;
+    use aether_parser::RParserOptions;
+    use aether_syntax::RFunctionDefinition;
+    use biome_rowan::AstNode;
+    use biome_rowan::TextRange;
+
     use super::compose_source_coverage;
+    use super::CalleeKind;
     use super::FlowState;
     use super::FlowValue;
     use super::FrameId;
@@ -3250,9 +3297,14 @@ mod tests {
     use super::ScanEnv;
     use super::ScanOrder;
     use super::StaticValue;
+    use super::TopLevelFunction;
     use super::UseKind;
     use crate::builder::body_names::tests::first_function;
+    use crate::builder::super_targets;
+    use crate::builder::SemanticIndexBuilder;
+    use crate::stubs::bundled_declarations;
     use crate::value::Value;
+    use crate::NoopImportsResolver;
 
     #[test]
     fn source_coverage_composition() {
@@ -3385,6 +3437,153 @@ mod tests {
         assert!(post_body.is_bound("i"));
         assert!(!post_body.is_bound("z"));
     }
+
+    /// Scan `source` as `build_index()` does, without the walk. Return its
+    /// flow state where the file ends and the range of each function literal,
+    /// in source order.
+    fn scan_exit(source: &str) -> (FlowState, Vec<TextRange>) {
+        let tree = parse(source, RParserOptions::default()).tree();
+        let mut builder = SemanticIndexBuilder::new(
+            tree.syntax().text_trimmed_range(),
+            NoopImportsResolver::new(bundled_declarations()),
+        );
+        builder.scan.super_targets = super_targets::collect(&tree, &builder.resolver);
+        builder.scan_file(&tree.statements());
+        let literals = tree
+            .syntax()
+            .descendants()
+            .filter_map(RFunctionDefinition::cast)
+            .map(|function| function.syntax().text_trimmed_range())
+            .collect();
+        (builder.scan.bound_so_far, literals)
+    }
+
+    fn held_function(state: &FlowState, name: &str) -> Option<TextRange> {
+        match state.values.get(name) {
+            Some(FlowValue::Function(TopLevelFunction(range))) => Some(*range),
+            _ => None,
+        }
+    }
+
+    /// Whether `name` is bound on every path, and its callee kind.
+    fn callee(state: &FlowState, name: &str) -> Option<(bool, CalleeKind)> {
+        let binding = state.callees.bindings.get(name)?;
+        Some((binding.definite, binding.kind))
+    }
+
+    #[test]
+    fn test_top_level_function_follows_aliases() {
+        let (state, literals) = scan_exit("f <- function() 1\ng <- f\nh <- (g)");
+        let [literal] = literals[..] else {
+            panic!("Expected one literal")
+        };
+        for name in ["f", "g", "h"] {
+            assert_eq!(held_function(&state, name), Some(literal));
+            // The identity keeps the callee kind of any other function value.
+            assert_eq!(callee(&state, name), Some((true, CalleeKind::Unknown)));
+        }
+    }
+
+    #[test]
+    fn test_rebinding_the_source_keeps_the_alias() {
+        for rebinding in ["f <- identity", "f <- 1"] {
+            let (state, literals) =
+                scan_exit(&format!("f <- function() 1\ng <- f\n{rebinding}\nh <- f"));
+            let [literal] = literals[..] else {
+                panic!("Expected one literal")
+            };
+            assert_eq!(held_function(&state, "g"), Some(literal));
+            assert_eq!(held_function(&state, "f"), None);
+            assert_eq!(held_function(&state, "h"), None);
+        }
+    }
+
+    #[test]
+    fn test_branches_supplying_the_same_function_keep_it() {
+        let (state, literals) =
+            scan_exit("f <- function() 1\nif (cond) g <- f else { h <- f; g <- h }\nk <- g");
+        let [literal] = literals[..] else {
+            panic!("Expected one literal")
+        };
+        assert_eq!(held_function(&state, "g"), Some(literal));
+        assert_eq!(held_function(&state, "k"), Some(literal));
+        assert_eq!(callee(&state, "g"), Some((true, CalleeKind::Unknown)));
+    }
+
+    #[test]
+    fn test_distinct_functions_with_the_same_text_are_lost_at_a_join() {
+        let (state, literals) = scan_exit(
+            "a <- function() 1\nb <- function() 1\n\
+             if (cond) g <- a else g <- b\n\
+             if (cond) f <- function() 1 else f <- function() 1\n\
+             k <- g",
+        );
+        let [a, b, ..] = literals[..] else {
+            panic!("Expected four literals")
+        };
+        assert_eq!(held_function(&state, "a"), Some(a));
+        assert_eq!(held_function(&state, "b"), Some(b));
+        for name in ["g", "f", "k"] {
+            assert_eq!(held_function(&state, name), None);
+            assert!(!state.values.contains_key(name));
+            assert_eq!(callee(&state, name), Some((true, CalleeKind::Unknown)));
+        }
+    }
+
+    #[test]
+    fn test_missing_arm_loses_the_function() {
+        let (state, literals) = scan_exit(
+            "f <- function() 1\nif (cond) g <- f\n\
+             if (cond) h <- function() 2\nk <- h\n\
+             m <- 1\nif (cond) m <- f",
+        );
+        assert_eq!(literals.len(), 2);
+        for name in ["g", "h"] {
+            assert_eq!(held_function(&state, name), None);
+            assert_eq!(callee(&state, name), Some((false, CalleeKind::Unknown)));
+        }
+        // `h` may be unbound, so its read supplies no value.
+        assert_eq!(held_function(&state, "k"), None);
+        // A non-function on one path and a function on the other.
+        assert!(matches!(
+            state.values.get("m"),
+            Some(FlowValue::Other(CalleeKind::Mixed, _))
+        ));
+        assert_eq!(callee(&state, "m"), Some((true, CalleeKind::Mixed)));
+    }
+
+    #[test]
+    fn test_vetoed_names_supply_no_function() {
+        // A closure may assign `f` with `<<-` at any time, so `f` never holds
+        // a value and `g` copies none.
+        let (state, literals) =
+            scan_exit("f <- function() 1\ng <- f\nset <- function() f <<- identity");
+        assert_eq!(held_function(&state, "f"), None);
+        assert_eq!(held_function(&state, "g"), None);
+        assert_eq!(held_function(&state, "set"), literals.last().copied());
+
+        // The promise may assign `f` later. That vetoes `f` from the call on,
+        // but cannot change the closure that `g` already holds.
+        let (state, literals) = scan_exit("f <- function() 1\ng <- f\nfoo(f <- identity)\nh <- f");
+        let [literal] = literals[..] else {
+            panic!("Expected one literal")
+        };
+        assert!(state.is_vetoed("f"));
+        assert_eq!(held_function(&state, "f"), None);
+        assert_eq!(held_function(&state, "h"), None);
+        assert_eq!(held_function(&state, "g"), Some(literal));
+    }
+
+    #[test]
+    fn test_closure_from_a_factory_has_no_identity() {
+        let (state, literals) = scan_exit("make <- function(x) function() x\nh <- make(1)");
+        let [outer, _inner] = literals[..] else {
+            panic!("Expected two literals")
+        };
+        assert_eq!(held_function(&state, "make"), Some(outer));
+        assert_eq!(held_function(&state, "h"), None);
+    }
+
     #[test]
     fn test_restricted_seed_and_owner_changes() {
         let owner = state_binding(&["assign", "c", "x", "y", "z"]);
